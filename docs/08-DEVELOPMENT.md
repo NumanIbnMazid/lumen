@@ -1,0 +1,367 @@
+# 08 — Development
+
+> All conventions, workflows, and toolchain setup. New contributors (including future-you-on-mobile) read this first.
+
+---
+
+## 1. Local environment
+
+### Prerequisites
+
+| Tool | Version | Why |
+|---|---|---|
+| Node.js | ≥ 20 LTS | Frontend build |
+| pnpm | ≥ 9 | Monorepo package manager |
+| Rust | ≥ 1.78 stable | Tauri backend |
+| Python | 3.11.x exactly | Sidecar (3.12 has torch ABI quirks at writing) |
+| uv | latest | Fast Python resolver |
+| Tauri CLI | 2.x | `cargo install tauri-cli --version "^2.0.0"` |
+| ffmpeg | system install | Video encoding |
+| **Mac:** Xcode CLT | latest | Code signing, ScreenCaptureKit |
+| **Win:** Visual Studio Build Tools | 2022 | Rust MSVC linker |
+| **Win:** WebView2 Runtime | latest | Tauri rendering |
+
+### One-shot setup
+
+```bash
+# Clone
+git clone git@github.com:<you>/lumen.git
+cd lumen
+
+# Install everything
+pnpm install                  # JS deps across all workspaces
+pnpm sidecar:install          # creates .venv and pip installs
+pnpm tauri:setup              # rust deps + tauri prerequisites check
+
+# Verify
+pnpm verify                   # runs all linters, typecheck, unit tests
+```
+
+### Daily commands
+
+```bash
+pnpm dev                      # launches app in dev mode (hot reload + sidecar autostart)
+pnpm test                     # all tests across all packages
+pnpm test:watch               # watch mode (per-package)
+pnpm typecheck                # tsc --noEmit across all packages
+pnpm lint                     # biome + ruff + clippy
+pnpm format                   # auto-fix
+pnpm bench                    # micro-benchmarks
+```
+
+---
+
+## 2. Repository structure recap
+
+```
+lumen/
+├── apps/
+│   ├── desktop/              # Tauri app (React + Rust)
+│   ├── sidecar/              # Python AI services
+│   └── website/              # Marketing (later)
+├── packages/                 # Shared libs
+├── docs/                     # Specs (this folder), VitePress source
+├── scripts/                  # CI/build helpers
+├── briefs/                   # Per-feature MAAGS briefs
+├── .github/workflows/        # CI/CD
+└── ...
+```
+
+---
+
+## 3. Branching & Git
+
+### Branch model
+
+Trunk-based. One long-lived branch (`main`). Feature branches short-lived (≤ 3 days), squash-merged via PR.
+
+```
+main                          ← protected, always green, deployable
+├── feat/transcription-stream
+├── feat/floating-window
+├── fix/win-loopback-glitch
+└── chore/upgrade-tauri
+```
+
+### Commit messages: Conventional Commits
+
+```
+feat(transcription): add WhisperLocalTranscriber stub
+fix(audio): handle empty mic input on Windows
+docs(architecture): clarify sidecar lifecycle
+test(diarization): add Bengali fixture
+chore(deps): bump tauri to 2.0.5
+```
+
+Enforced by **commitlint** in a pre-commit hook.
+
+### PR rules
+
+- Every PR links a `briefs/<slug>.md`.
+- PR description uses the template from `07-MAAGS.md` §5.
+- 1 reviewer required (you can self-approve initially; add a peer once you have one).
+- All CI checks must pass.
+- Squash merge only — keeps `main` linear.
+
+---
+
+## 4. Test-driven development
+
+### TDD discipline
+
+For **every** functional change:
+
+1. **Red** — write a failing test
+2. **Green** — minimal code to pass
+3. **Refactor** — clean up, keep tests green
+
+The MAAGS Atomize step turns acceptance criteria into test cases. Claude Code is instructed to start with the test.
+
+### Test layers
+
+```mermaid
+flowchart BT
+    Unit[Unit Tests<br/>fast, isolated] --> Integration[Integration Tests<br/>real DB, real sidecar]
+    Integration --> E2E[E2E Tests<br/>full app via Playwright]
+    E2E --> Manual[Manual smoke tests]
+```
+
+| Layer | Tool | Scope | Run when |
+|---|---|---|---|
+| Unit (TS) | **Vitest** | Pure functions, use cases with mocked ports | Every save (watch mode) |
+| Unit (Rust) | **cargo nextest** | Pure functions, IPC handlers with mocked state | Every save |
+| Unit (Python) | **pytest** | Pure functions in sidecar | Every save |
+| Component (React) | **Vitest + Testing Library** | UI components | On change |
+| Integration | **Vitest** + real SQLite + real sidecar | DB queries, sidecar HTTP, encrypt/decrypt cycles | Pre-commit, CI |
+| E2E | **Playwright + tauri-driver** | Click record → see transcript | CI, nightly |
+| Performance | custom harness | Latency, memory, startup | Nightly |
+
+### Coverage targets
+
+- `packages/core`: **≥ 90%** statements (this is your domain — bugs here are expensive).
+- `packages/ai-providers`: **≥ 80%**.
+- `apps/desktop/src` (UI): **≥ 60%** (UI tests are expensive; not all of it is worth covering).
+- `apps/desktop/src-tauri`: **≥ 70%**.
+- `apps/sidecar`: **≥ 80%**.
+
+CI fails on coverage drops > 2% from baseline.
+
+### Test fixtures
+
+- `tests/fixtures/audio/` — short test clips: 30s English, 30s Bengali, 30s code-switched, 60s multi-speaker
+- `tests/fixtures/transcripts/` — expected outputs as JSON
+- `tests/fixtures/meetings/` — synthetic full-meeting payloads for export tests
+
+---
+
+## 5. Code conventions
+
+### TypeScript
+
+- **strict** mode; no implicit any.
+- All exports named; only one default export per module (rare).
+- Interfaces over type aliases for object shapes.
+- Use **branded types** for IDs: `type MeetingId = string & { readonly __brand: 'MeetingId' }`.
+- Prefer `Result<T, E>` (via `neverthrow`) over throws for known error paths.
+- Async-first; never `.then()`.
+- Pure functions over classes unless lifecycle / state truly justifies a class.
+- File naming: `kebab-case.ts`, components `PascalCase.tsx`.
+
+### Rust
+
+- `#![warn(clippy::pedantic)]` at crate root.
+- Errors as enums implementing `thiserror::Error`.
+- No `unwrap` in non-test code; `expect("static reason")` in `main` only.
+- IPC commands return `Result<T, AppError>` so the frontend gets typed errors.
+- Module structure: one folder per domain (`audio/`, `video/`, `crypto/`).
+
+### Python
+
+- 3.11+, PEP 695 generics where possible.
+- **Type-checked with mypy** in strict mode.
+- **ruff** for lint+format.
+- All public functions have docstrings (Google style).
+- Pydantic models for FastAPI request/response.
+- Async endpoints; sync only for CPU-bound (run in threadpool).
+
+### Commenting
+
+Per `07-MAAGS.md` §10 rule 7: comments explain **why**, not **what**.
+
+```typescript
+// BAD
+// Increment counter
+counter += 1;
+
+// GOOD
+// Whisper rounds to 30s windows; we throttle UI updates to avoid
+// re-render storms when partials arrive every 200ms (see NFR-3).
+counter += 1;
+```
+
+---
+
+## 6. CI/CD pipeline
+
+### GitHub Actions workflows
+
+```
+.github/workflows/
+├── pr.yml                    # On every PR: lint, typecheck, test
+├── nightly.yml               # Performance + e2e on Mac+Win
+├── release.yml               # On tag: build, sign, publish
+├── docs.yml                  # On main change: rebuild docs site
+└── codeql.yml                # Weekly security scan
+```
+
+### PR pipeline (target: < 8 min)
+
+```mermaid
+flowchart LR
+    Push[Push to PR] --> Lint
+    Lint --> Type[Typecheck TS]
+    Type --> UnitTS[Unit TS]
+    Push --> Cargo[cargo check + clippy]
+    Cargo --> UnitRust[Unit Rust]
+    Push --> Py[ruff + mypy]
+    Py --> UnitPy[Unit Python]
+    UnitTS --> Integration[Integration Tests]
+    UnitRust --> Integration
+    UnitPy --> Integration
+    Integration --> Coverage[Coverage gate]
+    Coverage --> Pass([Pass])
+```
+
+Parallelism: TS, Rust, and Python jobs run concurrently. Integration runs only if all units pass.
+
+### Nightly pipeline
+
+- E2E on `macos-14-arm64` (M1) and `windows-2022`
+- Performance benchmarks; alert if regression > 10%
+- Security audits (`pnpm audit`, `cargo audit`, `pip-audit`)
+
+### Release pipeline (triggered by `git tag v*`)
+
+```mermaid
+flowchart TB
+    Tag[Tag pushed] --> Verify[Re-run all PR checks]
+    Verify --> BuildMac[Build Tauri macOS<br/>arm64 + x64]
+    Verify --> BuildWin[Build Tauri Windows<br/>x64 + arm64]
+    BuildMac --> SignMac[Sign with Developer ID]
+    SignMac --> NotMac[Notarize via notarytool]
+    NotMac --> StapleMac[Staple ticket]
+    BuildWin --> SignWin[Sign with EV cert]
+    StapleMac --> Manifest[Generate updater manifest<br/>signed with Ed25519]
+    SignWin --> Manifest
+    Manifest --> Release[Create GitHub Release<br/>upload artifacts]
+    Release --> Updater[Update auto-update channel]
+    Release --> Changelog[Generate CHANGELOG via Changesets]
+```
+
+Secrets needed in GitHub:
+
+- `APPLE_CERTIFICATE` (base64 .p12)
+- `APPLE_CERTIFICATE_PASSWORD`
+- `APPLE_ID`, `APPLE_TEAM_ID`, `APPLE_APP_SPECIFIC_PASSWORD`
+- `WINDOWS_CERTIFICATE` (base64 .pfx)
+- `WINDOWS_CERTIFICATE_PASSWORD`
+- `TAURI_PRIVATE_KEY`, `TAURI_KEY_PASSWORD` (Ed25519 for updater)
+
+---
+
+## 7. Performance discipline
+
+- Add a `bench/` folder per package with benchmarks for the hot paths.
+- Track in CI; fail on regression > 10% (configurable per metric).
+- Tracked metrics:
+  - Cold app start
+  - Recording start latency
+  - Streaming transcription end-to-end latency
+  - Search response time over 10K segments
+  - Memory after 1-hour recording
+
+---
+
+## 8. Security & compliance checklist
+
+A PR that touches any of {keychain, encryption, network, IPC, sidecar} must additionally:
+
+- [ ] Add or update a security note in PR description
+- [ ] Run `cargo audit` and `pnpm audit` and resolve criticals
+- [ ] No secrets in test fixtures or commit history (`gitleaks` runs in CI)
+- [ ] All new HTTP calls use the configured proxy/timeout policy
+- [ ] No new IPC command without an `#[specta::specta]` annotation
+- [ ] Tauri allowlist updated (if needed)
+
+---
+
+## 9. Documentation discipline
+
+- **In-repo docs** (`docs/01..10`): updated in the same PR that changes behavior. CI fails if a code change in `apps/` or `packages/core/` doesn't touch any doc and isn't tagged `chore` or `internal`.
+- **Public docs** (`docs/public/` rendered by VitePress): updated for any user-facing change. PR template asks "Does this change require a docs update?"
+- **CHANGELOG**: auto-generated by **Changesets**. Every PR adds a `.changeset/*.md` describing the user-visible change.
+- **Architecture Decision Records (ADRs)**: `docs/adr/NNNN-title.md` for any significant architectural decision. Format: Context, Decision, Consequences.
+
+---
+
+## 10. Observability (opt-in)
+
+When the user opts in, anonymous telemetry is sent. Schema is **public** in `docs/public/telemetry.md`.
+
+Captured (with explicit opt-in only):
+- App version, OS, locale (no PII)
+- Anonymous install ID (rotating)
+- Feature usage: counts of recordings, exports, theme changes
+- Crash reports (with stack, no recording content)
+
+NEVER captured:
+- Audio content
+- Transcript content
+- Summary content
+- API keys
+- File paths beyond top-level data dir name
+
+Stack: **Sentry** for crashes, **PostHog** (self-hosted) for product events.
+
+---
+
+## 11. Issue triage
+
+GitHub Issues with labels:
+
+- `type:bug` / `type:feature` / `type:question`
+- `priority:p0` / `p1` / `p2` / `p3`
+- `area:audio` / `area:transcription` / `area:ui` / etc.
+- `os:mac` / `os:windows`
+- `good-first-issue`
+
+P0 = data loss or crash on launch. P1 = blocks a documented feature. P2 = degraded UX. P3 = nice to have.
+
+A bug template asks for: OS, app version, repro steps, expected vs actual, logs (`~/.lumen/logs/<date>.log`), and a redacted recording if relevant.
+
+---
+
+## 12. Local quick-reference
+
+```bash
+# Start dev (sidecar autostarted)
+pnpm dev
+
+# Dev with cloud-only AI (skips loading local models)
+LUMEN_LOCAL_MODELS=0 pnpm dev
+
+# Reset local data
+pnpm reset
+
+# Lint + format everything
+pnpm format
+
+# Generate Rust→TS bindings after adding a Tauri command
+pnpm gen:bindings
+
+# Build production bundle for current OS
+pnpm tauri build
+
+# Build production bundle, all OSes (uses CI workflow locally via act)
+pnpm release:dryrun
+```

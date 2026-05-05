@@ -1,0 +1,56 @@
+# Node
+node_modules/
+dist/
+.turbo/
+*.tsbuildinfo
+
+# Rust / Cargo
+target/
+# Cargo.lock is committed for binary crates
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Tauri
+apps/desktop/src-tauri/WixTools/
+apps/desktop/src-tauri/gen/
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# IDE
+.vscode/settings.json
+.idea/
+*.swp
+*.swo
+
+# Lumen local data
+.lumen/
+
+# Claude Code internal files
+.claude/
+
+# Secrets — never commit these
+.env
+.env.*
+!.env.example
+
+# Coverage
+coverage/
+*.lcov
+
+# Changesets (generated; not the .md authoring files)
+.changeset/*.snap
+
+# VitePress build output
+apps/website-docs/.vitepress/dist/
+apps/website-docs/.vitepress/cache/
