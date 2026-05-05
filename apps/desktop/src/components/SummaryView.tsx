@@ -1,3 +1,5 @@
+import { convertFileSrc, invoke } from '@tauri-apps/api/core';
+import { useEffect, useRef, useState } from 'react';
 import type { SummaryRow } from '../hooks/useMeetingFlow.js';
 
 function formatTime(secs: number): string {
@@ -8,10 +10,28 @@ function formatTime(secs: number): string {
 
 interface Props {
   summary: SummaryRow;
+  meetingId: string;
+  encryptedPath: string;
   onReset: () => void;
 }
 
-export function SummaryView({ summary, onReset }: Props) {
+export function SummaryView({ summary, meetingId, encryptedPath, onReset }: Props) {
+  const audioRef = useRef<HTMLAudioElement>(null);
+  const [audioSrc, setAudioSrc] = useState<string | null>(null);
+
+  useEffect(() => {
+    invoke<string>('prepare_playback', { meetingId, encryptedPath })
+      .then((tmpPath) => setAudioSrc(convertFileSrc(tmpPath)))
+      .catch((e) => console.error('[lumen] prepare_playback failed:', e));
+  }, [meetingId, encryptedPath]);
+
+  function seekTo(timeS: number) {
+    if (audioRef.current) {
+      audioRef.current.currentTime = timeS;
+      void audioRef.current.play();
+    }
+  }
+
   return (
     <div className="flex w-full max-w-2xl flex-col gap-6 rounded-xl bg-neutral-800 p-6 shadow-xl">
       <div className="flex items-start justify-between gap-4">
@@ -29,6 +49,18 @@ export function SummaryView({ summary, onReset }: Props) {
           New Meeting
         </button>
       </div>
+
+      {audioSrc && (
+        <audio
+          ref={audioRef}
+          src={audioSrc}
+          controls
+          className="w-full rounded"
+          style={{ colorScheme: 'dark' }}
+        >
+          <track kind="captions" />
+        </audio>
+      )}
 
       {summary.sections.map((sec) => (
         <section key={sec.title}>
@@ -62,9 +94,17 @@ export function SummaryView({ summary, onReset }: Props) {
           </h3>
           <ul className="flex flex-col gap-1">
             {summary.keyTimestamps.map((ts) => (
-              <li key={ts.label} className="flex items-center gap-3 text-sm text-white/70">
-                <span className="font-mono text-xs text-white/40">{formatTime(ts.timeS)}</span>
-                {ts.label}
+              <li key={ts.label}>
+                <button
+                  type="button"
+                  onClick={() => seekTo(ts.timeS)}
+                  className="flex items-center gap-3 text-sm text-white/70 hover:text-white"
+                >
+                  <span className="font-mono text-xs text-indigo-400/80">
+                    {formatTime(ts.timeS)}
+                  </span>
+                  {ts.label}
+                </button>
               </li>
             ))}
           </ul>

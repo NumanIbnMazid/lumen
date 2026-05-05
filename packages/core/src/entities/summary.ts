@@ -2,7 +2,14 @@ import type { MeetingId } from './meeting.js';
 
 export type SummaryId = string & { readonly __brand: 'SummaryId' };
 
-export const SUMMARY_TEMPLATES = ['meeting', 'interview', 'lecture', 'standup', 'brainstorm', '1on1'] as const;
+export const SUMMARY_TEMPLATES = [
+  'meeting',
+  'interview',
+  'lecture',
+  'standup',
+  'brainstorm',
+  '1on1',
+] as const;
 export type SummaryTemplate = (typeof SUMMARY_TEMPLATES)[number];
 
 export interface SummarySection {
