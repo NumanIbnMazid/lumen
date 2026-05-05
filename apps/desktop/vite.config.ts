@@ -1,9 +1,10 @@
-import react from '@vitejs/plugin-react';
+import path from 'node:path';
 import tailwindcss from '@tailwindcss/vite';
+import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vite';
-import path from 'path';
 
-const host = process.env['TAURI_DEV_HOST'];
+const host = process.env.TAURI_DEV_HOST;
+const debug = Boolean(process.env.TAURI_DEBUG);
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
@@ -15,16 +16,14 @@ export default defineConfig({
     port: 1420,
     strictPort: true,
     host: host ?? false,
-    hmr: host
-      ? { protocol: 'ws', host, port: 1421 }
-      : undefined,
+    ...(host ? { hmr: { protocol: 'ws', host, port: 1421 } } : {}),
     watch: {
       ignored: ['**/src-tauri/**'],
     },
   },
   build: {
     target: ['es2022', 'chrome105', 'safari15'],
-    minify: !process.env['TAURI_DEBUG'] ? 'esbuild' : false,
-    sourcemap: !!process.env['TAURI_DEBUG'],
+    minify: debug ? false : 'esbuild',
+    sourcemap: debug,
   },
 });

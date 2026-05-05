@@ -1,9 +1,19 @@
 // Prevents a console window from appearing on Windows in release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod audio;
+mod crypto;
+mod ipc;
+
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
+
+use audio::RecordingHandle;
+use ipc::recording::{
+    get_audio_level, get_recording_duration_ms, pause_recording, resume_recording, start_recording,
+    stop_recording,
+};
 
 struct SidecarState {
     port: Mutex<Option<u16>>,
@@ -94,7 +104,17 @@ fn main() {
             port: Mutex::new(port),
             _process: Mutex::new(process),
         })
-        .invoke_handler(tauri::generate_handler![get_sidecar_port, check_sidecar_health])
+        .manage(RecordingHandle::new())
+        .invoke_handler(tauri::generate_handler![
+            get_sidecar_port,
+            check_sidecar_health,
+            start_recording,
+            stop_recording,
+            pause_recording,
+            resume_recording,
+            get_audio_level,
+            get_recording_duration_ms,
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
