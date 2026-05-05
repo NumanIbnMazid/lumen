@@ -56,9 +56,11 @@ services:
       - /tmp/.X11-unix:/tmp/.X11-unix:rw
       # Lumen data directory (recordings, DB, config, temp WAVs)
       - "${HOME}/.lumen:/root/.lumen"
-    devices:
-      # ALSA audio devices (Linux only — ignored on macOS Docker Desktop)
-      - /dev/snd
+    # Linux audio: create docker-compose.override.yml and add:
+    #   services:
+    #     desktop:
+    #       devices:
+    #         - /dev/snd
     depends_on:
       sidecar:
         condition: service_healthy
