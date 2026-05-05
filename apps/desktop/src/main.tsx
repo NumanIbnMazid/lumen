@@ -9,5 +9,5 @@ if (!rootEl) throw new Error('#root element not found');
 ReactDOM.createRoot(rootEl).render(
   <React.StrictMode>
     <App />
-  </React.StrictMode>,
+  </React.StrictMode>
 );

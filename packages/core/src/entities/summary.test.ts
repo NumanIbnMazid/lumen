@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import type { MeetingId } from './meeting.js';
 import {
-  createSummary,
-  isSummaryTemplate,
+  SUMMARY_TEMPLATES,
   type Summary,
   type SummaryId,
-  SUMMARY_TEMPLATES,
+  createSummary,
+  isSummaryTemplate,
 } from './summary.js';
 
 const MID = 'meet_1' as MeetingId;

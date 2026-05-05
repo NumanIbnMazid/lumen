@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { MeetingId } from './meeting.js';
-import { createSpeaker, type Speaker, type SpeakerId } from './speaker.js';
+import { type Speaker, type SpeakerId, createSpeaker } from './speaker.js';
 
 const MID = 'meet_1' as MeetingId;
 

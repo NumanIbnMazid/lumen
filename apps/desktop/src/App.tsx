@@ -79,9 +79,11 @@ function MainApp() {
       )}
 
       {/* Summary */}
-      {flow.status === 'done' && flow.summary && (
+      {flow.status === 'done' && flow.summary && flow.meetingId && flow.encryptedPath && (
         <SummaryView
           summary={flow.summary}
+          meetingId={flow.meetingId}
+          encryptedPath={flow.encryptedPath}
           onReset={() => {
             flow.reset();
             recording.start().catch(console.error);
