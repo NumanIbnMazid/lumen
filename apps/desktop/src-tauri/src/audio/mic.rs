@@ -10,6 +10,8 @@ use cpal::{
 };
 use hound::WavWriter;
 
+use crate::audio::buffer::AudioRingBuffer;
+
 static PAUSED: AtomicBool = AtomicBool::new(false);
 
 // Signal channel: dropping the sender wakes the audio thread so it can exit.
@@ -39,6 +41,7 @@ pub fn set_paused(paused: bool) {
 pub fn start_stream(
     writer: Arc<Mutex<WavWriter<std::io::BufWriter<std::fs::File>>>>,
     rms_out: Arc<Mutex<f32>>,
+    ring: Arc<AudioRingBuffer>,
 ) -> JoinHandle<()> {
     let (tx, rx) = mpsc::sync_channel::<()>(1);
     *stop_cell().lock().unwrap() = Some(tx);
@@ -63,10 +66,10 @@ pub fn start_stream(
         let channels = config.channels() as usize;
         let stream_result = match config.sample_format() {
             SampleFormat::F32 => {
-                build_stream_f32(&device, &config.into(), channels, Arc::clone(&writer), Arc::clone(&rms_out))
+                build_stream_f32(&device, &config.into(), channels, Arc::clone(&writer), Arc::clone(&rms_out), Arc::clone(&ring))
             }
             SampleFormat::I16 => {
-                build_stream_i16(&device, &config.into(), channels, Arc::clone(&writer), Arc::clone(&rms_out))
+                build_stream_i16(&device, &config.into(), channels, Arc::clone(&writer), Arc::clone(&rms_out), Arc::clone(&ring))
             }
             _ => {
                 eprintln!("[lumen] unsupported sample format");
@@ -95,6 +98,7 @@ fn build_stream_f32(
     channels: usize,
     writer: Arc<Mutex<WavWriter<std::io::BufWriter<std::fs::File>>>>,
     rms_out: Arc<Mutex<f32>>,
+    ring: Arc<AudioRingBuffer>,
 ) -> Result<Stream, cpal::BuildStreamError> {
     device.build_input_stream(
         config,
@@ -102,9 +106,10 @@ fn build_stream_f32(
             if PAUSED.load(Ordering::SeqCst) {
                 return;
             }
-            let mono = mix_to_mono_f32(data, channels);
-            update_rms_f32(&mono, &rms_out);
-            write_i16_samples(&mono, &writer);
+            let mono_f32 = mix_to_mono_f32(data, channels);
+            update_rms_f32(&mono_f32, &rms_out);
+            let i16_samples = write_i16_samples(&mono_f32, &writer);
+            ring.push(&i16_samples);
         },
         |e| eprintln!("[lumen] stream error: {e}"),
         None,
@@ -117,6 +122,7 @@ fn build_stream_i16(
     channels: usize,
     writer: Arc<Mutex<WavWriter<std::io::BufWriter<std::fs::File>>>>,
     rms_out: Arc<Mutex<f32>>,
+    ring: Arc<AudioRingBuffer>,
 ) -> Result<Stream, cpal::BuildStreamError> {
     device.build_input_stream(
         config,
@@ -125,9 +131,10 @@ fn build_stream_i16(
                 return;
             }
             let f32_data: Vec<f32> = data.iter().map(|&s| s as f32 / i16::MAX as f32).collect();
-            let mono = mix_to_mono_f32(&f32_data, channels);
-            update_rms_f32(&mono, &rms_out);
-            write_i16_samples(&mono, &writer);
+            let mono_f32 = mix_to_mono_f32(&f32_data, channels);
+            update_rms_f32(&mono_f32, &rms_out);
+            let i16_samples = write_i16_samples(&mono_f32, &writer);
+            ring.push(&i16_samples);
         },
         |e| eprintln!("[lumen] stream error: {e}"),
         None,
@@ -154,14 +161,19 @@ fn update_rms_f32(mono: &[f32], rms_out: &Mutex<f32>) {
     *rms_out.lock().unwrap() = rms;
 }
 
+/// Convert f32 mono samples to i16, write to WAV, and return the i16 vec
+/// so the caller can also push it to the ring buffer.
 fn write_i16_samples(
     mono: &[f32],
     writer: &Mutex<WavWriter<std::io::BufWriter<std::fs::File>>>,
-) {
+) -> Vec<i16> {
+    let i16_samples: Vec<i16> = mono
+        .iter()
+        .map(|&s| (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)
+        .collect();
     let mut w = writer.lock().unwrap();
-    for &s in mono {
-        let clamped = s.clamp(-1.0, 1.0);
-        let sample = (clamped * i16::MAX as f32) as i16;
+    for &sample in &i16_samples {
         let _ = w.write_sample(sample);
     }
+    i16_samples
 }

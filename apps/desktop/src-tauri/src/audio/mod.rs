@@ -1,3 +1,4 @@
+pub mod buffer;
 pub mod loopback;
 pub mod mic;
 
@@ -12,6 +13,8 @@ use hound::{SampleFormat, WavSpec, WavWriter};
 use thiserror::Error;
 
 use crate::crypto;
+
+pub use buffer::AudioRingBuffer;
 
 #[derive(Debug, Error)]
 pub enum AudioError {
@@ -37,15 +40,35 @@ struct ActiveRecording {
     started_at: Instant,
     paused: bool,
     mic_rms: Arc<Mutex<f32>>,
+    sample_rate: u32,
 }
 
 pub struct RecordingHandle {
     inner: Mutex<Option<ActiveRecording>>,
+    ring: Arc<AudioRingBuffer>,
 }
 
 impl RecordingHandle {
     pub fn new() -> Self {
-        Self { inner: Mutex::new(None) }
+        Self {
+            inner: Mutex::new(None),
+            ring: Arc::new(AudioRingBuffer::new()),
+        }
+    }
+
+    /// Arc to the shared ring buffer, passed to the transcription handle.
+    pub fn ring_buffer_arc(&self) -> Arc<AudioRingBuffer> {
+        Arc::clone(&self.ring)
+    }
+
+    /// Native capture sample rate, available after recording starts.
+    pub fn sample_rate(&self) -> u32 {
+        self.inner
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|a| a.sample_rate)
+            .unwrap_or(48_000)
     }
 
     pub fn start(&self, meeting_id: String, recordings_dir: PathBuf) -> Result<(), AudioError> {
@@ -53,6 +76,9 @@ impl RecordingHandle {
         if guard.is_some() {
             return Err(AudioError::AlreadyRecording);
         }
+
+        // Clear any leftover samples from a previous recording.
+        self.ring.clear();
 
         let meeting_dir = recordings_dir.join(&meeting_id);
         std::fs::create_dir_all(&meeting_dir)?;
@@ -75,7 +101,7 @@ impl RecordingHandle {
         let writer = Arc::new(Mutex::new(WavWriter::create(&wav_path, spec)?));
 
         let audio_thread =
-            mic::start_stream(Arc::clone(&writer), Arc::clone(&mic_rms));
+            mic::start_stream(Arc::clone(&writer), Arc::clone(&mic_rms), Arc::clone(&self.ring));
 
         *guard = Some(ActiveRecording {
             meeting_id,
@@ -85,6 +111,7 @@ impl RecordingHandle {
             started_at: Instant::now(),
             paused: false,
             mic_rms,
+            sample_rate,
         });
         Ok(())
     }
@@ -93,13 +120,9 @@ impl RecordingHandle {
         let mut guard = self.inner.lock().unwrap();
         let active = guard.take().ok_or(AudioError::NotRecording)?;
 
-        // Signal audio thread to stop.
         mic::stop_stream();
-
-        // Wait for the thread to exit — this releases its Arc clone of `writer`.
         active.audio_thread.join().ok();
 
-        // Now we have the only Arc reference; unwrap to get ownership for finalise.
         let writer = Arc::try_unwrap(active.writer)
             .map_err(|_| AudioError::Cpal("writer Arc still borrowed after thread join".into()))?
             .into_inner()

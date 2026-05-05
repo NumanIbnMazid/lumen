@@ -3,32 +3,45 @@
 
 mod audio;
 mod crypto;
+mod db;
 mod ipc;
+mod transcription;
 
-use std::io::{BufRead, BufReader};
-use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
-
-use audio::RecordingHandle;
-use ipc::recording::{
-    get_audio_level, get_recording_duration_ms, pause_recording, resume_recording, start_recording,
-    stop_recording,
+use std::{
+    io::{BufRead, BufReader},
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::{Arc, Mutex},
 };
 
-struct SidecarState {
-    port: Mutex<Option<u16>>,
-    // Held so the process lives as long as the app; field is intentionally unread.
+use audio::RecordingHandle;
+use db::DbHandle;
+use ipc::{
+    recording::{
+        get_audio_level, get_recording_duration_ms, pause_recording, resume_recording,
+        start_recording, stop_recording,
+    },
+    transcription::{
+        close_overlay_window, get_transcript_segments, open_overlay_window, start_transcription,
+        stop_transcription,
+    },
+};
+use transcription::TranscriptionHandle;
+
+// ---------------------------------------------------------------------------
+// Sidecar state
+// ---------------------------------------------------------------------------
+
+pub struct SidecarState {
+    pub port: Mutex<Option<u16>>,
     _process: Mutex<Option<Child>>,
 }
 
-/// Returns the port the Python sidecar is listening on, or null if it failed to start.
 #[tauri::command]
 fn get_sidecar_port(state: tauri::State<'_, SidecarState>) -> Option<u16> {
     *state.port.lock().expect("sidecar state poisoned")
 }
 
-/// Calls the sidecar's /health endpoint and returns the parsed response.
-/// Per architecture §11: React never talks to the sidecar directly — Rust proxies.
 #[tauri::command]
 fn check_sidecar_health(
     state: tauri::State<'_, SidecarState>,
@@ -37,39 +50,51 @@ fn check_sidecar_health(
         .port
         .lock()
         .expect("sidecar state poisoned")
-        .ok_or_else(|| "Sidecar did not start — check stderr for details".to_string())?;
-
+        .ok_or_else(|| "Sidecar did not start".to_string())?;
     reqwest::blocking::get(format!("http://127.0.0.1:{port}/health"))
         .map_err(|e| format!("HTTP request failed: {e}"))?
         .json::<serde_json::Value>()
         .map_err(|e| format!("Failed to parse response: {e}"))
 }
 
-/// Spawns the Python sidecar, waits for it to print its port, and returns both.
-/// The sidecar signals readiness by writing "LUMEN_PORT=<n>" to stdout.
-fn launch_sidecar() -> (Option<u16>, Option<Child>) {
-    let sidecar_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../sidecar");
+// ---------------------------------------------------------------------------
+// Sidecar launch
+// ---------------------------------------------------------------------------
 
-    let mut child = match Command::new("python3")
+fn sidecar_dir() -> &'static str {
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../../sidecar")
+}
+
+fn python_executable() -> PathBuf {
+    // Prefer the uv-managed venv so faster-whisper is available.
+    let venv_python = PathBuf::from(sidecar_dir()).join(".venv/bin/python3");
+    if venv_python.exists() {
+        venv_python
+    } else {
+        PathBuf::from("python3")
+    }
+}
+
+fn launch_sidecar() -> (Option<u16>, Option<Child>) {
+    let python = python_executable();
+
+    let mut child = match Command::new(&python)
         .args(["-m", "lumen_ai.main"])
-        .current_dir(sidecar_dir)
+        .current_dir(sidecar_dir())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
     {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("[lumen] Failed to spawn sidecar: {e}");
+            eprintln!("[lumen] failed to spawn sidecar (python={python:?}): {e}");
             return (None, None);
         }
     };
 
     let stdout = match child.stdout.take() {
         Some(s) => s,
-        None => {
-            eprintln!("[lumen] Could not capture sidecar stdout");
-            return (None, Some(child));
-        }
+        None => return (None, Some(child)),
     };
 
     let mut reader = BufReader::new(stdout);
@@ -79,13 +104,13 @@ fn launch_sidecar() -> (Option<u16>, Option<Child>) {
         line.clear();
         match reader.read_line(&mut line) {
             Ok(0) | Err(_) => {
-                eprintln!("[lumen] Sidecar stdout closed before sending port");
+                eprintln!("[lumen] sidecar stdout closed before sending port");
                 break;
             }
             Ok(_) => {
                 if let Some(port_str) = line.trim().strip_prefix("LUMEN_PORT=") {
                     if let Ok(port) = port_str.parse::<u16>() {
-                        eprintln!("[lumen] Sidecar ready on port {port}");
+                        eprintln!("[lumen] sidecar ready on port {port}");
                         return (Some(port), Some(child));
                     }
                 }
@@ -96,24 +121,43 @@ fn launch_sidecar() -> (Option<u16>, Option<Child>) {
     (None, Some(child))
 }
 
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
 fn main() {
     let (port, process) = launch_sidecar();
 
+    let db = Arc::new(match DbHandle::open() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("[lumen] failed to open database: {e}");
+            std::process::exit(1);
+        }
+    });
+
     tauri::Builder::default()
-        .manage(SidecarState {
-            port: Mutex::new(port),
-            _process: Mutex::new(process),
-        })
+        .manage(SidecarState { port: Mutex::new(port), _process: Mutex::new(process) })
         .manage(RecordingHandle::new())
+        .manage(TranscriptionHandle::new())
+        .manage(db)
         .invoke_handler(tauri::generate_handler![
+            // sidecar
             get_sidecar_port,
             check_sidecar_health,
+            // recording
             start_recording,
             stop_recording,
             pause_recording,
             resume_recording,
             get_audio_level,
             get_recording_duration_ms,
+            // transcription
+            start_transcription,
+            stop_transcription,
+            get_transcript_segments,
+            open_overlay_window,
+            close_overlay_window,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
