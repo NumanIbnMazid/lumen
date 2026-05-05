@@ -142,12 +142,20 @@ impl TranscriptionHandle {
     }
 
     pub fn stop(&self) {
+        // Send the stop signal so the worker exits at its next loop iteration.
         let tx = self.stop_tx.lock().unwrap().take();
         if let Some(tx) = tx {
             let _ = tx.send(());
         }
-        if let Some(h) = self.join.lock().unwrap().take() {
-            h.join().ok();
+        // Detach the join — the worker may still be inside a blocking HTTP
+        // transcribe call (up to 30s) and will also do one final drain
+        // transcribe before exiting. We don't want stop_transcription to block
+        // the UI on that work; remaining segments arrive via Tauri events.
+        let join = self.join.lock().unwrap().take();
+        if let Some(h) = join {
+            std::thread::spawn(move || {
+                h.join().ok();
+            });
         }
     }
 }
