@@ -1,0 +1,52 @@
+name: Bug Report
+description: File a bug report
+title: "[Bug]: "
+labels: ["type:bug", "priority:p2"]
+body:
+  - type: input
+    id: os
+    attributes:
+      label: OS & Version
+      placeholder: "macOS 14.5 Apple Silicon / Windows 11 x64"
+    validations:
+      required: true
+  - type: input
+    id: app-version
+    attributes:
+      label: App Version
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open the app
+        2. Click ...
+        3. See error
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs Actual Behaviour
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: "Paste from ~/.lumen/logs/<date>.log — redact any personal content."
+      render: text
+  - type: dropdown
+    id: priority
+    attributes:
+      label: Severity
+      options:
+        - P0 — data loss or crash on launch
+        - P1 — blocks a documented feature
+        - P2 — degraded UX
+        - P3 — cosmetic / nice to have
+    validations:
+      required: true

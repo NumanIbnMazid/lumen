@@ -1,0 +1,11 @@
+"""API router — aggregates all endpoint modules."""
+
+from fastapi import APIRouter
+
+router = APIRouter()
+
+
+@router.get("/health")
+def health() -> dict[str, str]:
+    """Liveness probe used by the Rust host to confirm the sidecar is ready."""
+    return {"status": "ok"}
