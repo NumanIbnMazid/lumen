@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { LiveTranscript } from './components/LiveTranscript.js';
 import { RecordingControls } from './components/RecordingControls.js';
 import { RecordingPlayer } from './components/RecordingPlayer.js';
 import { SettingsModal } from './components/SettingsModal.js';
@@ -79,6 +80,13 @@ function MainApp() {
               <div className="glass rounded-3xl p-8 sm:p-10">
                 <RecordingControls />
               </div>
+
+              {/* Live transcript — visible during active recording */}
+              {(status === 'recording' || status === 'paused') && meetingId && (
+                <div className="fade-up mt-6">
+                  <LiveTranscript meetingId={meetingId} />
+                </div>
+              )}
 
               {/* After stop: player + analyze CTA */}
               {isStopped && encryptedPath && meetingId && (
