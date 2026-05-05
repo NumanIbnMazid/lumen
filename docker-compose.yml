@@ -47,6 +47,7 @@ services:
     environment:
       # Xvfb virtual display started by entrypoint.sh
       DISPLAY: ":99"
+      VNC_PASSWORD: "${VNC_PASSWORD:-lumen}"
       # Tell the Tauri app to use the sidecar container instead of spawning one
       LUMEN_SIDECAR_HOST: "sidecar"
       LUMEN_SIDECAR_PORT: "8765"
