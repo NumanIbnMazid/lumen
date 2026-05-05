@@ -3,11 +3,15 @@ pre-commit:
   commands:
     biome:
       glob: "*.{ts,tsx,js,jsx,json}"
-      run: pnpm biome check --write --staged {staged_files}
+      run: /opt/homebrew/lib/node_modules/corepack/shims/pnpm biome check --write --staged {staged_files}
     typecheck:
-      run: pnpm typecheck
+      # Run tsc per-package to avoid turbo needing pnpm in PATH.
+      run: |
+        PNPM=/opt/homebrew/lib/node_modules/corepack/shims/pnpm
+        $PNPM --filter @lumen/core exec tsc --noEmit &&
+        $PNPM --filter @lumen/desktop exec tsc --noEmit
 
 commit-msg:
   commands:
     commitlint:
-      run: pnpm commitlint --edit {1}
+      run: /opt/homebrew/lib/node_modules/corepack/shims/pnpm commitlint --edit {1}
