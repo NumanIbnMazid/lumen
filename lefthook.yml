@@ -3,6 +3,8 @@ pre-commit:
   commands:
     biome:
       glob: "*.{ts,tsx,js,jsx,json}"
+      exclude:
+        - "apps/desktop/src-tauri/**"
       run: /opt/homebrew/lib/node_modules/corepack/shims/pnpm biome check --write --staged {staged_files}
     typecheck:
       # Run tsc per-package to avoid turbo needing pnpm in PATH.
