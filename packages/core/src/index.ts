@@ -25,3 +25,9 @@ export type {
   AudioRecorder,
   RecordingOptions,
 } from './ports/audio-recorder.js';
+
+export {
+  createTranscriptSegment,
+  type TranscriptSegment,
+  type TranscriptSegmentId,
+} from './entities/transcript.js';

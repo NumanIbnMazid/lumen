@@ -61,15 +61,24 @@ export function useRecording(): UseRecordingReturn {
     try {
       setState((s) => ({ ...s, error: null }));
       const res = await invoke<{ meeting_id: string }>('start_recording');
+      const { meeting_id } = res;
+
       setState((s) => ({
         ...s,
         status: 'recording',
-        meetingId: res.meeting_id,
+        meetingId: meeting_id,
         elapsedMs: 0,
         audioLevel: 0,
         encryptedPath: null,
       }));
+
       startPolling();
+
+      // Start transcription pipeline and open live-caption overlay.
+      await invoke('start_transcription', { meetingId: meeting_id, language: null });
+      await invoke('open_overlay_window', { meetingId: meeting_id }).catch(() => {
+        // Overlay may already be open — non-fatal.
+      });
     } catch (e) {
       setState((s) => ({ ...s, error: String(e) }));
     }
@@ -78,6 +87,10 @@ export function useRecording(): UseRecordingReturn {
   const stop = useCallback(async () => {
     stopPolling();
     try {
+      // Stop transcription first so it can drain remaining audio.
+      await invoke('stop_transcription');
+      await invoke('close_overlay_window').catch(() => {});
+
       const res = await invoke<{ meeting_id: string; path: string }>('stop_recording');
       setState((s) => ({
         ...s,
