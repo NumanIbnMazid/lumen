@@ -88,13 +88,17 @@ def transcribe(req: TranscribeRequest) -> TranscribeResponse:
             np.float32
         )
 
+    peak = float(np.abs(samples).max()) if samples.size > 0 else 0.0
+    rms = float(np.sqrt(np.mean(samples**2))) if samples.size > 0 else 0.0
+    duration_s = samples.size / TARGET_RATE
+
     model = _get_model()
     segments_iter, info = model.transcribe(
         samples,
         language=req.language,
         beam_size=5,
         vad_filter=True,
-        vad_parameters={"min_silence_duration_ms": 300},
+        vad_parameters={"min_silence_duration_ms": 500, "threshold": 0.3},
     )
 
     result: list[SegmentOut] = []
@@ -109,5 +113,15 @@ def transcribe(req: TranscribeRequest) -> TranscribeResponse:
                     language=info.language,
                 )
             )
+
+    logger.warning(
+        "[transcribe] dur=%.2fs rate=%d peak=%.3f rms=%.4f → %d segments lang=%s",
+        duration_s,
+        req.sample_rate,
+        peak,
+        rms,
+        len(result),
+        info.language if result else "—",
+    )
 
     return TranscribeResponse(segments=result)
