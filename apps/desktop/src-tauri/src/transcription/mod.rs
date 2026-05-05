@@ -197,18 +197,23 @@ fn save_and_emit(
         let start_ms = ((chunk_offset_s + seg.start_s) * 1000.0) as i64;
         let end_ms = ((chunk_offset_s + seg.end_s) * 1000.0) as i64;
 
-        if let Ok(row) = db.insert_transcript_segment(
+        match db.insert_transcript_segment(
             meeting_id, start_ms, end_ms, &seg.text,
             Some(&seg.language), None,
         ) {
-            let _ = app.emit("transcript-segment", TranscriptSegmentEvent {
-                id: row.id,
-                meeting_id: meeting_id.to_string(),
-                start_ms,
-                end_ms,
-                text: seg.text.clone(),
-                language: seg.language.clone(),
-            });
+            Ok(row) => {
+                if let Err(e) = app.emit("transcript-segment", TranscriptSegmentEvent {
+                    id: row.id,
+                    meeting_id: meeting_id.to_string(),
+                    start_ms,
+                    end_ms,
+                    text: seg.text.clone(),
+                    language: seg.language.clone(),
+                }) {
+                    eprintln!("[lumen] transcript-segment emit failed: {e}");
+                }
+            }
+            Err(e) => eprintln!("[lumen] insert_transcript_segment failed: {e}"),
         }
     }
 }

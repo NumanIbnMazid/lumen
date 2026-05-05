@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import logging
 import os
+import threading
 from math import gcd
 from typing import Optional
 
@@ -18,29 +19,37 @@ router = APIRouter()
 
 # ---------------------------------------------------------------------------
 # Model — loaded lazily on first request; cached for the process lifetime.
+# Lock ensures concurrent requests don't all race to load the same model.
 # ---------------------------------------------------------------------------
 
 _model = None
+_model_lock = threading.Lock()
 _MODEL_NAME = os.environ.get("LUMEN_WHISPER_MODEL", "base")
-_MODEL_DIR = os.path.join(os.path.expanduser("~"), ".lumen", "models")
+_MODEL_DIR = os.environ.get(
+    "LUMEN_MODEL_DIR",
+    os.path.join(os.path.expanduser("~"), ".lumen", "models"),
+)
 
 
 def _get_model() -> object:
     global _model
     if _model is None:
-        from faster_whisper import WhisperModel  # type: ignore[import-untyped]
+        with _model_lock:
+            if _model is None:
+                from faster_whisper import WhisperModel  # type: ignore[import-untyped]
 
-        logger.warning(
-            "[lumen] loading faster-whisper model '%s' (first run may download ~145 MB) …",
-            _MODEL_NAME,
-        )
-        _model = WhisperModel(
-            _MODEL_NAME,
-            device="auto",
-            compute_type="auto",
-            download_root=_MODEL_DIR,
-        )
-        logger.warning("[lumen] model ready.")
+                logger.warning(
+                    "[lumen] loading faster-whisper model '%s' from %s …",
+                    _MODEL_NAME,
+                    _MODEL_DIR,
+                )
+                _model = WhisperModel(
+                    _MODEL_NAME,
+                    device="auto",
+                    compute_type="auto",
+                    download_root=_MODEL_DIR,
+                )
+                logger.warning("[lumen] model ready.")
     return _model
 
 
