@@ -75,7 +75,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder \
-    /workspace/apps/desktop/src-tauri/target/release/lumen \
+    /workspace/target/release/lumen \
     /usr/local/bin/lumen
 
 CMD ["/usr/local/bin/lumen"]
