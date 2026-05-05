@@ -28,72 +28,102 @@ export function SettingsModal({ initial, saving, onSave, onClose }: Props) {
   );
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60">
-      <div className="w-full max-w-md rounded-xl bg-neutral-800 p-6 shadow-2xl">
-        <h2 className="mb-4 text-lg font-semibold text-white">Settings</h2>
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+      <button
+        type="button"
+        aria-label="Close settings"
+        onClick={onClose}
+        className="absolute inset-0 bg-black/60 backdrop-blur-md"
+      />
+      <div
+        className="glass-strong fade-up relative w-full max-w-md rounded-3xl p-7"
+        // biome-ignore lint/a11y/useSemanticElements: dialog role is appropriate here
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="settings-title"
+      >
+        <div className="mb-6 flex items-start justify-between">
+          <div>
+            <h2 id="settings-title" className="text-xl font-semibold text-white">
+              Settings
+            </h2>
+            <p className="mt-1 text-xs text-white/40">Stored at ~/.lumen/config.json</p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close"
+            className="rounded-full p-1.5 text-white/40 transition-colors hover:bg-white/10 hover:text-white"
+          >
+            <svg viewBox="0 0 24 24" fill="none" className="h-4 w-4" aria-hidden="true">
+              <path
+                d="M6 18L18 6M6 6l12 12"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+              />
+            </svg>
+          </button>
+        </div>
 
-        <form onSubmit={handleSubmit} className="flex flex-col gap-4">
-          <label className="flex flex-col gap-1 text-sm text-white/70">
-            LLM Provider
+        <form onSubmit={handleSubmit} className="flex flex-col gap-5">
+          <Field label="LLM Provider">
             <select
-              className="rounded bg-neutral-700 px-3 py-2 text-white"
+              className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm text-white outline-none focus:glass-input-focus"
               value={form.llmProvider}
               onChange={(e) => set('llmProvider', e.target.value)}
             >
               <option value="claude">Claude (Anthropic)</option>
               <option value="ollama">Ollama (local)</option>
             </select>
-          </label>
+          </Field>
 
           {form.llmProvider === 'claude' && (
-            <label className="flex flex-col gap-1 text-sm text-white/70">
-              Anthropic API Key
+            <Field label="Anthropic API Key">
               <input
                 type="password"
-                className="rounded bg-neutral-700 px-3 py-2 font-mono text-white"
+                className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-sm text-white placeholder-white/30 outline-none focus:glass-input-focus"
                 placeholder="sk-ant-…"
                 value={form.anthropicApiKey ?? ''}
                 onChange={(e) => set('anthropicApiKey', e.target.value || null)}
               />
-            </label>
+            </Field>
           )}
 
           {form.llmProvider === 'ollama' && (
-            <label className="flex flex-col gap-1 text-sm text-white/70">
-              Ollama Model
+            <Field label="Ollama Model">
               <input
                 type="text"
-                className="rounded bg-neutral-700 px-3 py-2 font-mono text-white"
+                className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-sm text-white placeholder-white/30 outline-none focus:glass-input-focus"
                 placeholder="llama3.2"
                 value={form.ollamaModel}
                 onChange={(e) => set('ollamaModel', e.target.value)}
               />
-            </label>
+            </Field>
           )}
 
-          <label className="flex flex-col gap-1 text-sm text-white/70">
-            HuggingFace Token (for speaker diarization)
+          <Field label="HuggingFace Token" hint="Required for speaker diarization">
             <input
               type="password"
-              className="rounded bg-neutral-700 px-3 py-2 font-mono text-white"
+              className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-sm text-white placeholder-white/30 outline-none focus:glass-input-focus"
               placeholder="hf_…"
               value={form.hfToken ?? ''}
               onChange={(e) => set('hfToken', e.target.value || null)}
             />
-          </label>
+          </Field>
 
           <div className="mt-2 flex justify-end gap-2">
             <button
               type="button"
               onClick={onClose}
-              className="rounded px-4 py-2 text-sm text-white/60 hover:text-white"
+              className="rounded-full px-5 py-2.5 text-sm font-medium text-white/60 transition-colors hover:text-white"
             >
               Cancel
             </button>
             <button
               type="submit"
               disabled={saving}
-              className="rounded bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+              className="rounded-full bg-gradient-to-r from-indigo-500 to-fuchsia-500 px-6 py-2.5 text-sm font-semibold text-white shadow-lg shadow-indigo-500/30 transition-all hover:shadow-xl hover:shadow-indigo-500/40 active:scale-[0.98] disabled:opacity-50"
             >
               {saving ? 'Saving…' : 'Save'}
             </button>
@@ -101,5 +131,26 @@ export function SettingsModal({ initial, saving, onSave, onClose }: Props) {
         </form>
       </div>
     </div>
+  );
+}
+
+function Field({
+  label,
+  hint,
+  children,
+}: {
+  label: string;
+  hint?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    // biome-ignore lint/a11y/noLabelWithoutControl: input is passed via children
+    <label className="flex flex-col gap-1.5">
+      <span className="flex items-baseline justify-between">
+        <span className="text-xs font-medium uppercase tracking-wider text-white/60">{label}</span>
+        {hint && <span className="text-[10px] text-white/30">{hint}</span>}
+      </span>
+      {children}
+    </label>
   );
 }
