@@ -1,62 +1,235 @@
 # Lumen — AI Meeting Companion
 
-> **Working name:** Lumen *(see `docs/01-NAMING.md` for alternatives — pick one before kickoff)*
-> **Status:** Specification phase — ready to feed to Claude Code
-> **Author:** Numan
-> **Last updated:** May 5, 2026
+A privacy-first desktop app that records meetings without joining as a bot, transcribes speech live, identifies speakers, and produces structured AI summaries. You own the data, you choose the AI (Claude or local Ollama), and nothing leaves your machine unless you want it to.
 
-A privacy-first, local-by-default desktop app that records meetings without joining as a bot, transcribes them live in English/Bengali/multi-language, identifies speakers, and produces structured AI summaries — all while letting you choose between local models (private) and cloud models (powerful).
-
-Think of it as Otter + Granola + Jamie, but you own the data, you choose the AI, and you don't pay per minute.
+> **Stack:** Tauri 2 (Rust) · React · TailwindCSS · Python sidecar (FastAPI + Whisper + pyannote)  
+> **Platform:** macOS (primary) · Linux  
+> **Status:** Phases 0–3 complete — recording, live transcription, speaker diarization, LLM summaries
 
 ---
 
-## What's in this package
+## Table of contents
 
-This repository is **specification only** — no code yet. The goal is to give Claude Code a complete, unambiguous brief so the actual implementation can begin cleanly.
+1. [Prerequisites](#prerequisites)
+2. [First-time setup](#first-time-setup)
+3. [Running the app](#running-the-app)
+4. [Configuration](#configuration)
+5. [Architecture](#architecture)
+6. [Project structure](#project-structure)
+7. [Development workflow](#development-workflow)
+8. [What's implemented](#whats-implemented)
+
+---
+
+## Prerequisites
+
+| Tool | Version | Purpose |
+|------|---------|---------|
+| [Rust](https://rustup.rs) | stable (≥ 1.78) | Tauri backend |
+| [Node.js](https://nodejs.org) | ≥ 20 | Frontend build |
+| [pnpm](https://pnpm.io) | ≥ 9 | Package manager |
+| [Python](https://python.org) | 3.11.x | AI sidecar |
+| [uv](https://github.com/astral-sh/uv) | latest | Python dependency manager |
+| [Docker](https://docker.com) | ≥ 24 | Sidecar container (optional) |
+
+**macOS system dependencies** (installed automatically by Tauri if missing):
+
+```bash
+xcode-select --install
+```
+
+---
+
+## First-time setup
+
+```bash
+# 1. Clone
+git clone https://github.com/NumanIbnMazid/lumen.git && cd lumen
+
+# 2. Install Node dependencies
+pnpm install
+
+# 3. Install Python sidecar dependencies
+pnpm sidecar:install        # runs: cd apps/sidecar && uv sync --dev
+```
+
+The sidecar installs `faster-whisper`, `pyannote.audio`, `anthropic`, and `ollama` into an isolated `.venv`. First install downloads model weights (~1–2 GB) on first run, not at install time.
+
+---
+
+## Running the app
+
+### Option A — Convenience script (recommended)
+
+Starts the Python sidecar in Docker, waits until healthy, then opens the native desktop app:
+
+```bash
+./scripts/start.sh
+```
+
+Requires Docker. On first run, Docker pulls the sidecar image and downloads ML model weights (~3–5 GB total). Subsequent starts are fast.
+
+### Option B — Fully local (no Docker)
+
+The sidecar runs as a subprocess of the Tauri app automatically:
+
+```bash
+cd apps/desktop
+pnpm dev          # starts Vite + Tauri + Python sidecar together
+```
+
+### Option C — Sidecar in Docker, app in dev mode
+
+```bash
+# Terminal 1 — start sidecar container
+docker compose up
+
+# Terminal 2 — open native dev window connected to Docker sidecar
+cd apps/desktop
+LUMEN_SIDECAR_HOST=127.0.0.1 LUMEN_SIDECAR_PORT=8765 pnpm dev
+```
+
+### Build a production binary
+
+```bash
+cd apps/desktop
+pnpm build          # outputs to src-tauri/target/release/bundle/
+```
+
+---
+
+## Configuration
+
+Open **Settings** (top-right button in the app) to configure:
+
+| Setting | Description |
+|---------|-------------|
+| **LLM Provider** | `claude` (Anthropic API) or `ollama` (local) |
+| **Anthropic API Key** | Required when provider is `claude`. Get one at [console.anthropic.com](https://console.anthropic.com) |
+| **HuggingFace Token** | Required for speaker diarization. Generate at [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens) after accepting the model agreements for [`pyannote/speaker-diarization-3.1`](https://huggingface.co/pyannote/speaker-diarization-3.1) and [`pyannote/embedding`](https://huggingface.co/pyannote/embedding) |
+| **Ollama Model** | Model name to use when provider is `ollama` (default: `llama3.2`) |
+
+Settings are saved to `~/.lumen/config.json`.
+
+---
+
+## Architecture
+
+```
+┌─────────────────────────────────────────────┐
+│  Tauri desktop app (native macOS / Linux)    │
+│                                              │
+│  ┌──────────────┐   Tauri IPC   ┌──────────┐│
+│  │  React + TW  │ ◄──────────► │   Rust   ││
+│  │  (WebView)   │               │ backend  ││
+│  └──────────────┘               └────┬─────┘│
+│                                       │ HTTP  │
+└───────────────────────────────────────┼──────┘
+                                        │
+                    ┌───────────────────▼──────┐
+                    │  Python sidecar (FastAPI) │
+                    │                          │
+                    │  POST /transcribe        │
+                    │    faster-whisper        │
+                    │                          │
+                    │  POST /diarize           │
+                    │    pyannote.audio 3.1    │
+                    │                          │
+                    │  POST /summarize         │
+                    │    Claude API / Ollama   │
+                    └──────────────────────────┘
+```
+
+**Data flow after stopping a recording:**
+
+1. Rust decrypts WAV → `~/.lumen/tmp/<meeting_id>.wav`
+2. Rust POSTs to `/diarize` → speaker segments
+3. React shows **SpeakerNameModal** — user names anonymous speakers
+4. React triggers `/summarize` → structured JSON (sections, action items, timestamps)
+5. **SummaryView** renders the summary with an audio player; timestamps are clickable and seek the recording
+
+**Storage:** All data lives in `~/.lumen/`:
+
+| Path | Contents |
+|------|----------|
+| `lumen.db` | SQLite — meetings, recordings, transcript segments, speakers, summaries |
+| `recordings/` | AES-256-GCM encrypted `.wav.enc` files |
+| `tmp/` | Temporary decrypted WAVs for playback (deleted after use) |
+| `config.json` | Settings (API keys, provider choice) |
+| `dev.key` | Local encryption key (600 permissions) |
+
+---
+
+## Project structure
 
 ```
 lumen/
-├── README.md                          ← you are here
-└── docs/
-    ├── 01-NAMING.md                   Name options & rationale
-    ├── 02-SPECIFICATION.md            Functional + non-functional spec
-    ├── 03-ARCHITECTURE.md             System architecture + diagrams
-    ├── 04-DATABASE.md                 ERD, schema, migrations strategy
-    ├── 05-TECH_STACK.md               Every library, with rationale
-    ├── 06-PROJECT_PLAN.md             Phases, milestones, Gantt, critical path
-    ├── 07-MAAGS.md                    The MAAGS development methodology
-    ├── 08-DEVELOPMENT.md              TDD, CI/CD, Git workflow, conventions
-    ├── 09-ROADMAP.md                  Post-v1 features, mobile, API, pricing
-    └── 10-CLAUDE_CODE_BRIEF.md        ← Master prompt for Claude Code
+├── apps/
+│   ├── desktop/                  Tauri desktop app
+│   │   ├── src/                  React frontend
+│   │   │   ├── components/       UI components
+│   │   │   │   ├── RecordingControls.tsx
+│   │   │   │   ├── TranscriptOverlay.tsx
+│   │   │   │   ├── SpeakerNameModal.tsx
+│   │   │   │   ├── SummaryView.tsx
+│   │   │   │   └── SettingsModal.tsx
+│   │   │   └── hooks/
+│   │   │       ├── useRecording.ts
+│   │   │       ├── useTranscript.ts
+│   │   │       ├── useMeetingFlow.ts
+│   │   │       └── useSettings.ts
+│   │   └── src-tauri/            Rust backend
+│   │       └── src/
+│   │           ├── audio/        Mic + loopback capture, ring buffer
+│   │           ├── crypto/       AES-256-GCM encrypt/decrypt
+│   │           ├── db/           SQLite schema + helpers
+│   │           ├── ipc/          Tauri commands exposed to React
+│   │           ├── pipeline/     Post-recording orchestration
+│   │           └── transcription/ Live Whisper streaming
+│   └── sidecar/                  Python FastAPI AI backend
+│       └── lumen_ai/
+│           ├── api/              /transcribe  /diarize  /summarize
+│           └── providers/        claude.py  ollama.py
+├── packages/
+│   └── core/                     Shared TypeScript entity types (TDD)
+├── docker-compose.yml            Sidecar-only Docker service
+├── scripts/
+│   └── start.sh                  Start sidecar + launch native app
+└── briefs/                       Phase implementation briefs
 ```
 
-## How to use this
+---
 
-1. **Read in order.** Documents 01 → 10 build on each other.
-2. **Pick a name** from `01-NAMING.md` and globally rename if you don't want "Lumen".
-3. **Validate the architecture** in `03-ARCHITECTURE.md` — push back if anything feels wrong for your workflow.
-4. **Feed `10-CLAUDE_CODE_BRIEF.md` to Claude Code** to bootstrap the repo. That document references all the others.
-5. **Iterate.** Specs are living documents. As you learn during build, edit and re-feed.
+## Development workflow
 
-## Why this approach (a note for you)
+```bash
+# Run all TypeScript entity tests
+pnpm test
 
-You said you have strong web/Django/Python experience but haven't built desktop apps before. The stack chosen here (**Tauri 2 + React + TailwindCSS + Python sidecar**) is deliberately picked so:
+# Run Python sidecar tests
+cd apps/sidecar && .venv/bin/python -m pytest tests/ -q
 
-- Your **frontend skills transfer 100%** — it's just React + Tailwind.
-- Your **Python skills are still useful** — the AI/ML work happens in a Python sidecar (`faster-whisper`, `pyannote`, etc.) that the Tauri shell launches.
-- The **Rust layer is thin** — mostly glue code for OS APIs (audio capture, screen capture, window management). Claude Code can write it; you don't need to be a Rust expert.
-- Apple Silicon performance is excellent (Metal acceleration, native ARM64 builds).
-- The bundle size is ~10MB instead of ~150MB (Electron), which matters for a paid product.
-- Every architecture decision in `03-ARCHITECTURE.md` is justified — you can challenge any of them.
+# Type-check the frontend
+cd apps/desktop && pnpm typecheck
 
-## Quick reference
+# Check Rust
+cd apps/desktop/src-tauri && cargo check
 
-| Topic | Document |
-|-------|----------|
-| What does the app actually do? | `02-SPECIFICATION.md` |
-| Why Tauri instead of Electron? | `05-TECH_STACK.md` |
-| What's the database schema? | `04-DATABASE.md` |
-| When can I ship v1? | `06-PROJECT_PLAN.md` |
-| How do I tell Claude Code what to build? | `10-CLAUDE_CODE_BRIEF.md` |
-| How will subscription pricing work later? | `09-ROADMAP.md` |
+# Lint / format
+pnpm lint
+```
+
+Pre-commit hooks (lefthook) run biome + tsc automatically on every commit.
+
+---
+
+## What's implemented
+
+| Phase | Feature | Status |
+|-------|---------|--------|
+| 0 | Repository bootstrap, toolchain, CI | ✅ |
+| 1 | Audio recording (mic + loopback), AES-256-GCM encryption | ✅ |
+| 2 | Live Whisper transcription, floating overlay window | ✅ |
+| 3 | Speaker diarization (pyannote), speaker naming, LLM summary, audio playback with clickable timestamps, settings modal | ✅ |
+| 4 | In-meeting chat / Q&A, real-time speaking recommendations | 🔜 |
+| 5 | Voice profile matching across meetings, more summary templates | 🔜 |
