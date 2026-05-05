@@ -2,7 +2,18 @@ services:
   # ---------------------------------------------------------------------------
   # Python AI sidecar — Whisper transcription, pyannote diarization,
   # Claude / Ollama summarization.
-  # First startup downloads model weights (~3-5 GB); subsequent starts are fast.
+  #
+  # This is the only service that runs in Docker. The Tauri desktop app is a
+  # native binary (macOS .app / Windows .exe) and must run on the host OS.
+  #
+  # Usage:
+  #   docker compose up          # start sidecar
+  #   pnpm --filter desktop dev  # open the native app (dev mode)
+  #   # or use the convenience script:
+  #   ./scripts/start.sh
+  #
+  # First startup downloads Whisper + pyannote model weights (~3-5 GB).
+  # Subsequent starts are fast thanks to the huggingface_cache volume.
   # ---------------------------------------------------------------------------
   sidecar:
     build:
@@ -14,7 +25,6 @@ services:
     ports:
       - "8765:8765"
     volumes:
-      # Cache HuggingFace model weights between runs
       - huggingface_cache:/root/.cache/huggingface
     healthcheck:
       test: ["CMD", "python", "-c",
@@ -23,51 +33,6 @@ services:
       timeout: 5s
       retries: 10
       start_period: 60s
-
-  # ---------------------------------------------------------------------------
-  # Tauri desktop application.
-  #
-  # Requires a running X11 display.
-  #
-  # Linux:
-  #   Run `xhost +local:docker` once, then set DISPLAY=:0 in .env
-  #
-  # macOS (XQuartz):
-  #   Install XQuartz, run `xhost +localhost`, then set
-  #   DISPLAY=host.docker.internal:0 in .env
-  #
-  # Audio (Linux only):
-  #   The container gets access to /dev/snd.  On macOS Docker Desktop
-  #   audio pass-through is not available; recording will not work.
-  # ---------------------------------------------------------------------------
-  desktop:
-    build:
-      context: .
-      dockerfile: apps/desktop/Dockerfile
-    environment:
-      # Xvfb virtual display started by entrypoint.sh
-      DISPLAY: ":99"
-      VNC_PASSWORD: "${VNC_PASSWORD:-lumen}"
-      # Tell the Tauri app to use the sidecar container instead of spawning one
-      LUMEN_SIDECAR_HOST: "sidecar"
-      LUMEN_SIDECAR_PORT: "8765"
-      HOME: /root
-    ports:
-      # Connect with any VNC client: open vnc://localhost:5900
-      # macOS: open vnc://localhost:5900   (built-in Screen Sharing)
-      # Linux: vncviewer localhost:5900
-      - "5900:5900"
-    volumes:
-      # Lumen data directory (recordings, DB, config, temp WAVs)
-      - "${HOME}/.lumen:/root/.lumen"
-    # Linux audio: create docker-compose.override.yml and add:
-    #   services:
-    #     desktop:
-    #       devices:
-    #         - /dev/snd
-    depends_on:
-      sidecar:
-        condition: service_healthy
 
 volumes:
   huggingface_cache:
