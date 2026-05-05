@@ -9,12 +9,8 @@ use crate::{
     SidecarState,
 };
 
-fn sidecar_port(state: &tauri::State<'_, SidecarState>) -> Result<u16, String> {
-    state
-        .port
-        .lock()
-        .expect("sidecar state poisoned")
-        .ok_or_else(|| "Sidecar not running".to_string())
+fn sidecar_base_url(state: &tauri::State<'_, SidecarState>) -> Result<String, String> {
+    state.base_url()
 }
 
 #[tauri::command]
@@ -25,7 +21,7 @@ pub fn run_diarization(
     db: tauri::State<'_, Arc<DbHandle>>,
     app: AppHandle,
 ) -> Result<(), String> {
-    let port = sidecar_port(&sidecar)?;
+    let base_url = sidecar_base_url(&sidecar)?;
     let settings = get_settings();
     let hf_token = settings
         .hf_token
@@ -38,7 +34,7 @@ pub fn run_diarization(
             &meeting_id,
             &PathBuf::from(&encrypted_path),
             &hf_token,
-            port,
+            &base_url,
             &db,
             &app_c,
         ) {
@@ -66,7 +62,7 @@ pub fn generate_summary(
     db: tauri::State<'_, Arc<DbHandle>>,
     app: AppHandle,
 ) -> Result<(), String> {
-    let port = sidecar_port(&sidecar)?;
+    let base_url = sidecar_base_url(&sidecar)?;
     let settings = get_settings();
 
     let db = Arc::clone(&db);
@@ -78,7 +74,7 @@ pub fn generate_summary(
             &settings.llm_provider,
             settings.anthropic_api_key.as_deref(),
             &settings.ollama_model,
-            port,
+            &base_url,
             &db,
             &app_c,
         ) {

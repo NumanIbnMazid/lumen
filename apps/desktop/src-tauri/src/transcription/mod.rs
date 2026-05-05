@@ -82,7 +82,7 @@ impl TranscriptionHandle {
         &self,
         app: tauri::AppHandle,
         meeting_id: String,
-        sidecar_port: u16,
+        sidecar_base_url: String,
         ring: Arc<AudioRingBuffer>,
         native_sample_rate: u32,
         language: Option<String>,
@@ -112,7 +112,7 @@ impl TranscriptionHandle {
                         let tail = ring.drain_all();
                         if tail.len() >= min_samples {
                             if let Ok(segs) = transcribe_samples(
-                                &tail, sidecar_port, native_sample_rate,
+                                &tail, &sidecar_base_url, native_sample_rate,
                                 language.as_deref(),
                             ) {
                                 save_and_emit(&segs, chunk_offset_s, &meeting_id, &db, &app);
@@ -125,7 +125,7 @@ impl TranscriptionHandle {
 
                 if let Some(chunk) = ring.try_drain_chunk(chunk_samples) {
                     if let Ok(segs) = transcribe_samples(
-                        &chunk, sidecar_port, native_sample_rate,
+                        &chunk, &sidecar_base_url, native_sample_rate,
                         language.as_deref(),
                     ) {
                         save_and_emit(&segs, chunk_offset_s, &meeting_id, &db, &app);
@@ -158,7 +158,7 @@ impl TranscriptionHandle {
 
 fn transcribe_samples(
     samples: &[i16],
-    port: u16,
+    base_url: &str,
     sample_rate: u32,
     language: Option<&str>,
 ) -> Result<Vec<SegmentOut>, String> {
@@ -168,7 +168,7 @@ fn transcribe_samples(
     );
     let body = TranscribeRequest { audio_b64: &b64, sample_rate, language };
     let resp = reqwest::blocking::Client::new()
-        .post(format!("http://127.0.0.1:{port}/transcribe"))
+        .post(format!("{base_url}/transcribe"))
         .json(&body)
         .timeout(Duration::from_secs(30))
         .send()

@@ -23,14 +23,19 @@ def _find_free_port() -> int:
 
 
 if __name__ == "__main__":
-    port = _find_free_port()
+    import os
+
+    host = os.environ.get("SIDECAR_HOST", "127.0.0.1")
+    port_env = os.environ.get("SIDECAR_PORT", "0")
+    port = int(port_env) if port_env != "0" else _find_free_port()
+
     # Signal readiness to the Rust host — must be flushed before uvicorn starts.
     print(f"LUMEN_PORT={port}", flush=True)
     sys.stdout.flush()
 
     uvicorn.run(
         app,
-        host="127.0.0.1",
+        host=host,
         port=port,
         log_level="warning",
         access_log=False,

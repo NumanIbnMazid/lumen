@@ -19,17 +19,13 @@ pub fn start_transcription(
     sidecar: State<'_, SidecarState>,
     db: State<'_, Arc<DbHandle>>,
 ) -> Result<(), String> {
-    let port = sidecar
-        .port
-        .lock()
-        .unwrap()
-        .ok_or_else(|| "sidecar not running".to_string())?;
+    let base_url = sidecar.base_url()?;
     let ring = audio.ring_buffer_arc();
     let native_rate = audio.sample_rate();
     let db_arc = Arc::clone(&db);
 
     transcription
-        .start(app, meeting_id, port, ring, native_rate, language, db_arc)
+        .start(app, meeting_id, base_url, ring, native_rate, language, db_arc)
         .map_err(|e| e.to_string())
 }
 

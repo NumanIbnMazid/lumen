@@ -39,8 +39,22 @@ use transcription::TranscriptionHandle;
 // ---------------------------------------------------------------------------
 
 pub struct SidecarState {
+    /// Hostname or IP of the sidecar. Set once at startup, never mutated.
+    pub host: String,
     pub port: Mutex<Option<u16>>,
     _process: Mutex<Option<Child>>,
+}
+
+impl SidecarState {
+    /// Returns `http://<host>:<port>` or an error if the port is not yet set.
+    pub fn base_url(&self) -> Result<String, String> {
+        let port = self
+            .port
+            .lock()
+            .expect("sidecar state poisoned")
+            .ok_or_else(|| "Sidecar not running".to_string())?;
+        Ok(format!("http://{}:{}", self.host, port))
+    }
 }
 
 #[tauri::command]
@@ -52,12 +66,8 @@ fn get_sidecar_port(state: tauri::State<'_, SidecarState>) -> Option<u16> {
 fn check_sidecar_health(
     state: tauri::State<'_, SidecarState>,
 ) -> Result<serde_json::Value, String> {
-    let port = state
-        .port
-        .lock()
-        .expect("sidecar state poisoned")
-        .ok_or_else(|| "Sidecar did not start".to_string())?;
-    reqwest::blocking::get(format!("http://127.0.0.1:{port}/health"))
+    let url = state.base_url()?;
+    reqwest::blocking::get(format!("{url}/health"))
         .map_err(|e| format!("HTTP request failed: {e}"))?
         .json::<serde_json::Value>()
         .map_err(|e| format!("Failed to parse response: {e}"))
@@ -81,7 +91,17 @@ fn python_executable() -> PathBuf {
     }
 }
 
-fn launch_sidecar() -> (Option<u16>, Option<Child>) {
+fn launch_sidecar() -> (String, Option<u16>, Option<Child>) {
+    let host = std::env::var("LUMEN_SIDECAR_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
+
+    // Docker / external-sidecar mode: skip subprocess launch.
+    if let Ok(port_str) = std::env::var("LUMEN_SIDECAR_PORT") {
+        if let Ok(port) = port_str.parse::<u16>() {
+            eprintln!("[lumen] external sidecar at {host}:{port}");
+            return (host, Some(port), None);
+        }
+    }
+
     let python = python_executable();
 
     let mut child = match Command::new(&python)
@@ -94,13 +114,13 @@ fn launch_sidecar() -> (Option<u16>, Option<Child>) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("[lumen] failed to spawn sidecar (python={python:?}): {e}");
-            return (None, None);
+            return (host, None, None);
         }
     };
 
     let stdout = match child.stdout.take() {
         Some(s) => s,
-        None => return (None, Some(child)),
+        None => return (host, None, Some(child)),
     };
 
     let mut reader = BufReader::new(stdout);
@@ -117,14 +137,14 @@ fn launch_sidecar() -> (Option<u16>, Option<Child>) {
                 if let Some(port_str) = line.trim().strip_prefix("LUMEN_PORT=") {
                     if let Ok(port) = port_str.parse::<u16>() {
                         eprintln!("[lumen] sidecar ready on port {port}");
-                        return (Some(port), Some(child));
+                        return (host, Some(port), Some(child));
                     }
                 }
             }
         }
     }
 
-    (None, Some(child))
+    (host, None, Some(child))
 }
 
 // ---------------------------------------------------------------------------
@@ -132,7 +152,7 @@ fn launch_sidecar() -> (Option<u16>, Option<Child>) {
 // ---------------------------------------------------------------------------
 
 fn main() {
-    let (port, process) = launch_sidecar();
+    let (sidecar_host, port, process) = launch_sidecar();
 
     let db = Arc::new(match DbHandle::open() {
         Ok(d) => d,
@@ -143,7 +163,7 @@ fn main() {
     });
 
     tauri::Builder::default()
-        .manage(SidecarState { port: Mutex::new(port), _process: Mutex::new(process) })
+        .manage(SidecarState { host: sidecar_host, port: Mutex::new(port), _process: Mutex::new(process) })
         .manage(RecordingHandle::new())
         .manage(TranscriptionHandle::new())
         .manage(db)

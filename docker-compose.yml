@@ -1,0 +1,68 @@
+services:
+  # ---------------------------------------------------------------------------
+  # Python AI sidecar — Whisper transcription, pyannote diarization,
+  # Claude / Ollama summarization.
+  # First startup downloads model weights (~3-5 GB); subsequent starts are fast.
+  # ---------------------------------------------------------------------------
+  sidecar:
+    build:
+      context: apps/sidecar
+      dockerfile: Dockerfile
+    environment:
+      SIDECAR_HOST: "0.0.0.0"
+      SIDECAR_PORT: "8765"
+    ports:
+      - "8765:8765"
+    volumes:
+      # Cache HuggingFace model weights between runs
+      - huggingface_cache:/root/.cache/huggingface
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://localhost:8765/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+
+  # ---------------------------------------------------------------------------
+  # Tauri desktop application.
+  #
+  # Requires a running X11 display.
+  #
+  # Linux:
+  #   Run `xhost +local:docker` once, then set DISPLAY=:0 in .env
+  #
+  # macOS (XQuartz):
+  #   Install XQuartz, run `xhost +localhost`, then set
+  #   DISPLAY=host.docker.internal:0 in .env
+  #
+  # Audio (Linux only):
+  #   The container gets access to /dev/snd.  On macOS Docker Desktop
+  #   audio pass-through is not available; recording will not work.
+  # ---------------------------------------------------------------------------
+  desktop:
+    build:
+      context: .
+      dockerfile: apps/desktop/Dockerfile
+    environment:
+      DISPLAY: "${DISPLAY}"
+      # Tell the Tauri app to use the sidecar container instead of spawning one
+      LUMEN_SIDECAR_HOST: "sidecar"
+      LUMEN_SIDECAR_PORT: "8765"
+      # Persist user data to the host home directory
+      HOME: /root
+    volumes:
+      # X11 socket (Linux)
+      - /tmp/.X11-unix:/tmp/.X11-unix:rw
+      # Lumen data directory (recordings, DB, config, temp WAVs)
+      - "${HOME}/.lumen:/root/.lumen"
+    devices:
+      # ALSA audio devices (Linux only — ignored on macOS Docker Desktop)
+      - /dev/snd
+    depends_on:
+      sidecar:
+        condition: service_healthy
+    network_mode: bridge
+
+volumes:
+  huggingface_cache:

@@ -81,7 +81,7 @@ pub fn run_diarization(
     meeting_id: &str,
     encrypted_path: &Path,
     hf_token: &str,
-    sidecar_port: u16,
+    sidecar_base_url: &str,
     db: &Arc<DbHandle>,
     app: &AppHandle,
 ) -> Result<(), String> {
@@ -89,7 +89,7 @@ pub fn run_diarization(
     let tmp_wav = crypto::decrypt_to_temp(encrypted_path, meeting_id)
         .map_err(|e| format!("decrypt failed: {e}"))?;
 
-    let result = diarize_and_assign(meeting_id, &tmp_wav, hf_token, sidecar_port, db);
+    let result = diarize_and_assign(meeting_id, &tmp_wav, hf_token, sidecar_base_url, db);
 
     // Always clean up the temp file.
     let _ = std::fs::remove_file(&tmp_wav);
@@ -109,13 +109,13 @@ fn diarize_and_assign(
     meeting_id: &str,
     wav_path: &Path,
     hf_token: &str,
-    port: u16,
+    base_url: &str,
     db: &Arc<DbHandle>,
 ) -> Result<usize, String> {
     let wav_str = wav_path.to_str().ok_or("temp path is not valid UTF-8")?;
 
     let resp: DiarizeResponse = reqwest::blocking::Client::new()
-        .post(format!("http://127.0.0.1:{port}/diarize"))
+        .post(format!("{base_url}/diarize"))
         .json(&DiarizeRequest { audio_path: wav_str, hf_token, num_speakers: None })
         .send()
         .map_err(|e| format!("diarize request failed: {e}"))?
@@ -176,7 +176,7 @@ pub fn run_summary(
     provider: &str,
     api_key: Option<&str>,
     ollama_model: &str,
-    sidecar_port: u16,
+    sidecar_base_url: &str,
     db: &Arc<DbHandle>,
     app: &AppHandle,
 ) -> Result<(), String> {
@@ -215,7 +215,7 @@ pub fn run_summary(
         .collect();
 
     let resp: SummarizeResponse = reqwest::blocking::Client::new()
-        .post(format!("http://127.0.0.1:{sidecar_port}/summarize"))
+        .post(format!("{sidecar_base_url}/summarize"))
         .json(&SummarizeRequest {
             transcript: transcript_lines,
             template,
