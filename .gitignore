@@ -36,6 +36,9 @@ desktop.ini
 # Lumen local data
 .lumen/
 
+# Claude Code internal files
+.claude/
+
 # Secrets — never commit these
 .env
 .env.*
