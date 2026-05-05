@@ -51,9 +51,11 @@ pub fn open_overlay_window(app: tauri::AppHandle, meeting_id: String) -> Result<
         tauri::WebviewUrl::App(url.into()),
     )
     .title("Lumen Captions")
-    .inner_size(480.0, 240.0)
+    .inner_size(520.0, 320.0)
+    .min_inner_size(320.0, 200.0)
     .always_on_top(true)
-    .decorations(false)
+    .resizable(true)
+    .decorations(true)
     .build()
     .map(|_| ())
     .map_err(|e| e.to_string())
