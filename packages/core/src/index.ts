@@ -31,3 +31,20 @@ export {
   type TranscriptSegment,
   type TranscriptSegmentId,
 } from './entities/transcript.js';
+
+export {
+  createSpeaker,
+  type Speaker,
+  type SpeakerId,
+} from './entities/speaker.js';
+
+export {
+  createSummary,
+  isSummaryTemplate,
+  SUMMARY_TEMPLATES,
+  type Summary,
+  type SummaryId,
+  type SummarySection,
+  type SummaryTemplate,
+  type SummaryTimestamp,
+} from './entities/summary.js';

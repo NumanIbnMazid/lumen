@@ -79,6 +79,17 @@ pub fn encrypt_file(src: &Path) -> Result<PathBuf, CryptoError> {
     Ok(enc_path)
 }
 
+/// Decrypt `src` into a temp file inside `~/.lumen/tmp/<meeting_id>.wav` and return that path.
+/// The caller is responsible for deleting the file when done.
+pub fn decrypt_to_temp(src: &Path, meeting_id: &str) -> Result<PathBuf, CryptoError> {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    let tmp_dir = PathBuf::from(home).join(".lumen").join("tmp");
+    std::fs::create_dir_all(&tmp_dir)?;
+    let dst = tmp_dir.join(format!("{meeting_id}.wav"));
+    decrypt_file(src, &dst)?;
+    Ok(dst)
+}
+
 /// Decrypt `src` (must have been created by `encrypt_file`) and write plaintext to `dst`.
 #[allow(dead_code)]
 pub fn decrypt_file(src: &Path, dst: &Path) -> Result<(), CryptoError> {

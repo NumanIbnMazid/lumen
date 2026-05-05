@@ -5,6 +5,7 @@ mod audio;
 mod crypto;
 mod db;
 mod ipc;
+mod pipeline;
 mod transcription;
 
 use std::{
@@ -17,10 +18,15 @@ use std::{
 use audio::RecordingHandle;
 use db::DbHandle;
 use ipc::{
+    pipeline::{
+        assign_speaker_name, generate_summary, get_speakers, get_summary, prepare_playback,
+        run_diarization,
+    },
     recording::{
         get_audio_level, get_recording_duration_ms, pause_recording, resume_recording,
         start_recording, stop_recording,
     },
+    settings::{get_settings, save_settings},
     transcription::{
         close_overlay_window, get_transcript_segments, open_overlay_window, start_transcription,
         stop_transcription,
@@ -158,6 +164,16 @@ fn main() {
             get_transcript_segments,
             open_overlay_window,
             close_overlay_window,
+            // settings
+            get_settings,
+            save_settings,
+            // pipeline
+            run_diarization,
+            assign_speaker_name,
+            generate_summary,
+            get_summary,
+            get_speakers,
+            prepare_playback,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

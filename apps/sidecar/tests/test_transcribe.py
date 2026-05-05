@@ -7,6 +7,7 @@ Integration tests that hit the real model are tagged `slow` and skipped in CI.
 import base64
 from unittest.mock import MagicMock, patch
 
+import httpx
 import numpy as np
 import pytest
 from httpx import AsyncClient
@@ -36,7 +37,7 @@ def _make_mock_model(text: str = "Hello world") -> MagicMock:
 async def test_transcribe_returns_segment() -> None:
     mock_model = _make_mock_model("Hello world")
     with patch("lumen_ai.api.transcribe._get_model", return_value=mock_model):
-        async with AsyncClient(app=app, base_url="http://test") as client:
+        async with AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
             resp = await client.post(
                 "/transcribe",
                 json={"audio_b64": _silence_b64(), "sample_rate": 48_000, "language": "en"},
@@ -59,7 +60,7 @@ async def test_transcribe_strips_empty_segments() -> None:
     mock_model = MagicMock()
     mock_model.transcribe.return_value = (iter([seg]), info)
     with patch("lumen_ai.api.transcribe._get_model", return_value=mock_model):
-        async with AsyncClient(app=app, base_url="http://test") as client:
+        async with AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
             resp = await client.post(
                 "/transcribe",
                 json={"audio_b64": _silence_b64(), "sample_rate": 48_000},
@@ -73,7 +74,7 @@ async def test_transcribe_resamples_from_48k() -> None:
     """Ensure scipy resample_poly is called when sample_rate != 16000."""
     mock_model = _make_mock_model("resampled")
     with patch("lumen_ai.api.transcribe._get_model", return_value=mock_model):
-        async with AsyncClient(app=app, base_url="http://test") as client:
+        async with AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
             resp = await client.post(
                 "/transcribe",
                 json={"audio_b64": _silence_b64(duration_s=1.0, sample_rate=48_000),
