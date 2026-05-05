@@ -2,6 +2,8 @@
 
 from fastapi import APIRouter
 
+from lumen_ai.api import diarize as _diarize
+from lumen_ai.api import summarize as _summarize
 from lumen_ai.api import transcribe as _transcribe
 
 router = APIRouter()
@@ -14,3 +16,5 @@ def health() -> dict[str, str]:
 
 
 router.include_router(_transcribe.router)
+router.include_router(_diarize.router)
+router.include_router(_summarize.router)
