@@ -1,0 +1,22 @@
+# Node
+node_modules
+**/node_modules
+
+# Rust build artifacts
+target
+**/target
+
+# Frontend build output (rebuilt inside Docker)
+**/dist
+
+# Python virtualenvs
+**/.venv
+
+# Editor / OS
+.DS_Store
+**/.DS_Store
+.idea
+.vscode
+
+# Lumen runtime data (not needed for build)
+config.json
