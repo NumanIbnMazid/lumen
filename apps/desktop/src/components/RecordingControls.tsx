@@ -10,11 +10,8 @@ function formatDuration(ms: number): string {
   return `${hh}${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
 }
 
-const BTN_BASE = 'px-5 py-3 rounded-full active:scale-95 text-white transition-all font-semibold';
-
 export function RecordingControls() {
-  const { status, elapsedMs, audioLevel, encryptedPath, error, start, stop, pause, resume } =
-    useRecording();
+  const { status, elapsedMs, audioLevel, error, start, stop, pause, resume } = useRecording();
 
   const isIdle = status === 'idle';
   const isRecording = status === 'recording';
@@ -23,98 +20,155 @@ export function RecordingControls() {
   const isActive = isRecording || isPaused;
 
   return (
-    <div className="flex flex-col items-center gap-6 p-8 select-none">
+    <div className="flex select-none flex-col items-center gap-7">
       {/* Timer */}
-      <div className="font-mono text-5xl tabular-nums text-white/90">
-        {formatDuration(elapsedMs)}
+      <div className="flex flex-col items-center gap-2">
+        <div className="font-mono text-6xl font-light tabular-nums tracking-tight text-white/95 sm:text-7xl">
+          {formatDuration(elapsedMs)}
+        </div>
+        <StatusLabel
+          isRecording={isRecording}
+          isPaused={isPaused}
+          isStopped={isStopped}
+          isIdle={isIdle}
+        />
       </div>
 
-      {/* Level meter — only visible while active */}
+      {/* Level meter */}
       {isActive && (
-        <div className="w-48">
+        <div className="w-56">
           <AudioLevelMeter level={audioLevel} />
         </div>
       )}
 
       {/* Controls */}
-      <div className="flex gap-3">
-        {isIdle && (
-          <button
-            type="button"
-            onClick={() => void start()}
-            className={`${BTN_BASE} bg-rose-500 hover:bg-rose-400`}
-          >
-            Record
-          </button>
-        )}
+      <div className="flex items-center gap-3 pt-2">
+        {isIdle && <RecordButton onClick={() => void start()} label="Start recording" />}
 
         {isRecording && (
           <>
-            <button
-              type="button"
-              onClick={() => void pause()}
-              className={`${BTN_BASE} bg-white/10 hover:bg-white/20`}
-            >
-              Pause
-            </button>
-            <button
-              type="button"
-              onClick={() => void stop()}
-              className={`${BTN_BASE} bg-white/20 hover:bg-white/30`}
-            >
-              Stop
-            </button>
+            <SecondaryButton onClick={() => void pause()}>Pause</SecondaryButton>
+            <StopButton onClick={() => void stop()} />
           </>
         )}
 
         {isPaused && (
           <>
-            <button
-              type="button"
-              onClick={() => void resume()}
-              className={`${BTN_BASE} bg-emerald-500 hover:bg-emerald-400`}
-            >
+            <SecondaryButton onClick={() => void resume()} variant="emerald">
               Resume
-            </button>
-            <button
-              type="button"
-              onClick={() => void stop()}
-              className={`${BTN_BASE} bg-white/20 hover:bg-white/30`}
-            >
-              Stop
-            </button>
+            </SecondaryButton>
+            <StopButton onClick={() => void stop()} />
           </>
         )}
 
-        {isStopped && (
-          <button
-            type="button"
-            onClick={() => void start()}
-            className={`${BTN_BASE} bg-rose-500 hover:bg-rose-400`}
-          >
-            Record Again
-          </button>
-        )}
+        {isStopped && <SecondaryButton onClick={() => void start()}>Record again</SecondaryButton>}
       </div>
 
-      {/* Status label */}
-      {isRecording && (
-        <span className="flex items-center gap-2 text-sm text-white/60">
-          <span className="inline-block w-2 h-2 rounded-full bg-rose-500 animate-pulse" />
-          Recording
-        </span>
-      )}
-      {isPaused && <span className="text-sm text-white/60">Paused</span>}
-
-      {/* Saved file path */}
-      {isStopped && encryptedPath && (
-        <p className="text-xs text-white/40 text-center max-w-xs break-all">
-          Saved: {encryptedPath}
-        </p>
-      )}
-
-      {/* Error */}
-      {error && <p className="text-sm text-rose-400 text-center max-w-xs">{error}</p>}
+      {error && <p className="max-w-xs text-center text-sm text-rose-300">{error}</p>}
     </div>
+  );
+}
+
+function StatusLabel({
+  isRecording,
+  isPaused,
+  isStopped,
+  isIdle,
+}: {
+  isRecording: boolean;
+  isPaused: boolean;
+  isStopped: boolean;
+  isIdle: boolean;
+}) {
+  if (isIdle) {
+    return (
+      <span className="text-xs font-medium uppercase tracking-[0.2em] text-white/40">Ready</span>
+    );
+  }
+  if (isRecording) {
+    return (
+      <span className="flex items-center gap-2 text-xs font-medium uppercase tracking-[0.2em] text-rose-300/90">
+        <span className="relative flex h-2 w-2">
+          <span className="absolute inset-0 animate-ping rounded-full bg-rose-400 opacity-75" />
+          <span className="relative h-2 w-2 rounded-full bg-rose-400" />
+        </span>
+        Recording
+      </span>
+    );
+  }
+  if (isPaused) {
+    return (
+      <span className="text-xs font-medium uppercase tracking-[0.2em] text-amber-300/80">
+        Paused
+      </span>
+    );
+  }
+  if (isStopped) {
+    return (
+      <span className="text-xs font-medium uppercase tracking-[0.2em] text-emerald-300/80">
+        Stopped
+      </span>
+    );
+  }
+  return null;
+}
+
+// ─── Buttons ────────────────────────────────────────────────────────────
+
+function RecordButton({
+  onClick,
+  label,
+}: {
+  onClick: () => void;
+  label: string;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-label={label}
+      className="group relative flex h-20 w-20 items-center justify-center rounded-full bg-gradient-to-br from-rose-500 to-rose-600 shadow-lg shadow-rose-500/40 transition-all hover:scale-105 hover:shadow-xl hover:shadow-rose-500/50 active:scale-95"
+    >
+      <span className="absolute inset-0 rounded-full bg-gradient-to-br from-rose-400 to-rose-600 opacity-0 blur-xl transition-opacity group-hover:opacity-60" />
+      <span className="relative h-7 w-7 rounded-full bg-white/95 transition-transform group-hover:scale-110" />
+    </button>
+  );
+}
+
+function StopButton({ onClick }: { onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-label="Stop recording"
+      className="group relative flex h-20 w-20 items-center justify-center rounded-full bg-gradient-to-br from-rose-500 to-rose-600 shadow-lg shadow-rose-500/40 transition-all hover:scale-105 active:scale-95 recording-glow"
+    >
+      <span className="relative h-7 w-7 rounded-md bg-white/95 transition-transform group-hover:scale-90" />
+    </button>
+  );
+}
+
+function SecondaryButton({
+  onClick,
+  children,
+  variant = 'neutral',
+}: {
+  onClick: () => void;
+  children: React.ReactNode;
+  variant?: 'neutral' | 'emerald';
+}) {
+  const accent =
+    variant === 'emerald'
+      ? 'from-emerald-400/20 to-emerald-400/5 hover:from-emerald-400/30 text-emerald-100'
+      : 'from-white/[0.08] to-white/[0.02] hover:from-white/[0.14] text-white/90';
+
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={`glass rounded-full bg-gradient-to-b ${accent} px-6 py-3 text-sm font-medium transition-all hover:scale-[1.02] active:scale-95`}
+    >
+      {children}
+    </button>
   );
 }
