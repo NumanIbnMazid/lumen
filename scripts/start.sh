@@ -8,17 +8,35 @@
 set -euo pipefail
 
 SIDECAR_PORT=8765
+HEALTH_URL="http://localhost:${SIDECAR_PORT}/health"
+# Timeout in seconds. First run may download ~3-5 GB of model weights.
+TIMEOUT=300
 
 # ── Start sidecar ────────────────────────────────────────────────────────────
 echo "[lumen] starting sidecar…"
 docker compose up -d sidecar
 
-echo "[lumen] waiting for sidecar to be healthy…"
-docker compose wait sidecar 2>/dev/null || true
-until curl -sf "http://localhost:${SIDECAR_PORT}/health" >/dev/null 2>&1; do
-  sleep 2
+# ── Wait for health ───────────────────────────────────────────────────────────
+echo "[lumen] waiting for sidecar to be healthy (timeout: ${TIMEOUT}s)…"
+echo "[lumen] tip: run 'docker compose logs -f sidecar' in another terminal to watch progress"
+
+elapsed=0
+interval=3
+while ! curl -sf "${HEALTH_URL}" >/dev/null 2>&1; do
+  if (( elapsed >= TIMEOUT )); then
+    echo "[lumen] ERROR: sidecar did not become healthy within ${TIMEOUT}s"
+    echo "[lumen] check logs with: docker compose logs sidecar"
+    exit 1
+  fi
+  # Print a dot every 15 seconds so the terminal doesn't look frozen.
+  if (( elapsed % 15 == 0 && elapsed > 0 )); then
+    echo "[lumen] still waiting… (${elapsed}s elapsed)"
+  fi
+  sleep "${interval}"
+  (( elapsed += interval ))
 done
-echo "[lumen] sidecar ready on port ${SIDECAR_PORT}"
+
+echo "[lumen] sidecar ready on port ${SIDECAR_PORT} (${elapsed}s)"
 
 # ── Launch native desktop app ────────────────────────────────────────────────
 # Skip subprocess sidecar launch; connect to the Docker one instead.
