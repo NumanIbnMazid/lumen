@@ -1,10 +1,10 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 use serde::Serialize;
 use tauri::State;
 use uuid::Uuid;
 
-use crate::audio::RecordingHandle;
+use crate::{audio::RecordingHandle, db::DbHandle};
 
 #[derive(Serialize)]
 pub struct StartResponse {
@@ -23,8 +23,13 @@ fn recordings_dir() -> PathBuf {
 }
 
 #[tauri::command]
-pub fn start_recording(handle: State<'_, RecordingHandle>) -> Result<StartResponse, String> {
+pub fn start_recording(
+    handle: State<'_, RecordingHandle>,
+    db: State<'_, Arc<DbHandle>>,
+) -> Result<StartResponse, String> {
     let meeting_id = Uuid::new_v4().to_string();
+    // Persist the meeting row first so transcript_segment FK inserts succeed.
+    db.insert_meeting(&meeting_id).map_err(|e| e.to_string())?;
     handle
         .start(meeting_id.clone(), recordings_dir())
         .map_err(|e| e.to_string())?;

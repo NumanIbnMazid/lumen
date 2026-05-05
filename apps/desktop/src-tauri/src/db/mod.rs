@@ -169,7 +169,6 @@ impl DbHandle {
         Ok(Self { conn: Mutex::new(conn) })
     }
 
-    #[allow(dead_code)]
     pub fn insert_meeting(&self, meeting_id: &str) -> Result<(), DbError> {
         let now = now_ms();
         self.conn.lock().unwrap().execute(

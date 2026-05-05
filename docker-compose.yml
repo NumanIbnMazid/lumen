@@ -12,8 +12,9 @@ services:
   #   # or use the convenience script:
   #   ./scripts/start.sh
   #
-  # First startup downloads Whisper + pyannote model weights (~3-5 GB).
-  # Subsequent starts are fast thanks to the huggingface_cache volume.
+  # The Whisper transcription model is baked into the image at build time
+  # (no runtime download). The huggingface_cache volume still caches the
+  # pyannote diarization model, which downloads on first analyze.
   # ---------------------------------------------------------------------------
   sidecar:
     build:
