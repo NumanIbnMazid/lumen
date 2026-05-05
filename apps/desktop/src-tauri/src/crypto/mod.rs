@@ -14,6 +14,7 @@ pub enum CryptoError {
     #[error("aes-gcm encryption failed")]
     Encrypt,
     #[error("aes-gcm decryption failed")]
+    #[allow(dead_code)]
     Decrypt,
     #[error("key file corrupt (expected 32 bytes)")]
     KeyLength,
@@ -79,6 +80,7 @@ pub fn encrypt_file(src: &Path) -> Result<PathBuf, CryptoError> {
 }
 
 /// Decrypt `src` (must have been created by `encrypt_file`) and write plaintext to `dst`.
+#[allow(dead_code)]
 pub fn decrypt_file(src: &Path, dst: &Path) -> Result<(), CryptoError> {
     let key_bytes = load_or_create_key()?;
     let cipher = Aes256Gcm::new(key_bytes.as_slice().into());

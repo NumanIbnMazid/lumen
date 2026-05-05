@@ -6,6 +6,7 @@
 // integration when ready.
 
 /// Returns 0.0 — no system audio is captured in Phase 1.
+#[allow(dead_code)]
 pub fn system_audio_rms() -> f32 {
     0.0
 }

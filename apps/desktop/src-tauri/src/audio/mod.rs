@@ -4,7 +4,7 @@ pub mod mic;
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
-    thread,
+    thread::JoinHandle,
     time::Instant,
 };
 
@@ -12,8 +12,6 @@ use hound::{SampleFormat, WavSpec, WavWriter};
 use thiserror::Error;
 
 use crate::crypto;
-
-pub use mic::MicCapture;
 
 #[derive(Debug, Error)]
 pub enum AudioError {
@@ -31,11 +29,11 @@ pub enum AudioError {
     Io(#[from] std::io::Error),
 }
 
-/// Shared state while a recording is active.
 struct ActiveRecording {
     meeting_id: String,
     wav_path: PathBuf,
     writer: Arc<Mutex<WavWriter<std::io::BufWriter<std::fs::File>>>>,
+    audio_thread: JoinHandle<()>,
     started_at: Instant,
     paused: bool,
     mic_rms: Arc<Mutex<f32>>,
@@ -50,11 +48,7 @@ impl RecordingHandle {
         Self { inner: Mutex::new(None) }
     }
 
-    pub fn start(
-        &self,
-        meeting_id: String,
-        recordings_dir: PathBuf,
-    ) -> Result<(), AudioError> {
+    pub fn start(&self, meeting_id: String, recordings_dir: PathBuf) -> Result<(), AudioError> {
         let mut guard = self.inner.lock().unwrap();
         if guard.is_some() {
             return Err(AudioError::AlreadyRecording);
@@ -70,11 +64,7 @@ impl RecordingHandle {
         let wav_path = meeting_dir.join(format!("{ts}.wav"));
 
         let mic_rms = Arc::new(Mutex::new(0.0_f32));
-
-        // Build WAV writer with device sample rate; mic module fills in real rate.
-        // Use 48000 as default — mic::start_stream may differ, but hound will use
-        // whatever sample_rate we give it. We query cpal for the actual rate.
-        let sample_rate = mic::device_sample_rate().unwrap_or(48000);
+        let sample_rate = mic::device_sample_rate().unwrap_or(48_000);
 
         let spec = WavSpec {
             channels: 1,
@@ -82,22 +72,20 @@ impl RecordingHandle {
             bits_per_sample: 16,
             sample_format: SampleFormat::Int,
         };
-        let writer = WavWriter::create(&wav_path, spec)?;
-        let writer = Arc::new(Mutex::new(writer));
+        let writer = Arc::new(Mutex::new(WavWriter::create(&wav_path, spec)?));
 
-        let active = ActiveRecording {
+        let audio_thread =
+            mic::start_stream(Arc::clone(&writer), Arc::clone(&mic_rms));
+
+        *guard = Some(ActiveRecording {
             meeting_id,
-            wav_path: wav_path.clone(),
-            writer: Arc::clone(&writer),
+            wav_path,
+            writer,
+            audio_thread,
             started_at: Instant::now(),
             paused: false,
-            mic_rms: Arc::clone(&mic_rms),
-        };
-
-        // Spawn mic capture on a dedicated thread.
-        mic::start_stream(Arc::clone(&writer), Arc::clone(&mic_rms));
-
-        *guard = Some(active);
+            mic_rms,
+        });
         Ok(())
     }
 
@@ -105,16 +93,19 @@ impl RecordingHandle {
         let mut guard = self.inner.lock().unwrap();
         let active = guard.take().ok_or(AudioError::NotRecording)?;
 
+        // Signal audio thread to stop.
         mic::stop_stream();
 
-        // Finalise WAV (flushes headers).
+        // Wait for the thread to exit — this releases its Arc clone of `writer`.
+        active.audio_thread.join().ok();
+
+        // Now we have the only Arc reference; unwrap to get ownership for finalise.
         let writer = Arc::try_unwrap(active.writer)
-            .map_err(|_| AudioError::Cpal("writer still borrowed".to_string()))?
+            .map_err(|_| AudioError::Cpal("writer Arc still borrowed after thread join".into()))?
             .into_inner()
             .unwrap();
         writer.finalize()?;
 
-        // Encrypt in-place.
         let enc_path = crypto::encrypt_file(&active.wav_path)?;
         std::fs::remove_file(&active.wav_path)?;
 
@@ -139,10 +130,7 @@ impl RecordingHandle {
 
     pub fn audio_level(&self) -> f32 {
         let guard = self.inner.lock().unwrap();
-        guard
-            .as_ref()
-            .map(|a| *a.mic_rms.lock().unwrap())
-            .unwrap_or(0.0)
+        guard.as_ref().map(|a| *a.mic_rms.lock().unwrap()).unwrap_or(0.0)
     }
 
     pub fn duration_ms(&self) -> u64 {

@@ -1,7 +1,8 @@
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex, OnceLock,
+    mpsc, Arc, Mutex, OnceLock,
 };
+use std::thread::JoinHandle;
 
 use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
@@ -11,11 +12,11 @@ use hound::WavWriter;
 
 static PAUSED: AtomicBool = AtomicBool::new(false);
 
-// Active stream kept alive for its lifetime.
-static STREAM: OnceLock<Mutex<Option<Stream>>> = OnceLock::new();
+// Signal channel: dropping the sender wakes the audio thread so it can exit.
+static STOP_TX: OnceLock<Mutex<Option<mpsc::SyncSender<()>>>> = OnceLock::new();
 
-fn stream_cell() -> &'static Mutex<Option<Stream>> {
-    STREAM.get_or_init(|| Mutex::new(None))
+fn stop_cell() -> &'static Mutex<Option<mpsc::SyncSender<()>>> {
+    STOP_TX.get_or_init(|| Mutex::new(None))
 }
 
 /// Return the default input device's native sample rate, or None on failure.
@@ -30,48 +31,61 @@ pub fn set_paused(paused: bool) {
     PAUSED.store(paused, Ordering::SeqCst);
 }
 
-/// Spawn mic capture stream. Samples are written as i16 mono WAV.
+/// Spawn a dedicated thread that owns the cpal Stream.
+///
+/// cpal's macOS CoreAudio Stream is !Send + !Sync (it wraps Box<dyn FnMut()>),
+/// so it must stay on the thread that created it. The returned JoinHandle lets
+/// the caller wait for the thread to exit before finalising the WAV writer.
 pub fn start_stream(
     writer: Arc<Mutex<WavWriter<std::io::BufWriter<std::fs::File>>>>,
     rms_out: Arc<Mutex<f32>>,
-) {
-    let host = cpal::default_host();
-    let device = match host.default_input_device() {
-        Some(d) => d,
-        None => {
-            eprintln!("[lumen] no default input device");
-            return;
+) -> JoinHandle<()> {
+    let (tx, rx) = mpsc::sync_channel::<()>(1);
+    *stop_cell().lock().unwrap() = Some(tx);
+
+    std::thread::spawn(move || {
+        let host = cpal::default_host();
+        let device = match host.default_input_device() {
+            Some(d) => d,
+            None => {
+                eprintln!("[lumen] no default input device");
+                return;
+            }
+        };
+        let config = match device.default_input_config() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("[lumen] default_input_config: {e}");
+                return;
+            }
+        };
+
+        let channels = config.channels() as usize;
+        let stream_result = match config.sample_format() {
+            SampleFormat::F32 => {
+                build_stream_f32(&device, &config.into(), channels, Arc::clone(&writer), Arc::clone(&rms_out))
+            }
+            SampleFormat::I16 => {
+                build_stream_i16(&device, &config.into(), channels, Arc::clone(&writer), Arc::clone(&rms_out))
+            }
+            _ => {
+                eprintln!("[lumen] unsupported sample format");
+                return;
+            }
+        };
+
+        if let Ok(stream) = stream_result {
+            let _ = stream.play();
+            // Block until stop_stream() drops the sender (rx.recv() returns Err).
+            let _ = rx.recv();
+            // `stream` drops here — capture stops. Arc clone of `writer` also dropped.
         }
-    };
-
-    let config = match device.default_input_config() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("[lumen] default_input_config: {e}");
-            return;
-        }
-    };
-
-    let channels = config.channels() as usize;
-
-    let stream = match config.sample_format() {
-        SampleFormat::F32 => build_stream_f32(&device, &config.into(), channels, writer, rms_out),
-        SampleFormat::I16 => build_stream_i16(&device, &config.into(), channels, writer, rms_out),
-        _ => {
-            eprintln!("[lumen] unsupported sample format");
-            return;
-        }
-    };
-
-    if let Ok(s) = stream {
-        let _ = s.play();
-        *stream_cell().lock().unwrap() = Some(s);
-    }
+    })
 }
 
+/// Signal the audio thread to stop; the caller should join the handle.
 pub fn stop_stream() {
-    // Dropping the Stream stops capture.
-    *stream_cell().lock().unwrap() = None;
+    let _ = stop_cell().lock().unwrap().take();
     PAUSED.store(false, Ordering::SeqCst);
 }
 
@@ -110,7 +124,6 @@ fn build_stream_i16(
             if PAUSED.load(Ordering::SeqCst) {
                 return;
             }
-            // Convert i16 → f32 for uniform processing.
             let f32_data: Vec<f32> = data.iter().map(|&s| s as f32 / i16::MAX as f32).collect();
             let mono = mix_to_mono_f32(&f32_data, channels);
             update_rms_f32(&mono, &rms_out);
@@ -121,7 +134,6 @@ fn build_stream_i16(
     )
 }
 
-/// Average all channels into a single mono channel.
 fn mix_to_mono_f32(interleaved: &[f32], channels: usize) -> Vec<f32> {
     if channels == 1 {
         return interleaved.to_vec();
@@ -142,7 +154,10 @@ fn update_rms_f32(mono: &[f32], rms_out: &Mutex<f32>) {
     *rms_out.lock().unwrap() = rms;
 }
 
-fn write_i16_samples(mono: &[f32], writer: &Mutex<WavWriter<std::io::BufWriter<std::fs::File>>>) {
+fn write_i16_samples(
+    mono: &[f32],
+    writer: &Mutex<WavWriter<std::io::BufWriter<std::fs::File>>>,
+) {
     let mut w = writer.lock().unwrap();
     for &s in mono {
         let clamped = s.clamp(-1.0, 1.0);
