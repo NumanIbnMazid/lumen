@@ -82,7 +82,7 @@ COPY --from=builder \
     /workspace/target/release/lumen \
     /usr/local/bin/lumen
 
-COPY entrypoint.sh /entrypoint.sh
+COPY apps/desktop/entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 
 EXPOSE 5900
