@@ -68,6 +68,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libx11-6 \
     libxext6 \
     libxcb1 \
+    # Virtual framebuffer + VNC server so the app runs headlessly and is
+    # accessible via any VNC client at localhost:5900
+    xvfb \
+    x11vnc \
     # Audio (ALSA)
     libasound2 \
     # PulseAudio client (optional — used when PA is running on the host)
@@ -78,4 +82,9 @@ COPY --from=builder \
     /workspace/target/release/lumen \
     /usr/local/bin/lumen
 
-CMD ["/usr/local/bin/lumen"]
+COPY entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
+
+EXPOSE 5900
+
+ENTRYPOINT ["/entrypoint.sh"]

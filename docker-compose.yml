@@ -45,15 +45,18 @@ services:
       context: .
       dockerfile: apps/desktop/Dockerfile
     environment:
-      DISPLAY: "${DISPLAY}"
+      # Xvfb virtual display started by entrypoint.sh
+      DISPLAY: ":99"
       # Tell the Tauri app to use the sidecar container instead of spawning one
       LUMEN_SIDECAR_HOST: "sidecar"
       LUMEN_SIDECAR_PORT: "8765"
-      # Persist user data to the host home directory
       HOME: /root
+    ports:
+      # Connect with any VNC client: open vnc://localhost:5900
+      # macOS: open vnc://localhost:5900   (built-in Screen Sharing)
+      # Linux: vncviewer localhost:5900
+      - "5900:5900"
     volumes:
-      # X11 socket (Linux)
-      - /tmp/.X11-unix:/tmp/.X11-unix:rw
       # Lumen data directory (recordings, DB, config, temp WAVs)
       - "${HOME}/.lumen:/root/.lumen"
     # Linux audio: create docker-compose.override.yml and add:
@@ -64,7 +67,6 @@ services:
     depends_on:
       sidecar:
         condition: service_healthy
-    network_mode: bridge
 
 volumes:
   huggingface_cache:
