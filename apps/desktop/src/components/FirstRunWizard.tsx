@@ -15,9 +15,10 @@ export function FirstRunWizard({ initialSettings, onComplete }: Props) {
   const [draft, setDraft] = useState<Settings>(initialSettings);
   const { isInstalled, downloading, download, installed } = useModels();
 
-  // If the user already has a model on disk (e.g. carried over from a previous
-  // install), short-circuit the wizard — no need to make them re-pick.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: fire once when installed list arrives; including draft would re-fire on every keystroke
+  const usingVoxtral = draft.transcriptionBackend === 'voxtral';
+
+  // Short-circuit: if a model is already on disk, skip straight to done.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: fire once when installed list arrives
   useEffect(() => {
     if (installed.length > 0 && !draft.firstRunComplete) {
       const next = installed.includes(draft.whisperModel as ModelName)
@@ -45,6 +46,7 @@ export function FirstRunWizard({ initialSettings, onComplete }: Props) {
             downloading={downloading}
             onDownload={() => void download(selected)}
             onNext={() => setStep('keys')}
+            canSkip={usingVoxtral}
           />
         )}
 
@@ -102,6 +104,7 @@ function ModelStep({
   downloading,
   onDownload,
   onNext,
+  canSkip,
 }: {
   selected: ModelName;
   onChange: (name: ModelName) => void;
@@ -109,6 +112,7 @@ function ModelStep({
   downloading: ReturnType<typeof useModels>['downloading'];
   onDownload: () => void;
   onNext: () => void;
+  canSkip: boolean;
 }) {
   const info = useMemo(() => WHISPER_MODELS.find((m) => m.name === selected), [selected]);
   const downloadInFlight = downloading !== null;
@@ -142,13 +146,22 @@ function ModelStep({
       )}
 
       <div className="flex justify-end gap-2 pt-2">
+        {canSkip && !ready && (
+          <button
+            type="button"
+            onClick={onNext}
+            className="rounded-full px-5 py-2.5 text-sm font-medium text-white/60 transition-colors hover:text-white"
+          >
+            Skip (using Voxtral)
+          </button>
+        )}
         <button
           type="button"
           onClick={onNext}
-          disabled={!ready}
+          disabled={!ready && !canSkip}
           className="rounded-full bg-gradient-to-r from-indigo-500 to-fuchsia-500 px-6 py-2.5 text-sm font-semibold text-white shadow-lg shadow-indigo-500/30 transition-all hover:shadow-xl active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40"
         >
-          {ready ? 'Continue' : 'Download to continue'}
+          {ready ? 'Continue' : canSkip ? 'Continue anyway' : 'Download to continue'}
         </button>
       </div>
     </div>

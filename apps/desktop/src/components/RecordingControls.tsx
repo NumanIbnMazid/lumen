@@ -24,11 +24,9 @@ export function RecordingControls() {
   const isStopped = status === 'stopped';
   const isActive = isRecording || isPaused;
 
-  // Recording is gated on the selected Whisper model being on disk *and* no
-  // download in progress. Otherwise start_transcription would 404 the sidecar
-  // model load (or block on a HuggingFace fetch the user can't see).
+  const usingVoxtral = settings?.transcriptionBackend === 'voxtral';
   const selectedModel = (settings?.whisperModel ?? 'small') as ModelName;
-  const modelReady = isInstalled(selectedModel);
+  const modelReady = usingVoxtral || isInstalled(selectedModel);
   const downloadInFlight = downloading !== null;
   const recordingBlocked = !modelReady || downloadInFlight;
 
@@ -61,6 +59,12 @@ export function RecordingControls() {
           {downloadInFlight
             ? `Downloading ${downloading?.model}… recording will unlock when it's ready.`
             : `Whisper model "${selectedModel}" isn't downloaded yet. Open Settings → Whisper Model.`}
+        </p>
+      )}
+
+      {isIdle && usingVoxtral && !settings?.mistralApiKey && (
+        <p className="max-w-xs rounded-xl bg-amber-500/10 px-4 py-2 text-center text-xs text-amber-200/90">
+          Mistral API key not set. Add it in Settings → Transcription Backend.
         </p>
       )}
 

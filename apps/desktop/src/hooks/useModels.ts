@@ -4,9 +4,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 export type ModelName = 'tiny' | 'base' | 'small' | 'medium' | 'large-v3';
 
-/** Static catalog. Sizes are the model.bin alone — total dir adds ~5 MB of
- *  config + tokenizer JSON. `goodLangs: 'all'` means "no realistic quality
- *  warning needed for any of the 99 supported languages". */
+/** Static catalog. Sizes are the quantized GGML binary (q5_1 for tiny/base/small,
+ *  q5_0 for medium/large-v3) downloaded from ggerganov/whisper.cpp on HuggingFace.
+ *  `goodLangs: 'all'` means no realistic quality warning for any supported language. */
 export interface ModelInfo {
   name: ModelName;
   diskSize: string;
@@ -19,7 +19,7 @@ export interface ModelInfo {
 export const WHISPER_MODELS: readonly ModelInfo[] = [
   {
     name: 'tiny',
-    diskSize: '75 MB',
+    diskSize: '31 MB',
     speed: 'fastest',
     accuracy: 'low',
     goodLangs: ['en'],
@@ -27,7 +27,7 @@ export const WHISPER_MODELS: readonly ModelInfo[] = [
   },
   {
     name: 'base',
-    diskSize: '145 MB',
+    diskSize: '57 MB',
     speed: 'fast',
     accuracy: 'fair',
     goodLangs: ['en'],
@@ -35,7 +35,7 @@ export const WHISPER_MODELS: readonly ModelInfo[] = [
   },
   {
     name: 'small',
-    diskSize: '480 MB',
+    diskSize: '181 MB',
     speed: 'medium',
     accuracy: 'good',
     goodLangs: ['en', 'es', 'fr', 'de', 'pt', 'it', 'nl', 'ja', 'zh', 'ru'],
@@ -43,7 +43,7 @@ export const WHISPER_MODELS: readonly ModelInfo[] = [
   },
   {
     name: 'medium',
-    diskSize: '1.5 GB',
+    diskSize: '514 MB',
     speed: 'slow',
     accuracy: 'great',
     goodLangs: 'all',
@@ -51,7 +51,7 @@ export const WHISPER_MODELS: readonly ModelInfo[] = [
   },
   {
     name: 'large-v3',
-    diskSize: '3.0 GB',
+    diskSize: '1.0 GB',
     speed: 'slowest',
     accuracy: 'best',
     goodLangs: 'all',
