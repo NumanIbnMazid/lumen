@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-type RecordingStatus = 'idle' | 'recording' | 'paused' | 'stopped';
+type RecordingStatus = 'idle' | 'recording' | 'paused' | 'stopping' | 'stopped';
 
 interface RecordingState {
   status: RecordingStatus;
@@ -32,6 +32,11 @@ export function useRecording(): UseRecordingReturn {
   });
 
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  // Reentrancy guard: stop() involves an audio-thread join + AES file encrypt
+  // that can take 1–3s. Without this, repeated clicks while pending would fire
+  // additional `stop_recording` invocations that error out with `NotRecording`
+  // and clobber the original call's success state.
+  const stoppingRef = useRef(false);
 
   const stopPolling = useCallback(() => {
     if (pollRef.current !== null) {
@@ -75,7 +80,19 @@ export function useRecording(): UseRecordingReturn {
       startPolling();
 
       // Start transcription pipeline and open live-caption overlay.
-      await invoke('start_transcription', { meetingId: meeting_id, language: null });
+      // Language + Whisper model come from settings ("auto" → null lets Whisper detect).
+      const settings = await invoke<{ transcriptionLanguage: string; whisperModel: string }>(
+        'get_settings'
+      );
+      const language =
+        !settings.transcriptionLanguage || settings.transcriptionLanguage === 'auto'
+          ? null
+          : settings.transcriptionLanguage;
+      await invoke('start_transcription', {
+        meetingId: meeting_id,
+        language,
+        model: settings.whisperModel || null,
+      });
       await invoke('open_overlay_window', { meetingId: meeting_id }).catch(() => {
         // Overlay may already be open — non-fatal.
       });
@@ -85,7 +102,13 @@ export function useRecording(): UseRecordingReturn {
   }, [startPolling]);
 
   const stop = useCallback(async () => {
+    if (stoppingRef.current) return;
+    stoppingRef.current = true;
     stopPolling();
+    // Flip UI to 'stopping' immediately so the button swaps to a disabled
+    // "Stopping…" state — otherwise the user keeps seeing the stop button
+    // during the 1–3s it takes to join + encrypt and clicks it again.
+    setState((s) => ({ ...s, status: 'stopping', audioLevel: 0, error: null }));
     try {
       // Stop transcription first so it can drain remaining audio.
       await invoke('stop_transcription');
@@ -99,7 +122,9 @@ export function useRecording(): UseRecordingReturn {
         encryptedPath: res.path,
       }));
     } catch (e) {
-      setState((s) => ({ ...s, error: String(e) }));
+      setState((s) => ({ ...s, status: 'idle', error: String(e) }));
+    } finally {
+      stoppingRef.current = false;
     }
   }, [stopPolling]);
 

@@ -6,6 +6,12 @@ export interface Settings {
   anthropicApiKey: string | null;
   hfToken: string | null;
   ollamaModel: string;
+  /** ISO 639-1 code (e.g. "en", "bn") or "auto" for Whisper auto-detect. */
+  transcriptionLanguage: string;
+  /** Short Whisper model name: "tiny" | "base" | "small" | "medium" | "large-v3". */
+  whisperModel: string;
+  /** False until the user has finished the first-run wizard. */
+  firstRunComplete: boolean;
 }
 
 interface UseSettingsReturn {
