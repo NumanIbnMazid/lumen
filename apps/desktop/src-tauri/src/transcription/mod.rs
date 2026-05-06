@@ -1,3 +1,5 @@
+pub mod speechmatics;
+
 use std::{
     sync::{mpsc, Arc, Mutex},
     thread::JoinHandle,
@@ -125,6 +127,34 @@ impl TranscriptionHandle {
                     std::thread::sleep(Duration::from_millis(100));
                 }
             }
+        });
+
+        *self.join.lock().unwrap() = Some(handle);
+        Ok(())
+    }
+
+    pub fn start_speechmatics(
+        &self,
+        app: tauri::AppHandle,
+        meeting_id: String,
+        ring: Arc<AudioRingBuffer>,
+        native_rate: u32,
+        language: Option<String>,
+        api_key: String,
+        db: Arc<DbHandle>,
+    ) -> Result<(), TranscriptionError> {
+        let mut tx_guard = self.stop_tx.lock().unwrap();
+        if tx_guard.is_some() {
+            return Err(TranscriptionError::AlreadyRunning);
+        }
+
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        *tx_guard = Some(tx);
+        drop(tx_guard);
+
+        let streamer = speechmatics::SpeechmaticsStreamer::new(api_key);
+        let handle = std::thread::spawn(move || {
+            streamer.run(app, meeting_id, ring, native_rate, language, db, rx);
         });
 
         *self.join.lock().unwrap() = Some(handle);

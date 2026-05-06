@@ -200,11 +200,20 @@ impl TranscriptionBackend for VoxtralBackend {
         if text.is_empty() {
             return Ok(vec![]);
         }
-        let detected_lang = json["language"].as_str().unwrap_or("en").to_string();
+        // Voxtral often returns "language": null. Prefer the API value when
+        // present, then fall back to whatever the caller passed, then "en".
+        let detected_lang = json["language"]
+            .as_str()
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| language.unwrap_or("en").to_string());
 
-        // Use API segments if the response includes them; otherwise single segment.
-        if let Some(api_segs) = json["segments"].as_array() {
-            let segs = api_segs
+        // Use API segments when non-empty; Voxtral often returns "segments":[]
+        // with the full transcript in the top-level "text" field.
+        let api_segs = json["segments"]
+            .as_array()
+            .filter(|s| !s.is_empty());
+        if let Some(segs_raw) = api_segs {
+            let segs = segs_raw
                 .iter()
                 .filter_map(|seg| {
                     let t = seg["text"].as_str()?.trim().to_string();

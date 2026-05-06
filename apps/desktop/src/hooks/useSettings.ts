@@ -16,6 +16,8 @@ export interface Settings {
   transcriptionBackend: string;
   /** Mistral AI API key — required when transcriptionBackend is "voxtral". */
   mistralApiKey: string | null;
+  /** Speechmatics API key — required when transcriptionBackend is "speechmatics". */
+  speechmaticsApiKey: string | null;
 }
 
 interface UseSettingsReturn {

@@ -24,9 +24,11 @@ export function RecordingControls() {
   const isStopped = status === 'stopped';
   const isActive = isRecording || isPaused;
 
-  const usingVoxtral = settings?.transcriptionBackend === 'voxtral';
+  const usingCloudBackend =
+    settings?.transcriptionBackend === 'voxtral' ||
+    settings?.transcriptionBackend === 'speechmatics';
   const selectedModel = (settings?.whisperModel ?? 'small') as ModelName;
-  const modelReady = usingVoxtral || isInstalled(selectedModel);
+  const modelReady = usingCloudBackend || isInstalled(selectedModel);
   const downloadInFlight = downloading !== null;
   const recordingBlocked = !modelReady || downloadInFlight;
 
@@ -62,9 +64,15 @@ export function RecordingControls() {
         </p>
       )}
 
-      {isIdle && usingVoxtral && !settings?.mistralApiKey && (
+      {isIdle && settings?.transcriptionBackend === 'voxtral' && !settings?.mistralApiKey && (
         <p className="max-w-xs rounded-xl bg-amber-500/10 px-4 py-2 text-center text-xs text-amber-200/90">
           Mistral API key not set. Add it in Settings → Transcription Backend.
+        </p>
+      )}
+
+      {isIdle && settings?.transcriptionBackend === 'speechmatics' && !settings?.speechmaticsApiKey && (
+        <p className="max-w-xs rounded-xl bg-amber-500/10 px-4 py-2 text-center text-xs text-amber-200/90">
+          Speechmatics API key not set. Add it in Settings → Transcription Backend.
         </p>
       )}
 
