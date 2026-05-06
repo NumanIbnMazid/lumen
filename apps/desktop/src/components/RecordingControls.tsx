@@ -70,11 +70,13 @@ export function RecordingControls() {
         </p>
       )}
 
-      {isIdle && settings?.transcriptionBackend === 'speechmatics' && !settings?.speechmaticsApiKey && (
-        <p className="max-w-xs rounded-xl bg-amber-500/10 px-4 py-2 text-center text-xs text-amber-200/90">
-          Speechmatics API key not set. Add it in Settings → Transcription Backend.
-        </p>
-      )}
+      {isIdle &&
+        settings?.transcriptionBackend === 'speechmatics' &&
+        !settings?.speechmaticsApiKey && (
+          <p className="max-w-xs rounded-xl bg-amber-500/10 px-4 py-2 text-center text-xs text-amber-200/90">
+            Speechmatics API key not set. Add it in Settings → Transcription Backend.
+          </p>
+        )}
 
       {/* Controls */}
       <div className="flex items-center gap-3 pt-2">

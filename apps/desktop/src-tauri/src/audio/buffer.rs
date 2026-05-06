@@ -8,7 +8,9 @@ pub struct AudioRingBuffer {
 
 impl AudioRingBuffer {
     pub fn new() -> Self {
-        Self { samples: Mutex::new(Vec::new()) }
+        Self {
+            samples: Mutex::new(Vec::new()),
+        }
     }
 
     pub fn push(&self, samples: &[i16]) {

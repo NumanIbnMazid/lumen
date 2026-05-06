@@ -16,8 +16,7 @@ export function FirstRunWizard({ initialSettings, onComplete }: Props) {
   const { isInstalled, downloading, download, installed } = useModels();
 
   const usingCloudBackend =
-    draft.transcriptionBackend === 'voxtral' ||
-    draft.transcriptionBackend === 'speechmatics';
+    draft.transcriptionBackend === 'voxtral' || draft.transcriptionBackend === 'speechmatics';
 
   // Short-circuit: if a model is already on disk, skip straight to done.
   // biome-ignore lint/correctness/useExhaustiveDependencies: fire once when installed list arrives

@@ -41,9 +41,15 @@ base64 = "0.22"
 # platforms we fall back to CPU (same binary interface, slower inference).
 [target.'cfg(target_os = "macos")'.dependencies]
 whisper-rs = { version = "0.16", features = ["metal"] }
+# ScreenCaptureKit bindings for macOS system-audio loopback (macOS 12.3+).
+screencapturekit = "0.3"
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 whisper-rs = { version = "0.16" }
+
+# Windows: WASAPI loopback capture (system audio without extra software).
+[target.'cfg(target_os = "windows")'.dependencies]
+wasapi = "0.23"
 
 [features]
 custom-protocol = ["tauri/custom-protocol"]

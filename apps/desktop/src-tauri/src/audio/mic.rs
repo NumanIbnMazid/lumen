@@ -1,6 +1,6 @@
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    mpsc, Arc, Mutex, OnceLock,
+    mpsc, Arc, Mutex,
 };
 use std::thread::JoinHandle;
 
@@ -9,52 +9,97 @@ use cpal::{
     SampleFormat, Stream,
 };
 use hound::WavWriter;
+use serde::Serialize;
 
 use crate::audio::buffer::AudioRingBuffer;
 
+// ── Pause state (shared across all active streams) ───────────────────────────
+
 static PAUSED: AtomicBool = AtomicBool::new(false);
-
-// Signal channel: dropping the sender wakes the audio thread so it can exit.
-static STOP_TX: OnceLock<Mutex<Option<mpsc::SyncSender<()>>>> = OnceLock::new();
-
-fn stop_cell() -> &'static Mutex<Option<mpsc::SyncSender<()>>> {
-    STOP_TX.get_or_init(|| Mutex::new(None))
-}
-
-/// Return the default input device's native sample rate, or None on failure.
-pub fn device_sample_rate() -> Option<u32> {
-    let host = cpal::default_host();
-    let device = host.default_input_device()?;
-    let config = device.default_input_config().ok()?;
-    Some(config.sample_rate().0)
-}
 
 pub fn set_paused(paused: bool) {
     PAUSED.store(paused, Ordering::SeqCst);
 }
 
-/// Spawn a dedicated thread that owns the cpal Stream.
+// ── Device enumeration ────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioDeviceInfo {
+    pub name: String,
+    pub is_default: bool,
+}
+
+pub fn list_input_devices() -> Vec<AudioDeviceInfo> {
+    let host = cpal::default_host();
+    let default_name = host.default_input_device().and_then(|d| d.name().ok());
+    match host.input_devices() {
+        Err(_) => vec![],
+        Ok(devs) => devs
+            .filter_map(|d| {
+                let name = d.name().ok()?;
+                let is_default = Some(&name) == default_name.as_ref();
+                Some(AudioDeviceInfo { name, is_default })
+            })
+            .collect(),
+    }
+}
+
+// ── Stream handle ─────────────────────────────────────────────────────────────
+
+pub struct StreamHandle {
+    stop_tx: mpsc::SyncSender<()>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl StreamHandle {
+    /// Signal the stream thread to stop and block until it exits.
+    pub fn stop_and_join(mut self) {
+        let _ = self.stop_tx.try_send(());
+        if let Some(j) = self.join.take() {
+            j.join().ok();
+        }
+    }
+}
+
+// ── Stream start ──────────────────────────────────────────────────────────────
+
+/// Spawn a dedicated thread owning the cpal Stream for the given device.
 ///
-/// cpal's macOS CoreAudio Stream is !Send + !Sync (it wraps Box<dyn FnMut()>),
-/// so it must stay on the thread that created it. The returned JoinHandle lets
-/// the caller wait for the thread to exit before finalising the WAV writer.
+/// All audio is resampled to 16 kHz and pushed as i16 samples to both the
+/// ring buffer (for live transcription) and the WAV writer (for storage).
+/// `device_name = None` uses the system default input device.
 pub fn start_stream(
+    device_name: Option<String>,
     writer: Arc<Mutex<WavWriter<std::io::BufWriter<std::fs::File>>>>,
     rms_out: Arc<Mutex<f32>>,
     ring: Arc<AudioRingBuffer>,
-) -> JoinHandle<()> {
-    let (tx, rx) = mpsc::sync_channel::<()>(1);
-    *stop_cell().lock().unwrap() = Some(tx);
+) -> StreamHandle {
+    let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
 
-    std::thread::spawn(move || {
+    let join = std::thread::spawn(move || {
         let host = cpal::default_host();
-        let device = match host.default_input_device() {
+
+        let device = if let Some(ref name) = device_name {
+            let found = host.input_devices().ok().and_then(|mut devs| {
+                devs.find(|d| d.name().ok().as_deref() == Some(name.as_str()))
+            });
+            if found.is_none() {
+                eprintln!("[lumen] audio device '{name}' not found, falling back to default");
+            }
+            found.or_else(|| host.default_input_device())
+        } else {
+            host.default_input_device()
+        };
+
+        let device = match device {
             Some(d) => d,
             None => {
-                eprintln!("[lumen] no default input device");
+                eprintln!("[lumen] no input device available");
                 return;
             }
         };
+
         let config = match device.default_input_config() {
             Ok(c) => c,
             Err(e) => {
@@ -63,14 +108,28 @@ pub fn start_stream(
             }
         };
 
+        let native_rate = config.sample_rate().0;
         let channels = config.channels() as usize;
+
         let stream_result = match config.sample_format() {
-            SampleFormat::F32 => {
-                build_stream_f32(&device, &config.into(), channels, Arc::clone(&writer), Arc::clone(&rms_out), Arc::clone(&ring))
-            }
-            SampleFormat::I16 => {
-                build_stream_i16(&device, &config.into(), channels, Arc::clone(&writer), Arc::clone(&rms_out), Arc::clone(&ring))
-            }
+            SampleFormat::F32 => build_stream_f32(
+                &device,
+                &config.into(),
+                channels,
+                native_rate,
+                Arc::clone(&writer),
+                Arc::clone(&rms_out),
+                Arc::clone(&ring),
+            ),
+            SampleFormat::I16 => build_stream_i16(
+                &device,
+                &config.into(),
+                channels,
+                native_rate,
+                Arc::clone(&writer),
+                Arc::clone(&rms_out),
+                Arc::clone(&ring),
+            ),
             _ => {
                 eprintln!("[lumen] unsupported sample format");
                 return;
@@ -79,23 +138,25 @@ pub fn start_stream(
 
         if let Ok(stream) = stream_result {
             let _ = stream.play();
-            // Block until stop_stream() drops the sender (rx.recv() returns Err).
-            let _ = rx.recv();
-            // `stream` drops here — capture stops. Arc clone of `writer` also dropped.
+            // Block until stop_and_join() signals or the sender is dropped.
+            let _ = stop_rx.recv();
+            // `stream` drops here — audio capture stops.
         }
-    })
+    });
+
+    StreamHandle {
+        stop_tx,
+        join: Some(join),
+    }
 }
 
-/// Signal the audio thread to stop; the caller should join the handle.
-pub fn stop_stream() {
-    let _ = stop_cell().lock().unwrap().take();
-    PAUSED.store(false, Ordering::SeqCst);
-}
+// ── Internal helpers ──────────────────────────────────────────────────────────
 
 fn build_stream_f32(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
     channels: usize,
+    native_rate: u32,
     writer: Arc<Mutex<WavWriter<std::io::BufWriter<std::fs::File>>>>,
     rms_out: Arc<Mutex<f32>>,
     ring: Arc<AudioRingBuffer>,
@@ -106,10 +167,8 @@ fn build_stream_f32(
             if PAUSED.load(Ordering::SeqCst) {
                 return;
             }
-            let mono_f32 = mix_to_mono_f32(data, channels);
-            update_rms_f32(&mono_f32, &rms_out);
-            let i16_samples = write_i16_samples(&mono_f32, &writer);
-            ring.push(&i16_samples);
+            let mono = mix_to_mono_f32(data, channels);
+            process_audio(&mono, native_rate, &writer, &rms_out, &ring);
         },
         |e| eprintln!("[lumen] stream error: {e}"),
         None,
@@ -120,6 +179,7 @@ fn build_stream_i16(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
     channels: usize,
+    native_rate: u32,
     writer: Arc<Mutex<WavWriter<std::io::BufWriter<std::fs::File>>>>,
     rms_out: Arc<Mutex<f32>>,
     ring: Arc<AudioRingBuffer>,
@@ -131,10 +191,8 @@ fn build_stream_i16(
                 return;
             }
             let f32_data: Vec<f32> = data.iter().map(|&s| s as f32 / i16::MAX as f32).collect();
-            let mono_f32 = mix_to_mono_f32(&f32_data, channels);
-            update_rms_f32(&mono_f32, &rms_out);
-            let i16_samples = write_i16_samples(&mono_f32, &writer);
-            ring.push(&i16_samples);
+            let mono = mix_to_mono_f32(&f32_data, channels);
+            process_audio(&mono, native_rate, &writer, &rms_out, &ring);
         },
         |e| eprintln!("[lumen] stream error: {e}"),
         None,
@@ -152,28 +210,54 @@ fn mix_to_mono_f32(interleaved: &[f32], channels: usize) -> Vec<f32> {
         .collect()
 }
 
-fn update_rms_f32(mono: &[f32], rms_out: &Mutex<f32>) {
+/// Resample to 16 kHz, convert to i16, write to WAV writer and ring buffer.
+fn process_audio(
+    mono: &[f32],
+    native_rate: u32,
+    writer: &Mutex<WavWriter<std::io::BufWriter<std::fs::File>>>,
+    rms_out: &Mutex<f32>,
+    ring: &AudioRingBuffer,
+) {
     if mono.is_empty() {
         return;
     }
-    let sum_sq: f32 = mono.iter().map(|s| s * s).sum();
-    let rms = (sum_sq / mono.len() as f32).sqrt();
-    *rms_out.lock().unwrap() = rms;
-}
 
-/// Convert f32 mono samples to i16, write to WAV, and return the i16 vec
-/// so the caller can also push it to the ring buffer.
-fn write_i16_samples(
-    mono: &[f32],
-    writer: &Mutex<WavWriter<std::io::BufWriter<std::fs::File>>>,
-) -> Vec<i16> {
-    let i16_samples: Vec<i16> = mono
+    // Update audio level meter.
+    let sum_sq: f32 = mono.iter().map(|s| s * s).sum();
+    *rms_out.lock().unwrap() = (sum_sq / mono.len() as f32).sqrt();
+
+    let resampled = resample_to_16k(mono, native_rate);
+    let i16_samples: Vec<i16> = resampled
         .iter()
         .map(|&s| (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)
         .collect();
-    let mut w = writer.lock().unwrap();
-    for &sample in &i16_samples {
-        let _ = w.write_sample(sample);
+
+    {
+        let mut w = writer.lock().unwrap();
+        for &sample in &i16_samples {
+            let _ = w.write_sample(sample);
+        }
     }
-    i16_samples
+
+    ring.push(&i16_samples);
+}
+
+/// Linear interpolation resample from `native_rate` Hz to 16 000 Hz.
+fn resample_to_16k(samples: &[f32], native_rate: u32) -> Vec<f32> {
+    const TARGET: u32 = 16_000;
+    if native_rate == TARGET || samples.len() < 2 {
+        return samples.to_vec();
+    }
+    let n = samples.len();
+    let out_len = (n as f64 * TARGET as f64 / native_rate as f64).ceil() as usize;
+    let mut out = Vec::with_capacity(out_len);
+    let step = native_rate as f64 / TARGET as f64;
+    let mut pos = 0.0_f64;
+    while pos < (n - 1) as f64 {
+        let i = pos as usize;
+        let frac = (pos - i as f64) as f32;
+        out.push(samples[i] + frac * (samples[i + 1] - samples[i]));
+        pos += step;
+    }
+    out
 }

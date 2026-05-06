@@ -98,7 +98,10 @@ pub fn run_diarization(
 
     app.emit(
         "diarization-complete",
-        DiarizationCompletePayload { meeting_id: meeting_id.to_string(), speaker_count },
+        DiarizationCompletePayload {
+            meeting_id: meeting_id.to_string(),
+            speaker_count,
+        },
     )
     .map_err(|e| format!("emit failed: {e}"))?;
 
@@ -116,7 +119,11 @@ fn diarize_and_assign(
 
     let resp: DiarizeResponse = reqwest::blocking::Client::new()
         .post(format!("{base_url}/diarize"))
-        .json(&DiarizeRequest { audio_path: wav_str, hf_token, num_speakers: None })
+        .json(&DiarizeRequest {
+            audio_path: wav_str,
+            hf_token,
+            num_speakers: None,
+        })
         .send()
         .map_err(|e| format!("diarize request failed: {e}"))?
         .json()
@@ -170,6 +177,7 @@ pub struct SummaryCompletePayload {
     pub summary_id: String,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_summary(
     meeting_id: &str,
     template: &str,
@@ -228,10 +236,16 @@ pub fn run_summary(
         .json()
         .map_err(|e| format!("summarize response parse failed: {e}"))?;
 
-    let sections: Vec<(String, String)> =
-        resp.sections.iter().map(|s| (s.title.clone(), s.content.clone())).collect();
-    let timestamps: Vec<(String, f64)> =
-        resp.key_timestamps.iter().map(|t| (t.label.clone(), t.time_s)).collect();
+    let sections: Vec<(String, String)> = resp
+        .sections
+        .iter()
+        .map(|s| (s.title.clone(), s.content.clone()))
+        .collect();
+    let timestamps: Vec<(String, f64)> = resp
+        .key_timestamps
+        .iter()
+        .map(|t| (t.label.clone(), t.time_s))
+        .collect();
 
     let row = db
         .insert_summary(
@@ -247,7 +261,10 @@ pub fn run_summary(
 
     app.emit(
         "summary-complete",
-        SummaryCompletePayload { meeting_id: meeting_id.to_string(), summary_id: row.id },
+        SummaryCompletePayload {
+            meeting_id: meeting_id.to_string(),
+            summary_id: row.id,
+        },
     )
     .map_err(|e| format!("emit failed: {e}"))?;
 

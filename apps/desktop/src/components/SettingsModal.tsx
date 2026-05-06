@@ -4,6 +4,11 @@ import type { ModelName } from '../hooks/useModels.js';
 import type { Settings } from '../hooks/useSettings.js';
 import { WhisperModelPicker } from './WhisperModelPicker.js';
 
+interface AudioDeviceInfo {
+  name: string;
+  isDefault: boolean;
+}
+
 interface Props {
   initial: Settings;
   saving: boolean;
@@ -14,6 +19,13 @@ interface Props {
 export function SettingsModal({ initial, saving, onSave, onClose }: Props) {
   const [form, setForm] = useState<Settings>(initial);
   const [asrBackend, setAsrBackend] = useState<'metal' | 'cpu' | null>(null);
+  const [audioDevices, setAudioDevices] = useState<AudioDeviceInfo[]>([]);
+
+  useEffect(() => {
+    invoke<AudioDeviceInfo[]>('list_audio_input_devices')
+      .then(setAudioDevices)
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     invoke<{ backend: string; modelReady: boolean }>('get_asr_info', {
@@ -80,7 +92,10 @@ export function SettingsModal({ initial, saving, onSave, onClose }: Props) {
 
         <form onSubmit={handleSubmit} className="flex flex-col gap-5">
           {/* ── Transcription ─────────────────────────────────────────── */}
-          <Field label="Transcription Backend" hint="Whisper = local · Voxtral = Mistral cloud · Speechmatics = real-time stream">
+          <Field
+            label="Transcription Backend"
+            hint="Whisper = local · Voxtral = Mistral cloud · Speechmatics = real-time stream"
+          >
             <select
               className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm text-white outline-none focus:glass-input-focus"
               value={form.transcriptionBackend}
@@ -158,8 +173,8 @@ export function SettingsModal({ initial, saving, onSave, onClose }: Props) {
                   <option value="ru">Russian</option>
                 </select>
                 <p className="mt-1 text-[10px] text-white/30">
-                  Mixed-language (code-switching) is not yet supported by the Speechmatics
-                  real-time API — one language at a time.
+                  Mixed-language (code-switching) is not yet supported by the Speechmatics real-time
+                  API — one language at a time.
                 </p>
               </Field>
             </>
@@ -167,6 +182,47 @@ export function SettingsModal({ initial, saving, onSave, onClose }: Props) {
 
           {/* Language selection for Whisper and Voxtral is deferred.
               See docs/12-FUTURE_IMPROVEMENTS.md for details. */}
+
+          {/* ── Audio Sources ──────────────────────────────────────────── */}
+          <Field label="Microphone" hint="Input device for your voice">
+            <select
+              className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm text-white outline-none focus:glass-input-focus"
+              value={form.micDevice ?? ''}
+              onChange={(e) => set('micDevice', e.target.value || null)}
+            >
+              <option value="">System Default</option>
+              {audioDevices.map((d) => (
+                <option key={d.name} value={d.name}>
+                  {d.name}
+                  {d.isDefault ? ' (default)' : ''}
+                </option>
+              ))}
+            </select>
+          </Field>
+
+          <Field
+            label="System Audio"
+            hint="Capture meeting audio from other participants"
+          >
+            <label className="flex cursor-pointer items-start gap-2.5 rounded-xl bg-white/[0.04] px-3.5 py-2.5">
+              <input
+                type="checkbox"
+                checked={form.captureSystemAudio}
+                onChange={(e) => set('captureSystemAudio', e.target.checked)}
+                className="mt-0.5 h-4 w-4 cursor-pointer accent-indigo-400"
+              />
+              <span className="flex flex-col gap-0.5">
+                <span className="text-sm text-white">
+                  Also capture what the system is playing
+                </span>
+                <span className="text-[10px] leading-snug text-white/40">
+                  Records meeting participants' voices, video audio, etc. — no extra software
+                  needed. macOS will request the "Screen &amp; System Audio Recording" permission
+                  on first use.
+                </span>
+              </span>
+            </label>
+          </Field>
 
           {/* ── Summaries ─────────────────────────────────────────────── */}
           <Field label="LLM Provider" hint="Used for meeting summaries">

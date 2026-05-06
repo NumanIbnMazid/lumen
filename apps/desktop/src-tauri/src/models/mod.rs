@@ -202,7 +202,10 @@ fn download_file(
     emit_progress(app, model, filename, 0, 0, 0);
 
     eprintln!("[lumen]   HEAD {url}");
-    let head = client.head(&url).send().map_err(|e| format!("HEAD {url}: {e}"))?;
+    let head = client
+        .head(&url)
+        .send()
+        .map_err(|e| format!("HEAD {url}: {e}"))?;
     eprintln!("[lumen]   HEAD ok status={}", head.status());
 
     if !head.status().is_success() {
@@ -234,7 +237,11 @@ fn download_file(
     }
 
     let resume_supported = append && resp.status().as_u16() == 206;
-    let mut downloaded = if resume_supported { partial_existing } else { 0 };
+    let mut downloaded = if resume_supported {
+        partial_existing
+    } else {
+        0
+    };
 
     let mut out = if resume_supported {
         let mut f = fs::OpenOptions::new()
@@ -261,7 +268,8 @@ fn download_file(
             Ok(n) => n,
             Err(e) => return Err(format!("read {url}: {e}")),
         };
-        out.write_all(&buf[..n]).map_err(|e| format!("write {partial:?}: {e}"))?;
+        out.write_all(&buf[..n])
+            .map_err(|e| format!("write {partial:?}: {e}"))?;
         downloaded += n as u64;
 
         let elapsed = last_emit.elapsed();

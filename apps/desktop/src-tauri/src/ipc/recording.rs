@@ -4,7 +4,10 @@ use serde::Serialize;
 use tauri::State;
 use uuid::Uuid;
 
-use crate::{audio::RecordingHandle, db::DbHandle};
+use crate::{
+    audio::{mic::AudioDeviceInfo, RecordingHandle},
+    db::DbHandle,
+};
 
 #[derive(Serialize)]
 pub struct StartResponse {
@@ -23,15 +26,26 @@ fn recordings_dir() -> PathBuf {
 }
 
 #[tauri::command]
+pub fn list_audio_input_devices() -> Vec<AudioDeviceInfo> {
+    crate::audio::mic::list_input_devices()
+}
+
+#[tauri::command]
 pub fn start_recording(
     handle: State<'_, RecordingHandle>,
     db: State<'_, Arc<DbHandle>>,
 ) -> Result<StartResponse, String> {
+    let settings = crate::ipc::settings::get_settings();
     let meeting_id = Uuid::new_v4().to_string();
     // Persist the meeting row first so transcript_segment FK inserts succeed.
     db.insert_meeting(&meeting_id).map_err(|e| e.to_string())?;
     handle
-        .start(meeting_id.clone(), recordings_dir())
+        .start(
+            meeting_id.clone(),
+            recordings_dir(),
+            settings.mic_device,
+            settings.capture_system_audio,
+        )
         .map_err(|e| e.to_string())?;
     Ok(StartResponse { meeting_id })
 }

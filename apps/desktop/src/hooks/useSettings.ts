@@ -18,6 +18,11 @@ export interface Settings {
   mistralApiKey: string | null;
   /** Speechmatics API key — required when transcriptionBackend is "speechmatics". */
   speechmaticsApiKey: string | null;
+  /** Microphone input device name. null = system default. */
+  micDevice: string | null;
+  /** Capture system audio (meeting participants, video audio) via the
+   *  platform-native loopback API — no extra software required. */
+  captureSystemAudio: boolean;
 }
 
 interface UseSettingsReturn {

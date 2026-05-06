@@ -28,6 +28,12 @@ pub struct Settings {
     pub mistral_api_key: Option<String>,
     /// Speechmatics API key — required when `transcription_backend` is "speechmatics".
     pub speechmatics_api_key: Option<String>,
+    /// Microphone input device name. None = system default.
+    pub mic_device: Option<String>,
+    /// Capture system audio (meeting participants, video audio, etc.) using the
+    /// platform-native loopback API. No extra software required.
+    #[serde(default)]
+    pub capture_system_audio: bool,
 }
 
 fn default_llm_provider() -> String {
@@ -59,6 +65,8 @@ impl Default for Settings {
             transcription_backend: default_transcription_backend(),
             mistral_api_key: None,
             speechmatics_api_key: None,
+            mic_device: None,
+            capture_system_audio: false,
         }
     }
 }
