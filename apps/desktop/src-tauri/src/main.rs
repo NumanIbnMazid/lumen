@@ -1,6 +1,7 @@
 // Prevents a console window from appearing on Windows in release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod asr;
 mod audio;
 mod crypto;
 mod db;
@@ -251,6 +252,7 @@ fn main() {
         .manage(SidecarState { host: sidecar_host, port: Mutex::new(port), _process: Mutex::new(process) })
         .manage(RecordingHandle::new())
         .manage(TranscriptionHandle::new())
+        .manage(Arc::new(asr::WhisperBackend::new()))
         .manage(db)
         .invoke_handler(tauri::generate_handler![
             // sidecar
@@ -277,6 +279,8 @@ fn main() {
             models::cancel_whisper_download,
             models::installed_whisper_models,
             models::supported_whisper_models,
+            // asr
+            asr::get_asr_info,
             // pipeline
             run_diarization,
             assign_speaker_name,

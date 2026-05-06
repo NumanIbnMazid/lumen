@@ -10,6 +10,8 @@
 - Brief 0006 task 3: parent-death watchdog — Rust pipes child stdin (never written), sidecar's `_watch_parent_stdin` thread exits on EOF; verified clean close (0.00s) and SIGKILL parent (0.10s); `LUMEN_MODEL_DIR` now also routes pyannote/HF cache into the same dir
 - Brief 0006 tasks 4-6 + 14: sidecar per-model cache (`tiny`…`large-v3` switchable per request); Rust `download_whisper_model` IPC streams from HuggingFace with `model-download-progress` events + HTTP Range resume; Settings has Whisper Model picker + per-model language quality warning; FirstRunWizard gates the app until at least one model is on disk; Record button locked + amber notice when selected model isn't downloaded
 
+- Brief 0007 tasks 2-5: whisper-rs dep (Metal on macOS), `asr/` module with `WhisperBackend` + GGML model resolver + linear resampler; live transcription path replaced with in-process Metal-accelerated inference; downloader switched from CT2 (Systran/faster-whisper-*) to single GGML binary (ggerganov/whisper.cpp)
+
 ## TODO Items:
 
 1. Enable users to ask questions or chat during live meetings, ensuring active participation and real-time interaction.

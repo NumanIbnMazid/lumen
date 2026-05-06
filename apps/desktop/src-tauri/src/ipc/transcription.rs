@@ -3,10 +3,10 @@ use std::sync::Arc;
 use tauri::{Manager, State};
 
 use crate::{
+    asr::WhisperBackend,
     audio::RecordingHandle,
     db::{DbHandle, TranscriptSegmentRow},
     transcription::TranscriptionHandle,
-    SidecarState,
 };
 
 #[tauri::command]
@@ -17,16 +17,16 @@ pub fn start_transcription(
     model: Option<String>,
     transcription: State<'_, TranscriptionHandle>,
     audio: State<'_, RecordingHandle>,
-    sidecar: State<'_, SidecarState>,
+    asr: State<'_, Arc<WhisperBackend>>,
     db: State<'_, Arc<DbHandle>>,
 ) -> Result<(), String> {
-    let base_url = sidecar.base_url()?;
     let ring = audio.ring_buffer_arc();
     let native_rate = audio.sample_rate();
+    let asr_arc = Arc::clone(&asr);
     let db_arc = Arc::clone(&db);
 
     transcription
-        .start(app, meeting_id, base_url, ring, native_rate, language, model, db_arc)
+        .start(app, meeting_id, ring, native_rate, language, model, asr_arc, db_arc)
         .map_err(|e| e.to_string())
 }
 
