@@ -1,0 +1,21 @@
+# Standalone workspace — keeps the spike out of the main Cargo workspace at
+# `/Cargo.toml` so a stray `cargo build` from the repo root doesn't drag this
+# in. Delete this directory once brief 0005 lands.
+[workspace]
+
+[package]
+name = "sck_audio_spike"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Throwaway spike for brief 0005 — proves the `screencapturekit` crate
+# actually delivers system-audio Float32 PCM buffers from SCStream on this
+# machine. Decision input only; do not depend on this from the main app.
+
+[dependencies]
+screencapturekit = { version = "1.5", features = ["macos_13_0"] }
+
+[[bin]]
+name = "sck_audio_spike"
+path = "src/main.rs"

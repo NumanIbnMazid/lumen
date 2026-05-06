@@ -1,0 +1,22 @@
+# Standalone workspace — keeps the spike out of the root Cargo workspace.
+# Delete this directory once brief 0007 lands.
+[workspace]
+
+[package]
+name = "whisper_rs_metal_spike"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+hound = "3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+whisper-rs = { version = "0.16", features = ["metal"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+whisper-rs = { version = "0.16" }
+
+[[bin]]
+name = "whisper_rs_metal_spike"
+path = "src/main.rs"
