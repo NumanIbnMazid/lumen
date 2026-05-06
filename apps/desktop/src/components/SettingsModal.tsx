@@ -200,10 +200,7 @@ export function SettingsModal({ initial, saving, onSave, onClose }: Props) {
             </select>
           </Field>
 
-          <Field
-            label="System Audio"
-            hint="Capture meeting audio from other participants"
-          >
+          <Field label="System Audio" hint="Capture meeting audio from other participants">
             <label className="flex cursor-pointer items-start gap-2.5 rounded-xl bg-white/[0.04] px-3.5 py-2.5">
               <input
                 type="checkbox"
@@ -212,13 +209,11 @@ export function SettingsModal({ initial, saving, onSave, onClose }: Props) {
                 className="mt-0.5 h-4 w-4 cursor-pointer accent-indigo-400"
               />
               <span className="flex flex-col gap-0.5">
-                <span className="text-sm text-white">
-                  Also capture what the system is playing
-                </span>
+                <span className="text-sm text-white">Also capture what the system is playing</span>
                 <span className="text-[10px] leading-snug text-white/40">
                   Records meeting participants' voices, video audio, etc. — no extra software
-                  needed. macOS will request the "Screen &amp; System Audio Recording" permission
-                  on first use.
+                  needed. macOS will request the "Screen &amp; System Audio Recording" permission on
+                  first use.
                 </span>
               </span>
             </label>
