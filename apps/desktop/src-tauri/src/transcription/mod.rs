@@ -4,12 +4,11 @@ use std::{
     time::Duration,
 };
 
-use base64::Engine as _;
 use serde::Serialize;
 use tauri::Emitter;
 use thiserror::Error;
 
-use crate::{audio::AudioRingBuffer, db::DbHandle};
+use crate::{asr::WhisperBackend, audio::AudioRingBuffer, db::DbHandle};
 
 #[derive(Debug, Error)]
 #[allow(dead_code)]
@@ -18,38 +17,10 @@ pub enum TranscriptionError {
     AlreadyRunning,
     #[error("not transcribing")]
     NotRunning,
-    #[error("sidecar unavailable")]
-    NoSidecar,
-    #[error("http: {0}")]
-    Http(String),
+    #[error("asr error: {0}")]
+    Asr(String),
     #[error("db: {0}")]
     Db(#[from] crate::db::DbError),
-}
-
-// ---------------------------------------------------------------------------
-// Sidecar request / response — mirrors lumen_ai/api/transcribe.py
-// ---------------------------------------------------------------------------
-
-#[derive(serde::Serialize)]
-struct TranscribeRequest<'a> {
-    audio_b64: &'a str,
-    sample_rate: u32,
-    language: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    model: Option<&'a str>,
-}
-
-#[derive(serde::Deserialize)]
-struct SegmentOut {
-    text: String,
-    start_s: f64,
-    end_s: f64,
-    language: String,
-}
-
-#[derive(serde::Deserialize)]
-struct TranscribeResponse {
-    segments: Vec<SegmentOut>,
 }
 
 // ---------------------------------------------------------------------------
@@ -85,11 +56,11 @@ impl TranscriptionHandle {
         &self,
         app: tauri::AppHandle,
         meeting_id: String,
-        sidecar_base_url: String,
         ring: Arc<AudioRingBuffer>,
         native_sample_rate: u32,
         language: Option<String>,
         model: Option<String>,
+        asr: Arc<WhisperBackend>,
         db: Arc<DbHandle>,
     ) -> Result<(), TranscriptionError> {
         let mut tx_guard = self.stop_tx.lock().unwrap();
@@ -101,12 +72,11 @@ impl TranscriptionHandle {
         *tx_guard = Some(tx);
         drop(tx_guard);
 
-        // 1.5-second chunks for low-latency live captions. Whisper-base can
-        // handle this reliably for clear speech; reduce to 1.0 if you have
-        // a faster machine or need even tighter turnaround.
+        // 1.5-second chunks — well within the ~0.3 s Metal inference budget.
         let chunk_samples = (1.5 * native_sample_rate as f32) as usize;
         // Minimum chunk to transcribe on stop (0.5 s).
         let min_samples = (0.5 * native_sample_rate as f32) as usize;
+        let model_name = model.unwrap_or_else(|| "small".to_string());
 
         let handle = std::thread::spawn(move || {
             let mut chunk_offset_s = 0.0_f64;
@@ -114,12 +84,11 @@ impl TranscriptionHandle {
             loop {
                 match rx.try_recv() {
                     Ok(_) | Err(mpsc::TryRecvError::Disconnected) => {
-                        // Drain remaining audio before exit.
                         let tail = ring.drain_all();
                         if tail.len() >= min_samples {
-                            if let Ok(segs) = transcribe_samples(
-                                &tail, &sidecar_base_url, native_sample_rate,
-                                language.as_deref(), model.as_deref(),
+                            if let Ok(segs) = asr.transcribe(
+                                &tail, native_sample_rate,
+                                language.as_deref(), &model_name,
                             ) {
                                 save_and_emit(&segs, chunk_offset_s, &meeting_id, &db, &app);
                             }
@@ -130,9 +99,9 @@ impl TranscriptionHandle {
                 }
 
                 if let Some(chunk) = ring.try_drain_chunk(chunk_samples) {
-                    if let Ok(segs) = transcribe_samples(
-                        &chunk, &sidecar_base_url, native_sample_rate,
-                        language.as_deref(), model.as_deref(),
+                    if let Ok(segs) = asr.transcribe(
+                        &chunk, native_sample_rate,
+                        language.as_deref(), &model_name,
                     ) {
                         save_and_emit(&segs, chunk_offset_s, &meeting_id, &db, &app);
                     }
@@ -148,15 +117,12 @@ impl TranscriptionHandle {
     }
 
     pub fn stop(&self) {
-        // Send the stop signal so the worker exits at its next loop iteration.
         let tx = self.stop_tx.lock().unwrap().take();
         if let Some(tx) = tx {
             let _ = tx.send(());
         }
-        // Detach the join — the worker may still be inside a blocking HTTP
-        // transcribe call (up to 30s) and will also do one final drain
-        // transcribe before exiting. We don't want stop_transcription to block
-        // the UI on that work; remaining segments arrive via Tauri events.
+        // Detach join — the worker may be inside a blocking whisper-rs call.
+        // Remaining segments arrive via Tauri events once it finishes.
         let join = self.join.lock().unwrap().take();
         if let Some(h) = join {
             std::thread::spawn(move || {
@@ -170,31 +136,8 @@ impl TranscriptionHandle {
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn transcribe_samples(
-    samples: &[i16],
-    base_url: &str,
-    sample_rate: u32,
-    language: Option<&str>,
-    model: Option<&str>,
-) -> Result<Vec<SegmentOut>, String> {
-    let b64 = base64::engine::general_purpose::STANDARD.encode(
-        // Encode as little-endian i16 bytes.
-        samples.iter().flat_map(|&s| s.to_le_bytes()).collect::<Vec<_>>(),
-    );
-    let body = TranscribeRequest { audio_b64: &b64, sample_rate, language, model };
-    let resp = reqwest::blocking::Client::new()
-        .post(format!("{base_url}/transcribe"))
-        .json(&body)
-        .timeout(Duration::from_secs(30))
-        .send()
-        .map_err(|e| e.to_string())?
-        .json::<TranscribeResponse>()
-        .map_err(|e| e.to_string())?;
-    Ok(resp.segments)
-}
-
 fn save_and_emit(
-    segs: &[SegmentOut],
+    segs: &[crate::asr::Segment],
     chunk_offset_s: f64,
     meeting_id: &str,
     db: &Arc<DbHandle>,

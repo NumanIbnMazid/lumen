@@ -33,5 +33,14 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 # Base64 encoding for audio chunk IPC
 base64 = "0.22"
 
+# ─── ASR — whisper-rs (brief 0007) ──────────────────────────────────────────
+# Metal backend is macOS-only; the _gpu feature flag enables it. On other
+# platforms we fall back to CPU (same binary interface, slower inference).
+[target.'cfg(target_os = "macos")'.dependencies]
+whisper-rs = { version = "0.16", features = ["metal"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+whisper-rs = { version = "0.16" }
+
 [features]
 custom-protocol = ["tauri/custom-protocol"]
