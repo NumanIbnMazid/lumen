@@ -83,6 +83,13 @@ fn sidecar_dir() -> &'static str {
     concat!(env!("CARGO_MANIFEST_DIR"), "/../../sidecar")
 }
 
+/// Returns true only when the path is a non-empty, regular file.
+/// Tauri's `bundle.externalBin` leaves 0-byte stub files during dev builds;
+/// we must not attempt to execute those.
+fn is_real_binary(path: &std::path::Path) -> bool {
+    path.is_file() && path.metadata().map(|m| m.len()).unwrap_or(0) > 0
+}
+
 const SIDECAR_BIN_NAME: &str = if cfg!(windows) {
     "lumen-sidecar.exe"
 } else {
@@ -108,7 +115,7 @@ fn find_bundled_sidecar() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let candidate = dir.join(SIDECAR_BIN_NAME);
-            if candidate.is_file() {
+            if is_real_binary(&candidate) {
                 return Some(candidate);
             }
         }
@@ -117,7 +124,7 @@ fn find_bundled_sidecar() -> Option<PathBuf> {
     let dev_dist = PathBuf::from(sidecar_dir())
         .join("dist/lumen-sidecar")
         .join(SIDECAR_BIN_NAME);
-    if dev_dist.is_file() {
+    if is_real_binary(&dev_dist) {
         return Some(dev_dist);
     }
 

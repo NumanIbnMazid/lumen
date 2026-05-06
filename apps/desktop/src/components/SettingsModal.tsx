@@ -79,7 +79,81 @@ export function SettingsModal({ initial, saving, onSave, onClose }: Props) {
         </div>
 
         <form onSubmit={handleSubmit} className="flex flex-col gap-5">
-          <Field label="LLM Provider">
+          {/* ── Transcription ─────────────────────────────────────────── */}
+          <Field label="Transcription Backend" hint="Whisper = local · Voxtral = Mistral cloud">
+            <select
+              className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm text-white outline-none focus:glass-input-focus"
+              value={form.transcriptionBackend}
+              onChange={(e) => set('transcriptionBackend', e.target.value)}
+            >
+              <option value="whisper">Whisper (local, Metal-accelerated)</option>
+              <option value="voxtral">Voxtral (Mistral AI cloud)</option>
+            </select>
+          </Field>
+
+          {form.transcriptionBackend === 'whisper' && (
+            <>
+              <Field label="Whisper Model" hint="Bigger = better accuracy, slower">
+                <WhisperModelPicker
+                  value={form.whisperModel as ModelName}
+                  onChange={(name) => set('whisperModel', name)}
+                />
+                {asrBackend && (
+                  <p className="mt-1 flex items-center gap-1.5 text-[11px] text-white/40">
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full ${
+                        asrBackend === 'metal' ? 'bg-emerald-400' : 'bg-white/30'
+                      }`}
+                    />
+                    ASR engine:{' '}
+                    <span className={asrBackend === 'metal' ? 'text-emerald-300/80' : ''}>
+                      {asrBackend === 'metal' ? 'Metal (GPU)' : 'CPU'}
+                    </span>
+                  </p>
+                )}
+              </Field>
+
+              <Field label="Transcription Language" hint="Pick a language for best accuracy">
+                <select
+                  className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm text-white outline-none focus:glass-input-focus"
+                  value={form.transcriptionLanguage}
+                  onChange={(e) => set('transcriptionLanguage', e.target.value)}
+                >
+                  <option value="auto">Auto-detect</option>
+                  <option value="en">English</option>
+                  <option value="bn">Bengali (বাংলা)</option>
+                  <option value="hi">Hindi (हिन्दी)</option>
+                  <option value="es">Spanish</option>
+                  <option value="fr">French</option>
+                  <option value="de">German</option>
+                  <option value="ja">Japanese</option>
+                  <option value="zh">Chinese</option>
+                  <option value="ar">Arabic</option>
+                  <option value="pt">Portuguese</option>
+                  <option value="ru">Russian</option>
+                </select>
+                <LanguageQualityNote
+                  model={form.whisperModel as ModelName}
+                  language={form.transcriptionLanguage}
+                />
+              </Field>
+            </>
+          )}
+
+          {form.transcriptionBackend === 'voxtral' && (
+            <Field label="Mistral API Key" hint="Charged at $0.003 / min of audio">
+              <input
+                type="password"
+                className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-sm text-white placeholder-white/30 outline-none focus:glass-input-focus"
+                placeholder="…"
+                value={form.mistralApiKey ?? ''}
+                onChange={(e) => set('mistralApiKey', e.target.value || null)}
+              />
+            </Field>
+          )}
+
+          {/* ── Summaries ─────────────────────────────────────────────── */}
+          <Field label="LLM Provider" hint="Used for meeting summaries">
             <select
               className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm text-white outline-none focus:glass-input-focus"
               value={form.llmProvider}
@@ -114,74 +188,7 @@ export function SettingsModal({ initial, saving, onSave, onClose }: Props) {
             </Field>
           )}
 
-          <Field label="Whisper Model" hint="Bigger = better accuracy, slower">
-            <WhisperModelPicker
-              value={form.whisperModel as ModelName}
-              onChange={(name) => set('whisperModel', name)}
-            />
-            {asrBackend && (
-              <p className="mt-1 flex items-center gap-1.5 text-[11px] text-white/40">
-                <span
-                  className={`h-1.5 w-1.5 rounded-full ${
-                    asrBackend === 'metal' ? 'bg-emerald-400' : 'bg-white/30'
-                  }`}
-                />
-                ASR engine:{' '}
-                <span className={asrBackend === 'metal' ? 'text-emerald-300/80' : ''}>
-                  {asrBackend === 'metal' ? 'Metal (GPU)' : 'CPU'}
-                </span>
-              </p>
-            )}
-          </Field>
-
-          <Field label="Transcription Language" hint="Pick a language for best accuracy">
-            <select
-              className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm text-white outline-none focus:glass-input-focus"
-              value={form.transcriptionLanguage}
-              onChange={(e) => set('transcriptionLanguage', e.target.value)}
-            >
-              <option value="auto">Auto-detect</option>
-              <option value="en">English</option>
-              <option value="bn">Bengali (বাংলা)</option>
-              <option value="hi">Hindi (हिन्दी)</option>
-              <option value="es">Spanish</option>
-              <option value="fr">French</option>
-              <option value="de">German</option>
-              <option value="ja">Japanese</option>
-              <option value="zh">Chinese</option>
-              <option value="ar">Arabic</option>
-              <option value="pt">Portuguese</option>
-              <option value="ru">Russian</option>
-            </select>
-            <LanguageQualityNote
-              model={form.whisperModel as ModelName}
-              language={form.transcriptionLanguage}
-            />
-          </Field>
-
-          <Field label="Transcription Backend" hint="Whisper = local · Voxtral = Mistral cloud API">
-            <select
-              className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm text-white outline-none focus:glass-input-focus"
-              value={form.transcriptionBackend}
-              onChange={(e) => set('transcriptionBackend', e.target.value)}
-            >
-              <option value="whisper">Whisper (local, Metal-accelerated)</option>
-              <option value="voxtral">Voxtral (Mistral AI cloud)</option>
-            </select>
-          </Field>
-
-          {form.transcriptionBackend === 'voxtral' && (
-            <Field label="Mistral API Key" hint="Voxtral incurs API costs ($0.003/min)">
-              <input
-                type="password"
-                className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-sm text-white placeholder-white/30 outline-none focus:glass-input-focus"
-                placeholder="…"
-                value={form.mistralApiKey ?? ''}
-                onChange={(e) => set('mistralApiKey', e.target.value || null)}
-              />
-            </Field>
-          )}
-
+          {/* ── Diarization ───────────────────────────────────────────── */}
           <Field label="HuggingFace Token" hint="Required for speaker diarization">
             <input
               type="password"
