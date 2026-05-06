@@ -71,7 +71,22 @@ async fn stream_loop(
     db: Arc<DbHandle>,
     stop_rx: mpsc::Receiver<()>,
 ) -> Result<(), String> {
-    let lang = language.as_deref().unwrap_or("en");
+    // Use the caller-supplied language as the primary, ignoring stale "auto"
+    // values. Fall back to "en" when nothing is set.
+    let primary = language
+        .as_deref()
+        .filter(|l| !l.is_empty() && *l != "auto")
+        .unwrap_or("en");
+
+    // When the primary language is not English, add English as a second target
+    // so Speechmatics can handle code-switching (e.g. Bengali + English mixed
+    // speech). language_identification_config is the Speechmatics RT API knob
+    // for multilingual / code-switching sessions.
+    let lang_id_config: Option<Value> = if primary != "en" {
+        Some(json!({ "targets": [primary, "en"] }))
+    } else {
+        None
+    };
 
     // Build the WebSocket upgrade request with the auth header.
     let mut request = ENDPOINT
@@ -91,25 +106,27 @@ async fn stream_loop(
 
     // ── 1. Handshake ────────────────────────────────────────────────────────
 
+    let mut start_msg = json!({
+        "message": "StartRecognition",
+        "audio_format": {
+            "type": "raw",
+            "encoding": "pcm_s16le",
+            "sample_rate": 16000
+        },
+        "transcription_config": {
+            "language": primary,
+            "operating_point": "enhanced",
+            "enable_partials": false,
+            "max_delay": 2.0,
+            "max_delay_mode": "flexible"
+        }
+    });
+    if let Some(lid) = lang_id_config {
+        start_msg["language_identification_config"] = lid;
+    }
+
     ws_tx
-        .send(Message::Text(
-            json!({
-                "message": "StartRecognition",
-                "audio_format": {
-                    "type": "raw",
-                    "encoding": "pcm_s16le",
-                    "sample_rate": 16000
-                },
-                "transcription_config": {
-                    "language": lang,
-                    "operating_point": "enhanced",
-                    "enable_partials": false,
-                    "max_delay": 2.0,
-                    "max_delay_mode": "flexible"
-                }
-            })
-            .to_string(),
-        ))
+        .send(Message::Text(start_msg.to_string()))
         .await
         .map_err(|e| e.to_string())?;
 
@@ -228,9 +245,13 @@ fn emit_segment(v: &Value, meeting_id: &str, db: &Arc<DbHandle>, app: &tauri::Ap
         return;
     }
 
-    // Language tag lives in the first word alternative (if present).
-    let lang = v["results"][0]["alternatives"][0]["language"]
-        .as_str()
+    // With language_identification_config enabled, each word alternative
+    // carries its own "language" tag. Use the first word's tag as a proxy
+    // for the whole segment; fall back to "en" when absent.
+    let lang = v["results"]
+        .as_array()
+        .and_then(|r| r.iter().find(|w| w["type"] == "word"))
+        .and_then(|w| w["alternatives"][0]["language"].as_str())
         .unwrap_or("en")
         .to_string();
 
