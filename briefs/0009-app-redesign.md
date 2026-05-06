@@ -70,7 +70,7 @@ event channels, and DB columns use the same word.
 - Tauri window label: `pulse` (lowercase identifier)
 - Tauri event channels: `lumen://pulse/*`, `lumen://echo/segment`,
   `lumen://margins/synced`
-- DB tables: `private_note` (column-level — see §7) — internal names stay
+- DB tables: `private_note` (column-level — see §8) — internal names stay
   descriptive English. Don't bury the schema under metaphors.
 
 > **DECIDE:** Confirm or veto each name before implementation. If any feels
@@ -145,7 +145,7 @@ captions plus device picking, mute/pause, Wave, and Margins.
 
 Recording state lives in Rust (`RecordingHandle`, `TranscriptionHandle`).
 Both windows are *views* into that state. Communication uses Tauri events
-already wired today plus a few additions (see §7.3). No window-to-window
+already wired today plus a few additions (see §8.3). No window-to-window
 messaging — both subscribe to the same backend event channels.
 
 ---
@@ -201,7 +201,7 @@ A sparse landing page that hints at future content without feeling empty:
 - Header: "Sessions" title + count + a single icon button to start Spark.
 - **Live row pinned to top** (when a recording is in progress): "● Live —
   2 min in" with quick-jump to Pulse.
-- Each row: title (auto-generated if blank — see §7.1), date, duration,
+- Each row: title (auto-generated if blank — see §8.1), date, duration,
   status pill (Live / Processed / Recording-only), inline rename action.
 - Empty state with CTA to Spark.
 - Sort dropdown: Newest / Oldest / Longest. Filter chip strip:
@@ -275,7 +275,7 @@ Pulse window's quick-settings menu).
   language to the current meter; just wider canvas.
 - **Mic dropdown:** lists devices from `list_audio_input_devices`. Changing
   device while recording calls a new `change_mic_device` Tauri command
-  (see §7.2) that swaps the cpal stream without dropping the session.
+  (see §8.2) that swaps the cpal stream without dropping the session.
 - **Mute** vs **Pause**:
   - **Mute** — stops *audio* from being captured but *transcription*
     pipeline keeps running on silence. Useful to drop background chatter
@@ -536,7 +536,7 @@ Six phases. Each phase produces a runnable app — do not merge half a phase.
    so navigation works end-to-end.
 4. Update `tauri.conf.json` to launch `main` window maximised.
 5. Migrate `SettingsModal` content into `pages/Settings.tsx` (keep modal
-   as a wrapper — see §8.3).
+   as a wrapper — see §9.3).
 6. Update `MEMORY.md` (or equivalent) with the new vocabulary.
 
 **Done when:** main window opens maximised with collapsible sidebar,
