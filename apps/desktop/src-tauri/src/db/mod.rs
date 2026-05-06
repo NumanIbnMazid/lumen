@@ -1,6 +1,6 @@
 use std::{path::PathBuf, sync::Mutex};
 
-use rusqlite::{Connection, params};
+use rusqlite::{params, Connection};
 use serde::Serialize;
 use thiserror::Error;
 use uuid::Uuid;
@@ -166,7 +166,9 @@ impl DbHandle {
         }
         let conn = Connection::open(&path)?;
         conn.execute_batch(SCHEMA)?;
-        Ok(Self { conn: Mutex::new(conn) })
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
     }
 
     pub fn insert_meeting(&self, meeting_id: &str) -> Result<(), DbError> {
@@ -266,11 +268,7 @@ impl DbHandle {
     // Phase 3 — speaker helpers
     // -------------------------------------------------------------------------
 
-    pub fn insert_speaker(
-        &self,
-        meeting_id: &str,
-        label: &str,
-    ) -> Result<SpeakerRow, DbError> {
+    pub fn insert_speaker(&self, meeting_id: &str, label: &str) -> Result<SpeakerRow, DbError> {
         let id = Uuid::new_v4().to_string();
         let now = now_ms();
         self.conn.lock().unwrap().execute(
@@ -331,6 +329,7 @@ impl DbHandle {
     // Phase 3 — summary helpers
     // -------------------------------------------------------------------------
 
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_summary(
         &self,
         meeting_id: &str,
@@ -383,12 +382,18 @@ impl DbHandle {
             provider: provider.to_string(),
             sections: sections
                 .iter()
-                .map(|(t, c)| SummarySectionRow { title: t.clone(), content: c.clone() })
+                .map(|(t, c)| SummarySectionRow {
+                    title: t.clone(),
+                    content: c.clone(),
+                })
                 .collect(),
             action_items: action_items.to_vec(),
             key_timestamps: key_timestamps
                 .iter()
-                .map(|(l, t)| SummaryTimestampRow { label: l.clone(), time_s: *t })
+                .map(|(l, t)| SummaryTimestampRow {
+                    label: l.clone(),
+                    time_s: *t,
+                })
                 .collect(),
             created_at: now,
         })
@@ -424,7 +429,10 @@ impl DbHandle {
             )?;
             let v = stmt
                 .query_map(params![sid], |row| {
-                    Ok(SummarySectionRow { title: row.get(0)?, content: row.get(1)? })
+                    Ok(SummarySectionRow {
+                        title: row.get(0)?,
+                        content: row.get(1)?,
+                    })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             v
@@ -441,12 +449,14 @@ impl DbHandle {
         };
 
         let key_timestamps = {
-            let mut stmt = conn.prepare(
-                "SELECT label, time_s FROM summary_timestamp WHERE summary_id = ?1",
-            )?;
+            let mut stmt =
+                conn.prepare("SELECT label, time_s FROM summary_timestamp WHERE summary_id = ?1")?;
             let v = stmt
                 .query_map(params![sid], |row| {
-                    Ok(SummaryTimestampRow { label: row.get(0)?, time_s: row.get(1)? })
+                    Ok(SummaryTimestampRow {
+                        label: row.get(0)?,
+                        time_s: row.get(1)?,
+                    })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             v

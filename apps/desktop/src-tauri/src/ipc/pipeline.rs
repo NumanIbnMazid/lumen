@@ -5,8 +5,7 @@ use tauri::AppHandle;
 use crate::{
     db::{DbHandle, SummaryRow},
     ipc::settings::get_settings,
-    pipeline,
-    SidecarState,
+    pipeline, SidecarState,
 };
 
 fn sidecar_base_url(state: &tauri::State<'_, SidecarState>) -> Result<String, String> {
@@ -51,7 +50,8 @@ pub fn assign_speaker_name(
     name: String,
     db: tauri::State<'_, Arc<DbHandle>>,
 ) -> Result<(), String> {
-    db.update_speaker_name(&speaker_id, &name).map_err(|e| e.to_string())
+    db.update_speaker_name(&speaker_id, &name)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -102,15 +102,9 @@ pub fn get_speakers(
 }
 
 #[tauri::command]
-pub fn prepare_playback(
-    meeting_id: String,
-    encrypted_path: String,
-) -> Result<String, String> {
-    let path = crate::crypto::decrypt_to_temp(
-        &PathBuf::from(&encrypted_path),
-        &meeting_id,
-    )
-    .map_err(|e| e.to_string())?;
+pub fn prepare_playback(meeting_id: String, encrypted_path: String) -> Result<String, String> {
+    let path = crate::crypto::decrypt_to_temp(&PathBuf::from(&encrypted_path), &meeting_id)
+        .map_err(|e| e.to_string())?;
 
     path.to_str()
         .map(|s| s.to_string())

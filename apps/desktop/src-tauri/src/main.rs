@@ -25,13 +25,13 @@ use ipc::{
         run_diarization,
     },
     recording::{
-        get_audio_level, get_recording_duration_ms, pause_recording, resume_recording,
-        start_recording, stop_recording,
+        get_audio_level, get_recording_duration_ms, list_audio_input_devices, pause_recording,
+        resume_recording, start_recording, stop_recording,
     },
     settings::{get_settings, save_settings},
     transcription::{
-        close_overlay_window, get_transcript_segments, open_overlay_window,
-        show_overlay_window, start_transcription, stop_transcription,
+        close_overlay_window, get_transcript_segments, open_overlay_window, show_overlay_window,
+        start_transcription, stop_transcription,
     },
 };
 use transcription::TranscriptionHandle;
@@ -193,16 +193,14 @@ fn spawn_and_read_port(mut cmd: Command, label: &str) -> (Option<u16>, Option<Ch
     // huggingface_hub's tqdm warnings during model download), it gets a
     // BrokenPipeError and dies. The drain thread keeps the pipe open and
     // forwards lines to our stderr so they're still visible during dev.
-    std::thread::spawn(move || {
-        loop {
-            line.clear();
-            match reader.read_line(&mut line) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    let trimmed = line.trim_end();
-                    if !trimmed.is_empty() {
-                        eprintln!("[sidecar] {trimmed}");
-                    }
+    std::thread::spawn(move || loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let trimmed = line.trim_end();
+                if !trimmed.is_empty() {
+                    eprintln!("[sidecar] {trimmed}");
                 }
             }
         }
@@ -256,7 +254,11 @@ fn main() {
     });
 
     tauri::Builder::default()
-        .manage(SidecarState { host: sidecar_host, port: Mutex::new(port), _process: Mutex::new(process) })
+        .manage(SidecarState {
+            host: sidecar_host,
+            port: Mutex::new(port),
+            _process: Mutex::new(process),
+        })
         .manage(RecordingHandle::new())
         .manage(TranscriptionHandle::new())
         .manage(Arc::new(asr::WhisperBackend::new()))
@@ -266,6 +268,7 @@ fn main() {
             get_sidecar_port,
             check_sidecar_health,
             // recording
+            list_audio_input_devices,
             start_recording,
             stop_recording,
             pause_recording,

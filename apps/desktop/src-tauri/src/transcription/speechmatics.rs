@@ -9,13 +9,12 @@ use tokio_tungstenite::tungstenite::{
     Message,
 };
 
-use crate::{audio::AudioRingBuffer, db::DbHandle};
 use super::TranscriptSegmentEvent;
+use crate::{audio::AudioRingBuffer, db::DbHandle};
 
 const ENDPOINT: &str = "wss://eu2.rt.speechmatics.com/v2";
-// Send audio every 200 ms — small enough for low latency, large enough to
-// amortise the WebSocket framing overhead.
-const FRAME_MS: u64 = 200;
+// Send audio every 100 ms — good balance of latency vs WebSocket overhead.
+const FRAME_MS: u64 = 100;
 
 pub struct SpeechmaticsStreamer {
     api_key: String,
@@ -29,6 +28,7 @@ impl SpeechmaticsStreamer {
     /// Blocks the calling thread until the stream ends (EndOfTranscript) or
     /// an unrecoverable error occurs.  Errors are emitted as Tauri events so
     /// the UI can surface them.
+    #[allow(clippy::too_many_arguments)]
     pub fn run(
         self,
         app: tauri::AppHandle,
@@ -61,6 +61,7 @@ impl SpeechmaticsStreamer {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stream_loop(
     api_key: String,
     app: tauri::AppHandle,
@@ -112,7 +113,7 @@ async fn stream_loop(
                     "language": primary,
                     "operating_point": "enhanced",
                     "enable_partials": false,
-                    "max_delay": 2.0,
+                    "max_delay": 1.0,
                     "max_delay_mode": "flexible"
                 }
             })

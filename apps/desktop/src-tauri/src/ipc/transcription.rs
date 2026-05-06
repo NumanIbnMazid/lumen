@@ -10,6 +10,7 @@ use crate::{
     transcription::TranscriptionHandle,
 };
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub fn start_transcription(
     app: tauri::AppHandle,
@@ -31,7 +32,9 @@ pub fn start_transcription(
             let key = settings
                 .speechmatics_api_key
                 .filter(|k| !k.is_empty())
-                .ok_or("Speechmatics API key not configured. Add it in Settings → Transcription Backend.")?;
+                .ok_or(
+                "Speechmatics API key not configured. Add it in Settings → Transcription Backend.",
+            )?;
             transcription
                 .start_speechmatics(app, meeting_id, ring, native_rate, language, key, db_arc)
                 .map_err(|e| e.to_string())
@@ -48,7 +51,16 @@ pub fn start_transcription(
                 _ => Arc::clone(&*asr) as Arc<dyn TranscriptionBackend>,
             };
             transcription
-                .start(app, meeting_id, ring, native_rate, language, model, chunk_backend, db_arc)
+                .start(
+                    app,
+                    meeting_id,
+                    ring,
+                    native_rate,
+                    language,
+                    model,
+                    chunk_backend,
+                    db_arc,
+                )
                 .map_err(|e| e.to_string())
         }
     }
@@ -64,7 +76,8 @@ pub fn get_transcript_segments(
     meeting_id: String,
     db: State<'_, Arc<DbHandle>>,
 ) -> Result<Vec<TranscriptSegmentRow>, String> {
-    db.get_transcript_segments(&meeting_id).map_err(|e| e.to_string())
+    db.get_transcript_segments(&meeting_id)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

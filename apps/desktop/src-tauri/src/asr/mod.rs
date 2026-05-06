@@ -9,8 +9,8 @@
 //!
 //! ## Thread safety
 //! Both backends are `Send + Sync`. `WhisperContext` is read-only after load;
-//! `WhisperState` is created fresh per call. `VoxtralBackend` is stateless beyond
-//! the API key string.
+//! `WhisperState` is created fresh per call. `VoxtralBackend` reuses a single
+//! `reqwest::blocking::Client` (connection-pool keeps TLS sessions alive).
 
 use std::{
     collections::HashMap,
@@ -60,7 +60,9 @@ pub struct WhisperBackend {
 
 impl WhisperBackend {
     pub fn new() -> Self {
-        Self { cache: Mutex::new(HashMap::new()) }
+        Self {
+            cache: Mutex::new(HashMap::new()),
+        }
     }
 
     fn get_or_load(&self, name: &str) -> Result<Arc<WhisperContext>, String> {
@@ -101,6 +103,9 @@ impl TranscriptionBackend for WhisperBackend {
         language: Option<&str>,
         model_name: &str,
     ) -> Result<Vec<Segment>, String> {
+        if is_silent(samples) {
+            return Ok(vec![]);
+        }
         let ctx = self.get_or_load(model_name)?;
         let mut state = ctx.create_state().map_err(|e| e.to_string())?;
 
@@ -119,14 +124,20 @@ impl TranscriptionBackend for WhisperBackend {
         state.full(params, &pcm).map_err(|e| e.to_string())?;
 
         let lang_id = state.full_lang_id_from_state();
-        let detected = whisper_rs::get_lang_str(lang_id).unwrap_or("en").to_string();
+        let detected = whisper_rs::get_lang_str(lang_id)
+            .unwrap_or("en")
+            .to_string();
 
         let n = state.full_n_segments();
         let mut out = Vec::with_capacity(n as usize);
         for i in 0..n {
-            let Some(seg) = state.get_segment(i) else { continue };
+            let Some(seg) = state.get_segment(i) else {
+                continue;
+            };
             let text = seg.to_string().trim().to_string();
-            if text.is_empty() { continue; }
+            if text.is_empty() {
+                continue;
+            }
             out.push(Segment {
                 text,
                 // whisper.cpp timestamps are in centiseconds.
@@ -145,11 +156,19 @@ impl TranscriptionBackend for WhisperBackend {
 
 pub struct VoxtralBackend {
     api_key: String,
+    client: Arc<reqwest::blocking::Client>,
 }
 
 impl VoxtralBackend {
     pub fn new(api_key: String) -> Self {
-        Self { api_key }
+        let client = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .unwrap_or_default();
+        Self {
+            api_key,
+            client: Arc::new(client),
+        }
     }
 }
 
@@ -161,6 +180,10 @@ impl TranscriptionBackend for VoxtralBackend {
         language: Option<&str>,
         _model_name: &str,
     ) -> Result<Vec<Segment>, String> {
+        if is_silent(samples) {
+            return Ok(vec![]);
+        }
+
         let chunk_dur_s = samples.len() as f64 / native_rate as f64;
 
         let pcm = resample_to_16k(samples, native_rate);
@@ -181,8 +204,8 @@ impl TranscriptionBackend for VoxtralBackend {
             }
         }
 
-        let client = reqwest::blocking::Client::new();
-        let resp = client
+        let resp = self
+            .client
             .post("https://api.mistral.ai/v1/audio/transcriptions")
             .header("Authorization", format!("Bearer {}", self.api_key))
             .multipart(form)
@@ -209,15 +232,15 @@ impl TranscriptionBackend for VoxtralBackend {
 
         // Use API segments when non-empty; Voxtral often returns "segments":[]
         // with the full transcript in the top-level "text" field.
-        let api_segs = json["segments"]
-            .as_array()
-            .filter(|s| !s.is_empty());
+        let api_segs = json["segments"].as_array().filter(|s| !s.is_empty());
         if let Some(segs_raw) = api_segs {
             let segs = segs_raw
                 .iter()
                 .filter_map(|seg| {
                     let t = seg["text"].as_str()?.trim().to_string();
-                    if t.is_empty() { return None; }
+                    if t.is_empty() {
+                        return None;
+                    }
                     Some(Segment {
                         text: t,
                         start_s: seg["start"].as_f64().unwrap_or(0.0),
@@ -239,6 +262,22 @@ impl TranscriptionBackend for VoxtralBackend {
 }
 
 // ---------------------------------------------------------------------------
+// Silence detection
+// ---------------------------------------------------------------------------
+
+/// Returns true when the chunk is below the ambient-noise floor.
+/// Threshold is 1.5 % of full scale (RMS < ~492 out of 32 768).
+/// Silent chunks skip both local inference and cloud API calls.
+fn is_silent(samples: &[i16]) -> bool {
+    if samples.is_empty() {
+        return true;
+    }
+    let sum_sq: f64 = samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
+    let rms = (sum_sq / samples.len() as f64).sqrt();
+    rms < 32_768.0 * 0.015
+}
+
+// ---------------------------------------------------------------------------
 // WAV helper (Voxtral upload)
 // ---------------------------------------------------------------------------
 
@@ -255,12 +294,12 @@ fn pcm_f32_to_wav(samples: &[f32]) -> Vec<u8> {
     wav.extend_from_slice(b"WAVE");
     wav.extend_from_slice(b"fmt ");
     wav.extend_from_slice(&16u32.to_le_bytes());
-    wav.extend_from_slice(&1u16.to_le_bytes());          // PCM
-    wav.extend_from_slice(&1u16.to_le_bytes());          // mono
-    wav.extend_from_slice(&16_000u32.to_le_bytes());     // sample rate
-    wav.extend_from_slice(&32_000u32.to_le_bytes());     // byte rate
-    wav.extend_from_slice(&2u16.to_le_bytes());          // block align
-    wav.extend_from_slice(&16u16.to_le_bytes());         // bits per sample
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&16_000u32.to_le_bytes()); // sample rate
+    wav.extend_from_slice(&32_000u32.to_le_bytes()); // byte rate
+    wav.extend_from_slice(&2u16.to_le_bytes()); // block align
+    wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
     wav.extend_from_slice(b"data");
     wav.extend_from_slice(&data_bytes.to_le_bytes());
     for s in pcm_i16 {
@@ -278,10 +317,10 @@ fn pcm_f32_to_wav(samples: &[f32]) -> Vec<u8> {
 /// tiny/base/small use q5_1; medium/large-v3 use q5_0.
 pub fn ggml_filename(name: &str) -> Option<&'static str> {
     match name {
-        "tiny"     => Some("ggml-tiny-q5_1.bin"),
-        "base"     => Some("ggml-base-q5_1.bin"),
-        "small"    => Some("ggml-small-q5_1.bin"),
-        "medium"   => Some("ggml-medium-q5_0.bin"),
+        "tiny" => Some("ggml-tiny-q5_1.bin"),
+        "base" => Some("ggml-base-q5_1.bin"),
+        "small" => Some("ggml-small-q5_1.bin"),
+        "medium" => Some("ggml-medium-q5_0.bin"),
         "large-v3" => Some("ggml-large-v3-q5_0.bin"),
         _ => None,
     }
@@ -297,7 +336,11 @@ pub fn ggml_model_path(name: &str) -> Option<PathBuf> {
         PathBuf::from(home).join(".lumen").join("models")
     };
     let path = model_dir.join(name).join(filename);
-    if path.is_file() { Some(path) } else { None }
+    if path.is_file() {
+        Some(path)
+    } else {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -348,7 +391,11 @@ pub struct AsrInfo {
 #[tauri::command]
 pub fn get_asr_info(model: String) -> AsrInfo {
     AsrInfo {
-        backend: if cfg!(target_os = "macos") { "metal".to_string() } else { "cpu".to_string() },
+        backend: if cfg!(target_os = "macos") {
+            "metal".to_string()
+        } else {
+            "cpu".to_string()
+        },
         model_ready: ggml_model_path(&model).is_some(),
     }
 }

@@ -41,7 +41,7 @@ fn load_or_create_key() -> Result<[u8; KEY_LEN], CryptoError> {
         }
         let mut key = [0u8; KEY_LEN];
         OsRng.fill_bytes(&mut key);
-        std::fs::write(&key_path, &key)?;
+        std::fs::write(&key_path, key)?;
         // Restrict permissions on Unix.
         #[cfg(unix)]
         {
@@ -68,7 +68,9 @@ pub fn encrypt_file(src: &Path) -> Result<PathBuf, CryptoError> {
     let nonce = Nonce::from_slice(&nonce_bytes);
 
     let plaintext = std::fs::read(src)?;
-    let ciphertext = cipher.encrypt(nonce, plaintext.as_slice()).map_err(|_| CryptoError::Encrypt)?;
+    let ciphertext = cipher
+        .encrypt(nonce, plaintext.as_slice())
+        .map_err(|_| CryptoError::Encrypt)?;
 
     let enc_path = src.with_extension("wav.enc");
     let mut out = Vec::with_capacity(NONCE_LEN + ciphertext.len());
@@ -103,7 +105,9 @@ pub fn decrypt_file(src: &Path, dst: &Path) -> Result<(), CryptoError> {
     let (nonce_bytes, ciphertext) = data.split_at(NONCE_LEN);
     let nonce = Nonce::from_slice(nonce_bytes);
 
-    let plaintext = cipher.decrypt(nonce, ciphertext).map_err(|_| CryptoError::Decrypt)?;
+    let plaintext = cipher
+        .decrypt(nonce, ciphertext)
+        .map_err(|_| CryptoError::Decrypt)?;
     std::fs::write(dst, &plaintext)?;
     Ok(())
 }

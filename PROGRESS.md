@@ -22,6 +22,7 @@
 4. There should have a option to choose the input device to that will be recorder like - microphone.
 5. Capture system audio in addition to mic so meeting participants' voices are transcribed too (Phase 1b — needs ScreenCaptureKit).
 6. ~~Check transcription quality with Voxtral (Mistral AI – 2026)~~ — shipped in brief 0008
+7. Allow application icon to hide from dock or taskbar.
 
 ## Useful Commands
 

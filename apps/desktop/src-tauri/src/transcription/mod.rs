@@ -50,7 +50,10 @@ pub struct TranscriptionHandle {
 
 impl TranscriptionHandle {
     pub fn new() -> Self {
-        Self { stop_tx: Mutex::new(None), join: Mutex::new(None) }
+        Self {
+            stop_tx: Mutex::new(None),
+            join: Mutex::new(None),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -74,10 +77,10 @@ impl TranscriptionHandle {
         *tx_guard = Some(tx);
         drop(tx_guard);
 
-        // 1.5-second chunks — well within the ~0.3 s Metal inference budget.
-        let chunk_samples = (1.5 * native_sample_rate as f32) as usize;
-        // Minimum chunk to transcribe on stop (0.5 s).
-        let min_samples = (0.5 * native_sample_rate as f32) as usize;
+        // 1.0-second chunks — lower latency, still enough context for accuracy.
+        let chunk_samples = (1.0 * native_sample_rate as f32) as usize;
+        // Minimum chunk to transcribe on stop (0.3 s).
+        let min_samples = (0.3 * native_sample_rate as f32) as usize;
         let model_name = model.unwrap_or_else(|| "small".to_string());
 
         let handle = std::thread::spawn(move || {
@@ -91,10 +94,14 @@ impl TranscriptionHandle {
                         let tail = ring.drain_all();
                         if tail.len() >= min_samples {
                             match asr.transcribe(
-                                &tail, native_sample_rate,
-                                language.as_deref(), &model_name,
+                                &tail,
+                                native_sample_rate,
+                                language.as_deref(),
+                                &model_name,
                             ) {
-                                Ok(segs) => save_and_emit(&segs, chunk_offset_s, &meeting_id, &db, &app),
+                                Ok(segs) => {
+                                    save_and_emit(&segs, chunk_offset_s, &meeting_id, &db, &app)
+                                }
                                 Err(e) => {
                                     eprintln!("[lumen] transcription error (tail): {e}");
                                     if !error_emitted {
@@ -110,8 +117,10 @@ impl TranscriptionHandle {
 
                 if let Some(chunk) = ring.try_drain_chunk(chunk_samples) {
                     match asr.transcribe(
-                        &chunk, native_sample_rate,
-                        language.as_deref(), &model_name,
+                        &chunk,
+                        native_sample_rate,
+                        language.as_deref(),
+                        &model_name,
                     ) {
                         Ok(segs) => save_and_emit(&segs, chunk_offset_s, &meeting_id, &db, &app),
                         Err(e) => {
@@ -133,6 +142,7 @@ impl TranscriptionHandle {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn start_speechmatics(
         &self,
         app: tauri::AppHandle,
@@ -193,18 +203,25 @@ fn save_and_emit(
         let end_ms = ((chunk_offset_s + seg.end_s) * 1000.0) as i64;
 
         match db.insert_transcript_segment(
-            meeting_id, start_ms, end_ms, &seg.text,
-            Some(&seg.language), None,
+            meeting_id,
+            start_ms,
+            end_ms,
+            &seg.text,
+            Some(&seg.language),
+            None,
         ) {
             Ok(row) => {
-                if let Err(e) = app.emit("transcript-segment", TranscriptSegmentEvent {
-                    id: row.id,
-                    meeting_id: meeting_id.to_string(),
-                    start_ms,
-                    end_ms,
-                    text: seg.text.clone(),
-                    language: seg.language.clone(),
-                }) {
+                if let Err(e) = app.emit(
+                    "transcript-segment",
+                    TranscriptSegmentEvent {
+                        id: row.id,
+                        meeting_id: meeting_id.to_string(),
+                        start_ms,
+                        end_ms,
+                        text: seg.text.clone(),
+                        language: seg.language.clone(),
+                    },
+                ) {
                     eprintln!("[lumen] transcript-segment emit failed: {e}");
                 }
             }

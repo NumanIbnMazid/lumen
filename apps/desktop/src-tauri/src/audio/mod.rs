@@ -1,11 +1,11 @@
 pub mod buffer;
 pub mod loopback;
 pub mod mic;
+pub mod system;
 
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
-    thread::JoinHandle,
     time::Instant,
 };
 
@@ -36,11 +36,11 @@ struct ActiveRecording {
     meeting_id: String,
     wav_path: PathBuf,
     writer: Arc<Mutex<WavWriter<std::io::BufWriter<std::fs::File>>>>,
-    audio_thread: JoinHandle<()>,
+    streams: Vec<mic::StreamHandle>,
+    system_audio: Option<system::SystemAudioHandle>,
     started_at: Instant,
     paused: bool,
     mic_rms: Arc<Mutex<f32>>,
-    sample_rate: u32,
 }
 
 pub struct RecordingHandle {
@@ -61,23 +61,29 @@ impl RecordingHandle {
         Arc::clone(&self.ring)
     }
 
-    /// Native capture sample rate, available after recording starts.
+    /// Both streams always resample to 16 kHz before pushing, so this is constant.
     pub fn sample_rate(&self) -> u32 {
-        self.inner
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|a| a.sample_rate)
-            .unwrap_or(48_000)
+        16_000
     }
 
-    pub fn start(&self, meeting_id: String, recordings_dir: PathBuf) -> Result<(), AudioError> {
+    /// Start recording.
+    ///
+    /// `mic_device` — microphone to capture (None = system default).
+    /// `capture_system_audio` — when true, also capture whatever the OS is
+    ///   playing (meeting participants, video audio, etc.) using the
+    ///   platform-native loopback API — no extra software required.
+    pub fn start(
+        &self,
+        meeting_id: String,
+        recordings_dir: PathBuf,
+        mic_device: Option<String>,
+        capture_system_audio: bool,
+    ) -> Result<(), AudioError> {
         let mut guard = self.inner.lock().unwrap();
         if guard.is_some() {
             return Err(AudioError::AlreadyRecording);
         }
 
-        // Clear any leftover samples from a previous recording.
         self.ring.clear();
 
         let meeting_dir = recordings_dir.join(&meeting_id);
@@ -90,28 +96,48 @@ impl RecordingHandle {
         let wav_path = meeting_dir.join(format!("{ts}.wav"));
 
         let mic_rms = Arc::new(Mutex::new(0.0_f32));
-        let sample_rate = mic::device_sample_rate().unwrap_or(48_000);
 
+        // Both streams resample to 16 kHz, so WAV spec is constant.
         let spec = WavSpec {
             channels: 1,
-            sample_rate,
+            sample_rate: 16_000,
             bits_per_sample: 16,
             sample_format: SampleFormat::Int,
         };
         let writer = Arc::new(Mutex::new(WavWriter::create(&wav_path, spec)?));
 
-        let audio_thread =
-            mic::start_stream(Arc::clone(&writer), Arc::clone(&mic_rms), Arc::clone(&self.ring));
+        let streams = vec![mic::start_stream(
+            mic_device,
+            Arc::clone(&writer),
+            Arc::clone(&mic_rms),
+            Arc::clone(&self.ring),
+        )];
+
+        // Optional platform-native system audio capture (meeting participants'
+        // voices, etc.). Mixes into the same ring buffer and WAV as the mic.
+        let system_audio = if capture_system_audio {
+            let sa = system::try_start(
+                Arc::clone(&self.ring),
+                Arc::clone(&writer),
+                Arc::clone(&mic_rms),
+            );
+            if sa.is_none() {
+                eprintln!("[lumen] system audio capture unavailable on this platform/config");
+            }
+            sa
+        } else {
+            None
+        };
 
         *guard = Some(ActiveRecording {
             meeting_id,
             wav_path,
             writer,
-            audio_thread,
+            streams,
+            system_audio,
             started_at: Instant::now(),
             paused: false,
             mic_rms,
-            sample_rate,
         });
         Ok(())
     }
@@ -120,11 +146,17 @@ impl RecordingHandle {
         let mut guard = self.inner.lock().unwrap();
         let active = guard.take().ok_or(AudioError::NotRecording)?;
 
-        mic::stop_stream();
-        active.audio_thread.join().ok();
+        // Stop system audio first (it doesn't hold the WAV Arc exclusively).
+        drop(active.system_audio);
+
+        // Signal all mic streams to stop, then wait for them to finish.
+        for stream in active.streams {
+            stream.stop_and_join();
+        }
+        mic::set_paused(false);
 
         let writer = Arc::try_unwrap(active.writer)
-            .map_err(|_| AudioError::Cpal("writer Arc still borrowed after thread join".into()))?
+            .map_err(|_| AudioError::Cpal("writer Arc still held after streams stopped".into()))?
             .into_inner()
             .unwrap();
         writer.finalize()?;
@@ -153,7 +185,10 @@ impl RecordingHandle {
 
     pub fn audio_level(&self) -> f32 {
         let guard = self.inner.lock().unwrap();
-        guard.as_ref().map(|a| *a.mic_rms.lock().unwrap()).unwrap_or(0.0)
+        guard
+            .as_ref()
+            .map(|a| *a.mic_rms.lock().unwrap())
+            .unwrap_or(0.0)
     }
 
     pub fn duration_ms(&self) -> u64 {
