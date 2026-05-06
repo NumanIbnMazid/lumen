@@ -290,7 +290,7 @@ fn download_file(
     // `Response::content_length()` returns the value from the *final* response
     // after redirects (HF redirects everything to a CDN), so it's the right
     // source of truth — not the manual header parse on the redirecting hop.
-    let total = head.content_length().unwrap_or(0);
+    let mut total = head.content_length().unwrap_or(0);
 
     // Resume into the .partial if one exists from a previous interrupted run.
     let partial_existing: u64 = partial.metadata().map(|m| m.len()).unwrap_or(0);
@@ -306,6 +306,14 @@ fn download_file(
     eprintln!("[lumen]   GET ok status={}", resp.status());
     if !resp.status().is_success() {
         return Err(format!("GET {url} returned {}", resp.status()));
+    }
+
+    // HEAD on HuggingFace's 307 redirect often returns the redirect body's
+    // Content-Length (258 bytes), not the actual file size. Use the GET
+    // response as the authoritative source when HEAD gave us nothing useful.
+    if total == 0 {
+        total = resp.content_length().unwrap_or(0);
+        eprintln!("[lumen]   total from GET response: {total}");
     }
 
     // If we requested a Range but the server returned 200 (full body), the
