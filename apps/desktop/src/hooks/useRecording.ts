@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { type UnlistenFn, listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 type RecordingStatus = 'idle' | 'recording' | 'paused' | 'stopping' | 'stopped';
@@ -32,6 +33,7 @@ export function useRecording(): UseRecordingReturn {
   });
 
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const unlistenTranscriptErrorRef = useRef<UnlistenFn | null>(null);
   // Reentrancy guard: stop() involves an audio-thread join + AES file encrypt
   // that can take 1–3s. Without this, repeated clicks while pending would fire
   // additional `stop_recording` invocations that error out with `NotRecording`
@@ -59,6 +61,17 @@ export function useRecording(): UseRecordingReturn {
       }
     }, POLL_INTERVAL_MS);
   }, [stopPolling]);
+
+  useEffect(() => {
+    const unlisten = listen<string>('transcription-error', ({ payload }) => {
+      setState((s) => ({ ...s, error: `Transcription error: ${payload}` }));
+    });
+    unlisten.then((fn) => { unlistenTranscriptErrorRef.current = fn; });
+    return () => {
+      unlistenTranscriptErrorRef.current?.();
+      unlistenTranscriptErrorRef.current = null;
+    };
+  }, []);
 
   useEffect(() => () => stopPolling(), [stopPolling]);
 
