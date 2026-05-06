@@ -17,13 +17,10 @@ RUN uv pip install --system --no-cache .
 
 COPY lumen_ai ./lumen_ai
 
-# Pre-download the whisper model into the image so the container starts
-# instantly on first run (no 145 MB download per fresh container). Override
-# the model name with --build-arg LUMEN_WHISPER_MODEL=tiny|base|small|medium.
-ARG LUMEN_WHISPER_MODEL=small
-ENV LUMEN_WHISPER_MODEL=${LUMEN_WHISPER_MODEL}
+# Whisper model pre-download removed in brief 0007 — live ASR now runs
+# in-process via whisper-rs on the Rust side. The sidecar only owns
+# diarize + summarize; model storage is managed by the Rust downloader.
 ENV LUMEN_MODEL_DIR=/opt/lumen/models
-RUN python -c "from faster_whisper import WhisperModel; WhisperModel('${LUMEN_WHISPER_MODEL}', download_root='/opt/lumen/models')"
 
 ENV SIDECAR_HOST=0.0.0.0
 ENV SIDECAR_PORT=8765

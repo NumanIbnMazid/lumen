@@ -1,14 +1,12 @@
-# PyInstaller spec for the Lumen sidecar (brief 0006).
+# PyInstaller spec for the Lumen sidecar (brief 0006, updated brief 0007).
 #
-# Produces `dist/lumen-sidecar/lumen-sidecar` (one-dir, not one-file: --onefile
-# unpacks to /tmp on every launch — adds ~3s startup and breaks model caching).
+# Sidecar now owns diarize + summarize only. Live ASR runs in-process via
+# whisper-rs on the Rust side — faster_whisper / ctranslate2 removed.
+#
+# Produces `dist/lumen-sidecar/lumen-sidecar` (one-dir, not one-file).
 #
 # Build:
 #   pyinstaller --noconfirm lumen-sidecar.spec
-#
-# The collected packages each hide modules from PyInstaller's static analyzer
-# (CTranslate2 native libs, torch C++ extensions, lazy-loaded transformers
-# tokenizers), so we use `collect_all` rather than enumerating hidden imports.
 
 # ruff: noqa: F821, E501
 
@@ -21,12 +19,12 @@ def _collect(pkg: str):
 
 
 _pkgs = [
-    "faster_whisper",      # ASR model + CTranslate2 runtime
+    # faster_whisper / ctranslate2 removed — brief 0007
     "pyannote",            # diarization configs + pipeline yaml
     "pyannote.audio",      # speaker embedding model wrappers
     "torch",               # CPU torch + Metal backend on Apple Silicon
     "torchaudio",          # mel-spectrogram ops used by pyannote
-    "scipy",               # resample_poly in api/transcribe.py
+    "scipy",               # pyannote/speechbrain signal processing
     "transformers",        # pyannote loads HF tokenizers/configs
     "huggingface_hub",     # model download path used internally
     "numpy",               # core array ops
