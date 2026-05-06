@@ -22,35 +22,47 @@ router = APIRouter()
 # Lock ensures concurrent requests don't all race to load the same model.
 # ---------------------------------------------------------------------------
 
-_model = None
-_model_lock = threading.Lock()
-_MODEL_NAME = os.environ.get("LUMEN_WHISPER_MODEL", "base")
+# Per-name model cache: keyed by short Whisper name (e.g. "small", "large-v3").
+# Switching models at runtime is cheap apart from the one-time load — RAM cost
+# is the size of each loaded model, so users that hop between sizes will pay
+# for it. Acceptable trade-off vs. the alternative (restart-per-switch).
+_models: dict[str, object] = {}
+_models_lock = threading.Lock()
+_DEFAULT_MODEL_NAME = os.environ.get("LUMEN_WHISPER_MODEL", "small")
 _MODEL_DIR = os.environ.get(
     "LUMEN_MODEL_DIR",
     os.path.join(os.path.expanduser("~"), ".lumen", "models"),
 )
 
 
-def _get_model() -> object:
-    global _model
-    if _model is None:
-        with _model_lock:
-            if _model is None:
-                from faster_whisper import WhisperModel  # type: ignore[import-untyped]
+def _resolve_model_path(name: str) -> str:
+    """If the model is pre-downloaded by the Rust host into LUMEN_MODEL_DIR/<name>/,
+    return that path so faster-whisper loads from disk. Otherwise return the
+    short name and let huggingface_hub fetch it on demand (legacy path)."""
+    local_dir = os.path.join(_MODEL_DIR, name)
+    if os.path.isfile(os.path.join(local_dir, "model.bin")):
+        return local_dir
+    return name
 
-                logger.warning(
-                    "[lumen] loading faster-whisper model '%s' from %s …",
-                    _MODEL_NAME,
-                    _MODEL_DIR,
-                )
-                _model = WhisperModel(
-                    _MODEL_NAME,
-                    device="auto",
-                    compute_type="auto",
-                    download_root=_MODEL_DIR,
-                )
-                logger.warning("[lumen] model ready.")
-    return _model
+
+def _get_model(name: str) -> object:
+    if name in _models:
+        return _models[name]
+    with _models_lock:
+        if name in _models:
+            return _models[name]
+        from faster_whisper import WhisperModel  # type: ignore[import-untyped]
+
+        target = _resolve_model_path(name)
+        logger.warning("[lumen] loading faster-whisper model '%s' (path=%s) …", name, target)
+        _models[name] = WhisperModel(
+            target,
+            device="auto",
+            compute_type="auto",
+            download_root=_MODEL_DIR,
+        )
+        logger.warning("[lumen] model '%s' ready.", name)
+        return _models[name]
 
 
 # ---------------------------------------------------------------------------
@@ -62,6 +74,7 @@ class TranscribeRequest(BaseModel):
     audio_b64: str  # base64-encoded little-endian i16 mono PCM
     sample_rate: int  # native capture rate (e.g. 48000)
     language: Optional[str] = None  # None → auto-detect
+    model: Optional[str] = None  # short name; None → LUMEN_WHISPER_MODEL env default
 
 
 class SegmentOut(BaseModel):
@@ -101,13 +114,17 @@ def transcribe(req: TranscribeRequest) -> TranscribeResponse:
     rms = float(np.sqrt(np.mean(samples**2))) if samples.size > 0 else 0.0
     duration_s = samples.size / TARGET_RATE
 
-    model = _get_model()
+    model = _get_model(req.model or _DEFAULT_MODEL_NAME)
     segments_iter, info = model.transcribe(
         samples,
         language=req.language,
         beam_size=5,
         vad_filter=True,
         vad_parameters={"min_silence_duration_ms": 500, "threshold": 0.3},
+        # Each /transcribe call is an independent ~1.5 s chunk — feeding the
+        # previous chunk's text as a prompt makes Whisper snowball any earlier
+        # mistake into following chunks. Off for live mode.
+        condition_on_previous_text=False,
     )
 
     result: list[SegmentOut] = []

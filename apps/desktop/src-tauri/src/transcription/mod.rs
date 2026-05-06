@@ -35,6 +35,8 @@ struct TranscribeRequest<'a> {
     audio_b64: &'a str,
     sample_rate: u32,
     language: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'a str>,
 }
 
 #[derive(serde::Deserialize)]
@@ -78,6 +80,7 @@ impl TranscriptionHandle {
         Self { stop_tx: Mutex::new(None), join: Mutex::new(None) }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         &self,
         app: tauri::AppHandle,
@@ -86,6 +89,7 @@ impl TranscriptionHandle {
         ring: Arc<AudioRingBuffer>,
         native_sample_rate: u32,
         language: Option<String>,
+        model: Option<String>,
         db: Arc<DbHandle>,
     ) -> Result<(), TranscriptionError> {
         let mut tx_guard = self.stop_tx.lock().unwrap();
@@ -97,8 +101,10 @@ impl TranscriptionHandle {
         *tx_guard = Some(tx);
         drop(tx_guard);
 
-        // 3-second chunks at native rate.
-        let chunk_samples = (3.0 * native_sample_rate as f32) as usize;
+        // 1.5-second chunks for low-latency live captions. Whisper-base can
+        // handle this reliably for clear speech; reduce to 1.0 if you have
+        // a faster machine or need even tighter turnaround.
+        let chunk_samples = (1.5 * native_sample_rate as f32) as usize;
         // Minimum chunk to transcribe on stop (0.5 s).
         let min_samples = (0.5 * native_sample_rate as f32) as usize;
 
@@ -113,7 +119,7 @@ impl TranscriptionHandle {
                         if tail.len() >= min_samples {
                             if let Ok(segs) = transcribe_samples(
                                 &tail, &sidecar_base_url, native_sample_rate,
-                                language.as_deref(),
+                                language.as_deref(), model.as_deref(),
                             ) {
                                 save_and_emit(&segs, chunk_offset_s, &meeting_id, &db, &app);
                             }
@@ -126,7 +132,7 @@ impl TranscriptionHandle {
                 if let Some(chunk) = ring.try_drain_chunk(chunk_samples) {
                     if let Ok(segs) = transcribe_samples(
                         &chunk, &sidecar_base_url, native_sample_rate,
-                        language.as_deref(),
+                        language.as_deref(), model.as_deref(),
                     ) {
                         save_and_emit(&segs, chunk_offset_s, &meeting_id, &db, &app);
                     }
@@ -169,12 +175,13 @@ fn transcribe_samples(
     base_url: &str,
     sample_rate: u32,
     language: Option<&str>,
+    model: Option<&str>,
 ) -> Result<Vec<SegmentOut>, String> {
     let b64 = base64::engine::general_purpose::STANDARD.encode(
         // Encode as little-endian i16 bytes.
         samples.iter().flat_map(|&s| s.to_le_bytes()).collect::<Vec<_>>(),
     );
-    let body = TranscribeRequest { audio_b64: &b64, sample_rate, language };
+    let body = TranscribeRequest { audio_b64: &b64, sample_rate, language, model };
     let resp = reqwest::blocking::Client::new()
         .post(format!("{base_url}/transcribe"))
         .json(&body)

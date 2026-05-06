@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { FirstRunWizard } from './components/FirstRunWizard.js';
 import { LiveTranscript } from './components/LiveTranscript.js';
 import { RecordingControls } from './components/RecordingControls.js';
 import { RecordingPlayer } from './components/RecordingPlayer.js';
@@ -182,10 +183,21 @@ function PipelineStatus({ label }: { label: string }) {
   );
 }
 
+/** First-run gate. Lives in its own component so MainApp's hook order
+ *  isn't disturbed by an early return — Rules of Hooks. */
+function GatedApp() {
+  const { settings, save } = useSettings();
+  if (settings === null) return null;
+  if (!settings.firstRunComplete) {
+    return <FirstRunWizard initialSettings={settings} onComplete={(next) => void save(next)} />;
+  }
+  return <MainApp />;
+}
+
 export default function App() {
   if (isOverlay) {
     const meetingId = params.get('meeting_id');
     return <TranscriptOverlay meetingId={meetingId} />;
   }
-  return <MainApp />;
+  return <GatedApp />;
 }

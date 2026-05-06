@@ -1,5 +1,6 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { useTranscript } from '../hooks/useTranscript.js';
+import { groupIntoSentences, speakerColor, speakerOrder } from '../lib/transcript.js';
 
 interface Props {
   meetingId: string | null;
@@ -15,11 +16,14 @@ export function LiveTranscript({ meetingId }: Props) {
   const { segments } = useTranscript(meetingId);
   const bottomRef = useRef<HTMLDivElement>(null);
 
-  const segCount = segments.length;
-  // biome-ignore lint/correctness/useExhaustiveDependencies: scroll on new segment arrival
+  const sentences = useMemo(() => groupIntoSentences(segments), [segments]);
+  const order = useMemo(() => speakerOrder(sentences), [sentences]);
+
+  const sentenceCount = sentences.length;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: scroll on new sentence
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [segCount]);
+  }, [sentenceCount]);
 
   return (
     <div className="glass flex max-h-72 flex-col overflow-hidden rounded-3xl">
@@ -31,27 +35,35 @@ export function LiveTranscript({ meetingId }: Props) {
           </span>
           Live transcript
         </div>
-        {segCount > 0 && (
+        {sentences.length > 0 && (
           <span className="text-[10px] tabular-nums text-white/30">
-            {segCount} segment{segCount === 1 ? '' : 's'}
+            {sentences.length} {sentences.length === 1 ? 'sentence' : 'sentences'}
           </span>
         )}
       </div>
 
-      <div className="flex-1 space-y-2 overflow-y-auto px-5 py-4">
-        {segments.length === 0 ? (
+      <div className="flex-1 space-y-3 overflow-y-auto px-5 py-4">
+        {sentences.length === 0 ? (
           <p className="text-center text-xs italic text-white/30">
-            Listening… first segment appears after ~3 seconds of speech.
+            Listening… first words appear after ~2 seconds of speech.
           </p>
         ) : (
-          segments.map((seg) => (
-            <div key={seg.id} className="flex gap-3 leading-snug">
-              <span className="shrink-0 pt-0.5 font-mono text-[10px] tabular-nums text-white/30">
-                {formatTime(seg.start_ms)}
-              </span>
-              <span className="text-sm text-white/85">{seg.text}</span>
-            </div>
-          ))
+          sentences.map((s) => {
+            const color = speakerColor(s.speakerId, order);
+            return (
+              <div key={s.id} className="flex gap-3 leading-relaxed">
+                <span className={`shrink-0 pt-1 font-mono text-[10px] tabular-nums ${color.label}`}>
+                  {formatTime(s.startMs)}
+                </span>
+                <p className={`text-sm ${color.text} ${s.isComplete ? '' : 'opacity-80'}`}>
+                  {s.text}
+                  {!s.isComplete && (
+                    <span className="ml-1 inline-block h-3 w-[2px] animate-pulse bg-white/40 align-middle" />
+                  )}
+                </p>
+              </div>
+            );
+          })
         )}
         <div ref={bottomRef} />
       </div>

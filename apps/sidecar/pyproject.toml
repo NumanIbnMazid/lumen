@@ -21,6 +21,11 @@ dev = [
     "pytest-asyncio>=0.24.0",
     "ruff>=0.8.0",
 ]
+# Used only by scripts/build-sidecar.sh to produce the per-platform
+# `lumen-sidecar` binary that ships inside the Tauri installer (brief 0006).
+package = [
+    "pyinstaller>=6.10.0",
+]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

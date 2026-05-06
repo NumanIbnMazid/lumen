@@ -14,6 +14,7 @@ pub fn start_transcription(
     app: tauri::AppHandle,
     meeting_id: String,
     language: Option<String>,
+    model: Option<String>,
     transcription: State<'_, TranscriptionHandle>,
     audio: State<'_, RecordingHandle>,
     sidecar: State<'_, SidecarState>,
@@ -25,7 +26,7 @@ pub fn start_transcription(
     let db_arc = Arc::clone(&db);
 
     transcription
-        .start(app, meeting_id, base_url, ring, native_rate, language, db_arc)
+        .start(app, meeting_id, base_url, ring, native_rate, language, model, db_arc)
         .map_err(|e| e.to_string())
 }
 
@@ -53,7 +54,6 @@ pub fn open_overlay_window(app: tauri::AppHandle, meeting_id: String) -> Result<
     .title("Lumen Captions")
     .inner_size(520.0, 320.0)
     .min_inner_size(320.0, 200.0)
-    .always_on_top(true)
     .resizable(true)
     .decorations(true)
     .build()

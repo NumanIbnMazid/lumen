@@ -20,7 +20,7 @@ COPY lumen_ai ./lumen_ai
 # Pre-download the whisper model into the image so the container starts
 # instantly on first run (no 145 MB download per fresh container). Override
 # the model name with --build-arg LUMEN_WHISPER_MODEL=tiny|base|small|medium.
-ARG LUMEN_WHISPER_MODEL=base
+ARG LUMEN_WHISPER_MODEL=small
 ENV LUMEN_WHISPER_MODEL=${LUMEN_WHISPER_MODEL}
 ENV LUMEN_MODEL_DIR=/opt/lumen/models
 RUN python -c "from faster_whisper import WhisperModel; WhisperModel('${LUMEN_WHISPER_MODEL}', download_root='/opt/lumen/models')"

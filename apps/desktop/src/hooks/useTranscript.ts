@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 
 export interface TranscriptSegment {
   id: string;
@@ -9,6 +9,8 @@ export interface TranscriptSegment {
   end_ms: number;
   text: string;
   language: string;
+  /** Set after diarization (post-recording). Null while live. */
+  speaker_id?: string | null;
 }
 
 interface UseTranscriptReturn {
@@ -18,7 +20,6 @@ interface UseTranscriptReturn {
 
 export function useTranscript(meetingId: string | null): UseTranscriptReturn {
   const [segments, setSegments] = useState<TranscriptSegment[]>([]);
-  const unlistenRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     if (!meetingId) {
@@ -26,23 +27,39 @@ export function useTranscript(meetingId: string | null): UseTranscriptReturn {
       return;
     }
 
-    // Load any already-saved segments (e.g. after a re-render).
+    // Track effect lifecycle. If the cleanup fires before listen() resolves,
+    // we set `cancelled = true` so the resolved unlisten is invoked
+    // immediately instead of being stored — preventing duplicate listeners
+    // under React StrictMode (which runs effects twice in dev).
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    const seenIds = new Set<string>();
+
     invoke<TranscriptSegment[]>('get_transcript_segments', { meetingId })
-      .then((rows) => setSegments(rows))
+      .then((rows) => {
+        if (cancelled) return;
+        for (const r of rows) seenIds.add(r.id);
+        setSegments(rows);
+      })
       .catch(() => {});
 
-    // Stream new segments via Tauri event.
     listen<TranscriptSegment>('transcript-segment', (event) => {
-      if (event.payload.meeting_id === meetingId) {
-        setSegments((prev) => [...prev, event.payload]);
+      if (cancelled || event.payload.meeting_id !== meetingId) return;
+      if (seenIds.has(event.payload.id)) return;
+      seenIds.add(event.payload.id);
+      setSegments((prev) => [...prev, event.payload]);
+    }).then((fn) => {
+      if (cancelled) {
+        fn();
+      } else {
+        unlisten = fn;
       }
-    }).then((unlisten) => {
-      unlistenRef.current = unlisten;
     });
 
     return () => {
-      unlistenRef.current?.();
-      unlistenRef.current = null;
+      cancelled = true;
+      unlisten?.();
+      unlisten = null;
     };
   }, [meetingId]);
 

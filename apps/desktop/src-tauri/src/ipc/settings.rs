@@ -11,6 +11,16 @@ pub struct Settings {
     pub hf_token: Option<String>,
     #[serde(default = "default_ollama_model")]
     pub ollama_model: String,
+    /// ISO 639-1 code (e.g. "en", "bn") or "auto" for Whisper auto-detect.
+    #[serde(default = "default_transcription_language")]
+    pub transcription_language: String,
+    /// Short Whisper model name: "tiny" | "base" | "small" | "medium" | "large-v3".
+    #[serde(default = "default_whisper_model")]
+    pub whisper_model: String,
+    /// False until the user has completed the setup wizard (at minimum,
+    /// downloaded one Whisper model). Gates access to recording.
+    #[serde(default)]
+    pub first_run_complete: bool,
 }
 
 fn default_llm_provider() -> String {
@@ -18,6 +28,12 @@ fn default_llm_provider() -> String {
 }
 fn default_ollama_model() -> String {
     "llama3.2".to_string()
+}
+fn default_transcription_language() -> String {
+    "auto".to_string()
+}
+fn default_whisper_model() -> String {
+    "small".to_string()
 }
 
 impl Default for Settings {
@@ -27,6 +43,9 @@ impl Default for Settings {
             anthropic_api_key: None,
             hf_token: None,
             ollama_model: default_ollama_model(),
+            transcription_language: default_transcription_language(),
+            whisper_model: default_whisper_model(),
+            first_run_complete: false,
         }
     }
 }

@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
+import { type ModelName, WHISPER_MODELS } from '../hooks/useModels.js';
 import type { Settings } from '../hooks/useSettings.js';
+import { WhisperModelPicker } from './WhisperModelPicker.js';
 
 interface Props {
   initial: Settings;
@@ -102,6 +104,38 @@ export function SettingsModal({ initial, saving, onSave, onClose }: Props) {
             </Field>
           )}
 
+          <Field label="Whisper Model" hint="Bigger = better accuracy, slower">
+            <WhisperModelPicker
+              value={form.whisperModel as ModelName}
+              onChange={(name) => set('whisperModel', name)}
+            />
+          </Field>
+
+          <Field label="Transcription Language" hint="Pick a language for best accuracy">
+            <select
+              className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm text-white outline-none focus:glass-input-focus"
+              value={form.transcriptionLanguage}
+              onChange={(e) => set('transcriptionLanguage', e.target.value)}
+            >
+              <option value="auto">Auto-detect</option>
+              <option value="en">English</option>
+              <option value="bn">Bengali (বাংলা)</option>
+              <option value="hi">Hindi (हिन्दी)</option>
+              <option value="es">Spanish</option>
+              <option value="fr">French</option>
+              <option value="de">German</option>
+              <option value="ja">Japanese</option>
+              <option value="zh">Chinese</option>
+              <option value="ar">Arabic</option>
+              <option value="pt">Portuguese</option>
+              <option value="ru">Russian</option>
+            </select>
+            <LanguageQualityNote
+              model={form.whisperModel as ModelName}
+              language={form.transcriptionLanguage}
+            />
+          </Field>
+
           <Field label="HuggingFace Token" hint="Required for speaker diarization">
             <input
               type="password"
@@ -131,6 +165,29 @@ export function SettingsModal({ initial, saving, onSave, onClose }: Props) {
         </form>
       </div>
     </div>
+  );
+}
+
+/** Show a quality warning when the chosen language is unlikely to work well
+ *  on the chosen model — e.g. Bengali on `tiny` produces near-gibberish. */
+function LanguageQualityNote({
+  model,
+  language,
+}: {
+  model: ModelName;
+  language: string;
+}) {
+  if (language === 'auto' || language === 'en') return null;
+  const info = WHISPER_MODELS.find((m) => m.name === model);
+  if (!info) return null;
+  if (info.goodLangs === 'all') return null;
+  if (info.goodLangs.includes(language)) return null;
+  return (
+    <p className="mt-1.5 rounded-lg bg-amber-500/10 px-3 py-1.5 text-[11px] leading-snug text-amber-200/90">
+      ⚠️ <code className="font-mono">{model}</code> is unreliable on this language. Switch to{' '}
+      <code className="font-mono">medium</code> or <code className="font-mono">large-v3</code> for
+      usable quality.
+    </p>
   );
 }
 

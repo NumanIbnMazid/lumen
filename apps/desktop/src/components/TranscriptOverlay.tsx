@@ -1,5 +1,6 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { useTranscript } from '../hooks/useTranscript.js';
+import { groupIntoSentences, speakerColor, speakerOrder } from '../lib/transcript.js';
 
 interface Props {
   meetingId: string | null;
@@ -15,11 +16,14 @@ export function TranscriptOverlay({ meetingId }: Props) {
   const { segments } = useTranscript(meetingId);
   const bottomRef = useRef<HTMLDivElement>(null);
 
-  const segCount = segments.length;
-  // biome-ignore lint/correctness/useExhaustiveDependencies: scroll on new segment arrival
+  const sentences = useMemo(() => groupIntoSentences(segments), [segments]);
+  const order = useMemo(() => speakerOrder(sentences), [sentences]);
+
+  const sentenceCount = sentences.length;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: scroll on new sentence
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [segCount]);
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  }, [sentenceCount]);
 
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-black/70 text-sm text-white backdrop-blur-2xl">
@@ -33,18 +37,28 @@ export function TranscriptOverlay({ meetingId }: Props) {
         </div>
       </div>
 
-      <div className="flex-1 space-y-1.5 overflow-y-auto px-4 py-3">
-        {segments.length === 0 ? (
+      <div className="flex-1 space-y-2 overflow-y-auto px-4 py-3">
+        {sentences.length === 0 ? (
           <p className="mt-2 text-xs italic text-white/30">Waiting for speech…</p>
         ) : (
-          segments.map((seg) => (
-            <div key={seg.id} className="flex items-start gap-3 leading-snug">
-              <span className="shrink-0 pt-px font-mono text-[10px] tabular-nums text-white/30">
-                {formatTime(seg.start_ms)}
-              </span>
-              <span className="text-white/90">{seg.text}</span>
-            </div>
-          ))
+          sentences.map((s) => {
+            const color = speakerColor(s.speakerId, order);
+            return (
+              <div key={s.id} className="flex items-start gap-3 leading-snug">
+                <span
+                  className={`shrink-0 pt-0.5 font-mono text-[10px] tabular-nums ${color.label}`}
+                >
+                  {formatTime(s.startMs)}
+                </span>
+                <p className={`${color.text} ${s.isComplete ? '' : 'opacity-80'}`}>
+                  {s.text}
+                  {!s.isComplete && (
+                    <span className="ml-1 inline-block h-3 w-[2px] animate-pulse bg-white/40 align-middle" />
+                  )}
+                </p>
+              </div>
+            );
+          })
         )}
         <div ref={bottomRef} />
       </div>
