@@ -371,6 +371,222 @@ from the existing indigo→fuchsia palette.
 
 ---
 
+## 7. Theming
+
+A name-led theme system lives alongside the vocabulary in §2. Each theme is
+a *named lighting condition* that the app could be experiencing — fitting
+Lumen's "light" identity. Themes are selectable in Settings, persisted per
+user, and follow the OS by default.
+
+### 7.1 Theme catalog
+
+| Key         | Display name | Family       | Mood / when to use                                                          |
+| ----------- | ------------ | ------------ | --------------------------------------------------------------------------- |
+| `system`    | **Auto**     | meta         | Follows the OS preference. Resolves to `midnight` or `daybreak` at runtime. |
+| `midnight`  | **Midnight** | dark         | The current default. Deep near-black with indigo→fuchsia accents.           |
+| `eclipse`   | **Eclipse**  | dark / a11y  | Pure black, AAA contrast, minimal saturation. For accessibility & OLED.     |
+| `aurora`    | **Aurora**   | dark / vivid | Deep violet/teal washes, more saturated gradients — cinematic, late-night.  |
+| `daybreak`  | **Daybreak** | light        | Soft warm whites with the same indigo→fuchsia accent kept faithful.         |
+| `solar`     | **Solar**    | light / warm | Cream and sand with amber/coral accents. Reads as "morning desk".           |
+| `glacier`   | **Glacier**  | light / cool | Pale ice-blue and white with cool teal accents. Calm, low fatigue.          |
+
+Naming rationale: every theme name is a *state of light* — same metaphor
+family as Lumen, Spark, Pulse. They feel like one product.
+
+> **DECIDE:** Keep this set of seven, drop down to the essential four
+> (Auto, Midnight, Daybreak, Eclipse), or extend it. Each theme is real
+> code (CSS + tokens), so each carries a small but real maintenance cost.
+> My recommendation: ship with **Auto, Midnight, Daybreak, Eclipse** at
+> launch (4 themes) and add **Aurora, Solar, Glacier** in a follow-up.
+
+### 7.2 Token contract
+
+A theme is a complete set of CSS custom properties on `:root[data-theme="…"]`.
+**No component reads a colour directly** — everything routes through the
+token. The existing `glass`, `glass-strong`, `glass-input` utilities in
+`apps/desktop/src/index.css` are rewritten to consume tokens instead of
+hardcoded `rgb(255 255 255 / 0.04)` values.
+
+```css
+:root[data-theme="midnight"] {
+  /* Backdrop */
+  --lumen-bg-deep:        #07070b;
+  --lumen-bg-aura-1:      rgba(99, 102, 241, 0.18);   /* indigo */
+  --lumen-bg-aura-2:      rgba(168, 85, 247, 0.12);   /* fuchsia */
+  --lumen-bg-aura-3:      rgba(56, 189, 248, 0.10);   /* cyan */
+  --lumen-noise-opacity:  0.4;
+
+  /* Glass surfaces */
+  --lumen-glass-fill:        rgb(255 255 255 / 0.04);
+  --lumen-glass-fill-strong: rgb(255 255 255 / 0.06);
+  --lumen-glass-border:      rgb(255 255 255 / 0.08);
+  --lumen-glass-border-strong: rgb(255 255 255 / 0.10);
+  --lumen-glass-blur:        24px;
+  --lumen-glass-blur-strong: 40px;
+  --lumen-glass-saturate:    140%;
+  --lumen-glass-shadow:      0 8px 32px -8px rgb(0 0 0 / 0.5);
+  --lumen-glass-shadow-strong: 0 16px 48px -12px rgb(0 0 0 / 0.6);
+
+  /* Text */
+  --lumen-text-primary:    rgb(255 255 255 / 0.92);
+  --lumen-text-secondary:  rgb(255 255 255 / 0.60);
+  --lumen-text-tertiary:   rgb(255 255 255 / 0.40);
+  --lumen-text-muted:      rgb(255 255 255 / 0.30);
+
+  /* Accent gradient — Spark / active route / record button */
+  --lumen-accent-from:     #818cf8;   /* indigo-400 */
+  --lumen-accent-via:      #a855f7;   /* violet-500 */
+  --lumen-accent-to:       #d946ef;   /* fuchsia-500 */
+  --lumen-accent-glow:     rgba(99, 102, 241, 0.4);
+
+  /* Status */
+  --lumen-rec:    #fb7185;   /* rose-400 — recording dot */
+  --lumen-success: #34d399;  /* emerald-400 */
+  --lumen-warning: #fbbf24;  /* amber-400 */
+  --lumen-error:   #fb7185;
+}
+
+:root[data-theme="daybreak"] {
+  --lumen-bg-deep:        #f7f5f0;
+  --lumen-bg-aura-1:      rgba(99, 102, 241, 0.14);
+  --lumen-bg-aura-2:      rgba(217, 70, 239, 0.10);
+  --lumen-bg-aura-3:      rgba(56, 189, 248, 0.08);
+  --lumen-noise-opacity:  0.20;
+
+  --lumen-glass-fill:        rgb(255 255 255 / 0.55);
+  --lumen-glass-fill-strong: rgb(255 255 255 / 0.72);
+  --lumen-glass-border:      rgb(0 0 0 / 0.06);
+  --lumen-glass-border-strong: rgb(0 0 0 / 0.08);
+  --lumen-glass-blur:        24px;
+  --lumen-glass-blur-strong: 40px;
+  --lumen-glass-saturate:    160%;
+  --lumen-glass-shadow:      0 8px 32px -8px rgb(15 23 42 / 0.10);
+  --lumen-glass-shadow-strong: 0 16px 48px -12px rgb(15 23 42 / 0.14);
+
+  --lumen-text-primary:    rgb(15 23 42 / 0.92);
+  --lumen-text-secondary:  rgb(15 23 42 / 0.60);
+  --lumen-text-tertiary:   rgb(15 23 42 / 0.42);
+  --lumen-text-muted:      rgb(15 23 42 / 0.30);
+
+  --lumen-accent-from:     #6366f1;   /* indigo-500 */
+  --lumen-accent-via:      #8b5cf6;
+  --lumen-accent-to:       #c026d3;
+  --lumen-accent-glow:     rgba(99, 102, 241, 0.30);
+
+  --lumen-rec:    #e11d48;
+  --lumen-success: #059669;
+  --lumen-warning: #d97706;
+  --lumen-error:   #e11d48;
+}
+
+/* …Eclipse, Aurora, Solar, Glacier follow the same shape… */
+```
+
+The full token list is the *contract*. Adding a new theme means filling in
+every token; adding a new token means updating every theme. CI lint
+enforces both (see §10 Phase A.5).
+
+### 7.3 Glassmorphism across themes
+
+Glass behaves differently against light vs dark backdrops. The translation
+rules:
+
+| Aspect            | Dark themes                                    | Light themes                                    |
+| ----------------- | ---------------------------------------------- | ----------------------------------------------- |
+| Glass fill        | translucent **white** over dark (`rgba(255,255,255,0.04…0.06)`) | translucent **white** over light (`rgba(255,255,255,0.55…0.72)`) — tinted toward background |
+| Glass border      | translucent **white**                          | translucent **black**                           |
+| Inset highlight   | white 6 % top edge                             | white 80 % top edge — gives the "frosted" look that light glass needs |
+| Outer shadow      | dark (alpha 0.5 over near-black)               | dark (alpha 0.10 over white)                    |
+| Backdrop blur     | 24 / 40 px (unchanged across themes)           | 24 / 40 px (unchanged)                          |
+| Saturation        | 140 % (dark) / 160 % (light)                   | bumps to compensate for the lighter veil        |
+
+The visual identity (frosted glass over a luminous gradient) is preserved
+in every theme. Only the colour values change — never the geometry, blur,
+or layout.
+
+### 7.4 Persistence and OS sync
+
+- New setting: `theme: 'system' | 'midnight' | 'eclipse' | 'aurora' | 'daybreak' | 'solar' | 'glacier'`.
+- Default: `'system'`.
+- Storage: `~/.lumen/config.json`, same path as every other setting.
+- The `ThemeProvider` reads the setting on mount, then resolves `'system'`
+  via `window.matchMedia('(prefers-color-scheme: dark)')`. It listens for
+  changes on that media query so the app re-themes when the OS does — no
+  restart, no relaunch.
+- The resolved theme is written to `<html data-theme="midnight">`. CSS
+  selectors do the rest.
+
+### 7.5 Per-window theming
+
+Both the **Main** window and the **Pulse** window must respect the
+selected theme. Because they're separate WebviewWindows, each runs its own
+React tree. The `ThemeProvider` hook lives in shared code; each window
+reads the same config file via `get_settings`, and Pulse subscribes to a
+new `settings-changed` event so changing theme in Settings re-paints Pulse
+within ~50 ms without a reload.
+
+### 7.6 Theme picker UI
+
+A new `Appearance` section appears at the top of `Settings`:
+
+```
+Appearance
+┌──────────────────────────────────────────────────────┐
+│ Theme                                                │
+│ ┌─────┐ ┌─────┐ ┌─────┐ ┌─────┐ ┌─────┐ ┌─────┐ ┌─────┐│
+│ │Auto │ │Midn.│ │Ecl. │ │Aur. │ │Day. │ │Solar│ │Glac.││
+│ └─────┘ └─────┘ └─────┘ └─────┘ └─────┘ └─────┘ └─────┘│
+│   ●     ○     ○     ○     ○     ○     ○            │
+│ Each tile shows a 1-second mini preview of that      │
+│ theme's backdrop + a glass card.                     │
+└──────────────────────────────────────────────────────┘
+```
+
+Tiles are ~96 × 64 px. Selected tile gets the indigo→fuchsia accent ring.
+Hovering a tile previews the theme on the *Settings page only* (not the
+sidebar) for 600 ms, snapping back unless clicked. This lets the user
+audition without committing.
+
+### 7.7 Accessibility & motion
+
+- **Eclipse** is the AAA-contrast option. Every text/background pairing
+  in Eclipse must meet WCAG 2.2 AAA (7:1 for body, 4.5:1 for large text).
+- **`prefers-reduced-motion`** disables the 200 ms cross-fade when
+  switching themes. The DOM still re-paints; only the transition is gone.
+- **`prefers-contrast: more`** auto-resolves `'system'` to `'eclipse'`
+  when the OS is dark, and to a future "Paper" high-contrast light theme
+  when the OS is light. (Paper is out of scope for the initial set —
+  flagged in §13.)
+- **Keyboard:** the theme picker is a `radiogroup`; arrow keys move,
+  Space/Enter selects.
+
+### 7.8 Implementation surface
+
+- New hook: `useTheme()` returning `{ theme, setTheme, resolvedTheme }`.
+- New component: `<ThemeProvider />` wraps both `<Main />` and `<Pulse />`
+  windows; sets `data-theme` on the document root, listens to system
+  pref, listens to `settings-changed`.
+- New component: `<ThemePicker />` — the tile grid in Settings.
+- New CSS file: `src/themes.css` — one `:root[data-theme="…"]` block per
+  theme, imported once at app entry. The existing `index.css` keeps the
+  utility classes but their values come from tokens.
+- New event: `settings-changed` (Tauri) — emitted from Rust whenever
+  `save_settings` succeeds; payload is the full new `Settings` object.
+- No new Tauri commands — theme persistence rides on the existing
+  `save_settings` flow.
+
+### 7.9 Recording-aware accent (optional, recommended)
+
+The recording dot, the Pulse window's wave, and the active "Recording"
+indicator in the sidebar use `--lumen-rec`. In every theme this is a
+warm red/rose. While *recording*, an additional CSS class
+`data-recording="true"` is set on the document root. Themes can override
+specific token values when this class is present — e.g. Aurora can shift
+its accent gradient slightly red-ward during recording for ambient
+feedback. Optional polish, not a blocker.
+
+---
+
 ## 8. Backend surface changes
 
 ### 8.1 Database
@@ -543,6 +759,28 @@ Six phases. Each phase produces a runnable app — do not merge half a phase.
 clicking Home / Sessions / Settings navigates correctly, Settings page
 saves and loads exactly like today.
 
+### Phase A.5 — Theming (½–1 day, lands before or with Phase B)
+
+1. Tokenise `index.css`: replace the hardcoded values inside `glass`,
+   `glass-strong`, `glass-input`, `app-bg` with `var(--lumen-…)` references.
+2. Create `src/themes.css` with the four launch themes — `midnight`,
+   `eclipse`, `daybreak`, plus the `system` resolution helper (Aurora,
+   Solar, Glacier deferred per the DECIDE note in §7.1).
+3. Implement `<ThemeProvider />` and `useTheme()` — resolves `'system'`
+   via `matchMedia`, listens for OS changes, sets `data-theme` on `<html>`.
+4. Add `theme` field to `Settings` (Rust + TS), default `'system'`.
+5. Implement `<ThemePicker />` tile grid; mount as a new "Appearance"
+   section at the top of `pages/Settings.tsx`.
+6. Emit `settings-changed` event from `save_settings` so Pulse re-paints
+   live without a reload.
+7. Add a Vitest token-coverage test that fails if any theme block is
+   missing a token defined in any other theme block.
+
+**Done when:** every theme renders with no missing tokens; switching
+theme in Settings recolours both Main and Pulse windows in < 100 ms;
+`'system'` follows the OS preference; no component references a colour
+literal outside the token system.
+
 ### Phase B — Sessions library (1 day)
 
 1. DB migration `0002_redesign.sql`.
@@ -646,7 +884,18 @@ A redesign is complete when **all** of these hold:
 - [ ] Recap tab renders the placeholder card without errors.
 - [ ] Settings page persists and round-trips identical to today's modal.
 - [ ] Glassmorphism utilities (`glass`, `glass-strong`, `glass-input`)
-      account for ≥ 95 % of new surfaces. No new colour tokens.
+      account for ≥ 95 % of new surfaces. No new colour literals — all
+      colour comes from the theme tokens defined in §7.2.
+- [ ] All four launch themes (`Auto`, `Midnight`, `Eclipse`, `Daybreak`)
+      render every page without any missing-token fallbacks.
+- [ ] Switching theme from the Settings picker recolours **both** the
+      Main and Pulse windows within 100 ms, no reload.
+- [ ] With theme set to `Auto`, toggling the OS appearance (Dark ↔ Light)
+      re-paints the app within one media-query tick.
+- [ ] Eclipse passes WCAG 2.2 **AAA** for body text (≥ 7:1 contrast) on
+      every Lumen surface — verified via an automated axe-core check.
+- [ ] `prefers-reduced-motion: reduce` removes the theme cross-fade.
+- [ ] Theme picker is keyboard-navigable as a `radiogroup`.
 - [ ] No deprecated components remain (`TranscriptOverlay`,
       `RecordingControls`, modal-only `SettingsModal`).
 - [ ] `cargo check`, `cargo clippy`, `pnpm tsc --noEmit`, `pnpm lint` all
@@ -668,6 +917,8 @@ A redesign is complete when **all** of these hold:
 | 8 | Changing mic mid-recording with Speechmatics — does the WS connection survive? | It does (input is mixed downstream of the WS). Confirmed by reading the mixer pipeline.|
 | 9 | Spark while another session is already running                   | Spark button is disabled with a tooltip while a session is active. |
 | 10| Naming push-back from user                                       | Names are versioned in this brief; refactor cost is high after Phase A. **DECIDE early.** |
+| 11| Glass surfaces don't read well on light themes (the white-over-white problem) | Light themes use a *tinted* white fill (~55 % alpha) instead of the dark theme's 4 %, plus a thin black border. Spec is in §7.3. Validate with a real screenshot in Phase A.5 before committing the rest. |
+| 12| Maintaining seven themes is real work — every new component touches every theme | Token-coverage Vitest in Phase A.5 catches missing tokens. **DECIDE** to launch with four (Auto / Midnight / Eclipse / Daybreak) and add the rest opt-in. |
 
 ---
 
@@ -682,6 +933,11 @@ A redesign is complete when **all** of these hold:
 - Bulk export of Sessions to a third-party tool.
 - A right-hand inspector pane on Session detail (a likely future
   improvement, but not part of this redesign).
+- A dedicated **Paper** high-contrast *light* theme. The launch set
+  covers the AAA-contrast case via Eclipse (dark); Paper is its light
+  counterpart and is deferred until we have real users requesting it.
+- Aurora, Solar, Glacier themes ship after the launch set lands and is
+  validated — see the DECIDE note in §7.1.
 
 ---
 
