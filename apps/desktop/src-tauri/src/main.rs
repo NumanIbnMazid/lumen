@@ -25,7 +25,8 @@ use ipc::{
         run_diarization,
     },
     recording::{
-        get_audio_level, get_recording_duration_ms, list_audio_input_devices, pause_recording,
+        check_screen_recording_permission, get_audio_level, get_recording_duration_ms,
+        list_audio_input_devices, pause_recording, request_screen_recording_permission,
         resume_recording, start_recording, stop_recording,
     },
     settings::{get_settings, save_settings},
@@ -275,6 +276,8 @@ fn main() {
             resume_recording,
             get_audio_level,
             get_recording_duration_ms,
+            check_screen_recording_permission,
+            request_screen_recording_permission,
             // transcription
             start_transcription,
             stop_transcription,

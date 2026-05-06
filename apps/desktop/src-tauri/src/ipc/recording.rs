@@ -10,8 +10,17 @@ use crate::{
 };
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StartResponse {
     pub meeting_id: String,
+    /// True if system-audio capture was requested AND successfully started.
+    /// False either because it was disabled in settings or because it failed
+    /// to start (in which case `system_audio_warning` is populated).
+    pub system_audio_active: bool,
+    /// Human-readable reason system-audio failed to start. None when it was
+    /// disabled or started cleanly. The UI surfaces this so users can act
+    /// (e.g. grant macOS Screen Recording permission and restart).
+    pub system_audio_warning: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -47,7 +56,27 @@ pub fn start_recording(
             settings.capture_system_audio,
         )
         .map_err(|e| e.to_string())?;
-    Ok(StartResponse { meeting_id })
+    Ok(StartResponse {
+        meeting_id,
+        system_audio_active: handle.system_audio_active(),
+        system_audio_warning: handle.system_audio_warning(),
+    })
+}
+
+/// True if the OS has granted Screen Recording / System Audio permission to
+/// the running binary (macOS only — other platforms always return true).
+#[tauri::command]
+pub fn check_screen_recording_permission() -> bool {
+    crate::audio::system::screen_recording_permission_granted()
+}
+
+/// Trigger the macOS Screen Recording permission prompt. On other platforms
+/// this is a no-op that always returns true. Returns the post-prompt status:
+/// false means the user has not yet granted (or denied) — newly-granted access
+/// requires an app restart on macOS, so the UI should advise that.
+#[tauri::command]
+pub fn request_screen_recording_permission() -> bool {
+    crate::audio::system::request_screen_recording_permission()
 }
 
 #[tauri::command]

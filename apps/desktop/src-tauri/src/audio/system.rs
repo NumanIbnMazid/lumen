@@ -9,12 +9,13 @@
 //!   Linux        — PulseAudio / PipeWire monitor source (auto-detected from
 //!                  cpal input device list; works out of the box on modern
 //!                  distros)
+//!
+//! All platforms push f32 mono samples (resampled to 16 kHz) to the shared
+//! `Mixer` — see `audio/mixer.rs` for the time-aligned summation logic.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use hound::WavWriter;
-
-use crate::audio::AudioRingBuffer;
+use crate::audio::mixer::{resample_to_mixed, Mixer};
 
 // ---------------------------------------------------------------------------
 // Public handle
@@ -40,20 +41,59 @@ trait StopImpl {}
 
 /// Try to start system audio capture on this platform.
 ///
-/// Returns `None` if the platform is unsupported, permission was denied,
-/// or no suitable output-monitor device was found.
-pub fn try_start(
-    ring: Arc<AudioRingBuffer>,
-    writer: Arc<Mutex<WavWriter<std::io::BufWriter<std::fs::File>>>>,
-    rms_out: Arc<Mutex<f32>>,
-) -> Option<SystemAudioHandle> {
-    imp::try_start(ring, writer, rms_out)
+/// Returns `Err` with a human-readable reason if the platform is unsupported,
+/// permission was denied, or no suitable output-monitor device was found. The
+/// reason is surfaced to the UI so the user can act on it (e.g. grant Screen
+/// Recording permission on macOS) instead of silently falling back to mic-only.
+pub fn try_start(mixer: Arc<Mixer>) -> Result<SystemAudioHandle, String> {
+    imp::try_start(mixer)
 }
 
 /// Whether this platform has a system audio implementation at all.
 #[allow(dead_code)] // wired into a future Settings-UI capability check
 pub fn is_supported() -> bool {
     imp::is_supported()
+}
+
+/// macOS Screen Recording permission status (used by the Settings UI to
+/// proactively guide the user when they enable system-audio capture).
+///
+/// On non-macOS this is a no-op — system audio works without per-app
+/// permission on Windows (WASAPI) and Linux (PulseAudio/PipeWire monitors).
+#[cfg(target_os = "macos")]
+pub fn screen_recording_permission_granted() -> bool {
+    // SAFETY: CGPreflightScreenCaptureAccess is a thread-safe, parameter-less
+    // C function exported by CoreGraphics (auto-linked on macOS).
+    unsafe { CGPreflightScreenCaptureAccess() }
+}
+
+#[cfg(target_os = "macos")]
+pub fn request_screen_recording_permission() -> bool {
+    // CGRequestScreenCaptureAccess opens System Settings → Privacy & Security
+    // → Screen Recording on first call if the app hasn't been listed yet.
+    // Returns true if access is already granted, false otherwise. Note: macOS
+    // requires the user to quit & relaunch the app for newly-granted access
+    // to take effect, so callers should still surface a "restart required"
+    // hint after a false return.
+    unsafe { CGRequestScreenCaptureAccess() }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
+pub fn screen_recording_permission_granted() -> bool {
+    true
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
+pub fn request_screen_recording_permission() -> bool {
+    true
+}
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn CGPreflightScreenCaptureAccess() -> bool;
+    fn CGRequestScreenCaptureAccess() -> bool;
 }
 
 // ---------------------------------------------------------------------------
@@ -74,15 +114,13 @@ mod imp {
     };
 
     // SCK delivers float32 PCM at 48 kHz stereo by default. We mix to mono and
-    // resample on the way through `push_audio`.
+    // resample on the way through `push_to_mixer`.
     const SCK_SAMPLE_RATE: u32 = 48_000;
 
     // ── SCStream output handler ───────────────────────────────────────────────
 
     struct AudioHandler {
-        ring: Arc<AudioRingBuffer>,
-        writer: Arc<Mutex<WavWriter<std::io::BufWriter<std::fs::File>>>>,
-        rms_out: Arc<Mutex<f32>>,
+        mixer: Arc<Mixer>,
     }
 
     impl SCStreamOutputTrait for AudioHandler {
@@ -91,17 +129,10 @@ mod imp {
                 return;
             }
 
-            // The crate exposes a safe wrapper that retains the underlying
-            // CMBlockBuffer and gives us access to the AudioBufferList.
             let Ok(buffer_list) = sample.get_audio_buffer_list() else {
                 return;
             };
 
-            // ScreenCaptureKit may deliver either:
-            //   - 1 buffer with N interleaved channels, or
-            //   - N buffers with 1 channel each (planar)
-            // We collect all bytes from all buffers, then deinterleave / mix
-            // to mono based on channel count from the first buffer.
             let buffers = buffer_list.buffers();
             if buffers.is_empty() {
                 return;
@@ -115,7 +146,6 @@ mod imp {
                 channels_per_buf
             };
 
-            // Decode each buffer's bytes as little-endian f32.
             let per_buf_samples: Vec<Vec<f32>> = buffers
                 .iter()
                 .map(|b| {
@@ -135,9 +165,7 @@ mod imp {
                 })
                 .collect();
 
-            // Build a flat mono vector regardless of layout.
             let mono: Vec<f32> = if total_buffers > 1 {
-                // Planar: average across buffers, frame-by-frame.
                 let frame_count = per_buf_samples[0].len();
                 (0..frame_count)
                     .map(|i| {
@@ -151,7 +179,6 @@ mod imp {
             } else if channels_per_buf == 1 {
                 per_buf_samples.into_iter().next().unwrap_or_default()
             } else {
-                // Interleaved: average each frame's channels.
                 let interleaved = &per_buf_samples[0];
                 let frame_count = interleaved.len() / channels_per_buf;
                 (0..frame_count)
@@ -164,13 +191,8 @@ mod imp {
                     .collect()
             };
 
-            push_audio(
-                &mono,
-                SCK_SAMPLE_RATE,
-                &self.writer,
-                &self.rms_out,
-                &self.ring,
-            );
+            let resampled = resample_to_mixed(&mono, SCK_SAMPLE_RATE);
+            self.mixer.push_system(&resampled);
         }
     }
 
@@ -193,46 +215,49 @@ mod imp {
         true
     }
 
-    pub fn try_start(
-        ring: Arc<AudioRingBuffer>,
-        writer: Arc<Mutex<WavWriter<std::io::BufWriter<std::fs::File>>>>,
-        rms_out: Arc<Mutex<f32>>,
-    ) -> Option<super::SystemAudioHandle> {
-        // ScreenCaptureKit will trigger the "Screen & System Audio Recording"
-        // permission prompt on first use. If permission is denied the call
-        // returns Err and we silently fall back to mic-only.
-        let content = SCShareableContent::get().ok()?;
+    pub fn try_start(mixer: Arc<Mixer>) -> Result<super::SystemAudioHandle, String> {
+        // Preflight Screen Recording permission first so we can return a
+        // specific, actionable error instead of a generic SCK failure.
+        if !super::screen_recording_permission_granted() {
+            return Err(
+                "macOS Screen Recording permission not granted — open System \
+                 Settings → Privacy & Security → Screen & System Audio Recording, \
+                 enable Lumen, then restart the app."
+                    .to_string(),
+            );
+        }
+
+        let content = SCShareableContent::get()
+            .map_err(|e| format!("ScreenCaptureKit shareable content unavailable: {e:?}"))?;
         let displays = content.displays();
-        let display = displays.into_iter().next()?;
+        let display = displays
+            .into_iter()
+            .next()
+            .ok_or_else(|| "no displays available for ScreenCaptureKit".to_string())?;
 
         let filter = SCContentFilter::new().with_display_excluding_windows(&display, &[]);
 
-        // Each setter returns Result; chaining with ? gives us a clean failure
-        // path if any property is rejected by SCK.
         let config = SCStreamConfiguration::new()
             .set_captures_audio(true)
-            .ok()?
+            .map_err(|e| format!("SCStreamConfiguration::set_captures_audio: {e:?}"))?
             .set_excludes_current_process_audio(false)
-            .ok()?
+            .map_err(|e| {
+                format!("SCStreamConfiguration::set_excludes_current_process_audio: {e:?}")
+            })?
             // 2x2 px display capture is the smallest legal region; SCK has been
             // observed to drop audio when no display content is being captured.
             .set_width(2)
-            .ok()?
+            .map_err(|e| format!("SCStreamConfiguration::set_width: {e:?}"))?
             .set_height(2)
-            .ok()?;
+            .map_err(|e| format!("SCStreamConfiguration::set_height: {e:?}"))?;
 
         let mut stream = SCStream::new(&filter, &config);
-        stream.add_output_handler(
-            AudioHandler {
-                ring,
-                writer,
-                rms_out,
-            },
-            SCStreamOutputType::Audio,
-        );
-        stream.start_capture().ok()?;
+        stream.add_output_handler(AudioHandler { mixer }, SCStreamOutputType::Audio);
+        stream
+            .start_capture()
+            .map_err(|e| format!("SCStream::start_capture failed: {e:?}"))?;
 
-        Some(super::SystemAudioHandle(Box::new(Handle { stream })))
+        Ok(super::SystemAudioHandle(Box::new(Handle { stream })))
     }
 }
 
@@ -267,29 +292,23 @@ mod imp {
         true
     }
 
-    pub fn try_start(
-        ring: Arc<AudioRingBuffer>,
-        writer: Arc<Mutex<WavWriter<std::io::BufWriter<std::fs::File>>>>,
-        rms_out: Arc<Mutex<f32>>,
-    ) -> Option<super::SystemAudioHandle> {
+    pub fn try_start(mixer: Arc<Mixer>) -> Result<super::SystemAudioHandle, String> {
         let (stop_tx, stop_rx) = std::sync::mpsc::sync_channel::<()>(1);
 
         let join = std::thread::spawn(move || {
-            if let Err(e) = wasapi_loop(&ring, &writer, &rms_out, &stop_rx) {
+            if let Err(e) = wasapi_loop(&mixer, &stop_rx) {
                 eprintln!("[lumen] WASAPI loopback: {e}");
             }
         });
 
-        Some(super::SystemAudioHandle(Box::new(Handle {
+        Ok(super::SystemAudioHandle(Box::new(Handle {
             stop_tx,
             join: Some(join),
         })))
     }
 
     fn wasapi_loop(
-        ring: &Arc<AudioRingBuffer>,
-        writer: &Arc<Mutex<WavWriter<std::io::BufWriter<std::fs::File>>>>,
-        rms_out: &Arc<Mutex<f32>>,
+        mixer: &Arc<Mixer>,
         stop_rx: &std::sync::mpsc::Receiver<()>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         initialize_mta()?;
@@ -354,7 +373,8 @@ mod imp {
                     .collect()
             };
 
-            push_audio(&mono, sample_rate, writer, rms_out, ring);
+            let resampled = resample_to_mixed(&mono, sample_rate);
+            mixer.push_system(&resampled);
         }
 
         audio_client.stop_stream().ok();
@@ -386,32 +406,34 @@ mod imp {
         true
     }
 
-    pub fn try_start(
-        ring: Arc<AudioRingBuffer>,
-        writer: Arc<Mutex<WavWriter<std::io::BufWriter<std::fs::File>>>>,
-        rms_out: Arc<Mutex<f32>>,
-    ) -> Option<super::SystemAudioHandle> {
+    pub fn try_start(mixer: Arc<Mixer>) -> Result<super::SystemAudioHandle, String> {
         let host = cpal::default_host();
 
-        // PulseAudio/PipeWire monitor sources appear in cpal's input device
-        // list with ".monitor" in their name (PipeWire) or "Monitor of" in
-        // their description (PulseAudio).
-        let device = host.input_devices().ok()?.find(|d| {
-            d.name()
-                .map(|n| {
-                    let l = n.to_lowercase();
-                    l.contains(".monitor") || l.contains("monitor of")
-                })
-                .unwrap_or(false)
-        })?;
+        let device = host
+            .input_devices()
+            .map_err(|e| format!("cpal input_devices: {e}"))?
+            .find(|d| {
+                d.name()
+                    .map(|n| {
+                        let l = n.to_lowercase();
+                        l.contains(".monitor") || l.contains("monitor of")
+                    })
+                    .unwrap_or(false)
+            })
+            .ok_or_else(|| {
+                "no PulseAudio/PipeWire monitor source found — system audio capture \
+                 requires a running audio server with monitor sources exposed"
+                    .to_string()
+            })?;
 
-        let config = device.default_input_config().ok()?;
+        let config = device
+            .default_input_config()
+            .map_err(|e| format!("cpal default_input_config: {e}"))?;
         let native_rate = config.sample_rate().0;
         let channels = config.channels() as usize;
 
-        let ring2 = Arc::clone(&ring);
-        let writer2 = Arc::clone(&writer);
-        let rms2 = Arc::clone(&rms_out);
+        let mixer_f32 = Arc::clone(&mixer);
+        let mixer_i16 = Arc::clone(&mixer);
 
         let stream = match config.sample_format() {
             cpal::SampleFormat::F32 => device
@@ -419,35 +441,32 @@ mod imp {
                     &config.into(),
                     move |data: &[f32], _| {
                         let mono = mix_to_mono(data, channels);
-                        push_audio(&mono, native_rate, &writer2, &rms2, &ring2);
+                        let resampled = resample_to_mixed(&mono, native_rate);
+                        mixer_f32.push_system(&resampled);
                     },
                     |e| eprintln!("[lumen] system-audio stream error: {e}"),
                     None,
                 )
-                .ok()?,
-            cpal::SampleFormat::I16 => {
-                let ring3 = Arc::clone(&ring);
-                let writer3 = Arc::clone(&writer);
-                let rms3 = Arc::clone(&rms_out);
-                device
-                    .build_input_stream(
-                        &config.into(),
-                        move |data: &[i16], _| {
-                            let f32s: Vec<f32> =
-                                data.iter().map(|&s| s as f32 / i16::MAX as f32).collect();
-                            let mono = mix_to_mono(&f32s, channels);
-                            push_audio(&mono, native_rate, &writer3, &rms3, &ring3);
-                        },
-                        |e| eprintln!("[lumen] system-audio stream error: {e}"),
-                        None,
-                    )
-                    .ok()?
-            }
-            _ => return None,
+                .map_err(|e| format!("cpal build_input_stream (f32): {e}"))?,
+            cpal::SampleFormat::I16 => device
+                .build_input_stream(
+                    &config.into(),
+                    move |data: &[i16], _| {
+                        let f32s: Vec<f32> =
+                            data.iter().map(|&s| s as f32 / i16::MAX as f32).collect();
+                        let mono = mix_to_mono(&f32s, channels);
+                        let resampled = resample_to_mixed(&mono, native_rate);
+                        mixer_i16.push_system(&resampled);
+                    },
+                    |e| eprintln!("[lumen] system-audio stream error: {e}"),
+                    None,
+                )
+                .map_err(|e| format!("cpal build_input_stream (i16): {e}"))?,
+            other => return Err(format!("unsupported sample format: {other:?}")),
         };
 
-        stream.play().ok()?;
-        Some(super::SystemAudioHandle(Box::new(Handle {
+        stream.play().map_err(|e| format!("cpal stream.play: {e}"))?;
+        Ok(super::SystemAudioHandle(Box::new(Handle {
             _stream: stream,
         })))
     }
@@ -476,65 +495,7 @@ mod imp {
         false
     }
 
-    pub fn try_start(
-        _ring: Arc<AudioRingBuffer>,
-        _writer: Arc<Mutex<WavWriter<std::io::BufWriter<std::fs::File>>>>,
-        _rms_out: Arc<Mutex<f32>>,
-    ) -> Option<super::SystemAudioHandle> {
-        None
+    pub fn try_start(_mixer: Arc<Mixer>) -> Result<super::SystemAudioHandle, String> {
+        Err("system audio capture is not supported on this platform".to_string())
     }
-}
-
-// ---------------------------------------------------------------------------
-// Shared audio helper (used by all platform impls)
-// ---------------------------------------------------------------------------
-
-/// Resample mono f32 from `native_rate` to 16 kHz, convert to i16,
-/// write to WAV writer and push to ring buffer.
-fn push_audio(
-    mono: &[f32],
-    native_rate: u32,
-    writer: &Mutex<WavWriter<std::io::BufWriter<std::fs::File>>>,
-    rms_out: &Mutex<f32>,
-    ring: &AudioRingBuffer,
-) {
-    if mono.is_empty() {
-        return;
-    }
-
-    let sum_sq: f32 = mono.iter().map(|s| s * s).sum();
-    *rms_out.lock().unwrap() = (sum_sq / mono.len() as f32).sqrt();
-
-    let resampled = resample_to_16k(mono, native_rate);
-    let i16_samples: Vec<i16> = resampled
-        .iter()
-        .map(|&s| (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)
-        .collect();
-
-    {
-        let mut w = writer.lock().unwrap();
-        for &s in &i16_samples {
-            let _ = w.write_sample(s);
-        }
-    }
-    ring.push(&i16_samples);
-}
-
-fn resample_to_16k(samples: &[f32], native_rate: u32) -> Vec<f32> {
-    const TARGET: u32 = 16_000;
-    if native_rate == TARGET || samples.len() < 2 {
-        return samples.to_vec();
-    }
-    let n = samples.len();
-    let out_len = (n as f64 * TARGET as f64 / native_rate as f64).ceil() as usize;
-    let mut out = Vec::with_capacity(out_len);
-    let step = native_rate as f64 / TARGET as f64;
-    let mut pos = 0.0_f64;
-    while pos < (n - 1) as f64 {
-        let i = pos as usize;
-        let frac = (pos - i as f64) as f32;
-        out.push(samples[i] + frac * (samples[i + 1] - samples[i]));
-        pos += step;
-    }
-    out
 }

@@ -13,7 +13,18 @@ function formatDuration(ms: number): string {
 }
 
 export function RecordingControls() {
-  const { status, elapsedMs, audioLevel, error, start, stop, pause, resume } = useRecording();
+  const {
+    status,
+    elapsedMs,
+    audioLevel,
+    error,
+    systemAudioWarning,
+    start,
+    stop,
+    pause,
+    resume,
+    dismissSystemAudioWarning,
+  } = useRecording();
   const { settings } = useSettings();
   const { isInstalled, downloading } = useModels();
 
@@ -110,6 +121,48 @@ export function RecordingControls() {
       </div>
 
       {error && <p className="max-w-xs text-center text-sm text-rose-300">{error}</p>}
+
+      {systemAudioWarning && (
+        <div className="flex max-w-xs items-start gap-2 rounded-xl bg-amber-500/10 px-4 py-3 text-left text-xs text-amber-200/90">
+          <svg
+            viewBox="0 0 24 24"
+            fill="none"
+            className="mt-0.5 h-4 w-4 flex-shrink-0"
+            aria-hidden="true"
+          >
+            <path
+              d="M12 9v3.75m0 0v.008m0 3.742h.008M12 5.25l8.25 14.25H3.75L12 5.25z"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
+          <div className="flex-1">
+            <p className="font-medium text-amber-100">System audio not captured</p>
+            <p className="mt-1 leading-snug text-amber-200/80">{systemAudioWarning}</p>
+            <p className="mt-1.5 leading-snug text-amber-200/60">
+              Recording continues with mic only. Other participants' voices won't be transcribed
+              until this is fixed.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={dismissSystemAudioWarning}
+            aria-label="Dismiss"
+            className="rounded p-0.5 text-amber-200/60 transition-colors hover:bg-amber-200/10 hover:text-amber-100"
+          >
+            <svg viewBox="0 0 24 24" fill="none" className="h-3.5 w-3.5" aria-hidden="true">
+              <path
+                d="M6 18L18 6M6 6l12 12"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+              />
+            </svg>
+          </button>
+        </div>
+      )}
     </div>
   );
 }
