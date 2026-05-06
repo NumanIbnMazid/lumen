@@ -22,24 +22,36 @@ pub fn start_transcription(
     db: State<'_, Arc<DbHandle>>,
 ) -> Result<(), String> {
     let settings = get_settings();
-    let backend: Arc<dyn TranscriptionBackend> = match settings.transcription_backend.as_str() {
-        "voxtral" => {
-            let key = settings
-                .mistral_api_key
-                .filter(|k| !k.is_empty())
-                .ok_or("Mistral API key not configured. Add it in Settings → Transcription Backend.")?;
-            Arc::new(VoxtralBackend::new(key))
-        }
-        _ => Arc::clone(&*asr) as Arc<dyn TranscriptionBackend>,
-    };
-
     let ring = audio.ring_buffer_arc();
     let native_rate = audio.sample_rate();
     let db_arc = Arc::clone(&db);
 
-    transcription
-        .start(app, meeting_id, ring, native_rate, language, model, backend, db_arc)
-        .map_err(|e| e.to_string())
+    match settings.transcription_backend.as_str() {
+        "speechmatics" => {
+            let key = settings
+                .speechmatics_api_key
+                .filter(|k| !k.is_empty())
+                .ok_or("Speechmatics API key not configured. Add it in Settings → Transcription Backend.")?;
+            transcription
+                .start_speechmatics(app, meeting_id, ring, native_rate, language, key, db_arc)
+                .map_err(|e| e.to_string())
+        }
+        backend => {
+            let chunk_backend: Arc<dyn TranscriptionBackend> = match backend {
+                "voxtral" => {
+                    let key = settings
+                        .mistral_api_key
+                        .filter(|k| !k.is_empty())
+                        .ok_or("Mistral API key not configured. Add it in Settings → Transcription Backend.")?;
+                    Arc::new(VoxtralBackend::new(key))
+                }
+                _ => Arc::clone(&*asr) as Arc<dyn TranscriptionBackend>,
+            };
+            transcription
+                .start(app, meeting_id, ring, native_rate, language, model, chunk_backend, db_arc)
+                .map_err(|e| e.to_string())
+        }
+    }
 }
 
 #[tauri::command]
@@ -57,20 +69,38 @@ pub fn get_transcript_segments(
 
 #[tauri::command]
 pub fn open_overlay_window(app: tauri::AppHandle, meeting_id: String) -> Result<(), String> {
+    // Close any stale overlay from a previous recording session so the new
+    // one gets the correct meeting_id URL.
+    if let Some(w) = app.get_webview_window("overlay") {
+        let _ = w.close();
+    }
+
     let url = format!("/?overlay=true&meeting_id={meeting_id}");
-    tauri::WebviewWindowBuilder::new(
-        &app,
-        "overlay",
-        tauri::WebviewUrl::App(url.into()),
-    )
-    .title("Lumen Captions")
-    .inner_size(520.0, 320.0)
-    .min_inner_size(320.0, 200.0)
-    .resizable(true)
-    .decorations(true)
-    .build()
-    .map(|_| ())
-    .map_err(|e| e.to_string())
+    tauri::WebviewWindowBuilder::new(&app, "overlay", tauri::WebviewUrl::App(url.into()))
+        .title("Lumen Captions")
+        .inner_size(480.0, 420.0)
+        .min_inner_size(320.0, 220.0)
+        .resizable(true)
+        .decorations(true)
+        // Float above other windows so captions stay visible without the user
+        // having to manage window stacking manually.
+        .always_on_top(true)
+        // Show in macOS dock / Windows taskbar so the user can always find
+        // it even if it drifts out of view.
+        .skip_taskbar(false)
+        .build()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn show_overlay_window(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(w) = app.get_webview_window("overlay") {
+        w.show().map_err(|e| e.to_string())?;
+        w.set_focus().map_err(|e| e.to_string())
+    } else {
+        Err("No caption window open".to_string())
+    }
 }
 
 #[tauri::command]

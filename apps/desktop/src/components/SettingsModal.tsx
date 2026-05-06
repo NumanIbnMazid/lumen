@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useCallback, useEffect, useState } from 'react';
-import { type ModelName, WHISPER_MODELS } from '../hooks/useModels.js';
+import { type ModelName } from '../hooks/useModels.js';
 import type { Settings } from '../hooks/useSettings.js';
 import { WhisperModelPicker } from './WhisperModelPicker.js';
 
@@ -88,56 +88,30 @@ export function SettingsModal({ initial, saving, onSave, onClose }: Props) {
             >
               <option value="whisper">Whisper (local, Metal-accelerated)</option>
               <option value="voxtral">Voxtral (Mistral AI cloud)</option>
+              <option value="speechmatics">Speechmatics (real-time streaming)</option>
             </select>
           </Field>
 
           {form.transcriptionBackend === 'whisper' && (
-            <>
-              <Field label="Whisper Model" hint="Bigger = better accuracy, slower">
-                <WhisperModelPicker
-                  value={form.whisperModel as ModelName}
-                  onChange={(name) => set('whisperModel', name)}
-                />
-                {asrBackend && (
-                  <p className="mt-1 flex items-center gap-1.5 text-[11px] text-white/40">
-                    <span
-                      className={`h-1.5 w-1.5 rounded-full ${
-                        asrBackend === 'metal' ? 'bg-emerald-400' : 'bg-white/30'
-                      }`}
-                    />
-                    ASR engine:{' '}
-                    <span className={asrBackend === 'metal' ? 'text-emerald-300/80' : ''}>
-                      {asrBackend === 'metal' ? 'Metal (GPU)' : 'CPU'}
-                    </span>
-                  </p>
-                )}
-              </Field>
-
-              <Field label="Transcription Language" hint="Pick a language for best accuracy">
-                <select
-                  className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm text-white outline-none focus:glass-input-focus"
-                  value={form.transcriptionLanguage}
-                  onChange={(e) => set('transcriptionLanguage', e.target.value)}
-                >
-                  <option value="auto">Auto-detect</option>
-                  <option value="en">English</option>
-                  <option value="bn">Bengali (বাংলা)</option>
-                  <option value="hi">Hindi (हिन्दी)</option>
-                  <option value="es">Spanish</option>
-                  <option value="fr">French</option>
-                  <option value="de">German</option>
-                  <option value="ja">Japanese</option>
-                  <option value="zh">Chinese</option>
-                  <option value="ar">Arabic</option>
-                  <option value="pt">Portuguese</option>
-                  <option value="ru">Russian</option>
-                </select>
-                <LanguageQualityNote
-                  model={form.whisperModel as ModelName}
-                  language={form.transcriptionLanguage}
-                />
-              </Field>
-            </>
+            <Field label="Whisper Model" hint="Bigger = better accuracy, slower">
+              <WhisperModelPicker
+                value={form.whisperModel as ModelName}
+                onChange={(name) => set('whisperModel', name)}
+              />
+              {asrBackend && (
+                <p className="mt-1 flex items-center gap-1.5 text-[11px] text-white/40">
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      asrBackend === 'metal' ? 'bg-emerald-400' : 'bg-white/30'
+                    }`}
+                  />
+                  ASR engine:{' '}
+                  <span className={asrBackend === 'metal' ? 'text-emerald-300/80' : ''}>
+                    {asrBackend === 'metal' ? 'Metal (GPU)' : 'CPU'}
+                  </span>
+                </p>
+              )}
+            </Field>
           )}
 
           {form.transcriptionBackend === 'voxtral' && (
@@ -151,6 +125,21 @@ export function SettingsModal({ initial, saving, onSave, onClose }: Props) {
               />
             </Field>
           )}
+
+          {form.transcriptionBackend === 'speechmatics' && (
+            <Field label="Speechmatics API Key" hint="Real-time streaming · ~$0.004 / min">
+              <input
+                type="password"
+                className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-sm text-white placeholder-white/30 outline-none focus:glass-input-focus"
+                placeholder="…"
+                value={form.speechmaticsApiKey ?? ''}
+                onChange={(e) => set('speechmaticsApiKey', e.target.value || null)}
+              />
+            </Field>
+          )}
+
+          {/* Language selection is deferred — both backends default to auto-detect.
+              See docs/12-FUTURE_IMPROVEMENTS.md for details. */}
 
           {/* ── Summaries ─────────────────────────────────────────────── */}
           <Field label="LLM Provider" hint="Used for meeting summaries">
@@ -221,28 +210,6 @@ export function SettingsModal({ initial, saving, onSave, onClose }: Props) {
   );
 }
 
-/** Show a quality warning when the chosen language is unlikely to work well
- *  on the chosen model — e.g. Bengali on `tiny` produces near-gibberish. */
-function LanguageQualityNote({
-  model,
-  language,
-}: {
-  model: ModelName;
-  language: string;
-}) {
-  if (language === 'auto' || language === 'en') return null;
-  const info = WHISPER_MODELS.find((m) => m.name === model);
-  if (!info) return null;
-  if (info.goodLangs === 'all') return null;
-  if (info.goodLangs.includes(language)) return null;
-  return (
-    <p className="mt-1.5 rounded-lg bg-amber-500/10 px-3 py-1.5 text-[11px] leading-snug text-amber-200/90">
-      ⚠️ <code className="font-mono">{model}</code> is unreliable on this language. Switch to{' '}
-      <code className="font-mono">medium</code> or <code className="font-mono">large-v3</code> for
-      usable quality.
-    </p>
-  );
-}
 
 function Field({
   label,

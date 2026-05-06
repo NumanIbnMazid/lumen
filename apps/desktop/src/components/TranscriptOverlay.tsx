@@ -26,34 +26,66 @@ export function TranscriptOverlay({ meetingId }: Props) {
   }, [sentenceCount]);
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-black/70 text-sm text-white backdrop-blur-2xl">
-      <div className="border-b border-white/10 px-4 py-2">
-        <div className="flex items-center gap-2 text-[10px] font-medium uppercase tracking-[0.2em] text-white/50">
-          <span className="relative flex h-1.5 w-1.5">
-            <span className="absolute inset-0 animate-ping rounded-full bg-rose-400 opacity-75" />
-            <span className="relative h-1.5 w-1.5 rounded-full bg-rose-400" />
+    <div
+      className="flex h-screen flex-col select-none overflow-hidden"
+      style={{ background: 'linear-gradient(160deg, #0d0d14 0%, #11111d 100%)' }}
+    >
+      {/* ── Title bar ─────────────────────────────────────────────────── */}
+      <div
+        className="flex shrink-0 items-center justify-between border-b px-4 py-2.5"
+        style={{ borderColor: 'rgba(255,255,255,0.07)', cursor: 'default' }}
+        data-tauri-drag-region
+      >
+        <div className="flex items-center gap-2.5">
+          {/* Live recording dot */}
+          <span className="relative flex h-2 w-2">
+            <span className="absolute inset-0 animate-ping rounded-full bg-rose-500 opacity-60" />
+            <span className="relative h-2 w-2 rounded-full bg-rose-400" />
           </span>
-          Live captions
+          <span className="text-[11px] font-semibold uppercase tracking-[0.18em] text-white/40">
+            Live Captions
+          </span>
         </div>
+        <span className="text-[10px] tabular-nums text-white/25">
+          {sentences.length > 0
+            ? `${sentences.length} ${sentences.length === 1 ? 'line' : 'lines'}`
+            : 'Waiting…'}
+        </span>
       </div>
 
-      <div className="flex-1 space-y-2 overflow-y-auto px-4 py-3">
+      {/* ── Transcript area ───────────────────────────────────────────── */}
+      <div className="flex-1 overflow-y-auto px-4 py-3 space-y-1">
         {sentences.length === 0 ? (
-          <p className="mt-2 text-xs italic text-white/30">Waiting for speech…</p>
+          <div className="flex h-full items-center justify-center">
+            <p className="text-xs italic text-white/20">Listening for speech…</p>
+          </div>
         ) : (
-          sentences.map((s) => {
+          sentences.map((s, idx) => {
             const color = speakerColor(s.speakerId, order);
+            const isLatest = idx === sentences.length - 1;
             return (
-              <div key={s.id} className="flex items-start gap-3 leading-snug">
+              <div
+                key={s.id}
+                className={`flex items-start gap-3 rounded-xl px-3 py-2 transition-colors ${
+                  isLatest ? 'bg-white/[0.04]' : ''
+                }`}
+              >
+                {/* Timestamp */}
                 <span
-                  className={`shrink-0 pt-0.5 font-mono text-[10px] tabular-nums ${color.label}`}
+                  className={`shrink-0 pt-px font-mono text-[10px] tabular-nums leading-5 ${color.label} opacity-60`}
                 >
                   {formatTime(s.startMs)}
                 </span>
-                <p className={`${color.text} ${s.isComplete ? '' : 'opacity-80'}`}>
+
+                {/* Text */}
+                <p
+                  className={`text-[13px] leading-relaxed ${color.text} ${
+                    isLatest ? 'opacity-100' : 'opacity-60'
+                  }`}
+                >
                   {s.text}
                   {!s.isComplete && (
-                    <span className="ml-1 inline-block h-3 w-[2px] animate-pulse bg-white/40 align-middle" />
+                    <span className="ml-1 inline-block h-3.5 w-0.5 animate-pulse rounded-full bg-white/50 align-middle" />
                   )}
                 </p>
               </div>
@@ -62,6 +94,12 @@ export function TranscriptOverlay({ meetingId }: Props) {
         )}
         <div ref={bottomRef} />
       </div>
+
+      {/* ── Subtle bottom gradient fade ───────────────────────────────── */}
+      <div
+        className="pointer-events-none absolute bottom-0 left-0 right-0 h-10"
+        style={{ background: 'linear-gradient(to top, #0d0d14, transparent)' }}
+      />
     </div>
   );
 }

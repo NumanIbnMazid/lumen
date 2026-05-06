@@ -26,6 +26,8 @@ pub struct Settings {
     pub transcription_backend: String,
     /// Mistral AI API key — required when `transcription_backend` is "voxtral".
     pub mistral_api_key: Option<String>,
+    /// Speechmatics API key — required when `transcription_backend` is "speechmatics".
+    pub speechmatics_api_key: Option<String>,
 }
 
 fn default_llm_provider() -> String {
@@ -56,6 +58,7 @@ impl Default for Settings {
             first_run_complete: false,
             transcription_backend: default_transcription_backend(),
             mistral_api_key: None,
+            speechmatics_api_key: None,
         }
     }
 }

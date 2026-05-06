@@ -15,7 +15,9 @@ export function FirstRunWizard({ initialSettings, onComplete }: Props) {
   const [draft, setDraft] = useState<Settings>(initialSettings);
   const { isInstalled, downloading, download, installed } = useModels();
 
-  const usingVoxtral = draft.transcriptionBackend === 'voxtral';
+  const usingCloudBackend =
+    draft.transcriptionBackend === 'voxtral' ||
+    draft.transcriptionBackend === 'speechmatics';
 
   // Short-circuit: if a model is already on disk, skip straight to done.
   // biome-ignore lint/correctness/useExhaustiveDependencies: fire once when installed list arrives
@@ -46,7 +48,7 @@ export function FirstRunWizard({ initialSettings, onComplete }: Props) {
             downloading={downloading}
             onDownload={() => void download(selected)}
             onNext={() => setStep('keys')}
-            canSkip={usingVoxtral}
+            canSkip={usingCloudBackend}
           />
         )}
 

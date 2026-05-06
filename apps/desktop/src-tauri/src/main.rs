@@ -30,8 +30,8 @@ use ipc::{
     },
     settings::{get_settings, save_settings},
     transcription::{
-        close_overlay_window, get_transcript_segments, open_overlay_window, start_transcription,
-        stop_transcription,
+        close_overlay_window, get_transcript_segments, open_overlay_window,
+        show_overlay_window, start_transcription, stop_transcription,
     },
 };
 use transcription::TranscriptionHandle;
@@ -277,6 +277,7 @@ fn main() {
             stop_transcription,
             get_transcript_segments,
             open_overlay_window,
+            show_overlay_window,
             close_overlay_window,
             // settings
             get_settings,
