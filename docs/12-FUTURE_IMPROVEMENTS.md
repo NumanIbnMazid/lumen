@@ -42,6 +42,32 @@ Exposing a language option that silently produces wrong output is worse than not
 
 ---
 
+## Speechmatics Mixed-Language / Code-Switching
+
+**Status:** Deferred — single-language mode only in the real-time API.
+
+### What was tried
+
+Speechmatics batch transcription API supports `language_identification_config` with a `targets` list to enable code-switching between languages (e.g. Bengali + English in the same audio stream). We added this field to the `StartRecognition` message in the real-time streaming API.
+
+**Result:** The real-time endpoint rejected the config with `"additional config language_identification_config is not allowed"`. The feature is batch-API-only.
+
+### Current behaviour
+
+Speechmatics uses a single primary language (defaulting to `"en"` when the setting is `"auto"` or unset). If the user has a non-English language saved, that language alone is transcribed — English words mixed in are dropped.
+
+### What a future implementer needs to do
+
+1. **Check Speechmatics RT API changelog** for when `language_identification_config` (or an equivalent) is added to the real-time endpoint. Their batch API already supports it; RT parity is likely coming.
+
+2. **Alternative — Speechmatics "global" language code**: Speechmatics may offer a special language code (e.g. `"gl"` or `"auto"`) for the real-time API that enables language-agnostic transcription. Check their latest real-time API reference.
+
+3. **Alternative — dual-stream approach**: Run two parallel Speechmatics connections (one `"en"`, one `"bn"`), merge segments by timestamp, deduplicate. Expensive but works today.
+
+4. **When the RT API supports it**, re-add the `language_identification_config` block inside `stream_loop()` in `apps/desktop/src-tauri/src/transcription/speechmatics.rs`, controlled by the same `primary != "en"` guard that was removed.
+
+---
+
 ## Speaker Diarization (Multi-speaker attribution)
 
 **Status:** Planned for v2. Blocked on HuggingFace pyannote model download + Python sidecar.
