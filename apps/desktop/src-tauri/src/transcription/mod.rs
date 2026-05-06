@@ -80,17 +80,25 @@ impl TranscriptionHandle {
 
         let handle = std::thread::spawn(move || {
             let mut chunk_offset_s = 0.0_f64;
+            // Emit the first backend error; suppress repeats to avoid UI spam.
+            let mut error_emitted = false;
 
             loop {
                 match rx.try_recv() {
                     Ok(_) | Err(mpsc::TryRecvError::Disconnected) => {
                         let tail = ring.drain_all();
                         if tail.len() >= min_samples {
-                            if let Ok(segs) = asr.transcribe(
+                            match asr.transcribe(
                                 &tail, native_sample_rate,
                                 language.as_deref(), &model_name,
                             ) {
-                                save_and_emit(&segs, chunk_offset_s, &meeting_id, &db, &app);
+                                Ok(segs) => save_and_emit(&segs, chunk_offset_s, &meeting_id, &db, &app),
+                                Err(e) => {
+                                    eprintln!("[lumen] transcription error (tail): {e}");
+                                    if !error_emitted {
+                                        let _ = app.emit("transcription-error", &e);
+                                    }
+                                }
                             }
                         }
                         break;
@@ -99,11 +107,18 @@ impl TranscriptionHandle {
                 }
 
                 if let Some(chunk) = ring.try_drain_chunk(chunk_samples) {
-                    if let Ok(segs) = asr.transcribe(
+                    match asr.transcribe(
                         &chunk, native_sample_rate,
                         language.as_deref(), &model_name,
                     ) {
-                        save_and_emit(&segs, chunk_offset_s, &meeting_id, &db, &app);
+                        Ok(segs) => save_and_emit(&segs, chunk_offset_s, &meeting_id, &db, &app),
+                        Err(e) => {
+                            eprintln!("[lumen] transcription error: {e}");
+                            if !error_emitted {
+                                let _ = app.emit("transcription-error", &e);
+                                error_emitted = true;
+                            }
+                        }
                     }
                     chunk_offset_s += chunk_samples as f64 / native_sample_rate as f64;
                 } else {
