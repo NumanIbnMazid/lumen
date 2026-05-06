@@ -159,6 +159,29 @@ export function SettingsModal({ initial, saving, onSave, onClose }: Props) {
             />
           </Field>
 
+          <Field label="Transcription Backend" hint="Whisper = local · Voxtral = Mistral cloud API">
+            <select
+              className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm text-white outline-none focus:glass-input-focus"
+              value={form.transcriptionBackend}
+              onChange={(e) => set('transcriptionBackend', e.target.value)}
+            >
+              <option value="whisper">Whisper (local, Metal-accelerated)</option>
+              <option value="voxtral">Voxtral (Mistral AI cloud)</option>
+            </select>
+          </Field>
+
+          {form.transcriptionBackend === 'voxtral' && (
+            <Field label="Mistral API Key" hint="Voxtral incurs API costs ($0.003/min)">
+              <input
+                type="password"
+                className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-sm text-white placeholder-white/30 outline-none focus:glass-input-focus"
+                placeholder="…"
+                value={form.mistralApiKey ?? ''}
+                onChange={(e) => set('mistralApiKey', e.target.value || null)}
+              />
+            </Field>
+          )}
+
           <Field label="HuggingFace Token" hint="Required for speaker diarization">
             <input
               type="password"

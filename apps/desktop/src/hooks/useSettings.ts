@@ -12,6 +12,10 @@ export interface Settings {
   whisperModel: string;
   /** False until the user has finished the first-run wizard. */
   firstRunComplete: boolean;
+  /** Active transcription backend: "whisper" (default) | "voxtral". */
+  transcriptionBackend: string;
+  /** Mistral AI API key — required when transcriptionBackend is "voxtral". */
+  mistralApiKey: string | null;
 }
 
 interface UseSettingsReturn {
