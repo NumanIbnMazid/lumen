@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useCallback, useEffect, useState } from 'react';
-import { type ModelName } from '../hooks/useModels.js';
+import type { ModelName } from '../hooks/useModels.js';
 import type { Settings } from '../hooks/useSettings.js';
 import { WhisperModelPicker } from './WhisperModelPicker.js';
 
@@ -80,7 +80,7 @@ export function SettingsModal({ initial, saving, onSave, onClose }: Props) {
 
         <form onSubmit={handleSubmit} className="flex flex-col gap-5">
           {/* ── Transcription ─────────────────────────────────────────── */}
-          <Field label="Transcription Backend" hint="Whisper = local · Voxtral = Mistral cloud">
+          <Field label="Transcription Backend" hint="Whisper = local · Voxtral = Mistral cloud · Speechmatics = real-time stream">
             <select
               className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm text-white outline-none focus:glass-input-focus"
               value={form.transcriptionBackend}
@@ -127,18 +127,45 @@ export function SettingsModal({ initial, saving, onSave, onClose }: Props) {
           )}
 
           {form.transcriptionBackend === 'speechmatics' && (
-            <Field label="Speechmatics API Key" hint="Real-time streaming · ~$0.004 / min">
-              <input
-                type="password"
-                className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-sm text-white placeholder-white/30 outline-none focus:glass-input-focus"
-                placeholder="…"
-                value={form.speechmaticsApiKey ?? ''}
-                onChange={(e) => set('speechmaticsApiKey', e.target.value || null)}
-              />
-            </Field>
+            <>
+              <Field label="Speechmatics API Key" hint="Real-time streaming · ~$0.004 / min">
+                <input
+                  type="password"
+                  className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-sm text-white placeholder-white/30 outline-none focus:glass-input-focus"
+                  placeholder="…"
+                  value={form.speechmaticsApiKey ?? ''}
+                  onChange={(e) => set('speechmaticsApiKey', e.target.value || null)}
+                />
+              </Field>
+
+              <Field label="Transcription Language" hint="Pick your primary spoken language">
+                <select
+                  className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm text-white outline-none focus:glass-input-focus"
+                  value={form.transcriptionLanguage}
+                  onChange={(e) => set('transcriptionLanguage', e.target.value)}
+                >
+                  <option value="auto">Auto-detect (English)</option>
+                  <option value="en">English</option>
+                  <option value="bn">Bengali (বাংলা)</option>
+                  <option value="hi">Hindi (हिन्दी)</option>
+                  <option value="es">Spanish</option>
+                  <option value="fr">French</option>
+                  <option value="de">German</option>
+                  <option value="ja">Japanese</option>
+                  <option value="zh">Chinese (Mandarin)</option>
+                  <option value="ar">Arabic</option>
+                  <option value="pt">Portuguese</option>
+                  <option value="ru">Russian</option>
+                </select>
+                <p className="mt-1 text-[10px] text-white/30">
+                  Mixed-language (code-switching) is not yet supported by the Speechmatics
+                  real-time API — one language at a time.
+                </p>
+              </Field>
+            </>
           )}
 
-          {/* Language selection is deferred — both backends default to auto-detect.
+          {/* Language selection for Whisper and Voxtral is deferred.
               See docs/12-FUTURE_IMPROVEMENTS.md for details. */}
 
           {/* ── Summaries ─────────────────────────────────────────────── */}
@@ -209,7 +236,6 @@ export function SettingsModal({ initial, saving, onSave, onClose }: Props) {
     </div>
   );
 }
-
 
 function Field({
   label,
