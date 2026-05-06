@@ -371,9 +371,9 @@ from the existing indigo→fuchsia palette.
 
 ---
 
-## 7. Backend surface changes
+## 8. Backend surface changes
 
-### 7.1 Database
+### 8.1 Database
 
 Migration `0002_redesign.sql` (single statement-block, additive):
 
@@ -401,7 +401,7 @@ CREATE INDEX IF NOT EXISTS idx_private_note_meeting
 2. Trim to ≤ 60 chars on a word boundary.
 3. Fall back to `Session — <date> <HH:MM>` if no transcript exists.
 
-### 7.2 New Tauri commands
+### 8.2 New Tauri commands
 
 | Command                              | Returns              | Purpose                                  |
 | ------------------------------------ | -------------------- | ---------------------------------------- |
@@ -419,7 +419,7 @@ CREATE INDEX IF NOT EXISTS idx_private_note_meeting
 | `focus_pulse_window()`               | `Result<(), String>` | Bring to front.                          |
 | `set_pulse_expanded(expanded: bool)` | `Result<(), String>` | Resize Pulse between compact / expanded. |
 
-### 7.3 New Tauri events
+### 8.3 New Tauri events
 
 | Event                   | Payload                          | Emitted from        |
 | ----------------------- | -------------------------------- | ------------------- |
@@ -434,7 +434,7 @@ The single `recording-state` heartbeat replaces today's polling of three
 separate Tauri commands every 100 ms (`get_audio_level`,
 `get_recording_duration_ms`, etc.). Push beats poll for a multi-window app.
 
-### 7.4 `RecordingHandle` additions
+### 8.4 `RecordingHandle` additions
 
 - `mute(muted: bool)` — toggles a `muted` flag inside the mixer that drops
   mic samples at push time but keeps the worker thread running, so the
@@ -448,9 +448,9 @@ separate Tauri commands every 100 ms (`get_audio_level`,
 
 ---
 
-## 8. Frontend architecture
+## 9. Frontend architecture
 
-### 8.1 Routing
+### 9.1 Routing
 
 Adopt **`react-router-dom` v6**. Cheaper than rolling our own and the
 ecosystem cost is one ~12 kB dep. Routes:
@@ -468,7 +468,7 @@ Pulse window detects `window.location.search` like the current overlay
 does (`?pulse=true&meeting_id=…`) — it renders `<PulseApp />` instead of
 the main router.
 
-### 8.2 State
+### 9.2 State
 
 - **`useRecording`** (existing) becomes an event-subscriber over the new
   `recording-state` channel rather than a poll loop. Same return shape.
@@ -478,7 +478,7 @@ the main router.
   initial fetch.
 - **`useSidebar()`** (new) — collapse state, persisted to localStorage.
 
-### 8.3 Component map
+### 9.3 Component map
 
 ```
 src/
@@ -523,7 +523,7 @@ Existing files to retire (move usage, then delete):
 
 ---
 
-## 9. Implementation plan
+## 10. Implementation plan
 
 Six phases. Each phase produces a runnable app — do not merge half a phase.
 
@@ -613,7 +613,7 @@ update simultaneously.
 
 ---
 
-## 10. Acceptance criteria
+## 11. Acceptance criteria
 
 A redesign is complete when **all** of these hold:
 
@@ -654,7 +654,7 @@ A redesign is complete when **all** of these hold:
 
 ---
 
-## 11. Risks and open questions
+## 12. Risks and open questions
 
 | # | Risk / question                                                  | Mitigation / decision needed                                      |
 | - | ---------------------------------------------------------------- | ----------------------------------------------------------------- |
@@ -671,7 +671,7 @@ A redesign is complete when **all** of these hold:
 
 ---
 
-## 12. Out of scope for this brief
+## 13. Out of scope for this brief
 
 - Mobile (iPad, iPhone). The responsive breakpoints prepare for it but
   Tauri 2 mobile is not the target now.
@@ -685,7 +685,7 @@ A redesign is complete when **all** of these hold:
 
 ---
 
-## 13. References
+## 14. References
 
 - Existing components touched: `App.tsx`, `RecordingControls.tsx`,
   `TranscriptOverlay.tsx`, `SettingsModal.tsx`, `SpeakerNameModal.tsx`,
