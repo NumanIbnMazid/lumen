@@ -234,9 +234,7 @@ export function SettingsModal({ initial, saving, onSave, onClose }: Props) {
             </label>
             {form.captureSystemAudio && screenRecordingGranted === false && (
               <div className="mt-2 rounded-xl bg-amber-500/10 px-3 py-2 text-[11px] leading-snug text-amber-200/90">
-                <p className="font-medium text-amber-100">
-                  Screen Recording permission required
-                </p>
+                <p className="font-medium text-amber-100">Screen Recording permission required</p>
                 <p className="mt-1 text-amber-200/80">
                   macOS hasn't granted Lumen permission to capture system audio. Open{' '}
                   <span className="font-medium">
