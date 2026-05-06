@@ -12,6 +12,8 @@
 
 - Brief 0007 tasks 2-5: whisper-rs dep (Metal on macOS), `asr/` module with `WhisperBackend` + GGML model resolver + linear resampler; live transcription path replaced with in-process Metal-accelerated inference; downloader switched from CT2 (Systran/faster-whisper-*) to single GGML binary (ggerganov/whisper.cpp)
 
+- Brief 0008: Voxtral (Mistral AI) transcription backend — `TranscriptionBackend` trait in `asr/`; `WhisperBackend` and new `VoxtralBackend` both implement it; backend selected at recording start from Settings; Settings → Transcription Backend picker + Mistral API Key field added
+
 ## TODO Items:
 
 1. Enable users to ask questions or chat during live meetings, ensuring active participation and real-time interaction.
@@ -19,7 +21,7 @@
 3. Maintain a dedicated section to store and review all recommendations for future reference.
 4. There should have a option to choose the input device to that will be recorder like - microphone.
 5. Capture system audio in addition to mic so meeting participants' voices are transcribed too (Phase 1b — needs ScreenCaptureKit).
-6. Check transcription quality with Voxtral (Mistral AI – 2026)
+6. ~~Check transcription quality with Voxtral (Mistral AI – 2026)~~ — shipped in brief 0008
 
 ## Useful Commands
 

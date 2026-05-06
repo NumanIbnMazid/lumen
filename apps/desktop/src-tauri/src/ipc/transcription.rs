@@ -3,9 +3,10 @@ use std::sync::Arc;
 use tauri::{Manager, State};
 
 use crate::{
-    asr::WhisperBackend,
+    asr::{TranscriptionBackend, VoxtralBackend, WhisperBackend},
     audio::RecordingHandle,
     db::{DbHandle, TranscriptSegmentRow},
+    ipc::settings::get_settings,
     transcription::TranscriptionHandle,
 };
 
@@ -20,13 +21,24 @@ pub fn start_transcription(
     asr: State<'_, Arc<WhisperBackend>>,
     db: State<'_, Arc<DbHandle>>,
 ) -> Result<(), String> {
+    let settings = get_settings();
+    let backend: Arc<dyn TranscriptionBackend> = match settings.transcription_backend.as_str() {
+        "voxtral" => {
+            let key = settings
+                .mistral_api_key
+                .filter(|k| !k.is_empty())
+                .ok_or("Mistral API key not configured. Add it in Settings → Transcription Backend.")?;
+            Arc::new(VoxtralBackend::new(key))
+        }
+        _ => Arc::clone(&*asr) as Arc<dyn TranscriptionBackend>,
+    };
+
     let ring = audio.ring_buffer_arc();
     let native_rate = audio.sample_rate();
-    let asr_arc = Arc::clone(&asr);
     let db_arc = Arc::clone(&db);
 
     transcription
-        .start(app, meeting_id, ring, native_rate, language, model, asr_arc, db_arc)
+        .start(app, meeting_id, ring, native_rate, language, model, backend, db_arc)
         .map_err(|e| e.to_string())
 }
 

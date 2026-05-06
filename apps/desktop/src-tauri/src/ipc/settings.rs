@@ -21,6 +21,11 @@ pub struct Settings {
     /// downloaded one Whisper model). Gates access to recording.
     #[serde(default)]
     pub first_run_complete: bool,
+    /// Active transcription backend: "whisper" (default) | "voxtral".
+    #[serde(default = "default_transcription_backend")]
+    pub transcription_backend: String,
+    /// Mistral AI API key — required when `transcription_backend` is "voxtral".
+    pub mistral_api_key: Option<String>,
 }
 
 fn default_llm_provider() -> String {
@@ -31,6 +36,9 @@ fn default_ollama_model() -> String {
 }
 fn default_transcription_language() -> String {
     "auto".to_string()
+}
+fn default_transcription_backend() -> String {
+    "whisper".to_string()
 }
 fn default_whisper_model() -> String {
     "small".to_string()
@@ -46,6 +54,8 @@ impl Default for Settings {
             transcription_language: default_transcription_language(),
             whisper_model: default_whisper_model(),
             first_run_complete: false,
+            transcription_backend: default_transcription_backend(),
+            mistral_api_key: None,
         }
     }
 }

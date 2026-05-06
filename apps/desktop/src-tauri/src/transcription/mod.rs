@@ -8,7 +8,7 @@ use serde::Serialize;
 use tauri::Emitter;
 use thiserror::Error;
 
-use crate::{asr::WhisperBackend, audio::AudioRingBuffer, db::DbHandle};
+use crate::{asr::TranscriptionBackend, audio::AudioRingBuffer, db::DbHandle};
 
 #[derive(Debug, Error)]
 #[allow(dead_code)]
@@ -60,7 +60,7 @@ impl TranscriptionHandle {
         native_sample_rate: u32,
         language: Option<String>,
         model: Option<String>,
-        asr: Arc<WhisperBackend>,
+        asr: Arc<dyn TranscriptionBackend>,
         db: Arc<DbHandle>,
     ) -> Result<(), TranscriptionError> {
         let mut tx_guard = self.stop_tx.lock().unwrap();
