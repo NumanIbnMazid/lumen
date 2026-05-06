@@ -66,7 +66,9 @@ export function useRecording(): UseRecordingReturn {
     const unlisten = listen<string>('transcription-error', ({ payload }) => {
       setState((s) => ({ ...s, error: `Transcription error: ${payload}` }));
     });
-    unlisten.then((fn) => { unlistenTranscriptErrorRef.current = fn; });
+    unlisten.then((fn) => {
+      unlistenTranscriptErrorRef.current = fn;
+    });
     return () => {
       unlistenTranscriptErrorRef.current?.();
       unlistenTranscriptErrorRef.current = null;
