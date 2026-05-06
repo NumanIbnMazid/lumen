@@ -1,6 +1,7 @@
 pub mod buffer;
 pub mod loopback;
 pub mod mic;
+pub mod mixer;
 pub mod system;
 
 use std::{
@@ -15,6 +16,7 @@ use thiserror::Error;
 use crate::crypto;
 
 pub use buffer::AudioRingBuffer;
+pub use mixer::{Mixer, SharedWriter};
 
 #[derive(Debug, Error)]
 pub enum AudioError {
@@ -35,9 +37,13 @@ pub enum AudioError {
 struct ActiveRecording {
     meeting_id: String,
     wav_path: PathBuf,
-    writer: Arc<Mutex<WavWriter<std::io::BufWriter<std::fs::File>>>>,
+    writer: SharedWriter,
     streams: Vec<mic::StreamHandle>,
     system_audio: Option<system::SystemAudioHandle>,
+    /// Reason system-audio failed to start (or None if it was disabled or
+    /// started successfully). Surfaced to the UI via `system_audio_warning()`.
+    system_audio_warning: Option<String>,
+    mixer: Arc<Mixer>,
     started_at: Instant,
     paused: bool,
     mic_rms: Arc<Mutex<f32>>,
@@ -61,9 +67,9 @@ impl RecordingHandle {
         Arc::clone(&self.ring)
     }
 
-    /// Both streams always resample to 16 kHz before pushing, so this is constant.
+    /// The mixer always emits at 16 kHz mono regardless of source rates.
     pub fn sample_rate(&self) -> u32 {
-        16_000
+        mixer::MIXED_RATE
     }
 
     /// Start recording.
@@ -97,36 +103,42 @@ impl RecordingHandle {
 
         let mic_rms = Arc::new(Mutex::new(0.0_f32));
 
-        // Both streams resample to 16 kHz, so WAV spec is constant.
+        // Mixer always emits 16 kHz mono i16, so the WAV spec is constant.
         let spec = WavSpec {
             channels: 1,
-            sample_rate: 16_000,
+            sample_rate: mixer::MIXED_RATE,
             bits_per_sample: 16,
             sample_format: SampleFormat::Int,
         };
-        let writer = Arc::new(Mutex::new(WavWriter::create(&wav_path, spec)?));
+        // Held in `Option` so `Mixer::stop` + finalize don't fight over Arc
+        // ownership when callbacks are still in flight (was the source of the
+        // intermittent "writer Arc still held" panic on stop).
+        let writer: SharedWriter = Arc::new(Mutex::new(Some(WavWriter::create(&wav_path, spec)?)));
 
-        let streams = vec![mic::start_stream(
-            mic_device,
+        // The mixer is the single producer for the WAV writer + transcription
+        // ring buffer. Mic and system-audio streams push into its per-source
+        // queues; a dedicated worker thread drains both at a 20 ms cadence,
+        // sums them sample-by-sample, applies AGC, and emits a single 16 kHz
+        // mono i16 stream. See audio/mixer.rs.
+        let mixer = Arc::new(Mixer::new(
             Arc::clone(&writer),
-            Arc::clone(&mic_rms),
             Arc::clone(&self.ring),
-        )];
+            Arc::clone(&mic_rms),
+            capture_system_audio,
+        ));
 
-        // Optional platform-native system audio capture (meeting participants'
-        // voices, etc.). Mixes into the same ring buffer and WAV as the mic.
-        let system_audio = if capture_system_audio {
-            let sa = system::try_start(
-                Arc::clone(&self.ring),
-                Arc::clone(&writer),
-                Arc::clone(&mic_rms),
-            );
-            if sa.is_none() {
-                eprintln!("[lumen] system audio capture unavailable on this platform/config");
+        let streams = vec![mic::start_stream(mic_device, Arc::clone(&mixer))];
+
+        let (system_audio, system_audio_warning) = if capture_system_audio {
+            match system::try_start(Arc::clone(&mixer)) {
+                Ok(handle) => (Some(handle), None),
+                Err(reason) => {
+                    eprintln!("[lumen] system audio capture failed: {reason}");
+                    (None, Some(reason))
+                }
             }
-            sa
         } else {
-            None
+            (None, None)
         };
 
         *guard = Some(ActiveRecording {
@@ -135,6 +147,8 @@ impl RecordingHandle {
             writer,
             streams,
             system_audio,
+            system_audio_warning,
+            mixer,
             started_at: Instant::now(),
             paused: false,
             mic_rms,
@@ -142,23 +156,49 @@ impl RecordingHandle {
         Ok(())
     }
 
+    /// True if system audio capture is currently active for the recording.
+    pub fn system_audio_active(&self) -> bool {
+        let guard = self.inner.lock().unwrap();
+        guard
+            .as_ref()
+            .map(|a| a.system_audio.is_some())
+            .unwrap_or(false)
+    }
+
+    /// Reason system audio capture failed to start (None if it was disabled
+    /// or started successfully). Cleared when the recording stops.
+    pub fn system_audio_warning(&self) -> Option<String> {
+        let guard = self.inner.lock().unwrap();
+        guard.as_ref().and_then(|a| a.system_audio_warning.clone())
+    }
+
     pub fn stop(&self) -> Result<(String, String), AudioError> {
         let mut guard = self.inner.lock().unwrap();
         let active = guard.take().ok_or(AudioError::NotRecording)?;
 
-        // Stop system audio first (it doesn't hold the WAV Arc exclusively).
+        // 1. Stop the audio sources first so no new samples arrive at the
+        //    mixer queues. SCK + cpal callbacks may still be unwinding when
+        //    these calls return — that's fine, the mixer just drops late
+        //    pushes once it's flagged stopped.
         drop(active.system_audio);
-
-        // Signal all mic streams to stop, then wait for them to finish.
         for stream in active.streams {
             stream.stop_and_join();
         }
-        mic::set_paused(false);
 
-        let writer = Arc::try_unwrap(active.writer)
-            .map_err(|_| AudioError::Cpal("writer Arc still held after streams stopped".into()))?
-            .into_inner()
-            .unwrap();
+        // 2. Stop the mixer — this drains queued samples to the WAV writer
+        //    and joins the worker thread. After this returns no one writes
+        //    to the writer anymore.
+        active.mixer.stop();
+
+        // 3. Take the writer out of the Mutex<Option> and finalize. We do
+        //    NOT need exclusive Arc ownership: the Option pattern means
+        //    even if a clone of the Arc is still live somewhere, taking the
+        //    `Some(writer)` out leaves a `None` behind for any stragglers.
+        let mut writer_guard = active.writer.lock().unwrap();
+        let writer = writer_guard
+            .take()
+            .ok_or_else(|| AudioError::Cpal("writer already finalized".into()))?;
+        drop(writer_guard);
         writer.finalize()?;
 
         let enc_path = crypto::encrypt_file(&active.wav_path)?;
@@ -171,7 +211,7 @@ impl RecordingHandle {
         let mut guard = self.inner.lock().unwrap();
         let active = guard.as_mut().ok_or(AudioError::NotRecording)?;
         active.paused = true;
-        mic::set_paused(true);
+        active.mixer.set_paused(true);
         Ok(())
     }
 
@@ -179,7 +219,7 @@ impl RecordingHandle {
         let mut guard = self.inner.lock().unwrap();
         let active = guard.as_mut().ok_or(AudioError::NotRecording)?;
         active.paused = false;
-        mic::set_paused(false);
+        active.mixer.set_paused(false);
         Ok(())
     }
 

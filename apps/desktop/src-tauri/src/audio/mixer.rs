@@ -1,0 +1,287 @@
+//! Two-source audio mixer that runs at 16 kHz mono and produces a single
+//! time-aligned i16 PCM stream for the WAV writer and the transcription ring.
+//!
+//! Why this exists: mic + system-audio callbacks each fire on independent
+//! clocks at ~16 kHz. If both wrote into the same WAV writer / ring buffer
+//! directly, the output would receive ~32 kHz of interleaved chunks marked
+//! as 16 kHz — playback would be 2× length and audibly choppy. The mixer
+//! drains both sources at a fixed cadence, sums them sample-by-sample, and
+//! is the sole producer for downstream consumers.
+//!
+//! Side benefits:
+//!   - Per-source automatic gain control (loud peaks attenuated, quiet
+//!     voices boosted) so the mic and the system audio reach the
+//!     transcription engine at comparable, sane levels.
+//!   - Stop-time race fix: the WAV writer lives in `Arc<Mutex<Option<...>>>`
+//!     and is finalized by the orchestrator after `Mixer::stop()` returns.
+//!     No more `Arc::try_unwrap` against in-flight callbacks.
+
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::BufWriter;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use hound::WavWriter;
+
+use crate::audio::AudioRingBuffer;
+
+pub const MIXED_RATE: u32 = 16_000;
+const TICK_MS: u64 = 20;
+const TICK_SAMPLES: usize = (MIXED_RATE as u64 * TICK_MS / 1000) as usize; // 320
+
+/// Per-source queue cap (~2 seconds). Hard cap exists to prevent unbounded
+/// growth if one source stalls; in practice the mixer drains at real-time.
+const MAX_BUFFER_SAMPLES: usize = (MIXED_RATE * 2) as usize;
+
+pub type SharedWriter = Arc<Mutex<Option<WavWriter<BufWriter<File>>>>>;
+
+pub struct Mixer {
+    state: Arc<MixerState>,
+    join: Mutex<Option<JoinHandle<()>>>,
+}
+
+struct MixerState {
+    mic_buf: Mutex<VecDeque<f32>>,
+    sys_buf: Mutex<VecDeque<f32>>,
+
+    has_system: AtomicBool,
+    paused: AtomicBool,
+    stop_flag: AtomicBool,
+
+    writer: SharedWriter,
+    output_ring: Arc<AudioRingBuffer>,
+    rms_out: Arc<Mutex<f32>>,
+
+    // Smoothed AGC gain per source (in linear units, multiplied with f32 PCM).
+    mic_gain: Mutex<f32>,
+    sys_gain: Mutex<f32>,
+}
+
+impl Mixer {
+    pub fn new(
+        writer: SharedWriter,
+        output_ring: Arc<AudioRingBuffer>,
+        rms_out: Arc<Mutex<f32>>,
+        has_system: bool,
+    ) -> Self {
+        let state = Arc::new(MixerState {
+            mic_buf: Mutex::new(VecDeque::with_capacity(MAX_BUFFER_SAMPLES)),
+            sys_buf: Mutex::new(VecDeque::with_capacity(MAX_BUFFER_SAMPLES)),
+            has_system: AtomicBool::new(has_system),
+            paused: AtomicBool::new(false),
+            stop_flag: AtomicBool::new(false),
+            writer,
+            output_ring,
+            rms_out,
+            mic_gain: Mutex::new(1.0),
+            sys_gain: Mutex::new(1.0),
+        });
+        let join_state = Arc::clone(&state);
+        let join = std::thread::Builder::new()
+            .name("lumen-mixer".into())
+            .spawn(move || mixer_loop(join_state))
+            .expect("spawn mixer thread");
+        Self {
+            state,
+            join: Mutex::new(Some(join)),
+        }
+    }
+
+    /// Push f32 mic samples already resampled to `MIXED_RATE` mono.
+    /// No-op while paused or after stop.
+    pub fn push_mic(&self, samples: &[f32]) {
+        if samples.is_empty()
+            || self.state.paused.load(Ordering::Relaxed)
+            || self.state.stop_flag.load(Ordering::Relaxed)
+        {
+            return;
+        }
+        let mut buf = self.state.mic_buf.lock().unwrap();
+        buf.extend(samples);
+        while buf.len() > MAX_BUFFER_SAMPLES {
+            buf.pop_front();
+        }
+    }
+
+    /// Push f32 system-audio samples already resampled to `MIXED_RATE` mono.
+    /// No-op while paused or after stop.
+    pub fn push_system(&self, samples: &[f32]) {
+        if samples.is_empty()
+            || self.state.paused.load(Ordering::Relaxed)
+            || self.state.stop_flag.load(Ordering::Relaxed)
+        {
+            return;
+        }
+        let mut buf = self.state.sys_buf.lock().unwrap();
+        buf.extend(samples);
+        while buf.len() > MAX_BUFFER_SAMPLES {
+            buf.pop_front();
+        }
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.state.paused.store(paused, Ordering::SeqCst);
+        if paused {
+            // Drop whatever was queued so we don't replay it on resume.
+            self.state.mic_buf.lock().unwrap().clear();
+            self.state.sys_buf.lock().unwrap().clear();
+        }
+    }
+
+    /// Signal the mixer to stop. Drains any remaining queued samples first,
+    /// then returns once the worker thread has exited.
+    pub fn stop(&self) {
+        self.state.stop_flag.store(true, Ordering::SeqCst);
+        if let Some(h) = self.join.lock().unwrap().take() {
+            let _ = h.join();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Worker
+// ---------------------------------------------------------------------------
+
+fn mixer_loop(state: Arc<MixerState>) {
+    let tick = Duration::from_millis(TICK_MS);
+    let mut next = Instant::now() + tick;
+
+    while !state.stop_flag.load(Ordering::SeqCst) {
+        let now = Instant::now();
+        if now < next {
+            std::thread::sleep((next - now).min(tick));
+            continue;
+        }
+        next += tick;
+
+        if state.paused.load(Ordering::SeqCst) {
+            continue;
+        }
+
+        drain_one_chunk(&state);
+    }
+
+    // Final drain so the WAV file ends with everything that was queued.
+    while drain_one_chunk(&state) {}
+}
+
+/// Returns true if any samples were written this call.
+fn drain_one_chunk(state: &MixerState) -> bool {
+    let mic_chunk = take_up_to(&state.mic_buf, TICK_SAMPLES);
+    let sys_chunk = if state.has_system.load(Ordering::Relaxed) {
+        take_up_to(&state.sys_buf, TICK_SAMPLES)
+    } else {
+        Vec::new()
+    };
+    if mic_chunk.is_empty() && sys_chunk.is_empty() {
+        return false;
+    }
+
+    let mic_gain = update_agc(&state.mic_gain, &mic_chunk);
+    let sys_gain = update_agc(&state.sys_gain, &sys_chunk);
+
+    // Sum sample-by-sample. Missing samples on either side are zero-padded.
+    let mut mixed = vec![0.0f32; TICK_SAMPLES];
+    for (i, slot) in mixed.iter_mut().enumerate() {
+        let m = mic_chunk.get(i).copied().unwrap_or(0.0) * mic_gain;
+        let s = sys_chunk.get(i).copied().unwrap_or(0.0) * sys_gain;
+        *slot = soft_clip(m + s);
+    }
+
+    // RMS for the level meter — represents what's actually being captured.
+    let sum_sq: f32 = mixed.iter().map(|x| x * x).sum();
+    let rms = (sum_sq / mixed.len() as f32).sqrt();
+    *state.rms_out.lock().unwrap() = rms;
+
+    let i16_mixed: Vec<i16> = mixed
+        .iter()
+        .map(|&s| (s * 32767.0).clamp(-32768.0, 32767.0) as i16)
+        .collect();
+
+    if let Some(w) = state.writer.lock().unwrap().as_mut() {
+        for &s in &i16_mixed {
+            let _ = w.write_sample(s);
+        }
+    }
+
+    state.output_ring.push(&i16_mixed);
+    true
+}
+
+fn take_up_to(buf: &Mutex<VecDeque<f32>>, n: usize) -> Vec<f32> {
+    let mut b = buf.lock().unwrap();
+    let take = b.len().min(n);
+    if take == 0 {
+        return Vec::new();
+    }
+    b.drain(..take).collect()
+}
+
+/// Per-source AGC: tracks the recent peak and adjusts a smoothed gain so the
+/// chunk peak is pulled toward `TARGET_PEAK`. Fast attack (clamp loud sounds
+/// quickly) and slow release (boost quiet voices smoothly) avoids the
+/// "breathing" artefact common in naive AGC implementations.
+fn update_agc(gain_state: &Mutex<f32>, samples: &[f32]) -> f32 {
+    const TARGET_PEAK: f32 = 0.30;
+    const MIN_GAIN: f32 = 0.5;
+    const MAX_GAIN: f32 = 8.0;
+    const ATTACK: f32 = 0.30; // gain comes down fast
+    const RELEASE: f32 = 0.02; // gain rises slowly
+    const NOISE_FLOOR: f32 = 0.005; // don't amplify silence
+
+    let mut g = gain_state.lock().unwrap();
+    if samples.is_empty() {
+        return *g;
+    }
+    let peak = samples.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+    if peak < NOISE_FLOOR {
+        // Drift gain toward 1.0 during silence so the next utterance starts
+        // cleanly rather than with a stuck-high gain that would explode.
+        *g += (1.0 - *g) * RELEASE;
+        return *g;
+    }
+    let target = (TARGET_PEAK / peak).clamp(MIN_GAIN, MAX_GAIN);
+    let alpha = if target < *g { ATTACK } else { RELEASE };
+    *g += (target - *g) * alpha;
+    *g
+}
+
+/// Symmetric soft-clipper that compresses the [-1, 1] tail without hard
+/// distortion when both sources peak at the same instant.
+fn soft_clip(x: f32) -> f32 {
+    const KNEE: f32 = 0.7;
+    if x.abs() <= KNEE {
+        x
+    } else {
+        let over = x.abs() - KNEE;
+        let compressed = KNEE + (1.0 - KNEE) * (1.0 - (-over * 3.0).exp());
+        x.signum() * compressed
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Resampling helper (shared by mic + system input paths)
+// ---------------------------------------------------------------------------
+
+/// Linear-interpolation resample from any rate to `MIXED_RATE` (16 kHz).
+/// Returns the input unchanged when already at the target rate.
+pub fn resample_to_mixed(samples: &[f32], native_rate: u32) -> Vec<f32> {
+    if native_rate == MIXED_RATE || samples.len() < 2 {
+        return samples.to_vec();
+    }
+    let n = samples.len();
+    let out_len = (n as f64 * MIXED_RATE as f64 / native_rate as f64).ceil() as usize;
+    let mut out = Vec::with_capacity(out_len);
+    let step = native_rate as f64 / MIXED_RATE as f64;
+    let mut pos = 0.0_f64;
+    while pos < (n - 1) as f64 {
+        let i = pos as usize;
+        let frac = (pos - i as f64) as f32;
+        out.push(samples[i] + frac * (samples[i + 1] - samples[i]));
+        pos += step;
+    }
+    out
+}

@@ -20,11 +20,15 @@ export function SettingsModal({ initial, saving, onSave, onClose }: Props) {
   const [form, setForm] = useState<Settings>(initial);
   const [asrBackend, setAsrBackend] = useState<'metal' | 'cpu' | null>(null);
   const [audioDevices, setAudioDevices] = useState<AudioDeviceInfo[]>([]);
+  const [screenRecordingGranted, setScreenRecordingGranted] = useState<boolean | null>(null);
 
   useEffect(() => {
     invoke<AudioDeviceInfo[]>('list_audio_input_devices')
       .then(setAudioDevices)
       .catch(() => {});
+    invoke<boolean>('check_screen_recording_permission')
+      .then(setScreenRecordingGranted)
+      .catch(() => setScreenRecordingGranted(null));
   }, []);
 
   useEffect(() => {
@@ -205,7 +209,18 @@ export function SettingsModal({ initial, saving, onSave, onClose }: Props) {
               <input
                 type="checkbox"
                 checked={form.captureSystemAudio}
-                onChange={(e) => set('captureSystemAudio', e.target.checked)}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  set('captureSystemAudio', next);
+                  // Trigger the macOS permission prompt the moment the user
+                  // opts in, so they don't discover it's missing only after
+                  // recording has already failed.
+                  if (next && screenRecordingGranted === false) {
+                    invoke<boolean>('request_screen_recording_permission')
+                      .then(setScreenRecordingGranted)
+                      .catch(() => {});
+                  }
+                }}
                 className="mt-0.5 h-4 w-4 cursor-pointer accent-indigo-400"
               />
               <span className="flex flex-col gap-0.5">
@@ -217,6 +232,31 @@ export function SettingsModal({ initial, saving, onSave, onClose }: Props) {
                 </span>
               </span>
             </label>
+            {form.captureSystemAudio && screenRecordingGranted === false && (
+              <div className="mt-2 rounded-xl bg-amber-500/10 px-3 py-2 text-[11px] leading-snug text-amber-200/90">
+                <p className="font-medium text-amber-100">
+                  Screen Recording permission required
+                </p>
+                <p className="mt-1 text-amber-200/80">
+                  macOS hasn't granted Lumen permission to capture system audio. Open{' '}
+                  <span className="font-medium">
+                    System Settings → Privacy &amp; Security → Screen &amp; System Audio Recording
+                  </span>
+                  , enable Lumen, then quit &amp; relaunch the app.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    invoke<boolean>('request_screen_recording_permission')
+                      .then(setScreenRecordingGranted)
+                      .catch(() => {});
+                  }}
+                  className="mt-1.5 text-amber-100 underline underline-offset-2 hover:text-white"
+                >
+                  Open permission prompt
+                </button>
+              </div>
+            )}
           </Field>
 
           {/* ── Summaries ─────────────────────────────────────────────── */}

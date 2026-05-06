@@ -13,8 +13,10 @@ use super::TranscriptSegmentEvent;
 use crate::{audio::AudioRingBuffer, db::DbHandle};
 
 const ENDPOINT: &str = "wss://eu2.rt.speechmatics.com/v2";
-// Send audio every 100 ms — good balance of latency vs WebSocket overhead.
-const FRAME_MS: u64 = 100;
+// Send audio every 60 ms. The mixer emits at a 20 ms tick, so this is 3
+// mixer ticks per frame — small enough to keep end-to-end latency tight,
+// big enough that WebSocket framing overhead stays negligible.
+const FRAME_MS: u64 = 60;
 
 pub struct SpeechmaticsStreamer {
     api_key: String,
@@ -113,7 +115,11 @@ async fn stream_loop(
                     "language": primary,
                     "operating_point": "enhanced",
                     "enable_partials": false,
-                    "max_delay": 1.0,
+                    // Lower max_delay = lower end-to-end latency; "flexible"
+                    // mode lets Speechmatics extend slightly when the model
+                    // is mid-token, so we keep accuracy without paying a
+                    // full second of buffering.
+                    "max_delay": 0.7,
                     "max_delay_mode": "flexible"
                 }
             })

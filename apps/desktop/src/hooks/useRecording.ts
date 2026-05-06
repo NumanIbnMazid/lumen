@@ -11,6 +11,10 @@ interface RecordingState {
   audioLevel: number;
   encryptedPath: string | null;
   error: string | null;
+  /// Set when system-audio capture was requested in settings but failed
+  /// to start (e.g. macOS Screen Recording permission missing). The user
+  /// can dismiss it; we keep the recording running with mic-only.
+  systemAudioWarning: string | null;
 }
 
 interface UseRecordingReturn extends RecordingState {
@@ -18,6 +22,7 @@ interface UseRecordingReturn extends RecordingState {
   stop: () => Promise<void>;
   pause: () => Promise<void>;
   resume: () => Promise<void>;
+  dismissSystemAudioWarning: () => void;
 }
 
 const POLL_INTERVAL_MS = 100;
@@ -30,6 +35,7 @@ export function useRecording(): UseRecordingReturn {
     audioLevel: 0,
     encryptedPath: null,
     error: null,
+    systemAudioWarning: null,
   });
 
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -79,9 +85,14 @@ export function useRecording(): UseRecordingReturn {
 
   const start = useCallback(async () => {
     try {
-      setState((s) => ({ ...s, error: null }));
-      const res = await invoke<{ meeting_id: string }>('start_recording');
-      const { meeting_id } = res;
+      setState((s) => ({ ...s, error: null, systemAudioWarning: null }));
+      // Backend serializes camelCase: { meetingId, systemAudioActive, systemAudioWarning }.
+      const res = await invoke<{
+        meetingId: string;
+        systemAudioActive: boolean;
+        systemAudioWarning: string | null;
+      }>('start_recording');
+      const { meetingId: meeting_id, systemAudioWarning } = res;
 
       setState((s) => ({
         ...s,
@@ -90,6 +101,7 @@ export function useRecording(): UseRecordingReturn {
         elapsedMs: 0,
         audioLevel: 0,
         encryptedPath: null,
+        systemAudioWarning,
       }));
 
       startPolling();
@@ -161,5 +173,9 @@ export function useRecording(): UseRecordingReturn {
     }
   }, []);
 
-  return { ...state, start, stop, pause, resume };
+  const dismissSystemAudioWarning = useCallback(() => {
+    setState((s) => ({ ...s, systemAudioWarning: null }));
+  }, []);
+
+  return { ...state, start, stop, pause, resume, dismissSystemAudioWarning };
 }
