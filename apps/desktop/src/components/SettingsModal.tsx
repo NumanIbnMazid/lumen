@@ -1,3 +1,4 @@
+import { invoke } from '@tauri-apps/api/core';
 import { useCallback, useEffect, useState } from 'react';
 import { type ModelName, WHISPER_MODELS } from '../hooks/useModels.js';
 import type { Settings } from '../hooks/useSettings.js';
@@ -12,6 +13,15 @@ interface Props {
 
 export function SettingsModal({ initial, saving, onSave, onClose }: Props) {
   const [form, setForm] = useState<Settings>(initial);
+  const [asrBackend, setAsrBackend] = useState<'metal' | 'cpu' | null>(null);
+
+  useEffect(() => {
+    invoke<{ backend: string; modelReady: boolean }>('get_asr_info', {
+      model: form.whisperModel,
+    })
+      .then((info) => setAsrBackend(info.backend as 'metal' | 'cpu'))
+      .catch(() => {});
+  }, [form.whisperModel]);
 
   useEffect(() => {
     setForm(initial);
@@ -109,6 +119,19 @@ export function SettingsModal({ initial, saving, onSave, onClose }: Props) {
               value={form.whisperModel as ModelName}
               onChange={(name) => set('whisperModel', name)}
             />
+            {asrBackend && (
+              <p className="mt-1 flex items-center gap-1.5 text-[11px] text-white/40">
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    asrBackend === 'metal' ? 'bg-emerald-400' : 'bg-white/30'
+                  }`}
+                />
+                ASR engine:{' '}
+                <span className={asrBackend === 'metal' ? 'text-emerald-300/80' : ''}>
+                  {asrBackend === 'metal' ? 'Metal (GPU)' : 'CPU'}
+                </span>
+              </p>
+            )}
           </Field>
 
           <Field label="Transcription Language" hint="Pick a language for best accuracy">
