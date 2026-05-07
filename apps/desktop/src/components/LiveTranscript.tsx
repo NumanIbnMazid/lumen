@@ -19,6 +19,10 @@ export function LiveTranscript({ meetingId, onSeek, activeMs = null }: Props) {
   const [atBottom, setAtBottom] = useState(true);
   const scrollRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
+  const activeLineRef = useRef<HTMLDivElement>(null);
+  const didInitialPlaybackAlignRef = useRef(false);
+  const lastAutoCenteredSentenceRef = useRef<string | null>(null);
+  const autoScrollUntilRef = useRef(0);
 
   const sentences = useMemo(() => groupIntoSentences(segments), [segments]);
   const order = useMemo(() => speakerOrder(sentences), [sentences]);
@@ -29,21 +33,65 @@ export function LiveTranscript({ meetingId, onSeek, activeMs = null }: Props) {
       : 'empty';
   // biome-ignore lint/correctness/useExhaustiveDependencies: scroll on new sentence
   useEffect(() => {
+    if (activeMs !== null) return;
     if (atBottom) {
       bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
     }
-  }, [liveTailKey, atBottom]);
+  }, [liveTailKey, atBottom, activeMs]);
+
+  useEffect(() => {
+    if (activeMs === null || didInitialPlaybackAlignRef.current) return;
+    if (!sentences.length) return;
+
+    const timer = setTimeout(() => {
+      if (activeLineRef.current) {
+        activeLineRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        setAtBottom(false);
+      }
+      didInitialPlaybackAlignRef.current = true;
+    }, 0);
+
+    return () => clearTimeout(timer);
+  }, [activeMs, sentences]);
+
+  useEffect(() => {
+    if (activeMs === null) return;
+    if (!sentences.length) return;
+
+    const activeSentence = sentences.find(
+      (s) => activeMs >= s.startMs && activeMs <= Math.max(s.endMs, s.startMs + 1)
+    );
+    if (!activeSentence) return;
+    if (lastAutoCenteredSentenceRef.current === activeSentence.id) return;
+
+    lastAutoCenteredSentenceRef.current = activeSentence.id;
+    autoScrollUntilRef.current = Date.now() + 300;
+    activeLineRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }, [activeMs, sentences]);
 
   const handleScroll = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
+    if (Date.now() < autoScrollUntilRef.current) return;
     const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    setAtBottom(distFromBottom < 64);
+    // Hysteresis prevents flicker when the user is near the bottom boundary.
+    setAtBottom((prev) => {
+      if (distFromBottom <= 12) return true;
+      if (distFromBottom >= 72) return false;
+      return prev;
+    });
   }, []);
 
   const scrollToBottom = useCallback(() => {
+    autoScrollUntilRef.current = Date.now() + 450;
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
     setAtBottom(true);
+    setTimeout(() => {
+      const el = scrollRef.current;
+      if (!el) return;
+      const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+      setAtBottom(distFromBottom <= 72);
+    }, 480);
   }, []);
 
   return (
@@ -89,7 +137,11 @@ export function LiveTranscript({ meetingId, onSeek, activeMs = null }: Props) {
               const isSpeakingNow = isActive || !s.isComplete;
               const textClass = `text-sm ${color.text} ${s.isComplete ? '' : 'opacity-90'} ${isActive ? 'font-semibold' : ''} ${isSpeakingNow ? 'transcript-active' : ''}`;
               return (
-                <div key={s.id} className="flex gap-3 leading-relaxed">
+                <div
+                  key={s.id}
+                  className="flex gap-3 leading-relaxed"
+                  ref={isActive ? activeLineRef : null}
+                >
                   {onSeek ? (
                     <>
                       <button

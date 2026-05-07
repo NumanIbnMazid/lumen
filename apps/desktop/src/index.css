@@ -30,6 +30,21 @@ summary {
   cursor: pointer;
 }
 
+audio[controls],
+video[controls] {
+  cursor: pointer;
+}
+
+audio[controls]::-webkit-media-controls-play-button,
+audio[controls]::-webkit-media-controls-mute-button,
+audio[controls]::-webkit-media-controls-timeline,
+audio[controls]::-webkit-media-controls-current-time-display,
+audio[controls]::-webkit-media-controls-time-remaining-display,
+audio[controls]::-webkit-media-controls-volume-slider,
+audio[controls]::-webkit-media-controls-fullscreen-button {
+  cursor: pointer;
+}
+
 button:disabled,
 [role="button"][aria-disabled="true"] {
   cursor: not-allowed;
