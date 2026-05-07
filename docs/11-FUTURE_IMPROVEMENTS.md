@@ -29,7 +29,7 @@ Exposing a language option that silently produces wrong output is worse than not
 
 3. **Re-add the picker for Voxtral** once confirmed language codes are known. Use the `form.text("language", lang)` call already present in `asr/mod.rs → VoxtralBackend::transcribe`.
 
-4. **Bengali specifically:** Voxtral may require the ISO 639-1 code `"bn"` or the BCP-47 tag `"bn-BD"` / `"bn-IN"`. Try both. If neither works, file an issue with Mistral AI — Bengali is a top-5 language by speaker count and a core use-case for this app (see `09-ROADMAP.md § strategic principles`).
+4. **Bengali specifically:** Voxtral may require the ISO 639-1 code `"bn"` or the BCP-47 tag `"bn-BD"` / `"bn-IN"`. Try both. If neither works, file an issue with Mistral AI — Bengali is a top-5 language by speaker count and a core use-case for this app (see `08-ROADMAP.md § strategic principles`).
 
 ### Related files
 
@@ -72,6 +72,6 @@ Speechmatics uses a single primary language (defaulting to `"en"` when the setti
 
 **Status:** Planned for v2. Blocked on HuggingFace pyannote model download + Python sidecar.
 
-See `09-ROADMAP.md` for timeline.
+See `08-ROADMAP.md` for timeline.
 
 ---

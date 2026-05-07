@@ -8,7 +8,7 @@
 
 There are three ways to use it, in increasing depth:
 
-1. **Bootstrap session** — paste this whole file into the first Claude Code session and tell it to "set up the repository per Phase 0 of `docs/06-PROJECT_PLAN.md`."
+1. **Bootstrap session** — paste this whole file into the first Claude Code session and tell it to "set up the repository per Phase 0 of `docs/05-PROJECT_PLAN.md`."
 2. **Per-feature session** — in subsequent sessions, paste only Section 0 of this file plus the specific brief from `briefs/<feature>.md`.
 3. **Continuous reference** — keep this file open in Claude Code's context window for all sessions.
 
@@ -24,8 +24,8 @@ You are working on **Lumen**, a privacy-first cross-platform desktop AI meeting 
 - `docs/03-ARCHITECTURE.md` — how the app is structured (the hexagonal/clean architecture is binding)
 - `docs/04-DATABASE.md` — the schema (also binding)
 - `docs/05-TECH_STACK.md` — the libraries and why each was chosen
-- `docs/07-MAAGS.md` — the development methodology you must follow
-- `docs/08-DEVELOPMENT.md` — conventions, TDD discipline, testing layers
+- `docs/06-MAAGS.md` — the development methodology you must follow
+- `docs/07-DEVELOPMENT.md` — conventions, TDD discipline, testing layers
 - `briefs/<current-feature>.md` — the specific feature you're working on
 
 **Your operating principles for this codebase:**
@@ -33,7 +33,7 @@ You are working on **Lumen**, a privacy-first cross-platform desktop AI meeting 
 1. **TDD is non-negotiable.** Every functional change starts with a failing test.
 2. **Architecture is law.** Domain logic stays in `packages/core`. UI stays in `apps/desktop/src`. AI providers stay in `packages/ai-providers`. Rust holds OS glue and IPC. Python holds AI/ML inference. Never mix layers without explicit approval.
 3. **No business logic in Rust.** Rust handles audio capture, file I/O, encryption, IPC, window management. That is all.
-4. **No new dependencies without justification.** Check the dependency policy in `07-MAAGS.md` §6 first.
+4. **No new dependencies without justification.** Check the dependency policy in `06-MAAGS.md` §6 first.
 5. **Comments explain why, not what.** Reference spec sections in non-obvious code paths.
 6. **Surface unknowns as questions.** Never paper over with assumptions.
 7. **Keep PRs small.** One vertical slice per branch. ≤ 500 lines diff if possible.
@@ -106,7 +106,7 @@ lumen/
 
 ### 1.2 Tooling configuration
 
-Configure these tools to the conventions in `docs/08-DEVELOPMENT.md`:
+Configure these tools to the conventions in `docs/07-DEVELOPMENT.md`:
 
 - **pnpm workspaces** (`pnpm-workspace.yaml`)
 - **Turborepo** (`turbo.json`) with pipelines for `dev`, `build`, `test`, `lint`, `typecheck`
@@ -163,7 +163,7 @@ After scaffolding, create `briefs/0001-bootstrap.md` documenting what was set up
 
 ## Section 2 — How to receive feature work
 
-Once Phase 0 is merged, future tasks come as briefs. The user (or you, in collaboration) writes `briefs/NNNN-<slug>.md` following the template in `docs/07-MAAGS.md` §1.
+Once Phase 0 is merged, future tasks come as briefs. The user (or you, in collaboration) writes `briefs/NNNN-<slug>.md` following the template in `docs/06-MAAGS.md` §1.
 
 For each brief:
 
@@ -176,7 +176,7 @@ For each brief:
    3. Refactor while keeping green
    4. Commit with a Conventional Commits message
    5. Update relevant docs in the same commit
-5. **Sanitize** — Before opening PR, run through the checklist in `docs/07-MAAGS.md` §5.
+5. **Sanitize** — Before opening PR, run through the checklist in `docs/06-MAAGS.md` §5.
 
 **At all times:** prefer asking a clarifying question over assuming. If the spec is silent or ambiguous, surface it.
 

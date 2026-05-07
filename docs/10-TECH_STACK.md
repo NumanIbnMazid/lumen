@@ -229,7 +229,7 @@ Cross-platform abstraction lives in `apps/desktop/src-tauri/src/audio/` with one
 
 ## 14. CI/CD
 
-**GitHub Actions** — see `08-DEVELOPMENT.md` for the full pipeline. Highlights:
+**GitHub Actions** — see `07-DEVELOPMENT.md` for the full pipeline. Highlights:
 
 - PR pipeline: lint, typecheck, unit tests (TS/Rust/Python), e2e on Mac + Windows
 - Release pipeline: build signed Tauri bundles, sign + notarize macOS, upload to GitHub Releases, generate updater manifest

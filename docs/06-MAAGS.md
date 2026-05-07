@@ -120,7 +120,7 @@ Workflow per task:
    Task: [paste task line]
    Brief: [link to briefs/<slug>.md]
    Architecture: docs/03-ARCHITECTURE.md
-   Conventions: docs/08-DEVELOPMENT.md
+   Conventions: docs/07-DEVELOPMENT.md
 
    Constraints:
    - TDD: write the failing test first, then implementation
@@ -222,7 +222,7 @@ A feature is **done** when:
 | Cadence | Ritual |
 |---|---|
 | Daily | 15-min wrap: what shipped, what's blocking, update brief checkboxes |
-| Weekly | Re-read top of `06-PROJECT_PLAN.md` — are we on the critical path? |
+| Weekly | Re-read top of `05-PROJECT_PLAN.md` — are we on the critical path? |
 | Weekly | Demo Friday — record a 60s GIF of new behavior |
 | Bi-weekly | Architecture review — does anything in `03-ARCHITECTURE.md` need updating? |
 | Monthly | Dependency audit — review all new dependencies, drop unused |

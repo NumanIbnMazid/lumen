@@ -166,7 +166,7 @@ The core philosophy: **your meetings, your data, your AI choice.**
 
 ## 5. User stories (ranked)
 
-These map directly to v1 sprint planning in `06-PROJECT_PLAN.md`.
+These map directly to v1 sprint planning in `05-PROJECT_PLAN.md`.
 
 1. As a user, I can click "Record" and capture system audio + mic into a local file.
 2. As a user, I see live transcription in a floating window during the call.
@@ -198,7 +198,7 @@ These map directly to v1 sprint planning in `06-PROJECT_PLAN.md`.
 - Integrations with Notion / Slack / etc.
 - Real-time collaboration on transcripts
 
-These are tracked in `09-ROADMAP.md`.
+These are tracked in `08-ROADMAP.md`.
 
 ---
 
