@@ -27,16 +27,22 @@ export function LiveTranscript({ meetingId }: Props) {
 
   return (
     <div className="glass flex max-h-72 flex-col overflow-hidden rounded-3xl">
-      <div className="flex items-center justify-between border-b border-white/[0.06] px-5 py-3">
-        <div className="flex items-center gap-2 text-[10px] font-medium uppercase tracking-[0.2em] text-white/50">
+      <div
+        className="flex items-center justify-between border-b px-5 py-3"
+        style={{ borderColor: 'var(--lumen-glass-border)' }}
+      >
+        <div
+          className="flex items-center gap-2 text-[10px] font-medium uppercase tracking-[0.2em]"
+          style={{ color: 'var(--lumen-text-tertiary)' }}
+        >
           <span className="relative flex h-1.5 w-1.5">
             <span className="absolute inset-0 animate-ping rounded-full bg-emerald-400 opacity-75" />
             <span className="relative h-1.5 w-1.5 rounded-full bg-emerald-400" />
           </span>
-          Live transcript
+          Echo
         </div>
         {sentences.length > 0 && (
-          <span className="text-[10px] tabular-nums text-white/30">
+          <span className="text-[10px] tabular-nums" style={{ color: 'var(--lumen-text-muted)' }}>
             {sentences.length} {sentences.length === 1 ? 'sentence' : 'sentences'}
           </span>
         )}
@@ -44,7 +50,7 @@ export function LiveTranscript({ meetingId }: Props) {
 
       <div className="flex-1 space-y-3 overflow-y-auto px-5 py-4">
         {sentences.length === 0 ? (
-          <p className="text-center text-xs italic text-white/30">
+          <p className="text-center text-xs italic" style={{ color: 'var(--lumen-text-muted)' }}>
             Listening… first words appear after ~2 seconds of speech.
           </p>
         ) : (
@@ -58,7 +64,10 @@ export function LiveTranscript({ meetingId }: Props) {
                 <p className={`text-sm ${color.text} ${s.isComplete ? '' : 'opacity-80'}`}>
                   {s.text}
                   {!s.isComplete && (
-                    <span className="ml-1 inline-block h-3 w-[2px] animate-pulse bg-white/40 align-middle" />
+                    <span
+                      className="ml-1 inline-block h-3 w-[2px] animate-pulse align-middle"
+                      style={{ background: 'var(--lumen-text-muted)' }}
+                    />
                   )}
                 </p>
               </div>

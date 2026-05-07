@@ -20,14 +20,17 @@ use std::{
 use audio::RecordingHandle;
 use db::DbHandle;
 use ipc::{
+    margins::{add_note, delete_note, list_notes, update_note},
+    meetings::{delete_meeting, get_meeting, list_meetings, rename_meeting},
     pipeline::{
         assign_speaker_name, generate_summary, get_speakers, get_summary, prepare_playback,
         run_diarization,
     },
     recording::{
-        check_screen_recording_permission, get_audio_level, get_recording_duration_ms,
-        list_audio_input_devices, pause_recording, request_screen_recording_permission,
-        resume_recording, start_recording, stop_recording,
+        check_screen_recording_permission, close_pulse_window, focus_main_window, get_audio_level,
+        get_recording_duration_ms, is_recording_muted, list_audio_input_devices, mute_audio,
+        open_pulse_window, pause_recording, request_screen_recording_permission, resume_recording,
+        start_recording, stop_recording,
     },
     settings::{get_settings, save_settings},
     transcription::{
@@ -260,7 +263,7 @@ fn main() {
             port: Mutex::new(port),
             _process: Mutex::new(process),
         })
-        .manage(RecordingHandle::new())
+        .manage(Arc::new(RecordingHandle::new()))
         .manage(TranscriptionHandle::new())
         .manage(Arc::new(asr::WhisperBackend::new()))
         .manage(db)
@@ -276,8 +279,14 @@ fn main() {
             resume_recording,
             get_audio_level,
             get_recording_duration_ms,
+            mute_audio,
+            is_recording_muted,
             check_screen_recording_permission,
             request_screen_recording_permission,
+            // pulse window
+            open_pulse_window,
+            close_pulse_window,
+            focus_main_window,
             // transcription
             start_transcription,
             stop_transcription,
@@ -288,6 +297,16 @@ fn main() {
             // settings
             get_settings,
             save_settings,
+            // meetings (sessions library)
+            list_meetings,
+            get_meeting,
+            rename_meeting,
+            delete_meeting,
+            // margins (private notes)
+            add_note,
+            list_notes,
+            update_note,
+            delete_note,
             // models
             models::download_whisper_model,
             models::cancel_whisper_download,

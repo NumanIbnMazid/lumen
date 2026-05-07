@@ -6,7 +6,10 @@ pub mod system;
 
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::Instant,
 };
 
@@ -52,6 +55,7 @@ struct ActiveRecording {
 pub struct RecordingHandle {
     inner: Mutex<Option<ActiveRecording>>,
     ring: Arc<AudioRingBuffer>,
+    muted: AtomicBool,
 }
 
 impl RecordingHandle {
@@ -59,6 +63,7 @@ impl RecordingHandle {
         Self {
             inner: Mutex::new(None),
             ring: Arc::new(AudioRingBuffer::new()),
+            muted: AtomicBool::new(false),
         }
     }
 
@@ -172,9 +177,10 @@ impl RecordingHandle {
         guard.as_ref().and_then(|a| a.system_audio_warning.clone())
     }
 
-    pub fn stop(&self) -> Result<(String, String), AudioError> {
+    pub fn stop(&self) -> Result<(String, String, u64), AudioError> {
         let mut guard = self.inner.lock().unwrap();
         let active = guard.take().ok_or(AudioError::NotRecording)?;
+        let duration_ms = active.started_at.elapsed().as_millis() as u64;
 
         // 1. Stop the audio sources first so no new samples arrive at the
         //    mixer queues. SCK + cpal callbacks may still be unwinding when
@@ -204,7 +210,23 @@ impl RecordingHandle {
         let enc_path = crypto::encrypt_file(&active.wav_path)?;
         std::fs::remove_file(&active.wav_path)?;
 
-        Ok((active.meeting_id, enc_path.to_string_lossy().to_string()))
+        Ok((active.meeting_id, enc_path.to_string_lossy().to_string(), duration_ms))
+    }
+
+    pub fn mute(&self, muted: bool) {
+        self.muted.store(muted, Ordering::SeqCst);
+        let guard = self.inner.lock().unwrap();
+        if let Some(active) = guard.as_ref() {
+            active.mixer.set_mic_muted(muted);
+        }
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.muted.load(Ordering::SeqCst)
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.inner.lock().unwrap().is_some()
     }
 
     pub fn pause(&self) -> Result<(), AudioError> {
@@ -224,6 +246,9 @@ impl RecordingHandle {
     }
 
     pub fn audio_level(&self) -> f32 {
+        if self.muted.load(Ordering::Relaxed) {
+            return 0.0;
+        }
         let guard = self.inner.lock().unwrap();
         guard
             .as_ref()

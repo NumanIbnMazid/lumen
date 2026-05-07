@@ -11,9 +11,6 @@ interface RecordingState {
   audioLevel: number;
   encryptedPath: string | null;
   error: string | null;
-  /// Set when system-audio capture was requested in settings but failed
-  /// to start (e.g. macOS Screen Recording permission missing). The user
-  /// can dismiss it; we keep the recording running with mic-only.
   systemAudioWarning: string | null;
 }
 
@@ -24,8 +21,6 @@ interface UseRecordingReturn extends RecordingState {
   resume: () => Promise<void>;
   dismissSystemAudioWarning: () => void;
 }
-
-const POLL_INTERVAL_MS = 100;
 
 export function useRecording(): UseRecordingReturn {
   const [state, setState] = useState<RecordingState>({
@@ -38,7 +33,7 @@ export function useRecording(): UseRecordingReturn {
     systemAudioWarning: null,
   });
 
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const unlistenHeartbeatRef = useRef<UnlistenFn | null>(null);
   const unlistenTranscriptErrorRef = useRef<UnlistenFn | null>(null);
   // Reentrancy guard: stop() involves an audio-thread join + AES file encrypt
   // that can take 1–3s. Without this, repeated clicks while pending would fire
@@ -46,27 +41,26 @@ export function useRecording(): UseRecordingReturn {
   // and clobber the original call's success state.
   const stoppingRef = useRef(false);
 
-  const stopPolling = useCallback(() => {
-    if (pollRef.current !== null) {
-      clearInterval(pollRef.current);
-      pollRef.current = null;
-    }
+  const stopListening = useCallback(() => {
+    unlistenHeartbeatRef.current?.();
+    unlistenHeartbeatRef.current = null;
   }, []);
 
-  const startPolling = useCallback(() => {
-    stopPolling();
-    pollRef.current = setInterval(async () => {
-      try {
-        const [level, durationMs] = await Promise.all([
-          invoke<number>('get_audio_level'),
-          invoke<number>('get_recording_duration_ms'),
-        ]);
-        setState((s) => ({ ...s, audioLevel: level, elapsedMs: durationMs }));
-      } catch {
-        // polling errors are non-fatal
+  const startListening = useCallback(() => {
+    stopListening();
+    listen<{ durationMs: number; audioLevel: number; muted: boolean }>(
+      'recording-state',
+      ({ payload }) => {
+        setState((s) => ({
+          ...s,
+          elapsedMs: payload.durationMs,
+          audioLevel: payload.audioLevel,
+        }));
       }
-    }, POLL_INTERVAL_MS);
-  }, [stopPolling]);
+    ).then((fn) => {
+      unlistenHeartbeatRef.current = fn;
+    });
+  }, [stopListening]);
 
   useEffect(() => {
     const unlisten = listen<string>('transcription-error', ({ payload }) => {
@@ -81,12 +75,11 @@ export function useRecording(): UseRecordingReturn {
     };
   }, []);
 
-  useEffect(() => () => stopPolling(), [stopPolling]);
+  useEffect(() => () => stopListening(), [stopListening]);
 
   const start = useCallback(async () => {
     try {
       setState((s) => ({ ...s, error: null, systemAudioWarning: null }));
-      // Backend serializes camelCase: { meetingId, systemAudioActive, systemAudioWarning }.
       const res = await invoke<{
         meetingId: string;
         systemAudioActive: boolean;
@@ -104,10 +97,8 @@ export function useRecording(): UseRecordingReturn {
         systemAudioWarning,
       }));
 
-      startPolling();
+      startListening();
 
-      // Start transcription pipeline and open live-caption overlay.
-      // Language + Whisper model come from settings ("auto" → null lets Whisper detect).
       const settings = await invoke<{ transcriptionLanguage: string; whisperModel: string }>(
         'get_settings'
       );
@@ -120,26 +111,22 @@ export function useRecording(): UseRecordingReturn {
         language,
         model: settings.whisperModel || null,
       });
-      await invoke('open_overlay_window', { meetingId: meeting_id }).catch(() => {
-        // Overlay may already be open — non-fatal.
-      });
+      await invoke('open_overlay_window', { meetingId: meeting_id }).catch(() => {});
+      await invoke('open_pulse_window').catch(() => {});
     } catch (e) {
       setState((s) => ({ ...s, error: String(e) }));
     }
-  }, [startPolling]);
+  }, [startListening]);
 
   const stop = useCallback(async () => {
     if (stoppingRef.current) return;
     stoppingRef.current = true;
-    stopPolling();
-    // Flip UI to 'stopping' immediately so the button swaps to a disabled
-    // "Stopping…" state — otherwise the user keeps seeing the stop button
-    // during the 1–3s it takes to join + encrypt and clicks it again.
+    stopListening();
     setState((s) => ({ ...s, status: 'stopping', audioLevel: 0, error: null }));
     try {
-      // Stop transcription first so it can drain remaining audio.
       await invoke('stop_transcription');
       await invoke('close_overlay_window').catch(() => {});
+      await invoke('close_pulse_window').catch(() => {});
 
       const res = await invoke<{ meeting_id: string; path: string }>('stop_recording');
       setState((s) => ({
@@ -148,12 +135,16 @@ export function useRecording(): UseRecordingReturn {
         audioLevel: 0,
         encryptedPath: res.path,
       }));
+      // Brief pause so useSessions can reload, then reset to idle
+      setTimeout(() => {
+        setState((s) => (s.status === 'stopped' ? { ...s, status: 'idle' } : s));
+      }, 1500);
     } catch (e) {
       setState((s) => ({ ...s, status: 'idle', error: String(e) }));
     } finally {
       stoppingRef.current = false;
     }
-  }, [stopPolling]);
+  }, [stopListening]);
 
   const pause = useCallback(async () => {
     try {

@@ -49,6 +49,7 @@ struct MixerState {
 
     has_system: AtomicBool,
     paused: AtomicBool,
+    mic_muted: AtomicBool,
     stop_flag: AtomicBool,
 
     writer: SharedWriter,
@@ -72,6 +73,7 @@ impl Mixer {
             sys_buf: Mutex::new(VecDeque::with_capacity(MAX_BUFFER_SAMPLES)),
             has_system: AtomicBool::new(has_system),
             paused: AtomicBool::new(false),
+            mic_muted: AtomicBool::new(false),
             stop_flag: AtomicBool::new(false),
             writer,
             output_ring,
@@ -91,7 +93,8 @@ impl Mixer {
     }
 
     /// Push f32 mic samples already resampled to `MIXED_RATE` mono.
-    /// No-op while paused or after stop.
+    /// No-op while paused or after stop. Pushes zeros when mic is muted so
+    /// the WAV timestamp stays aligned without recording the speaker's voice.
     pub fn push_mic(&self, samples: &[f32]) {
         if samples.is_empty()
             || self.state.paused.load(Ordering::Relaxed)
@@ -100,10 +103,18 @@ impl Mixer {
             return;
         }
         let mut buf = self.state.mic_buf.lock().unwrap();
-        buf.extend(samples);
+        if self.state.mic_muted.load(Ordering::Relaxed) {
+            buf.extend(std::iter::repeat(0.0_f32).take(samples.len()));
+        } else {
+            buf.extend(samples);
+        }
         while buf.len() > MAX_BUFFER_SAMPLES {
             buf.pop_front();
         }
+    }
+
+    pub fn set_mic_muted(&self, muted: bool) {
+        self.state.mic_muted.store(muted, Ordering::SeqCst);
     }
 
     /// Push f32 system-audio samples already resampled to `MIXED_RATE` mono.

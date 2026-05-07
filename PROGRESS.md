@@ -14,6 +14,13 @@
 
 - Brief 0008: Voxtral (Mistral AI) transcription backend — `TranscriptionBackend` trait in `asr/`; `WhisperBackend` and new `VoxtralBackend` both implement it; backend selected at recording start from Settings; Settings → Transcription Backend picker + Mistral API Key field added
 
+- Brief 0009 Phase A+A.5: app redesign — window resized to 1280×800, sidebar navigation (Home / Sessions / Settings), BrowserRouter + react-router-dom v7 routing, CSS custom-property token system, three themes (Midnight / Eclipse / Daybreak) + system auto-resolve, ThemeProvider cross-window sync via `settings-changed` Tauri event, ThemePicker in Settings, SparkButton component
+- Brief 0009 Phase B (Sessions library): SQLite migrations (started_at / ended_at / duration_ms columns, private_note table), MeetingRow + list/get/rename/delete IPC, useSessions hook, SessionsList page with live row / inline rename / two-click delete, SessionDetail page with Recap+Echo+Margins tabs, Echo tab reuses LiveTranscript, Home recent-sessions strip
+- Brief 0009 Phase C (Pulse window): `Pulse.tsx` compact always-on-top floating window (340×130, frameless), waveform bar visualiser, Mute/Pause/Stop/Expand controls, `mute_audio` + `is_recording_muted` + `open_pulse_window` + `close_pulse_window` + `focus_main_window` IPC commands, mic-muted zeroing in audio mixer, `useRecording` opens/closes Pulse window automatically
+- Brief 0009 Phase D (Margins): `PrivateNoteRow` + 4 DB methods, `ipc/margins.rs` (add/list/update/delete_note), `useMargins` hook, full `MarginsTab` in SessionDetail — compose area (⌘↵ to save), inline edit, delete with hover reveal; note anchors to live recording timestamp when session is active
+- Brief 0009 Phase E (Live Echo): Rust heartbeat thread emits `recording-state` event at 100ms; `RecordingHandle` wrapped in `Arc` for thread access; `useRecording` replaced polling with `listen('recording-state')` — single emit, both main + Pulse windows update together
+- Brief 0009 Phase F (Polish): deleted 7 legacy components (RecordingControls, SettingsModal, SpeakerNameModal, AudioLevelMeter, RecordingPlayer, SummaryView, useMeetingFlow); global keyboard shortcuts (⌘N spark, ⌘1/2/3 nav, ⌘,  settings); SparkButton 4 states (idle/recording/paused/stopping); LiveTranscript CSS token adoption + renamed to "Echo"; Pulse window glass styling via body.pulse-window CSS; stopped→idle auto-reset after 1.5s; Whisper language picker in Settings
+
 ## TODO Items:
 
 1. Enable users to ask questions or chat during live meetings, ensuring active participation and real-time interaction.
@@ -33,3 +40,6 @@ $ apps/sidecar/.venv/bin/python scripts/decrypt-recording.py ~/.lumen/recordings
 ### Run App
 
 $ ./scripts/start.sh
+
+### Claude Resume Session
+claude --resume 249d1a7d-c5f5-4348-83c4-023c943bfc54

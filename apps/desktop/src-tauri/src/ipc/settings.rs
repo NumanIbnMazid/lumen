@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use tauri::Emitter;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -34,6 +35,10 @@ pub struct Settings {
     /// platform-native loopback API. No extra software required.
     #[serde(default)]
     pub capture_system_audio: bool,
+    /// UI theme. "system" (default) follows the OS preference.
+    /// Valid values: "system" | "midnight" | "eclipse" | "daybreak".
+    #[serde(default = "default_theme")]
+    pub theme: String,
 }
 
 fn default_llm_provider() -> String {
@@ -51,6 +56,9 @@ fn default_transcription_backend() -> String {
 fn default_whisper_model() -> String {
     "small".to_string()
 }
+fn default_theme() -> String {
+    "system".to_string()
+}
 
 impl Default for Settings {
     fn default() -> Self {
@@ -67,6 +75,7 @@ impl Default for Settings {
             speechmatics_api_key: None,
             mic_device: None,
             capture_system_audio: false,
+            theme: default_theme(),
         }
     }
 }
@@ -89,11 +98,13 @@ pub fn get_settings() -> Settings {
 }
 
 #[tauri::command]
-pub fn save_settings(settings: Settings) -> Result<(), String> {
+pub fn save_settings(app_handle: tauri::AppHandle, settings: Settings) -> Result<(), String> {
     let path = settings_path();
     if let Some(p) = path.parent() {
         std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
     }
     let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
-    std::fs::write(&path, json).map_err(|e| e.to_string())
+    std::fs::write(&path, json).map_err(|e| e.to_string())?;
+    let _ = app_handle.emit("settings-changed", settings);
+    Ok(())
 }

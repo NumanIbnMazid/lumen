@@ -18,7 +18,7 @@ pub fn start_transcription(
     language: Option<String>,
     model: Option<String>,
     transcription: State<'_, TranscriptionHandle>,
-    audio: State<'_, RecordingHandle>,
+    audio: State<'_, Arc<RecordingHandle>>,
     asr: State<'_, Arc<WhisperBackend>>,
     db: State<'_, Arc<DbHandle>>,
 ) -> Result<(), String> {
