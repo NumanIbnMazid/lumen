@@ -98,7 +98,7 @@ Enforced by **commitlint** in a pre-commit hook.
 ### PR rules
 
 - Every PR links a `briefs/<slug>.md`.
-- PR description uses the template from `07-MAAGS.md` §5.
+- PR description uses the template from `06-MAAGS.md` §5.
 - 1 reviewer required (you can self-approve initially; add a peer once you have one).
 - All CI checks must pass.
 - Squash merge only — keeps `main` linear.
@@ -186,7 +186,7 @@ CI fails on coverage drops > 2% from baseline.
 
 ### Commenting
 
-Per `07-MAAGS.md` §10 rule 7: comments explain **why**, not **what**.
+Per `06-MAAGS.md` §10 rule 7: comments explain **why**, not **what**.
 
 ```typescript
 // BAD

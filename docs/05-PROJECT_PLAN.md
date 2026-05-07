@@ -178,7 +178,7 @@ These are how we'll judge whether the launch was a success at +30 days post publ
 ## 8. Recommended weekly cadence
 
 - **Mon:** plan the week's tasks against the phase backlog; pick 5–8 items.
-- **Tue–Fri:** focus blocks. Use Claude Code with the briefs from `10-CLAUDE_CODE_BRIEF.md`.
+- **Tue–Fri:** focus blocks. Use Claude Code with the briefs from `09-CLAUDE_CODE_BRIEF.md`.
 - **Daily:** 15-min "what did I ship, what's blocking me" journal entry.
 - **Fri afternoon:** demo to yourself (or a friend) what you built. Update GIF for the README.
 - **Sat:** off (or async catch-up if behind).

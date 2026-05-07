@@ -1,9 +1,4 @@
-# 04 — Developer Continuity & Thinking Process
-
-> A successor (human or AI) reading this should be able to keep working in the
-> same style, at the same quality, without re-deriving the patterns from
-> scratch. This is **not** a feature/architecture doc — those are
-> `02-SPECIFICATION.md` and `03-ARCHITECTURE.md`. This is *how I work*.
+# 04 — Developer Guideline & Thinking Process
 
 ---
 
