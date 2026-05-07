@@ -155,7 +155,10 @@ button:disabled,
   }
   to {
     opacity: 1;
-    transform: translateY(0);
+    /* `none` — not `translateY(0)` — so we do not keep a transform on the subtree.
+       Otherwise `position: fixed` (e.g. Trace / dialog) is anchored to this box and
+       scrolls away or sits off-screen when the page is long. */
+    transform: none;
   }
 }
 
@@ -179,6 +182,150 @@ button:disabled,
   border-radius: 0.5rem;
   padding: 0.12rem 0.4rem;
   animation: transcript-active-pulse 1.6s ease-in-out infinite;
+}
+
+/* Session recap: summary / diarization pipeline */
+@keyframes recap-spinner {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes recap-shimmer-bar {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+.recap-summary-progress-spinner {
+  width: 2.25rem;
+  height: 2.25rem;
+  border-radius: 999px;
+  border: 2px solid rgb(129 140 248 / 0.22);
+  border-top-color: rgb(165 180 252);
+  animation: recap-spinner 0.85s linear infinite;
+}
+
+.recap-summary-progress-track {
+  height: 3px;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.06);
+  overflow: hidden;
+  position: relative;
+}
+
+.recap-summary-progress-track::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  border-radius: inherit;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    rgb(129 140 248 / 0.55),
+    rgb(196 181 253 / 0.75),
+    rgb(129 140 248 / 0.55),
+    transparent
+  );
+  animation: recap-shimmer-bar 1.35s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .recap-summary-progress-spinner {
+    animation: none;
+    border-top-color: rgb(165 180 252);
+  }
+
+  .recap-summary-progress-track::after {
+    animation: none;
+    left: 0;
+    width: 40%;
+    opacity: 0.8;
+  }
+}
+
+/* ─── Recap markdown (TipTap / ProseMirror) ────────────────────────────── */
+.recap-md-editor .recap-md-editor-inner {
+  outline: none;
+  min-height: 48vh;
+}
+
+.recap-md-editor .ProseMirror {
+  color: var(--lumen-text-primary);
+  caret-color: var(--lumen-text-primary);
+}
+
+.recap-md-editor .ProseMirror p {
+  margin: 0.35em 0;
+}
+
+.recap-md-editor .ProseMirror h1 {
+  font-size: 1.5rem;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  margin: 0.65em 0 0.35em;
+  line-height: 1.25;
+  color: var(--lumen-text-primary);
+}
+
+.recap-md-editor .ProseMirror h2 {
+  font-size: 1.2rem;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  margin: 0.75em 0 0.35em;
+  color: var(--lumen-text-primary);
+}
+
+.recap-md-editor .ProseMirror h3 {
+  font-size: 1.05rem;
+  font-weight: 600;
+  margin: 0.6em 0 0.25em;
+  color: var(--lumen-text-secondary);
+}
+
+.recap-md-editor .ProseMirror ul,
+.recap-md-editor .ProseMirror ol {
+  padding-left: 1.35rem;
+  margin: 0.35em 0;
+}
+
+.recap-md-editor .ProseMirror a {
+  color: rgb(165 180 252);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.recap-md-editor .ProseMirror code {
+  font-size: 0.9em;
+  padding: 0.1em 0.35em;
+  border-radius: 0.3em;
+  background: var(--lumen-glass-fill-strong);
+}
+
+.recap-md-editor .ProseMirror pre {
+  margin: 0.5em 0;
+  padding: 0.75rem 1rem;
+  border-radius: 0.65rem;
+  background: var(--lumen-glass-fill-strong);
+  border: 1px solid var(--lumen-glass-border);
+  overflow-x: auto;
+}
+
+.recap-md-editor .ProseMirror pre code {
+  padding: 0;
+  background: transparent;
+}
+
+.recap-md-editor .ProseMirror p.is-editor-empty:first-child::before {
+  color: var(--lumen-text-muted);
+  content: attr(data-placeholder);
+  float: left;
+  height: 0;
+  pointer-events: none;
 }
 
 /* ─── Theme transition ─────────────────────────────────────────────────── */

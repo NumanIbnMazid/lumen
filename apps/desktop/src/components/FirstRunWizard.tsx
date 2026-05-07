@@ -204,7 +204,8 @@ function KeysStep({
 
       <label className="flex flex-col gap-1.5">
         <span className="text-xs font-medium uppercase tracking-wider text-white/60">
-          HuggingFace token <span className="text-white/30">(for speaker diarization)</span>
+          HuggingFace token{' '}
+          <span className="text-white/30">(optional · pyannote diarization in the cloud)</span>
         </span>
         <input
           type="password"

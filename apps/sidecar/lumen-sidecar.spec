@@ -43,6 +43,16 @@ for _pkg in _pkgs:
     binaries += b
     hiddenimports += h
 
+# LLM clients are imported lazily inside provider modules — Analysis would miss them.
+for _extra in ("google.generativeai", "openai", "anthropic", "ollama"):
+    try:
+        d, b, h = _collect(_extra)
+        datas += d
+        binaries += b
+        hiddenimports += h
+    except Exception:
+        pass
+
 # uvicorn loads its protocol/loop/lifespan implementations via importlib at
 # runtime, so PyInstaller can't see them statically.
 hiddenimports += collect_submodules("uvicorn")

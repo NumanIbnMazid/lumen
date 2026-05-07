@@ -1,9 +1,33 @@
-import { Outlet } from 'react-router-dom';
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+import { useEffect } from 'react';
+import { Outlet, useNavigate } from 'react-router-dom';
 import { Sidebar } from '../components/Sidebar.js';
+import { useDesktopNotificationWarmup } from '../hooks/useDesktopNotificationWarmup.js';
 import { useKeyboardShortcuts } from '../hooks/useKeyboardShortcuts.js';
+import { writePipelineState } from '../lib/meetingSummaryPipelineStorage.js';
 
 export function Main() {
   useKeyboardShortcuts();
+  useDesktopNotificationWarmup();
+
+  const navigate = useNavigate();
+
+  /** After stop recording (any window), open this session’s Summary tab and show pipeline progress. */
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    listen<string>('recording-stopped', ({ payload: meetingId }) => {
+      if (!meetingId) return;
+      writePipelineState(meetingId, 'diarizing', Date.now());
+      navigate(`/sessions/${meetingId}`, { replace: true });
+      void invoke('focus_main_window').catch(() => {});
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, [navigate]);
 
   return (
     <div

@@ -5,13 +5,47 @@ use tauri::Emitter;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SummaryCustomTemplate {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub instructions: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Settings {
     #[serde(default = "default_llm_provider")]
     pub llm_provider: String,
     pub anthropic_api_key: Option<String>,
+    /// OpenAI (ChatGPT) API key — used when `llm_provider` is `openai`.
+    #[serde(default)]
+    pub openai_api_key: Option<String>,
+    /// Google AI (Gemini) API key — used when `llm_provider` is `gemini`.
+    #[serde(default)]
+    pub google_api_key: Option<String>,
     pub hf_token: Option<String>,
     #[serde(default = "default_ollama_model")]
     pub ollama_model: String,
+    /// Ollama HTTP base URL (e.g. http://127.0.0.1:11434).
+    #[serde(default = "default_ollama_host")]
+    pub ollama_host: String,
+    /// Built-in template id for auto summary after a meeting (see sidecar VALID_TEMPLATES).
+    #[serde(default = "default_summary_template")]
+    pub summary_template: String,
+    /// User-defined recap templates (`custom:<id>` selections store `id` here).
+    #[serde(default)]
+    pub summary_custom_templates: Vec<SummaryCustomTemplate>,
+    /// Target language for summary prose (ISO 639-1, e.g. en, es).
+    #[serde(default = "default_summary_output_language")]
+    pub summary_output_language: String,
+    /// concise | standard | detailed
+    #[serde(default = "default_summary_detail_level")]
+    pub summary_detail_level: String,
+    /// Appended to the LLM prompt for all summaries.
+    #[serde(default)]
+    pub summary_extra_instructions: String,
     /// ISO 639-1 code (e.g. "en", "bn") or "auto" for Whisper auto-detect.
     #[serde(default = "default_transcription_language")]
     pub transcription_language: String,
@@ -25,7 +59,7 @@ pub struct Settings {
     /// Active transcription backend: "whisper" (default) | "voxtral".
     #[serde(default = "default_transcription_backend")]
     pub transcription_backend: String,
-    /// Mistral AI API key — required when `transcription_backend` is "voxtral".
+    /// Mistral AI API key — transcription when backend is `"voxtral"`, summaries when `llm_provider` is `"mistral"`.
     pub mistral_api_key: Option<String>,
     /// Speechmatics API key — required when `transcription_backend` is "speechmatics".
     pub speechmatics_api_key: Option<String>,
@@ -51,6 +85,18 @@ fn default_llm_provider() -> String {
 fn default_ollama_model() -> String {
     "llama3.2".to_string()
 }
+fn default_ollama_host() -> String {
+    "http://127.0.0.1:11434".to_string()
+}
+fn default_summary_template() -> String {
+    "meeting".to_string()
+}
+fn default_summary_output_language() -> String {
+    "en".to_string()
+}
+fn default_summary_detail_level() -> String {
+    "standard".to_string()
+}
 fn default_transcription_language() -> String {
     "auto".to_string()
 }
@@ -72,8 +118,16 @@ impl Default for Settings {
         Self {
             llm_provider: default_llm_provider(),
             anthropic_api_key: None,
+            openai_api_key: None,
+            google_api_key: None,
             hf_token: None,
             ollama_model: default_ollama_model(),
+            ollama_host: default_ollama_host(),
+            summary_template: default_summary_template(),
+            summary_custom_templates: Vec::new(),
+            summary_output_language: default_summary_output_language(),
+            summary_detail_level: default_summary_detail_level(),
+            summary_extra_instructions: String::new(),
             transcription_language: default_transcription_language(),
             whisper_model: default_whisper_model(),
             first_run_complete: false,

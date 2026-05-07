@@ -4,8 +4,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { ThemePicker } from '../components/ThemePicker.js';
 import { WhisperModelPicker } from '../components/WhisperModelPicker.js';
 import type { ModelName } from '../hooks/useModels.js';
-import { type Settings, useSettings } from '../hooks/useSettings.js';
+import { type Settings, type SummaryCustomTemplate, useSettings } from '../hooks/useSettings.js';
 import type { ThemeKey } from '../hooks/useTheme.js';
+import { SUMMARY_BUILTIN_TEMPLATE_OPTIONS } from '../lib/summaryBuiltinTemplates.js';
 
 interface AudioDeviceInfo {
   name: string;
@@ -74,7 +75,11 @@ export function SettingsPage() {
   }, [whisperModel]);
 
   useEffect(() => {
-    if (settings && !form) setForm(settings);
+    if (settings && !form)
+      setForm({
+        ...settings,
+        summaryCustomTemplates: settings.summaryCustomTemplates ?? [],
+      });
   }, [settings, form]);
 
   useEffect(() => {
@@ -101,6 +106,48 @@ export function SettingsPage() {
   }, [form, save, settings]);
 
   if (!form) return null;
+
+  const patchCustomTemplate = (
+    id: string,
+    patch: Partial<Pick<SummaryCustomTemplate, 'name' | 'instructions'>>
+  ) => {
+    setForm((f) =>
+      !f
+        ? f
+        : {
+            ...f,
+            summaryCustomTemplates: (f.summaryCustomTemplates ?? []).map((t) =>
+              t.id === id ? { ...t, ...patch } : t
+            ),
+          }
+    );
+  };
+
+  const removeCustomTemplate = (id: string) => {
+    setForm((f) => {
+      if (!f) return f;
+      const nextTemplates = (f.summaryCustomTemplates ?? []).filter((t) => t.id !== id);
+      let summaryTemplate = f.summaryTemplate;
+      if (`custom:${id}` === summaryTemplate) {
+        summaryTemplate = 'meeting';
+      }
+      return { ...f, summaryCustomTemplates: nextTemplates, summaryTemplate };
+    });
+  };
+
+  const addCustomTemplate = () => {
+    setForm((f) => {
+      if (!f) return f;
+      const tid = crypto.randomUUID();
+      return {
+        ...f,
+        summaryCustomTemplates: [
+          ...(f.summaryCustomTemplates ?? []),
+          { id: tid, name: 'New template', instructions: '' },
+        ],
+      };
+    });
+  };
 
   return (
     <div className="h-full overflow-y-auto px-8 py-8">
@@ -280,7 +327,10 @@ export function SettingsPage() {
             )}
 
             {form.transcriptionBackend === 'voxtral' && (
-              <Field label="Mistral API Key" hint="Charged at $0.003 / min of audio">
+              <Field
+                label="Mistral API Key"
+                hint="Charged at $0.003 / min of audio · also used for summaries if Mistral is your LLM"
+              >
                 <input
                   type="password"
                   className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-sm placeholder-white/30 outline-none focus:glass-input-focus"
@@ -366,6 +416,9 @@ export function SettingsPage() {
                 onChange={(e) => set('llmProvider', e.target.value)}
               >
                 <option value="claude">Claude (Anthropic)</option>
+                <option value="openai">ChatGPT (OpenAI)</option>
+                <option value="gemini">Gemini (Google AI)</option>
+                <option value="mistral">Mistral (cloud)</option>
                 <option value="ollama">Ollama (local)</option>
               </select>
             </Field>
@@ -383,20 +436,201 @@ export function SettingsPage() {
               </Field>
             )}
 
-            {form.llmProvider === 'ollama' && (
-              <Field label="Ollama Model">
+            {form.llmProvider === 'openai' && (
+              <Field
+                label="OpenAI API Key"
+                hint="Used only on this device · stored in ~/.lumen/config.json"
+              >
                 <input
-                  type="text"
+                  type="password"
                   className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-sm placeholder-white/30 outline-none focus:glass-input-focus"
                   style={{ color: 'var(--lumen-text-primary)' }}
-                  placeholder="llama3.2"
-                  value={form.ollamaModel}
-                  onChange={(e) => set('ollamaModel', e.target.value)}
+                  placeholder="sk-…"
+                  value={form.openaiApiKey ?? ''}
+                  onChange={(e) => set('openaiApiKey', e.target.value || null)}
                 />
               </Field>
             )}
 
-            <Field label="HuggingFace Token" hint="Required for speaker diarization">
+            {form.llmProvider === 'gemini' && (
+              <Field label="Google AI API Key" hint="Gemini · from Google AI Studio">
+                <input
+                  type="password"
+                  className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-sm placeholder-white/30 outline-none focus:glass-input-focus"
+                  style={{ color: 'var(--lumen-text-primary)' }}
+                  placeholder="AI…"
+                  value={form.googleApiKey ?? ''}
+                  onChange={(e) => set('googleApiKey', e.target.value || null)}
+                />
+              </Field>
+            )}
+
+            {form.llmProvider === 'mistral' && (
+              <Field
+                label="Mistral API Key"
+                hint="Same field as Transcription → Voxtral if you use both"
+              >
+                <input
+                  type="password"
+                  className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-sm placeholder-white/30 outline-none focus:glass-input-focus"
+                  style={{ color: 'var(--lumen-text-primary)' }}
+                  placeholder="…"
+                  value={form.mistralApiKey ?? ''}
+                  onChange={(e) => set('mistralApiKey', e.target.value || null)}
+                />
+              </Field>
+            )}
+
+            {form.llmProvider === 'ollama' && (
+              <>
+                <Field label="Ollama host" hint="HTTP base URL for your local server">
+                  <input
+                    type="text"
+                    className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-sm placeholder-white/30 outline-none focus:glass-input-focus"
+                    style={{ color: 'var(--lumen-text-primary)' }}
+                    placeholder="http://127.0.0.1:11434"
+                    value={form.ollamaHost}
+                    onChange={(e) => set('ollamaHost', e.target.value)}
+                  />
+                </Field>
+                <Field label="Ollama Model">
+                  <input
+                    type="text"
+                    className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-sm placeholder-white/30 outline-none focus:glass-input-focus"
+                    style={{ color: 'var(--lumen-text-primary)' }}
+                    placeholder="llama3.2"
+                    value={form.ollamaModel}
+                    onChange={(e) => set('ollamaModel', e.target.value)}
+                  />
+                </Field>
+              </>
+            )}
+
+            <Field
+              label="Custom recap templates"
+              hint="Describe structure, tone, and audience — the sidecar treats these as plain-text guidance."
+            >
+              <div className="space-y-3">
+                {(form.summaryCustomTemplates ?? []).map((t) => (
+                  <div
+                    key={t.id}
+                    className="rounded-xl border px-3 py-3"
+                    style={{
+                      borderColor: 'var(--lumen-glass-border)',
+                      background: 'var(--lumen-glass-fill)',
+                    }}
+                  >
+                    <div className="mb-2 flex flex-wrap gap-2">
+                      <input
+                        type="text"
+                        className="glass-input min-w-[140px] flex-1 rounded-lg px-2.5 py-2 text-sm outline-none focus:glass-input-focus"
+                        style={{ color: 'var(--lumen-text-primary)' }}
+                        placeholder="Display name"
+                        value={t.name}
+                        onChange={(e) => patchCustomTemplate(t.id, { name: e.target.value })}
+                      />
+                      <button
+                        type="button"
+                        className="rounded-lg px-2.5 py-2 text-xs text-rose-300/90 hover:bg-white/[0.06]"
+                        onClick={() => removeCustomTemplate(t.id)}
+                      >
+                        Remove
+                      </button>
+                    </div>
+                    <textarea
+                      className="glass-input min-h-[92px] w-full resize-y rounded-lg px-2.5 py-2 text-sm outline-none focus:glass-input-focus"
+                      style={{ color: 'var(--lumen-text-primary)' }}
+                      placeholder="e.g. Sections: Context, Risks, Next steps. Tone: terse; audience: CTO."
+                      value={t.instructions}
+                      onChange={(e) => patchCustomTemplate(t.id, { instructions: e.target.value })}
+                    />
+                  </div>
+                ))}
+                <button
+                  type="button"
+                  className="rounded-lg border border-white/15 px-3 py-2 text-xs font-medium hover:bg-white/[0.06]"
+                  style={{ color: 'var(--lumen-text-secondary)' }}
+                  onClick={addCustomTemplate}
+                >
+                  Add template
+                </button>
+              </div>
+            </Field>
+
+            <Field
+              label="Default summary template"
+              hint="Used when a meeting ends and for Regenerate in the Summary tab"
+            >
+              <select
+                className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm outline-none focus:glass-input-focus"
+                style={{ color: 'var(--lumen-text-primary)' }}
+                value={form.summaryTemplate}
+                onChange={(e) => set('summaryTemplate', e.target.value)}
+              >
+                {SUMMARY_BUILTIN_TEMPLATE_OPTIONS.map((o) => (
+                  <option key={o.id} value={o.id}>
+                    {o.label}
+                  </option>
+                ))}
+                {(form.summaryCustomTemplates ?? []).map((t) => (
+                  <option key={t.id} value={`custom:${t.id}`}>
+                    {t.name.trim() ? t.name.trim() : 'Custom template'}
+                  </option>
+                ))}
+              </select>
+            </Field>
+
+            <Field label="Summary language" hint="ISO language for generated prose">
+              <select
+                className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm outline-none focus:glass-input-focus"
+                style={{ color: 'var(--lumen-text-primary)' }}
+                value={form.summaryOutputLanguage}
+                onChange={(e) => set('summaryOutputLanguage', e.target.value)}
+              >
+                <option value="en">English</option>
+                <option value="es">Español</option>
+                <option value="fr">Français</option>
+                <option value="de">Deutsch</option>
+                <option value="bn">বাংলা</option>
+                <option value="hi">हिन्दी</option>
+                <option value="ja">日本語</option>
+                <option value="zh">中文</option>
+                <option value="pt">Português</option>
+                <option value="ar">العربية</option>
+                <option value="ru">Русский</option>
+              </select>
+            </Field>
+
+            <Field label="Summary detail level">
+              <select
+                className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm outline-none focus:glass-input-focus"
+                style={{ color: 'var(--lumen-text-primary)' }}
+                value={form.summaryDetailLevel}
+                onChange={(e) => set('summaryDetailLevel', e.target.value)}
+              >
+                <option value="concise">Concise</option>
+                <option value="standard">Standard</option>
+                <option value="detailed">Detailed</option>
+              </select>
+            </Field>
+
+            <Field
+              label="Extra summary instructions"
+              hint="Appended to every summary prompt (tone, audience, must-include items)"
+            >
+              <textarea
+                className="glass-input min-h-[88px] w-full resize-y rounded-xl px-3.5 py-2.5 text-sm outline-none focus:glass-input-focus"
+                style={{ color: 'var(--lumen-text-primary)' }}
+                placeholder="e.g. Use bullet lists for decisions. Audience: executive team."
+                value={form.summaryExtraInstructions}
+                onChange={(e) => set('summaryExtraInstructions', e.target.value)}
+              />
+            </Field>
+
+            <Field
+              label="Hugging Face token"
+              hint="Optional · enables cloud speaker diarization (pyannote) after a meeting"
+            >
               <input
                 type="password"
                 className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-sm placeholder-white/30 outline-none focus:glass-input-focus"
@@ -405,6 +639,14 @@ export function SettingsPage() {
                 value={form.hfToken ?? ''}
                 onChange={(e) => set('hfToken', e.target.value || null)}
               />
+              <p
+                className="mt-1 text-[10px] leading-snug"
+                style={{ color: 'var(--lumen-text-muted)' }}
+              >
+                Not used for transcription or LLM summaries. Lumen can still label speakers from the
+                recording without this; the token only unlocks the optional pyannote diarization
+                step.
+              </p>
             </Field>
           </Section>
 

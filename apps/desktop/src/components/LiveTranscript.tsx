@@ -47,6 +47,12 @@ export function LiveTranscript({
   const lastAutoCenteredSentenceRef = useRef<string | null>(null);
   const autoScrollUntilRef = useRef(0);
 
+  useEffect(() => {
+    void activeMs;
+    didInitialPlaybackAlignRef.current = false;
+    lastAutoCenteredSentenceRef.current = null;
+  }, [activeMs]);
+
   const sentences = useMemo(() => groupIntoSentences(segments), [segments]);
   const order = useMemo(() => speakerOrder(sentences), [sentences]);
 

@@ -440,7 +440,7 @@ export function Pulse() {
             </div>
           </div>
 
-          {/* Toggle strip: ↑ hide controls (when transcript is open) · Transcript ↓/↑ */}
+          {/* Toggle strip: ↑ hide controls (when transcript is open) · Transcript ↑/↓ */}
           <div
             className="flex shrink-0 divide-x border-t"
             style={{

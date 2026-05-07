@@ -1,6 +1,6 @@
 use std::{path::PathBuf, sync::Mutex};
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use thiserror::Error;
 use uuid::Uuid;
@@ -11,6 +11,8 @@ pub enum DbError {
     Rusqlite(#[from] rusqlite::Error),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+    #[error("not found")]
+    NotFound,
 }
 
 const SCHEMA: &str = "
@@ -148,7 +150,20 @@ const MIGRATIONS: &[&str] = &[
     // v5 → v6: track speaker assignment audit metadata per transcript segment.
     "ALTER TABLE transcript_segment ADD COLUMN speaker_updated_at INTEGER;
      ALTER TABLE transcript_segment ADD COLUMN speaker_update_reason TEXT;",
+    // v6 → v7: summary sections carry speaker attribution + evidence for recap UI.
+    "ALTER TABLE summary_section ADD COLUMN speakers_json TEXT;
+     ALTER TABLE summary_section ADD COLUMN anchor_time_s REAL;
+     ALTER TABLE summary_section ADD COLUMN transcript_context TEXT;",
+    // v7 → v8: optional user-facing notice when cloud LLM falls back to Ollama.
+    "ALTER TABLE summary ADD COLUMN fallback_notice TEXT;",
+    // v8 → v9: app-level metadata (e.g. FTS maintenance flags).
+    "CREATE TABLE IF NOT EXISTS app_meta (
+        key   TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+     );",
 ];
+
+const FTS_FULL_BACKFILL_KEY: &str = "meeting_search_full_backfill_v1";
 
 // ---------------------------------------------------------------------------
 // Row types returned to the IPC layer
@@ -219,12 +234,15 @@ pub struct VoiceProfileEmbedding {
 }
 
 #[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
 pub struct SummaryRow {
     pub id: String,
     pub meeting_id: String,
     pub title: String,
     pub template: String,
     pub provider: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_notice: Option<String>,
     pub sections: Vec<SummarySectionRow>,
     pub action_items: Vec<String>,
     pub key_timestamps: Vec<SummaryTimestampRow>,
@@ -232,12 +250,31 @@ pub struct SummaryRow {
 }
 
 #[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
 pub struct SummarySectionRow {
+    pub id: String,
     pub title: String,
     pub content: String,
+    #[serde(default)]
+    pub speakers: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anchor_time_s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transcript_context: Option<String>,
+}
+
+/// Input for persisting structured summary sections after LLM generation.
+#[derive(Debug, Clone)]
+pub struct SummarySectionDraft {
+    pub title: String,
+    pub content: String,
+    pub speakers: Vec<String>,
+    pub anchor_time_s: Option<f64>,
+    pub transcript_context: Option<String>,
 }
 
 #[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
 pub struct SummaryTimestampRow {
     pub label: String,
     pub time_s: f64,
@@ -302,6 +339,22 @@ impl DbHandle {
                 conn.execute_batch(migration)?;
                 conn.execute_batch(&format!("PRAGMA user_version = {}", i + 1))?;
             }
+        }
+
+        // Switching to per-meeting FTS refresh: one full rebuild so older DBs stay consistent.
+        let flagged: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM app_meta WHERE key = ?1 LIMIT 1",
+                params![FTS_FULL_BACKFILL_KEY],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if flagged.is_none() {
+            rebuild_meeting_search_index(&conn)?;
+            conn.execute(
+                "INSERT INTO app_meta (key, value) VALUES (?1, '1')",
+                params![FTS_FULL_BACKFILL_KEY],
+            )?;
         }
 
         Ok(Self {
@@ -384,6 +437,7 @@ impl DbHandle {
             "UPDATE meeting SET title = ?1 WHERE id = ?2 AND title IS NULL",
             params![title, meeting_id],
         )?;
+        refresh_meeting_search_row(&conn, meeting_id)?;
         Ok(())
     }
 
@@ -420,7 +474,6 @@ impl DbHandle {
         to_ms: Option<i64>,
     ) -> Result<Vec<MeetingRow>, DbError> {
         let conn = self.conn.lock().unwrap();
-        rebuild_meeting_search_index(&conn)?;
         let q_norm = query
             .map(str::trim)
             .filter(|q| !q.is_empty())
@@ -514,10 +567,14 @@ impl DbHandle {
     }
 
     pub fn rename_meeting(&self, meeting_id: &str, title: &str) -> Result<(), DbError> {
-        self.conn.lock().unwrap().execute(
-            "UPDATE meeting SET title = ?1 WHERE id = ?2",
-            params![title, meeting_id],
-        )?;
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE meeting SET title = ?1 WHERE id = ?2",
+                params![title, meeting_id],
+            )?;
+            refresh_meeting_search_row(&conn, meeting_id)?;
+        }
         Ok(())
     }
 
@@ -525,6 +582,10 @@ impl DbHandle {
         // transcript_segment, speaker, summary have no CASCADE in original schema
         // so we delete them manually before removing the meeting row.
         let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM meeting_search WHERE meeting_id = ?1",
+            params![meeting_id],
+        )?;
         conn.execute(
             "DELETE FROM summary_action_item WHERE summary_id IN (SELECT id FROM summary WHERE meeting_id = ?1)",
             params![meeting_id],
@@ -673,12 +734,16 @@ impl DbHandle {
     ) -> Result<TranscriptSegmentRow, DbError> {
         let id = Uuid::new_v4().to_string();
         let now = now_ms();
-        self.conn.lock().unwrap().execute(
-            "INSERT INTO transcript_segment
-             (id, meeting_id, start_ms, end_ms, text, language, confidence, speaker_id, speaker_updated_at, speaker_update_reason, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, NULL, ?8)",
-            params![id, meeting_id, start_ms, end_ms, text, language, confidence, now],
-        )?;
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO transcript_segment
+                 (id, meeting_id, start_ms, end_ms, text, language, confidence, speaker_id, speaker_updated_at, speaker_update_reason, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, NULL, ?8)",
+                params![id, meeting_id, start_ms, end_ms, text, language, confidence, now],
+            )?;
+            refresh_meeting_search_row(&conn, meeting_id)?;
+        }
         Ok(TranscriptSegmentRow {
             id,
             meeting_id: meeting_id.to_string(),
@@ -729,12 +794,16 @@ impl DbHandle {
     pub fn insert_speaker(&self, meeting_id: &str, label: &str) -> Result<SpeakerRow, DbError> {
         let id = Uuid::new_v4().to_string();
         let now = now_ms();
-        self.conn.lock().unwrap().execute(
-            "INSERT OR IGNORE INTO speaker
-             (id, meeting_id, label, name, voice_profile_id, match_source, created_at)
-             VALUES (?1, ?2, ?3, NULL, NULL, 'unknown', ?4)",
-            params![id, meeting_id, label, now],
-        )?;
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "INSERT OR IGNORE INTO speaker
+                 (id, meeting_id, label, name, voice_profile_id, match_source, created_at)
+                 VALUES (?1, ?2, ?3, NULL, NULL, 'unknown', ?4)",
+                params![id, meeting_id, label, now],
+            )?;
+            refresh_meeting_search_row(&conn, meeting_id)?;
+        }
         Ok(SpeakerRow {
             id,
             meeting_id: meeting_id.to_string(),
@@ -819,10 +888,21 @@ impl DbHandle {
     }
 
     pub fn update_speaker_name(&self, speaker_id: &str, name: &str) -> Result<(), DbError> {
-        self.conn.lock().unwrap().execute(
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
             "UPDATE speaker SET name = ?1, match_source = 'manual' WHERE id = ?2",
             params![name, speaker_id],
         )?;
+        let mid: Option<String> = conn
+            .query_row(
+                "SELECT meeting_id FROM speaker WHERE id = ?1",
+                params![speaker_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(m) = mid {
+            refresh_meeting_search_row(&conn, &m)?;
+        }
         Ok(())
     }
 
@@ -1187,6 +1267,18 @@ impl DbHandle {
     // Summary helpers
     // -------------------------------------------------------------------------
 
+    /// True if this meeting already has at least one stored summary (any generation).
+    /// Used to apply LLM-derived session list title only on the first successful summary.
+    pub fn meeting_has_summary(&self, meeting_id: &str) -> Result<bool, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM summary WHERE meeting_id = ?1",
+            params![meeting_id],
+            |row| row.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn insert_summary(
         &self,
@@ -1194,7 +1286,8 @@ impl DbHandle {
         title: &str,
         template: &str,
         provider: &str,
-        sections: &[(String, String)],
+        fallback_notice: Option<&str>,
+        sections: &[SummarySectionDraft],
         action_items: &[String],
         key_timestamps: &[(String, f64)],
     ) -> Result<SummaryRow, DbError> {
@@ -1203,16 +1296,34 @@ impl DbHandle {
         {
             let conn = self.conn.lock().unwrap();
             conn.execute(
-                "INSERT INTO summary (id, meeting_id, title, template, provider, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![summary_id, meeting_id, title, template, provider, now],
+                "INSERT INTO summary (id, meeting_id, title, template, provider, fallback_notice, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    summary_id,
+                    meeting_id,
+                    title,
+                    template,
+                    provider,
+                    fallback_notice,
+                    now
+                ],
             )?;
-            for (pos, (sec_title, sec_content)) in sections.iter().enumerate() {
+            for (pos, draft) in sections.iter().enumerate() {
                 let sec_id = Uuid::new_v4().to_string();
+                let speakers_json = serde_json::to_string(&draft.speakers).unwrap_or_else(|_| "[]".to_string());
                 conn.execute(
-                    "INSERT INTO summary_section (id, summary_id, position, title, content)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![sec_id, summary_id, pos as i64, sec_title, sec_content],
+                    "INSERT INTO summary_section (id, summary_id, position, title, content, speakers_json, anchor_time_s, transcript_context)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        sec_id,
+                        summary_id,
+                        pos as i64,
+                        draft.title,
+                        draft.content,
+                        speakers_json,
+                        draft.anchor_time_s,
+                        draft.transcript_context,
+                    ],
                 )?;
             }
             for (pos, text) in action_items.iter().enumerate() {
@@ -1231,20 +1342,27 @@ impl DbHandle {
                     params![ts_id, summary_id, label, time_s],
                 )?;
             }
+            refresh_meeting_search_row(&conn, meeting_id)?;
         }
+        let sections_out = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare(
+                "SELECT id, title, content, speakers_json, anchor_time_s, transcript_context
+                 FROM summary_section WHERE summary_id = ?1 ORDER BY position",
+            )?;
+            stmt
+                .query_map(params![summary_id], |row| Self::summary_section_row_from_sql(row))
+                .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())?
+        };
+
         Ok(SummaryRow {
             id: summary_id,
             meeting_id: meeting_id.to_string(),
             title: title.to_string(),
             template: template.to_string(),
             provider: provider.to_string(),
-            sections: sections
-                .iter()
-                .map(|(t, c)| SummarySectionRow {
-                    title: t.clone(),
-                    content: c.clone(),
-                })
-                .collect(),
+            fallback_notice: fallback_notice.map(std::string::ToString::to_string),
+            sections: sections_out,
             action_items: action_items.to_vec(),
             key_timestamps: key_timestamps
                 .iter()
@@ -1257,11 +1375,159 @@ impl DbHandle {
         })
     }
 
+    fn summary_section_row_from_sql(row: &rusqlite::Row<'_>) -> rusqlite::Result<SummarySectionRow> {
+        let speakers_json: Option<String> = row.get(3)?;
+        let speakers: Vec<String> = speakers_json
+            .and_then(|j| serde_json::from_str(&j).ok())
+            .unwrap_or_default();
+        Ok(SummarySectionRow {
+            id: row.get(0)?,
+            title: row.get(1)?,
+            content: row.get(2)?,
+            speakers,
+            anchor_time_s: row.get::<_, Option<f64>>(4)?,
+            transcript_context: row.get::<_, Option<String>>(5)?,
+        })
+    }
+
+    pub fn update_summary_section(
+        &self,
+        section_id: &str,
+        title: Option<&str>,
+        content: Option<&str>,
+    ) -> Result<(), DbError> {
+        if title.is_none() && content.is_none() {
+            return Ok(());
+        }
+        let exists: Option<String> = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare(
+                "SELECT summary.meeting_id FROM summary_section
+                 JOIN summary ON summary_section.summary_id = summary.id
+                 WHERE summary_section.id = ?1",
+            )?;
+            stmt
+                .query_row(params![section_id], |row| row.get::<_, String>(0))
+                .optional()?
+        };
+        let meeting_id = exists.ok_or(DbError::NotFound)?;
+
+        {
+            let conn = self.conn.lock().unwrap();
+            if let Some(t) = title {
+                conn.execute(
+                    "UPDATE summary_section SET title = ?1 WHERE id = ?2",
+                    params![t, section_id],
+                )?;
+            }
+            if let Some(c) = content {
+                conn.execute(
+                    "UPDATE summary_section SET content = ?1 WHERE id = ?2",
+                    params![c, section_id],
+                )?;
+            }
+            refresh_meeting_search_row(&conn, &meeting_id)?;
+        }
+        Ok(())
+    }
+
+    /// Replace summary title + section bodies from the single-document markdown editor while
+    /// preserving per-section IDs and metadata (speakers, anchors, trace) whenever the section slot still exists.
+    pub fn sync_summary_document(
+        &self,
+        meeting_id: &str,
+        summary_id: &str,
+        title: &str,
+        sections: &[(String, String)],
+        action_items: &[String],
+    ) -> Result<(), DbError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let ok: Option<String> = tx
+            .query_row(
+                "SELECT meeting_id FROM summary WHERE id = ?1 LIMIT 1",
+                params![summary_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        let Some(mid) = ok else {
+            return Err(DbError::NotFound);
+        };
+        if mid != meeting_id {
+            return Err(DbError::NotFound);
+        }
+
+        tx.execute("UPDATE summary SET title = ?1 WHERE id = ?2", params![title, summary_id])?;
+
+        type SecMeta = (String, Vec<String>, Option<f64>, Option<String>);
+        let existing: Vec<SecMeta> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, speakers_json, anchor_time_s, transcript_context FROM summary_section
+                 WHERE summary_id = ?1 ORDER BY position ASC",
+            )?;
+            let rows = stmt.query_map(params![summary_id], |row| {
+                let sj: Option<String> = row.get(1)?;
+                let speakers: Vec<String> = sj
+                    .and_then(|j| serde_json::from_str(&j).ok())
+                    .unwrap_or_default();
+                Ok((
+                    row.get::<_, String>(0)?,
+                    speakers,
+                    row.get::<_, Option<f64>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            })?;
+            let collected = rows.collect::<Result<Vec<_>, _>>()?;
+            collected
+        };
+
+        let old_count = existing.len();
+        let new_count = sections.len();
+        if old_count > new_count {
+            for row in existing.iter().skip(new_count) {
+                tx.execute("DELETE FROM summary_section WHERE id = ?1", params![row.0])?;
+            }
+        }
+
+        for (i, (t, c)) in sections.iter().enumerate() {
+            if let Some((id, _, _, _)) = existing.get(i) {
+                tx.execute(
+                    "UPDATE summary_section SET position = ?1, title = ?2, content = ?3 WHERE id = ?4",
+                    params![i as i64, t, c, id],
+                )?;
+            } else {
+                let sec_id = Uuid::new_v4().to_string();
+                tx.execute(
+                    "INSERT INTO summary_section (id, summary_id, position, title, content, speakers_json, anchor_time_s, transcript_context)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL)",
+                    params![sec_id, summary_id, i as i64, t, c, "[]"],
+                )?;
+            }
+        }
+
+        tx.execute(
+            "DELETE FROM summary_action_item WHERE summary_id = ?1",
+            params![summary_id],
+        )?;
+        for (pos, text) in action_items.iter().enumerate() {
+            let item_id = Uuid::new_v4().to_string();
+            tx.execute(
+                "INSERT INTO summary_action_item (id, summary_id, position, text)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![item_id, summary_id, pos as i64, text],
+            )?;
+        }
+
+        tx.commit()?;
+        refresh_meeting_search_row(&conn, meeting_id)?;
+        Ok(())
+    }
+
     pub fn get_summary(&self, meeting_id: &str) -> Result<Option<SummaryRow>, DbError> {
         let conn = self.conn.lock().unwrap();
         let summary_opt = {
             let mut stmt = conn.prepare(
-                "SELECT id, meeting_id, title, template, provider, created_at
+                "SELECT id, meeting_id, title, template, provider, fallback_notice, created_at
                  FROM summary WHERE meeting_id = ?1 ORDER BY created_at DESC LIMIT 1",
             )?;
             let mut rows = stmt.query_map(params![meeting_id], |row| {
@@ -1271,29 +1537,24 @@ impl DbHandle {
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
-                    row.get::<_, i64>(5)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, i64>(6)?,
                 ))
             })?;
             rows.next().transpose()?
         };
 
-        let Some((sid, mid, title, template, provider, created_at)) = summary_opt else {
+        let Some((sid, mid, title, template, provider, fallback_notice, created_at)) = summary_opt else {
             return Ok(None);
         };
 
-        let sections = {
+        let sections: Vec<SummarySectionRow> = {
             let mut stmt = conn.prepare(
-                "SELECT title, content FROM summary_section WHERE summary_id = ?1 ORDER BY position",
+                "SELECT id, title, content, speakers_json, anchor_time_s, transcript_context
+                 FROM summary_section WHERE summary_id = ?1 ORDER BY position",
             )?;
-            let v = stmt
-                .query_map(params![sid], |row| {
-                    Ok(SummarySectionRow {
-                        title: row.get(0)?,
-                        content: row.get(1)?,
-                    })
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            v
+            let rows = stmt.query_map(params![sid], |row| Self::summary_section_row_from_sql(row))?;
+            rows.collect::<Result<Vec<_>, _>>()?
         };
 
         let action_items = {
@@ -1326,6 +1587,7 @@ impl DbHandle {
             title,
             template,
             provider,
+            fallback_notice,
             sections,
             action_items,
             key_timestamps,
@@ -1344,6 +1606,62 @@ pub fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
+}
+
+fn refresh_meeting_search_row(conn: &Connection, meeting_id: &str) -> Result<(), DbError> {
+    conn.execute(
+        "DELETE FROM meeting_search WHERE meeting_id = ?1",
+        params![meeting_id],
+    )?;
+
+    let exists: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM meeting WHERE id = ?1",
+        params![meeting_id],
+        |r| r.get(0),
+    )?;
+    if exists == 0 {
+        return Ok(());
+    }
+
+    conn.execute(
+        "INSERT INTO meeting_search(meeting_id, content)
+         SELECT
+            m.id,
+            lower(trim(
+                COALESCE(m.title, '') || ' ' ||
+                COALESCE((
+                    SELECT group_concat(t.text, ' ')
+                    FROM transcript_segment t
+                    WHERE t.meeting_id = m.id
+                ), '') || ' ' ||
+                COALESCE((
+                    SELECT group_concat(s.title, ' ')
+                    FROM summary s
+                    WHERE s.meeting_id = m.id
+                ), '') || ' ' ||
+                COALESCE((
+                    SELECT group_concat(ss.title || ' ' || ss.content, ' ')
+                    FROM summary s
+                    JOIN summary_section ss ON ss.summary_id = s.id
+                    WHERE s.meeting_id = m.id
+                ), '') || ' ' ||
+                COALESCE((
+                    SELECT group_concat(sai.text, ' ')
+                    FROM summary s
+                    JOIN summary_action_item sai ON sai.summary_id = s.id
+                    WHERE s.meeting_id = m.id
+                ), '') || ' ' ||
+                COALESCE((
+                    SELECT group_concat(COALESCE(sp.name, '') || ' ' || sp.label, ' ')
+                    FROM speaker sp
+                    WHERE sp.meeting_id = m.id
+                ), '')
+            ))
+         FROM meeting m
+         WHERE m.id = ?1",
+        params![meeting_id],
+    )?;
+    Ok(())
 }
 
 fn rebuild_meeting_search_index(conn: &Connection) -> Result<(), DbError> {
