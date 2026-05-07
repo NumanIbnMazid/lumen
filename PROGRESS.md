@@ -24,6 +24,14 @@
 - Brief 0010 phase 1: speaker identification architecture documented (vendor-specific capture + global abstraction), live Speechmatics speaker labels persisted to `speaker`/`transcript_segment.speaker_id`, new `speaker-updated` event path, speaker labels rendered across Pulse/Session/Playback/Overlay transcripts, and manual speaker naming UI added in Session Transcript
 - Brief 0010 phase 2 (start): Speechmatics voice-memory bootstrap added — manual speaker rename now links to a persistent `voice_profile`, Speechmatics `SpeakersResult` identifiers are stored (`voice_profile_identifier` migration), and known profiles are sent back in `StartRecognition` so recurring voices can auto-label by name in future sessions
 - Brief 0010 phase 2B (in progress): sidecar diarization now returns per-speaker embeddings, Rust diarization pipeline performs cosine match against stored `voice_embedding` profiles for Whisper/Voxtral auto-labeling, unmatched speaker embeddings are cached for deferred enrollment, and manual speaker rename promotes cached embedding into persistent profile memory
+- Brief 0010 phase 2B: speaker auto-match threshold is now user-configurable in Settings (`speakerMatchThreshold`) and used by Rust diarization matching logic
+- Brief 0010 phase 2C: speaker provenance tracking added (`auto` / `manual` / `unknown`) with DB persistence (`speaker.match_source`) and visible status badges in Session Transcript speaker chips
+- Brief 0010 phase 2C+: provenance badges are now shown consistently across transcript surfaces (Session, Pulse, Overlay, and Playback via LiveTranscript)
+- Brief 0010 phase 2D: in-transcript speaker controls added — one-click auto-match confirmation and sentence-range speaker correction (with manual provenance) from Session/Playback transcript lines
+- Brief 0010 phase 2D+: correction loop improved — sentence actions now support unassign/reset, Session speaker chips include confirm shortcut for auto matches, and transcript refresh reacts to `speaker-updated` to immediately reflect reassignment
+- Brief 0010 phase 2E: speaker assignment audit metadata added on transcript segments (`speaker_updated_at`, `speaker_update_reason`) with reasoned writes for live assignment, diarization overlap, manual assign, and manual reset paths
+- Brief 0010 phase 2E+: transcript speaker badges now show audit tooltips (source + timestamp) derived from sentence-level assignment metadata
+- Brief 0010 UI polish: transcript metadata tokens (status/correct labels) collapsed into tooltips; transcript lines now show only speaker name/label while preserving correction via speaker-name click and tooltip guidance
 
 ## TODO Items:
 

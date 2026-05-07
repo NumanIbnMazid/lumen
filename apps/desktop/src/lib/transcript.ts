@@ -7,6 +7,8 @@ export interface Sentence {
   startMs: number;
   endMs: number;
   text: string;
+  speakerUpdatedAt: number | null;
+  speakerUpdateReason: string | null;
   /** True once the sentence ended on . ! or ? — useful for fade/typing UI. */
   isComplete: boolean;
 }
@@ -42,6 +44,8 @@ export function groupIntoSentences(segments: TranscriptSegment[]): Sentence[] {
         startMs: seg.start_ms,
         endMs: seg.end_ms,
         text,
+        speakerUpdatedAt: seg.speaker_updated_at ?? null,
+        speakerUpdateReason: seg.speaker_update_reason ?? null,
         isComplete: SENTENCE_END.test(text),
       };
       sentences.push(current);
@@ -51,6 +55,11 @@ export function groupIntoSentences(segments: TranscriptSegment[]): Sentence[] {
       const sep = /[.,!?:;]$/.test(c.text) ? ' ' : ' ';
       c.text = `${c.text}${sep}${text}`;
       c.endMs = seg.end_ms;
+      const segUpdatedAt = seg.speaker_updated_at ?? null;
+      if (segUpdatedAt && (!c.speakerUpdatedAt || segUpdatedAt >= c.speakerUpdatedAt)) {
+        c.speakerUpdatedAt = segUpdatedAt;
+        c.speakerUpdateReason = seg.speaker_update_reason ?? c.speakerUpdateReason;
+      }
       c.isComplete = SENTENCE_END.test(text);
     }
   }

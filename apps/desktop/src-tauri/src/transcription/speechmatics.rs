@@ -364,7 +364,7 @@ fn emit_segment(v: &Value, meeting_id: &str, db: &Arc<DbHandle>, app: &tauri::Ap
         Ok(mut row) => {
             if let Some(label) = speaker_label {
                 if let Ok(speaker) = db.upsert_speaker_by_label(meeting_id, &label) {
-                    let _ = db.assign_speaker_to_segment(&row.id, &speaker.id);
+                    let _ = db.assign_speaker_to_segment(&row.id, &speaker.id, "speechmatics_live");
                     row.speaker_id = Some(speaker.id);
                     let _ = app.emit("speaker-updated", meeting_id.to_string());
                 }

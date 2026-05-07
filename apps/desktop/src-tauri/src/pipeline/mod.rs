@@ -3,7 +3,7 @@ use std::{collections::HashMap, path::Path, sync::Arc};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
-use crate::{crypto, db::DbHandle};
+use crate::{crypto, db::DbHandle, ipc::settings::get_settings};
 
 // ---------------------------------------------------------------------------
 // Sidecar response shapes
@@ -134,6 +134,8 @@ fn diarize_and_assign(
     let known_profiles = db
         .get_voice_profile_embeddings()
         .map_err(|e| format!("get_voice_profile_embeddings failed: {e}"))?;
+    let settings = get_settings();
+    let threshold = settings.speaker_match_threshold.clamp(0.6, 0.95);
 
     // Collect unique speaker labels and insert speaker rows.
     let mut label_to_id: HashMap<String, String> = HashMap::new();
@@ -143,11 +145,13 @@ fn diarize_and_assign(
                 .upsert_speaker_by_label(meeting_id, &seg.speaker_label)
                 .map_err(|e| format!("insert_speaker failed: {e}"))?;
             if let Some(embedding) = resp.speaker_embeddings.get(&seg.speaker_label) {
-                if let Some(best) = best_voice_profile_match(embedding, &known_profiles) {
+                if let Some(best) = best_voice_profile_match(embedding, &known_profiles, threshold) {
                     let _ = db.link_speaker_to_voice_profile(&row.id, &best.voice_profile_id);
                     let _ = db.update_speaker_name(&row.id, &best.profile_name);
+                    let _ = db.set_speaker_match_source(&row.id, "auto");
                     let _ = db.insert_voice_embedding(&best.voice_profile_id, embedding);
                 } else {
+                    let _ = db.set_speaker_match_source(&row.id, "unknown");
                     let _ = db.upsert_speaker_embedding(&row.id, embedding);
                 }
             }
@@ -173,7 +177,7 @@ fn diarize_and_assign(
             let overlap = f64::min(seg_end, d.end_s) - f64::max(seg_start, d.start_s);
             if overlap > 0.0 {
                 if let Some(speaker_id) = label_to_id.get(&d.speaker_label) {
-                    let _ = db.assign_speaker_to_segment(&seg.id, speaker_id);
+                    let _ = db.assign_speaker_to_segment(&seg.id, speaker_id, "diarization_overlap");
                 }
             }
         }
@@ -190,8 +194,8 @@ struct VoiceMatch {
 fn best_voice_profile_match(
     candidate: &[f32],
     profiles: &[crate::db::VoiceProfileEmbedding],
+    min_similarity: f32,
 ) -> Option<VoiceMatch> {
-    const MIN_SIMILARITY: f32 = 0.82;
     let mut best_score = f32::MIN;
     let mut best: Option<VoiceMatch> = None;
     for p in profiles {
@@ -204,7 +208,7 @@ fn best_voice_profile_match(
             });
         }
     }
-    if best_score >= MIN_SIMILARITY {
+    if best_score >= min_similarity {
         best
     } else {
         None

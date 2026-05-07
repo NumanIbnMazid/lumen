@@ -39,6 +39,10 @@ pub struct Settings {
     /// Valid values: "system" | "midnight" | "eclipse" | "daybreak".
     #[serde(default = "default_theme")]
     pub theme: String,
+    /// Minimum cosine similarity to auto-match a diarized speaker against a
+    /// known voice profile. Lower = more aggressive matching.
+    #[serde(default = "default_speaker_match_threshold")]
+    pub speaker_match_threshold: f32,
 }
 
 fn default_llm_provider() -> String {
@@ -59,6 +63,9 @@ fn default_whisper_model() -> String {
 fn default_theme() -> String {
     "system".to_string()
 }
+fn default_speaker_match_threshold() -> f32 {
+    0.82
+}
 
 impl Default for Settings {
     fn default() -> Self {
@@ -76,6 +83,7 @@ impl Default for Settings {
             mic_device: None,
             capture_system_audio: false,
             theme: default_theme(),
+            speaker_match_threshold: default_speaker_match_threshold(),
         }
     }
 }

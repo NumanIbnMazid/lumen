@@ -25,6 +25,8 @@ export interface Settings {
   captureSystemAudio: boolean;
   /** UI theme. "system" follows the OS preference. */
   theme: string;
+  /** Minimum similarity (0..1) for automatic speaker profile matching. */
+  speakerMatchThreshold: number;
 }
 
 interface UseSettingsReturn {
