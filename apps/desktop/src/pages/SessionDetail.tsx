@@ -4,8 +4,8 @@ import { useNavigate, useParams } from 'react-router-dom';
 import { LiveTranscript } from '../components/LiveTranscript.js';
 import { type NoteRow, useMargins } from '../hooks/useMargins.js';
 import { useRecording } from '../hooks/useRecording.js';
-import { useSpeakers } from '../hooks/useSpeakers.js';
 import { formatDuration, formatSessionDate, useSession } from '../hooks/useSessions.js';
+import { useSpeakers } from '../hooks/useSpeakers.js';
 
 type Tab = 'summary' | 'transcript' | 'notes' | 'audioPlayback' | 'videoPlayback';
 const playbackPathCache = new Map<string, string>();
@@ -397,8 +397,11 @@ function EchoTab({
 
   const submitSpeakerName = useCallback(async () => {
     if (!editingSpeakerId) return;
-    await invoke('assign_speaker_name', { speaker_id: editingSpeakerId, speakerId: editingSpeakerId, name: speakerName.trim() })
-      .catch(() => {});
+    await invoke('assign_speaker_name', {
+      speaker_id: editingSpeakerId,
+      speakerId: editingSpeakerId,
+      name: speakerName.trim(),
+    }).catch(() => {});
     setEditingSpeakerId(null);
   }, [editingSpeakerId, speakerName]);
 
@@ -419,12 +422,18 @@ function EchoTab({
       </div>
       {speakers.length > 0 && (
         <div className="glass rounded-2xl p-3">
-          <p className="mb-2 text-[11px] uppercase tracking-wider" style={{ color: 'var(--lumen-text-tertiary)' }}>
+          <p
+            className="mb-2 text-[11px] uppercase tracking-wider"
+            style={{ color: 'var(--lumen-text-tertiary)' }}
+          >
             Speakers
           </p>
           <div className="flex flex-wrap gap-2">
             {speakers.map((s) => (
-              <div key={s.id} className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 bg-white/[0.04]">
+              <div
+                key={s.id}
+                className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 bg-white/[0.04]"
+              >
                 <span className="text-xs" style={{ color: 'var(--lumen-text-secondary)' }}>
                   {s.label}
                 </span>

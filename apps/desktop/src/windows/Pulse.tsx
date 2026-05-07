@@ -459,7 +459,9 @@ export function Pulse() {
               ) : (
                 sentences.map((s) => {
                   const color = speakerColor(s.speakerId, order);
-                  const speakerName = s.speakerId ? speakerMap.get(s.speakerId) || 'Speaker' : 'Speaker';
+                  const speakerName = s.speakerId
+                    ? speakerMap.get(s.speakerId) || 'Speaker'
+                    : 'Speaker';
                   return (
                     <div key={s.id} className="flex gap-3 leading-relaxed">
                       <span
