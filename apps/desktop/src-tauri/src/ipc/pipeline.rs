@@ -110,3 +110,23 @@ pub fn prepare_playback(meeting_id: String, encrypted_path: String) -> Result<St
         .map(|s| s.to_string())
         .ok_or_else(|| "temp path is not valid UTF-8".to_string())
 }
+
+#[tauri::command]
+pub fn get_meeting_playback_path(
+    meeting_id: String,
+    db: tauri::State<'_, Arc<DbHandle>>,
+) -> Result<Option<String>, String> {
+    let Some(encrypted_path) = db
+        .get_meeting_recording_path(&meeting_id)
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(None);
+    };
+    let path = crate::crypto::decrypt_to_temp(&PathBuf::from(&encrypted_path), &meeting_id)
+        .map_err(|e| e.to_string())?;
+    let path = path
+        .to_str()
+        .map(|s| s.to_string())
+        .ok_or_else(|| "temp path is not valid UTF-8".to_string())?;
+    Ok(Some(path))
+}

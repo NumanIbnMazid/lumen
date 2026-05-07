@@ -154,7 +154,11 @@ export function Sidebar() {
       </nav>
 
       {/* Footer — Spark */}
-      <div className="shrink-0 border-t border-white/[0.06] p-3">
+      <div className="shrink-0 border-t border-white/[0.06] p-3 space-y-2">
+        {/* Intentionally disabled for now:
+            The dedicated "Open Recording Window" CTA duplicated Spark behavior
+            and added inconsistent visibility edge cases. Spark already restores
+            or starts recording, so we keep one clear primary action. */}
         <SparkButton collapsed={collapsed} />
       </div>
     </aside>

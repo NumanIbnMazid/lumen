@@ -268,4 +268,9 @@ impl RecordingHandle {
             .map(|a| a.started_at.elapsed().as_millis() as u64)
             .unwrap_or(0)
     }
+
+    pub fn active_meeting_id(&self) -> Option<String> {
+        let guard = self.inner.lock().unwrap();
+        guard.as_ref().map(|a| a.meeting_id.clone())
+    }
 }

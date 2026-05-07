@@ -1,11 +1,13 @@
-import { useCallback, useRef, useState } from 'react';
+import { convertFileSrc, invoke } from '@tauri-apps/api/core';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { LiveTranscript } from '../components/LiveTranscript.js';
 import { type NoteRow, useMargins } from '../hooks/useMargins.js';
 import { useRecording } from '../hooks/useRecording.js';
 import { formatDuration, formatSessionDate, useSession } from '../hooks/useSessions.js';
+import { useTranscript } from '../hooks/useTranscript.js';
 
-type Tab = 'recap' | 'echo' | 'margins';
+type Tab = 'summary' | 'transcript' | 'notes' | 'audioPlayback' | 'videoPlayback';
 
 export function SessionDetail() {
   const { id } = useParams<{ id: string }>();
@@ -14,15 +16,23 @@ export function SessionDetail() {
   const { meetingId: activeMeetingId, elapsedMs } = useRecording();
 
   const path = window.location.pathname;
-  const activeTab: Tab = path.endsWith('/echo')
-    ? 'echo'
-    : path.endsWith('/margins')
-      ? 'margins'
-      : 'recap';
+  const activeTab: Tab = path.endsWith('/video-playback')
+    ? 'videoPlayback'
+    : path.endsWith('/playback')
+      ? 'audioPlayback'
+      : path.endsWith('/echo')
+        ? 'transcript'
+        : path.endsWith('/margins')
+          ? 'notes'
+          : 'summary';
 
   const setTab = (tab: Tab) => {
     const base = `/sessions/${id}`;
-    navigate(tab === 'recap' ? base : `${base}/${tab}`);
+    if (tab === 'summary') navigate(base);
+    else if (tab === 'audioPlayback') navigate(`${base}/playback`);
+    else if (tab === 'videoPlayback') navigate(`${base}/video-playback`);
+    else if (tab === 'transcript') navigate(`${base}/echo`);
+    else navigate(`${base}/margins`);
   };
 
   const isLive = id === activeMeetingId;
@@ -41,7 +51,7 @@ export function SessionDetail() {
     return (
       <div className="flex h-full flex-col items-center justify-center gap-4">
         <p className="text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
-          Session not found.
+          Recording not found.
         </p>
         <button
           type="button"
@@ -49,13 +59,13 @@ export function SessionDetail() {
           className="text-sm underline underline-offset-2"
           style={{ color: 'var(--lumen-text-secondary)' }}
         >
-          Back to Sessions
+          Back to Recordings
         </button>
       </div>
     );
   }
 
-  const displayTitle = session.title ?? `Session ${session.id.slice(0, 6)}`;
+  const displayTitle = session.title ?? `Recording ${session.id.slice(0, 6)}`;
 
   return (
     <div className="flex h-full flex-col px-8 py-8 overflow-y-auto">
@@ -74,7 +84,7 @@ export function SessionDetail() {
               clipRule="evenodd"
             />
           </svg>
-          Sessions
+          Recordings
         </button>
 
         {/* Header */}
@@ -115,33 +125,51 @@ export function SessionDetail() {
 
         {/* Tabs */}
         <div className="flex gap-1 rounded-xl p-1 glass w-fit">
-          {(['recap', 'echo', 'margins'] as const).map((tab) => (
-            <button
-              key={tab}
-              type="button"
-              onClick={() => setTab(tab)}
-              className={[
-                'rounded-lg px-4 py-1.5 text-sm font-medium capitalize transition-all',
-                activeTab === tab
-                  ? 'bg-gradient-to-r from-indigo-500/30 to-fuchsia-500/20'
-                  : 'hover:bg-white/[0.05]',
-              ].join(' ')}
-              style={{
-                color:
-                  activeTab === tab ? 'var(--lumen-text-primary)' : 'var(--lumen-text-secondary)',
-              }}
-            >
-              {tab}
-            </button>
-          ))}
+          {(['summary', 'transcript', 'notes', 'audioPlayback', 'videoPlayback'] as const).map(
+            (tab) => (
+              <button
+                key={tab}
+                type="button"
+                onClick={() => setTab(tab)}
+                className={[
+                  'rounded-lg px-4 py-1.5 text-sm font-medium transition-all',
+                  activeTab === tab
+                    ? 'bg-gradient-to-r from-indigo-500/30 to-fuchsia-500/20'
+                    : 'hover:bg-white/[0.05]',
+                ].join(' ')}
+                style={{
+                  color:
+                    activeTab === tab ? 'var(--lumen-text-primary)' : 'var(--lumen-text-secondary)',
+                }}
+              >
+                {tab === 'summary'
+                  ? 'Summary'
+                  : tab === 'transcript'
+                    ? 'Transcript'
+                    : tab === 'notes'
+                      ? 'Notes'
+                      : tab === 'audioPlayback'
+                        ? 'Audio Playback'
+                        : 'Video Playback'}
+              </button>
+            )
+          )}
         </div>
 
         {/* Tab content */}
-        {activeTab === 'recap' && <RecapTab />}
-        {activeTab === 'echo' && <EchoTab meetingId={id ?? null} isLive={isLive} />}
-        {activeTab === 'margins' && (
+        {activeTab === 'summary' && <RecapTab />}
+        {activeTab === 'transcript' && (
+          <EchoTab
+            meetingId={id ?? null}
+            isLive={isLive}
+            onSeek={(ms) => navigate(`/sessions/${id}/playback?t=${Math.floor(ms)}`)}
+          />
+        )}
+        {activeTab === 'notes' && (
           <MarginsTab meetingId={id ?? null} isLive={isLive} elapsedMs={elapsedMs} />
         )}
+        {activeTab === 'audioPlayback' && <PlaybackTab meetingId={id ?? null} />}
+        {activeTab === 'videoPlayback' && <VideoPlaybackTab />}
       </div>
     </div>
   );
@@ -166,16 +194,24 @@ function RecapTab() {
         </svg>
       </div>
       <p className="text-sm font-medium" style={{ color: 'var(--lumen-text-primary)' }}>
-        Recap coming soon
+        Summary coming soon
       </p>
       <p className="text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
-        Recap will appear here once the session ends and analysis runs.
+        Summary will appear here once transcription and analysis are complete.
       </p>
     </div>
   );
 }
 
-function EchoTab({ meetingId, isLive }: { meetingId: string | null; isLive: boolean }) {
+function EchoTab({
+  meetingId,
+  isLive,
+  onSeek,
+}: {
+  meetingId: string | null;
+  isLive: boolean;
+  onSeek: (ms: number) => void;
+}) {
   return (
     <div className="space-y-3">
       <div className="flex items-center gap-2">
@@ -183,7 +219,7 @@ function EchoTab({ meetingId, isLive }: { meetingId: string | null; isLive: bool
           className="text-xs font-semibold uppercase tracking-wider"
           style={{ color: 'var(--lumen-text-tertiary)' }}
         >
-          Echo
+          Transcript
         </h2>
         {isLive && (
           <span className="text-[10px]" style={{ color: 'var(--lumen-text-muted)' }}>
@@ -191,7 +227,107 @@ function EchoTab({ meetingId, isLive }: { meetingId: string | null; isLive: bool
           </span>
         )}
       </div>
-      <LiveTranscript meetingId={meetingId} />
+      <LiveTranscript meetingId={meetingId} onSeek={onSeek} />
+    </div>
+  );
+}
+
+function PlaybackTab({ meetingId }: { meetingId: string | null }) {
+  const [audioSrc, setAudioSrc] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [showTranscript, setShowTranscript] = useState(false);
+  const [currentMs, setCurrentMs] = useState(0);
+  const audioRef = useRef<HTMLAudioElement>(null);
+  useTranscript(meetingId);
+
+  useEffect(() => {
+    if (!meetingId) {
+      setAudioSrc(null);
+      setLoading(false);
+      return;
+    }
+    setLoading(true);
+    invoke<string | null>('get_meeting_playback_path', { meeting_id: meetingId, meetingId })
+      .then((path) => {
+        setAudioSrc(path ? convertFileSrc(path) : null);
+      })
+      .catch(() => setAudioSrc(null))
+      .finally(() => setLoading(false));
+  }, [meetingId]);
+
+  useEffect(() => {
+    const query = new URLSearchParams(window.location.search);
+    const t = Number(query.get('t') ?? '0');
+    if (!Number.isFinite(t) || t <= 0) return;
+    const targetSec = t / 1000;
+    const timer = setTimeout(() => {
+      if (!audioRef.current) return;
+      audioRef.current.currentTime = targetSec;
+    }, 150);
+    return () => clearTimeout(timer);
+  }, []);
+
+  const seek = useCallback((ms: number) => {
+    if (!audioRef.current) return;
+    audioRef.current.currentTime = ms / 1000;
+    audioRef.current.play().catch(() => {});
+  }, []);
+
+  return (
+    <div className="space-y-4">
+      <div className="glass rounded-2xl p-5 space-y-4">
+        <div className="flex items-center justify-between">
+          <h2 className="text-sm font-semibold" style={{ color: 'var(--lumen-text-primary)' }}>
+            Recording Playback
+          </h2>
+          <button
+            type="button"
+            onClick={() => setShowTranscript((s) => !s)}
+            className="rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-white/[0.06]"
+            style={{ color: 'var(--lumen-text-secondary)' }}
+          >
+            {showTranscript ? 'Hide Transcript' : 'Show Transcript'}
+          </button>
+        </div>
+        {loading ? (
+          <p className="text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
+            Preparing recording...
+          </p>
+        ) : audioSrc ? (
+          <audio
+            ref={audioRef}
+            controls
+            preload="metadata"
+            src={audioSrc}
+            className="w-full"
+            onTimeUpdate={() => {
+              if (audioRef.current) setCurrentMs(Math.floor(audioRef.current.currentTime * 1000));
+            }}
+          >
+            <track kind="captions" label="Transcript captions" srcLang="en" />
+          </audio>
+        ) : (
+          <p className="text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
+            Recording file is not available for this recording yet.
+          </p>
+        )}
+      </div>
+      {showTranscript && (
+        <LiveTranscript meetingId={meetingId} onSeek={seek} activeMs={currentMs} />
+      )}
+    </div>
+  );
+}
+
+function VideoPlaybackTab() {
+  return (
+    <div className="glass rounded-2xl p-8 text-center space-y-2">
+      <p className="text-sm font-medium" style={{ color: 'var(--lumen-text-primary)' }}>
+        Video playback coming soon
+      </p>
+      <p className="text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
+        Session video support will appear here once capture/export is available.
+      </p>
     </div>
   );
 }
@@ -241,7 +377,7 @@ function MarginsTab({
           className="text-xs font-semibold uppercase tracking-wider"
           style={{ color: 'var(--lumen-text-tertiary)' }}
         >
-          Margins
+          Notes
         </h2>
         {notes.length > 0 && (
           <span className="text-[10px]" style={{ color: 'var(--lumen-text-muted)' }}>

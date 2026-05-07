@@ -266,7 +266,7 @@ impl TranscriptionBackend for VoxtralBackend {
 // ---------------------------------------------------------------------------
 
 /// Returns true when the chunk is below the ambient-noise floor.
-/// Threshold is 1.5 % of full scale (RMS < ~492 out of 32 768).
+/// Threshold is 0.3 % of full scale (RMS < ~98 out of 32 768).
 /// Silent chunks skip both local inference and cloud API calls.
 fn is_silent(samples: &[i16]) -> bool {
     if samples.is_empty() {
@@ -274,7 +274,7 @@ fn is_silent(samples: &[i16]) -> bool {
     }
     let sum_sq: f64 = samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
     let rms = (sum_sq / samples.len() as f64).sqrt();
-    rms < 32_768.0 * 0.015
+    rms < 32_768.0 * 0.003
 }
 
 // ---------------------------------------------------------------------------

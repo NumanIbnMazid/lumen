@@ -42,6 +42,13 @@ pub fn list_audio_input_devices() -> Vec<AudioDeviceInfo> {
     crate::audio::mic::list_input_devices()
 }
 
+/// Returns the meeting ID of the currently active recording, or null if idle.
+/// Called by the frontend on mount to sync state after a page reload.
+#[tauri::command]
+pub fn get_active_meeting_id(handle: State<'_, Arc<RecordingHandle>>) -> Option<String> {
+    handle.active_meeting_id()
+}
+
 #[tauri::command]
 pub fn start_recording(
     app: tauri::AppHandle,
@@ -51,6 +58,8 @@ pub fn start_recording(
     let settings = crate::ipc::settings::get_settings();
     let meeting_id = Uuid::new_v4().to_string();
     db.insert_meeting(&meeting_id).map_err(|e| e.to_string())?;
+    db.insert_recording(&meeting_id, &meeting_id)
+        .map_err(|e| e.to_string())?;
     handle
         .start(
             meeting_id.clone(),
@@ -106,6 +115,8 @@ pub fn stop_recording(
     db: State<'_, Arc<DbHandle>>,
 ) -> Result<StopResponse, String> {
     let (meeting_id, path, duration_ms) = handle.stop().map_err(|e| e.to_string())?;
+    db.finish_recording(&meeting_id, &path, duration_ms as i64)
+        .map_err(|e| e.to_string())?;
     db.finish_meeting(&meeting_id, duration_ms as i64)
         .map_err(|e| e.to_string())?;
     let _ = db.auto_title_meeting(&meeting_id);
@@ -146,9 +157,13 @@ pub fn is_recording_muted(handle: State<'_, Arc<RecordingHandle>>) -> bool {
 
 #[tauri::command]
 pub fn open_pulse_window(app: tauri::AppHandle, meeting_id: String) -> Result<(), String> {
+    // Fast path: if Pulse already exists (often minimized/hidden), bring it
+    // back in one click.
     if let Some(w) = app.get_webview_window("pulse") {
+        let _ = w.unminimize();
         w.show().map_err(|e| e.to_string())?;
-        return w.set_focus().map_err(|e| e.to_string());
+        w.set_focus().map_err(|e| e.to_string())?;
+        return Ok(());
     }
     let url = format!("/?pulse=true&meetingId={}", meeting_id);
     tauri::WebviewWindowBuilder::new(&app, "pulse", tauri::WebviewUrl::App(url.into()))
@@ -156,6 +171,8 @@ pub fn open_pulse_window(app: tauri::AppHandle, meeting_id: String) -> Result<()
         .inner_size(440.0, 460.0)
         .min_inner_size(400.0, 420.0)
         .resizable(true)
+        .skip_taskbar(false)
+        .focused(true)
         .build()
         .map(|_| ())
         .map_err(|e| e.to_string())
@@ -168,6 +185,38 @@ pub fn close_pulse_window(app: tauri::AppHandle) -> Result<(), String> {
     } else {
         Ok(())
     }
+}
+
+#[tauri::command]
+pub fn hide_pulse_window(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(w) = app.get_webview_window("pulse") {
+        w.hide().map_err(|e| e.to_string())
+    } else {
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub fn minimize_pulse_window(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(w) = app.get_webview_window("pulse") {
+        w.minimize().map_err(|e| e.to_string())
+    } else {
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub fn is_pulse_window_hidden(app: tauri::AppHandle) -> Result<bool, String> {
+    let Some(w) = app.get_webview_window("pulse") else {
+        // If the recording window does not exist, caller should show the
+        // "Open Recording Window" affordance so the user can bring it back.
+        return Ok(true);
+    };
+    let minimized = w.is_minimized().map_err(|e| e.to_string())?;
+    let visible = w.is_visible().map_err(|e| e.to_string())?;
+    let focused = w.is_focused().map_err(|e| e.to_string())?;
+    // Show reopen affordance whenever Pulse is not actively in front.
+    Ok(minimized || !visible || !focused)
 }
 
 #[tauri::command]

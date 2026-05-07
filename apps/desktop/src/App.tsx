@@ -26,6 +26,8 @@ function GatedApp() {
           <Route index element={<Home />} />
           <Route path="sessions" element={<SessionsList />} />
           <Route path="sessions/:id" element={<SessionDetail />} />
+          <Route path="sessions/:id/playback" element={<SessionDetail />} />
+          <Route path="sessions/:id/video-playback" element={<SessionDetail />} />
           <Route path="sessions/:id/echo" element={<SessionDetail />} />
           <Route path="sessions/:id/margins" element={<SessionDetail />} />
           <Route path="settings" element={<SettingsPage />} />

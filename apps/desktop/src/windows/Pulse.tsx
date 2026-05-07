@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { LogicalSize } from '@tauri-apps/api/dpi';
+import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRecording } from '../hooks/useRecording.js';
@@ -16,6 +17,7 @@ const WAVE_BARS = 40;
 const COMPACT_H = 460;
 const EXPANDED_H = 760;
 const WINDOW_W = 440;
+const PULSE_SHOW_TRANSCRIPT_KEY = 'lumen:pulse-show-transcript';
 
 function formatTime(ms: number): string {
   const s = Math.floor(ms / 1000);
@@ -24,11 +26,18 @@ function formatTime(ms: number): string {
 }
 
 export function Pulse() {
-  const { status, elapsedMs, audioLevel, pause, resume, stop } = useRecording();
+  const { status, elapsedMs, audioLevel, pause, resume, stop, error, dismissError } =
+    useRecording();
   const { settings, save } = useSettings();
   const [muted, setMuted] = useState(false);
   const [bars, setBars] = useState<number[]>(Array(WAVE_BARS).fill(0));
-  const [showTranscript, setShowTranscript] = useState(false);
+  const [showTranscript, setShowTranscript] = useState(() => {
+    try {
+      return localStorage.getItem(PULSE_SHOW_TRANSCRIPT_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
   const [devices, setDevices] = useState<AudioDeviceInfo[]>([]);
   const [atBottom, setAtBottom] = useState(true);
   const hasSeenActiveRef = useRef(false);
@@ -67,14 +76,31 @@ export function Pulse() {
     }
   }, [status]);
 
+  // Close orphaned Pulse window: if recording-stopped fires but we never saw
+  // an active recording, this window was left open from a previous failed session.
+  useEffect(() => {
+    let unlistenFn: (() => void) | null = null;
+    listen<string>('recording-stopped', () => {
+      if (!hasSeenActiveRef.current) void getCurrentWindow().close();
+    }).then((fn) => {
+      unlistenFn = fn;
+    });
+    return () => {
+      unlistenFn?.();
+    };
+  }, []);
+
   // Auto-scroll to bottom only when already at bottom
-  const sentenceCount = sentences.length;
+  const liveTailKey =
+    sentences.length > 0
+      ? `${sentences[sentences.length - 1]?.id}:${sentences[sentences.length - 1]?.text.length ?? 0}`
+      : 'empty';
   // biome-ignore lint/correctness/useExhaustiveDependencies: scroll on new sentence
   useEffect(() => {
     if (atBottom && showTranscript) {
       bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
     }
-  }, [sentenceCount, atBottom, showTranscript]);
+  }, [liveTailKey, atBottom, showTranscript]);
 
   const handleScroll = useCallback(() => {
     const el = transcriptScrollRef.current;
@@ -108,6 +134,9 @@ export function Pulse() {
   const toggleTranscript = async () => {
     const next = !showTranscript;
     setShowTranscript(next);
+    try {
+      localStorage.setItem(PULSE_SHOW_TRANSCRIPT_KEY, String(next));
+    } catch {}
     if (next) setAtBottom(true);
     try {
       await getCurrentWindow().setSize(new LogicalSize(WINDOW_W, next ? EXPANDED_H : COMPACT_H));
@@ -124,7 +153,7 @@ export function Pulse() {
       className="flex h-screen flex-col overflow-hidden select-none"
       style={{ background: 'var(--lumen-bg-deep)', color: 'var(--lumen-text-primary)' }}
     >
-      {/* ── Header: status dot + label + timer ── */}
+      {/* ── Header: status dot + label + timer + close ── */}
       <div className="flex items-center justify-between px-5 py-4">
         <div className="flex items-center gap-2.5">
           <StatusDot
@@ -134,14 +163,31 @@ export function Pulse() {
             {isStopping ? 'Stopping…' : isIdle ? 'Idle' : isPaused ? 'Paused' : 'Recording'}
           </span>
         </div>
-        <span
-          className="font-mono text-[22px] font-semibold tabular-nums leading-none"
-          style={{
-            color: isStopping || isIdle ? 'var(--lumen-text-muted)' : 'var(--lumen-text-primary)',
-          }}
-        >
-          {mins}:{secs}
-        </span>
+        <div className="flex items-center gap-3">
+          <span
+            className="font-mono text-[22px] font-semibold tabular-nums leading-none"
+            style={{
+              color: isStopping || isIdle ? 'var(--lumen-text-muted)' : 'var(--lumen-text-primary)',
+            }}
+          >
+            {mins}:{secs}
+          </span>
+          <button
+            type="button"
+            onClick={() =>
+              void invoke('minimize_pulse_window')
+                .then(() => invoke('focus_main_window'))
+                .catch(() => getCurrentWindow().minimize())
+            }
+            title="Minimize recording window"
+            className="flex h-6 w-6 items-center justify-center rounded-md transition-colors hover:bg-white/[0.08] active:bg-white/[0.04]"
+            style={{ color: 'var(--lumen-text-muted)' }}
+          >
+            <svg viewBox="0 0 16 16" fill="currentColor" className="h-3.5 w-3.5" aria-hidden="true">
+              <path d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06z" />
+            </svg>
+          </button>
+        </div>
       </div>
 
       {/* ── Waveform ── */}
@@ -209,6 +255,29 @@ export function Pulse() {
         </div>
       </div>
 
+      {error && (
+        <div className="px-5 pb-3">
+          <div
+            className="flex items-start gap-2 rounded-lg px-3 py-2 text-xs"
+            style={{
+              background: 'rgb(244 63 94 / 0.1)',
+              border: '1px solid rgb(244 63 94 / 0.25)',
+              color: 'rgb(251 113 133)',
+            }}
+          >
+            <span className="flex-1 leading-relaxed">{error}</span>
+            <button
+              type="button"
+              onClick={dismissError}
+              className="shrink-0 opacity-70 hover:opacity-100 transition-opacity"
+              aria-label="Dismiss transcription error"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* ── Divider ── */}
       <div className="mx-5 mb-3 h-px" style={{ background: 'var(--lumen-glass-border)' }} />
 
@@ -236,13 +305,13 @@ export function Pulse() {
         <div className="flex-1" />
 
         <CtrlButton
-          onClick={() => void stop()}
-          title="Stop recording"
-          danger
-          disabled={isStopping || isIdle}
+          onClick={() => void (isIdle ? getCurrentWindow().close() : stop())}
+          title={isIdle ? 'Close window' : 'Stop recording'}
+          danger={!isIdle}
+          disabled={isStopping}
         >
-          <StopIcon />
-          <span>Stop</span>
+          {isIdle ? <CloseIcon /> : <StopIcon />}
+          <span>{isIdle ? 'Close' : 'Stop'}</span>
         </CtrlButton>
       </div>
 
@@ -307,7 +376,7 @@ export function Pulse() {
               className="text-[10px] font-semibold uppercase tracking-[0.2em]"
               style={{ color: 'var(--lumen-text-tertiary)' }}
             >
-              Echo
+              Transcript
             </span>
             {sentences.length > 0 && (
               <span
@@ -344,7 +413,7 @@ export function Pulse() {
                         {formatTime(s.startMs)}
                       </span>
                       <p
-                        className={`text-[13px] ${color.text} ${s.isComplete ? '' : 'opacity-75'}`}
+                        className={`text-[13px] ${color.text} ${s.isComplete ? '' : 'opacity-90 transcript-active'}`}
                       >
                         {s.text}
                         {!s.isComplete && (
@@ -533,6 +602,19 @@ function StopIcon() {
       aria-hidden="true"
     >
       <path d="M5.25 3A2.25 2.25 0 003 5.25v9.5A2.25 2.25 0 005.25 17h9.5A2.25 2.25 0 0017 14.75v-9.5A2.25 2.25 0 0014.75 3h-9.5z" />
+    </svg>
+  );
+}
+
+function CloseIcon() {
+  return (
+    <svg
+      viewBox="0 0 20 20"
+      fill="currentColor"
+      className="h-3.5 w-3.5 shrink-0"
+      aria-hidden="true"
+    >
+      <path d="M6.28 5.22a.75.75 0 0 0-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 1 0 1.06 1.06L10 11.06l3.72 3.72a.75.75 0 1 0 1.06-1.06L11.06 10l3.72-3.72a.75.75 0 0 0-1.06-1.06L10 8.94 6.28 5.22z" />
     </svg>
   );
 }

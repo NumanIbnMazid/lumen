@@ -1,9 +1,11 @@
-import { useEffect, useMemo, useRef } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranscript } from '../hooks/useTranscript.js';
 import { groupIntoSentences, speakerColor, speakerOrder } from '../lib/transcript.js';
 
 interface Props {
   meetingId: string | null;
+  onSeek?: (ms: number) => void;
+  activeMs?: number | null;
 }
 
 function formatTime(ms: number): string {
@@ -12,21 +14,40 @@ function formatTime(ms: number): string {
   return `${m.toString().padStart(2, '0')}:${(s % 60).toString().padStart(2, '0')}`;
 }
 
-export function LiveTranscript({ meetingId }: Props) {
+export function LiveTranscript({ meetingId, onSeek, activeMs = null }: Props) {
   const { segments } = useTranscript(meetingId);
+  const [atBottom, setAtBottom] = useState(true);
+  const scrollRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
 
   const sentences = useMemo(() => groupIntoSentences(segments), [segments]);
   const order = useMemo(() => speakerOrder(sentences), [sentences]);
 
-  const sentenceCount = sentences.length;
+  const liveTailKey =
+    sentences.length > 0
+      ? `${sentences[sentences.length - 1]?.id}:${sentences[sentences.length - 1]?.text.length ?? 0}`
+      : 'empty';
   // biome-ignore lint/correctness/useExhaustiveDependencies: scroll on new sentence
   useEffect(() => {
+    if (atBottom) {
+      bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    }
+  }, [liveTailKey, atBottom]);
+
+  const handleScroll = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setAtBottom(distFromBottom < 64);
+  }, []);
+
+  const scrollToBottom = useCallback(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [sentenceCount]);
+    setAtBottom(true);
+  }, []);
 
   return (
-    <div className="glass flex max-h-72 flex-col overflow-hidden rounded-3xl">
+    <div className="glass flex min-h-[60vh] flex-col overflow-hidden rounded-3xl">
       <div
         className="flex items-center justify-between border-b px-5 py-3"
         style={{ borderColor: 'var(--lumen-glass-border)' }}
@@ -39,7 +60,7 @@ export function LiveTranscript({ meetingId }: Props) {
             <span className="absolute inset-0 animate-ping rounded-full bg-emerald-400 opacity-75" />
             <span className="relative h-1.5 w-1.5 rounded-full bg-emerald-400" />
           </span>
-          Echo
+          Transcript
         </div>
         {sentences.length > 0 && (
           <span className="text-[10px] tabular-nums" style={{ color: 'var(--lumen-text-muted)' }}>
@@ -48,33 +69,99 @@ export function LiveTranscript({ meetingId }: Props) {
         )}
       </div>
 
-      <div className="flex-1 space-y-3 overflow-y-auto px-5 py-4">
-        {sentences.length === 0 ? (
-          <p className="text-center text-xs italic" style={{ color: 'var(--lumen-text-muted)' }}>
-            Listening… first words appear after ~2 seconds of speech.
-          </p>
-        ) : (
-          sentences.map((s) => {
-            const color = speakerColor(s.speakerId, order);
-            return (
-              <div key={s.id} className="flex gap-3 leading-relaxed">
-                <span className={`shrink-0 pt-1 font-mono text-[10px] tabular-nums ${color.label}`}>
-                  {formatTime(s.startMs)}
-                </span>
-                <p className={`text-sm ${color.text} ${s.isComplete ? '' : 'opacity-80'}`}>
-                  {s.text}
-                  {!s.isComplete && (
-                    <span
-                      className="ml-1 inline-block h-3 w-[2px] animate-pulse align-middle"
-                      style={{ background: 'var(--lumen-text-muted)' }}
-                    />
+      <div className="relative flex-1 overflow-hidden">
+        <div
+          ref={scrollRef}
+          onScroll={handleScroll}
+          className="h-full space-y-3 overflow-y-auto px-5 py-4"
+        >
+          {sentences.length === 0 ? (
+            <p className="text-center text-xs italic" style={{ color: 'var(--lumen-text-muted)' }}>
+              Listening… first words appear after ~2 seconds of speech.
+            </p>
+          ) : (
+            sentences.map((s) => {
+              const color = speakerColor(s.speakerId, order);
+              const isActive =
+                activeMs !== null &&
+                activeMs >= s.startMs &&
+                activeMs <= Math.max(s.endMs, s.startMs + 1);
+              const isSpeakingNow = isActive || !s.isComplete;
+              const textClass = `text-sm ${color.text} ${s.isComplete ? '' : 'opacity-90'} ${isActive ? 'font-semibold' : ''} ${isSpeakingNow ? 'transcript-active' : ''}`;
+              return (
+                <div key={s.id} className="flex gap-3 leading-relaxed">
+                  {onSeek ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => onSeek(s.startMs)}
+                        className={`shrink-0 pt-1 font-mono text-[10px] tabular-nums ${color.label} hover:underline`}
+                        title="Seek playback to this time"
+                      >
+                        {formatTime(s.startMs)}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onSeek(s.startMs)}
+                        className={`text-left ${textClass}`}
+                        title="Seek playback to this segment"
+                      >
+                        {s.text}
+                        {!s.isComplete && (
+                          <span
+                            className="ml-1 inline-block h-3 w-[2px] animate-pulse align-middle"
+                            style={{ background: 'var(--lumen-text-muted)' }}
+                          />
+                        )}
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <span
+                        className={`shrink-0 pt-1 font-mono text-[10px] tabular-nums ${color.label}`}
+                      >
+                        {formatTime(s.startMs)}
+                      </span>
+                      <p className={textClass}>
+                        {s.text}
+                        {!s.isComplete && (
+                          <span
+                            className="ml-1 inline-block h-3 w-[2px] animate-pulse align-middle"
+                            style={{ background: 'var(--lumen-text-muted)' }}
+                          />
+                        )}
+                      </p>
+                    </>
                   )}
-                </p>
-              </div>
-            );
-          })
+                </div>
+              );
+            })
+          )}
+          <div ref={bottomRef} />
+        </div>
+        {!atBottom && (
+          <button
+            type="button"
+            onClick={scrollToBottom}
+            className="absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-1.5 rounded-full px-3 py-1.5 text-[11px] font-medium shadow-lg transition-all hover:scale-105 active:scale-95"
+            style={{
+              background: 'var(--lumen-glass-fill-strong)',
+              border: '1px solid var(--lumen-glass-border-strong)',
+              color: 'var(--lumen-text-secondary)',
+              backdropFilter: 'blur(12px)',
+              WebkitBackdropFilter: 'blur(12px)',
+            }}
+          >
+            <svg className="h-3 w-3" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+              <path
+                fillRule="evenodd"
+                d="M10 3a.75.75 0 0 1 .75.75v10.638l3.96-4.158a.75.75 0 1 1 1.08 1.04l-5.25 5.5a.75.75 0 0 1-1.08 0l-5.25-5.5a.75.75 0 1 1 1.08-1.04l3.96 4.158V3.75A.75.75 0 0 1 10 3Z"
+                clipRule="evenodd"
+              />
+            </svg>
+            Jump to bottom
+          </button>
         )}
-        <div ref={bottomRef} />
       </div>
     </div>
   );

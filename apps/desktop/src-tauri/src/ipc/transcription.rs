@@ -35,9 +35,35 @@ pub fn start_transcription(
                 .ok_or(
                 "Speechmatics API key not configured. Add it in Settings → Transcription Backend.",
             )?;
-            transcription
-                .start_speechmatics(app, meeting_id, ring, native_rate, language, key, db_arc)
-                .map_err(|e| e.to_string())
+            match transcription.start_speechmatics(
+                app.clone(),
+                meeting_id.clone(),
+                Arc::clone(&ring),
+                native_rate,
+                language.clone(),
+                key,
+                Arc::clone(&db_arc),
+            ) {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    eprintln!(
+                        "[lumen] speechmatics start failed; falling back to whisper: {err}"
+                    );
+                    let whisper_backend = Arc::clone(&*asr) as Arc<dyn TranscriptionBackend>;
+                    transcription
+                        .start(
+                            app,
+                            meeting_id,
+                            ring,
+                            native_rate,
+                            language,
+                            model,
+                            whisper_backend,
+                            db_arc,
+                        )
+                        .map_err(|e| e.to_string())
+                }
+            }
         }
         backend => {
             let chunk_backend: Arc<dyn TranscriptionBackend> = match backend {
