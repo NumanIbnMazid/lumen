@@ -229,6 +229,11 @@ impl RecordingHandle {
         self.inner.lock().unwrap().is_some()
     }
 
+    pub fn is_paused(&self) -> bool {
+        let guard = self.inner.lock().unwrap();
+        guard.as_ref().map(|a| a.paused).unwrap_or(false)
+    }
+
     pub fn pause(&self) -> Result<(), AudioError> {
         let mut guard = self.inner.lock().unwrap();
         let active = guard.as_mut().ok_or(AudioError::NotRecording)?;
