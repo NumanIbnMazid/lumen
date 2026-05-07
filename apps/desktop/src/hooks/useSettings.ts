@@ -1,11 +1,30 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useCallback, useEffect, useState } from 'react';
 
+export interface SummaryCustomTemplate {
+  id: string;
+  name: string;
+  instructions: string;
+}
+
 export interface Settings {
   llmProvider: string;
   anthropicApiKey: string | null;
+  /** OpenAI key when llmProvider is openai */
+  openaiApiKey: string | null;
+  /** Google AI (Gemini) key when llmProvider is gemini */
+  googleApiKey: string | null;
   hfToken: string | null;
   ollamaModel: string;
+  /** Ollama HTTP base URL, e.g. http://127.0.0.1:11434 */
+  ollamaHost: string;
+  /** Default template id for auto-generated summaries */
+  summaryTemplate: string;
+  /** Saved under Settings → Intelligence; referenced as `custom:<id>` in summaryTemplate */
+  summaryCustomTemplates: SummaryCustomTemplate[];
+  summaryOutputLanguage: string;
+  summaryDetailLevel: string;
+  summaryExtraInstructions: string;
   /** ISO 639-1 code (e.g. "en", "bn") or "auto" for Whisper auto-detect. */
   transcriptionLanguage: string;
   /** Short Whisper model name: "tiny" | "base" | "small" | "medium" | "large-v3". */
@@ -14,7 +33,7 @@ export interface Settings {
   firstRunComplete: boolean;
   /** Active transcription backend: "whisper" (default) | "voxtral". */
   transcriptionBackend: string;
-  /** Mistral AI API key — required when transcriptionBackend is "voxtral". */
+  /** Mistral API key — Voxtral transcription and/or summaries when Mistral LLM is selected. */
   mistralApiKey: string | null;
   /** Speechmatics API key — required when transcriptionBackend is "speechmatics". */
   speechmaticsApiKey: string | null;
@@ -42,7 +61,12 @@ export function useSettings(): UseSettingsReturn {
 
   const reload = useCallback(async () => {
     const s = await invoke<Settings>('get_settings');
-    setSettings(s);
+    setSettings({
+      ...s,
+      summaryCustomTemplates: Array.isArray(s.summaryCustomTemplates)
+        ? s.summaryCustomTemplates
+        : [],
+    });
   }, []);
 
   useEffect(() => {

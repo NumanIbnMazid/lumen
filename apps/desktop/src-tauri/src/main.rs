@@ -24,6 +24,7 @@ use ipc::{
     meetings::{delete_meeting, get_meeting, list_meetings, rename_meeting, search_meetings},
     pipeline::{
         assign_sentence_speaker, assign_speaker_name, confirm_speaker_match, generate_summary,
+        run_meeting_followup, sync_summary_document, update_summary_section,
         delete_voice_profile, get_meeting_playback_path, get_speakers, get_summary,
         get_voice_profile_sessions, get_voice_profile_speakers, list_voice_library_profiles,
         merge_voice_profiles, prepare_playback, rename_voice_profile, run_diarization,
@@ -263,6 +264,7 @@ fn main() {
     });
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
         .manage(SidecarState {
             host: sidecar_host,
             port: Mutex::new(port),
@@ -332,6 +334,9 @@ fn main() {
             confirm_speaker_match,
             assign_sentence_speaker,
             generate_summary,
+            run_meeting_followup,
+            update_summary_section,
+            sync_summary_document,
             get_summary,
             get_speakers,
             list_voice_library_profiles,

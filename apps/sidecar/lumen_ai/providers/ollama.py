@@ -5,6 +5,15 @@ from __future__ import annotations
 import json
 import logging
 
+from lumen_ai.prompts.summary import (
+    combined_template_guidance,
+    detail_instructions,
+    language_display,
+    language_instruction,
+    summary_json_instructions,
+)
+from lumen_ai.providers.deps import import_ollama
+
 logger = logging.getLogger(__name__)
 
 _DEFAULT_MODEL = "llama3.2"
@@ -16,23 +25,36 @@ def generate_summary(
     template: str,
     model: str = _DEFAULT_MODEL,
     host: str = "http://localhost:11434",
+    output_language: str = "en",
+    detail_level: str = "standard",
+    extra_instructions: str = "",
+    template_extra_guidance: str | None = None,
 ) -> dict[str, object]:
-    """Call a local Ollama model to produce a structured meeting summary.
+    """Call a local Ollama model to produce structured meeting summaries."""
+    ollama = import_ollama()
 
-    Returns a dict matching SummarizeResponse schema.
-    """
-    import ollama  # type: ignore[import-untyped]
-
+    guide = combined_template_guidance(template, template_extra_guidance)
+    prompt_parts = [
+        "You are an expert meeting analyst.",
+        summary_json_instructions(),
+        detail_instructions(detail_level),
+        language_instruction(language_display(output_language)),
+        f"Meeting template emphasis: {template}. {guide}",
+    ]
+    if extra_instructions.strip():
+        prompt_parts.append(f"Additional user instructions:\n{extra_instructions.strip()}")
+    preamble = "\n\n".join(prompt_parts)
     prompt = (
-        f"You are an expert meeting analyst. Template: {template}\n\n"
+        f"{preamble}\n\n---\n"
+        f"Template id: {template}\n\n"
         f"Transcript:\n{transcript_text}\n\n"
-        "Return ONLY a JSON object — no markdown fences, no prose. "
-        'Schema: {"title": str, "sections": [{"title": str, "content": str}], '
-        '"action_items": [str], "key_timestamps": [{"label": str, "time_s": float}]}'
+        "Respond with ONLY JSON — no prose before or after."
     )
 
     client = ollama.Client(host=host)
     response = client.generate(model=model, prompt=prompt, stream=False)
     raw = response["response"].strip()
-    logger.debug("[ollama] raw response: %s", raw[:200])
+    if raw.startswith("```"):
+        raw = raw.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+    logger.debug("[ollama] raw prefix: %s", raw[:200])
     return json.loads(raw)  # type: ignore[no-any-return]

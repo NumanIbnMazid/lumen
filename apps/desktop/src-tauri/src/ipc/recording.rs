@@ -18,6 +18,7 @@ pub struct StartResponse {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StopResponse {
     pub meeting_id: String,
     pub path: String,

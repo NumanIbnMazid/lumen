@@ -39,9 +39,12 @@ async def test_summarize_claude() -> None:
     assert resp.status_code == 200
     data = resp.json()
     assert data["title"] == "Weekly Sync"
+    assert data.get("session_list_title") is None
     assert len(data["sections"]) == 1
     assert data["action_items"] == ["Follow up with design team"]
     assert data["key_timestamps"][0]["label"] == "Intro"
+    assert data["provider_used"] == "claude"
+    assert data.get("fallback_notice") is None
 
 
 @pytest.mark.asyncio
@@ -58,7 +61,9 @@ async def test_summarize_ollama() -> None:
                 },
             )
     assert resp.status_code == 200
-    assert resp.json()["title"] == "Weekly Sync"
+    body = resp.json()
+    assert body["title"] == "Weekly Sync"
+    assert body["provider_used"] == "ollama"
 
 
 @pytest.mark.asyncio
@@ -91,6 +96,74 @@ async def test_summarize_unknown_provider() -> None:
 
 
 @pytest.mark.asyncio
+async def test_summarize_session_list_title_in_provider_json() -> None:
+    fake = {**_FAKE_RESPONSE, "session_list_title": "Sprint Planning — Auth"}
+    with patch("lumen_ai.providers.openai_provider.generate_summary", return_value=fake):
+        async with AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.post(
+                "/summarize",
+                json={
+                    "transcript": _TRANSCRIPT,
+                    "template": "meeting",
+                    "provider": "openai",
+                    "api_key": "sk-test",
+                },
+            )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["title"] == "Weekly Sync"
+    assert body.get("session_list_title") == "Sprint Planning — Auth"
+
+
+@pytest.mark.asyncio
+async def test_summarize_gemini_quota_falls_back_to_ollama() -> None:
+    def gemini_quota_error(**_: object) -> None:
+        raise RuntimeError(
+            "Quota exceeded for generativelanguage.googleapis.com/generate_content_free_tier_requests"
+        )
+
+    with (
+        patch("lumen_ai.providers.gemini_provider.generate_summary", side_effect=gemini_quota_error),
+        patch("lumen_ai.providers.ollama.generate_summary", return_value=_FAKE_RESPONSE),
+    ):
+        async with AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.post(
+                "/summarize",
+                json={
+                    "transcript": _TRANSCRIPT,
+                    "template": "meeting",
+                    "provider": "gemini",
+                    "api_key": "AI-test-key",
+                    "ollama_model": "llama3.2",
+                },
+            )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["provider_used"] == "ollama"
+    assert data.get("fallback_notice")
+    assert "Ollama" in (data["fallback_notice"] or "")
+
+
+@pytest.mark.asyncio
+async def test_summarize_mistral() -> None:
+    with patch("lumen_ai.providers.mistral_provider.generate_summary", return_value=_FAKE_RESPONSE):
+        async with AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.post(
+                "/summarize",
+                json={
+                    "transcript": _TRANSCRIPT,
+                    "template": "engineering",
+                    "provider": "mistral",
+                    "api_key": "mistral-key",
+                },
+            )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["provider_used"] == "mistral"
+    assert data["title"] == "Weekly Sync"
+
+
+@pytest.mark.asyncio
 async def test_summarize_invalid_template() -> None:
     async with AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         resp = await client.post(
@@ -103,3 +176,44 @@ async def test_summarize_invalid_template() -> None:
             },
         )
     assert resp.status_code in (422, 500)
+
+
+@pytest.mark.asyncio
+async def test_summarize_custom_without_guidance_422() -> None:
+    async with AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post(
+            "/summarize",
+            json={
+                "transcript": _TRANSCRIPT,
+                "template": "custom",
+                "provider": "claude",
+                "api_key": "sk-test",
+            },
+        )
+    assert resp.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_summarize_custom_passes_guidance_to_claude() -> None:
+    captured: dict[str, object] = {}
+
+    def fake_gen(**kwargs: object) -> dict:
+        captured.clear()
+        captured.update(kwargs)
+        return dict(_FAKE_RESPONSE)
+
+    with patch("lumen_ai.providers.claude.generate_summary", side_effect=fake_gen):
+        async with AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.post(
+                "/summarize",
+                json={
+                    "transcript": _TRANSCRIPT,
+                    "template": "custom",
+                    "template_extra_guidance": "Use three headings only.",
+                    "provider": "claude",
+                    "api_key": "sk-test",
+                },
+            )
+    assert resp.status_code == 200
+    assert captured.get("template") == "custom"
+    assert captured.get("template_extra_guidance") == "Use three headings only."

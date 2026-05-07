@@ -280,7 +280,15 @@ export function useRecording(): UseRecordingReturn {
       // If stop() is called FROM the Pulse window, close_pulse_window destroys
       // the JS context; anything awaited after it is never executed, meaning
       // stop_recording would never fire and the recording would keep going.
-      const res = await invoke<{ meeting_id: string; path: string }>('stop_recording');
+      const res = await invoke<{ meetingId: string; path: string }>('stop_recording');
+      const followupId = res.meetingId;
+      const encPath = res.path;
+      void invoke('run_meeting_followup', {
+        meeting_id: followupId,
+        meetingId: followupId,
+        encrypted_path: encPath,
+        encryptedPath: encPath,
+      }).catch(() => {});
       // Rust emits "recording-stopped" here — other windows sync via the listener above.
       await invoke('close_overlay_window').catch(() => {});
       await invoke('close_pulse_window').catch(() => {});

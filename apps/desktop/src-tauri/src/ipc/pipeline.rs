@@ -1,3 +1,4 @@
+use serde::Deserialize;
 use std::{path::PathBuf, sync::Arc};
 
 use tauri::AppHandle;
@@ -5,12 +6,24 @@ use tauri::Emitter;
 
 use crate::{
     db::{DbHandle, SummaryRow},
-    ipc::settings::get_settings,
+    ipc::settings::{get_settings, Settings},
     pipeline, SidecarState,
 };
 
 fn sidecar_base_url(state: &tauri::State<'_, SidecarState>) -> Result<String, String> {
     state.base_url()
+}
+
+fn llm_api_key(s: &Settings) -> Option<&str> {
+    match s.llm_provider.as_str() {
+        "claude" => s.anthropic_api_key.as_deref(),
+        "openai" => s.openai_api_key.as_deref(),
+        "gemini" => s.google_api_key.as_deref(),
+        "mistral" => s.mistral_api_key.as_deref(),
+        "ollama" => None,
+        _ => None,
+    }
+    .filter(|k| !k.trim().is_empty())
 }
 
 #[tauri::command]
@@ -130,21 +143,154 @@ pub fn generate_summary(
     let db = Arc::clone(&db);
     let app_c = app.clone();
     std::thread::spawn(move || {
+        let key = llm_api_key(&settings);
+        let can_run = settings.llm_provider.as_str() == "ollama" || key.is_some();
+        if !can_run {
+            let _ = app_c.emit(
+                "summary-error",
+                serde_json::json!({
+                    "meetingId": meeting_id,
+                    "message": "Configure an API key for the selected LLM provider (or switch to Ollama) under Settings.",
+                }),
+            );
+            return;
+        }
+        let _ = app_c.emit(
+            "summarization-started",
+            serde_json::json!({ "meetingId": meeting_id }),
+        );
         if let Err(e) = pipeline::run_summary(
             &meeting_id,
             &template,
             &settings.llm_provider,
-            settings.anthropic_api_key.as_deref(),
+            key,
             &settings.ollama_model,
+            &settings.ollama_host,
+            &settings.summary_output_language,
+            &settings.summary_detail_level,
+            &settings.summary_extra_instructions,
             &base_url,
             &db,
             &app_c,
         ) {
             eprintln!("[lumen] summary error: {e}");
+            let _ = app_c.emit(
+                "summary-error",
+                serde_json::json!({ "meetingId": meeting_id, "message": e }),
+            );
         }
     });
 
     Ok(())
+}
+
+#[tauri::command]
+pub fn run_meeting_followup(
+    meeting_id: String,
+    encrypted_path: String,
+    sidecar: tauri::State<'_, SidecarState>,
+    db: tauri::State<'_, Arc<DbHandle>>,
+    app: AppHandle,
+) -> Result<(), String> {
+    let base_url = sidecar_base_url(&sidecar)?;
+    let db_c = Arc::clone(&db);
+    let mid = meeting_id.clone();
+    let enc = encrypted_path.clone();
+    std::thread::spawn(move || {
+        let settings = get_settings();
+        let _ = app.emit(
+            "post-processing-started",
+            serde_json::json!({ "meetingId": mid, "phase": "diarization" }),
+        );
+
+        let path_buf = PathBuf::from(enc);
+        if let Some(ref hf) = settings.hf_token {
+            if !hf.trim().is_empty() {
+                let _ =
+                    pipeline::run_diarization(&mid, &path_buf, hf.trim(), &base_url, &db_c, &app);
+            }
+        }
+
+        let settings = get_settings();
+        let key = llm_api_key(&settings);
+        let can_run = settings.llm_provider.as_str() == "ollama" || key.is_some();
+        if !can_run {
+            let _ = app.emit(
+                "summary-error",
+                serde_json::json!({
+                    "meetingId": mid,
+                    "message":
+                        "Add an LLM API key or select Ollama in Settings → Intelligence to enable meeting summaries.",
+                }),
+            );
+            return;
+        }
+        let tpl = settings.summary_template.clone();
+        let _ = app.emit(
+            "summarization-started",
+            serde_json::json!({ "meetingId": mid }),
+        );
+        if let Err(e) = pipeline::run_summary(
+            &mid,
+            &tpl,
+            &settings.llm_provider,
+            key,
+            &settings.ollama_model,
+            &settings.ollama_host,
+            &settings.summary_output_language,
+            &settings.summary_detail_level,
+            &settings.summary_extra_instructions,
+            &base_url,
+            &db_c,
+            &app,
+        ) {
+            eprintln!("[lumen] summary error: {e}");
+            let _ = app.emit(
+                "summary-error",
+                serde_json::json!({ "meetingId": mid, "message": e }),
+            );
+        }
+    });
+
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SummarySectionSync {
+    pub title: String,
+    pub content: String,
+}
+
+#[tauri::command]
+pub fn sync_summary_document(
+    meeting_id: String,
+    summary_id: String,
+    title: String,
+    sections: Vec<SummarySectionSync>,
+    action_items: Vec<String>,
+    db: tauri::State<'_, Arc<DbHandle>>,
+) -> Result<SummaryRow, String> {
+    let pairs: Vec<(String, String)> = sections
+        .into_iter()
+        .map(|s| (s.title, s.content))
+        .collect();
+    db.sync_summary_document(&meeting_id, &summary_id, &title, &pairs, &action_items)
+        .map_err(|e| e.to_string())?;
+    db.get_summary(&meeting_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Summary not found after sync".to_string())
+}
+
+#[tauri::command]
+pub fn update_summary_section(
+    section_id: String,
+    title: Option<String>,
+    content: Option<String>,
+    db: tauri::State<'_, Arc<DbHandle>>,
+) -> Result<(), String> {
+    db.update_summary_section(&section_id, title.as_deref(), content.as_deref())
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

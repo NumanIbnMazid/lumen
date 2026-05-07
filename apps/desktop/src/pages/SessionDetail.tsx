@@ -1,7 +1,8 @@
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { LiveTranscript } from '../components/LiveTranscript.js';
+import { SessionRecapTab } from '../components/SessionRecapTab.js';
 import { type NoteRow, useMargins } from '../hooks/useMargins.js';
 import { useRecording } from '../hooks/useRecording.js';
 import { formatDuration, formatSessionDate, useSession } from '../hooks/useSessions.js';
@@ -289,8 +290,20 @@ export function SessionDetail() {
           )}
         </div>
 
-        {/* Tab content */}
-        {activeTab === 'summary' && <RecapTab />}
+        {/* Tab content — recap stays mounted (hidden off-tab) so summary pipeline UI survives tab switches */}
+        {id && (
+          <div
+            className={activeTab === 'summary' ? 'contents' : 'hidden'}
+            aria-hidden={activeTab !== 'summary'}
+          >
+            <SessionRecapTab
+              key={id}
+              meetingId={id}
+              onOpenTranscriptMs={(ms) => navigate(`/sessions/${id}/echo?t=${Math.floor(ms)}`)}
+              onReloadSession={reload}
+            />
+          </div>
+        )}
         {activeTab === 'transcript' && (
           <EchoTab
             meetingId={id ?? null}
@@ -349,34 +362,6 @@ export function SessionDetail() {
   );
 }
 
-function RecapTab() {
-  return (
-    <div className="glass rounded-2xl p-8 text-center space-y-2">
-      <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-full bg-white/[0.06]">
-        <svg
-          viewBox="0 0 20 20"
-          fill="currentColor"
-          className="h-5 w-5"
-          style={{ color: 'var(--lumen-text-tertiary)' }}
-          aria-hidden="true"
-        >
-          <path
-            fillRule="evenodd"
-            d="M10 18a8 8 0 100-16 8 8 0 000 16zm.75-13a.75.75 0 00-1.5 0v5c0 .414.336.75.75.75h4a.75.75 0 000-1.5h-3.25V5z"
-            clipRule="evenodd"
-          />
-        </svg>
-      </div>
-      <p className="text-sm font-medium" style={{ color: 'var(--lumen-text-primary)' }}>
-        Summary coming soon
-      </p>
-      <p className="text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
-        Summary will appear here once transcription and analysis are complete.
-      </p>
-    </div>
-  );
-}
-
 function EchoTab({
   meetingId,
   isLive,
@@ -386,6 +371,13 @@ function EchoTab({
   isLive: boolean;
   onSeek: (ms: number) => void;
 }) {
+  const [searchParams] = useSearchParams();
+  const anchorParam = searchParams.get('t');
+  const transcriptAnchorMs =
+    anchorParam != null && anchorParam !== '' && Number.isFinite(Number(anchorParam))
+      ? Number(anchorParam)
+      : null;
+
   const { speakers } = useSpeakers(meetingId);
   const [editingSpeakerId, setEditingSpeakerId] = useState<string | null>(null);
   const [speakerName, setSpeakerName] = useState('');
@@ -475,7 +467,13 @@ function EchoTab({
           </div>
         </div>
       )}
-      <LiveTranscript meetingId={meetingId} onSeek={onSeek} enableSpeakerActions />
+      <LiveTranscript
+        key={anchorParam ?? 'live'}
+        meetingId={meetingId}
+        onSeek={onSeek}
+        activeMs={transcriptAnchorMs}
+        enableSpeakerActions
+      />
     </div>
   );
 }

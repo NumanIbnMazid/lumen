@@ -30,7 +30,7 @@ def _get_pipeline(hf_token: str) -> object:
         )
         _pipeline = Pipeline.from_pretrained(
             "pyannote/speaker-diarization-3.1",
-            use_auth_token=hf_token,
+            token=hf_token,
         )
         logger.warning("[lumen] pyannote pipeline ready.")
     return _pipeline
@@ -42,7 +42,7 @@ def _get_embedder(hf_token: str) -> object:
     if _embedder is None:
         from pyannote.audio import Inference, Model  # type: ignore[import-untyped]
 
-        model = Model.from_pretrained("pyannote/embedding", use_auth_token=hf_token)
+        model = Model.from_pretrained("pyannote/embedding", token=hf_token)
         _embedder = Inference(model, window="whole")
     return _embedder
 

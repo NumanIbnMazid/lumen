@@ -1,9 +1,58 @@
 use std::{collections::HashMap, path::Path, sync::Arc};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use tauri::{AppHandle, Emitter};
 
-use crate::{crypto, db::DbHandle, ipc::settings::get_settings};
+use crate::{
+    crypto,
+    db::{DbHandle, SummarySectionDraft},
+    ipc::settings::{get_settings, Settings},
+};
+
+/// Native OS toast so users see completion when Lumen is in the background.
+fn notify_summary_ready(
+    app: &AppHandle,
+    db: &DbHandle,
+    meeting_id: &str,
+    recap_title_display: &str,
+) {
+    use tauri_plugin_notification::NotificationExt;
+
+    let name = db
+        .get_meeting(meeting_id)
+        .ok()
+        .flatten()
+        .and_then(|m| m.title.filter(|t| !t.trim().is_empty()))
+        .map(|t| t.trim().to_owned())
+        .unwrap_or_else(|| {
+            let rt = recap_title_display.trim();
+            if !rt.is_empty() && !rt.eq_ignore_ascii_case("meeting recap") {
+                return rt.to_owned();
+            }
+            meeting_id.chars().take(8).collect::<String>()
+        });
+
+    let body = format!(
+        "“{}” · Your AI recap is ready — open Lumen whenever you’d like.",
+        name
+    );
+
+    let mut b = app
+        .notification()
+        .builder()
+        .title("Summary ready")
+        .group("lumen-summary")
+        .body(body);
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        b = b.sound("default");
+    }
+
+    if let Err(e) = b.show() {
+        eprintln!("[lumen] summary notification failed: {e}");
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Sidecar response shapes
@@ -47,26 +96,163 @@ struct SummarizeRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     api_key: Option<&'a str>,
     ollama_model: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ollama_host: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_language: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail_level: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    extra_instructions: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    template_extra_guidance: Option<&'a str>,
+}
+
+const CUSTOM_TEMPLATE_PREFIX: &str = "custom:";
+
+#[derive(Debug, Clone)]
+struct ResolvedSummaryTemplate {
+    sidecar_template: String,
+    template_extra_guidance: Option<String>,
+    template_recorded: String,
+}
+
+fn resolve_summary_template(selection: &str, settings: &Settings) -> ResolvedSummaryTemplate {
+    let sel = selection.trim();
+    if let Some(id) = sel.strip_prefix(CUSTOM_TEMPLATE_PREFIX) {
+        let id = id.trim();
+        if id.is_empty() {
+            return ResolvedSummaryTemplate {
+                sidecar_template: "meeting".to_string(),
+                template_extra_guidance: None,
+                template_recorded: sel.to_string(),
+            };
+        }
+        let recorded = format!("{CUSTOM_TEMPLATE_PREFIX}{id}");
+        if let Some(ct) = settings
+            .summary_custom_templates
+            .iter()
+            .find(|t| t.id == id)
+        {
+            let instructions = ct.instructions.trim();
+            if instructions.is_empty() {
+                return ResolvedSummaryTemplate {
+                    sidecar_template: "meeting".to_string(),
+                    template_extra_guidance: None,
+                    template_recorded: recorded,
+                };
+            }
+            return ResolvedSummaryTemplate {
+                sidecar_template: "custom".to_string(),
+                template_extra_guidance: Some(instructions.to_string()),
+                template_recorded: recorded,
+            };
+        }
+        return ResolvedSummaryTemplate {
+            sidecar_template: "meeting".to_string(),
+            template_extra_guidance: None,
+            template_recorded: sel.to_string(),
+        };
+    }
+
+    ResolvedSummaryTemplate {
+        sidecar_template: sel.to_string(),
+        template_extra_guidance: None,
+        template_recorded: sel.to_string(),
+    }
+}
+
+fn deserialize_snippet(body: &[u8], max_chars: usize) -> String {
+    let s = String::from_utf8_lossy(body);
+    let mut out: String = s.chars().take(max_chars).collect();
+    if s.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
+fn deserialize_json_string_coerce<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    use serde::de::Error;
+    let v = serde_json::Value::deserialize(deserializer)?;
+    match v {
+        serde_json::Value::String(s) => Ok(s),
+        serde_json::Value::Number(n) => Ok(n.to_string()),
+        serde_json::Value::Bool(b) => Ok(b.to_string()),
+        serde_json::Value::Null => Ok(String::new()),
+        other => serde_json::to_string(&other).map_err(D::Error::custom),
+    }
+}
+
+fn deserialize_speakers_flex<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    match v {
+        serde_json::Value::Array(items) => Ok(items
+            .into_iter()
+            .filter_map(|i| match i {
+                serde_json::Value::String(s) => Some(s),
+                serde_json::Value::Number(n) => Some(n.to_string()),
+                serde_json::Value::Bool(b) => Some(b.to_string()),
+                _ => None,
+            })
+            .collect()),
+        serde_json::Value::String(s) => {
+            if s.is_empty() {
+                Ok(vec![])
+            } else {
+                Ok(vec![s])
+            }
+        }
+        serde_json::Value::Null => Ok(vec![]),
+        _ => Ok(vec![]),
+    }
 }
 
 #[derive(Debug, Deserialize)]
 struct SectionOut {
+    #[serde(default, deserialize_with = "deserialize_json_string_coerce")]
     title: String,
+    #[serde(default, deserialize_with = "deserialize_json_string_coerce")]
     content: String,
+    #[serde(default, deserialize_with = "deserialize_speakers_flex")]
+    speakers: Vec<String>,
+    #[serde(default, alias = "startTimeS")]
+    start_time_s: Option<f64>,
+    #[serde(default, alias = "endTimeS")]
+    end_time_s: Option<f64>,
+    #[serde(default, alias = "transcript_evidence", alias = "transcriptEvidence")]
+    transcript_context: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct TimestampOut {
+    #[serde(default, deserialize_with = "deserialize_json_string_coerce")]
     label: String,
-    time_s: f64,
+    #[serde(default, alias = "timeS")]
+    time_s: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
 struct SummarizeResponse {
+    #[serde(default, deserialize_with = "deserialize_json_string_coerce")]
     title: String,
+    #[serde(default, alias = "sessionListTitle", alias = "session_title")]
+    session_list_title: Option<String>,
+    #[serde(default)]
     sections: Vec<SectionOut>,
+    #[serde(default, alias = "actionItems")]
     action_items: Vec<String>,
+    #[serde(default, alias = "keyTimestamps")]
     key_timestamps: Vec<TimestampOut>,
+    #[serde(default, alias = "providerUsed")]
+    provider_used: Option<String>,
+    #[serde(default, alias = "fallbackNotice")]
+    fallback_notice: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -235,6 +421,46 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
 // Summary pipeline
 // ---------------------------------------------------------------------------
 
+fn truncate_meeting_title_candidate(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    s.chars().take(max_chars).collect()
+}
+
+/// Generic recap titles where we keep the existing meeting row title (e.g. transcript auto-title).
+fn is_placeholder_session_list_title(normalized_lower: &str) -> bool {
+    matches!(
+        normalized_lower,
+        ""
+            | "meeting recap"
+            | "summary"
+            | "meeting summary"
+            | "recap"
+            | "meeting"
+            | "(empty)"
+    ) || normalized_lower.len() < 2
+}
+
+/// Label for `meeting.title` from the LLM — prefers `session_list_title`, else a substantive recap `title`.
+fn summarize_session_title_candidate(resp: &SummarizeResponse) -> Option<String> {
+    if let Some(ref raw) = resp.session_list_title {
+        let s = raw.trim();
+        if !s.is_empty() {
+            let lower = s.to_ascii_lowercase();
+            if !is_placeholder_session_list_title(lower.as_str()) {
+                return Some(truncate_meeting_title_candidate(s, 160));
+            }
+        }
+    }
+    let doc = resp.title.trim();
+    let lower_doc = doc.to_ascii_lowercase();
+    if doc.is_empty() || is_placeholder_session_list_title(lower_doc.as_str()) {
+        return None;
+    }
+    Some(truncate_meeting_title_candidate(doc, 160))
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SummaryCompletePayload {
     pub meeting_id: String,
@@ -248,6 +474,10 @@ pub fn run_summary(
     provider: &str,
     api_key: Option<&str>,
     ollama_model: &str,
+    ollama_host: &str,
+    output_language: &str,
+    detail_level: &str,
+    extra_instructions: &str,
     sidecar_base_url: &str,
     db: &Arc<DbHandle>,
     app: &AppHandle,
@@ -286,42 +516,129 @@ pub fn run_summary(
         })
         .collect();
 
-    let resp: SummarizeResponse = reqwest::blocking::Client::new()
+    let settings_snap = get_settings();
+    let resolved = resolve_summary_template(template, &settings_snap);
+
+    let response = reqwest::blocking::Client::new()
         .post(format!("{sidecar_base_url}/summarize"))
         .json(&SummarizeRequest {
             transcript: transcript_lines,
-            template,
+            template: resolved.sidecar_template.as_str(),
             provider,
             api_key,
             ollama_model,
+            ollama_host: Some(ollama_host),
+            output_language: Some(output_language),
+            detail_level: Some(detail_level),
+            extra_instructions: if extra_instructions.trim().is_empty() {
+                None
+            } else {
+                Some(extra_instructions)
+            },
+            template_extra_guidance: resolved
+                .template_extra_guidance
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
         })
         .send()
-        .map_err(|e| format!("summarize request failed: {e}"))?
-        .json()
-        .map_err(|e| format!("summarize response parse failed: {e}"))?;
+        .map_err(|e| format!("summarize request failed: {e}"))?;
 
-    let sections: Vec<(String, String)> = resp
+    let status = response.status();
+    let bytes = response
+        .bytes()
+        .map_err(|e| format!("summarize read body failed: {e}"))?;
+
+    if !status.is_success() {
+        let snippet = deserialize_snippet(&bytes, 800);
+        return Err(format!(
+            "summarize sidecar returned HTTP {status}: {snippet}"
+        ));
+    }
+
+    let resp: SummarizeResponse = serde_json::from_slice(&bytes).map_err(|e| {
+        let snippet = deserialize_snippet(&bytes, 800);
+        format!("summarize response parse failed: {e}; body prefix: {snippet}")
+    })?;
+
+    let title_display = if resp.title.trim().is_empty() {
+        "Meeting recap"
+    } else {
+        resp.title.trim()
+    };
+
+    let mut sections_vec: Vec<SummarySectionDraft> = resp
         .sections
         .iter()
-        .map(|s| (s.title.clone(), s.content.clone()))
+        .map(|s| SummarySectionDraft {
+            title: s.title.clone(),
+            content: s.content.clone(),
+            speakers: s.speakers.clone(),
+            anchor_time_s: s.start_time_s.or(s.end_time_s),
+            transcript_context: s.transcript_context.clone(),
+        })
         .collect();
+
+    if sections_vec.is_empty() {
+        sections_vec.push(SummarySectionDraft {
+            title: "Summary".into(),
+            content: "(empty)".into(),
+            speakers: vec![],
+            anchor_time_s: None,
+            transcript_context: None,
+        });
+    }
+
     let timestamps: Vec<(String, f64)> = resp
         .key_timestamps
         .iter()
-        .map(|t| (t.label.clone(), t.time_s))
+        .filter_map(|t| {
+            let ts = t.time_s?;
+            let label = t.label.trim();
+            if label.is_empty() {
+                return None;
+            }
+            Some((label.to_owned(), ts))
+        })
         .collect();
+
+    let provider_saved = resp
+        .provider_used
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(provider);
+    let fallback_stored = resp
+        .fallback_notice
+        .as_ref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(std::string::ToString::to_string);
+
+    let had_summary_before = db
+        .meeting_has_summary(meeting_id)
+        .map_err(|e| format!("meeting_has_summary failed: {e}"))?;
 
     let row = db
         .insert_summary(
             meeting_id,
-            &resp.title,
-            template,
-            provider,
-            &sections,
+            title_display,
+            resolved.template_recorded.as_str(),
+            provider_saved,
+            fallback_stored.as_deref(),
+            &sections_vec,
             &resp.action_items,
             &timestamps,
         )
         .map_err(|e| format!("insert_summary failed: {e}"))?;
+
+    if !had_summary_before {
+        if let Some(label) = summarize_session_title_candidate(&resp) {
+            if let Err(e) = db.rename_meeting(meeting_id, &label) {
+                eprintln!("[lumen] meeting title from summary not applied: {e}");
+            }
+        }
+    }
 
     app.emit(
         "summary-complete",
@@ -331,6 +648,8 @@ pub fn run_summary(
         },
     )
     .map_err(|e| format!("emit failed: {e}"))?;
+
+    notify_summary_ready(app, db.as_ref(), meeting_id, title_display);
 
     Ok(())
 }
