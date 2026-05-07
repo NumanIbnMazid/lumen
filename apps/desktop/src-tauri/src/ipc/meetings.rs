@@ -1,0 +1,29 @@
+use std::sync::Arc;
+
+use tauri::State;
+
+use crate::db::{DbHandle, MeetingRow};
+
+#[tauri::command]
+pub fn list_meetings(db: State<'_, Arc<DbHandle>>) -> Result<Vec<MeetingRow>, String> {
+    db.list_meetings().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_meeting(id: String, db: State<'_, Arc<DbHandle>>) -> Result<Option<MeetingRow>, String> {
+    db.get_meeting(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn rename_meeting(
+    id: String,
+    title: String,
+    db: State<'_, Arc<DbHandle>>,
+) -> Result<(), String> {
+    db.rename_meeting(&id, &title).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_meeting(id: String, db: State<'_, Arc<DbHandle>>) -> Result<(), String> {
+    db.delete_meeting(&id).map_err(|e| e.to_string())
+}

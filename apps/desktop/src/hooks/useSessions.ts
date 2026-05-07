@@ -1,0 +1,102 @@
+import { invoke } from '@tauri-apps/api/core';
+import { useCallback, useEffect, useState } from 'react';
+import { useRecording } from './useRecording.js';
+
+export interface SessionRow {
+  id: string;
+  title: string | null;
+  status: string;
+  createdAt: number;
+  startedAt: number | null;
+  endedAt: number | null;
+  durationMs: number | null;
+  segmentCount: number;
+}
+
+interface UseSessionsReturn {
+  sessions: SessionRow[];
+  loading: boolean;
+  activeMeetingId: string | null;
+  reload: () => Promise<void>;
+}
+
+export function useSessions(): UseSessionsReturn {
+  const [sessions, setSessions] = useState<SessionRow[]>([]);
+  const [loading, setLoading] = useState(true);
+  const { meetingId: activeMeetingId, status } = useRecording();
+
+  const reload = useCallback(async () => {
+    setLoading(true);
+    try {
+      const rows = await invoke<SessionRow[]>('list_meetings');
+      setSessions(rows);
+    } catch {
+      // ignore
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void reload();
+  }, [reload]);
+
+  // Reload list when a recording finishes
+  useEffect(() => {
+    if (status === 'stopped' || status === 'idle') {
+      void reload();
+    }
+  }, [status, reload]);
+
+  return { sessions, loading, activeMeetingId, reload };
+}
+
+export function useSession(id: string | undefined) {
+  const [session, setSession] = useState<SessionRow | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  const load = useCallback(async () => {
+    if (!id) {
+      setLoading(false);
+      return;
+    }
+    setLoading(true);
+    try {
+      const row = await invoke<SessionRow | null>('get_meeting', { id });
+      setSession(row);
+    } catch {
+      setSession(null);
+    } finally {
+      setLoading(false);
+    }
+  }, [id]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  return { session, loading, reload: load };
+}
+
+export function formatDuration(ms: number | null | undefined): string {
+  if (!ms) return '—';
+  const totalSecs = Math.floor(ms / 1000);
+  const mins = Math.floor(totalSecs / 60);
+  const secs = totalSecs % 60;
+  if (mins >= 60) {
+    const hrs = Math.floor(mins / 60);
+    return `${hrs}h ${mins % 60}m`;
+  }
+  return `${mins}:${secs.toString().padStart(2, '0')}`;
+}
+
+export function formatSessionDate(ms: number): string {
+  const d = new Date(ms);
+  const now = new Date();
+  const diffDays = Math.floor((now.getTime() - d.getTime()) / 86400000);
+  if (diffDays === 0)
+    return `Today ${d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+  if (diffDays === 1)
+    return `Yesterday ${d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+  return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+}

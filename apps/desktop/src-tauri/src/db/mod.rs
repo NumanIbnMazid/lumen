@@ -98,9 +98,55 @@ CREATE TABLE IF NOT EXISTS summary_timestamp (
     time_s     REAL NOT NULL
 );";
 
+/// Incremental migrations — index = (user_version - 1).
+/// Each entry is applied exactly once, then `PRAGMA user_version` is bumped.
+const MIGRATIONS: &[&str] = &[
+    // v0 → v1: redesign timing columns on meeting
+    "ALTER TABLE meeting ADD COLUMN started_at INTEGER;
+     ALTER TABLE meeting ADD COLUMN ended_at   INTEGER;
+     ALTER TABLE meeting ADD COLUMN duration_ms INTEGER;",
+    // v1 → v2: private notes table (Phase D)
+    "CREATE TABLE IF NOT EXISTS private_note (
+        id                    TEXT PRIMARY KEY,
+        meeting_id            TEXT NOT NULL REFERENCES meeting(id) ON DELETE CASCADE,
+        timestamp_ms          INTEGER NOT NULL,
+        transcript_segment_id TEXT REFERENCES transcript_segment(id),
+        text                  TEXT NOT NULL,
+        created_at            INTEGER NOT NULL,
+        updated_at            INTEGER NOT NULL
+     );
+     CREATE INDEX IF NOT EXISTS idx_private_note_meeting
+         ON private_note(meeting_id, timestamp_ms);",
+];
+
 // ---------------------------------------------------------------------------
 // Row types returned to the IPC layer
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct MeetingRow {
+    pub id: String,
+    pub title: Option<String>,
+    pub status: String,
+    pub created_at: i64,
+    pub started_at: Option<i64>,
+    pub ended_at: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub segment_count: i64,
+}
+
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct PrivateNoteRow {
+    pub id: String,
+    pub meeting_id: String,
+    pub timestamp_ms: i64,
+    pub transcript_segment_id: Option<String>,
+    pub text: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
 
 #[derive(Debug, Serialize, Clone)]
 pub struct TranscriptSegmentRow {
@@ -166,19 +212,256 @@ impl DbHandle {
         }
         let conn = Connection::open(&path)?;
         conn.execute_batch(SCHEMA)?;
+
+        // Run pending migrations
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        for (i, migration) in MIGRATIONS.iter().enumerate() {
+            if i as i64 >= version {
+                conn.execute_batch(migration)?;
+                conn.execute_batch(&format!("PRAGMA user_version = {}", i + 1))?;
+            }
+        }
+
         Ok(Self {
             conn: Mutex::new(conn),
         })
     }
 
+    // -------------------------------------------------------------------------
+    // Meeting helpers
+    // -------------------------------------------------------------------------
+
     pub fn insert_meeting(&self, meeting_id: &str) -> Result<(), DbError> {
         let now = now_ms();
         self.conn.lock().unwrap().execute(
-            "INSERT OR IGNORE INTO meeting (id, title, status, created_at) VALUES (?1, NULL, 'recording', ?2)",
+            "INSERT OR IGNORE INTO meeting (id, title, status, created_at, started_at)
+             VALUES (?1, NULL, 'recording', ?2, ?2)",
             params![meeting_id, now],
         )?;
         Ok(())
     }
+
+    /// Mark a meeting as completed and store its duration.
+    pub fn finish_meeting(&self, meeting_id: &str, duration_ms: i64) -> Result<(), DbError> {
+        let now = now_ms();
+        self.conn.lock().unwrap().execute(
+            "UPDATE meeting SET status = 'done', ended_at = ?1, duration_ms = ?2 WHERE id = ?3",
+            params![now, duration_ms, meeting_id],
+        )?;
+        Ok(())
+    }
+
+    /// Auto-fill meeting title from the first transcript segment, if not already set.
+    ///
+    /// Rule (from brief §8.1):
+    /// 1. Take the first complete sentence of the first transcript segment.
+    /// 2. Trim to ≤ 60 chars on a word boundary.
+    /// 3. Fall back to `Session — <date> <HH:MM>` if no transcript exists.
+    pub fn auto_title_meeting(&self, meeting_id: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+
+        let segment_text: Option<String> = {
+            let mut stmt = conn.prepare(
+                "SELECT text FROM transcript_segment
+                 WHERE meeting_id = ?1 ORDER BY start_ms LIMIT 1",
+            )?;
+            let collected: Vec<String> = stmt
+                .query_map(params![meeting_id], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            collected.into_iter().next()
+        };
+
+        let created_at: i64 = conn.query_row(
+            "SELECT created_at FROM meeting WHERE id = ?1",
+            params![meeting_id],
+            |row| row.get(0),
+        )?;
+
+        let title = match segment_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(text) => {
+                let char_count = text.chars().count();
+                if char_count <= 60 {
+                    text.to_string()
+                } else {
+                    // Find last space before 60-char boundary
+                    let cutoff: usize = text.char_indices().nth(60).map(|(i, _)| i).unwrap_or(text.len());
+                    match text[..cutoff].rfind(' ') {
+                        Some(pos) => format!("{}…", &text[..pos]),
+                        None => format!("{}…", &text[..cutoff]),
+                    }
+                }
+            }
+            None => unix_ms_to_date_label(created_at),
+        };
+
+        conn.execute(
+            "UPDATE meeting SET title = ?1 WHERE id = ?2 AND title IS NULL",
+            params![title, meeting_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_meetings(&self) -> Result<Vec<MeetingRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT m.id, m.title, m.status, m.created_at,
+                    m.started_at, m.ended_at, m.duration_ms,
+                    COUNT(ts.id) as segment_count
+             FROM meeting m
+             LEFT JOIN transcript_segment ts ON ts.meeting_id = m.id
+             GROUP BY m.id
+             ORDER BY m.created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(MeetingRow {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                status: row.get(2)?,
+                created_at: row.get(3)?,
+                started_at: row.get(4)?,
+                ended_at: row.get(5)?,
+                duration_ms: row.get(6)?,
+                segment_count: row.get(7)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+    }
+
+    pub fn get_meeting(&self, meeting_id: &str) -> Result<Option<MeetingRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT m.id, m.title, m.status, m.created_at,
+                    m.started_at, m.ended_at, m.duration_ms,
+                    COUNT(ts.id) as segment_count
+             FROM meeting m
+             LEFT JOIN transcript_segment ts ON ts.meeting_id = m.id
+             WHERE m.id = ?1
+             GROUP BY m.id",
+        )?;
+        let mut rows = stmt.query_map(params![meeting_id], |row| {
+            Ok(MeetingRow {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                status: row.get(2)?,
+                created_at: row.get(3)?,
+                started_at: row.get(4)?,
+                ended_at: row.get(5)?,
+                duration_ms: row.get(6)?,
+                segment_count: row.get(7)?,
+            })
+        })?;
+        rows.next().transpose().map_err(DbError::from)
+    }
+
+    pub fn rename_meeting(&self, meeting_id: &str, title: &str) -> Result<(), DbError> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE meeting SET title = ?1 WHERE id = ?2",
+            params![title, meeting_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_meeting(&self, meeting_id: &str) -> Result<(), DbError> {
+        // transcript_segment, speaker, summary have no CASCADE in original schema
+        // so we delete them manually before removing the meeting row.
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM summary_action_item WHERE summary_id IN (SELECT id FROM summary WHERE meeting_id = ?1)",
+            params![meeting_id],
+        )?;
+        conn.execute(
+            "DELETE FROM summary_section WHERE summary_id IN (SELECT id FROM summary WHERE meeting_id = ?1)",
+            params![meeting_id],
+        )?;
+        conn.execute(
+            "DELETE FROM summary_timestamp WHERE summary_id IN (SELECT id FROM summary WHERE meeting_id = ?1)",
+            params![meeting_id],
+        )?;
+        conn.execute("DELETE FROM summary WHERE meeting_id = ?1", params![meeting_id])?;
+        conn.execute(
+            "DELETE FROM transcript_segment WHERE meeting_id = ?1",
+            params![meeting_id],
+        )?;
+        conn.execute("DELETE FROM speaker WHERE meeting_id = ?1", params![meeting_id])?;
+        conn.execute("DELETE FROM private_note WHERE meeting_id = ?1", params![meeting_id])?;
+        conn.execute("DELETE FROM recording WHERE meeting_id = ?1", params![meeting_id])?;
+        conn.execute("DELETE FROM meeting WHERE id = ?1", params![meeting_id])?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Private note helpers (Margins)
+    // -------------------------------------------------------------------------
+
+    pub fn insert_private_note(
+        &self,
+        meeting_id: &str,
+        timestamp_ms: i64,
+        text: &str,
+    ) -> Result<PrivateNoteRow, DbError> {
+        let id = Uuid::new_v4().to_string();
+        let now = now_ms();
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO private_note
+             (id, meeting_id, timestamp_ms, transcript_segment_id, text, created_at, updated_at)
+             VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?5)",
+            params![id, meeting_id, timestamp_ms, text, now],
+        )?;
+        Ok(PrivateNoteRow {
+            id,
+            meeting_id: meeting_id.to_string(),
+            timestamp_ms,
+            transcript_segment_id: None,
+            text: text.to_string(),
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    pub fn list_private_notes(&self, meeting_id: &str) -> Result<Vec<PrivateNoteRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, meeting_id, timestamp_ms, transcript_segment_id, text, created_at, updated_at
+             FROM private_note WHERE meeting_id = ?1 ORDER BY timestamp_ms, created_at",
+        )?;
+        let rows = stmt.query_map(params![meeting_id], |row| {
+            Ok(PrivateNoteRow {
+                id: row.get(0)?,
+                meeting_id: row.get(1)?,
+                timestamp_ms: row.get(2)?,
+                transcript_segment_id: row.get(3)?,
+                text: row.get(4)?,
+                created_at: row.get(5)?,
+                updated_at: row.get(6)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+    }
+
+    pub fn update_private_note(&self, note_id: &str, text: &str) -> Result<(), DbError> {
+        let now = now_ms();
+        self.conn.lock().unwrap().execute(
+            "UPDATE private_note SET text = ?1, updated_at = ?2 WHERE id = ?3",
+            params![text, now, note_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_private_note(&self, note_id: &str) -> Result<(), DbError> {
+        self.conn.lock().unwrap().execute(
+            "DELETE FROM private_note WHERE id = ?1",
+            params![note_id],
+        )?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Recording helpers
+    // -------------------------------------------------------------------------
 
     #[allow(dead_code)]
     pub fn insert_recording(&self, recording_id: &str, meeting_id: &str) -> Result<(), DbError> {
@@ -207,6 +490,10 @@ impl DbHandle {
         )?;
         Ok(())
     }
+
+    // -------------------------------------------------------------------------
+    // Transcript helpers
+    // -------------------------------------------------------------------------
 
     pub fn insert_transcript_segment(
         &self,
@@ -265,7 +552,7 @@ impl DbHandle {
     }
 
     // -------------------------------------------------------------------------
-    // Phase 3 — speaker helpers
+    // Speaker helpers
     // -------------------------------------------------------------------------
 
     pub fn insert_speaker(&self, meeting_id: &str, label: &str) -> Result<SpeakerRow, DbError> {
@@ -326,7 +613,7 @@ impl DbHandle {
     }
 
     // -------------------------------------------------------------------------
-    // Phase 3 — summary helpers
+    // Summary helpers
     // -------------------------------------------------------------------------
 
     #[allow(clippy::too_many_arguments)]
@@ -481,9 +768,55 @@ fn db_path() -> Result<PathBuf, DbError> {
     Ok(PathBuf::from(home).join(".lumen").join("lumen.db"))
 }
 
-fn now_ms() -> i64 {
+pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
+}
+
+/// Simple UTC date label for auto-title fallback: "Session — May 7, 14:02"
+fn unix_ms_to_date_label(ms: i64) -> String {
+    let secs = ms / 1000;
+    let days_total = secs / 86400;
+
+    let mut year = 1970i64;
+    let mut days_remaining = days_total;
+    loop {
+        let days_in_year = if is_leap(year) { 366 } else { 365 };
+        if days_remaining < days_in_year {
+            break;
+        }
+        days_remaining -= days_in_year;
+        year += 1;
+    }
+
+    let month_days: [i64; 12] = if is_leap(year) {
+        [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    } else {
+        [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    };
+    const MONTH_NAMES: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+
+    let mut month = 0usize;
+    for &m in &month_days {
+        if days_remaining < m {
+            break;
+        }
+        days_remaining -= m;
+        month += 1;
+    }
+    let day = days_remaining + 1;
+
+    let time_of_day = secs % 86400;
+    let hour = time_of_day / 3600;
+    let minute = (time_of_day % 3600) / 60;
+
+    format!("Session — {} {}, {:02}:{:02}", MONTH_NAMES[month], day, hour, minute)
+}
+
+fn is_leap(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
 }

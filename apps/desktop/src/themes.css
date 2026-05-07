@@ -1,0 +1,161 @@
+/* ─── Theme token definitions ─────────────────────────────────────────────── */
+/* Each block defines the full token set for one theme.
+   The ThemeProvider writes data-theme="<key>" on <html>. */
+
+:root[data-theme="midnight"] {
+  color-scheme: dark;
+
+  /* Backdrop */
+  --lumen-bg-deep: #07070b;
+  --lumen-bg-aura-1: rgba(99, 102, 241, 0.18);
+  --lumen-bg-aura-2: rgba(168, 85, 247, 0.12);
+  --lumen-bg-aura-3: rgba(56, 189, 248, 0.1);
+  --lumen-noise-opacity: 0.4;
+
+  /* Glass surfaces */
+  --lumen-glass-fill: rgb(255 255 255 / 0.04);
+  --lumen-glass-fill-strong: rgb(255 255 255 / 0.06);
+  --lumen-glass-border: rgb(255 255 255 / 0.08);
+  --lumen-glass-border-strong: rgb(255 255 255 / 0.1);
+  --lumen-glass-blur: 24px;
+  --lumen-glass-blur-strong: 40px;
+  --lumen-glass-saturate: 140%;
+  --lumen-glass-saturate-strong: 160%;
+  --lumen-glass-shadow: 0 8px 32px -8px rgb(0 0 0 / 0.5);
+  --lumen-glass-shadow-strong: 0 16px 48px -12px rgb(0 0 0 / 0.6);
+  --lumen-glass-inset: rgb(255 255 255 / 0.06);
+  --lumen-glass-inset-strong: rgb(255 255 255 / 0.08);
+
+  /* Sidebar */
+  --lumen-side-fill: rgb(255 255 255 / 0.025);
+  --lumen-side-border: rgb(255 255 255 / 0.06);
+
+  /* Text */
+  --lumen-text-primary: rgb(255 255 255 / 0.92);
+  --lumen-text-secondary: rgb(255 255 255 / 0.6);
+  --lumen-text-tertiary: rgb(255 255 255 / 0.4);
+  --lumen-text-muted: rgb(255 255 255 / 0.3);
+
+  /* Inputs */
+  --lumen-input-fill: rgb(255 255 255 / 0.04);
+  --lumen-input-border: rgb(255 255 255 / 0.1);
+  --lumen-input-fill-focus: rgb(255 255 255 / 0.06);
+  --lumen-input-border-focus: rgb(165 180 252 / 0.5);
+  --lumen-input-shadow-focus: 0 0 0 4px rgb(99 102 241 / 0.15);
+
+  /* Accent gradient */
+  --lumen-accent-from: #818cf8;
+  --lumen-accent-via: #a855f7;
+  --lumen-accent-to: #d946ef;
+  --lumen-accent-glow: rgba(99, 102, 241, 0.4);
+
+  /* Scrollbar */
+  --lumen-scrollbar-thumb: rgb(255 255 255 / 0.08);
+  --lumen-scrollbar-thumb-hover: rgb(255 255 255 / 0.16);
+
+  /* Status */
+  --lumen-rec: #fb7185;
+  --lumen-success: #34d399;
+  --lumen-warning: #fbbf24;
+  --lumen-error: #fb7185;
+}
+
+:root[data-theme="eclipse"] {
+  color-scheme: dark;
+
+  --lumen-bg-deep: #000000;
+  --lumen-bg-aura-1: rgba(99, 102, 241, 0.1);
+  --lumen-bg-aura-2: rgba(168, 85, 247, 0.07);
+  --lumen-bg-aura-3: rgba(56, 189, 248, 0.06);
+  --lumen-noise-opacity: 0.2;
+
+  --lumen-glass-fill: rgb(255 255 255 / 0.05);
+  --lumen-glass-fill-strong: rgb(255 255 255 / 0.08);
+  --lumen-glass-border: rgb(255 255 255 / 0.12);
+  --lumen-glass-border-strong: rgb(255 255 255 / 0.16);
+  --lumen-glass-blur: 24px;
+  --lumen-glass-blur-strong: 40px;
+  --lumen-glass-saturate: 120%;
+  --lumen-glass-saturate-strong: 140%;
+  --lumen-glass-shadow: 0 8px 32px -8px rgb(0 0 0 / 0.8);
+  --lumen-glass-shadow-strong: 0 16px 48px -12px rgb(0 0 0 / 0.9);
+  --lumen-glass-inset: rgb(255 255 255 / 0.08);
+  --lumen-glass-inset-strong: rgb(255 255 255 / 0.1);
+
+  --lumen-side-fill: rgb(255 255 255 / 0.03);
+  --lumen-side-border: rgb(255 255 255 / 0.1);
+
+  --lumen-text-primary: rgb(255 255 255 / 0.95);
+  --lumen-text-secondary: rgb(255 255 255 / 0.7);
+  --lumen-text-tertiary: rgb(255 255 255 / 0.5);
+  --lumen-text-muted: rgb(255 255 255 / 0.4);
+
+  --lumen-input-fill: rgb(255 255 255 / 0.05);
+  --lumen-input-border: rgb(255 255 255 / 0.14);
+  --lumen-input-fill-focus: rgb(255 255 255 / 0.08);
+  --lumen-input-border-focus: rgb(165 180 252 / 0.6);
+  --lumen-input-shadow-focus: 0 0 0 4px rgb(99 102 241 / 0.2);
+
+  --lumen-accent-from: #818cf8;
+  --lumen-accent-via: #a855f7;
+  --lumen-accent-to: #d946ef;
+  --lumen-accent-glow: rgba(99, 102, 241, 0.35);
+
+  --lumen-scrollbar-thumb: rgb(255 255 255 / 0.1);
+  --lumen-scrollbar-thumb-hover: rgb(255 255 255 / 0.2);
+
+  --lumen-rec: #fb7185;
+  --lumen-success: #34d399;
+  --lumen-warning: #fbbf24;
+  --lumen-error: #fb7185;
+}
+
+:root[data-theme="daybreak"] {
+  color-scheme: light;
+
+  --lumen-bg-deep: #f7f5f0;
+  --lumen-bg-aura-1: rgba(99, 102, 241, 0.14);
+  --lumen-bg-aura-2: rgba(217, 70, 239, 0.1);
+  --lumen-bg-aura-3: rgba(56, 189, 248, 0.08);
+  --lumen-noise-opacity: 0.2;
+
+  --lumen-glass-fill: rgb(255 255 255 / 0.55);
+  --lumen-glass-fill-strong: rgb(255 255 255 / 0.72);
+  --lumen-glass-border: rgb(0 0 0 / 0.06);
+  --lumen-glass-border-strong: rgb(0 0 0 / 0.08);
+  --lumen-glass-blur: 24px;
+  --lumen-glass-blur-strong: 40px;
+  --lumen-glass-saturate: 160%;
+  --lumen-glass-saturate-strong: 180%;
+  --lumen-glass-shadow: 0 8px 32px -8px rgb(15 23 42 / 0.1);
+  --lumen-glass-shadow-strong: 0 16px 48px -12px rgb(15 23 42 / 0.14);
+  --lumen-glass-inset: rgb(255 255 255 / 0.8);
+  --lumen-glass-inset-strong: rgb(255 255 255 / 0.9);
+
+  --lumen-side-fill: rgb(255 255 255 / 0.45);
+  --lumen-side-border: rgb(0 0 0 / 0.05);
+
+  --lumen-text-primary: rgb(15 23 42 / 0.92);
+  --lumen-text-secondary: rgb(15 23 42 / 0.6);
+  --lumen-text-tertiary: rgb(15 23 42 / 0.42);
+  --lumen-text-muted: rgb(15 23 42 / 0.3);
+
+  --lumen-input-fill: rgb(255 255 255 / 0.6);
+  --lumen-input-border: rgb(0 0 0 / 0.1);
+  --lumen-input-fill-focus: rgb(255 255 255 / 0.8);
+  --lumen-input-border-focus: rgb(99 102 241 / 0.5);
+  --lumen-input-shadow-focus: 0 0 0 4px rgb(99 102 241 / 0.12);
+
+  --lumen-accent-from: #6366f1;
+  --lumen-accent-via: #8b5cf6;
+  --lumen-accent-to: #c026d3;
+  --lumen-accent-glow: rgba(99, 102, 241, 0.3);
+
+  --lumen-scrollbar-thumb: rgb(0 0 0 / 0.1);
+  --lumen-scrollbar-thumb-hover: rgb(0 0 0 / 0.18);
+
+  --lumen-rec: #e11d48;
+  --lumen-success: #059669;
+  --lumen-warning: #d97706;
+  --lumen-error: #e11d48;
+}

@@ -1,7 +1,7 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use serde::Serialize;
-use tauri::State;
+use tauri::{Emitter, Manager, State};
 use uuid::Uuid;
 
 use crate::{
@@ -13,13 +13,7 @@ use crate::{
 #[serde(rename_all = "camelCase")]
 pub struct StartResponse {
     pub meeting_id: String,
-    /// True if system-audio capture was requested AND successfully started.
-    /// False either because it was disabled in settings or because it failed
-    /// to start (in which case `system_audio_warning` is populated).
     pub system_audio_active: bool,
-    /// Human-readable reason system-audio failed to start. None when it was
-    /// disabled or started cleanly. The UI surfaces this so users can act
-    /// (e.g. grant macOS Screen Recording permission and restart).
     pub system_audio_warning: Option<String>,
 }
 
@@ -27,6 +21,14 @@ pub struct StartResponse {
 pub struct StopResponse {
     pub meeting_id: String,
     pub path: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RecordingStateEvent {
+    duration_ms: u64,
+    audio_level: f32,
+    muted: bool,
 }
 
 fn recordings_dir() -> PathBuf {
@@ -41,12 +43,12 @@ pub fn list_audio_input_devices() -> Vec<AudioDeviceInfo> {
 
 #[tauri::command]
 pub fn start_recording(
-    handle: State<'_, RecordingHandle>,
+    app: tauri::AppHandle,
+    handle: State<'_, Arc<RecordingHandle>>,
     db: State<'_, Arc<DbHandle>>,
 ) -> Result<StartResponse, String> {
     let settings = crate::ipc::settings::get_settings();
     let meeting_id = Uuid::new_v4().to_string();
-    // Persist the meeting row first so transcript_segment FK inserts succeed.
     db.insert_meeting(&meeting_id).map_err(|e| e.to_string())?;
     handle
         .start(
@@ -56,6 +58,28 @@ pub fn start_recording(
             settings.capture_system_audio,
         )
         .map_err(|e| e.to_string())?;
+
+    // Heartbeat thread — emits recording-state every 100ms while recording.
+    // Stops automatically when the recording ends (is_active() returns false).
+    let rh = Arc::clone(&handle);
+    let app_clone = app.clone();
+    std::thread::Builder::new()
+        .name("lumen-heartbeat".into())
+        .spawn(move || {
+            while rh.is_active() {
+                let _ = app_clone.emit(
+                    "recording-state",
+                    RecordingStateEvent {
+                        duration_ms: rh.duration_ms(),
+                        audio_level: rh.audio_level(),
+                        muted: rh.is_muted(),
+                    },
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        })
+        .ok();
+
     Ok(StartResponse {
         meeting_id,
         system_audio_active: handle.system_audio_active(),
@@ -63,44 +87,91 @@ pub fn start_recording(
     })
 }
 
-/// True if the OS has granted Screen Recording / System Audio permission to
-/// the running binary (macOS only — other platforms always return true).
 #[tauri::command]
 pub fn check_screen_recording_permission() -> bool {
     crate::audio::system::screen_recording_permission_granted()
 }
 
-/// Trigger the macOS Screen Recording permission prompt. On other platforms
-/// this is a no-op that always returns true. Returns the post-prompt status:
-/// false means the user has not yet granted (or denied) — newly-granted access
-/// requires an app restart on macOS, so the UI should advise that.
 #[tauri::command]
 pub fn request_screen_recording_permission() -> bool {
     crate::audio::system::request_screen_recording_permission()
 }
 
 #[tauri::command]
-pub fn stop_recording(handle: State<'_, RecordingHandle>) -> Result<StopResponse, String> {
-    let (meeting_id, path) = handle.stop().map_err(|e| e.to_string())?;
+pub fn stop_recording(
+    handle: State<'_, Arc<RecordingHandle>>,
+    db: State<'_, Arc<DbHandle>>,
+) -> Result<StopResponse, String> {
+    let (meeting_id, path, duration_ms) = handle.stop().map_err(|e| e.to_string())?;
+    db.finish_meeting(&meeting_id, duration_ms as i64)
+        .map_err(|e| e.to_string())?;
+    let _ = db.auto_title_meeting(&meeting_id);
     Ok(StopResponse { meeting_id, path })
 }
 
 #[tauri::command]
-pub fn pause_recording(handle: State<'_, RecordingHandle>) -> Result<(), String> {
+pub fn pause_recording(handle: State<'_, Arc<RecordingHandle>>) -> Result<(), String> {
     handle.pause().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn resume_recording(handle: State<'_, RecordingHandle>) -> Result<(), String> {
+pub fn resume_recording(handle: State<'_, Arc<RecordingHandle>>) -> Result<(), String> {
     handle.resume().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn get_audio_level(handle: State<'_, RecordingHandle>) -> f32 {
+pub fn get_audio_level(handle: State<'_, Arc<RecordingHandle>>) -> f32 {
     handle.audio_level()
 }
 
 #[tauri::command]
-pub fn get_recording_duration_ms(handle: State<'_, RecordingHandle>) -> u64 {
+pub fn get_recording_duration_ms(handle: State<'_, Arc<RecordingHandle>>) -> u64 {
     handle.duration_ms()
+}
+
+#[tauri::command]
+pub fn mute_audio(handle: State<'_, Arc<RecordingHandle>>, muted: bool) {
+    handle.mute(muted);
+}
+
+#[tauri::command]
+pub fn is_recording_muted(handle: State<'_, Arc<RecordingHandle>>) -> bool {
+    handle.is_muted()
+}
+
+#[tauri::command]
+pub fn open_pulse_window(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(w) = app.get_webview_window("pulse") {
+        w.show().map_err(|e| e.to_string())?;
+        return w.set_focus().map_err(|e| e.to_string());
+    }
+    tauri::WebviewWindowBuilder::new(&app, "pulse", tauri::WebviewUrl::App("/?pulse=true".into()))
+        .title("Lumen Pulse")
+        .inner_size(340.0, 130.0)
+        .resizable(false)
+        .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .build()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn close_pulse_window(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(w) = app.get_webview_window("pulse") {
+        w.close().map_err(|e| e.to_string())
+    } else {
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub fn focus_main_window(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(w) = app.get_webview_window("main") {
+        w.show().map_err(|e| e.to_string())?;
+        w.set_focus().map_err(|e| e.to_string())
+    } else {
+        Err("Main window not found".to_string())
+    }
 }

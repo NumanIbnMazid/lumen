@@ -23,6 +23,8 @@ export interface Settings {
   /** Capture system audio (meeting participants, video audio) via the
    *  platform-native loopback API — no extra software required. */
   captureSystemAudio: boolean;
+  /** UI theme. "system" follows the OS preference. */
+  theme: string;
 }
 
 interface UseSettingsReturn {
