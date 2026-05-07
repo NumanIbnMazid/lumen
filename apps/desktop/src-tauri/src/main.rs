@@ -23,14 +23,15 @@ use ipc::{
     margins::{add_note, delete_note, list_notes, update_note},
     meetings::{delete_meeting, get_meeting, list_meetings, rename_meeting},
     pipeline::{
-        assign_speaker_name, generate_summary, get_speakers, get_summary, prepare_playback,
-        run_diarization,
+        assign_speaker_name, generate_summary, get_meeting_playback_path, get_speakers,
+        get_summary, prepare_playback, run_diarization,
     },
     recording::{
-        check_screen_recording_permission, close_pulse_window, focus_main_window, get_audio_level,
-        get_recording_duration_ms, is_recording_muted, list_audio_input_devices, mute_audio,
+        check_screen_recording_permission, close_pulse_window, focus_main_window,
+        get_active_meeting_id, get_audio_level, get_recording_duration_ms, is_recording_muted,
+        hide_pulse_window, list_audio_input_devices, minimize_pulse_window, mute_audio,
         open_pulse_window, pause_recording, request_screen_recording_permission, resume_recording,
-        start_recording, stop_recording,
+        start_recording, stop_recording, is_pulse_window_hidden,
     },
     settings::{get_settings, save_settings},
     transcription::{
@@ -279,6 +280,7 @@ fn main() {
             resume_recording,
             get_audio_level,
             get_recording_duration_ms,
+            get_active_meeting_id,
             mute_audio,
             is_recording_muted,
             check_screen_recording_permission,
@@ -286,6 +288,9 @@ fn main() {
             // pulse window
             open_pulse_window,
             close_pulse_window,
+            hide_pulse_window,
+            minimize_pulse_window,
+            is_pulse_window_hidden,
             focus_main_window,
             // transcription
             start_transcription,
@@ -321,6 +326,7 @@ fn main() {
             get_summary,
             get_speakers,
             prepare_playback,
+            get_meeting_playback_path,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

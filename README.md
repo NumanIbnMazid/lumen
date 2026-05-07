@@ -8,6 +8,20 @@ A privacy-first desktop app that records meetings without joining as a bot, tran
 
 ---
 
+## Product terminology
+
+To keep the UI intuitive, the app uses standard terms:
+
+| Previous term | Standard term |
+|---|---|
+| Sessions | Recordings |
+| Spark | Record |
+| Echo | Transcript |
+| Margins | Notes |
+| Recap | Summary |
+
+---
+
 ## Table of contents
 
 1. [Prerequisites](#prerequisites)

@@ -20,6 +20,7 @@ interface UseRecordingReturn extends RecordingState {
   pause: () => Promise<void>;
   resume: () => Promise<void>;
   dismissSystemAudioWarning: () => void;
+  dismissError: () => void;
 }
 
 export function useRecording(): UseRecordingReturn {
@@ -36,6 +37,7 @@ export function useRecording(): UseRecordingReturn {
   const unlistenHeartbeatRef = useRef<UnlistenFn | null>(null);
   const unlistenTranscriptErrorRef = useRef<UnlistenFn | null>(null);
   const unlistenRecordingStoppedRef = useRef<UnlistenFn | null>(null);
+  const lastHeartbeatMsRef = useRef(0);
   // Reentrancy guard: stop() involves an audio-thread join + AES file encrypt
   // that can take 1–3s. Without this, repeated clicks while pending would fire
   // additional `stop_recording` invocations that error out with `NotRecording`
@@ -52,6 +54,7 @@ export function useRecording(): UseRecordingReturn {
     listen<{ durationMs: number; audioLevel: number; muted: boolean; isPaused: boolean }>(
       'recording-state',
       ({ payload }) => {
+        lastHeartbeatMsRef.current = Date.now();
         setState((s) => ({
           ...s,
           // Sync status from heartbeat — handles Pulse window which starts idle
@@ -70,11 +73,18 @@ export function useRecording(): UseRecordingReturn {
     });
   }, [stopListening]);
 
-  // Always subscribe to recording-state on mount so the Pulse window
-  // (which opens mid-recording) receives heartbeat events without needing
-  // to call start(). The main window's start() re-calls startListening(),
-  // which safely replaces the listener via stopListening() first.
+  // On mount: query Rust to check if a recording is already active (handles
+  // page reload / hot-reload where React state resets but Rust keeps running).
+  // Also subscribe to the heartbeat so state stays live after that.
   useEffect(() => {
+    invoke<string | null>('get_active_meeting_id')
+      .then((id) => {
+        if (id) {
+          lastHeartbeatMsRef.current = Date.now();
+          setState((s) => (s.status === 'idle' ? { ...s, status: 'recording', meetingId: id } : s));
+        }
+      })
+      .catch(() => {});
     startListening();
     return stopListening;
   }, [startListening, stopListening]);
@@ -100,7 +110,7 @@ export function useRecording(): UseRecordingReturn {
           setTimeout(() => {
             setState((ss) => (ss.status === 'stopped' ? { ...ss, status: 'idle' } : ss));
           }, 1500);
-          return { ...s, status: 'stopped', audioLevel: 0 };
+          return { ...s, status: 'stopped', audioLevel: 0, meetingId: null };
         }
         return s;
       });
@@ -113,7 +123,47 @@ export function useRecording(): UseRecordingReturn {
     };
   }, []);
 
+  // Fallback when heartbeat events are delayed/missing: keep timer and level live
+  // via direct IPC polling so recording UI does not freeze at 00:00.
+  useEffect(() => {
+    if (state.status !== 'recording' && state.status !== 'paused') return;
+    const timer = setInterval(() => {
+      const stale = Date.now() - lastHeartbeatMsRef.current > 1200;
+      if (!stale) return;
+      Promise.all([
+        invoke<number>('get_recording_duration_ms').catch(() => null),
+        invoke<number>('get_audio_level').catch(() => null),
+      ]).then(([durationMs, audioLevel]) => {
+        setState((s) => {
+          if (s.status !== 'recording' && s.status !== 'paused') return s;
+          return {
+            ...s,
+            elapsedMs: durationMs ?? s.elapsedMs,
+            audioLevel: audioLevel ?? s.audioLevel,
+          };
+        });
+      });
+    }, 300);
+    return () => clearInterval(timer);
+  }, [state.status]);
+
+  // Keep meeting id synced from Rust while active so reopen actions always
+  // target the currently recording session, not a stale prior id.
+  useEffect(() => {
+    if (state.status !== 'recording' && state.status !== 'paused') return;
+    const timer = setInterval(() => {
+      invoke<string | null>('get_active_meeting_id')
+        .then((id) => {
+          if (!id) return;
+          setState((s) => (s.meetingId === id ? s : { ...s, meetingId: id }));
+        })
+        .catch(() => {});
+    }, 1200);
+    return () => clearInterval(timer);
+  }, [state.status]);
+
   const start = useCallback(async () => {
+    let recordingStarted = false;
     try {
       setState((s) => ({ ...s, error: null, systemAudioWarning: null }));
       const res = await invoke<{
@@ -121,6 +171,7 @@ export function useRecording(): UseRecordingReturn {
         systemAudioActive: boolean;
         systemAudioWarning: string | null;
       }>('start_recording');
+      recordingStarted = true;
       const { meetingId: meeting_id, systemAudioWarning } = res;
 
       setState((s) => ({
@@ -135,22 +186,45 @@ export function useRecording(): UseRecordingReturn {
 
       startListening();
 
+      // Transcription failure is non-fatal — audio still records fine.
       const settings = await invoke<{ transcriptionLanguage: string; whisperModel: string }>(
         'get_settings'
-      );
+      ).catch(() => ({ transcriptionLanguage: 'auto', whisperModel: '' }));
       const language =
         !settings.transcriptionLanguage || settings.transcriptionLanguage === 'auto'
           ? null
           : settings.transcriptionLanguage;
       await invoke('start_transcription', {
+        meeting_id: meeting_id,
         meetingId: meeting_id,
         language,
         model: settings.whisperModel || null,
+      }).catch((err: unknown) => {
+        setState((s) => ({ ...s, error: `Transcription unavailable: ${err}` }));
       });
+
       // Pulse window opens automatically; transcript overlay is user-triggered
-      await invoke('open_pulse_window', { meetingId: meeting_id }).catch(() => {});
+      await invoke('open_pulse_window', { meeting_id: meeting_id, meetingId: meeting_id }).catch(
+        () => {}
+      );
     } catch (e) {
-      setState((s) => ({ ...s, error: String(e) }));
+      const msg = String(e);
+      if (msg.toLowerCase().includes('already recording')) {
+        // Rust has an active recording that React lost track of (e.g. hot-reload).
+        // Sync state from Rust and surface the Pulse window.
+        const id = await invoke<string | null>('get_active_meeting_id').catch(() => null);
+        if (id) {
+          setState((s) => ({ ...s, status: 'recording', meetingId: id, error: null }));
+          startListening();
+          await invoke('open_pulse_window', { meeting_id: id, meetingId: id }).catch(() => {});
+        }
+        return;
+      }
+      // start_recording itself failed — clean up and reset to idle
+      if (recordingStarted) {
+        await invoke('stop_recording').catch(() => {});
+      }
+      setState((s) => ({ ...s, status: 'idle', error: msg }));
     }
   }, [startListening]);
 
@@ -174,6 +248,7 @@ export function useRecording(): UseRecordingReturn {
         status: 'stopped',
         audioLevel: 0,
         encryptedPath: res.path,
+        meetingId: null,
       }));
       // Brief pause so useSessions can reload, then reset to idle
       setTimeout(() => {
@@ -208,5 +283,9 @@ export function useRecording(): UseRecordingReturn {
     setState((s) => ({ ...s, systemAudioWarning: null }));
   }, []);
 
-  return { ...state, start, stop, pause, resume, dismissSystemAudioWarning };
+  const dismissError = useCallback(() => {
+    setState((s) => ({ ...s, error: null }));
+  }, []);
+
+  return { ...state, start, stop, pause, resume, dismissSystemAudioWarning, dismissError };
 }

@@ -1,4 +1,4 @@
-import { useNavigate } from 'react-router-dom';
+import { invoke } from '@tauri-apps/api/core';
 import { useRecording } from '../hooks/useRecording.js';
 
 interface Props {
@@ -6,8 +6,17 @@ interface Props {
 }
 
 export function SparkButton({ collapsed = false }: Props) {
-  const { status, elapsedMs, start } = useRecording();
-  const navigate = useNavigate();
+  const { status, elapsedMs, meetingId, start } = useRecording();
+  const resumeOrStart = async () => {
+    const activeId = await invoke<string | null>('get_active_meeting_id').catch(() => null);
+    if (activeId) {
+      await invoke('open_pulse_window', { meeting_id: activeId, meetingId: activeId }).catch(
+        () => {}
+      );
+      return;
+    }
+    await start();
+  };
 
   const mins = Math.floor(elapsedMs / 60000)
     .toString()
@@ -37,7 +46,12 @@ export function SparkButton({ collapsed = false }: Props) {
       <button
         type="button"
         title="Recording in progress — click to open Pulse"
-        onClick={() => navigate('/')}
+        onClick={() =>
+          void invoke('open_pulse_window', {
+            meeting_id: meetingId ?? '',
+            meetingId: meetingId ?? '',
+          }).catch(() => {})
+        }
         className={[
           'group flex items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm font-medium transition-all',
           'bg-rose-500/10 hover:bg-rose-500/20 text-rose-300',
@@ -62,7 +76,12 @@ export function SparkButton({ collapsed = false }: Props) {
       <button
         type="button"
         title="Paused — click to open Pulse"
-        onClick={() => navigate('/')}
+        onClick={() =>
+          void invoke('open_pulse_window', {
+            meeting_id: meetingId ?? '',
+            meetingId: meetingId ?? '',
+          }).catch(() => {})
+        }
         className={[
           'group flex items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm font-medium transition-all',
           'bg-amber-500/10 hover:bg-amber-500/20 text-amber-300',
@@ -82,8 +101,8 @@ export function SparkButton({ collapsed = false }: Props) {
   return (
     <button
       type="button"
-      title="Spark — start a new session (⌘N)"
-      onClick={() => void start()}
+      title="Record — start a new recording (⌘N)"
+      onClick={() => void resumeOrStart()}
       className={[
         'group relative overflow-hidden rounded-xl px-3 py-2.5 text-sm font-semibold text-white',
         'bg-gradient-to-r from-indigo-500 via-violet-500 to-fuchsia-500',
@@ -104,7 +123,7 @@ export function SparkButton({ collapsed = false }: Props) {
             clipRule="evenodd"
           />
         </svg>
-        {!collapsed && <span>Spark</span>}
+        {!collapsed && <span>Record</span>}
       </span>
       <div className="absolute inset-0 bg-gradient-to-r from-white/0 via-white/10 to-white/0 opacity-0 transition-opacity group-hover:opacity-100" />
     </button>

@@ -463,7 +463,6 @@ impl DbHandle {
     // Recording helpers
     // -------------------------------------------------------------------------
 
-    #[allow(dead_code)]
     pub fn insert_recording(&self, recording_id: &str, meeting_id: &str) -> Result<(), DbError> {
         let now = now_ms();
         self.conn.lock().unwrap().execute(
@@ -473,7 +472,6 @@ impl DbHandle {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub fn finish_recording(
         &self,
         recording_id: &str,
@@ -489,6 +487,19 @@ impl DbHandle {
             params![recording_id],
         )?;
         Ok(())
+    }
+
+    pub fn get_meeting_recording_path(&self, meeting_id: &str) -> Result<Option<String>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT encrypted_path
+             FROM recording
+             WHERE meeting_id = ?1 AND encrypted_path IS NOT NULL
+             ORDER BY created_at DESC
+             LIMIT 1",
+        )?;
+        let mut rows = stmt.query_map(params![meeting_id], |row| row.get::<_, String>(0))?;
+        rows.next().transpose().map_err(DbError::from)
     }
 
     // -------------------------------------------------------------------------

@@ -5,12 +5,53 @@ import { formatDuration, formatSessionDate, useSessions } from '../hooks/useSess
 
 export function Home() {
   const navigate = useNavigate();
-  const { status } = useRecording();
+  const { status, error, dismissError } = useRecording();
   const isActive = status === 'recording' || status === 'paused';
 
   return (
     <div className="flex h-full flex-col items-center justify-center px-8 pb-12 overflow-y-auto">
       <div className="fade-up w-full max-w-2xl space-y-10">
+        {/* Error banner */}
+        {error && (
+          <div
+            className="flex items-start gap-3 rounded-xl px-4 py-3 text-sm"
+            style={{
+              background: 'rgb(244 63 94 / 0.1)',
+              border: '1px solid rgb(244 63 94 / 0.25)',
+              color: 'rgb(251 113 133)',
+            }}
+          >
+            <svg
+              viewBox="0 0 20 20"
+              fill="currentColor"
+              className="h-4 w-4 shrink-0 mt-0.5"
+              aria-hidden="true"
+            >
+              <path
+                fillRule="evenodd"
+                d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-8-5a.75.75 0 01.75.75v4.5a.75.75 0 01-1.5 0v-4.5A.75.75 0 0110 5zm0 10a1 1 0 100-2 1 1 0 000 2z"
+                clipRule="evenodd"
+              />
+            </svg>
+            <span className="flex-1 leading-relaxed">{error}</span>
+            <button
+              type="button"
+              onClick={dismissError}
+              className="shrink-0 opacity-60 hover:opacity-100 transition-opacity"
+              aria-label="Dismiss"
+            >
+              <svg
+                viewBox="0 0 16 16"
+                fill="currentColor"
+                className="h-3.5 w-3.5"
+                aria-hidden="true"
+              >
+                <path d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06z" />
+              </svg>
+            </button>
+          </div>
+        )}
+
         {/* Hero */}
         <div className="text-center space-y-4">
           <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-2xl bg-gradient-to-br from-indigo-400 to-fuchsia-500 shadow-2xl shadow-indigo-500/40">
@@ -41,7 +82,7 @@ export function Home() {
           )}
         </div>
 
-        {/* Recent sessions strip */}
+        {/* Recent recordings strip */}
         <RecentSessions onNavigate={() => navigate('/sessions')} />
 
         {/* Coming-soon cards */}
@@ -72,7 +113,7 @@ function RecentSessions({ onNavigate }: { onNavigate: () => void }) {
           className="text-sm font-semibold uppercase tracking-wider"
           style={{ color: 'var(--lumen-text-tertiary)' }}
         >
-          Recent Sessions
+          Recent Recordings
         </h2>
         {sessions.length > 0 && (
           <button
@@ -93,7 +134,7 @@ function RecentSessions({ onNavigate }: { onNavigate: () => void }) {
       ) : recent.length === 0 ? (
         <div className="glass rounded-2xl px-5 py-8 text-center">
           <p className="text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
-            Your first session is one Spark away.
+            Your first recording is one click away.
           </p>
         </div>
       ) : (
@@ -109,7 +150,7 @@ function RecentSessions({ onNavigate }: { onNavigate: () => void }) {
                 className="truncate text-sm font-medium"
                 style={{ color: 'var(--lumen-text-primary)' }}
               >
-                {s.title ?? `Session ${s.id.slice(0, 6)}`}
+                {s.title ?? `Recording ${s.id.slice(0, 6)}`}
               </span>
               <div
                 className="ml-4 shrink-0 flex items-center gap-2.5 text-xs"

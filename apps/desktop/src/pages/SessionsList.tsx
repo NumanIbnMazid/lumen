@@ -23,12 +23,12 @@ export function SessionsList() {
               className="text-2xl font-bold tracking-tight"
               style={{ color: 'var(--lumen-text-primary)' }}
             >
-              Sessions
+              Recordings
             </h1>
             <p className="mt-1 text-sm" style={{ color: 'var(--lumen-text-secondary)' }}>
               {sessions.length > 0
-                ? `${sessions.length} session${sessions.length === 1 ? '' : 's'}`
-                : 'All your recorded sessions'}
+                ? `${sessions.length} recording${sessions.length === 1 ? '' : 's'}`
+                : 'All your recordings'}
             </p>
           </div>
           <div className="w-32">
@@ -78,7 +78,7 @@ function LiveRow({ onClick }: { onClick: () => void }) {
             <span className="relative h-2 w-2 rounded-full bg-rose-400" />
           </span>
           <span className="text-sm font-medium" style={{ color: 'var(--lumen-text-primary)' }}>
-            Live — recording in progress
+            Live recording in progress
           </span>
         </div>
         <span className="text-xs" style={{ color: 'var(--lumen-text-tertiary)' }}>
@@ -106,7 +106,7 @@ function SessionCard({
   const [renameValue, setRenameValue] = useState('');
   const [confirming, setConfirming] = useState(false);
 
-  const displayTitle = session.title ?? `Session ${session.id.slice(0, 6)}`;
+  const displayTitle = session.title ?? `Recording ${session.id.slice(0, 6)}`;
 
   const startRename = useCallback(
     (e: React.MouseEvent) => {
@@ -165,7 +165,7 @@ function SessionCard({
           type="button"
           onClick={onClick}
           className="absolute inset-0 hover:bg-white/[0.04] transition-colors"
-          aria-label={`Open session ${displayTitle}`}
+          aria-label={`Open recording ${displayTitle}`}
         />
       )}
       <div className="relative z-10 px-5 py-4 flex items-start justify-between gap-4">
@@ -290,10 +290,10 @@ function EmptyState() {
       </div>
       <div>
         <p className="text-sm font-medium" style={{ color: 'var(--lumen-text-primary)' }}>
-          No sessions yet
+          No recordings yet
         </p>
         <p className="mt-1 text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
-          Spark a new session to get started.
+          Start a new recording to get started.
         </p>
       </div>
     </div>

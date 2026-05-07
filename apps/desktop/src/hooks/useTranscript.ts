@@ -5,12 +5,16 @@ import { useEffect, useState } from 'react';
 export interface TranscriptSegment {
   id: string;
   meeting_id: string;
+  meetingId?: string;
   start_ms: number;
+  startMs?: number;
   end_ms: number;
+  endMs?: number;
   text: string;
-  language: string;
+  language: string | null;
   /** Set after diarization (post-recording). Null while live. */
   speaker_id?: string | null;
+  speakerId?: string | null;
 }
 
 interface UseTranscriptReturn {
@@ -34,20 +38,46 @@ export function useTranscript(meetingId: string | null): UseTranscriptReturn {
     let cancelled = false;
     let unlisten: (() => void) | null = null;
     const seenIds = new Set<string>();
+    const normalize = (segment: TranscriptSegment): TranscriptSegment => ({
+      ...segment,
+      meeting_id: segment.meeting_id ?? segment.meetingId ?? '',
+      start_ms: segment.start_ms ?? segment.startMs ?? 0,
+      end_ms: segment.end_ms ?? segment.endMs ?? 0,
+      speaker_id: segment.speaker_id ?? segment.speakerId ?? null,
+      language: segment.language ?? null,
+    });
 
-    invoke<TranscriptSegment[]>('get_transcript_segments', { meetingId })
+    invoke<TranscriptSegment[]>('get_transcript_segments', { meeting_id: meetingId, meetingId })
       .then((rows) => {
         if (cancelled) return;
-        for (const r of rows) seenIds.add(r.id);
-        setSegments(rows);
+        const normalized = rows.map(normalize);
+        for (const r of normalized) seenIds.add(r.id);
+        setSegments(normalized);
       })
       .catch(() => {});
 
+    // Some windows (notably secondary WebviewWindows) can miss live Tauri
+    // events intermittently. Polling the DB keeps transcript UI live even when
+    // an event was dropped.
+    const pollTimer = setInterval(() => {
+      invoke<TranscriptSegment[]>('get_transcript_segments', { meeting_id: meetingId, meetingId })
+        .then((rows) => {
+          if (cancelled) return;
+          const normalized = rows.map(normalize);
+          const additions = normalized.filter((r) => !seenIds.has(r.id));
+          if (additions.length === 0) return;
+          for (const row of additions) seenIds.add(row.id);
+          setSegments((prev) => [...prev, ...additions]);
+        })
+        .catch(() => {});
+    }, 1000);
+
     listen<TranscriptSegment>('transcript-segment', (event) => {
-      if (cancelled || event.payload.meeting_id !== meetingId) return;
-      if (seenIds.has(event.payload.id)) return;
-      seenIds.add(event.payload.id);
-      setSegments((prev) => [...prev, event.payload]);
+      const payload = normalize(event.payload);
+      if (cancelled || payload.meeting_id !== meetingId) return;
+      if (seenIds.has(payload.id)) return;
+      seenIds.add(payload.id);
+      setSegments((prev) => [...prev, payload]);
     }).then((fn) => {
       if (cancelled) {
         fn();
@@ -58,6 +88,7 @@ export function useTranscript(meetingId: string | null): UseTranscriptReturn {
 
     return () => {
       cancelled = true;
+      clearInterval(pollTimer);
       unlisten?.();
       unlisten = null;
     };
