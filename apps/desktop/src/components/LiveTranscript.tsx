@@ -145,7 +145,9 @@ export function LiveTranscript({ meetingId, onSeek, activeMs = null }: Props) {
                 activeMs <= Math.max(s.endMs, s.startMs + 1);
               const isSpeakingNow = isActive || !s.isComplete;
               const textClass = `text-sm ${color.text} ${s.isComplete ? '' : 'opacity-90'} ${isActive ? 'font-semibold' : ''} ${isSpeakingNow ? 'transcript-active' : ''}`;
-              const speakerName = s.speakerId ? speakerMap.get(s.speakerId) || 'Speaker' : 'Speaker';
+              const speakerName = s.speakerId
+                ? speakerMap.get(s.speakerId) || 'Speaker'
+                : 'Speaker';
               return (
                 <div
                   key={s.id}
