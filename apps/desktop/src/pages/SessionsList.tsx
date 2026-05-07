@@ -1,5 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useCallback, useEffect, useState } from 'react';
+import DatePicker from 'react-datepicker';
+import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
 import { SparkButton } from '../components/SparkButton.js';
 import {
@@ -9,6 +11,7 @@ import {
   formatSessionDate,
   useSessions,
 } from '../hooks/useSessions.js';
+import 'react-datepicker/dist/react-datepicker.css';
 
 function buildPageItems(currentPage: number, totalPages: number): Array<number | 'ellipsis'> {
   // Keep a stable 7-token model for large page sets:
@@ -60,6 +63,29 @@ export function SessionsList() {
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [deleting, setDeleting] = useState(false);
   const [page, setPage] = useState(1);
+  const clearAllFilters = useCallback(() => {
+    setSearchInput('');
+    setQuery('');
+    setFromDate('');
+    setToDate('');
+    setPage(1);
+  }, []);
+  const applyDatePreset = useCallback((days: 0 | 7 | 30) => {
+    const now = new Date();
+    const to = now.toISOString().slice(0, 10);
+    if (days === 0) {
+      setFromDate(to);
+      setToDate(to);
+      setPage(1);
+      return;
+    }
+    const fromDateObj = new Date();
+    fromDateObj.setDate(now.getDate() - days);
+    const from = fromDateObj.toISOString().slice(0, 10);
+    setFromDate(from);
+    setToDate(to);
+    setPage(1);
+  }, []);
 
   const requestDelete = useCallback((session: SessionRow) => {
     setBulkDeleteIds(null);
@@ -163,33 +189,84 @@ export function SessionsList() {
               className="glass-input rounded-lg px-3 py-2 text-sm outline-none focus:glass-input-focus md:col-span-2"
               style={{ color: 'var(--lumen-text-primary)' }}
             />
-            <input
-              type="date"
+            <DateField
+              label="From"
               value={fromDate}
-              onChange={(e) => {
-                setFromDate(e.target.value);
+              onChange={(next) => {
+                setFromDate(next);
+                if (toDate && next && toDate < next) {
+                  setToDate(next);
+                }
                 setPage(1);
               }}
-              className="glass-input rounded-lg px-3 py-2 text-sm outline-none focus:glass-input-focus"
-              style={{ color: 'var(--lumen-text-primary)' }}
-              title="From date"
+              maxDate={toDate || undefined}
             />
-            <input
-              type="date"
+            <DateField
+              label="To"
               value={toDate}
-              onChange={(e) => {
-                setToDate(e.target.value);
+              onChange={(next) => {
+                if (fromDate && next && next < fromDate) {
+                  setToDate(fromDate);
+                } else {
+                  setToDate(next);
+                }
                 setPage(1);
               }}
-              className="glass-input rounded-lg px-3 py-2 text-sm outline-none focus:glass-input-focus"
-              style={{ color: 'var(--lumen-text-primary)' }}
-              title="To date"
+              minDate={fromDate || undefined}
             />
           </div>
           <div className="mt-2 flex items-center justify-between">
-            <p className="text-xs" style={{ color: 'var(--lumen-text-tertiary)' }}>
-              Intelligent search checks titles, transcript text, summaries, and speaker names.
-            </p>
+            <div className="flex items-center gap-2">
+              <p className="text-xs" style={{ color: 'var(--lumen-text-tertiary)' }}>
+                Intelligent search checks titles, transcript text, summaries, and speaker names.
+              </p>
+              <div className="hidden md:flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => applyDatePreset(0)}
+                  className="rounded-lg px-2 py-1 text-[11px] hover:bg-white/[0.06]"
+                  style={{ color: 'var(--lumen-text-secondary)' }}
+                >
+                  Today
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyDatePreset(7)}
+                  className="rounded-lg px-2 py-1 text-[11px] hover:bg-white/[0.06]"
+                  style={{ color: 'var(--lumen-text-secondary)' }}
+                >
+                  Last 7 days
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyDatePreset(30)}
+                  className="rounded-lg px-2 py-1 text-[11px] hover:bg-white/[0.06]"
+                  style={{ color: 'var(--lumen-text-secondary)' }}
+                >
+                  Last 30 days
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFromDate('');
+                    setToDate('');
+                    setPage(1);
+                  }}
+                  className="rounded-lg px-2 py-1 text-[11px] hover:bg-white/[0.06]"
+                  style={{ color: 'var(--lumen-text-tertiary)' }}
+                >
+                  Clear
+                </button>
+                <button
+                  type="button"
+                  onClick={clearAllFilters}
+                  className="rounded-lg px-2 py-1 text-[11px] hover:bg-white/[0.06]"
+                  style={{ color: 'var(--lumen-text-secondary)' }}
+                >
+                  Clear all
+                </button>
+              </div>
+            </div>
             <label
               className="inline-flex items-center gap-2 text-xs"
               style={{ color: 'var(--lumen-text-tertiary)' }}
@@ -682,4 +759,76 @@ function startOfDayMs(isoDate: string): number {
 
 function endOfDayMs(isoDate: string): number {
   return new Date(`${isoDate}T23:59:59.999`).getTime();
+}
+
+function DateField({
+  label,
+  value,
+  onChange,
+  minDate,
+  maxDate,
+}: {
+  label: string;
+  value: string;
+  onChange: (next: string) => void;
+  minDate?: string | undefined;
+  maxDate?: string | undefined;
+}) {
+  const selected = value ? new Date(`${value}T00:00:00`) : null;
+  const min = minDate ? new Date(`${minDate}T00:00:00`) : undefined;
+  const max = maxDate ? new Date(`${maxDate}T00:00:00`) : undefined;
+
+  return (
+    <div
+      className="glass-input flex items-center gap-2 rounded-lg px-3 py-2 text-sm outline-none focus-within:glass-input-focus"
+      style={{ color: 'var(--lumen-text-primary)' }}
+    >
+      <svg
+        viewBox="0 0 20 20"
+        fill="currentColor"
+        className="h-4 w-4"
+        style={{ color: 'var(--lumen-text-muted)' }}
+        aria-hidden="true"
+      >
+        <path
+          fillRule="evenodd"
+          d="M6 2a1 1 0 00-1 1v1H4a2 2 0 00-2 2v2h16V6a2 2 0 00-2-2h-1V3a1 1 0 10-2 0v1H7V3a1 1 0 00-1-1zm12 8H2v6a2 2 0 002 2h12a2 2 0 002-2v-6z"
+          clipRule="evenodd"
+        />
+      </svg>
+      <span className="text-xs" style={{ color: 'var(--lumen-text-tertiary)' }}>
+        {label}
+      </span>
+      <DatePicker
+        selected={selected}
+        onChange={
+          ((date: Date | null) => {
+            if (!date) {
+              onChange('');
+              return;
+            }
+            const y = date.getFullYear();
+            const m = String(date.getMonth() + 1).padStart(2, '0');
+            const d = String(date.getDate()).padStart(2, '0');
+            onChange(`${y}-${m}-${d}`);
+          }) as (date: Date[] | null) => void
+        }
+        dateFormat="dd/MM/yyyy"
+        placeholderText="dd/mm/yyyy"
+        isClearable
+        showMonthDropdown
+        showYearDropdown
+        dropdownMode="select"
+        yearDropdownItemNumber={20}
+        scrollableYearDropdown
+        className="w-full bg-transparent outline-none"
+        popperClassName="lumen-datepicker-popper"
+        calendarClassName="lumen-datepicker"
+        popperProps={{ strategy: 'fixed' }}
+        popperContainer={({ children }) => createPortal(children, document.body)}
+        {...(min ? { minDate: min } : {})}
+        {...(max ? { maxDate: max } : {})}
+      />
+    </div>
+  );
 }
