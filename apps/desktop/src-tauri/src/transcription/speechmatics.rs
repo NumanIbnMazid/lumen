@@ -13,10 +13,9 @@ use super::TranscriptSegmentEvent;
 use crate::{audio::AudioRingBuffer, db::DbHandle};
 
 const ENDPOINT: &str = "wss://eu2.rt.speechmatics.com/v2";
-// Send audio every 60 ms. The mixer emits at a 20 ms tick, so this is 3
-// mixer ticks per frame — small enough to keep end-to-end latency tight,
-// big enough that WebSocket framing overhead stays negligible.
-const FRAME_MS: u64 = 60;
+// Send audio every 40 ms. This tightens stream cadence without introducing
+// meaningful framing overhead for real-time Speechmatics usage.
+const FRAME_MS: u64 = 40;
 
 pub struct SpeechmaticsStreamer {
     api_key: String,

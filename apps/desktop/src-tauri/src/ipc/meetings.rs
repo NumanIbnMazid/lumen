@@ -10,6 +10,17 @@ pub fn list_meetings(db: State<'_, Arc<DbHandle>>) -> Result<Vec<MeetingRow>, St
 }
 
 #[tauri::command]
+pub fn search_meetings(
+    query: Option<String>,
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
+    db: State<'_, Arc<DbHandle>>,
+) -> Result<Vec<MeetingRow>, String> {
+    db.search_meetings(query.as_deref(), from_ms, to_ms)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub fn get_meeting(id: String, db: State<'_, Arc<DbHandle>>) -> Result<Option<MeetingRow>, String> {
     db.get_meeting(&id).map_err(|e| e.to_string())
 }

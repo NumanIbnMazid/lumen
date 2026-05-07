@@ -12,6 +12,15 @@ use thiserror::Error;
 
 use crate::{asr::TranscriptionBackend, audio::AudioRingBuffer, db::DbHandle};
 
+// Latency tuning for chunk-based backends (Whisper/Voxtral).
+// 600 ms chunks materially improve "live feel" versus 1.0 s while still
+// providing enough context for phrase-level accuracy.
+const LIVE_CHUNK_MS: u64 = 500;
+// On stop, flush even short tails so final words appear quickly.
+const MIN_TAIL_MS: u64 = 80;
+// Worker wake cadence when waiting for enough buffered audio.
+const IDLE_POLL_MS: u64 = 10;
+
 #[derive(Debug, Error)]
 #[allow(dead_code)]
 pub enum TranscriptionError {
@@ -77,10 +86,8 @@ impl TranscriptionHandle {
         *tx_guard = Some(tx);
         drop(tx_guard);
 
-        // 1.0-second chunks — lower latency, still enough context for accuracy.
-        let chunk_samples = (1.0 * native_sample_rate as f32) as usize;
-        // Minimum chunk to transcribe on stop (0.3 s).
-        let min_samples = (0.3 * native_sample_rate as f32) as usize;
+        let chunk_samples = ((LIVE_CHUNK_MS as f32 / 1000.0) * native_sample_rate as f32) as usize;
+        let min_samples = ((MIN_TAIL_MS as f32 / 1000.0) * native_sample_rate as f32) as usize;
         let model_name = model.unwrap_or_else(|| "small".to_string());
 
         let handle = std::thread::spawn(move || {
@@ -133,7 +140,7 @@ impl TranscriptionHandle {
                     }
                     chunk_offset_s += chunk_samples as f64 / native_sample_rate as f64;
                 } else {
-                    std::thread::sleep(Duration::from_millis(100));
+                    std::thread::sleep(Duration::from_millis(IDLE_POLL_MS));
                 }
             }
         });

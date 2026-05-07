@@ -21,7 +21,7 @@ use audio::RecordingHandle;
 use db::DbHandle;
 use ipc::{
     margins::{add_note, delete_note, list_notes, update_note},
-    meetings::{delete_meeting, get_meeting, list_meetings, rename_meeting},
+    meetings::{delete_meeting, get_meeting, list_meetings, rename_meeting, search_meetings},
     pipeline::{
         assign_speaker_name, generate_summary, get_meeting_playback_path, get_speakers,
         get_summary, prepare_playback, run_diarization,
@@ -304,6 +304,7 @@ fn main() {
             save_settings,
             // meetings (sessions library)
             list_meetings,
+            search_meetings,
             get_meeting,
             rename_meeting,
             delete_meeting,
