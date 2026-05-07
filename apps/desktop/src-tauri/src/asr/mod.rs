@@ -15,7 +15,11 @@
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
 };
 
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
@@ -48,6 +52,76 @@ pub trait TranscriptionBackend: Send + Sync {
         language: Option<&str>,
         model_name: &str,
     ) -> Result<Vec<Segment>, String>;
+
+    /// Returns the currently active backend label.
+    fn active_backend_label(&self) -> &'static str {
+        "unknown"
+    }
+}
+
+/// Fallback backend wrapper.
+///
+/// Starts with `primary`; if a transcription error matches `should_fallback`,
+/// switches once to `fallback` for all subsequent chunks in this session.
+pub struct FallbackTranscriptionBackend {
+    primary: Arc<dyn TranscriptionBackend>,
+    fallback: Arc<dyn TranscriptionBackend>,
+    switched: AtomicBool,
+    should_fallback: fn(&str) -> bool,
+}
+
+impl FallbackTranscriptionBackend {
+    pub fn new(
+        primary: Arc<dyn TranscriptionBackend>,
+        fallback: Arc<dyn TranscriptionBackend>,
+        should_fallback: fn(&str) -> bool,
+    ) -> Self {
+        Self {
+            primary,
+            fallback,
+            switched: AtomicBool::new(false),
+            should_fallback,
+        }
+    }
+}
+
+impl TranscriptionBackend for FallbackTranscriptionBackend {
+    fn transcribe(
+        &self,
+        samples: &[i16],
+        native_rate: u32,
+        language: Option<&str>,
+        model_name: &str,
+    ) -> Result<Vec<Segment>, String> {
+        if self.switched.load(Ordering::Relaxed) {
+            return self
+                .fallback
+                .transcribe(samples, native_rate, language, model_name);
+        }
+
+        match self
+            .primary
+            .transcribe(samples, native_rate, language, model_name)
+        {
+            Ok(segs) => Ok(segs),
+            Err(err) if (self.should_fallback)(&err) => {
+                if !self.switched.swap(true, Ordering::Relaxed) {
+                    eprintln!("[lumen] switching transcription backend to local fallback: {err}");
+                }
+                self.fallback
+                    .transcribe(samples, native_rate, language, model_name)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn active_backend_label(&self) -> &'static str {
+        if self.switched.load(Ordering::Relaxed) {
+            self.fallback.active_backend_label()
+        } else {
+            self.primary.active_backend_label()
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -111,14 +185,24 @@ impl TranscriptionBackend for WhisperBackend {
 
         let pcm = resample_to_16k(samples, native_rate);
 
-        let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+        // Whisper quality profile:
+        // - tiny/base/small: greedy with best_of=2 keeps latency low but reduces
+        //   unstable one-shot token choices.
+        // - medium/large-v3: light beam search improves accuracy on harder audio.
+        let strategy = match model_name {
+            "medium" | "large-v3" => SamplingStrategy::BeamSearch {
+                beam_size: 3,
+                patience: 1.0,
+            },
+            _ => SamplingStrategy::Greedy { best_of: 2 },
+        };
+        let mut params = FullParams::new(strategy);
         params.set_language(language);
         params.set_print_special(false);
         params.set_print_progress(false);
         params.set_print_realtime(false);
         params.set_print_timestamps(false);
-        // Each call is an independent 1.5 s chunk — don't let a wrong word in
-        // one chunk prime the next (mirrors condition_on_previous_text=False).
+        // Keep no_context true for low-latency chunked decoding.
         params.set_no_context(true);
 
         state.full(params, &pcm).map_err(|e| e.to_string())?;
@@ -148,6 +232,10 @@ impl TranscriptionBackend for WhisperBackend {
         }
         Ok(out)
     }
+
+    fn active_backend_label(&self) -> &'static str {
+        "whisper"
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -157,6 +245,8 @@ impl TranscriptionBackend for WhisperBackend {
 pub struct VoxtralBackend {
     api_key: String,
     client: Arc<reqwest::blocking::Client>,
+    last_request_at: Mutex<Option<Instant>>,
+    min_request_gap: Mutex<Duration>,
 }
 
 impl VoxtralBackend {
@@ -168,6 +258,8 @@ impl VoxtralBackend {
         Self {
             api_key,
             client: Arc::new(client),
+            last_request_at: Mutex::new(None),
+            min_request_gap: Mutex::new(Duration::from_millis(700)),
         }
     }
 }
@@ -184,38 +276,81 @@ impl TranscriptionBackend for VoxtralBackend {
             return Ok(vec![]);
         }
 
+        // Vendor-specific pacing for Voxtral cloud API.
+        // Start aggressive for lower latency, then adapt when rate limits hit.
+        let min_gap = *self.min_request_gap.lock().unwrap();
+        let mut gate = self.last_request_at.lock().unwrap();
+        if let Some(last) = *gate {
+            let elapsed = last.elapsed();
+            if elapsed < min_gap {
+                std::thread::sleep(min_gap - elapsed);
+            }
+        }
+        *gate = Some(Instant::now());
+        drop(gate);
+
         let chunk_dur_s = samples.len() as f64 / native_rate as f64;
 
         let pcm = resample_to_16k(samples, native_rate);
         let wav = pcm_f32_to_wav(&pcm);
 
-        let part = reqwest::blocking::multipart::Part::bytes(wav)
-            .file_name("audio.wav")
-            .mime_str("audio/wav")
-            .map_err(|e| e.to_string())?;
+        let make_form = || {
+            let part = reqwest::blocking::multipart::Part::bytes(wav.clone())
+                .file_name("audio.wav")
+                .mime_str("audio/wav")
+                .map_err(|e| e.to_string())?;
 
-        let mut form = reqwest::blocking::multipart::Form::new()
-            .text("model", "voxtral-mini-latest")
-            .part("file", part);
+            let mut form = reqwest::blocking::multipart::Form::new()
+                .text("model", "voxtral-mini-latest")
+                .part("file", part);
 
-        if let Some(lang) = language {
-            if lang != "auto" {
-                form = form.text("language", lang.to_string());
+            if let Some(lang) = language {
+                if lang != "auto" {
+                    form = form.text("language", lang.to_string());
+                }
             }
-        }
+            Ok::<reqwest::blocking::multipart::Form, String>(form)
+        };
 
-        let resp = self
-            .client
-            .post("https://api.mistral.ai/v1/audio/transcriptions")
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .multipart(form)
-            .send()
-            .map_err(|e| format!("[lumen] Voxtral request failed: {e}"))?;
+        let send = || {
+            let form = make_form()?;
+            self.client
+                .post("https://api.mistral.ai/v1/audio/transcriptions")
+                .header("Authorization", format!("Bearer {}", self.api_key))
+                .multipart(form)
+                .send()
+                .map_err(|e| format!("[lumen] Voxtral request failed: {e}"))
+        };
+        let mut resp = send()?;
+
+        if resp.status().as_u16() == 429 {
+            // Adaptively back off and retry once before surfacing an error.
+            let retry_after = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|h| h.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok())
+                .map(Duration::from_secs)
+                .unwrap_or(min_gap + Duration::from_millis(300));
+            {
+                let mut gap = self.min_request_gap.lock().unwrap();
+                *gap = (*gap + Duration::from_millis(300)).min(Duration::from_millis(2000));
+            }
+            std::thread::sleep(retry_after);
+            resp = send()?;
+        }
 
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().unwrap_or_default();
             return Err(format!("[lumen] Voxtral API error {status}: {body}"));
+        }
+
+        // Successful call: gently relax throttling toward lower latency.
+        {
+            let mut gap = self.min_request_gap.lock().unwrap();
+            let floor = Duration::from_millis(600);
+            *gap = (*gap).saturating_sub(Duration::from_millis(40)).max(floor);
         }
 
         let json: serde_json::Value = resp.json().map_err(|e| e.to_string())?;
@@ -258,6 +393,10 @@ impl TranscriptionBackend for VoxtralBackend {
                 language: detected_lang,
             }])
         }
+    }
+
+    fn active_backend_label(&self) -> &'static str {
+        "voxtral"
     }
 }
 

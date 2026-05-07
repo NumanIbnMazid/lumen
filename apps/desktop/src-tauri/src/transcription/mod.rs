@@ -13,9 +13,15 @@ use thiserror::Error;
 use crate::{asr::TranscriptionBackend, audio::AudioRingBuffer, db::DbHandle};
 
 // Latency tuning for chunk-based backends (Whisper/Voxtral).
-// 600 ms chunks materially improve "live feel" versus 1.0 s while still
+// 500 ms chunks materially improve "live feel" for local backends while still
 // providing enough context for phrase-level accuracy.
 const LIVE_CHUNK_MS: u64 = 500;
+// Whisper benefits from slightly more context than 500ms for better word
+// stability, while still remaining near real-time.
+const WHISPER_CHUNK_MS: u64 = 650;
+// Voxtral is network-bound and request-rate limited, so a slightly larger
+// chunk reduces queue buildup and keeps end-to-end lag bounded.
+const VOXTRAL_CHUNK_MS: u64 = 800;
 // On stop, flush even short tails so final words appear quickly.
 const MIN_TAIL_MS: u64 = 80;
 // Worker wake cadence when waiting for enough buffered audio.
@@ -48,6 +54,14 @@ pub struct TranscriptSegmentEvent {
     pub language: String,
 }
 
+#[derive(Clone)]
+struct PendingSentence {
+    start_ms: i64,
+    end_ms: i64,
+    text: String,
+    language: String,
+}
+
 // ---------------------------------------------------------------------------
 // Handle
 // ---------------------------------------------------------------------------
@@ -55,6 +69,7 @@ pub struct TranscriptSegmentEvent {
 pub struct TranscriptionHandle {
     stop_tx: Mutex<Option<mpsc::SyncSender<()>>>,
     join: Mutex<Option<JoinHandle<()>>>,
+    active_backend: Arc<Mutex<Option<String>>>,
 }
 
 impl TranscriptionHandle {
@@ -62,6 +77,7 @@ impl TranscriptionHandle {
         Self {
             stop_tx: Mutex::new(None),
             join: Mutex::new(None),
+            active_backend: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -86,14 +102,29 @@ impl TranscriptionHandle {
         *tx_guard = Some(tx);
         drop(tx_guard);
 
-        let chunk_samples = ((LIVE_CHUNK_MS as f32 / 1000.0) * native_sample_rate as f32) as usize;
+        let initial_backend = asr.active_backend_label();
+        let live_chunk_ms = match initial_backend {
+            "voxtral" => VOXTRAL_CHUNK_MS,
+            "whisper" => WHISPER_CHUNK_MS,
+            _ => LIVE_CHUNK_MS,
+        };
+        let chunk_samples = ((live_chunk_ms as f32 / 1000.0) * native_sample_rate as f32) as usize;
         let min_samples = ((MIN_TAIL_MS as f32 / 1000.0) * native_sample_rate as f32) as usize;
         let model_name = model.unwrap_or_else(|| "small".to_string());
+        let active_backend_state = Arc::clone(&self.active_backend);
+        *active_backend_state.lock().unwrap() = Some(asr.active_backend_label().to_string());
+        let _ = app.emit(
+            "transcription-backend-changed",
+            asr.active_backend_label().to_string(),
+        );
+        let active_backend_state_for_thread = Arc::clone(&active_backend_state);
 
         let handle = std::thread::spawn(move || {
             let mut chunk_offset_s = 0.0_f64;
             // Emit the first backend error; suppress repeats to avoid UI spam.
             let mut error_emitted = false;
+            let mut last_backend_label = asr.active_backend_label().to_string();
+            let mut whisper_sentence_pending: Option<PendingSentence> = None;
 
             loop {
                 match rx.try_recv() {
@@ -107,13 +138,29 @@ impl TranscriptionHandle {
                                 &model_name,
                             ) {
                                 Ok(segs) => {
-                                    save_and_emit(&segs, chunk_offset_s, &meeting_id, &db, &app)
+                                    save_and_emit(
+                                        &segs,
+                                        chunk_offset_s,
+                                        &meeting_id,
+                                        &db,
+                                        &app,
+                                        &mut whisper_sentence_pending,
+                                        asr.active_backend_label(),
+                                        &model_name,
+                                    )
                                 }
                                 Err(e) => {
                                     eprintln!("[lumen] transcription error (tail): {e}");
                                     if !error_emitted {
                                         let _ = app.emit("transcription-error", &e);
                                     }
+                                }
+                            }
+                            let now_backend = asr.active_backend_label().to_string();
+                            if now_backend != last_backend_label {
+                                let _ = app.emit("transcription-backend-changed", now_backend.clone());
+                                if let Ok(mut guard) = active_backend_state_for_thread.lock() {
+                                    *guard = Some(now_backend.clone());
                                 }
                             }
                         }
@@ -129,7 +176,16 @@ impl TranscriptionHandle {
                         language.as_deref(),
                         &model_name,
                     ) {
-                        Ok(segs) => save_and_emit(&segs, chunk_offset_s, &meeting_id, &db, &app),
+                        Ok(segs) => save_and_emit(
+                            &segs,
+                            chunk_offset_s,
+                            &meeting_id,
+                            &db,
+                            &app,
+                            &mut whisper_sentence_pending,
+                            asr.active_backend_label(),
+                            &model_name,
+                        ),
                         Err(e) => {
                             eprintln!("[lumen] transcription error: {e}");
                             if !error_emitted {
@@ -138,11 +194,21 @@ impl TranscriptionHandle {
                             }
                         }
                     }
+                    let now_backend = asr.active_backend_label().to_string();
+                    if now_backend != last_backend_label {
+                        let _ = app.emit("transcription-backend-changed", now_backend.clone());
+                        if let Ok(mut guard) = active_backend_state_for_thread.lock() {
+                            *guard = Some(now_backend.clone());
+                        }
+                        last_backend_label = now_backend;
+                    }
                     chunk_offset_s += chunk_samples as f64 / native_sample_rate as f64;
                 } else {
                     std::thread::sleep(Duration::from_millis(IDLE_POLL_MS));
                 }
             }
+
+            flush_pending_sentence(&mut whisper_sentence_pending, &meeting_id, &db, &app);
         });
 
         *self.join.lock().unwrap() = Some(handle);
@@ -169,6 +235,9 @@ impl TranscriptionHandle {
         *tx_guard = Some(tx);
         drop(tx_guard);
 
+        *self.active_backend.lock().unwrap() = Some("speechmatics".to_string());
+        let _ = app.emit("transcription-backend-changed", "speechmatics");
+
         let streamer = speechmatics::SpeechmaticsStreamer::new(api_key);
         let handle = std::thread::spawn(move || {
             streamer.run(app, meeting_id, ring, native_rate, language, db, rx);
@@ -191,6 +260,11 @@ impl TranscriptionHandle {
                 h.join().ok();
             });
         }
+        *self.active_backend.lock().unwrap() = None;
+    }
+
+    pub fn active_backend(&self) -> Option<String> {
+        self.active_backend.lock().unwrap().clone()
     }
 }
 
@@ -204,35 +278,103 @@ fn save_and_emit(
     meeting_id: &str,
     db: &Arc<DbHandle>,
     app: &tauri::AppHandle,
+    whisper_sentence_pending: &mut Option<PendingSentence>,
+    active_backend: &str,
+    model_name: &str,
 ) {
+    let whisper_small_mode = active_backend == "whisper" && model_name == "small";
+
     for seg in segs {
         let start_ms = ((chunk_offset_s + seg.start_s) * 1000.0) as i64;
         let end_ms = ((chunk_offset_s + seg.end_s) * 1000.0) as i64;
+        let text = seg.text.trim();
+        if text.is_empty() {
+            continue;
+        }
 
-        match db.insert_transcript_segment(
-            meeting_id,
-            start_ms,
-            end_ms,
-            &seg.text,
-            Some(&seg.language),
-            None,
-        ) {
-            Ok(row) => {
-                if let Err(e) = app.emit(
-                    "transcript-segment",
-                    TranscriptSegmentEvent {
-                        id: row.id,
-                        meeting_id: meeting_id.to_string(),
-                        start_ms,
-                        end_ms,
-                        text: seg.text.clone(),
-                        language: seg.language.clone(),
-                    },
-                ) {
-                    eprintln!("[lumen] transcript-segment emit failed: {e}");
-                }
+        if !whisper_small_mode {
+            flush_pending_sentence(whisper_sentence_pending, meeting_id, db, app);
+            insert_and_emit_segment(meeting_id, start_ms, end_ms, text, &seg.language, db, app);
+            continue;
+        }
+
+        let should_emit_now = if let Some(pending) = whisper_sentence_pending.as_mut() {
+            if !pending.text.is_empty() {
+                pending.text.push(' ');
             }
-            Err(e) => eprintln!("[lumen] insert_transcript_segment failed: {e}"),
+            pending.text.push_str(text);
+            pending.end_ms = end_ms;
+            pending.language = seg.language.clone();
+
+            is_sentence_boundary(&pending.text)
+                || sentence_word_count(&pending.text) >= 7
+                || pending.end_ms - pending.start_ms >= 3800
+        } else {
+            *whisper_sentence_pending = Some(PendingSentence {
+                start_ms,
+                end_ms,
+                text: text.to_string(),
+                language: seg.language.clone(),
+            });
+            false
+        };
+
+        if should_emit_now {
+            flush_pending_sentence(whisper_sentence_pending, meeting_id, db, app);
         }
     }
+}
+
+fn flush_pending_sentence(
+    pending: &mut Option<PendingSentence>,
+    meeting_id: &str,
+    db: &Arc<DbHandle>,
+    app: &tauri::AppHandle,
+) {
+    let Some(seg) = pending.take() else {
+        return;
+    };
+    let text = seg.text.trim();
+    if text.is_empty() {
+        return;
+    }
+    insert_and_emit_segment(meeting_id, seg.start_ms, seg.end_ms, text, &seg.language, db, app);
+}
+
+fn insert_and_emit_segment(
+    meeting_id: &str,
+    start_ms: i64,
+    end_ms: i64,
+    text: &str,
+    language: &str,
+    db: &Arc<DbHandle>,
+    app: &tauri::AppHandle,
+) {
+    match db.insert_transcript_segment(meeting_id, start_ms, end_ms, text, Some(language), None) {
+        Ok(row) => {
+            if let Err(e) = app.emit(
+                "transcript-segment",
+                TranscriptSegmentEvent {
+                    id: row.id,
+                    meeting_id: meeting_id.to_string(),
+                    start_ms,
+                    end_ms,
+                    text: text.to_string(),
+                    language: language.to_string(),
+                },
+            ) {
+                eprintln!("[lumen] transcript-segment emit failed: {e}");
+            }
+        }
+        Err(e) => eprintln!("[lumen] insert_transcript_segment failed: {e}"),
+    }
+}
+
+fn sentence_word_count(text: &str) -> usize {
+    text.split_whitespace().count()
+}
+
+fn is_sentence_boundary(text: &str) -> bool {
+    let t = text.trim_end();
+    t.ends_with('.') || t.ends_with('!') || t.ends_with('?') || t.ends_with('…')
 }

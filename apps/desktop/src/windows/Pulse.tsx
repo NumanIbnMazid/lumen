@@ -26,8 +26,17 @@ function formatTime(ms: number): string {
 }
 
 export function Pulse() {
-  const { status, elapsedMs, audioLevel, pause, resume, stop, error, dismissError } =
-    useRecording();
+  const {
+    status,
+    elapsedMs,
+    audioLevel,
+    pause,
+    resume,
+    stop,
+    error,
+    dismissError,
+    transcriptionBackend,
+  } = useRecording();
   const { settings, save } = useSettings();
   const [muted, setMuted] = useState(false);
   const [bars, setBars] = useState<number[]>(Array(WAVE_BARS).fill(0));
@@ -64,10 +73,12 @@ export function Pulse() {
   // Accumulate waveform history
   useEffect(() => {
     setBars((prev) => {
-      const level = muted ? 0 : Math.min(1, audioLevel * 3);
+      // Keep heartbeat/waveform truthful to incoming audio activity.
+      // Mute should affect output/capture behavior, not hide live signal motion.
+      const level = Math.min(1, audioLevel * 3);
       return [...prev.slice(1), level];
     });
-  }, [audioLevel, muted]);
+  }, [audioLevel]);
 
   // Auto-close once recording finishes (but not on initial idle mount)
   useEffect(() => {
@@ -145,6 +156,14 @@ export function Pulse() {
   const isPaused = status === 'paused';
   const isStopping = status === 'stopping';
   const isIdle = status === 'idle';
+  const transcriptionBackendLabel =
+    transcriptionBackend === 'voxtral'
+      ? 'Voxtral'
+      : transcriptionBackend === 'speechmatics'
+        ? 'Speechmatics'
+        : transcriptionBackend === 'whisper'
+          ? 'Whisper'
+          : '—';
 
   const toggleMute = async () => {
     const next = !muted;
@@ -176,12 +195,24 @@ export function Pulse() {
     >
       {/* ── Header: status dot + label + timer + close ── */}
       <div className="flex items-center justify-between px-5 py-4">
-        <div className="flex items-center gap-2.5">
-          <StatusDot
-            status={isStopping ? 'stopping' : isIdle ? 'idle' : isPaused ? 'paused' : 'recording'}
-          />
-          <span className="text-sm font-semibold tracking-tight">
-            {isStopping ? 'Stopping…' : isIdle ? 'Idle' : isPaused ? 'Paused' : 'Recording'}
+        <div className="flex flex-col gap-1">
+          <div className="flex items-center gap-2.5">
+            <StatusDot
+              status={isStopping ? 'stopping' : isIdle ? 'idle' : isPaused ? 'paused' : 'recording'}
+            />
+            <span className="text-sm font-semibold tracking-tight">
+              {isStopping ? 'Stopping…' : isIdle ? 'Idle' : isPaused ? 'Paused' : 'Recording'}
+            </span>
+          </div>
+          <span
+            className="w-fit rounded-md px-2 py-0.5 text-[10px] font-medium uppercase tracking-[0.16em]"
+            style={{
+              background: 'var(--lumen-glass-fill-strong)',
+              border: '1px solid var(--lumen-glass-border)',
+              color: 'var(--lumen-text-tertiary)',
+            }}
+          >
+            {transcriptionBackendLabel}
           </span>
         </div>
         <div className="flex items-center gap-3">

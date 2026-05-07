@@ -12,7 +12,7 @@ const playbackPathCache = new Map<string, string>();
 export function SessionDetail() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
-  const { session, loading } = useSession(id);
+  const { session, loading, reload } = useSession(id);
   const { meetingId: activeMeetingId, elapsedMs } = useRecording();
 
   const path = window.location.pathname;
@@ -36,6 +36,22 @@ export function SessionDetail() {
   };
 
   const isLive = id === activeMeetingId;
+  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
+  const [isDeleting, setIsDeleting] = useState(false);
+  const [renaming, setRenaming] = useState(false);
+  const [renameValue, setRenameValue] = useState('');
+  const displayTitle = session?.title ?? `Recording ${(session?.id ?? id ?? 'unknown').slice(0, 6)}`;
+  const handleDeleteSession = useCallback(async () => {
+    if (!id || isDeleting) return;
+    setIsDeleting(true);
+    try {
+      await invoke('delete_meeting', { id });
+      navigate('/sessions');
+    } finally {
+      setIsDeleting(false);
+      setShowDeleteConfirm(false);
+    }
+  }, [id, isDeleting, navigate]);
 
   useEffect(() => {
     if (!id) return;
@@ -73,6 +89,28 @@ export function SessionDetail() {
     };
   }, [id]);
 
+  useEffect(() => {
+    if (renaming) return;
+    setRenameValue(displayTitle);
+  }, [displayTitle, renaming]);
+
+  const startRename = useCallback(() => {
+    setRenameValue(displayTitle);
+    setRenaming(true);
+  }, [displayTitle]);
+
+  const submitRename = useCallback(async () => {
+    if (!id || !session) return;
+    const next = renameValue.trim();
+    if (!next || next === displayTitle) {
+      setRenaming(false);
+      return;
+    }
+    await invoke('rename_meeting', { id, title: next }).catch(() => {});
+    setRenaming(false);
+    await reload();
+  }, [id, session, renameValue, displayTitle, reload]);
+
   if (loading) {
     return (
       <div className="flex h-full items-center justify-center">
@@ -101,8 +139,6 @@ export function SessionDetail() {
     );
   }
 
-  const displayTitle = session.title ?? `Recording ${session.id.slice(0, 6)}`;
-
   return (
     <div className="flex h-full flex-col px-8 py-8 overflow-y-auto">
       <div className="fade-up space-y-6">
@@ -110,8 +146,8 @@ export function SessionDetail() {
         <button
           type="button"
           onClick={() => navigate('/sessions')}
-          className="flex items-center gap-1.5 text-xs transition-colors hover:underline"
-          style={{ color: 'var(--lumen-text-tertiary)' }}
+          className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors hover:bg-white/[0.06]"
+          style={{ color: 'var(--lumen-text-secondary)' }}
         >
           <svg viewBox="0 0 20 20" fill="currentColor" className="h-3 w-3" aria-hidden="true">
             <path
@@ -120,15 +156,35 @@ export function SessionDetail() {
               clipRule="evenodd"
             />
           </svg>
-          Recordings
+          Back to Sessions
         </button>
 
         {/* Header */}
         <div className="space-y-1.5">
           <div className="flex items-center gap-3">
-            <h1 className="text-xl font-bold" style={{ color: 'var(--lumen-text-primary)' }}>
-              {displayTitle}
-            </h1>
+            {renaming ? (
+              <input
+                // biome-ignore lint/a11y/noAutofocus: user triggered inline rename, focus is expected
+                autoFocus
+                type="text"
+                value={renameValue}
+                onChange={(e) => setRenameValue(e.target.value)}
+                onBlur={() => void submitRename()}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void submitRename();
+                  if (e.key === 'Escape') {
+                    setRenaming(false);
+                    setRenameValue(displayTitle);
+                  }
+                }}
+                className="glass-input rounded-lg px-2.5 py-1 text-xl font-bold outline-none focus:glass-input-focus"
+                style={{ color: 'var(--lumen-text-primary)' }}
+              />
+            ) : (
+              <h1 className="text-xl font-bold" style={{ color: 'var(--lumen-text-primary)' }}>
+                {displayTitle}
+              </h1>
+            )}
             {isLive && (
               <span className="flex items-center gap-1.5 rounded-full bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium text-rose-300">
                 <span className="relative flex h-1.5 w-1.5">
@@ -138,6 +194,36 @@ export function SessionDetail() {
                 Live
               </span>
             )}
+            <button
+              type="button"
+              onClick={startRename}
+              title="Rename recording"
+              className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium hover:bg-white/[0.08] transition-colors"
+              style={{ color: 'var(--lumen-text-tertiary)' }}
+            >
+              <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5" aria-hidden="true">
+                <path
+                  d="M11.013 1.427a1.75 1.75 0 012.474 0l.086.086a1.75 1.75 0 010 2.474l-8.61 8.61a.75.75 0 01-.38.21l-3 .75a.75.75 0 01-.916-.915l.75-3a.75.75 0 01.21-.38l8.61-8.61z"
+                  stroke="currentColor"
+                  strokeWidth="1.2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+              Rename
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowDeleteConfirm(true)}
+              className="ml-auto inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-rose-500/20 hover:text-rose-300 transition-colors"
+              style={{ color: 'var(--lumen-text-tertiary)' }}
+              title="Delete recording"
+            >
+              <svg viewBox="0 0 16 16" fill="currentColor" className="h-3.5 w-3.5" aria-hidden="true">
+                <path d="M6.5 1.75a.25.25 0 01.25-.25h2.5a.25.25 0 01.25.25V3h-3V1.75zm4.5 0V3h2.25a.75.75 0 010 1.5H2.75a.75.75 0 010-1.5H5V1.75C5 .784 5.784 0 6.75 0h2.5C10.216 0 11 .784 11 1.75zM4.496 6.675a.75.75 0 10-1.492.15l.66 6.6A1.75 1.75 0 005.41 15h5.178a1.75 1.75 0 001.746-1.577l.66-6.6a.75.75 0 00-1.492-.149l-.66 6.6a.25.25 0 01-.249.226H5.41a.25.25 0 01-.249-.226l-.66-6.6z" />
+              </svg>
+              Delete
+            </button>
           </div>
           <div
             className="flex items-center gap-2.5 text-xs"
@@ -211,6 +297,47 @@ export function SessionDetail() {
         {activeTab === 'audioPlayback' && <PlaybackTab meetingId={id ?? null} />}
         {activeTab === 'videoPlayback' && <VideoPlaybackTab />}
       </div>
+      {showDeleteConfirm && (
+        <dialog
+          open
+          className="fixed inset-0 z-[999] m-0 flex h-full w-full items-center justify-center bg-black/50 px-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !isDeleting) setShowDeleteConfirm(false);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape' && !isDeleting) setShowDeleteConfirm(false);
+          }}
+          aria-label="Delete recording confirmation"
+        >
+          <div className="glass w-full max-w-md rounded-2xl p-5 space-y-3">
+            <h3 className="text-sm font-semibold" style={{ color: 'var(--lumen-text-primary)' }}>
+              Delete this recording?
+            </h3>
+            <p className="text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
+              This will permanently remove the recording, transcript, notes, and summary.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowDeleteConfirm(false)}
+                disabled={isDeleting}
+                className="rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-white/[0.08] disabled:opacity-50 disabled:cursor-not-allowed"
+                style={{ color: 'var(--lumen-text-secondary)' }}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleDeleteSession()}
+                disabled={isDeleting}
+                className="rounded-lg px-3 py-1.5 text-xs font-medium bg-rose-500/20 text-rose-300 hover:bg-rose-500/30 disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {isDeleting ? 'Deleting...' : 'Delete'}
+              </button>
+            </div>
+          </div>
+        </dialog>
+      )}
     </div>
   );
 }
