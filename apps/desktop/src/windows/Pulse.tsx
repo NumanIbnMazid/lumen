@@ -26,6 +26,18 @@ function formatTime(ms: number): string {
   return `${m.toString().padStart(2, '0')}:${(s % 60).toString().padStart(2, '0')}`;
 }
 
+function displaySpeakerName(
+  speakerId: string | null,
+  map: Map<string, string>,
+  order: string[]
+): string {
+  if (!speakerId) return 'Speaker';
+  const mapped = map.get(speakerId)?.trim();
+  if (mapped) return mapped;
+  const idx = order.indexOf(speakerId);
+  return idx >= 0 ? `S${idx + 1}` : 'Speaker';
+}
+
 export function Pulse() {
   const {
     status,
@@ -457,11 +469,11 @@ export function Pulse() {
                   Listening… first words appear after ~2s of speech.
                 </p>
               ) : (
-                sentences.map((s) => {
+                sentences.map((s, idx) => {
                   const color = speakerColor(s.speakerId, order);
-                  const speakerName = s.speakerId
-                    ? speakerMap.get(s.speakerId) || 'Speaker'
-                    : 'Speaker';
+                  const isLatest = idx === sentences.length - 1;
+                  const isSpeakingNow = !s.isComplete && isLatest;
+                  const speakerName = displaySpeakerName(s.speakerId, speakerMap, order);
                   return (
                     <div key={s.id} className="flex gap-3 leading-relaxed">
                       <span
@@ -470,10 +482,16 @@ export function Pulse() {
                         {formatTime(s.startMs)}
                       </span>
                       <p
-                        className={`text-[13px] ${color.text} ${s.isComplete ? '' : 'opacity-90 transcript-active'}`}
+                        className={`text-[13px] ${color.text} ${s.isComplete ? '' : 'opacity-90'} ${isSpeakingNow ? 'transcript-active' : ''}`}
                       >
-                        <span className={`mr-2 text-[10px] uppercase tracking-wide ${color.label}`}>
-                          {speakerName}:
+                        <span
+                          className={`mr-2 inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${color.label}`}
+                          style={{
+                            borderColor: 'var(--lumen-glass-border-strong)',
+                            background: 'var(--lumen-glass-fill-strong)',
+                          }}
+                        >
+                          {speakerName}
                         </span>
                         {s.text}
                         {!s.isComplete && (

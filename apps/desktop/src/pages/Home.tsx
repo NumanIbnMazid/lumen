@@ -1,3 +1,5 @@
+import { invoke } from '@tauri-apps/api/core';
+import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { SparkButton } from '../components/SparkButton.js';
 import { useRecording } from '../hooks/useRecording.js';
@@ -91,10 +93,7 @@ export function Home() {
             title="Insights"
             description="Meeting analytics and trends across your sessions."
           />
-          <ComingSoonCard
-            title="Voices Library"
-            description="Identify recurring speakers across all your sessions."
-          />
+          <VoicesLibraryOverviewCard />
         </div>
       </div>
     </div>
@@ -181,6 +180,89 @@ function ComingSoonCard({ title, description }: { title: string; description: st
       </h3>
       <p className="text-xs leading-relaxed" style={{ color: 'var(--lumen-text-secondary)' }}>
         {description}
+      </p>
+    </div>
+  );
+}
+
+interface VoiceLibraryProfile {
+  id: string;
+  name: string;
+  sessionsAttended: number;
+  totalSegments: number;
+  totalSpeakingMs: number;
+  firstSeenAt: number | null;
+  lastSeenAt: number | null;
+}
+
+function VoicesLibraryOverviewCard() {
+  const navigate = useNavigate();
+  const [profiles, setProfiles] = useState<VoiceLibraryProfile[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    setLoading(true);
+    invoke<VoiceLibraryProfile[]>('list_voice_library_profiles')
+      .then(setProfiles)
+      .catch(() => setProfiles([]))
+      .finally(() => setLoading(false));
+  }, []);
+
+  const stats = useMemo(
+    () => ({
+      profiles: profiles.length,
+      sessions: profiles.reduce((sum, p) => sum + p.sessionsAttended, 0),
+      segments: profiles.reduce((sum, p) => sum + p.totalSegments, 0),
+      speakingMs: profiles.reduce((sum, p) => sum + p.totalSpeakingMs, 0),
+    }),
+    [profiles]
+  );
+
+  return (
+    <button
+      type="button"
+      onClick={() => navigate('/voices-library')}
+      className="glass w-full rounded-2xl p-5 text-left transition-colors hover:bg-white/[0.04]"
+    >
+      <div className="flex items-center justify-between">
+        <h3 className="text-sm font-semibold" style={{ color: 'var(--lumen-text-primary)' }}>
+          Voices Library
+        </h3>
+        <span className="text-[11px]" style={{ color: 'var(--lumen-text-tertiary)' }}>
+          Open →
+        </span>
+      </div>
+      {loading ? (
+        <p className="mt-2 text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
+          Loading voices stats…
+        </p>
+      ) : profiles.length === 0 ? (
+        <p className="mt-2 text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
+          No speaker profiles yet. Rename speakers in transcripts to build this library.
+        </p>
+      ) : (
+        <div className="mt-2 grid grid-cols-2 gap-2 text-[11px]">
+          <Stat label="Profiles" value={String(stats.profiles)} />
+          <Stat label="Sessions linked" value={String(stats.sessions)} />
+          <Stat label="Segments linked" value={String(stats.segments)} />
+          <Stat label="Total speaking" value={formatDuration(stats.speakingMs)} />
+        </div>
+      )}
+    </button>
+  );
+}
+
+function Stat({ label, value }: { label: string; value: string }) {
+  return (
+    <div
+      className="rounded-md px-2 py-1.5"
+      style={{ background: 'var(--lumen-glass-fill-strong)' }}
+    >
+      <p className="text-[10px]" style={{ color: 'var(--lumen-text-tertiary)' }}>
+        {label}
+      </p>
+      <p className="text-[11px] font-medium" style={{ color: 'var(--lumen-text-primary)' }}>
+        {value}
       </p>
     </div>
   );

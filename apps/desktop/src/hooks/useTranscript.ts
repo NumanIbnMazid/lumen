@@ -15,6 +15,10 @@ export interface TranscriptSegment {
   /** Set after diarization (post-recording). Null while live. */
   speaker_id?: string | null;
   speakerId?: string | null;
+  speaker_updated_at?: number | null;
+  speakerUpdatedAt?: number | null;
+  speaker_update_reason?: string | null;
+  speakerUpdateReason?: string | null;
 }
 
 interface UseTranscriptReturn {
@@ -38,6 +42,7 @@ export function useTranscript(meetingId: string | null): UseTranscriptReturn {
     let cancelled = false;
     let unlisten: (() => void) | null = null;
     let unlistenPartial: (() => void) | null = null;
+    let unlistenSpeakerUpdated: (() => void) | null = null;
     const seenIds = new Set<string>();
     const partialId = `partial:${meetingId}`;
     const normalize = (segment: TranscriptSegment): TranscriptSegment => ({
@@ -46,6 +51,8 @@ export function useTranscript(meetingId: string | null): UseTranscriptReturn {
       start_ms: segment.start_ms ?? segment.startMs ?? 0,
       end_ms: segment.end_ms ?? segment.endMs ?? 0,
       speaker_id: segment.speaker_id ?? segment.speakerId ?? null,
+      speaker_updated_at: segment.speaker_updated_at ?? segment.speakerUpdatedAt ?? null,
+      speaker_update_reason: segment.speaker_update_reason ?? segment.speakerUpdateReason ?? null,
       language: segment.language ?? null,
     });
 
@@ -103,13 +110,34 @@ export function useTranscript(meetingId: string | null): UseTranscriptReturn {
       }
     });
 
+    listen<string>('speaker-updated', ({ payload }) => {
+      if (cancelled || payload !== meetingId) return;
+      invoke<TranscriptSegment[]>('get_transcript_segments', { meeting_id: meetingId, meetingId })
+        .then((rows) => {
+          if (cancelled) return;
+          const normalized = rows.map(normalize);
+          seenIds.clear();
+          for (const row of normalized) seenIds.add(row.id);
+          setSegments(normalized);
+        })
+        .catch(() => {});
+    }).then((fn) => {
+      if (cancelled) {
+        fn();
+      } else {
+        unlistenSpeakerUpdated = fn;
+      }
+    });
+
     return () => {
       cancelled = true;
       clearInterval(pollTimer);
       unlisten?.();
       unlistenPartial?.();
+      unlistenSpeakerUpdated?.();
       unlisten = null;
       unlistenPartial = null;
+      unlistenSpeakerUpdated = null;
     };
   }, [meetingId]);
 

@@ -6,6 +6,7 @@ import { Home } from './pages/Home.js';
 import { SessionDetail } from './pages/SessionDetail.js';
 import { SessionsList } from './pages/SessionsList.js';
 import { SettingsPage } from './pages/Settings.js';
+import { VoicesLibraryPage } from './pages/VoicesLibrary.js';
 import { Main } from './windows/Main.js';
 import { Pulse } from './windows/Pulse.js';
 
@@ -30,6 +31,7 @@ function GatedApp() {
           <Route path="sessions/:id/video-playback" element={<SessionDetail />} />
           <Route path="sessions/:id/echo" element={<SessionDetail />} />
           <Route path="sessions/:id/margins" element={<SessionDetail />} />
+          <Route path="voices-library" element={<VoicesLibraryPage />} />
           <Route path="settings" element={<SettingsPage />} />
         </Route>
       </Routes>

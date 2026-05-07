@@ -331,6 +331,29 @@ export function SettingsPage() {
                 </Field>
               </>
             )}
+
+            <Field
+              label="Speaker Match Sensitivity"
+              hint="Higher values reduce false matches but may miss known voices"
+            >
+              <div className="space-y-2">
+                <input
+                  type="range"
+                  min={0.6}
+                  max={0.95}
+                  step={0.01}
+                  value={form.speakerMatchThreshold}
+                  onChange={(e) => set('speakerMatchThreshold', Number(e.target.value))}
+                  className="w-full"
+                />
+                <div
+                  className="text-[11px] tabular-nums"
+                  style={{ color: 'var(--lumen-text-muted)' }}
+                >
+                  Auto-match threshold: {form.speakerMatchThreshold.toFixed(2)}
+                </div>
+              </div>
+            </Field>
           </Section>
 
           {/* ── Intelligence ─────────────────────────────────────────────── */}

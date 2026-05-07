@@ -42,6 +42,8 @@ CREATE TABLE IF NOT EXISTS transcript_segment (
     language   TEXT,
     confidence REAL,
     speaker_id TEXT,
+    speaker_updated_at INTEGER,
+    speaker_update_reason TEXT,
     created_at INTEGER NOT NULL
 );
 
@@ -51,6 +53,7 @@ CREATE TABLE IF NOT EXISTS speaker (
     label            TEXT NOT NULL,
     name             TEXT,
     voice_profile_id TEXT,
+    match_source     TEXT NOT NULL DEFAULT 'unknown',
     created_at       INTEGER NOT NULL
 );
 
@@ -140,6 +143,11 @@ const MIGRATIONS: &[&str] = &[
         embedding  BLOB NOT NULL,
         created_at INTEGER NOT NULL
      );",
+    // v4 → v5: persist provenance of speaker naming.
+    "ALTER TABLE speaker ADD COLUMN match_source TEXT NOT NULL DEFAULT 'unknown';",
+    // v5 → v6: track speaker assignment audit metadata per transcript segment.
+    "ALTER TABLE transcript_segment ADD COLUMN speaker_updated_at INTEGER;
+     ALTER TABLE transcript_segment ADD COLUMN speaker_update_reason TEXT;",
 ];
 
 // ---------------------------------------------------------------------------
@@ -181,6 +189,8 @@ pub struct TranscriptSegmentRow {
     pub language: Option<String>,
     pub confidence: Option<f64>,
     pub speaker_id: Option<String>,
+    pub speaker_updated_at: Option<i64>,
+    pub speaker_update_reason: Option<String>,
     pub created_at: i64,
 }
 
@@ -191,6 +201,7 @@ pub struct SpeakerRow {
     pub label: String,
     pub name: Option<String>,
     pub voice_profile_id: Option<String>,
+    pub match_source: String,
     pub created_at: i64,
 }
 
@@ -230,6 +241,41 @@ pub struct SummarySectionRow {
 pub struct SummaryTimestampRow {
     pub label: String,
     pub time_s: f64,
+}
+
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceLibraryProfileRow {
+    pub id: String,
+    pub name: String,
+    pub sessions_attended: i64,
+    pub total_segments: i64,
+    pub total_speaking_ms: i64,
+    pub first_seen_at: Option<i64>,
+    pub last_seen_at: Option<i64>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceLibraryProfileSessionRow {
+    pub meeting_id: String,
+    pub title: Option<String>,
+    pub created_at: i64,
+    pub duration_ms: Option<i64>,
+    pub speaking_ms: i64,
+    pub segment_count: i64,
+}
+
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceLibrarySpeakerRow {
+    pub speaker_id: String,
+    pub meeting_id: String,
+    pub title: Option<String>,
+    pub speaker_label: String,
+    pub speaker_name: Option<String>,
+    pub speaking_ms: i64,
+    pub segment_count: i64,
 }
 
 // ---------------------------------------------------------------------------
@@ -629,8 +675,8 @@ impl DbHandle {
         let now = now_ms();
         self.conn.lock().unwrap().execute(
             "INSERT INTO transcript_segment
-             (id, meeting_id, start_ms, end_ms, text, language, confidence, speaker_id, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)",
+             (id, meeting_id, start_ms, end_ms, text, language, confidence, speaker_id, speaker_updated_at, speaker_update_reason, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, NULL, ?8)",
             params![id, meeting_id, start_ms, end_ms, text, language, confidence, now],
         )?;
         Ok(TranscriptSegmentRow {
@@ -642,6 +688,8 @@ impl DbHandle {
             language: language.map(|s| s.to_string()),
             confidence,
             speaker_id: None,
+            speaker_updated_at: None,
+            speaker_update_reason: None,
             created_at: now,
         })
     }
@@ -653,7 +701,7 @@ impl DbHandle {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, meeting_id, start_ms, end_ms, text, language, confidence, speaker_id,
-                    created_at
+                    speaker_updated_at, speaker_update_reason, created_at
              FROM transcript_segment WHERE meeting_id = ?1 ORDER BY start_ms",
         )?;
         let rows = stmt.query_map(params![meeting_id], |row| {
@@ -666,7 +714,9 @@ impl DbHandle {
                 language: row.get(5)?,
                 confidence: row.get(6)?,
                 speaker_id: row.get(7)?,
-                created_at: row.get(8)?,
+                speaker_updated_at: row.get(8)?,
+                speaker_update_reason: row.get(9)?,
+                created_at: row.get(10)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
@@ -680,8 +730,9 @@ impl DbHandle {
         let id = Uuid::new_v4().to_string();
         let now = now_ms();
         self.conn.lock().unwrap().execute(
-            "INSERT OR IGNORE INTO speaker (id, meeting_id, label, name, voice_profile_id, created_at)
-             VALUES (?1, ?2, ?3, NULL, NULL, ?4)",
+            "INSERT OR IGNORE INTO speaker
+             (id, meeting_id, label, name, voice_profile_id, match_source, created_at)
+             VALUES (?1, ?2, ?3, NULL, NULL, 'unknown', ?4)",
             params![id, meeting_id, label, now],
         )?;
         Ok(SpeakerRow {
@@ -690,6 +741,7 @@ impl DbHandle {
             label: label.to_string(),
             name: None,
             voice_profile_id: None,
+            match_source: "unknown".to_string(),
             created_at: now,
         })
     }
@@ -697,7 +749,7 @@ impl DbHandle {
     pub fn get_speaker(&self, speaker_id: &str) -> Result<Option<SpeakerRow>, DbError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, meeting_id, label, name, voice_profile_id, created_at
+            "SELECT id, meeting_id, label, name, voice_profile_id, match_source, created_at
              FROM speaker WHERE id = ?1 LIMIT 1",
         )?;
         let mut rows = stmt.query_map(params![speaker_id], |row| {
@@ -707,7 +759,8 @@ impl DbHandle {
                 label: row.get(2)?,
                 name: row.get(3)?,
                 voice_profile_id: row.get(4)?,
-                created_at: row.get(5)?,
+                match_source: row.get(5)?,
+                created_at: row.get(6)?,
             })
         })?;
         rows.next().transpose().map_err(DbError::from)
@@ -720,7 +773,7 @@ impl DbHandle {
     ) -> Result<Option<SpeakerRow>, DbError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, meeting_id, label, name, voice_profile_id, created_at
+            "SELECT id, meeting_id, label, name, voice_profile_id, match_source, created_at
              FROM speaker WHERE meeting_id = ?1 AND label = ?2
              ORDER BY created_at ASC LIMIT 1",
         )?;
@@ -731,7 +784,8 @@ impl DbHandle {
                 label: row.get(2)?,
                 name: row.get(3)?,
                 voice_profile_id: row.get(4)?,
-                created_at: row.get(5)?,
+                match_source: row.get(5)?,
+                created_at: row.get(6)?,
             })
         })?;
         rows.next().transpose().map_err(DbError::from)
@@ -747,7 +801,7 @@ impl DbHandle {
     pub fn get_speakers(&self, meeting_id: &str) -> Result<Vec<SpeakerRow>, DbError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, meeting_id, label, name, voice_profile_id, created_at
+            "SELECT id, meeting_id, label, name, voice_profile_id, match_source, created_at
              FROM speaker WHERE meeting_id = ?1 ORDER BY label",
         )?;
         let rows = stmt.query_map(params![meeting_id], |row| {
@@ -757,7 +811,8 @@ impl DbHandle {
                 label: row.get(2)?,
                 name: row.get(3)?,
                 voice_profile_id: row.get(4)?,
-                created_at: row.get(5)?,
+                match_source: row.get(5)?,
+                created_at: row.get(6)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
@@ -765,8 +820,16 @@ impl DbHandle {
 
     pub fn update_speaker_name(&self, speaker_id: &str, name: &str) -> Result<(), DbError> {
         self.conn.lock().unwrap().execute(
-            "UPDATE speaker SET name = ?1 WHERE id = ?2",
+            "UPDATE speaker SET name = ?1, match_source = 'manual' WHERE id = ?2",
             params![name, speaker_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_speaker_match_source(&self, speaker_id: &str, source: &str) -> Result<(), DbError> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE speaker SET match_source = ?1 WHERE id = ?2",
+            params![source, speaker_id],
         )?;
         Ok(())
     }
@@ -914,11 +977,209 @@ impl DbHandle {
         &self,
         segment_id: &str,
         speaker_id: &str,
+        reason: &str,
     ) -> Result<(), DbError> {
+        let now = now_ms();
         self.conn.lock().unwrap().execute(
-            "UPDATE transcript_segment SET speaker_id = ?1 WHERE id = ?2",
-            params![speaker_id, segment_id],
+            "UPDATE transcript_segment
+             SET speaker_id = ?1, speaker_updated_at = ?2, speaker_update_reason = ?3
+             WHERE id = ?4",
+            params![speaker_id, now, reason, segment_id],
         )?;
+        Ok(())
+    }
+
+    pub fn assign_speaker_for_range(
+        &self,
+        meeting_id: &str,
+        start_ms: i64,
+        end_ms: i64,
+        speaker_id: Option<&str>,
+        reason: &str,
+    ) -> Result<(), DbError> {
+        let now = now_ms();
+        self.conn.lock().unwrap().execute(
+            "UPDATE transcript_segment
+             SET speaker_id = ?1,
+                 speaker_updated_at = ?2,
+                 speaker_update_reason = ?3
+             WHERE meeting_id = ?4
+               AND NOT (end_ms < ?5 OR start_ms > ?6)",
+            params![speaker_id, now, reason, meeting_id, start_ms, end_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_voice_library_profiles(&self) -> Result<Vec<VoiceLibraryProfileRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT
+                vp.id,
+                vp.name,
+                COUNT(DISTINCT sp.meeting_id) AS sessions_attended,
+                COUNT(ts.id) AS total_segments,
+                COALESCE(SUM(CASE WHEN ts.end_ms > ts.start_ms THEN ts.end_ms - ts.start_ms ELSE 0 END), 0) AS total_speaking_ms,
+                MIN(m.created_at) AS first_seen_at,
+                MAX(m.created_at) AS last_seen_at
+             FROM voice_profile vp
+             LEFT JOIN speaker sp ON sp.voice_profile_id = vp.id
+             LEFT JOIN meeting m ON m.id = sp.meeting_id
+             LEFT JOIN transcript_segment ts ON ts.speaker_id = sp.id
+             GROUP BY vp.id, vp.name
+             ORDER BY sessions_attended DESC, total_speaking_ms DESC, vp.created_at ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(VoiceLibraryProfileRow {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                sessions_attended: row.get(2)?,
+                total_segments: row.get(3)?,
+                total_speaking_ms: row.get(4)?,
+                first_seen_at: row.get(5)?,
+                last_seen_at: row.get(6)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+    }
+
+    pub fn get_voice_profile_sessions(
+        &self,
+        voice_profile_id: &str,
+    ) -> Result<Vec<VoiceLibraryProfileSessionRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT
+                m.id AS meeting_id,
+                m.title,
+                m.created_at,
+                m.duration_ms,
+                COALESCE(SUM(CASE WHEN ts.end_ms > ts.start_ms THEN ts.end_ms - ts.start_ms ELSE 0 END), 0) AS speaking_ms,
+                COUNT(ts.id) AS segment_count
+             FROM speaker sp
+             JOIN meeting m ON m.id = sp.meeting_id
+             LEFT JOIN transcript_segment ts ON ts.speaker_id = sp.id
+             WHERE sp.voice_profile_id = ?1
+             GROUP BY m.id, m.title, m.created_at, m.duration_ms
+             ORDER BY m.created_at DESC",
+        )?;
+        let rows = stmt.query_map(params![voice_profile_id], |row| {
+            Ok(VoiceLibraryProfileSessionRow {
+                meeting_id: row.get(0)?,
+                title: row.get(1)?,
+                created_at: row.get(2)?,
+                duration_ms: row.get(3)?,
+                speaking_ms: row.get(4)?,
+                segment_count: row.get(5)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+    }
+
+    pub fn delete_voice_profile(&self, voice_profile_id: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE speaker SET voice_profile_id = NULL, match_source = 'unknown' WHERE voice_profile_id = ?1",
+            params![voice_profile_id],
+        )?;
+        conn.execute(
+            "DELETE FROM voice_profile_identifier WHERE voice_profile_id = ?1",
+            params![voice_profile_id],
+        )?;
+        conn.execute(
+            "DELETE FROM voice_embedding WHERE voice_profile_id = ?1",
+            params![voice_profile_id],
+        )?;
+        conn.execute("DELETE FROM voice_profile WHERE id = ?1", params![voice_profile_id])?;
+        Ok(())
+    }
+
+    pub fn rename_voice_profile(&self, voice_profile_id: &str, name: &str) -> Result<(), DbError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE voice_profile SET name = ?1 WHERE id = ?2",
+            params![trimmed, voice_profile_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_voice_profile_speakers(
+        &self,
+        voice_profile_id: &str,
+    ) -> Result<Vec<VoiceLibrarySpeakerRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT
+                sp.id AS speaker_id,
+                sp.meeting_id,
+                m.title,
+                sp.label,
+                sp.name,
+                COALESCE(SUM(CASE WHEN ts.end_ms > ts.start_ms THEN ts.end_ms - ts.start_ms ELSE 0 END), 0) AS speaking_ms,
+                COUNT(ts.id) AS segment_count
+             FROM speaker sp
+             JOIN meeting m ON m.id = sp.meeting_id
+             LEFT JOIN transcript_segment ts ON ts.speaker_id = sp.id
+             WHERE sp.voice_profile_id = ?1
+             GROUP BY sp.id, sp.meeting_id, m.title, sp.label, sp.name
+             ORDER BY m.created_at DESC",
+        )?;
+        let rows = stmt.query_map(params![voice_profile_id], |row| {
+            Ok(VoiceLibrarySpeakerRow {
+                speaker_id: row.get(0)?,
+                meeting_id: row.get(1)?,
+                title: row.get(2)?,
+                speaker_label: row.get(3)?,
+                speaker_name: row.get(4)?,
+                speaking_ms: row.get(5)?,
+                segment_count: row.get(6)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+    }
+
+    pub fn unlink_speaker_from_voice_profile(&self, speaker_id: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE speaker SET voice_profile_id = NULL, match_source = 'unknown' WHERE id = ?1",
+            params![speaker_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn merge_voice_profiles(&self, source_profile_id: &str, target_profile_id: &str) -> Result<(), DbError> {
+        if source_profile_id == target_profile_id {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE speaker SET voice_profile_id = ?1, match_source = 'manual' WHERE voice_profile_id = ?2",
+            params![target_profile_id, source_profile_id],
+        )?;
+        tx.execute(
+            "UPDATE voice_embedding SET voice_profile_id = ?1 WHERE voice_profile_id = ?2",
+            params![target_profile_id, source_profile_id],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO voice_profile_identifier (id, voice_profile_id, vendor, identifier, created_at)
+             SELECT id, ?1, vendor, identifier, created_at
+             FROM voice_profile_identifier
+             WHERE voice_profile_id = ?2",
+            params![target_profile_id, source_profile_id],
+        )?;
+        tx.execute(
+            "DELETE FROM voice_profile_identifier WHERE voice_profile_id = ?1",
+            params![source_profile_id],
+        )?;
+        tx.execute(
+            "DELETE FROM voice_profile WHERE id = ?1",
+            params![source_profile_id],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 

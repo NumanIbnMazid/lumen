@@ -74,6 +74,49 @@ pub fn assign_speaker_name(
 }
 
 #[tauri::command]
+pub fn confirm_speaker_match(
+    speaker_id: String,
+    db: tauri::State<'_, Arc<DbHandle>>,
+    app: AppHandle,
+) -> Result<(), String> {
+    db.set_speaker_match_source(&speaker_id, "manual")
+        .map_err(|e| e.to_string())?;
+    if let Ok(Some(speaker)) = db.get_speaker(&speaker_id) {
+        let _ = app.emit("speaker-updated", speaker.meeting_id);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn assign_sentence_speaker(
+    meeting_id: String,
+    start_ms: i64,
+    end_ms: i64,
+    speaker_id: Option<String>,
+    db: tauri::State<'_, Arc<DbHandle>>,
+    app: AppHandle,
+) -> Result<(), String> {
+    db.assign_speaker_for_range(
+        &meeting_id,
+        start_ms,
+        end_ms,
+        speaker_id.as_deref(),
+        if speaker_id.is_some() {
+            "manual_sentence_assign"
+        } else {
+            "manual_sentence_reset"
+        },
+    )
+        .map_err(|e| e.to_string())?;
+    if let Some(speaker_id) = speaker_id {
+        db.set_speaker_match_source(&speaker_id, "manual")
+            .map_err(|e| e.to_string())?;
+    }
+    let _ = app.emit("speaker-updated", meeting_id);
+    Ok(())
+}
+
+#[tauri::command]
 pub fn generate_summary(
     meeting_id: String,
     template: String,
@@ -118,6 +161,100 @@ pub fn get_speakers(
     db: tauri::State<'_, Arc<DbHandle>>,
 ) -> Result<Vec<crate::db::SpeakerRow>, String> {
     db.get_speakers(&meeting_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_voice_library_profiles(
+    db: tauri::State<'_, Arc<DbHandle>>,
+) -> Result<Vec<crate::db::VoiceLibraryProfileRow>, String> {
+    db.list_voice_library_profiles().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_voice_profile_sessions(
+    voice_profile_id: String,
+    db: tauri::State<'_, Arc<DbHandle>>,
+) -> Result<Vec<crate::db::VoiceLibraryProfileSessionRow>, String> {
+    db.get_voice_profile_sessions(&voice_profile_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_voice_profile(
+    voice_profile_id: String,
+    db: tauri::State<'_, Arc<DbHandle>>,
+    app: AppHandle,
+) -> Result<(), String> {
+    let affected_meetings: Vec<String> = db
+        .get_voice_profile_speakers(&voice_profile_id)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|row| row.meeting_id)
+        .collect();
+    db.delete_voice_profile(&voice_profile_id)
+        .map_err(|e| e.to_string())?;
+    for meeting_id in affected_meetings {
+        let _ = app.emit("speaker-updated", meeting_id);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_voice_profile_speakers(
+    voice_profile_id: String,
+    db: tauri::State<'_, Arc<DbHandle>>,
+) -> Result<Vec<crate::db::VoiceLibrarySpeakerRow>, String> {
+    db.get_voice_profile_speakers(&voice_profile_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn unlink_speaker_from_voice_profile(
+    speaker_id: String,
+    db: tauri::State<'_, Arc<DbHandle>>,
+    app: AppHandle,
+) -> Result<(), String> {
+    let meeting_id = db
+        .get_speaker(&speaker_id)
+        .map_err(|e| e.to_string())?
+        .map(|s| s.meeting_id);
+    db.unlink_speaker_from_voice_profile(&speaker_id)
+        .map_err(|e| e.to_string())?;
+    if let Some(meeting_id) = meeting_id {
+        let _ = app.emit("speaker-updated", meeting_id);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn merge_voice_profiles(
+    source_profile_id: String,
+    target_profile_id: String,
+    db: tauri::State<'_, Arc<DbHandle>>,
+    app: AppHandle,
+) -> Result<(), String> {
+    let affected_meetings: Vec<String> = db
+        .get_voice_profile_speakers(&source_profile_id)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|row| row.meeting_id)
+        .collect();
+    db.merge_voice_profiles(&source_profile_id, &target_profile_id)
+        .map_err(|e| e.to_string())?;
+    for meeting_id in affected_meetings {
+        let _ = app.emit("speaker-updated", meeting_id);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn rename_voice_profile(
+    voice_profile_id: String,
+    name: String,
+    db: tauri::State<'_, Arc<DbHandle>>,
+) -> Result<(), String> {
+    db.rename_voice_profile(&voice_profile_id, &name)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

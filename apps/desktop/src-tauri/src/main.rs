@@ -23,8 +23,11 @@ use ipc::{
     margins::{add_note, delete_note, list_notes, update_note},
     meetings::{delete_meeting, get_meeting, list_meetings, rename_meeting, search_meetings},
     pipeline::{
-        assign_speaker_name, generate_summary, get_meeting_playback_path, get_speakers,
-        get_summary, prepare_playback, run_diarization,
+        assign_sentence_speaker, assign_speaker_name, confirm_speaker_match, generate_summary,
+        delete_voice_profile, get_meeting_playback_path, get_speakers, get_summary,
+        get_voice_profile_sessions, get_voice_profile_speakers, list_voice_library_profiles,
+        merge_voice_profiles, prepare_playback, rename_voice_profile, run_diarization,
+        unlink_speaker_from_voice_profile,
     },
     recording::{
         check_screen_recording_permission, close_pulse_window, focus_main_window,
@@ -324,9 +327,18 @@ fn main() {
             // pipeline
             run_diarization,
             assign_speaker_name,
+            confirm_speaker_match,
+            assign_sentence_speaker,
             generate_summary,
             get_summary,
             get_speakers,
+            list_voice_library_profiles,
+            get_voice_profile_sessions,
+            delete_voice_profile,
+            get_voice_profile_speakers,
+            unlink_speaker_from_voice_profile,
+            merge_voice_profiles,
+            rename_voice_profile,
             prepare_playback,
             get_meeting_playback_path,
         ])

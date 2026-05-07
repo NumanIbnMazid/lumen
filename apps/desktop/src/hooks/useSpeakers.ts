@@ -8,6 +8,8 @@ export interface Speaker {
   meetingId?: string;
   label: string;
   name: string | null;
+  match_source: string;
+  matchSource?: string;
 }
 
 export function useSpeakers(meetingId: string | null) {
@@ -54,5 +56,16 @@ export function useSpeakers(meetingId: string | null) {
     return map;
   }, [speakers]);
 
-  return { speakers, speakerMap };
+  const speakerStatusMap = useMemo(() => {
+    const map = new Map<string, 'auto' | 'manual' | 'unknown'>();
+    for (const s of speakers) {
+      const raw = (s.matchSource ?? s.match_source ?? 'unknown').toLowerCase();
+      const status: 'auto' | 'manual' | 'unknown' =
+        raw === 'auto' ? 'auto' : raw === 'manual' ? 'manual' : 'unknown';
+      map.set(s.id, status);
+    }
+    return map;
+  }, [speakers]);
+
+  return { speakers, speakerMap, speakerStatusMap };
 }

@@ -433,6 +433,13 @@ function EchoTab({
               <div
                 key={s.id}
                 className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 bg-white/[0.04]"
+                title={`Match: ${
+                  (s.matchSource ?? s.match_source) === 'auto'
+                    ? 'Auto'
+                    : (s.matchSource ?? s.match_source) === 'manual'
+                      ? 'Manual'
+                      : 'Unknown'
+                }`}
               >
                 <span className="text-xs" style={{ color: 'var(--lumen-text-secondary)' }}>
                   {s.label}
@@ -468,7 +475,7 @@ function EchoTab({
           </div>
         </div>
       )}
-      <LiveTranscript meetingId={meetingId} onSeek={onSeek} />
+      <LiveTranscript meetingId={meetingId} onSeek={onSeek} enableSpeakerActions />
     </div>
   );
 }
@@ -682,7 +689,12 @@ function PlaybackTab({ meetingId }: { meetingId: string | null }) {
         )}
       </div>
       {showTranscript && (
-        <LiveTranscript meetingId={meetingId} onSeek={seek} activeMs={currentMs} />
+        <LiveTranscript
+          meetingId={meetingId}
+          onSeek={seek}
+          activeMs={currentMs}
+          enableSpeakerActions
+        />
       )}
     </div>
   );

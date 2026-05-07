@@ -1,3 +1,4 @@
+import { invoke } from '@tauri-apps/api/core';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSpeakers } from '../hooks/useSpeakers.js';
 import { useTranscript } from '../hooks/useTranscript.js';
@@ -7,6 +8,7 @@ interface Props {
   meetingId: string | null;
   onSeek?: (ms: number) => void;
   activeMs?: number | null;
+  enableSpeakerActions?: boolean;
 }
 
 function formatTime(ms: number): string {
@@ -15,10 +17,29 @@ function formatTime(ms: number): string {
   return `${m.toString().padStart(2, '0')}:${(s % 60).toString().padStart(2, '0')}`;
 }
 
-export function LiveTranscript({ meetingId, onSeek, activeMs = null }: Props) {
+function displaySpeakerName(
+  speakerId: string | null,
+  map: Map<string, string>,
+  order: string[]
+): string {
+  if (!speakerId) return 'Speaker';
+  const mapped = map.get(speakerId)?.trim();
+  if (mapped) return mapped;
+  const idx = order.indexOf(speakerId);
+  return idx >= 0 ? `S${idx + 1}` : 'Speaker';
+}
+
+export function LiveTranscript({
+  meetingId,
+  onSeek,
+  activeMs = null,
+  enableSpeakerActions = false,
+}: Props) {
   const { segments } = useTranscript(meetingId);
-  const { speakerMap } = useSpeakers(meetingId);
+  const { speakers, speakerMap, speakerStatusMap } = useSpeakers(meetingId);
   const [atBottom, setAtBottom] = useState(true);
+  const [editingSentenceId, setEditingSentenceId] = useState<string | null>(null);
+  const [targetSpeakerId, setTargetSpeakerId] = useState('');
   const scrollRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const activeLineRef = useRef<HTMLDivElement>(null);
@@ -137,17 +158,26 @@ export function LiveTranscript({ meetingId, onSeek, activeMs = null }: Props) {
               Listening… first words appear after ~2 seconds of speech.
             </p>
           ) : (
-            sentences.map((s) => {
+            sentences.map((s, idx) => {
               const color = speakerColor(s.speakerId, order);
               const isActive =
                 activeMs !== null &&
                 activeMs >= s.startMs &&
                 activeMs <= Math.max(s.endMs, s.startMs + 1);
-              const isSpeakingNow = isActive || !s.isComplete;
+              const isLatest = idx === sentences.length - 1;
+              const isSpeakingNow = isActive || (activeMs === null && !s.isComplete && isLatest);
               const textClass = `text-sm ${color.text} ${s.isComplete ? '' : 'opacity-90'} ${isActive ? 'font-semibold' : ''} ${isSpeakingNow ? 'transcript-active' : ''}`;
-              const speakerName = s.speakerId
-                ? speakerMap.get(s.speakerId) || 'Speaker'
-                : 'Speaker';
+              const speakerName = displaySpeakerName(s.speakerId, speakerMap, order);
+              const speakerStatus = s.speakerId
+                ? speakerStatusMap.get(s.speakerId) || 'unknown'
+                : 'unknown';
+              const speakerMetaTitle = buildSpeakerMetaTitle(
+                speakerStatus,
+                s.speakerUpdateReason,
+                s.speakerUpdatedAt,
+                enableSpeakerActions
+              );
+              const canEdit = enableSpeakerActions && !!meetingId;
               return (
                 <div
                   key={s.id}
@@ -170,9 +200,35 @@ export function LiveTranscript({ meetingId, onSeek, activeMs = null }: Props) {
                         className={`text-left ${textClass}`}
                         title="Seek playback to this segment"
                       >
-                        <span className={`mr-2 text-[10px] uppercase tracking-wide ${color.label}`}>
-                          {speakerName}:
-                        </span>
+                        {canEdit ? (
+                          <button
+                            type="button"
+                            className={`mr-2 inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${color.label} hover:bg-white/[0.16]`}
+                            style={{
+                              borderColor: 'var(--lumen-glass-border-strong)',
+                              background: 'var(--lumen-glass-fill-strong)',
+                            }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setEditingSentenceId(s.id);
+                              setTargetSpeakerId(s.speakerId ?? '');
+                            }}
+                            title={speakerMetaTitle}
+                          >
+                            {speakerName}
+                          </button>
+                        ) : (
+                          <span
+                            className={`mr-2 inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${color.label}`}
+                            style={{
+                              borderColor: 'var(--lumen-glass-border-strong)',
+                              background: 'var(--lumen-glass-fill-strong)',
+                            }}
+                            title={speakerMetaTitle}
+                          >
+                            {speakerName}
+                          </span>
+                        )}
                         {s.text}
                         {!s.isComplete && (
                           <span
@@ -190,8 +246,15 @@ export function LiveTranscript({ meetingId, onSeek, activeMs = null }: Props) {
                         {formatTime(s.startMs)}
                       </span>
                       <p className={textClass}>
-                        <span className={`mr-2 text-[10px] uppercase tracking-wide ${color.label}`}>
-                          {speakerName}:
+                        <span
+                          className={`mr-2 inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${color.label}`}
+                          style={{
+                            borderColor: 'var(--lumen-glass-border-strong)',
+                            background: 'var(--lumen-glass-fill-strong)',
+                          }}
+                          title={speakerMetaTitle}
+                        >
+                          {speakerName}
                         </span>
                         {s.text}
                         {!s.isComplete && (
@@ -202,6 +265,52 @@ export function LiveTranscript({ meetingId, onSeek, activeMs = null }: Props) {
                         )}
                       </p>
                     </>
+                  )}
+                  {canEdit && editingSentenceId === s.id && (
+                    <div className="ml-14 mt-1 flex items-center gap-2">
+                      <select
+                        value={targetSpeakerId}
+                        onChange={(e) => setTargetSpeakerId(e.target.value)}
+                        className="glass-input rounded px-2 py-1 text-xs"
+                        style={{ color: 'var(--lumen-text-primary)' }}
+                      >
+                        <option value="">Unassigned</option>
+                        {speakers.map((sp) => (
+                          <option key={sp.id} value={sp.id}>
+                            {sp.name?.trim() || sp.label}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        className="rounded px-2 py-1 text-xs hover:bg-white/[0.08]"
+                        style={{ color: 'var(--lumen-text-secondary)' }}
+                        onClick={() => {
+                          if (!meetingId) return;
+                          void invoke('assign_sentence_speaker', {
+                            meeting_id: meetingId,
+                            meetingId,
+                            start_ms: s.startMs,
+                            startMs: s.startMs,
+                            end_ms: s.endMs,
+                            endMs: s.endMs,
+                            speaker_id: targetSpeakerId || null,
+                            speakerId: targetSpeakerId || null,
+                          }).catch(() => {});
+                          setEditingSentenceId(null);
+                        }}
+                      >
+                        Apply
+                      </button>
+                      <button
+                        type="button"
+                        className="rounded px-2 py-1 text-xs hover:bg-white/[0.08]"
+                        style={{ color: 'var(--lumen-text-muted)' }}
+                        onClick={() => setEditingSentenceId(null)}
+                      >
+                        Cancel
+                      </button>
+                    </div>
                   )}
                 </div>
               );
@@ -235,4 +344,18 @@ export function LiveTranscript({ meetingId, onSeek, activeMs = null }: Props) {
       </div>
     </div>
   );
+}
+
+function buildSpeakerMetaTitle(
+  status: 'auto' | 'manual' | 'unknown',
+  reason: string | null,
+  updatedAt: number | null,
+  editable: boolean
+): string {
+  const statusText =
+    status === 'auto' ? 'Match: Auto' : status === 'manual' ? 'Match: Manual' : 'Match: Unknown';
+  void reason;
+  const updatedText = updatedAt ? `Updated: ${new Date(updatedAt).toLocaleString()}` : null;
+  const actionText = editable ? 'Click speaker name to change assignment' : null;
+  return [statusText, updatedText, actionText].filter(Boolean).join('\n');
 }

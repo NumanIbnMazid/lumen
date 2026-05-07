@@ -13,6 +13,18 @@ function formatTime(ms: number): string {
   return `${m.toString().padStart(2, '0')}:${(s % 60).toString().padStart(2, '0')}`;
 }
 
+function displaySpeakerName(
+  speakerId: string | null,
+  map: Map<string, string>,
+  order: string[]
+): string {
+  if (!speakerId) return 'Speaker';
+  const mapped = map.get(speakerId)?.trim();
+  if (mapped) return mapped;
+  const idx = order.indexOf(speakerId);
+  return idx >= 0 ? `S${idx + 1}` : 'Speaker';
+}
+
 export function TranscriptOverlay({ meetingId }: Props) {
   const { segments } = useTranscript(meetingId);
   const { speakerMap } = useSpeakers(meetingId);
@@ -64,7 +76,7 @@ export function TranscriptOverlay({ meetingId }: Props) {
         ) : (
           sentences.map((s, idx) => {
             const color = speakerColor(s.speakerId, order);
-            const speakerName = s.speakerId ? speakerMap.get(s.speakerId) || 'Speaker' : 'Speaker';
+            const speakerName = displaySpeakerName(s.speakerId, speakerMap, order);
             const isLatest = idx === sentences.length - 1;
             return (
               <div
@@ -86,8 +98,14 @@ export function TranscriptOverlay({ meetingId }: Props) {
                     isLatest ? 'opacity-100' : 'opacity-60'
                   }`}
                 >
-                  <span className={`mr-2 text-[10px] uppercase tracking-wide ${color.label}`}>
-                    {speakerName}:
+                  <span
+                    className={`mr-2 inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${color.label}`}
+                    style={{
+                      borderColor: 'rgba(255,255,255,0.35)',
+                      background: 'rgba(255,255,255,0.12)',
+                    }}
+                  >
+                    {speakerName}
                   </span>
                   {s.text}
                   {!s.isComplete && (
