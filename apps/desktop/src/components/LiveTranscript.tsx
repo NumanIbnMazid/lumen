@@ -47,7 +47,7 @@ export function LiveTranscript({ meetingId, onSeek, activeMs = null }: Props) {
   }, []);
 
   return (
-    <div className="glass flex min-h-[60vh] flex-col overflow-hidden rounded-3xl">
+    <div className="glass flex h-[56vh] min-h-[320px] max-h-[560px] flex-col overflow-hidden rounded-3xl">
       <div
         className="flex items-center justify-between border-b px-5 py-3"
         style={{ borderColor: 'var(--lumen-glass-border)' }}
@@ -73,7 +73,7 @@ export function LiveTranscript({ meetingId, onSeek, activeMs = null }: Props) {
         <div
           ref={scrollRef}
           onScroll={handleScroll}
-          className="h-full space-y-3 overflow-y-auto px-5 py-4"
+          className="h-full space-y-3 overflow-y-auto px-5 py-4 pb-16"
         >
           {sentences.length === 0 ? (
             <p className="text-center text-xs italic" style={{ color: 'var(--lumen-text-muted)' }}>
