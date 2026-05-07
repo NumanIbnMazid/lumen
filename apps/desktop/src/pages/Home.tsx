@@ -113,7 +113,7 @@ function RecentSessions({ onNavigate }: { onNavigate: () => void }) {
           className="text-sm font-semibold uppercase tracking-wider"
           style={{ color: 'var(--lumen-text-tertiary)' }}
         >
-          Recent Recordings
+          Recent Sessions
         </h2>
         {sessions.length > 0 && (
           <button

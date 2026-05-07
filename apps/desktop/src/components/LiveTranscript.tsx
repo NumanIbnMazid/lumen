@@ -35,7 +35,14 @@ export function LiveTranscript({ meetingId, onSeek, activeMs = null }: Props) {
   useEffect(() => {
     if (activeMs !== null) return;
     if (atBottom) {
+      autoScrollUntilRef.current = Date.now() + 420;
       bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+      setTimeout(() => {
+        const el = scrollRef.current;
+        if (!el) return;
+        const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+        setAtBottom(distFromBottom <= 72);
+      }, 430);
     }
   }, [liveTailKey, atBottom, activeMs]);
 

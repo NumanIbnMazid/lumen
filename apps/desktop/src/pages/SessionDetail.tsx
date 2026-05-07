@@ -7,7 +7,7 @@ import { useRecording } from '../hooks/useRecording.js';
 import { formatDuration, formatSessionDate, useSession } from '../hooks/useSessions.js';
 
 type Tab = 'summary' | 'transcript' | 'notes' | 'audioPlayback' | 'videoPlayback';
-const playbackPathCache = new Map<string, string | null>();
+const playbackPathCache = new Map<string, string>();
 
 export function SessionDetail() {
   const { id } = useParams<{ id: string }>();
@@ -49,12 +49,9 @@ export function SessionDetail() {
       invoke<string | null>('get_meeting_playback_path', { meeting_id: id, meetingId: id })
         .then((path) => {
           if (cancelled) return;
-          playbackPathCache.set(id, path ? convertFileSrc(path) : null);
+          if (path) playbackPathCache.set(id, convertFileSrc(path));
         })
-        .catch(() => {
-          if (cancelled) return;
-          playbackPathCache.set(id, null);
-        });
+        .catch(() => {});
     };
 
     // Defer prefetch so opening a session stays instant.
@@ -302,13 +299,10 @@ function PlaybackTab({ meetingId }: { meetingId: string | null }) {
     invoke<string | null>('get_meeting_playback_path', { meeting_id: meetingId, meetingId })
       .then((path) => {
         const src = path ? convertFileSrc(path) : null;
-        playbackPathCache.set(meetingId, src);
+        if (src) playbackPathCache.set(meetingId, src);
         setAudioSrc(src);
       })
-      .catch(() => {
-        playbackPathCache.set(meetingId, null);
-        setAudioSrc(null);
-      })
+      .catch(() => setAudioSrc(null))
       .finally(() => setLoading(false));
   }, [meetingId]);
 
