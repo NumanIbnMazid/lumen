@@ -101,6 +101,7 @@ pub fn request_screen_recording_permission() -> bool {
 
 #[tauri::command]
 pub fn stop_recording(
+    app: tauri::AppHandle,
     handle: State<'_, Arc<RecordingHandle>>,
     db: State<'_, Arc<DbHandle>>,
 ) -> Result<StopResponse, String> {
@@ -108,6 +109,8 @@ pub fn stop_recording(
     db.finish_meeting(&meeting_id, duration_ms as i64)
         .map_err(|e| e.to_string())?;
     let _ = db.auto_title_meeting(&meeting_id);
+    // Broadcast to all windows so both main and Pulse can sync their state
+    let _ = app.emit("recording-stopped", &meeting_id);
     Ok(StopResponse { meeting_id, path })
 }
 
