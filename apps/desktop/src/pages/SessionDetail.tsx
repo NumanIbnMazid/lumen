@@ -5,9 +5,9 @@ import { LiveTranscript } from '../components/LiveTranscript.js';
 import { type NoteRow, useMargins } from '../hooks/useMargins.js';
 import { useRecording } from '../hooks/useRecording.js';
 import { formatDuration, formatSessionDate, useSession } from '../hooks/useSessions.js';
-import { useTranscript } from '../hooks/useTranscript.js';
 
 type Tab = 'summary' | 'transcript' | 'notes' | 'audioPlayback' | 'videoPlayback';
+const playbackPathCache = new Map<string, string | null>();
 
 export function SessionDetail() {
   const { id } = useParams<{ id: string }>();
@@ -36,6 +36,19 @@ export function SessionDetail() {
   };
 
   const isLive = id === activeMeetingId;
+
+  useEffect(() => {
+    if (!id) return;
+    if (playbackPathCache.has(id)) return;
+
+    invoke<string | null>('get_meeting_playback_path', { meeting_id: id, meetingId: id })
+      .then((path) => {
+        playbackPathCache.set(id, path ? convertFileSrc(path) : null);
+      })
+      .catch(() => {
+        playbackPathCache.set(id, null);
+      });
+  }, [id]);
 
   if (loading) {
     return (
@@ -237,8 +250,9 @@ function PlaybackTab({ meetingId }: { meetingId: string | null }) {
   const [loading, setLoading] = useState(true);
   const [showTranscript, setShowTranscript] = useState(false);
   const [currentMs, setCurrentMs] = useState(0);
+  const [durationMs, setDurationMs] = useState(0);
+  const [isPlaying, setIsPlaying] = useState(false);
   const audioRef = useRef<HTMLAudioElement>(null);
-  useTranscript(meetingId);
 
   useEffect(() => {
     if (!meetingId) {
@@ -246,12 +260,25 @@ function PlaybackTab({ meetingId }: { meetingId: string | null }) {
       setLoading(false);
       return;
     }
+
+    const cached = playbackPathCache.get(meetingId);
+    if (cached !== undefined) {
+      setAudioSrc(cached);
+      setLoading(false);
+      return;
+    }
+
     setLoading(true);
     invoke<string | null>('get_meeting_playback_path', { meeting_id: meetingId, meetingId })
       .then((path) => {
-        setAudioSrc(path ? convertFileSrc(path) : null);
+        const src = path ? convertFileSrc(path) : null;
+        playbackPathCache.set(meetingId, src);
+        setAudioSrc(src);
       })
-      .catch(() => setAudioSrc(null))
+      .catch(() => {
+        playbackPathCache.set(meetingId, null);
+        setAudioSrc(null);
+      })
       .finally(() => setLoading(false));
   }, [meetingId]);
 
@@ -269,9 +296,43 @@ function PlaybackTab({ meetingId }: { meetingId: string | null }) {
 
   const seek = useCallback((ms: number) => {
     if (!audioRef.current) return;
-    audioRef.current.currentTime = ms / 1000;
+    const target = Math.max(0, ms / 1000);
+    audioRef.current.currentTime = target;
     audioRef.current.play().catch(() => {});
+    setIsPlaying(true);
   }, []);
+
+  const togglePlay = useCallback(() => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    if (audio.paused) {
+      audio.play().catch(() => {});
+      setIsPlaying(true);
+    } else {
+      audio.pause();
+      setIsPlaying(false);
+    }
+  }, []);
+
+  const seekBy = useCallback((deltaMs: number) => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    const next = Math.max(0, Math.min(audio.duration || 0, audio.currentTime + deltaMs / 1000));
+    audio.currentTime = next;
+  }, []);
+
+  const handleSlider = useCallback((value: number) => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    audio.currentTime = Math.max(0, Math.min(audio.duration || 0, value / 1000));
+  }, []);
+
+  const formatClock = (ms: number) => {
+    const s = Math.floor(ms / 1000);
+    const m = Math.floor(s / 60);
+    const sec = s % 60;
+    return `${m.toString().padStart(2, '0')}:${sec.toString().padStart(2, '0')}`;
+  };
 
   return (
     <div className="space-y-4">
@@ -283,9 +344,12 @@ function PlaybackTab({ meetingId }: { meetingId: string | null }) {
           <button
             type="button"
             onClick={() => setShowTranscript((s) => !s)}
-            className="rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-white/[0.06]"
+            className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-white/[0.06]"
             style={{ color: 'var(--lumen-text-secondary)' }}
           >
+            <svg viewBox="0 0 20 20" fill="currentColor" className="h-3.5 w-3.5" aria-hidden="true">
+              <path d="M3.5 4.75A1.75 1.75 0 015.25 3h9.5A1.75 1.75 0 0116.5 4.75v8.5A1.75 1.75 0 0114.75 15h-3.3l-2.92 2.5a.75.75 0 01-1.23-.57V15h-2.05A1.75 1.75 0 013.5 13.25v-8.5z" />
+            </svg>
             {showTranscript ? 'Hide Transcript' : 'Show Transcript'}
           </button>
         </div>
@@ -294,18 +358,98 @@ function PlaybackTab({ meetingId }: { meetingId: string | null }) {
             Preparing recording...
           </p>
         ) : audioSrc ? (
-          <audio
-            ref={audioRef}
-            controls
-            preload="metadata"
-            src={audioSrc}
-            className="w-full"
-            onTimeUpdate={() => {
-              if (audioRef.current) setCurrentMs(Math.floor(audioRef.current.currentTime * 1000));
-            }}
-          >
-            <track kind="captions" label="Transcript captions" srcLang="en" />
-          </audio>
+          <div className="space-y-3">
+            <audio
+              ref={audioRef}
+              preload="metadata"
+              src={audioSrc}
+              onPlay={() => setIsPlaying(true)}
+              onPause={() => setIsPlaying(false)}
+              onLoadedMetadata={() => {
+                if (audioRef.current) setDurationMs(Math.floor(audioRef.current.duration * 1000));
+              }}
+              onTimeUpdate={() => {
+                if (audioRef.current) setCurrentMs(Math.floor(audioRef.current.currentTime * 1000));
+              }}
+            >
+              <track kind="captions" label="Transcript captions" srcLang="en" />
+            </audio>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={togglePlay}
+                className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-white/[0.08]"
+                style={{ color: 'var(--lumen-text-primary)' }}
+              >
+                {isPlaying ? (
+                  <svg
+                    viewBox="0 0 20 20"
+                    fill="currentColor"
+                    className="h-3.5 w-3.5"
+                    aria-hidden="true"
+                  >
+                    <path d="M5.75 4A1.75 1.75 0 004 5.75v8.5C4 15.216 4.784 16 5.75 16h.5A1.75 1.75 0 008 14.25v-8.5A1.75 1.75 0 006.25 4h-.5zm8 0A1.75 1.75 0 0012 5.75v8.5c0 .966.784 1.75 1.75 1.75h.5A1.75 1.75 0 0016 14.25v-8.5A1.75 1.75 0 0014.25 4h-.5z" />
+                  </svg>
+                ) : (
+                  <svg
+                    viewBox="0 0 20 20"
+                    fill="currentColor"
+                    className="h-3.5 w-3.5"
+                    aria-hidden="true"
+                  >
+                    <path d="M6.5 4.25A1.25 1.25 0 004.625 5.33v9.34A1.25 1.25 0 006.5 15.75l8-4.67a1.25 1.25 0 000-2.16l-8-4.67z" />
+                  </svg>
+                )}
+                <span>{isPlaying ? 'Pause' : 'Play'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => seekBy(-10000)}
+                className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-white/[0.08]"
+                style={{ color: 'var(--lumen-text-secondary)' }}
+              >
+                <svg
+                  viewBox="0 0 20 20"
+                  fill="currentColor"
+                  className="h-3.5 w-3.5"
+                  aria-hidden="true"
+                >
+                  <path d="M9.5 5.75a.75.75 0 00-1.28-.53L4.97 8.47a1.75 1.75 0 000 2.47l3.25 3.25a.75.75 0 101.06-1.06L6.56 10.4h8.19a.75.75 0 000-1.5H6.56l2.72-2.72a.75.75 0 00.22-.53z" />
+                </svg>
+                -10s
+              </button>
+              <button
+                type="button"
+                onClick={() => seekBy(10000)}
+                className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-white/[0.08]"
+                style={{ color: 'var(--lumen-text-secondary)' }}
+              >
+                <svg
+                  viewBox="0 0 20 20"
+                  fill="currentColor"
+                  className="h-3.5 w-3.5"
+                  aria-hidden="true"
+                >
+                  <path d="M10.5 5.75a.75.75 0 011.28-.53l3.25 3.25a1.75 1.75 0 010 2.47l-3.25 3.25a.75.75 0 11-1.06-1.06l2.72-2.72H5.25a.75.75 0 010-1.5h8.19l-2.72-2.72a.75.75 0 01-.22-.53z" />
+                </svg>
+                +10s
+              </button>
+              <span
+                className="ml-auto text-xs tabular-nums"
+                style={{ color: 'var(--lumen-text-muted)' }}
+              >
+                {formatClock(currentMs)} / {formatClock(durationMs)}
+              </span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={Math.max(durationMs, 1)}
+              value={Math.min(currentMs, Math.max(durationMs, 1))}
+              onChange={(e) => handleSlider(Number(e.target.value))}
+              className="w-full"
+            />
+          </div>
         ) : (
           <p className="text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
             Recording file is not available for this recording yet.

@@ -106,7 +106,12 @@ export function Pulse() {
     const el = transcriptScrollRef.current;
     if (!el) return;
     const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    setAtBottom(distFromBottom < 64);
+    // Hysteresis prevents jump-button flicker near the bottom boundary.
+    setAtBottom((prev) => {
+      if (distFromBottom <= 12) return true;
+      if (distFromBottom >= 72) return false;
+      return prev;
+    });
   }, []);
 
   const scrollToBottom = useCallback(() => {

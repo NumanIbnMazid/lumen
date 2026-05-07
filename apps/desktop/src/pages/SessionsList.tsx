@@ -159,12 +159,12 @@ function SessionCard({
   );
 
   return (
-    <div className="group glass rounded-2xl transition-all active:scale-[0.995] relative overflow-hidden">
+    <div className="group glass rounded-2xl transition-all active:scale-[0.995] relative overflow-hidden hover:bg-white/[0.04]">
       {!renaming && (
         <button
           type="button"
           onClick={onClick}
-          className="absolute inset-0 hover:bg-white/[0.04] transition-colors"
+          className="absolute inset-0 z-0"
           aria-label={`Open recording ${displayTitle}`}
         />
       )}
