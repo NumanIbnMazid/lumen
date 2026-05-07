@@ -233,9 +233,9 @@ export function useRecording(): UseRecordingReturn {
       startListening();
 
       // Transcription failure is non-fatal — audio still records fine.
-      const settings = await invoke<{ whisperModel: string }>(
-        'get_settings'
-      ).catch(() => ({ whisperModel: '' }));
+      const settings = await invoke<{ whisperModel: string }>('get_settings').catch(() => ({
+        whisperModel: '',
+      }));
       await invoke('start_transcription', {
         meeting_id: meeting_id,
         meetingId: meeting_id,

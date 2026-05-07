@@ -25,7 +25,8 @@ function installDesktopGuards() {
     const blockF12 = key === 'f12';
     const blockCtrlShift =
       !isMac && e.ctrlKey && e.shiftKey && (key === 'i' || key === 'j' || key === 'c');
-    const blockCmdAlt = isMac && e.metaKey && e.altKey && (key === 'i' || key === 'j' || key === 'c');
+    const blockCmdAlt =
+      isMac && e.metaKey && e.altKey && (key === 'i' || key === 'j' || key === 'c');
     if (blockF12 || blockCtrlShift || blockCmdAlt) {
       e.preventDefault();
       e.stopPropagation();

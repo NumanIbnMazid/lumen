@@ -225,7 +225,8 @@ export function SettingsPage() {
                 <option value="speechmatics">Speechmatics (real-time streaming)</option>
               </select>
               <p className="mt-1 text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
-                Active runtime backend: <span style={{ color: 'var(--lumen-text-secondary)' }}>{activeBackendLabel}</span>
+                Active runtime backend:{' '}
+                <span style={{ color: 'var(--lumen-text-secondary)' }}>{activeBackendLabel}</span>
               </p>
             </Field>
 
