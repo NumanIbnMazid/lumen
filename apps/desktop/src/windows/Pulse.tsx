@@ -15,10 +15,18 @@ interface AudioDeviceInfo {
 }
 
 const WAVE_BARS = 40;
-const COMPACT_H = 460;
-const EXPANDED_H = 760;
+/** Tight fit: recording chrome + compact two-button strip (no dead space below). */
+const CONTROLS_ONLY_H = 330;
+const TRANSCRIPT_ONLY_H = 390;
+const BOTH_VISIBLE_H = 600;
 const WINDOW_W = 440;
-const PULSE_SHOW_TRANSCRIPT_KEY = 'lumen:pulse-show-transcript';
+
+function pulseWindowHeight(controls: boolean, transcript: boolean): number {
+  if (controls && transcript) return BOTH_VISIBLE_H;
+  if (controls && !transcript) return CONTROLS_ONLY_H;
+  if (!controls && transcript) return TRANSCRIPT_ONLY_H;
+  return CONTROLS_ONLY_H;
+}
 
 function formatTime(ms: number): string {
   const s = Math.floor(ms / 1000);
@@ -53,13 +61,8 @@ export function Pulse() {
   const { settings, save } = useSettings();
   const [muted, setMuted] = useState(false);
   const [bars, setBars] = useState<number[]>(Array(WAVE_BARS).fill(0));
-  const [showTranscript, setShowTranscript] = useState(() => {
-    try {
-      return localStorage.getItem(PULSE_SHOW_TRANSCRIPT_KEY) === 'true';
-    } catch {
-      return false;
-    }
-  });
+  const [showTranscript, setShowTranscript] = useState(false);
+  const [showControls, setShowControls] = useState(true);
   const [devices, setDevices] = useState<AudioDeviceInfo[]>([]);
   const [atBottom, setAtBottom] = useState(true);
   const hasSeenActiveRef = useRef(false);
@@ -77,6 +80,55 @@ export function Pulse() {
   const { speakerMap } = useSpeakers(meetingId);
   const sentences = useMemo(() => groupIntoSentences(segments), [segments]);
   const order = useMemo(() => speakerOrder(sentences), [sentences]);
+
+  const targetWindowHeight = useMemo(
+    () => pulseWindowHeight(showControls, showTranscript),
+    [showControls, showTranscript]
+  );
+
+  const applyPulseSize = useCallback(async (height: number) => {
+    try {
+      // Prefer Rust: resizes the labeled `pulse` window and bypasses ACL gaps on the webview.
+      await invoke('resize_pulse_window', { width: WINDOW_W, height });
+    } catch (err) {
+      console.warn('[pulse] resize_pulse_window failed', err);
+      try {
+        const win = getCurrentWindow();
+        await win.setMinSize(new LogicalSize(400, 260));
+        await win.setSize(new LogicalSize(WINDOW_W, height));
+      } catch (fallback) {
+        console.warn('[pulse] fallback window.resize failed', fallback);
+      }
+    }
+  }, []);
+
+  // Keep the native window in sync whenever layout mode changes. A follow-up pass
+  // catches races where the first setSize runs before the webview reports the new inner height.
+  useEffect(() => {
+    let cancelled = false;
+    const run = async () => {
+      await applyPulseSize(targetWindowHeight);
+      await new Promise<void>((r) => requestAnimationFrame(() => r()));
+      if (!cancelled) await applyPulseSize(targetWindowHeight);
+    };
+    void run();
+    return () => {
+      cancelled = true;
+    };
+  }, [targetWindowHeight, applyPulseSize]);
+
+  const resizeThen = useCallback(
+    async (next: { showControls: boolean; showTranscript: boolean }, applyState: () => void) => {
+      await applyPulseSize(pulseWindowHeight(next.showControls, next.showTranscript));
+      applyState();
+    },
+    [applyPulseSize]
+  );
+
+  // Never leave the window empty: at least one of controls or transcript stays visible.
+  useEffect(() => {
+    if (!showControls && !showTranscript) setShowControls(true);
+  }, [showControls, showTranscript]);
 
   useEffect(() => {
     invoke<AudioDeviceInfo[]>('list_audio_input_devices')
@@ -185,18 +237,6 @@ export function Pulse() {
     await invoke('mute_audio', { muted: next }).catch(() => {});
   };
 
-  const toggleTranscript = async () => {
-    const next = !showTranscript;
-    setShowTranscript(next);
-    try {
-      localStorage.setItem(PULSE_SHOW_TRANSCRIPT_KEY, String(next));
-    } catch {}
-    if (next) setAtBottom(true);
-    try {
-      await getCurrentWindow().setSize(new LogicalSize(WINDOW_W, next ? EXPANDED_H : COMPACT_H));
-    } catch {}
-  };
-
   const handleDeviceChange = async (val: string) => {
     if (!settings) return;
     await save({ ...settings, micDevice: val || null });
@@ -204,231 +244,277 @@ export function Pulse() {
 
   return (
     <div
-      className="flex h-screen flex-col overflow-hidden select-none"
+      className="flex h-full min-h-0 flex-col overflow-hidden select-none"
       style={{ background: 'var(--lumen-bg-deep)', color: 'var(--lumen-text-primary)' }}
     >
-      {/* ── Header: status dot + label + timer + close ── */}
-      <div className="flex items-center justify-between px-5 py-4">
-        <div className="flex flex-col gap-1">
-          <div className="flex items-center gap-2.5">
-            <StatusDot
-              status={isStopping ? 'stopping' : isIdle ? 'idle' : isPaused ? 'paused' : 'recording'}
-            />
-            <span className="text-sm font-semibold tracking-tight">
-              {isStopping ? 'Stopping…' : isIdle ? 'Idle' : isPaused ? 'Paused' : 'Recording'}
-            </span>
-          </div>
-          <span
-            className="w-fit rounded-md px-2 py-0.5 text-[10px] font-medium uppercase tracking-[0.16em]"
-            style={{
-              background: 'var(--lumen-glass-fill-strong)',
-              border: '1px solid var(--lumen-glass-border)',
-              color: 'var(--lumen-text-tertiary)',
-            }}
-          >
-            {transcriptionBackendLabel}
-          </span>
-        </div>
-        <div className="flex items-center gap-3">
-          <span
-            className="font-mono text-[22px] font-semibold tabular-nums leading-none"
-            style={{
-              color: isStopping || isIdle ? 'var(--lumen-text-muted)' : 'var(--lumen-text-primary)',
-            }}
-          >
-            {mins}:{secs}
-          </span>
-          <button
-            type="button"
-            onClick={() =>
-              void invoke('minimize_pulse_window')
-                .then(() => invoke('focus_main_window'))
-                .catch(() => getCurrentWindow().minimize())
-            }
-            title="Minimize recording window"
-            className="flex h-6 w-6 items-center justify-center rounded-md transition-colors hover:bg-white/[0.08] active:bg-white/[0.04]"
-            style={{ color: 'var(--lumen-text-muted)' }}
-          >
-            <svg viewBox="0 0 16 16" fill="currentColor" className="h-3.5 w-3.5" aria-hidden="true">
-              <path d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06z" />
-            </svg>
-          </button>
-        </div>
-      </div>
+      {showControls && (
+        <>
+          <div className="shrink-0">
+            {/* ── Header: status dot + label + timer + close ── */}
+            <div className="flex items-center justify-between px-5 py-3">
+              <div className="flex flex-col gap-1">
+                <div className="flex items-center gap-2.5">
+                  <StatusDot
+                    status={
+                      isStopping ? 'stopping' : isIdle ? 'idle' : isPaused ? 'paused' : 'recording'
+                    }
+                  />
+                  <span className="text-sm font-semibold tracking-tight">
+                    {isStopping ? 'Stopping…' : isIdle ? 'Idle' : isPaused ? 'Paused' : 'Recording'}
+                  </span>
+                </div>
+                <span
+                  className="w-fit rounded-md px-2 py-0.5 text-[10px] font-medium uppercase tracking-[0.16em]"
+                  style={{
+                    background: 'var(--lumen-glass-fill-strong)',
+                    border: '1px solid var(--lumen-glass-border)',
+                    color: 'var(--lumen-text-tertiary)',
+                  }}
+                >
+                  {transcriptionBackendLabel}
+                </span>
+              </div>
+              <div className="flex items-center gap-3">
+                <span
+                  className="font-mono text-[22px] font-semibold tabular-nums leading-none"
+                  style={{
+                    color:
+                      isStopping || isIdle
+                        ? 'var(--lumen-text-muted)'
+                        : 'var(--lumen-text-primary)',
+                  }}
+                >
+                  {mins}:{secs}
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void invoke('minimize_pulse_window')
+                      .then(() => invoke('focus_main_window'))
+                      .catch(() => getCurrentWindow().minimize())
+                  }
+                  aria-label="Minimize"
+                  className="flex h-6 w-6 items-center justify-center rounded-md transition-colors hover:bg-white/[0.08] active:bg-white/[0.04]"
+                  style={{ color: 'var(--lumen-text-muted)' }}
+                >
+                  <svg
+                    viewBox="0 0 16 16"
+                    fill="currentColor"
+                    className="h-3.5 w-3.5"
+                    aria-hidden="true"
+                  >
+                    <path d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06z" />
+                  </svg>
+                </button>
+              </div>
+            </div>
 
-      {/* ── Waveform ── */}
-      <div className="px-5 pb-3">
-        <div
-          className="flex items-end gap-[2px] h-14 w-full rounded-xl px-2 py-1.5"
-          style={{
-            background: 'var(--lumen-glass-fill)',
-            border: '1px solid var(--lumen-glass-border)',
-          }}
-        >
-          {bars.map((bar, i) => (
-            <div
-              // biome-ignore lint/suspicious/noArrayIndexKey: fixed-length decorative bars
-              key={i}
-              className="flex-1 rounded-sm transition-[height] duration-75"
-              style={{
-                height: `${Math.max(6, bar * 92)}%`,
-                opacity: 0.2 + (i / WAVE_BARS) * 0.8,
-                background: muted
-                  ? 'var(--lumen-text-muted)'
-                  : isPaused
-                    ? 'var(--lumen-text-tertiary)'
-                    : isStopping || isIdle
-                      ? 'var(--lumen-text-muted)'
-                      : 'linear-gradient(to top, #6366f1, #a855f7, #d946ef)',
-              }}
-            />
-          ))}
-        </div>
-      </div>
+            {/* ── Waveform ── */}
+            <div className="px-5 pb-3">
+              <div
+                className="flex items-end gap-[2px] h-14 w-full rounded-xl px-2 py-1.5"
+                style={{
+                  background: 'var(--lumen-glass-fill)',
+                  border: '1px solid var(--lumen-glass-border)',
+                }}
+              >
+                {bars.map((bar, i) => (
+                  <div
+                    // biome-ignore lint/suspicious/noArrayIndexKey: fixed-length decorative bars
+                    key={i}
+                    className="flex-1 rounded-sm transition-[height] duration-75"
+                    style={{
+                      height: `${Math.max(6, bar * 92)}%`,
+                      opacity: 0.2 + (i / WAVE_BARS) * 0.8,
+                      background: muted
+                        ? 'var(--lumen-text-muted)'
+                        : isPaused
+                          ? 'var(--lumen-text-tertiary)'
+                          : isStopping || isIdle
+                            ? 'var(--lumen-text-muted)'
+                            : 'linear-gradient(to top, #6366f1, #a855f7, #d946ef)',
+                    }}
+                  />
+                ))}
+              </div>
+            </div>
 
-      {/* ── Input device ── */}
-      <div className="px-5 pb-3">
-        <div className="flex items-center gap-2">
-          <MicSmallIcon />
-          <div className="relative flex-1">
-            <select
-              value={settings?.micDevice ?? ''}
-              onChange={(e) => void handleDeviceChange(e.target.value)}
-              disabled={isStopping || settings === null}
-              className="glass-input w-full appearance-none rounded-lg px-3 py-2 pr-7 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-40"
-              style={{ color: 'var(--lumen-text-secondary)' }}
-            >
-              <option value="">System Default</option>
-              {devices.map((d) => (
-                <option key={d.id} value={d.name}>
-                  {d.name}
-                </option>
-              ))}
-            </select>
-            <div
-              className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2"
-              style={{ color: 'var(--lumen-text-muted)' }}
-            >
-              <svg className="h-3 w-3" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
-                <path
-                  fillRule="evenodd"
-                  d="M5.22 8.22a.75.75 0 0 1 1.06 0L10 11.94l3.72-3.72a.75.75 0 1 1 1.06 1.06l-4.25 4.25a.75.75 0 0 1-1.06 0L5.22 9.28a.75.75 0 0 1 0-1.06Z"
-                  clipRule="evenodd"
-                />
-              </svg>
+            {/* ── Input device ── */}
+            <div className="px-5 pb-3">
+              <div className="flex items-center gap-2">
+                <MicSmallIcon />
+                <div className="relative flex-1">
+                  <select
+                    value={settings?.micDevice ?? ''}
+                    onChange={(e) => void handleDeviceChange(e.target.value)}
+                    disabled={isStopping || settings === null}
+                    className="glass-input w-full appearance-none rounded-lg px-3 py-2 pr-7 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-40"
+                    style={{ color: 'var(--lumen-text-secondary)' }}
+                  >
+                    <option value="">System Default</option>
+                    {devices.map((d) => (
+                      <option key={d.id} value={d.name}>
+                        {d.name}
+                      </option>
+                    ))}
+                  </select>
+                  <div
+                    className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2"
+                    style={{ color: 'var(--lumen-text-muted)' }}
+                  >
+                    <svg
+                      className="h-3 w-3"
+                      viewBox="0 0 20 20"
+                      fill="currentColor"
+                      aria-hidden="true"
+                    >
+                      <path
+                        fillRule="evenodd"
+                        d="M5.22 8.22a.75.75 0 0 1 1.06 0L10 11.94l3.72-3.72a.75.75 0 1 1 1.06 1.06l-4.25 4.25a.75.75 0 0 1-1.06 0L5.22 9.28a.75.75 0 0 1 0-1.06Z"
+                        clipRule="evenodd"
+                      />
+                    </svg>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {error && (
+              <div className="px-5 pb-3">
+                <div
+                  className="flex items-start gap-2 rounded-lg px-3 py-2 text-xs"
+                  style={{
+                    background: 'rgb(244 63 94 / 0.1)',
+                    border: '1px solid rgb(244 63 94 / 0.25)',
+                    color: 'rgb(251 113 133)',
+                  }}
+                >
+                  <span className="flex-1 leading-relaxed">{error}</span>
+                  <button
+                    type="button"
+                    onClick={dismissError}
+                    className="shrink-0 opacity-70 hover:opacity-100 transition-opacity"
+                    aria-label="Dismiss transcription error"
+                  >
+                    ✕
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* ── Divider ── */}
+            <div className="mx-5 mb-3 h-px" style={{ background: 'var(--lumen-glass-border)' }} />
+
+            {/* ── Controls ── */}
+            <div className="flex items-center gap-2 px-5 pb-2">
+              <CtrlButton
+                onClick={() => void toggleMute()}
+                ariaLabel={muted ? 'Unmute' : 'Mute'}
+                active={muted}
+                disabled={isStopping}
+              >
+                {muted ? <MutedIcon /> : <MicIcon />}
+                <span>{muted ? 'Unmute' : 'Mute'}</span>
+              </CtrlButton>
+
+              <CtrlButton
+                onClick={() => void (isPaused ? resume() : pause())}
+                ariaLabel={isPaused ? 'Resume' : 'Pause'}
+                disabled={isStopping || isIdle}
+              >
+                {isPaused ? <PlayIcon /> : <PauseIcon />}
+                <span>{isPaused ? 'Resume' : 'Pause'}</span>
+              </CtrlButton>
+
+              <div className="flex-1" />
+
+              <CtrlButton
+                onClick={() => void (isIdle ? getCurrentWindow().close() : stop())}
+                ariaLabel={isIdle ? 'Close window' : 'Stop recording'}
+                danger={!isIdle}
+                disabled={isStopping}
+              >
+                {isIdle ? <CloseIcon /> : <StopIcon />}
+                <span>{isIdle ? 'Close' : 'Stop'}</span>
+              </CtrlButton>
             </div>
           </div>
-        </div>
-      </div>
 
-      {error && (
-        <div className="px-5 pb-3">
+          {/* Toggle strip: ↑ hide controls (when transcript is open) · Transcript ↓/↑ */}
           <div
-            className="flex items-start gap-2 rounded-lg px-3 py-2 text-xs"
+            className="flex shrink-0 divide-x border-t"
             style={{
-              background: 'rgb(244 63 94 / 0.1)',
-              border: '1px solid rgb(244 63 94 / 0.25)',
-              color: 'rgb(251 113 133)',
+              borderColor: 'var(--lumen-glass-border)',
+              background: 'var(--lumen-glass-fill)',
             }}
           >
-            <span className="flex-1 leading-relaxed">{error}</span>
             <button
               type="button"
-              onClick={dismissError}
-              className="shrink-0 opacity-70 hover:opacity-100 transition-opacity"
-              aria-label="Dismiss transcription error"
+              disabled={!showTranscript}
+              onClick={() => {
+                if (!showTranscript) return;
+                void resizeThen({ showControls: false, showTranscript: true }, () =>
+                  setShowControls(false)
+                );
+              }}
+              className="flex flex-1 items-center justify-center gap-1 py-1.5 text-[11px] font-medium transition-colors hover:bg-white/[0.06] disabled:cursor-not-allowed disabled:opacity-35"
+              style={{ color: 'var(--lumen-text-secondary)' }}
             >
-              ✕
+              <ChevronUpIcon className="h-3.5 w-3.5 shrink-0 opacity-90" />
+              <span>Controls</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (showTranscript) {
+                  void resizeThen({ showControls: true, showTranscript: false }, () =>
+                    setShowTranscript(false)
+                  );
+                } else {
+                  void resizeThen({ showControls: true, showTranscript: true }, () => {
+                    setShowTranscript(true);
+                    setAtBottom(true);
+                  });
+                }
+              }}
+              className="flex flex-1 items-center justify-center gap-1 py-1.5 text-[11px] font-medium transition-colors hover:bg-white/[0.06]"
+              style={{ color: 'var(--lumen-text-secondary)' }}
+            >
+              <span>Transcript</span>
+              {showTranscript ? (
+                <ChevronUpIcon className="h-3.5 w-3.5 shrink-0 opacity-90" />
+              ) : (
+                <ChevronDownIcon className="h-3.5 w-3.5 shrink-0 opacity-90" />
+              )}
             </button>
           </div>
-        </div>
+        </>
       )}
-
-      {/* ── Divider ── */}
-      <div className="mx-5 mb-3 h-px" style={{ background: 'var(--lumen-glass-border)' }} />
-
-      {/* ── Controls ── */}
-      <div className="flex items-center gap-2 px-5 pb-3">
-        <CtrlButton
-          onClick={() => void toggleMute()}
-          title={muted ? 'Unmute' : 'Mute'}
-          active={muted}
-          disabled={isStopping}
-        >
-          {muted ? <MutedIcon /> : <MicIcon />}
-          <span>{muted ? 'Unmute' : 'Mute'}</span>
-        </CtrlButton>
-
-        <CtrlButton
-          onClick={() => void (isPaused ? resume() : pause())}
-          title={isPaused ? 'Resume' : 'Pause'}
-          disabled={isStopping || isIdle}
-        >
-          {isPaused ? <PlayIcon /> : <PauseIcon />}
-          <span>{isPaused ? 'Resume' : 'Pause'}</span>
-        </CtrlButton>
-
-        <div className="flex-1" />
-
-        <CtrlButton
-          onClick={() => void (isIdle ? getCurrentWindow().close() : stop())}
-          title={isIdle ? 'Close window' : 'Stop recording'}
-          danger={!isIdle}
-          disabled={isStopping}
-        >
-          {isIdle ? <CloseIcon /> : <StopIcon />}
-          <span>{isIdle ? 'Close' : 'Stop'}</span>
-        </CtrlButton>
-      </div>
-
-      {/* ── Divider ── */}
-      <div className="mx-5 mb-3 h-px" style={{ background: 'var(--lumen-glass-border)' }} />
-
-      {/* ── Transcript toggle ── */}
-      <div className="px-5 pb-4">
-        <button
-          type="button"
-          onClick={() => void toggleTranscript()}
-          className="flex w-full items-center gap-2.5 rounded-xl px-4 py-2.5 text-xs font-medium transition-colors hover:bg-white/[0.06] active:bg-white/[0.04]"
-          style={{
-            border: '1px solid var(--lumen-glass-border)',
-            color: 'var(--lumen-text-secondary)',
-          }}
-        >
-          <EchoIcon />
-          <span>{showTranscript ? 'Hide Transcript' : 'Show Live Transcript'}</span>
-          {sentences.length > 0 && (
-            <span
-              className="ml-auto rounded-md px-1.5 py-0.5 text-[10px] tabular-nums"
-              style={{
-                background: 'var(--lumen-glass-fill-strong)',
-                color: 'var(--lumen-text-muted)',
-              }}
-            >
-              {sentences.length}
-            </span>
-          )}
-          <svg
-            className={`h-3.5 w-3.5 shrink-0 transition-transform ${showTranscript ? 'rotate-180' : ''} ${sentences.length > 0 ? '' : 'ml-auto'}`}
-            viewBox="0 0 20 20"
-            fill="currentColor"
-            aria-hidden="true"
-          >
-            <path
-              fillRule="evenodd"
-              d="M5.22 8.22a.75.75 0 0 1 1.06 0L10 11.94l3.72-3.72a.75.75 0 1 1 1.06 1.06l-4.25 4.25a.75.75 0 0 1-1.06 0L5.22 9.28a.75.75 0 0 1 0-1.06Z"
-              clipRule="evenodd"
-            />
-          </svg>
-        </button>
-      </div>
 
       {/* ── Live transcript panel ── */}
       {showTranscript && (
-        <div
-          className="flex flex-1 flex-col overflow-hidden border-t"
-          style={{ borderColor: 'var(--lumen-glass-border)' }}
-        >
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          {/* Top of lower layout — bring back controls when transcript-only. */}
+          {!showControls && (
+            <button
+              type="button"
+              onClick={() => {
+                void resizeThen({ showControls: true, showTranscript: true }, () =>
+                  setShowControls(true)
+                );
+              }}
+              className="flex w-full shrink-0 items-center justify-center gap-1.5 border-b py-1.5 text-[11px] font-medium transition-colors hover:bg-white/[0.06]"
+              style={{
+                borderColor: 'var(--lumen-glass-border)',
+                color: 'var(--lumen-text-secondary)',
+                background: 'var(--lumen-bg-deep)',
+              }}
+            >
+              <ChevronDownIcon className="h-3.5 w-3.5 shrink-0 opacity-90" />
+              <span>Controls</span>
+            </button>
+          )}
+
           {/* panel header */}
           <div
             className="flex shrink-0 items-center gap-2 px-5 py-2.5 border-b"
@@ -444,13 +530,36 @@ export function Pulse() {
             >
               Transcript
             </span>
+            <span className="flex-1" />
             {sentences.length > 0 && (
               <span
-                className="ml-auto text-[10px] tabular-nums"
+                className="text-[10px] tabular-nums"
                 style={{ color: 'var(--lumen-text-muted)' }}
               >
                 {sentences.length} {sentences.length === 1 ? 'sentence' : 'sentences'}
               </span>
+            )}
+            {!showControls && (
+              <button
+                type="button"
+                onClick={() =>
+                  void invoke('minimize_pulse_window')
+                    .then(() => invoke('focus_main_window'))
+                    .catch(() => getCurrentWindow().minimize())
+                }
+                aria-label="Minimize"
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition-colors hover:bg-white/[0.08] active:bg-white/[0.04]"
+                style={{ color: 'var(--lumen-text-muted)' }}
+              >
+                <svg
+                  viewBox="0 0 16 16"
+                  fill="currentColor"
+                  className="h-3.5 w-3.5"
+                  aria-hidden="true"
+                >
+                  <path d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06z" />
+                </svg>
+              </button>
             )}
           </div>
 
@@ -562,14 +671,14 @@ function StatusDot({ status }: { status: 'recording' | 'paused' | 'stopping' | '
 
 function CtrlButton({
   onClick,
-  title,
+  ariaLabel,
   active,
   danger,
   disabled,
   children,
 }: {
   onClick: () => void;
-  title: string;
+  ariaLabel: string;
   active?: boolean;
   danger?: boolean;
   disabled?: boolean;
@@ -579,7 +688,7 @@ function CtrlButton({
     <button
       type="button"
       onClick={onClick}
-      title={title}
+      aria-label={ariaLabel}
       disabled={disabled}
       className={[
         'flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium transition-all',
@@ -601,6 +710,32 @@ function CtrlButton({
 }
 
 // ── Icons ─────────────────────────────────────────────────────────────────────
+
+/** Points down: reveal / expand the **lower** section, or hide the lower section. */
+function ChevronDownIcon({ className }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+      <path
+        fillRule="evenodd"
+        d="M10 3a.75.75 0 0 1 .75.75v10.638l3.96-4.158a.75.75 0 1 1 1.08 1.04l-5.25 5.5a.75.75 0 0 1-1.08 0l-5.25-5.5a.75.75 0 1 1 1.08-1.04l3.96 4.158V3.75A.75.75 0 0 1 10 3Z"
+        clipRule="evenodd"
+      />
+    </svg>
+  );
+}
+
+/** Points up: reveal / expand the **upper** section, or hide the upper section. */
+function ChevronUpIcon({ className }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+      <path
+        fillRule="evenodd"
+        d="M10 17a.75.75 0 0 1-.75-.75V5.612l-3.96 4.158a.75.75 0 1 1-1.08-1.04l5.25-5.5a.75.75 0 0 1 1.08 0l5.25 5.5a.75.75 0 1 1-1.08 1.04l-3.96-4.158V16.25A.75.75 0 0 1 10 17Z"
+        clipRule="evenodd"
+      />
+    </svg>
+  );
+}
 
 function MicSmallIcon() {
   return (
@@ -693,23 +828,6 @@ function CloseIcon() {
       aria-hidden="true"
     >
       <path d="M6.28 5.22a.75.75 0 0 0-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 1 0 1.06 1.06L10 11.06l3.72 3.72a.75.75 0 1 0 1.06-1.06L11.06 10l3.72-3.72a.75.75 0 0 0-1.06-1.06L10 8.94 6.28 5.22z" />
-    </svg>
-  );
-}
-
-function EchoIcon() {
-  return (
-    <svg
-      viewBox="0 0 20 20"
-      fill="currentColor"
-      className="h-3.5 w-3.5 shrink-0"
-      aria-hidden="true"
-    >
-      <path
-        fillRule="evenodd"
-        d="M2 5a2 2 0 012-2h12a2 2 0 012 2v8a2 2 0 01-2 2H4a2 2 0 01-2-2V5zm3.293 1.293a1 1 0 011.414 0l3 3a1 1 0 010 1.414l-3 3a1 1 0 01-1.414-1.414L7.586 10 5.293 7.707a1 1 0 010-1.414zM11 12a1 1 0 100 2h3a1 1 0 100-2h-3z"
-        clipRule="evenodd"
-      />
     </svg>
   );
 }

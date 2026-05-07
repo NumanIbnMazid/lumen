@@ -155,6 +155,19 @@ pub fn is_recording_muted(handle: State<'_, Arc<RecordingHandle>>) -> bool {
     handle.is_muted()
 }
 
+/// Sets Pulse’s **inner** size from the frontend so hide/show layout toggles resize the window.
+/// (Frontend `getCurrentWindow().set_size` is ACL-scoped per window; `pulse` must appear in
+/// `capabilities` *and* this command works even if that list drifts.)
+#[tauri::command]
+pub fn resize_pulse_window(app: tauri::AppHandle, width: f64, height: f64) -> Result<(), String> {
+    let Some(w) = app.get_webview_window("pulse") else {
+        return Err("pulse window not found".to_string());
+    };
+    let _ = w.set_min_size(Some(tauri::LogicalSize::new(400.0, 260.0)));
+    w.set_size(tauri::LogicalSize::new(width, height))
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub fn open_pulse_window(app: tauri::AppHandle, meeting_id: String) -> Result<(), String> {
     // Fast path: if Pulse already exists (often minimized/hidden), bring it
@@ -168,8 +181,9 @@ pub fn open_pulse_window(app: tauri::AppHandle, meeting_id: String) -> Result<()
     let url = format!("/?pulse=true&meetingId={}", meeting_id);
     tauri::WebviewWindowBuilder::new(&app, "pulse", tauri::WebviewUrl::App(url.into()))
         .title("Lumen Recording")
-        .inner_size(440.0, 460.0)
-        .min_inner_size(400.0, 420.0)
+        // Match `CONTROLS_ONLY_H` in `Pulse.tsx` so the default view is not clipped.
+        .inner_size(440.0, 330.0)
+        .min_inner_size(400.0, 280.0)
         .devtools(false)
         .resizable(true)
         .skip_taskbar(false)
