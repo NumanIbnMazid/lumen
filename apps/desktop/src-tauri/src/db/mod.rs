@@ -331,6 +331,80 @@ impl DbHandle {
         rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
     }
 
+    pub fn search_meetings(
+        &self,
+        query: Option<&str>,
+        from_ms: Option<i64>,
+        to_ms: Option<i64>,
+    ) -> Result<Vec<MeetingRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let q_like = query
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(|q| format!("%{}%", q.to_lowercase()));
+
+        let mut stmt = conn.prepare(
+            "SELECT m.id, m.title, m.status, m.created_at,
+                    m.started_at, m.ended_at, m.duration_ms,
+                    COUNT(ts.id) as segment_count
+             FROM meeting m
+             LEFT JOIN transcript_segment ts ON ts.meeting_id = m.id
+             WHERE (?1 IS NULL OR m.created_at >= ?1)
+               AND (?2 IS NULL OR m.created_at <= ?2)
+               AND (
+                 ?3 IS NULL
+                 OR lower(COALESCE(m.title, '')) LIKE ?3
+                 OR EXISTS (
+                   SELECT 1
+                   FROM transcript_segment t2
+                   WHERE t2.meeting_id = m.id
+                     AND lower(t2.text) LIKE ?3
+                 )
+                 OR EXISTS (
+                   SELECT 1
+                   FROM summary s
+                   WHERE s.meeting_id = m.id
+                     AND lower(s.title) LIKE ?3
+                 )
+                 OR EXISTS (
+                   SELECT 1
+                   FROM summary s
+                   JOIN summary_section ss ON ss.summary_id = s.id
+                   WHERE s.meeting_id = m.id
+                     AND lower(ss.title || ' ' || ss.content) LIKE ?3
+                 )
+                 OR EXISTS (
+                   SELECT 1
+                   FROM summary s
+                   JOIN summary_action_item sai ON sai.summary_id = s.id
+                   WHERE s.meeting_id = m.id
+                     AND lower(sai.text) LIKE ?3
+                 )
+                 OR EXISTS (
+                   SELECT 1
+                   FROM speaker sp
+                   WHERE sp.meeting_id = m.id
+                     AND lower(COALESCE(sp.name, '') || ' ' || sp.label) LIKE ?3
+                 )
+               )
+             GROUP BY m.id
+             ORDER BY m.created_at DESC",
+        )?;
+        let rows = stmt.query_map(params![from_ms, to_ms, q_like], |row| {
+            Ok(MeetingRow {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                status: row.get(2)?,
+                created_at: row.get(3)?,
+                started_at: row.get(4)?,
+                ended_at: row.get(5)?,
+                duration_ms: row.get(6)?,
+                segment_count: row.get(7)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+    }
+
     pub fn get_meeting(&self, meeting_id: &str) -> Result<Option<MeetingRow>, DbError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(

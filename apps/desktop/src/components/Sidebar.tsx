@@ -139,8 +139,13 @@ export function Sidebar() {
         )}
       </div>
 
+      {/* Top action — dedicated record section */}
+      <div className="shrink-0 border-t border-white/[0.06] px-3 py-3">
+        <SparkButton collapsed={collapsed} />
+      </div>
+
       {/* Navigation */}
-      <nav className="flex flex-1 flex-col gap-0.5 px-2 py-2 overflow-hidden">
+      <nav className="flex flex-1 flex-col gap-0.5 px-2 py-2 overflow-hidden border-t border-white/[0.06]">
         {NAV_ITEMS.map((item) => (
           <SidebarLink
             key={item.to}
@@ -152,15 +157,6 @@ export function Sidebar() {
           />
         ))}
       </nav>
-
-      {/* Footer — Spark */}
-      <div className="shrink-0 border-t border-white/[0.06] p-3 space-y-2">
-        {/* Intentionally disabled for now:
-            The dedicated "Open Recording Window" CTA duplicated Spark behavior
-            and added inconsistent visibility edge cases. Spark already restores
-            or starts recording, so we keep one clear primary action. */}
-        <SparkButton collapsed={collapsed} />
-      </div>
     </aside>
   );
 }

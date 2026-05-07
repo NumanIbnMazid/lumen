@@ -70,7 +70,7 @@ export function useTranscript(meetingId: string | null): UseTranscriptReturn {
           setSegments((prev) => [...prev, ...additions]);
         })
         .catch(() => {});
-    }, 1000);
+    }, 350);
 
     listen<TranscriptSegment>('transcript-segment', (event) => {
       const payload = normalize(event.payload);

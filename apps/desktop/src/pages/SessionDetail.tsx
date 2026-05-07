@@ -40,14 +40,40 @@ export function SessionDetail() {
   useEffect(() => {
     if (!id) return;
     if (playbackPathCache.has(id)) return;
+    let cancelled = false;
+    let idleHandle: number | null = null;
+    let timerHandle: ReturnType<typeof setTimeout> | null = null;
 
-    invoke<string | null>('get_meeting_playback_path', { meeting_id: id, meetingId: id })
-      .then((path) => {
-        playbackPathCache.set(id, path ? convertFileSrc(path) : null);
-      })
-      .catch(() => {
-        playbackPathCache.set(id, null);
-      });
+    const prefetch = () => {
+      if (cancelled || playbackPathCache.has(id)) return;
+      invoke<string | null>('get_meeting_playback_path', { meeting_id: id, meetingId: id })
+        .then((path) => {
+          if (cancelled) return;
+          playbackPathCache.set(id, path ? convertFileSrc(path) : null);
+        })
+        .catch(() => {
+          if (cancelled) return;
+          playbackPathCache.set(id, null);
+        });
+    };
+
+    // Defer prefetch so opening a session stays instant.
+    // Use idle time when available, with a small timeout fallback.
+    timerHandle = setTimeout(() => {
+      if ('requestIdleCallback' in window) {
+        idleHandle = window.requestIdleCallback(prefetch, { timeout: 1200 });
+      } else {
+        prefetch();
+      }
+    }, 250);
+
+    return () => {
+      cancelled = true;
+      if (timerHandle) clearTimeout(timerHandle);
+      if (idleHandle !== null && 'cancelIdleCallback' in window) {
+        window.cancelIdleCallback(idleHandle);
+      }
+    };
   }, [id]);
 
   if (loading) {
@@ -127,12 +153,16 @@ export function SessionDetail() {
                 <span>{formatDuration(session.durationMs)}</span>
               </>
             )}
-            {session.segmentCount > 0 && (
-              <>
-                <span>·</span>
-                <span>{session.segmentCount} segments</span>
-              </>
-            )}
+            {/* Segment count intentionally hidden per product decision.
+                Keep this block commented for quick restore if needed. */}
+            {/*
+              {session.segmentCount > 0 && (
+                <>
+                  <span>·</span>
+                  <span>{session.segmentCount} segments</span>
+                </>
+              )}
+            */}
           </div>
         </div>
 

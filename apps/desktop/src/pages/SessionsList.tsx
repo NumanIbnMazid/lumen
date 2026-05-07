@@ -1,17 +1,132 @@
 import { invoke } from '@tauri-apps/api/core';
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { SparkButton } from '../components/SparkButton.js';
 import {
   type SessionRow,
+  type SessionsFilter,
   formatDuration,
   formatSessionDate,
   useSessions,
 } from '../hooks/useSessions.js';
 
+function buildPageItems(currentPage: number, totalPages: number): Array<number | 'ellipsis'> {
+  // Keep a stable 7-token model for large page sets:
+  // - start: 1 2 3 4 5 … N
+  // - middle: 1 … c-1 c c+1 … N
+  // - end: 1 … N-4 N-3 N-2 N-1 N
+  if (totalPages <= 7) {
+    return Array.from({ length: totalPages }, (_, i) => i + 1);
+  }
+
+  if (currentPage <= 4) {
+    return [1, 2, 3, 4, 5, 'ellipsis', totalPages];
+  }
+
+  if (currentPage >= totalPages - 3) {
+    return [
+      1,
+      'ellipsis',
+      totalPages - 4,
+      totalPages - 3,
+      totalPages - 2,
+      totalPages - 1,
+      totalPages,
+    ];
+  }
+
+  return [1, 'ellipsis', currentPage - 1, currentPage, currentPage + 1, 'ellipsis', totalPages];
+}
+
 export function SessionsList() {
-  const { sessions, loading, activeMeetingId, reload } = useSessions();
+  const [searchInput, setSearchInput] = useState('');
+  const [query, setQuery] = useState('');
+  const [fromDate, setFromDate] = useState('');
+  const [toDate, setToDate] = useState('');
+  const [pageSize, setPageSize] = useState(() => {
+    const raw = localStorage.getItem('lumen:sessions-page-size');
+    const n = raw ? Number(raw) : 7;
+    return [7, 12, 20, 50].includes(n) ? n : 7;
+  });
+  const filters: SessionsFilter = {
+    query,
+    fromMs: fromDate ? startOfDayMs(fromDate) : null,
+    toMs: toDate ? endOfDayMs(toDate) : null,
+  };
+  const { sessions, loading, activeMeetingId, reload } = useSessions(filters);
   const navigate = useNavigate();
+  const [deleteTarget, setDeleteTarget] = useState<SessionRow | null>(null);
+  const [bulkDeleteIds, setBulkDeleteIds] = useState<string[] | null>(null);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [deleting, setDeleting] = useState(false);
+  const [page, setPage] = useState(1);
+
+  const requestDelete = useCallback((session: SessionRow) => {
+    setBulkDeleteIds(null);
+    setDeleteTarget(session);
+  }, []);
+
+  const toggleSelect = useCallback((id: string) => {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  }, []);
+
+  const openBulkDelete = useCallback(() => {
+    if (selectedIds.length === 0) return;
+    setDeleteTarget(null);
+    setBulkDeleteIds(selectedIds);
+  }, [selectedIds]);
+
+  const closeDeleteModal = useCallback(() => {
+    if (deleting) return;
+    setDeleteTarget(null);
+    setBulkDeleteIds(null);
+  }, [deleting]);
+
+  const confirmDelete = useCallback(async () => {
+    if (deleting) return;
+    setDeleting(true);
+
+    if (bulkDeleteIds?.length) {
+      await Promise.all(
+        bulkDeleteIds.map((id) => invoke('delete_meeting', { id }).catch(() => {}))
+      );
+      setSelectedIds((prev) => prev.filter((id) => !bulkDeleteIds.includes(id)));
+    } else if (deleteTarget) {
+      await invoke('delete_meeting', { id: deleteTarget.id }).catch(() => {});
+      setSelectedIds((prev) => prev.filter((id) => id !== deleteTarget.id));
+    }
+
+    setDeleting(false);
+    setDeleteTarget(null);
+    setBulkDeleteIds(null);
+    reload();
+  }, [bulkDeleteIds, deleteTarget, deleting, reload]);
+
+  const totalPages = Math.max(1, Math.ceil(sessions.length / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const paginatedSessions = sessions.slice((safePage - 1) * pageSize, safePage * pageSize);
+  const allCurrentPageSelected =
+    paginatedSessions.length > 0 && paginatedSessions.every((s) => selectedIds.includes(s.id));
+
+  const pageItems = buildPageItems(safePage, totalPages);
+
+  useEffect(() => {
+    if (page !== safePage) setPage(safePage);
+  }, [page, safePage]);
+
+  useEffect(() => {
+    const t = setTimeout(() => setQuery(searchInput.trim()), 220);
+    return () => clearTimeout(t);
+  }, [searchInput]);
+
+  useEffect(() => {
+    localStorage.setItem('lumen:sessions-page-size', String(pageSize));
+  }, [pageSize]);
+
+  useEffect(() => {
+    const valid = new Set(sessions.map((s) => s.id));
+    setSelectedIds((prev) => prev.filter((id) => valid.has(id)));
+  }, [sessions]);
 
   return (
     <div className="flex h-full flex-col px-8 py-8 overflow-y-auto">
@@ -23,7 +138,7 @@ export function SessionsList() {
               className="text-2xl font-bold tracking-tight"
               style={{ color: 'var(--lumen-text-primary)' }}
             >
-              Recordings
+              Sessions
             </h1>
             <p className="mt-1 text-sm" style={{ color: 'var(--lumen-text-secondary)' }}>
               {sessions.length > 0
@@ -36,30 +151,228 @@ export function SessionsList() {
           </div>
         </div>
 
+        <div className="glass rounded-2xl p-3">
+          <div className="grid gap-2 md:grid-cols-4">
+            <input
+              type="text"
+              value={searchInput}
+              onChange={(e) => {
+                setSearchInput(e.target.value);
+                setPage(1);
+              }}
+              placeholder="Search title, transcript, summary, attendees..."
+              className="glass-input rounded-lg px-3 py-2 text-sm outline-none focus:glass-input-focus md:col-span-2"
+              style={{ color: 'var(--lumen-text-primary)' }}
+            />
+            <input
+              type="date"
+              value={fromDate}
+              onChange={(e) => {
+                setFromDate(e.target.value);
+                setPage(1);
+              }}
+              className="glass-input rounded-lg px-3 py-2 text-sm outline-none focus:glass-input-focus"
+              style={{ color: 'var(--lumen-text-primary)' }}
+              title="From date"
+            />
+            <input
+              type="date"
+              value={toDate}
+              onChange={(e) => {
+                setToDate(e.target.value);
+                setPage(1);
+              }}
+              className="glass-input rounded-lg px-3 py-2 text-sm outline-none focus:glass-input-focus"
+              style={{ color: 'var(--lumen-text-primary)' }}
+              title="To date"
+            />
+          </div>
+          <div className="mt-2 flex items-center justify-between">
+            <p className="text-xs" style={{ color: 'var(--lumen-text-tertiary)' }}>
+              Intelligent search checks titles, transcript text, summaries, and speaker names.
+            </p>
+            <label
+              className="inline-flex items-center gap-2 text-xs"
+              style={{ color: 'var(--lumen-text-tertiary)' }}
+            >
+              Per page
+              <select
+                value={pageSize}
+                onChange={(e) => {
+                  setPageSize(Number(e.target.value));
+                  setPage(1);
+                }}
+                className="glass-input rounded-lg px-2 py-1 text-xs outline-none focus:glass-input-focus"
+                style={{ color: 'var(--lumen-text-primary)' }}
+              >
+                {[7, 12, 20, 50].map((n) => (
+                  <option key={n} value={n}>
+                    {n}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+        </div>
+
         {/* List */}
         {loading ? (
           <SessionsSkeleton />
         ) : sessions.length === 0 ? (
           <EmptyState />
         ) : (
-          <div className="space-y-2">
+          <div className="space-y-4">
+            {selectedIds.length > 0 && (
+              <div className="glass rounded-2xl px-4 py-3 flex items-center justify-between gap-3">
+                <p className="text-sm" style={{ color: 'var(--lumen-text-secondary)' }}>
+                  {selectedIds.length} selected
+                </p>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedIds([])}
+                    className="rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-white/[0.06]"
+                    style={{ color: 'var(--lumen-text-secondary)' }}
+                  >
+                    Clear
+                  </button>
+                  <button
+                    type="button"
+                    onClick={openBulkDelete}
+                    className="rounded-lg bg-rose-500/25 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-500/35"
+                  >
+                    Delete selected
+                  </button>
+                </div>
+              </div>
+            )}
             {/* Live row pinned at top */}
             {activeMeetingId && (
               <LiveRow onClick={() => navigate(`/sessions/${activeMeetingId}`)} />
             )}
-            {sessions.map((s) => (
+            <div className="flex items-center justify-between px-1">
+              <label
+                className="inline-flex items-center gap-2 text-xs"
+                style={{ color: 'var(--lumen-text-tertiary)' }}
+              >
+                <input
+                  type="checkbox"
+                  checked={allCurrentPageSelected}
+                  onChange={(e) => {
+                    if (e.target.checked) {
+                      setSelectedIds((prev) =>
+                        Array.from(new Set([...prev, ...paginatedSessions.map((s) => s.id)]))
+                      );
+                    } else {
+                      const current = new Set(paginatedSessions.map((s) => s.id));
+                      setSelectedIds((prev) => prev.filter((id) => !current.has(id)));
+                    }
+                  }}
+                />
+                Select all on this page
+              </label>
+            </div>
+            {paginatedSessions.map((s) => (
               <SessionCard
                 key={s.id}
                 session={s}
                 isActive={s.id === activeMeetingId}
+                selected={selectedIds.includes(s.id)}
+                onToggleSelect={toggleSelect}
                 onClick={() => navigate(`/sessions/${s.id}`)}
                 onRename={reload}
-                onDelete={reload}
+                onRequestDelete={requestDelete}
               />
             ))}
+            {totalPages > 1 && (
+              <div className="glass rounded-2xl px-4 py-3">
+                <div className="flex items-center justify-between gap-3">
+                  <p className="text-xs" style={{ color: 'var(--lumen-text-tertiary)' }}>
+                    Page {safePage} of {totalPages}
+                  </p>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setPage((p) => Math.max(1, p - 1))}
+                      disabled={safePage === 1}
+                      className="rounded-lg px-2.5 py-1.5 text-xs font-medium hover:bg-white/[0.06] disabled:opacity-40 disabled:cursor-not-allowed"
+                      style={{ color: 'var(--lumen-text-secondary)' }}
+                    >
+                      Prev
+                    </button>
+                    <div className="grid grid-cols-7 items-center gap-1.5">
+                      {(() => {
+                        let ellipsisSeq = 0;
+                        return pageItems.map((item) => {
+                          if (item === 'ellipsis') {
+                            ellipsisSeq += 1;
+                            return (
+                              <span
+                                key={`ellipsis-${safePage}-${ellipsisSeq}`}
+                                className="w-9 text-center text-xs"
+                                style={{ color: 'var(--lumen-text-muted)' }}
+                              >
+                                …
+                              </span>
+                            );
+                          }
+                          return (
+                            <button
+                              key={`page-${item}`}
+                              type="button"
+                              onClick={() => setPage(item)}
+                              className={[
+                                'w-9 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-all',
+                                item === safePage
+                                  ? 'bg-gradient-to-r from-indigo-500/30 to-fuchsia-500/20'
+                                  : 'hover:bg-white/[0.06]',
+                              ].join(' ')}
+                              style={{
+                                color:
+                                  item === safePage
+                                    ? 'var(--lumen-text-primary)'
+                                    : 'var(--lumen-text-secondary)',
+                              }}
+                            >
+                              {item}
+                            </button>
+                          );
+                        });
+                      })()}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                      disabled={safePage === totalPages}
+                      className="rounded-lg px-2.5 py-1.5 text-xs font-medium hover:bg-white/[0.06] disabled:opacity-40 disabled:cursor-not-allowed"
+                      style={{ color: 'var(--lumen-text-secondary)' }}
+                    >
+                      Next
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>
+      {(deleteTarget || bulkDeleteIds) && (
+        <DeleteConfirmModal
+          title={
+            bulkDeleteIds
+              ? `Delete ${bulkDeleteIds.length} recordings?`
+              : `Delete ${deleteTarget?.title ?? `Recording ${deleteTarget?.id.slice(0, 6)}`}?`
+          }
+          body={
+            bulkDeleteIds
+              ? 'This will permanently remove all selected recordings.'
+              : 'This will permanently remove this recording.'
+          }
+          deleting={deleting}
+          onCancel={closeDeleteModal}
+          onConfirm={() => void confirmDelete()}
+        />
+      )}
     </div>
   );
 }
@@ -92,19 +405,22 @@ function LiveRow({ onClick }: { onClick: () => void }) {
 function SessionCard({
   session,
   isActive,
+  selected,
+  onToggleSelect,
   onClick,
   onRename,
-  onDelete,
+  onRequestDelete,
 }: {
   session: SessionRow;
   isActive: boolean;
+  selected: boolean;
+  onToggleSelect: (id: string) => void;
   onClick: () => void;
   onRename: () => void;
-  onDelete: () => void;
+  onRequestDelete: (session: SessionRow) => void;
 }) {
   const [renaming, setRenaming] = useState(false);
   const [renameValue, setRenameValue] = useState('');
-  const [confirming, setConfirming] = useState(false);
 
   const displayTitle = session.title ?? `Recording ${session.id.slice(0, 6)}`;
 
@@ -127,18 +443,12 @@ function SessionCard({
     onRename();
   }, [renameValue, session.id, onRename]);
 
-  const confirmDelete = useCallback(
-    async (e: React.MouseEvent) => {
+  const openDeleteConfirm = useCallback(
+    (e: React.MouseEvent) => {
       e.stopPropagation();
-      if (!confirming) {
-        setConfirming(true);
-        setTimeout(() => setConfirming(false), 3000);
-        return;
-      }
-      await invoke('delete_meeting', { id: session.id }).catch(() => {});
-      onDelete();
+      onRequestDelete(session);
     },
-    [confirming, session.id, onDelete]
+    [onRequestDelete, session]
   );
 
   const statusPill = isActive ? (
@@ -164,12 +474,21 @@ function SessionCard({
         <button
           type="button"
           onClick={onClick}
-          className="absolute inset-0 z-0"
+          className="absolute inset-0 z-10"
           aria-label={`Open recording ${displayTitle}`}
         />
       )}
-      <div className="relative z-10 px-5 py-4 flex items-start justify-between gap-4">
+      <div className="relative z-20 pointer-events-none px-5 py-4 flex items-start justify-between gap-4">
         <div className="flex-1 min-w-0">
+          <label className="pointer-events-auto mb-2 inline-flex items-center gap-2 text-xs">
+            <input
+              type="checkbox"
+              checked={selected}
+              onChange={() => onToggleSelect(session.id)}
+              onClick={(e) => e.stopPropagation()}
+            />
+            <span style={{ color: 'var(--lumen-text-tertiary)' }}>Select</span>
+          </label>
           {renaming ? (
             <input
               // biome-ignore lint/a11y/noAutofocus: user triggered inline rename, focus is expected
@@ -184,7 +503,7 @@ function SessionCard({
                 e.stopPropagation();
               }}
               onClick={(e) => e.stopPropagation()}
-              className="glass-input w-full rounded-lg px-2 py-0.5 text-sm font-medium outline-none focus:glass-input-focus"
+              className="pointer-events-auto glass-input w-full rounded-lg px-2 py-0.5 text-sm font-medium outline-none focus:glass-input-focus"
               style={{ color: 'var(--lumen-text-primary)' }}
             />
           ) : (
@@ -206,22 +525,26 @@ function SessionCard({
                 <span>{formatDuration(session.durationMs)}</span>
               </>
             )}
-            {session.segmentCount > 0 && (
-              <>
-                <span>·</span>
-                <span>{session.segmentCount} segments</span>
-              </>
-            )}
+            {/* Segment count intentionally hidden per product decision.
+                Keep this block commented for quick restore if needed. */}
+            {/*
+              {session.segmentCount > 0 && (
+                <>
+                  <span>·</span>
+                  <span>{session.segmentCount} segments</span>
+                </>
+              )}
+            */}
           </div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="pointer-events-auto flex shrink-0 items-center gap-1.5">
           {statusPill}
           <button
             type="button"
             onClick={startRename}
             title="Rename"
-            className="rounded-lg p-1 opacity-0 transition-opacity group-hover:opacity-100 hover:bg-white/[0.08]"
+            className="rounded-lg p-1 opacity-100 transition-opacity hover:bg-white/[0.08] md:opacity-0 md:group-hover:opacity-100"
             style={{ color: 'var(--lumen-text-tertiary)' }}
           >
             <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5" aria-hidden="true">
@@ -236,13 +559,10 @@ function SessionCard({
           </button>
           <button
             type="button"
-            onClick={confirmDelete}
-            title={confirming ? 'Click again to confirm delete' : 'Delete'}
-            className={[
-              'rounded-lg p-1 opacity-0 transition-all group-hover:opacity-100 hover:bg-white/[0.08]',
-              confirming ? 'opacity-100 text-rose-400' : '',
-            ].join(' ')}
-            style={confirming ? {} : { color: 'var(--lumen-text-tertiary)' }}
+            onClick={openDeleteConfirm}
+            title="Delete"
+            className="rounded-lg p-1 opacity-100 transition-all hover:bg-white/[0.08] md:opacity-0 md:group-hover:opacity-100"
+            style={{ color: 'var(--lumen-text-tertiary)' }}
           >
             <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5" aria-hidden="true">
               <path
@@ -254,6 +574,63 @@ function SessionCard({
         </div>
       </div>
     </div>
+  );
+}
+
+function DeleteConfirmModal({
+  title,
+  body,
+  deleting,
+  onCancel,
+  onConfirm,
+}: {
+  title: string;
+  body: string;
+  deleting: boolean;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  return (
+    <dialog
+      open
+      className="fixed inset-0 z-[999] m-0 flex h-full w-full items-center justify-center bg-black/50 px-4"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onCancel();
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') onCancel();
+      }}
+      onClose={onCancel}
+      aria-label="Delete recording confirmation"
+    >
+      <div className="glass w-full max-w-md rounded-2xl p-5">
+        <h3 className="text-sm font-semibold" style={{ color: 'var(--lumen-text-primary)' }}>
+          {title}
+        </h3>
+        <p className="mt-2 text-sm" style={{ color: 'var(--lumen-text-secondary)' }}>
+          {body}
+        </p>
+        <div className="mt-4 flex items-center justify-end gap-2">
+          <button
+            type="button"
+            onClick={onCancel}
+            disabled={deleting}
+            className="rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-white/[0.08] disabled:opacity-50"
+            style={{ color: 'var(--lumen-text-secondary)' }}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            onClick={onConfirm}
+            disabled={deleting}
+            className="rounded-lg bg-rose-500/25 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-500/35 disabled:opacity-50"
+          >
+            {deleting ? 'Deleting…' : 'Delete'}
+          </button>
+        </div>
+      </div>
+    </dialog>
   );
 }
 
@@ -298,4 +675,12 @@ function EmptyState() {
       </div>
     </div>
   );
+}
+
+function startOfDayMs(isoDate: string): number {
+  return new Date(`${isoDate}T00:00:00`).getTime();
+}
+
+function endOfDayMs(isoDate: string): number {
+  return new Date(`${isoDate}T23:59:59.999`).getTime();
 }

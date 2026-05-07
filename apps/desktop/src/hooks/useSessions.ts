@@ -20,22 +20,37 @@ interface UseSessionsReturn {
   reload: () => Promise<void>;
 }
 
-export function useSessions(): UseSessionsReturn {
+export interface SessionsFilter {
+  query?: string;
+  fromMs?: number | null;
+  toMs?: number | null;
+}
+
+export function useSessions(filter: SessionsFilter = {}): UseSessionsReturn {
   const [sessions, setSessions] = useState<SessionRow[]>([]);
   const [loading, setLoading] = useState(true);
   const { meetingId: activeMeetingId, status } = useRecording();
+  const query = filter.query?.trim() ?? '';
+  const fromMs = filter.fromMs ?? null;
+  const toMs = filter.toMs ?? null;
 
   const reload = useCallback(async () => {
     setLoading(true);
     try {
-      const rows = await invoke<SessionRow[]>('list_meetings');
+      const rows = await invoke<SessionRow[]>('search_meetings', {
+        query: query.length ? query : null,
+        from_ms: fromMs,
+        fromMs,
+        to_ms: toMs,
+        toMs,
+      });
       setSessions(rows);
     } catch {
       // ignore
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [fromMs, query, toMs]);
 
   useEffect(() => {
     void reload();
@@ -47,6 +62,9 @@ export function useSessions(): UseSessionsReturn {
       void reload();
     }
   }, [status, reload]);
+
+  // Segment count is intentionally hidden in UI for now, so we skip
+  // per-segment live updates here to avoid unnecessary state churn.
 
   return { sessions, loading, activeMeetingId, reload };
 }
@@ -74,6 +92,9 @@ export function useSession(id: string | undefined) {
   useEffect(() => {
     void load();
   }, [load]);
+
+  // Segment count is intentionally hidden in UI for now, so we skip
+  // per-segment live updates here to avoid unnecessary state churn.
 
   return { session, loading, reload: load };
 }
