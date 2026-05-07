@@ -1,3 +1,4 @@
+import { useMemo } from 'react';
 import type { ThemeKey } from '../hooks/useTheme.js';
 
 interface ThemeTile {
@@ -42,12 +43,32 @@ const THEMES: ThemeTile[] = [
 interface Props {
   value: ThemeKey;
   onChange: (theme: ThemeKey) => void;
+  onPreviewStart?: (theme: ThemeKey) => void;
+  onPreviewEnd?: () => void;
 }
 
-export function ThemePicker({ value, onChange }: Props) {
+export function ThemePicker({ value, onChange, onPreviewStart, onPreviewEnd }: Props) {
+  const selectedIndex = useMemo(
+    () => Math.max(0, THEMES.findIndex((tile) => tile.key === value)),
+    [value]
+  );
+
   return (
-    <div role="radiogroup" aria-label="Theme" className="flex flex-wrap gap-3">
-      {THEMES.map((tile) => {
+    <div
+      role="radiogroup"
+      aria-label="Theme"
+      className="flex flex-wrap gap-3"
+      onKeyDown={(e) => {
+        if (!['ArrowRight', 'ArrowLeft', 'ArrowDown', 'ArrowUp'].includes(e.key)) return;
+        e.preventDefault();
+        const delta = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : -1;
+        const nextIndex = (selectedIndex + delta + THEMES.length) % THEMES.length;
+        const next = THEMES[nextIndex];
+        if (!next) return;
+        onChange(next.key);
+      }}
+    >
+      {THEMES.map((tile, idx) => {
         const selected = value === tile.key;
         return (
           <button
@@ -57,12 +78,19 @@ export function ThemePicker({ value, onChange }: Props) {
             role="radio"
             aria-checked={selected}
             onClick={() => onChange(tile.key)}
+            onMouseEnter={() => onPreviewStart?.(tile.key)}
+            onMouseLeave={() => onPreviewEnd?.()}
             className={[
               'relative flex flex-col items-center gap-1.5 rounded-xl p-1.5 transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400',
               selected
                 ? 'ring-2 ring-indigo-400 ring-offset-2 ring-offset-transparent'
                 : 'ring-1 ring-white/10 hover:ring-white/20',
             ].join(' ')}
+            tabIndex={selected ? 0 : -1}
+            onFocus={() => onPreviewStart?.(tile.key)}
+            onBlur={() => onPreviewEnd?.()}
+            aria-posinset={idx + 1}
+            aria-setsize={THEMES.length}
           >
             {/* Mini preview */}
             <div className="h-12 w-20 overflow-hidden rounded-lg" style={{ background: tile.bg }}>

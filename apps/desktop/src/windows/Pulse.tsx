@@ -41,6 +41,7 @@ export function Pulse() {
   const [devices, setDevices] = useState<AudioDeviceInfo[]>([]);
   const [atBottom, setAtBottom] = useState(true);
   const hasSeenActiveRef = useRef(false);
+  const autoScrollUntilRef = useRef(0);
   const transcriptScrollRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
 
@@ -98,13 +99,21 @@ export function Pulse() {
   // biome-ignore lint/correctness/useExhaustiveDependencies: scroll on new sentence
   useEffect(() => {
     if (atBottom && showTranscript) {
+      autoScrollUntilRef.current = Date.now() + 420;
       bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+      setTimeout(() => {
+        const el = transcriptScrollRef.current;
+        if (!el) return;
+        const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+        setAtBottom(distFromBottom <= 72);
+      }, 430);
     }
   }, [liveTailKey, atBottom, showTranscript]);
 
   const handleScroll = useCallback(() => {
     const el = transcriptScrollRef.current;
     if (!el) return;
+    if (Date.now() < autoScrollUntilRef.current) return;
     const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     // Hysteresis prevents jump-button flicker near the bottom boundary.
     setAtBottom((prev) => {
@@ -115,8 +124,15 @@ export function Pulse() {
   }, []);
 
   const scrollToBottom = useCallback(() => {
+    autoScrollUntilRef.current = Date.now() + 450;
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
     setAtBottom(true);
+    setTimeout(() => {
+      const el = transcriptScrollRef.current;
+      if (!el) return;
+      const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+      setAtBottom(distFromBottom <= 72);
+    }, 480);
   }, []);
 
   const mins = Math.floor(elapsedMs / 60000)

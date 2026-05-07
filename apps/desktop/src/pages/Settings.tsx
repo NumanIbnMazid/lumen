@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ThemePicker } from '../components/ThemePicker.js';
 import { WhisperModelPicker } from '../components/WhisperModelPicker.js';
 import type { ModelName } from '../hooks/useModels.js';
@@ -17,7 +17,7 @@ export function SettingsPage() {
   const [asrBackend, setAsrBackend] = useState<'metal' | 'cpu' | null>(null);
   const [audioDevices, setAudioDevices] = useState<AudioDeviceInfo[]>([]);
   const [screenRecordingGranted, setScreenRecordingGranted] = useState<boolean | null>(null);
-  const [saved, setSaved] = useState(false);
+  const lastSavedRef = useRef<string>('');
 
   useEffect(() => {
     invoke<AudioDeviceInfo[]>('list_audio_input_devices')
@@ -42,20 +42,28 @@ export function SettingsPage() {
     if (settings && !form) setForm(settings);
   }, [settings, form]);
 
+  useEffect(() => {
+    if (!settings) return;
+    lastSavedRef.current = JSON.stringify(settings);
+  }, [settings]);
+
   const set = useCallback(<K extends keyof Settings>(key: K, value: Settings[K]) => {
     setForm((f) => (f ? { ...f, [key]: value } : f));
   }, []);
 
-  const handleSubmit = useCallback(
-    async (e: React.FormEvent) => {
-      e.preventDefault();
-      if (!form) return;
-      await save(form);
-      setSaved(true);
-      setTimeout(() => setSaved(false), 2000);
-    },
-    [form, save]
-  );
+  useEffect(() => {
+    if (!form || !settings) return;
+    const next = JSON.stringify(form);
+    if (!next || next === lastSavedRef.current) return;
+
+    const timer = setTimeout(() => {
+      void save(form).then(() => {
+        lastSavedRef.current = JSON.stringify(form);
+      });
+    }, 260);
+
+    return () => clearTimeout(timer);
+  }, [form, save, settings]);
 
   if (!form) return null;
 
@@ -74,13 +82,16 @@ export function SettingsPage() {
           </p>
         </div>
 
-        <form onSubmit={handleSubmit} className="space-y-8">
+        <div className="space-y-8">
           {/* ── Appearance ──────────────────────────────────────────────── */}
           <Section title="Appearance">
             <Field label="Theme">
               <ThemePicker
                 value={(form.theme as ThemeKey) || 'system'}
-                onChange={(t) => set('theme', t)}
+                onChange={(t) => {
+                  set('theme', t);
+                  document.documentElement.setAttribute('data-theme', resolveThemeForPreview(t));
+                }}
               />
             </Field>
           </Section>
@@ -335,19 +346,20 @@ export function SettingsPage() {
             </Field>
           </Section>
 
-          <div className="flex justify-end pb-8">
-            <button
-              type="submit"
-              disabled={saving}
-              className="rounded-full bg-gradient-to-r from-indigo-500 to-fuchsia-500 px-8 py-2.5 text-sm font-semibold text-white shadow-lg shadow-indigo-500/30 transition-all hover:shadow-xl active:scale-[0.98] disabled:opacity-50"
-            >
-              {saving ? 'Saving…' : saved ? 'Saved ✓' : 'Save'}
-            </button>
+          <div className="pb-2 text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
+            {saving ? 'Saving changes…' : 'Changes are auto-saved.'}
           </div>
-        </form>
+        </div>
       </div>
     </div>
   );
+}
+
+function resolveThemeForPreview(theme: ThemeKey): 'midnight' | 'eclipse' | 'daybreak' {
+  if (theme === 'system') {
+    return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'midnight' : 'daybreak';
+  }
+  return theme;
 }
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
@@ -374,8 +386,7 @@ function Field({
   children: React.ReactNode;
 }) {
   return (
-    // biome-ignore lint/a11y/noLabelWithoutControl: input is passed via children
-    <label className="flex flex-col gap-1.5">
+    <div className="flex flex-col gap-1.5">
       <span className="flex items-baseline justify-between">
         <span
           className="text-xs font-medium uppercase tracking-wider"
@@ -390,6 +401,6 @@ function Field({
         )}
       </span>
       {children}
-    </label>
+    </div>
   );
 }
