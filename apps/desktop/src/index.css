@@ -187,3 +187,65 @@ button:disabled,
     transition: background-color 200ms ease, color 200ms ease;
   }
 }
+
+/* react-datepicker theme overrides for Lumen */
+.lumen-datepicker-popper {
+  z-index: 1400;
+}
+
+.lumen-datepicker {
+  background: #0f1117 !important;
+  color: var(--lumen-text-primary) !important;
+  border: 1px solid #2a3140 !important;
+  border-radius: 0.75rem !important;
+  overflow: hidden;
+  font-family: inherit !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  box-shadow: 0 18px 40px rgb(0 0 0 / 0.45), 0 0 0 1px rgb(255 255 255 / 0.03) inset !important;
+}
+
+.lumen-datepicker .react-datepicker__header {
+  background: #131824 !important;
+  border-bottom: 1px solid #2a3140 !important;
+}
+
+.lumen-datepicker .react-datepicker__current-month,
+.lumen-datepicker .react-datepicker-time__header,
+.lumen-datepicker .react-datepicker-year-header,
+.lumen-datepicker .react-datepicker__day-name {
+  color: var(--lumen-text-secondary) !important;
+}
+
+.lumen-datepicker .react-datepicker__day {
+  color: var(--lumen-text-primary) !important;
+  border-radius: 0.45rem;
+}
+
+.lumen-datepicker .react-datepicker__day:hover {
+  background: var(--lumen-glass-fill-strong) !important;
+}
+
+.lumen-datepicker .react-datepicker__day--selected,
+.lumen-datepicker .react-datepicker__day--keyboard-selected {
+  background: rgb(99 102 241 / 0.35) !important;
+  color: #fff !important;
+}
+
+.lumen-datepicker .react-datepicker__day--outside-month {
+  color: var(--lumen-text-muted) !important;
+  opacity: 0.45;
+}
+
+.lumen-datepicker .react-datepicker__month-select,
+.lumen-datepicker .react-datepicker__year-select {
+  background: #0f1117 !important;
+  color: var(--lumen-text-primary) !important;
+  border: 1px solid #2a3140 !important;
+  border-radius: 0.35rem;
+  padding: 0.1rem 0.3rem;
+}
+
+.react-datepicker__input-container input {
+  color: var(--lumen-text-primary);
+}

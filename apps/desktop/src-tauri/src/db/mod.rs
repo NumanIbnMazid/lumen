@@ -96,6 +96,13 @@ CREATE TABLE IF NOT EXISTS summary_timestamp (
     summary_id TEXT NOT NULL REFERENCES summary(id),
     label      TEXT NOT NULL,
     time_s     REAL NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS meeting_search
+USING fts5(
+    meeting_id UNINDEXED,
+    content,
+    tokenize = 'unicode61 remove_diacritics 2'
 );";
 
 /// Incremental migrations — index = (user_version - 1).
@@ -338,70 +345,70 @@ impl DbHandle {
         to_ms: Option<i64>,
     ) -> Result<Vec<MeetingRow>, DbError> {
         let conn = self.conn.lock().unwrap();
-        let q_like = query
+        rebuild_meeting_search_index(&conn)?;
+        let q_norm = query
             .map(str::trim)
             .filter(|q| !q.is_empty())
-            .map(|q| format!("%{}%", q.to_lowercase()));
+            .map(|q| q.to_lowercase());
+        let q_like = q_norm.as_ref().map(|q| format!("%{q}%"));
+        let fts_phrase = q_norm.as_ref().map(|q| format!("\"{}\"", fts_escape(q)));
+        let fts_broad = q_norm.as_ref().map(|q| build_broad_fts_query(q));
 
         let mut stmt = conn.prepare(
-            "SELECT m.id, m.title, m.status, m.created_at,
-                    m.started_at, m.ended_at, m.duration_ms,
-                    COUNT(ts.id) as segment_count
-             FROM meeting m
-             LEFT JOIN transcript_segment ts ON ts.meeting_id = m.id
-             WHERE (?1 IS NULL OR m.created_at >= ?1)
-               AND (?2 IS NULL OR m.created_at <= ?2)
-               AND (
-                 ?3 IS NULL
-                 OR lower(COALESCE(m.title, '')) LIKE ?3
-                 OR EXISTS (
-                   SELECT 1
-                   FROM transcript_segment t2
-                   WHERE t2.meeting_id = m.id
-                     AND lower(t2.text) LIKE ?3
-                 )
-                 OR EXISTS (
-                   SELECT 1
-                   FROM summary s
-                   WHERE s.meeting_id = m.id
-                     AND lower(s.title) LIKE ?3
-                 )
-                 OR EXISTS (
-                   SELECT 1
-                   FROM summary s
-                   JOIN summary_section ss ON ss.summary_id = s.id
-                   WHERE s.meeting_id = m.id
-                     AND lower(ss.title || ' ' || ss.content) LIKE ?3
-                 )
-                 OR EXISTS (
-                   SELECT 1
-                   FROM summary s
-                   JOIN summary_action_item sai ON sai.summary_id = s.id
-                   WHERE s.meeting_id = m.id
-                     AND lower(sai.text) LIKE ?3
-                 )
-                 OR EXISTS (
-                   SELECT 1
-                   FROM speaker sp
-                   WHERE sp.meeting_id = m.id
-                     AND lower(COALESCE(sp.name, '') || ' ' || sp.label) LIKE ?3
-                 )
-               )
-             GROUP BY m.id
-             ORDER BY m.created_at DESC",
+            "WITH filtered AS (
+                SELECT m.id, m.title, m.status, m.created_at,
+                       m.started_at, m.ended_at, m.duration_ms,
+                       COUNT(ts.id) as segment_count
+                FROM meeting m
+                LEFT JOIN transcript_segment ts ON ts.meeting_id = m.id
+                WHERE (?1 IS NULL OR m.created_at >= ?1)
+                  AND (?2 IS NULL OR m.created_at <= ?2)
+                GROUP BY m.id
+             ),
+             scored AS (
+                SELECT m.id AS meeting_id, 120 AS score
+                FROM meeting m
+                WHERE ?3 IS NOT NULL AND lower(COALESCE(m.title, '')) = ?3
+                UNION ALL
+                SELECT m.id AS meeting_id, 95 AS score
+                FROM meeting m
+                WHERE ?4 IS NOT NULL AND lower(COALESCE(m.title, '')) LIKE ?4
+                UNION ALL
+                SELECT meeting_search.meeting_id, 80 AS score
+                FROM meeting_search
+                WHERE ?5 IS NOT NULL AND meeting_search MATCH ?5
+                UNION ALL
+                SELECT meeting_search.meeting_id, 60 AS score
+                FROM meeting_search
+                WHERE ?6 IS NOT NULL AND meeting_search MATCH ?6
+             ),
+             ranked AS (
+                SELECT meeting_id, MAX(score) AS best_score
+                FROM scored
+                GROUP BY meeting_id
+             )
+             SELECT f.id, f.title, f.status, f.created_at,
+                    f.started_at, f.ended_at, f.duration_ms, f.segment_count
+             FROM filtered f
+             LEFT JOIN ranked r ON r.meeting_id = f.id
+             WHERE (?3 IS NULL OR r.best_score IS NOT NULL)
+             ORDER BY COALESCE(r.best_score, 0) DESC, f.created_at DESC",
         )?;
-        let rows = stmt.query_map(params![from_ms, to_ms, q_like], |row| {
-            Ok(MeetingRow {
-                id: row.get(0)?,
-                title: row.get(1)?,
-                status: row.get(2)?,
-                created_at: row.get(3)?,
-                started_at: row.get(4)?,
-                ended_at: row.get(5)?,
-                duration_ms: row.get(6)?,
-                segment_count: row.get(7)?,
-            })
-        })?;
+        let rows = stmt.query_map(
+            params![from_ms, to_ms, q_norm, q_like, fts_phrase, fts_broad],
+            |row| {
+                Ok(MeetingRow {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    status: row.get(2)?,
+                    created_at: row.get(3)?,
+                    started_at: row.get(4)?,
+                    ended_at: row.get(5)?,
+                    duration_ms: row.get(6)?,
+                    segment_count: row.get(7)?,
+                })
+            },
+        )?;
         rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
     }
 
@@ -858,6 +865,66 @@ pub fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
+}
+
+fn rebuild_meeting_search_index(conn: &Connection) -> Result<(), DbError> {
+    conn.execute("DELETE FROM meeting_search", [])?;
+    conn.execute(
+        "INSERT INTO meeting_search(meeting_id, content)
+         SELECT
+            m.id,
+            lower(trim(
+                COALESCE(m.title, '') || ' ' ||
+                COALESCE((
+                    SELECT group_concat(t.text, ' ')
+                    FROM transcript_segment t
+                    WHERE t.meeting_id = m.id
+                ), '') || ' ' ||
+                COALESCE((
+                    SELECT group_concat(s.title, ' ')
+                    FROM summary s
+                    WHERE s.meeting_id = m.id
+                ), '') || ' ' ||
+                COALESCE((
+                    SELECT group_concat(ss.title || ' ' || ss.content, ' ')
+                    FROM summary s
+                    JOIN summary_section ss ON ss.summary_id = s.id
+                    WHERE s.meeting_id = m.id
+                ), '') || ' ' ||
+                COALESCE((
+                    SELECT group_concat(sai.text, ' ')
+                    FROM summary s
+                    JOIN summary_action_item sai ON sai.summary_id = s.id
+                    WHERE s.meeting_id = m.id
+                ), '') || ' ' ||
+                COALESCE((
+                    SELECT group_concat(COALESCE(sp.name, '') || ' ' || sp.label, ' ')
+                    FROM speaker sp
+                    WHERE sp.meeting_id = m.id
+                ), '')
+            ))
+         FROM meeting m",
+        [],
+    )?;
+    Ok(())
+}
+
+fn fts_escape(s: &str) -> String {
+    s.replace('"', "\"\"")
+}
+
+fn build_broad_fts_query(query: &str) -> String {
+    let tokens: Vec<String> = query
+        .split(|c: char| !c.is_alphanumeric())
+        .map(str::trim)
+        .filter(|t| t.len() >= 2)
+        .map(|t| format!("{}*", fts_escape(t)))
+        .collect();
+    if tokens.is_empty() {
+        format!("\"{}\"", fts_escape(query))
+    } else {
+        tokens.join(" OR ")
+    }
 }
 
 /// Simple UTC date label for auto-title fallback: "Session — May 7, 14:02"
