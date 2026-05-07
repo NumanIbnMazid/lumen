@@ -35,6 +35,7 @@ export function useRecording(): UseRecordingReturn {
 
   const unlistenHeartbeatRef = useRef<UnlistenFn | null>(null);
   const unlistenTranscriptErrorRef = useRef<UnlistenFn | null>(null);
+  const unlistenRecordingStoppedRef = useRef<UnlistenFn | null>(null);
   // Reentrancy guard: stop() involves an audio-thread join + AES file encrypt
   // that can take 1–3s. Without this, repeated clicks while pending would fire
   // additional `stop_recording` invocations that error out with `NotRecording`
@@ -69,11 +70,19 @@ export function useRecording(): UseRecordingReturn {
     });
   }, [stopListening]);
 
+  // Always subscribe to recording-state on mount so the Pulse window
+  // (which opens mid-recording) receives heartbeat events without needing
+  // to call start(). The main window's start() re-calls startListening(),
+  // which safely replaces the listener via stopListening() first.
   useEffect(() => {
-    const unlisten = listen<string>('transcription-error', ({ payload }) => {
+    startListening();
+    return stopListening;
+  }, [startListening, stopListening]);
+
+  useEffect(() => {
+    listen<string>('transcription-error', ({ payload }) => {
       setState((s) => ({ ...s, error: `Transcription error: ${payload}` }));
-    });
-    unlisten.then((fn) => {
+    }).then((fn) => {
       unlistenTranscriptErrorRef.current = fn;
     });
     return () => {
@@ -82,7 +91,27 @@ export function useRecording(): UseRecordingReturn {
     };
   }, []);
 
-  useEffect(() => () => stopListening(), [stopListening]);
+  // Cross-window sync: when stop_recording is called from any window (e.g. Pulse),
+  // Rust emits "recording-stopped" so every window updates its own state.
+  useEffect(() => {
+    listen<string>('recording-stopped', () => {
+      setState((s) => {
+        if (s.status === 'stopping' || s.status === 'recording' || s.status === 'paused') {
+          setTimeout(() => {
+            setState((ss) => (ss.status === 'stopped' ? { ...ss, status: 'idle' } : ss));
+          }, 1500);
+          return { ...s, status: 'stopped', audioLevel: 0 };
+        }
+        return s;
+      });
+    }).then((fn) => {
+      unlistenRecordingStoppedRef.current = fn;
+    });
+    return () => {
+      unlistenRecordingStoppedRef.current?.();
+      unlistenRecordingStoppedRef.current = null;
+    };
+  }, []);
 
   const start = useCallback(async () => {
     try {
@@ -118,7 +147,7 @@ export function useRecording(): UseRecordingReturn {
         language,
         model: settings.whisperModel || null,
       });
-      await invoke('open_overlay_window', { meetingId: meeting_id }).catch(() => {});
+      // Pulse window opens automatically; transcript overlay is user-triggered
       await invoke('open_pulse_window', { meetingId: meeting_id }).catch(() => {});
     } catch (e) {
       setState((s) => ({ ...s, error: String(e) }));
@@ -132,10 +161,14 @@ export function useRecording(): UseRecordingReturn {
     setState((s) => ({ ...s, status: 'stopping', audioLevel: 0, error: null }));
     try {
       await invoke('stop_transcription');
+      // stop_recording must come BEFORE closing the Pulse window.
+      // If stop() is called FROM the Pulse window, close_pulse_window destroys
+      // the JS context; anything awaited after it is never executed, meaning
+      // stop_recording would never fire and the recording would keep going.
+      const res = await invoke<{ meeting_id: string; path: string }>('stop_recording');
+      // Rust emits "recording-stopped" here — other windows sync via the listener above.
       await invoke('close_overlay_window').catch(() => {});
       await invoke('close_pulse_window').catch(() => {});
-
-      const res = await invoke<{ meeting_id: string; path: string }>('stop_recording');
       setState((s) => ({
         ...s,
         status: 'stopped',
