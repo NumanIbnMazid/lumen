@@ -48,11 +48,18 @@ export function useRecording(): UseRecordingReturn {
 
   const startListening = useCallback(() => {
     stopListening();
-    listen<{ durationMs: number; audioLevel: number; muted: boolean }>(
+    listen<{ durationMs: number; audioLevel: number; muted: boolean; isPaused: boolean }>(
       'recording-state',
       ({ payload }) => {
         setState((s) => ({
           ...s,
+          // Sync status from heartbeat — handles Pulse window which starts idle
+          status:
+            s.status === 'stopping' || s.status === 'stopped'
+              ? s.status
+              : payload.isPaused
+                ? 'paused'
+                : 'recording',
           elapsedMs: payload.durationMs,
           audioLevel: payload.audioLevel,
         }));
@@ -112,7 +119,7 @@ export function useRecording(): UseRecordingReturn {
         model: settings.whisperModel || null,
       });
       await invoke('open_overlay_window', { meetingId: meeting_id }).catch(() => {});
-      await invoke('open_pulse_window').catch(() => {});
+      await invoke('open_pulse_window', { meetingId: meeting_id }).catch(() => {});
     } catch (e) {
       setState((s) => ({ ...s, error: String(e) }));
     }

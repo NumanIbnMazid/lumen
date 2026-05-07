@@ -29,6 +29,7 @@ struct RecordingStateEvent {
     duration_ms: u64,
     audio_level: f32,
     muted: bool,
+    is_paused: bool,
 }
 
 fn recordings_dir() -> PathBuf {
@@ -73,6 +74,7 @@ pub fn start_recording(
                         duration_ms: rh.duration_ms(),
                         audio_level: rh.audio_level(),
                         muted: rh.is_muted(),
+                        is_paused: rh.is_paused(),
                     },
                 );
                 std::thread::sleep(Duration::from_millis(100));
@@ -140,18 +142,17 @@ pub fn is_recording_muted(handle: State<'_, Arc<RecordingHandle>>) -> bool {
 }
 
 #[tauri::command]
-pub fn open_pulse_window(app: tauri::AppHandle) -> Result<(), String> {
+pub fn open_pulse_window(app: tauri::AppHandle, meeting_id: String) -> Result<(), String> {
     if let Some(w) = app.get_webview_window("pulse") {
         w.show().map_err(|e| e.to_string())?;
         return w.set_focus().map_err(|e| e.to_string());
     }
-    tauri::WebviewWindowBuilder::new(&app, "pulse", tauri::WebviewUrl::App("/?pulse=true".into()))
-        .title("Lumen Pulse")
-        .inner_size(340.0, 130.0)
-        .resizable(false)
-        .decorations(false)
-        .always_on_top(true)
-        .skip_taskbar(true)
+    let url = format!("/?pulse=true&meetingId={}", meeting_id);
+    tauri::WebviewWindowBuilder::new(&app, "pulse", tauri::WebviewUrl::App(url.into()))
+        .title("Lumen Recording")
+        .inner_size(440.0, 360.0)
+        .min_inner_size(380.0, 320.0)
+        .resizable(true)
         .build()
         .map(|_| ())
         .map_err(|e| e.to_string())
