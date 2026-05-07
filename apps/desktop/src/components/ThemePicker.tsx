@@ -49,7 +49,11 @@ interface Props {
 
 export function ThemePicker({ value, onChange, onPreviewStart, onPreviewEnd }: Props) {
   const selectedIndex = useMemo(
-    () => Math.max(0, THEMES.findIndex((tile) => tile.key === value)),
+    () =>
+      Math.max(
+        0,
+        THEMES.findIndex((tile) => tile.key === value)
+      ),
     [value]
   );
 
