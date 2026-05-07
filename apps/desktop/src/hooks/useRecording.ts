@@ -12,6 +12,7 @@ interface RecordingState {
   encryptedPath: string | null;
   error: string | null;
   systemAudioWarning: string | null;
+  transcriptionBackend: string | null;
 }
 
 interface UseRecordingReturn extends RecordingState {
@@ -32,11 +33,13 @@ export function useRecording(): UseRecordingReturn {
     encryptedPath: null,
     error: null,
     systemAudioWarning: null,
+    transcriptionBackend: null,
   });
 
   const unlistenHeartbeatRef = useRef<UnlistenFn | null>(null);
   const unlistenTranscriptErrorRef = useRef<UnlistenFn | null>(null);
   const unlistenRecordingStoppedRef = useRef<UnlistenFn | null>(null);
+  const unlistenBackendChangedRef = useRef<UnlistenFn | null>(null);
   const lastHeartbeatMsRef = useRef(0);
   // Reentrancy guard: stop() involves an audio-thread join + AES file encrypt
   // that can take 1–3s. Without this, repeated clicks while pending would fire
@@ -101,6 +104,43 @@ export function useRecording(): UseRecordingReturn {
     };
   }, []);
 
+  useEffect(() => {
+    invoke<string | null>('get_active_transcription_backend')
+      .then((backend) => {
+        setState((s) => ({ ...s, transcriptionBackend: backend ?? s.transcriptionBackend }));
+      })
+      .catch(() => {});
+
+    listen<string>('transcription-backend-changed', ({ payload }) => {
+      setState((s) => ({ ...s, transcriptionBackend: payload ?? null }));
+    }).then((fn) => {
+      unlistenBackendChangedRef.current = fn;
+    });
+
+    return () => {
+      unlistenBackendChangedRef.current?.();
+      unlistenBackendChangedRef.current = null;
+    };
+  }, []);
+
+  // Cross-window reliability fallback: if a backend-changed event is missed,
+  // poll the runtime backend while recording is active.
+  useEffect(() => {
+    if (state.status !== 'recording' && state.status !== 'paused') return;
+    const timer = setInterval(() => {
+      invoke<string | null>('get_active_transcription_backend')
+        .then((backend) => {
+          setState((s) => {
+            if (s.status !== 'recording' && s.status !== 'paused') return s;
+            const next = backend ?? null;
+            return s.transcriptionBackend === next ? s : { ...s, transcriptionBackend: next };
+          });
+        })
+        .catch(() => {});
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [state.status]);
+
   // Cross-window sync: when stop_recording is called from any window (e.g. Pulse),
   // Rust emits "recording-stopped" so every window updates its own state.
   useEffect(() => {
@@ -110,7 +150,13 @@ export function useRecording(): UseRecordingReturn {
           setTimeout(() => {
             setState((ss) => (ss.status === 'stopped' ? { ...ss, status: 'idle' } : ss));
           }, 1500);
-          return { ...s, status: 'stopped', audioLevel: 0, meetingId: null };
+          return {
+            ...s,
+            status: 'stopped',
+            audioLevel: 0,
+            meetingId: null,
+            transcriptionBackend: null,
+          };
         }
         return s;
       });
@@ -187,17 +233,12 @@ export function useRecording(): UseRecordingReturn {
       startListening();
 
       // Transcription failure is non-fatal — audio still records fine.
-      const settings = await invoke<{ transcriptionLanguage: string; whisperModel: string }>(
+      const settings = await invoke<{ whisperModel: string }>(
         'get_settings'
-      ).catch(() => ({ transcriptionLanguage: 'auto', whisperModel: '' }));
-      const language =
-        !settings.transcriptionLanguage || settings.transcriptionLanguage === 'auto'
-          ? null
-          : settings.transcriptionLanguage;
+      ).catch(() => ({ whisperModel: '' }));
       await invoke('start_transcription', {
         meeting_id: meeting_id,
         meetingId: meeting_id,
-        language,
         model: settings.whisperModel || null,
       }).catch((err: unknown) => {
         setState((s) => ({ ...s, error: `Transcription unavailable: ${err}` }));
@@ -249,6 +290,7 @@ export function useRecording(): UseRecordingReturn {
         audioLevel: 0,
         encryptedPath: res.path,
         meetingId: null,
+        transcriptionBackend: null,
       }));
       // Brief pause so useSessions can reload, then reset to idle
       setTimeout(() => {

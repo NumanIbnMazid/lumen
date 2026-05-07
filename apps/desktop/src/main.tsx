@@ -12,6 +12,29 @@ if (isPulse) {
   document.body.classList.add('pulse-window');
 }
 
+function installDesktopGuards() {
+  // Keep the app feeling native: disable default browser context menu.
+  window.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+  });
+
+  // Prevent common webview devtools shortcuts.
+  window.addEventListener('keydown', (e) => {
+    const key = e.key.toLowerCase();
+    const isMac = navigator.platform.toLowerCase().includes('mac');
+    const blockF12 = key === 'f12';
+    const blockCtrlShift =
+      !isMac && e.ctrlKey && e.shiftKey && (key === 'i' || key === 'j' || key === 'c');
+    const blockCmdAlt = isMac && e.metaKey && e.altKey && (key === 'i' || key === 'j' || key === 'c');
+    if (blockF12 || blockCtrlShift || blockCmdAlt) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  });
+}
+
+installDesktopGuards();
+
 async function bootstrap() {
   let initialTheme: ThemeKey = 'system';
   try {

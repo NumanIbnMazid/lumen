@@ -140,10 +140,8 @@ export function SessionsList() {
             >
               Sessions
             </h1>
-            <p className="mt-1 text-sm" style={{ color: 'var(--lumen-text-secondary)' }}>
-              {sessions.length > 0
-                ? `${sessions.length} recording${sessions.length === 1 ? '' : 's'}`
-                : 'All your recordings'}
+            <p className="mt-1 text-xs" style={{ color: 'var(--lumen-text-tertiary)' }}>
+              Total sessions: <span style={{ color: 'var(--lumen-text-secondary)' }}>{sessions.length}</span>
             </p>
           </div>
           <div className="w-32">

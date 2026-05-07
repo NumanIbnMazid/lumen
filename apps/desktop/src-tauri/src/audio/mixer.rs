@@ -193,11 +193,12 @@ fn drain_one_chunk(state: &MixerState) -> bool {
 
     let mic_gain = update_agc(&state.mic_gain, &mic_chunk);
     let sys_gain = update_agc(&state.sys_gain, &sys_chunk);
+    let deecho_mic_factor = duplicate_mic_suppression(&mic_chunk, &sys_chunk);
 
     // Sum sample-by-sample. Missing samples on either side are zero-padded.
     let mut mixed = vec![0.0f32; TICK_SAMPLES];
     for (i, slot) in mixed.iter_mut().enumerate() {
-        let m = mic_chunk.get(i).copied().unwrap_or(0.0) * mic_gain;
+        let m = mic_chunk.get(i).copied().unwrap_or(0.0) * mic_gain * deecho_mic_factor;
         let s = sys_chunk.get(i).copied().unwrap_or(0.0) * sys_gain;
         *slot = soft_clip(m + s);
     }
@@ -220,6 +221,52 @@ fn drain_one_chunk(state: &MixerState) -> bool {
 
     state.output_ring.push(&i16_mixed);
     true
+}
+
+/// When mic and system chunks carry strongly similar content (common when
+/// speaker output bleeds back into the microphone), suppress part of the mic
+/// contribution for this tick to avoid doubled "echo/reverb" sounding playback.
+///
+/// We keep this intentionally lightweight: normalized correlation over a few
+/// small lags. If correlation is weak, no suppression is applied.
+fn duplicate_mic_suppression(mic: &[f32], sys: &[f32]) -> f32 {
+    if mic.len() < 32 || sys.len() < 32 {
+        return 1.0;
+    }
+    let lags = [0isize, 2, 4, 6, 8];
+    let mut best = 0.0f32;
+    for lag in lags {
+        best = best.max(norm_corr(mic, sys, lag).abs());
+    }
+    if best >= 0.82 {
+        0.22
+    } else if best >= 0.72 {
+        0.45
+    } else {
+        1.0
+    }
+}
+
+fn norm_corr(a: &[f32], b: &[f32], lag: isize) -> f32 {
+    let mut dot = 0.0f32;
+    let mut ea = 0.0f32;
+    let mut eb = 0.0f32;
+    for i in 0..a.len() {
+        let j = i as isize - lag;
+        if j < 0 || j >= b.len() as isize {
+            continue;
+        }
+        let av = a[i];
+        let bv = b[j as usize];
+        dot += av * bv;
+        ea += av * av;
+        eb += bv * bv;
+    }
+    if ea <= 1e-8 || eb <= 1e-8 {
+        0.0
+    } else {
+        dot / (ea.sqrt() * eb.sqrt())
+    }
 }
 
 fn take_up_to(buf: &Mutex<VecDeque<f32>>, n: usize) -> Vec<f32> {

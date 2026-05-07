@@ -82,7 +82,7 @@ export function Sidebar() {
   return (
     <aside
       className={[
-        'glass-side relative flex shrink-0 flex-col transition-all duration-[220ms] ease-in-out',
+        'glass-side relative z-30 flex shrink-0 flex-col overflow-visible transition-all duration-[220ms] ease-in-out',
         width,
       ].join(' ')}
       style={{ color: 'var(--lumen-text-secondary)' }}
@@ -126,7 +126,7 @@ export function Sidebar() {
             type="button"
             onClick={toggle}
             title="Expand sidebar"
-            className="absolute -right-3 top-14 z-10 flex h-6 w-6 items-center justify-center rounded-full border border-white/10 bg-black/40 backdrop-blur-sm text-white/50 transition-colors hover:text-white"
+            className="absolute -right-3 top-14 z-30 flex h-6 w-6 items-center justify-center rounded-full border border-white/10 bg-black/40 backdrop-blur-sm text-white/50 transition-colors hover:text-white"
           >
             <svg viewBox="0 0 20 20" fill="currentColor" className="h-3 w-3" aria-hidden="true">
               <path

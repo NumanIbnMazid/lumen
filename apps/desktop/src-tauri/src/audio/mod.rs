@@ -251,9 +251,8 @@ impl RecordingHandle {
     }
 
     pub fn audio_level(&self) -> f32 {
-        if self.muted.load(Ordering::Relaxed) {
-            return 0.0;
-        }
+        // Heartbeat meter should represent actual captured mix activity
+        // (mic + system audio), even when mic mute is enabled.
         let guard = self.inner.lock().unwrap();
         guard
             .as_ref()

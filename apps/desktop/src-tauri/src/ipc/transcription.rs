@@ -3,7 +3,7 @@ use std::sync::Arc;
 use tauri::{Manager, State};
 
 use crate::{
-    asr::{TranscriptionBackend, VoxtralBackend, WhisperBackend},
+    asr::{FallbackTranscriptionBackend, TranscriptionBackend, VoxtralBackend, WhisperBackend},
     audio::RecordingHandle,
     db::{DbHandle, TranscriptSegmentRow},
     ipc::settings::get_settings,
@@ -15,7 +15,7 @@ use crate::{
 pub fn start_transcription(
     app: tauri::AppHandle,
     meeting_id: String,
-    language: Option<String>,
+    _language: Option<String>,
     model: Option<String>,
     transcription: State<'_, TranscriptionHandle>,
     audio: State<'_, Arc<RecordingHandle>>,
@@ -23,6 +23,15 @@ pub fn start_transcription(
     db: State<'_, Arc<DbHandle>>,
 ) -> Result<(), String> {
     let settings = get_settings();
+    let configured_language = settings
+        .transcription_language
+        .trim()
+        .to_string();
+    let configured_language = if configured_language.is_empty() || configured_language == "auto" {
+        None
+    } else {
+        Some(configured_language)
+    };
     let ring = audio.ring_buffer_arc();
     let native_rate = audio.sample_rate();
     let db_arc = Arc::clone(&db);
@@ -40,7 +49,7 @@ pub fn start_transcription(
                 meeting_id.clone(),
                 Arc::clone(&ring),
                 native_rate,
-                language.clone(),
+                configured_language.clone(),
                 key,
                 Arc::clone(&db_arc),
             ) {
@@ -56,7 +65,7 @@ pub fn start_transcription(
                             meeting_id,
                             ring,
                             native_rate,
-                            language,
+                            None,
                             model,
                             whisper_backend,
                             db_arc,
@@ -66,13 +75,31 @@ pub fn start_transcription(
             }
         }
         backend => {
+            let backend_language = match backend {
+                "voxtral" => None,
+                "whisper" => configured_language.clone(),
+                _ => None,
+            };
             let chunk_backend: Arc<dyn TranscriptionBackend> = match backend {
                 "voxtral" => {
                     let key = settings
                         .mistral_api_key
                         .filter(|k| !k.is_empty())
                         .ok_or("Mistral API key not configured. Add it in Settings → Transcription Backend.")?;
-                    Arc::new(VoxtralBackend::new(key))
+                    let voxtral = Arc::new(VoxtralBackend::new(key)) as Arc<dyn TranscriptionBackend>;
+                    let whisper = Arc::clone(&*asr) as Arc<dyn TranscriptionBackend>;
+                    let fallback_on_rate_limit = |err: &str| {
+                        let lower = err.to_ascii_lowercase();
+                        lower.contains("voxtral api error 429")
+                            || lower.contains("too many requests")
+                            || lower.contains("rate limit")
+                            || lower.contains("rate_limited")
+                    };
+                    Arc::new(FallbackTranscriptionBackend::new(
+                        voxtral,
+                        whisper,
+                        fallback_on_rate_limit,
+                    ))
                 }
                 _ => Arc::clone(&*asr) as Arc<dyn TranscriptionBackend>,
             };
@@ -82,7 +109,7 @@ pub fn start_transcription(
                     meeting_id,
                     ring,
                     native_rate,
-                    language,
+                    backend_language,
                     model,
                     chunk_backend,
                     db_arc,
@@ -107,6 +134,13 @@ pub fn get_transcript_segments(
 }
 
 #[tauri::command]
+pub fn get_active_transcription_backend(
+    transcription: State<'_, TranscriptionHandle>,
+) -> Option<String> {
+    transcription.active_backend()
+}
+
+#[tauri::command]
 pub fn open_overlay_window(app: tauri::AppHandle, meeting_id: String) -> Result<(), String> {
     // Close any stale overlay from a previous recording session so the new
     // one gets the correct meeting_id URL.
@@ -119,6 +153,7 @@ pub fn open_overlay_window(app: tauri::AppHandle, meeting_id: String) -> Result<
         .title("Lumen Captions")
         .inner_size(480.0, 420.0)
         .min_inner_size(320.0, 220.0)
+        .devtools(false)
         .resizable(true)
         .decorations(true)
         // Float above other windows so captions stay visible without the user

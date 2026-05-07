@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ThemePicker } from '../components/ThemePicker.js';
 import { WhisperModelPicker } from '../components/WhisperModelPicker.js';
@@ -17,6 +18,7 @@ export function SettingsPage() {
   const [asrBackend, setAsrBackend] = useState<'metal' | 'cpu' | null>(null);
   const [audioDevices, setAudioDevices] = useState<AudioDeviceInfo[]>([]);
   const [screenRecordingGranted, setScreenRecordingGranted] = useState<boolean | null>(null);
+  const [activeTranscriptionBackend, setActiveTranscriptionBackend] = useState<string | null>(null);
   const lastSavedRef = useRef<string>('');
 
   useEffect(() => {
@@ -27,6 +29,39 @@ export function SettingsPage() {
       .then(setScreenRecordingGranted)
       .catch(() => setScreenRecordingGranted(null));
   }, []);
+
+  useEffect(() => {
+    let unlistenFn: (() => void) | null = null;
+
+    const syncActiveBackend = () => {
+      invoke<string | null>('get_active_transcription_backend')
+        .then((backend) => setActiveTranscriptionBackend(backend ?? null))
+        .catch(() => setActiveTranscriptionBackend(null));
+    };
+
+    syncActiveBackend();
+    listen<string>('transcription-backend-changed', ({ payload }) => {
+      setActiveTranscriptionBackend(payload ?? null);
+    }).then((fn) => {
+      unlistenFn = fn;
+    });
+
+    // Fallback sync in case this window misses an event.
+    const timer = setInterval(syncActiveBackend, 1200);
+    return () => {
+      unlistenFn?.();
+      clearInterval(timer);
+    };
+  }, []);
+
+  const activeBackendLabel =
+    activeTranscriptionBackend === 'voxtral'
+      ? 'Voxtral'
+      : activeTranscriptionBackend === 'speechmatics'
+        ? 'Speechmatics'
+        : activeTranscriptionBackend === 'whisper'
+          ? 'Whisper'
+          : 'None (idle)';
 
   const whisperModel = form?.whisperModel;
   useEffect(() => {
@@ -189,6 +224,9 @@ export function SettingsPage() {
                 <option value="voxtral">Voxtral (Mistral AI cloud)</option>
                 <option value="speechmatics">Speechmatics (real-time streaming)</option>
               </select>
+              <p className="mt-1 text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
+                Active runtime backend: <span style={{ color: 'var(--lumen-text-secondary)' }}>{activeBackendLabel}</span>
+              </p>
             </Field>
 
             {form.transcriptionBackend === 'whisper' && (

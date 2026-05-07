@@ -13,9 +13,19 @@ use super::TranscriptSegmentEvent;
 use crate::{audio::AudioRingBuffer, db::DbHandle};
 
 const ENDPOINT: &str = "wss://eu2.rt.speechmatics.com/v2";
-// Send audio every 40 ms. This tightens stream cadence without introducing
-// meaningful framing overhead for real-time Speechmatics usage.
-const FRAME_MS: u64 = 40;
+// Send audio every 20 ms for lower wire latency.
+const FRAME_MS: u64 = 20;
+// Allow bounded catch-up when network/CPU jitter causes ring-buffer backlog.
+const MAX_FRAMES_PER_TICK: usize = 5;
+
+#[derive(Clone, serde::Serialize)]
+struct TranscriptPartialEvent {
+    meeting_id: String,
+    start_ms: i64,
+    end_ms: i64,
+    text: String,
+    language: String,
+}
 
 pub struct SpeechmaticsStreamer {
     api_key: String,
@@ -113,13 +123,13 @@ async fn stream_loop(
                 "transcription_config": {
                     "language": primary,
                     "operating_point": "enhanced",
-                    "enable_partials": false,
-                    // Lower max_delay = lower end-to-end latency; "flexible"
-                    // mode lets Speechmatics extend slightly when the model
-                    // is mid-token, so we keep accuracy without paying a
-                    // full second of buffering.
+                    // Best-practice for realtime UX: show partial hypotheses
+                    // while waiting for final stabilized transcript packets.
+                    "enable_partials": true,
+                    // Lower max_delay reduces final transcript latency.
                     "max_delay": 0.7,
-                    "max_delay_mode": "flexible"
+                    // Fixed mode avoids flexible extensions that can add lag.
+                    "max_delay_mode": "fixed"
                 }
             })
             .to_string(),
@@ -160,12 +170,16 @@ async fn stream_loop(
     loop {
         tokio::select! {
             _ = ticker.tick(), if !stopping => {
-                // Forward a frame of audio to Speechmatics.
-                if let Some(samples) = ring.try_drain_chunk(frame_samples) {
+                // Forward audio frames to Speechmatics.
+                // Drain up to MAX_FRAMES_PER_TICK per tick to reduce backlog lag.
+                let backlog_frames = (ring.len() / frame_samples).max(1);
+                let frames_to_send = backlog_frames.min(MAX_FRAMES_PER_TICK);
+                for _ in 0..frames_to_send {
+                    let Some(samples) = ring.try_drain_chunk(frame_samples) else {
+                        break;
+                    };
                     ws_tx
-                        .send(Message::Binary(pcm_to_bytes(
-                            &crate::asr::resample_to_16k(&samples, native_rate),
-                        )))
+                        .send(Message::Binary(encode_frame_bytes(&samples, native_rate)))
                         .await
                         .map_err(|e| e.to_string())?;
                     seq_no += 1;
@@ -182,9 +196,7 @@ async fn stream_loop(
                     let tail = ring.drain_all();
                     if !tail.is_empty() {
                         ws_tx
-                            .send(Message::Binary(pcm_to_bytes(
-                                &crate::asr::resample_to_16k(&tail, native_rate),
-                            )))
+                            .send(Message::Binary(encode_frame_bytes(&tail, native_rate)))
                             .await
                             .map_err(|e| e.to_string())?;
                         seq_no += 1;
@@ -207,6 +219,9 @@ async fn stream_loop(
                         match v["message"].as_str() {
                             Some("AddTranscript") => {
                                 emit_segment(&v, &meeting_id, &db, &app);
+                            }
+                            Some("AddPartialTranscript") => {
+                                emit_partial(&v, &meeting_id, &app);
                             }
                             Some("EndOfTranscript") => break,
                             Some("Error") => {
@@ -270,6 +285,34 @@ fn emit_segment(v: &Value, meeting_id: &str, db: &Arc<DbHandle>, app: &tauri::Ap
     }
 }
 
+fn emit_partial(v: &Value, meeting_id: &str, app: &tauri::AppHandle) {
+    let meta = &v["metadata"];
+    let start_ms = (meta["start_time"].as_f64().unwrap_or(0.0) * 1000.0) as i64;
+    let end_ms = (meta["end_time"].as_f64().unwrap_or(0.0) * 1000.0) as i64;
+    let text = meta["transcript"].as_str().unwrap_or("").trim().to_string();
+    if text.is_empty() {
+        return;
+    }
+
+    let lang = v["results"]
+        .as_array()
+        .and_then(|r| r.iter().find(|w| w["type"] == "word"))
+        .and_then(|w| w["alternatives"][0]["language"].as_str())
+        .unwrap_or("en")
+        .to_string();
+
+    let _ = app.emit(
+        "transcript-partial",
+        TranscriptPartialEvent {
+            meeting_id: meeting_id.to_string(),
+            start_ms,
+            end_ms,
+            text,
+            language: lang,
+        },
+    );
+}
+
 /// Convert resampled f32 PCM (16 kHz) to little-endian i16 bytes for the wire.
 fn pcm_to_bytes(samples: &[f32]) -> Vec<u8> {
     samples
@@ -279,4 +322,21 @@ fn pcm_to_bytes(samples: &[f32]) -> Vec<u8> {
             i.to_le_bytes()
         })
         .collect()
+}
+
+/// Encode native i16 frame to little-endian PCM bytes.
+/// Fast path: mixer already emits 16 kHz mono i16, so no conversion needed.
+fn encode_frame_bytes(samples: &[i16], native_rate: u32) -> Vec<u8> {
+    if native_rate == 16_000 {
+        return pcm_i16_to_bytes(samples);
+    }
+    pcm_to_bytes(&crate::asr::resample_to_16k(samples, native_rate))
+}
+
+fn pcm_i16_to_bytes(samples: &[i16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(samples.len() * 2);
+    for s in samples {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    out
 }

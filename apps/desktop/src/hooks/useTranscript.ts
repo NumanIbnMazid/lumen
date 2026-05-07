@@ -37,7 +37,9 @@ export function useTranscript(meetingId: string | null): UseTranscriptReturn {
     // under React StrictMode (which runs effects twice in dev).
     let cancelled = false;
     let unlisten: (() => void) | null = null;
+    let unlistenPartial: (() => void) | null = null;
     const seenIds = new Set<string>();
+    const partialId = `partial:${meetingId}`;
     const normalize = (segment: TranscriptSegment): TranscriptSegment => ({
       ...segment,
       meeting_id: segment.meeting_id ?? segment.meetingId ?? '',
@@ -77,7 +79,7 @@ export function useTranscript(meetingId: string | null): UseTranscriptReturn {
       if (cancelled || payload.meeting_id !== meetingId) return;
       if (seenIds.has(payload.id)) return;
       seenIds.add(payload.id);
-      setSegments((prev) => [...prev, payload]);
+      setSegments((prev) => [...prev.filter((s) => s.id !== partialId), payload]);
     }).then((fn) => {
       if (cancelled) {
         fn();
@@ -86,11 +88,28 @@ export function useTranscript(meetingId: string | null): UseTranscriptReturn {
       }
     });
 
+    listen<TranscriptSegment>('transcript-partial', (event) => {
+      const payload = normalize(event.payload);
+      if (cancelled || payload.meeting_id !== meetingId) return;
+      setSegments((prev) => {
+        const stable = prev.filter((s) => s.id !== partialId);
+        return [...stable, { ...payload, id: partialId }];
+      });
+    }).then((fn) => {
+      if (cancelled) {
+        fn();
+      } else {
+        unlistenPartial = fn;
+      }
+    });
+
     return () => {
       cancelled = true;
       clearInterval(pollTimer);
       unlisten?.();
+      unlistenPartial?.();
       unlisten = null;
+      unlistenPartial = null;
     };
   }, [meetingId]);
 
