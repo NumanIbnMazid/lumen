@@ -79,8 +79,11 @@ export function speakerColor(
   speakerOrder: string[]
 ): { text: string; dot: string; label: string } {
   if (!speakerId) return NEUTRAL;
-  const idx = speakerOrder.indexOf(speakerId);
-  if (idx < 0) return NEUTRAL;
+  const idxFromOrder = speakerOrder.indexOf(speakerId);
+  const idx =
+    idxFromOrder >= 0
+      ? idxFromOrder
+      : Array.from(speakerId).reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
   return SPEAKER_PALETTE[idx % SPEAKER_PALETTE.length] ?? NEUTRAL;
 }
 

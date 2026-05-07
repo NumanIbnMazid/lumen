@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+from collections import defaultdict
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException
@@ -14,6 +15,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 _pipeline = None
+_embedder = None
 
 
 def _get_pipeline(hf_token: str) -> object:
@@ -34,6 +36,17 @@ def _get_pipeline(hf_token: str) -> object:
     return _pipeline
 
 
+def _get_embedder(hf_token: str) -> object:
+    """Load pyannote embedding inference (cached per process)."""
+    global _embedder
+    if _embedder is None:
+        from pyannote.audio import Inference, Model  # type: ignore[import-untyped]
+
+        model = Model.from_pretrained("pyannote/embedding", use_auth_token=hf_token)
+        _embedder = Inference(model, window="whole")
+    return _embedder
+
+
 class DiarizeRequest(BaseModel):
     audio_path: str  # absolute path to a decoded WAV file on disk
     hf_token: str
@@ -48,6 +61,7 @@ class SpeakerSegment(BaseModel):
 
 class DiarizeResponse(BaseModel):
     segments: list[SpeakerSegment]
+    speaker_embeddings: dict[str, list[float]]
 
 
 @router.post("/diarize", response_model=DiarizeResponse)
@@ -63,7 +77,9 @@ def diarize(req: DiarizeRequest) -> DiarizeResponse:
     diarization = pipeline(req.audio_path, **kwargs)
 
     segments: list[SpeakerSegment] = []
+    by_speaker: dict[str, list[tuple[float, float]]] = defaultdict(list)
     for turn, _, speaker in diarization.itertracks(yield_label=True):
+        by_speaker[speaker].append((turn.start, turn.end))
         segments.append(
             SpeakerSegment(
                 speaker_label=speaker,
@@ -71,5 +87,36 @@ def diarize(req: DiarizeRequest) -> DiarizeResponse:
                 end_s=turn.end,
             )
         )
+    speaker_embeddings: dict[str, list[float]] = {}
+    try:
+        from pyannote.core import Segment  # type: ignore[import-untyped]
 
-    return DiarizeResponse(segments=segments)
+        embedder = _get_embedder(req.hf_token)
+        for speaker, windows in by_speaker.items():
+            vectors: list[list[float]] = []
+            for start, end in windows:
+                # Ignore unstable tiny turns.
+                if end - start < 0.35:
+                    continue
+                emb = embedder.crop(req.audio_path, Segment(start, end))
+                if emb is None:
+                    continue
+                flat = emb.reshape(-1).astype("float32")
+                if flat.size == 0:
+                    continue
+                vectors.append(flat.tolist())
+            if not vectors:
+                continue
+            dim = len(vectors[0])
+            mean = [0.0] * dim
+            for v in vectors:
+                if len(v) != dim:
+                    continue
+                for i in range(dim):
+                    mean[i] += float(v[i])
+            count = max(len(vectors), 1)
+            speaker_embeddings[speaker] = [x / count for x in mean]
+    except Exception as e:  # pragma: no cover - best effort on runtime deps
+        logger.warning("[lumen] speaker embedding extraction unavailable: %s", e)
+
+    return DiarizeResponse(segments=segments, speaker_embeddings=speaker_embeddings)

@@ -1,6 +1,7 @@
 use std::{path::PathBuf, sync::Arc};
 
 use tauri::AppHandle;
+use tauri::Emitter;
 
 use crate::{
     db::{DbHandle, SummaryRow},
@@ -49,9 +50,27 @@ pub fn assign_speaker_name(
     speaker_id: String,
     name: String,
     db: tauri::State<'_, Arc<DbHandle>>,
+    app: AppHandle,
 ) -> Result<(), String> {
     db.update_speaker_name(&speaker_id, &name)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let trimmed = name.trim();
+    if !trimmed.is_empty() {
+        let profile_id = db
+            .upsert_voice_profile_by_name(trimmed)
+            .map_err(|e| e.to_string())?;
+        if !profile_id.is_empty() {
+            db.link_speaker_to_voice_profile(&speaker_id, &profile_id)
+                .map_err(|e| e.to_string())?;
+            if let Ok(Some(embedding)) = db.get_speaker_embedding(&speaker_id) {
+                let _ = db.insert_voice_embedding(&profile_id, &embedding);
+            }
+        }
+    }
+    if let Ok(Some(speaker)) = db.get_speaker(&speaker_id) {
+        let _ = app.emit("speaker-updated", speaker.meeting_id);
+    }
+    Ok(())
 }
 
 #[tauri::command]

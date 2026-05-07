@@ -25,6 +25,13 @@ struct TranscriptPartialEvent {
     end_ms: i64,
     text: String,
     language: String,
+    speaker_id: Option<String>,
+}
+
+#[derive(Clone)]
+struct Enrollment {
+    label: String,
+    identifiers: Vec<String>,
 }
 
 pub struct SpeechmaticsStreamer {
@@ -111,6 +118,27 @@ async fn stream_loop(
 
     // ── 1. Handshake ────────────────────────────────────────────────────────
 
+    let known_speakers = build_speechmatics_enrollments(&db).unwrap_or_default();
+    let diarization_cfg = if known_speakers.is_empty() {
+        json!({
+            "get_speakers": true
+        })
+    } else {
+        let speakers_payload: Vec<Value> = known_speakers
+            .iter()
+            .map(|s| {
+                json!({
+                    "label": s.label,
+                    "speaker_identifiers": s.identifiers
+                })
+            })
+            .collect();
+        json!({
+            "get_speakers": true,
+            "speakers": speakers_payload
+        })
+    };
+
     ws_tx
         .send(Message::Text(
             json!({
@@ -123,6 +151,8 @@ async fn stream_loop(
                 "transcription_config": {
                     "language": primary,
                     "operating_point": "enhanced",
+                    "diarization": "speaker",
+                    "speaker_diarization_config": diarization_cfg,
                     // Best-practice for realtime UX: show partial hypotheses
                     // while waiting for final stabilized transcript packets.
                     "enable_partials": true,
@@ -223,6 +253,9 @@ async fn stream_loop(
                             Some("AddPartialTranscript") => {
                                 emit_partial(&v, &meeting_id, &app);
                             }
+                            Some("SpeakersResult") => {
+                                persist_speakers_result(&v, &meeting_id, &db);
+                            }
                             Some("EndOfTranscript") => break,
                             Some("Error") => {
                                 return Err(format!(
@@ -242,6 +275,60 @@ async fn stream_loop(
     }
 
     Ok(())
+}
+
+fn build_speechmatics_enrollments(db: &Arc<DbHandle>) -> Result<Vec<Enrollment>, String> {
+    let enrollments = db
+        .get_enrollments_by_vendor("speechmatics")
+        .map_err(|e| e.to_string())?;
+    Ok(enrollments
+        .into_iter()
+        .filter(|e| !e.profile_name.trim().is_empty() && !e.identifiers.is_empty())
+        .map(|e| Enrollment {
+            label: e.profile_name,
+            identifiers: e.identifiers,
+        })
+        .collect())
+}
+
+fn persist_speakers_result(v: &Value, meeting_id: &str, db: &Arc<DbHandle>) {
+    let Some(items) = v["speakers"].as_array() else {
+        return;
+    };
+    for item in items {
+        let Some(label) = item["label"].as_str() else {
+            continue;
+        };
+        let identifiers = item["speaker_identifiers"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if identifiers.is_empty() {
+            continue;
+        }
+        let Ok(Some(speaker)) = db.get_speaker_by_label(meeting_id, label) else {
+            continue;
+        };
+        let profile_id = if let Some(existing) = speaker.voice_profile_id.clone() {
+            existing
+        } else if let Some(name) = speaker.name.clone() {
+            match db.upsert_voice_profile_by_name(&name) {
+                Ok(id) if !id.is_empty() => id,
+                _ => continue,
+            }
+        } else {
+            continue;
+        };
+        let _ = db.link_speaker_to_voice_profile(&speaker.id, &profile_id);
+        for identifier in identifiers {
+            let _ = db.insert_voice_profile_identifier(&profile_id, "speechmatics", &identifier);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -266,9 +353,22 @@ fn emit_segment(v: &Value, meeting_id: &str, db: &Arc<DbHandle>, app: &tauri::Ap
         .and_then(|w| w["alternatives"][0]["language"].as_str())
         .unwrap_or("en")
         .to_string();
+    let speaker_label = v["results"]
+        .as_array()
+        .and_then(|r| r.iter().find(|w| w["type"] == "word"))
+        .and_then(|w| w["alternatives"][0]["speaker"].as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
     match db.insert_transcript_segment(meeting_id, start_ms, end_ms, &text, Some(&lang), None) {
-        Ok(row) => {
+        Ok(mut row) => {
+            if let Some(label) = speaker_label {
+                if let Ok(speaker) = db.upsert_speaker_by_label(meeting_id, &label) {
+                    let _ = db.assign_speaker_to_segment(&row.id, &speaker.id);
+                    row.speaker_id = Some(speaker.id);
+                    let _ = app.emit("speaker-updated", meeting_id.to_string());
+                }
+            }
             let _ = app.emit(
                 "transcript-segment",
                 TranscriptSegmentEvent {
@@ -278,6 +378,7 @@ fn emit_segment(v: &Value, meeting_id: &str, db: &Arc<DbHandle>, app: &tauri::Ap
                     end_ms,
                     text,
                     language: lang,
+                    speaker_id: row.speaker_id,
                 },
             );
         }
@@ -300,7 +401,6 @@ fn emit_partial(v: &Value, meeting_id: &str, app: &tauri::AppHandle) {
         .and_then(|w| w["alternatives"][0]["language"].as_str())
         .unwrap_or("en")
         .to_string();
-
     let _ = app.emit(
         "transcript-partial",
         TranscriptPartialEvent {
@@ -309,6 +409,7 @@ fn emit_partial(v: &Value, meeting_id: &str, app: &tauri::AppHandle) {
             end_ms,
             text,
             language: lang,
+            speaker_id: None,
         },
     );
 }
