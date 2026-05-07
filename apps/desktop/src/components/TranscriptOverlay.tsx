@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef } from 'react';
+import { useSpeakers } from '../hooks/useSpeakers.js';
 import { useTranscript } from '../hooks/useTranscript.js';
 import { groupIntoSentences, speakerColor, speakerOrder } from '../lib/transcript.js';
 
@@ -14,6 +15,7 @@ function formatTime(ms: number): string {
 
 export function TranscriptOverlay({ meetingId }: Props) {
   const { segments } = useTranscript(meetingId);
+  const { speakerMap } = useSpeakers(meetingId);
   const bottomRef = useRef<HTMLDivElement>(null);
 
   const sentences = useMemo(() => groupIntoSentences(segments), [segments]);
@@ -62,6 +64,7 @@ export function TranscriptOverlay({ meetingId }: Props) {
         ) : (
           sentences.map((s, idx) => {
             const color = speakerColor(s.speakerId, order);
+            const speakerName = s.speakerId ? speakerMap.get(s.speakerId) || 'Speaker' : 'Speaker';
             const isLatest = idx === sentences.length - 1;
             return (
               <div
@@ -83,6 +86,9 @@ export function TranscriptOverlay({ meetingId }: Props) {
                     isLatest ? 'opacity-100' : 'opacity-60'
                   }`}
                 >
+                  <span className={`mr-2 text-[10px] uppercase tracking-wide ${color.label}`}>
+                    {speakerName}:
+                  </span>
                   {s.text}
                   {!s.isComplete && (
                     <span className="ml-1 inline-block h-3.5 w-0.5 animate-pulse rounded-full bg-white/50 align-middle" />

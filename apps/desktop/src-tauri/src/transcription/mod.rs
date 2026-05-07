@@ -52,6 +52,7 @@ pub struct TranscriptSegmentEvent {
     pub end_ms: i64,
     pub text: String,
     pub language: String,
+    pub speaker_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -361,6 +362,7 @@ fn insert_and_emit_segment(
                     end_ms,
                     text: text.to_string(),
                     language: language.to_string(),
+                    speaker_id: row.speaker_id,
                 },
             ) {
                 eprintln!("[lumen] transcript-segment emit failed: {e}");

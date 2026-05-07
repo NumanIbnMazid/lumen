@@ -50,6 +50,7 @@ async def test_diarize_returns_segments() -> None:
         assert resp.status_code == 200
         data = resp.json()
         assert len(data["segments"]) == 2
+        assert isinstance(data["speaker_embeddings"], dict)
         assert data["segments"][0]["speaker_label"] == "SPEAKER_00"
         assert data["segments"][0]["start_s"] == pytest.approx(0.0)
         assert data["segments"][1]["speaker_label"] == "SPEAKER_01"

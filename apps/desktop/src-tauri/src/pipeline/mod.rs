@@ -19,6 +19,8 @@ struct SpeakerSegment {
 #[derive(Debug, Deserialize)]
 struct DiarizeResponse {
     segments: Vec<SpeakerSegment>,
+    #[serde(default)]
+    speaker_embeddings: HashMap<String, Vec<f32>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -129,13 +131,26 @@ fn diarize_and_assign(
         .json()
         .map_err(|e| format!("diarize response parse failed: {e}"))?;
 
+    let known_profiles = db
+        .get_voice_profile_embeddings()
+        .map_err(|e| format!("get_voice_profile_embeddings failed: {e}"))?;
+
     // Collect unique speaker labels and insert speaker rows.
     let mut label_to_id: HashMap<String, String> = HashMap::new();
     for seg in &resp.segments {
         if !label_to_id.contains_key(&seg.speaker_label) {
             let row = db
-                .insert_speaker(meeting_id, &seg.speaker_label)
+                .upsert_speaker_by_label(meeting_id, &seg.speaker_label)
                 .map_err(|e| format!("insert_speaker failed: {e}"))?;
+            if let Some(embedding) = resp.speaker_embeddings.get(&seg.speaker_label) {
+                if let Some(best) = best_voice_profile_match(embedding, &known_profiles) {
+                    let _ = db.link_speaker_to_voice_profile(&row.id, &best.voice_profile_id);
+                    let _ = db.update_speaker_name(&row.id, &best.profile_name);
+                    let _ = db.insert_voice_embedding(&best.voice_profile_id, embedding);
+                } else {
+                    let _ = db.upsert_speaker_embedding(&row.id, embedding);
+                }
+            }
             label_to_id.insert(seg.speaker_label.clone(), row.id);
         }
     }
@@ -165,6 +180,51 @@ fn diarize_and_assign(
     }
 
     Ok(label_to_id.len())
+}
+
+struct VoiceMatch {
+    voice_profile_id: String,
+    profile_name: String,
+}
+
+fn best_voice_profile_match(
+    candidate: &[f32],
+    profiles: &[crate::db::VoiceProfileEmbedding],
+) -> Option<VoiceMatch> {
+    const MIN_SIMILARITY: f32 = 0.82;
+    let mut best_score = f32::MIN;
+    let mut best: Option<VoiceMatch> = None;
+    for p in profiles {
+        let score = cosine_similarity(candidate, &p.embedding);
+        if score > best_score {
+            best_score = score;
+            best = Some(VoiceMatch {
+                voice_profile_id: p.voice_profile_id.clone(),
+                profile_name: p.profile_name.clone(),
+            });
+        }
+    }
+    if best_score >= MIN_SIMILARITY {
+        best
+    } else {
+        None
+    }
+}
+
+fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+    if a.is_empty() || b.is_empty() || a.len() != b.len() {
+        return -1.0;
+    }
+    let mut dot = 0.0_f32;
+    let mut an = 0.0_f32;
+    let mut bn = 0.0_f32;
+    for i in 0..a.len() {
+        dot += a[i] * b[i];
+        an += a[i] * a[i];
+        bn += b[i] * b[i];
+    }
+    let denom = (an.sqrt() * bn.sqrt()).max(1e-8);
+    dot / denom
 }
 
 // ---------------------------------------------------------------------------

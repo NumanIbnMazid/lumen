@@ -124,6 +124,22 @@ const MIGRATIONS: &[&str] = &[
      );
      CREATE INDEX IF NOT EXISTS idx_private_note_meeting
          ON private_note(meeting_id, timestamp_ms);",
+    // v2 → v3: persistent voice identifiers for cross-meeting speaker memory
+    "CREATE TABLE IF NOT EXISTS voice_profile_identifier (
+        id               TEXT PRIMARY KEY,
+        voice_profile_id TEXT NOT NULL REFERENCES voice_profile(id),
+        vendor           TEXT NOT NULL,
+        identifier       TEXT NOT NULL,
+        created_at       INTEGER NOT NULL,
+        UNIQUE(vendor, identifier)
+     );",
+    // v3 → v4: keep latest diarization embedding per meeting speaker for
+    // deferred enrollment when the user manually names that speaker.
+    "CREATE TABLE IF NOT EXISTS speaker_embedding (
+        speaker_id TEXT PRIMARY KEY REFERENCES speaker(id),
+        embedding  BLOB NOT NULL,
+        created_at INTEGER NOT NULL
+     );",
 ];
 
 // ---------------------------------------------------------------------------
@@ -176,6 +192,19 @@ pub struct SpeakerRow {
     pub name: Option<String>,
     pub voice_profile_id: Option<String>,
     pub created_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct VoiceEnrollment {
+    pub profile_name: String,
+    pub identifiers: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VoiceProfileEmbedding {
+    pub voice_profile_id: String,
+    pub profile_name: String,
+    pub embedding: Vec<f32>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -665,6 +694,56 @@ impl DbHandle {
         })
     }
 
+    pub fn get_speaker(&self, speaker_id: &str) -> Result<Option<SpeakerRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, meeting_id, label, name, voice_profile_id, created_at
+             FROM speaker WHERE id = ?1 LIMIT 1",
+        )?;
+        let mut rows = stmt.query_map(params![speaker_id], |row| {
+            Ok(SpeakerRow {
+                id: row.get(0)?,
+                meeting_id: row.get(1)?,
+                label: row.get(2)?,
+                name: row.get(3)?,
+                voice_profile_id: row.get(4)?,
+                created_at: row.get(5)?,
+            })
+        })?;
+        rows.next().transpose().map_err(DbError::from)
+    }
+
+    pub fn get_speaker_by_label(
+        &self,
+        meeting_id: &str,
+        label: &str,
+    ) -> Result<Option<SpeakerRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, meeting_id, label, name, voice_profile_id, created_at
+             FROM speaker WHERE meeting_id = ?1 AND label = ?2
+             ORDER BY created_at ASC LIMIT 1",
+        )?;
+        let mut rows = stmt.query_map(params![meeting_id, label], |row| {
+            Ok(SpeakerRow {
+                id: row.get(0)?,
+                meeting_id: row.get(1)?,
+                label: row.get(2)?,
+                name: row.get(3)?,
+                voice_profile_id: row.get(4)?,
+                created_at: row.get(5)?,
+            })
+        })?;
+        rows.next().transpose().map_err(DbError::from)
+    }
+
+    pub fn upsert_speaker_by_label(&self, meeting_id: &str, label: &str) -> Result<SpeakerRow, DbError> {
+        if let Some(existing) = self.get_speaker_by_label(meeting_id, label)? {
+            return Ok(existing);
+        }
+        self.insert_speaker(meeting_id, label)
+    }
+
     pub fn get_speakers(&self, meeting_id: &str) -> Result<Vec<SpeakerRow>, DbError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -690,6 +769,145 @@ impl DbHandle {
             params![name, speaker_id],
         )?;
         Ok(())
+    }
+
+    pub fn link_speaker_to_voice_profile(
+        &self,
+        speaker_id: &str,
+        voice_profile_id: &str,
+    ) -> Result<(), DbError> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE speaker SET voice_profile_id = ?1 WHERE id = ?2",
+            params![voice_profile_id, speaker_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_voice_profile_by_name(&self, name: &str) -> Result<String, DbError> {
+        let cleaned = name.trim();
+        if cleaned.is_empty() {
+            return Ok(String::new());
+        }
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id FROM voice_profile WHERE lower(name) = lower(?1) ORDER BY created_at ASC LIMIT 1",
+        )?;
+        let mut rows = stmt.query_map(params![cleaned], |row| row.get::<_, String>(0))?;
+        if let Some(existing) = rows.next().transpose()? {
+            return Ok(existing);
+        }
+        let id = Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT INTO voice_profile (id, name, created_at) VALUES (?1, ?2, ?3)",
+            params![id, cleaned, now_ms()],
+        )?;
+        Ok(id)
+    }
+
+    pub fn insert_voice_profile_identifier(
+        &self,
+        voice_profile_id: &str,
+        vendor: &str,
+        identifier: &str,
+    ) -> Result<(), DbError> {
+        let now = now_ms();
+        let id = Uuid::new_v4().to_string();
+        self.conn.lock().unwrap().execute(
+            "INSERT OR IGNORE INTO voice_profile_identifier
+             (id, voice_profile_id, vendor, identifier, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, voice_profile_id, vendor, identifier, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_voice_embedding(
+        &self,
+        voice_profile_id: &str,
+        embedding: &[f32],
+    ) -> Result<(), DbError> {
+        if embedding.is_empty() {
+            return Ok(());
+        }
+        let id = Uuid::new_v4().to_string();
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO voice_embedding (id, voice_profile_id, embedding, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![id, voice_profile_id, f32_to_blob(embedding), now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_speaker_embedding(&self, speaker_id: &str, embedding: &[f32]) -> Result<(), DbError> {
+        if embedding.is_empty() {
+            return Ok(());
+        }
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO speaker_embedding (speaker_id, embedding, created_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(speaker_id) DO UPDATE SET embedding = excluded.embedding, created_at = excluded.created_at",
+            params![speaker_id, f32_to_blob(embedding), now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_speaker_embedding(&self, speaker_id: &str) -> Result<Option<Vec<f32>>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT embedding FROM speaker_embedding WHERE speaker_id = ?1 LIMIT 1",
+        )?;
+        let mut rows = stmt.query_map(params![speaker_id], |row| row.get::<_, Vec<u8>>(0))?;
+        let Some(blob) = rows.next().transpose()? else {
+            return Ok(None);
+        };
+        Ok(Some(blob_to_f32(&blob)))
+    }
+
+    pub fn get_voice_profile_embeddings(&self) -> Result<Vec<VoiceProfileEmbedding>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT ve.voice_profile_id, vp.name, ve.embedding
+             FROM voice_embedding ve
+             JOIN voice_profile vp ON vp.id = ve.voice_profile_id
+             ORDER BY ve.created_at ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(VoiceProfileEmbedding {
+                    voice_profile_id: row.get(0)?,
+                    profile_name: row.get(1)?,
+                    embedding: blob_to_f32(&row.get::<_, Vec<u8>>(2)?),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_enrollments_by_vendor(&self, vendor: &str) -> Result<Vec<VoiceEnrollment>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT vp.name, vpi.identifier
+             FROM voice_profile_identifier vpi
+             JOIN voice_profile vp ON vp.id = vpi.voice_profile_id
+             WHERE vpi.vendor = ?1
+             ORDER BY vp.created_at ASC, vpi.created_at ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![vendor], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut grouped: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+        for (name, identifier) in rows {
+            grouped.entry(name).or_default().push(identifier);
+        }
+        Ok(grouped
+            .into_iter()
+            .map(|(profile_name, identifiers)| VoiceEnrollment {
+                profile_name,
+                identifiers,
+            })
+            .collect())
     }
 
     pub fn assign_speaker_to_segment(
@@ -971,4 +1189,20 @@ fn unix_ms_to_date_label(ms: i64) -> String {
 
 fn is_leap(year: i64) -> bool {
     (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn f32_to_blob(v: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(v.len() * 4);
+    for n in v {
+        out.extend_from_slice(&n.to_le_bytes());
+    }
+    out
+}
+
+fn blob_to_f32(blob: &[u8]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(blob.len() / 4);
+    for chunk in blob.chunks_exact(4) {
+        out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    out
 }

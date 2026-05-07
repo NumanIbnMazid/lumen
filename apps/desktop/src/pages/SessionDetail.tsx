@@ -4,6 +4,7 @@ import { useNavigate, useParams } from 'react-router-dom';
 import { LiveTranscript } from '../components/LiveTranscript.js';
 import { type NoteRow, useMargins } from '../hooks/useMargins.js';
 import { useRecording } from '../hooks/useRecording.js';
+import { useSpeakers } from '../hooks/useSpeakers.js';
 import { formatDuration, formatSessionDate, useSession } from '../hooks/useSessions.js';
 
 type Tab = 'summary' | 'transcript' | 'notes' | 'audioPlayback' | 'videoPlayback';
@@ -385,6 +386,22 @@ function EchoTab({
   isLive: boolean;
   onSeek: (ms: number) => void;
 }) {
+  const { speakers } = useSpeakers(meetingId);
+  const [editingSpeakerId, setEditingSpeakerId] = useState<string | null>(null);
+  const [speakerName, setSpeakerName] = useState('');
+
+  const startEditingSpeaker = useCallback((speakerId: string, currentName: string | null) => {
+    setEditingSpeakerId(speakerId);
+    setSpeakerName(currentName ?? '');
+  }, []);
+
+  const submitSpeakerName = useCallback(async () => {
+    if (!editingSpeakerId) return;
+    await invoke('assign_speaker_name', { speaker_id: editingSpeakerId, speakerId: editingSpeakerId, name: speakerName.trim() })
+      .catch(() => {});
+    setEditingSpeakerId(null);
+  }, [editingSpeakerId, speakerName]);
+
   return (
     <div className="space-y-3">
       <div className="flex items-center gap-2">
@@ -400,6 +417,48 @@ function EchoTab({
           </span>
         )}
       </div>
+      {speakers.length > 0 && (
+        <div className="glass rounded-2xl p-3">
+          <p className="mb-2 text-[11px] uppercase tracking-wider" style={{ color: 'var(--lumen-text-tertiary)' }}>
+            Speakers
+          </p>
+          <div className="flex flex-wrap gap-2">
+            {speakers.map((s) => (
+              <div key={s.id} className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 bg-white/[0.04]">
+                <span className="text-xs" style={{ color: 'var(--lumen-text-secondary)' }}>
+                  {s.label}
+                </span>
+                {editingSpeakerId === s.id ? (
+                  <input
+                    // biome-ignore lint/a11y/noAutofocus: user initiated rename flow
+                    autoFocus
+                    value={speakerName}
+                    onChange={(e) => setSpeakerName(e.target.value)}
+                    onBlur={() => void submitSpeakerName()}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void submitSpeakerName();
+                      if (e.key === 'Escape') setEditingSpeakerId(null);
+                    }}
+                    className="glass-input rounded px-2 py-0.5 text-xs outline-none"
+                    placeholder="Name"
+                    style={{ color: 'var(--lumen-text-primary)' }}
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => startEditingSpeaker(s.id, s.name)}
+                    className="rounded px-1.5 py-0.5 text-xs hover:bg-white/[0.06]"
+                    style={{ color: 'var(--lumen-text-primary)' }}
+                    title="Edit speaker label"
+                  >
+                    {s.name?.trim() || 'Set name'}
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
       <LiveTranscript meetingId={meetingId} onSeek={onSeek} />
     </div>
   );

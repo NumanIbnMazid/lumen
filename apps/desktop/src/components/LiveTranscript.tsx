@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useSpeakers } from '../hooks/useSpeakers.js';
 import { useTranscript } from '../hooks/useTranscript.js';
 import { groupIntoSentences, speakerColor, speakerOrder } from '../lib/transcript.js';
 
@@ -16,6 +17,7 @@ function formatTime(ms: number): string {
 
 export function LiveTranscript({ meetingId, onSeek, activeMs = null }: Props) {
   const { segments } = useTranscript(meetingId);
+  const { speakerMap } = useSpeakers(meetingId);
   const [atBottom, setAtBottom] = useState(true);
   const scrollRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -143,6 +145,7 @@ export function LiveTranscript({ meetingId, onSeek, activeMs = null }: Props) {
                 activeMs <= Math.max(s.endMs, s.startMs + 1);
               const isSpeakingNow = isActive || !s.isComplete;
               const textClass = `text-sm ${color.text} ${s.isComplete ? '' : 'opacity-90'} ${isActive ? 'font-semibold' : ''} ${isSpeakingNow ? 'transcript-active' : ''}`;
+              const speakerName = s.speakerId ? speakerMap.get(s.speakerId) || 'Speaker' : 'Speaker';
               return (
                 <div
                   key={s.id}
@@ -165,6 +168,9 @@ export function LiveTranscript({ meetingId, onSeek, activeMs = null }: Props) {
                         className={`text-left ${textClass}`}
                         title="Seek playback to this segment"
                       >
+                        <span className={`mr-2 text-[10px] uppercase tracking-wide ${color.label}`}>
+                          {speakerName}:
+                        </span>
                         {s.text}
                         {!s.isComplete && (
                           <span
@@ -182,6 +188,9 @@ export function LiveTranscript({ meetingId, onSeek, activeMs = null }: Props) {
                         {formatTime(s.startMs)}
                       </span>
                       <p className={textClass}>
+                        <span className={`mr-2 text-[10px] uppercase tracking-wide ${color.label}`}>
+                          {speakerName}:
+                        </span>
                         {s.text}
                         {!s.isComplete && (
                           <span

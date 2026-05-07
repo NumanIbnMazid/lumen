@@ -5,6 +5,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRecording } from '../hooks/useRecording.js';
 import { useSettings } from '../hooks/useSettings.js';
+import { useSpeakers } from '../hooks/useSpeakers.js';
 import { useTranscript } from '../hooks/useTranscript.js';
 import { groupIntoSentences, speakerColor, speakerOrder } from '../lib/transcript.js';
 
@@ -61,6 +62,7 @@ export function Pulse() {
   // Always subscribe to transcript events so segments accumulate even when
   // the panel is hidden — no missed events when the user opens the panel.
   const { segments } = useTranscript(meetingId);
+  const { speakerMap } = useSpeakers(meetingId);
   const sentences = useMemo(() => groupIntoSentences(segments), [segments]);
   const order = useMemo(() => speakerOrder(sentences), [sentences]);
 
@@ -457,6 +459,7 @@ export function Pulse() {
               ) : (
                 sentences.map((s) => {
                   const color = speakerColor(s.speakerId, order);
+                  const speakerName = s.speakerId ? speakerMap.get(s.speakerId) || 'Speaker' : 'Speaker';
                   return (
                     <div key={s.id} className="flex gap-3 leading-relaxed">
                       <span
@@ -467,6 +470,9 @@ export function Pulse() {
                       <p
                         className={`text-[13px] ${color.text} ${s.isComplete ? '' : 'opacity-90 transcript-active'}`}
                       >
+                        <span className={`mr-2 text-[10px] uppercase tracking-wide ${color.label}`}>
+                          {speakerName}:
+                        </span>
                         {s.text}
                         {!s.isComplete && (
                           <span
