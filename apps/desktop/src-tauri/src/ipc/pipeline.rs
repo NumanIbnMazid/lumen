@@ -133,6 +133,8 @@ pub fn assign_sentence_speaker(
 pub fn generate_summary(
     meeting_id: String,
     template: String,
+    output_language: Option<String>,
+    detail_level: Option<String>,
     sidecar: tauri::State<'_, SidecarState>,
     db: tauri::State<'_, Arc<DbHandle>>,
     app: AppHandle,
@@ -159,6 +161,16 @@ pub fn generate_summary(
             "summarization-started",
             serde_json::json!({ "meetingId": meeting_id }),
         );
+        let output_language = output_language
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&settings.summary_output_language);
+        let detail_level = detail_level
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&settings.summary_detail_level);
         if let Err(e) = pipeline::run_summary(
             &meeting_id,
             &template,
@@ -166,8 +178,8 @@ pub fn generate_summary(
             key,
             &settings.ollama_model,
             &settings.ollama_host,
-            &settings.summary_output_language,
-            &settings.summary_detail_level,
+            output_language,
+            detail_level,
             &settings.summary_extra_instructions,
             &base_url,
             &db,

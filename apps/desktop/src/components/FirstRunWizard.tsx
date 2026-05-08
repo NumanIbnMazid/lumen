@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { type ModelName, WHISPER_MODELS, useModels } from '../hooks/useModels.js';
 import type { Settings } from '../hooks/useSettings.js';
+import { APP_NAME } from '../lib/brand.js';
 import { WhisperModelPicker } from './WhisperModelPicker.js';
 
 interface Props {
@@ -68,7 +69,7 @@ function Header({ step }: { step: Step }) {
   const stepNum = step === 'welcome' ? 1 : step === 'model' ? 2 : 3;
   return (
     <div className="mb-6 flex items-baseline justify-between">
-      <h1 className="text-2xl font-semibold tracking-tight text-white">Set up Lumen</h1>
+      <h1 className="text-2xl font-semibold tracking-tight text-white">Set up {APP_NAME}</h1>
       <span className="text-[11px] font-medium uppercase tracking-[0.2em] text-white/40">
         Step {stepNum} of 3
       </span>
@@ -80,8 +81,8 @@ function Welcome({ onNext }: { onNext: () => void }) {
   return (
     <div className="flex flex-col gap-5">
       <p className="text-sm leading-relaxed text-white/70">
-        Lumen records and transcribes meetings entirely on your machine. Before we start, you'll
-        pick a transcription model and download it (typically a few hundred MB).
+        {APP_NAME} records and transcribes meetings entirely on your machine. Before we start,
+        you'll pick a transcription model and download it (typically a few hundred MB).
       </p>
       <p className="text-sm leading-relaxed text-white/70">
         You can also enter optional API keys for diarization and AI summaries — or skip and add them

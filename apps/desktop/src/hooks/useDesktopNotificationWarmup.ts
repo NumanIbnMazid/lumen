@@ -2,7 +2,7 @@ import { useEffect } from 'react';
 
 /**
  * Prompts for OS notification permission when possible so “summary ready” toasts
- * can appear while Lumen is in the background (first visit to the main shell).
+ * can appear while the app is in the background (first visit to the main shell).
  */
 export function useDesktopNotificationWarmup() {
   useEffect(() => {

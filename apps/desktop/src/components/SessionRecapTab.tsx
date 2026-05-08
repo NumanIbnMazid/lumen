@@ -1,8 +1,17 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { marked } from 'marked';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
+import {
+  Component,
+  type ErrorInfo,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { useLocation } from 'react-router-dom';
 import { type SummaryCustomTemplate, useSettings } from '../hooks/useSettings.js';
 import {
@@ -11,13 +20,18 @@ import {
   shouldClearPipelineForSummary,
   writePipelineState,
 } from '../lib/meetingSummaryPipelineStorage.js';
-import { SUMMARY_BUILTIN_TEMPLATE_OPTIONS } from '../lib/summaryBuiltinTemplates.js';
 import { buildDocumentMarkdown } from '../lib/summaryMarkdown.js';
+import {
+  DEFAULT_SUMMARY_TEMPLATES,
+  isTemplateValid,
+  templateIconEmoji,
+} from '../lib/summaryTemplateCatalog.js';
 import {
   SummaryMarkdownEditor,
   type SummaryMarkdownEditorHandle,
   type SummaryPayload,
 } from './SummaryMarkdownEditor.js';
+import { SummaryTemplateManagerModal } from './SummaryTemplateManagerModal.js';
 
 marked.use({ gfm: true, breaks: true });
 
@@ -49,14 +63,81 @@ const LANG_OPTIONS: { code: string; label: string; flag: string }[] = [
   { code: 'ru', label: 'Русский', flag: '🇷🇺' },
 ];
 
-function mergeRecapTemplateOptions(
-  customs: SummaryCustomTemplate[]
-): { id: string; label: string }[] {
+function normalizeSummaryPayload(row: SummaryPayload | null): SummaryPayload | null {
+  if (!row) return null;
+  const sections = Array.isArray(row.sections)
+    ? row.sections.map((s, i) => ({
+        id: s?.id ?? `sec-${i + 1}`,
+        title: s?.title ?? `Section ${i + 1}`,
+        content: s?.content ?? '',
+        speakers: Array.isArray(s?.speakers) ? s.speakers.filter((x) => typeof x === 'string') : [],
+        anchorTimeS:
+          typeof s?.anchorTimeS === 'number' && Number.isFinite(s.anchorTimeS)
+            ? s.anchorTimeS
+            : null,
+        transcriptContext: typeof s?.transcriptContext === 'string' ? s.transcriptContext : null,
+      }))
+    : [];
+  const keyTimestamps = Array.isArray(row.keyTimestamps)
+    ? row.keyTimestamps
+        .filter(
+          (k) =>
+            typeof k?.label === 'string' && typeof k?.timeS === 'number' && Number.isFinite(k.timeS)
+        )
+        .map((k) => ({ label: k.label, timeS: k.timeS }))
+    : [];
+  return {
+    ...row,
+    title: typeof row.title === 'string' && row.title.trim() ? row.title : 'Meeting recap',
+    template: typeof row.template === 'string' && row.template.trim() ? row.template : 'meeting',
+    provider: typeof row.provider === 'string' && row.provider.trim() ? row.provider : 'unknown',
+    sections,
+    actionItems: Array.isArray(row.actionItems)
+      ? row.actionItems.filter((x): x is string => typeof x === 'string')
+      : [],
+    keyTimestamps,
+  };
+}
+
+function mergeRecapTemplateOptions(customs: SummaryCustomTemplate[]): {
+  id: string;
+  label: string;
+  valid: boolean;
+  category: 'default' | 'personal';
+  icon: string;
+}[] {
+  const defaults = DEFAULT_SUMMARY_TEMPLATES.map((t) => ({
+    id: t.id,
+    label: t.name,
+    category: 'default' as const,
+    icon: t.icon,
+  }));
   const customOpts = customs.map((t) => ({
     id: `custom:${t.id}`,
     label: t.name.trim() || 'Custom template',
+    valid: isTemplateValid(t),
+    category: 'personal' as const,
+    icon: t.icon ?? 'document-text',
   }));
-  return [...SUMMARY_BUILTIN_TEMPLATE_OPTIONS, ...customOpts];
+  return [
+    ...defaults.map((d) => ({ ...d, valid: true })),
+    ...customOpts.map((c) => ({ ...c, label: c.valid ? c.label : `${c.label} (incomplete)` })),
+  ];
+}
+
+function highlightTemplateLabel(
+  label: string,
+  query: string
+): { before: string; match: string; after: string } {
+  const q = query.trim();
+  if (!q) return { before: label, match: '', after: '' };
+  const start = label.toLowerCase().indexOf(q.toLowerCase());
+  if (start < 0) return { before: label, match: '', after: '' };
+  return {
+    before: label.slice(0, start),
+    match: label.slice(start, start + q.length),
+    after: label.slice(start + q.length),
+  };
 }
 
 function formatStoredSummaryTemplateLabel(
@@ -70,15 +151,44 @@ function formatStoredSummaryTemplateLabel(
     if (c) return c.name.trim() || 'Custom template';
     return 'Custom template (missing)';
   }
-  return SUMMARY_BUILTIN_TEMPLATE_OPTIONS.find((b) => b.id === stored)?.label ?? stored;
+  return DEFAULT_SUMMARY_TEMPLATES.find((b) => b.id === stored)?.name ?? stored;
 }
 
 type Phase = 'idle' | 'diarizing' | 'summarizing' | 'error';
 
-type EvidenceOpenState = {
-  title: string;
-  text: string;
-};
+class SessionRecapErrorBoundary extends Component<
+  { children: ReactNode; resetKey: string },
+  { hasError: boolean }
+> {
+  override state = { hasError: false };
+
+  static getDerivedStateFromError(): { hasError: boolean } {
+    return { hasError: true };
+  }
+
+  override componentDidCatch(error: unknown, info: ErrorInfo): void {
+    console.error('[SessionRecapTab] render failure prevented', error, info);
+  }
+
+  override componentDidUpdate(
+    prevProps: Readonly<{ children: ReactNode; resetKey: string }>
+  ): void {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.hasError) {
+      this.setState({ hasError: false });
+    }
+  }
+
+  override render() {
+    if (this.state.hasError) {
+      return (
+        <div className="glass rounded-2xl p-6 text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
+          Summary view hit an unexpected rendering issue. Try reopening this session.
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 export function SessionRecapTab({
   meetingId,
@@ -91,26 +201,51 @@ export function SessionRecapTab({
   onOpenTranscriptMs: (ms: number) => void;
   onReloadSession: () => Promise<void>;
 }) {
+  return (
+    <SessionRecapErrorBoundary resetKey={meetingId}>
+      <SessionRecapTabInner
+        meetingId={meetingId}
+        isLive={isLive}
+        onOpenTranscriptMs={onOpenTranscriptMs}
+        onReloadSession={onReloadSession}
+      />
+    </SessionRecapErrorBoundary>
+  );
+}
+
+function SessionRecapTabInner({
+  meetingId,
+  isLive,
+  onOpenTranscriptMs,
+  onReloadSession,
+}: {
+  meetingId: string;
+  isLive: boolean;
+  onOpenTranscriptMs: (ms: number) => void;
+  onReloadSession: () => Promise<void>;
+}) {
   const { settings, save } = useSettings();
   const location = useLocation();
+  void onOpenTranscriptMs;
   const [summary, setSummary] = useState<SummaryPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [phase, setPhase] = useState<Phase>('idle');
   const [error, setError] = useState<string | null>(null);
   const [regenBusy, setRegenBusy] = useState(false);
-  const [evidenceOpen, setEvidenceOpen] = useState<EvidenceOpenState | null>(null);
+  const [sessionTemplate, setSessionTemplate] = useState('meeting');
+  const [sessionLanguage, setSessionLanguage] = useState('en');
+  const [sessionDetailLevel, setSessionDetailLevel] = useState('standard');
+  const [templateSearch, setTemplateSearch] = useState('');
+  const [templateSelectedLabel, setTemplateSelectedLabel] = useState('');
+  const [templatePickerOpen, setTemplatePickerOpen] = useState(false);
+  const [templatePickerIndex, setTemplatePickerIndex] = useState(0);
+  const [templateModalOpen, setTemplateModalOpen] = useState(false);
+  const [templateModalCreate, setTemplateModalCreate] = useState(false);
+  const templatePickerRef = useRef<HTMLDivElement | null>(null);
   const editorMdRef = useRef<SummaryMarkdownEditorHandle>(null);
   const [copyAllConfirmed, setCopyAllConfirmed] = useState(false);
   const copyAllResetTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    if (!evidenceOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setEvidenceOpen(null);
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [evidenceOpen]);
+  const [editorReady, setEditorReady] = useState(false);
 
   const load = useCallback(
     async (opts?: { silent?: boolean }) => {
@@ -121,7 +256,7 @@ export function SessionRecapTab({
           meeting_id: meetingId,
           meetingId,
         });
-        setSummary(row ?? null);
+        setSummary(normalizeSummaryPayload(row ?? null));
         if (!silent) setError(null);
 
         const stored = readPipelineState(meetingId);
@@ -170,13 +305,40 @@ export function SessionRecapTab({
       clearTimeout(copyAllResetTimer.current);
       copyAllResetTimer.current = null;
     }
-  }, [summary?.id]);
+  }, [summary]);
 
   useEffect(() => {
     return () => {
       if (copyAllResetTimer.current) clearTimeout(copyAllResetTimer.current);
     };
   }, []);
+
+  useEffect(() => {
+    if (!summary) {
+      setEditorReady(false);
+      return;
+    }
+    setEditorReady(false);
+    let idleId: number | null = null;
+    const timer = window.setTimeout(() => {
+      if ('requestIdleCallback' in window) {
+        idleId = window.requestIdleCallback(
+          () => {
+            setEditorReady(true);
+          },
+          { timeout: 300 }
+        );
+      } else {
+        setEditorReady(true);
+      }
+    }, 0);
+    return () => {
+      clearTimeout(timer);
+      if (idleId !== null && 'cancelIdleCallback' in window) {
+        window.cancelIdleCallback(idleId);
+      }
+    };
+  }, [summary]);
 
   useEffect(() => {
     const unsubs: (() => void)[] = [];
@@ -229,6 +391,25 @@ export function SessionRecapTab({
     };
   }, [meetingId, load, onReloadSession]);
 
+  useEffect(() => {
+    if (phase !== 'diarizing' && phase !== 'summarizing') return;
+    const timer = window.setTimeout(() => {
+      const st = readPipelineState(meetingId);
+      if (!st) {
+        setPhase('idle');
+        return;
+      }
+      // Recovery path: if progress event was lost, unblock Regenerate.
+      const elapsedMs = Date.now() - st.startedAt;
+      if (elapsedMs >= 180_000) {
+        clearPipelineState(meetingId);
+        setPhase('idle');
+        setRegenBusy(false);
+      }
+    }, 185_000);
+    return () => window.clearTimeout(timer);
+  }, [phase, meetingId]);
+
   const copyAll = async () => {
     const md = editorMdRef.current?.getMarkdown().trim();
     if (!md) return;
@@ -247,6 +428,16 @@ export function SessionRecapTab({
 
   const regenerate = async () => {
     if (!settings || regenBusy) return;
+    if (sessionTemplate.startsWith('custom:')) {
+      const tid = sessionTemplate.slice('custom:'.length);
+      const selected = (settings.summaryCustomTemplates ?? []).find((t) => t.id === tid);
+      if (!selected || !isTemplateValid(selected)) {
+        setError(
+          'Selected custom template is incomplete. Open "View all", fill title/context/sections, then try again.'
+        );
+        return;
+      }
+    }
     setRegenBusy(true);
     setError(null);
     const t = Date.now();
@@ -256,7 +447,11 @@ export function SessionRecapTab({
       await invoke('generate_summary', {
         meeting_id: meetingId,
         meetingId,
-        template: settings.summaryTemplate,
+        template: sessionTemplate,
+        output_language: sessionLanguage,
+        outputLanguage: sessionLanguage,
+        detail_level: sessionDetailLevel,
+        detailLevel: sessionDetailLevel,
       });
     } catch (e) {
       clearPipelineState(meetingId);
@@ -268,25 +463,76 @@ export function SessionRecapTab({
   };
 
   const setSummaryLanguage = async (code: string) => {
-    if (!settings) return;
-    await save({ ...settings, summaryOutputLanguage: code });
+    setSessionLanguage(code);
   };
 
-  const setSummaryTemplatePref = async (template: string) => {
+  const setSummaryTemplatePref = useCallback(async (template: string) => {
+    setSessionTemplate(template);
+  }, []);
+
+  const templateOptions = useMemo(
+    () => mergeRecapTemplateOptions(settings?.summaryCustomTemplates ?? []),
+    [settings?.summaryCustomTemplates]
+  );
+  const filteredTemplateOptions = useMemo(() => {
+    const q = templateSearch.trim().toLowerCase();
+    if (!q) return templateOptions;
+    return templateOptions.filter((o) => o.label.toLowerCase().includes(q));
+  }, [templateSearch, templateOptions]);
+
+  const chooseTemplate = useCallback(
+    (id: string) => {
+      const nextLabel = templateOptions.find((o) => o.id === id)?.label ?? id;
+      setTemplateSelectedLabel(nextLabel);
+      setTemplateSearch('');
+      setTemplatePickerOpen(false);
+      setTemplatePickerIndex(0);
+      void setSummaryTemplatePref(id);
+    },
+    [templateOptions, setSummaryTemplatePref]
+  );
+
+  useEffect(() => {
     if (!settings) return;
-    await save({ ...settings, summaryTemplate: template });
-  };
+    const legacyPrefix = 'custom:sys-';
+    if (sessionTemplate.startsWith(legacyPrefix)) {
+      const normalized = sessionTemplate.slice(legacyPrefix.length).trim();
+      if (normalized) {
+        setSessionTemplate(normalized);
+      }
+      return;
+    }
+    const label = templateOptions.find((o) => o.id === sessionTemplate)?.label ?? sessionTemplate;
+    setTemplateSelectedLabel(label);
+    if (!templatePickerOpen) setTemplateSearch('');
+  }, [settings, sessionTemplate, templateOptions, templatePickerOpen]);
+
+  useEffect(() => {
+    const onDocPointerDown = (event: MouseEvent) => {
+      if (!templatePickerRef.current) return;
+      if (templatePickerRef.current.contains(event.target as Node)) return;
+      setTemplatePickerOpen(false);
+    };
+    document.addEventListener('mousedown', onDocPointerDown);
+    return () => document.removeEventListener('mousedown', onDocPointerDown);
+  }, []);
 
   const setDetailLevel = async (lvl: string) => {
-    if (!settings) return;
-    await save({ ...settings, summaryDetailLevel: lvl });
+    setSessionDetailLevel(lvl);
   };
 
-  const formatTs = (s: number) => {
-    const m = Math.floor(s / 60);
-    const sec = Math.floor(s % 60);
-    return `${m.toString().padStart(2, '0')}:${sec.toString().padStart(2, '0')}`;
-  };
+  useEffect(() => {
+    if (!settings) return;
+    if (summary) {
+      setSessionTemplate(summary.template || settings.summaryTemplate || 'meeting');
+      setSessionLanguage(summary.outputLanguage || settings.summaryOutputLanguage || 'en');
+      setSessionDetailLevel(summary.detailLevel || settings.summaryDetailLevel || 'standard');
+      return;
+    }
+    setSessionTemplate(settings.summaryTemplate || 'meeting');
+    setSessionLanguage(settings.summaryOutputLanguage || 'en');
+    setSessionDetailLevel(settings.summaryDetailLevel || 'standard');
+  }, [settings, summary]);
 
   const showProgress = phase === 'diarizing' || phase === 'summarizing';
   const hasSummary = Boolean(summary);
@@ -296,6 +542,9 @@ export function SessionRecapTab({
     : isLive
       ? 'Generate an initial draft from the transcript captured so far.'
       : 'Generate the first summary for this recording.';
+
+  /** True while diarization / summarization is running (events) or Regenerate is awaiting `generate_summary`. */
+  const summaryPipelineBusy = showProgress || regenBusy;
 
   if (loading && !summary && !showProgress) {
     return (
@@ -307,9 +556,6 @@ export function SessionRecapTab({
       </div>
     );
   }
-
-  /** True while diarization / summarization is running (events) or Regenerate is awaiting `generate_summary`. */
-  const summaryPipelineBusy = showProgress || regenBusy;
 
   return (
     <div className="space-y-4">
@@ -339,7 +585,7 @@ export function SessionRecapTab({
           <select
             className="glass-input rounded-lg px-2 py-1.5 text-xs outline-none"
             style={{ color: 'var(--lumen-text-primary)' }}
-            value={settings?.summaryOutputLanguage ?? 'en'}
+            value={sessionLanguage}
             onChange={(e) => void setSummaryLanguage(e.target.value)}
             disabled={summaryPipelineBusy || !settings}
           >
@@ -350,25 +596,168 @@ export function SessionRecapTab({
             ))}
           </select>
         </label>
-        <label
+        <div
           className="flex items-center gap-1.5 text-xs"
           style={{ color: 'var(--lumen-text-secondary)' }}
         >
-          Template
-          <select
-            className="glass-input rounded-lg px-2 py-1.5 text-xs outline-none"
-            style={{ color: 'var(--lumen-text-primary)' }}
-            value={settings?.summaryTemplate ?? 'meeting'}
-            onChange={(e) => void setSummaryTemplatePref(e.target.value)}
-            disabled={summaryPipelineBusy || !settings}
-          >
-            {mergeRecapTemplateOptions(settings?.summaryCustomTemplates ?? []).map((o) => (
-              <option key={o.id} value={o.id}>
-                {o.label}
-              </option>
-            ))}
-          </select>
-        </label>
+          <span>Template</span>
+          <div className="relative flex items-center gap-1.5" ref={templatePickerRef}>
+            <button
+              type="button"
+              className="glass-input inline-flex w-[220px] items-center justify-between rounded-lg px-2 py-1.5 text-xs outline-none"
+              style={{ color: 'var(--lumen-text-primary)' }}
+              disabled={summaryPipelineBusy || !settings}
+              onClick={() => {
+                setTemplatePickerOpen(true);
+                setTemplateSearch('');
+                setTemplatePickerIndex(0);
+              }}
+            >
+              <span className="truncate text-left">
+                {templateSelectedLabel || 'Select template'}
+              </span>
+              <span aria-hidden style={{ color: 'var(--lumen-text-muted)' }}>
+                ▾
+              </span>
+            </button>
+            {templatePickerOpen && !summaryPipelineBusy && settings && (
+              <div
+                className="absolute left-0 top-[calc(100%+6px)] z-30 max-h-72 w-[320px] overflow-auto rounded-lg border p-1 shadow-xl"
+                style={{
+                  borderColor: 'var(--lumen-glass-border)',
+                  background: 'var(--lumen-bg-deep)',
+                }}
+              >
+                <input
+                  className="glass-input mb-1 w-full rounded px-2 py-1.5 text-xs outline-none"
+                  style={{ color: 'var(--lumen-text-primary)' }}
+                  value={templateSearch}
+                  onChange={(e) => {
+                    setTemplateSearch(e.target.value);
+                    setTemplatePickerIndex(0);
+                  }}
+                  onFocus={() => setTemplatePickerOpen(true)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'ArrowDown') {
+                      e.preventDefault();
+                      setTemplatePickerIndex((i) =>
+                        Math.min(i + 1, Math.max(0, filteredTemplateOptions.length - 1))
+                      );
+                      return;
+                    }
+                    if (e.key === 'ArrowUp') {
+                      e.preventDefault();
+                      setTemplatePickerIndex((i) => Math.max(i - 1, 0));
+                      return;
+                    }
+                    if (e.key === 'Enter') {
+                      const item = filteredTemplateOptions[templatePickerIndex];
+                      if (item) {
+                        e.preventDefault();
+                        chooseTemplate(item.id);
+                      }
+                      return;
+                    }
+                    if (e.key === 'Escape') {
+                      setTemplatePickerOpen(false);
+                    }
+                  }}
+                  placeholder="Search templates..."
+                />
+                {filteredTemplateOptions.length === 0 ? (
+                  <div className="px-2 py-1.5 text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
+                    No templates match.
+                  </div>
+                ) : (
+                  filteredTemplateOptions.map((o, idx) => {
+                    const h = highlightTemplateLabel(o.label, templateSearch);
+                    return (
+                      <button
+                        key={o.id}
+                        type="button"
+                        className={`flex w-full items-center justify-between rounded px-2 py-1.5 text-left text-xs ${
+                          idx === templatePickerIndex ? 'bg-white/[0.12]' : 'hover:bg-white/[0.06]'
+                        }`}
+                        style={{ color: 'var(--lumen-text-secondary)' }}
+                        onMouseEnter={() => setTemplatePickerIndex(idx)}
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          chooseTemplate(o.id);
+                        }}
+                      >
+                        <span className="flex items-center gap-1.5">
+                          <span>{templateIconEmoji(o.icon)}</span>
+                          <span
+                            className="rounded px-1 py-0.5 text-[10px]"
+                            style={{
+                              background:
+                                o.category === 'default'
+                                  ? 'rgb(79 70 229 / 0.18)'
+                                  : 'rgb(56 189 248 / 0.18)',
+                              color:
+                                o.category === 'default' ? 'rgb(199 210 254)' : 'rgb(186 230 253)',
+                            }}
+                          >
+                            {o.category === 'default' ? 'Default' : 'Personal'}
+                          </span>
+                          <span>
+                            {h.before}
+                            {h.match ? (
+                              <mark className="bg-transparent font-semibold text-white">
+                                {h.match}
+                              </mark>
+                            ) : null}
+                            {h.after}
+                          </span>
+                        </span>
+                        {o.category === 'personal' && !o.valid ? (
+                          <span className="rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] text-rose-300">
+                            Incomplete
+                          </span>
+                        ) : null}
+                      </button>
+                    );
+                  })
+                )}
+                <div
+                  className="mt-1 border-t pt-1"
+                  style={{ borderColor: 'var(--lumen-glass-border)' }}
+                >
+                  <button
+                    type="button"
+                    className="flex w-full items-center justify-between rounded px-2 py-1.5 text-left text-xs hover:bg-white/[0.06]"
+                    style={{ color: 'var(--lumen-text-secondary)' }}
+                    onClick={() => {
+                      setTemplatePickerOpen(false);
+                      setTemplateModalCreate(false);
+                      setTemplateModalOpen(true);
+                    }}
+                  >
+                    <span>View all templates</span>
+                    <span aria-hidden style={{ color: 'var(--lumen-text-muted)' }}>
+                      ↗
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="flex w-full items-center justify-between rounded px-2 py-1.5 text-left text-xs hover:bg-white/[0.06]"
+                    style={{ color: 'var(--lumen-text-secondary)' }}
+                    onClick={() => {
+                      setTemplatePickerOpen(false);
+                      setTemplateModalCreate(true);
+                      setTemplateModalOpen(true);
+                    }}
+                  >
+                    <span>Create new template</span>
+                    <span aria-hidden style={{ color: 'var(--lumen-text-muted)' }}>
+                      ＋
+                    </span>
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
         <label
           className="flex items-center gap-1.5 text-xs"
           style={{ color: 'var(--lumen-text-secondary)' }}
@@ -377,7 +766,7 @@ export function SessionRecapTab({
           <select
             className="glass-input rounded-lg px-2 py-1.5 text-xs outline-none"
             style={{ color: 'var(--lumen-text-primary)' }}
-            value={settings?.summaryDetailLevel ?? 'standard'}
+            value={sessionDetailLevel}
             onChange={(e) => void setDetailLevel(e.target.value)}
             disabled={summaryPipelineBusy || !settings}
           >
@@ -428,7 +817,12 @@ export function SessionRecapTab({
                 : 'Summary is being generated'
               : actionHint
           }
-          className="rounded-lg bg-indigo-500/25 px-3 py-1.5 text-xs font-medium text-indigo-200 hover:bg-indigo-500/35 disabled:opacity-50 disabled:pointer-events-none"
+          className="rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors disabled:opacity-50 disabled:pointer-events-none"
+          style={{
+            background: 'rgb(79 70 229 / 0.22)',
+            color: 'var(--lumen-text-primary)',
+            border: '1px solid rgb(79 70 229 / 0.34)',
+          }}
         >
           {summaryPipelineBusy
             ? phase === 'diarizing'
@@ -531,206 +925,110 @@ export function SessionRecapTab({
               }}
             />
           ) : null}
-          <div className="space-y-1">
-            <p
-              className="text-[11px] uppercase tracking-wider"
-              style={{ color: 'var(--lumen-text-muted)' }}
-            >
-              {formatStoredSummaryTemplateLabel(
-                summary.template,
-                settings?.summaryCustomTemplates ?? []
-              )}{' '}
-              · Generated with {providerDisplayName(summary.provider)}
-            </p>
-          </div>
-
-          {summary.keyTimestamps.length > 0 && (
-            <div className="flex flex-wrap gap-2">
-              {summary.keyTimestamps.map((ts) => (
-                <button
-                  key={`${ts.label}-${ts.timeS}`}
-                  type="button"
-                  onClick={() => onOpenTranscriptMs(Math.floor(ts.timeS * 1000))}
-                  className="rounded-full border px-3 py-1 text-[11px] font-medium transition-colors hover:bg-white/[0.06]"
+          <div
+            className="rounded-2xl border px-4 py-3"
+            style={{
+              borderColor: 'var(--lumen-glass-border)',
+              background: 'var(--lumen-glass-fill)',
+            }}
+          >
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="min-w-0">
+                <p
+                  className="text-[11px] uppercase tracking-wider"
+                  style={{ color: 'var(--lumen-text-muted)' }}
+                >
+                  AI Summary
+                </p>
+                <p
+                  className="mt-1 truncate text-base font-semibold"
+                  style={{ color: 'var(--lumen-text-primary)' }}
+                >
+                  {summary.title?.trim() || 'Meeting recap'}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span
+                  className="rounded-full border px-2 py-0.5"
                   style={{
-                    borderColor: 'var(--lumen-glass-border-strong)',
+                    borderColor: 'var(--lumen-glass-border)',
                     color: 'var(--lumen-text-secondary)',
                   }}
                 >
-                  {formatTs(ts.timeS)} — {ts.label}
-                </button>
-              ))}
+                  {formatStoredSummaryTemplateLabel(
+                    summary.template,
+                    settings?.summaryCustomTemplates ?? []
+                  )}
+                </span>
+                <span
+                  className="rounded-full border px-2 py-0.5"
+                  style={{
+                    borderColor: 'var(--lumen-glass-border)',
+                    color: 'var(--lumen-text-secondary)',
+                  }}
+                >
+                  {providerDisplayName(summary.provider)}
+                </span>
+                <span
+                  className="rounded-full border px-2 py-0.5"
+                  style={{
+                    borderColor: 'var(--lumen-glass-border)',
+                    color: 'var(--lumen-text-secondary)',
+                  }}
+                >
+                  {summary.sections.length} section{summary.sections.length === 1 ? '' : 's'}
+                </span>
+              </div>
             </div>
-          )}
+          </div>
 
-          <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(200px,260px)] lg:items-start">
-            <div className="min-w-0">
+          <div className="min-w-0">
+            {editorReady ? (
               <SummaryMarkdownEditor
                 ref={editorMdRef}
                 key={summary.id}
                 meetingId={meetingId}
                 summaryId={summary.id}
                 initialMarkdown={buildDocumentMarkdown(summary)}
-                onSynced={(row) => setSummary(row)}
+                onSynced={(row) => setSummary(normalizeSummaryPayload(row))}
               />
-            </div>
-            <aside
-              className="space-y-3 lg:sticky lg:top-4 lg:max-h-[min(72vh,calc(100vh-120px))] overflow-y-auto rounded-2xl border p-4"
-              style={{
-                borderColor: 'var(--lumen-glass-border)',
-                background: 'var(--lumen-glass-fill)',
-              }}
-              aria-label="Section evidence and timestamps"
-            >
-              <h3
-                className="text-[11px] font-semibold uppercase tracking-wider"
-                style={{ color: 'var(--lumen-text-tertiary)' }}
+            ) : (
+              <div
+                className="glass rounded-2xl border p-5 text-sm"
+                style={{
+                  color: 'var(--lumen-text-muted)',
+                  borderColor: 'var(--lumen-glass-border)',
+                }}
               >
-                Section tools
-              </h3>
-              <p
-                className="text-[10px] leading-relaxed"
-                style={{ color: 'var(--lumen-text-muted)' }}
-              >
-                Click a section title to jump to that heading in the recap. Anchors jump to
-                transcript; Trace shows context here without moving the recap. Editing headings can
-                misalign rail → recap briefly until you pause typing.
-              </p>
-              {summary.sections.map((sec, idx) => (
-                <div
-                  key={`${sec.id}-${idx}`}
-                  className="rounded-xl border px-3 py-2 space-y-1.5"
-                  style={{ borderColor: 'var(--lumen-glass-border)' }}
-                >
-                  <button
-                    type="button"
-                    title="Jump to this section in the recap"
-                    className="-mx-0.5 block w-[calc(100%+4px)] rounded-md px-0.5 py-0.5 text-left text-[13px] font-medium leading-snug outline-none hover:bg-white/[0.06] focus-visible:ring-2 focus-visible:ring-indigo-500/40"
-                    style={{ color: 'var(--lumen-text-primary)' }}
-                    onClick={() => editorMdRef.current?.scrollToSectionIndex(idx)}
-                  >
-                    {sec.title || `Section ${idx + 1}`}
-                  </button>
-                  <div className="flex flex-wrap items-center gap-1">
-                    <span
-                      className="text-[10px] font-mono opacity-70"
-                      style={{ color: 'var(--lumen-text-muted)' }}
-                    >
-                      #{idx + 1}
-                    </span>
-                    {sec.anchorTimeS != null && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const t = sec.anchorTimeS;
-                          if (t == null) return;
-                          onOpenTranscriptMs(Math.floor(t * 1000));
-                        }}
-                        className="rounded-md border px-1.5 py-0.5 text-[10px] font-mono tabular-nums hover:bg-white/[0.06]"
-                        style={{
-                          borderColor: 'var(--lumen-glass-border)',
-                          color: 'var(--lumen-text-tertiary)',
-                        }}
-                      >
-                        {formatTs(sec.anchorTimeS)}
-                      </button>
-                    )}
-                    {sec.transcriptContext ? (
-                      <button
-                        type="button"
-                        title="Show transcript excerpts this section is based on"
-                        onClick={() => {
-                          setEvidenceOpen({
-                            title: sec.title || `Section ${idx + 1}`,
-                            text: sec.transcriptContext ?? '',
-                          });
-                        }}
-                        className="inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] hover:bg-white/[0.06]"
-                        style={{
-                          borderColor: 'var(--lumen-glass-border)',
-                          color: 'var(--lumen-text-secondary)',
-                        }}
-                      >
-                        Trace
-                      </button>
-                    ) : null}
+                <div className="flex items-center gap-3">
+                  <span className="inline-block h-4 w-4 animate-spin rounded-full border-2 border-white/10 border-t-indigo-400" />
+                  <div>
+                    <p className="font-medium" style={{ color: 'var(--lumen-text-primary)' }}>
+                      Preparing editor
+                    </p>
+                    <p className="mt-0.5 text-xs">Loading the summary content for editing…</p>
                   </div>
-                  {sec.speakers.length > 0 && (
-                    <div className="flex flex-wrap gap-1 pt-0.5">
-                      {sec.speakers.map((sp) => (
-                        <span
-                          key={sp}
-                          className="rounded px-1.5 py-0.5 text-[9px] font-medium uppercase tracking-wide"
-                          style={{
-                            background: 'var(--lumen-glass-fill-strong)',
-                            border: '1px solid var(--lumen-glass-border)',
-                            color: 'var(--lumen-text-tertiary)',
-                          }}
-                        >
-                          {sp}
-                        </span>
-                      ))}
-                    </div>
-                  )}
                 </div>
-              ))}
-            </aside>
+              </div>
+            )}
           </div>
         </div>
       ) : null}
-
-      {evidenceOpen
-        ? createPortal(
-            <>
-              <button
-                type="button"
-                aria-label="Close transcript context overlay"
-                className="fixed inset-0 z-[800] bg-black/45 backdrop-blur-[1px]"
-                style={{ cursor: 'default' }}
-                onClick={() => setEvidenceOpen(null)}
-              />
-              {/* biome-ignore lint/a11y/useSemanticElements: portal modal uses fixed layout + backdrop; native dialog has poor styling fit */}
-              <div
-                role="dialog"
-                aria-modal="true"
-                aria-labelledby="session-recap-trace-heading"
-                className="glass fixed left-1/2 top-1/2 z-[810] box-border max-h-[min(72vh,calc(100dvh-2rem))] w-[min(32rem,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-2xl border p-5 shadow-xl"
-                style={{
-                  borderColor: 'var(--lumen-glass-border)',
-                }}
-                tabIndex={-1}
-                onMouseDown={(e) => e.stopPropagation()}
-                onClick={(e) => e.stopPropagation()}
-                onKeyDown={(e) => {
-                  e.stopPropagation();
-                }}
-              >
-                <h3
-                  id="session-recap-trace-heading"
-                  className="text-sm font-semibold"
-                  style={{ color: 'var(--lumen-text-primary)' }}
-                >
-                  Transcript context — {evidenceOpen.title}
-                </h3>
-                <p
-                  className="mt-3 whitespace-pre-wrap text-sm leading-relaxed"
-                  style={{ color: 'var(--lumen-text-secondary)' }}
-                >
-                  {evidenceOpen.text}
-                </p>
-                <button
-                  type="button"
-                  onClick={() => setEvidenceOpen(null)}
-                  className="mt-4 rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-white/[0.08]"
-                  style={{ color: 'var(--lumen-text-secondary)' }}
-                >
-                  Close
-                </button>
-              </div>
-            </>,
-            document.body
-          )
-        : null}
+      {settings && templateModalOpen && (
+        <SummaryTemplateManagerModal
+          open={templateModalOpen}
+          startCreate={templateModalCreate}
+          onClose={() => {
+            setTemplateModalOpen(false);
+            setTemplateModalCreate(false);
+          }}
+          settings={settings}
+          save={save}
+          onApplyTemplate={(id) => {
+            chooseTemplate(id);
+          }}
+        />
+      )}
     </div>
   );
 }
