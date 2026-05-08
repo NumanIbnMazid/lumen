@@ -421,6 +421,28 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
 // Summary pipeline
 // ---------------------------------------------------------------------------
 
+const MIN_SUMMARY_SENTENCE_UNITS: usize = 3;
+const MIN_SUMMARY_CHAR_COUNT: usize = 120;
+
+fn estimated_sentence_units(text: &str) -> usize {
+    text.split(|c: char| matches!(c, '.' | '!' | '?' | '\n'))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .count()
+}
+
+fn transcript_is_too_short_for_summary(segments: &[crate::db::TranscriptSegmentRow]) -> bool {
+    let total_chars: usize = segments.iter().map(|s| s.text.trim().chars().count()).sum();
+    if total_chars < MIN_SUMMARY_CHAR_COUNT {
+        return true;
+    }
+    let units: usize = segments
+        .iter()
+        .map(|s| estimated_sentence_units(s.text.as_str()))
+        .sum();
+    units < MIN_SUMMARY_SENTENCE_UNITS
+}
+
 fn truncate_meeting_title_candidate(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         return s.to_string();
@@ -485,6 +507,12 @@ pub fn run_summary(
     let segments = db
         .get_transcript_segments(meeting_id)
         .map_err(|e| format!("get_transcript_segments failed: {e}"))?;
+    if transcript_is_too_short_for_summary(&segments) {
+        return Err(format!(
+            "Need a bit more transcript before generating a summary. Capture at least about {} sentences (roughly {}+ characters), then try again.",
+            MIN_SUMMARY_SENTENCE_UNITS, MIN_SUMMARY_CHAR_COUNT
+        ));
+    }
 
     let speakers = db
         .get_speakers(meeting_id)

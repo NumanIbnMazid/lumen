@@ -694,7 +694,7 @@ function CtrlButton({
         'flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium transition-all',
         disabled ? 'cursor-not-allowed opacity-35' : 'cursor-pointer active:scale-95',
         active
-          ? 'bg-rose-500/20 text-rose-300'
+          ? 'bg-indigo-500/20 text-indigo-200'
           : danger
             ? 'bg-rose-500/10 text-rose-400 hover:bg-rose-500/20 hover:text-rose-300'
             : 'hover:bg-white/[0.07]',

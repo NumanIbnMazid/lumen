@@ -82,10 +82,12 @@ type EvidenceOpenState = {
 
 export function SessionRecapTab({
   meetingId,
+  isLive,
   onOpenTranscriptMs,
   onReloadSession,
 }: {
   meetingId: string;
+  isLive: boolean;
   onOpenTranscriptMs: (ms: number) => void;
   onReloadSession: () => Promise<void>;
 }) {
@@ -287,6 +289,13 @@ export function SessionRecapTab({
   };
 
   const showProgress = phase === 'diarizing' || phase === 'summarizing';
+  const hasSummary = Boolean(summary);
+  const actionLabel = hasSummary ? 'Regenerate' : isLive ? 'Generate Draft' : 'Generate Summary';
+  const actionHint = hasSummary
+    ? 'Rewrite this recap using current language/template/detail settings.'
+    : isLive
+      ? 'Generate an initial draft from the transcript captured so far.'
+      : 'Generate the first summary for this recording.';
 
   if (loading && !summary && !showProgress) {
     return (
@@ -324,7 +333,7 @@ export function SessionRecapTab({
         <label
           className="flex items-center gap-1.5 text-xs"
           style={{ color: 'var(--lumen-text-secondary)' }}
-          title="Saved for the next summary. Click Regenerate to rewrite this recap in this language."
+          title={`Saved for the next summary. Click ${actionLabel} to apply these language settings.`}
         >
           <span>Language</span>
           <select
@@ -417,7 +426,7 @@ export function SessionRecapTab({
               ? phase === 'diarizing'
                 ? 'Speaker separation in progress'
                 : 'Summary is being generated'
-              : undefined
+              : actionHint
           }
           className="rounded-lg bg-indigo-500/25 px-3 py-1.5 text-xs font-medium text-indigo-200 hover:bg-indigo-500/35 disabled:opacity-50 disabled:pointer-events-none"
         >
@@ -425,7 +434,7 @@ export function SessionRecapTab({
             ? phase === 'diarizing'
               ? 'Separating speakers…'
               : 'Generating…'
-            : 'Regenerate'}
+            : actionLabel}
         </button>
       </div>
 

@@ -149,7 +149,7 @@ function RecentSessions({ onNavigate }: { onNavigate: () => void }) {
                 className="truncate text-sm font-medium"
                 style={{ color: 'var(--lumen-text-primary)' }}
               >
-                {s.title ?? `Recording ${s.id.slice(0, 6)}`}
+                {s.title ?? `Session ${s.id.slice(0, 6)}`}
               </span>
               <div
                 className="ml-4 shrink-0 flex items-center gap-2.5 text-xs"
