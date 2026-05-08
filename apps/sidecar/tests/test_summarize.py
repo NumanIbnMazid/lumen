@@ -217,3 +217,28 @@ async def test_summarize_custom_passes_guidance_to_claude() -> None:
     assert resp.status_code == 200
     assert captured.get("template") == "custom"
     assert captured.get("template_extra_guidance") == "Use three headings only."
+
+
+@pytest.mark.asyncio
+async def test_summarize_passes_detail_level_to_provider() -> None:
+    captured: dict[str, object] = {}
+
+    def fake_gen(**kwargs: object) -> dict:
+        captured.clear()
+        captured.update(kwargs)
+        return dict(_FAKE_RESPONSE)
+
+    with patch("lumen_ai.providers.openai_provider.generate_summary", side_effect=fake_gen):
+        async with AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.post(
+                "/summarize",
+                json={
+                    "transcript": _TRANSCRIPT,
+                    "template": "meeting",
+                    "provider": "openai",
+                    "api_key": "sk-test",
+                    "detail_level": "detailed",
+                },
+            )
+    assert resp.status_code == 200
+    assert captured.get("detail_level") == "detailed"

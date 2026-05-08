@@ -251,46 +251,66 @@ button:disabled,
 /* ─── Recap markdown (TipTap / ProseMirror) ────────────────────────────── */
 .recap-md-editor .recap-md-editor-inner {
   outline: none;
-  min-height: 48vh;
+  min-height: 50vh;
 }
 
 .recap-md-editor .ProseMirror {
   color: var(--lumen-text-primary);
   caret-color: var(--lumen-text-primary);
+  line-height: 1.65;
+  font-size: 0.95rem;
+  max-width: 78ch;
+}
+
+.recap-md-editor .ProseMirror > *:first-child {
+  margin-top: 0;
+}
+
+.recap-md-editor .ProseMirror > *:last-child {
+  margin-bottom: 0;
 }
 
 .recap-md-editor .ProseMirror p {
-  margin: 0.35em 0;
+  margin: 0.5em 0;
 }
 
 .recap-md-editor .ProseMirror h1 {
   font-size: 1.5rem;
   font-weight: 650;
   letter-spacing: -0.02em;
-  margin: 0.65em 0 0.35em;
+  margin: 0.5em 0 0.45em;
   line-height: 1.25;
   color: var(--lumen-text-primary);
 }
 
 .recap-md-editor .ProseMirror h2 {
-  font-size: 1.2rem;
+  font-size: 1.15rem;
   font-weight: 600;
   letter-spacing: -0.015em;
-  margin: 0.75em 0 0.35em;
+  margin: 1em 0 0.45em;
+  padding-top: 0.15rem;
   color: var(--lumen-text-primary);
 }
 
 .recap-md-editor .ProseMirror h3 {
-  font-size: 1.05rem;
+  font-size: 1rem;
   font-weight: 600;
-  margin: 0.6em 0 0.25em;
+  margin: 0.8em 0 0.35em;
   color: var(--lumen-text-secondary);
 }
 
 .recap-md-editor .ProseMirror ul,
 .recap-md-editor .ProseMirror ol {
   padding-left: 1.35rem;
-  margin: 0.35em 0;
+  margin: 0.55em 0;
+}
+
+.recap-md-editor .ProseMirror li {
+  margin: 0.2em 0;
+}
+
+.recap-md-editor .ProseMirror li > p {
+  margin: 0.18em 0;
 }
 
 .recap-md-editor .ProseMirror a {
@@ -318,6 +338,15 @@ button:disabled,
 .recap-md-editor .ProseMirror pre code {
   padding: 0;
   background: transparent;
+}
+
+.recap-md-editor .ProseMirror blockquote {
+  margin: 0.6em 0;
+  padding: 0.35em 0.85em;
+  border-left: 2px solid rgb(129 140 248 / 0.55);
+  color: var(--lumen-text-secondary);
+  background: rgb(99 102 241 / 0.07);
+  border-radius: 0.45rem;
 }
 
 .recap-md-editor .ProseMirror p.is-editor-empty:first-child::before {

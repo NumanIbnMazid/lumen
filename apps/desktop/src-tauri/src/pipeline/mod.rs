@@ -109,6 +109,7 @@ struct SummarizeRequest<'a> {
 }
 
 const CUSTOM_TEMPLATE_PREFIX: &str = "custom:";
+const DEFAULT_OVERRIDE_PREFIX: &str = "default-edit:";
 
 #[derive(Debug, Clone)]
 struct ResolvedSummaryTemplate {
@@ -118,6 +119,58 @@ struct ResolvedSummaryTemplate {
 }
 
 fn resolve_summary_template(selection: &str, settings: &Settings) -> ResolvedSummaryTemplate {
+    fn map_sidecar_template_id(sel: &str) -> &str {
+        match sel {
+            // Existing sidecar-native ids
+            "meeting" | "interview" | "lecture" | "standup" | "brainstorm" | "1on1"
+            | "client" | "product" | "sales" | "engineering" | "weekly_sync" => sel,
+            // Desktop default catalog ids -> closest sidecar-native equivalent
+            "technical_product_meeting" => "engineering",
+            "client_meeting" => "client",
+            "product_meeting" => "product",
+            "sales_discovery" => "sales",
+            "product_demo" => "sales",
+            "daily_standup" => "standup",
+            "coaching" => "1on1",
+            // Unknown ids should never 422 the sidecar
+            _ => "meeting",
+        }
+    }
+
+    fn build_guidance_from_template(ct: &crate::ipc::settings::SummaryCustomTemplate) -> Option<String> {
+        let mut instructions = ct.instructions.trim().to_string();
+        if instructions.is_empty() {
+            let mut built = String::new();
+            if !ct.session_context.trim().is_empty() {
+                built.push_str("Session context:\n");
+                built.push_str(ct.session_context.trim());
+                built.push_str("\n\n");
+            }
+            if !ct.sections.is_empty() {
+                built.push_str("Sections to include (in order):\n");
+                for (idx, s) in ct.sections.iter().enumerate() {
+                    let title = s.title.trim();
+                    if title.is_empty() {
+                        continue;
+                    }
+                    built.push_str(format!("{}. {}", idx + 1, title).as_str());
+                    let details = s.details.trim();
+                    if !details.is_empty() {
+                        built.push_str(" — ");
+                        built.push_str(details);
+                    }
+                    built.push('\n');
+                }
+            }
+            instructions = built.trim().to_string();
+        }
+        if instructions.trim().is_empty() {
+            None
+        } else {
+            Some(instructions)
+        }
+    }
+
     let sel = selection.trim();
     if let Some(id) = sel.strip_prefix(CUSTOM_TEMPLATE_PREFIX) {
         let id = id.trim();
@@ -129,22 +182,17 @@ fn resolve_summary_template(selection: &str, settings: &Settings) -> ResolvedSum
             };
         }
         let recorded = format!("{CUSTOM_TEMPLATE_PREFIX}{id}");
-        if let Some(ct) = settings
-            .summary_custom_templates
-            .iter()
-            .find(|t| t.id == id)
-        {
-            let instructions = ct.instructions.trim();
-            if instructions.is_empty() {
+        if let Some(ct) = settings.summary_custom_templates.iter().find(|t| t.id == id) {
+            let Some(instructions) = build_guidance_from_template(ct) else {
                 return ResolvedSummaryTemplate {
                     sidecar_template: "meeting".to_string(),
                     template_extra_guidance: None,
                     template_recorded: recorded,
                 };
-            }
+            };
             return ResolvedSummaryTemplate {
                 sidecar_template: "custom".to_string(),
-                template_extra_guidance: Some(instructions.to_string()),
+                template_extra_guidance: Some(instructions),
                 template_recorded: recorded,
             };
         }
@@ -155,8 +203,25 @@ fn resolve_summary_template(selection: &str, settings: &Settings) -> ResolvedSum
         };
     }
 
+    if !sel.is_empty() {
+        let override_id = format!("{DEFAULT_OVERRIDE_PREFIX}{sel}");
+        if let Some(ct) = settings
+            .summary_custom_templates
+            .iter()
+            .find(|t| t.id == override_id)
+        {
+            if let Some(instructions) = build_guidance_from_template(ct) {
+                return ResolvedSummaryTemplate {
+                    sidecar_template: "custom".to_string(),
+                    template_extra_guidance: Some(instructions),
+                    template_recorded: sel.to_string(),
+                };
+            }
+        }
+    }
+
     ResolvedSummaryTemplate {
-        sidecar_template: sel.to_string(),
+        sidecar_template: map_sidecar_template_id(sel).to_string(),
         template_extra_guidance: None,
         template_recorded: sel.to_string(),
     }
@@ -543,6 +608,10 @@ pub fn run_summary(
             }
         })
         .collect();
+    let max_transcript_time_s = segments
+        .iter()
+        .map(|s| s.end_ms.max(s.start_ms) as f64 / 1000.0)
+        .fold(0.0_f64, f64::max);
 
     let settings_snap = get_settings();
     let resolved = resolve_summary_template(template, &settings_snap);
@@ -602,7 +671,10 @@ pub fn run_summary(
             title: s.title.clone(),
             content: s.content.clone(),
             speakers: s.speakers.clone(),
-            anchor_time_s: s.start_time_s.or(s.end_time_s),
+            anchor_time_s: s
+                .start_time_s
+                .or(s.end_time_s)
+                .map(|t| t.max(0.0).min(max_transcript_time_s)),
             transcript_context: s.transcript_context.clone(),
         })
         .collect();
@@ -626,7 +698,14 @@ pub fn run_summary(
             if label.is_empty() {
                 return None;
             }
-            Some((label.to_owned(), ts))
+            if max_transcript_time_s <= 0.0 {
+                return Some((label.to_owned(), ts.max(0.0)));
+            }
+            // Reject clearly out-of-range model timestamps instead of showing impossible chips.
+            if ts < 0.0 || ts > max_transcript_time_s + 2.0 {
+                return None;
+            }
+            Some((label.to_owned(), ts.min(max_transcript_time_s)))
         })
         .collect();
 
@@ -655,6 +734,8 @@ pub fn run_summary(
             meeting_id,
             title_display,
             resolved.template_recorded.as_str(),
+            Some(output_language),
+            Some(detail_level),
             provider_saved,
             fallback_stored.as_deref(),
             &sections_vec,

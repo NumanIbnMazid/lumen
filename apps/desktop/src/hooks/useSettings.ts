@@ -4,6 +4,14 @@ import { useCallback, useEffect, useState } from 'react';
 export interface SummaryCustomTemplate {
   id: string;
   name: string;
+  icon: string;
+  createdBy: 'you' | 'lumen';
+  sessionContext: string;
+  sections: {
+    id: string;
+    title: string;
+    details: string;
+  }[];
   instructions: string;
 }
 
@@ -61,11 +69,26 @@ export function useSettings(): UseSettingsReturn {
 
   const reload = useCallback(async () => {
     const s = await invoke<Settings>('get_settings');
+    const normalizedTemplates = Array.isArray(s.summaryCustomTemplates)
+      ? s.summaryCustomTemplates.map((t) => ({
+          id: t.id,
+          name: t.name ?? '',
+          icon: t.icon ?? 'document-text',
+          createdBy: (t.createdBy === 'lumen' ? 'lumen' : 'you') as 'you' | 'lumen',
+          sessionContext: t.sessionContext ?? '',
+          sections: Array.isArray(t.sections)
+            ? t.sections.map((sec, idx) => ({
+                id: sec.id ?? `${t.id}-sec-${idx}`,
+                title: sec.title ?? '',
+                details: sec.details ?? '',
+              }))
+            : [],
+          instructions: t.instructions ?? '',
+        }))
+      : [];
     setSettings({
       ...s,
-      summaryCustomTemplates: Array.isArray(s.summaryCustomTemplates)
-        ? s.summaryCustomTemplates
-        : [],
+      summaryCustomTemplates: normalizedTemplates,
     });
   }, []);
 

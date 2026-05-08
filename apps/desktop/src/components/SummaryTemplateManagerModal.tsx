@@ -1,0 +1,1079 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import type { Settings, SummaryCustomTemplate } from '../hooks/useSettings.js';
+import { APP_NAME } from '../lib/brand.js';
+import {
+  DEFAULT_SUMMARY_TEMPLATES,
+  type SummaryTemplateRecord,
+  TEMPLATE_ICON_OPTIONS,
+  type TemplateCategory,
+  asTemplateRecord,
+  templateIconEmoji,
+  toStoredTemplate,
+  validateTemplate,
+} from '../lib/summaryTemplateCatalog.js';
+
+type Props = {
+  open: boolean;
+  onClose: () => void;
+  settings: Settings;
+  save: (s: Settings) => Promise<void>;
+  onApplyTemplate: (id: string) => void;
+  startCreate?: boolean;
+};
+
+type ImportPlan = {
+  toAdd: SummaryCustomTemplate[];
+  toUpdate: SummaryCustomTemplate[];
+  skipped: { name: string; reason: string }[];
+};
+
+const DEFAULT_OVERRIDE_PREFIX = 'default-edit:';
+const APPLIED_DEFAULT_PREFIX = 'sys-';
+
+function defaultOverrideId(defaultTemplateId: string): string {
+  return `${DEFAULT_OVERRIDE_PREFIX}${defaultTemplateId}`;
+}
+
+function newTemplate(): SummaryTemplateRecord {
+  const id = crypto.randomUUID();
+  return {
+    id,
+    name: 'Untitled template',
+    icon: 'document-text',
+    createdBy: 'you',
+    category: 'personal',
+    sessionContext: '',
+    sections: [
+      {
+        id: `${id}-s1`,
+        title: 'Section 1',
+        details: '',
+      },
+    ],
+    instructions: '',
+  };
+}
+
+export function SummaryTemplateManagerModal({
+  open,
+  onClose,
+  settings,
+  save,
+  onApplyTemplate,
+  startCreate = false,
+}: Props) {
+  const createModeConsumedRef = useRef(false);
+  const [category, setCategory] = useState<TemplateCategory>('default');
+  const [selectedId, setSelectedId] = useState<string>('');
+  const [draft, setDraft] = useState<SummaryTemplateRecord | null>(null);
+  const [showIconPicker, setShowIconPicker] = useState(false);
+  const [expandedSections, setExpandedSections] = useState<Record<string, boolean>>({});
+  const [draggingSectionId, setDraggingSectionId] = useState<string | null>(null);
+  const [dragOverSectionId, setDragOverSectionId] = useState<string | null>(null);
+  const [dragPointer, setDragPointer] = useState<{ x: number; y: number } | null>(null);
+  const [newSectionFocusId, setNewSectionFocusId] = useState<string | null>(null);
+  const [deleteSectionCandidate, setDeleteSectionCandidate] = useState<{
+    id: string;
+    title: string;
+  } | null>(null);
+  const [deleteTemplateCandidate, setDeleteTemplateCandidate] = useState<{
+    id: string;
+    title: string;
+  } | null>(null);
+  const [validationMessage, setValidationMessage] = useState<string | null>(null);
+  const [pendingImport, setPendingImport] = useState<ImportPlan | null>(null);
+  const importInputRef = useRef<HTMLInputElement | null>(null);
+  const sectionsListRef = useRef<HTMLDivElement | null>(null);
+  const sectionTitleInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
+
+  const defaultOverrideMap = useMemo(() => {
+    const map = new Map<string, SummaryCustomTemplate>();
+    for (const t of settings.summaryCustomTemplates) {
+      if (!t.id.startsWith(DEFAULT_OVERRIDE_PREFIX)) continue;
+      const baseId = t.id.slice(DEFAULT_OVERRIDE_PREFIX.length);
+      if (!baseId) continue;
+      map.set(baseId, t);
+    }
+    return map;
+  }, [settings.summaryCustomTemplates]);
+
+  const defaultTemplates = useMemo(
+    () =>
+      DEFAULT_SUMMARY_TEMPLATES.map((t) => {
+        const override = defaultOverrideMap.get(t.id);
+        if (!override) return t;
+        return asTemplateRecord(
+          {
+            ...override,
+            id: t.id,
+            createdBy: 'lumen',
+          },
+          'default'
+        );
+      }),
+    [defaultOverrideMap]
+  );
+
+  const personalTemplates = useMemo(
+    () =>
+      settings.summaryCustomTemplates
+        .filter(
+          (t) =>
+            !t.id.startsWith(DEFAULT_OVERRIDE_PREFIX) && !t.id.startsWith(APPLIED_DEFAULT_PREFIX)
+        )
+        .map((t) => asTemplateRecord(t, 'personal'))
+        .sort((a, b) => a.name.localeCompare(b.name)),
+    [settings.summaryCustomTemplates]
+  );
+  const allTemplates = useMemo(
+    () => [...defaultTemplates, ...personalTemplates],
+    [defaultTemplates, personalTemplates]
+  );
+  const visibleTemplates = useMemo(
+    () => allTemplates.filter((t) => t.category === category),
+    [allTemplates, category]
+  );
+
+  useEffect(() => {
+    if (!open) {
+      createModeConsumedRef.current = false;
+      return;
+    }
+    if (startCreate && !createModeConsumedRef.current) {
+      createModeConsumedRef.current = true;
+      const tpl = newTemplate();
+      setCategory('personal');
+      setSelectedId(tpl.id);
+      setDraft(tpl);
+      setExpandedSections({});
+      return;
+    }
+    if (!selectedId) {
+      const first = visibleTemplates[0];
+      setSelectedId(first?.id ?? '');
+      setDraft(first ? { ...first } : null);
+      setExpandedSections({});
+    }
+  }, [open, startCreate, selectedId, visibleTemplates]);
+
+  useEffect(() => {
+    if (!open) return;
+    const tpl = visibleTemplates.find((x) => x.id === selectedId) ?? visibleTemplates[0];
+    if (!tpl) return;
+    setSelectedId(tpl.id);
+    setDraft((prev) => {
+      if (prev && prev.id === tpl.id && prev.category === tpl.category) {
+        return prev;
+      }
+      return { ...tpl };
+    });
+  }, [visibleTemplates, selectedId, open]);
+
+  useEffect(() => {
+    if (open) return;
+    setPendingImport(null);
+    setDeleteSectionCandidate(null);
+    setDeleteTemplateCandidate(null);
+    setShowIconPicker(false);
+    stopDraggingSection();
+  }, [open]);
+
+  useEffect(() => {
+    if (!open || !draft) return;
+    const timer = window.setTimeout(async () => {
+      const storedId = draft.category === 'default' ? defaultOverrideId(draft.id) : draft.id;
+      const others = settings.summaryCustomTemplates.filter((t) => t.id !== storedId);
+      const next: SummaryCustomTemplate = {
+        ...toStoredTemplate(draft),
+        id: storedId,
+        createdBy: draft.category === 'default' ? 'lumen' : 'you',
+      };
+      await save({ ...settings, summaryCustomTemplates: [...others, next] });
+    }, 260);
+    return () => window.clearTimeout(timer);
+  }, [draft, open, save, settings]);
+
+  if (!open) return null;
+  const portalTarget = document.body;
+
+  const selected = visibleTemplates.find((x) => x.id === selectedId) ?? null;
+  const isPersonal = selected?.category === 'personal';
+  const editing = draft;
+  const draggedSection =
+    draggingSectionId && editing
+      ? (editing.sections.find((s) => s.id === draggingSectionId) ?? null)
+      : null;
+
+  const updateDraft = (patch: Partial<SummaryTemplateRecord>) => {
+    if (!draft) return;
+    setDraft({ ...draft, ...patch });
+  };
+
+  const updateSection = (id: string, patch: Partial<SummaryTemplateRecord['sections'][number]>) => {
+    if (!draft) return;
+    setDraft({
+      ...draft,
+      sections: draft.sections.map((s) => (s.id === id ? { ...s, ...patch } : s)),
+    });
+  };
+
+  const addSection = () => {
+    if (!draft) return;
+    const nextIdx = draft.sections.length + 1;
+    const nextId = `${draft.id}-s${nextIdx}`;
+    setDraft({
+      ...draft,
+      sections: [...draft.sections, { id: nextId, title: `Section ${nextIdx}`, details: '' }],
+    });
+    setNewSectionFocusId(nextId);
+  };
+
+  useEffect(() => {
+    if (!newSectionFocusId) return;
+    const t = window.setTimeout(() => {
+      const input = sectionTitleInputRefs.current[newSectionFocusId];
+      if (!input) return;
+      input.focus();
+      const end = input.value.length;
+      input.setSelectionRange(end, end);
+      setNewSectionFocusId(null);
+    }, 0);
+    return () => window.clearTimeout(t);
+  }, [newSectionFocusId]);
+
+  const reorderSections = useCallback((fromId: string, toId: string) => {
+    if (fromId === toId) return;
+    setDraft((prev) => {
+      if (!prev) return prev;
+      const rows = [...prev.sections];
+      const from = rows.findIndex((r) => r.id === fromId);
+      const to = rows.findIndex((r) => r.id === toId);
+      if (from < 0 || to < 0) return prev;
+      const [moved] = rows.splice(from, 1);
+      if (!moved) return prev;
+      rows.splice(to, 0, moved);
+      return { ...prev, sections: rows };
+    });
+  }, []);
+
+  const startDraggingSection = (sectionId: string) => {
+    setDraggingSectionId(sectionId);
+    setDragOverSectionId(sectionId);
+  };
+
+  const stopDraggingSection = useCallback(() => {
+    setDraggingSectionId(null);
+    setDragOverSectionId(null);
+    setDragPointer(null);
+  }, []);
+
+  useEffect(() => {
+    if (!draggingSectionId) return;
+    const onMouseMove = (e: MouseEvent) => {
+      setDragPointer({ x: e.clientX, y: e.clientY });
+      const root = sectionsListRef.current;
+      if (!root) return;
+      const el = document.elementFromPoint(e.clientX, e.clientY);
+      if (!(el instanceof Element)) return;
+      const row = el.closest('[data-template-section-id]');
+      if (!(row instanceof HTMLElement)) return;
+      const targetId = row.dataset.templateSectionId;
+      if (!targetId || targetId === draggingSectionId) return;
+      reorderSections(draggingSectionId, targetId);
+      setDragOverSectionId(targetId);
+    };
+    const onMouseUp = () => stopDraggingSection();
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('mouseup', onMouseUp);
+    return () => {
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onMouseUp);
+    };
+  }, [draggingSectionId, reorderSections, stopDraggingSection]);
+
+  const deleteSection = (sectionId: string) => {
+    if (!draft) return;
+    const nextSections = draft.sections.filter((s) => s.id !== sectionId);
+    if (nextSections.length === 0) {
+      setValidationMessage('At least one section is required.');
+      setDeleteSectionCandidate(null);
+      return;
+    }
+    setDraft({ ...draft, sections: nextSections });
+    setDeleteSectionCandidate(null);
+  };
+
+  const moveSection = (sectionId: string, dir: 'up' | 'down') => {
+    if (!draft) return;
+    const idx = draft.sections.findIndex((s) => s.id === sectionId);
+    if (idx < 0) return;
+    const nextIdx = dir === 'up' ? idx - 1 : idx + 1;
+    if (nextIdx < 0 || nextIdx >= draft.sections.length) return;
+    reorderSections(sectionId, draft.sections[nextIdx]?.id ?? sectionId);
+  };
+
+  const createTemplate = () => {
+    const tpl = newTemplate();
+    setCategory('personal');
+    setSelectedId(tpl.id);
+    setDraft(tpl);
+    setExpandedSections({});
+    setValidationMessage(null);
+  };
+
+  const exportPersonalTemplates = () => {
+    const payload = {
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      templates: settings.summaryCustomTemplates
+        .filter(
+          (t) =>
+            !t.id.startsWith(DEFAULT_OVERRIDE_PREFIX) && !t.id.startsWith(APPLIED_DEFAULT_PREFIX)
+        )
+        .map((t) => toStoredTemplate(asTemplateRecord(t, 'personal'))),
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'lumen-summary-templates.json';
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const importPersonalTemplates = async (file: File) => {
+    const raw = await file.text();
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      setValidationMessage('Invalid JSON file.');
+      return;
+    }
+    const obj = parsed as { templates?: SummaryCustomTemplate[] };
+    if (!Array.isArray(obj.templates)) {
+      setValidationMessage('Import file is missing `templates` array.');
+      return;
+    }
+    const imported: SummaryCustomTemplate[] = [];
+    const skipped: { name: string; reason: string }[] = [];
+    for (const tpl of obj.templates) {
+      const normalized = toStoredTemplate(
+        asTemplateRecord(
+          {
+            id: tpl.id || crypto.randomUUID(),
+            name: tpl.name ?? '',
+            icon: tpl.icon ?? 'document-text',
+            createdBy: tpl.createdBy === 'lumen' ? 'lumen' : 'you',
+            sessionContext: tpl.sessionContext ?? '',
+            sections: Array.isArray(tpl.sections)
+              ? tpl.sections.map((s, idx) => ({
+                  id: s.id || `${tpl.id || 'imported'}-s${idx + 1}`,
+                  title: s.title ?? '',
+                  details: s.details ?? '',
+                }))
+              : [],
+            instructions: tpl.instructions ?? '',
+          },
+          'personal'
+        )
+      );
+      const errs = validateTemplate(normalized);
+      if (errs.length > 0) {
+        skipped.push({
+          name: normalized.name || 'Untitled template',
+          reason: errs[0] ?? 'Invalid template',
+        });
+        continue;
+      }
+      imported.push({ ...normalized, id: normalized.id || crypto.randomUUID(), createdBy: 'you' });
+    }
+    if (imported.length === 0) {
+      setValidationMessage('No valid templates found in import file.');
+      return;
+    }
+    const toAdd: SummaryCustomTemplate[] = [];
+    const toUpdate: SummaryCustomTemplate[] = [];
+    for (const tpl of imported) {
+      const existing = settings.summaryCustomTemplates.find(
+        (x) =>
+          !x.id.startsWith(DEFAULT_OVERRIDE_PREFIX) &&
+          !x.id.startsWith(APPLIED_DEFAULT_PREFIX) &&
+          x.name.trim().toLowerCase() === tpl.name.trim().toLowerCase()
+      );
+      if (existing) toUpdate.push({ ...tpl, id: existing.id });
+      else toAdd.push({ ...tpl, id: crypto.randomUUID() });
+    }
+    setPendingImport({ toAdd, toUpdate, skipped });
+  };
+
+  const confirmImportPlan = async () => {
+    if (!pendingImport) return;
+    const merged = [...settings.summaryCustomTemplates];
+    for (const tpl of pendingImport.toUpdate) {
+      const idx = merged.findIndex((x) => x.id === tpl.id);
+      if (idx >= 0) merged[idx] = tpl;
+    }
+    merged.push(...pendingImport.toAdd);
+    await save({ ...settings, summaryCustomTemplates: merged });
+    setValidationMessage(
+      `Imported ${pendingImport.toAdd.length + pendingImport.toUpdate.length} template(s): ` +
+        `${pendingImport.toAdd.length} added, ${pendingImport.toUpdate.length} updated.`
+    );
+    setPendingImport(null);
+  };
+
+  const removeTemplate = async () => {
+    if (!editing || editing.category !== 'personal') return;
+    const nextCustoms = settings.summaryCustomTemplates.filter((t) => t.id !== editing.id);
+    let nextTemplate = settings.summaryTemplate;
+    if (nextTemplate === `custom:${editing.id}`) nextTemplate = 'meeting';
+    await save({ ...settings, summaryCustomTemplates: nextCustoms, summaryTemplate: nextTemplate });
+    setSelectedId('');
+    setDraft(null);
+  };
+
+  const duplicateTemplate = async () => {
+    if (!editing) return;
+    const baseName = editing.name.trim() || 'Untitled template';
+    const existingNames = new Set(
+      settings.summaryCustomTemplates.map((t) => t.name.trim().toLowerCase()).filter(Boolean)
+    );
+    let copyName = `${baseName} Copy`;
+    let n = 2;
+    while (existingNames.has(copyName.toLowerCase())) {
+      copyName = `${baseName} Copy ${n}`;
+      n += 1;
+    }
+    const newId = crypto.randomUUID();
+    const copy: SummaryCustomTemplate = {
+      ...toStoredTemplate(editing),
+      id: newId,
+      name: copyName,
+      createdBy: 'you',
+      sections: editing.sections.map((s, i) => ({
+        id: `${newId}-s${i + 1}`,
+        title: s.title,
+        details: s.details,
+      })),
+    };
+    const next = [...settings.summaryCustomTemplates, copy];
+    await save({ ...settings, summaryCustomTemplates: next });
+    setCategory('personal');
+    setSelectedId(newId);
+    setDraft(asTemplateRecord(copy, 'personal'));
+    setValidationMessage(null);
+  };
+
+  const applySelected = async () => {
+    if (!selected) return;
+    if (selected.category === 'personal') {
+      const source = editing?.id === selected.id ? editing : selected;
+      const validated = toStoredTemplate(source);
+      const errs = validateTemplate(validated);
+      const duplicateName = settings.summaryCustomTemplates.some(
+        (t) =>
+          t.id !== selected.id &&
+          !t.id.startsWith(DEFAULT_OVERRIDE_PREFIX) &&
+          !t.id.startsWith(APPLIED_DEFAULT_PREFIX) &&
+          t.name.trim().toLowerCase() === source.name.trim().toLowerCase()
+      );
+      if (duplicateName) {
+        setValidationMessage('Template title must be unique across Personal templates.');
+        return;
+      }
+      if (errs.length > 0) {
+        setValidationMessage(errs[0] ?? 'Template is incomplete.');
+        return;
+      }
+      onApplyTemplate(`custom:${selected.id}`);
+      onClose();
+      return;
+    }
+    // Keep default template ids selected (e.g. "meeting") so UI label stays default.
+    // Edited default content is persisted under `default-edit:<id>` and resolved in Rust pipeline.
+    onApplyTemplate(selected.id);
+    onClose();
+  };
+
+  return createPortal(
+    <div
+      className="fixed inset-0 z-[2147483000] flex items-center justify-center bg-black/70 p-3 sm:p-5"
+      aria-label="Summary template manager"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div
+        className="relative z-[2147483001] overflow-hidden rounded-2xl border shadow-2xl"
+        style={{
+          width: '1100px',
+          maxWidth: 'calc(100vw - 1.5rem)',
+          height: '860px',
+          maxHeight: 'calc(100vh - 1.5rem)',
+          background: 'var(--lumen-bg-deep, rgb(15 23 42))',
+          borderColor: 'var(--lumen-glass-border, rgba(255,255,255,0.18))',
+          color: 'var(--lumen-text-primary, #e5e7eb)',
+        }}
+        onMouseDown={(e) => e.stopPropagation()}
+      >
+        <div className="flex h-full">
+          <aside
+            className="w-56 shrink-0 border-r p-4"
+            style={{ borderColor: 'var(--lumen-glass-border)' }}
+          >
+            <p
+              className="mb-3 text-xs uppercase tracking-wider"
+              style={{ color: 'var(--lumen-text-tertiary)' }}
+            >
+              Templates
+            </p>
+            <div className="space-y-1">
+              {(['default', 'personal'] as const).map((c) => (
+                <button
+                  key={c}
+                  type="button"
+                  onClick={() => setCategory(c)}
+                  className={`w-full rounded-lg px-3 py-2 text-left text-sm ${
+                    category === c ? 'bg-white/[0.08]' : 'hover:bg-white/[0.05]'
+                  }`}
+                  style={{ color: 'var(--lumen-text-secondary)' }}
+                >
+                  {c === 'default' ? 'Default' : 'Personal'}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={createTemplate}
+              className="mt-4 w-full rounded-lg border px-3 py-2 text-sm hover:bg-white/[0.05]"
+              style={{
+                borderColor: 'var(--lumen-glass-border)',
+                color: 'var(--lumen-text-secondary)',
+              }}
+            >
+              + Create new
+            </button>
+            <button
+              type="button"
+              onClick={exportPersonalTemplates}
+              className="mt-2 w-full rounded-lg border px-3 py-2 text-sm hover:bg-white/[0.05]"
+              style={{
+                borderColor: 'var(--lumen-glass-border)',
+                color: 'var(--lumen-text-secondary)',
+              }}
+            >
+              Export personal
+            </button>
+            <button
+              type="button"
+              onClick={() => importInputRef.current?.click()}
+              className="mt-2 w-full rounded-lg border px-3 py-2 text-sm hover:bg-white/[0.05]"
+              style={{
+                borderColor: 'var(--lumen-glass-border)',
+                color: 'var(--lumen-text-secondary)',
+              }}
+            >
+              Import personal
+            </button>
+            <input
+              ref={importInputRef}
+              type="file"
+              accept="application/json"
+              className="hidden"
+              onChange={(e) => {
+                const f = e.currentTarget.files?.[0];
+                if (!f) return;
+                void importPersonalTemplates(f);
+                e.currentTarget.value = '';
+              }}
+            />
+            {pendingImport && (
+              <div className="mt-2 rounded-lg border px-2.5 py-2 text-xs">
+                <p style={{ color: 'var(--lumen-text-secondary)' }}>
+                  Import preview: {pendingImport.toAdd.length} add, {pendingImport.toUpdate.length}{' '}
+                  update, {pendingImport.skipped.length} skipped
+                </p>
+                {pendingImport.skipped.slice(0, 3).map((s, i) => (
+                  <p key={`${s.name}-${i}`} style={{ color: 'var(--lumen-text-muted)' }}>
+                    - {s.name}: {s.reason}
+                  </p>
+                ))}
+                <div className="mt-2 flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void confirmImportPlan()}
+                    className="rounded border px-2 py-1 hover:bg-white/[0.05]"
+                    style={{
+                      borderColor: 'var(--lumen-glass-border)',
+                      color: 'var(--lumen-text-secondary)',
+                    }}
+                  >
+                    Confirm import
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPendingImport(null)}
+                    className="rounded border px-2 py-1 hover:bg-white/[0.05]"
+                    style={{
+                      borderColor: 'var(--lumen-glass-border)',
+                      color: 'var(--lumen-text-muted)',
+                    }}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
+          </aside>
+
+          <section className="flex min-w-0 flex-1">
+            <div
+              className="w-72 shrink-0 border-r p-4"
+              style={{ borderColor: 'var(--lumen-glass-border)' }}
+            >
+              <p className="mb-2 text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
+                {category === 'default' ? `${APP_NAME} defaults` : 'Your templates'}
+              </p>
+              <div className="space-y-1 overflow-y-auto">
+                {visibleTemplates.map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => setSelectedId(t.id)}
+                    className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left ${
+                      selectedId === t.id ? 'bg-white/[0.09]' : 'hover:bg-white/[0.05]'
+                    }`}
+                  >
+                    <span>{templateIconEmoji(t.icon)}</span>
+                    <span
+                      className="truncate text-sm"
+                      style={{ color: 'var(--lumen-text-secondary)' }}
+                    >
+                      {t.name}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="min-w-0 flex-1 overflow-y-auto p-5">
+              {!selected ? (
+                <p style={{ color: 'var(--lumen-text-muted)' }}>Select a template.</p>
+              ) : (
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between">
+                    <h3
+                      className="text-lg font-semibold"
+                      style={{ color: 'var(--lumen-text-primary)' }}
+                    >
+                      {selected.name}
+                    </h3>
+                    <div className="flex items-center gap-2">
+                      {editing && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => void duplicateTemplate()}
+                            className="rounded-lg px-3 py-1.5 text-xs hover:bg-white/[0.06]"
+                            style={{ color: 'var(--lumen-text-secondary)' }}
+                          >
+                            Duplicate
+                          </button>
+                          {isPersonal && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setDeleteTemplateCandidate({
+                                  id: editing.id,
+                                  title: editing.name.trim() || 'Untitled template',
+                                })
+                              }
+                              className="rounded-lg px-3 py-1.5 text-xs hover:bg-white/[0.06]"
+                              style={{ color: 'rgb(251 113 133)' }}
+                            >
+                              Delete
+                            </button>
+                          )}
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        onClick={applySelected}
+                        className="rounded-lg bg-indigo-500/25 px-3 py-1.5 text-xs font-medium text-indigo-200 hover:bg-indigo-500/35"
+                      >
+                        Apply template
+                      </button>
+                      <button
+                        type="button"
+                        onClick={onClose}
+                        className="rounded-lg px-3 py-1.5 text-xs hover:bg-white/[0.06]"
+                        style={{ color: 'var(--lumen-text-secondary)' }}
+                      >
+                        Close
+                      </button>
+                    </div>
+                  </div>
+
+                  {editing ? (
+                    <>
+                      <label
+                        className="block text-xs"
+                        style={{ color: 'var(--lumen-text-secondary)' }}
+                      >
+                        Template title
+                        <input
+                          className="glass-input mt-1 w-full rounded-lg px-3 py-2 text-sm"
+                          value={editing.name}
+                          onChange={(e) => {
+                            setValidationMessage(null);
+                            updateDraft({ name: e.target.value });
+                          }}
+                        />
+                      </label>
+
+                      <p className="text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
+                        Created by:{' '}
+                        <span style={{ color: 'var(--lumen-text-secondary)' }}>
+                          {editing.category === 'default' ? APP_NAME : 'You'}
+                        </span>
+                      </p>
+
+                      <div>
+                        <p
+                          className="mb-1 text-xs"
+                          style={{ color: 'var(--lumen-text-secondary)' }}
+                        >
+                          Template icon
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => setShowIconPicker((x) => !x)}
+                          className="rounded-lg border px-3 py-2 text-sm hover:bg-white/[0.05]"
+                          style={{
+                            borderColor: 'var(--lumen-glass-border)',
+                            color: 'var(--lumen-text-secondary)',
+                          }}
+                        >
+                          {templateIconEmoji(editing.icon)} Choose icon
+                        </button>
+                        {showIconPicker && (
+                          <div className="mt-2 grid grid-cols-10 gap-1 rounded-lg border p-2">
+                            {TEMPLATE_ICON_OPTIONS.map((ic) => (
+                              <button
+                                key={ic.id}
+                                type="button"
+                                title={ic.label}
+                                onClick={() => {
+                                  updateDraft({ icon: ic.id });
+                                  setShowIconPicker(false);
+                                }}
+                                className="rounded p-1.5 hover:bg-white/[0.08]"
+                              >
+                                {ic.emoji}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      <label
+                        className="block text-xs"
+                        style={{ color: 'var(--lumen-text-secondary)' }}
+                      >
+                        Session context
+                        <textarea
+                          className="glass-input mt-1 min-h-[72px] w-full rounded-lg px-3 py-2 text-sm"
+                          value={editing.sessionContext}
+                          onChange={(e) => {
+                            setValidationMessage(null);
+                            updateDraft({ sessionContext: e.target.value });
+                          }}
+                        />
+                      </label>
+
+                      <div>
+                        <div className="mb-2 flex items-center justify-between">
+                          <div>
+                            <p className="text-xs" style={{ color: 'var(--lumen-text-secondary)' }}>
+                              Sections
+                            </p>
+                            <p className="text-[10px]" style={{ color: 'var(--lumen-text-muted)' }}>
+                              Drag by ⋮⋮ to reorder, or use ↑/↓ controls.
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={addSection}
+                            className="rounded-lg border px-2 py-1 text-xs hover:bg-white/[0.06]"
+                            style={{
+                              borderColor: 'var(--lumen-glass-border)',
+                              color: 'var(--lumen-text-secondary)',
+                            }}
+                          >
+                            + Add section
+                          </button>
+                        </div>
+                        <div
+                          className={`space-y-2 ${draggingSectionId ? 'select-none' : ''}`}
+                          ref={sectionsListRef}
+                        >
+                          {editing.sections.map((s) => {
+                            const openSection = expandedSections[s.id] === true;
+                            const idx = editing.sections.findIndex((x) => x.id === s.id);
+                            const canMoveUp = idx > 0;
+                            const canMoveDown = idx >= 0 && idx < editing.sections.length - 1;
+                            return (
+                              <div
+                                key={s.id}
+                                data-template-section-id={s.id}
+                                className={`rounded-lg border p-2 transition-colors ${
+                                  dragOverSectionId === s.id ? 'bg-white/[0.08]' : ''
+                                }`}
+                                style={{ borderColor: 'var(--lumen-glass-border)' }}
+                              >
+                                <div className="flex items-center gap-2">
+                                  <button
+                                    type="button"
+                                    onMouseDown={(e) => {
+                                      startDraggingSection(s.id);
+                                      e.preventDefault();
+                                    }}
+                                    className={`cursor-grab rounded border px-1.5 py-0.5 text-[11px] font-semibold ${
+                                      draggingSectionId === s.id
+                                        ? 'bg-indigo-500/20 text-indigo-200'
+                                        : 'hover:bg-white/[0.06]'
+                                    }`}
+                                    style={{
+                                      borderColor: 'var(--lumen-glass-border)',
+                                      color:
+                                        draggingSectionId === s.id
+                                          ? 'rgb(199 210 254)'
+                                          : 'var(--lumen-text-secondary)',
+                                    }}
+                                    aria-label="Drag to reorder section"
+                                    title="Drag to reorder section"
+                                  >
+                                    ⋮⋮
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="rounded p-1 text-[10px] leading-none hover:bg-white/[0.06] disabled:opacity-35 disabled:hover:bg-transparent"
+                                    style={{ color: 'var(--lumen-text-secondary)' }}
+                                    onClick={() => moveSection(s.id, 'up')}
+                                    aria-label="Move section up"
+                                    title="Move up"
+                                    disabled={!canMoveUp}
+                                  >
+                                    ↑
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="rounded p-1 text-[10px] leading-none hover:bg-white/[0.06] disabled:opacity-35 disabled:hover:bg-transparent"
+                                    style={{ color: 'var(--lumen-text-secondary)' }}
+                                    onClick={() => moveSection(s.id, 'down')}
+                                    aria-label="Move section down"
+                                    title="Move down"
+                                    disabled={!canMoveDown}
+                                  >
+                                    ↓
+                                  </button>
+                                  <input
+                                    ref={(el) => {
+                                      sectionTitleInputRefs.current[s.id] = el;
+                                    }}
+                                    className="glass-input min-w-0 flex-1 rounded px-2 py-1.5 text-sm"
+                                    value={s.title}
+                                    onChange={(e) => {
+                                      setValidationMessage(null);
+                                      updateSection(s.id, { title: e.target.value });
+                                    }}
+                                  />
+                                  <button
+                                    type="button"
+                                    className="rounded px-2 py-1 text-xs hover:bg-white/[0.06]"
+                                    style={{ color: 'var(--lumen-text-secondary)' }}
+                                    onClick={() =>
+                                      setExpandedSections((prev) => ({
+                                        ...prev,
+                                        [s.id]: !openSection,
+                                      }))
+                                    }
+                                  >
+                                    {openSection ? 'Collapse' : 'Expand'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="rounded px-2 py-1 text-xs hover:bg-rose-500/15"
+                                    style={{ color: 'rgb(251 113 133)' }}
+                                    aria-label="Delete section"
+                                    title="Delete section"
+                                    onClick={() =>
+                                      setDeleteSectionCandidate({
+                                        id: s.id,
+                                        title: s.title.trim() || 'Untitled section',
+                                      })
+                                    }
+                                  >
+                                    🗑
+                                  </button>
+                                </div>
+                                {openSection && (
+                                  <textarea
+                                    className="glass-input mt-2 min-h-[64px] w-full rounded px-2 py-1.5 text-sm"
+                                    value={s.details}
+                                    onChange={(e) => {
+                                      setValidationMessage(null);
+                                      updateSection(s.id, { details: e.target.value });
+                                    }}
+                                    placeholder="Section details (optional)"
+                                  />
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </>
+                  ) : (
+                    <div className="space-y-3">
+                      <p className="text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
+                        Created by:{' '}
+                        <span style={{ color: 'var(--lumen-text-secondary)' }}>{APP_NAME}</span>
+                      </p>
+                      <p className="text-sm" style={{ color: 'var(--lumen-text-secondary)' }}>
+                        {selected.sessionContext}
+                      </p>
+                      <div className="space-y-1">
+                        {selected.sections.map((s, idx) => (
+                          <div key={s.id} className="rounded border px-3 py-2 text-sm">
+                            <p style={{ color: 'var(--lumen-text-primary)' }}>
+                              {idx + 1}. {s.title}
+                            </p>
+                            {s.details && (
+                              <p
+                                className="mt-1 text-xs"
+                                style={{ color: 'var(--lumen-text-muted)' }}
+                              >
+                                {s.details}
+                              </p>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {validationMessage && (
+                    <p className="text-xs" style={{ color: 'rgb(251 113 133)' }}>
+                      {validationMessage}
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+          </section>
+        </div>
+        {deleteSectionCandidate && (
+          <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/50 p-4">
+            <div
+              className="w-full max-w-sm rounded-xl border p-4"
+              style={{
+                borderColor: 'var(--lumen-glass-border)',
+                background: 'var(--lumen-bg-deep)',
+              }}
+            >
+              <p className="text-sm font-medium" style={{ color: 'var(--lumen-text-primary)' }}>
+                Delete section?
+              </p>
+              <p className="mt-1 text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
+                This will remove “{deleteSectionCandidate.title}” from the template.
+              </p>
+              <div className="mt-3 flex justify-end gap-2">
+                <button
+                  type="button"
+                  className="rounded-lg border px-3 py-1.5 text-xs hover:bg-white/[0.06]"
+                  style={{
+                    borderColor: 'var(--lumen-glass-border)',
+                    color: 'var(--lumen-text-secondary)',
+                  }}
+                  onClick={() => setDeleteSectionCandidate(null)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="rounded-lg bg-rose-500/20 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-500/30"
+                  onClick={() => deleteSection(deleteSectionCandidate.id)}
+                >
+                  Delete
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+        {deleteTemplateCandidate && (
+          <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/50 p-4">
+            <div
+              className="w-full max-w-sm rounded-xl border p-4"
+              style={{
+                borderColor: 'var(--lumen-glass-border)',
+                background: 'var(--lumen-bg-deep)',
+              }}
+            >
+              <p className="text-sm font-medium" style={{ color: 'var(--lumen-text-primary)' }}>
+                Delete template?
+              </p>
+              <p className="mt-1 text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
+                This will delete “{deleteTemplateCandidate.title}” from Personal templates.
+              </p>
+              <div className="mt-3 flex justify-end gap-2">
+                <button
+                  type="button"
+                  className="rounded-lg border px-3 py-1.5 text-xs hover:bg-white/[0.06]"
+                  style={{
+                    borderColor: 'var(--lumen-glass-border)',
+                    color: 'var(--lumen-text-secondary)',
+                  }}
+                  onClick={() => setDeleteTemplateCandidate(null)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="rounded-lg bg-rose-500/20 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-500/30"
+                  onClick={async () => {
+                    await removeTemplate();
+                    setDeleteTemplateCandidate(null);
+                  }}
+                >
+                  Delete
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+      {draggedSection && dragPointer && (
+        <div
+          className="pointer-events-none fixed z-[2147483002] w-[340px] rounded-lg border px-3 py-2 shadow-2xl"
+          style={{
+            left: dragPointer.x + 14,
+            top: dragPointer.y + 14,
+            borderColor: 'var(--lumen-glass-border, rgba(255,255,255,0.18))',
+            background: 'rgba(15,23,42,0.94)',
+            color: 'var(--lumen-text-primary, #e5e7eb)',
+          }}
+        >
+          <p className="text-[10px] uppercase tracking-[0.08em] opacity-70">Moving section</p>
+          <p className="mt-1 text-sm font-medium">{draggedSection.title || 'Untitled section'}</p>
+          {draggedSection.details ? (
+            <p className="mt-1 line-clamp-2 text-xs opacity-80">{draggedSection.details}</p>
+          ) : null}
+        </div>
+      )}
+    </div>,
+    portalTarget
+  );
+}

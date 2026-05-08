@@ -20,6 +20,8 @@ export type SummaryPayload = {
   meetingId: string;
   title: string;
   template: string;
+  outputLanguage?: string | null;
+  detailLevel?: string | null;
   provider: string;
   fallbackNotice?: string | null;
   sections: SummarySection[];

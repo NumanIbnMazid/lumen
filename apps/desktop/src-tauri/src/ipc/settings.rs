@@ -5,12 +5,37 @@ use tauri::Emitter;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SummaryCustomTemplateSection {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub details: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SummaryCustomTemplate {
     pub id: String,
     #[serde(default)]
     pub name: String,
+    #[serde(default = "default_template_icon")]
+    pub icon: String,
+    #[serde(default = "default_template_created_by")]
+    pub created_by: String,
+    #[serde(default)]
+    pub session_context: String,
+    #[serde(default)]
+    pub sections: Vec<SummaryCustomTemplateSection>,
     #[serde(default)]
     pub instructions: String,
+}
+
+fn default_template_icon() -> String {
+    "document-text".to_string()
+}
+fn default_template_created_by() -> String {
+    "you".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

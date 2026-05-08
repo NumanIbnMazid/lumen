@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { NavLink, useLocation } from 'react-router-dom';
+import { APP_NAME } from '../lib/brand.js';
 import { SparkButton } from './SparkButton.js';
 
 interface NavItem {
@@ -96,7 +97,7 @@ export function Sidebar() {
               className="text-sm font-semibold tracking-tight truncate"
               style={{ color: 'var(--lumen-text-primary)' }}
             >
-              Lumen
+              {APP_NAME}
             </span>
           </div>
         )}

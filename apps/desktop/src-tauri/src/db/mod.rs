@@ -77,6 +77,8 @@ CREATE TABLE IF NOT EXISTS summary (
     meeting_id TEXT NOT NULL REFERENCES meeting(id),
     title      TEXT NOT NULL,
     template   TEXT NOT NULL,
+    output_language TEXT,
+    detail_level    TEXT,
     provider   TEXT NOT NULL,
     created_at INTEGER NOT NULL
 );
@@ -163,6 +165,44 @@ const MIGRATIONS: &[&str] = &[
      );",
     // v9 → v10: track whether title was manually set (disable auto-title for that meeting).
     "ALTER TABLE meeting ADD COLUMN title_regen_after_stop INTEGER NOT NULL DEFAULT 0;",
+    // v10 → v11: store per-summary generation config for session-specific recap controls.
+    "ALTER TABLE summary ADD COLUMN output_language TEXT;
+     ALTER TABLE summary ADD COLUMN detail_level TEXT;",
+    // v11 → v12: merge duplicate speakers per (meeting_id, label) and re-link references.
+    "CREATE TEMP TABLE IF NOT EXISTS _speaker_dedupe_map (
+        dup_id       TEXT PRIMARY KEY,
+        canonical_id TEXT NOT NULL
+     );
+     DELETE FROM _speaker_dedupe_map;
+     INSERT INTO _speaker_dedupe_map(dup_id, canonical_id)
+     SELECT s.id AS dup_id, c.id AS canonical_id
+     FROM speaker s
+     JOIN (
+       SELECT meeting_id, label, MIN(created_at) AS min_created_at
+       FROM speaker
+       GROUP BY meeting_id, label
+       HAVING COUNT(*) > 1
+     ) g
+       ON g.meeting_id = s.meeting_id AND g.label = s.label
+     JOIN speaker c
+       ON c.meeting_id = g.meeting_id
+      AND c.label = g.label
+      AND c.created_at = g.min_created_at
+     WHERE s.id <> c.id;
+     UPDATE transcript_segment
+        SET speaker_id = (
+          SELECT canonical_id FROM _speaker_dedupe_map m WHERE m.dup_id = transcript_segment.speaker_id
+        )
+      WHERE speaker_id IN (SELECT dup_id FROM _speaker_dedupe_map);
+     INSERT OR IGNORE INTO speaker_embedding(speaker_id, embedding, created_at)
+     SELECT m.canonical_id, se.embedding, se.created_at
+       FROM speaker_embedding se
+       JOIN _speaker_dedupe_map m ON m.dup_id = se.speaker_id;
+     DELETE FROM speaker_embedding
+      WHERE speaker_id IN (SELECT dup_id FROM _speaker_dedupe_map);
+     DELETE FROM speaker
+      WHERE id IN (SELECT dup_id FROM _speaker_dedupe_map);
+     DROP TABLE IF EXISTS _speaker_dedupe_map;",
 ];
 
 const FTS_FULL_BACKFILL_KEY: &str = "meeting_search_full_backfill_v1";
@@ -242,6 +282,10 @@ pub struct SummaryRow {
     pub meeting_id: String,
     pub title: String,
     pub template: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail_level: Option<String>,
     pub provider: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback_notice: Option<String>,
@@ -898,19 +942,23 @@ impl DbHandle {
 
     pub fn update_speaker_name(&self, speaker_id: &str, name: &str) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE speaker SET name = ?1, match_source = 'manual' WHERE id = ?2",
-            params![name, speaker_id],
-        )?;
-        let mid: Option<String> = conn
+        let speaker_meta: Option<(String, String)> = conn
             .query_row(
-                "SELECT meeting_id FROM speaker WHERE id = ?1",
+                "SELECT meeting_id, label FROM speaker WHERE id = ?1",
                 params![speaker_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if let Some(m) = mid {
-            refresh_meeting_search_row(&conn, &m)?;
+        if let Some((meeting_id, label)) = speaker_meta {
+            // Keep same-session speaker labels consistent: if duplicates exist for the same
+            // diarization label, rename all of them together so UI does not show stale rows.
+            conn.execute(
+                "UPDATE speaker
+                 SET name = ?1, match_source = 'manual'
+                 WHERE meeting_id = ?2 AND label = ?3",
+                params![name, meeting_id, label],
+            )?;
+            refresh_meeting_search_row(&conn, &meeting_id)?;
         }
         Ok(())
     }
@@ -1305,6 +1353,8 @@ impl DbHandle {
         meeting_id: &str,
         title: &str,
         template: &str,
+        output_language: Option<&str>,
+        detail_level: Option<&str>,
         provider: &str,
         fallback_notice: Option<&str>,
         sections: &[SummarySectionDraft],
@@ -1316,13 +1366,15 @@ impl DbHandle {
         {
             let conn = self.conn.lock().unwrap();
             conn.execute(
-                "INSERT INTO summary (id, meeting_id, title, template, provider, fallback_notice, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO summary (id, meeting_id, title, template, output_language, detail_level, provider, fallback_notice, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     summary_id,
                     meeting_id,
                     title,
                     template,
+                    output_language,
+                    detail_level,
                     provider,
                     fallback_notice,
                     now
@@ -1380,6 +1432,8 @@ impl DbHandle {
             meeting_id: meeting_id.to_string(),
             title: title.to_string(),
             template: template.to_string(),
+            output_language: output_language.map(std::string::ToString::to_string),
+            detail_level: detail_level.map(std::string::ToString::to_string),
             provider: provider.to_string(),
             fallback_notice: fallback_notice.map(std::string::ToString::to_string),
             sections: sections_out,
@@ -1547,7 +1601,7 @@ impl DbHandle {
         let conn = self.conn.lock().unwrap();
         let summary_opt = {
             let mut stmt = conn.prepare(
-                "SELECT id, meeting_id, title, template, provider, fallback_notice, created_at
+                "SELECT id, meeting_id, title, template, output_language, detail_level, provider, fallback_notice, created_at
                  FROM summary WHERE meeting_id = ?1 ORDER BY created_at DESC LIMIT 1",
             )?;
             let mut rows = stmt.query_map(params![meeting_id], |row| {
@@ -1556,15 +1610,17 @@ impl DbHandle {
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(4)?,
                     row.get::<_, Option<String>>(5)?,
-                    row.get::<_, i64>(6)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, i64>(8)?,
                 ))
             })?;
             rows.next().transpose()?
         };
 
-        let Some((sid, mid, title, template, provider, fallback_notice, created_at)) = summary_opt else {
+        let Some((sid, mid, title, template, output_language, detail_level, provider, fallback_notice, created_at)) = summary_opt else {
             return Ok(None);
         };
 
@@ -1606,6 +1662,8 @@ impl DbHandle {
             meeting_id: mid,
             title,
             template,
+            output_language,
+            detail_level,
             provider,
             fallback_notice,
             sections,

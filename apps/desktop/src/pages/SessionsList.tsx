@@ -362,71 +362,73 @@ export function SessionsList() {
             ))}
             {totalPages > 1 && (
               <div className="glass rounded-2xl px-4 py-3">
-                <div className="flex items-center justify-between gap-3">
-                  <p className="text-xs" style={{ color: 'var(--lumen-text-tertiary)' }}>
-                    Page {safePage} of {totalPages}
-                  </p>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => setPage((p) => Math.max(1, p - 1))}
-                      disabled={safePage === 1}
-                      className="rounded-lg px-2.5 py-1.5 text-xs font-medium hover:bg-white/[0.06] disabled:opacity-40 disabled:cursor-not-allowed"
-                      style={{ color: 'var(--lumen-text-secondary)' }}
-                    >
-                      Prev
-                    </button>
-                    <div className="grid grid-cols-7 items-center gap-1.5">
-                      {(() => {
-                        let ellipsisSeq = 0;
-                        return pageItems.map((item) => {
-                          if (item === 'ellipsis') {
-                            ellipsisSeq += 1;
-                            return (
-                              <span
-                                key={`ellipsis-${safePage}-${ellipsisSeq}`}
-                                className="w-9 text-center text-xs"
-                                style={{ color: 'var(--lumen-text-muted)' }}
-                              >
-                                …
-                              </span>
-                            );
-                          }
-                          return (
-                            <button
-                              key={`page-${item}`}
-                              type="button"
-                              onClick={() => setPage(item)}
-                              className={[
-                                'w-9 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-all',
-                                item === safePage
-                                  ? 'bg-gradient-to-r from-indigo-500/30 to-fuchsia-500/20'
-                                  : 'hover:bg-white/[0.06]',
-                              ].join(' ')}
-                              style={{
-                                color:
-                                  item === safePage
-                                    ? 'var(--lumen-text-primary)'
-                                    : 'var(--lumen-text-secondary)',
-                              }}
-                            >
-                              {item}
-                            </button>
-                          );
-                        });
-                      })()}
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                      disabled={safePage === totalPages}
-                      className="rounded-lg px-2.5 py-1.5 text-xs font-medium hover:bg-white/[0.06] disabled:opacity-40 disabled:cursor-not-allowed"
-                      style={{ color: 'var(--lumen-text-secondary)' }}
-                    >
-                      Next
-                    </button>
-                  </div>
+                <div
+                  className="mb-2 text-center text-xs"
+                  style={{ color: 'var(--lumen-text-tertiary)' }}
+                >
+                  Page {safePage} of {totalPages}
                 </div>
+                <nav
+                  className="mx-auto flex w-fit items-center gap-1"
+                  aria-label="Sessions pagination"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setPage((p) => Math.max(1, p - 1))}
+                    disabled={safePage === 1}
+                    className="rounded-lg px-2 py-1 text-xs font-medium hover:bg-white/[0.06] disabled:opacity-40 disabled:cursor-not-allowed"
+                    style={{ color: 'var(--lumen-text-secondary)' }}
+                  >
+                    ‹
+                  </button>
+                  {(() => {
+                    let ellipsisSeq = 0;
+                    return pageItems.map((item) => {
+                      if (item === 'ellipsis') {
+                        ellipsisSeq += 1;
+                        return (
+                          <span
+                            key={`ellipsis-${safePage}-${ellipsisSeq}`}
+                            className="px-1 text-xs"
+                            style={{ color: 'var(--lumen-text-muted)' }}
+                          >
+                            …
+                          </span>
+                        );
+                      }
+                      return (
+                        <button
+                          key={`page-${item}`}
+                          type="button"
+                          onClick={() => setPage(item)}
+                          className={[
+                            'min-w-8 rounded-md px-2 py-1 text-xs font-medium transition-all',
+                            item === safePage
+                              ? 'bg-gradient-to-r from-indigo-500/30 to-fuchsia-500/20'
+                              : 'hover:bg-white/[0.06]',
+                          ].join(' ')}
+                          style={{
+                            color:
+                              item === safePage
+                                ? 'var(--lumen-text-primary)'
+                                : 'var(--lumen-text-secondary)',
+                          }}
+                        >
+                          {item}
+                        </button>
+                      );
+                    });
+                  })()}
+                  <button
+                    type="button"
+                    onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                    disabled={safePage === totalPages}
+                    className="rounded-lg px-2 py-1 text-xs font-medium hover:bg-white/[0.06] disabled:opacity-40 disabled:cursor-not-allowed"
+                    style={{ color: 'var(--lumen-text-secondary)' }}
+                  >
+                    ›
+                  </button>
+                </nav>
               </div>
             )}
           </div>

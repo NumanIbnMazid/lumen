@@ -92,6 +92,8 @@ def summary_json_instructions() -> str:
         "IMPORTANT: For every template type, always use rich Markdown in each section's `content` "
         '(structure with lists and subheadings; never return a single undifferentiated paragraph '
         "unless the meeting truly had no detail). "
+        "The requested detail level is a global requirement and must control depth in every section. "
+        "If template guidance conflicts with detail level, detail level wins. "
         "Do not duplicate the section `title` as a heading inside `content` "
         "(UI adds the section heading). "
         "When action items exist, phrasing may be plain text; optional final section content can use bullet lists. "
@@ -103,10 +105,39 @@ def summary_json_instructions() -> str:
 def detail_instructions(level: str) -> str:
     lvl = level.lower().strip()
     if lvl == "concise":
-        return "Verbosity: CONCISE — tight bullets; skip narrative flourishes."
+        return (
+            "GLOBAL DETAIL LEVEL (HIGHEST PRIORITY): CONCISE.\n"
+            "Apply this across ALL sections.\n"
+            "- Keep only high-signal points.\n"
+            "- Prefer compact bullets over paragraphs.\n"
+            "- Keep each section short (1-3 bullets, each bullet ideally <= 14 words).\n"
+            "- Keep total output brief (target <= 220 words, hard cap 320 words).\n"
+            "- Prefer <= 5 sections when possible; merge overlapping sections.\n"
+            "- Skip long rationale, storytelling, and repetition."
+            "\nSELF-CHECK BEFORE FINAL JSON:\n"
+            "- If output exceeds concise limits, compress aggressively and remove low-value detail.\n"
+            "- Keep decisions, risks, and actions; drop background narration."
+        )
     if lvl == "detailed":
-        return "Verbosity: DETAILED — richer narrative, rationale, named examples from the transcript."
-    return "Verbosity: STANDARD — balanced bullets with short explanatory sentences."
+        return (
+            "GLOBAL DETAIL LEVEL (HIGHEST PRIORITY): DETAILED.\n"
+            "Apply this across ALL sections.\n"
+            "- Expand context, rationale, and implications.\n"
+            "- Include concrete examples/evidence from the transcript where available.\n"
+            "- Capture nuanced trade-offs, risks, and follow-through.\n"
+            "- Keep structure readable (subheadings + bullets), but do not be terse."
+            "\nSELF-CHECK BEFORE FINAL JSON:\n"
+            "- Ensure each important topic has context + rationale + next-step clarity."
+        )
+    return (
+        "GLOBAL DETAIL LEVEL (HIGHEST PRIORITY): STANDARD.\n"
+        "Apply this across ALL sections.\n"
+        "- Balanced depth: concise enough to scan, detailed enough to be actionable.\n"
+        "- Use short explanatory sentences plus bullets.\n"
+        "- Include key rationale, but avoid exhaustive narration."
+        "\nSELF-CHECK BEFORE FINAL JSON:\n"
+        "- Ensure summary is neither terse like concise nor exhaustive like detailed."
+    )
 
 
 def language_instruction(language_name: str) -> str:

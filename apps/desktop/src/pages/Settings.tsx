@@ -4,9 +4,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { ThemePicker } from '../components/ThemePicker.js';
 import { WhisperModelPicker } from '../components/WhisperModelPicker.js';
 import type { ModelName } from '../hooks/useModels.js';
-import { type Settings, type SummaryCustomTemplate, useSettings } from '../hooks/useSettings.js';
+import { type Settings, useSettings } from '../hooks/useSettings.js';
 import type { ThemeKey } from '../hooks/useTheme.js';
-import { SUMMARY_BUILTIN_TEMPLATE_OPTIONS } from '../lib/summaryBuiltinTemplates.js';
+import { APP_NAME } from '../lib/brand.js';
 
 interface AudioDeviceInfo {
   name: string;
@@ -107,48 +107,6 @@ export function SettingsPage() {
 
   if (!form) return null;
 
-  const patchCustomTemplate = (
-    id: string,
-    patch: Partial<Pick<SummaryCustomTemplate, 'name' | 'instructions'>>
-  ) => {
-    setForm((f) =>
-      !f
-        ? f
-        : {
-            ...f,
-            summaryCustomTemplates: (f.summaryCustomTemplates ?? []).map((t) =>
-              t.id === id ? { ...t, ...patch } : t
-            ),
-          }
-    );
-  };
-
-  const removeCustomTemplate = (id: string) => {
-    setForm((f) => {
-      if (!f) return f;
-      const nextTemplates = (f.summaryCustomTemplates ?? []).filter((t) => t.id !== id);
-      let summaryTemplate = f.summaryTemplate;
-      if (`custom:${id}` === summaryTemplate) {
-        summaryTemplate = 'meeting';
-      }
-      return { ...f, summaryCustomTemplates: nextTemplates, summaryTemplate };
-    });
-  };
-
-  const addCustomTemplate = () => {
-    setForm((f) => {
-      if (!f) return f;
-      const tid = crypto.randomUUID();
-      return {
-        ...f,
-        summaryCustomTemplates: [
-          ...(f.summaryCustomTemplates ?? []),
-          { id: tid, name: 'New template', instructions: '' },
-        ],
-      };
-    });
-  };
-
   return (
     <div className="h-full overflow-y-auto px-8 py-8">
       <div className="fade-up mx-auto max-w-xl space-y-8">
@@ -237,7 +195,7 @@ export function SettingsPage() {
                     <span className="font-medium">
                       System Settings → Privacy &amp; Security → Screen &amp; System Audio Recording
                     </span>
-                    , enable Lumen, then quit &amp; relaunch.
+                    , enable {APP_NAME}, then quit &amp; relaunch.
                   </p>
                   <button
                     type="button"
@@ -507,77 +465,20 @@ export function SettingsPage() {
             )}
 
             <Field
-              label="Custom recap templates"
-              hint="Describe structure, tone, and audience — the sidecar treats these as plain-text guidance."
+              label="Summary templates"
+              hint="Template selection/editing now lives on each session Summary page."
             >
-              <div className="space-y-3">
-                {(form.summaryCustomTemplates ?? []).map((t) => (
-                  <div
-                    key={t.id}
-                    className="rounded-xl border px-3 py-3"
-                    style={{
-                      borderColor: 'var(--lumen-glass-border)',
-                      background: 'var(--lumen-glass-fill)',
-                    }}
-                  >
-                    <div className="mb-2 flex flex-wrap gap-2">
-                      <input
-                        type="text"
-                        className="glass-input min-w-[140px] flex-1 rounded-lg px-2.5 py-2 text-sm outline-none focus:glass-input-focus"
-                        style={{ color: 'var(--lumen-text-primary)' }}
-                        placeholder="Display name"
-                        value={t.name}
-                        onChange={(e) => patchCustomTemplate(t.id, { name: e.target.value })}
-                      />
-                      <button
-                        type="button"
-                        className="rounded-lg px-2.5 py-2 text-xs text-rose-300/90 hover:bg-white/[0.06]"
-                        onClick={() => removeCustomTemplate(t.id)}
-                      >
-                        Remove
-                      </button>
-                    </div>
-                    <textarea
-                      className="glass-input min-h-[92px] w-full resize-y rounded-lg px-2.5 py-2 text-sm outline-none focus:glass-input-focus"
-                      style={{ color: 'var(--lumen-text-primary)' }}
-                      placeholder="e.g. Sections: Context, Risks, Next steps. Tone: terse; audience: CTO."
-                      value={t.instructions}
-                      onChange={(e) => patchCustomTemplate(t.id, { instructions: e.target.value })}
-                    />
-                  </div>
-                ))}
-                <button
-                  type="button"
-                  className="rounded-lg border border-white/15 px-3 py-2 text-xs font-medium hover:bg-white/[0.06]"
-                  style={{ color: 'var(--lumen-text-secondary)' }}
-                  onClick={addCustomTemplate}
-                >
-                  Add template
-                </button>
-              </div>
-            </Field>
-
-            <Field
-              label="Default summary template"
-              hint="Used when a meeting ends and for Regenerate in the Summary tab"
-            >
-              <select
-                className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm outline-none focus:glass-input-focus"
-                style={{ color: 'var(--lumen-text-primary)' }}
-                value={form.summaryTemplate}
-                onChange={(e) => set('summaryTemplate', e.target.value)}
+              <div
+                className="rounded-xl border px-3.5 py-3 text-sm"
+                style={{
+                  borderColor: 'var(--lumen-glass-border)',
+                  background: 'var(--lumen-glass-fill)',
+                  color: 'var(--lumen-text-muted)',
+                }}
               >
-                {SUMMARY_BUILTIN_TEMPLATE_OPTIONS.map((o) => (
-                  <option key={o.id} value={o.id}>
-                    {o.label}
-                  </option>
-                ))}
-                {(form.summaryCustomTemplates ?? []).map((t) => (
-                  <option key={t.id} value={`custom:${t.id}`}>
-                    {t.name.trim() ? t.name.trim() : 'Custom template'}
-                  </option>
-                ))}
-              </select>
+                Open a session and use the Summary header controls to search templates, view all
+                templates, or create a new one.
+              </div>
             </Field>
 
             <Field label="Summary language" hint="ISO language for generated prose">
@@ -643,9 +544,9 @@ export function SettingsPage() {
                 className="mt-1 text-[10px] leading-snug"
                 style={{ color: 'var(--lumen-text-muted)' }}
               >
-                Not used for transcription or LLM summaries. Lumen can still label speakers from the
-                recording without this; the token only unlocks the optional pyannote diarization
-                step.
+                Not used for transcription or LLM summaries. {APP_NAME} can still label speakers
+                from the recording without this; the token only unlocks the optional pyannote
+                diarization step.
               </p>
             </Field>
           </Section>

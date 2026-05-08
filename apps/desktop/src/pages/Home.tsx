@@ -4,6 +4,7 @@ import { useNavigate } from 'react-router-dom';
 import { SparkButton } from '../components/SparkButton.js';
 import { useRecording } from '../hooks/useRecording.js';
 import { formatDuration, formatSessionDate, useSessions } from '../hooks/useSessions.js';
+import { APP_NAME } from '../lib/brand.js';
 
 export function Home() {
   const navigate = useNavigate();
@@ -71,7 +72,7 @@ export function Home() {
               className="text-3xl font-bold tracking-tight"
               style={{ color: 'var(--lumen-text-primary)' }}
             >
-              Lumen
+              {APP_NAME}
             </h1>
             <p className="mt-2 text-base" style={{ color: 'var(--lumen-text-secondary)' }}>
               See every meeting clearly.
