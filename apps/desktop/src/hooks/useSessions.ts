@@ -63,6 +63,13 @@ export function useSessions(filter: SessionsFilter = {}): UseSessionsReturn {
     }
   }, [status, reload]);
 
+  // Ensure a newly started meeting appears immediately in Sessions.
+  useEffect(() => {
+    if (activeMeetingId) {
+      void reload();
+    }
+  }, [activeMeetingId, reload]);
+
   // Segment count is intentionally hidden in UI for now, so we skip
   // per-segment live updates here to avoid unnecessary state churn.
 

@@ -161,6 +161,8 @@ const MIGRATIONS: &[&str] = &[
         key   TEXT PRIMARY KEY,
         value TEXT NOT NULL
      );",
+    // v9 → v10: track whether title was manually set (disable auto-title for that meeting).
+    "ALTER TABLE meeting ADD COLUMN title_regen_after_stop INTEGER NOT NULL DEFAULT 0;",
 ];
 
 const FTS_FULL_BACKFILL_KEY: &str = "meeting_search_full_backfill_v1";
@@ -386,12 +388,14 @@ impl DbHandle {
         Ok(())
     }
 
-    /// Auto-fill meeting title from the first transcript segment, if not already set.
+    /// Auto-fill meeting title from the first transcript segment.
     ///
     /// Rule (from brief §8.1):
     /// 1. Take the first complete sentence of the first transcript segment.
     /// 2. Trim to ≤ 60 chars on a word boundary.
     /// 3. Fall back to `Session — <date> <HH:MM>` if no transcript exists.
+    ///
+    /// Runs only when title is empty and the user has not manually renamed this meeting.
     pub fn auto_title_meeting(&self, meeting_id: &str) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
 
@@ -434,7 +438,9 @@ impl DbHandle {
         };
 
         conn.execute(
-            "UPDATE meeting SET title = ?1 WHERE id = ?2 AND title IS NULL",
+            "UPDATE meeting
+             SET title = ?1
+             WHERE id = ?2 AND title IS NULL AND title_regen_after_stop = 0",
             params![title, meeting_id],
         )?;
         refresh_meeting_search_row(&conn, meeting_id)?;
@@ -570,7 +576,10 @@ impl DbHandle {
         {
             let conn = self.conn.lock().unwrap();
             conn.execute(
-                "UPDATE meeting SET title = ?1 WHERE id = ?2",
+                "UPDATE meeting
+                 SET title = ?1,
+                     title_regen_after_stop = 1
+                 WHERE id = ?2",
                 params![title, meeting_id],
             )?;
             refresh_meeting_search_row(&conn, meeting_id)?;
@@ -1277,6 +1286,17 @@ impl DbHandle {
             |row| row.get(0),
         )?;
         Ok(n > 0)
+    }
+
+    /// True when the user manually renamed this meeting and auto-title should never overwrite it.
+    pub fn meeting_title_is_manual_locked(&self, meeting_id: &str) -> Result<bool, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let locked: i64 = conn.query_row(
+            "SELECT COALESCE(title_regen_after_stop, 0) FROM meeting WHERE id = ?1",
+            params![meeting_id],
+            |row| row.get(0),
+        )?;
+        Ok(locked != 0)
     }
 
     #[allow(clippy::too_many_arguments)]
