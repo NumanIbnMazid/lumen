@@ -517,7 +517,7 @@ export function VoicesLibraryPage() {
                               className="truncate text-xs"
                               style={{ color: 'var(--lumen-text-secondary)' }}
                             >
-                              {s.title ?? `Recording ${s.meetingId.slice(0, 6)}`}
+                              {s.title ?? `Session ${s.meetingId.slice(0, 6)}`}
                             </span>
                             <span
                               className="text-[10px]"
@@ -580,7 +580,7 @@ export function VoicesLibraryPage() {
                                 className="truncate text-[10px]"
                                 style={{ color: 'var(--lumen-text-muted)' }}
                               >
-                                {sp.title ?? `Recording ${sp.meetingId.slice(0, 6)}`} ·{' '}
+                                {sp.title ?? `Session ${sp.meetingId.slice(0, 6)}`} ·{' '}
                                 {formatDuration(sp.speakingMs)}
                               </p>
                             </button>

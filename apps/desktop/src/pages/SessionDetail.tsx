@@ -42,10 +42,9 @@ export function SessionDetail() {
   const [isDeleting, setIsDeleting] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [renameValue, setRenameValue] = useState('');
-  const displayTitle =
-    session?.title ?? `Recording ${(session?.id ?? id ?? 'unknown').slice(0, 6)}`;
+  const displayTitle = session?.title ?? `Session ${(session?.id ?? id ?? 'unknown').slice(0, 6)}`;
   const handleDeleteSession = useCallback(async () => {
-    if (!id || isDeleting) return;
+    if (!id || isDeleting || isLive) return;
     setIsDeleting(true);
     try {
       await invoke('delete_meeting', { id });
@@ -54,7 +53,7 @@ export function SessionDetail() {
       setIsDeleting(false);
       setShowDeleteConfirm(false);
     }
-  }, [id, isDeleting, navigate]);
+  }, [id, isDeleting, isLive, navigate]);
 
   useEffect(() => {
     if (!id) return;
@@ -215,23 +214,25 @@ export function SessionDetail() {
               </svg>
               Rename
             </button>
-            <button
-              type="button"
-              onClick={() => setShowDeleteConfirm(true)}
-              className="ml-auto inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-rose-500/20 hover:text-rose-300 transition-colors"
-              style={{ color: 'var(--lumen-text-tertiary)' }}
-              title="Delete recording"
-            >
-              <svg
-                viewBox="0 0 16 16"
-                fill="currentColor"
-                className="h-3.5 w-3.5"
-                aria-hidden="true"
+            {!isLive && (
+              <button
+                type="button"
+                onClick={() => setShowDeleteConfirm(true)}
+                className="ml-auto inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-rose-500/20 hover:text-rose-300 transition-colors"
+                style={{ color: 'var(--lumen-text-tertiary)' }}
+                title="Delete recording"
               >
-                <path d="M6.5 1.75a.25.25 0 01.25-.25h2.5a.25.25 0 01.25.25V3h-3V1.75zm4.5 0V3h2.25a.75.75 0 010 1.5H2.75a.75.75 0 010-1.5H5V1.75C5 .784 5.784 0 6.75 0h2.5C10.216 0 11 .784 11 1.75zM4.496 6.675a.75.75 0 10-1.492.15l.66 6.6A1.75 1.75 0 005.41 15h5.178a1.75 1.75 0 001.746-1.577l.66-6.6a.75.75 0 00-1.492-.149l-.66 6.6a.25.25 0 01-.249.226H5.41a.25.25 0 01-.249-.226l-.66-6.6z" />
-              </svg>
-              Delete
-            </button>
+                <svg
+                  viewBox="0 0 16 16"
+                  fill="currentColor"
+                  className="h-3.5 w-3.5"
+                  aria-hidden="true"
+                >
+                  <path d="M6.5 1.75a.25.25 0 01.25-.25h2.5a.25.25 0 01.25.25V3h-3V1.75zm4.5 0V3h2.25a.75.75 0 010 1.5H2.75a.75.75 0 010-1.5H5V1.75C5 .784 5.784 0 6.75 0h2.5C10.216 0 11 .784 11 1.75zM4.496 6.675a.75.75 0 10-1.492.15l.66 6.6A1.75 1.75 0 005.41 15h5.178a1.75 1.75 0 001.746-1.577l.66-6.6a.75.75 0 00-1.492-.149l-.66 6.6a.25.25 0 01-.249.226H5.41a.25.25 0 01-.249-.226l-.66-6.6z" />
+                </svg>
+                Delete
+              </button>
+            )}
           </div>
           <div
             className="flex items-center gap-2.5 text-xs"
@@ -299,6 +300,7 @@ export function SessionDetail() {
             <SessionRecapTab
               key={id}
               meetingId={id}
+              isLive={isLive}
               onOpenTranscriptMs={(ms) => navigate(`/sessions/${id}/echo?t=${Math.floor(ms)}`)}
               onReloadSession={reload}
             />
