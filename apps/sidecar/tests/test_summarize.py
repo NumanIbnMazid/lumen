@@ -164,6 +164,45 @@ async def test_summarize_mistral() -> None:
 
 
 @pytest.mark.asyncio
+async def test_summarize_groq() -> None:
+    with patch("lumen_ai.providers.groq_provider.generate_summary", return_value=_FAKE_RESPONSE):
+        async with AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.post(
+                "/summarize",
+                json={
+                    "transcript": _TRANSCRIPT,
+                    "template": "meeting",
+                    "provider": "groq",
+                    "api_key": "gsk-test",
+                },
+            )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["provider_used"] == "groq"
+    assert data["title"] == "Weekly Sync"
+
+
+@pytest.mark.asyncio
+async def test_summarize_openrouter() -> None:
+    with patch("lumen_ai.providers.openrouter_provider.generate_summary", return_value=_FAKE_RESPONSE):
+        async with AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.post(
+                "/summarize",
+                json={
+                    "transcript": _TRANSCRIPT,
+                    "template": "meeting",
+                    "provider": "openrouter",
+                    "api_key": "sk-or-v1-test",
+                    "openrouter_model": "openrouter/free",
+                },
+            )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["provider_used"] == "openrouter"
+    assert data["title"] == "Weekly Sync"
+
+
+@pytest.mark.asyncio
 async def test_summarize_invalid_template() -> None:
     async with AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         resp = await client.post(

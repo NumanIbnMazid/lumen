@@ -35,20 +35,6 @@ import { SummaryTemplateManagerModal } from './SummaryTemplateManagerModal.js';
 
 marked.use({ gfm: true, breaks: true });
 
-/** Stored provider id (`gemini`, `ollama`, …); matches Settings / sidecar `provider_used`. */
-const PROVIDER_DISPLAY: Record<string, string> = {
-  gemini: 'Gemini',
-  openai: 'ChatGPT (OpenAI)',
-  claude: 'Claude',
-  mistral: 'Mistral',
-  ollama: 'Ollama (local)',
-};
-
-function providerDisplayName(id: string): string {
-  const k = id.trim().toLowerCase();
-  return PROVIDER_DISPLAY[k] ?? id;
-}
-
 const LANG_OPTIONS: { code: string; label: string; flag: string }[] = [
   { code: 'en', label: 'English', flag: '🇬🇧' },
   { code: 'es', label: 'Español', flag: '🇪🇸' },
@@ -138,20 +124,6 @@ function highlightTemplateLabel(
     match: label.slice(start, start + q.length),
     after: label.slice(start + q.length),
   };
-}
-
-function formatStoredSummaryTemplateLabel(
-  stored: string,
-  customs: SummaryCustomTemplate[]
-): string {
-  const prefix = 'custom:';
-  if (stored.startsWith(prefix)) {
-    const cid = stored.slice(prefix.length);
-    const c = customs.find((x) => x.id === cid);
-    if (c) return c.name.trim() || 'Custom template';
-    return 'Custom template (missing)';
-  }
-  return DEFAULT_SUMMARY_TEMPLATES.find((b) => b.id === stored)?.name ?? stored;
 }
 
 type Phase = 'idle' | 'diarizing' | 'summarizing' | 'error';
@@ -246,6 +218,14 @@ function SessionRecapTabInner({
   const [copyAllConfirmed, setCopyAllConfirmed] = useState(false);
   const copyAllResetTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [editorReady, setEditorReady] = useState(false);
+  const localConfigDirtyRef = useRef(false);
+  const generationBaselineCreatedAtRef = useRef<number | null>(null);
+  const hydratedMeetingIdRef = useRef<string | null>(null);
+  const summaryId = summary?.id ?? null;
+  const summaryVersionKey = summary ? `${summary.id}:${summary.createdAt}` : null;
+  const summaryTemplateValue = summary?.template;
+  const summaryOutputLanguageValue = summary?.outputLanguage;
+  const summaryDetailLevelValue = summary?.detailLevel;
 
   const load = useCallback(
     async (opts?: { silent?: boolean }) => {
@@ -260,13 +240,24 @@ function SessionRecapTabInner({
         if (!silent) setError(null);
 
         const stored = readPipelineState(meetingId);
-        if (row && stored && shouldClearPipelineForSummary(stored, row.createdAt)) {
+        const baselineCreatedAt = generationBaselineCreatedAtRef.current;
+        const hasNewSummarySinceStart =
+          row && baselineCreatedAt != null ? row.createdAt > baselineCreatedAt : false;
+        if (
+          row &&
+          stored &&
+          hasNewSummarySinceStart &&
+          shouldClearPipelineForSummary(stored, row.createdAt)
+        ) {
           clearPipelineState(meetingId);
           setPhase('idle');
+          generationBaselineCreatedAtRef.current = null;
           void onReloadSession();
         }
       } catch {
-        setSummary(null);
+        if (!silent) {
+          setSummary(null);
+        }
       } finally {
         if (!silent) setLoading(false);
       }
@@ -299,22 +290,13 @@ function SessionRecapTabInner({
   }, [phase, meetingId, load]);
 
   useEffect(() => {
-    void summary?.id;
-    setCopyAllConfirmed(false);
-    if (copyAllResetTimer.current) {
-      clearTimeout(copyAllResetTimer.current);
-      copyAllResetTimer.current = null;
-    }
-  }, [summary]);
-
-  useEffect(() => {
     return () => {
       if (copyAllResetTimer.current) clearTimeout(copyAllResetTimer.current);
     };
   }, []);
 
   useEffect(() => {
-    if (!summary) {
+    if (!summaryVersionKey) {
       setEditorReady(false);
       return;
     }
@@ -338,15 +320,22 @@ function SessionRecapTabInner({
         window.cancelIdleCallback(idleId);
       }
     };
-  }, [summary]);
+  }, [summaryVersionKey]);
 
   useEffect(() => {
     const unsubs: (() => void)[] = [];
+    const payloadMeetingId = (payload: Record<string, unknown>): string | null => {
+      const camel = payload.meetingId;
+      if (typeof camel === 'string' && camel.trim()) return camel;
+      const snake = payload.meeting_id;
+      if (typeof snake === 'string' && snake.trim()) return snake;
+      return null;
+    };
     const handlers: [string, (p: Record<string, unknown>) => void][] = [
       [
         'post-processing-started',
         (payload) => {
-          if ((payload.meetingId as string) !== meetingId) return;
+          if (payloadMeetingId(payload) !== meetingId) return;
           const t = Date.now();
           writePipelineState(meetingId, 'diarizing', t);
           setPhase('diarizing');
@@ -355,7 +344,7 @@ function SessionRecapTabInner({
       [
         'summarization-started',
         (payload) => {
-          if ((payload.meetingId as string) !== meetingId) return;
+          if (payloadMeetingId(payload) !== meetingId) return;
           const t = Date.now();
           writePipelineState(meetingId, 'summarizing', t);
           setPhase('summarizing');
@@ -364,9 +353,10 @@ function SessionRecapTabInner({
       [
         'summary-complete',
         (payload) => {
-          if ((payload.meetingId as string) !== meetingId) return;
+          if (payloadMeetingId(payload) !== meetingId) return;
           clearPipelineState(meetingId);
           setPhase('idle');
+          generationBaselineCreatedAtRef.current = null;
           void load({ silent: true });
           void onReloadSession();
         },
@@ -374,9 +364,10 @@ function SessionRecapTabInner({
       [
         'summary-error',
         (payload) => {
-          if ((payload.meetingId as string) !== meetingId) return;
+          if (payloadMeetingId(payload) !== meetingId) return;
           clearPipelineState(meetingId);
           setPhase('error');
+          generationBaselineCreatedAtRef.current = null;
           setError(String(payload.message ?? 'Summary failed'));
         },
       ],
@@ -438,6 +429,8 @@ function SessionRecapTabInner({
         return;
       }
     }
+    localConfigDirtyRef.current = true;
+    generationBaselineCreatedAtRef.current = summary?.createdAt ?? null;
     setRegenBusy(true);
     setError(null);
     const t = Date.now();
@@ -456,6 +449,7 @@ function SessionRecapTabInner({
     } catch (e) {
       clearPipelineState(meetingId);
       setPhase('error');
+      generationBaselineCreatedAtRef.current = null;
       setError(String(e));
     } finally {
       setRegenBusy(false);
@@ -463,10 +457,12 @@ function SessionRecapTabInner({
   };
 
   const setSummaryLanguage = async (code: string) => {
+    localConfigDirtyRef.current = true;
     setSessionLanguage(code);
   };
 
   const setSummaryTemplatePref = useCallback(async (template: string) => {
+    localConfigDirtyRef.current = true;
     setSessionTemplate(template);
   }, []);
 
@@ -518,21 +514,38 @@ function SessionRecapTabInner({
   }, []);
 
   const setDetailLevel = async (lvl: string) => {
+    localConfigDirtyRef.current = true;
     setSessionDetailLevel(lvl);
   };
 
   useEffect(() => {
+    hydratedMeetingIdRef.current = null;
+    localConfigDirtyRef.current = false;
+    generationBaselineCreatedAtRef.current = null;
+  }, []);
+
+  useEffect(() => {
     if (!settings) return;
-    if (summary) {
-      setSessionTemplate(summary.template || settings.summaryTemplate || 'meeting');
-      setSessionLanguage(summary.outputLanguage || settings.summaryOutputLanguage || 'en');
-      setSessionDetailLevel(summary.detailLevel || settings.summaryDetailLevel || 'standard');
+    if (localConfigDirtyRef.current) return;
+    if (hydratedMeetingIdRef.current === meetingId) return;
+    if (summaryId) {
+      hydratedMeetingIdRef.current = meetingId;
+      setSessionTemplate(summaryTemplateValue || settings.summaryTemplate || 'meeting');
+      setSessionLanguage(summaryOutputLanguageValue || settings.summaryOutputLanguage || 'en');
+      setSessionDetailLevel(summaryDetailLevelValue || settings.summaryDetailLevel || 'standard');
       return;
     }
     setSessionTemplate(settings.summaryTemplate || 'meeting');
     setSessionLanguage(settings.summaryOutputLanguage || 'en');
     setSessionDetailLevel(settings.summaryDetailLevel || 'standard');
-  }, [settings, summary]);
+  }, [
+    settings,
+    meetingId,
+    summaryId,
+    summaryTemplateValue,
+    summaryOutputLanguageValue,
+    summaryDetailLevelValue,
+  ]);
 
   const showProgress = phase === 'diarizing' || phase === 'summarizing';
   const hasSummary = Boolean(summary);
@@ -925,68 +938,11 @@ function SessionRecapTabInner({
               }}
             />
           ) : null}
-          <div
-            className="rounded-2xl border px-4 py-3"
-            style={{
-              borderColor: 'var(--lumen-glass-border)',
-              background: 'var(--lumen-glass-fill)',
-            }}
-          >
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div className="min-w-0">
-                <p
-                  className="text-[11px] uppercase tracking-wider"
-                  style={{ color: 'var(--lumen-text-muted)' }}
-                >
-                  AI Summary
-                </p>
-                <p
-                  className="mt-1 truncate text-base font-semibold"
-                  style={{ color: 'var(--lumen-text-primary)' }}
-                >
-                  {summary.title?.trim() || 'Meeting recap'}
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                <span
-                  className="rounded-full border px-2 py-0.5"
-                  style={{
-                    borderColor: 'var(--lumen-glass-border)',
-                    color: 'var(--lumen-text-secondary)',
-                  }}
-                >
-                  {formatStoredSummaryTemplateLabel(
-                    summary.template,
-                    settings?.summaryCustomTemplates ?? []
-                  )}
-                </span>
-                <span
-                  className="rounded-full border px-2 py-0.5"
-                  style={{
-                    borderColor: 'var(--lumen-glass-border)',
-                    color: 'var(--lumen-text-secondary)',
-                  }}
-                >
-                  {providerDisplayName(summary.provider)}
-                </span>
-                <span
-                  className="rounded-full border px-2 py-0.5"
-                  style={{
-                    borderColor: 'var(--lumen-glass-border)',
-                    color: 'var(--lumen-text-secondary)',
-                  }}
-                >
-                  {summary.sections.length} section{summary.sections.length === 1 ? '' : 's'}
-                </span>
-              </div>
-            </div>
-          </div>
-
           <div className="min-w-0">
             {editorReady ? (
               <SummaryMarkdownEditor
                 ref={editorMdRef}
-                key={summary.id}
+                key={summaryVersionKey ?? summary.id}
                 meetingId={meetingId}
                 summaryId={summary.id}
                 initialMarkdown={buildDocumentMarkdown(summary)}

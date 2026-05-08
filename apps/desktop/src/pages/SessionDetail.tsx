@@ -38,6 +38,7 @@ export function SessionDetail() {
   };
 
   const isLive = id === activeMeetingId;
+  const [recapMountedForId, setRecapMountedForId] = useState<string | null>(null);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
   const [renaming, setRenaming] = useState(false);
@@ -95,6 +96,35 @@ export function SessionDetail() {
     if (renaming) return;
     setRenameValue(displayTitle);
   }, [displayTitle, renaming]);
+
+  useEffect(() => {
+    if (!id || activeTab !== 'summary') return;
+    if (recapMountedForId === id) return;
+    let idleId: number | null = null;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      if (cancelled) return;
+      if ('requestIdleCallback' in window) {
+        idleId = window.requestIdleCallback(
+          () => {
+            if (cancelled) return;
+            setRecapMountedForId(id);
+          },
+          { timeout: 1200 }
+        );
+      } else {
+        if (cancelled) return;
+        setRecapMountedForId(id);
+      }
+    }, 260);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      if (idleId !== null && 'cancelIdleCallback' in window) {
+        window.cancelIdleCallback(idleId);
+      }
+    };
+  }, [id, activeTab, recapMountedForId]);
 
   const startRename = useCallback(() => {
     setRenameValue(displayTitle);
@@ -297,13 +327,22 @@ export function SessionDetail() {
             className={activeTab === 'summary' ? 'contents' : 'hidden'}
             aria-hidden={activeTab !== 'summary'}
           >
-            <SessionRecapTab
-              key={id}
-              meetingId={id}
-              isLive={isLive}
-              onOpenTranscriptMs={(ms) => navigate(`/sessions/${id}/echo?t=${Math.floor(ms)}`)}
-              onReloadSession={reload}
-            />
+            {recapMountedForId === id ? (
+              <SessionRecapTab
+                key={id}
+                meetingId={id}
+                isLive={isLive}
+                onOpenTranscriptMs={(ms) => navigate(`/sessions/${id}/echo?t=${Math.floor(ms)}`)}
+                onReloadSession={reload}
+              />
+            ) : (
+              <div
+                className="glass rounded-2xl p-4 text-sm"
+                style={{ color: 'var(--lumen-text-muted)' }}
+              >
+                Preparing summary view…
+              </div>
+            )}
           </div>
         )}
         {activeTab === 'transcript' && (

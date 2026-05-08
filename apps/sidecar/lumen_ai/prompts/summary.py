@@ -93,7 +93,8 @@ def summary_json_instructions() -> str:
         '(structure with lists and subheadings; never return a single undifferentiated paragraph '
         "unless the meeting truly had no detail). "
         "The requested detail level is a global requirement and must control depth in every section. "
-        "If template guidance conflicts with detail level, detail level wins. "
+        "When a template provides a specific section structure/order, preserve that structure/order. "
+        "Detail level controls density inside sections, not whether required sections are skipped. "
         "Do not duplicate the section `title` as a heading inside `content` "
         "(UI adds the section heading). "
         "When action items exist, phrasing may be plain text; optional final section content can use bullet lists. "
@@ -112,11 +113,12 @@ def detail_instructions(level: str) -> str:
             "- Prefer compact bullets over paragraphs.\n"
             "- Keep each section short (1-3 bullets, each bullet ideally <= 14 words).\n"
             "- Keep total output brief (target <= 220 words, hard cap 320 words).\n"
-            "- Prefer <= 5 sections when possible; merge overlapping sections.\n"
+            "- Keep template-provided sections/order; compress content within each section.\n"
             "- Skip long rationale, storytelling, and repetition."
             "\nSELF-CHECK BEFORE FINAL JSON:\n"
             "- If output exceeds concise limits, compress aggressively and remove low-value detail.\n"
-            "- Keep decisions, risks, and actions; drop background narration."
+            "- Keep decisions, risks, and actions; drop background narration.\n"
+            "- Ensure required template sections are still present."
         )
     if lvl == "detailed":
         return (
@@ -125,9 +127,11 @@ def detail_instructions(level: str) -> str:
             "- Expand context, rationale, and implications.\n"
             "- Include concrete examples/evidence from the transcript where available.\n"
             "- Capture nuanced trade-offs, risks, and follow-through.\n"
+            "- Keep template-provided sections/order; expand depth within each section.\n"
             "- Keep structure readable (subheadings + bullets), but do not be terse."
             "\nSELF-CHECK BEFORE FINAL JSON:\n"
-            "- Ensure each important topic has context + rationale + next-step clarity."
+            "- Ensure each important topic has context + rationale + next-step clarity.\n"
+            "- Ensure required template sections are still present."
         )
     return (
         "GLOBAL DETAIL LEVEL (HIGHEST PRIORITY): STANDARD.\n"

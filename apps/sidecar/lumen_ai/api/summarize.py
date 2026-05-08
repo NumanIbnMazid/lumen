@@ -1,4 +1,4 @@
-"""POST /summarize — structured meeting summaries via Claude, OpenAI, Gemini, Mistral, or Ollama."""
+"""POST /summarize — structured meeting summaries via Claude, OpenAI, Groq, OpenRouter, Gemini, Mistral, or Ollama."""
 
 from __future__ import annotations
 
@@ -16,6 +16,8 @@ router = APIRouter()
 _PROVIDER_LABEL = {
     "gemini": "Gemini",
     "openai": "OpenAI (ChatGPT)",
+    "groq": "Groq",
+    "openrouter": "OpenRouter",
     "claude": "Claude",
     "mistral": "Mistral",
     "ollama": "Ollama (local)",
@@ -155,10 +157,11 @@ class TranscriptLine(BaseModel):
 class SummarizeRequest(BaseModel):
     transcript: list[TranscriptLine]
     template: str
-    provider: str  # claude | openai | gemini | mistral | ollama
+    provider: str  # claude | openai | groq | openrouter | gemini | mistral | ollama
     api_key: Optional[str] = None
     ollama_model: str = "llama3.2"
     ollama_host: str = "http://127.0.0.1:11434"
+    openrouter_model: str = "openrouter/free"
     output_language: str = Field(default="en", description="ISO-639-1 code for summary prose")
     detail_level: str = Field(default="standard")  # concise | standard | detailed
     extra_instructions: str = ""
@@ -357,6 +360,35 @@ def _cloud_generate(req: SummarizeRequest, transcript_text: str, langs: str, det
             extra_instructions=extra,
             template_extra_guidance=req.template_extra_guidance,
         )
+    if req.provider == "groq":
+        if not req.api_key:
+            raise HTTPException(status_code=422, detail="api_key is required for the groq provider")
+        from lumen_ai.providers import groq_provider
+
+        return groq_provider.generate_summary(
+            transcript_text=transcript_text,
+            template=req.template,
+            api_key=req.api_key,
+            output_language=langs,
+            detail_level=detail,
+            extra_instructions=extra,
+            template_extra_guidance=req.template_extra_guidance,
+        )
+    if req.provider == "openrouter":
+        if not req.api_key:
+            raise HTTPException(status_code=422, detail="api_key is required for the openrouter provider")
+        from lumen_ai.providers import openrouter_provider
+
+        return openrouter_provider.generate_summary(
+            transcript_text=transcript_text,
+            template=req.template,
+            api_key=req.api_key,
+            model=req.openrouter_model,
+            output_language=langs,
+            detail_level=detail,
+            extra_instructions=extra,
+            template_extra_guidance=req.template_extra_guidance,
+        )
     if req.provider == "gemini":
         if not req.api_key:
             raise HTTPException(status_code=422, detail="api_key is required for the gemini provider")
@@ -414,7 +446,7 @@ def summarize(req: SummarizeRequest) -> SummarizeResponse:
             detail="template_extra_guidance is required when template is 'custom'",
         )
 
-    if req.provider not in ("claude", "openai", "gemini", "mistral", "ollama"):
+    if req.provider not in ("claude", "openai", "groq", "openrouter", "gemini", "mistral", "ollama"):
         raise HTTPException(status_code=422, detail=f"unknown provider: {req.provider!r}")
 
     transcript_text = _build_transcript_text(req.transcript)

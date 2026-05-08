@@ -1364,8 +1364,9 @@ impl DbHandle {
         let summary_id = Uuid::new_v4().to_string();
         let now = now_ms();
         {
-            let conn = self.conn.lock().unwrap();
-            conn.execute(
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction()?;
+            tx.execute(
                 "INSERT INTO summary (id, meeting_id, title, template, output_language, detail_level, provider, fallback_notice, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
@@ -1383,7 +1384,7 @@ impl DbHandle {
             for (pos, draft) in sections.iter().enumerate() {
                 let sec_id = Uuid::new_v4().to_string();
                 let speakers_json = serde_json::to_string(&draft.speakers).unwrap_or_else(|_| "[]".to_string());
-                conn.execute(
+                tx.execute(
                     "INSERT INTO summary_section (id, summary_id, position, title, content, speakers_json, anchor_time_s, transcript_context)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                     params![
@@ -1400,7 +1401,7 @@ impl DbHandle {
             }
             for (pos, text) in action_items.iter().enumerate() {
                 let item_id = Uuid::new_v4().to_string();
-                conn.execute(
+                tx.execute(
                     "INSERT INTO summary_action_item (id, summary_id, position, text)
                      VALUES (?1, ?2, ?3, ?4)",
                     params![item_id, summary_id, pos as i64, text],
@@ -1408,13 +1409,14 @@ impl DbHandle {
             }
             for (label, time_s) in key_timestamps.iter() {
                 let ts_id = Uuid::new_v4().to_string();
-                conn.execute(
+                tx.execute(
                     "INSERT INTO summary_timestamp (id, summary_id, label, time_s)
                      VALUES (?1, ?2, ?3, ?4)",
                     params![ts_id, summary_id, label, time_s],
                 )?;
             }
-            refresh_meeting_search_row(&conn, meeting_id)?;
+            refresh_meeting_search_row(&tx, meeting_id)?;
+            tx.commit()?;
         }
         let sections_out = {
             let conn = self.conn.lock().unwrap();
@@ -1583,6 +1585,10 @@ impl DbHandle {
             "DELETE FROM summary_action_item WHERE summary_id = ?1",
             params![summary_id],
         )?;
+        tx.execute(
+            "DELETE FROM summary_timestamp WHERE summary_id = ?1",
+            params![summary_id],
+        )?;
         for (pos, text) in action_items.iter().enumerate() {
             let item_id = Uuid::new_v4().to_string();
             tx.execute(
@@ -1645,7 +1651,9 @@ impl DbHandle {
 
         let key_timestamps = {
             let mut stmt =
-                conn.prepare("SELECT label, time_s FROM summary_timestamp WHERE summary_id = ?1")?;
+                conn.prepare(
+                    "SELECT label, time_s FROM summary_timestamp WHERE summary_id = ?1 ORDER BY time_s ASC",
+                )?;
             let v = stmt
                 .query_map(params![sid], |row| {
                     Ok(SummaryTimestampRow {
