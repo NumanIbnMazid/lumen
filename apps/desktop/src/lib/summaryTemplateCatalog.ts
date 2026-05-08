@@ -3,6 +3,16 @@ import { APP_NAME } from './brand.js';
 
 export type TemplateCategory = 'default' | 'personal';
 
+/** Stored rows that are not user-owned personal templates (UUIDs). */
+const STORED_NON_PERSONAL_TEMPLATE_PREFIXES = ['sys-', 'default-edit:'] as const;
+
+/** Whether `id` in `summaryCustomTemplates` should appear as its own row in recap/dropdowns (user template). */
+export function isStandalonePersonalStoredTemplate(id: string): boolean {
+  const t = id.trim();
+  if (!t) return false;
+  return !STORED_NON_PERSONAL_TEMPLATE_PREFIXES.some((p) => t.startsWith(p));
+}
+
 export type TemplateIconOption = { id: string; emoji: string; label: string };
 
 export const TEMPLATE_ICON_OPTIONS: TemplateIconOption[] = [
@@ -38,11 +48,22 @@ export const TEMPLATE_ICON_OPTIONS: TemplateIconOption[] = [
   { id: 'sparkles', emoji: '✨', label: 'Creative' },
 ];
 
+const TEMPLATE_ICON_IDS = new Set(TEMPLATE_ICON_OPTIONS.map((o) => o.id));
+
+/** Merge stored default-edit icon with catalog default; ignore bogus placeholder `document-text` on non-general templates. */
+function mergeDefaultTemplateIcon(baseIcon: string, storedIcon: string | undefined): string {
+  const s = (storedIcon ?? '').trim();
+  if (!s) return baseIcon;
+  if (!TEMPLATE_ICON_IDS.has(s)) return baseIcon;
+  if (s === 'document-text' && baseIcon !== 'document-text') return baseIcon;
+  return s;
+}
+
 export type SummaryTemplateRecord = SummaryCustomTemplate & {
   category: TemplateCategory;
 };
 
-function buildInstructions(
+export function buildInstructions(
   sessionContext: string,
   sections: SummaryCustomTemplate['sections']
 ): string {
@@ -84,6 +105,47 @@ function mkDefault(
     sessionContext,
     sections: sectionRows,
     instructions: buildInstructions(sessionContext, sectionRows),
+  };
+}
+
+/** When a `default-edit:*` row in settings is an autosave shell (no section titles), keep built-in sections. */
+export function mergeBuiltinDefaultWithStoredOverride(
+  base: SummaryTemplateRecord,
+  stored: SummaryCustomTemplate
+): SummaryTemplateRecord {
+  const titledInStored = (stored.sections ?? []).filter((s) => (s.title ?? '').trim().length > 0);
+  const sections =
+    titledInStored.length > 0
+      ? (stored.sections ?? []).map((s, idx) => ({
+          id: (s.id ?? '').trim() || `${base.id}-s${idx + 1}`,
+          title: (s.title ?? '').trim(),
+          details: (s.details ?? '').trim(),
+        }))
+      : base.sections.map((s) => ({ ...s }));
+
+  const sessionContext =
+    (stored.sessionContext ?? '').trim().length > 0
+      ? (stored.sessionContext ?? '').trim()
+      : base.sessionContext;
+
+  const name = (stored.name ?? '').trim().length > 0 ? (stored.name ?? '').trim() : base.name;
+
+  const icon = mergeDefaultTemplateIcon(base.icon, stored.icon);
+
+  const instrStored = (stored.instructions ?? '').trim();
+  const instructions =
+    instrStored.length > 0 ? instrStored : buildInstructions(sessionContext, sections);
+
+  return {
+    ...base,
+    id: base.id,
+    category: 'default',
+    createdBy: 'lumen',
+    name,
+    icon,
+    sessionContext,
+    sections,
+    instructions,
   };
 }
 

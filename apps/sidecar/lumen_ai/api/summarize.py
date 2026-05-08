@@ -198,12 +198,93 @@ class SummarizeResponse(BaseModel):
     )
 
 
-def _build_transcript_text(lines: list[TranscriptLine]) -> str:
-    parts: list[str] = []
-    for line in lines:
-        m, s = divmod(int(line.start_s), 60)
-        parts.append(f"[{m:02d}:{s:02d}] {line.speaker_label}: {line.text}")
+def _format_timestamped_line(line: TranscriptLine) -> str:
+    m, s = divmod(int(line.start_s), 60)
+    return f"[{m:02d}:{s:02d}] {line.speaker_label}: {line.text}"
+
+
+_COMPACT_OMISSION = (
+    "[… middle of transcript omitted to speed up summarization; "
+    "use the opening chunk for context/setup and the closing chunk "
+    "for conclusions, decisions, and action items …]"
+)
+
+
+def _transcript_char_budget_for_detail(detail_level: str) -> int:
+    """Approximate transcript bytes sent to the LLM — larger inputs greatly increase latency."""
+    lvl = (detail_level or "standard").strip().lower()
+    if lvl == "concise":
+        return 72_448
+    if lvl == "detailed":
+        return 169_984
+    return 117_760
+
+
+def _join_line_parts(parts: list[str]) -> str:
+    if not parts:
+        return ""
     return "\n".join(parts)
+
+
+def _join_part_length(parts: list[str]) -> int:
+    """Character count if parts were joined with newlines."""
+    if not parts:
+        return 0
+    return sum(len(p) for p in parts) + len(parts) - 1
+
+
+def _maybe_compact_transcript_for_llm(
+    lines: list[TranscriptLine], *, detail_level: str
+) -> tuple[str, bool]:
+    """Keep head + tail within a character budget when transcripts are extremely long."""
+    max_chars = _transcript_char_budget_for_detail(detail_level)
+    # Floor so pathological callers still get a reasonable excerpt.
+    max_chars = max(max_chars, 12_288)
+
+    formatted = [_format_timestamped_line(ln) for ln in lines]
+    full_len = _join_part_length(formatted)
+    joined = _join_line_parts(formatted)
+    if full_len <= max_chars:
+        return joined, False
+
+    omit = _COMPACT_OMISSION
+    avail = max_chars - len(omit) - 1
+    if avail < 6144:
+        chunk = max(1024, max_chars - len(omit) - 1)
+        half = chunk // 2
+        return f"{joined[:half]}\n{omit}\n{joined[len(joined) - (chunk - half) :]}", True
+
+    head_budget = avail // 3
+    tail_budget = avail - head_budget
+
+    head: list[str] = []
+    hc = 0
+    for row in formatted:
+        add = len(row) + (1 if head else 0)
+        if hc + add > head_budget:
+            break
+        head.append(row)
+        hc += add
+
+    tail: list[str] = []
+    tc = 0
+    for idx in range(len(formatted) - 1, -1, -1):
+        row = formatted[idx]
+        add = len(row) + (1 if tail else 0)
+        if tc + add > tail_budget:
+            break
+        tail.insert(0, row)
+        tc += add
+
+    n = len(formatted)
+    tail_lo = n - len(tail)
+    head_n = len(head)
+    if not tail or not head or head_n >= tail_lo:
+        chunk = avail
+        half = max(512, chunk // 2)
+        return f"{joined[:half]}\n{omit}\n{joined[len(joined) - (chunk - half) :]}", True
+
+    return _join_line_parts(head + [omit] + tail), True
 
 
 def _coerce_sections(raw_sections: Any) -> list[SectionOut]:
@@ -449,10 +530,19 @@ def summarize(req: SummarizeRequest) -> SummarizeResponse:
     if req.provider not in ("claude", "openai", "groq", "openrouter", "gemini", "mistral", "ollama"):
         raise HTTPException(status_code=422, detail=f"unknown provider: {req.provider!r}")
 
-    transcript_text = _build_transcript_text(req.transcript)
+    transcript_text, transcript_truncated = _maybe_compact_transcript_for_llm(
+        req.transcript, detail_level=req.detail_level
+    )
     langs = req.output_language
     detail = req.detail_level
     extra = req.extra_instructions
+    if transcript_truncated:
+        logger.info(
+            "[summarize] transcript compacted segments=%s out_chars≈%s detail=%s",
+            len(req.transcript),
+            len(transcript_text),
+            detail,
+        )
 
     used = req.provider
     fallback_notice: Optional[str] = None

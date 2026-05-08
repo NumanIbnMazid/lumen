@@ -625,32 +625,35 @@ pub fn run_summary(
         .timeout(Duration::from_secs(150))
         .build()
         .map_err(|e| format!("summarize client init failed: {e}"))?;
+
+    let summarize_body = SummarizeRequest {
+        transcript: transcript_lines.clone(),
+        template: resolved.sidecar_template.as_str(),
+        provider,
+        api_key,
+        ollama_model,
+        ollama_host: Some(ollama_host),
+        openrouter_model: Some(openrouter_model),
+        output_language: Some(output_language),
+        detail_level: Some(detail_level),
+        extra_instructions: if extra_instructions.trim().is_empty() {
+            None
+        } else {
+            Some(extra_instructions)
+        },
+        template_extra_guidance: resolved
+            .template_extra_guidance
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    };
+
     let mut response_opt = None;
     let mut last_send_err = None;
     for attempt in 0..2 {
         let req = client
             .post(format!("{sidecar_base_url}/summarize"))
-            .json(&SummarizeRequest {
-                transcript: transcript_lines.clone(),
-                template: resolved.sidecar_template.as_str(),
-                provider,
-                api_key,
-                ollama_model,
-                ollama_host: Some(ollama_host),
-                openrouter_model: Some(openrouter_model),
-                output_language: Some(output_language),
-                detail_level: Some(detail_level),
-                extra_instructions: if extra_instructions.trim().is_empty() {
-                    None
-                } else {
-                    Some(extra_instructions)
-                },
-                template_extra_guidance: resolved
-                    .template_extra_guidance
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty()),
-            })
+            .json(&summarize_body)
             .send();
         match req {
             Ok(r) => {

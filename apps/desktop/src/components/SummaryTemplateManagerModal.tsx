@@ -8,6 +8,8 @@ import {
   TEMPLATE_ICON_OPTIONS,
   type TemplateCategory,
   asTemplateRecord,
+  isStandalonePersonalStoredTemplate,
+  mergeBuiltinDefaultWithStoredOverride,
   templateIconEmoji,
   toStoredTemplate,
   validateTemplate,
@@ -29,7 +31,6 @@ type ImportPlan = {
 };
 
 const DEFAULT_OVERRIDE_PREFIX = 'default-edit:';
-const APPLIED_DEFAULT_PREFIX = 'sys-';
 
 function defaultOverrideId(defaultTemplateId: string): string {
   return `${DEFAULT_OVERRIDE_PREFIX}${defaultTemplateId}`;
@@ -103,29 +104,24 @@ export function SummaryTemplateManagerModal({
       DEFAULT_SUMMARY_TEMPLATES.map((t) => {
         const override = defaultOverrideMap.get(t.id);
         if (!override) return t;
-        return asTemplateRecord(
-          {
-            ...override,
-            id: t.id,
-            createdBy: 'lumen',
-          },
-          'default'
-        );
+        return mergeBuiltinDefaultWithStoredOverride(t, override);
       }),
     [defaultOverrideMap]
   );
 
-  const personalTemplates = useMemo(
-    () =>
-      settings.summaryCustomTemplates
-        .filter(
-          (t) =>
-            !t.id.startsWith(DEFAULT_OVERRIDE_PREFIX) && !t.id.startsWith(APPLIED_DEFAULT_PREFIX)
-        )
-        .map((t) => asTemplateRecord(t, 'personal'))
-        .sort((a, b) => a.name.localeCompare(b.name)),
-    [settings.summaryCustomTemplates]
-  );
+  const personalTemplates = useMemo(() => {
+    const seenIds = new Set<string>();
+    return settings.summaryCustomTemplates
+      .filter((t) => isStandalonePersonalStoredTemplate(t.id))
+      .filter((t) => {
+        const id = t.id.trim();
+        if (seenIds.has(id)) return false;
+        seenIds.add(id);
+        return true;
+      })
+      .map((t) => asTemplateRecord(t, 'personal'))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }, [settings.summaryCustomTemplates]);
   const allTemplates = useMemo(
     () => [...defaultTemplates, ...personalTemplates],
     [defaultTemplates, personalTemplates]
@@ -327,10 +323,7 @@ export function SummaryTemplateManagerModal({
       version: 1,
       exportedAt: new Date().toISOString(),
       templates: settings.summaryCustomTemplates
-        .filter(
-          (t) =>
-            !t.id.startsWith(DEFAULT_OVERRIDE_PREFIX) && !t.id.startsWith(APPLIED_DEFAULT_PREFIX)
-        )
+        .filter((t) => isStandalonePersonalStoredTemplate(t.id))
         .map((t) => toStoredTemplate(asTemplateRecord(t, 'personal'))),
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
@@ -398,8 +391,7 @@ export function SummaryTemplateManagerModal({
     for (const tpl of imported) {
       const existing = settings.summaryCustomTemplates.find(
         (x) =>
-          !x.id.startsWith(DEFAULT_OVERRIDE_PREFIX) &&
-          !x.id.startsWith(APPLIED_DEFAULT_PREFIX) &&
+          isStandalonePersonalStoredTemplate(x.id) &&
           x.name.trim().toLowerCase() === tpl.name.trim().toLowerCase()
       );
       if (existing) toUpdate.push({ ...tpl, id: existing.id });
@@ -475,8 +467,7 @@ export function SummaryTemplateManagerModal({
       const duplicateName = settings.summaryCustomTemplates.some(
         (t) =>
           t.id !== selected.id &&
-          !t.id.startsWith(DEFAULT_OVERRIDE_PREFIX) &&
-          !t.id.startsWith(APPLIED_DEFAULT_PREFIX) &&
+          isStandalonePersonalStoredTemplate(t.id) &&
           t.name.trim().toLowerCase() === source.name.trim().toLowerCase()
       );
       if (duplicateName) {
@@ -499,22 +490,21 @@ export function SummaryTemplateManagerModal({
 
   return createPortal(
     <div
-      className="fixed inset-0 z-[2147483000] flex items-center justify-center bg-black/70 p-3 sm:p-5"
+      className="fixed inset-0 z-[2147483000] flex items-center justify-center p-3 sm:p-5"
+      style={{ background: 'var(--lumen-modal-scrim, rgb(0 0 0 / 0.5))' }}
       aria-label="Summary template manager"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
       <div
-        className="relative z-[2147483001] overflow-hidden rounded-2xl border shadow-2xl"
+        className="glass-strong relative z-[2147483001] overflow-hidden rounded-2xl shadow-2xl"
         style={{
           width: '1100px',
           maxWidth: 'calc(100vw - 1.5rem)',
           height: '860px',
           maxHeight: 'calc(100vh - 1.5rem)',
-          background: 'var(--lumen-bg-deep, rgb(15 23 42))',
-          borderColor: 'var(--lumen-glass-border, rgba(255,255,255,0.18))',
-          color: 'var(--lumen-text-primary, #e5e7eb)',
+          color: 'var(--lumen-text-primary)',
         }}
         onMouseDown={(e) => e.stopPropagation()}
       >
@@ -1057,13 +1047,11 @@ export function SummaryTemplateManagerModal({
       </div>
       {draggedSection && dragPointer && (
         <div
-          className="pointer-events-none fixed z-[2147483002] w-[340px] rounded-lg border px-3 py-2 shadow-2xl"
+          className="glass-strong pointer-events-none fixed z-[2147483002] w-[340px] rounded-lg px-3 py-2 shadow-2xl"
           style={{
             left: dragPointer.x + 14,
             top: dragPointer.y + 14,
-            borderColor: 'var(--lumen-glass-border, rgba(255,255,255,0.18))',
-            background: 'rgba(15,23,42,0.94)',
-            color: 'var(--lumen-text-primary, #e5e7eb)',
+            color: 'var(--lumen-text-primary)',
           }}
         >
           <p className="text-[10px] uppercase tracking-[0.08em] opacity-70">Moving section</p>

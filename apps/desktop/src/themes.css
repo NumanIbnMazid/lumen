@@ -58,6 +58,8 @@
   --lumen-success: #34d399;
   --lumen-warning: #fbbf24;
   --lumen-error: #fb7185;
+
+  --lumen-modal-scrim: rgb(0 0 0 / 0.55);
 }
 
 :root[data-theme="eclipse"] {
@@ -108,6 +110,8 @@
   --lumen-success: #34d399;
   --lumen-warning: #fbbf24;
   --lumen-error: #fb7185;
+
+  --lumen-modal-scrim: rgb(0 0 0 / 0.55);
 }
 
 :root[data-theme="daybreak"] {
@@ -158,4 +162,6 @@
   --lumen-success: #059669;
   --lumen-warning: #d97706;
   --lumen-error: #e11d48;
+
+  --lumen-modal-scrim: rgb(15 23 42 / 0.28);
 }

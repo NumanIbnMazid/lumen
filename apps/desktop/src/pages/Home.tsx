@@ -143,7 +143,7 @@ function RecentSessions({ onNavigate }: { onNavigate: () => void }) {
             <button
               key={s.id}
               type="button"
-              onClick={() => navigate(`/sessions/${s.id}`)}
+              onClick={() => navigate(`/sessions/${s.id}`, { state: { session: s } })}
               className="flex w-full items-center justify-between px-5 py-3.5 text-left transition-colors hover:bg-white/[0.04] first:rounded-t-2xl last:rounded-b-2xl"
             >
               <span

@@ -76,25 +76,41 @@ export function useSessions(filter: SessionsFilter = {}): UseSessionsReturn {
   return { sessions, loading, activeMeetingId, reload };
 }
 
-export function useSession(id: string | undefined) {
+export interface UseSessionOptions {
+  /** Session row from the list/details link — skips the loading spinner until `get_meeting` returns. */
+  seed?: SessionRow | null;
+}
+
+export function useSession(id: string | undefined, options?: UseSessionOptions) {
+  const seed = options?.seed;
   const [session, setSession] = useState<SessionRow | null>(null);
   const [loading, setLoading] = useState(true);
 
   const load = useCallback(async () => {
     if (!id) {
+      setSession(null);
       setLoading(false);
       return;
     }
-    setLoading(true);
+    const seeded = seed?.id === id;
+    if (seeded && seed) {
+      setSession(seed);
+      setLoading(false);
+    } else {
+      setSession(null);
+      setLoading(true);
+    }
     try {
       const row = await invoke<SessionRow | null>('get_meeting', { id });
       setSession(row);
     } catch {
-      setSession(null);
+      if (!seeded) {
+        setSession(null);
+      }
     } finally {
       setLoading(false);
     }
-  }, [id]);
+  }, [id, seed]);
 
   useEffect(() => {
     void load();

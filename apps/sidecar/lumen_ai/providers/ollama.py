@@ -10,6 +10,7 @@ from lumen_ai.prompts.summary import (
     detail_instructions,
     language_display,
     language_instruction,
+    summary_completion_max_tokens,
     summary_json_instructions,
 )
 from lumen_ai.providers.deps import import_ollama
@@ -52,7 +53,15 @@ def generate_summary(
     )
 
     client = ollama.Client(host=host)
-    response = client.generate(model=model, prompt=prompt, stream=False)
+    response = client.generate(
+        model=model,
+        prompt=prompt,
+        stream=False,
+        options={
+            "temperature": 0.15,
+            "num_predict": summary_completion_max_tokens(detail_level),
+        },
+    )
     raw = response["response"].strip()
     if raw.startswith("```"):
         raw = raw.removeprefix("```json").removeprefix("```").removesuffix("```").strip()

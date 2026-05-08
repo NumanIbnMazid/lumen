@@ -1,9 +1,36 @@
-use std::path::PathBuf;
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+};
 
 use serde::{Deserialize, Serialize};
 use tauri::Emitter;
+use uuid::Uuid;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Ephemeral / legacy template ids that should never be listed as user templates (`sys-*` in TS).
+const SUMMARY_TEMPLATE_SYS_PREFIX: &str = "sys-";
+/// Stored tweaks to built-in recap templates (`default-edit:<id>` in TS). Empty shells confuse the UI.
+const DEFAULT_EDIT_TEMPLATE_PREFIX: &str = "default-edit:";
+/// One-time recap template storage migrations: bump when reshaping persisted `summaryCustomTemplates`.
+const SUMMARY_TEMPLATE_STORE_VERSION: i64 = 2;
+
+fn is_hollow_default_edit_shell(id: &str, t: &SummaryCustomTemplate) -> bool {
+    if !id.starts_with(DEFAULT_EDIT_TEMPLATE_PREFIX) {
+        return false;
+    }
+    if !t.name.trim().is_empty() {
+        return false;
+    }
+    if t.sections.iter().any(|s| !s.title.trim().is_empty()) {
+        return false;
+    }
+    if !t.session_context.trim().is_empty() || !t.instructions.trim().is_empty() {
+        return false;
+    }
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SummaryCustomTemplateSection {
     pub id: String,
@@ -13,7 +40,7 @@ pub struct SummaryCustomTemplateSection {
     pub details: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SummaryCustomTemplate {
     pub id: String,
@@ -36,6 +63,82 @@ fn default_template_icon() -> String {
 }
 fn default_template_created_by() -> String {
     "you".to_string()
+}
+
+fn template_completeness_score(t: &SummaryCustomTemplate) -> u32 {
+    let mut score: u32 = 0;
+    score = score.saturating_add((t.name.trim().len() as u32).saturating_mul(8));
+    score = score.saturating_add((t.session_context.trim().len() as u32).saturating_mul(2));
+    score = score.saturating_add((t.instructions.trim().len() as u32).saturating_mul(2));
+    for sec in &t.sections {
+        score = score.saturating_add((sec.title.trim().len() as u32).saturating_mul(10));
+        score = score.saturating_add(sec.details.trim().len() as u32);
+    }
+    if !t.icon.trim().is_empty() {
+        score = score.saturating_add(4);
+    }
+    score
+}
+
+/// Drop ephemeral `sys-*` rows, fix blank ids, collapse duplicate ids (keep richest copy).
+pub fn sanitize_summary_custom_templates(templates: Vec<SummaryCustomTemplate>) -> Vec<SummaryCustomTemplate> {
+    let mut by_id: HashMap<String, SummaryCustomTemplate> = HashMap::new();
+    for mut t in templates {
+        let trimmed = t.id.trim().to_string();
+        let id = if trimmed.is_empty() {
+            Uuid::new_v4().to_string()
+        } else {
+            trimmed
+        };
+        if id.starts_with(SUMMARY_TEMPLATE_SYS_PREFIX) {
+            continue;
+        }
+        t.id.clone_from(&id);
+
+        if is_hollow_default_edit_shell(&id, &t) {
+            continue;
+        }
+
+        let name_trim = t.name.trim().to_string();
+        if name_trim.is_empty() {
+            let short: String = id.chars().take(8).collect();
+            t.name = format!("Untitled ({short})");
+        } else {
+            t.name = name_trim;
+        }
+
+        let mut normalized_sections = Vec::with_capacity(t.sections.len());
+        for (i, mut sec) in t.sections.into_iter().enumerate() {
+            sec.title = sec.title.trim().to_string();
+            sec.details = sec.details.trim().to_string();
+            let sid = sec.id.trim().to_string();
+            sec.id = if sid.is_empty() {
+                format!("{}-s{}", id, i + 1)
+            } else {
+                sid
+            };
+            normalized_sections.push(sec);
+        }
+        t.sections = normalized_sections;
+
+        match by_id.remove(&t.id) {
+            None => {
+                by_id.insert(t.id.clone(), t);
+            }
+            Some(existing) => {
+                let keep = if template_completeness_score(&t) > template_completeness_score(&existing) {
+                    t
+                } else {
+                    existing
+                };
+                by_id.insert(keep.id.clone(), keep);
+            }
+        }
+    }
+
+    let mut out: Vec<SummaryCustomTemplate> = by_id.into_values().collect();
+    out.sort_by(|a, b| a.id.to_ascii_lowercase().cmp(&b.id.to_ascii_lowercase()));
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,6 +177,9 @@ pub struct Settings {
     /// User-defined recap templates (`custom:<id>` selections store `id` here).
     #[serde(default)]
     pub summary_custom_templates: Vec<SummaryCustomTemplate>,
+    /// Schema / migration generation for recap template persistence (`None` = legacy, migrate on read).
+    #[serde(default)]
+    pub summary_template_store_version: Option<i64>,
     /// Target language for summary prose (ISO 639-1, e.g. en, es).
     #[serde(default = "default_summary_output_language")]
     pub summary_output_language: String,
@@ -169,6 +275,7 @@ impl Default for Settings {
             openrouter_model: default_openrouter_model(),
             summary_template: default_summary_template(),
             summary_custom_templates: Vec::new(),
+            summary_template_store_version: Some(SUMMARY_TEMPLATE_STORE_VERSION),
             summary_output_language: default_summary_output_language(),
             summary_detail_level: default_summary_detail_level(),
             summary_extra_instructions: String::new(),
@@ -197,10 +304,37 @@ pub fn get_settings() -> Settings {
     if !path.exists() {
         return Settings::default();
     }
-    std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Settings::default();
+    };
+    let Ok(mut s): Result<Settings, _> = serde_json::from_str(&raw) else {
+        return Settings::default();
+    };
+
+    let mut migrated = false;
+    let store_ver = s.summary_template_store_version.unwrap_or(0);
+    if store_ver < SUMMARY_TEMPLATE_STORE_VERSION {
+        s.summary_custom_templates
+            .retain(|t| t.id.trim().starts_with(DEFAULT_EDIT_TEMPLATE_PREFIX));
+        s.summary_template_store_version = Some(SUMMARY_TEMPLATE_STORE_VERSION);
+        migrated = true;
+        let st = s.summary_template.trim();
+        if st.starts_with("custom:") {
+            s.summary_template = default_summary_template();
+        }
+    }
+
+    let orig = s.summary_custom_templates.clone();
+    let sanitized = sanitize_summary_custom_templates(std::mem::take(&mut s.summary_custom_templates));
+    let healed = migrated || sanitized != orig;
+    s.summary_custom_templates = sanitized;
+    if healed {
+        s.config_revision = s.config_revision.saturating_add(1);
+        if let Ok(json) = serde_json::to_string_pretty(&s) {
+            let _ = std::fs::write(&path, json);
+        }
+    }
+    s
 }
 
 #[tauri::command]
@@ -222,6 +356,13 @@ pub fn save_settings(app_handle: tauri::AppHandle, mut settings: Settings) -> Re
             "stale settings revision: reload settings before saving and retry".to_string(),
         );
     }
+    if settings.summary_template_store_version.is_none() {
+        settings.summary_template_store_version = current
+            .summary_template_store_version
+            .or(Some(SUMMARY_TEMPLATE_STORE_VERSION));
+    }
+    settings.summary_custom_templates =
+        sanitize_summary_custom_templates(settings.summary_custom_templates);
     settings.config_revision = current.config_revision + 1;
     let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
     std::fs::write(&path, json).map_err(|e| e.to_string())?;

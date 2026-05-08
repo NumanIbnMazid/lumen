@@ -10,6 +10,7 @@ from lumen_ai.prompts.summary import (
     detail_instructions,
     language_display,
     language_instruction,
+    summary_completion_max_tokens,
     summary_json_instructions,
 )
 from lumen_ai.providers.deps import openai_client_cls
@@ -64,7 +65,7 @@ def generate_summary(
         response_format={"type": "json_object"},
         temperature=0.2,
         top_p=0.9,
-        max_tokens=4096,
+        max_tokens=summary_completion_max_tokens(detail_level),
     )
     raw = resp.choices[0].message.content or "{}"
     raw = raw.strip()

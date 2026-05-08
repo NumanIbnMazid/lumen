@@ -1,7 +1,7 @@
 import { BrowserRouter, Route, Routes } from 'react-router-dom';
 import { FirstRunWizard } from './components/FirstRunWizard.js';
 import { TranscriptOverlay } from './components/TranscriptOverlay.js';
-import { useSettings } from './hooks/useSettings.js';
+import { SettingsProvider, useSettings } from './hooks/useSettings.js';
 import { Home } from './pages/Home.js';
 import { SessionDetail } from './pages/SessionDetail.js';
 import { SessionsList } from './pages/SessionsList.js';
@@ -14,7 +14,7 @@ const params = new URLSearchParams(window.location.search);
 const isOverlay = params.has('overlay');
 const isPulse = params.has('pulse');
 
-function GatedApp() {
+function GatedAppBody() {
   const { settings, save } = useSettings();
   if (settings === null) return null;
   if (!settings.firstRunComplete) {
@@ -39,13 +39,25 @@ function GatedApp() {
   );
 }
 
+function GatedApp() {
+  return (
+    <SettingsProvider>
+      <GatedAppBody />
+    </SettingsProvider>
+  );
+}
+
 export default function App() {
   if (isOverlay) {
     const meetingId = params.get('meeting_id');
     return <TranscriptOverlay meetingId={meetingId} />;
   }
   if (isPulse) {
-    return <Pulse />;
+    return (
+      <SettingsProvider>
+        <Pulse />
+      </SettingsProvider>
+    );
   }
   return <GatedApp />;
 }
