@@ -646,6 +646,9 @@ pub fn run_summary(
     let had_summary_before = db
         .meeting_has_summary(meeting_id)
         .map_err(|e| format!("meeting_has_summary failed: {e}"))?;
+    let manual_title_locked = db
+        .meeting_title_is_manual_locked(meeting_id)
+        .map_err(|e| format!("meeting_title_is_manual_locked failed: {e}"))?;
 
     let row = db
         .insert_summary(
@@ -660,7 +663,7 @@ pub fn run_summary(
         )
         .map_err(|e| format!("insert_summary failed: {e}"))?;
 
-    if !had_summary_before {
+    if !had_summary_before && !manual_title_locked {
         if let Some(label) = summarize_session_title_candidate(&resp) {
             if let Err(e) = db.rename_meeting(meeting_id, &label) {
                 eprintln!("[lumen] meeting title from summary not applied: {e}");
