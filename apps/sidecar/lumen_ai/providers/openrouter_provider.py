@@ -10,6 +10,7 @@ from lumen_ai.prompts.summary import (
     detail_instructions,
     language_display,
     language_instruction,
+    summary_completion_max_tokens,
     summary_json_instructions,
 )
 from lumen_ai.providers.deps import openai_client_cls
@@ -107,7 +108,7 @@ def generate_summary(
             ],
             response_format={"type": "json_object"},
             temperature=0.0,
-            max_tokens=4096,
+            max_tokens=summary_completion_max_tokens(detail_level),
         )
         repaired = _strip_json_fence(repair_resp.choices[0].message.content or "{}")
         logger.debug("[openrouter] repaired json prefix: %s", repaired[:200])

@@ -281,3 +281,43 @@ async def test_summarize_passes_detail_level_to_provider() -> None:
             )
     assert resp.status_code == 200
     assert captured.get("detail_level") == "detailed"
+
+
+def test_summary_completion_max_tokens_by_detail_orders() -> None:
+    from lumen_ai.prompts.summary import summary_completion_max_tokens
+
+    assert summary_completion_max_tokens("concise") < summary_completion_max_tokens("standard")
+    assert summary_completion_max_tokens("standard") < summary_completion_max_tokens("detailed")
+
+
+def test_maybe_compact_short_transcript_unchanged() -> None:
+    from lumen_ai.api import summarize as summarize_api
+
+    lines = [
+        summarize_api.TranscriptLine(speaker_label="A", text="Hello.", start_s=0.0, end_s=2.0),
+        summarize_api.TranscriptLine(speaker_label="B", text="World.", start_s=2.5, end_s=4.0),
+    ]
+    out, truncated = summarize_api._maybe_compact_transcript_for_llm(lines, detail_level="standard")
+    assert truncated is False
+    assert "Hello." in out and "World." in out
+
+
+def test_maybe_compact_truncates_massive_transcript() -> None:
+    from lumen_ai.api import summarize as summarize_api
+
+    filler = "segment " * 300
+    lines = [
+        summarize_api.TranscriptLine(
+            speaker_label="SPK",
+            text=filler,
+            start_s=float(i * 120),
+            end_s=float(i * 120) + 30,
+        )
+        for i in range(160)
+    ]
+    joined_full = "\n".join(summarize_api._format_timestamped_line(ln) for ln in lines)
+    compacted, truncated = summarize_api._maybe_compact_transcript_for_llm(lines, detail_level="concise")
+    assert truncated is True
+    assert len(compacted) <= summarize_api._transcript_char_budget_for_detail("concise") + 32
+    assert len(compacted) < len(joined_full)
+    assert "middle of transcript omitted" in compacted

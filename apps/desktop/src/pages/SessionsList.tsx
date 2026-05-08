@@ -324,7 +324,14 @@ export function SessionsList() {
             )}
             {/* Live row pinned at top */}
             {activeMeetingId && (
-              <LiveRow onClick={() => navigate(`/sessions/${activeMeetingId}`)} />
+              <LiveRow
+                onClick={() => {
+                  const mid = activeMeetingId;
+                  if (!mid) return;
+                  const row = sessions.find((x) => x.id === mid);
+                  navigate(`/sessions/${mid}`, row ? { state: { session: row } } : undefined);
+                }}
+              />
             )}
             <div className="flex items-center justify-between px-1">
               <label
@@ -355,7 +362,7 @@ export function SessionsList() {
                 isActive={s.id === activeMeetingId}
                 selected={selectedIds.includes(s.id)}
                 onToggleSelect={toggleSelect}
-                onClick={() => navigate(`/sessions/${s.id}`)}
+                onClick={() => navigate(`/sessions/${s.id}`, { state: { session: s } })}
                 onRename={reload}
                 onRequestDelete={requestDelete}
               />

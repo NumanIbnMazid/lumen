@@ -5,6 +5,7 @@ import {
   Component,
   type ErrorInfo,
   type ReactNode,
+  startTransition,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -23,6 +24,7 @@ import {
 import { buildDocumentMarkdown } from '../lib/summaryMarkdown.js';
 import {
   DEFAULT_SUMMARY_TEMPLATES,
+  isStandalonePersonalStoredTemplate,
   isTemplateValid,
   templateIconEmoji,
 } from '../lib/summaryTemplateCatalog.js';
@@ -98,17 +100,45 @@ function mergeRecapTemplateOptions(customs: SummaryCustomTemplate[]): {
     category: 'default' as const,
     icon: t.icon,
   }));
-  const customOpts = customs.map((t) => ({
-    id: `custom:${t.id}`,
-    label: t.name.trim() || 'Custom template',
-    valid: isTemplateValid(t),
-    category: 'personal' as const,
-    icon: t.icon ?? 'document-text',
-  }));
+  const seenCustomIds = new Set<string>();
+  const customOpts = customs
+    .filter((t) => {
+      const rawId = typeof t.id === 'string' ? t.id.trim() : '';
+      if (!isStandalonePersonalStoredTemplate(rawId)) return false;
+      if (seenCustomIds.has(rawId)) return false;
+      seenCustomIds.add(rawId);
+      return true;
+    })
+    .map((t) => ({
+      id: `custom:${t.id.trim()}`,
+      label: t.name.trim() || 'Custom template',
+      valid: isTemplateValid(t),
+      category: 'personal' as const,
+      icon: t.icon ?? 'document-text',
+    }));
   return [
     ...defaults.map((d) => ({ ...d, valid: true })),
     ...customOpts.map((c) => ({ ...c, label: c.valid ? c.label : `${c.label} (incomplete)` })),
   ];
+}
+
+function escapeHtmlBasic(s: string): string {
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+/** Safe HTML for the yellow fallback banner — `marked` can throw on pathological input. */
+function recapFallbackNoticeHtml(src: unknown): string {
+  if (typeof src !== 'string' || !src.trim()) return '';
+  try {
+    const out = marked.parse(src, { async: false, silent: true });
+    return typeof out === 'string' ? out : `<p>${escapeHtmlBasic(src)}</p>`;
+  } catch {
+    return `<p>${escapeHtmlBasic(src)}</p>`;
+  }
 }
 
 function highlightTemplateLabel(
@@ -153,8 +183,65 @@ class SessionRecapErrorBoundary extends Component<
   override render() {
     if (this.state.hasError) {
       return (
-        <div className="glass rounded-2xl p-6 text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
-          Summary view hit an unexpected rendering issue. Try reopening this session.
+        <div
+          className="glass rounded-2xl p-6 text-sm space-y-2"
+          style={{ color: 'var(--lumen-text-muted)' }}
+        >
+          <p>
+            Summary view hit an unexpected rendering issue. Try reopening this session, or switch
+            away from the Summary tab and back.
+          </p>
+          <p className="text-xs" style={{ color: 'var(--lumen-text-tertiary)' }}>
+            If this keeps happening, check the developer console for the underlying error.
+          </p>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+/** Isolates TipTap / ProseMirror failures so the rest of the recap toolbar still works. */
+class RecapMarkdownEditorBoundary extends Component<
+  { resetKey: string; fallbackMarkdown: string; children: ReactNode },
+  { hasError: boolean }
+> {
+  override state = { hasError: false };
+
+  static getDerivedStateFromError(): { hasError: boolean } {
+    return { hasError: true };
+  }
+
+  override componentDidCatch(error: unknown, info: ErrorInfo): void {
+    console.error(
+      '[SessionRecapTab] recap editor failed; showing read-only Markdown fallback',
+      error,
+      info
+    );
+  }
+
+  override componentDidUpdate(
+    prevProps: Readonly<{ resetKey: string; fallbackMarkdown: string; children: ReactNode }>
+  ): void {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.hasError) {
+      this.setState({ hasError: false });
+    }
+  }
+
+  override render() {
+    if (this.state.hasError) {
+      return (
+        <div className="space-y-2">
+          <p className="text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
+            Rich editor could not load this recap (unexpected Markdown or editor state). Raw
+            Markdown below — &quot;Copy all&quot; still works.
+          </p>
+          <pre
+            className="glass max-h-[70vh] overflow-auto rounded-2xl border p-4 text-xs leading-relaxed whitespace-pre-wrap font-mono"
+            style={{ borderColor: 'var(--lumen-glass-border)', color: 'var(--lumen-text-primary)' }}
+          >
+            {this.props.fallbackMarkdown}
+          </pre>
         </div>
       );
     }
@@ -214,6 +301,8 @@ function SessionRecapTabInner({
   const [templateModalOpen, setTemplateModalOpen] = useState(false);
   const [templateModalCreate, setTemplateModalCreate] = useState(false);
   const templatePickerRef = useRef<HTMLDivElement | null>(null);
+  const templatePickerInputRef = useRef<HTMLInputElement | null>(null);
+  const templatePickerHighlightedRef = useRef<HTMLButtonElement | null>(null);
   const editorMdRef = useRef<SummaryMarkdownEditorHandle>(null);
   const [copyAllConfirmed, setCopyAllConfirmed] = useState(false);
   const copyAllResetTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -297,27 +386,36 @@ function SessionRecapTabInner({
 
   useEffect(() => {
     if (!summaryVersionKey) {
-      setEditorReady(false);
+      startTransition(() => setEditorReady(false));
       return;
     }
-    setEditorReady(false);
-    let idleId: number | null = null;
-    const timer = window.setTimeout(() => {
-      if ('requestIdleCallback' in window) {
-        idleId = window.requestIdleCallback(
-          () => {
-            setEditorReady(true);
-          },
-          { timeout: 300 }
-        );
+    startTransition(() => setEditorReady(false));
+
+    let cancelled = false;
+    let idleHandle: number | null = null;
+
+    const mountHeavyEditor = () => {
+      if (cancelled) return;
+      startTransition(() => setEditorReady(true));
+    };
+
+    // TipTap + Markdown parse is expensive on large recaps and blocks the main thread. Show plain
+    // text immediately (below), then mount the editor once the browser has painted and is idle.
+    const armTimer = globalThis.setTimeout(() => {
+      if (typeof globalThis.requestIdleCallback === 'function') {
+        idleHandle = globalThis.requestIdleCallback(mountHeavyEditor, { timeout: 1200 });
       } else {
-        setEditorReady(true);
+        globalThis.requestAnimationFrame(() => {
+          globalThis.requestAnimationFrame(mountHeavyEditor);
+        });
       }
     }, 0);
+
     return () => {
-      clearTimeout(timer);
-      if (idleId !== null && 'cancelIdleCallback' in window) {
-        window.cancelIdleCallback(idleId);
+      cancelled = true;
+      globalThis.clearTimeout(armTimer);
+      if (idleHandle !== null && typeof globalThis.cancelIdleCallback === 'function') {
+        globalThis.cancelIdleCallback(idleHandle);
       }
     };
   }, [summaryVersionKey]);
@@ -402,7 +500,7 @@ function SessionRecapTabInner({
   }, [phase, meetingId]);
 
   const copyAll = async () => {
-    const md = editorMdRef.current?.getMarkdown().trim();
+    const md = editorMdRef.current?.getMarkdown().trim() || recapMarkdownDoc.trim() || '';
     if (!md) return;
     try {
       await navigator.clipboard.writeText(md);
@@ -475,6 +573,20 @@ function SessionRecapTabInner({
     if (!q) return templateOptions;
     return templateOptions.filter((o) => o.label.toLowerCase().includes(q));
   }, [templateSearch, templateOptions]);
+
+  useLayoutEffect(() => {
+    if (!templatePickerOpen) return;
+    const id = window.requestAnimationFrame(() => {
+      templatePickerInputRef.current?.focus({ preventScroll: true });
+    });
+    return () => window.cancelAnimationFrame(id);
+  }, [templatePickerOpen]);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: rerun when highlighted index/list changes so the row scrolls into view
+  useLayoutEffect(() => {
+    if (!templatePickerOpen) return;
+    templatePickerHighlightedRef.current?.scrollIntoView({ block: 'nearest' });
+  }, [templatePickerOpen, templatePickerIndex, filteredTemplateOptions]);
 
   const chooseTemplate = useCallback(
     (id: string) => {
@@ -559,6 +671,11 @@ function SessionRecapTabInner({
   /** True while diarization / summarization is running (events) or Regenerate is awaiting `generate_summary`. */
   const summaryPipelineBusy = showProgress || regenBusy;
 
+  const recapMarkdownDoc = useMemo(() => {
+    if (!summary) return '';
+    return buildDocumentMarkdown(summary);
+  }, [summary]);
+
   if (loading && !summary && !showProgress) {
     return (
       <div className="glass rounded-2xl p-10 text-center">
@@ -623,7 +740,8 @@ function SessionRecapTabInner({
               onClick={() => {
                 setTemplatePickerOpen(true);
                 setTemplateSearch('');
-                setTemplatePickerIndex(0);
+                const idx = templateOptions.findIndex((o) => o.id === sessionTemplate);
+                setTemplatePickerIndex(idx >= 0 ? idx : 0);
               }}
             >
               <span className="truncate text-left">
@@ -635,13 +753,11 @@ function SessionRecapTabInner({
             </button>
             {templatePickerOpen && !summaryPipelineBusy && settings && (
               <div
-                className="absolute left-0 top-[calc(100%+6px)] z-30 max-h-72 w-[320px] overflow-auto rounded-lg border p-1 shadow-xl"
-                style={{
-                  borderColor: 'var(--lumen-glass-border)',
-                  background: 'var(--lumen-bg-deep)',
-                }}
+                className="glass-strong absolute left-0 top-[calc(100%+6px)] z-30 max-h-72 w-[320px] overflow-auto rounded-lg p-1 shadow-xl"
+                style={{ color: 'var(--lumen-text-primary)' }}
               >
                 <input
+                  ref={templatePickerInputRef}
                   className="glass-input mb-1 w-full rounded px-2 py-1.5 text-xs outline-none"
                   style={{ color: 'var(--lumen-text-primary)' }}
                   value={templateSearch}
@@ -684,50 +800,86 @@ function SessionRecapTabInner({
                 ) : (
                   filteredTemplateOptions.map((o, idx) => {
                     const h = highlightTemplateLabel(o.label, templateSearch);
+                    const isSelected = o.id === sessionTemplate;
+                    const isHighlighted = idx === templatePickerIndex;
                     return (
                       <button
                         key={o.id}
                         type="button"
-                        className={`flex w-full items-center justify-between rounded px-2 py-1.5 text-left text-xs ${
-                          idx === templatePickerIndex ? 'bg-white/[0.12]' : 'hover:bg-white/[0.06]'
-                        }`}
-                        style={{ color: 'var(--lumen-text-secondary)' }}
+                        ref={(el) => {
+                          if (idx === templatePickerIndex) {
+                            templatePickerHighlightedRef.current = el;
+                          } else if (templatePickerHighlightedRef.current === el) {
+                            templatePickerHighlightedRef.current = null;
+                          }
+                        }}
+                        aria-current={isSelected ? 'true' : undefined}
+                        className="flex w-full items-center justify-between rounded px-2 py-1.5 text-left text-xs transition-[background,box-shadow] duration-100"
+                        style={{
+                          color: 'var(--lumen-text-primary)',
+                          background: isHighlighted
+                            ? 'var(--lumen-input-fill-focus)'
+                            : isSelected
+                              ? 'var(--lumen-input-fill)'
+                              : 'transparent',
+                          boxShadow: isSelected
+                            ? 'inset 3px 0 0 var(--lumen-accent-from)'
+                            : undefined,
+                        }}
                         onMouseEnter={() => setTemplatePickerIndex(idx)}
                         onMouseDown={(e) => {
                           e.preventDefault();
                           chooseTemplate(o.id);
                         }}
                       >
-                        <span className="flex items-center gap-1.5">
+                        <span className="flex min-w-0 flex-1 items-center gap-1.5">
                           <span>{templateIconEmoji(o.icon)}</span>
                           <span
-                            className="rounded px-1 py-0.5 text-[10px]"
+                            className="shrink-0 rounded px-1 py-0.5 text-[10px]"
                             style={{
-                              background:
-                                o.category === 'default'
-                                  ? 'rgb(79 70 229 / 0.18)'
-                                  : 'rgb(56 189 248 / 0.18)',
-                              color:
-                                o.category === 'default' ? 'rgb(199 210 254)' : 'rgb(186 230 253)',
+                              background: 'var(--lumen-input-fill)',
+                              border: '1px solid var(--lumen-glass-border)',
+                              color: 'var(--lumen-text-secondary)',
                             }}
                           >
                             {o.category === 'default' ? 'Default' : 'Personal'}
                           </span>
-                          <span>
+                          <span className="min-w-0 truncate">
                             {h.before}
                             {h.match ? (
-                              <mark className="bg-transparent font-semibold text-white">
+                              <mark
+                                className="bg-transparent font-semibold"
+                                style={{ color: 'var(--lumen-accent-from)' }}
+                              >
                                 {h.match}
                               </mark>
                             ) : null}
                             {h.after}
                           </span>
                         </span>
-                        {o.category === 'personal' && !o.valid ? (
-                          <span className="rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] text-rose-300">
-                            Incomplete
-                          </span>
-                        ) : null}
+                        <span className="ml-2 flex shrink-0 items-center gap-1">
+                          {isSelected ? (
+                            <span
+                              aria-hidden
+                              className="text-[10px]"
+                              style={{ color: 'var(--lumen-accent-from)' }}
+                            >
+                              ✓
+                            </span>
+                          ) : null}
+                          {o.category === 'personal' && !o.valid ? (
+                            <span
+                              className="rounded px-1.5 py-0.5 text-[10px]"
+                              style={{
+                                background:
+                                  'color-mix(in srgb, var(--lumen-error) 14%, transparent)',
+                                color: 'var(--lumen-error)',
+                              }}
+                            >
+                              Incomplete
+                            </span>
+                          ) : null}
+                        </span>
                       </button>
                     );
                   })
@@ -738,8 +890,14 @@ function SessionRecapTabInner({
                 >
                   <button
                     type="button"
-                    className="flex w-full items-center justify-between rounded px-2 py-1.5 text-left text-xs hover:bg-white/[0.06]"
+                    className="flex w-full items-center justify-between rounded px-2 py-1.5 text-left text-xs transition-colors"
                     style={{ color: 'var(--lumen-text-secondary)' }}
+                    onMouseEnter={(e) => {
+                      e.currentTarget.style.background = 'var(--lumen-input-fill)';
+                    }}
+                    onMouseLeave={(e) => {
+                      e.currentTarget.style.background = 'transparent';
+                    }}
                     onClick={() => {
                       setTemplatePickerOpen(false);
                       setTemplateModalCreate(false);
@@ -753,8 +911,14 @@ function SessionRecapTabInner({
                   </button>
                   <button
                     type="button"
-                    className="flex w-full items-center justify-between rounded px-2 py-1.5 text-left text-xs hover:bg-white/[0.06]"
+                    className="flex w-full items-center justify-between rounded px-2 py-1.5 text-left text-xs transition-colors"
                     style={{ color: 'var(--lumen-text-secondary)' }}
+                    onMouseEnter={(e) => {
+                      e.currentTarget.style.background = 'var(--lumen-input-fill)';
+                    }}
+                    onMouseLeave={(e) => {
+                      e.currentTarget.style.background = 'transparent';
+                    }}
                     onClick={() => {
                       setTemplatePickerOpen(false);
                       setTemplateModalCreate(true);
@@ -934,39 +1098,54 @@ function SessionRecapTabInner({
               }}
               // biome-ignore lint/security/noDangerouslySetInnerHtml: trust local LLM/sidecar copy only
               dangerouslySetInnerHTML={{
-                __html: String(marked.parse(summary.fallbackNotice)),
+                __html: recapFallbackNoticeHtml(summary.fallbackNotice),
               }}
             />
           ) : null}
           <div className="min-w-0">
-            {editorReady ? (
-              <SummaryMarkdownEditor
-                ref={editorMdRef}
-                key={summaryVersionKey ?? summary.id}
-                meetingId={meetingId}
-                summaryId={summary.id}
-                initialMarkdown={buildDocumentMarkdown(summary)}
-                onSynced={(row) => setSummary(normalizeSummaryPayload(row))}
-              />
-            ) : (
+            {!editorReady && recapMarkdownDoc ? (
               <div
-                className="glass rounded-2xl border p-5 text-sm"
-                style={{
-                  color: 'var(--lumen-text-muted)',
-                  borderColor: 'var(--lumen-glass-border)',
-                }}
+                className="glass rounded-2xl border p-4 space-y-2 max-h-[min(70vh,720px)] min-h-[120px] flex flex-col"
+                style={{ borderColor: 'var(--lumen-glass-border)' }}
+                aria-busy="true"
+                aria-label="Summary text — rich editor loading"
               >
-                <div className="flex items-center gap-3">
-                  <span className="inline-block h-4 w-4 animate-spin rounded-full border-2 border-white/10 border-t-indigo-400" />
-                  <div>
-                    <p className="font-medium" style={{ color: 'var(--lumen-text-primary)' }}>
-                      Preparing editor
-                    </p>
-                    <p className="mt-0.5 text-xs">Loading the summary content for editing…</p>
-                  </div>
+                <div className="flex shrink-0 items-start gap-2">
+                  <span className="mt-0.5 inline-block h-3.5 w-3.5 animate-spin rounded-full border-2 border-white/10 border-t-indigo-400" />
+                  <p
+                    className="text-xs leading-relaxed"
+                    style={{ color: 'var(--lumen-text-muted)' }}
+                  >
+                    Rich editor initializing (local parse). Full recap below while it loads.
+                  </p>
                 </div>
+                <article
+                  className="min-h-0 flex-1 overflow-auto rounded-xl border px-4 py-3 text-sm leading-relaxed whitespace-pre-wrap"
+                  style={{
+                    borderColor: 'var(--lumen-glass-border)',
+                    background: 'var(--lumen-input-fill)',
+                    color: 'var(--lumen-text-primary)',
+                  }}
+                >
+                  {recapMarkdownDoc}
+                </article>
               </div>
-            )}
+            ) : null}
+            {editorReady ? (
+              <RecapMarkdownEditorBoundary
+                resetKey={summaryVersionKey ?? summary.id}
+                fallbackMarkdown={recapMarkdownDoc}
+              >
+                <SummaryMarkdownEditor
+                  ref={editorMdRef}
+                  key={summaryVersionKey ?? summary.id}
+                  meetingId={meetingId}
+                  summaryId={summary.id}
+                  initialMarkdown={recapMarkdownDoc}
+                  onSynced={(row) => setSummary(normalizeSummaryPayload(row))}
+                />
+              </RecapMarkdownEditorBoundary>
+            ) : null}
           </div>
         </div>
       ) : null}

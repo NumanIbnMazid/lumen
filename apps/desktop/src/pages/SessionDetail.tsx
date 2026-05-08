@@ -1,20 +1,38 @@
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { LiveTranscript } from '../components/LiveTranscript.js';
 import { SessionRecapTab } from '../components/SessionRecapTab.js';
 import { type NoteRow, useMargins } from '../hooks/useMargins.js';
 import { useRecording } from '../hooks/useRecording.js';
-import { formatDuration, formatSessionDate, useSession } from '../hooks/useSessions.js';
+import {
+  type SessionRow,
+  formatDuration,
+  formatSessionDate,
+  useSession,
+} from '../hooks/useSessions.js';
 import { useSpeakers } from '../hooks/useSpeakers.js';
 
 type Tab = 'summary' | 'transcript' | 'notes' | 'audioPlayback' | 'videoPlayback';
 const playbackPathCache = new Map<string, string>();
 
+type SessionDetailLocationState = {
+  session?: SessionRow;
+};
+
 export function SessionDetail() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
-  const { session, loading, reload } = useSession(id);
+  const location = useLocation();
+  const sessionSeed = useMemo((): SessionRow | undefined => {
+    const st = location.state as SessionDetailLocationState | null | undefined;
+    const s = st?.session;
+    return s?.id === id ? s : undefined;
+  }, [location.state, id]);
+  const { session, loading, reload } = useSession(
+    id,
+    sessionSeed ? { seed: sessionSeed } : undefined
+  );
   const { meetingId: activeMeetingId, elapsedMs } = useRecording();
 
   const path = window.location.pathname;
@@ -73,15 +91,20 @@ export function SessionDetail() {
         .catch(() => {});
     };
 
-    // Defer prefetch so opening a session stays instant.
-    // Use idle time when available, with a small timeout fallback.
+    // Defer prefetch so opening a session stays instant. On the Summary tab, wait longer so
+    // `get_summary` / first paint are not competing with an extra backend read the user may
+    // never need (audio only loads from this path when they open Audio Playback).
+    const delayMs = activeTab === 'summary' ? 5500 : activeTab === 'audioPlayback' ? 80 : 320;
+
     timerHandle = setTimeout(() => {
       if ('requestIdleCallback' in window) {
-        idleHandle = window.requestIdleCallback(prefetch, { timeout: 1200 });
+        idleHandle = window.requestIdleCallback(prefetch, {
+          timeout: activeTab === 'audioPlayback' ? 900 : 2000,
+        });
       } else {
         prefetch();
       }
-    }, 250);
+    }, delayMs);
 
     return () => {
       cancelled = true;
@@ -90,41 +113,17 @@ export function SessionDetail() {
         window.cancelIdleCallback(idleHandle);
       }
     };
-  }, [id]);
+  }, [id, activeTab]);
 
   useEffect(() => {
     if (renaming) return;
     setRenameValue(displayTitle);
   }, [displayTitle, renaming]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!id || activeTab !== 'summary') return;
-    if (recapMountedForId === id) return;
-    let idleId: number | null = null;
-    let cancelled = false;
-    const timer = window.setTimeout(() => {
-      if (cancelled) return;
-      if ('requestIdleCallback' in window) {
-        idleId = window.requestIdleCallback(
-          () => {
-            if (cancelled) return;
-            setRecapMountedForId(id);
-          },
-          { timeout: 1200 }
-        );
-      } else {
-        if (cancelled) return;
-        setRecapMountedForId(id);
-      }
-    }, 260);
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-      if (idleId !== null && 'cancelIdleCallback' in window) {
-        window.cancelIdleCallback(idleId);
-      }
-    };
-  }, [id, activeTab, recapMountedForId]);
+    setRecapMountedForId((prev) => (prev === id ? prev : id));
+  }, [id, activeTab]);
 
   const startRename = useCallback(() => {
     setRenameValue(displayTitle);

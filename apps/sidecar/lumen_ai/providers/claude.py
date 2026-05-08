@@ -10,6 +10,7 @@ from lumen_ai.prompts.summary import (
     detail_instructions,
     language_display,
     language_instruction,
+    summary_completion_max_tokens,
     summary_json_instructions,
 )
 from lumen_ai.providers.deps import import_anthropic
@@ -52,7 +53,8 @@ def generate_summary(
     client = anthropic.Anthropic(api_key=api_key)
     message = client.messages.create(
         model=_MODEL,
-        max_tokens=4096,
+        max_tokens=summary_completion_max_tokens(detail_level),
+        temperature=0.2,
         system=system,
         messages=[{"role": "user", "content": user}],
     )

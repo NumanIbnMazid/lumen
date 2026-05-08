@@ -10,6 +10,7 @@ from lumen_ai.prompts.summary import (
     detail_instructions,
     language_display,
     language_instruction,
+    summary_completion_max_tokens,
     summary_json_instructions,
 )
 from lumen_ai.providers.deps import import_gemini
@@ -55,7 +56,13 @@ def generate_summary(
 
     genai.configure(api_key=api_key)
     model = genai.GenerativeModel(_MODEL)
-    response = model.generate_content(prompt)
+    response = model.generate_content(
+        prompt,
+        generation_config={
+            "max_output_tokens": summary_completion_max_tokens(detail_level),
+            "temperature": 0.2,
+        },
+    )
     raw = getattr(response, "text", None) or str(response.candidates or "")
     raw = raw.strip()
     if raw.startswith("```"):

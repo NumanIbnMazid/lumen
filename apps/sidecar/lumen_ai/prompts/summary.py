@@ -144,6 +144,16 @@ def detail_instructions(level: str) -> str:
     )
 
 
+def summary_completion_max_tokens(detail_level: str) -> int:
+    """Map UI detail level to provider completion cap (fewer tokens = faster decoding, shorter answers)."""
+    lvl = (detail_level or "standard").strip().lower()
+    if lvl == "concise":
+        return 2400
+    if lvl == "detailed":
+        return 6144
+    return 3840
+
+
 def language_instruction(language_name: str) -> str:
     return f"Write the ENTIRE summary in {language_name} (maintain Markdown where useful)."
 
