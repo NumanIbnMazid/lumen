@@ -1,4 +1,4 @@
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
 
 use serde::{Deserialize, Deserializer, Serialize};
 use tauri::{AppHandle, Emitter};
@@ -80,7 +80,7 @@ struct DiarizeRequest<'a> {
     num_speakers: Option<u32>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 struct TranscriptLine<'a> {
     speaker_label: &'a str,
     text: &'a str,
@@ -98,6 +98,8 @@ struct SummarizeRequest<'a> {
     ollama_model: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     ollama_host: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    openrouter_model: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     output_language: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -549,6 +551,7 @@ fn summarize_session_title_candidate(resp: &SummarizeResponse) -> Option<String>
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SummaryCompletePayload {
     pub meeting_id: String,
     pub summary_id: String,
@@ -562,6 +565,7 @@ pub fn run_summary(
     api_key: Option<&str>,
     ollama_model: &str,
     ollama_host: &str,
+    openrouter_model: &str,
     output_language: &str,
     detail_level: &str,
     extra_instructions: &str,
@@ -616,30 +620,60 @@ pub fn run_summary(
     let settings_snap = get_settings();
     let resolved = resolve_summary_template(template, &settings_snap);
 
-    let response = reqwest::blocking::Client::new()
-        .post(format!("{sidecar_base_url}/summarize"))
-        .json(&SummarizeRequest {
-            transcript: transcript_lines,
-            template: resolved.sidecar_template.as_str(),
-            provider,
-            api_key,
-            ollama_model,
-            ollama_host: Some(ollama_host),
-            output_language: Some(output_language),
-            detail_level: Some(detail_level),
-            extra_instructions: if extra_instructions.trim().is_empty() {
-                None
-            } else {
-                Some(extra_instructions)
-            },
-            template_extra_guidance: resolved
-                .template_extra_guidance
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
-        })
-        .send()
-        .map_err(|e| format!("summarize request failed: {e}"))?;
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(150))
+        .build()
+        .map_err(|e| format!("summarize client init failed: {e}"))?;
+    let mut response_opt = None;
+    let mut last_send_err = None;
+    for attempt in 0..2 {
+        let req = client
+            .post(format!("{sidecar_base_url}/summarize"))
+            .json(&SummarizeRequest {
+                transcript: transcript_lines.clone(),
+                template: resolved.sidecar_template.as_str(),
+                provider,
+                api_key,
+                ollama_model,
+                ollama_host: Some(ollama_host),
+                openrouter_model: Some(openrouter_model),
+                output_language: Some(output_language),
+                detail_level: Some(detail_level),
+                extra_instructions: if extra_instructions.trim().is_empty() {
+                    None
+                } else {
+                    Some(extra_instructions)
+                },
+                template_extra_guidance: resolved
+                    .template_extra_guidance
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+            })
+            .send();
+        match req {
+            Ok(r) => {
+                response_opt = Some(r);
+                break;
+            }
+            Err(e) => {
+                last_send_err = Some(e);
+                if attempt == 0 {
+                    std::thread::sleep(Duration::from_millis(650));
+                }
+            }
+        }
+    }
+    let response = response_opt.ok_or_else(|| {
+        let e = last_send_err
+            .map(|x| x.to_string())
+            .unwrap_or_else(|| "unknown transport error".to_string());
+        format!(
+            "summarize request failed: {}. The sidecar may be restarting or unavailable; try again in a moment.",
+            e
+        )
+    })?;
 
     let status = response.status();
     let bytes = response

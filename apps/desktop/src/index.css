@@ -305,6 +305,14 @@ button:disabled,
   margin: 0.55em 0;
 }
 
+.recap-md-editor .ProseMirror ul {
+  list-style: disc;
+}
+
+.recap-md-editor .ProseMirror ol {
+  list-style: decimal;
+}
+
 .recap-md-editor .ProseMirror li {
   margin: 0.2em 0;
 }

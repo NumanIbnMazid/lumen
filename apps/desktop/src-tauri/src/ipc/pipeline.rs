@@ -1,5 +1,9 @@
 use serde::Deserialize;
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    collections::HashSet,
+    path::PathBuf,
+    sync::{Arc, LazyLock, Mutex},
+};
 
 use tauri::AppHandle;
 use tauri::Emitter;
@@ -10,6 +14,9 @@ use crate::{
     pipeline, SidecarState,
 };
 
+static SUMMARY_IN_FLIGHT: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
 fn sidecar_base_url(state: &tauri::State<'_, SidecarState>) -> Result<String, String> {
     state.base_url()
 }
@@ -18,6 +25,8 @@ fn llm_api_key(s: &Settings) -> Option<&str> {
     match s.llm_provider.as_str() {
         "claude" => s.anthropic_api_key.as_deref(),
         "openai" => s.openai_api_key.as_deref(),
+        "groq" => s.groq_api_key.as_deref(),
+        "openrouter" => s.openrouter_api_key.as_deref(),
         "gemini" => s.google_api_key.as_deref(),
         "mistral" => s.mistral_api_key.as_deref(),
         "ollama" => None,
@@ -139,12 +148,33 @@ pub fn generate_summary(
     db: tauri::State<'_, Arc<DbHandle>>,
     app: AppHandle,
 ) -> Result<(), String> {
+    {
+        let mut in_flight = SUMMARY_IN_FLIGHT.lock().map_err(|_| "lock poisoned".to_string())?;
+        if in_flight.contains(&meeting_id) {
+            return Err("Summary generation is already in progress for this session.".to_string());
+        }
+        in_flight.insert(meeting_id.clone());
+    }
     let base_url = sidecar_base_url(&sidecar)?;
     let settings = get_settings();
 
     let db = Arc::clone(&db);
     let app_c = app.clone();
+    let meeting_id_for_cleanup = meeting_id.clone();
     std::thread::spawn(move || {
+        struct InFlightGuard {
+            meeting_id: String,
+        }
+        impl Drop for InFlightGuard {
+            fn drop(&mut self) {
+                if let Ok(mut in_flight) = SUMMARY_IN_FLIGHT.lock() {
+                    in_flight.remove(&self.meeting_id);
+                }
+            }
+        }
+        let _guard = InFlightGuard {
+            meeting_id: meeting_id_for_cleanup,
+        };
         let key = llm_api_key(&settings);
         let can_run = settings.llm_provider.as_str() == "ollama" || key.is_some();
         if !can_run {
@@ -178,6 +208,7 @@ pub fn generate_summary(
             key,
             &settings.ollama_model,
             &settings.ollama_host,
+            &settings.openrouter_model,
             output_language,
             detail_level,
             &settings.summary_extra_instructions,
@@ -204,11 +235,32 @@ pub fn run_meeting_followup(
     db: tauri::State<'_, Arc<DbHandle>>,
     app: AppHandle,
 ) -> Result<(), String> {
+    {
+        let mut in_flight = SUMMARY_IN_FLIGHT.lock().map_err(|_| "lock poisoned".to_string())?;
+        if in_flight.contains(&meeting_id) {
+            return Ok(());
+        }
+        in_flight.insert(meeting_id.clone());
+    }
     let base_url = sidecar_base_url(&sidecar)?;
     let db_c = Arc::clone(&db);
     let mid = meeting_id.clone();
     let enc = encrypted_path.clone();
+    let mid_for_cleanup = mid.clone();
     std::thread::spawn(move || {
+        struct InFlightGuard {
+            meeting_id: String,
+        }
+        impl Drop for InFlightGuard {
+            fn drop(&mut self) {
+                if let Ok(mut in_flight) = SUMMARY_IN_FLIGHT.lock() {
+                    in_flight.remove(&self.meeting_id);
+                }
+            }
+        }
+        let _guard = InFlightGuard {
+            meeting_id: mid_for_cleanup,
+        };
         let settings = get_settings();
         let _ = app.emit(
             "post-processing-started",
@@ -249,6 +301,7 @@ pub fn run_meeting_followup(
             key,
             &settings.ollama_model,
             &settings.ollama_host,
+            &settings.openrouter_model,
             &settings.summary_output_language,
             &settings.summary_detail_level,
             &settings.summary_extra_instructions,

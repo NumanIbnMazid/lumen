@@ -375,6 +375,8 @@ export function SettingsPage() {
               >
                 <option value="claude">Claude (Anthropic)</option>
                 <option value="openai">ChatGPT (OpenAI)</option>
+                <option value="groq">Groq</option>
+                <option value="openrouter">OpenRouter</option>
                 <option value="gemini">Gemini (Google AI)</option>
                 <option value="mistral">Mistral (cloud)</option>
                 <option value="ollama">Ollama (local)</option>
@@ -421,6 +423,53 @@ export function SettingsPage() {
                   onChange={(e) => set('googleApiKey', e.target.value || null)}
                 />
               </Field>
+            )}
+
+            {form.llmProvider === 'groq' && (
+              <Field
+                label="Groq API Key"
+                hint="Used only on this device · stored in ~/.lumen/config.json"
+              >
+                <input
+                  type="password"
+                  className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-sm placeholder-white/30 outline-none focus:glass-input-focus"
+                  style={{ color: 'var(--lumen-text-primary)' }}
+                  placeholder="gsk_…"
+                  value={form.groqApiKey ?? ''}
+                  onChange={(e) => set('groqApiKey', e.target.value || null)}
+                />
+              </Field>
+            )}
+
+            {form.llmProvider === 'openrouter' && (
+              <>
+                <Field
+                  label="OpenRouter API Key"
+                  hint="Used only on this device · stored in ~/.lumen/config.json"
+                >
+                  <input
+                    type="password"
+                    className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-sm placeholder-white/30 outline-none focus:glass-input-focus"
+                    style={{ color: 'var(--lumen-text-primary)' }}
+                    placeholder="sk-or-v1-…"
+                    value={form.openrouterApiKey ?? ''}
+                    onChange={(e) => set('openrouterApiKey', e.target.value || null)}
+                  />
+                </Field>
+                <Field
+                  label="OpenRouter Model/Router"
+                  hint="Use openrouter/free for free routing, or openrouter/auto for quality auto-routing"
+                >
+                  <input
+                    type="text"
+                    className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-sm placeholder-white/30 outline-none focus:glass-input-focus"
+                    style={{ color: 'var(--lumen-text-primary)' }}
+                    placeholder="openrouter/free"
+                    value={form.openrouterModel}
+                    onChange={(e) => set('openrouterModel', e.target.value)}
+                  />
+                </Field>
+              </>
             )}
 
             {form.llmProvider === 'mistral' && (

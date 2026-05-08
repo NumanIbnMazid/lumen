@@ -288,7 +288,12 @@ export function useRecording(): UseRecordingReturn {
         meetingId: followupId,
         encrypted_path: encPath,
         encryptedPath: encPath,
-      }).catch(() => {});
+      }).catch((err: unknown) => {
+        setState((s) => ({
+          ...s,
+          error: `Summary follow-up failed to start: ${String(err)}. You can retry from the session summary page.`,
+        }));
+      });
       // Rust emits "recording-stopped" here — other windows sync via the listener above.
       await invoke('close_overlay_window').catch(() => {});
       await invoke('close_pulse_window').catch(() => {});

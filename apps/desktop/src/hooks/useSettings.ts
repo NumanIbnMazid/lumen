@@ -16,16 +16,24 @@ export interface SummaryCustomTemplate {
 }
 
 export interface Settings {
+  /** Monotonic revision used for optimistic settings writes */
+  configRevision: number;
   llmProvider: string;
   anthropicApiKey: string | null;
   /** OpenAI key when llmProvider is openai */
   openaiApiKey: string | null;
   /** Google AI (Gemini) key when llmProvider is gemini */
   googleApiKey: string | null;
+  /** Groq API key when llmProvider is groq */
+  groqApiKey: string | null;
+  /** OpenRouter API key when llmProvider is openrouter */
+  openrouterApiKey: string | null;
   hfToken: string | null;
   ollamaModel: string;
   /** Ollama HTTP base URL, e.g. http://127.0.0.1:11434 */
   ollamaHost: string;
+  /** OpenRouter router/model id, e.g. openrouter/free or openrouter/auto */
+  openrouterModel: string;
   /** Default template id for auto-generated summaries */
   summaryTemplate: string;
   /** Saved under Settings → Intelligence; referenced as `custom:<id>` in summaryTemplate */
@@ -67,8 +75,7 @@ export function useSettings(): UseSettingsReturn {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [saving, setSaving] = useState(false);
 
-  const reload = useCallback(async () => {
-    const s = await invoke<Settings>('get_settings');
+  const normalizeSettings = useCallback((s: Settings): Settings => {
     const normalizedTemplates = Array.isArray(s.summaryCustomTemplates)
       ? s.summaryCustomTemplates.map((t) => ({
           id: t.id,
@@ -86,25 +93,42 @@ export function useSettings(): UseSettingsReturn {
           instructions: t.instructions ?? '',
         }))
       : [];
-    setSettings({
+    return {
       ...s,
+      configRevision: Number.isFinite(s.configRevision) ? s.configRevision : 0,
       summaryCustomTemplates: normalizedTemplates,
-    });
+    };
   }, []);
+
+  const reload = useCallback(async () => {
+    const s = await invoke<Settings>('get_settings');
+    setSettings(normalizeSettings(s));
+  }, [normalizeSettings]);
 
   useEffect(() => {
     reload().catch(console.error);
   }, [reload]);
 
-  const save = useCallback(async (s: Settings) => {
-    setSaving(true);
-    try {
-      await invoke('save_settings', { settings: s });
-      setSettings(s);
-    } finally {
-      setSaving(false);
-    }
-  }, []);
+  const save = useCallback(
+    async (s: Settings) => {
+      setSaving(true);
+      try {
+        const saved = await invoke<Settings>('save_settings', { settings: s });
+        setSettings(normalizeSettings(saved));
+      } catch (e) {
+        const msg = String(e).toLowerCase();
+        if (msg.includes('stale settings revision')) {
+          const latest = await invoke<Settings>('get_settings');
+          setSettings(normalizeSettings(latest));
+          return;
+        }
+        throw e;
+      } finally {
+        setSaving(false);
+      }
+    },
+    [normalizeSettings]
+  );
 
   return { settings, saving, save, reload };
 }

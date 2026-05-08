@@ -41,6 +41,9 @@ fn default_template_created_by() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
+    /// Monotonic optimistic-concurrency revision for config writes.
+    #[serde(default)]
+    pub config_revision: i64,
     #[serde(default = "default_llm_provider")]
     pub llm_provider: String,
     pub anthropic_api_key: Option<String>,
@@ -50,12 +53,21 @@ pub struct Settings {
     /// Google AI (Gemini) API key — used when `llm_provider` is `gemini`.
     #[serde(default)]
     pub google_api_key: Option<String>,
+    /// Groq API key — used when `llm_provider` is `groq`.
+    #[serde(default)]
+    pub groq_api_key: Option<String>,
+    /// OpenRouter API key — used when `llm_provider` is `openrouter`.
+    #[serde(default)]
+    pub openrouter_api_key: Option<String>,
     pub hf_token: Option<String>,
     #[serde(default = "default_ollama_model")]
     pub ollama_model: String,
     /// Ollama HTTP base URL (e.g. http://127.0.0.1:11434).
     #[serde(default = "default_ollama_host")]
     pub ollama_host: String,
+    /// OpenRouter model/router id (e.g. `openrouter/free`, `openrouter/auto`).
+    #[serde(default = "default_openrouter_model")]
+    pub openrouter_model: String,
     /// Built-in template id for auto summary after a meeting (see sidecar VALID_TEMPLATES).
     #[serde(default = "default_summary_template")]
     pub summary_template: String,
@@ -113,6 +125,9 @@ fn default_ollama_model() -> String {
 fn default_ollama_host() -> String {
     "http://127.0.0.1:11434".to_string()
 }
+fn default_openrouter_model() -> String {
+    "openrouter/free".to_string()
+}
 fn default_summary_template() -> String {
     "meeting".to_string()
 }
@@ -141,13 +156,17 @@ fn default_speaker_match_threshold() -> f32 {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            config_revision: 0,
             llm_provider: default_llm_provider(),
             anthropic_api_key: None,
             openai_api_key: None,
             google_api_key: None,
+            groq_api_key: None,
+            openrouter_api_key: None,
             hf_token: None,
             ollama_model: default_ollama_model(),
             ollama_host: default_ollama_host(),
+            openrouter_model: default_openrouter_model(),
             summary_template: default_summary_template(),
             summary_custom_templates: Vec::new(),
             summary_output_language: default_summary_output_language(),
@@ -185,13 +204,27 @@ pub fn get_settings() -> Settings {
 }
 
 #[tauri::command]
-pub fn save_settings(app_handle: tauri::AppHandle, settings: Settings) -> Result<(), String> {
+pub fn save_settings(app_handle: tauri::AppHandle, mut settings: Settings) -> Result<Settings, String> {
     let path = settings_path();
     if let Some(p) = path.parent() {
         std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
     }
+    let current = if path.exists() {
+        std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Settings>(&s).ok())
+            .unwrap_or_default()
+    } else {
+        Settings::default()
+    };
+    if settings.config_revision < current.config_revision {
+        return Err(
+            "stale settings revision: reload settings before saving and retry".to_string(),
+        );
+    }
+    settings.config_revision = current.config_revision + 1;
     let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
     std::fs::write(&path, json).map_err(|e| e.to_string())?;
-    let _ = app_handle.emit("settings-changed", settings);
-    Ok(())
+    let _ = app_handle.emit("settings-changed", settings.clone());
+    Ok(settings)
 }
