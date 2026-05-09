@@ -13,7 +13,7 @@ tauri-plugin-notification = "2"
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "charset", "gzip", "http2", "json", "rustls-tls"] }
 tokio = { version = "1", features = ["rt", "time", "macros"] }
 tokio-tungstenite = { version = "0.21", features = ["native-tls"] }
 futures-util = "0.3"
@@ -31,22 +31,18 @@ rand = "0.8"
 # IDs
 uuid = { version = "1", features = ["v4"] }
 
+# Cross-platform user home (~/.lumen vs %USERPROFILE%\.lumen)
+dirs = "5"
+
 # SQLite — bundled so no system libsqlite3 dependency required
 rusqlite = { version = "0.32", features = ["bundled"] }
 
 # Base64 encoding for audio chunk IPC
 base64 = "0.22"
 
-# ─── ASR — whisper-rs (brief 0007) ──────────────────────────────────────────
-# Metal backend is macOS-only; the _gpu feature flag enables it. On other
-# platforms we fall back to CPU (same binary interface, slower inference).
-[target.'cfg(target_os = "macos")'.dependencies]
-whisper-rs = { version = "0.16", features = ["metal"] }
 # ScreenCaptureKit bindings for macOS system-audio loopback (macOS 12.3+).
+[target.'cfg(target_os = "macos")'.dependencies]
 screencapturekit = "0.3"
-
-[target.'cfg(not(target_os = "macos"))'.dependencies]
-whisper-rs = { version = "0.16" }
 
 # Windows: WASAPI loopback capture (system audio without extra software).
 [target.'cfg(target_os = "windows")'.dependencies]

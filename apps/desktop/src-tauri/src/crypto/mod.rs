@@ -83,9 +83,13 @@ pub fn encrypt_file(src: &Path) -> Result<PathBuf, CryptoError> {
 
 /// Decrypt `src` into a temp file inside `~/.lumen/tmp/<meeting_id>.wav` and return that path.
 /// The caller is responsible for deleting the file when done.
+///
+/// Uses [`dirs::home_dir`] (not only `$HOME`) so Windows resolves `%USERPROFILE%` — the decrypted
+/// path stays under `.lumen/` and matches Tauri `assetProtocol.scope` (`$HOME/.lumen/**`) for playback.
 pub fn decrypt_to_temp(src: &Path, meeting_id: &str) -> Result<PathBuf, CryptoError> {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    let tmp_dir = PathBuf::from(home).join(".lumen").join("tmp");
+    let base = dirs::home_dir()
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let tmp_dir = base.join(".lumen").join("tmp");
     std::fs::create_dir_all(&tmp_dir)?;
     let dst = tmp_dir.join(format!("{meeting_id}.wav"));
     decrypt_file(src, &dst)?;

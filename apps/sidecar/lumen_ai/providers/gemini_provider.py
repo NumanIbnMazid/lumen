@@ -12,6 +12,7 @@ from lumen_ai.prompts.summary import (
     language_instruction,
     summary_completion_max_tokens,
     summary_json_instructions,
+    system_role,
 )
 from lumen_ai.providers.deps import import_gemini
 
@@ -35,7 +36,7 @@ def generate_summary(
     guide = combined_template_guidance(template, template_extra_guidance)
     preamble = "\n\n".join(
         [
-            "You are an expert meeting analyst.",
+            system_role(),
             summary_json_instructions(),
             detail_instructions(detail_level),
             language_instruction(language_display(output_language)),

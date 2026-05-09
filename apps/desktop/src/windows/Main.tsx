@@ -35,8 +35,11 @@ export function Main() {
       style={{ color: 'var(--lumen-text-primary)' }}
     >
       <Sidebar />
-      <main className="relative flex flex-1 flex-col overflow-hidden">
-        <Outlet />
+      <main className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+        {/* min-h-0 lets nested overflow-y-auto routes (e.g. Settings) paint instead of collapsing to 0 height */}
+        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+          <Outlet />
+        </div>
       </main>
     </div>
   );

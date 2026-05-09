@@ -12,6 +12,7 @@ import {
   useSession,
 } from '../hooks/useSessions.js';
 import { useSpeakers } from '../hooks/useSpeakers.js';
+import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
 
 type Tab = 'summary' | 'transcript' | 'notes' | 'audioPlayback' | 'videoPlayback';
 const playbackPathCache = new Map<string, string>();
@@ -61,7 +62,7 @@ export function SessionDetail() {
   const [isDeleting, setIsDeleting] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [renameValue, setRenameValue] = useState('');
-  const displayTitle = session?.title ?? `Session ${(session?.id ?? id ?? 'unknown').slice(0, 6)}`;
+  const displayTitle = session?.title ?? fallbackMeetingTitle(session?.id ?? id ?? 'unknown');
   const handleDeleteSession = useCallback(async () => {
     if (!id || isDeleting || isLive) return;
     setIsDeleting(true);
@@ -307,7 +308,7 @@ export function SessionDetail() {
                 }}
               >
                 {tab === 'summary'
-                  ? 'Summary'
+                  ? 'Recap'
                   : tab === 'transcript'
                     ? 'Transcript'
                     : tab === 'notes'
@@ -327,19 +328,13 @@ export function SessionDetail() {
             aria-hidden={activeTab !== 'summary'}
           >
             {recapMountedForId === id ? (
-              <SessionRecapTab
-                key={id}
-                meetingId={id}
-                isLive={isLive}
-                onOpenTranscriptMs={(ms) => navigate(`/sessions/${id}/echo?t=${Math.floor(ms)}`)}
-                onReloadSession={reload}
-              />
+              <SessionRecapTab key={id} meetingId={id} isLive={isLive} onReloadSession={reload} />
             ) : (
               <div
                 className="glass rounded-2xl p-4 text-sm"
                 style={{ color: 'var(--lumen-text-muted)' }}
               >
-                Preparing summary view…
+                Preparing recap…
               </div>
             )}
           </div>
@@ -374,7 +369,7 @@ export function SessionDetail() {
               Delete this recording?
             </h3>
             <p className="text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
-              This will permanently remove the recording, transcript, notes, and summary.
+              This will permanently remove the recording, transcript, notes, and recap.
             </p>
             <div className="flex justify-end gap-2">
               <button
@@ -629,21 +624,32 @@ function PlaybackTab({ meetingId }: { meetingId: string | null }) {
           </p>
         ) : audioSrc ? (
           <div className="space-y-3">
+            {/* biome-ignore lint/a11y/useMediaCaption: session audio is raw recording; transcript lives on Transcript tab */}
             <audio
               ref={audioRef}
               preload="metadata"
               src={audioSrc}
               onPlay={() => setIsPlaying(true)}
               onPause={() => setIsPlaying(false)}
+              onError={(ev) => {
+                const src = audioSrc;
+                const err = audioRef.current?.error;
+                const code = err?.code;
+                const message = err?.message ?? '(no MediaError)';
+                console.error('[lumen] audio playback failed', {
+                  src,
+                  code,
+                  message,
+                  nativeEvent: ev,
+                });
+              }}
               onLoadedMetadata={() => {
                 if (audioRef.current) setDurationMs(Math.floor(audioRef.current.duration * 1000));
               }}
               onTimeUpdate={() => {
                 if (audioRef.current) setCurrentMs(Math.floor(audioRef.current.currentTime * 1000));
               }}
-            >
-              <track kind="captions" label="Transcript captions" srcLang="en" />
-            </audio>
+            />
             <div className="flex items-center gap-2">
               <button
                 type="button"

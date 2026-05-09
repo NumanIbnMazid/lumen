@@ -11,60 +11,15 @@ use tauri::Emitter;
 use crate::{
     db::{DbHandle, SummaryRow},
     ipc::settings::{get_settings, Settings},
-    pipeline, SidecarState,
 };
 
 static SUMMARY_IN_FLIGHT: LazyLock<Mutex<HashSet<String>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
-fn sidecar_base_url(state: &tauri::State<'_, SidecarState>) -> Result<String, String> {
-    state.base_url()
-}
-
-fn llm_api_key(s: &Settings) -> Option<&str> {
-    match s.llm_provider.as_str() {
-        "claude" => s.anthropic_api_key.as_deref(),
-        "openai" => s.openai_api_key.as_deref(),
-        "groq" => s.groq_api_key.as_deref(),
-        "openrouter" => s.openrouter_api_key.as_deref(),
-        "gemini" => s.google_api_key.as_deref(),
-        "mistral" => s.mistral_api_key.as_deref(),
-        "ollama" => None,
-        _ => None,
-    }
-    .filter(|k| !k.trim().is_empty())
-}
-
-#[tauri::command]
-pub fn run_diarization(
-    meeting_id: String,
-    encrypted_path: String,
-    sidecar: tauri::State<'_, SidecarState>,
-    db: tauri::State<'_, Arc<DbHandle>>,
-    app: AppHandle,
-) -> Result<(), String> {
-    let base_url = sidecar_base_url(&sidecar)?;
-    let settings = get_settings();
-    let hf_token = settings
-        .hf_token
-        .ok_or_else(|| "HuggingFace token not configured in Settings".to_string())?;
-
-    let db = Arc::clone(&db);
-    let app_c = app.clone();
-    std::thread::spawn(move || {
-        if let Err(e) = pipeline::run_diarization(
-            &meeting_id,
-            &PathBuf::from(&encrypted_path),
-            &hf_token,
-            &base_url,
-            &db,
-            &app_c,
-        ) {
-            eprintln!("[lumen] diarization error: {e}");
-        }
-    });
-
-    Ok(())
+fn recap_requires_sidecar(s: &Settings) -> bool {
+    s.recap_summarizer
+        .trim()
+        .eq_ignore_ascii_case("sidecar_llm")
 }
 
 #[tauri::command]
@@ -144,9 +99,9 @@ pub fn generate_summary(
     template: String,
     output_language: Option<String>,
     detail_level: Option<String>,
-    sidecar: tauri::State<'_, SidecarState>,
     db: tauri::State<'_, Arc<DbHandle>>,
     app: AppHandle,
+    sidecar: tauri::State<'_, crate::SidecarState>,
 ) -> Result<(), String> {
     {
         let mut in_flight = SUMMARY_IN_FLIGHT.lock().map_err(|_| "lock poisoned".to_string())?;
@@ -155,10 +110,18 @@ pub fn generate_summary(
         }
         in_flight.insert(meeting_id.clone());
     }
-    let base_url = sidecar_base_url(&sidecar)?;
     let settings = get_settings();
+    let sidecar_base = if recap_requires_sidecar(&settings) {
+        Some(
+            sidecar
+                .base_url()
+                .map_err(|e| format!("Recap engine not ready ({e}). Restart Lumen if this persists."))?,
+        )
+    } else {
+        None
+    };
 
-    let db = Arc::clone(&db);
+    let db_c = Arc::clone(&db);
     let app_c = app.clone();
     let meeting_id_for_cleanup = meeting_id.clone();
     std::thread::spawn(move || {
@@ -175,45 +138,72 @@ pub fn generate_summary(
         let _guard = InFlightGuard {
             meeting_id: meeting_id_for_cleanup,
         };
-        let key = llm_api_key(&settings);
-        let can_run = settings.llm_provider.as_str() == "ollama" || key.is_some();
-        if !can_run {
-            let _ = app_c.emit(
-                "summary-error",
-                serde_json::json!({
-                    "meetingId": meeting_id,
-                    "message": "Configure an API key for the selected LLM provider (or switch to Ollama) under Settings.",
-                }),
-            );
-            return;
-        }
+
+        let enc = match db_c.get_meeting_recording_path(&meeting_id) {
+            Ok(Some(p)) => PathBuf::from(p),
+            Ok(None) => {
+                let _ = app_c.emit(
+                    "summary-error",
+                    serde_json::json!({
+                        "meetingId": meeting_id,
+                        "message": "No encrypted recording file for this session — batch transcription and recap need the recording on disk.",
+                    }),
+                );
+                return;
+            }
+            Err(e) => {
+                let _ = app_c.emit(
+                    "summary-error",
+                    serde_json::json!({
+                        "meetingId": meeting_id,
+                        "message": e.to_string(),
+                    }),
+                );
+                return;
+            }
+        };
+
         let _ = app_c.emit(
             "summarization-started",
             serde_json::json!({ "meetingId": meeting_id }),
         );
-        let output_language = output_language
+
+        let detail_for_ui = detail_level
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(&settings.summary_output_language);
-        let detail_level = detail_level
-            .as_deref()
-            .map(str::trim)
+            .unwrap_or_else(|| settings.summary_detail_level.as_str());
+
+        let recap_lang = output_language
+            .as_ref()
+            .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or(&settings.summary_detail_level);
-        if let Err(e) = pipeline::run_summary(
+            .unwrap_or_else(|| settings.summary_output_language.trim().to_string());
+        let recap_lang = if recap_lang.is_empty() {
+            "en".to_string()
+        } else {
+            recap_lang
+        };
+
+        let tpl_in = template.trim().to_string();
+        let mut resolved_template = if tpl_in.is_empty() {
+            settings.summary_template.trim().to_string()
+        } else {
+            tpl_in
+        };
+        if resolved_template.is_empty() {
+            resolved_template = "meeting".to_string();
+        }
+        if let Err(e) = crate::post_meeting::run_post_meeting(
             &meeting_id,
-            &template,
-            &settings.llm_provider,
-            key,
-            &settings.ollama_model,
-            &settings.ollama_host,
-            &settings.openrouter_model,
-            output_language,
-            detail_level,
-            &settings.summary_extra_instructions,
-            &base_url,
-            &db,
+            &enc,
+            &resolved_template,
+            recap_lang.as_str(),
+            detail_for_ui,
+            false,
+            &settings,
+            sidecar_base.as_deref(),
+            &db_c,
             &app_c,
         ) {
             eprintln!("[lumen] summary error: {e}");
@@ -231,9 +221,9 @@ pub fn generate_summary(
 pub fn run_meeting_followup(
     meeting_id: String,
     encrypted_path: String,
-    sidecar: tauri::State<'_, SidecarState>,
     db: tauri::State<'_, Arc<DbHandle>>,
     app: AppHandle,
+    sidecar: tauri::State<'_, crate::SidecarState>,
 ) -> Result<(), String> {
     {
         let mut in_flight = SUMMARY_IN_FLIGHT.lock().map_err(|_| "lock poisoned".to_string())?;
@@ -242,11 +232,21 @@ pub fn run_meeting_followup(
         }
         in_flight.insert(meeting_id.clone());
     }
-    let base_url = sidecar_base_url(&sidecar)?;
+    let settings = get_settings();
+    let sidecar_base = if recap_requires_sidecar(&settings) {
+        Some(
+            sidecar
+                .base_url()
+                .map_err(|e| format!("Recap engine not ready ({e}). Restart Lumen if this persists."))?,
+        )
+    } else {
+        None
+    };
     let db_c = Arc::clone(&db);
     let mid = meeting_id.clone();
-    let enc = encrypted_path.clone();
+    let path_buf = PathBuf::from(encrypted_path);
     let mid_for_cleanup = mid.clone();
+    let app_c = app.clone();
     std::thread::spawn(move || {
         struct InFlightGuard {
             meeting_id: String,
@@ -261,56 +261,38 @@ pub fn run_meeting_followup(
         let _guard = InFlightGuard {
             meeting_id: mid_for_cleanup,
         };
-        let settings = get_settings();
-        let _ = app.emit(
-            "post-processing-started",
-            serde_json::json!({ "meetingId": mid, "phase": "diarization" }),
-        );
 
-        let path_buf = PathBuf::from(enc);
-        if let Some(ref hf) = settings.hf_token {
-            if !hf.trim().is_empty() {
-                let _ =
-                    pipeline::run_diarization(&mid, &path_buf, hf.trim(), &base_url, &db_c, &app);
-            }
-        }
-
-        let settings = get_settings();
-        let key = llm_api_key(&settings);
-        let can_run = settings.llm_provider.as_str() == "ollama" || key.is_some();
-        if !can_run {
-            let _ = app.emit(
-                "summary-error",
-                serde_json::json!({
-                    "meetingId": mid,
-                    "message":
-                        "Add an LLM API key or select Ollama in Settings → Intelligence to enable meeting summaries.",
-                }),
-            );
-            return;
-        }
-        let tpl = settings.summary_template.clone();
-        let _ = app.emit(
+        let _ = app_c.emit(
             "summarization-started",
             serde_json::json!({ "meetingId": mid }),
         );
-        if let Err(e) = pipeline::run_summary(
+
+        let detail_for_ui = settings.summary_detail_level.as_str();
+        let mut resolved_template = settings.summary_template.trim().to_string();
+        if resolved_template.is_empty() {
+            resolved_template = "meeting".to_string();
+        }
+        let recap_lang = settings.summary_output_language.trim();
+        let recap_lang = if recap_lang.is_empty() {
+            "en"
+        } else {
+            recap_lang
+        };
+
+        if let Err(e) = crate::post_meeting::run_post_meeting(
             &mid,
-            &tpl,
-            &settings.llm_provider,
-            key,
-            &settings.ollama_model,
-            &settings.ollama_host,
-            &settings.openrouter_model,
-            &settings.summary_output_language,
-            &settings.summary_detail_level,
-            &settings.summary_extra_instructions,
-            &base_url,
+            &path_buf,
+            &resolved_template,
+            recap_lang,
+            detail_for_ui,
+            true,
+            &settings,
+            sidecar_base.as_deref(),
             &db_c,
-            &app,
+            &app_c,
         ) {
-            eprintln!("[lumen] summary error: {e}");
-            let _ = app.emit(
+            eprintln!("[lumen] meeting follow-up error: {e}");
+            let _ = app_c.emit(
                 "summary-error",
                 serde_json::json!({ "meetingId": mid, "message": e }),
             );

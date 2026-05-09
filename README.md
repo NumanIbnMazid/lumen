@@ -1,10 +1,10 @@
 # Lumen — AI Meeting Companion
 
-A privacy-first desktop app that records meetings without joining as a bot, transcribes speech live, identifies speakers, and produces structured AI summaries. You own the data, you choose the AI (Claude or local Ollama), and nothing leaves your machine unless you want it to.
+A privacy-first desktop app that records meetings without joining as a bot, streams live captions, labels speakers, and runs post-meeting batch recap through **Speechmatics** (same API key for real-time and Speech Intelligence). Keys and recordings stay on your machine unless you send audio to the vendor.
 
-> **Stack:** Tauri 2 (Rust) · React · TailwindCSS · Python sidecar (FastAPI + Whisper + pyannote)  
+> **Stack:** Tauri 2 (Rust) · React · TailwindCSS · Speechmatics RT + batch APIs · optional Python sidecar (legacy/dev)  
 > **Platform:** macOS (primary) · Linux  
-> **Status:** Phases 0–3 complete — recording, live transcription, speaker diarization, LLM summaries
+> **Status:** Recording, Speechmatics streaming/batch, SQLite persistence — LLM-only recap paths removed in favor of Speech Intelligence summaries
 
 ---
 

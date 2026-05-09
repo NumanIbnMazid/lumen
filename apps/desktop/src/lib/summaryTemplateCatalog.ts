@@ -70,18 +70,43 @@ export function buildInstructions(
   const lines: string[] = [];
   const context = sessionContext.trim();
   if (context) lines.push(`Session context:\n${context}`);
-  const validSections = sections.map((s) => ({
-    title: s.title.trim(),
-    details: s.details.trim(),
-  }));
-  if (validSections.some((s) => s.title)) {
-    lines.push('Sections to include (in order):');
-    validSections.forEach((s, idx) => {
-      if (!s.title) return;
-      lines.push(`${idx + 1}. ${s.title}${s.details ? ` — ${s.details}` : ''}`);
-    });
+
+  const titled = sections
+    .map((s) => ({
+      title: s.title.trim(),
+      details: s.details.trim(),
+      group: (s.group ?? '').trim(),
+    }))
+    .filter((s) => s.title);
+
+  if (titled.length === 0) {
+    return lines.join('\n\n').trim();
   }
-  return lines.join('\n\n').trim();
+
+  lines.push('Sections to include (preserve order within each group; groups are listed in order):');
+
+  const groupOrder: string[] = [];
+  const byGroup = new Map<string, typeof titled>();
+  for (const s of titled) {
+    const key = s.group || 'General';
+    if (!byGroup.has(key)) {
+      groupOrder.push(key);
+      byGroup.set(key, []);
+    }
+    const bucket = byGroup.get(key);
+    if (bucket) bucket.push(s);
+  }
+
+  let n = 1;
+  for (const g of groupOrder) {
+    lines.push('');
+    lines.push(`${g}:`);
+    for (const s of byGroup.get(g) ?? []) {
+      lines.push(`${n}. ${s.title}${s.details ? ` — ${s.details}` : ''}`);
+      n += 1;
+    }
+  }
+  return lines.join('\n').trim();
 }
 
 function mkDefault(
@@ -89,12 +114,13 @@ function mkDefault(
   name: string,
   icon: string,
   sessionContext: string,
-  sections: Array<{ title: string; details?: string }>
+  sections: Array<{ title: string; details?: string; group?: string }>
 ): SummaryTemplateRecord {
   const sectionRows = sections.map((s, i) => ({
     id: `${id}-s${i + 1}`,
     title: s.title,
     details: s.details ?? '',
+    group: s.group ?? '',
   }));
   return {
     id,
@@ -109,6 +135,35 @@ function mkDefault(
 }
 
 /** When a `default-edit:*` row in settings is an autosave shell (no section titles), keep built-in sections. */
+/** Resolved template (built-in + optional `default-edit:` override, or personal `custom:`). */
+export function resolvedRecapTemplate(
+  templateId: string,
+  customs: SummaryCustomTemplate[]
+): SummaryTemplateRecord | null {
+  const id = normalizeRecapTemplateId(templateId);
+  if (id.startsWith('custom:')) {
+    const rest = id.slice('custom:'.length).trim();
+    const t = customs.find((x) => x.id === rest);
+    return t ? asTemplateRecord(t, 'personal') : null;
+  }
+  const base = DEFAULT_SUMMARY_TEMPLATES.find((t) => t.id === id);
+  if (!base) return null;
+  const ov = customs.find((x) => x.id === `default-edit:${id}`);
+  if (!ov) return base;
+  return mergeBuiltinDefaultWithStoredOverride(base, ov);
+}
+
+/** Group labels from the recap template, aligned by section index (empty string if unknown). */
+export function sectionGroupsAlignedWithSummary(
+  templateId: string,
+  customs: SummaryCustomTemplate[],
+  sectionCount: number
+): string[] {
+  const rec = resolvedRecapTemplate(templateId, customs);
+  if (!rec) return Array.from({ length: sectionCount }, () => '');
+  return Array.from({ length: sectionCount }, (_, i) => (rec.sections[i]?.group ?? '').trim());
+}
+
 export function mergeBuiltinDefaultWithStoredOverride(
   base: SummaryTemplateRecord,
   stored: SummaryCustomTemplate
@@ -120,6 +175,7 @@ export function mergeBuiltinDefaultWithStoredOverride(
           id: (s.id ?? '').trim() || `${base.id}-s${idx + 1}`,
           title: (s.title ?? '').trim(),
           details: (s.details ?? '').trim(),
+          group: (s.group ?? '').trim(),
         }))
       : base.sections.map((s) => ({ ...s }));
 
@@ -156,11 +212,31 @@ export const DEFAULT_SUMMARY_TEMPLATES: SummaryTemplateRecord[] = [
     'document-text',
     `General collaboration session. Produce a concise, high-signal recap for busy readers at ${APP_NAME}.`,
     [
-      { title: 'Executive Summary', details: '2-4 bullets covering outcomes and current status.' },
-      { title: 'Key Discussion Topics', details: 'Main topics and important context only.' },
-      { title: 'Decisions Made', details: 'Decision, rationale, and owner if known.' },
-      { title: 'Action Items', details: 'Owner + due date if mentioned.' },
-      { title: 'Risks & Open Questions', details: 'Unresolved items that may block progress.' },
+      {
+        title: 'Executive Summary',
+        details: '2-4 bullets covering outcomes and current status.',
+        group: 'Overview & snapshot',
+      },
+      {
+        title: 'Key Discussion Topics',
+        details: 'Main topics and important context only.',
+        group: 'Discussion & analysis',
+      },
+      {
+        title: 'Decisions Made',
+        details: 'Decision, rationale, and owner if known.',
+        group: 'Decisions & commitments',
+      },
+      {
+        title: 'Action Items',
+        details: 'Owner + due date if mentioned.',
+        group: 'Decisions & commitments',
+      },
+      {
+        title: 'Risks & Open Questions',
+        details: 'Unresolved items that may block progress.',
+        group: 'Risks & follow-through',
+      },
     ]
   ),
   mkDefault(
@@ -169,11 +245,31 @@ export const DEFAULT_SUMMARY_TEMPLATES: SummaryTemplateRecord[] = [
     'code',
     'Cross-functional product + engineering meeting focused on tradeoffs, delivery, and metrics.',
     [
-      { title: 'Product Goal & Scope', details: 'What problem and scope were discussed.' },
-      { title: 'Technical Constraints', details: 'Architecture limits, dependencies, and risks.' },
-      { title: 'Decisions & Tradeoffs', details: 'Decision and alternatives considered.' },
-      { title: 'Delivery Plan', details: 'Milestones, owners, dates.' },
-      { title: 'Follow-ups', details: 'Concrete next actions with ownership.' },
+      {
+        title: 'Product Goal & Scope',
+        details: 'What problem and scope were discussed.',
+        group: 'Overview & snapshot',
+      },
+      {
+        title: 'Technical Constraints',
+        details: 'Architecture limits, dependencies, and risks.',
+        group: 'Discussion & analysis',
+      },
+      {
+        title: 'Decisions & Tradeoffs',
+        details: 'Decision and alternatives considered.',
+        group: 'Decisions & commitments',
+      },
+      {
+        title: 'Delivery Plan',
+        details: 'Milestones, owners, dates.',
+        group: 'Follow-through',
+      },
+      {
+        title: 'Follow-ups',
+        details: 'Concrete next actions with ownership.',
+        group: 'Follow-through',
+      },
     ]
   ),
   mkDefault(
@@ -182,11 +278,31 @@ export const DEFAULT_SUMMARY_TEMPLATES: SummaryTemplateRecord[] = [
     'handshake',
     'Customer/stakeholder conversation to capture needs, concerns, and commitments.',
     [
-      { title: 'Client Objectives', details: 'What they are trying to achieve.' },
-      { title: 'Pain Points & Feedback', details: 'Verbatim concerns and impact if available.' },
-      { title: 'Proposed Solutions', details: 'What was offered and why.' },
-      { title: 'Agreements & Commitments', details: 'What each side agreed to do.' },
-      { title: 'Next Checkpoint', details: 'Follow-up date and expected deliverables.' },
+      {
+        title: 'Client Objectives',
+        details: 'What they are trying to achieve.',
+        group: 'Overview & snapshot',
+      },
+      {
+        title: 'Pain Points & Feedback',
+        details: 'Verbatim concerns and impact if available.',
+        group: 'Discussion & analysis',
+      },
+      {
+        title: 'Proposed Solutions',
+        details: 'What was offered and why.',
+        group: 'Discussion & analysis',
+      },
+      {
+        title: 'Agreements & Commitments',
+        details: 'What each side agreed to do.',
+        group: 'Decisions & commitments',
+      },
+      {
+        title: 'Next Checkpoint',
+        details: 'Follow-up date and expected deliverables.',
+        group: 'Follow-through',
+      },
     ]
   ),
   mkDefault(
@@ -195,11 +311,31 @@ export const DEFAULT_SUMMARY_TEMPLATES: SummaryTemplateRecord[] = [
     'target',
     'Product strategy/planning session focused on priorities and user outcomes.',
     [
-      { title: 'User Problems', details: 'Who is affected and why it matters.' },
-      { title: 'Prioritized Opportunities', details: 'Items ranked by impact/effort.' },
-      { title: 'Decisions', details: 'Scope, sequencing, and rationale.' },
-      { title: 'Success Metrics', details: 'KPIs and measurement windows.' },
-      { title: 'Execution Tasks', details: 'Owner + timeline.' },
+      {
+        title: 'User Problems',
+        details: 'Who is affected and why it matters.',
+        group: 'Overview & snapshot',
+      },
+      {
+        title: 'Prioritized Opportunities',
+        details: 'Items ranked by impact/effort.',
+        group: 'Discussion & analysis',
+      },
+      {
+        title: 'Decisions',
+        details: 'Scope, sequencing, and rationale.',
+        group: 'Decisions & commitments',
+      },
+      {
+        title: 'Success Metrics',
+        details: 'KPIs and measurement windows.',
+        group: 'Discussion & analysis',
+      },
+      {
+        title: 'Execution Tasks',
+        details: 'Owner + timeline.',
+        group: 'Follow-through',
+      },
     ]
   ),
   mkDefault(
@@ -208,11 +344,31 @@ export const DEFAULT_SUMMARY_TEMPLATES: SummaryTemplateRecord[] = [
     'microphone',
     'Hiring interview summary with emphasis on evidence-backed assessment.',
     [
-      { title: 'Candidate Snapshot', details: 'Background and role fit summary.' },
-      { title: 'Strengths', details: 'Specific observed examples.' },
-      { title: 'Concerns', details: 'Risks and missing evidence.' },
-      { title: 'Signal by Competency', details: 'Communication, ownership, technical depth, etc.' },
-      { title: 'Recommendation', details: 'Hire/no-hire/next round with rationale.' },
+      {
+        title: 'Candidate Snapshot',
+        details: 'Background and role fit summary.',
+        group: 'Overview & snapshot',
+      },
+      {
+        title: 'Strengths',
+        details: 'Specific observed examples.',
+        group: 'Discussion & analysis',
+      },
+      {
+        title: 'Concerns',
+        details: 'Risks and missing evidence.',
+        group: 'Risks & follow-through',
+      },
+      {
+        title: 'Signal by Competency',
+        details: 'Communication, ownership, technical depth, etc.',
+        group: 'Discussion & analysis',
+      },
+      {
+        title: 'Recommendation',
+        details: 'Hire/no-hire/next round with rationale.',
+        group: 'Decisions & commitments',
+      },
     ]
   ),
   mkDefault(
@@ -221,11 +377,31 @@ export const DEFAULT_SUMMARY_TEMPLATES: SummaryTemplateRecord[] = [
     'money',
     'Discovery call to uncover pain, urgency, fit, and buying process.',
     [
-      { title: 'Account Context', details: 'Company, role, and current setup.' },
-      { title: 'Pain & Impact', details: 'Problems and quantified consequences.' },
-      { title: 'Buying Signals', details: 'Budget, authority, timeline, urgency.' },
-      { title: 'Objections & Risks', details: 'Concerns and blockers.' },
-      { title: 'Next Step Plan', details: 'Mutual action plan with dates.' },
+      {
+        title: 'Account Context',
+        details: 'Company, role, and current setup.',
+        group: 'Overview & snapshot',
+      },
+      {
+        title: 'Pain & Impact',
+        details: 'Problems and quantified consequences.',
+        group: 'Discussion & analysis',
+      },
+      {
+        title: 'Buying Signals',
+        details: 'Budget, authority, timeline, urgency.',
+        group: 'Discussion & analysis',
+      },
+      {
+        title: 'Objections & Risks',
+        details: 'Concerns and blockers.',
+        group: 'Risks & follow-through',
+      },
+      {
+        title: 'Next Step Plan',
+        details: 'Mutual action plan with dates.',
+        group: 'Follow-through',
+      },
     ]
   ),
   mkDefault(
@@ -234,11 +410,31 @@ export const DEFAULT_SUMMARY_TEMPLATES: SummaryTemplateRecord[] = [
     'sparkles',
     'Demo call summary focused on reactions, objections, and follow-through.',
     [
-      { title: 'Demo Flow Covered', details: 'What was shown in sequence.' },
-      { title: 'Stakeholder Reactions', details: 'Positive signals and hesitation points.' },
-      { title: 'Feature Requests', details: 'Requested capabilities and use cases.' },
-      { title: 'Objections', details: 'Concerns raised and responses.' },
-      { title: 'Post-Demo Actions', details: 'Owners and deadlines.' },
+      {
+        title: 'Demo Flow Covered',
+        details: 'What was shown in sequence.',
+        group: 'Overview & snapshot',
+      },
+      {
+        title: 'Stakeholder Reactions',
+        details: 'Positive signals and hesitation points.',
+        group: 'Discussion & analysis',
+      },
+      {
+        title: 'Feature Requests',
+        details: 'Requested capabilities and use cases.',
+        group: 'Discussion & analysis',
+      },
+      {
+        title: 'Objections',
+        details: 'Concerns raised and responses.',
+        group: 'Risks & follow-through',
+      },
+      {
+        title: 'Post-Demo Actions',
+        details: 'Owners and deadlines.',
+        group: 'Follow-through',
+      },
     ]
   ),
   mkDefault(
@@ -247,11 +443,31 @@ export const DEFAULT_SUMMARY_TEMPLATES: SummaryTemplateRecord[] = [
     'calendar',
     'Short daily sync focused on progress and blockers.',
     [
-      { title: 'Yesterday', details: 'Completed work per person/team.' },
-      { title: 'Today', details: 'Planned work per person/team.' },
-      { title: 'Blockers', details: 'Dependencies and needed help.' },
-      { title: 'Cross-team Asks', details: 'Requests that require coordination.' },
-      { title: 'Immediate Next Actions', details: 'What happens right after standup.' },
+      {
+        title: 'Yesterday',
+        details: 'Completed work per person/team.',
+        group: 'Discussion & analysis',
+      },
+      {
+        title: 'Today',
+        details: 'Planned work per person/team.',
+        group: 'Discussion & analysis',
+      },
+      {
+        title: 'Blockers',
+        details: 'Dependencies and needed help.',
+        group: 'Risks & follow-through',
+      },
+      {
+        title: 'Cross-team Asks',
+        details: 'Requests that require coordination.',
+        group: 'Discussion & analysis',
+      },
+      {
+        title: 'Immediate Next Actions',
+        details: 'What happens right after standup.',
+        group: 'Follow-through',
+      },
     ]
   ),
   mkDefault(
@@ -260,14 +476,74 @@ export const DEFAULT_SUMMARY_TEMPLATES: SummaryTemplateRecord[] = [
     'heart',
     'Manager-coaching conversation with focus on growth, commitments, and support.',
     [
-      { title: 'Current Themes', details: 'What matters most to the coachee right now.' },
-      { title: 'Wins & Progress', details: 'Concrete achievements and momentum.' },
-      { title: 'Challenges', details: 'Obstacles, root causes, and context.' },
-      { title: 'Coaching Guidance', details: 'Advice, frameworks, and agreed support.' },
-      { title: 'Commitments', details: 'Who will do what by when.' },
+      {
+        title: 'Current Themes',
+        details: 'What matters most to the coachee right now.',
+        group: 'Overview & snapshot',
+      },
+      {
+        title: 'Wins & Progress',
+        details: 'Concrete achievements and momentum.',
+        group: 'Discussion & analysis',
+      },
+      {
+        title: 'Challenges',
+        details: 'Obstacles, root causes, and context.',
+        group: 'Discussion & analysis',
+      },
+      {
+        title: 'Coaching Guidance',
+        details: 'Advice, frameworks, and agreed support.',
+        group: 'Decisions & commitments',
+      },
+      {
+        title: 'Commitments',
+        details: 'Who will do what by when.',
+        group: 'Follow-through',
+      },
     ]
   ),
 ];
+
+/** Options for recap template dropdowns (session toolbar + Settings). */
+export type RecapTemplateDropdownOption = {
+  id: string;
+  label: string;
+  valid: boolean;
+  category: TemplateCategory;
+  icon: string;
+};
+
+export function buildRecapTemplateDropdownOptions(
+  customs: SummaryCustomTemplate[]
+): RecapTemplateDropdownOption[] {
+  const defaults = DEFAULT_SUMMARY_TEMPLATES.map((t) => ({
+    id: t.id,
+    label: t.name,
+    category: 'default' as const,
+    icon: t.icon,
+  }));
+  const seenCustomIds = new Set<string>();
+  const customOpts = customs
+    .filter((t) => {
+      const rawId = typeof t.id === 'string' ? t.id.trim() : '';
+      if (!isStandalonePersonalStoredTemplate(rawId)) return false;
+      if (seenCustomIds.has(rawId)) return false;
+      seenCustomIds.add(rawId);
+      return true;
+    })
+    .map((t) => ({
+      id: `custom:${t.id.trim()}`,
+      label: t.name.trim() || 'Custom template',
+      valid: isTemplateValid(t),
+      category: 'personal' as const,
+      icon: t.icon ?? 'document-text',
+    }));
+  return [
+    ...defaults.map((d) => ({ ...d, valid: true })),
+    ...customOpts.map((c) => ({ ...c, label: c.valid ? c.label : `${c.label} (incomplete)` })),
+  ];
+}
 
 export function asTemplateRecord(
   t: SummaryCustomTemplate,
@@ -285,6 +561,7 @@ export function toStoredTemplate(t: SummaryTemplateRecord): SummaryCustomTemplat
     id: s.id || `${t.id}-s${i + 1}`,
     title: s.title,
     details: s.details,
+    group: s.group ?? '',
   }));
   return {
     id: t.id,
@@ -309,4 +586,23 @@ export function validateTemplate(t: SummaryCustomTemplate): string[] {
 
 export function isTemplateValid(t: SummaryCustomTemplate): boolean {
   return validateTemplate(t).length === 0;
+}
+
+/** Heal mistaken `summary.template` / settings values (provider slugs, etc.). */
+export function normalizeRecapTemplateId(id: string | null | undefined): string {
+  const t = (id ?? '').trim();
+  if (!t) return 'meeting';
+  const lower = t.toLowerCase();
+  if (
+    lower === 'speechmatics' ||
+    lower === 'speechmatics-batch' ||
+    lower === 'speechmatics_batch' ||
+    lower === 'unknown' ||
+    lower === 'deepgram' ||
+    lower === 'whisper' ||
+    lower === 'voxtral'
+  ) {
+    return 'meeting';
+  }
+  return t;
 }
