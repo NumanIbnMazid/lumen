@@ -338,12 +338,7 @@ export function LiveTranscript({
                       >
                         {formatTime(displayMs)}
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => onSeek(seekMs)}
-                        className="text-left text-sm"
-                        title="Seek playback to this segment"
-                      >
+                      <div className="text-left text-sm">
                         {canEdit ? (
                           <button
                             type="button"
@@ -373,16 +368,23 @@ export function LiveTranscript({
                             {speakerName}
                           </span>
                         )}
-                        <span className={sentenceSpanClass}>
-                          {s.text}
-                          {!s.isComplete && (
-                            <span
-                              className="ml-1 inline-block h-3 w-[2px] animate-pulse align-middle"
-                              style={{ background: 'var(--lumen-text-muted)' }}
-                            />
-                          )}
-                        </span>
-                      </button>
+                        <button
+                          type="button"
+                          onClick={() => onSeek(seekMs)}
+                          className="inline text-left"
+                          title="Seek playback to this segment"
+                        >
+                          <span className={sentenceSpanClass}>
+                            {s.text}
+                            {!s.isComplete && (
+                              <span
+                                className="ml-1 inline-block h-3 w-[2px] animate-pulse align-middle"
+                                style={{ background: 'var(--lumen-text-muted)' }}
+                              />
+                            )}
+                          </span>
+                        </button>
+                      </div>
                     </>
                   ) : (
                     <>

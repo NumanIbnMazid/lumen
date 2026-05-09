@@ -241,11 +241,9 @@ export function Pulse() {
       ? 'Voxtral'
       : pulseBackend === 'speechmatics'
         ? 'Speechmatics'
-        : pulseBackend === 'deepgram'
-          ? 'Deepgram'
-          : pulseBackend === 'whisper'
-            ? 'Whisper'
-            : '—';
+        : pulseBackend === 'assemblyai'
+          ? 'AssemblyAI'
+          : '—';
 
   const toggleMute = async () => {
     const next = !muted;

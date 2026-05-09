@@ -29,7 +29,7 @@ export interface SummaryCustomTemplate {
 export interface Settings {
   /** Monotonic revision used for optimistic settings writes */
   configRevision: number;
-  /** claude | openai | groq | openrouter | gemini | mistral | ollama | deepgram */
+  /** claude | openai | groq | openrouter | gemini | mistral */
   llmProvider: string;
   anthropicApiKey: string | null;
   /** OpenAI key when llmProvider is openai */
@@ -55,9 +55,9 @@ export interface Settings {
   summaryOutputLanguage: string;
   summaryDetailLevel: string;
   summaryExtraInstructions: string;
-  /** ISO 639-1 code (e.g. "en", "bn") or "auto" for Whisper auto-detect. */
+  /** ISO 639-1 code (e.g. "en", "bn") or "auto" for language auto-detect. */
   transcriptionLanguage: string;
-  /** Short Whisper model name: "tiny" | "base" | "small" | "medium" | "large-v3". */
+  /** Legacy setting retained for backward config compatibility. */
   whisperModel: string;
   /** False until the user has finished the first-run wizard. */
   firstRunComplete: boolean;
@@ -79,7 +79,7 @@ export interface Settings {
   speechmaticsApiKey: string | null;
   /** Portal region slug (eu2, eu1, us1, …). Must match where the API key was issued. */
   speechmaticsRegion: string;
-  /** Deepgram API key — required when transcriptionBackend is "deepgram". */
+  /** Legacy setting retained for backward config compatibility. */
   deepgramApiKey: string | null;
   /** Microphone input device name. null = system default. */
   micDevice: string | null;

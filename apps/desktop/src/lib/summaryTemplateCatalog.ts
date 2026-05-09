@@ -598,8 +598,6 @@ export function normalizeRecapTemplateId(id: string | null | undefined): string 
     lower === 'speechmatics-batch' ||
     lower === 'speechmatics_batch' ||
     lower === 'unknown' ||
-    lower === 'deepgram' ||
-    lower === 'whisper' ||
     lower === 'voxtral'
   ) {
     return 'meeting';

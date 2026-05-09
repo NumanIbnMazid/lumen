@@ -1,4 +1,4 @@
-"""POST /summarize — structured meeting summaries via Claude, OpenAI, Groq, OpenRouter, Gemini, Mistral, or Ollama."""
+"""POST /summarize — structured meeting summaries via configured cloud LLM providers."""
 
 from __future__ import annotations
 
@@ -20,7 +20,6 @@ _PROVIDER_LABEL = {
     "openrouter": "OpenRouter",
     "claude": "Claude",
     "mistral": "Mistral",
-    "ollama": "Ollama (local)",
 }
 
 # Shown in product UI — never enumerate vendors/models to end users here.
@@ -66,47 +65,6 @@ def _invoke_llm_raw(run: Callable[[], dict[str, object]]) -> dict[str, object]:
     return run()
 
 
-def _should_fallback_to_ollama(exc: BaseException) -> bool:
-    """True for quota / rate limits where local Ollama is a reasonable backup."""
-    blob = (str(exc) + repr(exc)).lower()
-    class_name = type(exc).__name__
-    if any(
-        x in class_name
-        for x in (
-            "ResourceExhausted",
-            "TooManyRequests",
-            "RateLimit",
-            "ResourceExhaustedError",
-        )
-    ):
-        return True
-    needles = (
-        "quota exceeded",
-        "resource exhausted",
-        "rate limit",
-        "ratelimit",
-        "too many requests",
-        "429",
-        "free_tier",
-        "limit: 0",
-        "generativelanguage.googleapis.com",
-        "retry in",
-        "usage limit",
-        "billing",
-    )
-    return any(n in blob for n in needles)
-
-
-def _quota_fallback_notice(requested: str) -> str:
-    _ = requested
-    return _GENERIC_FALLBACK_NOTICE
-
-
-def _import_fallback_notice(requested: str, err: BaseException) -> str:
-    _ = (requested, err)
-    return _GENERIC_FALLBACK_NOTICE
-
-
 def _friendly_cloud_error(provider: str, exc: BaseException) -> str:
     name = _PROVIDER_LABEL.get(provider, provider.title())
     msg = str(exc).strip()
@@ -121,24 +79,10 @@ def _friendly_cloud_error(provider: str, exc: BaseException) -> str:
     )
 
 
-def _both_failed_message(
-    requested: str, cloud_exc: BaseException, ollama_exc: BaseException
-) -> str:
-    rname = _PROVIDER_LABEL.get(requested, requested)
-    c = str(cloud_exc).strip()[:280]
-    o = str(ollama_exc).strip()[:280]
+def _missing_deps_message(msg: str) -> str:
     return (
-        f"{rname} failed ({c}). "
-        f"We tried local Ollama next, but that also failed ({o}). "
-        "Start Ollama (`ollama serve`), pull a model, and confirm Settings → Ollama host / model, then retry."
-    )
-
-
-def _combo_missing_deps(cloud_msg: str, ollama_msg: str) -> str:
-    return (
-        "Neither your selected cloud provider nor Ollama could run. "
-        f"Cloud: {cloud_msg[:200]} Ollama packages: {ollama_msg[:200]} "
-        "Install sidecar dependencies: cd apps/sidecar && pip install -e ."
+        "The selected provider could not run because a required package is missing. "
+        f"Details: {msg[:240]} Install sidecar dependencies: cd apps/sidecar && pip install -e ."
     )
 
 
@@ -152,7 +96,7 @@ class TranscriptLine(BaseModel):
 class SummarizeRequest(BaseModel):
     transcript: list[TranscriptLine]
     template: str
-    provider: str  # claude | openai | groq | openrouter | gemini | mistral | ollama
+    provider: str  # claude | openai | groq | openrouter | gemini | mistral
     api_key: Optional[str] = None
     ollama_model: str = "llama3.2"
     ollama_host: str = "http://127.0.0.1:11434"
@@ -544,21 +488,6 @@ def _cloud_generate(req: SummarizeRequest, transcript_text: str, langs: str, det
     raise HTTPException(status_code=422, detail=f"unknown cloud provider: {req.provider!r}")
 
 
-def _ollama_generate(req: SummarizeRequest, transcript_text: str, langs: str, detail: str, extra: str) -> dict[str, object]:
-    from lumen_ai.providers import ollama as ollama_prov
-
-    return ollama_prov.generate_summary(
-        transcript_text=transcript_text,
-        template=req.template,
-        model=req.ollama_model,
-        host=req.ollama_host,
-        output_language=langs,
-        detail_level=detail,
-        extra_instructions=extra,
-        template_extra_guidance=req.template_extra_guidance,
-    )
-
-
 @router.post("/summarize", response_model=SummarizeResponse)
 def summarize(req: SummarizeRequest) -> SummarizeResponse:
     if req.template not in VALID_TEMPLATES:
@@ -570,7 +499,7 @@ def summarize(req: SummarizeRequest) -> SummarizeResponse:
             detail="template_extra_guidance is required when template is 'custom'",
         )
 
-    if req.provider not in ("claude", "openai", "groq", "openrouter", "gemini", "mistral", "ollama"):
+    if req.provider not in ("claude", "openai", "groq", "openrouter", "gemini", "mistral"):
         raise HTTPException(status_code=422, detail=f"unknown provider: {req.provider!r}")
 
     transcript_text, transcript_truncated = _maybe_compact_transcript_for_llm(
@@ -591,74 +520,18 @@ def summarize(req: SummarizeRequest) -> SummarizeResponse:
     fallback_notice: Optional[str] = None
     raw: dict[str, object]
 
-    if req.provider == "ollama":
-        raw = _run_with_optional_llm_sdk(
-            lambda: _ollama_generate(req, transcript_text, langs, detail, extra)
-        )
-        parsed = _parse_response(raw, provider_used="ollama", fallback_notice=None)
-        if not _is_effectively_empty_response(parsed):
-            logger.debug("[summarize] provider=ollama template=%s", req.template)
-            return parsed
-        logger.warning("[summarize] ollama returned empty payload — retrying once with strict guidance")
-        raw_retry = _run_with_optional_llm_sdk(
-            lambda: _ollama_generate(
-                req,
-                transcript_text,
-                langs,
-                detail,
-                _empty_retry_extra(extra),
-            )
-        )
-        parsed_retry = _parse_response(raw_retry, provider_used="ollama", fallback_notice=None)
-        if _is_effectively_empty_response(parsed_retry):
-            raise HTTPException(
-                status_code=502,
-                detail=(
-                    "Ollama returned an empty summary payload twice. "
-                    "Try a stronger local model, or switch provider in Settings → Intelligence."
-                ),
-            )
-        return parsed_retry
-
     try:
         raw = _invoke_llm_raw(lambda: _cloud_generate(req, transcript_text, langs, detail, extra))
     except ImportError as imp_err:
-        logger.warning("[summarize] %s SDK missing — trying Ollama: %s", req.provider, imp_err)
-        try:
-            raw = _invoke_llm_raw(lambda: _ollama_generate(req, transcript_text, langs, detail, extra))
-            used = "ollama"
-            fallback_notice = _import_fallback_notice(req.provider, imp_err)
-        except ImportError as o_err:
-            raise HTTPException(
-                status_code=503,
-                detail=_combo_missing_deps(str(imp_err), str(o_err)),
-            ) from o_err
+        logger.warning("[summarize] %s SDK missing: %s", req.provider, imp_err)
+        raise HTTPException(status_code=503, detail=_missing_deps_message(str(imp_err))) from imp_err
     except HTTPException:
         raise
     except Exception as api_err:
-        if _should_fallback_to_ollama(api_err):
-            logger.warning("[summarize] %s transient failure — falling back to Ollama: %s", req.provider, api_err)
-            try:
-                raw = _invoke_llm_raw(lambda: _ollama_generate(req, transcript_text, langs, detail, extra))
-                used = "ollama"
-                fallback_notice = _quota_fallback_notice(req.provider)
-            except ImportError as o_err:
-                raise HTTPException(
-                    status_code=503,
-                    detail=_friendly_cloud_error(req.provider, api_err)
-                    + " "
-                    + f"Ollama could not start: {str(o_err)[:200]}",
-                ) from o_err
-            except Exception as ollama_err:
-                raise HTTPException(
-                    status_code=502,
-                    detail=_both_failed_message(req.provider, api_err, ollama_err),
-                ) from ollama_err
-        else:
-            raise HTTPException(
-                status_code=502,
-                detail=_friendly_cloud_error(req.provider, api_err),
-            ) from api_err
+        raise HTTPException(
+            status_code=502,
+            detail=_friendly_cloud_error(req.provider, api_err),
+        ) from api_err
 
     parsed = _parse_response(raw, provider_used=used, fallback_notice=fallback_notice)
     if not _is_effectively_empty_response(parsed):
@@ -666,20 +539,6 @@ def summarize(req: SummarizeRequest) -> SummarizeResponse:
         return parsed
 
     logger.warning("[summarize] provider %s returned empty payload", used)
-    # One recovery attempt: run local Ollama with stronger constraints.
-    try:
-        raw_retry = _invoke_llm_raw(
-            lambda: _ollama_generate(req, transcript_text, langs, detail, _empty_retry_extra(extra))
-        )
-        parsed_retry = _parse_response(
-            raw_retry,
-            provider_used="ollama",
-            fallback_notice=_GENERIC_FALLBACK_NOTICE,
-        )
-        if not _is_effectively_empty_response(parsed_retry):
-            return parsed_retry
-    except Exception as ollama_retry_err:
-        logger.warning("[summarize] empty-payload recovery via Ollama failed: %s", ollama_retry_err)
 
     raise HTTPException(
         status_code=502,
