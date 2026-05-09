@@ -87,6 +87,7 @@ Rules:
 ## 6) Code Review Checklist (Required)
 
 Before marking work done:
+- [ ] Impact analysis completed for non-trivial changes (`docs/guides/01-DEVELOPER_GUIDE.md` §7.5): affected flows listed, regressions checked or documented.
 - [ ] Scope matches user request exactly.
 - [ ] TS + Rust checks pass.
 - [ ] No hook-order violations (React rules of hooks).
@@ -122,7 +123,7 @@ Interpretation rule:
 ## 9) Lumen-Specific Enforcement
 
 For this repo, the following are mandatory for all substantial changes:
-- Read relevant docs before implementation (`docs/03-ARCHITECTURE.md`, `docs/guides/01-DEVELOPER_GUIDE.md`).
+- Read relevant docs before implementation (`docs/03-ARCHITECTURE.md`, `docs/guides/01-DEVELOPER_GUIDE.md`), including §7.5 impact analysis before shipping cross-cutting edits.
 - Keep backend/frontend payload shapes synchronized.
 - Keep UX consistency across Pulse, Sessions, and Session Detail surfaces.
 - Validate in both happy-path and fallback-path (especially transcription vendors).

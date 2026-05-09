@@ -23,6 +23,12 @@ _PROVIDER_LABEL = {
     "ollama": "Ollama (local)",
 }
 
+# Shown in product UI — never enumerate vendors/models to end users here.
+_GENERIC_FALLBACK_NOTICE = (
+    "This recap finished using an alternate processor than your default configuration. "
+    "You may regenerate from the session Recap tab if you want another pass."
+)
+
 VALID_TEMPLATES = frozenset(
     {
         "meeting",
@@ -92,24 +98,13 @@ def _should_fallback_to_ollama(exc: BaseException) -> bool:
 
 
 def _quota_fallback_notice(requested: str) -> str:
-    name = _PROVIDER_LABEL.get(requested, requested.title())
-    return (
-        f"{name} hit a usage or rate limit (or is temporarily unavailable). "
-        "This summary was generated with **Ollama** on your machine instead. "
-        "You can switch the default provider in Settings, or wait and retry the cloud model later."
-    )
+    _ = requested
+    return _GENERIC_FALLBACK_NOTICE
 
 
 def _import_fallback_notice(requested: str, err: BaseException) -> str:
-    name = _PROVIDER_LABEL.get(requested, requested.title())
-    hint = str(err).strip()
-    if len(hint) > 220:
-        hint = hint[:217] + "…"
-    return (
-        f"{name} could not be started ({hint}). "
-        "This summary was generated with **Ollama** instead. "
-        "Install missing packages in apps/sidecar if you want the cloud provider."
-    )
+    _ = (requested, err)
+    return _GENERIC_FALLBACK_NOTICE
 
 
 def _friendly_cloud_error(provider: str, exc: BaseException) -> str:
@@ -679,11 +674,7 @@ def summarize(req: SummarizeRequest) -> SummarizeResponse:
         parsed_retry = _parse_response(
             raw_retry,
             provider_used="ollama",
-            fallback_notice=(
-                fallback_notice
-                or f"{_PROVIDER_LABEL.get(used, used.title())} returned an empty recap payload. "
-                "Recovered with local Ollama."
-            ),
+            fallback_notice=_GENERIC_FALLBACK_NOTICE,
         )
         if not _is_effectively_empty_response(parsed_retry):
             return parsed_retry

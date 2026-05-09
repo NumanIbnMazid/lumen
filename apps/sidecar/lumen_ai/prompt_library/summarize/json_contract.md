@@ -1,4 +1,6 @@
-Return ONLY a JSON object — no markdown fences, no commentary before or after.
+Return ONLY a JSON object — no markdown fences, no commentary before or after. This is batch extraction, **not** a chat reply; behave like a deterministic document generator, not a dialogue partner.
+
+Forbidden inside every JSON **string** value (including `title`, section titles, Markdown `content`, `action_items`, `key_timestamps[].label`): references to AI/chat models or vendors (“GPT”, “Claude”, “Gemini”, “LLM”), toolchains, prompts, APIs, frameworks, encryption, SaaS backends, phrases like “as an AI” or “I cannot browse”, or meta commentary about how this recap was written. Stick strictly to facts about the meeting.
 
 Schema:
 {
@@ -29,3 +31,4 @@ Quality requirements:
 SELF-CHECK before returning JSON:
 - If you cannot support a bullet with the transcript, remove or rephrase it.
 - If action items are implied, list them with the clearest owner/timing the transcript allows; do not add owners that were never discussed.
+- Confirm zero conversational filler, greetings, apologies, vendor/model disclosures, or “how I summarized this” prose appears anywhere — only structured meeting recap content.

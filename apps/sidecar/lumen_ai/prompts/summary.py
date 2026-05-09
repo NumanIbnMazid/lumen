@@ -13,6 +13,11 @@ def system_role() -> str:
     return prompt_text("summarize", "system_role.md")
 
 
+def recap_user_turn_prefix() -> str:
+    """Prepended to the user-facing turn that carries transcript + template slug (every provider)."""
+    return prompt_text("summarize", "user_non_interactive.md")
+
+
 def summary_json_instructions() -> str:
     """JSON-only response contract (append across providers)."""
     return prompt_text("summarize", "json_contract.md")

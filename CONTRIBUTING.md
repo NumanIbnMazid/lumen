@@ -18,11 +18,12 @@ pnpm verify
 
 1. Open or find an issue.
 2. Create a branch: `feat/<slug>` / `fix/<slug>` / `chore/<slug>`.
-3. Write a brief in `briefs/NNNN-<slug>.md` before writing code.
-4. Follow TDD: failing test first, then implementation.
-5. Commit with [Conventional Commits](https://www.conventionalcommits.org/).
-6. Add a changeset: `pnpm changeset`.
-7. Open a PR using the template.
+3. For anything beyond a trivial one-file fix: skim **impact analysis** in [`docs/guides/01-DEVELOPER_GUIDE.md`](docs/guides/01-DEVELOPER_GUIDE.md) §7.5 — list affected user flows and contracts so existing behavior is not dropped accidentally.
+4. Write a brief in `briefs/NNNN-<slug>.md` before writing code (substantial features).
+5. Follow TDD: failing test first, then implementation.
+6. Commit with [Conventional Commits](https://www.conventionalcommits.org/).
+7. Add a changeset: `pnpm changeset`.
+8. Open a PR using the template.
 
 ## Code style
 

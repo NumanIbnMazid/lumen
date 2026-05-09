@@ -10,6 +10,7 @@ from lumen_ai.prompts.summary import (
     detail_instructions,
     language_display,
     language_instruction,
+    recap_user_turn_prefix,
     summary_completion_max_tokens,
     summary_json_instructions,
     system_role,
@@ -58,7 +59,9 @@ def generate_summary(
             ),
         ]
     )
+    nip = recap_user_turn_prefix().strip()
     user = (
+        f"{nip}\n\n"
         "STRICT REQUIREMENTS:\n"
         "- Preserve template-provided section structure/order.\n"
         "- Apply requested detail level inside each section.\n"
@@ -94,11 +97,11 @@ def generate_summary(
     except json.JSONDecodeError as first_err:
         logger.warning("[openrouter] invalid json, attempting one-shot repair: %s", first_err)
         repair_system = (
-            "You repair malformed JSON. Return ONLY a valid JSON object. "
-            "Do not add explanations or markdown."
+            "Malformed JSON repair mode. Emit exactly one syntactically valid JSON object. "
+            "No conversational text, markdown fences, model talk, or preamble."
         )
         repair_user = (
-            "Fix this into valid JSON object syntax only, preserving keys/content as much as possible:\n\n"
+            "Normalize the following into strict JSON object syntax only — preserve keys and string values where possible:\n\n"
             f"{raw}"
         )
         repair_resp = client.chat.completions.create(

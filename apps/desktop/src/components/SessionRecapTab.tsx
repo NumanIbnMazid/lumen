@@ -1,6 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { marked } from 'marked';
 import {
   Component,
   type ErrorInfo,
@@ -34,8 +33,6 @@ import {
   type SummaryPayload,
 } from './SummaryMarkdownEditor.js';
 import { SummaryTemplateManagerModal } from './SummaryTemplateManagerModal.js';
-
-marked.use({ gfm: true, breaks: true });
 
 const LANG_OPTIONS: { code: string; label: string; flag: string }[] = [
   { code: 'en', label: 'English', flag: '🇬🇧' },
@@ -89,25 +86,6 @@ function normalizeSummaryPayload(row: SummaryPayload | null): SummaryPayload | n
       : [],
     keyTimestamps,
   };
-}
-
-function escapeHtmlBasic(s: string): string {
-  return s
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
-
-/** Safe HTML for the yellow fallback banner — `marked` can throw on pathological input. */
-function recapFallbackNoticeHtml(src: unknown): string {
-  if (typeof src !== 'string' || !src.trim()) return '';
-  try {
-    const out = marked.parse(src, { async: false, silent: true });
-    return typeof out === 'string' ? out : `<p>${escapeHtmlBasic(src)}</p>`;
-  } catch {
-    return `<p>${escapeHtmlBasic(src)}</p>`;
-  }
 }
 
 type Phase = 'idle' | 'diarizing' | 'summarizing' | 'error';
@@ -616,7 +594,7 @@ function SessionRecapTabInner({
         <label
           className="flex items-center gap-1.5 text-xs"
           style={{ color: 'var(--lumen-text-secondary)' }}
-          title={`Recap prose language. Click ${actionLabel} to apply with Speechmatics.`}
+          title={`Recap language applies when you tap ${actionLabel}.`}
         >
           <span>Recap language</span>
           <select
@@ -746,17 +724,15 @@ function SessionRecapTabInner({
                   className="text-sm font-semibold leading-snug"
                   style={{ color: 'var(--lumen-text-primary)' }}
                 >
-                  {phase === 'diarizing'
-                    ? 'Uploading audio for transcription'
-                    : 'Generating recap with Speechmatics'}
+                  {phase === 'diarizing' ? 'Processing recording' : 'Writing recap'}
                 </p>
                 <p
                   className="mt-0.5 text-xs leading-relaxed"
                   style={{ color: 'var(--lumen-text-muted)' }}
                 >
                   {phase === 'diarizing'
-                    ? 'Speechmatics batch is transcribing your recording and separating speakers — usually well under a minute for typical meetings.'
-                    : 'Speechmatics Speech Intelligence is writing your recap from the batch transcript. Often 30 seconds to a few minutes.'}
+                    ? 'Transcribing audio and separating speakers. Most meetings finish within a few minutes.'
+                    : 'Structured recap is being generated from the transcript. Timing depends on length.'}
                 </p>
               </div>
               <ul
@@ -767,11 +743,11 @@ function SessionRecapTabInner({
                   <>
                     <li className="flex gap-2">
                       <span className="font-mono text-indigo-300/90 tabular-nums">1</span>
-                      <span>Encrypted recording uploaded securely to Speechmatics</span>
+                      <span>Secure upload and batch audio processing</span>
                     </li>
                     <li className="flex gap-2">
                       <span className="font-mono text-indigo-300/90 tabular-nums">2</span>
-                      <span>Batch ASR + speaker diarization running in the cloud</span>
+                      <span>Transcription and speaker separation</span>
                     </li>
                   </>
                 ) : (
@@ -782,11 +758,11 @@ function SessionRecapTabInner({
                     </li>
                     <li className="flex gap-2">
                       <span className="font-mono text-indigo-300/90 tabular-nums">2</span>
-                      <span>Speech Intelligence summary pass on the transcript</span>
+                      <span>Summarizing the transcript into structured sections</span>
                     </li>
                     <li className="flex gap-2">
                       <span className="font-mono text-indigo-300/90 tabular-nums">3</span>
-                      <span>Your recap will replace this banner when finished</span>
+                      <span>This panel updates automatically when the recap is ready</span>
                     </li>
                   </>
                 )}
@@ -802,25 +778,22 @@ function SessionRecapTabInner({
             No recap yet
           </p>
           <p className="text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
-            Recaps run automatically after you stop recording (Speechmatics batch), or tap
-            Regenerate.
+            Recaps run automatically after you stop recording, or tap Regenerate.
           </p>
         </div>
       ) : summary ? (
         <div className="space-y-6">
           {summary.fallbackNotice ? (
             <div
-              className="rounded-2xl border px-4 py-3 text-sm leading-relaxed [&_a]:text-indigo-300 [&_strong]:font-semibold [&_ul]:my-2 [&_li]:my-0.5"
+              className="rounded-2xl border px-4 py-3 text-sm leading-relaxed"
               style={{
                 borderColor: 'rgb(251 191 36 / 0.35)',
                 background: 'rgb(251 191 36 / 0.08)',
                 color: 'rgb(254 240 200)',
               }}
-              // biome-ignore lint/security/noDangerouslySetInnerHtml: trust local LLM/sidecar copy only
-              dangerouslySetInnerHTML={{
-                __html: recapFallbackNoticeHtml(summary.fallbackNotice),
-              }}
-            />
+            >
+              <p>{summary.fallbackNotice}</p>
+            </div>
           ) : null}
           <div className="min-w-0">
             {!editorReady && recapMarkdownDoc ? (
