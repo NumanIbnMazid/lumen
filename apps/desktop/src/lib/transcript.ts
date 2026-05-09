@@ -33,7 +33,7 @@ export function groupIntoSentences(segments: TranscriptSegment[]): Sentence[] {
   for (const seg of segments) {
     const text = seg.text.trim();
     if (!text) continue;
-    const speakerId = seg.speaker_id ?? null;
+    const speakerId = seg.speaker_id ?? seg.speakerId ?? null;
     const startMs = Number(seg.start_ms ?? seg.startMs ?? 0);
     const endMs = Number(seg.end_ms ?? seg.endMs ?? startMs);
     const startMsSafe = Number.isFinite(startMs) ? startMs : 0;

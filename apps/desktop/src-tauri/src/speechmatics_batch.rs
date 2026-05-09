@@ -240,9 +240,20 @@ struct Word {
     speaker: Option<String>,
 }
 
+fn pick_f64(v: &Value, keys: &[&str]) -> Option<f64> {
+    for k in keys {
+        if let Some(n) = v.get(*k).and_then(|x| x.as_f64()) {
+            return Some(n);
+        }
+    }
+    None
+}
+
 fn collect_words_from_results(results: &[Value]) -> Vec<Word> {
     let mut out = Vec::new();
     for r in results {
+        let row_start = pick_f64(r, &["time", "start_time", "start"]).unwrap_or(0.0);
+        let row_end = pick_f64(r, &["end_time", "end"]).unwrap_or(row_start);
         let alts = r
             .get("alternatives")
             .and_then(|x| x.as_array())
@@ -252,34 +263,26 @@ fn collect_words_from_results(results: &[Value]) -> Vec<Word> {
             for w in words {
                 let name = w.get("name").or_else(|| w.get("word")).and_then(|x| x.as_str());
                 let Some(text) = name else { continue };
-                let start = w
-                    .get("time")
-                    .or_else(|| w.get("start_time"))
-                    .and_then(|x| x.as_f64())
-                    .unwrap_or(0.0);
-                let dur = w.get("duration").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                let start = pick_f64(w, &["time", "start_time", "start"]).unwrap_or(row_start);
+                let end = pick_f64(w, &["end_time", "end"])
+                    .or_else(|| w.get("duration").and_then(|x| x.as_f64()).map(|d| start + d))
+                    .unwrap_or(row_end.max(start));
                 let sp = w
                     .get("speaker")
                     .and_then(|x| x.as_str())
                     .map(std::string::ToString::to_string);
                 out.push(Word {
                     t: start,
-                    end: start + dur,
+                    end,
                     text: text.trim().to_string(),
                     speaker: sp,
                 });
             }
         } else if let Some(content) = alt0.get("content").and_then(|x| x.as_str()) {
-            let start = alt0
-                .get("start_time")
-                .or_else(|| alt0.get("start"))
-                .and_then(|x| x.as_f64())
-                .unwrap_or(0.0);
-            let end = alt0
-                .get("end_time")
-                .or_else(|| alt0.get("end"))
-                .and_then(|x| x.as_f64())
-                .unwrap_or(start);
+            let start = pick_f64(alt0, &["time", "start_time", "start"]).unwrap_or(row_start);
+            let end = pick_f64(alt0, &["end_time", "end"])
+                .or_else(|| alt0.get("duration").and_then(|x| x.as_f64()).map(|d| start + d))
+                .unwrap_or(row_end.max(start));
             out.push(Word {
                 t: start,
                 end,

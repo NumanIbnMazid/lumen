@@ -748,7 +748,6 @@ function PlaybackTab({ meetingId, isLive }: { meetingId: string | null; isLive: 
     tapeClock.durationMs > 0
       ? Math.min(tapeClock.positionMs, tapeClock.durationMs)
       : tapeClock.positionMs;
-  const progressPct = durationMsUi > 0 ? Math.min(100, (positionMsUi / durationMsUi) * 100) : 0;
   const chapterMarkers = useMemo(() => {
     if (tapeClock.durationMs <= 0 || sentences.length === 0) return [];
     const uniq = new Set<number>();
@@ -840,12 +839,6 @@ function PlaybackTab({ meetingId, isLive }: { meetingId: string | null; isLive: 
               className="rounded-xl border p-3"
               style={{ borderColor: 'var(--lumen-glass-border)' }}
             >
-              <div className="mb-2 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
-                <div
-                  className="h-full rounded-full bg-gradient-to-r from-indigo-400 to-fuchsia-400 transition-all"
-                  style={{ width: `${progressPct}%` }}
-                />
-              </div>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
@@ -937,7 +930,7 @@ function PlaybackTab({ meetingId, isLive }: { meetingId: string | null; isLive: 
                 max={durationMsUi}
                 value={Math.min(Math.max(positionMsUi, 0), durationMsUi)}
                 onChange={(e) => handleSlider(Number(e.target.value))}
-                className="w-full"
+                className="w-full cursor-pointer"
               />
               {chapterMarkers.length > 1 && (
                 <div className="mt-1">
