@@ -10,7 +10,7 @@ use crate::db::SummarySectionDraft;
 use crate::ipc::{
     recap_prompt::{
         builtin_template_notes, detail_block, json_schema_instructions, language_instruction,
-        system_role_block,
+        recap_user_turn_prefix_block, system_role_block,
     },
     settings::{Settings, SummaryCustomTemplate},
     sidecar_summarize::{
@@ -294,8 +294,9 @@ fn finish_chat(
         model
     };
 
+    let nip = recap_user_turn_prefix_block().trim();
     let user = format!(
-        "Produce the JSON recap now.\n\nTranscript:\n{}",
+        "{nip}\n\nProduce the JSON recap now.\n\nTranscript:\n{}",
         transcript_eff
     );
 

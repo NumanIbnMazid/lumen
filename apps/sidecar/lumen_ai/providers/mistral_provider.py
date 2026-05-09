@@ -10,6 +10,7 @@ from lumen_ai.prompts.summary import (
     detail_instructions,
     language_display,
     language_instruction,
+    recap_user_turn_prefix,
     summary_completion_max_tokens,
     summary_json_instructions,
     system_role,
@@ -46,7 +47,9 @@ def generate_summary(
         sys_parts.append(f"Additional user instructions:\n{extra_instructions.strip()}")
     system = "\n\n".join(sys_parts)
 
+    nip = recap_user_turn_prefix().strip()
     user = (
+        f"{nip}\n\n"
         f"Template id: {template}\n\n"
         f"Transcript (timestamped):\n{transcript_text}\n\n"
         "Produce valid JSON matching the schema now."

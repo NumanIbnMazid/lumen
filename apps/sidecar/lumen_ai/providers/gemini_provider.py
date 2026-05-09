@@ -10,6 +10,7 @@ from lumen_ai.prompts.summary import (
     detail_instructions,
     language_display,
     language_instruction,
+    recap_user_turn_prefix,
     summary_completion_max_tokens,
     summary_json_instructions,
     system_role,
@@ -48,8 +49,10 @@ def generate_summary(
             ),
         ]
     )
+    nip = recap_user_turn_prefix().strip()
     prompt = preamble + (
         "\n\n---\n"
+        f"{nip}\n\n"
         f"Template id: {template}\n\n"
         f"Transcript:\n{transcript_text}\n\n"
         "Produce ONLY JSON per the schema. No prose before or after."

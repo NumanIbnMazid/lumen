@@ -17,6 +17,14 @@ pub fn json_schema_instructions() -> &'static str {
     ))
 }
 
+#[must_use]
+pub fn recap_user_turn_prefix_block() -> &'static str {
+    include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../apps/sidecar/lumen_ai/prompt_library/summarize/user_non_interactive.md"
+    ))
+}
+
 const DETAIL_CONCISE: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../apps/sidecar/lumen_ai/prompt_library/summarize/detail_concise.md"
