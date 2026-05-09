@@ -411,6 +411,18 @@ pub struct VoiceLibrarySpeakerRow {
 // Handle
 // ---------------------------------------------------------------------------
 
+/// Short default session label: `Session-` + first 8 hex chars of the UUID (hyphens stripped).
+fn session_placeholder_title(meeting_id: &str) -> String {
+    let short: String = meeting_id.chars().filter(|c| *c != '-').take(8).collect();
+    if short.is_empty() {
+        return format!(
+            "Session-{}",
+            meeting_id.chars().take(8).collect::<String>()
+        );
+    }
+    format!("Session-{short}")
+}
+
 pub struct DbHandle {
     conn: Mutex<Connection>,
 }
@@ -463,7 +475,7 @@ impl DbHandle {
 
     pub fn insert_meeting(&self, meeting_id: &str) -> Result<(), DbError> {
         let now = now_ms();
-        let title = format!("Session-{}", meeting_id);
+        let title = session_placeholder_title(meeting_id);
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT OR IGNORE INTO meeting (id, title, status, created_at, started_at)
@@ -533,13 +545,14 @@ impl DbHandle {
             None => unix_ms_to_date_label(created_at),
         };
 
-        let placeholder = format!("Session-{}", meeting_id);
+        let ph = session_placeholder_title(meeting_id);
+        let ph_legacy = format!("Session-{}", meeting_id);
         conn.execute(
             "UPDATE meeting
              SET title = ?1
              WHERE id = ?2 AND COALESCE(title_regen_after_stop, 0) = 0
-               AND (title IS NULL OR title = ?3)",
-            params![title, meeting_id, placeholder],
+               AND (title IS NULL OR title = ?3 OR title = ?4)",
+            params![title, meeting_id, ph, ph_legacy],
         )?;
         refresh_meeting_search_row(&conn, meeting_id)?;
         Ok(())
