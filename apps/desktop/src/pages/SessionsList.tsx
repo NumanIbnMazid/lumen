@@ -12,6 +12,7 @@ import {
   useSessions,
 } from '../hooks/useSessions.js';
 import 'react-datepicker/dist/react-datepicker.css';
+import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
 
 function buildPageItems(currentPage: number, totalPages: number): Array<number | 'ellipsis'> {
   // Keep a stable 7-token model for large page sets:
@@ -446,7 +447,7 @@ export function SessionsList() {
           title={
             bulkDeleteIds
               ? `Delete ${bulkDeleteIds.length} recordings?`
-              : `Delete ${deleteTarget?.title ?? `Session ${deleteTarget?.id.slice(0, 6)}`}?`
+              : `Delete ${deleteTarget?.title ?? fallbackMeetingTitle(deleteTarget?.id ?? '')}?`
           }
           body={
             bulkDeleteIds
@@ -507,7 +508,7 @@ function SessionCard({
   const [renaming, setRenaming] = useState(false);
   const [renameValue, setRenameValue] = useState('');
 
-  const displayTitle = session.title ?? `Session ${session.id.slice(0, 6)}`;
+  const displayTitle = session.title ?? fallbackMeetingTitle(session.id);
 
   const startRename = useCallback(
     (e: React.MouseEvent) => {

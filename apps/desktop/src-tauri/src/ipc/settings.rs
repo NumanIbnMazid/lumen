@@ -38,6 +38,9 @@ pub struct SummaryCustomTemplateSection {
     pub title: String,
     #[serde(default)]
     pub details: String,
+    /// Optional bucket shown in template UI and echoed into LLM instructions (e.g. "Overview").
+    #[serde(default)]
+    pub group: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -111,6 +114,7 @@ pub fn sanitize_summary_custom_templates(templates: Vec<SummaryCustomTemplate>) 
         for (i, mut sec) in t.sections.into_iter().enumerate() {
             sec.title = sec.title.trim().to_string();
             sec.details = sec.details.trim().to_string();
+            sec.group = sec.group.trim().to_string();
             let sid = sec.id.trim().to_string();
             sec.id = if sid.is_empty() {
                 format!("{}-s{}", id, i + 1)
@@ -147,6 +151,7 @@ pub struct Settings {
     /// Monotonic optimistic-concurrency revision for config writes.
     #[serde(default)]
     pub config_revision: i64,
+    /// `claude` | `openai` | `groq` | `openrouter` | `gemini` | `mistral` | `ollama` | `deepgram` (audio summarization).
     #[serde(default = "default_llm_provider")]
     pub llm_provider: String,
     pub anthropic_api_key: Option<String>,
@@ -199,13 +204,36 @@ pub struct Settings {
     /// downloaded one Whisper model). Gates access to recording.
     #[serde(default)]
     pub first_run_complete: bool,
-    /// Active transcription backend: "whisper" (default) | "voxtral".
+    /// Active transcription backend: "whisper" (default) | "voxtral" | "speechmatics" | "deepgram".
+    /// `speechmatics` | `assemblyai` — live captions require Speechmatics; AssemblyAI applies to post-session batch transcription.
     #[serde(default = "default_transcription_backend")]
     pub transcription_backend: String,
+    /// AssemblyAI API key — batch transcription when `transcription_backend` is `assemblyai`, and recap when using LLM Gateway.
+    #[serde(default)]
+    pub assembly_ai_api_key: Option<String>,
+    /// Pre-recorded transcript routing: model ids in priority order (AssemblyAI `speech_models`). See docs for current slugs.
+    #[serde(default = "default_assembly_ai_speech_models")]
+    pub assembly_ai_speech_models: Vec<String>,
+    /// Recap backend: `sidecar_llm` (desktop sidecar `/summarize`) | `assemblyai_llm_gateway` (AssemblyAI unified LLM API).
+    #[serde(default = "default_recap_summarizer")]
+    pub recap_summarizer: String,
+    /// Fast model preset for recap via AssemblyAI LLM Gateway (see AssemblyAI docs for model slug).
+    #[serde(default = "default_assembly_ai_llm_gateway_model")]
+    pub assembly_ai_llm_gateway_model: String,
+    /// `us` or `eu` — LLM Gateway host region per AssemblyAI docs.
+    #[serde(default = "default_assembly_ai_llm_gateway_region")]
+    pub assembly_ai_llm_gateway_region: String,
     /// Mistral AI API key — transcription when backend is `"voxtral"`, summaries when `llm_provider` is `"mistral"`.
     pub mistral_api_key: Option<String>,
     /// Speechmatics API key — required when `transcription_backend` is "speechmatics".
     pub speechmatics_api_key: Option<String>,
+    /// Regional Speechmatics hostname slug (e.g. `eu2`, `eu1`, `us1`). Batch (`*.asr.*`) and realtime
+    /// (`*.rt.*`) services must match the region where the API key was issued — otherwise HTTP 401.
+    #[serde(default = "default_speechmatics_region")]
+    pub speechmatics_region: String,
+    /// Deepgram API key — required when `transcription_backend` is `"deepgram"` or `llm_provider` is `"deepgram"`.
+    #[serde(default)]
+    pub deepgram_api_key: Option<String>,
     /// Microphone input device name. None = system default.
     pub mic_device: Option<String>,
     /// Capture system audio (meeting participants, video audio, etc.) using the
@@ -247,7 +275,40 @@ fn default_transcription_language() -> String {
     "auto".to_string()
 }
 fn default_transcription_backend() -> String {
-    "whisper".to_string()
+    "speechmatics".to_string()
+}
+
+fn default_recap_summarizer() -> String {
+    "assemblyai_llm_gateway".to_string()
+}
+
+fn default_assembly_ai_speech_models() -> Vec<String> {
+    vec!["universal-2".to_string()]
+}
+
+fn sanitize_assembly_ai_speech_models(v: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = v
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    out.truncate(12);
+    if out.is_empty() {
+        default_assembly_ai_speech_models()
+    } else {
+        out
+    }
+}
+
+fn default_assembly_ai_llm_gateway_model() -> String {
+    "gemini-2.5-flash-lite".to_string()
+}
+
+fn default_assembly_ai_llm_gateway_region() -> String {
+    "us".to_string()
+}
+fn default_speechmatics_region() -> String {
+    "eu2".to_string()
 }
 fn default_whisper_model() -> String {
     "small".to_string()
@@ -283,8 +344,15 @@ impl Default for Settings {
             whisper_model: default_whisper_model(),
             first_run_complete: false,
             transcription_backend: default_transcription_backend(),
+            assembly_ai_api_key: None,
+            assembly_ai_speech_models: default_assembly_ai_speech_models(),
+            recap_summarizer: default_recap_summarizer(),
+            assembly_ai_llm_gateway_model: default_assembly_ai_llm_gateway_model(),
+            assembly_ai_llm_gateway_region: default_assembly_ai_llm_gateway_region(),
             mistral_api_key: None,
             speechmatics_api_key: None,
+            speechmatics_region: default_speechmatics_region(),
+            deepgram_api_key: None,
             mic_device: None,
             capture_system_audio: false,
             theme: default_theme(),
@@ -296,6 +364,26 @@ impl Default for Settings {
 fn settings_path() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
     PathBuf::from(home).join(".lumen").join("config.json")
+}
+
+/// `SPEECHMATICS_BATCH_BASE_URL` wins when set. Otherwise
+/// `https://{region}.asr.api.speechmatics.com/v2` from saved Settings.
+/// Speechmatics API keys are region-scoped; wrong host → HTTP 401 from nginx.
+pub fn speechmatics_batch_rest_base_url() -> String {
+    if let Ok(env) = std::env::var("SPEECHMATICS_BATCH_BASE_URL") {
+        let t = env.trim().trim_end_matches('/');
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    let s = get_settings();
+    let r = s.speechmatics_region.trim().to_ascii_lowercase();
+    let r = if r.is_empty() {
+        default_speechmatics_region()
+    } else {
+        r
+    };
+    format!("https://{}.asr.api.speechmatics.com/v2", r)
 }
 
 #[tauri::command]
@@ -312,6 +400,25 @@ pub fn get_settings() -> Settings {
     };
 
     let mut migrated = false;
+    let tb = s.transcription_backend.trim();
+    let tb_lower = tb.to_ascii_lowercase();
+    if matches!(
+        tb_lower.as_str(),
+        "revai" | "whisper" | "voxtral" | "deepgram"
+    ) {
+        s.transcription_backend = default_transcription_backend();
+        migrated = true;
+    } else if !tb_lower.is_empty() && tb_lower != "speechmatics" && tb_lower != "assemblyai" {
+        s.transcription_backend = default_transcription_backend();
+        migrated = true;
+    }
+    let rs = s.recap_summarizer.trim().to_ascii_lowercase();
+    if rs.is_empty()
+        || (rs != "sidecar_llm" && rs != "assemblyai_llm_gateway")
+    {
+        s.recap_summarizer = default_recap_summarizer();
+        migrated = true;
+    }
     let store_ver = s.summary_template_store_version.unwrap_or(0);
     if store_ver < SUMMARY_TEMPLATE_STORE_VERSION {
         s.summary_custom_templates
@@ -326,8 +433,15 @@ pub fn get_settings() -> Settings {
 
     let orig = s.summary_custom_templates.clone();
     let sanitized = sanitize_summary_custom_templates(std::mem::take(&mut s.summary_custom_templates));
-    let healed = migrated || sanitized != orig;
+    let templates_changed = sanitized != orig;
     s.summary_custom_templates = sanitized;
+    let asm_before = s.assembly_ai_speech_models.clone();
+    s.assembly_ai_speech_models =
+        sanitize_assembly_ai_speech_models(std::mem::take(&mut s.assembly_ai_speech_models));
+    let asm_changed = asm_before != s.assembly_ai_speech_models;
+    let template_before = s.summary_template.clone();
+    s.summary_template = crate::db::sanitize_recap_template_id(&s.summary_template);
+    let healed = migrated || templates_changed || s.summary_template != template_before || asm_changed;
     if healed {
         s.config_revision = s.config_revision.saturating_add(1);
         if let Ok(json) = serde_json::to_string_pretty(&s) {
@@ -363,6 +477,33 @@ pub fn save_settings(app_handle: tauri::AppHandle, mut settings: Settings) -> Re
     }
     settings.summary_custom_templates =
         sanitize_summary_custom_templates(settings.summary_custom_templates);
+    settings.summary_template = crate::db::sanitize_recap_template_id(&settings.summary_template);
+    let tb = settings.transcription_backend.trim().to_ascii_lowercase();
+    if tb.is_empty() || (tb != "speechmatics" && tb != "assemblyai") {
+        settings.transcription_backend = default_transcription_backend();
+    } else {
+        settings.transcription_backend = tb;
+    }
+    let rs = settings.recap_summarizer.trim().to_ascii_lowercase();
+    if rs.is_empty() || (rs != "sidecar_llm" && rs != "assemblyai_llm_gateway") {
+        settings.recap_summarizer = default_recap_summarizer();
+    } else {
+        settings.recap_summarizer = rs;
+    }
+    let rg = settings
+        .assembly_ai_llm_gateway_region
+        .trim()
+        .to_ascii_lowercase();
+    settings.assembly_ai_llm_gateway_region = if rg == "eu" {
+        "eu".into()
+    } else {
+        "us".into()
+    };
+    if settings.assembly_ai_llm_gateway_model.trim().is_empty() {
+        settings.assembly_ai_llm_gateway_model = default_assembly_ai_llm_gateway_model();
+    }
+    settings.assembly_ai_speech_models =
+        sanitize_assembly_ai_speech_models(std::mem::take(&mut settings.assembly_ai_speech_models));
     settings.config_revision = current.config_revision + 1;
     let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
     std::fs::write(&path, json).map_err(|e| e.to_string())?;

@@ -1,0 +1,31 @@
+Return ONLY a JSON object — no markdown fences, no commentary before or after.
+
+Schema:
+{
+  "title": string — short recap document headline (plain text; the app shows it as the main # title; do not add a # prefix in the string),
+  "session_list_title": string | null — short, scannable name for the recording in the session list (≤64 characters if possible; same language as the summary). When set, the app may use it as the meeting title after the first recap. Use null only if you cannot infer a useful label,
+  "sections": [
+    {
+      "title": string — plain section label (no #-prefix; the app renders it as a section heading),
+      "content": string — MUST be one JSON string of GitHub-Flavored Markdown (never an array). Inside it use ### subheadings, bullet/numbered lists, **bold**, `inline code`, fenced code blocks when quoting technical detail,
+      "speakers": string[] — display names that materially contributed in this section (subset of transcript speakers),
+      "start_time_s": number | null — approximate start time in seconds from transcript timestamps,
+      "end_time_s": number | null — when the topic shifts or winds down; omit both when uncertain,
+      "transcript_evidence": string | null — 1–3 short verbatim quotes supporting the section (helps calibration and traceability)
+    }
+  ],
+  "action_items": string[],
+  "key_timestamps": [{ "label": string, "time_s": number }]
+}
+
+Quality requirements:
+- Use rich Markdown inside each section's `content` (lists and ### subheadings). Avoid one giant unstructured paragraph unless the meeting truly had almost no content.
+- When the system message includes **TEMPLATE SECTION CONTRACT** or **Additional structuring instructions** with a numbered list of exact `title` strings, those titles are mandatory: use them character-for-character in order. Do not rename sections, merge them, skip them, or invent alternate headings.
+- If no such contract is present, still preserve template intent from "Meeting template emphasis" and keep section titles concise and human-readable.
+- Do not repeat the section `title` as a top-level heading inside `content` (the UI already shows the title).
+- `transcript_evidence` should be short quotes, not a full reprint of the transcript.
+- `key_timestamps` should reflect moments a reader would jump to (decisions, pivot points, demos, conflicts). If few timestamps exist, return a small set or an empty array rather than padding with guesses.
+
+SELF-CHECK before returning JSON:
+- If you cannot support a bullet with the transcript, remove or rephrase it.
+- If action items are implied, list them with the clearest owner/timing the transcript allows; do not add owners that were never discussed.

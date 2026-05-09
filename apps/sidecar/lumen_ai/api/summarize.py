@@ -287,6 +287,23 @@ def _maybe_compact_transcript_for_llm(
     return _join_line_parts(head + [omit] + tail), True
 
 
+def _markdown_field_from_llm(val: Any) -> str:
+    """Normalize section body fields — models sometimes return arrays of strings/blocks."""
+    if val is None:
+        return ""
+    if isinstance(val, str):
+        return val
+    if isinstance(val, list):
+        chunks = [_markdown_field_from_llm(x) for x in val]
+        return "\n\n".join(c for c in chunks if c.strip())
+    if isinstance(val, dict):
+        for key in ("content", "text", "body"):
+            if key in val:
+                return _markdown_field_from_llm(val[key])
+        return ""
+    return str(val)
+
+
 def _coerce_sections(raw_sections: Any) -> list[SectionOut]:
     if not isinstance(raw_sections, list):
         return []
@@ -295,7 +312,7 @@ def _coerce_sections(raw_sections: Any) -> list[SectionOut]:
         if not isinstance(s, dict):
             continue
         title = str(s.get("title", "Section")).strip() or "Section"
-        content = str(s.get("content", ""))
+        content = _markdown_field_from_llm(s.get("content"))
         sp = s.get("speakers")
         if isinstance(sp, list):
             speakers = [str(x) for x in sp if isinstance(x, (str, int, float))]
@@ -309,10 +326,11 @@ def _coerce_sections(raw_sections: Any) -> list[SectionOut]:
             speakers = [lone_s] if lone_s else []
         st = s.get("start_time_s") if s.get("start_time_s") is not None else s.get("startTimeS")
         en = s.get("end_time_s") if s.get("end_time_s") is not None else s.get("endTimeS")
-        ev = s.get("transcript_evidence")
-        if ev is None:
-            ev = s.get("transcriptEvidence")
-        ev = ev if isinstance(ev, str) else None
+        ev_raw = s.get("transcript_evidence")
+        if ev_raw is None:
+            ev_raw = s.get("transcriptEvidence")
+        ev_joined = _markdown_field_from_llm(ev_raw).strip()
+        ev = ev_joined if ev_joined else None
 
         def _fnum(v: object) -> float | None:
             if isinstance(v, (int, float)):
@@ -388,7 +406,6 @@ def _parse_response(
         alt_ai = raw.get("actionItems")
         actions = alt_ai if isinstance(alt_ai, list) else []
     action_items = [str(a).strip() for a in actions if str(a).strip()]
-    title = str(raw.get("title", "Meeting recap")).strip() or "Meeting recap"
 
     session_raw = raw.get("session_list_title")
     if session_raw is None:
@@ -401,6 +418,10 @@ def _parse_response(
         if st:
             session_list_title = st[:160]
 
+    title = str(raw.get("title", "Meeting recap")).strip() or "Meeting recap"
+    if session_list_title and title.lower() == "meeting recap":
+        title = session_list_title[:120]
+
     return SummarizeResponse(
         title=title,
         session_list_title=session_list_title,
@@ -410,6 +431,33 @@ def _parse_response(
         provider_used=provider_used,
         fallback_notice=fallback_notice,
     )
+
+
+def _is_effectively_empty_response(resp: SummarizeResponse) -> bool:
+    title = (resp.title or "").strip()
+    title_is_default = (not title) or (title.lower() == "meeting recap")
+    has_actions = any((a or "").strip() for a in resp.action_items)
+    has_timestamps = any((t.label or "").strip() for t in resp.key_timestamps)
+    has_meaningful_section = False
+    for sec in resp.sections:
+        st = (sec.title or "").strip().lower()
+        sc = (sec.content or "").strip().lower()
+        if not sc:
+            continue
+        if st == "summary" and sc == "(empty)":
+            continue
+        has_meaningful_section = True
+        break
+    return (not has_meaningful_section) and (not has_actions) and (not has_timestamps) and title_is_default
+
+
+def _empty_retry_extra(extra: str) -> str:
+    from lumen_ai.prompts.summary import retry_empty_extra_block
+
+    strict = retry_empty_extra_block()
+    if extra.strip():
+        return f"{extra.strip()}\n\n{strict}"
+    return strict
 
 
 def _cloud_generate(req: SummarizeRequest, transcript_text: str, langs: str, detail: str, extra: str) -> dict[str, object]:
@@ -552,8 +600,30 @@ def summarize(req: SummarizeRequest) -> SummarizeResponse:
         raw = _run_with_optional_llm_sdk(
             lambda: _ollama_generate(req, transcript_text, langs, detail, extra)
         )
-        logger.debug("[summarize] provider=ollama template=%s", req.template)
-        return _parse_response(raw, provider_used="ollama", fallback_notice=None)
+        parsed = _parse_response(raw, provider_used="ollama", fallback_notice=None)
+        if not _is_effectively_empty_response(parsed):
+            logger.debug("[summarize] provider=ollama template=%s", req.template)
+            return parsed
+        logger.warning("[summarize] ollama returned empty payload — retrying once with strict guidance")
+        raw_retry = _run_with_optional_llm_sdk(
+            lambda: _ollama_generate(
+                req,
+                transcript_text,
+                langs,
+                detail,
+                _empty_retry_extra(extra),
+            )
+        )
+        parsed_retry = _parse_response(raw_retry, provider_used="ollama", fallback_notice=None)
+        if _is_effectively_empty_response(parsed_retry):
+            raise HTTPException(
+                status_code=502,
+                detail=(
+                    "Ollama returned an empty summary payload twice. "
+                    "Try a stronger local model, or switch provider in Settings → Intelligence."
+                ),
+            )
+        return parsed_retry
 
     try:
         raw = _invoke_llm_raw(lambda: _cloud_generate(req, transcript_text, langs, detail, extra))
@@ -595,5 +665,35 @@ def summarize(req: SummarizeRequest) -> SummarizeResponse:
                 detail=_friendly_cloud_error(req.provider, api_err),
             ) from api_err
 
-    logger.debug("[summarize] provider_used=%s requested=%s template=%s", used, req.provider, req.template)
-    return _parse_response(raw, provider_used=used, fallback_notice=fallback_notice)
+    parsed = _parse_response(raw, provider_used=used, fallback_notice=fallback_notice)
+    if not _is_effectively_empty_response(parsed):
+        logger.debug("[summarize] provider_used=%s requested=%s template=%s", used, req.provider, req.template)
+        return parsed
+
+    logger.warning("[summarize] provider %s returned empty payload", used)
+    # One recovery attempt: run local Ollama with stronger constraints.
+    try:
+        raw_retry = _invoke_llm_raw(
+            lambda: _ollama_generate(req, transcript_text, langs, detail, _empty_retry_extra(extra))
+        )
+        parsed_retry = _parse_response(
+            raw_retry,
+            provider_used="ollama",
+            fallback_notice=(
+                fallback_notice
+                or f"{_PROVIDER_LABEL.get(used, used.title())} returned an empty recap payload. "
+                "Recovered with local Ollama."
+            ),
+        )
+        if not _is_effectively_empty_response(parsed_retry):
+            return parsed_retry
+    except Exception as ollama_retry_err:
+        logger.warning("[summarize] empty-payload recovery via Ollama failed: %s", ollama_retry_err)
+
+    raise HTTPException(
+        status_code=502,
+        detail=(
+            f"{_PROVIDER_LABEL.get(used, used.title())} returned an empty summary payload. "
+            "Try another provider/model or check API/billing."
+        ),
+    )

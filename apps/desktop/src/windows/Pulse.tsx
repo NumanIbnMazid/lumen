@@ -222,14 +222,17 @@ export function Pulse() {
   const isPaused = status === 'paused';
   const isStopping = status === 'stopping';
   const isIdle = status === 'idle';
+  const pulseBackend = transcriptionBackend;
   const transcriptionBackendLabel =
-    transcriptionBackend === 'voxtral'
+    pulseBackend === 'voxtral'
       ? 'Voxtral'
-      : transcriptionBackend === 'speechmatics'
+      : pulseBackend === 'speechmatics'
         ? 'Speechmatics'
-        : transcriptionBackend === 'whisper'
-          ? 'Whisper'
-          : '—';
+        : pulseBackend === 'deepgram'
+          ? 'Deepgram'
+          : pulseBackend === 'whisper'
+            ? 'Whisper'
+            : '—';
 
   const toggleMute = async () => {
     const next = !muted;

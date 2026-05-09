@@ -273,3 +273,31 @@ impl RecordingHandle {
         guard.as_ref().map(|a| a.meeting_id.clone())
     }
 }
+
+/// Resample mono i16 samples from `native_rate` Hz to 16 000 Hz (f32 output).
+///
+/// Linear interpolation — sufficient for voice at 16 kHz (used by Speechmatics streaming).
+pub fn resample_to_16k(samples: &[i16], native_rate: u32) -> Vec<f32> {
+    const TARGET: u32 = 16_000;
+    let as_f32 = |s: i16| s as f32 / 32_768.0;
+
+    if native_rate == TARGET {
+        return samples.iter().map(|&s| as_f32(s)).collect();
+    }
+
+    let out_len = (samples.len() as f64 * TARGET as f64 / native_rate as f64).ceil() as usize;
+    let mut out = Vec::with_capacity(out_len);
+    let step = native_rate as f64 / TARGET as f64;
+    let mut pos = 0.0_f64;
+    let n = samples.len();
+
+    while pos < (n - 1) as f64 {
+        let i = pos as usize;
+        let frac = (pos - i as f64) as f32;
+        let a = as_f32(samples[i]);
+        let b = as_f32(samples[i + 1]);
+        out.push(a + frac * (b - a));
+        pos += step;
+    }
+    out
+}

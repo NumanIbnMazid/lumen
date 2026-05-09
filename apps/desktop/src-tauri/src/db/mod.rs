@@ -203,7 +203,49 @@ const MIGRATIONS: &[&str] = &[
      DELETE FROM speaker
       WHERE id IN (SELECT dup_id FROM _speaker_dedupe_map);
      DROP TABLE IF EXISTS _speaker_dedupe_map;",
+    // v12 → v13: section-level span end for recap topic timeline (pair with anchor_time_s).
+    "ALTER TABLE summary_section ADD COLUMN end_time_s REAL;",
+    // v13 → v14: heal mistaken `summary.template` values (provider / backend slugs).
+    "UPDATE summary SET template = 'meeting' WHERE lower(template) IN (
+        'speechmatics', 'speechmatics-batch', 'speechmatics_batch', 'unknown', 'deepgram', 'whisper'
+     );",
 ];
+
+/// Recap template id stored on `summary.template` — must never be a provider/backend slug.
+pub fn sanitize_recap_template_id(raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() {
+        return "meeting".to_string();
+    }
+    match t.to_ascii_lowercase().as_str() {
+        "speechmatics" | "speechmatics-batch" | "speechmatics_batch" | "unknown" | "deepgram"
+        | "whisper" | "voxtral" => "meeting".to_string(),
+        _ => t.to_string(),
+    }
+}
+
+fn ensure_summary_section_end_time_s(conn: &Connection) -> Result<(), DbError> {
+    let exists = conn
+        .query_row(
+            "SELECT 1 FROM pragma_table_info('summary_section') WHERE name = 'end_time_s' LIMIT 1",
+            [],
+            |_| Ok(()),
+        )
+        .optional()?;
+    if exists.is_some() {
+        return Ok(());
+    }
+    conn.execute(
+        "ALTER TABLE summary_section ADD COLUMN end_time_s REAL;",
+        [],
+    )?;
+    let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let target = MIGRATIONS.len() as i64;
+    if v < target {
+        conn.execute_batch(&format!("PRAGMA user_version = {target};"))?;
+    }
+    Ok(())
+}
 
 const FTS_FULL_BACKFILL_KEY: &str = "meeting_search_full_backfill_v1";
 
@@ -269,6 +311,7 @@ pub struct VoiceEnrollment {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct VoiceProfileEmbedding {
     pub voice_profile_id: String,
     pub profile_name: String,
@@ -306,6 +349,8 @@ pub struct SummarySectionRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub anchor_time_s: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_time_s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub transcript_context: Option<String>,
 }
 
@@ -316,6 +361,7 @@ pub struct SummarySectionDraft {
     pub content: String,
     pub speakers: Vec<String>,
     pub anchor_time_s: Option<f64>,
+    pub end_time_s: Option<f64>,
     pub transcript_context: Option<String>,
 }
 
@@ -387,6 +433,9 @@ impl DbHandle {
             }
         }
 
+        // Heal DBs where `user_version` does not match actual columns (restore, crashed migration).
+        ensure_summary_section_end_time_s(&conn)?;
+
         // Switching to per-meeting FTS refresh: one full rebuild so older DBs stay consistent.
         let flagged: Option<i64> = conn
             .query_row(
@@ -414,11 +463,14 @@ impl DbHandle {
 
     pub fn insert_meeting(&self, meeting_id: &str) -> Result<(), DbError> {
         let now = now_ms();
-        self.conn.lock().unwrap().execute(
+        let title = format!("Session-{}", meeting_id);
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
             "INSERT OR IGNORE INTO meeting (id, title, status, created_at, started_at)
-             VALUES (?1, NULL, 'recording', ?2, ?2)",
-            params![meeting_id, now],
+             VALUES (?1, ?2, 'recording', ?3, ?3)",
+            params![meeting_id, title, now],
         )?;
+        refresh_meeting_search_row(&conn, meeting_id)?;
         Ok(())
     }
 
@@ -481,11 +533,13 @@ impl DbHandle {
             None => unix_ms_to_date_label(created_at),
         };
 
+        let placeholder = format!("Session-{}", meeting_id);
         conn.execute(
             "UPDATE meeting
              SET title = ?1
-             WHERE id = ?2 AND title IS NULL AND title_regen_after_stop = 0",
-            params![title, meeting_id],
+             WHERE id = ?2 AND COALESCE(title_regen_after_stop, 0) = 0
+               AND (title IS NULL OR title = ?3)",
+            params![title, meeting_id, placeholder],
         )?;
         refresh_meeting_search_row(&conn, meeting_id)?;
         Ok(())
@@ -812,6 +866,24 @@ impl DbHandle {
         })
     }
 
+    /// Clears live-capture transcript rows and speakers so cloud batch (or reload) can repopulate
+    /// them. Nulls transcript segment backlinks on notes to satisfy FK constraints.
+    #[allow(dead_code)] // No batch replacement provider wired currently; kept for future use.
+    pub fn clear_meeting_live_transcript_and_speakers(&self, meeting_id: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE private_note SET transcript_segment_id = NULL WHERE meeting_id = ?1",
+            params![meeting_id],
+        )?;
+        conn.execute(
+            "DELETE FROM transcript_segment WHERE meeting_id = ?1",
+            params![meeting_id],
+        )?;
+        conn.execute("DELETE FROM speaker WHERE meeting_id = ?1", params![meeting_id])?;
+        refresh_meeting_search_row(&conn, meeting_id)?;
+        Ok(())
+    }
+
     pub fn get_transcript_segments(
         &self,
         meeting_id: &str,
@@ -1038,6 +1110,7 @@ impl DbHandle {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn upsert_speaker_embedding(&self, speaker_id: &str, embedding: &[f32]) -> Result<(), DbError> {
         if embedding.is_empty() {
             return Ok(());
@@ -1063,6 +1136,7 @@ impl DbHandle {
         Ok(Some(blob_to_f32(&blob)))
     }
 
+    #[allow(dead_code)]
     pub fn get_voice_profile_embeddings(&self) -> Result<Vec<VoiceProfileEmbedding>, DbError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -1337,6 +1411,7 @@ impl DbHandle {
     }
 
     /// True when the user manually renamed this meeting and auto-title should never overwrite it.
+    #[allow(dead_code)]
     pub fn meeting_title_is_manual_locked(&self, meeting_id: &str) -> Result<bool, DbError> {
         let conn = self.conn.lock().unwrap();
         let locked: i64 = conn.query_row(
@@ -1345,6 +1420,47 @@ impl DbHandle {
             |row| row.get(0),
         )?;
         Ok(locked != 0)
+    }
+
+    /// Sets `meeting.title` from the first recap when the session list title was never manually set.
+    /// Prefer `session_list_title` (short list label); otherwise use `recap_headline`.
+    pub fn apply_meeting_title_from_first_summary(
+        &self,
+        meeting_id: &str,
+        recap_headline: &str,
+        session_list_title: Option<&str>,
+    ) -> Result<(), DbError> {
+        let mut chosen = session_list_title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        if chosen.as_ref().map(|s| s.is_empty()).unwrap_or(true) {
+            let h = recap_headline.trim();
+            if !h.is_empty() {
+                chosen = Some(h.to_string());
+            }
+        }
+        let Some(title) = chosen else {
+            return Ok(());
+        };
+        let t = title.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("meeting recap") {
+            return Ok(());
+        }
+        let capped: String = t.chars().take(120).collect();
+        {
+            let conn = self.conn.lock().unwrap();
+            let rows = conn.execute(
+                "UPDATE meeting
+                 SET title = ?1
+                 WHERE id = ?2 AND COALESCE(title_regen_after_stop, 0) = 0",
+                params![capped, meeting_id],
+            )?;
+            if rows > 0 {
+                refresh_meeting_search_row(&conn, meeting_id)?;
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1361,6 +1477,7 @@ impl DbHandle {
         action_items: &[String],
         key_timestamps: &[(String, f64)],
     ) -> Result<SummaryRow, DbError> {
+        let template = sanitize_recap_template_id(template);
         let summary_id = Uuid::new_v4().to_string();
         let now = now_ms();
         {
@@ -1373,7 +1490,7 @@ impl DbHandle {
                     summary_id,
                     meeting_id,
                     title,
-                    template,
+                    template.as_str(),
                     output_language,
                     detail_level,
                     provider,
@@ -1385,8 +1502,8 @@ impl DbHandle {
                 let sec_id = Uuid::new_v4().to_string();
                 let speakers_json = serde_json::to_string(&draft.speakers).unwrap_or_else(|_| "[]".to_string());
                 tx.execute(
-                    "INSERT INTO summary_section (id, summary_id, position, title, content, speakers_json, anchor_time_s, transcript_context)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    "INSERT INTO summary_section (id, summary_id, position, title, content, speakers_json, anchor_time_s, end_time_s, transcript_context)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                     params![
                         sec_id,
                         summary_id,
@@ -1395,6 +1512,7 @@ impl DbHandle {
                         draft.content,
                         speakers_json,
                         draft.anchor_time_s,
+                        draft.end_time_s,
                         draft.transcript_context,
                     ],
                 )?;
@@ -1421,7 +1539,7 @@ impl DbHandle {
         let sections_out = {
             let conn = self.conn.lock().unwrap();
             let mut stmt = conn.prepare(
-                "SELECT id, title, content, speakers_json, anchor_time_s, transcript_context
+                "SELECT id, title, content, speakers_json, anchor_time_s, end_time_s, transcript_context
                  FROM summary_section WHERE summary_id = ?1 ORDER BY position",
             )?;
             stmt
@@ -1433,7 +1551,7 @@ impl DbHandle {
             id: summary_id,
             meeting_id: meeting_id.to_string(),
             title: title.to_string(),
-            template: template.to_string(),
+            template,
             output_language: output_language.map(std::string::ToString::to_string),
             detail_level: detail_level.map(std::string::ToString::to_string),
             provider: provider.to_string(),
@@ -1462,7 +1580,8 @@ impl DbHandle {
             content: row.get(2)?,
             speakers,
             anchor_time_s: row.get::<_, Option<f64>>(4)?,
-            transcript_context: row.get::<_, Option<String>>(5)?,
+            end_time_s: row.get::<_, Option<f64>>(5)?,
+            transcript_context: row.get::<_, Option<String>>(6)?,
         })
     }
 
@@ -1535,10 +1654,10 @@ impl DbHandle {
 
         tx.execute("UPDATE summary SET title = ?1 WHERE id = ?2", params![title, summary_id])?;
 
-        type SecMeta = (String, Vec<String>, Option<f64>, Option<String>);
+        type SecMeta = (String, Vec<String>, Option<f64>, Option<f64>, Option<String>);
         let existing: Vec<SecMeta> = {
             let mut stmt = tx.prepare(
-                "SELECT id, speakers_json, anchor_time_s, transcript_context FROM summary_section
+                "SELECT id, speakers_json, anchor_time_s, end_time_s, transcript_context FROM summary_section
                  WHERE summary_id = ?1 ORDER BY position ASC",
             )?;
             let rows = stmt.query_map(params![summary_id], |row| {
@@ -1550,7 +1669,8 @@ impl DbHandle {
                     row.get::<_, String>(0)?,
                     speakers,
                     row.get::<_, Option<f64>>(2)?,
-                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<f64>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
                 ))
             })?;
             let collected = rows.collect::<Result<Vec<_>, _>>()?;
@@ -1566,7 +1686,7 @@ impl DbHandle {
         }
 
         for (i, (t, c)) in sections.iter().enumerate() {
-            if let Some((id, _, _, _)) = existing.get(i) {
+            if let Some((id, _, _, _, _)) = existing.get(i) {
                 tx.execute(
                     "UPDATE summary_section SET position = ?1, title = ?2, content = ?3 WHERE id = ?4",
                     params![i as i64, t, c, id],
@@ -1574,8 +1694,8 @@ impl DbHandle {
             } else {
                 let sec_id = Uuid::new_v4().to_string();
                 tx.execute(
-                    "INSERT INTO summary_section (id, summary_id, position, title, content, speakers_json, anchor_time_s, transcript_context)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL)",
+                    "INSERT INTO summary_section (id, summary_id, position, title, content, speakers_json, anchor_time_s, end_time_s, transcript_context)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, NULL)",
                     params![sec_id, summary_id, i as i64, t, c, "[]"],
                 )?;
             }
@@ -1583,10 +1703,6 @@ impl DbHandle {
 
         tx.execute(
             "DELETE FROM summary_action_item WHERE summary_id = ?1",
-            params![summary_id],
-        )?;
-        tx.execute(
-            "DELETE FROM summary_timestamp WHERE summary_id = ?1",
             params![summary_id],
         )?;
         for (pos, text) in action_items.iter().enumerate() {
@@ -1629,10 +1745,11 @@ impl DbHandle {
         let Some((sid, mid, title, template, output_language, detail_level, provider, fallback_notice, created_at)) = summary_opt else {
             return Ok(None);
         };
+        let template = sanitize_recap_template_id(&template);
 
         let sections: Vec<SummarySectionRow> = {
             let mut stmt = conn.prepare(
-                "SELECT id, title, content, speakers_json, anchor_time_s, transcript_context
+                "SELECT id, title, content, speakers_json, anchor_time_s, end_time_s, transcript_context
                  FROM summary_section WHERE summary_id = ?1 ORDER BY position",
             )?;
             let rows = stmt.query_map(params![sid], |row| Self::summary_section_row_from_sql(row))?;

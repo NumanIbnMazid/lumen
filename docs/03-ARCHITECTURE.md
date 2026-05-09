@@ -2,6 +2,8 @@
 
 > Read `02-SPECIFICATION.md` first. This document describes **how** the spec is delivered.
 
+> **Current desktop build:** Live captions, post-meeting batch processing, speaker diarization, and Speech Intelligence summaries are implemented through **Speechmatics** (real-time WebSocket in `transcription/speechmatics.rs`, batch REST in `speechmatics_batch.rs`). The module layout keeps a clear seam so another vendor can be added later without rewriting the session pipeline. A Python sidecar process may still launch for development compatibility, but the primary speech stack no longer depends on it for transcription or recap.
+
 ---
 
 ## 1. Architectural drivers

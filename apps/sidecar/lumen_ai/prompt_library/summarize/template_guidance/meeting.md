@@ -1,0 +1,1 @@
+General business meeting: surface agenda coverage, decisions (with brief rationale), risks, owners, and dated follow-ups. Weight discussion toward outcomes and next steps. If the meeting wandered, still extract the decisions and open threads.

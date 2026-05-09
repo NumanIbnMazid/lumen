@@ -5,6 +5,7 @@ import { SparkButton } from '../components/SparkButton.js';
 import { useRecording } from '../hooks/useRecording.js';
 import { formatDuration, formatSessionDate, useSessions } from '../hooks/useSessions.js';
 import { APP_NAME } from '../lib/brand.js';
+import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
 
 export function Home() {
   const navigate = useNavigate();
@@ -150,7 +151,7 @@ function RecentSessions({ onNavigate }: { onNavigate: () => void }) {
                 className="truncate text-sm font-medium"
                 style={{ color: 'var(--lumen-text-primary)' }}
               >
-                {s.title ?? `Session ${s.id.slice(0, 6)}`}
+                {s.title ?? fallbackMeetingTitle(s.id)}
               </span>
               <div
                 className="ml-4 shrink-0 flex items-center gap-2.5 text-xs"
