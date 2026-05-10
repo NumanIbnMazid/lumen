@@ -25,5 +25,7 @@ export default defineConfig({
     target: ['es2022', 'chrome105', 'safari15'],
     minify: debug ? false : 'esbuild',
     sourcemap: debug,
+    // One large app chunk is expected; avoid noisy “>500 kB” warnings in CI.
+    chunkSizeWarningLimit: 1200,
   },
 });
