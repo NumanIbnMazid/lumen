@@ -112,26 +112,24 @@ export function SparkButton({ collapsed = false }: Props) {
     <button
       type="button"
       title="Record — start a new recording (⌘N)"
+      aria-label="Start recording"
       onClick={() => void resumeOrStart()}
       className={[
         'group relative overflow-hidden rounded-xl px-3 py-2.5 text-sm font-semibold text-white',
         'bg-gradient-to-r from-indigo-500 via-violet-500 to-fuchsia-500',
         'shadow-lg shadow-indigo-500/30 transition-all hover:shadow-xl active:scale-[0.98]',
-        collapsed ? 'w-10 h-10 p-0 flex items-center justify-center rounded-full' : 'w-full',
+        collapsed ? 'h-10 w-10 p-0 flex items-center justify-center rounded-full' : 'w-full',
       ].join(' ')}
     >
       <span className="relative z-10 flex items-center justify-center gap-2">
+        {/* Universal “record” glyph — solid circle (same metaphor as voice memo / camera REC). */}
         <svg
-          viewBox="0 0 20 20"
+          viewBox="0 0 24 24"
           fill="currentColor"
-          className="h-4 w-4 shrink-0"
+          className={[collapsed ? 'h-5 w-5' : 'h-4 w-4', 'shrink-0'].join(' ')}
           aria-hidden="true"
         >
-          <path
-            fillRule="evenodd"
-            d="M11.3 1.046A1 1 0 0112 2v5h4a1 1 0 01.82 1.573l-7 10A1 1 0 018 18v-5H4a1 1 0 01-.82-1.573l7-10a1 1 0 011.12-.38z"
-            clipRule="evenodd"
-          />
+          <circle cx="12" cy="12" r="9" />
         </svg>
         {!collapsed && <span>Record</span>}
       </span>

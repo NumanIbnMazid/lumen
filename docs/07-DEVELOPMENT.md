@@ -105,10 +105,11 @@ Enforced by **commitlint** in a pre-commit hook.
 
 ### PR rules
 
+- **Feature work merges only via PR into `main`.** Do not merge features by pushing directly to `main`. Bugfixes and chores follow the same PR path unless an emergency process is documented elsewhere.
 - Every PR links a `briefs/<slug>.md`.
 - PR description uses the template from `06-MAAGS.md` §5.
 - 1 reviewer required (you can self-approve initially; add a peer once you have one).
-- All CI checks must pass.
+- **All CI checks must pass** on the PR before merge (lint, typecheck, tests, and any other workflows configured for the repo). No bypassing failing checks.
 - Squash merge only — keeps `main` linear.
 
 ---
@@ -124,6 +125,11 @@ For **every** functional change:
 3. **Refactor** — clean up, keep tests green
 
 The MAAGS Atomize step turns acceptance criteria into test cases. Claude Code is instructed to start with the test.
+
+### New features and tests (required)
+
+- **Every new feature must ship with automated test coverage** appropriate to the change: unit tests for pure logic (Vitest / `cargo test` / pytest), and integration or component tests when the feature crosses IPC, DB, or UI boundaries. Pure documentation-only changes are exempt; everything else is not.
+- If a feature is not reasonably testable automatically, document why in the PR and list what was validated manually (this should be rare).
 
 ### Test layers
 

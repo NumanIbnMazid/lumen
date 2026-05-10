@@ -1,0 +1,12 @@
+---
+description: PR workflow, CI gates, and tests required for new features
+alwaysApply: true
+---
+
+# Shipping policy (Lumen)
+
+- **Features integrate via pull request into `main`** — do not land feature work by pushing directly to `main`.
+- **New features include automated tests** (Vitest / Rust `cargo test` / sidecar pytest as appropriate). Document rare exceptions in the PR.
+- **Every PR must pass all CI checks** before merge; do not treat failing checks as optional.
+
+Authoritative detail: `docs/07-DEVELOPMENT.md` (branching, PR rules, tests), `docs/guides/02-ENGINEERING_BEST_PRACTICES.md` (delivery + testing), `docs/guides/01-DEVELOPER_GUIDE.md` §2.

@@ -1,9 +1,8 @@
-//! HTTP client for [`POST /summarize`] — applies Settings recap controls (template, language,
-//! detail level, extra instructions) via the sidecar LLM prompts.
+//! Transcript line helpers for recap — shared by Speechmatics batch output and AssemblyAI LLM Gateway.
+//! Built-in template contract text is loaded from the sidecar prompt library for parity with the JSON schema.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -15,67 +14,6 @@ pub struct TranscriptLineJson {
     pub text: String,
     pub start_s: f64,
     pub end_s: f64,
-}
-
-#[derive(Debug, Serialize)]
-struct SummarizeRequestBody<'a> {
-    transcript: &'a [TranscriptLineJson],
-    template: &'a str,
-    provider: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    api_key: Option<&'a str>,
-    ollama_model: &'a str,
-    ollama_host: &'a str,
-    openrouter_model: &'a str,
-    output_language: &'a str,
-    detail_level: &'a str,
-    extra_instructions: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    template_extra_guidance: Option<&'a str>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct SectionOut {
-    pub title: String,
-    pub content: String,
-    #[serde(default)]
-    pub speakers: Vec<String>,
-    pub start_time_s: Option<f64>,
-    pub end_time_s: Option<f64>,
-    pub transcript_evidence: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct TimestampOut {
-    pub label: String,
-    pub time_s: f64,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct SummarizeResponseBody {
-    pub title: String,
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub session_list_title: Option<String>,
-    pub sections: Vec<SectionOut>,
-    #[serde(default)]
-    pub action_items: Vec<String>,
-    #[serde(default)]
-    pub key_timestamps: Vec<TimestampOut>,
-    pub provider_used: String,
-    #[serde(default)]
-    pub fallback_notice: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct LlmSummaryPack {
-    pub title: String,
-    pub session_list_title: Option<String>,
-    pub sections: Vec<crate::db::SummarySectionDraft>,
-    pub action_items: Vec<String>,
-    pub key_timestamps: Vec<(String, f64)>,
-    pub provider_used: String,
-    pub fallback_notice: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -241,38 +179,6 @@ pub fn build_instructions_from_custom_template(t: &SummaryCustomTemplate) -> Str
     lines.join("\n")
 }
 
-fn custom_template_guidance(
-    settings: &Settings,
-    recap_template_id: &str,
-) -> Result<String, String> {
-    let Some(rest) = recap_template_id.strip_prefix("custom:") else {
-        return Err("internal: not a custom template".into());
-    };
-    let tid = rest.trim();
-    let Some(t) = settings
-        .summary_custom_templates
-        .iter()
-        .find(|x| x.id == tid)
-    else {
-        return Err(
-            "Selected custom template was not found in Settings. Save your templates and try again."
-                .into(),
-        );
-    };
-    let ins = t.instructions.trim();
-    if !ins.is_empty() {
-        return Ok(ins.to_string());
-    }
-    let built = build_instructions_from_custom_template(t);
-    if built.trim().is_empty() {
-        return Err(
-            "Custom recap template has no guidance. Open template settings and add context or sections."
-                .into(),
-        );
-    }
-    Ok(built)
-}
-
 #[must_use]
 pub fn transcript_lines_to_timestamped_transcript(lines: &[TranscriptLineJson]) -> String {
     lines
@@ -293,7 +199,7 @@ pub fn transcript_lines_to_timestamped_transcript(lines: &[TranscriptLineJson]) 
         .join("\n")
 }
 
-/// Maps persisted recap template ids to sidecar [`VALID_TEMPLATES`] (`apps/sidecar/lumen_ai/api/summarize.py`).
+/// Maps persisted recap template ids to prompt-library template slugs (legacy sidecar naming).
 pub fn sidecar_builtin_template_id(recap_template_id: &str) -> &'static str {
     if recap_template_id.trim().starts_with("custom:") {
         return "custom";
@@ -314,174 +220,43 @@ pub fn sidecar_builtin_template_id(recap_template_id: &str) -> &'static str {
     }
 }
 
-fn resolve_provider_and_key(settings: &Settings) -> Result<(String, Option<String>), String> {
-    let p = settings.llm_provider.trim().to_ascii_lowercase();
-    match p.as_str() {
-        "claude" | "anthropic" => {
-            let k = settings
-                .anthropic_api_key
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            k.map(|k| ("claude".to_string(), Some(k.to_string())))
-                .ok_or_else(|| "Add an Anthropic API key under Settings → Intelligence (Claude).".into())
-        }
-        "openai" => {
-            let k = settings
-                .openai_api_key
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            k.map(|k| ("openai".to_string(), Some(k.to_string())))
-                .ok_or_else(|| "Add an OpenAI API key under Settings → Intelligence.".into())
-        }
-        "groq" => {
-            let k = settings
-                .groq_api_key
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            k.map(|k| ("groq".to_string(), Some(k.to_string())))
-                .ok_or_else(|| "Add a Groq API key under Settings → Intelligence.".into())
-        }
-        "openrouter" => {
-            let k = settings
-                .openrouter_api_key
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            k.map(|k| ("openrouter".to_string(), Some(k.to_string())))
-                .ok_or_else(|| "Add an OpenRouter API key under Settings → Intelligence.".into())
-        }
-        "gemini" => {
-            let k = settings
-                .google_api_key
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            k.map(|k| ("gemini".to_string(), Some(k.to_string())))
-                .ok_or_else(|| "Add a Google AI (Gemini) API key under Settings → Intelligence.".into())
-        }
-        "mistral" => {
-            let k = settings
-                .mistral_api_key
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            k.map(|k| ("mistral".to_string(), Some(k.to_string())))
-                .ok_or_else(|| "Add a Mistral API key under Settings → Intelligence.".into())
-        }
-        "ollama" => Ok(("ollama".to_string(), None)),
-        "deepgram" => Err(
-            "Settings → Intelligence: pick an LLM provider (Claude, OpenAI, Ollama, …) for recap prose. Deepgram is not used for text summaries."
-                .into(),
-        ),
-        _ => Err(format!(
-            "Unknown LLM provider {:?}. Choose a supported provider under Settings → Intelligence.",
-            settings.llm_provider
-        )),
-    }
-}
+#[cfg(test)]
+mod sidecar_summarize_unit_tests {
+    use super::{sidecar_builtin_template_id, transcript_lines_from_segments, transcript_lines_to_timestamped_transcript, TranscriptLineJson};
 
-fn pack_response(body: SummarizeResponseBody) -> LlmSummaryPack {
-    let sections: Vec<crate::db::SummarySectionDraft> = body
-        .sections
-        .into_iter()
-        .map(|s| crate::db::SummarySectionDraft {
-            title: s.title,
-            content: s.content,
-            speakers: s.speakers,
-            anchor_time_s: s.start_time_s,
-            end_time_s: s.end_time_s,
-            transcript_context: s.transcript_evidence,
-        })
-        .collect();
-    let key_timestamps: Vec<(String, f64)> = body
-        .key_timestamps
-        .into_iter()
-        .map(|t| (t.label, t.time_s))
-        .collect();
-    let session_list_title = body.session_list_title.and_then(|s| {
-        let t = s.trim();
-        if t.is_empty() {
-            None
-        } else {
-            Some(t.chars().take(160).collect())
-        }
-    });
-    LlmSummaryPack {
-        title: body.title,
-        session_list_title,
-        sections,
-        action_items: body.action_items,
-        key_timestamps,
-        provider_used: body.provider_used,
-        fallback_notice: body.fallback_notice,
-    }
-}
-
-/// Calls the sidecar LLM route with recap controls from `settings` and per-session overrides.
-pub fn summarize_transcript(
-    base_url: &str,
-    settings: &Settings,
-    recap_template_id: &str,
-    output_language: &str,
-    detail_level: &str,
-    transcript: &[TranscriptLineJson],
-) -> Result<LlmSummaryPack, String> {
-    if transcript.is_empty() {
-        return Err("No transcript lines to summarize.".into());
+    #[test]
+    fn sidecar_builtin_maps_daily_standup_and_custom() {
+        assert_eq!(sidecar_builtin_template_id("daily_standup"), "standup");
+        assert_eq!(sidecar_builtin_template_id("custom:x"), "custom");
+        assert_eq!(sidecar_builtin_template_id("sales_discovery"), "sales");
     }
 
-    let (provider, api_key) = resolve_provider_and_key(settings)?;
-    let tpl_builtin = sidecar_builtin_template_id(recap_template_id);
-    let template_extra_guidance: Option<String> = if tpl_builtin == "custom" {
-        Some(custom_template_guidance(settings, recap_template_id)?)
-    } else {
-        format_builtin_template_contract(settings, recap_template_id)
-    };
-
-    let body = SummarizeRequestBody {
-        transcript,
-        template: tpl_builtin,
-        provider: provider.as_str(),
-        api_key: api_key.as_deref(),
-        ollama_model: settings.ollama_model.trim(),
-        ollama_host: settings.ollama_host.trim(),
-        openrouter_model: settings.openrouter_model.trim(),
-        output_language: output_language.trim(),
-        detail_level: detail_level.trim(),
-        extra_instructions: settings.summary_extra_instructions.trim(),
-        template_extra_guidance: template_extra_guidance.as_deref(),
-    };
-
-    let url = format!("{}/summarize", base_url.trim_end_matches('/'));
-    let client = reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(30))
-        .timeout(Duration::from_secs(900))
-        .build()
-        .map_err(|e| e.to_string())?;
-
-    let resp = client
-        .post(&url)
-        .json(&body)
-        .send()
-        .map_err(|e| format!("Sidecar summarize request failed: {e}"))?;
-    let status = resp.status();
-    let text = resp.text().map_err(|e| e.to_string())?;
-    if !status.is_success() {
-        let hint = text.trim();
-        let short = if hint.len() > 480 {
-            format!("{}…", &hint[..477])
-        } else {
-            hint.to_string()
-        };
-        return Err(format!("Sidecar summarize HTTP {status}: {short}"));
+    #[test]
+    fn transcript_lines_skips_empty_text() {
+        let lines = transcript_lines_from_segments(vec![
+            (0_i64, 1000_i64, "Hello".to_string(), Some("SPK".into()), None),
+            (
+                1000_i64,
+                2000_i64,
+                "   ".to_string(),
+                Some("SPK".into()),
+                None,
+            ),
+        ]);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "Hello");
     }
 
-    let parsed: SummarizeResponseBody = serde_json::from_str(&text).map_err(|e| {
-        let clip: String = text.chars().take(320).collect();
-        format!("Sidecar summarize JSON parse: {e} (body prefix: {clip})")
-    })?;
-    Ok(pack_response(parsed))
+    #[test]
+    fn transcript_timestamp_format_round_trips_content() {
+        let json = vec![TranscriptLineJson {
+            speaker_label: "A".into(),
+            text: "Hi.".into(),
+            start_s: 65.0,
+            end_s: 66.0,
+        }];
+        let s = transcript_lines_to_timestamped_transcript(&json);
+        assert!(s.contains("[01:05]"));
+        assert!(s.contains("A: Hi."));
+    }
 }

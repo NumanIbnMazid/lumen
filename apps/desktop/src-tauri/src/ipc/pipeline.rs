@@ -10,18 +10,12 @@ use tauri::Emitter;
 
 use crate::{
     db::{DbHandle, SummaryRow},
-    ipc::settings::{get_settings, Settings},
+    ipc::settings::get_settings,
     meeting_abort::POST_PROCESSING_ABORTED_MSG,
 };
 
 static SUMMARY_IN_FLIGHT: LazyLock<Mutex<HashSet<String>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
-
-fn recap_requires_sidecar(s: &Settings) -> bool {
-    s.recap_summarizer
-        .trim()
-        .eq_ignore_ascii_case("sidecar_llm")
-}
 
 #[tauri::command]
 pub fn assign_speaker_name(
@@ -102,7 +96,6 @@ pub fn generate_summary(
     detail_level: Option<String>,
     db: tauri::State<'_, Arc<DbHandle>>,
     app: AppHandle,
-    sidecar: tauri::State<'_, crate::SidecarState>,
 ) -> Result<(), String> {
     {
         let mut in_flight = SUMMARY_IN_FLIGHT
@@ -114,13 +107,6 @@ pub fn generate_summary(
         in_flight.insert(meeting_id.clone());
     }
     let settings = get_settings();
-    let sidecar_base = if recap_requires_sidecar(&settings) {
-        Some(sidecar.base_url().map_err(|e| {
-            format!("Recap engine not ready ({e}). Restart Lumen if this persists.")
-        })?)
-    } else {
-        None
-    };
 
     let db_c = Arc::clone(&db);
     let app_c = app.clone();
@@ -203,7 +189,6 @@ pub fn generate_summary(
             detail_for_ui,
             false,
             &settings,
-            sidecar_base.as_deref(),
             &db_c,
             &app_c,
         ) {
@@ -231,7 +216,6 @@ pub fn run_meeting_followup(
     encrypted_path: String,
     db: tauri::State<'_, Arc<DbHandle>>,
     app: AppHandle,
-    sidecar: tauri::State<'_, crate::SidecarState>,
 ) -> Result<(), String> {
     {
         let mut in_flight = SUMMARY_IN_FLIGHT
@@ -243,13 +227,6 @@ pub fn run_meeting_followup(
         in_flight.insert(meeting_id.clone());
     }
     let settings = get_settings();
-    let sidecar_base = if recap_requires_sidecar(&settings) {
-        Some(sidecar.base_url().map_err(|e| {
-            format!("Recap engine not ready ({e}). Restart Lumen if this persists.")
-        })?)
-    } else {
-        None
-    };
     let db_c = Arc::clone(&db);
     let mid = meeting_id.clone();
     let path_buf = PathBuf::from(encrypted_path);
@@ -295,7 +272,6 @@ pub fn run_meeting_followup(
             detail_for_ui,
             true,
             &settings,
-            sidecar_base.as_deref(),
             &db_c,
             &app_c,
         ) {

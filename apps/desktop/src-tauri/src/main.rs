@@ -1,7 +1,6 @@
 // Prevents a console window from appearing on Windows in release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod assemblyai_batch;
 mod assemblyai_gateway_recap;
 mod audio;
 mod batch_transcript_persist;
@@ -281,6 +280,7 @@ fn main() {
                 .build(),
         )
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_dialog::init())
         .manage(SidecarState {
             host: sidecar_host,
             port: Mutex::new(port),

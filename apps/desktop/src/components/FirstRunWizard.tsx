@@ -55,11 +55,10 @@ function Welcome({ onNext }: { onNext: () => void }) {
   return (
     <div className="flex flex-col gap-5">
       <p className="text-sm leading-relaxed text-white/70">
-        {APP_NAME} uses <span className="text-white/90">Speechmatics</span> for live captions and
-        speaker labels. Offline transcripts and AI recaps use the engines you configure in Settings
-        (Speechmatics batch, AssemblyAI, AssemblyAI&apos;s LLM Gateway, or the bundled sidecar). Add
-        your Speechmatics key below — needed for captions even if you prefer AssemblyAI for batch
-        later.
+        {APP_NAME} uses <span className="text-white/90">Speechmatics</span> for live captions,
+        speaker labels, and offline batch transcription. Session recaps use{' '}
+        <span className="text-white/90">AssemblyAI</span>&apos;s LLM Gateway — add that API key in
+        Settings after setup. Enter your Speechmatics key below to get started.
       </p>
       <button
         type="button"

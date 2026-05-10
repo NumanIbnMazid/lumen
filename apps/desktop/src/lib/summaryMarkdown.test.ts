@@ -1,0 +1,151 @@
+import { describe, expect, it } from 'vitest';
+import {
+  RECAP_LAYOUT_GROUPED_MARKER,
+  buildDocumentMarkdown,
+  isSpecialActionsHeadingText,
+  parseSummaryMarkdown,
+  recapSectionHeadingElements,
+} from './summaryMarkdown.js';
+
+describe('isSpecialActionsHeadingText', () => {
+  it('recognizes actions synonyms', () => {
+    expect(isSpecialActionsHeadingText('actions')).toBe(true);
+    expect(isSpecialActionsHeadingText('action items')).toBe(true);
+    expect(isSpecialActionsHeadingText('next steps')).toBe(true);
+  });
+
+  it('returns false for recap headings', () => {
+    expect(isSpecialActionsHeadingText('decisions')).toBe(false);
+    expect(isSpecialActionsHeadingText('')).toBe(false);
+  });
+});
+
+describe('buildDocumentMarkdown', () => {
+  it('builds flat sections without groups', () => {
+    const md = buildDocumentMarkdown({
+      title: 'Q4 Planning',
+      sections: [
+        { title: 'Goals', content: 'Grow revenue.' },
+        { title: 'Risks', content: 'Staffing.' },
+      ],
+      actionItems: [],
+    });
+    expect(md).toContain('# Q4 Planning');
+    expect(md).toContain('## Goals');
+    expect(md).toContain('Grow revenue.');
+    expect(md).not.toContain(RECAP_LAYOUT_GROUPED_MARKER);
+  });
+
+  it('inserts grouped marker and ## group + ### sections when group present', () => {
+    const md = buildDocumentMarkdown({
+      title: 'Sync',
+      sections: [
+        { title: 'Done', content: 'Shipped X.', group: 'Progress' },
+        { title: 'Next', content: 'Ship Y.', group: 'Progress' },
+      ],
+      actionItems: [],
+    });
+    expect(md).toContain(RECAP_LAYOUT_GROUPED_MARKER);
+    expect(md).toContain('## Progress');
+    expect(md).toContain('### Done');
+    expect(md).toContain('Shipped X.');
+  });
+
+  it('appends Actions list when action items exist', () => {
+    const md = buildDocumentMarkdown({
+      title: 'T',
+      sections: [{ title: 'A', content: 'body' }],
+      actionItems: ['One task', 'Two'],
+    });
+    expect(md).toContain('## Actions');
+    expect(md).toContain('- One task');
+    expect(md).toContain('- Two');
+  });
+});
+
+describe('parseSummaryMarkdown', () => {
+  it('parses title and flat ## sections', () => {
+    const md = `# My recap
+
+## Overview
+
+Hello world.
+
+## Actions
+
+- [ ] Buy milk
+`;
+    const p = parseSummaryMarkdown(md);
+    expect(p.title).toBe('My recap');
+    expect(p.sections.map((s) => s.title)).toContain('Overview');
+    expect(p.sections.find((s) => s.title === 'Overview')?.content).toContain('Hello world.');
+    expect(p.actionItems).toContain('Buy milk');
+  });
+
+  it('parses grouped layout after marker', () => {
+    const md = `# Grouped
+
+${RECAP_LAYOUT_GROUPED_MARKER}
+
+## Bucket A
+
+### First
+
+Content one.
+
+### Second
+
+Content two.
+
+## Actions
+
+- Done
+`;
+    const p = parseSummaryMarkdown(md);
+    expect(p.title).toBe('Grouped');
+    expect(p.sections.length).toBe(2);
+    expect(p.sections[0]?.title).toBe('First');
+    expect(p.sections[0]?.content.trim()).toBe('Content one.');
+    expect(p.actionItems).toContain('Done');
+  });
+
+  it('normalizes CRLF', () => {
+    const p = parseSummaryMarkdown('# T\r\n\r\n## Sec\r\n\r\nBody\r\n');
+    expect(p.title).toBe('T');
+    expect(p.sections[0]?.content).toContain('Body');
+  });
+
+  it('defaults title when missing', () => {
+    const p = parseSummaryMarkdown('## Only section\n\ntext');
+    expect(p.title).toBe('Meeting summary');
+    expect(p.sections.some((s) => s.title === 'Only section')).toBe(true);
+  });
+});
+
+describe('recapSectionHeadingElements', () => {
+  it('prefers h3 elements when present', () => {
+    const root = document.createElement('div');
+    const h2 = document.createElement('h2');
+    h2.textContent = 'Group';
+    const h3 = document.createElement('h3');
+    h3.textContent = 'Section';
+    root.append(h2, h3);
+    expect(recapSectionHeadingElements(root)).toEqual([h3]);
+  });
+
+  it('uses h2 except trailing Actions heading', () => {
+    const root = document.createElement('div');
+    const h1 = document.createElement('h2');
+    h1.textContent = 'Recap';
+    const h2 = document.createElement('h2');
+    h2.textContent = 'Actions';
+    root.append(h1, h2);
+    const els = recapSectionHeadingElements(root);
+    expect(els.length).toBe(1);
+    expect(els[0]?.textContent).toBe('Recap');
+  });
+
+  it('returns empty for null root', () => {
+    expect(recapSectionHeadingElements(null)).toEqual([]);
+  });
+});

@@ -116,3 +116,35 @@ pub fn language_instruction(iso639: &str) -> String {
         iso639.trim()
     )
 }
+
+#[cfg(test)]
+mod recap_prompt_tests {
+    use super::*;
+
+    #[test]
+    fn builtin_template_notes_unknown_falls_back_to_meeting() {
+        assert!(builtin_template_notes("unknown-slug").len() > 50);
+        assert_eq!(
+            builtin_template_notes("unknown-slug").len(),
+            builtin_template_notes("meeting").len()
+        );
+    }
+
+    #[test]
+    fn builtin_template_notes_standup_distinct_from_meeting() {
+        assert_ne!(builtin_template_notes("standup"), builtin_template_notes("meeting"));
+    }
+
+    #[test]
+    fn detail_block_branches() {
+        assert_ne!(detail_block("concise"), detail_block("detailed"));
+        assert_eq!(detail_block("standard"), detail_block("STANDARD"));
+        assert_eq!(detail_block("weird"), detail_block("standard"));
+    }
+
+    #[test]
+    fn language_instruction_embeds_iso_code() {
+        let s = language_instruction("bn");
+        assert!(s.contains("`bn`"));
+    }
+}

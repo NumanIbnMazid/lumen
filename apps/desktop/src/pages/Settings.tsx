@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { open } from '@tauri-apps/plugin-dialog';
 import { error as logToFile } from '@tauri-apps/plugin-log';
 import {
   Component,
@@ -10,6 +11,7 @@ import {
   useRef,
   useState,
 } from 'react';
+import { AboutPanel } from '../components/AboutPanel.js';
 import { HelpDiagnosticsPanel } from '../components/HelpDiagnosticsPanel.js';
 import { RecapTemplatePicker } from '../components/RecapTemplatePicker.js';
 import { SummaryTemplateManagerModal } from '../components/SummaryTemplateManagerModal.js';
@@ -21,39 +23,6 @@ import {
   TRANSCRIPTION_LANGUAGE_AUTO_HINT,
   TRANSCRIPTION_LANGUAGE_OPTIONS,
 } from '../lib/transcriptionLanguageOptions.js';
-
-/** Offline AssemblyAI `speech_models` — order matters for routing fallback. */
-const ASM_AI_TRANSCRIPTION_MODELS: Record<
-  'balanced' | 'accurate' | 'legacyNano',
-  readonly string[]
-> = {
-  balanced: ['universal-2'],
-  accurate: ['universal-3-pro', 'universal-2'],
-  legacyNano: ['nano'],
-};
-
-function slugifyModelList(models: readonly string[]): string[] {
-  return models.map((s) => s.trim().toLowerCase()).filter((s) => s.length > 0);
-}
-
-function listsEqualInsensitiveOrder(a: readonly string[], b: readonly string[]): boolean {
-  const aa = slugifyModelList(a);
-  const bb = slugifyModelList(b);
-  if (aa.length !== bb.length) return false;
-  for (let i = 0; i < aa.length; i++) if (aa[i] !== bb[i]) return false;
-  return true;
-}
-
-type AsmTranscriptionPreset = keyof typeof ASM_AI_TRANSCRIPTION_MODELS | 'custom';
-
-function assemblyTranscriptionPreset(models: unknown): AsmTranscriptionPreset {
-  if (!Array.isArray(models)) return 'balanced';
-  if (listsEqualInsensitiveOrder(models, ASM_AI_TRANSCRIPTION_MODELS.balanced)) return 'balanced';
-  if (listsEqualInsensitiveOrder(models, ASM_AI_TRANSCRIPTION_MODELS.accurate)) return 'accurate';
-  if (listsEqualInsensitiveOrder(models, ASM_AI_TRANSCRIPTION_MODELS.legacyNano))
-    return 'legacyNano';
-  return 'custom';
-}
 
 function safeSpeakerThreshold(n: unknown): number {
   const x = typeof n === 'number' ? n : Number.parseFloat(String(n ?? ''));
@@ -99,13 +68,14 @@ class SettingsErrorBoundary extends Component<{ children: ReactNode }, SettingsE
   }
 }
 
-type SettingsTabId = 'general' | 'transcription' | 'recap' | 'help';
+type SettingsTabId = 'general' | 'transcription' | 'recap' | 'about' | 'help';
 
 const SETTINGS_TABS: { id: SettingsTabId; label: string; hint: string }[] = [
   { id: 'general', label: 'General', hint: 'Theme' },
   { id: 'transcription', label: 'Transcription', hint: 'Providers & API keys' },
   { id: 'recap', label: 'Recap', hint: 'AI recap engine & defaults' },
-  { id: 'help', label: 'Help', hint: 'Logs & report a problem' },
+  { id: 'about', label: 'About', hint: 'Version & links' },
+  { id: 'help', label: 'Help', hint: 'Diagnostics & report a problem' },
 ];
 
 export function SettingsPage() {
@@ -184,6 +154,26 @@ export function SettingsPage() {
     setForm((f) => (f ? { ...f, [key]: value } : f));
   }, []);
 
+  const pickRecordingsFolder = useCallback(async () => {
+    try {
+      const trimmed = formRef.current?.recordingsDirectory?.trim();
+      const selected = await open({
+        directory: true,
+        multiple: false,
+        title: 'Choose recordings folder',
+        ...(trimmed && trimmed.length > 0 ? { defaultPath: trimmed } : {}),
+      });
+      if (typeof selected === 'string' && selected.length > 0) {
+        set('recordingsDirectory', selected);
+      }
+    } catch (e) {
+      console.error('[lumen] recordings folder picker failed:', e);
+      const msg = e instanceof Error ? e.message : String(e);
+      recordClientError(`Recordings folder picker: ${msg}`);
+      void logToFile(`Recordings folder picker failed: ${msg}`).catch(() => {});
+    }
+  }, [set]);
+
   useEffect(() => {
     if (!form) return;
     let serialized: string;
@@ -252,6 +242,22 @@ export function SettingsPage() {
             <p className="mt-1 text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
               Stored at ~/.lumen/config.json
             </p>
+            <p
+              className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-2 text-[10px] leading-snug"
+              style={{ color: 'var(--lumen-text-muted)' }}
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <RequiredBadge />
+                <span>
+                  Needed for live captions, transcription, or recaps — leave blank only if you do
+                  not use that feature.
+                </span>
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <OptionalBadge />
+                <span>Safe to skip; the app uses a built-in default.</span>
+              </span>
+            </p>
           </div>
 
           <nav
@@ -294,7 +300,7 @@ export function SettingsPage() {
             {activeTab === 'general' ? (
               <>
                 <Section title="Appearance">
-                  <Field label="Theme">
+                  <Field label="Theme" requirement="optional">
                     <ThemePicker
                       value={(form.theme as ThemeKey) || 'system'}
                       onChange={(t) => {
@@ -312,17 +318,36 @@ export function SettingsPage() {
                   title="Storage"
                   description="Encrypted session audio is stored on disk under this folder (one subfolder per session)."
                 >
-                  <Field label="Recordings folder" hint="Optional — default if empty">
-                    <input
-                      type="text"
-                      className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-sm outline-none focus:glass-input-focus"
-                      style={{ color: 'var(--lumen-text-primary)' }}
-                      placeholder="~/.lumen/recordings"
-                      autoComplete="off"
-                      spellCheck={false}
-                      value={form.recordingsDirectory ?? ''}
-                      onChange={(e) => set('recordingsDirectory', e.target.value)}
-                    />
+                  <Field
+                    label="Recordings folder"
+                    requirement="optional"
+                    hint="Uses ~/.lumen/recordings when empty"
+                  >
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        className="glass-input min-w-0 flex-1 rounded-xl px-3.5 py-2.5 font-mono text-sm outline-none focus:glass-input-focus"
+                        style={{ color: 'var(--lumen-text-primary)' }}
+                        placeholder="~/.lumen/recordings"
+                        autoComplete="off"
+                        spellCheck={false}
+                        value={form.recordingsDirectory ?? ''}
+                        onChange={(e) => set('recordingsDirectory', e.target.value)}
+                        aria-label="Recordings folder path"
+                      />
+                      <button
+                        type="button"
+                        className="shrink-0 rounded-xl border px-3.5 py-2.5 text-sm font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-white/25"
+                        style={{
+                          borderColor: 'var(--lumen-glass-border)',
+                          color: 'var(--lumen-text-primary)',
+                          background: 'var(--lumen-glass-fill)',
+                        }}
+                        onClick={() => void pickRecordingsFolder()}
+                      >
+                        Browse…
+                      </button>
+                    </div>
                   </Field>
                   <p
                     className="text-[11px] leading-snug"
@@ -340,29 +365,13 @@ export function SettingsPage() {
               <>
                 <Section
                   title="Transcription"
-                  description="Speechmatics powers live captions. After recording stops, the transcript uses the batch engine you choose below."
+                  description="Speechmatics powers live captions and offline batch transcription after recording stops."
                 >
-                  <Field label="Transcription provider" hint="Runs after recording stops">
-                    <select
-                      className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm outline-none focus:glass-input-focus"
-                      style={{ color: 'var(--lumen-text-primary)' }}
-                      value={form.transcriptionBackend}
-                      onChange={(e) => set('transcriptionBackend', e.target.value)}
-                    >
-                      <option value="speechmatics">Speechmatics batch</option>
-                      <option value="assemblyai">AssemblyAI</option>
-                    </select>
-                  </Field>
-
-                  <p
-                    className="-mt-3 text-[11px] leading-snug"
-                    style={{ color: 'var(--lumen-text-muted)' }}
+                  <Field
+                    label="Spoken language"
+                    requirement="optional"
+                    hint="Live captions and batch transcription"
                   >
-                    Live captions remain <strong className="font-medium">Speechmatics</strong>; add
-                    a Speechmatics API key below even when batch transcription uses AssemblyAI.
-                  </p>
-
-                  <Field label="Spoken language" hint="Live captions and batch transcription">
                     <select
                       className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm outline-none focus:glass-input-focus"
                       style={{ color: 'var(--lumen-text-primary)' }}
@@ -392,6 +401,7 @@ export function SettingsPage() {
                 >
                   <Field
                     label="API key"
+                    requirement="required"
                     hint="WebSocket captions + Speechmatics batch when it’s the batch provider"
                   >
                     <input
@@ -412,6 +422,7 @@ export function SettingsPage() {
 
                   <Field
                     label="Portal region"
+                    requirement="required"
                     hint="Must match API key issuance (wrong region → HTTP 401)"
                   >
                     <select
@@ -431,6 +442,7 @@ export function SettingsPage() {
 
                   <Field
                     label="Speaker match sensitivity"
+                    requirement="optional"
                     hint="Voice library auto-match (cosine similarity)"
                   >
                     <div className="space-y-2">
@@ -455,11 +467,12 @@ export function SettingsPage() {
 
                 <Section
                   title="AssemblyAI"
-                  description="Used when Transcription provider is AssemblyAI, and for LLM Gateway when Recap uses Gateway."
+                  description="Recap text is generated through AssemblyAI’s LLM Gateway (not on Speechmatics servers)."
                 >
                   <Field
                     label="API key"
-                    hint="Unified key for transcripts and recap gateway requests"
+                    requirement="required"
+                    hint="Used for session recaps via the LLM Gateway"
                   >
                     <input
                       type="password"
@@ -470,53 +483,6 @@ export function SettingsPage() {
                       onChange={(e) => set('assemblyAiApiKey', e.target.value || null)}
                     />
                   </Field>
-
-                  <Field
-                    label="Transcription models"
-                    hint="AssemblyAI speech_models routing order (see AssemblyAI docs)."
-                  >
-                    <select
-                      className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm outline-none focus:glass-input-focus"
-                      style={{ color: 'var(--lumen-text-primary)' }}
-                      value={assemblyTranscriptionPreset(form.assemblyAiSpeechModels ?? [])}
-                      onChange={(e) => {
-                        const choice = e.target.value as AsmTranscriptionPreset;
-                        if (choice === 'custom') return;
-                        const next =
-                          choice === 'balanced'
-                            ? [...ASM_AI_TRANSCRIPTION_MODELS.balanced]
-                            : choice === 'accurate'
-                              ? [...ASM_AI_TRANSCRIPTION_MODELS.accurate]
-                              : [...ASM_AI_TRANSCRIPTION_MODELS.legacyNano];
-                        set('assemblyAiSpeechModels', next);
-                      }}
-                    >
-                      <option value="balanced">
-                        Universal-2 — fast / balanced (
-                        {ASM_AI_TRANSCRIPTION_MODELS.balanced.join(', ')})
-                      </option>
-                      <option value="accurate">
-                        Universal-3 Pro → Universal-2 cascade (accuracy-first)
-                      </option>
-                      <option value="legacyNano">nano (legacy compat only)</option>
-                      {assemblyTranscriptionPreset(form.assemblyAiSpeechModels ?? []) ===
-                      'custom' ? (
-                        <option value="custom">
-                          Custom [{slugifyModelList(form.assemblyAiSpeechModels ?? []).join(', ')}]
-                        </option>
-                      ) : null}
-                    </select>
-                    {assemblyTranscriptionPreset(form.assemblyAiSpeechModels ?? []) === 'custom' ? (
-                      <p
-                        className="mt-1 text-[11px] leading-snug"
-                        style={{ color: 'var(--lumen-text-muted)' }}
-                      >
-                        This profile doesn&apos;t match a built-in preset. Pick a preset above to
-                        overwrite, or edit <code className="font-mono">assemblyAiSpeechModels</code>{' '}
-                        in your config JSON.
-                      </p>
-                    ) : null}
-                  </Field>
                 </Section>
               </>
             ) : null}
@@ -525,60 +491,32 @@ export function SettingsPage() {
               <>
                 <Section
                   title="Recap engine"
-                  description='First recap after recording uses defaults below plus "Recap defaults". Regenerate uses the Session Recap tab (template, language, detail). Recap prose never runs on Speechmatics servers.'
+                  description='First recap after recording uses defaults below plus "Recap defaults". Regenerate uses the Session Recap tab (template, language, detail). Recaps use AssemblyAI LLM Gateway.'
                 >
                   <Field
-                    label="Recap provider"
-                    hint="Sidecar uses packaged HTTP + your Intelligence LLM keys; Gateway uses AssemblyAI"
+                    label="LLM Gateway model"
+                    requirement="optional"
+                    hint='AssemblyAI model slug (fast default "gemini-2.5-flash-lite"); check AssemblyAI docs for current ids'
                   >
+                    <input
+                      type="text"
+                      className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-sm outline-none focus:glass-input-focus"
+                      style={{ color: 'var(--lumen-text-primary)' }}
+                      value={form.assemblyAiLlmGatewayModel}
+                      onChange={(e) => set('assemblyAiLlmGatewayModel', e.target.value)}
+                    />
+                  </Field>
+                  <Field label="LLM Gateway region" requirement="optional" hint="API host locality">
                     <select
                       className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm outline-none focus:glass-input-focus"
                       style={{ color: 'var(--lumen-text-primary)' }}
-                      value={form.recapSummarizer}
-                      onChange={(e) => set('recapSummarizer', e.target.value)}
+                      value={form.assemblyAiLlmGatewayRegion}
+                      onChange={(e) => set('assemblyAiLlmGatewayRegion', e.target.value)}
                     >
-                      <option value="assemblyai_llm_gateway">AssemblyAI LLM Gateway</option>
-                      <option value="sidecar_llm">Sidecar LLM (/summarize)</option>
+                      <option value="us">United States</option>
+                      <option value="eu">European Union</option>
                     </select>
                   </Field>
-
-                  {form.recapSummarizer === 'assemblyai_llm_gateway' ? (
-                    <>
-                      <Field
-                        label="LLM Gateway model"
-                        hint='AssemblyAI model slug (fast default "gemini-2.5-flash-lite"); check AssemblyAI docs for current ids'
-                      >
-                        <input
-                          type="text"
-                          className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-sm outline-none focus:glass-input-focus"
-                          style={{ color: 'var(--lumen-text-primary)' }}
-                          value={form.assemblyAiLlmGatewayModel}
-                          onChange={(e) => set('assemblyAiLlmGatewayModel', e.target.value)}
-                        />
-                      </Field>
-                      <Field label="LLM Gateway region" hint="API host locality">
-                        <select
-                          className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm outline-none focus:glass-input-focus"
-                          style={{ color: 'var(--lumen-text-primary)' }}
-                          value={form.assemblyAiLlmGatewayRegion}
-                          onChange={(e) => set('assemblyAiLlmGatewayRegion', e.target.value)}
-                        >
-                          <option value="us">United States</option>
-                          <option value="eu">European Union</option>
-                        </select>
-                      </Field>
-                    </>
-                  ) : (
-                    <p
-                      className="-mt-1 text-[11px] leading-snug"
-                      style={{ color: 'var(--lumen-text-muted)' }}
-                    >
-                      Requires the bundled sidecar running. Configure Intelligence &amp; LLM keys in{' '}
-                      <code className="font-mono">~/.lumen/config.json</code> via this app&apos;s
-                      persisted settings schema — requests go to{' '}
-                      <code className="font-mono">/summarize</code> with recap controls.
-                    </p>
-                  )}
                 </Section>
 
                 <Section
@@ -587,6 +525,7 @@ export function SettingsPage() {
                 >
                   <Field
                     label="Recap template"
+                    requirement="optional"
                     hint="Default vs Personal — same searchable picker as on the session Recap tab"
                   >
                     <RecapTemplatePicker
@@ -601,7 +540,11 @@ export function SettingsPage() {
                     />
                   </Field>
 
-                  <Field label="Recap prose language" hint="ISO language target for recap text">
+                  <Field
+                    label="Recap prose language"
+                    requirement="optional"
+                    hint="ISO language target for recap text"
+                  >
                     <select
                       className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm outline-none focus:glass-input-focus"
                       style={{ color: 'var(--lumen-text-primary)' }}
@@ -622,7 +565,11 @@ export function SettingsPage() {
                     </select>
                   </Field>
 
-                  <Field label="Recap length" hint="Brief vs detailed structured recap prompts">
+                  <Field
+                    label="Recap length"
+                    requirement="optional"
+                    hint="Brief vs detailed structured recap prompts"
+                  >
                     <select
                       className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm outline-none focus:glass-input-focus"
                       style={{ color: 'var(--lumen-text-primary)' }}
@@ -638,10 +585,12 @@ export function SettingsPage() {
               </>
             ) : null}
 
+            {activeTab === 'about' ? <AboutPanel /> : null}
+
             {activeTab === 'help' ? <HelpDiagnosticsPanel /> : null}
 
             <div className="pb-2 pt-2 text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
-              {saving ? 'Saving changes…' : 'Changes are auto-saved when you pause typing.'}
+              {saving ? 'Saving changes…' : 'Changes are auto-saved.'}
             </div>
           </div>
         </div>
@@ -672,6 +621,36 @@ function resolveThemeForPreview(theme: ThemeKey): 'midnight' | 'eclipse' | 'dayb
     return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'midnight' : 'daybreak';
   }
   return theme;
+}
+
+function RequiredBadge() {
+  return (
+    <span
+      className="shrink-0 rounded-md border px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider"
+      style={{
+        borderColor: 'rgba(251, 191, 36, 0.45)',
+        color: 'rgb(253, 230, 138)',
+        background: 'rgba(245, 158, 11, 0.12)',
+      }}
+    >
+      Required
+    </span>
+  );
+}
+
+function OptionalBadge() {
+  return (
+    <span
+      className="shrink-0 rounded-md border px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider"
+      style={{
+        borderColor: 'var(--lumen-glass-border)',
+        color: 'var(--lumen-text-muted)',
+        background: 'var(--lumen-glass-fill)',
+      }}
+    >
+      Optional
+    </span>
+  );
 }
 
 function Section({
@@ -708,28 +687,37 @@ function Section({
 
 function Field({
   label,
+  requirement,
   hint,
   children,
 }: {
   label: string;
+  requirement?: 'required' | 'optional';
   hint?: string;
   children: ReactNode;
 }) {
   return (
     <div className="flex flex-col gap-1.5">
-      <span className="flex items-baseline justify-between">
-        <span
-          className="text-xs font-medium uppercase tracking-wider"
-          style={{ color: 'var(--lumen-text-secondary)' }}
-        >
-          {label}
+      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+        <span className="flex min-w-0 flex-wrap items-center gap-2">
+          <span
+            className="text-xs font-medium uppercase tracking-wider"
+            style={{ color: 'var(--lumen-text-secondary)' }}
+          >
+            {label}
+          </span>
+          {requirement === 'required' ? <RequiredBadge /> : null}
+          {requirement === 'optional' ? <OptionalBadge /> : null}
         </span>
-        {hint && (
-          <span className="text-[10px]" style={{ color: 'var(--lumen-text-muted)' }}>
+        {hint ? (
+          <span
+            className="max-w-full shrink-0 text-right text-[10px] sm:max-w-[55%]"
+            style={{ color: 'var(--lumen-text-muted)' }}
+          >
             {hint}
           </span>
-        )}
-      </span>
+        ) : null}
+      </div>
       {children}
     </div>
   );

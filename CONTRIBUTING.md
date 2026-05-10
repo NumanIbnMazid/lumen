@@ -20,10 +20,10 @@ pnpm verify
 2. Create a branch: `feat/<slug>` / `fix/<slug>` / `chore/<slug>`.
 3. For anything beyond a trivial one-file fix: skim **impact analysis** in [`docs/guides/01-DEVELOPER_GUIDE.md`](docs/guides/01-DEVELOPER_GUIDE.md) §7.5 — list affected user flows and contracts so existing behavior is not dropped accidentally.
 4. Write a brief in `briefs/NNNN-<slug>.md` before writing code (substantial features).
-5. Follow TDD: failing test first, then implementation.
+5. Follow TDD: failing test first, then implementation. **New features must include automated tests** at the right layer (see [`docs/07-DEVELOPMENT.md`](docs/07-DEVELOPMENT.md) §4).
 6. Commit with [Conventional Commits](https://www.conventionalcommits.org/).
 7. Add a changeset: `pnpm changeset`.
-8. Open a PR using the template.
+8. **Open a pull request to `main`** using the template — do not merge feature work by pushing directly to `main`. **All CI checks must pass** on the PR before merge.
 
 ## Code style
 

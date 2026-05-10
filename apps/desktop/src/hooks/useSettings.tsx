@@ -30,58 +30,31 @@ export interface SummaryCustomTemplate {
 export interface Settings {
   /** Monotonic revision used for optimistic settings writes */
   configRevision: number;
-  /** claude | openai | groq | openrouter | gemini | mistral */
-  llmProvider: string;
-  anthropicApiKey: string | null;
-  /** OpenAI key when llmProvider is openai */
-  openaiApiKey: string | null;
-  /** Google AI (Gemini) key when llmProvider is gemini */
-  googleApiKey: string | null;
-  /** Groq API key when llmProvider is groq */
-  groqApiKey: string | null;
-  /** OpenRouter API key when llmProvider is openrouter */
-  openrouterApiKey: string | null;
+  /** Hugging Face token for bundled-sidecar diarization (pyannote); optional. */
   hfToken: string | null;
-  ollamaModel: string;
-  /** Ollama HTTP base URL, e.g. http://127.0.0.1:11434 */
-  ollamaHost: string;
-  /** OpenRouter router/model id, e.g. openrouter/free or openrouter/auto */
-  openrouterModel: string;
   /** Built-in template id for auto-generated summaries */
   summaryTemplate: string;
-  /** Saved under Settings → Intelligence; referenced as `custom:<id>` in summaryTemplate */
+  /** Saved recap templates; referenced as `custom:<id>` in summaryTemplate */
   summaryCustomTemplates: SummaryCustomTemplate[];
   /** Recap template persistence generation; used for one-time migrations in the desktop app. */
   summaryTemplateStoreVersion?: number | null;
   summaryOutputLanguage: string;
   summaryDetailLevel: string;
   summaryExtraInstructions: string;
-  /** ISO 639-1 code (e.g. "en", "bn") or "auto" for language auto-detect. */
+  /** ISO 639-1 code (e.g. "en", "bn") or "auto" for language handling. */
   transcriptionLanguage: string;
-  /** Legacy setting retained for backward config compatibility. */
-  whisperModel: string;
   /** False until the user has finished the first-run wizard. */
   firstRunComplete: boolean;
-  /**
-   * Post-session transcript engine (offline, after recording). Live captions remain Speechmatics-only.
-   * `speechmatics` | `assemblyai`.
-   */
+  /** Post-session batch transcription — Speechmatics only. */
   transcriptionBackend: string;
+  /** AssemblyAI API key — recap via LLM Gateway. */
   assemblyAiApiKey: string | null;
-  /** `sidecar_llm` | `assemblyai_llm_gateway` — how recap text is produced. */
-  recapSummarizer: string;
   assemblyAiLlmGatewayModel: string;
   assemblyAiLlmGatewayRegion: string;
-  /** AssemblyAI pre-recorded `speech_models` (priority order); default Universal-2. */
-  assemblyAiSpeechModels: string[];
-  /** Mistral AI API key — Voxtral transcription and/or summaries when Mistral LLM is selected. */
-  mistralApiKey: string | null;
-  /** Speechmatics API key — required when transcriptionBackend is "speechmatics". */
+  /** Speechmatics API key — live captions and batch transcription. */
   speechmaticsApiKey: string | null;
   /** Portal region slug (eu2, eu1, us1, …). Must match where the API key was issued. */
   speechmaticsRegion: string;
-  /** Legacy setting retained for backward config compatibility. */
-  deepgramApiKey: string | null;
   /** Microphone input device name. null = system default. */
   micDevice: string | null;
   /** Capture system audio (meeting participants, video audio) via the
@@ -104,16 +77,6 @@ interface UseSettingsReturn {
 }
 
 const SettingsContext = createContext<UseSettingsReturn | null>(null);
-
-function normalizeAssemblyAiSpeechModelsInbound(raw: unknown): string[] {
-  const fallback = ['universal-2'];
-  if (!Array.isArray(raw)) return fallback;
-  const out = raw
-    .map((x) => (typeof x === 'string' ? x.trim() : ''))
-    .filter((x) => x.length > 0)
-    .slice(0, 12);
-  return out.length === 0 ? fallback : out;
-}
 
 /** Voice-slider range 0.6 .. 0.95; heals hand-edited `config.json` (e.g. string numbers). */
 function clampSpeakerThreshold(n: number): number {
@@ -160,20 +123,12 @@ export function normalizeSettingsInbound(s: Settings): Settings {
     typeof s.speechmaticsRegion === 'string' && s.speechmaticsRegion.trim()
       ? s.speechmaticsRegion.trim().toLowerCase()
       : 'eu2';
-  const recapSum =
-    typeof s.recapSummarizer === 'string' &&
-    (s.recapSummarizer === 'sidecar_llm' || s.recapSummarizer === 'assemblyai_llm_gateway')
-      ? s.recapSummarizer
-      : 'assemblyai_llm_gateway';
-  const tbRaw =
-    typeof s.transcriptionBackend === 'string' ? s.transcriptionBackend.trim().toLowerCase() : '';
-  const transcriptionBackend = tbRaw === 'assemblyai' ? 'assemblyai' : 'speechmatics';
 
   return {
     ...s,
-    transcriptionBackend,
-    recapSummarizer: recapSum,
+    transcriptionBackend: 'speechmatics',
     assemblyAiApiKey: s.assemblyAiApiKey ?? null,
+    hfToken: s.hfToken ?? null,
     assemblyAiLlmGatewayModel:
       typeof s.assemblyAiLlmGatewayModel === 'string' && s.assemblyAiLlmGatewayModel.trim()
         ? s.assemblyAiLlmGatewayModel.trim()
@@ -185,11 +140,6 @@ export function normalizeSettingsInbound(s: Settings): Settings {
           : '';
       return r === 'eu' ? 'eu' : 'us';
     })(),
-    assemblyAiSpeechModels: normalizeAssemblyAiSpeechModelsInbound(
-      'assemblyAiSpeechModels' in s
-        ? (s as { assemblyAiSpeechModels?: unknown }).assemblyAiSpeechModels
-        : undefined
-    ),
     speakerMatchThreshold: parseSpeakerThreshold(s.speakerMatchThreshold),
     captureSystemAudio: Boolean(s.captureSystemAudio),
     summaryTemplate: normalizeRecapTemplateId(s.summaryTemplate ?? 'meeting'),

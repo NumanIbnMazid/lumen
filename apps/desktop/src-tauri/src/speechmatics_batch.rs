@@ -1,6 +1,6 @@
 //! Speechmatics batch ASR + speaker diarization only (no Speech Intelligence summaries on their side).
 //!
-//! Recap stays in-app (AssemblyAI LLM Gateway or the local sidecar). See [`crate::post_meeting`].
+//! Recap stays in-app (AssemblyAI LLM Gateway). See [`crate::post_meeting`].
 //!
 //! Batch jobs use **`enhanced`** [`operating_point`](https://docs.speechmatics.com/speech-to-text/languages) for higher transcription quality.
 //!

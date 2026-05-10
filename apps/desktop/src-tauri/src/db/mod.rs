@@ -2299,3 +2299,27 @@ fn blob_to_f32(blob: &[u8]) -> Vec<f32> {
     }
     out
 }
+
+#[cfg(test)]
+mod sanitize_recap_template_id_tests {
+    use super::sanitize_recap_template_id;
+
+    #[test]
+    fn empty_defaults_to_meeting() {
+        assert_eq!(sanitize_recap_template_id(""), "meeting");
+        assert_eq!(sanitize_recap_template_id("   "), "meeting");
+    }
+
+    #[test]
+    fn backend_slugs_normalize_to_meeting() {
+        assert_eq!(sanitize_recap_template_id("speechmatics"), "meeting");
+        assert_eq!(sanitize_recap_template_id("Speechmatics-Batch"), "meeting");
+        assert_eq!(sanitize_recap_template_id("whisper"), "meeting");
+    }
+
+    #[test]
+    fn preserves_user_template_ids() {
+        assert_eq!(sanitize_recap_template_id("weekly_sync"), "weekly_sync");
+        assert_eq!(sanitize_recap_template_id(" My Title "), "My Title");
+    }
+}

@@ -4,6 +4,9 @@ set -euo pipefail
 echo "==> [1/7] Biome lint + format check..."
 pnpm biome check .
 
+echo "==> [1b/7] App version manifests (package.json / Cargo / tauri.conf)…"
+node scripts/sync-app-version.mjs --check
+
 echo "==> [2/7] TypeScript typecheck..."
 pnpm typecheck
 

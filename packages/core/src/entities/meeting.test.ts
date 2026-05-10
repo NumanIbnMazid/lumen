@@ -7,20 +7,18 @@ import {
   isMeetingStatus,
 } from './meeting.js';
 
-describe('MeetingId', () => {
-  it('createMeeting assigns a non-empty id', () => {
+describe('createMeeting', () => {
+  it('assigns a non-empty id', () => {
     const m = createMeeting({ title: 'Stand-up' });
     expect(m.id).toBeTruthy();
   });
 
-  it('two meetings get distinct ids', () => {
+  it('gives two meetings distinct ids', () => {
     const a = createMeeting({ title: 'A' });
     const b = createMeeting({ title: 'B' });
     expect(a.id).not.toBe(b.id);
   });
-});
 
-describe('createMeeting', () => {
   it('sets status to scheduled by default', () => {
     const m = createMeeting({ title: 'Demo' });
     expect(m.status).toBe('scheduled');

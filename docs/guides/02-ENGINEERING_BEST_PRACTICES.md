@@ -22,6 +22,8 @@ and modern testing strategy references), then adapted for this codebase.
 - Prefer trunk-based behavior: short-lived branches, frequent integration.
 - Avoid long-running divergence from `main`.
 - Keep PR/commit scope narrow (single responsibility per change).
+- **Integrate features only through a pull request into `main`** — no direct pushes of feature work to `main`.
+- **Every PR must pass all repository checks** (CI green) before merge.
 
 ### 2.2 Commit quality
 - Use Conventional Commits (`feat`, `fix`, `chore`, `docs`, etc.).
@@ -43,6 +45,7 @@ Adopt a practical test pyramid:
 - Minimal but critical end-to-end flows for recording/transcription/playback UX.
 
 Rules:
+- **New features must include automated tests** at the appropriate layer (see `docs/07-DEVELOPMENT.md` §4). Same expectation for substantive bugfixes when a regression test is practical.
 - Add tests for bug fixes where feasible.
 - Do not rely only on manual validation for cross-layer changes.
 - Prefer deterministic tests over flaky UI-only assertions.
