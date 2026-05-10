@@ -295,6 +295,11 @@ export function SessionDetail() {
                 Live
               </span>
             )}
+            {!isLive && session.status === 'interrupted' && !inTrash ? (
+              <span className="rounded-full bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium text-amber-300">
+                Interrupted
+              </span>
+            ) : null}
             <button
               type="button"
               onClick={startRename}

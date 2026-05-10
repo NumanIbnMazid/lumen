@@ -47,3 +47,16 @@ pub fn open_external_url(url: String) -> Result<(), String> {
     }
     open::that(trimmed).map_err(|e| e.to_string())
 }
+
+/// Opens the OS file manager at the app log directory (Finder, Explorer, etc.).
+#[tauri::command]
+pub fn reveal_log_folder(app: AppHandle) -> Result<(), String> {
+    let dir = app
+        .path()
+        .app_log_dir()
+        .map_err(|e| format!("log directory: {e}"))?;
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        log::warn!("create log dir {}: {e}", dir.display());
+    }
+    open::that(&dir).map_err(|e| e.to_string())
+}

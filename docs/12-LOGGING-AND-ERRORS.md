@@ -9,15 +9,11 @@ The desktop app uses [Tauri `tauri-plugin-log`](https://github.com/tauri-apps/pl
 - **Rotation**: approximately **5 MB** per file, keeping **7** historical files; the active file is typically named `lumen.log` (suffixes appear when rotated).
 - **Level**: **Info** and above from application code (`log::info!`, `warn!`, `error!` on the Rust side; `@tauri-apps/plugin-log` on the frontend for global handlers).
 
-Resolved paths match [Tauri path resolver](https://v2.tauri.app/reference/javascript/api/namespacepath/) `appLogDir` — commonly:
+Resolved paths come from Tauri’s [`app_log_dir`](https://v2.tauri.app/reference/javascript/api/namespacepath/) for bundle id `app.lumen.desktop`. The **exact** folder can differ between dev (`tauri dev`) and installed builds — avoid guessing from generic OS paths.
 
-| OS | Typical folder |
-| --- | --- |
-| macOS | `~/Library/Logs/app.lumen.desktop/logs/` |
-| Windows | `%LOCALAPPDATA%\app.lumen.desktop\logs\` |
-| Linux | `~/.local/share/app.lumen.desktop/logs/` |
+Under **Settings → Help**, use **Open log folder** to reveal the resolved directory in Finder / File Explorer / your file manager. Rotating files are named `lumen.log`, `lumen.*.log`, etc.
 
-The exact directory for the current machine is shown under **Settings → Help**.
+When investigating crashes, also watch the **terminal** where you ran `pnpm dev` / `tauri dev`: Rust panics and sidecar output appear there even if log files are hard to locate.
 
 ## Frontend error capture
 
@@ -31,7 +27,8 @@ On startup the webview installs:
 
 1. Open **Settings → Help**.
 2. Use **Copy diagnostic report** — includes app version, platform, resolved log path, and recent UI-side error lines from the buffer.
-3. Optionally open **GitHub issue** (opens in the default browser via the `open_external_url` command; only `http:` / `https:` URLs are allowed).
+3. Use **Open log folder** (opens the resolved log directory in the OS file manager via `reveal_log_folder`).
+4. Optionally open **GitHub issue** (opens in the default browser via the `open_external_url` command; only `http:` / `https:` URLs are allowed).
 
 Attach or paste relevant excerpts from `lumen.log` when the issue is hard to reproduce.
 
