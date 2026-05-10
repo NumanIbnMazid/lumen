@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 import os
 from collections import defaultdict
-from typing import Optional
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
@@ -25,8 +24,7 @@ def _get_pipeline(hf_token: str) -> object:
         from pyannote.audio import Pipeline  # type: ignore[import-untyped]
 
         logger.warning(
-            "[lumen] loading pyannote speaker-diarization-3.1 "
-            "(first run downloads ~1 GB) …"
+            "[lumen] loading pyannote speaker-diarization-3.1 (first run downloads ~1 GB) …"
         )
         _pipeline = Pipeline.from_pretrained(
             "pyannote/speaker-diarization-3.1",
@@ -50,7 +48,7 @@ def _get_embedder(hf_token: str) -> object:
 class DiarizeRequest(BaseModel):
     audio_path: str  # absolute path to a decoded WAV file on disk
     hf_token: str
-    num_speakers: Optional[int] = None  # hint; None → auto-detect
+    num_speakers: int | None = None  # hint; None → auto-detect
 
 
 class SpeakerSegment(BaseModel):

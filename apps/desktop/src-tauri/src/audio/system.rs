@@ -400,6 +400,10 @@ mod imp {
     struct Handle {
         _stream: cpal::Stream,
     }
+    // SAFETY: `cpal::Stream` is not `Send` on ALSA, but the handle is only ever
+    // stored inside the recording mutex and dropped on the same flow that
+    // created it (no cross-thread moves of the inner stream).
+    unsafe impl Send for Handle {}
     impl super::StopImpl for Handle {}
 
     pub fn is_supported() -> bool {

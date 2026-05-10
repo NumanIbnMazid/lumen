@@ -13,7 +13,7 @@ import threading
 # into the same directory as the Whisper models so a single LUMEN_MODEL_DIR
 # fully describes where on-disk model state lives. Must happen *before* any
 # pyannote / huggingface_hub import.
-if (_model_dir := os.environ.get("LUMEN_MODEL_DIR")):
+if _model_dir := os.environ.get("LUMEN_MODEL_DIR"):
     os.environ.setdefault("HF_HOME", _model_dir)
     os.environ.setdefault("HF_HUB_CACHE", os.path.join(_model_dir, "hub"))
 
