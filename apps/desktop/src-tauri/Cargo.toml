@@ -39,6 +39,9 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 
 # Base64 encoding for audio chunk IPC
 base64 = "0.22"
+tauri-plugin-log = { version = "2", features = ["colored"] }
+log = "0.4"
+open = "5"
 
 # ScreenCaptureKit bindings for macOS system-audio loopback (macOS 12.3+).
 [target.'cfg(target_os = "macos")'.dependencies]

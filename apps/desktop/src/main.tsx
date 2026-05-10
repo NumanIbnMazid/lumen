@@ -2,9 +2,11 @@ import { invoke } from '@tauri-apps/api/core';
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App';
+import { AppErrorBoundary } from './components/AppErrorBoundary.js';
 import { ThemeProvider } from './components/ThemeProvider.js';
 import type { Settings } from './hooks/useSettings.js';
 import type { ThemeKey } from './hooks/useTheme.js';
+import { installGlobalErrorHandlers } from './lib/globalErrorHandlers.js';
 import './index.css';
 
 const isPulse = new URLSearchParams(window.location.search).has('pulse');
@@ -35,6 +37,7 @@ function installDesktopGuards() {
 }
 
 installDesktopGuards();
+installGlobalErrorHandlers();
 
 async function bootstrap() {
   let initialTheme: ThemeKey = 'system';
@@ -50,9 +53,11 @@ async function bootstrap() {
 
   ReactDOM.createRoot(rootEl).render(
     <React.StrictMode>
-      <ThemeProvider initialTheme={initialTheme}>
-        <App />
-      </ThemeProvider>
+      <AppErrorBoundary>
+        <ThemeProvider initialTheme={initialTheme}>
+          <App />
+        </ThemeProvider>
+      </AppErrorBoundary>
     </React.StrictMode>
   );
 }

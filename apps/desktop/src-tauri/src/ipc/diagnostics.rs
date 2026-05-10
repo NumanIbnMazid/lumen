@@ -1,0 +1,49 @@
+use serde::Serialize;
+use tauri::{AppHandle, Manager};
+
+/// Snapshot for bug reports and support (paths are OS-standard per Tauri).
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticInfo {
+    pub app_version: String,
+    pub platform: String,
+    pub arch: String,
+    pub bundle_identifier: String,
+    /// Resolved app log directory (contains rotated `lumen*.log` files when using plugin-log).
+    pub log_directory: Option<String>,
+    /// Typical active log file basename / hint for users opening the folder manually.
+    pub primary_log_file_hint: Option<String>,
+}
+
+#[tauri::command]
+pub fn get_diagnostic_info(app: AppHandle) -> Result<DiagnosticInfo, String> {
+    let log_directory = app
+        .path()
+        .app_log_dir()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+
+    let primary_log_file_hint = log_directory.as_ref().map(|dir| {
+        let sep = if cfg!(windows) { '\\' } else { '/' };
+        format!("{dir}{sep}lumen.log")
+    });
+
+    Ok(DiagnosticInfo {
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        platform: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        bundle_identifier: "app.lumen.desktop".to_string(),
+        log_directory,
+        primary_log_file_hint,
+    })
+}
+
+/// Opens `http:` / `https:` URLs in the system default browser (bug-report links).
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err("Only http(s) URLs are allowed".to_string());
+    }
+    open::that(trimmed).map_err(|e| e.to_string())
+}

@@ -1,3 +1,4 @@
+pub mod diagnostics;
 pub mod margins;
 pub mod meetings;
 pub mod pipeline;

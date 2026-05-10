@@ -5,6 +5,7 @@
   "windows": ["main", "overlay", "pulse"],
   "permissions": [
     "core:default",
-    "notification:default"
+    "notification:default",
+    "log:default"
   ]
 }
