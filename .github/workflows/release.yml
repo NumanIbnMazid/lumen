@@ -68,7 +68,13 @@ jobs:
       - name: Align app version with git tag
         shell: bash
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            # workflow_dispatch or non-tag ref: use version already committed (e.g. main).
+            VERSION="$(node -p "require('./package.json').version")"
+          fi
           node scripts/sync-app-version.mjs --set "$VERSION"
 
       # -- Python / sidecar --
