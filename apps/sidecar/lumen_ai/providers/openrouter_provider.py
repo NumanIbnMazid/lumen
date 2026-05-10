@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 _BASE_URL = "https://openrouter.ai/api/v1"
 _DEFAULT_MODEL = "openrouter/free"
 
+
 def _strip_json_fence(raw: str) -> str:
     text = raw.strip()
     if text.startswith("```"):
@@ -42,7 +43,7 @@ def generate_summary(
     extra_instructions: str = "",
     template_extra_guidance: str | None = None,
 ) -> dict[str, object]:
-    OpenAI = openai_client_cls()
+    openai_cls = openai_client_cls()
 
     guide = combined_template_guidance(template, template_extra_guidance)
     system = "\n\n".join(
@@ -71,7 +72,7 @@ def generate_summary(
         "Produce valid JSON matching the schema now."
     )
 
-    client = OpenAI(
+    client = openai_cls(
         api_key=api_key,
         base_url=_BASE_URL,
         default_headers={
@@ -101,7 +102,8 @@ def generate_summary(
             "No conversational text, markdown fences, model talk, or preamble."
         )
         repair_user = (
-            "Normalize the following into strict JSON object syntax only — preserve keys and string values where possible:\n\n"
+            "Normalize the following into strict JSON object syntax only — "
+            "preserve keys and string values where possible:\n\n"
             f"{raw}"
         )
         repair_resp = client.chat.completions.create(

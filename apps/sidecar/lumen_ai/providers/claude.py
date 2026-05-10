@@ -65,4 +65,3 @@ def generate_summary(
     raw = message.content[0].text.strip()
     logger.debug("[claude] raw response prefix: %s", raw[:200])
     return json.loads(raw)
-
