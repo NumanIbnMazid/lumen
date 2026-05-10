@@ -82,13 +82,22 @@ export const LIVE_TRANSCRIPT_HIGHLIGHT_LAG_MS = 160;
  */
 const PLAYBACK_UTTERANCE_MIN_SPAN_MS = 50;
 
+/** How to break ties when `tMs` falls inside multiple sentences’ time windows (common ASR overlap). */
+export type SentenceHighlightOverlap = 'earliest-contained' | 'latest-contained';
+
 /**
- * Earliest-started sentence whose `[start,end]` window still contains `tMs`.
- * Among overlaps, this keeps the highlight on the prior line until its `endMs` passes.
+ * Sentence whose `[start,end]` window contains `tMs`. When several overlap, either the
+ * **earliest**-started (live/Echo: avoid advancing before the prior utterance’s audio ends in data)
+ * or **latest**-started (file playback: follow the line currently being spoken).
  */
-function indexOfContainedUtterance(sentences: Sentence[], tMs: number): number | null {
+function indexOfContainedUtterance(
+  sentences: Sentence[],
+  tMs: number,
+  overlap: SentenceHighlightOverlap
+): number | null {
   let bestIdx: number | null = null;
-  let bestStart = Number.POSITIVE_INFINITY;
+  let bestStart =
+    overlap === 'latest-contained' ? Number.NEGATIVE_INFINITY : Number.POSITIVE_INFINITY;
 
   for (let i = 0; i < sentences.length; i++) {
     const s = sentences[i];
@@ -96,7 +105,15 @@ function indexOfContainedUtterance(sentences: Sentence[], tMs: number): number |
     const start = s.startMs;
     const end = Math.max(s.endMs, start + PLAYBACK_UTTERANCE_MIN_SPAN_MS);
     if (tMs < start || tMs > end) continue;
-    if (start < bestStart || (start === bestStart && (bestIdx === null || i < bestIdx))) {
+
+    if (overlap === 'latest-contained') {
+      if (bestIdx === null || start > bestStart) {
+        bestStart = start;
+        bestIdx = i;
+      } else if (start === bestStart && bestIdx !== null && i < bestIdx) {
+        bestIdx = i;
+      }
+    } else if (start < bestStart || (start === bestStart && (bestIdx === null || i < bestIdx))) {
       bestStart = start;
       bestIdx = i;
     }
@@ -138,10 +155,14 @@ function indexOfLatestStartNotAfter(sentences: Sentence[], tMs: number): number 
  * - If none contain `tMs`: use the latest `startMs` still ≤ `tMs`, breaking ties on **earliest**
  *   transcript row (handles duplicate / zero `start_ms` without sticking on the last line).
  */
-export function sentenceIndexAtPlayhead(sentences: Sentence[], tMs: number): number | null {
+export function sentenceIndexAtPlayhead(
+  sentences: Sentence[],
+  tMs: number,
+  overlap: SentenceHighlightOverlap = 'earliest-contained'
+): number | null {
   if (sentences.length === 0 || !Number.isFinite(tMs)) return null;
 
-  const contained = indexOfContainedUtterance(sentences, tMs);
+  const contained = indexOfContainedUtterance(sentences, tMs, overlap);
   if (contained !== null) return contained;
 
   const byStart = indexOfLatestStartNotAfter(sentences, tMs);
