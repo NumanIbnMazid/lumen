@@ -1,6 +1,6 @@
 {
   "name": "lumen",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "scripts": {
     "dev": "turbo dev",
@@ -13,6 +13,7 @@
     "verify": "bash scripts/verify.sh",
     "sync-version": "node scripts/sync-app-version.mjs",
     "check-version": "node scripts/sync-app-version.mjs --check",
+    "generate-installer-assets": "node scripts/generate-nsis-bitmaps.mjs",
     "sidecar:install": "cd apps/sidecar && uv sync --dev",
     "tauri:setup": "cd apps/desktop && pnpm tauri info",
     "gen:bindings": "cd apps/desktop && cargo test",
