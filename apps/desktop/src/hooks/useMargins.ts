@@ -1,5 +1,5 @@
-import { invoke } from '@tauri-apps/api/core';
 import { useCallback, useEffect, useState } from 'react';
+import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 
 export interface NoteRow {
   id: string;
@@ -22,10 +22,9 @@ export function useMargins(meetingId: string | undefined | null) {
     }
     setLoading(true);
     try {
-      const rows = await invoke<NoteRow[]>('list_notes', { meetingId });
-      setNotes(rows);
-    } catch {
-      // ignore
+      const r = await invokeWithFeedback<NoteRow[]>('list_notes', { meetingId });
+      if (r.ok) setNotes(r.data);
+      else setNotes([]);
     } finally {
       setLoading(false);
     }
@@ -38,35 +37,24 @@ export function useMargins(meetingId: string | undefined | null) {
   const addNote = useCallback(
     async (text: string, timestampMs: number): Promise<NoteRow | null> => {
       if (!meetingId) return null;
-      try {
-        const note = await invoke<NoteRow>('add_note', { meetingId, text, timestampMs });
-        setNotes((prev) => [...prev, note]);
-        return note;
-      } catch {
-        return null;
-      }
+      const added = await invokeWithFeedback<NoteRow>('add_note', { meetingId, text, timestampMs });
+      if (!added.ok) return null;
+      setNotes((prev) => [...prev, added.data]);
+      return added.data;
     },
     [meetingId]
   );
 
   const updateNote = useCallback(async (id: string, text: string) => {
-    try {
-      await invoke('update_note', { id, text });
-      setNotes((prev) =>
-        prev.map((n) => (n.id === id ? { ...n, text, updatedAt: Date.now() } : n))
-      );
-    } catch {
-      // ignore
-    }
+    const r = await invokeWithFeedback<void>('update_note', { id, text });
+    if (!r.ok) return;
+    setNotes((prev) => prev.map((n) => (n.id === id ? { ...n, text, updatedAt: Date.now() } : n)));
   }, []);
 
   const deleteNote = useCallback(async (id: string) => {
-    try {
-      await invoke('delete_note', { id });
-      setNotes((prev) => prev.filter((n) => n.id !== id));
-    } catch {
-      // ignore
-    }
+    const r = await invokeWithFeedback<void>('delete_note', { id });
+    if (!r.ok) return;
+    setNotes((prev) => prev.filter((n) => n.id !== id));
   }, []);
 
   return { notes, loading, addNote, updateNote, deleteNote };

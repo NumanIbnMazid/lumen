@@ -1,7 +1,7 @@
-import { invoke } from '@tauri-apps/api/core';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { formatDuration, formatSessionDate } from '../hooks/useSessions.js';
+import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
 
 interface VoiceLibraryProfile {
@@ -126,35 +126,46 @@ export function VoicesLibraryPage() {
   }, [profiles]);
 
   const loadProfileDetails = useCallback(async (profileId: string) => {
-    const [sessionRows, speakerRows] = await Promise.all([
-      invoke<VoiceProfileSession[]>('get_voice_profile_sessions', {
+    const sessionsR = await invokeWithFeedback<VoiceProfileSession[]>(
+      'get_voice_profile_sessions',
+      {
         voice_profile_id: profileId,
         voiceProfileId: profileId,
-      }),
-      invoke<VoiceProfileSpeaker[]>('get_voice_profile_speakers', {
+      }
+    );
+    const speakersR = await invokeWithFeedback<VoiceProfileSpeaker[]>(
+      'get_voice_profile_speakers',
+      {
         voice_profile_id: profileId,
         voiceProfileId: profileId,
-      }),
-    ]);
-    setSessions(sessionRows);
-    setSpeakers(speakerRows);
+      }
+    );
+    if (!sessionsR.ok || !speakersR.ok) {
+      setSessions([]);
+      setSpeakers([]);
+      return;
+    }
+    setSessions(sessionsR.data);
+    setSpeakers(speakersR.data);
   }, []);
 
-  const reloadProfiles = useCallback(() => {
+  const reloadProfiles = useCallback(async () => {
     setLoading(true);
-    invoke<VoiceLibraryProfile[]>('list_voice_library_profiles')
-      .then((rows) => {
-        setProfiles(rows);
-        setSelectedId((prev) =>
-          prev && rows.some((r) => r.id === prev) ? prev : (rows[0]?.id ?? null)
-        );
-      })
-      .catch(() => setProfiles([]))
-      .finally(() => setLoading(false));
+    const r = await invokeWithFeedback<VoiceLibraryProfile[]>('list_voice_library_profiles');
+    if (r.ok) {
+      const rows = r.data;
+      setProfiles(rows);
+      setSelectedId((prev) =>
+        prev && rows.some((row) => row.id === prev) ? prev : (rows[0]?.id ?? null)
+      );
+    } else {
+      setProfiles([]);
+    }
+    setLoading(false);
   }, []);
 
   useEffect(() => {
-    reloadProfiles();
+    void reloadProfiles();
   }, [reloadProfiles]);
 
   useEffect(() => {
@@ -197,20 +208,16 @@ export function VoicesLibraryPage() {
     setRenaming(true);
     setActionError(null);
     setActionMessage(null);
-    try {
-      await invoke('rename_voice_profile', {
-        voiceProfileId: selected.id,
-        name: nextName,
-      });
+    const ren = await invokeWithFeedback<void>('rename_voice_profile', {
+      voiceProfileId: selected.id,
+      name: nextName,
+    });
+    if (ren.ok) {
       setProfiles((prev) => prev.map((p) => (p.id === selected.id ? { ...p, name: nextName } : p)));
-      reloadProfiles();
+      void reloadProfiles();
       setActionMessage(`Renamed profile to "${nextName}".`);
-    } catch (err) {
-      const details = err instanceof Error ? err.message : String(err);
-      setActionError(`Rename failed: ${details}`);
-    } finally {
-      setRenaming(false);
     }
+    setRenaming(false);
   };
 
   const deleteSelected = async () => {
@@ -220,24 +227,20 @@ export function VoicesLibraryPage() {
     setActionMessage(null);
     const deletedId = selected.id;
     const deletedName = selected.name;
-    try {
-      await invoke('delete_voice_profile', {
-        voiceProfileId: deletedId,
-      });
+    const del = await invokeWithFeedback<void>('delete_voice_profile', {
+      voiceProfileId: deletedId,
+    });
+    if (del.ok) {
       const next = profiles.filter((p) => p.id !== deletedId);
       setProfiles(next);
       setSelectedId(next[0]?.id ?? null);
-      reloadProfiles();
+      void reloadProfiles();
       setSessions([]);
       setSpeakers([]);
       setActionMessage(`Deleted profile "${deletedName}".`);
-    } catch (err) {
-      const details = err instanceof Error ? err.message : String(err);
-      setActionError(`Delete failed: ${details}`);
-    } finally {
-      setDeleting(false);
-      setShowDeleteConfirm(false);
     }
+    setDeleting(false);
+    setShowDeleteConfirm(false);
   };
 
   const mergeSelectedIntoTarget = async () => {
@@ -258,24 +261,20 @@ export function VoicesLibraryPage() {
     const targetId = target.id;
     const sourceName = selected.name;
     const targetName = target.name;
-    try {
-      await invoke('merge_voice_profiles', {
-        sourceProfileId: sourceId,
-        targetProfileId: targetId,
-      });
+    const merged = await invokeWithFeedback<void>('merge_voice_profiles', {
+      sourceProfileId: sourceId,
+      targetProfileId: targetId,
+    });
+    if (merged.ok) {
       setProfiles((prev) => prev.filter((p) => p.id !== sourceId));
       setSelectedId(targetId);
-      reloadProfiles();
+      void reloadProfiles();
       setSessions([]);
       setSpeakers([]);
       setActionMessage(`Merged "${sourceName}" into "${targetName}".`);
-    } catch (err) {
-      const details = err instanceof Error ? err.message : String(err);
-      setActionError(`Merge failed: ${details}`);
-    } finally {
-      setMerging(false);
-      setShowMergeConfirm(false);
     }
+    setMerging(false);
+    setShowMergeConfirm(false);
   };
 
   const unlinkSpeaker = async (speaker: VoiceProfileSpeaker) => {
@@ -287,22 +286,18 @@ export function VoicesLibraryPage() {
     setUnlinkingSpeakerId(speaker.speakerId);
     setActionError(null);
     setActionMessage(null);
-    try {
-      await invoke('unlink_speaker_from_voice_profile', {
-        speakerId: speaker.speakerId,
-      });
+    const un = await invokeWithFeedback<void>('unlink_speaker_from_voice_profile', {
+      speakerId: speaker.speakerId,
+    });
+    if (un.ok) {
       setSpeakers((prev) => prev.filter((sp) => sp.speakerId !== speaker.speakerId));
-      reloadProfiles();
+      void reloadProfiles();
       if (selectedId) {
         await loadProfileDetails(selectedId);
       }
       setActionMessage(`Unlinked "${speaker.speakerName ?? speaker.speakerLabel}".`);
-    } catch (err) {
-      const details = err instanceof Error ? err.message : String(err);
-      setActionError(`Unlink failed: ${details}`);
-    } finally {
-      setUnlinkingSpeakerId(null);
     }
+    setUnlinkingSpeakerId(null);
   };
 
   return (

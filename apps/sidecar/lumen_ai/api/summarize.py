@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from typing import Any, Optional
+from typing import Any
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
@@ -97,23 +97,23 @@ class SummarizeRequest(BaseModel):
     transcript: list[TranscriptLine]
     template: str
     provider: str  # claude | openai | groq | openrouter | gemini | mistral
-    api_key: Optional[str] = None
+    api_key: str | None = None
     ollama_model: str = "llama3.2"
     ollama_host: str = "http://127.0.0.1:11434"
     openrouter_model: str = "openrouter/free"
     output_language: str = Field(default="en", description="ISO-639-1 code for summary prose")
     detail_level: str = Field(default="standard")  # concise | standard | detailed
     extra_instructions: str = ""
-    template_extra_guidance: Optional[str] = None
+    template_extra_guidance: str | None = None
 
 
 class SectionOut(BaseModel):
     title: str
     content: str
     speakers: list[str] = Field(default_factory=list)
-    start_time_s: Optional[float] = None
-    end_time_s: Optional[float] = None
-    transcript_evidence: Optional[str] = None
+    start_time_s: float | None = None
+    end_time_s: float | None = None
+    transcript_evidence: str | None = None
 
 
 class TimestampOut(BaseModel):
@@ -123,15 +123,18 @@ class TimestampOut(BaseModel):
 
 class SummarizeResponse(BaseModel):
     title: str
-    session_list_title: Optional[str] = Field(
+    session_list_title: str | None = Field(
         default=None,
-        description="Short label for the session list in the app (optional; app may fall back to title).",
+        description=(
+            "Short label for the session list in the app "
+            "(optional; app may fall back to title)."
+        ),
     )
     sections: list[SectionOut]
     action_items: list[str]
     key_timestamps: list[TimestampOut]
     provider_used: str = Field(description="Actual LLM backend that produced this summary")
-    fallback_notice: Optional[str] = Field(
+    fallback_notice: str | None = Field(
         default=None,
         description="Shown when cloud failed and we used Ollama (or similar fallback).",
     )
@@ -298,7 +301,7 @@ def _parse_response(
     raw: dict[str, object],
     *,
     provider_used: str,
-    fallback_notice: Optional[str],
+    fallback_notice: str | None,
 ) -> SummarizeResponse:
     sections_raw = raw.get("sections", [])
     if not isinstance(sections_raw, list):
@@ -351,7 +354,7 @@ def _parse_response(
         session_raw = raw.get("sessionListTitle")
     if session_raw is None:
         session_raw = raw.get("session_title")
-    session_list_title: Optional[str] = None
+    session_list_title: str | None = None
     if isinstance(session_raw, str):
         st = session_raw.strip()
         if st:
@@ -387,7 +390,12 @@ def _is_effectively_empty_response(resp: SummarizeResponse) -> bool:
             continue
         has_meaningful_section = True
         break
-    return (not has_meaningful_section) and (not has_actions) and (not has_timestamps) and title_is_default
+    return (
+        (not has_meaningful_section)
+        and (not has_actions)
+        and (not has_timestamps)
+        and title_is_default
+    )
 
 
 def _empty_retry_extra(extra: str) -> str:
@@ -399,10 +407,14 @@ def _empty_retry_extra(extra: str) -> str:
     return strict
 
 
-def _cloud_generate(req: SummarizeRequest, transcript_text: str, langs: str, detail: str, extra: str) -> dict[str, object]:
+def _cloud_generate(
+    req: SummarizeRequest, transcript_text: str, langs: str, detail: str, extra: str
+) -> dict[str, object]:
     if req.provider == "claude":
         if not req.api_key:
-            raise HTTPException(status_code=422, detail="api_key is required for the claude provider")
+            raise HTTPException(
+                status_code=422, detail="api_key is required for the claude provider"
+            )
         from lumen_ai.providers import claude as claude_prov
 
         return claude_prov.generate_summary(
@@ -416,7 +428,9 @@ def _cloud_generate(req: SummarizeRequest, transcript_text: str, langs: str, det
         )
     if req.provider == "openai":
         if not req.api_key:
-            raise HTTPException(status_code=422, detail="api_key is required for the openai provider")
+            raise HTTPException(
+                status_code=422, detail="api_key is required for the openai provider"
+            )
         from lumen_ai.providers import openai_provider
 
         return openai_provider.generate_summary(
@@ -444,7 +458,9 @@ def _cloud_generate(req: SummarizeRequest, transcript_text: str, langs: str, det
         )
     if req.provider == "openrouter":
         if not req.api_key:
-            raise HTTPException(status_code=422, detail="api_key is required for the openrouter provider")
+            raise HTTPException(
+                status_code=422, detail="api_key is required for the openrouter provider"
+            )
         from lumen_ai.providers import openrouter_provider
 
         return openrouter_provider.generate_summary(
@@ -459,7 +475,9 @@ def _cloud_generate(req: SummarizeRequest, transcript_text: str, langs: str, det
         )
     if req.provider == "gemini":
         if not req.api_key:
-            raise HTTPException(status_code=422, detail="api_key is required for the gemini provider")
+            raise HTTPException(
+                status_code=422, detail="api_key is required for the gemini provider"
+            )
         from lumen_ai.providers import gemini_provider
 
         return gemini_provider.generate_summary(
@@ -473,7 +491,9 @@ def _cloud_generate(req: SummarizeRequest, transcript_text: str, langs: str, det
         )
     if req.provider == "mistral":
         if not req.api_key:
-            raise HTTPException(status_code=422, detail="api_key is required for the mistral provider")
+            raise HTTPException(
+                status_code=422, detail="api_key is required for the mistral provider"
+            )
         from lumen_ai.providers import mistral_provider
 
         return mistral_provider.generate_summary(
@@ -517,14 +537,16 @@ def summarize(req: SummarizeRequest) -> SummarizeResponse:
         )
 
     used = req.provider
-    fallback_notice: Optional[str] = None
+    fallback_notice: str | None = None
     raw: dict[str, object]
 
     try:
         raw = _invoke_llm_raw(lambda: _cloud_generate(req, transcript_text, langs, detail, extra))
     except ImportError as imp_err:
         logger.warning("[summarize] %s SDK missing: %s", req.provider, imp_err)
-        raise HTTPException(status_code=503, detail=_missing_deps_message(str(imp_err))) from imp_err
+        raise HTTPException(
+            status_code=503, detail=_missing_deps_message(str(imp_err))
+        ) from imp_err
     except HTTPException:
         raise
     except Exception as api_err:
@@ -535,7 +557,12 @@ def summarize(req: SummarizeRequest) -> SummarizeResponse:
 
     parsed = _parse_response(raw, provider_used=used, fallback_notice=fallback_notice)
     if not _is_effectively_empty_response(parsed):
-        logger.debug("[summarize] provider_used=%s requested=%s template=%s", used, req.provider, req.template)
+        logger.debug(
+            "[summarize] provider_used=%s requested=%s template=%s",
+            used,
+            req.provider,
+            req.template,
+        )
         return parsed
 
     logger.warning("[summarize] provider %s returned empty payload", used)

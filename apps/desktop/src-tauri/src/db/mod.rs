@@ -424,10 +424,7 @@ pub struct VoiceLibrarySpeakerRow {
 fn session_placeholder_title(meeting_id: &str) -> String {
     let short: String = meeting_id.chars().filter(|c| *c != '-').take(8).collect();
     if short.is_empty() {
-        return format!(
-            "Session-{}",
-            meeting_id.chars().take(8).collect::<String>()
-        );
+        return format!("Session-{}", meeting_id.chars().take(8).collect::<String>());
     }
     format!("Session-{short}")
 }
@@ -594,7 +591,11 @@ impl DbHandle {
                     text.to_string()
                 } else {
                     // Find last space before 60-char boundary
-                    let cutoff: usize = text.char_indices().nth(60).map(|(i, _)| i).unwrap_or(text.len());
+                    let cutoff: usize = text
+                        .char_indices()
+                        .nth(60)
+                        .map(|(i, _)| i)
+                        .unwrap_or(text.len());
                     match text[..cutoff].rfind(' ') {
                         Some(pos) => format!("{}…", &text[..pos]),
                         None => format!("{}…", &text[..cutoff]),
@@ -756,9 +757,7 @@ impl DbHandle {
     /// user deletes the session while batch transcription or recap is running).
     pub fn meeting_exists(&self, meeting_id: &str) -> Result<bool, DbError> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT 1 FROM meeting WHERE id = ?1 LIMIT 1",
-        )?;
+        let mut stmt = conn.prepare("SELECT 1 FROM meeting WHERE id = ?1 LIMIT 1")?;
         stmt.exists(params![meeting_id]).map_err(DbError::from)
     }
 
@@ -829,14 +828,47 @@ impl DbHandle {
     }
 
     /// Permanently removes a session and all related rows (cannot be undone).
+    ///
+    /// Foreign keys are temporarily disabled for this operation only: manual delete order has been
+    /// fragile across migrations (`private_note` ↔ `transcript_segment`, embeddings, etc.). The
+    /// purge runs in one transaction, then FK enforcement is restored for the rest of the app.
     pub fn permanently_delete_meeting(&self, meeting_id: &str) -> Result<(), DbError> {
-        let conn = self.conn.lock().unwrap();
-        Self::hard_delete_meeting_in_conn(&conn, meeting_id)
+        let mut conn = self.conn.lock().unwrap();
+        conn.execute("PRAGMA foreign_keys = OFF", [])?;
+        let delete_result = (|| -> Result<(), DbError> {
+            let tx = conn.transaction()?;
+            Self::hard_delete_meeting_in_conn(&tx, meeting_id)?;
+            tx.commit()?;
+            Ok(())
+        })();
+        // Restore enforcement even if the delete failed (transaction rolled back).
+        let _ = conn.execute("PRAGMA foreign_keys = ON", []);
+        delete_result
+    }
+
+    /// Like [`Self::permanently_delete_meeting`], but removes many meetings under one FK toggle.
+    /// Used by empty-trash after audio cleanup. Caller must remove files first (see IPC).
+    pub fn permanently_delete_meetings_by_id(&self, meeting_ids: &[String]) -> Result<(), DbError> {
+        if meeting_ids.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap();
+        conn.execute("PRAGMA foreign_keys = OFF", [])?;
+        let batch_result = (|| -> Result<(), DbError> {
+            for id in meeting_ids {
+                let tx = conn.transaction()?;
+                Self::hard_delete_meeting_in_conn(&tx, id)?;
+                tx.commit()?;
+            }
+            Ok(())
+        })();
+        let _ = conn.execute("PRAGMA foreign_keys = ON", []);
+        batch_result
     }
 
     fn hard_delete_meeting_in_conn(conn: &Connection, meeting_id: &str) -> Result<(), DbError> {
-        // transcript_segment, speaker, summary have no CASCADE in original schema
-        // so we delete them manually before removing the meeting row.
+        // Manual deletes must respect foreign keys: `private_note.transcript_segment_id` references
+        // `transcript_segment`, and `speaker_embedding` references `speaker`.
         conn.execute(
             "DELETE FROM meeting_search WHERE meeting_id = ?1",
             params![meeting_id],
@@ -853,52 +885,92 @@ impl DbHandle {
             "DELETE FROM summary_timestamp WHERE summary_id IN (SELECT id FROM summary WHERE meeting_id = ?1)",
             params![meeting_id],
         )?;
-        conn.execute("DELETE FROM summary WHERE meeting_id = ?1", params![meeting_id])?;
         conn.execute(
-            "DELETE FROM transcript_segment WHERE meeting_id = ?1",
+            "DELETE FROM summary WHERE meeting_id = ?1",
             params![meeting_id],
         )?;
-        conn.execute("DELETE FROM speaker WHERE meeting_id = ?1", params![meeting_id])?;
+
+        // Heal notes that point at missing segments (e.g. partial deletes / legacy paths) so FK
+        // checks do not block the purge below.
+        conn.execute(
+            "UPDATE private_note SET transcript_segment_id = NULL
+             WHERE transcript_segment_id IS NOT NULL
+               AND NOT EXISTS (
+                 SELECT 1 FROM transcript_segment ts WHERE ts.id = private_note.transcript_segment_id
+               )",
+            [],
+        )?;
+        // `private_note.transcript_segment_id` references `transcript_segment`. Notes from other
+        // meetings could reference segments in this meeting; clear backlinks before removing segments.
+        conn.execute(
+            "UPDATE private_note SET transcript_segment_id = NULL WHERE transcript_segment_id IN (SELECT id FROM transcript_segment WHERE meeting_id = ?1)",
+            params![meeting_id],
+        )?;
+        conn.execute(
+            "DELETE FROM private_note WHERE meeting_id = ?1",
+            params![meeting_id],
+        )?;
+
+        // Drop speaker links before removing speakers (defensive if segment↔speaker ordering changes).
+        conn.execute(
+            "UPDATE transcript_segment SET speaker_id = NULL, speaker_updated_at = NULL, speaker_update_reason = NULL WHERE meeting_id = ?1",
+            params![meeting_id],
+        )?;
+
         conn.execute(
             "DELETE FROM speaker_embedding WHERE speaker_id IN (SELECT id FROM speaker WHERE meeting_id = ?1)",
             params![meeting_id],
         )?;
-        conn.execute("DELETE FROM private_note WHERE meeting_id = ?1", params![meeting_id])?;
-        conn.execute("DELETE FROM recording WHERE meeting_id = ?1", params![meeting_id])?;
+        conn.execute(
+            "DELETE FROM transcript_segment WHERE meeting_id = ?1",
+            params![meeting_id],
+        )?;
+        conn.execute(
+            "DELETE FROM speaker WHERE meeting_id = ?1",
+            params![meeting_id],
+        )?;
+        conn.execute(
+            "DELETE FROM recording WHERE meeting_id = ?1",
+            params![meeting_id],
+        )?;
         conn.execute("DELETE FROM meeting WHERE id = ?1", params![meeting_id])?;
         Ok(())
     }
 
-    pub fn empty_trash(&self) -> Result<usize, DbError> {
+    pub fn trashed_meeting_ids(&self) -> Result<Vec<String>, DbError> {
         let conn = self.conn.lock().unwrap();
-        let ids: Vec<String> = {
-            let mut stmt = conn.prepare("SELECT id FROM meeting WHERE deleted_at IS NOT NULL")?;
-            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        };
-        let n = ids.len();
-        for id in ids {
-            Self::hard_delete_meeting_in_conn(&conn, &id)?;
-        }
-        Ok(n)
+        let mut stmt = conn.prepare("SELECT id FROM meeting WHERE deleted_at IS NOT NULL")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
     }
 
-    /// Removes trashed sessions older than [`TRASH_RETENTION_MS`].
-    pub fn purge_expired_trash(&self) -> Result<usize, DbError> {
+    /// Trashed sessions older than [`TRASH_RETENTION_MS`].
+    pub fn expired_trashed_meeting_ids(&self) -> Result<Vec<String>, DbError> {
         let conn = self.conn.lock().unwrap();
         let cutoff = now_ms().saturating_sub(TRASH_RETENTION_MS);
-        let ids: Vec<String> = {
-            let mut stmt = conn.prepare(
-                "SELECT id FROM meeting WHERE deleted_at IS NOT NULL AND deleted_at < ?1",
-            )?;
-            let rows = stmt.query_map(params![cutoff], |row| row.get::<_, String>(0))?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        };
-        let n = ids.len();
-        for id in ids {
-            Self::hard_delete_meeting_in_conn(&conn, &id)?;
+        let mut stmt = conn
+            .prepare("SELECT id FROM meeting WHERE deleted_at IS NOT NULL AND deleted_at < ?1")?;
+        let rows = stmt.query_map(params![cutoff], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+    }
+
+    pub fn recording_encrypted_paths_for_meeting(
+        &self,
+        meeting_id: &str,
+    ) -> Result<Vec<String>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT encrypted_path FROM recording WHERE meeting_id = ?1 AND encrypted_path IS NOT NULL",
+        )?;
+        let rows = stmt.query_map(params![meeting_id], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            let p = r?;
+            if !p.trim().is_empty() {
+                out.push(p);
+            }
         }
-        Ok(n)
+        Ok(out)
     }
 
     // -------------------------------------------------------------------------
@@ -960,10 +1032,10 @@ impl DbHandle {
     }
 
     pub fn delete_private_note(&self, note_id: &str) -> Result<(), DbError> {
-        self.conn.lock().unwrap().execute(
-            "DELETE FROM private_note WHERE id = ?1",
-            params![note_id],
-        )?;
+        self.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM private_note WHERE id = ?1", params![note_id])?;
         Ok(())
     }
 
@@ -1054,7 +1126,10 @@ impl DbHandle {
     /// them. Keeps existing speaker rows to preserve user-assigned names/matches.
     /// Nulls transcript segment backlinks on notes to satisfy FK constraints.
     #[allow(dead_code)] // No batch replacement provider wired currently; kept for future use.
-    pub fn clear_meeting_live_transcript_and_speakers(&self, meeting_id: &str) -> Result<(), DbError> {
+    pub fn clear_meeting_live_transcript_and_speakers(
+        &self,
+        meeting_id: &str,
+    ) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "UPDATE private_note SET transcript_segment_id = NULL WHERE meeting_id = ?1",
@@ -1169,7 +1244,11 @@ impl DbHandle {
         rows.next().transpose().map_err(DbError::from)
     }
 
-    pub fn upsert_speaker_by_label(&self, meeting_id: &str, label: &str) -> Result<SpeakerRow, DbError> {
+    pub fn upsert_speaker_by_label(
+        &self,
+        meeting_id: &str,
+        label: &str,
+    ) -> Result<SpeakerRow, DbError> {
         if let Some(existing) = self.get_speaker_by_label(meeting_id, label)? {
             return Ok(existing);
         }
@@ -1295,7 +1374,11 @@ impl DbHandle {
     }
 
     #[allow(dead_code)]
-    pub fn upsert_speaker_embedding(&self, speaker_id: &str, embedding: &[f32]) -> Result<(), DbError> {
+    pub fn upsert_speaker_embedding(
+        &self,
+        speaker_id: &str,
+        embedding: &[f32],
+    ) -> Result<(), DbError> {
         if embedding.is_empty() {
             return Ok(());
         }
@@ -1310,9 +1393,8 @@ impl DbHandle {
 
     pub fn get_speaker_embedding(&self, speaker_id: &str) -> Result<Option<Vec<f32>>, DbError> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT embedding FROM speaker_embedding WHERE speaker_id = ?1 LIMIT 1",
-        )?;
+        let mut stmt =
+            conn.prepare("SELECT embedding FROM speaker_embedding WHERE speaker_id = ?1 LIMIT 1")?;
         let mut rows = stmt.query_map(params![speaker_id], |row| row.get::<_, Vec<u8>>(0))?;
         let Some(blob) = rows.next().transpose()? else {
             return Ok(None);
@@ -1355,7 +1437,8 @@ impl DbHandle {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })?
             .collect::<Result<Vec<_>, _>>()?;
-        let mut grouped: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+        let mut grouped: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
         for (name, identifier) in rows {
             grouped.entry(name).or_default().push(identifier);
         }
@@ -1484,7 +1567,10 @@ impl DbHandle {
             "DELETE FROM voice_embedding WHERE voice_profile_id = ?1",
             params![voice_profile_id],
         )?;
-        conn.execute("DELETE FROM voice_profile WHERE id = ?1", params![voice_profile_id])?;
+        conn.execute(
+            "DELETE FROM voice_profile WHERE id = ?1",
+            params![voice_profile_id],
+        )?;
         Ok(())
     }
 
@@ -1545,7 +1631,11 @@ impl DbHandle {
         Ok(())
     }
 
-    pub fn merge_voice_profiles(&self, source_profile_id: &str, target_profile_id: &str) -> Result<(), DbError> {
+    pub fn merge_voice_profiles(
+        &self,
+        source_profile_id: &str,
+        target_profile_id: &str,
+    ) -> Result<(), DbError> {
         if source_profile_id == target_profile_id {
             return Ok(());
         }
@@ -1684,7 +1774,8 @@ impl DbHandle {
             )?;
             for (pos, draft) in sections.iter().enumerate() {
                 let sec_id = Uuid::new_v4().to_string();
-                let speakers_json = serde_json::to_string(&draft.speakers).unwrap_or_else(|_| "[]".to_string());
+                let speakers_json =
+                    serde_json::to_string(&draft.speakers).unwrap_or_else(|_| "[]".to_string());
                 tx.execute(
                     "INSERT INTO summary_section (id, summary_id, position, title, content, speakers_json, anchor_time_s, end_time_s, transcript_context)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -1726,9 +1817,10 @@ impl DbHandle {
                 "SELECT id, title, content, speakers_json, anchor_time_s, end_time_s, transcript_context
                  FROM summary_section WHERE summary_id = ?1 ORDER BY position",
             )?;
-            stmt
-                .query_map(params![summary_id], |row| Self::summary_section_row_from_sql(row))
-                .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())?
+            stmt.query_map(params![summary_id], |row| {
+                Self::summary_section_row_from_sql(row)
+            })
+            .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())?
         };
 
         Ok(SummaryRow {
@@ -1753,7 +1845,9 @@ impl DbHandle {
         })
     }
 
-    fn summary_section_row_from_sql(row: &rusqlite::Row<'_>) -> rusqlite::Result<SummarySectionRow> {
+    fn summary_section_row_from_sql(
+        row: &rusqlite::Row<'_>,
+    ) -> rusqlite::Result<SummarySectionRow> {
         let speakers_json: Option<String> = row.get(3)?;
         let speakers: Vec<String> = speakers_json
             .and_then(|j| serde_json::from_str(&j).ok())
@@ -1785,8 +1879,7 @@ impl DbHandle {
                  JOIN summary ON summary_section.summary_id = summary.id
                  WHERE summary_section.id = ?1",
             )?;
-            stmt
-                .query_row(params![section_id], |row| row.get::<_, String>(0))
+            stmt.query_row(params![section_id], |row| row.get::<_, String>(0))
                 .optional()?
         };
         let meeting_id = exists.ok_or(DbError::NotFound)?;
@@ -1836,9 +1929,18 @@ impl DbHandle {
             return Err(DbError::NotFound);
         }
 
-        tx.execute("UPDATE summary SET title = ?1 WHERE id = ?2", params![title, summary_id])?;
+        tx.execute(
+            "UPDATE summary SET title = ?1 WHERE id = ?2",
+            params![title, summary_id],
+        )?;
 
-        type SecMeta = (String, Vec<String>, Option<f64>, Option<f64>, Option<String>);
+        type SecMeta = (
+            String,
+            Vec<String>,
+            Option<f64>,
+            Option<f64>,
+            Option<String>,
+        );
         let existing: Vec<SecMeta> = {
             let mut stmt = tx.prepare(
                 "SELECT id, speakers_json, anchor_time_s, end_time_s, transcript_context FROM summary_section
@@ -1926,7 +2028,18 @@ impl DbHandle {
             rows.next().transpose()?
         };
 
-        let Some((sid, mid, title, template, output_language, detail_level, provider, fallback_notice, created_at)) = summary_opt else {
+        let Some((
+            sid,
+            mid,
+            title,
+            template,
+            output_language,
+            detail_level,
+            provider,
+            fallback_notice,
+            created_at,
+        )) = summary_opt
+        else {
             return Ok(None);
         };
         let template = sanitize_recap_template_id(&template);
@@ -1936,7 +2049,8 @@ impl DbHandle {
                 "SELECT id, title, content, speakers_json, anchor_time_s, end_time_s, transcript_context
                  FROM summary_section WHERE summary_id = ?1 ORDER BY position",
             )?;
-            let rows = stmt.query_map(params![sid], |row| Self::summary_section_row_from_sql(row))?;
+            let rows =
+                stmt.query_map(params![sid], |row| Self::summary_section_row_from_sql(row))?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
 
@@ -2160,7 +2274,10 @@ fn unix_ms_to_date_label(ms: i64) -> String {
     let hour = time_of_day / 3600;
     let minute = (time_of_day % 3600) / 60;
 
-    format!("Session — {} {}, {:02}:{:02}", MONTH_NAMES[month], day, hour, minute)
+    format!(
+        "Session — {} {}, {:02}:{:02}",
+        MONTH_NAMES[month], day, hour, minute
+    )
 }
 
 fn is_leap(year: i64) -> bool {

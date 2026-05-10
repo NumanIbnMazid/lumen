@@ -14,7 +14,7 @@ def system_role() -> str:
 
 
 def recap_user_turn_prefix() -> str:
-    """Prepended to the user-facing turn that carries transcript + template slug (every provider)."""
+    """Prepended to the user turn that carries transcript + template slug (all providers)."""
     return prompt_text("summarize", "user_non_interactive.md")
 
 
@@ -40,7 +40,7 @@ def combined_template_guidance(
     template: str,
     template_extra_guidance: str | None,
 ) -> str:
-    """Narrative block merged into 'Meeting template emphasis' (built-ins + optional custom body)."""
+    """Narrative block for 'Meeting template emphasis' (built-ins + optional custom)."""
     extra = (template_extra_guidance or "").strip()
     intro = prompt_text("summarize", "custom_template_intro.md").rstrip()
     if template == "custom":
@@ -63,7 +63,7 @@ def detail_instructions(level: str) -> str:
 
 
 def summary_completion_max_tokens(detail_level: str) -> int:
-    """Map UI detail level to provider completion cap (fewer tokens = faster decoding, shorter answers)."""
+    """Map detail level to provider max tokens (speed vs. length)."""
     lvl = (detail_level or "standard").strip().lower()
     if lvl == "concise":
         return 2400

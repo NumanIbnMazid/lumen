@@ -17,6 +17,10 @@ import { ThemePicker } from '../components/ThemePicker.js';
 import { type Settings, normalizeSettingsInbound, useSettings } from '../hooks/useSettings.js';
 import type { ThemeKey } from '../hooks/useTheme.js';
 import { recordClientError } from '../lib/clientErrorBuffer.js';
+import {
+  TRANSCRIPTION_LANGUAGE_AUTO_HINT,
+  TRANSCRIPTION_LANGUAGE_OPTIONS,
+} from '../lib/transcriptionLanguageOptions.js';
 
 /** Offline AssemblyAI `speech_models` — order matters for routing fallback. */
 const ASM_AI_TRANSCRIPTION_MODELS: Record<
@@ -303,6 +307,32 @@ export function SettingsPage() {
                     />
                   </Field>
                 </Section>
+
+                <Section
+                  title="Storage"
+                  description="Encrypted session audio is stored on disk under this folder (one subfolder per session)."
+                >
+                  <Field label="Recordings folder" hint="Optional — default if empty">
+                    <input
+                      type="text"
+                      className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-sm outline-none focus:glass-input-focus"
+                      style={{ color: 'var(--lumen-text-primary)' }}
+                      placeholder="~/.lumen/recordings"
+                      autoComplete="off"
+                      spellCheck={false}
+                      value={form.recordingsDirectory ?? ''}
+                      onChange={(e) => set('recordingsDirectory', e.target.value)}
+                    />
+                  </Field>
+                  <p
+                    className="text-[11px] leading-snug"
+                    style={{ color: 'var(--lumen-text-muted)' }}
+                  >
+                    Leave empty to use <span className="font-mono">~/.lumen/recordings</span>.
+                    Changing this only affects <strong className="font-medium">new</strong>{' '}
+                    recordings; files already saved stay in their previous location.
+                  </p>
+                </Section>
               </>
             ) : null}
 
@@ -331,6 +361,29 @@ export function SettingsPage() {
                     Live captions remain <strong className="font-medium">Speechmatics</strong>; add
                     a Speechmatics API key below even when batch transcription uses AssemblyAI.
                   </p>
+
+                  <Field label="Spoken language" hint="Live captions and batch transcription">
+                    <select
+                      className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm outline-none focus:glass-input-focus"
+                      style={{ color: 'var(--lumen-text-primary)' }}
+                      value={form.transcriptionLanguage ?? 'auto'}
+                      onChange={(e) => set('transcriptionLanguage', e.target.value)}
+                    >
+                      {TRANSCRIPTION_LANGUAGE_OPTIONS.map((o) => (
+                        <option key={o.value} value={o.value}>
+                          {o.label}
+                        </option>
+                      ))}
+                    </select>
+                  </Field>
+                  {(form.transcriptionLanguage ?? 'auto').toLowerCase() === 'auto' ? (
+                    <p
+                      className="-mt-2 text-[11px] leading-snug"
+                      style={{ color: 'var(--lumen-text-muted)' }}
+                    >
+                      {TRANSCRIPTION_LANGUAGE_AUTO_HINT}
+                    </p>
+                  ) : null}
                 </Section>
 
                 <Section

@@ -1,5 +1,5 @@
-import { invoke } from '@tauri-apps/api/core';
 import { useRecording } from '../hooks/useRecording.js';
+import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 
 interface Props {
   collapsed?: boolean;
@@ -8,11 +8,13 @@ interface Props {
 export function SparkButton({ collapsed = false }: Props) {
   const { status, elapsedMs, meetingId, start } = useRecording();
   const resumeOrStart = async () => {
-    const activeId = await invoke<string | null>('get_active_meeting_id').catch(() => null);
+    const mid = await invokeWithFeedback<string | null>('get_active_meeting_id');
+    const activeId = mid.ok ? mid.data : null;
     if (activeId) {
-      await invoke('open_pulse_window', { meeting_id: activeId, meetingId: activeId }).catch(
-        () => {}
-      );
+      await invokeWithFeedback<void>('open_pulse_window', {
+        meeting_id: activeId,
+        meetingId: activeId,
+      });
       return;
     }
     await start();
@@ -53,10 +55,10 @@ export function SparkButton({ collapsed = false }: Props) {
         type="button"
         title="Recording in progress — click to open Pulse"
         onClick={() =>
-          void invoke('open_pulse_window', {
+          void invokeWithFeedback<void>('open_pulse_window', {
             meeting_id: meetingId ?? '',
             meetingId: meetingId ?? '',
-          }).catch(() => {})
+          })
         }
         className={[
           'group flex items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm font-medium transition-all',
@@ -84,10 +86,10 @@ export function SparkButton({ collapsed = false }: Props) {
         type="button"
         title="Paused — click to open Pulse"
         onClick={() =>
-          void invoke('open_pulse_window', {
+          void invokeWithFeedback<void>('open_pulse_window', {
             meeting_id: meetingId ?? '',
             meetingId: meetingId ?? '',
-          }).catch(() => {})
+          })
         }
         className={[
           'group flex items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm font-medium transition-all',

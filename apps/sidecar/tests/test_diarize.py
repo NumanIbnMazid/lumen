@@ -33,9 +33,7 @@ def _make_mock_pipeline(segments: list[tuple[float, float, str]]) -> MagicMock:
 
 @pytest.mark.asyncio
 async def test_diarize_returns_segments() -> None:
-    mock_pipeline = _make_mock_pipeline(
-        [(0.0, 5.0, "SPEAKER_00"), (5.0, 10.0, "SPEAKER_01")]
-    )
+    mock_pipeline = _make_mock_pipeline([(0.0, 5.0, "SPEAKER_00"), (5.0, 10.0, "SPEAKER_01")])
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
         audio_path = f.name
     try:

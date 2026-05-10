@@ -7,7 +7,6 @@ import logging
 import os
 import threading
 from math import gcd
-from typing import Optional
 
 import numpy as np
 from fastapi import APIRouter
@@ -73,8 +72,8 @@ def _get_model(name: str) -> object:
 class TranscribeRequest(BaseModel):
     audio_b64: str  # base64-encoded little-endian i16 mono PCM
     sample_rate: int  # native capture rate (e.g. 48000)
-    language: Optional[str] = None  # None → auto-detect
-    model: Optional[str] = None  # short name; None → LUMEN_WHISPER_MODEL env default
+    language: str | None = None  # None → auto-detect
+    model: str | None = None  # short name; None → LUMEN_WHISPER_MODEL env default
 
 
 class SegmentOut(BaseModel):
@@ -106,9 +105,7 @@ def transcribe(req: TranscribeRequest) -> TranscribeResponse:
         from scipy.signal import resample_poly  # type: ignore[import-untyped]
 
         g = gcd(TARGET_RATE, req.sample_rate)
-        samples = resample_poly(samples, TARGET_RATE // g, req.sample_rate // g).astype(
-            np.float32
-        )
+        samples = resample_poly(samples, TARGET_RATE // g, req.sample_rate // g).astype(np.float32)
 
     peak = float(np.abs(samples).max()) if samples.size > 0 else 0.0
     rms = float(np.sqrt(np.mean(samples**2))) if samples.size > 0 else 0.0
