@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { error as logToFile } from '@tauri-apps/plugin-log';
 import {
   Component,
   type ErrorInfo,
@@ -15,6 +16,7 @@ import { SummaryTemplateManagerModal } from '../components/SummaryTemplateManage
 import { ThemePicker } from '../components/ThemePicker.js';
 import { type Settings, normalizeSettingsInbound, useSettings } from '../hooks/useSettings.js';
 import type { ThemeKey } from '../hooks/useTheme.js';
+import { recordClientError } from '../lib/clientErrorBuffer.js';
 
 /** Offline AssemblyAI `speech_models` — order matters for routing fallback. */
 const ASM_AI_TRANSCRIPTION_MODELS: Record<
@@ -66,6 +68,9 @@ class SettingsErrorBoundary extends Component<{ children: ReactNode }, SettingsE
 
   override componentDidCatch(error: Error, info: ErrorInfo) {
     console.error('[lumen] Settings page error:', error, info.componentStack);
+    const msg = `Settings page error: ${error.message}\n${info.componentStack ?? ''}`;
+    recordClientError(msg);
+    void logToFile(msg).catch(() => {});
   }
 
   override render() {
