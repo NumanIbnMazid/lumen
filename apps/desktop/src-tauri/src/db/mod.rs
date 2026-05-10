@@ -496,6 +496,54 @@ impl DbHandle {
         Ok(())
     }
 
+    /// After a crash or force-quit, meetings can remain `status = 'recording'` because
+    /// `stop_recording` / `finish_meeting` never ran. On a fresh process there is no
+    /// active recorder, so every such row is stale — mark done and best-effort duration
+    /// from transcript tail (or 0).
+    pub fn recover_orphaned_meetings_after_unclean_shutdown(&self) -> Result<usize, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let ids: Vec<String> = {
+            let mut stmt = conn.prepare("SELECT id FROM meeting WHERE status = 'recording'")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let now = now_ms();
+        let mut count = 0usize;
+        for meeting_id in ids {
+            let tail_ms: i64 = conn.query_row(
+                "SELECT COALESCE(MAX(end_ms), 0) FROM transcript_segment WHERE meeting_id = ?1",
+                params![&meeting_id],
+                |row| row.get(0),
+            )?;
+
+            conn.execute(
+                "UPDATE meeting SET status = 'done', ended_at = ?1,
+                 duration_ms = CASE
+                   WHEN COALESCE(duration_ms, 0) > 0 THEN duration_ms
+                   ELSE ?2
+                 END
+                 WHERE id = ?3",
+                params![now, tail_ms, &meeting_id],
+            )?;
+
+            conn.execute(
+                "UPDATE recording SET status = 'done',
+                 duration_ms = CASE
+                   WHEN COALESCE(duration_ms, 0) > 0 THEN duration_ms
+                   ELSE ?1
+                 END
+                 WHERE meeting_id = ?2 AND status = 'recording'",
+                params![tail_ms, &meeting_id],
+            )?;
+
+            refresh_meeting_search_row(&conn, &meeting_id)?;
+            count += 1;
+        }
+
+        Ok(count)
+    }
+
     /// Auto-fill meeting title from the first transcript segment.
     ///
     /// Rule (from brief §8.1):
