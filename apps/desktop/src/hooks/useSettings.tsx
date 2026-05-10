@@ -91,6 +91,8 @@ export interface Settings {
   theme: string;
   /** Minimum similarity (0..1) for automatic speaker profile matching. */
   speakerMatchThreshold: number;
+  /** Absolute path for encrypted recordings; empty uses ~/.lumen/recordings */
+  recordingsDirectory: string;
 }
 
 interface UseSettingsReturn {
@@ -192,6 +194,10 @@ export function normalizeSettingsInbound(s: Settings): Settings {
     captureSystemAudio: Boolean(s.captureSystemAudio),
     summaryTemplate: normalizeRecapTemplateId(s.summaryTemplate ?? 'meeting'),
     speechmaticsRegion: region,
+    recordingsDirectory:
+      'recordingsDirectory' in s && typeof s.recordingsDirectory === 'string'
+        ? s.recordingsDirectory
+        : '',
     configRevision: Number.isFinite(s.configRevision) ? s.configRevision : 0,
     summaryCustomTemplates: normalizedTemplates,
     summaryTemplateStoreVersion:

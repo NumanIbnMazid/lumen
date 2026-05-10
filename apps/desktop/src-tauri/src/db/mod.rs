@@ -869,36 +869,41 @@ impl DbHandle {
         Ok(())
     }
 
-    pub fn empty_trash(&self) -> Result<usize, DbError> {
+    pub fn trashed_meeting_ids(&self) -> Result<Vec<String>, DbError> {
         let conn = self.conn.lock().unwrap();
-        let ids: Vec<String> = {
-            let mut stmt = conn.prepare("SELECT id FROM meeting WHERE deleted_at IS NOT NULL")?;
-            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        };
-        let n = ids.len();
-        for id in ids {
-            Self::hard_delete_meeting_in_conn(&conn, &id)?;
-        }
-        Ok(n)
+        let mut stmt = conn.prepare("SELECT id FROM meeting WHERE deleted_at IS NOT NULL")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
     }
 
-    /// Removes trashed sessions older than [`TRASH_RETENTION_MS`].
-    pub fn purge_expired_trash(&self) -> Result<usize, DbError> {
+    /// Trashed sessions older than [`TRASH_RETENTION_MS`].
+    pub fn expired_trashed_meeting_ids(&self) -> Result<Vec<String>, DbError> {
         let conn = self.conn.lock().unwrap();
         let cutoff = now_ms().saturating_sub(TRASH_RETENTION_MS);
-        let ids: Vec<String> = {
-            let mut stmt = conn.prepare(
-                "SELECT id FROM meeting WHERE deleted_at IS NOT NULL AND deleted_at < ?1",
-            )?;
-            let rows = stmt.query_map(params![cutoff], |row| row.get::<_, String>(0))?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        };
-        let n = ids.len();
-        for id in ids {
-            Self::hard_delete_meeting_in_conn(&conn, &id)?;
+        let mut stmt = conn.prepare(
+            "SELECT id FROM meeting WHERE deleted_at IS NOT NULL AND deleted_at < ?1",
+        )?;
+        let rows = stmt.query_map(params![cutoff], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+    }
+
+    pub fn recording_encrypted_paths_for_meeting(
+        &self,
+        meeting_id: &str,
+    ) -> Result<Vec<String>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT encrypted_path FROM recording WHERE meeting_id = ?1 AND encrypted_path IS NOT NULL",
+        )?;
+        let rows = stmt.query_map(params![meeting_id], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            let p = r?;
+            if !p.trim().is_empty() {
+                out.push(p);
+            }
         }
-        Ok(n)
+        Ok(out)
     }
 
     // -------------------------------------------------------------------------

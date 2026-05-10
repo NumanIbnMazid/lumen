@@ -248,6 +248,9 @@ pub struct Settings {
     /// known voice profile. Lower = more aggressive matching.
     #[serde(default = "default_speaker_match_threshold")]
     pub speaker_match_threshold: f32,
+    /// Absolute path for encrypted recordings (`<dir>/<meeting_id>/…wav.enc`). Empty uses `~/.lumen/recordings`.
+    #[serde(default)]
+    pub recordings_directory: String,
 }
 
 fn default_llm_provider() -> String {
@@ -357,8 +360,39 @@ impl Default for Settings {
             capture_system_audio: false,
             theme: default_theme(),
             speaker_match_threshold: default_speaker_match_threshold(),
+            recordings_directory: String::new(),
         }
     }
+}
+
+/// Default base directory when [`Settings::recordings_directory`] is empty (`~/.lumen/recordings`).
+pub fn default_recordings_directory_base() -> PathBuf {
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".lumen")
+        .join("recordings")
+}
+
+/// Expands `~/…` and resolves empty string to [`default_recordings_directory_base`].
+pub fn expand_recordings_dir(raw: &str) -> PathBuf {
+    let t = raw.trim();
+    if t.is_empty() {
+        return default_recordings_directory_base();
+    }
+    if let Some(rest) = t.strip_prefix("~/") {
+        return dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(rest);
+    }
+    if t == "~" {
+        return dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    }
+    PathBuf::from(t)
+}
+
+/// Active recordings root from saved Settings (persists across restarts).
+pub fn resolved_recordings_directory() -> PathBuf {
+    expand_recordings_dir(&get_settings().recordings_directory)
 }
 
 fn settings_path() -> PathBuf {
@@ -504,6 +538,7 @@ pub fn save_settings(app_handle: tauri::AppHandle, mut settings: Settings) -> Re
     }
     settings.assembly_ai_speech_models =
         sanitize_assembly_ai_speech_models(std::mem::take(&mut settings.assembly_ai_speech_models));
+    settings.recordings_directory = settings.recordings_directory.trim().to_string();
     settings.config_revision = current.config_revision + 1;
     let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
     std::fs::write(&path, json).map_err(|e| e.to_string())?;

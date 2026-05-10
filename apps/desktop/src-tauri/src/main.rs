@@ -9,6 +9,7 @@ mod meeting_abort;
 mod crypto;
 mod db;
 mod ipc;
+mod recording_cleanup;
 mod pipeline;
 mod post_meeting;
 mod speechmatics_batch;
@@ -305,7 +306,7 @@ fn main() {
                 Err(e) => log::warn!("recover orphaned meetings: {e}"),
             }
 
-            match db.purge_expired_trash() {
+            match recording_cleanup::purge_expired_trash(&db) {
                 Ok(0) => {}
                 Ok(n) => log::info!("permanently removed {n} trashed session(s) past the 30-day retention"),
                 Err(e) => log::warn!("purge expired trash: {e}"),
