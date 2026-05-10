@@ -117,7 +117,7 @@ fn wait_completed<F: Fn() -> bool>(
     }
 }
 
-/// Full path: WAV bytes → transcript job → segments `(start_ms, end_ms, text, speaker_tag)`.
+/// Full path: WAV bytes → transcript job → segments `(start_ms, end_ms, text, speaker_tag, asr_language)`.
 /// `speech_models` must be non-empty; matches AssemblyAI’s `speech_models` array (routing order).
 pub fn transcribe_wav<F: Fn() -> bool>(
     api_key: &str,
@@ -125,7 +125,7 @@ pub fn transcribe_wav<F: Fn() -> bool>(
     language_hint: Option<&str>,
     speech_models: &[String],
     should_abort: F,
-) -> Result<Vec<(i64, i64, String, Option<String>)>, String> {
+) -> Result<Vec<(i64, i64, String, Option<String>, Option<String>)>, String> {
     let api_key = api_key.trim();
     if api_key.is_empty() {
         return Err("AssemblyAI API key is empty.".into());
@@ -179,7 +179,7 @@ pub fn transcribe_wav<F: Fn() -> bool>(
     wait_completed(api_key, id, &should_abort)?;
     let root = fetch_transcript_result(api_key, id)?;
 
-    let mut segments: Vec<(i64, i64, String, Option<String>)> = Vec::new();
+    let mut segments: Vec<(i64, i64, String, Option<String>, Option<String>)> = Vec::new();
     if let Some(arr) = root.get("utterances").and_then(|x| x.as_array()) {
         for u in arr {
             let text = u
@@ -212,7 +212,7 @@ pub fn transcribe_wav<F: Fn() -> bool>(
                 x.as_i64().map(|n| format!("Speaker {n}"))
             });
 
-            segments.push((start_ms, end_ms.max(start_ms), text, sp));
+            segments.push((start_ms, end_ms.max(start_ms), text, sp, None));
         }
     }
 
@@ -220,7 +220,7 @@ pub fn transcribe_wav<F: Fn() -> bool>(
         if let Some(t) = root.get("text").and_then(|x| x.as_str()) {
             let t = t.trim().to_string();
             if !t.is_empty() {
-                segments.push((0, 0, t, None));
+                segments.push((0, 0, t, None, None));
             }
         }
     }

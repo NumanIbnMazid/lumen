@@ -164,11 +164,11 @@ pub fn format_builtin_template_contract(settings: &Settings, recap_desktop_id: &
 }
 
 pub fn transcript_lines_from_segments(
-    segments: Vec<(i64, i64, String, Option<String>)>,
+    segments: Vec<(i64, i64, String, Option<String>, Option<String>)>,
 ) -> Vec<TranscriptLineJson> {
     segments
         .into_iter()
-        .map(|(start_ms, end_ms, text, sp)| TranscriptLineJson {
+        .map(|(start_ms, end_ms, text, sp, _asr_lang)| TranscriptLineJson {
             speaker_label: sp
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "Speaker".to_string()),
