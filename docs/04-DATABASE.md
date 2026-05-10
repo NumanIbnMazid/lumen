@@ -8,7 +8,7 @@
 
 **SQLite (with SQLCipher + FTS5 + sqlite-vec)** — single file, zero-admin, fast, encrypted at rest, runs on every desktop OS. PostgreSQL is overkill for a local app and hostile to bundling.
 
-When sync arrives in v2, we mirror to **Supabase Postgres** with the same schema. Compatible types are used everywhere.
+**Phase 2 (see `docs/phase2/11-CLOUD-DATABASE-SYNC-AUTH-SUBSCRIPTION.md`):** Postgres is the **primary store** for synced entities; local SQLite remains as **cache + sync outbox**. **Media files stay on device**; paths and checksums replicate. Earlier “v2 optional sync” wording assumed secondary mirror — that is **inverted** for platform builds: cloud is authoritative, local follows.
 
 ### Why these extensions
 

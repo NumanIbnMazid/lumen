@@ -19,7 +19,7 @@ type Props = {
   open: boolean;
   onClose: () => void;
   settings: Settings;
-  save: (s: Settings) => Promise<void>;
+  save: (s: Settings) => Promise<Settings | undefined>;
   onApplyTemplate: (id: string) => void;
   startCreate?: boolean;
 };
@@ -50,6 +50,7 @@ function newTemplate(): SummaryTemplateRecord {
         id: `${id}-s1`,
         title: 'Section 1',
         details: '',
+        group: '',
       },
     ],
     instructions: '',
@@ -131,6 +132,27 @@ export function SummaryTemplateManagerModal({
     [allTemplates, category]
   );
 
+  const reorderSections = useCallback((fromId: string, toId: string) => {
+    if (fromId === toId) return;
+    setDraft((prev) => {
+      if (!prev) return prev;
+      const rows = [...prev.sections];
+      const from = rows.findIndex((r) => r.id === fromId);
+      const to = rows.findIndex((r) => r.id === toId);
+      if (from < 0 || to < 0) return prev;
+      const [moved] = rows.splice(from, 1);
+      if (!moved) return prev;
+      rows.splice(to, 0, moved);
+      return { ...prev, sections: rows };
+    });
+  }, []);
+
+  const stopDraggingSection = useCallback(() => {
+    setDraggingSectionId(null);
+    setDragOverSectionId(null);
+    setDragPointer(null);
+  }, []);
+
   useEffect(() => {
     if (!open) {
       createModeConsumedRef.current = false;
@@ -173,7 +195,7 @@ export function SummaryTemplateManagerModal({
     setDeleteTemplateCandidate(null);
     setShowIconPicker(false);
     stopDraggingSection();
-  }, [open]);
+  }, [open, stopDraggingSection]);
 
   useEffect(() => {
     if (!open || !draft) return;
@@ -189,6 +211,43 @@ export function SummaryTemplateManagerModal({
     }, 260);
     return () => window.clearTimeout(timer);
   }, [draft, open, save, settings]);
+
+  useEffect(() => {
+    if (!newSectionFocusId) return;
+    const t = window.setTimeout(() => {
+      const input = sectionTitleInputRefs.current[newSectionFocusId];
+      if (!input) return;
+      input.focus();
+      const end = input.value.length;
+      input.setSelectionRange(end, end);
+      setNewSectionFocusId(null);
+    }, 0);
+    return () => window.clearTimeout(t);
+  }, [newSectionFocusId]);
+
+  useEffect(() => {
+    if (!draggingSectionId) return;
+    const onMouseMove = (e: MouseEvent) => {
+      setDragPointer({ x: e.clientX, y: e.clientY });
+      const root = sectionsListRef.current;
+      if (!root) return;
+      const el = document.elementFromPoint(e.clientX, e.clientY);
+      if (!(el instanceof Element)) return;
+      const row = el.closest('[data-template-section-id]');
+      if (!(row instanceof HTMLElement)) return;
+      const targetId = row.dataset.templateSectionId;
+      if (!targetId || targetId === draggingSectionId) return;
+      reorderSections(draggingSectionId, targetId);
+      setDragOverSectionId(targetId);
+    };
+    const onMouseUp = () => stopDraggingSection();
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('mouseup', onMouseUp);
+    return () => {
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onMouseUp);
+    };
+  }, [draggingSectionId, reorderSections, stopDraggingSection]);
 
   if (!open) return null;
   const portalTarget = document.body;
@@ -220,73 +279,18 @@ export function SummaryTemplateManagerModal({
     const nextId = `${draft.id}-s${nextIdx}`;
     setDraft({
       ...draft,
-      sections: [...draft.sections, { id: nextId, title: `Section ${nextIdx}`, details: '' }],
+      sections: [
+        ...draft.sections,
+        { id: nextId, title: `Section ${nextIdx}`, details: '', group: '' },
+      ],
     });
     setNewSectionFocusId(nextId);
   };
-
-  useEffect(() => {
-    if (!newSectionFocusId) return;
-    const t = window.setTimeout(() => {
-      const input = sectionTitleInputRefs.current[newSectionFocusId];
-      if (!input) return;
-      input.focus();
-      const end = input.value.length;
-      input.setSelectionRange(end, end);
-      setNewSectionFocusId(null);
-    }, 0);
-    return () => window.clearTimeout(t);
-  }, [newSectionFocusId]);
-
-  const reorderSections = useCallback((fromId: string, toId: string) => {
-    if (fromId === toId) return;
-    setDraft((prev) => {
-      if (!prev) return prev;
-      const rows = [...prev.sections];
-      const from = rows.findIndex((r) => r.id === fromId);
-      const to = rows.findIndex((r) => r.id === toId);
-      if (from < 0 || to < 0) return prev;
-      const [moved] = rows.splice(from, 1);
-      if (!moved) return prev;
-      rows.splice(to, 0, moved);
-      return { ...prev, sections: rows };
-    });
-  }, []);
 
   const startDraggingSection = (sectionId: string) => {
     setDraggingSectionId(sectionId);
     setDragOverSectionId(sectionId);
   };
-
-  const stopDraggingSection = useCallback(() => {
-    setDraggingSectionId(null);
-    setDragOverSectionId(null);
-    setDragPointer(null);
-  }, []);
-
-  useEffect(() => {
-    if (!draggingSectionId) return;
-    const onMouseMove = (e: MouseEvent) => {
-      setDragPointer({ x: e.clientX, y: e.clientY });
-      const root = sectionsListRef.current;
-      if (!root) return;
-      const el = document.elementFromPoint(e.clientX, e.clientY);
-      if (!(el instanceof Element)) return;
-      const row = el.closest('[data-template-section-id]');
-      if (!(row instanceof HTMLElement)) return;
-      const targetId = row.dataset.templateSectionId;
-      if (!targetId || targetId === draggingSectionId) return;
-      reorderSections(draggingSectionId, targetId);
-      setDragOverSectionId(targetId);
-    };
-    const onMouseUp = () => stopDraggingSection();
-    window.addEventListener('mousemove', onMouseMove);
-    window.addEventListener('mouseup', onMouseUp);
-    return () => {
-      window.removeEventListener('mousemove', onMouseMove);
-      window.removeEventListener('mouseup', onMouseUp);
-    };
-  }, [draggingSectionId, reorderSections, stopDraggingSection]);
 
   const deleteSection = (sectionId: string) => {
     if (!draft) return;
@@ -365,6 +369,7 @@ export function SummaryTemplateManagerModal({
                   id: s.id || `${tpl.id || 'imported'}-s${idx + 1}`,
                   title: s.title ?? '',
                   details: s.details ?? '',
+                  group: typeof s.group === 'string' ? s.group : '',
                 }))
               : [],
             instructions: tpl.instructions ?? '',
@@ -448,6 +453,7 @@ export function SummaryTemplateManagerModal({
         id: `${newId}-s${i + 1}`,
         title: s.title,
         details: s.details,
+        group: s.group ?? '',
       })),
     };
     const next = [...settings.summaryCustomTemplates, copy];
@@ -823,91 +829,93 @@ export function SummaryTemplateManagerModal({
                                 }`}
                                 style={{ borderColor: 'var(--lumen-glass-border)' }}
                               >
-                                <div className="flex items-center gap-2">
-                                  <button
-                                    type="button"
-                                    onMouseDown={(e) => {
-                                      startDraggingSection(s.id);
-                                      e.preventDefault();
-                                    }}
-                                    className={`cursor-grab rounded border px-1.5 py-0.5 text-[11px] font-semibold ${
-                                      draggingSectionId === s.id
-                                        ? 'bg-indigo-500/20 text-indigo-200'
-                                        : 'hover:bg-white/[0.06]'
-                                    }`}
-                                    style={{
-                                      borderColor: 'var(--lumen-glass-border)',
-                                      color:
+                                <div className="flex flex-col gap-1.5">
+                                  <div className="flex items-center gap-2">
+                                    <button
+                                      type="button"
+                                      onMouseDown={(e) => {
+                                        startDraggingSection(s.id);
+                                        e.preventDefault();
+                                      }}
+                                      className={`cursor-grab rounded border px-1.5 py-0.5 text-[11px] font-semibold ${
                                         draggingSectionId === s.id
-                                          ? 'rgb(199 210 254)'
-                                          : 'var(--lumen-text-secondary)',
-                                    }}
-                                    aria-label="Drag to reorder section"
-                                    title="Drag to reorder section"
-                                  >
-                                    ⋮⋮
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="rounded p-1 text-[10px] leading-none hover:bg-white/[0.06] disabled:opacity-35 disabled:hover:bg-transparent"
-                                    style={{ color: 'var(--lumen-text-secondary)' }}
-                                    onClick={() => moveSection(s.id, 'up')}
-                                    aria-label="Move section up"
-                                    title="Move up"
-                                    disabled={!canMoveUp}
-                                  >
-                                    ↑
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="rounded p-1 text-[10px] leading-none hover:bg-white/[0.06] disabled:opacity-35 disabled:hover:bg-transparent"
-                                    style={{ color: 'var(--lumen-text-secondary)' }}
-                                    onClick={() => moveSection(s.id, 'down')}
-                                    aria-label="Move section down"
-                                    title="Move down"
-                                    disabled={!canMoveDown}
-                                  >
-                                    ↓
-                                  </button>
-                                  <input
-                                    ref={(el) => {
-                                      sectionTitleInputRefs.current[s.id] = el;
-                                    }}
-                                    className="glass-input min-w-0 flex-1 rounded px-2 py-1.5 text-sm"
-                                    value={s.title}
-                                    onChange={(e) => {
-                                      setValidationMessage(null);
-                                      updateSection(s.id, { title: e.target.value });
-                                    }}
-                                  />
-                                  <button
-                                    type="button"
-                                    className="rounded px-2 py-1 text-xs hover:bg-white/[0.06]"
-                                    style={{ color: 'var(--lumen-text-secondary)' }}
-                                    onClick={() =>
-                                      setExpandedSections((prev) => ({
-                                        ...prev,
-                                        [s.id]: !openSection,
-                                      }))
-                                    }
-                                  >
-                                    {openSection ? 'Collapse' : 'Expand'}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="rounded px-2 py-1 text-xs hover:bg-rose-500/15"
-                                    style={{ color: 'rgb(251 113 133)' }}
-                                    aria-label="Delete section"
-                                    title="Delete section"
-                                    onClick={() =>
-                                      setDeleteSectionCandidate({
-                                        id: s.id,
-                                        title: s.title.trim() || 'Untitled section',
-                                      })
-                                    }
-                                  >
-                                    🗑
-                                  </button>
+                                          ? 'bg-indigo-500/20 text-indigo-200'
+                                          : 'hover:bg-white/[0.06]'
+                                      }`}
+                                      style={{
+                                        borderColor: 'var(--lumen-glass-border)',
+                                        color:
+                                          draggingSectionId === s.id
+                                            ? 'rgb(199 210 254)'
+                                            : 'var(--lumen-text-secondary)',
+                                      }}
+                                      aria-label="Drag to reorder section"
+                                      title="Drag to reorder section"
+                                    >
+                                      ⋮⋮
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="rounded p-1 text-[10px] leading-none hover:bg-white/[0.06] disabled:opacity-35 disabled:hover:bg-transparent"
+                                      style={{ color: 'var(--lumen-text-secondary)' }}
+                                      onClick={() => moveSection(s.id, 'up')}
+                                      aria-label="Move section up"
+                                      title="Move up"
+                                      disabled={!canMoveUp}
+                                    >
+                                      ↑
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="rounded p-1 text-[10px] leading-none hover:bg-white/[0.06] disabled:opacity-35 disabled:hover:bg-transparent"
+                                      style={{ color: 'var(--lumen-text-secondary)' }}
+                                      onClick={() => moveSection(s.id, 'down')}
+                                      aria-label="Move section down"
+                                      title="Move down"
+                                      disabled={!canMoveDown}
+                                    >
+                                      ↓
+                                    </button>
+                                    <input
+                                      ref={(el) => {
+                                        sectionTitleInputRefs.current[s.id] = el;
+                                      }}
+                                      className="glass-input min-w-0 flex-1 rounded px-2 py-1.5 text-sm"
+                                      value={s.title}
+                                      onChange={(e) => {
+                                        setValidationMessage(null);
+                                        updateSection(s.id, { title: e.target.value });
+                                      }}
+                                    />
+                                    <button
+                                      type="button"
+                                      className="rounded px-2 py-1 text-xs hover:bg-white/[0.06]"
+                                      style={{ color: 'var(--lumen-text-secondary)' }}
+                                      onClick={() =>
+                                        setExpandedSections((prev) => ({
+                                          ...prev,
+                                          [s.id]: !openSection,
+                                        }))
+                                      }
+                                    >
+                                      {openSection ? 'Collapse' : 'Expand'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="rounded px-2 py-1 text-xs hover:bg-rose-500/15"
+                                      style={{ color: 'rgb(251 113 133)' }}
+                                      aria-label="Delete section"
+                                      title="Delete section"
+                                      onClick={() =>
+                                        setDeleteSectionCandidate({
+                                          id: s.id,
+                                          title: s.title.trim() || 'Untitled section',
+                                        })
+                                      }
+                                    >
+                                      🗑
+                                    </button>
+                                  </div>
                                 </div>
                                 {openSection && (
                                   <textarea
@@ -941,14 +949,14 @@ export function SummaryTemplateManagerModal({
                             <p style={{ color: 'var(--lumen-text-primary)' }}>
                               {idx + 1}. {s.title}
                             </p>
-                            {s.details && (
+                            {s.details ? (
                               <p
                                 className="mt-1 text-xs"
                                 style={{ color: 'var(--lumen-text-muted)' }}
                               >
                                 {s.details}
                               </p>
-                            )}
+                            ) : null}
                           </div>
                         ))}
                       </div>

@@ -1,4 +1,6 @@
-/** Single-document recap format: `#` title, `##` sections, optional `## Actions` bullet list. */
+/** Single-document recap: `#` title, optional grouped `##` categories + `###` sections, or flat `##` sections, optional `## Actions`. */
+
+export const RECAP_LAYOUT_GROUPED_MARKER = '<!-- lumen:recap:grouped -->';
 
 export type SummaryParsed = {
   title: string;
@@ -6,30 +8,19 @@ export type SummaryParsed = {
   actionItems: string[];
 };
 
-type SectionLite = {
+export type SummarySectionInput = {
   title: string;
   content: string;
+  /** Template bucket — when set on any section, recap renders `## group` then `### title` bodies. */
+  group?: string;
 };
-
-export function buildDocumentMarkdown(summary: {
-  title: string;
-  sections: SectionLite[];
-  actionItems: string[];
-}): string {
-  let t = `# ${summary.title}\n\n`;
-  for (const s of summary.sections) {
-    t += `## ${s.title}\n\n${s.content}\n\n`;
-  }
-  if (summary.actionItems.length) {
-    t += '## Actions\n\n';
-    for (const a of summary.actionItems) t += `- ${a}\n`;
-    t += '\n';
-  }
-  return `${t.trimEnd()}\n`;
-}
 
 function isH2(line: string): boolean {
   return line.startsWith('## ') && !line.startsWith('### ');
+}
+
+function isH3(line: string): boolean {
+  return line.startsWith('### ') && !line.startsWith('#### ');
 }
 
 function parseActionBullets(bodyLines: string[]): string[] {
@@ -49,18 +40,134 @@ export function isSpecialActionsHeadingText(lowerTrimmed: string): boolean {
   return ACTIONS_HEADING.has(lowerTrimmed);
 }
 
-/** `##` headings in the recap editor that map to numbered section tools (excludes trailing Actions). */
+/** Collect lines until the next `##` / `###` heading at document structure level. */
+function collectBodyUntilHeading(
+  lines: string[],
+  start: number
+): { body: string; nextIndex: number } {
+  const body: string[] = [];
+  let i = start;
+  while (i < lines.length) {
+    const line = lines[i] ?? '';
+    if (isH2(line) || isH3(line)) {
+      break;
+    }
+    body.push(line);
+    i++;
+  }
+  return { body: body.join('\n').trimEnd(), nextIndex: i };
+}
+
+export function buildDocumentMarkdown(summary: {
+  title: string;
+  sections: SummarySectionInput[];
+  actionItems: string[];
+}): string {
+  const hasGroups = summary.sections.some((s) => (s.group ?? '').trim().length > 0);
+
+  let middle = '';
+  if (!hasGroups) {
+    const parts: string[] = [];
+    for (const s of summary.sections) {
+      parts.push(`## ${s.title}\n\n${s.content}`);
+    }
+    middle = parts.join('\n\n');
+  } else {
+    const chunks: string[] = [RECAP_LAYOUT_GROUPED_MARKER];
+    let i = 0;
+    while (i < summary.sections.length) {
+      const g = (summary.sections[i]?.group ?? '').trim() || 'General';
+      chunks.push(`## ${g}`);
+      while (i < summary.sections.length) {
+        const s = summary.sections[i];
+        if (!s) break;
+        const sg = (s.group ?? '').trim() || 'General';
+        if (sg !== g) break;
+        chunks.push(`### ${s.title}\n\n${s.content}`.trimEnd());
+        i++;
+      }
+    }
+    middle = chunks.join('\n\n');
+  }
+
+  let t = `# ${summary.title}\n\n${middle}`;
+  if (summary.actionItems.length) {
+    t += '\n\n## Actions\n\n';
+    for (const a of summary.actionItems) t += `- ${a}\n`;
+    t += '\n';
+  }
+  return `${t.trimEnd()}\n`;
+}
+
+/** `##` / `###` headings used for scroll-to-section; excludes trailing Actions. Prefer `###` when recap is grouped. */
 export function recapSectionHeadingElements(editorRootEl: HTMLElement | null): HTMLElement[] {
   if (!editorRootEl) return [];
+  const h3 = Array.from(editorRootEl.querySelectorAll<HTMLElement>('h3'));
+  if (h3.length > 0) {
+    return h3;
+  }
   const h2 = Array.from(editorRootEl.querySelectorAll<HTMLElement>('h2'));
   if (h2.length === 0) return [];
   const last = h2[h2.length - 1];
   if (!last) return h2;
-  const t = last.textContent?.trim().toLowerCase() ?? '';
-  if (isSpecialActionsHeadingText(t)) {
+  const te = last.textContent?.trim().toLowerCase() ?? '';
+  if (isSpecialActionsHeadingText(te)) {
     return h2.slice(0, -1);
   }
   return h2;
+}
+
+function parseGroupedBody(lines: string[], startIdx: number): SummaryParsed {
+  const sections: { title: string; content: string }[] = [];
+  const actionItems: string[] = [];
+  let i = startIdx;
+
+  while (i < lines.length) {
+    const line = lines[i] ?? '';
+    if (!line.trim()) {
+      i++;
+      continue;
+    }
+
+    if (!isH2(line)) {
+      i++;
+      continue;
+    }
+
+    const h2Title = line.slice(3).trim();
+    const low = h2Title.toLowerCase();
+    i++;
+
+    if (isSpecialActionsHeadingText(low)) {
+      const rest = lines.slice(i);
+      for (const item of parseActionBullets(rest)) {
+        if (item) actionItems.push(item);
+      }
+      break;
+    }
+
+    while (i < lines.length) {
+      const ln = lines[i] ?? '';
+      if (!ln.trim()) {
+        i++;
+        continue;
+      }
+      if (isH2(ln)) {
+        break;
+      }
+      if (!isH3(ln)) {
+        i++;
+        continue;
+      }
+      const secTitle = ln.slice(4).trim() || `Section ${sections.length + 1}`;
+      i++;
+      const { body, nextIndex } = collectBodyUntilHeading(lines, i);
+      i = nextIndex;
+      sections.push({ title: secTitle, content: body });
+    }
+  }
+
+  return { title: '', sections, actionItems };
 }
 
 export function parseSummaryMarkdown(md: string): SummaryParsed {
@@ -75,8 +182,30 @@ export function parseSummaryMarkdown(md: string): SummaryParsed {
   }
   if (!title) title = 'Meeting summary';
 
+  const flatRestStart = i;
+  let groupMarkerAt = -1;
+  for (let j = i; j < Math.min(lines.length, i + 6); j++) {
+    const L = (lines[j] ?? '').trim();
+    if (L === RECAP_LAYOUT_GROUPED_MARKER.trim()) {
+      groupMarkerAt = j;
+      break;
+    }
+  }
+
+  if (groupMarkerAt >= 0) {
+    let j = groupMarkerAt + 1;
+    while (j < lines.length && (lines[j]?.trim() ?? '') === '') j++;
+    const grouped = parseGroupedBody(lines, j);
+    return {
+      title: title || 'Meeting summary',
+      sections: grouped.sections,
+      actionItems: grouped.actionItems,
+    };
+  }
+
   const sections: { title: string; content: string }[] = [];
   const actionItems: string[] = [];
+  i = flatRestStart;
 
   const preamble: string[] = [];
   while (i < lines.length && !isH2(lines[i] ?? '')) {

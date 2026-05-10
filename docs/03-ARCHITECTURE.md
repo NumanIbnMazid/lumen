@@ -2,6 +2,8 @@
 
 > Read `02-SPECIFICATION.md` first. This document describes **how** the spec is delivered.
 
+> **Current desktop build:** Live captions, post-meeting batch processing, speaker diarization, and Speech Intelligence summaries are implemented through **Speechmatics** (real-time WebSocket in `transcription/speechmatics.rs`, batch REST in `speechmatics_batch.rs`). The module layout keeps a clear seam so another vendor can be added later without rewriting the session pipeline. A Python sidecar process may still launch for development compatibility, but the primary speech stack no longer depends on it for transcription or recap.
+
 ---
 
 ## 1. Architectural drivers
@@ -492,3 +494,11 @@ These should be resolved early in implementation but are non-blocking for kickof
 2. **whisper.cpp vs faster-whisper?** *Recommendation: start with faster-whisper (Python sidecar already there); evaluate whisper.cpp Rust port if startup time is too slow.*
 3. **Local LLM via Ollama HTTP or llama.cpp embedded?** *Recommendation: Ollama — user already has it for other tools, less for us to maintain.*
 4. **Single binary vs separate updater?** *Recommendation: Tauri's built-in updater.*
+
+---
+
+## 15. Phase 2 cloud data plane (additive; supersedes lone SQLite as SoT)
+
+The product direction on the **`feat/deepgram-integration` / Phase 2 track** is documented in **`docs/phase2/`**: **managed PostgreSQL** is the **system of record** for all **syncable application data** (meetings, transcripts, summaries, metering, entitlements, etc.), while **SQLite on desktop** acts as an **offline-capable cache** with an **outbox**. **Audio, video, and other media files remain local**; only **metadata** syncs unless a future feature explicitly uploads blobs.
+
+Auth, subscription webhooks, usage ingest, and conflict policy are specified in **`docs/phase2/11-CLOUD-DATABASE-SYNC-AUTH-SUBSCRIPTION.md`**. The canonical monolith diagram in §2 still applies at the logical layer; the **Sync** and **Platform API** boxes materialize as concrete services in that plan.

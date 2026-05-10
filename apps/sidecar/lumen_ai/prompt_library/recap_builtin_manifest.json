@@ -1,0 +1,233 @@
+{
+  "meeting": [
+    {
+      "group": "Overview & snapshot",
+      "title": "Executive Summary",
+      "details": "2-4 bullets covering outcomes and current status."
+    },
+    {
+      "group": "Discussion & analysis",
+      "title": "Key Discussion Topics",
+      "details": "Main topics and important context only."
+    },
+    {
+      "group": "Decisions & commitments",
+      "title": "Decisions Made",
+      "details": "Decision, rationale, and owner if known."
+    },
+    {
+      "group": "Decisions & commitments",
+      "title": "Action Items",
+      "details": "Owner + due date if mentioned."
+    },
+    {
+      "group": "Risks & follow-through",
+      "title": "Risks & Open Questions",
+      "details": "Unresolved items that may block progress."
+    }
+  ],
+  "technical_product_meeting": [
+    {
+      "group": "Overview & snapshot",
+      "title": "Product Goal & Scope",
+      "details": "What problem and scope were discussed."
+    },
+    {
+      "group": "Discussion & analysis",
+      "title": "Technical Constraints",
+      "details": "Architecture limits, dependencies, and risks."
+    },
+    {
+      "group": "Decisions & commitments",
+      "title": "Decisions & Tradeoffs",
+      "details": "Decision and alternatives considered."
+    },
+    {
+      "group": "Follow-through",
+      "title": "Delivery Plan",
+      "details": "Milestones, owners, dates."
+    },
+    {
+      "group": "Follow-through",
+      "title": "Follow-ups",
+      "details": "Concrete next actions with ownership."
+    }
+  ],
+  "client_meeting": [
+    {
+      "group": "Overview & snapshot",
+      "title": "Client Objectives",
+      "details": "What they are trying to achieve."
+    },
+    {
+      "group": "Discussion & analysis",
+      "title": "Pain Points & Feedback",
+      "details": "Verbatim concerns and impact if available."
+    },
+    {
+      "group": "Discussion & analysis",
+      "title": "Proposed Solutions",
+      "details": "What was offered and why."
+    },
+    {
+      "group": "Decisions & commitments",
+      "title": "Agreements & Commitments",
+      "details": "What each side agreed to do."
+    },
+    {
+      "group": "Follow-through",
+      "title": "Next Checkpoint",
+      "details": "Follow-up date and expected deliverables."
+    }
+  ],
+  "product_meeting": [
+    {
+      "group": "Overview & snapshot",
+      "title": "User Problems",
+      "details": "Who is affected and why it matters."
+    },
+    {
+      "group": "Discussion & analysis",
+      "title": "Prioritized Opportunities",
+      "details": "Items ranked by impact/effort."
+    },
+    {
+      "group": "Decisions & commitments",
+      "title": "Decisions",
+      "details": "Scope, sequencing, and rationale."
+    },
+    {
+      "group": "Discussion & analysis",
+      "title": "Success Metrics",
+      "details": "KPIs and measurement windows."
+    },
+    { "group": "Follow-through", "title": "Execution Tasks", "details": "Owner + timeline." }
+  ],
+  "interview": [
+    {
+      "group": "Overview & snapshot",
+      "title": "Candidate Snapshot",
+      "details": "Background and role fit summary."
+    },
+    {
+      "group": "Discussion & analysis",
+      "title": "Strengths",
+      "details": "Specific observed examples."
+    },
+    {
+      "group": "Risks & follow-through",
+      "title": "Concerns",
+      "details": "Risks and missing evidence."
+    },
+    {
+      "group": "Discussion & analysis",
+      "title": "Signal by Competency",
+      "details": "Communication, ownership, technical depth, etc."
+    },
+    {
+      "group": "Decisions & commitments",
+      "title": "Recommendation",
+      "details": "Hire/no-hire/next round with rationale."
+    }
+  ],
+  "sales_discovery": [
+    {
+      "group": "Overview & snapshot",
+      "title": "Account Context",
+      "details": "Company, role, and current setup."
+    },
+    {
+      "group": "Discussion & analysis",
+      "title": "Pain & Impact",
+      "details": "Problems and quantified consequences."
+    },
+    {
+      "group": "Discussion & analysis",
+      "title": "Buying Signals",
+      "details": "Budget, authority, timeline, urgency."
+    },
+    {
+      "group": "Risks & follow-through",
+      "title": "Objections & Risks",
+      "details": "Concerns and blockers."
+    },
+    {
+      "group": "Follow-through",
+      "title": "Next Step Plan",
+      "details": "Mutual action plan with dates."
+    }
+  ],
+  "product_demo": [
+    {
+      "group": "Overview & snapshot",
+      "title": "Demo Flow Covered",
+      "details": "What was shown in sequence."
+    },
+    {
+      "group": "Discussion & analysis",
+      "title": "Stakeholder Reactions",
+      "details": "Positive signals and hesitation points."
+    },
+    {
+      "group": "Discussion & analysis",
+      "title": "Feature Requests",
+      "details": "Requested capabilities and use cases."
+    },
+    {
+      "group": "Risks & follow-through",
+      "title": "Objections",
+      "details": "Concerns raised and responses."
+    },
+    { "group": "Follow-through", "title": "Post-Demo Actions", "details": "Owners and deadlines." }
+  ],
+  "daily_standup": [
+    {
+      "group": "Discussion & analysis",
+      "title": "Yesterday",
+      "details": "Completed work per person/team."
+    },
+    {
+      "group": "Discussion & analysis",
+      "title": "Today",
+      "details": "Planned work per person/team."
+    },
+    {
+      "group": "Risks & follow-through",
+      "title": "Blockers",
+      "details": "Dependencies and needed help."
+    },
+    {
+      "group": "Discussion & analysis",
+      "title": "Cross-team Asks",
+      "details": "Requests that require coordination."
+    },
+    {
+      "group": "Follow-through",
+      "title": "Immediate Next Actions",
+      "details": "What happens right after standup."
+    }
+  ],
+  "coaching": [
+    {
+      "group": "Overview & snapshot",
+      "title": "Current Themes",
+      "details": "What matters most to the coachee right now."
+    },
+    {
+      "group": "Discussion & analysis",
+      "title": "Wins & Progress",
+      "details": "Concrete achievements and momentum."
+    },
+    {
+      "group": "Discussion & analysis",
+      "title": "Challenges",
+      "details": "Obstacles, root causes, and context."
+    },
+    {
+      "group": "Decisions & commitments",
+      "title": "Coaching Guidance",
+      "details": "Advice, frameworks, and agreed support."
+    },
+    { "group": "Follow-through", "title": "Commitments", "details": "Who will do what by when." }
+  ]
+}

@@ -57,6 +57,7 @@ want to redirect, and only then implement.
 
 ### 1.5 Self-validation before "done"
 Before saying anything is complete:
+- Impact pass done for non-trivial changes: mapped affected workflows and mitigations per §7.5.
 - TS: `pnpm tsc --noEmit` passes.
 - Rust: `cargo check` passes (and `cargo clippy` if changes are large).
 - Diff is what I intended (read the actual changed lines, not just trust
@@ -334,6 +335,8 @@ classify (one-shot / multi-step / feature / risky integration)
   diffs reviewable.
 
 ### 7.2 Avoiding regressions
+- For scope larger than a one-shot edit, walk §7.5 (impact analysis)
+  explicitly before merging context.
 - Re-run type-check + cargo check after every meaningful edit. Both pass
   before claiming "done."
 - For UX changes I can't run myself, mentally walk the user-visible
@@ -363,6 +366,33 @@ classify (one-shot / multi-step / feature / risky integration)
   1. Pydantic model in `api/<endpoint>.py`.
   2. Rust `#[derive(Serialize)] struct …Request` mirror.
   3. Any callsite in Rust that constructs the request.
+
+### 7.5 Impact analysis (workflows & regressions)
+
+Before **non-trivial** work (multi-file, UX, IPC, schema, DB shape, or shared `lib/` code), briefly map blast radius; after implementation, prove or document that existing workflows still hold.
+
+**Before coding**
+
+1. **User flows** — Which paths touch this code? Examples: Pulse (record / stop / live transcript), Session Detail tabs (Summary, Transcript, Playback, Notes, Margins), Settings, first-run wizard, recap generate/regenerate, sidecar availability.
+2. **Runtime surfaces** — Tauri commands + `invoke_handler`, `emit` / `listen` events, SQLite schema or queries, sidecar HTTP contract, env vars.
+3. **Couplings** — Apply §7.4: settings triple, IPC mirrors, payloads. Use `grep` for `invoke('…')` and event names when renaming.
+4. **Multi-window / timing** — Anything that assumes “recording then stop” vs “tab open mid-session”, playback clocks, prefetch caches, encryption paths.
+
+**After coding**
+
+1. Typecheck + `cargo check` (and repo hooks).
+2. For each impacted flow: **happy path + one failure or edge path** (mental walk minimum; manual test when possible).
+3. If behavior narrows or reorders steps (e.g. playback only available after finalize), explicitly verify the **previous** workflow (user had tab open while recording).
+4. If risk is high and tests are thin, add a **small regression test** or state in the PR **what was manually verified**.
+
+**Documentation & changelog**
+
+- Contract or layering change → update the relevant `docs/0N-…md` in the same change set.
+- User-visible behavior change → `CHANGELOG.md` / changeset as appropriate; phase-level batches → `PROGRESS.md`.
+
+**Communication**
+
+Summarize intentional workflow changes (“Before: … / After: …”) in the PR so reviewers do not misfile regressions.
 
 ---
 
@@ -562,6 +592,7 @@ classify (one-shot / multi-step / feature / risky integration)
 
 ### 12.3 Maintaining quality
 - Type-check + cargo check after every meaningful change. Non-negotiable.
+- Non-trivial edits: complete §7.5 impact analysis (workflows + contracts) before calling work done.
 - For downloaders/spawners/IPC: failure-path-walked before claiming done.
 - For new dependencies: justify with a brief; spike if non-trivial.
 - Match the existing log prefix style (`[lumen]`, `[sidecar]`, `[spike]`)

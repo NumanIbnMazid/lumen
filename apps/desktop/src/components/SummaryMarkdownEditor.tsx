@@ -12,6 +12,7 @@ type SummarySection = {
   content: string;
   speakers: string[];
   anchorTimeS?: number | null;
+  endTimeS?: number | null;
   transcriptContext?: string | null;
 };
 

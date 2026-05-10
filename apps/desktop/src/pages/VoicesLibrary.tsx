@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { formatDuration, formatSessionDate } from '../hooks/useSessions.js';
+import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
 
 interface VoiceLibraryProfile {
   id: string;
@@ -517,7 +518,7 @@ export function VoicesLibraryPage() {
                               className="truncate text-xs"
                               style={{ color: 'var(--lumen-text-secondary)' }}
                             >
-                              {s.title ?? `Session ${s.meetingId.slice(0, 6)}`}
+                              {s.title ?? fallbackMeetingTitle(s.meetingId)}
                             </span>
                             <span
                               className="text-[10px]"
@@ -580,7 +581,7 @@ export function VoicesLibraryPage() {
                                 className="truncate text-[10px]"
                                 style={{ color: 'var(--lumen-text-muted)' }}
                               >
-                                {sp.title ?? `Session ${sp.meetingId.slice(0, 6)}`} ·{' '}
+                                {sp.title ?? fallbackMeetingTitle(sp.meetingId)} ·{' '}
                                 {formatDuration(sp.speakingMs)}
                               </p>
                             </button>

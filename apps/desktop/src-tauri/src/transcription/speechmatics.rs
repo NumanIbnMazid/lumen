@@ -12,7 +12,28 @@ use tokio_tungstenite::tungstenite::{
 use super::TranscriptSegmentEvent;
 use crate::{audio::AudioRingBuffer, db::DbHandle};
 
-const ENDPOINT: &str = "wss://eu2.rt.speechmatics.com/v2";
+/// Maps **batch** portal region (e.g. `eu1`, `us1`) to the **realtime** hostname.
+/// Batch uses `{region}.asr.api.speechmatics.com` but RT uses fixed hosts per Speechmatics docs
+/// (`eu.rt`, `us.rt`, …) — *not* `{region}.rt`, so `eu1.rt` fails DNS.
+fn realtime_ws_host_for_batch_region(batch_region_slug: &str) -> &'static str {
+    match batch_region_slug.trim().to_ascii_lowercase().as_str() {
+        // SaaS RT endpoints (see Speechmatics Authentication → Supported endpoints).
+        "eu1" | "uk" => "eu.rt.speechmatics.com",
+        "us1" | "us2" => "us.rt.speechmatics.com",
+        "eu2" => "eu2.rt.speechmatics.com",
+        // AU batch exists; public RT table lists EU + US only — EU RT is the documented default pairing.
+        "au1" => "eu.rt.speechmatics.com",
+        // Unknown slug: keep legacy pattern that worked for EU2 on-demand.
+        _ => "eu2.rt.speechmatics.com",
+    }
+}
+
+fn realtime_ws_endpoint(region_slug: &str) -> String {
+    let trimmed = region_slug.trim();
+    let region = if trimmed.is_empty() { "eu2" } else { trimmed };
+    let host = realtime_ws_host_for_batch_region(region);
+    format!("wss://{}/v2", host)
+}
 // Send audio every 20 ms for lower wire latency.
 const FRAME_MS: u64 = 20;
 // Allow bounded catch-up when network/CPU jitter causes ring-buffer backlog.
@@ -36,11 +57,12 @@ struct Enrollment {
 
 pub struct SpeechmaticsStreamer {
     api_key: String,
+    region: String,
 }
 
 impl SpeechmaticsStreamer {
-    pub fn new(api_key: String) -> Self {
-        Self { api_key }
+    pub fn new(api_key: String, region: String) -> Self {
+        Self { api_key, region }
     }
 
     /// Blocks the calling thread until the stream ends (EndOfTranscript) or
@@ -70,6 +92,7 @@ impl SpeechmaticsStreamer {
             ring,
             native_rate,
             language,
+            self.region.clone(),
             db,
             stop_rx,
         )) {
@@ -87,6 +110,7 @@ async fn stream_loop(
     ring: Arc<AudioRingBuffer>,
     native_rate: u32,
     language: Option<String>,
+    region_slug: String,
     db: Arc<DbHandle>,
     stop_rx: mpsc::Receiver<()>,
 ) -> Result<(), String> {
@@ -100,8 +124,21 @@ async fn stream_loop(
         .filter(|l| !l.is_empty() && *l != "auto")
         .unwrap_or("en");
 
+    // `SPEECHMATICS_RT_URL` overrides wss host (same region-scoping rules as batch).
+    let endpoint_url = match std::env::var("SPEECHMATICS_RT_URL") {
+        Ok(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                realtime_ws_endpoint(&region_slug)
+            } else {
+                t.to_string()
+            }
+        }
+        Err(_) => realtime_ws_endpoint(&region_slug),
+    };
+
     // Build the WebSocket upgrade request with the auth header.
-    let mut request = ENDPOINT
+    let mut request = endpoint_url
         .into_client_request()
         .map_err(|e| format!("Speechmatics URL: {e}"))?;
     request.headers_mut().insert(
@@ -431,7 +468,7 @@ fn encode_frame_bytes(samples: &[i16], native_rate: u32) -> Vec<u8> {
     if native_rate == 16_000 {
         return pcm_i16_to_bytes(samples);
     }
-    pcm_to_bytes(&crate::asr::resample_to_16k(samples, native_rate))
+    pcm_to_bytes(&crate::audio::resample_to_16k(samples, native_rate))
 }
 
 fn pcm_i16_to_bytes(samples: &[i16]) -> Vec<u8> {
