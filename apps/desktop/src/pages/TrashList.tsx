@@ -1,0 +1,201 @@
+import { invoke } from '@tauri-apps/api/core';
+import { useCallback, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import {
+  type SessionRow,
+  formatDuration,
+  formatSessionDate,
+  useTrashedSessions,
+} from '../hooks/useSessions.js';
+import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
+
+export function TrashList() {
+  const { sessions, loading, reload } = useTrashedSessions();
+  const navigate = useNavigate();
+  const [emptying, setEmptying] = useState(false);
+  const [restoreId, setRestoreId] = useState<string | null>(null);
+  const [deleteId, setDeleteId] = useState<string | null>(null);
+  const [working, setWorking] = useState(false);
+
+  const openSession = useCallback(
+    (s: SessionRow) => {
+      navigate(`/sessions/${s.id}`, { state: { session: s } });
+    },
+    [navigate]
+  );
+
+  const onRestore = useCallback(
+    async (id: string) => {
+      setRestoreId(id);
+      setWorking(true);
+      try {
+        await invoke('restore_meeting', { id });
+        await reload();
+      } finally {
+        setWorking(false);
+        setRestoreId(null);
+      }
+    },
+    [reload]
+  );
+
+  const onPermaDelete = useCallback(
+    async (id: string) => {
+      setWorking(true);
+      try {
+        await invoke('permanently_delete_meeting', { id });
+        setDeleteId(null);
+        await reload();
+      } finally {
+        setWorking(false);
+      }
+    },
+    [reload]
+  );
+
+  const onEmptyTrash = useCallback(async () => {
+    setEmptying(true);
+    try {
+      await invoke<number>('empty_trash');
+      await reload();
+    } finally {
+      setEmptying(false);
+    }
+  }, [reload]);
+
+  return (
+    <div className="flex min-h-0 w-full flex-1 flex-col overflow-y-auto px-8 py-8">
+      <div className="fade-up mx-auto w-full max-w-2xl space-y-6">
+        <div>
+          <h1
+            className="text-2xl font-bold tracking-tight"
+            style={{ color: 'var(--lumen-text-primary)' }}
+          >
+            Trash
+          </h1>
+          <p className="mt-1 text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
+            Sessions stay here for 30 days, then are removed automatically. You can restore them to
+            your library anytime before then.
+          </p>
+        </div>
+
+        {sessions.length > 0 && (
+          <div className="flex justify-end">
+            <button
+              type="button"
+              onClick={() => void onEmptyTrash()}
+              disabled={emptying}
+              className="lumen-btn-danger rounded-xl px-4 py-2 text-sm font-medium disabled:opacity-50"
+            >
+              {emptying ? 'Emptying…' : 'Empty Trash'}
+            </button>
+          </div>
+        )}
+
+        {loading ? (
+          <div className="flex justify-center py-16">
+            <span className="h-8 w-8 animate-spin rounded-full border-2 border-white/10 border-t-indigo-400" />
+          </div>
+        ) : sessions.length === 0 ? (
+          <div
+            className="glass rounded-2xl px-6 py-12 text-center text-sm"
+            style={{ color: 'var(--lumen-text-muted)' }}
+          >
+            Trash is empty.
+          </div>
+        ) : (
+          <ul className="space-y-3" aria-label="Trashed sessions">
+            {sessions.map((s) => {
+              const displayTitle = s.title ?? fallbackMeetingTitle(s.id);
+              const deletedAt = s.deletedAt ?? 0;
+              return (
+                <li key={s.id}>
+                  <div className="glass flex flex-col gap-3 rounded-2xl p-4 sm:flex-row sm:items-center sm:justify-between">
+                    <button
+                      type="button"
+                      onClick={() => openSession(s)}
+                      className="min-w-0 flex-1 text-left transition-opacity hover:opacity-90"
+                    >
+                      <p
+                        className="truncate font-medium"
+                        style={{ color: 'var(--lumen-text-primary)' }}
+                      >
+                        {displayTitle}
+                      </p>
+                      <p className="mt-1 text-xs" style={{ color: 'var(--lumen-text-tertiary)' }}>
+                        Moved to Trash {deletedAt ? formatSessionDate(deletedAt) : '—'}
+                        {s.durationMs != null ? <> · {formatDuration(s.durationMs)}</> : null}
+                      </p>
+                    </button>
+                    <div className="flex shrink-0 flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void onRestore(s.id)}
+                        disabled={working && restoreId === s.id}
+                        className="rounded-lg bg-white/10 px-3 py-1.5 text-xs font-medium hover:bg-white/15 disabled:opacity-50"
+                        style={{ color: 'var(--lumen-text-primary)' }}
+                      >
+                        {working && restoreId === s.id ? 'Restoring…' : 'Restore'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDeleteId(s.id)}
+                        disabled={working}
+                        className="rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-rose-500/15 hover:text-rose-300 disabled:opacity-50"
+                        style={{ color: 'var(--lumen-text-tertiary)' }}
+                      >
+                        Delete forever
+                      </button>
+                    </div>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </div>
+
+      {deleteId && (
+        <dialog
+          open
+          className="fixed inset-0 z-[999] m-0 flex h-full w-full items-center justify-center px-4"
+          style={{ background: 'var(--lumen-modal-scrim)' }}
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !working) setDeleteId(null);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape' && !working) setDeleteId(null);
+          }}
+          aria-label="Delete permanently confirmation"
+        >
+          <div className="lumen-modal-panel max-w-md space-y-3 rounded-2xl">
+            <h3>Delete permanently?</h3>
+            <p style={{ color: 'var(--lumen-text-muted)' }}>
+              This removes the recording, transcript, notes, and recap forever. This cannot be
+              undone.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDeleteId(null)}
+                disabled={working}
+                className="lumen-interactive-hover rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-50"
+                style={{ color: 'var(--lumen-text-secondary)' }}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void onPermaDelete(deleteId)}
+                disabled={working}
+                className="lumen-btn-danger rounded-lg px-3 py-1.5 text-xs font-medium"
+              >
+                {working ? 'Deleting…' : 'Delete forever'}
+              </button>
+            </div>
+          </div>
+        </dialog>
+      )}
+    </div>
+  );
+}
