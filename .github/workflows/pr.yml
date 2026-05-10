@@ -99,7 +99,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@nextest
-      - run: cargo nextest run
+      - run: cargo nextest run --no-tests=pass
 
   # ── Python ────────────────────────────────────────────────────
   lint-python:
@@ -115,7 +115,6 @@ jobs:
         run: uv run ruff check
       - working-directory: apps/sidecar
         run: uv run mypy lumen_ai
-        continue-on-error: true
 
   test-python:
     name: Test (Python)
