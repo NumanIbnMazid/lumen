@@ -52,7 +52,8 @@ pub fn restore_meeting(id: String, db: State<'_, Arc<DbHandle>>) -> Result<(), S
 #[tauri::command]
 pub fn permanently_delete_meeting(id: String, db: State<'_, Arc<DbHandle>>) -> Result<(), String> {
     crate::recording_cleanup::delete_meeting_audio_files(db.as_ref(), &id)?;
-    db.permanently_delete_meeting(&id).map_err(|e| e.to_string())
+    db.permanently_delete_meeting(&id)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

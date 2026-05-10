@@ -39,10 +39,14 @@ fn upload_audio(api_key: &str, audio_bytes: &[u8]) -> Result<String, String> {
     let status = resp.status();
     let body = resp.bytes().map_err(|e| e.to_string())?;
     if !status.is_success() {
-        let snip = String::from_utf8_lossy(&body).chars().take(400).collect::<String>();
+        let snip = String::from_utf8_lossy(&body)
+            .chars()
+            .take(400)
+            .collect::<String>();
         return Err(format!("AssemblyAI upload HTTP {status}: {snip}"));
     }
-    let v: Value = serde_json::from_slice(&body).map_err(|e| format!("AssemblyAI upload parse: {e}"))?;
+    let v: Value =
+        serde_json::from_slice(&body).map_err(|e| format!("AssemblyAI upload parse: {e}"))?;
     v.get("upload_url")
         .and_then(|x| x.as_str())
         .map(std::string::ToString::to_string)
@@ -60,10 +64,14 @@ fn transcript_status(api_key: &str, id: &str) -> Result<String, String> {
     let status = resp.status();
     let body = resp.bytes().map_err(|e| e.to_string())?;
     if !status.is_success() {
-        let snip = String::from_utf8_lossy(&body).chars().take(400).collect::<String>();
+        let snip = String::from_utf8_lossy(&body)
+            .chars()
+            .take(400)
+            .collect::<String>();
         return Err(format!("AssemblyAI poll HTTP {status}: {snip}"));
     }
-    let v: Value = serde_json::from_slice(&body).map_err(|e| format!("AssemblyAI poll parse: {e}"))?;
+    let v: Value =
+        serde_json::from_slice(&body).map_err(|e| format!("AssemblyAI poll parse: {e}"))?;
     v.get("status")
         .and_then(|x| x.as_str())
         .map(std::string::ToString::to_string)
@@ -81,7 +89,10 @@ fn fetch_transcript_result(api_key: &str, id: &str) -> Result<Value, String> {
     let status = resp.status();
     let body = resp.bytes().map_err(|e| e.to_string())?;
     if !status.is_success() {
-        let snip = String::from_utf8_lossy(&body).chars().take(400).collect::<String>();
+        let snip = String::from_utf8_lossy(&body)
+            .chars()
+            .take(400)
+            .collect::<String>();
         return Err(format!("AssemblyAI fetch HTTP {status}: {snip}"));
     }
     serde_json::from_slice(&body).map_err(|e| format!("AssemblyAI transcript parse: {e}"))
@@ -167,10 +178,14 @@ pub fn transcribe_wav<F: Fn() -> bool>(
     let status = resp.status();
     let raw = resp.bytes().map_err(|e| e.to_string())?;
     if !status.is_success() {
-        let snip = String::from_utf8_lossy(&raw).chars().take(450).collect::<String>();
+        let snip = String::from_utf8_lossy(&raw)
+            .chars()
+            .take(450)
+            .collect::<String>();
         return Err(format!("AssemblyAI submit HTTP {status}: {snip}"));
     }
-    let v: Value = serde_json::from_slice(&raw).map_err(|e| format!("AssemblyAI submit parse: {e}"))?;
+    let v: Value =
+        serde_json::from_slice(&raw).map_err(|e| format!("AssemblyAI submit parse: {e}"))?;
     let id = v
         .get("id")
         .and_then(|x| x.as_str())

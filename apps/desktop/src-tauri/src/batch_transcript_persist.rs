@@ -72,7 +72,12 @@ pub fn persist_batch_segments_replace_live(
     let mut label_to_id: HashMap<String, String> = HashMap::new();
     let mut reusable_speaker_ids: VecDeque<String> = VecDeque::new();
     if let Ok(mut rows) = db.get_speakers(meeting_id) {
-        rows.sort_by_key(|s| (s.name.as_deref().unwrap_or("").trim().is_empty(), s.created_at));
+        rows.sort_by_key(|s| {
+            (
+                s.name.as_deref().unwrap_or("").trim().is_empty(),
+                s.created_at,
+            )
+        });
         reusable_speaker_ids = rows.into_iter().map(|s| s.id).collect();
     }
 
@@ -82,9 +87,7 @@ pub fn persist_batch_segments_replace_live(
         }
 
         let speaker_id = if let Some(ref lab) = sp_label {
-            if let Some(sid) =
-                best_speaker_id_by_live_overlap(&live_segments, start_ms, end_ms)
-            {
+            if let Some(sid) = best_speaker_id_by_live_overlap(&live_segments, start_ms, end_ms) {
                 reusable_speaker_ids.retain(|id| id != &sid);
                 let _ = db.set_speaker_match_source(&sid, source_tag);
                 Some(sid)

@@ -225,7 +225,8 @@ pub fn summarize_transcript_via_assembly_gateway(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
-            "Add your AssemblyAI API key under Settings (used for recap via LLM Gateway).".to_string()
+            "Add your AssemblyAI API key under Settings (used for recap via LLM Gateway)."
+                .to_string()
         })?;
 
     if transcript.is_empty() {
@@ -268,7 +269,10 @@ pub fn summarize_transcript_via_assembly_gateway(
         json_schema_instructions().to_string(),
         detail_block(detail_level),
         language_instruction(output_language),
-        format!("Meeting template slug: `{}`. Emphasis:\n{}", recap_template_id, user_guidance_block),
+        format!(
+            "Meeting template slug: `{}`. Emphasis:\n{}",
+            recap_template_id, user_guidance_block
+        ),
     ]
     .join("\n\n");
 
@@ -320,11 +324,11 @@ fn finish_chat(
     };
 
     let mut hdr = HeaderMap::new();
-    hdr.insert(AUTHORIZATION, HeaderValue::from_str(key).map_err(|e| format!("bad key header: {e}"))?);
     hdr.insert(
-        CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
+        AUTHORIZATION,
+        HeaderValue::from_str(key).map_err(|e| format!("bad key header: {e}"))?,
     );
+    hdr.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
     let c = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(30))
@@ -432,8 +436,10 @@ fn finish_chat(
         })
         .collect();
 
-    let key_timestamps_mapped: Vec<(String, f64)> =
-        key_timestamps.into_iter().map(|t| (t.label, t.time_s)).collect();
+    let key_timestamps_mapped: Vec<(String, f64)> = key_timestamps
+        .into_iter()
+        .map(|t| (t.label, t.time_s))
+        .collect();
 
     Ok(GatewayRecapOut {
         title,

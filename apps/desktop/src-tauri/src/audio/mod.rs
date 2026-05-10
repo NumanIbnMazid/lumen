@@ -178,7 +178,10 @@ impl RecordingHandle {
     }
 
     /// Turn system-audio loopback on or off while a recording is active (matches Settings).
-    pub fn set_capture_system_audio(&self, want: bool) -> Result<(bool, Option<String>), AudioError> {
+    pub fn set_capture_system_audio(
+        &self,
+        want: bool,
+    ) -> Result<(bool, Option<String>), AudioError> {
         let mut guard = self.inner.lock().unwrap();
         let active = guard.as_mut().ok_or(AudioError::NotRecording)?;
 
@@ -244,7 +247,11 @@ impl RecordingHandle {
         let enc_path = crypto::encrypt_file(&active.wav_path)?;
         std::fs::remove_file(&active.wav_path)?;
 
-        Ok((active.meeting_id, enc_path.to_string_lossy().to_string(), duration_ms))
+        Ok((
+            active.meeting_id,
+            enc_path.to_string_lossy().to_string(),
+            duration_ms,
+        ))
     }
 
     pub fn mute(&self, muted: bool) {

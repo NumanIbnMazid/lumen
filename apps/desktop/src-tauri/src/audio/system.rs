@@ -465,7 +465,9 @@ mod imp {
             other => return Err(format!("unsupported sample format: {other:?}")),
         };
 
-        stream.play().map_err(|e| format!("cpal stream.play: {e}"))?;
+        stream
+            .play()
+            .map_err(|e| format!("cpal stream.play: {e}"))?;
         Ok(super::SystemAudioHandle(Box::new(Handle {
             _stream: stream,
         })))

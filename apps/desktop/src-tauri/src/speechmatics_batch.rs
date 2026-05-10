@@ -89,7 +89,10 @@ fn normalize_language_tag(s: &str) -> String {
 }
 
 /// Builds batch job JSON: fixed language, or `language: "auto"` plus identification settings per Speechmatics docs.
-fn build_transcription_job_config(transcription_language: &str, identification_fallback: &str) -> Value {
+fn build_transcription_job_config(
+    transcription_language: &str,
+    identification_fallback: &str,
+) -> Value {
     let fallback = normalize_language_tag(identification_fallback);
     let raw = transcription_language.trim();
     let auto = raw.is_empty() || raw.eq_ignore_ascii_case("auto");
@@ -135,7 +138,10 @@ fn fetch_job_json(api_key: &str, job_id: &str) -> Result<Value, String> {
     if !status.is_success() {
         return Err(format!(
             "Speechmatics job detail HTTP {status}: {}",
-            String::from_utf8_lossy(&body).chars().take(400).collect::<String>()
+            String::from_utf8_lossy(&body)
+                .chars()
+                .take(400)
+                .collect::<String>()
         ));
     }
     serde_json::from_slice(&body).map_err(|e| format!("job detail parse: {e}"))
@@ -164,11 +170,7 @@ fn speechmatics_unauthorized_hint() -> &'static str {
     "Verify the API key and set Settings → Speechmatics → Portal region (or SPEECHMATICS_BATCH_BASE_URL) to match where the key was issued — keys are region-scoped (eu1, eu2, us1, …)."
 }
 
-fn submit_job(
-    api_key: &str,
-    wav_path: &Path,
-    config: &Value,
-) -> Result<String, String> {
+fn submit_job(api_key: &str, wav_path: &Path, config: &Value) -> Result<String, String> {
     let api_key = api_key.trim();
     if api_key.is_empty() {
         return Err("Speechmatics API key is empty.".into());
@@ -182,7 +184,9 @@ fn submit_job(
         )
     })?;
     if wav_metadata.len() == 0 {
-        return Err("Decrypted recording is empty — recording file may be missing or corrupt.".into());
+        return Err(
+            "Decrypted recording is empty — recording file may be missing or corrupt.".into(),
+        );
     }
     let audio_bytes = std::fs::read(wav_path).map_err(|e| {
         format!(
@@ -221,7 +225,9 @@ fn submit_job(
                 speechmatics_unauthorized_hint()
             ));
         }
-        return Err(format!("Speechmatics batch submit HTTP {status}: {snippet}"));
+        return Err(format!(
+            "Speechmatics batch submit HTTP {status}: {snippet}"
+        ));
     }
     let v: Value = serde_json::from_slice(&body).map_err(|e| format!("submit parse: {e}"))?;
     v.get("id")
@@ -247,7 +253,10 @@ fn job_status(api_key: &str, job_id: &str) -> Result<String, String> {
     if !status.is_success() {
         return Err(format!(
             "Speechmatics job poll HTTP {status}: {}",
-            String::from_utf8_lossy(&body).chars().take(400).collect::<String>()
+            String::from_utf8_lossy(&body)
+                .chars()
+                .take(400)
+                .collect::<String>()
         ));
     }
     let v: Value = serde_json::from_slice(&body).map_err(|e| format!("poll parse: {e}"))?;
@@ -255,7 +264,11 @@ fn job_status(api_key: &str, job_id: &str) -> Result<String, String> {
     v.pointer("/job/status")
         .and_then(|x| x.as_str())
         .map(std::string::ToString::to_string)
-        .or_else(|| v.get("status").and_then(|x| x.as_str()).map(std::string::ToString::to_string))
+        .or_else(|| {
+            v.get("status")
+                .and_then(|x| x.as_str())
+                .map(std::string::ToString::to_string)
+        })
         .ok_or_else(|| "poll: missing status".to_string())
 }
 
@@ -304,7 +317,10 @@ fn fetch_transcript_json(api_key: &str, job_id: &str) -> Result<Value, String> {
     if !status.is_success() {
         return Err(format!(
             "Speechmatics transcript HTTP {status}: {}",
-            String::from_utf8_lossy(&body).chars().take(500).collect::<String>()
+            String::from_utf8_lossy(&body)
+                .chars()
+                .take(500)
+                .collect::<String>()
         ));
     }
     serde_json::from_slice(&body).map_err(|e| format!("transcript json: {e}"))
@@ -341,11 +357,18 @@ fn collect_words_from_results(results: &[Value]) -> Vec<Word> {
         let Some(alt0) = alts.first() else { continue };
         if let Some(words) = alt0.get("words").and_then(|w| w.as_array()) {
             for w in words {
-                let name = w.get("name").or_else(|| w.get("word")).and_then(|x| x.as_str());
+                let name = w
+                    .get("name")
+                    .or_else(|| w.get("word"))
+                    .and_then(|x| x.as_str());
                 let Some(text) = name else { continue };
                 let start = pick_f64(w, &["time", "start_time", "start"]).unwrap_or(row_start);
                 let end = pick_f64(w, &["end_time", "end"])
-                    .or_else(|| w.get("duration").and_then(|x| x.as_f64()).map(|d| start + d))
+                    .or_else(|| {
+                        w.get("duration")
+                            .and_then(|x| x.as_f64())
+                            .map(|d| start + d)
+                    })
                     .unwrap_or(row_end.max(start));
                 let sp = w
                     .get("speaker")
@@ -368,7 +391,11 @@ fn collect_words_from_results(results: &[Value]) -> Vec<Word> {
         } else if let Some(content) = alt0.get("content").and_then(|x| x.as_str()) {
             let start = pick_f64(alt0, &["time", "start_time", "start"]).unwrap_or(row_start);
             let end = pick_f64(alt0, &["end_time", "end"])
-                .or_else(|| alt0.get("duration").and_then(|x| x.as_f64()).map(|d| start + d))
+                .or_else(|| {
+                    alt0.get("duration")
+                        .and_then(|x| x.as_f64())
+                        .map(|d| start + d)
+                })
                 .unwrap_or(row_end.max(start));
             let lang = alt0
                 .get("language")
@@ -441,9 +468,7 @@ fn words_to_segments(
         let wm = (w.t * 1000.0) as i64;
         let we = (w.end * 1000.0) as i64;
         let w_eff = effective_word_language(w, default_language);
-        let merge = w.speaker == sp
-            && w_eff == cur_eff
-            && wm.saturating_sub(cur_e) < 1200;
+        let merge = w.speaker == sp && w_eff == cur_eff && wm.saturating_sub(cur_e) < 1200;
         if merge {
             if !buf.is_empty() && !w.text.is_empty() {
                 buf.push(' ');
@@ -504,7 +529,8 @@ pub fn transcribe_wav<F: Fn() -> bool>(
         return Err(POST_PROCESSING_ABORTED_MSG.into());
     }
 
-    let cfg = build_transcription_job_config(transcription_language, language_identification_fallback);
+    let cfg =
+        build_transcription_job_config(transcription_language, language_identification_fallback);
     let job_id = submit_job(api_key, wav_path, &cfg)?;
     let _ = app.emit(
         "post-processing-started",

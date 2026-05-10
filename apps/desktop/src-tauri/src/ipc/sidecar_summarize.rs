@@ -86,8 +86,7 @@ struct ManifestSectionRow {
     details: String,
 }
 
-static RECAP_BUILTIN_MANIFEST: OnceLock<HashMap<String, Vec<ManifestSectionRow>>> =
-    OnceLock::new();
+static RECAP_BUILTIN_MANIFEST: OnceLock<HashMap<String, Vec<ManifestSectionRow>>> = OnceLock::new();
 
 fn recap_builtin_manifest() -> &'static HashMap<String, Vec<ManifestSectionRow>> {
     RECAP_BUILTIN_MANIFEST.get_or_init(|| {
@@ -134,7 +133,10 @@ fn format_manifest_contract(rows: &[ManifestSectionRow]) -> String {
 /// Exact section titles + categories for built-in desktop template ids (`meeting`, `daily_standup`, …).
 /// Respects `default-edit:<id>` overrides from Settings when present.
 #[must_use]
-pub fn format_builtin_template_contract(settings: &Settings, recap_desktop_id: &str) -> Option<String> {
+pub fn format_builtin_template_contract(
+    settings: &Settings,
+    recap_desktop_id: &str,
+) -> Option<String> {
     let id = recap_desktop_id.trim();
     if id.starts_with("custom:") {
         return None;
@@ -168,14 +170,16 @@ pub fn transcript_lines_from_segments(
 ) -> Vec<TranscriptLineJson> {
     segments
         .into_iter()
-        .map(|(start_ms, end_ms, text, sp, _asr_lang)| TranscriptLineJson {
-            speaker_label: sp
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "Speaker".to_string()),
-            text,
-            start_s: start_ms as f64 / 1000.0,
-            end_s: end_ms as f64 / 1000.0,
-        })
+        .map(
+            |(start_ms, end_ms, text, sp, _asr_lang)| TranscriptLineJson {
+                speaker_label: sp
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "Speaker".to_string()),
+                text,
+                start_s: start_ms as f64 / 1000.0,
+                end_s: end_ms as f64 / 1000.0,
+            },
+        )
         .filter(|ln| !ln.text.trim().is_empty())
         .collect()
 }
@@ -237,7 +241,10 @@ pub fn build_instructions_from_custom_template(t: &SummaryCustomTemplate) -> Str
     lines.join("\n")
 }
 
-fn custom_template_guidance(settings: &Settings, recap_template_id: &str) -> Result<String, String> {
+fn custom_template_guidance(
+    settings: &Settings,
+    recap_template_id: &str,
+) -> Result<String, String> {
     let Some(rest) = recap_template_id.strip_prefix("custom:") else {
         return Err("internal: not a custom template".into());
     };
@@ -448,10 +455,7 @@ pub fn summarize_transcript(
         template_extra_guidance: template_extra_guidance.as_deref(),
     };
 
-    let url = format!(
-        "{}/summarize",
-        base_url.trim_end_matches('/')
-    );
+    let url = format!("{}/summarize", base_url.trim_end_matches('/'));
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(30))
         .timeout(Duration::from_secs(900))

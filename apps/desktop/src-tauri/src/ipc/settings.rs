@@ -1,7 +1,4 @@
-use std::{
-    collections::HashMap,
-    path::PathBuf,
-};
+use std::{collections::HashMap, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tauri::Emitter;
@@ -84,7 +81,9 @@ fn template_completeness_score(t: &SummaryCustomTemplate) -> u32 {
 }
 
 /// Drop ephemeral `sys-*` rows, fix blank ids, collapse duplicate ids (keep richest copy).
-pub fn sanitize_summary_custom_templates(templates: Vec<SummaryCustomTemplate>) -> Vec<SummaryCustomTemplate> {
+pub fn sanitize_summary_custom_templates(
+    templates: Vec<SummaryCustomTemplate>,
+) -> Vec<SummaryCustomTemplate> {
     let mut by_id: HashMap<String, SummaryCustomTemplate> = HashMap::new();
     for mut t in templates {
         let trimmed = t.id.trim().to_string();
@@ -130,11 +129,12 @@ pub fn sanitize_summary_custom_templates(templates: Vec<SummaryCustomTemplate>) 
                 by_id.insert(t.id.clone(), t);
             }
             Some(existing) => {
-                let keep = if template_completeness_score(&t) > template_completeness_score(&existing) {
-                    t
-                } else {
-                    existing
-                };
+                let keep =
+                    if template_completeness_score(&t) > template_completeness_score(&existing) {
+                        t
+                    } else {
+                        existing
+                    };
                 by_id.insert(keep.id.clone(), keep);
             }
         }
@@ -447,9 +447,7 @@ pub fn get_settings() -> Settings {
         migrated = true;
     }
     let rs = s.recap_summarizer.trim().to_ascii_lowercase();
-    if rs.is_empty()
-        || (rs != "sidecar_llm" && rs != "assemblyai_llm_gateway")
-    {
+    if rs.is_empty() || (rs != "sidecar_llm" && rs != "assemblyai_llm_gateway") {
         s.recap_summarizer = default_recap_summarizer();
         migrated = true;
     }
@@ -466,7 +464,8 @@ pub fn get_settings() -> Settings {
     }
 
     let orig = s.summary_custom_templates.clone();
-    let sanitized = sanitize_summary_custom_templates(std::mem::take(&mut s.summary_custom_templates));
+    let sanitized =
+        sanitize_summary_custom_templates(std::mem::take(&mut s.summary_custom_templates));
     let templates_changed = sanitized != orig;
     s.summary_custom_templates = sanitized;
     let asm_before = s.assembly_ai_speech_models.clone();
@@ -475,7 +474,8 @@ pub fn get_settings() -> Settings {
     let asm_changed = asm_before != s.assembly_ai_speech_models;
     let template_before = s.summary_template.clone();
     s.summary_template = crate::db::sanitize_recap_template_id(&s.summary_template);
-    let healed = migrated || templates_changed || s.summary_template != template_before || asm_changed;
+    let healed =
+        migrated || templates_changed || s.summary_template != template_before || asm_changed;
     if healed {
         s.config_revision = s.config_revision.saturating_add(1);
         if let Ok(json) = serde_json::to_string_pretty(&s) {
@@ -486,7 +486,10 @@ pub fn get_settings() -> Settings {
 }
 
 #[tauri::command]
-pub fn save_settings(app_handle: tauri::AppHandle, mut settings: Settings) -> Result<Settings, String> {
+pub fn save_settings(
+    app_handle: tauri::AppHandle,
+    mut settings: Settings,
+) -> Result<Settings, String> {
     let path = settings_path();
     if let Some(p) = path.parent() {
         std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
@@ -500,9 +503,7 @@ pub fn save_settings(app_handle: tauri::AppHandle, mut settings: Settings) -> Re
         Settings::default()
     };
     if settings.config_revision < current.config_revision {
-        return Err(
-            "stale settings revision: reload settings before saving and retry".to_string(),
-        );
+        return Err("stale settings revision: reload settings before saving and retry".to_string());
     }
     if settings.summary_template_store_version.is_none() {
         settings.summary_template_store_version = current
@@ -528,11 +529,7 @@ pub fn save_settings(app_handle: tauri::AppHandle, mut settings: Settings) -> Re
         .assembly_ai_llm_gateway_region
         .trim()
         .to_ascii_lowercase();
-    settings.assembly_ai_llm_gateway_region = if rg == "eu" {
-        "eu".into()
-    } else {
-        "us".into()
-    };
+    settings.assembly_ai_llm_gateway_region = if rg == "eu" { "eu".into() } else { "us".into() };
     if settings.assembly_ai_llm_gateway_model.trim().is_empty() {
         settings.assembly_ai_llm_gateway_model = default_assembly_ai_llm_gateway_model();
     }
