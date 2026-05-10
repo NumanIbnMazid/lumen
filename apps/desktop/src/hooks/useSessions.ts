@@ -11,6 +11,8 @@ export interface SessionRow {
   endedAt: number | null;
   durationMs: number | null;
   segmentCount: number;
+  /** Unix ms when moved to trash; omitted or null when active. */
+  deletedAt?: number | null;
 }
 
 interface UseSessionsReturn {
@@ -120,6 +122,35 @@ export function useSession(id: string | undefined, options?: UseSessionOptions) 
   // per-segment live updates here to avoid unnecessary state churn.
 
   return { session, loading, reload: load };
+}
+
+interface UseTrashedSessionsReturn {
+  sessions: SessionRow[];
+  loading: boolean;
+  reload: () => Promise<void>;
+}
+
+export function useTrashedSessions(): UseTrashedSessionsReturn {
+  const [sessions, setSessions] = useState<SessionRow[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  const reload = useCallback(async () => {
+    setLoading(true);
+    try {
+      const rows = await invoke<SessionRow[]>('list_trashed_meetings');
+      setSessions(rows);
+    } catch {
+      setSessions([]);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void reload();
+  }, [reload]);
+
+  return { sessions, loading, reload };
 }
 
 export function formatDuration(ms: number | null | undefined): string {

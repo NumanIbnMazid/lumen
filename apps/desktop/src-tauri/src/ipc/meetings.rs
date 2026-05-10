@@ -38,3 +38,23 @@ pub fn rename_meeting(
 pub fn delete_meeting(id: String, db: State<'_, Arc<DbHandle>>) -> Result<(), String> {
     db.delete_meeting(&id).map_err(|e| e.to_string())
 }
+
+#[tauri::command]
+pub fn list_trashed_meetings(db: State<'_, Arc<DbHandle>>) -> Result<Vec<MeetingRow>, String> {
+    db.list_trashed_meetings().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn restore_meeting(id: String, db: State<'_, Arc<DbHandle>>) -> Result<(), String> {
+    db.restore_meeting(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn permanently_delete_meeting(id: String, db: State<'_, Arc<DbHandle>>) -> Result<(), String> {
+    db.permanently_delete_meeting(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn empty_trash(db: State<'_, Arc<DbHandle>>) -> Result<usize, String> {
+    db.empty_trash().map_err(|e| e.to_string())
+}
