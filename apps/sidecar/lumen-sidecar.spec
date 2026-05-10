@@ -15,6 +15,22 @@ from pathlib import Path
 from PyInstaller.utils.hooks import collect_all, collect_submodules
 
 
+def _spec_parent() -> Path:
+    """Directory containing `lumen-sidecar.spec`.
+
+    PyInstaller runs the spec via ``exec()`` without defining ``__file__``.
+    Use ``SPECPATH`` / ``SPEC`` (injected by PyInstaller — see "Using Spec Files")
+    or fall back to the current working directory (CI uses ``apps/sidecar``).
+    """
+    try:
+        return Path(__file__).resolve().parent
+    except NameError:
+        sp = globals().get("SPECPATH")
+        if sp:
+            return Path(sp).resolve()
+        return Path.cwd().resolve()
+
+
 def _collect(pkg: str):
     datas, binaries, hiddenimports = collect_all(pkg)
     return datas, binaries, hiddenimports
@@ -46,7 +62,7 @@ for _pkg in _pkgs:
     hiddenimports += h
 
 # Editable recap prompts (Markdown) loaded at runtime by `lumen_ai.prompts.load`.
-_prompt_lib = Path(__file__).resolve().parent / "lumen_ai" / "prompt_library"
+_prompt_lib = _spec_parent() / "lumen_ai" / "prompt_library"
 if _prompt_lib.is_dir():
     datas.append((_prompt_lib, "lumen_ai/prompt_library"))
 
