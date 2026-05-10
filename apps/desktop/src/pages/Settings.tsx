@@ -9,6 +9,7 @@ import {
   useRef,
   useState,
 } from 'react';
+import { HelpDiagnosticsPanel } from '../components/HelpDiagnosticsPanel.js';
 import { RecapTemplatePicker } from '../components/RecapTemplatePicker.js';
 import { SummaryTemplateManagerModal } from '../components/SummaryTemplateManagerModal.js';
 import { ThemePicker } from '../components/ThemePicker.js';
@@ -89,12 +90,13 @@ class SettingsErrorBoundary extends Component<{ children: ReactNode }, SettingsE
   }
 }
 
-type SettingsTabId = 'general' | 'transcription' | 'recap';
+type SettingsTabId = 'general' | 'transcription' | 'recap' | 'help';
 
 const SETTINGS_TABS: { id: SettingsTabId; label: string; hint: string }[] = [
   { id: 'general', label: 'General', hint: 'Theme' },
   { id: 'transcription', label: 'Transcription', hint: 'Providers & API keys' },
   { id: 'recap', label: 'Recap', hint: 'AI recap engine & defaults' },
+  { id: 'help', label: 'Help', hint: 'Logs & report a problem' },
 ];
 
 export function SettingsPage() {
@@ -577,6 +579,8 @@ export function SettingsPage() {
                 </Section>
               </>
             ) : null}
+
+            {activeTab === 'help' ? <HelpDiagnosticsPanel /> : null}
 
             <div className="pb-2 pt-2 text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
               {saving ? 'Saving changes…' : 'Changes are auto-saved when you pause typing.'}
