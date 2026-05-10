@@ -23,6 +23,7 @@ use std::{
 
 use audio::RecordingHandle;
 use db::DbHandle;
+use ipc::diagnostics::{get_diagnostic_info, open_external_url};
 use ipc::{
     margins::{add_note, delete_note, list_notes, update_note},
     meetings::{delete_meeting, get_meeting, list_meetings, rename_meeting, search_meetings},
@@ -48,6 +49,8 @@ use ipc::{
         open_overlay_window, show_overlay_window, start_transcription, stop_transcription,
     },
 };
+use tauri::Manager;
+use tauri_plugin_log::{RotationStrategy, Target, TargetKind, TimezoneStrategy};
 use transcription::TranscriptionHandle;
 
 // ---------------------------------------------------------------------------
@@ -259,23 +262,21 @@ fn launch_sidecar() -> (String, Option<u16>, Option<Child>) {
 fn main() {
     let (sidecar_host, port, process) = launch_sidecar();
 
-    let db = Arc::new(match DbHandle::open() {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("[lumen] failed to open database: {e}");
-            std::process::exit(1);
-        }
-    });
-
-    match db.recover_orphaned_meetings_after_unclean_shutdown() {
-        Ok(0) => {}
-        Ok(n) => eprintln!(
-            "[lumen] marked {n} session(s) as done after unclean shutdown (were stuck as recording)"
-        ),
-        Err(e) => eprintln!("[lumen] recover orphaned meetings: {e}"),
-    }
-
     tauri::Builder::default()
+        .plugin(
+            tauri_plugin_log::Builder::new()
+                .targets([
+                    Target::new(TargetKind::Stdout),
+                    Target::new(TargetKind::LogDir {
+                        file_name: Some("lumen".into()),
+                    }),
+                ])
+                .level(log::LevelFilter::Info)
+                .max_file_size(5 * 1024 * 1024)
+                .rotation_strategy(RotationStrategy::KeepSome(7))
+                .timezone_strategy(TimezoneStrategy::UseLocal)
+                .build(),
+        )
         .plugin(tauri_plugin_notification::init())
         .manage(SidecarState {
             host: sidecar_host,
@@ -284,11 +285,38 @@ fn main() {
         })
         .manage(Arc::new(RecordingHandle::new()))
         .manage(TranscriptionHandle::new())
-        .manage(db)
+        .setup(|app| {
+            let db = match DbHandle::open() {
+                Ok(d) => d,
+                Err(e) => {
+                    log::error!("failed to open database: {e}");
+                    return Err(format!("failed to open database: {e}").into());
+                }
+            };
+
+            match db.recover_orphaned_meetings_after_unclean_shutdown() {
+                Ok(0) => {}
+                Ok(n) => log::info!(
+                    "marked {n} session(s) as interrupted after unclean shutdown (were stuck as recording)"
+                ),
+                Err(e) => log::warn!("recover orphaned meetings: {e}"),
+            }
+
+            app.manage(Arc::new(db));
+            log::info!(
+                "lumen {} starting ({} / {})",
+                env!("CARGO_PKG_VERSION"),
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            );
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             // sidecar
             get_sidecar_port,
             check_sidecar_health,
+            get_diagnostic_info,
+            open_external_url,
             // recording
             list_audio_input_devices,
             start_recording,
