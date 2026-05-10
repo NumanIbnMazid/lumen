@@ -507,8 +507,8 @@ impl DbHandle {
 
     /// After a crash or force-quit, meetings can remain `status = 'recording'` because
     /// `stop_recording` / `finish_meeting` never ran. On a fresh process there is no
-    /// active recorder, so every such row is stale — mark done and best-effort duration
-    /// from transcript tail (or 0).
+    /// active recorder, so every such row is stale — mark **`interrupted`** (not `done`)
+    /// and best-effort duration from transcript tail (or 0).
     pub fn recover_orphaned_meetings_after_unclean_shutdown(&self) -> Result<usize, DbError> {
         let conn = self.conn.lock().unwrap();
         let ids: Vec<String> = {
@@ -529,7 +529,7 @@ impl DbHandle {
             )?;
 
             conn.execute(
-                "UPDATE meeting SET status = 'done', ended_at = ?1,
+                "UPDATE meeting SET status = 'interrupted', ended_at = ?1,
                  duration_ms = CASE
                    WHEN COALESCE(duration_ms, 0) > 0 THEN duration_ms
                    ELSE ?2
@@ -539,7 +539,7 @@ impl DbHandle {
             )?;
 
             conn.execute(
-                "UPDATE recording SET status = 'done',
+                "UPDATE recording SET status = 'interrupted',
                  duration_ms = CASE
                    WHEN COALESCE(duration_ms, 0) > 0 THEN duration_ms
                    ELSE ?1
