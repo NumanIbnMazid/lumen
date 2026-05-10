@@ -40,6 +40,10 @@ fn best_speaker_id_by_live_overlap(
 
 /// Clears live transcript segments, inserts batch segments, and assigns speakers.
 ///
+/// Each segment tuple is `(start_ms, end_ms, text, speaker_label, asr_language)`. Use `None` for
+/// `asr_language` when unknown (e.g. AssemblyAI); Speechmatics batch may set per-segment language.
+/// `segment_asr_language` is applied only when a segment’s ASR language is `None`.
+///
 /// Speaker assignment order per segment:
 /// 1. Live overlap — preserves distinct live speakers even when batch merges labels.
 /// 2. Cached batch label → id for segments where overlap is unavailable.
@@ -49,7 +53,7 @@ fn best_speaker_id_by_live_overlap(
 pub fn persist_batch_segments_replace_live(
     db: &DbHandle,
     meeting_id: &str,
-    segments: Vec<(i64, i64, String, Option<String>)>,
+    segments: Vec<(i64, i64, String, Option<String>, Option<String>)>,
     source_tag: &str,
     segment_asr_language: Option<&str>,
     app: &AppHandle,
@@ -72,7 +76,7 @@ pub fn persist_batch_segments_replace_live(
         reusable_speaker_ids = rows.into_iter().map(|s| s.id).collect();
     }
 
-    for (start_ms, end_ms, text, sp_label) in segments {
+    for (start_ms, end_ms, text, sp_label, seg_asr_lang) in segments {
         if should_abort_post_processing(db, meeting_id) {
             return Err(POST_PROCESSING_ABORTED_MSG.into());
         }
@@ -116,7 +120,7 @@ pub fn persist_batch_segments_replace_live(
                 start_ms,
                 end_ms,
                 &text,
-                segment_asr_language,
+                seg_asr_lang.as_deref().or(segment_asr_language),
                 None,
             )
             .map_err(|e| format!("insert segment: {e}"))?;

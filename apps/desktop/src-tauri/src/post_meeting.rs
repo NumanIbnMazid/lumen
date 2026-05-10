@@ -368,12 +368,18 @@ pub fn run_post_meeting(
                                 .to_string()
                         })?;
 
-                    let sm_lang = batch_store_language(settings);
+                    let sm_fallback = settings.summary_output_language.trim();
+                    let sm_fallback = if sm_fallback.is_empty() {
+                        "en"
+                    } else {
+                        sm_fallback
+                    };
                     let outcome = speechmatics_batch::transcribe_wav(
                         meeting_id,
                         key,
                         &tmp_wav,
-                        sm_lang.as_str(),
+                        settings.transcription_language.as_str(),
+                        sm_fallback,
                         replace_live_transcript,
                         db.as_ref(),
                         app,

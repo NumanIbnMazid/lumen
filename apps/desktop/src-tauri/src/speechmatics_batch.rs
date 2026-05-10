@@ -2,7 +2,9 @@
 //!
 //! Recap stays in-app (AssemblyAI LLM Gateway or the local sidecar). See [`crate::post_meeting`].
 //!
-//! [`operating_point`](https://docs.speechmatics.com/speech-to-text/languages): **`standard`** for speed vs `enhanced`.
+//! Batch jobs use **`enhanced`** [`operating_point`](https://docs.speechmatics.com/speech-to-text/languages) for higher transcription quality.
+//!
+//! [Language identification](https://docs.speechmatics.com/speech-to-text/batch/language-identification): set `transcription_config.language` to `"auto"` and supply `language_identification_config` when the user chooses automatic language detection.
 
 use std::{path::Path, time::Duration};
 
@@ -77,15 +79,85 @@ fn build_multipart_jobs_body(boundary: &str, config_json: &str, audio_bytes: &[u
     out
 }
 
-fn job_config_transcription_only(language: &str) -> Value {
-    json!({
-        "type": "transcription",
-        "transcription_config": {
-            "language": language,
-            "operating_point": "standard",
-            "diarization": "speaker"
-        }
-    })
+fn normalize_language_tag(s: &str) -> String {
+    let t = s.trim();
+    if t.is_empty() {
+        "en".to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+/// Builds batch job JSON: fixed language, or `language: "auto"` plus identification settings per Speechmatics docs.
+fn build_transcription_job_config(transcription_language: &str, identification_fallback: &str) -> Value {
+    let fallback = normalize_language_tag(identification_fallback);
+    let raw = transcription_language.trim();
+    let auto = raw.is_empty() || raw.eq_ignore_ascii_case("auto");
+    if auto {
+        json!({
+            "type": "transcription",
+            "transcription_config": {
+                "language": "auto",
+                "operating_point": "enhanced",
+                "diarization": "speaker"
+            },
+            "language_identification_config": {
+                "low_confidence_action": "allow",
+                "default_language": fallback
+            }
+        })
+    } else {
+        json!({
+            "type": "transcription",
+            "transcription_config": {
+                "language": raw,
+                "operating_point": "enhanced",
+                "diarization": "speaker"
+            }
+        })
+    }
+}
+
+fn fetch_job_json(api_key: &str, job_id: &str) -> Result<Value, String> {
+    let api_key = api_key.trim();
+    if api_key.is_empty() {
+        return Err("Speechmatics API key is empty.".into());
+    }
+    let c = http_client()?;
+    let url = format!("{}/jobs/{}", batch_base_url().trim_end_matches('/'), job_id);
+    let resp = c
+        .get(&url)
+        .bearer_auth(api_key)
+        .send()
+        .map_err(|e| format!("Speechmatics job detail: {e}"))?;
+    let status = resp.status();
+    let body = resp.bytes().map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        return Err(format!(
+            "Speechmatics job detail HTTP {status}: {}",
+            String::from_utf8_lossy(&body).chars().take(400).collect::<String>()
+        ));
+    }
+    serde_json::from_slice(&body).map_err(|e| format!("job detail parse: {e}"))
+}
+
+fn format_job_api_errors(v: &Value) -> String {
+    let errs = v
+        .pointer("/job/errors")
+        .and_then(|x| x.as_array())
+        .or_else(|| v.get("errors").and_then(|x| x.as_array()));
+    let Some(arr) = errs else {
+        return String::new();
+    };
+    let msgs: Vec<&str> = arr
+        .iter()
+        .filter_map(|e| e.get("message").and_then(|m| m.as_str()))
+        .collect();
+    if msgs.is_empty() {
+        String::new()
+    } else {
+        format!(" — {}", msgs.join("; "))
+    }
 }
 
 fn speechmatics_unauthorized_hint() -> &'static str {
@@ -200,7 +272,12 @@ fn wait_done<F: Fn() -> bool>(api_key: &str, job_id: &str, should_abort: &F) -> 
         let st = job_status(api_key, job_id)?;
         match st.to_lowercase().as_str() {
             "done" | "completed" | "finished" => return Ok(()),
-            "failed" | "rejected" => return Err(format!("Speechmatics job failed (status={st})")),
+            "failed" | "rejected" => {
+                let hint = fetch_job_json(api_key, job_id)
+                    .map(|v| format_job_api_errors(&v))
+                    .unwrap_or_default();
+                return Err(format!("Speechmatics job failed (status={st}){hint}"));
+            }
             _ => std::thread::sleep(Duration::from_millis(900)),
         }
     }
@@ -239,6 +316,8 @@ struct Word {
     end: f64,
     text: String,
     speaker: Option<String>,
+    /// Per-word language when using `language: "auto"` (json-v2).
+    language: Option<String>,
 }
 
 fn pick_f64(v: &Value, keys: &[&str]) -> Option<f64> {
@@ -272,11 +351,18 @@ fn collect_words_from_results(results: &[Value]) -> Vec<Word> {
                     .get("speaker")
                     .and_then(|x| x.as_str())
                     .map(std::string::ToString::to_string);
+                let lang = w
+                    .get("language")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(std::string::ToString::to_string);
                 out.push(Word {
                     t: start,
                     end,
                     text: text.trim().to_string(),
                     speaker: sp,
+                    language: lang,
                 });
             }
         } else if let Some(content) = alt0.get("content").and_then(|x| x.as_str()) {
@@ -284,6 +370,12 @@ fn collect_words_from_results(results: &[Value]) -> Vec<Word> {
             let end = pick_f64(alt0, &["end_time", "end"])
                 .or_else(|| alt0.get("duration").and_then(|x| x.as_f64()).map(|d| start + d))
                 .unwrap_or(row_end.max(start));
+            let lang = alt0
+                .get("language")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(std::string::ToString::to_string);
             out.push(Word {
                 t: start,
                 end,
@@ -292,6 +384,7 @@ fn collect_words_from_results(results: &[Value]) -> Vec<Word> {
                     .get("speaker")
                     .and_then(|x| x.as_str())
                     .map(std::string::ToString::to_string),
+                language: lang,
             });
         }
     }
@@ -299,11 +392,46 @@ fn collect_words_from_results(results: &[Value]) -> Vec<Word> {
     out
 }
 
-fn words_to_segments(words: &[Word]) -> Vec<(i64, i64, String, Option<String>)> {
+fn effective_word_language(w: &Word, default: Option<&str>) -> Option<String> {
+    if let Some(ref l) = w.language {
+        let t = l.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    default
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
+
+fn predominant_language_from_transcript_root(root: &Value) -> Option<String> {
+    let try_paths = [
+        "/metadata/language_identification/detected_language",
+        "/metadata/language_identification/language",
+        "/job/metadata/language_identification/detected_language",
+    ];
+    for p in try_paths {
+        if let Some(s) = root.pointer(p).and_then(|x| x.as_str()) {
+            let t = s.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Groups words into segments; splits when speaker, ASR language, or a long pause changes (mixed-language meetings).
+fn words_to_segments(
+    words: &[Word],
+    default_language: Option<&str>,
+) -> Vec<(i64, i64, String, Option<String>, Option<String>)> {
     if words.is_empty() {
         return Vec::new();
     }
-    let mut out: Vec<(i64, i64, String, Option<String>)> = Vec::new();
+    let mut out: Vec<(i64, i64, String, Option<String>, Option<String>)> = Vec::new();
+    let mut cur_eff = effective_word_language(&words[0], default_language);
     let mut cur_s = (words[0].t * 1000.0) as i64;
     let mut cur_e = (words[0].end * 1000.0) as i64;
     let mut buf = words[0].text.clone();
@@ -312,7 +440,10 @@ fn words_to_segments(words: &[Word]) -> Vec<(i64, i64, String, Option<String>)> 
     for w in words.iter().skip(1) {
         let wm = (w.t * 1000.0) as i64;
         let we = (w.end * 1000.0) as i64;
-        let merge = w.speaker == sp && wm.saturating_sub(cur_e) < 1200;
+        let w_eff = effective_word_language(w, default_language);
+        let merge = w.speaker == sp
+            && w_eff == cur_eff
+            && wm.saturating_sub(cur_e) < 1200;
         if merge {
             if !buf.is_empty() && !w.text.is_empty() {
                 buf.push(' ');
@@ -322,17 +453,18 @@ fn words_to_segments(words: &[Word]) -> Vec<(i64, i64, String, Option<String>)> 
         } else {
             let t = buf.trim().to_string();
             if !t.is_empty() {
-                out.push((cur_s, cur_e, t, sp.clone()));
+                out.push((cur_s, cur_e, t, sp.clone(), cur_eff.clone()));
             }
             cur_s = wm;
             cur_e = we;
             buf = w.text.clone();
             sp = w.speaker.clone();
+            cur_eff = w_eff;
         }
     }
     let t = buf.trim().to_string();
     if !t.is_empty() {
-        out.push((cur_s, cur_e, t, sp));
+        out.push((cur_s, cur_e, t, sp, cur_eff));
     }
     out
 }
@@ -343,28 +475,36 @@ pub struct SpeechmaticsTranscribeOutcome {
 
 /// Batch Speechmatics ASR + diarization for a decrypted WAV. When `replace_live_transcript` is
 /// true, replaces meeting transcript rows in the DB.
+///
+/// `language_identification_fallback` sets `language_identification_config.default_language` when
+/// `transcription_language` is empty or `auto`, and is used as the ASR language stored in the DB
+/// when per-token language is missing.
 pub fn transcribe_wav<F: Fn() -> bool>(
     meeting_id: &str,
     api_key: &str,
     wav_path: &Path,
     transcription_language: &str,
+    language_identification_fallback: &str,
     replace_live_transcript: bool,
     db: &crate::db::DbHandle,
     app: &AppHandle,
     should_abort: F,
 ) -> Result<SpeechmaticsTranscribeOutcome, String> {
-    let asr_lang = transcription_language.trim();
-    let asr_lang = if asr_lang.is_empty() || asr_lang == "auto" {
-        "en"
-    } else {
-        asr_lang
+    let fixed_lang: Option<String> = {
+        let t = transcription_language.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("auto") {
+            None
+        } else {
+            Some(t.to_string())
+        }
     };
+    let fallback_iso = normalize_language_tag(language_identification_fallback);
 
     if should_abort() {
         return Err(POST_PROCESSING_ABORTED_MSG.into());
     }
 
-    let cfg = job_config_transcription_only(asr_lang);
+    let cfg = build_transcription_job_config(transcription_language, language_identification_fallback);
     let job_id = submit_job(api_key, wav_path, &cfg)?;
     let _ = app.emit(
         "post-processing-started",
@@ -383,7 +523,12 @@ pub fn transcribe_wav<F: Fn() -> bool>(
         .unwrap_or_default();
 
     let words = collect_words_from_results(&results);
-    let segments = words_to_segments(&words);
+    let meta_lang = predominant_language_from_transcript_root(&transcript_root);
+    let default_for_segments = fixed_lang
+        .as_deref()
+        .or(meta_lang.as_deref())
+        .or(Some(fallback_iso.as_str()));
+    let segments = words_to_segments(&words, default_for_segments);
     let transcript_lines =
         crate::ipc::sidecar_summarize::transcript_lines_from_segments(segments.clone());
 
@@ -396,7 +541,7 @@ pub fn transcribe_wav<F: Fn() -> bool>(
             meeting_id,
             segments,
             "speechmatics_batch",
-            Some(asr_lang),
+            Some(fallback_iso.as_str()),
             app,
         )?;
     }
