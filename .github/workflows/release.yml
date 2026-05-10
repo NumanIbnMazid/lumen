@@ -139,7 +139,8 @@ jobs:
             libwebkit2gtk-4.1-dev \
             libssl-dev \
             libayatana-appindicator3-dev \
-            librsvg2-dev
+            librsvg2-dev \
+            libasound2-dev
 
       # Pass `--target` to the Tauri CLI (`tauri build -t`), not after `--` as runner-only args.
       # Otherwise Cargo emits `target/<triple>/release/` but the bundler resolves `target/release/` → ENOENT.
