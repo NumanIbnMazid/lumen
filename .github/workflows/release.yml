@@ -25,32 +25,34 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14               # Apple Silicon (M-series)
+          # Both macOS rows use macos-14 — GitHub's macos-13 Intel pool often never assigns a runner.
+          # Intel DMG + sidecar: PyInstaller runs under Rosetta (arch -x86_64); Tauri builds with --target.
+          - os: macos-14
             target: aarch64-apple-darwin
             sidecar_suffix: aarch64-apple-darwin
-            bundle_glob: 'apps/desktop/src-tauri/target/release/bundle/dmg/*.dmg'
+            upload_glob: apps/desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
             artifact_name: lumen-macos-arm64
 
-          - os: macos-13               # Intel Mac
+          - os: macos-14
             target: x86_64-apple-darwin
             sidecar_suffix: x86_64-apple-darwin
-            bundle_glob: 'apps/desktop/src-tauri/target/release/bundle/dmg/*.dmg'
+            upload_glob: apps/desktop/src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
             artifact_name: lumen-macos-x64
 
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             sidecar_suffix: x86_64-unknown-linux-gnu
-            bundle_glob: |
-              apps/desktop/src-tauri/target/release/bundle/deb/*.deb
-              apps/desktop/src-tauri/target/release/bundle/appimage/*.AppImage
+            upload_glob: |
+              apps/desktop/src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb
+              apps/desktop/src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage
             artifact_name: lumen-linux-x64
 
           - os: windows-2022
             target: x86_64-pc-windows-msvc
             sidecar_suffix: x86_64-pc-windows-msvc
-            bundle_glob: |
-              apps/desktop/src-tauri/target/release/bundle/nsis/*setup*.exe
-              apps/desktop/src-tauri/target/release/bundle/msi/*.msi
+            upload_glob: |
+              apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*setup*.exe
+              apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
             artifact_name: lumen-windows-x64
 
     runs-on: ${{ matrix.os }}
@@ -71,9 +73,6 @@ jobs:
       # ── Python / sidecar ──────────────────────────────────────────
       - uses: astral-sh/setup-uv@v5
 
-      - name: Install Python 3.11
-        run: uv python install 3.11
-
       - name: Install Linux system libs (sidecar deps)
         if: runner.os == 'Linux'
         run: |
@@ -81,13 +80,21 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libsndfile1 ffmpeg
 
-      - name: Install sidecar deps
-        working-directory: apps/sidecar
-        run: uv sync --extra package
-
-      - name: Build sidecar (PyInstaller)
-        working-directory: apps/sidecar
-        run: uv run pyinstaller --noconfirm --log-level WARN lumen-sidecar.spec
+      # Intel macOS matrix row must run uv + PyInstaller under Rosetta so wheels and the
+      # bundled binary are x86_64 (Apple Silicon CI). Same `target/*/release/bundle/` layout as `tauri build --target`.
+      - name: Sidecar — Python, deps, PyInstaller
+        shell: bash
+        run: |
+          set -euo pipefail
+          SC="${{ github.workspace }}/apps/sidecar"
+          if [[ "${{ runner.os }}" == "macOS" && "${{ matrix.target }}" == "x86_64-apple-darwin" ]]; then
+            arch -x86_64 bash -lc "set -euo pipefail; cd '$SC' && uv python install 3.11 && uv sync --extra package && uv run pyinstaller --noconfirm --log-level WARN lumen-sidecar.spec"
+          else
+            cd "$SC"
+            uv python install 3.11
+            uv sync --extra package
+            uv run pyinstaller --noconfirm --log-level WARN lumen-sidecar.spec
+          fi
 
       - name: Copy sidecar binary into Tauri binaries dir
         shell: bash
@@ -136,7 +143,7 @@ jobs:
 
       - name: Build Tauri app
         working-directory: apps/desktop
-        run: pnpm tauri build
+        run: pnpm tauri build -- --target ${{ matrix.target }}
         env:
           # Code signing placeholders — add secrets to repo settings when ready.
           # APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -154,7 +161,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact_name }}
-          path: ${{ matrix.bundle_glob }}
+          path: ${{ matrix.upload_glob }}
           if-no-files-found: error
 
   # ──────────────────────────────────────────────────────────────────
