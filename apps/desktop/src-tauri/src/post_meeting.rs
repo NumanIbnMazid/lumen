@@ -1,16 +1,13 @@
 //! Decrypt recording → optional batch transcription (Speechmatics or AssemblyAI) → recap persist.
 
-use std::{
-    collections::HashMap,
-    path::Path,
-    sync::Arc,
-};
+use std::{collections::HashMap, path::Path, sync::Arc};
 
 use serde_json::json;
 use tauri::{AppHandle, Emitter};
 
 use crate::{
     assemblyai_batch, assemblyai_gateway_recap,
+    batch_transcript_persist,
     crypto,
     db::{DbHandle, SummarySectionDraft},
     ipc::{
@@ -103,46 +100,6 @@ fn primary_recap_section_title(template_id: &str) -> String {
         _ => "Recap",
     };
     s.to_string()
-}
-
-fn persist_segments_batch(
-    db: &DbHandle,
-    meeting_id: &str,
-    segments: Vec<(i64, i64, String, Option<String>)>,
-    source_tag: &str,
-    segment_asr_language: Option<&str>,
-    app: &AppHandle,
-) -> Result<(), String> {
-    db.clear_meeting_live_transcript_and_speakers(meeting_id)
-        .map_err(|e| format!("clear transcript: {e}"))?;
-
-    let mut label_to_id: HashMap<String, String> = HashMap::new();
-    for (start_ms, end_ms, text, sp_label) in segments {
-        let speaker_id = if let Some(ref lab) = sp_label {
-            if let Some(id) = label_to_id.get(lab) {
-                Some(id.clone())
-            } else {
-                let row = db
-                    .upsert_speaker_by_label(meeting_id, lab)
-                    .map_err(|e| format!("speaker: {e}"))?;
-                let _ = db.set_speaker_match_source(&row.id, source_tag);
-                label_to_id.insert(lab.clone(), row.id.clone());
-                Some(row.id)
-            }
-        } else {
-            None
-        };
-
-        let row = db
-            .insert_transcript_segment(meeting_id, start_ms, end_ms, &text, segment_asr_language, None)
-            .map_err(|e| format!("insert segment: {e}"))?;
-        if let Some(ref sid) = speaker_id {
-            db.assign_speaker_to_segment(&row.id, sid, source_tag)
-                .map_err(|e| format!("assign speaker: {e}"))?;
-        }
-    }
-    let _ = app.emit("speaker-updated", meeting_id.to_string());
-    Ok(())
 }
 
 fn recap_sidecar(pack: LlmSummaryPack, recap_tpl: &str) -> (String, Vec<SummarySectionDraft>, String, Option<String>, Vec<String>, Vec<(String, f64)>) {
@@ -367,7 +324,7 @@ pub fn run_post_meeting(
 
                     let out_lines = transcript_lines_from_segments(segs.clone());
                     if replace_live_transcript {
-                        persist_segments_batch(
+                        batch_transcript_persist::persist_batch_segments_replace_live(
                             db.as_ref(),
                             meeting_id,
                             segs,

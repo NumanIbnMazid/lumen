@@ -879,8 +879,9 @@ impl DbHandle {
         })
     }
 
-    /// Clears live-capture transcript rows and speakers so cloud batch (or reload) can repopulate
-    /// them. Nulls transcript segment backlinks on notes to satisfy FK constraints.
+    /// Clears live-capture transcript rows so cloud batch (or reload) can repopulate
+    /// them. Keeps existing speaker rows to preserve user-assigned names/matches.
+    /// Nulls transcript segment backlinks on notes to satisfy FK constraints.
     #[allow(dead_code)] // No batch replacement provider wired currently; kept for future use.
     pub fn clear_meeting_live_transcript_and_speakers(&self, meeting_id: &str) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
@@ -892,7 +893,6 @@ impl DbHandle {
             "DELETE FROM transcript_segment WHERE meeting_id = ?1",
             params![meeting_id],
         )?;
-        conn.execute("DELETE FROM speaker WHERE meeting_id = ?1", params![meeting_id])?;
         refresh_meeting_search_row(&conn, meeting_id)?;
         Ok(())
     }
