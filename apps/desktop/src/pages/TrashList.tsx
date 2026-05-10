@@ -7,6 +7,7 @@ import {
   formatSessionDate,
   useTrashedSessions,
 } from '../hooks/useSessions.js';
+import { presentAppError } from '../lib/globalErrorHandlers.js';
 import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
 
 export function TrashList() {
@@ -31,6 +32,8 @@ export function TrashList() {
       try {
         await invoke('restore_meeting', { id });
         await reload();
+      } catch (e) {
+        presentAppError(e);
       } finally {
         setWorking(false);
         setRestoreId(null);
@@ -46,6 +49,8 @@ export function TrashList() {
         await invoke('permanently_delete_meeting', { id });
         setDeleteId(null);
         await reload();
+      } catch (e) {
+        presentAppError(e);
       } finally {
         setWorking(false);
       }
@@ -58,6 +63,8 @@ export function TrashList() {
     try {
       await invoke<number>('empty_trash');
       await reload();
+    } catch (e) {
+      presentAppError(e);
     } finally {
       setEmptying(false);
     }

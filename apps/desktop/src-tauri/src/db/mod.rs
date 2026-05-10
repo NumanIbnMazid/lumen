@@ -835,8 +835,8 @@ impl DbHandle {
     }
 
     fn hard_delete_meeting_in_conn(conn: &Connection, meeting_id: &str) -> Result<(), DbError> {
-        // transcript_segment, speaker, summary have no CASCADE in original schema
-        // so we delete them manually before removing the meeting row.
+        // Manual deletes must respect foreign keys: `private_note.transcript_segment_id` references
+        // `transcript_segment`, and `speaker_embedding` references `speaker`.
         conn.execute(
             "DELETE FROM meeting_search WHERE meeting_id = ?1",
             params![meeting_id],
@@ -854,16 +854,16 @@ impl DbHandle {
             params![meeting_id],
         )?;
         conn.execute("DELETE FROM summary WHERE meeting_id = ?1", params![meeting_id])?;
+        conn.execute("DELETE FROM private_note WHERE meeting_id = ?1", params![meeting_id])?;
+        conn.execute(
+            "DELETE FROM speaker_embedding WHERE speaker_id IN (SELECT id FROM speaker WHERE meeting_id = ?1)",
+            params![meeting_id],
+        )?;
         conn.execute(
             "DELETE FROM transcript_segment WHERE meeting_id = ?1",
             params![meeting_id],
         )?;
         conn.execute("DELETE FROM speaker WHERE meeting_id = ?1", params![meeting_id])?;
-        conn.execute(
-            "DELETE FROM speaker_embedding WHERE speaker_id IN (SELECT id FROM speaker WHERE meeting_id = ?1)",
-            params![meeting_id],
-        )?;
-        conn.execute("DELETE FROM private_note WHERE meeting_id = ?1", params![meeting_id])?;
         conn.execute("DELETE FROM recording WHERE meeting_id = ?1", params![meeting_id])?;
         conn.execute("DELETE FROM meeting WHERE id = ?1", params![meeting_id])?;
         Ok(())

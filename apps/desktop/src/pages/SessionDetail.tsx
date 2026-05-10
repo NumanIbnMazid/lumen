@@ -15,6 +15,7 @@ import {
 } from '../hooks/useSessions.js';
 import { useSpeakers } from '../hooks/useSpeakers.js';
 import { useTranscript } from '../hooks/useTranscript.js';
+import { presentAppError } from '../lib/globalErrorHandlers.js';
 import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
 import { groupIntoSentences } from '../lib/transcript.js';
 
@@ -101,9 +102,13 @@ export function SessionDetail() {
 
   const handleRestoreSession = useCallback(async () => {
     if (!id || isLive) return;
-    await invoke('restore_meeting', { id }).catch(() => {});
-    await reload();
-    navigate('/sessions');
+    try {
+      await invoke('restore_meeting', { id });
+      await reload();
+      navigate('/sessions');
+    } catch (e) {
+      presentAppError(e);
+    }
   }, [id, isLive, navigate, reload]);
 
   const handleDeleteSession = useCallback(async () => {
@@ -117,6 +122,8 @@ export function SessionDetail() {
         await invoke('delete_meeting', { id });
         navigate('/sessions');
       }
+    } catch (e) {
+      presentAppError(e);
     } finally {
       setIsDeleting(false);
       setShowDeleteConfirm(false);
