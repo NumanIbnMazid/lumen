@@ -60,6 +60,10 @@ export function HelpDiagnosticsPanel() {
     void invoke('open_external_url', { url: ISSUES_URL }).catch(() => {});
   }, []);
 
+  const revealLogFolder = useCallback(() => {
+    void invoke('reveal_log_folder').catch(() => {});
+  }, []);
+
   return (
     <div className="space-y-8">
       <section>
@@ -113,6 +117,19 @@ export function HelpDiagnosticsPanel() {
         </button>
         <button
           type="button"
+          onClick={() => void revealLogFolder()}
+          disabled={!info?.logDirectory}
+          className="rounded-xl border px-4 py-2.5 text-sm font-medium transition-colors hover:bg-white/[0.06] disabled:cursor-not-allowed disabled:opacity-40"
+          style={{
+            borderColor: 'var(--lumen-glass-border)',
+            color: 'var(--lumen-text-secondary)',
+          }}
+          title="Opens this folder in Finder / File Explorer / file manager"
+        >
+          Open log folder
+        </button>
+        <button
+          type="button"
           onClick={() => void openIssues()}
           className="rounded-xl border px-4 py-2.5 text-sm font-medium transition-colors hover:bg-white/[0.06]"
           style={{
@@ -126,25 +143,16 @@ export function HelpDiagnosticsPanel() {
 
       <section>
         <h3 className="text-sm font-medium" style={{ color: 'var(--lumen-text-primary)' }}>
-          Log files (standard locations)
+          Finding log files
         </h3>
-        <ul
-          className="mt-2 list-disc space-y-1 pl-5 text-xs leading-relaxed"
-          style={{ color: 'var(--lumen-text-muted)' }}
-        >
-          <li>
-            <strong className="font-medium text-[var(--lumen-text-secondary)]">macOS:</strong>{' '}
-            <code className="font-mono">~/Library/Logs/app.lumen.desktop/logs/</code>
-          </li>
-          <li>
-            <strong className="font-medium text-[var(--lumen-text-secondary)]">Windows:</strong>{' '}
-            <code className="font-mono">%LOCALAPPDATA%\app.lumen.desktop\logs\</code>
-          </li>
-          <li>
-            <strong className="font-medium text-[var(--lumen-text-secondary)]">Linux:</strong>{' '}
-            <code className="font-mono">~/.local/share/app.lumen.desktop/logs/</code>
-          </li>
-        </ul>
+        <p className="mt-2 text-xs leading-relaxed" style={{ color: 'var(--lumen-text-muted)' }}>
+          The log folder path above is resolved for this install (dev vs packaged builds can
+          differ). Use{' '}
+          <strong style={{ color: 'var(--lumen-text-secondary)' }}>Open log folder</strong> to
+          reveal it in your file manager — look for{' '}
+          <code className="font-mono text-[11px]">lumen.log</code> and rotated{' '}
+          <code className="font-mono text-[11px]">lumen.*.log</code> files.
+        </p>
       </section>
     </div>
   );
