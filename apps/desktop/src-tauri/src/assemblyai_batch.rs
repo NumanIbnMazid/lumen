@@ -6,6 +6,8 @@ use std::time::Duration;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use serde_json::{json, Value};
 
+use crate::meeting_abort::POST_PROCESSING_ABORTED_MSG;
+
 const BASE: &str = "https://api.assemblyai.com/v2";
 
 fn client() -> Result<reqwest::blocking::Client, String> {
@@ -85,10 +87,17 @@ fn fetch_transcript_result(api_key: &str, id: &str) -> Result<Value, String> {
     serde_json::from_slice(&body).map_err(|e| format!("AssemblyAI transcript parse: {e}"))
 }
 
-fn wait_completed(api_key: &str, id: &str) -> Result<(), String> {
+fn wait_completed<F: Fn() -> bool>(
+    api_key: &str,
+    id: &str,
+    should_abort: &F,
+) -> Result<(), String> {
     let started = std::time::Instant::now();
     let max_wait = Duration::from_secs(3600);
     loop {
+        if should_abort() {
+            return Err(POST_PROCESSING_ABORTED_MSG.into());
+        }
         if started.elapsed() > max_wait {
             return Err("AssemblyAI transcript timed out".into());
         }
@@ -110,15 +119,19 @@ fn wait_completed(api_key: &str, id: &str) -> Result<(), String> {
 
 /// Full path: WAV bytes → transcript job → segments `(start_ms, end_ms, text, speaker_tag)`.
 /// `speech_models` must be non-empty; matches AssemblyAI’s `speech_models` array (routing order).
-pub fn transcribe_wav(
+pub fn transcribe_wav<F: Fn() -> bool>(
     api_key: &str,
     wav_path: &Path,
     language_hint: Option<&str>,
     speech_models: &[String],
+    should_abort: F,
 ) -> Result<Vec<(i64, i64, String, Option<String>)>, String> {
     let api_key = api_key.trim();
     if api_key.is_empty() {
         return Err("AssemblyAI API key is empty.".into());
+    }
+    if should_abort() {
+        return Err(POST_PROCESSING_ABORTED_MSG.into());
     }
     let md = std::fs::metadata(wav_path).map_err(|e| format!("recording file: {e}"))?;
     if md.len() == 0 {
@@ -163,7 +176,7 @@ pub fn transcribe_wav(
         .and_then(|x| x.as_str())
         .ok_or_else(|| "AssemblyAI submit: missing id".to_string())?;
 
-    wait_completed(api_key, id)?;
+    wait_completed(api_key, id, &should_abort)?;
     let root = fetch_transcript_result(api_key, id)?;
 
     let mut segments: Vec<(i64, i64, String, Option<String>)> = Vec::new();

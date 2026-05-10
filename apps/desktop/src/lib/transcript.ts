@@ -1,3 +1,4 @@
+import type { CSSProperties } from 'react';
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
 
 export interface Sentence {
@@ -179,32 +180,31 @@ export function sentenceIndexAtPlayhead(
 }
 
 /**
- * Stable color palette for live speakers. Index by the position of the
- * speaker's id in the list of seen speakers, so the first speaker is always
- * indigo, the second emerald, etc. (deterministic across renders).
+ * Theme-aware diarization colors (`themes.css`: `--lumen-speaker-line-*` / `--lumen-speaker-label-*`).
+ * Replaces Tailwind pastels that were only legible on dark backgrounds.
  */
-const SPEAKER_PALETTE = [
-  { text: 'text-indigo-200', dot: 'bg-indigo-400', label: 'text-indigo-300' },
-  { text: 'text-emerald-200', dot: 'bg-emerald-400', label: 'text-emerald-300' },
-  { text: 'text-amber-200', dot: 'bg-amber-400', label: 'text-amber-300' },
-  { text: 'text-fuchsia-200', dot: 'bg-fuchsia-400', label: 'text-fuchsia-300' },
-  { text: 'text-sky-200', dot: 'bg-sky-400', label: 'text-sky-300' },
-  { text: 'text-rose-200', dot: 'bg-rose-400', label: 'text-rose-300' },
-] as const;
+export interface SpeakerChrome {
+  lineStyle: CSSProperties;
+  labelStyle: CSSProperties;
+}
 
-const NEUTRAL = { text: 'text-white/85', dot: 'bg-white/40', label: 'text-white/50' };
-
-export function speakerColor(
-  speakerId: string | null,
-  speakerOrder: string[]
-): { text: string; dot: string; label: string } {
-  if (!speakerId) return NEUTRAL;
+export function speakerColor(speakerId: string | null, speakerOrder: string[]): SpeakerChrome {
+  if (!speakerId) {
+    return {
+      lineStyle: { color: 'var(--lumen-text-primary)' },
+      labelStyle: { color: 'var(--lumen-text-secondary)' },
+    };
+  }
   const idxFromOrder = speakerOrder.indexOf(speakerId);
   const idx =
     idxFromOrder >= 0
       ? idxFromOrder
       : Array.from(speakerId).reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
-  return SPEAKER_PALETTE[idx % SPEAKER_PALETTE.length] ?? NEUTRAL;
+  const i = idx % 6;
+  return {
+    lineStyle: { color: `var(--lumen-speaker-line-${i})` },
+    labelStyle: { color: `var(--lumen-speaker-label-${i})` },
+  };
 }
 
 /** Distinct speaker ids in the order they first appear — drives palette index. */

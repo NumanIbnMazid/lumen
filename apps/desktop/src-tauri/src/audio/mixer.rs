@@ -117,6 +117,17 @@ impl Mixer {
         self.state.mic_muted.store(muted, Ordering::SeqCst);
     }
 
+    /// Enable / disable fold-in of system-audio samples (loopback). When false,
+    /// clears any queued system samples so toggling mid-recording cannot replay old audio.
+    pub fn set_has_system(&self, has_system: bool) {
+        self.state
+            .has_system
+            .store(has_system, Ordering::SeqCst);
+        if !has_system {
+            self.state.sys_buf.lock().unwrap().clear();
+        }
+    }
+
     /// Push f32 system-audio samples already resampled to `MIXED_RATE` mono.
     /// No-op while paused or after stop.
     pub fn push_system(&self, samples: &[f32]) {

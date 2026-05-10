@@ -9,7 +9,10 @@ use std::collections::{HashMap, VecDeque};
 
 use tauri::{AppHandle, Emitter};
 
-use crate::db::{DbHandle, TranscriptSegmentRow};
+use crate::{
+    db::{DbHandle, TranscriptSegmentRow},
+    meeting_abort::{should_abort_post_processing, POST_PROCESSING_ABORTED_MSG},
+};
 
 fn best_speaker_id_by_live_overlap(
     live: &[TranscriptSegmentRow],
@@ -51,6 +54,10 @@ pub fn persist_batch_segments_replace_live(
     segment_asr_language: Option<&str>,
     app: &AppHandle,
 ) -> Result<(), String> {
+    if should_abort_post_processing(db, meeting_id) {
+        return Err(POST_PROCESSING_ABORTED_MSG.into());
+    }
+
     let live_segments = db
         .get_transcript_segments(meeting_id)
         .map_err(|e| format!("snapshot transcript: {e}"))?;
@@ -66,6 +73,10 @@ pub fn persist_batch_segments_replace_live(
     }
 
     for (start_ms, end_ms, text, sp_label) in segments {
+        if should_abort_post_processing(db, meeting_id) {
+            return Err(POST_PROCESSING_ABORTED_MSG.into());
+        }
+
         let speaker_id = if let Some(ref lab) = sp_label {
             if let Some(sid) =
                 best_speaker_id_by_live_overlap(&live_segments, start_ms, end_ms)

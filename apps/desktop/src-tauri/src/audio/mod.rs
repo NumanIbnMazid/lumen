@@ -177,6 +177,40 @@ impl RecordingHandle {
         guard.as_ref().and_then(|a| a.system_audio_warning.clone())
     }
 
+    /// Turn system-audio loopback on or off while a recording is active (matches Settings).
+    pub fn set_capture_system_audio(&self, want: bool) -> Result<(bool, Option<String>), AudioError> {
+        let mut guard = self.inner.lock().unwrap();
+        let active = guard.as_mut().ok_or(AudioError::NotRecording)?;
+
+        let had_loopback = active.system_audio.is_some();
+
+        if want {
+            if had_loopback {
+                return Ok((true, active.system_audio_warning.clone()));
+            }
+            active.mixer.set_has_system(true);
+            match system::try_start(Arc::clone(&active.mixer)) {
+                Ok(handle) => {
+                    active.system_audio = Some(handle);
+                    active.system_audio_warning = None;
+                    Ok((true, None))
+                }
+                Err(reason) => {
+                    eprintln!("[lumen] system audio capture failed (live toggle): {reason}");
+                    active.system_audio = None;
+                    active.system_audio_warning = Some(reason.clone());
+                    active.mixer.set_has_system(false);
+                    Ok((false, Some(reason)))
+                }
+            }
+        } else {
+            active.system_audio.take();
+            active.system_audio_warning = None;
+            active.mixer.set_has_system(false);
+            Ok((false, None))
+        }
+    }
+
     pub fn stop(&self) -> Result<(String, String, u64), AudioError> {
         let mut guard = self.inner.lock().unwrap();
         let active = guard.take().ok_or(AudioError::NotRecording)?;

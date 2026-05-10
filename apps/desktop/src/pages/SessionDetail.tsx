@@ -207,8 +207,8 @@ export function SessionDetail() {
   }
 
   return (
-    <div className="flex h-full flex-col px-8 py-8 overflow-y-auto">
-      <div className="fade-up space-y-6">
+    <div className="flex h-full min-h-0 flex-col overflow-hidden px-8 py-8">
+      <div className="fade-up shrink-0 space-y-6">
         {/* Back */}
         <button
           type="button"
@@ -355,11 +355,15 @@ export function SessionDetail() {
             )
           )}
         </div>
+      </div>
 
+      <div className="mt-6 flex min-h-0 flex-1 flex-col overflow-hidden">
         {/* Tab content — recap stays mounted (hidden off-tab) so summary pipeline UI survives tab switches */}
         {id && (
           <div
-            className={activeTab === 'summary' ? 'contents' : 'hidden'}
+            className={
+              activeTab === 'summary' ? 'flex min-h-0 flex-1 flex-col overflow-y-auto' : 'hidden'
+            }
             aria-hidden={activeTab !== 'summary'}
           >
             {recapMountedForId === id ? (
@@ -383,15 +387,26 @@ export function SessionDetail() {
           />
         )}
         {activeTab === 'notes' && (
-          <MarginsTab meetingId={id ?? null} isLive={isLive} elapsedMs={elapsedMs} />
+          <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+            <MarginsTab meetingId={id ?? null} isLive={isLive} elapsedMs={elapsedMs} />
+          </div>
         )}
-        {activeTab === 'audioPlayback' && <PlaybackTab meetingId={id ?? null} isLive={isLive} />}
-        {activeTab === 'videoPlayback' && <VideoPlaybackTab />}
+        {activeTab === 'audioPlayback' && (
+          <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+            <PlaybackTab meetingId={id ?? null} isLive={isLive} />
+          </div>
+        )}
+        {activeTab === 'videoPlayback' && (
+          <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+            <VideoPlaybackTab />
+          </div>
+        )}
       </div>
       {showDeleteConfirm && (
         <dialog
           open
-          className="fixed inset-0 z-[999] m-0 flex h-full w-full items-center justify-center bg-black/50 px-4"
+          className="fixed inset-0 z-[999] m-0 flex h-full w-full items-center justify-center px-4"
+          style={{ background: 'var(--lumen-modal-scrim)' }}
           onClick={(e) => {
             if (e.target === e.currentTarget && !isDeleting) setShowDeleteConfirm(false);
           }}
@@ -400,19 +415,15 @@ export function SessionDetail() {
           }}
           aria-label="Delete recording confirmation"
         >
-          <div className="glass w-full max-w-md rounded-2xl p-5 space-y-3">
-            <h3 className="text-sm font-semibold" style={{ color: 'var(--lumen-text-primary)' }}>
-              Delete this recording?
-            </h3>
-            <p className="text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
-              This will permanently remove the recording, transcript, notes, and recap.
-            </p>
+          <div className="lumen-modal-panel max-w-md space-y-3 rounded-2xl">
+            <h3>Delete this recording?</h3>
+            <p>This will permanently remove the recording, transcript, notes, and recap.</p>
             <div className="flex justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setShowDeleteConfirm(false)}
                 disabled={isDeleting}
-                className="rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-white/[0.08] disabled:opacity-50 disabled:cursor-not-allowed"
+                className="lumen-interactive-hover rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-50 disabled:cursor-not-allowed"
                 style={{ color: 'var(--lumen-text-secondary)' }}
               >
                 Cancel
@@ -421,7 +432,7 @@ export function SessionDetail() {
                 type="button"
                 onClick={() => void handleDeleteSession()}
                 disabled={isDeleting}
-                className="rounded-lg px-3 py-1.5 text-xs font-medium bg-rose-500/20 text-rose-300 hover:bg-rose-500/30 disabled:opacity-50 disabled:cursor-not-allowed"
+                className="lumen-btn-danger rounded-lg px-3 py-1.5 text-xs font-medium"
               >
                 {isDeleting ? 'Deleting...' : 'Delete'}
               </button>
@@ -471,8 +482,8 @@ function EchoTab({
   }, [editingSpeakerId, speakerName]);
 
   return (
-    <div className="space-y-3">
-      <div className="flex items-center gap-2">
+    <div className="flex min-h-0 flex-1 flex-col gap-3">
+      <div className="flex shrink-0 items-center gap-2">
         <h2
           className="text-xs font-semibold uppercase tracking-wider"
           style={{ color: 'var(--lumen-text-tertiary)' }}
@@ -486,7 +497,7 @@ function EchoTab({
         )}
       </div>
       {speakers.length > 0 && (
-        <div className="glass rounded-2xl p-3">
+        <div className="glass shrink-0 rounded-2xl p-3">
           <p
             className="mb-2 text-[11px] uppercase tracking-wider"
             style={{ color: 'var(--lumen-text-tertiary)' }}
@@ -497,7 +508,11 @@ function EchoTab({
             {speakers.map((s) => (
               <div
                 key={s.id}
-                className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 bg-white/[0.04]"
+                className="flex items-center gap-2 rounded-lg border px-2.5 py-1.5"
+                style={{
+                  background: 'var(--lumen-glass-fill)',
+                  borderColor: 'var(--lumen-glass-border)',
+                }}
                 title={`Match: ${
                   (s.matchSource ?? s.match_source) === 'auto'
                     ? 'Auto'
@@ -528,7 +543,7 @@ function EchoTab({
                   <button
                     type="button"
                     onClick={() => startEditingSpeaker(s.id, s.name)}
-                    className="rounded px-1.5 py-0.5 text-xs hover:bg-white/[0.06]"
+                    className="lumen-interactive-hover rounded px-1.5 py-0.5 text-xs"
                     style={{ color: 'var(--lumen-text-primary)' }}
                     title="Edit speaker label"
                   >
@@ -547,6 +562,7 @@ function EchoTab({
         activeMs={transcriptAnchorMs}
         recordingElapsedMs={isLive ? elapsedMs : null}
         enableSpeakerActions
+        layout="column-fill"
       />
     </div>
   );
@@ -1058,8 +1074,14 @@ function MarginsTab({
         <div className="space-y-2">
           {[1, 2].map((i) => (
             <div key={i} className="glass rounded-2xl px-5 py-4 animate-pulse">
-              <div className="h-3 w-48 rounded bg-white/[0.06]" />
-              <div className="mt-2 h-3 w-24 rounded bg-white/[0.04]" />
+              <div
+                className="h-3 w-48 rounded"
+                style={{ background: 'var(--lumen-glass-border)' }}
+              />
+              <div
+                className="mt-2 h-3 w-24 rounded"
+                style={{ background: 'var(--lumen-glass-border)' }}
+              />
             </div>
           ))}
         </div>
@@ -1192,8 +1214,8 @@ function NoteCard({
               type="button"
               onClick={onDelete}
               title="Delete note"
-              className="rounded-lg p-1 hover:bg-rose-500/20 hover:text-rose-300 transition-colors"
-              style={{ color: 'var(--lumen-text-tertiary)' }}
+              className="lumen-interactive-hover rounded-lg p-1 transition-colors"
+              style={{ color: 'var(--lumen-error)' }}
             >
               <svg viewBox="0 0 16 16" fill="none" className="h-3 w-3" aria-hidden="true">
                 <path

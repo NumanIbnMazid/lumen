@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { NavLink, useLocation } from 'react-router-dom';
 import { APP_NAME } from '../lib/brand.js';
+import { RecordingInputControls } from './RecordingInputControls.js';
 import { SparkButton } from './SparkButton.js';
 
 interface NavItem {
@@ -111,7 +112,8 @@ export function Sidebar() {
             type="button"
             onClick={toggle}
             title="Collapse sidebar"
-            className="rounded-lg p-1 transition-colors hover:bg-white/[0.06]"
+            className="lumen-interactive-hover rounded-lg p-1"
+            style={{ color: 'var(--lumen-text-muted)' }}
           >
             <svg viewBox="0 0 20 20" fill="currentColor" className="h-4 w-4" aria-hidden="true">
               <path
@@ -127,7 +129,12 @@ export function Sidebar() {
             type="button"
             onClick={toggle}
             title="Expand sidebar"
-            className="absolute -right-3 top-14 z-30 flex h-6 w-6 items-center justify-center rounded-full border border-white/10 bg-black/40 backdrop-blur-sm text-white/50 transition-colors hover:text-white"
+            className="lumen-interactive-hover absolute -right-3 top-14 z-30 flex h-6 w-6 items-center justify-center rounded-full border backdrop-blur-sm transition-colors"
+            style={{
+              borderColor: 'var(--lumen-glass-border)',
+              background: 'var(--lumen-glass-fill-strong)',
+              color: 'var(--lumen-text-muted)',
+            }}
           >
             <svg viewBox="0 0 20 20" fill="currentColor" className="h-3 w-3" aria-hidden="true">
               <path
@@ -140,13 +147,20 @@ export function Sidebar() {
         )}
       </div>
 
-      {/* Top action — dedicated record section */}
-      <div className="shrink-0 border-t border-white/[0.06] px-3 py-3">
+      {/* Top action — single record control + input settings (same persisted values as Settings) */}
+      <div
+        className="shrink-0 border-t px-3 py-3 space-y-2"
+        style={{ borderTopColor: 'var(--lumen-side-border)' }}
+      >
         <SparkButton collapsed={collapsed} />
+        {!collapsed && <RecordingInputControls />}
       </div>
 
       {/* Navigation */}
-      <nav className="flex flex-1 flex-col gap-0.5 px-2 py-2 overflow-hidden border-t border-white/[0.06]">
+      <nav
+        className="flex flex-1 flex-col gap-0.5 px-2 py-2 overflow-hidden border-t"
+        style={{ borderTopColor: 'var(--lumen-side-border)' }}
+      >
         {NAV_ITEMS.map((item) => (
           <SidebarLink
             key={item.to}
@@ -179,7 +193,7 @@ function SidebarLink({
       className={[
         'group relative flex items-center gap-3 rounded-xl px-2.5 py-2 text-sm font-medium transition-all',
         'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400',
-        active ? 'text-white' : 'hover:bg-white/[0.05]',
+        active ? '' : 'lumen-interactive-hover',
         collapsed ? 'justify-center' : '',
       ].join(' ')}
       style={

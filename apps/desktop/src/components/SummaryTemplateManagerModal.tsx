@@ -686,8 +686,7 @@ export function SummaryTemplateManagerModal({
                                   title: editing.name.trim() || 'Untitled template',
                                 })
                               }
-                              className="rounded-lg px-3 py-1.5 text-xs hover:bg-white/[0.06]"
-                              style={{ color: 'rgb(251 113 133)' }}
+                              className="lumen-btn-danger rounded-lg px-3 py-1.5 text-xs font-medium"
                             >
                               Delete
                             </button>
@@ -902,8 +901,8 @@ export function SummaryTemplateManagerModal({
                                     </button>
                                     <button
                                       type="button"
-                                      className="rounded px-2 py-1 text-xs hover:bg-rose-500/15"
-                                      style={{ color: 'rgb(251 113 133)' }}
+                                      className="lumen-interactive-hover rounded px-2 py-1 text-xs"
+                                      style={{ color: 'var(--lumen-error)' }}
                                       aria-label="Delete section"
                                       title="Delete section"
                                       onClick={() =>
@@ -974,24 +973,19 @@ export function SummaryTemplateManagerModal({
           </section>
         </div>
         {deleteSectionCandidate && (
-          <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/50 p-4">
-            <div
-              className="w-full max-w-sm rounded-xl border p-4"
-              style={{
-                borderColor: 'var(--lumen-glass-border)',
-                background: 'var(--lumen-bg-deep)',
-              }}
-            >
-              <p className="text-sm font-medium" style={{ color: 'var(--lumen-text-primary)' }}>
-                Delete section?
-              </p>
-              <p className="mt-1 text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
+          <div
+            className="absolute inset-0 z-20 flex items-center justify-center p-4"
+            style={{ background: 'var(--lumen-modal-scrim)' }}
+          >
+            <div className="lumen-modal-panel max-w-sm space-y-3 rounded-xl">
+              <h3>Delete section?</h3>
+              <p className="text-xs leading-snug">
                 This will remove “{deleteSectionCandidate.title}” from the template.
               </p>
-              <div className="mt-3 flex justify-end gap-2">
+              <div className="flex justify-end gap-2 pt-1">
                 <button
                   type="button"
-                  className="rounded-lg border px-3 py-1.5 text-xs hover:bg-white/[0.06]"
+                  className="lumen-interactive-hover rounded-lg border px-3 py-1.5 text-xs"
                   style={{
                     borderColor: 'var(--lumen-glass-border)',
                     color: 'var(--lumen-text-secondary)',
@@ -1002,7 +996,7 @@ export function SummaryTemplateManagerModal({
                 </button>
                 <button
                   type="button"
-                  className="rounded-lg bg-rose-500/20 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-500/30"
+                  className="lumen-btn-danger rounded-lg px-3 py-1.5 text-xs font-medium"
                   onClick={() => deleteSection(deleteSectionCandidate.id)}
                 >
                   Delete
@@ -1012,24 +1006,19 @@ export function SummaryTemplateManagerModal({
           </div>
         )}
         {deleteTemplateCandidate && (
-          <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/50 p-4">
-            <div
-              className="w-full max-w-sm rounded-xl border p-4"
-              style={{
-                borderColor: 'var(--lumen-glass-border)',
-                background: 'var(--lumen-bg-deep)',
-              }}
-            >
-              <p className="text-sm font-medium" style={{ color: 'var(--lumen-text-primary)' }}>
-                Delete template?
-              </p>
-              <p className="mt-1 text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
+          <div
+            className="absolute inset-0 z-20 flex items-center justify-center p-4"
+            style={{ background: 'var(--lumen-modal-scrim)' }}
+          >
+            <div className="lumen-modal-panel max-w-sm space-y-3 rounded-xl">
+              <h3>Delete template?</h3>
+              <p className="text-xs leading-snug">
                 This will delete “{deleteTemplateCandidate.title}” from Personal templates.
               </p>
-              <div className="mt-3 flex justify-end gap-2">
+              <div className="flex justify-end gap-2 pt-1">
                 <button
                   type="button"
-                  className="rounded-lg border px-3 py-1.5 text-xs hover:bg-white/[0.06]"
+                  className="lumen-interactive-hover rounded-lg border px-3 py-1.5 text-xs"
                   style={{
                     borderColor: 'var(--lumen-glass-border)',
                     color: 'var(--lumen-text-secondary)',
@@ -1040,7 +1029,7 @@ export function SummaryTemplateManagerModal({
                 </button>
                 <button
                   type="button"
-                  className="rounded-lg bg-rose-500/20 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-500/30"
+                  className="lumen-btn-danger rounded-lg px-3 py-1.5 text-xs font-medium"
                   onClick={async () => {
                     await removeTemplate();
                     setDeleteTemplateCandidate(null);

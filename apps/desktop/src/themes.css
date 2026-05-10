@@ -60,6 +60,28 @@
   --lumen-error: #fb7185;
 
   --lumen-modal-scrim: rgb(0 0 0 / 0.55);
+
+  /* Diarized transcript lines (LiveTranscript, Pulse, overlay) — tuned for dark surfaces */
+  --lumen-speaker-line-0: rgb(199 210 254);
+  --lumen-speaker-label-0: rgb(165 180 252);
+  --lumen-speaker-line-1: rgb(167 243 208);
+  --lumen-speaker-label-1: rgb(110 231 183);
+  --lumen-speaker-line-2: rgb(253 230 138);
+  --lumen-speaker-label-2: rgb(252 211 77);
+  --lumen-speaker-line-3: rgb(245 208 254);
+  --lumen-speaker-label-3: rgb(240 171 252);
+  --lumen-speaker-line-4: rgb(186 230 253);
+  --lumen-speaker-label-4: rgb(125 211 252);
+  --lumen-speaker-line-5: rgb(254 205 211);
+  --lumen-speaker-label-5: rgb(253 164 175);
+  --lumen-transcript-active-bg: rgb(99 102 241 / 0.08);
+  --lumen-transcript-active-bg-mid: rgb(99 102 241 / 0.16);
+  --lumen-transcript-active-border: rgb(99 102 241 / 0.18);
+  --lumen-transcript-active-border-strong: rgb(99 102 241 / 0.32);
+
+  /* Icon buttons, strips — replaces fixed white-alpha hovers (invisible on daybreak) */
+  --lumen-hover-surface: rgb(255 255 255 / 0.08);
+  --lumen-active-surface: rgb(255 255 255 / 0.04);
 }
 
 :root[data-theme="eclipse"] {
@@ -112,6 +134,26 @@
   --lumen-error: #fb7185;
 
   --lumen-modal-scrim: rgb(0 0 0 / 0.55);
+
+  --lumen-speaker-line-0: rgb(199 210 254);
+  --lumen-speaker-label-0: rgb(165 180 252);
+  --lumen-speaker-line-1: rgb(167 243 208);
+  --lumen-speaker-label-1: rgb(110 231 183);
+  --lumen-speaker-line-2: rgb(253 230 138);
+  --lumen-speaker-label-2: rgb(252 211 77);
+  --lumen-speaker-line-3: rgb(245 208 254);
+  --lumen-speaker-label-3: rgb(240 171 252);
+  --lumen-speaker-line-4: rgb(186 230 253);
+  --lumen-speaker-label-4: rgb(125 211 252);
+  --lumen-speaker-line-5: rgb(254 205 211);
+  --lumen-speaker-label-5: rgb(253 164 175);
+  --lumen-transcript-active-bg: rgb(99 102 241 / 0.08);
+  --lumen-transcript-active-bg-mid: rgb(99 102 241 / 0.16);
+  --lumen-transcript-active-border: rgb(99 102 241 / 0.18);
+  --lumen-transcript-active-border-strong: rgb(99 102 241 / 0.32);
+
+  --lumen-hover-surface: rgb(255 255 255 / 0.08);
+  --lumen-active-surface: rgb(255 255 255 / 0.04);
 }
 
 :root[data-theme="daybreak"] {
@@ -164,4 +206,25 @@
   --lumen-error: #e11d48;
 
   --lumen-modal-scrim: rgb(15 23 42 / 0.28);
+
+  /* Saturated diarization colors for light backgrounds (WCAG-friendly on cream/off-white) */
+  --lumen-speaker-line-0: rgb(55 48 163);
+  --lumen-speaker-label-0: rgb(67 56 202);
+  --lumen-speaker-line-1: rgb(6 95 70);
+  --lumen-speaker-label-1: rgb(4 120 87);
+  --lumen-speaker-line-2: rgb(146 64 14);
+  --lumen-speaker-label-2: rgb(180 83 9);
+  --lumen-speaker-line-3: rgb(134 25 143);
+  --lumen-speaker-label-3: rgb(162 28 175);
+  --lumen-speaker-line-4: rgb(7 89 133);
+  --lumen-speaker-label-4: rgb(3 105 161);
+  --lumen-speaker-line-5: rgb(159 18 57);
+  --lumen-speaker-label-5: rgb(190 24 93);
+  --lumen-transcript-active-bg: rgb(99 102 241 / 0.12);
+  --lumen-transcript-active-bg-mid: rgb(99 102 241 / 0.2);
+  --lumen-transcript-active-border: rgb(99 102 241 / 0.35);
+  --lumen-transcript-active-border-strong: rgb(99 102 241 / 0.5);
+
+  --lumen-hover-surface: rgb(0 0 0 / 0.06);
+  --lumen-active-surface: rgb(0 0 0 / 0.03);
 }

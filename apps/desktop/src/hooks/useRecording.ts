@@ -11,6 +11,7 @@ interface RecordingState {
   audioLevel: number;
   encryptedPath: string | null;
   error: string | null;
+  systemAudioActive: boolean;
   systemAudioWarning: string | null;
   transcriptionBackend: string | null;
 }
@@ -32,6 +33,7 @@ export function useRecording(): UseRecordingReturn {
     audioLevel: 0,
     encryptedPath: null,
     error: null,
+    systemAudioActive: false,
     systemAudioWarning: null,
     transcriptionBackend: null,
   });
@@ -40,6 +42,7 @@ export function useRecording(): UseRecordingReturn {
   const unlistenTranscriptErrorRef = useRef<UnlistenFn | null>(null);
   const unlistenRecordingStoppedRef = useRef<UnlistenFn | null>(null);
   const unlistenBackendChangedRef = useRef<UnlistenFn | null>(null);
+  const unlistenSystemAudioLiveRef = useRef<UnlistenFn | null>(null);
   const lastHeartbeatMsRef = useRef(0);
   // Reentrancy guard: stop() involves an audio-thread join + AES file encrypt
   // that can take 1–3s. Without this, repeated clicks while pending would fire
@@ -123,6 +126,25 @@ export function useRecording(): UseRecordingReturn {
     };
   }, []);
 
+  useEffect(() => {
+    listen<{
+      systemAudioActive: boolean;
+      systemAudioWarning: string | null;
+    }>('system-audio-live-changed', ({ payload }) => {
+      setState((s) => ({
+        ...s,
+        systemAudioActive: payload.systemAudioActive,
+        systemAudioWarning: payload.systemAudioWarning ?? null,
+      }));
+    }).then((fn) => {
+      unlistenSystemAudioLiveRef.current = fn;
+    });
+    return () => {
+      unlistenSystemAudioLiveRef.current?.();
+      unlistenSystemAudioLiveRef.current = null;
+    };
+  }, []);
+
   // Cross-window reliability fallback: if a backend-changed event is missed,
   // poll the runtime backend while recording is active.
   useEffect(() => {
@@ -155,6 +177,8 @@ export function useRecording(): UseRecordingReturn {
             status: 'stopped',
             audioLevel: 0,
             meetingId: null,
+            systemAudioActive: false,
+            systemAudioWarning: null,
             transcriptionBackend: null,
           };
         }
@@ -218,7 +242,7 @@ export function useRecording(): UseRecordingReturn {
         systemAudioWarning: string | null;
       }>('start_recording');
       recordingStarted = true;
-      const { meetingId: meeting_id, systemAudioWarning } = res;
+      const { meetingId: meeting_id, systemAudioActive, systemAudioWarning } = res;
 
       setState((s) => ({
         ...s,
@@ -227,6 +251,7 @@ export function useRecording(): UseRecordingReturn {
         elapsedMs: 0,
         audioLevel: 0,
         encryptedPath: null,
+        systemAudioActive,
         systemAudioWarning,
       }));
 
@@ -300,6 +325,8 @@ export function useRecording(): UseRecordingReturn {
         audioLevel: 0,
         encryptedPath: res.path,
         meetingId: null,
+        systemAudioActive: false,
+        systemAudioWarning: null,
         transcriptionBackend: null,
       }));
       // Brief pause so useSessions can reload, then reset to idle

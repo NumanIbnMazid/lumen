@@ -30,12 +30,18 @@ export function SparkButton({ collapsed = false }: Props) {
       <div
         className={[
           'flex items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm font-medium',
-          'bg-white/[0.05] opacity-60',
+          'opacity-60',
           collapsed ? 'justify-center' : 'w-full',
         ].join(' ')}
-        style={{ color: 'var(--lumen-text-muted)' }}
+        style={{
+          color: 'var(--lumen-text-muted)',
+          background: 'var(--lumen-glass-fill)',
+        }}
       >
-        <span className="h-2 w-2 rounded-full bg-white/30 shrink-0" />
+        <span
+          className="h-2 w-2 rounded-full shrink-0"
+          style={{ background: 'var(--lumen-text-muted)' }}
+        />
         {!collapsed && <span className="truncate">Stopping…</span>}
       </div>
     );
@@ -54,9 +60,10 @@ export function SparkButton({ collapsed = false }: Props) {
         }
         className={[
           'group flex items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm font-medium transition-all',
-          'bg-rose-500/10 hover:bg-rose-500/20 text-rose-300',
+          'bg-rose-500/10 hover:bg-rose-500/20',
           collapsed ? 'justify-center' : 'w-full',
         ].join(' ')}
+        style={{ color: 'var(--lumen-rec)' }}
       >
         <span className="relative flex h-2 w-2 shrink-0">
           <span className="absolute inset-0 animate-ping rounded-full bg-rose-400 opacity-75" />
@@ -84,9 +91,10 @@ export function SparkButton({ collapsed = false }: Props) {
         }
         className={[
           'group flex items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm font-medium transition-all',
-          'bg-amber-500/10 hover:bg-amber-500/20 text-amber-300',
+          'bg-amber-500/10 hover:bg-amber-500/20',
           collapsed ? 'justify-center' : 'w-full',
         ].join(' ')}
+        style={{ color: 'var(--lumen-warning)' }}
       >
         <span className="h-2 w-2 rounded-full bg-amber-400 shrink-0" />
         {!collapsed && (

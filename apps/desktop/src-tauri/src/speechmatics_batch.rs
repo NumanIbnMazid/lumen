@@ -11,6 +11,8 @@ use reqwest::header::{HeaderValue, CONTENT_TYPE};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter};
 
+use crate::meeting_abort::POST_PROCESSING_ABORTED_MSG;
+
 fn batch_base_url() -> String {
     crate::ipc::settings::speechmatics_batch_rest_base_url()
 }
@@ -185,10 +187,13 @@ fn job_status(api_key: &str, job_id: &str) -> Result<String, String> {
         .ok_or_else(|| "poll: missing status".to_string())
 }
 
-fn wait_done(api_key: &str, job_id: &str) -> Result<(), String> {
+fn wait_done<F: Fn() -> bool>(api_key: &str, job_id: &str, should_abort: &F) -> Result<(), String> {
     let started = std::time::Instant::now();
     let max_wait = Duration::from_secs(3600);
     loop {
+        if should_abort() {
+            return Err(POST_PROCESSING_ABORTED_MSG.into());
+        }
         if started.elapsed() > max_wait {
             return Err("Speechmatics batch job timed out".into());
         }
@@ -338,7 +343,7 @@ pub struct SpeechmaticsTranscribeOutcome {
 
 /// Batch Speechmatics ASR + diarization for a decrypted WAV. When `replace_live_transcript` is
 /// true, replaces meeting transcript rows in the DB.
-pub fn transcribe_wav(
+pub fn transcribe_wav<F: Fn() -> bool>(
     meeting_id: &str,
     api_key: &str,
     wav_path: &Path,
@@ -346,6 +351,7 @@ pub fn transcribe_wav(
     replace_live_transcript: bool,
     db: &crate::db::DbHandle,
     app: &AppHandle,
+    should_abort: F,
 ) -> Result<SpeechmaticsTranscribeOutcome, String> {
     let asr_lang = transcription_language.trim();
     let asr_lang = if asr_lang.is_empty() || asr_lang == "auto" {
@@ -354,13 +360,20 @@ pub fn transcribe_wav(
         asr_lang
     };
 
+    if should_abort() {
+        return Err(POST_PROCESSING_ABORTED_MSG.into());
+    }
+
     let cfg = job_config_transcription_only(asr_lang);
     let job_id = submit_job(api_key, wav_path, &cfg)?;
     let _ = app.emit(
         "post-processing-started",
         json!({ "meetingId": meeting_id, "phase": "speechmatics_batch", "jobId": job_id }),
     );
-    wait_done(api_key, &job_id)?;
+    wait_done(api_key, &job_id, &should_abort)?;
+    if should_abort() {
+        return Err(POST_PROCESSING_ABORTED_MSG.into());
+    }
     let transcript_root = fetch_transcript_json(api_key, &job_id)?;
 
     let results = transcript_root
@@ -375,6 +388,9 @@ pub fn transcribe_wav(
         crate::ipc::sidecar_summarize::transcript_lines_from_segments(segments.clone());
 
     if replace_live_transcript {
+        if should_abort() {
+            return Err(POST_PROCESSING_ABORTED_MSG.into());
+        }
         crate::batch_transcript_persist::persist_batch_segments_replace_live(
             db,
             meeting_id,
