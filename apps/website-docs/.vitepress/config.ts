@@ -14,9 +14,7 @@ export default defineConfig({
         items: [{ text: 'Welcome', link: '/' }],
       },
     ],
-    socialLinks: [
-      { icon: 'github', link: 'https://github.com/numanibnmazid/lumen' },
-    ],
+    socialLinks: [{ icon: 'github', link: 'https://github.com/numanibnmazid/lumen' }],
     footer: {
       message: 'Released under the AGPL-3.0 License.',
       copyright: 'Copyright © 2024 Numan Ibn Mazid',
