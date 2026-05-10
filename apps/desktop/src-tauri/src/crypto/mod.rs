@@ -100,7 +100,13 @@ pub fn decrypt_to_temp(src: &Path, meeting_id: &str) -> Result<PathBuf, CryptoEr
 
     let safe_prefix: String = meeting_id
         .chars()
-        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .take(160)
         .collect();
     let prefix = if safe_prefix.is_empty() {

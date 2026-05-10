@@ -33,8 +33,7 @@ pub fn start_transcription(
         })?;
 
     let configured_language = settings.transcription_language.trim().to_string();
-    let configured_language = if configured_language.is_empty() || configured_language == "auto"
-    {
+    let configured_language = if configured_language.is_empty() || configured_language == "auto" {
         None
     } else {
         Some(configured_language)

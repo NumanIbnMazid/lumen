@@ -7,7 +7,13 @@ use crate::db::DbHandle;
 fn safe_meeting_tmp_prefix(meeting_id: &str) -> String {
     let s: String = meeting_id
         .chars()
-        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .take(160)
         .collect();
     let t = s.trim();
