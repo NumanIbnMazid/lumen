@@ -5,27 +5,28 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
 
-# One release run at a time — a second push doesn't clobber a running build.
+# One release run at a time - a second push doesn't clobber a running build.
 concurrency:
   group: release
   cancel-in-progress: false
 
 jobs:
-  # ──────────────────────────────────────────────────────────────────
+  # ------------------------------------------------------------------
   # Build one installer per platform.
   # Each job:
   #   1. Build the PyInstaller sidecar for that OS/arch.
   #   2. Copy it into src-tauri/binaries/ with the Tauri triple suffix.
-  #   3. pnpm tauri build → .dmg / .deb / .AppImage / .msi.
+  #   3. pnpm tauri build -> .dmg / .deb / .AppImage / .msi.
   #   4. Upload the installer as an artifact.
-  # ──────────────────────────────────────────────────────────────────
+  # ------------------------------------------------------------------
   build:
     strategy:
       fail-fast: false
       matrix:
         include:
-          # Both macOS rows use macos-14 — GitHub's macos-13 Intel pool often never assigns a runner.
+          # Both macOS rows use macos-14 - GitHub's macos-13 Intel pool often never assigns a runner.
           # Intel DMG + sidecar: PyInstaller runs under Rosetta (arch -x86_64); Tauri builds with --target.
           - os: macos-14
             target: aarch64-apple-darwin
@@ -70,11 +71,11 @@ jobs:
           VERSION="${GITHUB_REF_NAME#v}"
           node scripts/sync-app-version.mjs --set "$VERSION"
 
-      # ── Python / sidecar ──────────────────────────────────────────
+      # -- Python / sidecar --
       - uses: astral-sh/setup-uv@v5
 
-      # PyTorch torchcodec wheels link FFmpeg’s libavutil; brew ships compatible dylibs so
-      # pyannote import during PyInstaller analysis doesn’t spam dlopen warnings on Apple runners.
+      # PyTorch torchcodec wheels link FFmpeg libavutil; brew installs dylibs so
+      # pyannote import during PyInstaller analysis avoids dlopen warnings on Apple runners.
       - name: Install FFmpeg (macOS sidecar / torchcodec)
         if: runner.os == 'macOS'
         run: brew install ffmpeg
@@ -88,7 +89,7 @@ jobs:
 
       # Intel macOS matrix row must run uv + PyInstaller under Rosetta so wheels and the
       # bundled binary are x86_64 (Apple Silicon CI). Same `target/*/release/bundle/` layout as `tauri build --target`.
-      - name: Sidecar — Python, deps, PyInstaller
+      - name: Sidecar - Python, deps, PyInstaller
         shell: bash
         run: |
           set -euo pipefail
@@ -114,7 +115,7 @@ jobs:
             cp "$src" "$dst"
           fi
 
-      # ── JS / frontend ─────────────────────────────────────────────
+      # -- JS / frontend --
       - uses: pnpm/action-setup@v4
 
       - uses: actions/setup-node@v4
@@ -125,7 +126,7 @@ jobs:
       - name: Install JS deps
         run: pnpm install --frozen-lockfile
 
-      # ── Rust / Tauri ──────────────────────────────────────────────
+      # -- Rust / Tauri --
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -149,12 +150,12 @@ jobs:
             libasound2-dev
 
       # Pass `--target` to the Tauri CLI (`tauri build -t`), not after `--` as runner-only args.
-      # Otherwise Cargo emits `target/<triple>/release/` but the bundler resolves `target/release/` → ENOENT.
+      # Otherwise Cargo emits `target/<triple>/release/` but the bundler resolves `target/release/` -> ENOENT.
       - name: Build Tauri app
         working-directory: apps/desktop
         run: pnpm tauri build --target ${{ matrix.target }}
         env:
-          # Code signing placeholders — add secrets to repo settings when ready.
+          # Code signing placeholders - add secrets to repo settings when ready.
           # APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           # APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           # APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -164,7 +165,7 @@ jobs:
           # TAURI_PRIVATE_KEY: ${{ secrets.TAURI_PRIVATE_KEY }}
           # TAURI_KEY_PASSWORD: ${{ secrets.TAURI_KEY_PASSWORD }}
 
-      # ── Upload ────────────────────────────────────────────────────
+      # -- Upload --
       - name: Upload installer
         uses: actions/upload-artifact@v4
         with:
@@ -172,9 +173,9 @@ jobs:
           path: ${{ matrix.upload_glob }}
           if-no-files-found: error
 
-  # ──────────────────────────────────────────────────────────────────
+  # ------------------------------------------------------------------
   # Create the GitHub Release and attach all installer artifacts.
-  # ──────────────────────────────────────────────────────────────────
+  # ------------------------------------------------------------------
   release:
     needs: build
     runs-on: ubuntu-latest
@@ -203,10 +204,10 @@ jobs:
 
             | Platform | Assets |
             |----------|--------|
-            | **macOS Apple Silicon** | `lumen-macos-arm64` → `.dmg` |
-            | **macOS Intel** | `lumen-macos-x64` → `.dmg` |
-            | **Linux x64** | `lumen-linux-x64` → `.deb` and `.AppImage` |
-            | **Windows x64** | `lumen-windows-x64` → **`*-setup.exe`** (NSIS, recommended) and **`.msi`** (WiX) |
+            | **macOS Apple Silicon** | `lumen-macos-arm64` -> `.dmg` |
+            | **macOS Intel** | `lumen-macos-x64` -> `.dmg` |
+            | **Linux x64** | `lumen-linux-x64` -> `.deb` and `.AppImage` |
+            | **Windows x64** | `lumen-windows-x64` -> **`*-setup.exe`** (NSIS, recommended) and **`.msi`** (WiX) |
 
-            Version tag **${{ github.ref_name }}** is written into `package.json`, `Cargo.toml`, and `tauri.conf.json` before each build, so **Settings → About** matches this release.
+            Version tag **${{ github.ref_name }}** is written into `package.json`, `Cargo.toml`, and `tauri.conf.json` before each build, so **Settings -> About** matches this release.
           files: dist/**/*
