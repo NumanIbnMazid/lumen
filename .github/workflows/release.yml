@@ -56,6 +56,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Align app version with git tag
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          node scripts/sync-app-version.mjs --set "$VERSION"
+
       # ── Python / sidecar ──────────────────────────────────────────
       - uses: astral-sh/setup-uv@v5
 
@@ -166,6 +176,20 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           name: Lumen ${{ github.ref_name }}
-          draft: true
+          draft: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
+          body: |
+            ### Installers
+
+            Pick the asset for your platform:
+
+            | Platform | Assets |
+            |----------|--------|
+            | **macOS Apple Silicon** | `lumen-macos-arm64` → `.dmg` |
+            | **macOS Intel** | `lumen-macos-x64` → `.dmg` |
+            | **Linux x64** | `lumen-linux-x64` → `.deb` and `.AppImage` |
+            | **Windows x64** | `lumen-windows-x64` → `.msi` |
+
+            Version tag **${{ github.ref_name }}** is written into `package.json`, `Cargo.toml`, and `tauri.conf.json` before each build, so **Settings → About** matches this release.
           files: dist/**/*

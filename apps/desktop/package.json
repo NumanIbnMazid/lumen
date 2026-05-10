@@ -13,10 +13,12 @@
     "lint": "biome check --write src/",
     "format": "biome format --write src/",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "sync-version": "node ../../scripts/sync-app-version.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.1.1",
+    "@tauri-apps/plugin-dialog": "^2",
     "@tauri-apps/plugin-log": "^2",
     "@tauri-apps/plugin-notification": "^2",
     "@tiptap/extension-link": "^3.22.5",

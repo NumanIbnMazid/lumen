@@ -342,3 +342,22 @@ pub fn resample_to_16k(samples: &[i16], native_rate: u32) -> Vec<f32> {
     }
     out
 }
+
+#[cfg(test)]
+mod resample_tests {
+    use super::resample_to_16k;
+
+    #[test]
+    fn resample_16k_identity_length() {
+        let samples: Vec<i16> = (0..160).map(|i| i as i16).collect();
+        let out = resample_to_16k(&samples, 16_000);
+        assert_eq!(out.len(), samples.len());
+    }
+
+    #[test]
+    fn resample_48k_downsamples_relative_length() {
+        let samples: Vec<i16> = vec![0_i16; 48_000];
+        let out = resample_to_16k(&samples, 48_000);
+        assert!(out.len() <= 17_000 && out.len() >= 15_000);
+    }
+}

@@ -1,19 +1,23 @@
-# Lumen — AI Meeting Companion
+# Lumen — AI meeting companion (desktop)
 
-A privacy-first desktop app that records meetings without joining as a bot, streams live captions, labels speakers, and runs post-meeting batch recap through **Speechmatics** (same API key for real-time and Speech Intelligence). Keys and recordings stay on your machine unless you send audio to the vendor.
+A local-first **Tauri** desktop app that records system + microphone audio (no “meeting bot”), shows **live captions** over your work, runs **post-meeting batch transcription** and **AI recaps**, and keeps **encrypted recordings** and **SQLite** data on your machine. Cloud vendors only receive audio or text when you use their APIs.
 
-> **Stack:** Tauri 2 (Rust) · React · TailwindCSS · Speechmatics RT + batch APIs · optional Python sidecar (legacy/dev)  
-> **Platform:** macOS (primary) · Linux  
-> **Status:** Recording, Speechmatics streaming/batch, SQLite persistence — LLM-only recap paths removed in favor of Speech Intelligence summaries
+> **Stack:** Tauri 2 (Rust) · React 18 · Vite · Tailwind CSS 4 · **Speechmatics** (real-time WebSocket + batch REST) · **AssemblyAI** (LLM Gateway for recaps) · optional **Python** sidecar (FastAPI; ships bundled and supplies prompt assets compiled into the Rust host)
+
+> **Platform:** macOS and Windows (Tauri bundle targets); Linux-friendly Rust paths exist — validate capture APIs on your distro before relying on them.
+
+> **Status:** Live captions, Speechmatics batch transcription, AssemblyAI-powered session recaps, voice library / speaker matching, trash & restore, diagnostics — actively iterated in-repo.
+
+**Capabilities today:** multi-window UX (main browser, floating live transcript overlay, in-session Pulse), encrypted recording storage, searchable meeting library, per-session transcript / recap / playback / notes, customizable recap templates, settings with clear required vs optional API fields, and built-in help / diagnostics for support.
 
 ---
 
 ## Product terminology
 
-To keep the UI intuitive, the app uses standard terms:
+Standard UI terms:
 
 | Previous term | Standard term |
-|---|---|
+|---------------|---------------|
 | Sessions | Recordings |
 | Spark | Record |
 | Echo | Transcript |
@@ -31,7 +35,7 @@ To keep the UI intuitive, the app uses standard terms:
 5. [Architecture](#architecture)
 6. [Project structure](#project-structure)
 7. [Development workflow](#development-workflow)
-8. [What's implemented](#whats-implemented)
+8. [Documentation](#documentation)
 
 ---
 
@@ -39,138 +43,132 @@ To keep the UI intuitive, the app uses standard terms:
 
 | Tool | Version | Purpose |
 |------|---------|---------|
-| [Rust](https://rustup.rs) | stable (≥ 1.78) | Tauri backend |
+| [Rust](https://rustup.rs) | stable (≥ 1.78) | Tauri / native backend |
 | [Node.js](https://nodejs.org) | ≥ 20 | Frontend build |
-| [pnpm](https://pnpm.io) | ≥ 9 | Package manager |
-| [Python](https://python.org) | 3.11.x | AI sidecar |
+| [pnpm](https://pnpm.io) | ≥ 9 | Monorepo package manager |
+| [Python](https://python.org) | 3.11.x | Sidecar process & tooling |
 | [uv](https://github.com/astral-sh/uv) | latest | Python dependency manager |
-| [Docker](https://docker.com) | ≥ 24 | Sidecar container (optional) |
 
-**macOS system dependencies** (installed automatically by Tauri if missing):
+**Optional:**
 
-```bash
-xcode-select --install
-```
+| Tool | Purpose |
+|------|---------|
+| [Docker](https://docker.com) | Run the sidecar container (`docker compose`) instead of a local venv |
+
+**macOS:** Xcode Command Line Tools are required for native builds (`xcode-select --install`).
 
 ---
 
 ## First-time setup
 
 ```bash
-# 1. Clone
 git clone https://github.com/NumanIbnMazid/lumen.git && cd lumen
 
-# 2. Install Node dependencies
 pnpm install
-
-# 3. Install Python sidecar dependencies
-pnpm sidecar:install        # runs: cd apps/sidecar && uv sync --dev
+pnpm sidecar:install        # cd apps/sidecar && uv sync --dev
 ```
 
-The sidecar installs `faster-whisper`, `pyannote.audio`, `anthropic`, and `ollama` into an isolated `.venv`. First install downloads model weights (~1–2 GB) on first run, not at install time.
+The Python workspace pulls FastAPI-sidecar dependencies used for the bundled subprocess and for sharing recap prompt files with the Rust host (prompt text is **included at compile time** from `apps/sidecar/…`).
 
 ---
 
 ## Running the app
 
-### Option A — Convenience script (recommended)
+### Option A — Convenience script (recommended for dev)
 
-Starts the Python sidecar in Docker, waits until healthy, then opens the native desktop app:
+From the repo root, `./scripts/start.sh` ensures a sidecar is available (PyInstaller bundle **or** `apps/sidecar/.venv`), installs JS deps if needed, then runs the desktop app:
 
 ```bash
 ./scripts/start.sh
 ```
 
-Requires Docker. On first run, Docker pulls the sidecar image and downloads ML model weights (~3–5 GB total). Subsequent starts are fast.
-
-### Option B — Fully local (no Docker)
-
-The sidecar runs as a subprocess of the Tauri app automatically:
+### Option B — Desktop package directly
 
 ```bash
 cd apps/desktop
-pnpm dev          # starts Vite + Tauri + Python sidecar together
+pnpm dev          # Vite + `tauri dev` (Rust rebuilds as needed)
 ```
 
-### Option C — Sidecar in Docker, app in dev mode
+### External sidecar (Docker or manual)
+
+If something is already listening on the expected port, point the app at it so subprocess launch is skipped:
 
 ```bash
-# Terminal 1 — start sidecar container
+export LUMEN_SIDECAR_HOST=127.0.0.1
+export LUMEN_SIDECAR_PORT=8765
+cd apps/desktop && pnpm dev
+```
+
+```bash
+# Example: container from repo root
 docker compose up
-
-# Terminal 2 — open native dev window connected to Docker sidecar
-cd apps/desktop
-LUMEN_SIDECAR_HOST=127.0.0.1 LUMEN_SIDECAR_PORT=8765 pnpm dev
 ```
 
-### Build a production binary
+### Production build
 
 ```bash
 cd apps/desktop
-pnpm build          # outputs to src-tauri/target/release/bundle/
+pnpm build          # artifacts under src-tauri/target/release/bundle/
 ```
 
 ---
 
 ## Configuration
 
-Open **Settings** (top-right button in the app) to configure:
+Settings live in **`~/.lumen/config.json`** (auto-saved from the in-app **Settings** page). Fields marked **required** in the UI are mandatory **for that integration** (for example, Speechmatics keys for captions/transcription; AssemblyAI key for LLM recaps).
 
-| Setting | Description |
-|---------|-------------|
-| **LLM Provider** | `claude` (Anthropic API) or `ollama` (local) |
-| **Anthropic API Key** | Required when provider is `claude`. Get one at [console.anthropic.com](https://console.anthropic.com) |
-| **HuggingFace Token** | Required for speaker diarization. Generate at [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens) after accepting the model agreements for [`pyannote/speaker-diarization-3.1`](https://huggingface.co/pyannote/speaker-diarization-3.1) and [`pyannote/embedding`](https://huggingface.co/pyannote/embedding) |
-| **Ollama Model** | Model name to use when provider is `ollama` (default: `llama3.2`) |
+| Area | Setting | Notes |
+|------|---------|--------|
+| General | Theme | Optional; supports system-aware themes. |
+| General | Recordings folder | Optional; default `~/.lumen/recordings`. |
+| Transcription | Spoken language | Optional; drives live + batch language selection (`auto` supported). |
+| Speechmatics | API key | **Required** for live captions and Speechmatics batch jobs. |
+| Speechmatics | Portal region | **Required**; must match where the API key was issued. |
+| Speechmatics | Speaker match sensitivity | Optional; cosine threshold for voice-library auto-match (0.6–0.95). |
+| AssemblyAI | API key | **Required** for session recaps via the **LLM Gateway** (not used for Speechmatics transcription). |
+| Recap | LLM Gateway model / region | Optional; defaults are tuned for fast recaps (see in-app hints). |
+| Recap | First-recap defaults | Template, output language, length — optional defaults for the first automatic recap. |
 
-Settings are saved to `~/.lumen/config.json`.
+**Privacy:** API keys and recordings stay local unless you configure cloud keys; vendor APIs process only the requests you trigger.
 
 ---
 
 ## Architecture
 
 ```
-┌─────────────────────────────────────────────┐
-│  Tauri desktop app (native macOS / Linux)    │
-│                                              │
-│  ┌──────────────┐   Tauri IPC   ┌──────────┐│
-│  │  React + TW  │ ◄──────────► │   Rust   ││
-│  │  (WebView)   │               │ backend  ││
-│  └──────────────┘               └────┬─────┘│
-│                                       │ HTTP  │
-└───────────────────────────────────────┼──────┘
-                                        │
-                    ┌───────────────────▼──────┐
-                    │  Python sidecar (FastAPI) │
-                    │                          │
-                    │  POST /transcribe        │
-                    │    faster-whisper        │
-                    │                          │
-                    │  POST /diarize           │
-                    │    pyannote.audio 3.1    │
-                    │                          │
-                    │  POST /summarize         │
-                    │    Claude API / Ollama   │
-                    └──────────────────────────┘
+┌─────────────────────────────────────────────────────────────┐
+│  Tauri desktop (native window + WebView)                     │
+│                                                              │
+│  ┌──────────────┐   Tauri IPC   ┌──────────────────────────┐│
+│  │ React + Vite │ ◄──────────► │ Rust: audio, crypto, DB,    ││
+│  │ + Tailwind   │               │ Speechmatics RT/batch,      ││
+│  └──────┬───────┘               │ AssemblyAI recap HTTP, IPC  ││
+│         │                       └─────────────┬────────────┘│
+└─────────┼─────────────────────────────────────┼─────────────┘
+          │                                       │
+          │ optional localhost                     │ HTTPS
+          ▼                                       ▼
+┌─────────────────────┐              ┌───────────────────────────┐
+│ Python sidecar      │              │ Speechmatics + AssemblyAI │
+│ (FastAPI, bundled)  │              │ (customer API accounts)   │
+│ health / future use │              │                           │
+└─────────────────────┘              └───────────────────────────┘
 ```
 
-**Data flow after stopping a recording:**
+**Typical flow after you stop recording**
 
-1. Rust decrypts WAV → `~/.lumen/tmp/<meeting_id>.wav`
-2. Rust POSTs to `/diarize` → speaker segments
-3. React shows **SpeakerNameModal** — user names anonymous speakers
-4. React triggers `/summarize` → structured JSON (sections, action items, timestamps)
-5. **SummaryView** renders the summary with an audio player; timestamps are clickable and seek the recording
+1. Rust decrypts session audio as needed and runs **Speechmatics batch** transcription; results persist to **SQLite** (`transcript_segments`, speakers, etc.).
+2. Recap text is produced via **AssemblyAI unified LLM Gateway** (OpenAI-compatible chat completions from Rust), using recap prompts and template contracts vendored from `apps/sidecar/lumen_ai/prompt_library/` into the binary.
+3. The UI updates session views (transcript, recap, playback with timed highlights); optional **desktop notifications** fire when a recap is ready.
 
-**Storage:** All data lives in `~/.lumen/`:
+**Local data under `~/.lumen/`** (high level):
 
-| Path | Contents |
-|------|----------|
-| `lumen.db` | SQLite — meetings, recordings, transcript segments, speakers, summaries |
-| `recordings/` | AES-256-GCM encrypted `.wav.enc` files |
-| `tmp/` | Temporary decrypted WAVs for playback (deleted after use) |
-| `config.json` | Settings (API keys, provider choice) |
-| `dev.key` | Local encryption key (600 permissions) |
+| Path | Role |
+|------|------|
+| `lumen.db` | SQLite — meetings, segments, speakers, summaries, notes, … |
+| `recordings/` | Encrypted audio artifacts |
+| `config.json` | User settings |
+| `tmp/` | Short-lived decrypted audio for processing / playback where applicable |
 
 ---
 
@@ -179,71 +177,69 @@ Settings are saved to `~/.lumen/config.json`.
 ```
 lumen/
 ├── apps/
-│   ├── desktop/                  Tauri desktop app
-│   │   ├── src/                  React frontend
-│   │   │   ├── components/       UI components
-│   │   │   │   ├── RecordingControls.tsx
-│   │   │   │   ├── TranscriptOverlay.tsx
-│   │   │   │   ├── SpeakerNameModal.tsx
-│   │   │   │   ├── SummaryView.tsx
-│   │   │   │   └── SettingsModal.tsx
-│   │   │   └── hooks/
-│   │   │       ├── useRecording.ts
-│   │   │       ├── useTranscript.ts
-│   │   │       ├── useMeetingFlow.ts
-│   │   │       └── useSettings.ts
-│   │   └── src-tauri/            Rust backend
-│   │       └── src/
-│   │           ├── audio/        Mic + loopback capture, ring buffer
-│   │           ├── crypto/       AES-256-GCM encrypt/decrypt
-│   │           ├── db/           SQLite schema + helpers
-│   │           ├── ipc/          Tauri commands exposed to React
-│   │           ├── pipeline/     Post-recording orchestration
-│   │           └── transcription/ Live Whisper streaming
-│   └── sidecar/                  Python FastAPI AI backend
-│       └── lumen_ai/
-│           ├── api/              /transcribe  /diarize  /summarize
-│           └── providers/        claude.py  ollama.py
-├── packages/
-│   └── core/                     Shared TypeScript entity types (TDD)
-├── docker-compose.yml            Sidecar-only Docker service
-├── scripts/
-│   └── start.sh                  Start sidecar + launch native app
-└── briefs/                       Phase implementation briefs
+│   ├── desktop/                 Primary Tauri application
+│   │   ├── src/                 React UI (pages, components, hooks)
+│   │   │   ├── pages/           Home, sessions, session detail, settings, trash, voices…
+│   │   │   ├── windows/         Main shell, Pulse (in-session), overlay entrypoints
+│   │   │   └── components/    Shared UI (recap editor, transcript, diagnostics, …)
+│   │   └── src-tauri/           Rust: IPC, audio, DB, Speechmatics, AssemblyAI recap
+│   ├── sidecar/                 Python FastAPI app + prompt/recap library files
+│   └── website-docs/            VitePress docs site (optional)
+├── packages/                    Shared TypeScript workspaces (domain, UI tokens, …)
+│   ├── core/
+│   ├── ui/
+│   ├── storage/
+│   ├── ai-providers/
+│   ├── exporters/
+│   ├── i18n/
+│   └── config/                  Shared tsconfig / biome presets
+├── docs/                        Deep-dive architecture & product docs
+├── scripts/                     Dev helpers (e.g. `start.sh`)
+├── docker-compose.yml           Optional sidecar container
+└── briefs/                      Implementation briefs / phases
 ```
+
+The desktop app’s UI state is built from **React hooks and context** (no Zustand / TanStack Query in the current desktop package).
 
 ---
 
 ## Development workflow
 
 ```bash
-# Run all TypeScript entity tests
-pnpm test
+pnpm install
+pnpm test                    # Vitest (workspace tests)
+pnpm typecheck               # Turbo: TS projects
+pnpm lint                    # Biome + package linters (see turbo pipeline)
 
-# Run Python sidecar tests
-cd apps/sidecar && .venv/bin/python -m pytest tests/ -q
+# Rust (from desktop crate)
+cd apps/desktop/src-tauri && cargo test
 
-# Type-check the frontend
-cd apps/desktop && pnpm typecheck
-
-# Check Rust
-cd apps/desktop/src-tauri && cargo check
-
-# Lint / format
-pnpm lint
+# Python sidecar tests (when touching sidecar code)
+cd apps/sidecar && uv run pytest tests/ -q
 ```
 
-Pre-commit hooks (lefthook) run biome + tsc automatically on every commit.
+Full contributor setup and conventions: [`docs/07-DEVELOPMENT.md`](docs/07-DEVELOPMENT.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md).
+
+### Versioning & GitHub releases
+
+- **Source of truth:** `apps/desktop/package.json` `version` (also mirrored in the repo root `package.json`, `apps/desktop/src-tauri/Cargo.toml`, and `tauri.conf.json`). The in-app **Settings → About** page shows the Rust crate version (`CARGO_PKG_VERSION`), which stays aligned via the sync script.
+
+```bash
+pnpm sync-version              # write Cargo + Tauri + root package.json from desktop package.json
+pnpm check-version             # fail if any manifest disagrees (runs in CI)
+node scripts/sync-app-version.mjs --set 0.2.0   # bump all manifests to 0.2.0
+```
+
+- **Shipping:** Push an annotated tag `v*` (for example `v0.2.0`). [`.github/workflows/release.yml`](.github/workflows/release.yml) aligns manifests to the tag, builds **macOS arm64/x64**, **Linux x64** (`.deb` + `.AppImage`), and **Windows x64** (`.msi`), uploads each installer as an artifact, then creates a **published** GitHub Release with all assets attached. Tags containing `-` (for example `v1.0.0-rc.1`) are marked **prerelease**.
 
 ---
 
-## What's implemented
+## Documentation
 
-| Phase | Feature | Status |
-|-------|---------|--------|
-| 0 | Repository bootstrap, toolchain, CI | ✅ |
-| 1 | Audio recording (mic + loopback), AES-256-GCM encryption | ✅ |
-| 2 | Live Whisper transcription, floating overlay window | ✅ |
-| 3 | Speaker diarization (pyannote), speaker naming, LLM summary, audio playback with clickable timestamps, settings modal | ✅ |
-| 4 | In-meeting chat / Q&A, real-time speaking recommendations | 🔜 |
-| 5 | Voice profile matching across meetings, more summary templates | 🔜 |
+| Doc | Topic |
+|-----|--------|
+| [`docs/03-ARCHITECTURE.md`](docs/03-ARCHITECTURE.md) | High-level architecture (includes Speechmatics-centric desktop notes) |
+| [`docs/07-DEVELOPMENT.md`](docs/07-DEVELOPMENT.md) | Toolchain, verify scripts, contribution workflow |
+| [`docs/04-DATABASE.md`](docs/04-DATABASE.md) | SQLite-oriented data model |
+
+Older stack-wide drafts (e.g. [`docs/10-TECH_STACK.md`](docs/10-TECH_STACK.md)) may still mention aspirational choices; **the desktop app’s behavior is defined by this repo and the paths above**.

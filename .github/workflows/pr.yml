@@ -9,6 +9,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # ── Version manifests ─────────────────────────────────────────
+  check-version:
+    name: Version manifests in sync
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: node scripts/sync-app-version.mjs --check
+
   # ── TypeScript ────────────────────────────────────────────────
   lint-ts:
     name: Lint (TS)
@@ -132,7 +143,17 @@ jobs:
   # ── Summary ───────────────────────────────────────────────────
   ci-pass:
     name: CI Pass
-    needs: [lint-ts, typecheck, test-ts, lint-rust, test-rust, lint-python, test-python]
+    needs:
+      [
+        check-version,
+        lint-ts,
+        typecheck,
+        test-ts,
+        lint-rust,
+        test-rust,
+        lint-python,
+        test-python,
+      ]
     runs-on: ubuntu-latest
     if: always()
     steps:

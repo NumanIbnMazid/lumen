@@ -73,6 +73,12 @@ Before saying anything is complete:
 
 ## 2. Development Workflow
 
+Non-negotiables for shipping code (details in `docs/07-DEVELOPMENT.md` §3–4 and `docs/guides/02-ENGINEERING_BEST_PRACTICES.md` §2–3):
+
+1. **Pull request to `main`** for feature (and typical fix/chore) work — no direct merges of feature branches by pushing to `main`.
+2. **Tests with new features** — add or extend automated tests that exercise the behavior.
+3. **Green CI** — the PR must pass all checks before merge.
+
 ### 2.1 Task → implementation
 ```
 user request

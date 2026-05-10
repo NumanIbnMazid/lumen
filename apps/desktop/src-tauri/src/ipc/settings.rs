@@ -151,32 +151,9 @@ pub struct Settings {
     /// Monotonic optimistic-concurrency revision for config writes.
     #[serde(default)]
     pub config_revision: i64,
-    /// `claude` | `openai` | `groq` | `openrouter` | `gemini` | `mistral` | `ollama` | `deepgram` (audio summarization).
-    #[serde(default = "default_llm_provider")]
-    pub llm_provider: String,
-    pub anthropic_api_key: Option<String>,
-    /// OpenAI (ChatGPT) API key — used when `llm_provider` is `openai`.
-    #[serde(default)]
-    pub openai_api_key: Option<String>,
-    /// Google AI (Gemini) API key — used when `llm_provider` is `gemini`.
-    #[serde(default)]
-    pub google_api_key: Option<String>,
-    /// Groq API key — used when `llm_provider` is `groq`.
-    #[serde(default)]
-    pub groq_api_key: Option<String>,
-    /// OpenRouter API key — used when `llm_provider` is `openrouter`.
-    #[serde(default)]
-    pub openrouter_api_key: Option<String>,
+    /// Hugging Face token for pyannote models (`POST /diarize` on the bundled sidecar). Not used for recap.
     pub hf_token: Option<String>,
-    #[serde(default = "default_ollama_model")]
-    pub ollama_model: String,
-    /// Ollama HTTP base URL (e.g. http://127.0.0.1:11434).
-    #[serde(default = "default_ollama_host")]
-    pub ollama_host: String,
-    /// OpenRouter model/router id (e.g. `openrouter/free`, `openrouter/auto`).
-    #[serde(default = "default_openrouter_model")]
-    pub openrouter_model: String,
-    /// Built-in template id for auto summary after a meeting (see sidecar VALID_TEMPLATES).
+    /// Built-in template id for auto summary after a meeting.
     #[serde(default = "default_summary_template")]
     pub summary_template: String,
     /// User-defined recap templates (`custom:<id>` selections store `id` here).
@@ -194,46 +171,30 @@ pub struct Settings {
     /// Appended to the LLM prompt for all summaries.
     #[serde(default)]
     pub summary_extra_instructions: String,
-    /// ISO 639-1 code (e.g. "en", "bn") or "auto" for Whisper auto-detect.
+    /// ISO 639-1 code (e.g. "en", "bn") or "auto" for language handling.
     #[serde(default = "default_transcription_language")]
     pub transcription_language: String,
-    /// Short Whisper model name: "tiny" | "base" | "small" | "medium" | "large-v3".
-    #[serde(default = "default_whisper_model")]
-    pub whisper_model: String,
-    /// False until the user has completed the setup wizard (at minimum,
-    /// downloaded one Whisper model). Gates access to recording.
+    /// False until the user has completed the setup wizard. Gates access to recording.
     #[serde(default)]
     pub first_run_complete: bool,
-    /// Active transcription backend: "whisper" (default) | "voxtral" | "speechmatics" | "deepgram".
-    /// `speechmatics` | `assemblyai` — live captions require Speechmatics; AssemblyAI applies to post-session batch transcription.
+    /// Post-session batch transcription engine. Only `speechmatics` is supported.
     #[serde(default = "default_transcription_backend")]
     pub transcription_backend: String,
-    /// AssemblyAI API key — batch transcription when `transcription_backend` is `assemblyai`, and recap when using LLM Gateway.
+    /// AssemblyAI API key — recap via AssemblyAI LLM Gateway.
     #[serde(default)]
     pub assembly_ai_api_key: Option<String>,
-    /// Pre-recorded transcript routing: model ids in priority order (AssemblyAI `speech_models`). See docs for current slugs.
-    #[serde(default = "default_assembly_ai_speech_models")]
-    pub assembly_ai_speech_models: Vec<String>,
-    /// Recap backend: `sidecar_llm` (desktop sidecar `/summarize`) | `assemblyai_llm_gateway` (AssemblyAI unified LLM API).
-    #[serde(default = "default_recap_summarizer")]
-    pub recap_summarizer: String,
     /// Fast model preset for recap via AssemblyAI LLM Gateway (see AssemblyAI docs for model slug).
     #[serde(default = "default_assembly_ai_llm_gateway_model")]
     pub assembly_ai_llm_gateway_model: String,
     /// `us` or `eu` — LLM Gateway host region per AssemblyAI docs.
     #[serde(default = "default_assembly_ai_llm_gateway_region")]
     pub assembly_ai_llm_gateway_region: String,
-    /// Mistral AI API key — transcription when backend is `"voxtral"`, summaries when `llm_provider` is `"mistral"`.
-    pub mistral_api_key: Option<String>,
-    /// Speechmatics API key — required when `transcription_backend` is "speechmatics".
+    /// Speechmatics API key — live captions and batch transcription.
     pub speechmatics_api_key: Option<String>,
     /// Regional Speechmatics hostname slug (e.g. `eu2`, `eu1`, `us1`). Batch (`*.asr.*`) and realtime
     /// (`*.rt.*`) services must match the region where the API key was issued — otherwise HTTP 401.
     #[serde(default = "default_speechmatics_region")]
     pub speechmatics_region: String,
-    /// Deepgram API key — required when `transcription_backend` is `"deepgram"` or `llm_provider` is `"deepgram"`.
-    #[serde(default)]
-    pub deepgram_api_key: Option<String>,
     /// Microphone input device name. None = system default.
     pub mic_device: Option<String>,
     /// Capture system audio (meeting participants, video audio, etc.) using the
@@ -253,18 +214,6 @@ pub struct Settings {
     pub recordings_directory: String,
 }
 
-fn default_llm_provider() -> String {
-    "claude".to_string()
-}
-fn default_ollama_model() -> String {
-    "llama3.2".to_string()
-}
-fn default_ollama_host() -> String {
-    "http://127.0.0.1:11434".to_string()
-}
-fn default_openrouter_model() -> String {
-    "openrouter/free".to_string()
-}
 fn default_summary_template() -> String {
     "meeting".to_string()
 }
@@ -281,28 +230,6 @@ fn default_transcription_backend() -> String {
     "speechmatics".to_string()
 }
 
-fn default_recap_summarizer() -> String {
-    "assemblyai_llm_gateway".to_string()
-}
-
-fn default_assembly_ai_speech_models() -> Vec<String> {
-    vec!["universal-2".to_string()]
-}
-
-fn sanitize_assembly_ai_speech_models(v: Vec<String>) -> Vec<String> {
-    let mut out: Vec<String> = v
-        .into_iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-    out.truncate(12);
-    if out.is_empty() {
-        default_assembly_ai_speech_models()
-    } else {
-        out
-    }
-}
-
 fn default_assembly_ai_llm_gateway_model() -> String {
     "gemini-2.5-flash-lite".to_string()
 }
@@ -312,9 +239,6 @@ fn default_assembly_ai_llm_gateway_region() -> String {
 }
 fn default_speechmatics_region() -> String {
     "eu2".to_string()
-}
-fn default_whisper_model() -> String {
-    "small".to_string()
 }
 fn default_theme() -> String {
     "system".to_string()
@@ -327,16 +251,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             config_revision: 0,
-            llm_provider: default_llm_provider(),
-            anthropic_api_key: None,
-            openai_api_key: None,
-            google_api_key: None,
-            groq_api_key: None,
-            openrouter_api_key: None,
             hf_token: None,
-            ollama_model: default_ollama_model(),
-            ollama_host: default_ollama_host(),
-            openrouter_model: default_openrouter_model(),
             summary_template: default_summary_template(),
             summary_custom_templates: Vec::new(),
             summary_template_store_version: Some(SUMMARY_TEMPLATE_STORE_VERSION),
@@ -344,18 +259,13 @@ impl Default for Settings {
             summary_detail_level: default_summary_detail_level(),
             summary_extra_instructions: String::new(),
             transcription_language: default_transcription_language(),
-            whisper_model: default_whisper_model(),
             first_run_complete: false,
             transcription_backend: default_transcription_backend(),
             assembly_ai_api_key: None,
-            assembly_ai_speech_models: default_assembly_ai_speech_models(),
-            recap_summarizer: default_recap_summarizer(),
             assembly_ai_llm_gateway_model: default_assembly_ai_llm_gateway_model(),
             assembly_ai_llm_gateway_region: default_assembly_ai_llm_gateway_region(),
-            mistral_api_key: None,
             speechmatics_api_key: None,
             speechmatics_region: default_speechmatics_region(),
-            deepgram_api_key: None,
             mic_device: None,
             capture_system_audio: false,
             theme: default_theme(),
@@ -434,21 +344,9 @@ pub fn get_settings() -> Settings {
     };
 
     let mut migrated = false;
-    let tb = s.transcription_backend.trim();
-    let tb_lower = tb.to_ascii_lowercase();
-    if matches!(
-        tb_lower.as_str(),
-        "revai" | "whisper" | "voxtral" | "deepgram"
-    ) {
+    let tb_lower = s.transcription_backend.trim().to_ascii_lowercase();
+    if tb_lower != "speechmatics" {
         s.transcription_backend = default_transcription_backend();
-        migrated = true;
-    } else if !tb_lower.is_empty() && tb_lower != "speechmatics" && tb_lower != "assemblyai" {
-        s.transcription_backend = default_transcription_backend();
-        migrated = true;
-    }
-    let rs = s.recap_summarizer.trim().to_ascii_lowercase();
-    if rs.is_empty() || (rs != "sidecar_llm" && rs != "assemblyai_llm_gateway") {
-        s.recap_summarizer = default_recap_summarizer();
         migrated = true;
     }
     let store_ver = s.summary_template_store_version.unwrap_or(0);
@@ -468,14 +366,9 @@ pub fn get_settings() -> Settings {
         sanitize_summary_custom_templates(std::mem::take(&mut s.summary_custom_templates));
     let templates_changed = sanitized != orig;
     s.summary_custom_templates = sanitized;
-    let asm_before = s.assembly_ai_speech_models.clone();
-    s.assembly_ai_speech_models =
-        sanitize_assembly_ai_speech_models(std::mem::take(&mut s.assembly_ai_speech_models));
-    let asm_changed = asm_before != s.assembly_ai_speech_models;
     let template_before = s.summary_template.clone();
     s.summary_template = crate::db::sanitize_recap_template_id(&s.summary_template);
-    let healed =
-        migrated || templates_changed || s.summary_template != template_before || asm_changed;
+    let healed = migrated || templates_changed || s.summary_template != template_before;
     if healed {
         s.config_revision = s.config_revision.saturating_add(1);
         if let Ok(json) = serde_json::to_string_pretty(&s) {
@@ -514,17 +407,11 @@ pub fn save_settings(
         sanitize_summary_custom_templates(settings.summary_custom_templates);
     settings.summary_template = crate::db::sanitize_recap_template_id(&settings.summary_template);
     let tb = settings.transcription_backend.trim().to_ascii_lowercase();
-    if tb.is_empty() || (tb != "speechmatics" && tb != "assemblyai") {
-        settings.transcription_backend = default_transcription_backend();
+    settings.transcription_backend = if tb == "speechmatics" {
+        "speechmatics".into()
     } else {
-        settings.transcription_backend = tb;
-    }
-    let rs = settings.recap_summarizer.trim().to_ascii_lowercase();
-    if rs.is_empty() || (rs != "sidecar_llm" && rs != "assemblyai_llm_gateway") {
-        settings.recap_summarizer = default_recap_summarizer();
-    } else {
-        settings.recap_summarizer = rs;
-    }
+        default_transcription_backend()
+    };
     let rg = settings
         .assembly_ai_llm_gateway_region
         .trim()
@@ -533,12 +420,80 @@ pub fn save_settings(
     if settings.assembly_ai_llm_gateway_model.trim().is_empty() {
         settings.assembly_ai_llm_gateway_model = default_assembly_ai_llm_gateway_model();
     }
-    settings.assembly_ai_speech_models =
-        sanitize_assembly_ai_speech_models(std::mem::take(&mut settings.assembly_ai_speech_models));
     settings.recordings_directory = settings.recordings_directory.trim().to_string();
     settings.config_revision = current.config_revision + 1;
     let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
     std::fs::write(&path, json).map_err(|e| e.to_string())?;
     let _ = app_handle.emit("settings-changed", settings.clone());
     Ok(settings)
+}
+
+#[cfg(test)]
+mod sanitize_summary_templates_tests {
+    use super::*;
+
+    fn section(title: &str) -> SummaryCustomTemplateSection {
+        SummaryCustomTemplateSection {
+            id: "sec".into(),
+            title: title.into(),
+            details: "".into(),
+            group: "".into(),
+        }
+    }
+
+    fn template(id: &str, name: &str, sections: Vec<SummaryCustomTemplateSection>) -> SummaryCustomTemplate {
+        SummaryCustomTemplate {
+            id: id.into(),
+            name: name.into(),
+            icon: "document-text".into(),
+            created_by: "you".into(),
+            session_context: "ctx".into(),
+            sections,
+            instructions: "do".into(),
+        }
+    }
+
+    #[test]
+    fn drops_sys_prefixed_templates() {
+        let out = sanitize_summary_custom_templates(vec![template(
+            "sys-hidden",
+            "x",
+            vec![section("T")],
+        )]);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn assigns_generated_id_when_blank() {
+        let out = sanitize_summary_custom_templates(vec![SummaryCustomTemplate {
+            id: "   ".into(),
+            name: "Named".into(),
+            icon: "document-text".into(),
+            created_by: "you".into(),
+            session_context: "c".into(),
+            sections: vec![section("T")],
+            instructions: "i".into(),
+        }]);
+        assert_eq!(out.len(), 1);
+        assert!(!out[0].id.trim().is_empty());
+    }
+
+    #[test]
+    fn keeps_richer_duplicate_by_score() {
+        let sparse = template("same-id", "Name", vec![]);
+        let rich = template(
+            "same-id",
+            "Name",
+            vec![SummaryCustomTemplateSection {
+                id: "s1".into(),
+                title: "Long title here".into(),
+                details: "many details".into(),
+                group: "G".into(),
+            }],
+        );
+        let out = sanitize_summary_custom_templates(vec![sparse, rich]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].sections.len(), 1);
+        assert_eq!(out[0].sections[0].title, "Long title here");
+    }
 }
