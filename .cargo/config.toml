@@ -1,0 +1,6 @@
+# Cargo workspace default is <workspace>/target; Tauri bundling resolves artifacts next to
+# apps/desktop/src-tauri and fails with ENOENT if the binary only exists at the workspace root.
+# Pin the shared target directory under the Tauri crate so `pnpm tauri build` can bundle on CI.
+[build]
+target-dir = "apps/desktop/src-tauri/target"
+
