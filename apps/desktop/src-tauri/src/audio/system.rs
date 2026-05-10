@@ -311,9 +311,16 @@ mod imp {
         mixer: &Arc<Mixer>,
         stop_rx: &std::sync::mpsc::Receiver<()>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        initialize_mta()?;
+        initialize_mta()
+            .ok()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("initialize_mta: {e}")))?;
 
-        let device = get_default_device(&Direction::Render)?;
+        let enumerator = DeviceEnumerator::new().map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::Other, format!("DeviceEnumerator::new: {e}"))
+        })?;
+        let device = enumerator.get_default_device(&Direction::Render).map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::Other, format!("get_default_device: {e}"))
+        })?;
         let mut audio_client = device.get_iaudioclient()?;
 
         let (_, mix_format) = audio_client.get_mixformat()?;
