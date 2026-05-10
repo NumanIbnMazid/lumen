@@ -27,7 +27,10 @@ import {
   speakerColor,
   speakerOrder,
 } from '../lib/transcript.js';
-import { TRANSCRIPTION_LANGUAGE_OPTIONS } from '../lib/transcriptionLanguageOptions.js';
+import {
+  TRANSCRIPTION_LANGUAGE_AUTO_HINT,
+  TRANSCRIPTION_LANGUAGE_OPTIONS,
+} from '../lib/transcriptionLanguageOptions.js';
 
 const WAVE_BARS = 40;
 /** Full chrome + expanded transcript panel (fixed — panel uses flex-1). */
@@ -560,6 +563,14 @@ export function Pulse() {
                   </dd>
                 </div>
               </dl>
+              {(settings?.transcriptionLanguage ?? 'auto').toLowerCase() === 'auto' ? (
+                <p
+                  className="mt-1.5 text-[9px] leading-snug"
+                  style={{ color: 'var(--lumen-text-muted)' }}
+                >
+                  {TRANSCRIPTION_LANGUAGE_AUTO_HINT}
+                </p>
+              ) : null}
             </div>
           </div>
         ) : (

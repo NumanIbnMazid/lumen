@@ -2,7 +2,10 @@ import { invoke } from '@tauri-apps/api/core';
 import { useEffect, useState } from 'react';
 import { useRecording } from '../hooks/useRecording.js';
 import { type Settings, useSettings } from '../hooks/useSettings.js';
-import { TRANSCRIPTION_LANGUAGE_OPTIONS } from '../lib/transcriptionLanguageOptions.js';
+import {
+  TRANSCRIPTION_LANGUAGE_AUTO_HINT,
+  TRANSCRIPTION_LANGUAGE_OPTIONS,
+} from '../lib/transcriptionLanguageOptions.js';
 
 interface AudioDeviceRow {
   name: string;
@@ -120,6 +123,14 @@ export function RecordingInputControls({ className = '' }: { className?: string 
             </svg>
           </div>
         </div>
+        {(settings?.transcriptionLanguage ?? 'auto').toLowerCase() === 'auto' ? (
+          <p
+            className="text-[9px] leading-snug px-0.5"
+            style={{ color: 'var(--lumen-text-muted)' }}
+          >
+            {TRANSCRIPTION_LANGUAGE_AUTO_HINT}
+          </p>
+        ) : null}
       </div>
 
       <label

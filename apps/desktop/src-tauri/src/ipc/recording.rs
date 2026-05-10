@@ -1,4 +1,4 @@
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use serde::Serialize;
 use tauri::{Emitter, Manager, State};
@@ -33,11 +33,6 @@ struct RecordingStateEvent {
     is_paused: bool,
 }
 
-fn recordings_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".lumen").join("recordings")
-}
-
 #[tauri::command]
 pub fn list_audio_input_devices() -> Vec<AudioDeviceInfo> {
     crate::audio::mic::list_input_devices()
@@ -64,7 +59,7 @@ pub fn start_recording(
     handle
         .start(
             meeting_id.clone(),
-            recordings_dir(),
+            crate::ipc::settings::resolved_recordings_directory(),
             settings.mic_device,
             settings.capture_system_audio,
         )
