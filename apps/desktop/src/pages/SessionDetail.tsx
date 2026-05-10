@@ -97,17 +97,31 @@ export function SessionDetail() {
   const [renaming, setRenaming] = useState(false);
   const [renameValue, setRenameValue] = useState('');
   const displayTitle = session?.title ?? fallbackMeetingTitle(session?.id ?? id ?? 'unknown');
+  const inTrash = Boolean(session?.deletedAt);
+
+  const handleRestoreSession = useCallback(async () => {
+    if (!id || isLive) return;
+    await invoke('restore_meeting', { id }).catch(() => {});
+    await reload();
+    navigate('/sessions');
+  }, [id, isLive, navigate, reload]);
+
   const handleDeleteSession = useCallback(async () => {
     if (!id || isDeleting || isLive) return;
     setIsDeleting(true);
     try {
-      await invoke('delete_meeting', { id });
-      navigate('/sessions');
+      if (session?.deletedAt) {
+        await invoke('permanently_delete_meeting', { id });
+        navigate('/trash');
+      } else {
+        await invoke('delete_meeting', { id });
+        navigate('/sessions');
+      }
     } finally {
       setIsDeleting(false);
       setShowDeleteConfirm(false);
     }
-  }, [id, isDeleting, isLive, navigate]);
+  }, [id, isDeleting, isLive, navigate, session?.deletedAt]);
 
   useEffect(() => {
     if (!id) return;
@@ -212,7 +226,7 @@ export function SessionDetail() {
         {/* Back */}
         <button
           type="button"
-          onClick={() => navigate('/sessions')}
+          onClick={() => navigate(inTrash ? '/trash' : '/sessions')}
           className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors hover:bg-white/[0.06]"
           style={{ color: 'var(--lumen-text-secondary)' }}
         >
@@ -223,8 +237,28 @@ export function SessionDetail() {
               clipRule="evenodd"
             />
           </svg>
-          Back to Sessions
+          {inTrash ? 'Back to Trash' : 'Back to Sessions'}
         </button>
+
+        {inTrash ? (
+          <div
+            className="glass flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/25 px-4 py-3"
+            style={{ background: 'rgba(245, 158, 11, 0.06)' }}
+          >
+            <p className="text-sm leading-snug" style={{ color: 'var(--lumen-text-secondary)' }}>
+              This session is in Trash. Sessions are removed permanently after 30 days unless you
+              restore them.
+            </p>
+            <button
+              type="button"
+              onClick={() => void handleRestoreSession()}
+              className="shrink-0 rounded-lg bg-white/10 px-4 py-2 text-xs font-medium hover:bg-white/15"
+              style={{ color: 'var(--lumen-text-primary)' }}
+            >
+              Restore to Sessions
+            </button>
+          </div>
+        ) : null}
 
         {/* Header */}
         <div className="space-y-1.5">
@@ -285,7 +319,7 @@ export function SessionDetail() {
                 onClick={() => setShowDeleteConfirm(true)}
                 className="ml-auto inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-rose-500/20 hover:text-rose-300 transition-colors"
                 style={{ color: 'var(--lumen-text-tertiary)' }}
-                title="Delete recording"
+                title={inTrash ? 'Delete permanently' : 'Move to Trash'}
               >
                 <svg
                   viewBox="0 0 16 16"
@@ -295,7 +329,7 @@ export function SessionDetail() {
                 >
                   <path d="M6.5 1.75a.25.25 0 01.25-.25h2.5a.25.25 0 01.25.25V3h-3V1.75zm4.5 0V3h2.25a.75.75 0 010 1.5H2.75a.75.75 0 010-1.5H5V1.75C5 .784 5.784 0 6.75 0h2.5C10.216 0 11 .784 11 1.75zM4.496 6.675a.75.75 0 10-1.492.15l.66 6.6A1.75 1.75 0 005.41 15h5.178a1.75 1.75 0 001.746-1.577l.66-6.6a.75.75 0 00-1.492-.149l-.66 6.6a.25.25 0 01-.249.226H5.41a.25.25 0 01-.249-.226l-.66-6.6z" />
                 </svg>
-                Delete
+                {inTrash ? 'Delete permanently' : 'Move to Trash'}
               </button>
             )}
           </div>
@@ -413,11 +447,15 @@ export function SessionDetail() {
           onKeyDown={(e) => {
             if (e.key === 'Escape' && !isDeleting) setShowDeleteConfirm(false);
           }}
-          aria-label="Delete recording confirmation"
+          aria-label={inTrash ? 'Delete permanently confirmation' : 'Move to Trash confirmation'}
         >
           <div className="lumen-modal-panel max-w-md space-y-3 rounded-2xl">
-            <h3>Delete this recording?</h3>
-            <p>This will permanently remove the recording, transcript, notes, and recap.</p>
+            <h3>{inTrash ? 'Delete permanently?' : 'Move to Trash?'}</h3>
+            <p style={{ color: 'var(--lumen-text-muted)' }}>
+              {inTrash
+                ? 'This permanently removes the recording, transcript, notes, and recap. This cannot be undone.'
+                : 'The recording moves to Trash. You can restore it within 30 days; after that it is removed automatically.'}
+            </p>
             <div className="flex justify-end gap-2">
               <button
                 type="button"
@@ -434,7 +472,7 @@ export function SessionDetail() {
                 disabled={isDeleting}
                 className="lumen-btn-danger rounded-lg px-3 py-1.5 text-xs font-medium"
               >
-                {isDeleting ? 'Deleting...' : 'Delete'}
+                {isDeleting ? 'Working…' : inTrash ? 'Delete forever' : 'Move to Trash'}
               </button>
             </div>
           </div>

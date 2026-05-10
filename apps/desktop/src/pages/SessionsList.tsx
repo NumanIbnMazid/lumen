@@ -312,7 +312,7 @@ export function SessionsList() {
                     onClick={openBulkDelete}
                     className="lumen-btn-danger rounded-lg px-3 py-1.5 text-xs font-medium"
                   >
-                    Delete selected
+                    Move selected to Trash
                   </button>
                 </div>
               </div>
@@ -440,13 +440,13 @@ export function SessionsList() {
         <DeleteConfirmModal
           title={
             bulkDeleteIds
-              ? `Delete ${bulkDeleteIds.length} recordings?`
-              : `Delete ${deleteTarget?.title ?? fallbackMeetingTitle(deleteTarget?.id ?? '')}?`
+              ? `Move ${bulkDeleteIds.length} recordings to Trash?`
+              : `Move “${deleteTarget?.title ?? fallbackMeetingTitle(deleteTarget?.id ?? '')}” to Trash?`
           }
           body={
             bulkDeleteIds
-              ? 'This will permanently remove all selected recordings.'
-              : 'This will permanently remove this recording.'
+              ? 'Selected recordings move to Trash. You can restore them within 30 days.'
+              : 'The recording moves to Trash. You can restore it within 30 days; after that it is removed automatically.'
           }
           deleting={deleting}
           onCancel={closeDeleteModal}
@@ -641,7 +641,7 @@ function SessionCard({
             <button
               type="button"
               onClick={openDeleteConfirm}
-              title="Delete"
+              title="Move to Trash"
               className="rounded-lg p-1 opacity-100 transition-all hover:bg-white/[0.08] md:opacity-0 md:group-hover:opacity-100"
               style={{ color: 'var(--lumen-text-tertiary)' }}
             >
@@ -684,7 +684,7 @@ function DeleteConfirmModal({
         if (e.key === 'Escape') onCancel();
       }}
       onClose={onCancel}
-      aria-label="Delete recording confirmation"
+      aria-label="Move to Trash confirmation"
     >
       <div className="lumen-modal-panel max-w-md space-y-3 rounded-2xl">
         <h3>{title}</h3>
@@ -705,7 +705,7 @@ function DeleteConfirmModal({
             disabled={deleting}
             className="lumen-btn-danger rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-50"
           >
-            {deleting ? 'Deleting…' : 'Delete'}
+            {deleting ? 'Moving…' : 'Move to Trash'}
           </button>
         </div>
       </div>

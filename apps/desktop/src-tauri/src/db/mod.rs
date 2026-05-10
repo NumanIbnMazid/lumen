@@ -209,7 +209,13 @@ const MIGRATIONS: &[&str] = &[
     "UPDATE summary SET template = 'meeting' WHERE lower(template) IN (
         'speechmatics', 'speechmatics-batch', 'speechmatics_batch', 'unknown', 'deepgram', 'whisper'
      );",
+    // v14 → v15: soft-delete (trash) — NULL = active; non-NULL Unix ms = moved to trash at that time.
+    "ALTER TABLE meeting ADD COLUMN deleted_at INTEGER;
+     CREATE INDEX IF NOT EXISTS idx_meeting_deleted_at ON meeting(deleted_at);",
 ];
+
+/// Trash older than this is permanently removed on startup (30 days).
+pub const TRASH_RETENTION_MS: i64 = 30_i64 * 24 * 60 * 60 * 1000;
 
 /// Recap template id stored on `summary.template` — must never be a provider/backend slug.
 pub fn sanitize_recap_template_id(raw: &str) -> String {
@@ -264,6 +270,9 @@ pub struct MeetingRow {
     pub ended_at: Option<i64>,
     pub duration_ms: Option<i64>,
     pub segment_count: i64,
+    /// Unix ms when the session was moved to trash, or `None` when active.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<i64>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -503,7 +512,9 @@ impl DbHandle {
     pub fn recover_orphaned_meetings_after_unclean_shutdown(&self) -> Result<usize, DbError> {
         let conn = self.conn.lock().unwrap();
         let ids: Vec<String> = {
-            let mut stmt = conn.prepare("SELECT id FROM meeting WHERE status = 'recording'")?;
+            let mut stmt = conn.prepare(
+                "SELECT id FROM meeting WHERE status = 'recording' AND deleted_at IS NULL",
+            )?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
@@ -611,9 +622,11 @@ impl DbHandle {
         let mut stmt = conn.prepare(
             "SELECT m.id, m.title, m.status, m.created_at,
                     m.started_at, m.ended_at, m.duration_ms,
-                    COUNT(ts.id) as segment_count
+                    COUNT(ts.id) as segment_count,
+                    m.deleted_at
              FROM meeting m
              LEFT JOIN transcript_segment ts ON ts.meeting_id = m.id
+             WHERE m.deleted_at IS NULL
              GROUP BY m.id
              ORDER BY m.created_at DESC",
         )?;
@@ -627,6 +640,7 @@ impl DbHandle {
                 ended_at: row.get(5)?,
                 duration_ms: row.get(6)?,
                 segment_count: row.get(7)?,
+                deleted_at: row.get(8)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
@@ -651,21 +665,25 @@ impl DbHandle {
             "WITH filtered AS (
                 SELECT m.id, m.title, m.status, m.created_at,
                        m.started_at, m.ended_at, m.duration_ms,
-                       COUNT(ts.id) as segment_count
+                       COUNT(ts.id) as segment_count,
+                       m.deleted_at
                 FROM meeting m
                 LEFT JOIN transcript_segment ts ON ts.meeting_id = m.id
-                WHERE (?1 IS NULL OR m.created_at >= ?1)
+                WHERE m.deleted_at IS NULL
+                  AND (?1 IS NULL OR m.created_at >= ?1)
                   AND (?2 IS NULL OR m.created_at <= ?2)
                 GROUP BY m.id
              ),
              scored AS (
                 SELECT m.id AS meeting_id, 120 AS score
                 FROM meeting m
-                WHERE ?3 IS NOT NULL AND lower(COALESCE(m.title, '')) = ?3
+                WHERE m.deleted_at IS NULL
+                  AND ?3 IS NOT NULL AND lower(COALESCE(m.title, '')) = ?3
                 UNION ALL
                 SELECT m.id AS meeting_id, 95 AS score
                 FROM meeting m
-                WHERE ?4 IS NOT NULL AND lower(COALESCE(m.title, '')) LIKE ?4
+                WHERE m.deleted_at IS NULL
+                  AND ?4 IS NOT NULL AND lower(COALESCE(m.title, '')) LIKE ?4
                 UNION ALL
                 SELECT meeting_search.meeting_id, 80 AS score
                 FROM meeting_search
@@ -681,7 +699,7 @@ impl DbHandle {
                 GROUP BY meeting_id
              )
              SELECT f.id, f.title, f.status, f.created_at,
-                    f.started_at, f.ended_at, f.duration_ms, f.segment_count
+                    f.started_at, f.ended_at, f.duration_ms, f.segment_count, f.deleted_at
              FROM filtered f
              LEFT JOIN ranked r ON r.meeting_id = f.id
              WHERE (?3 IS NULL OR r.best_score IS NOT NULL)
@@ -699,6 +717,7 @@ impl DbHandle {
                     ended_at: row.get(5)?,
                     duration_ms: row.get(6)?,
                     segment_count: row.get(7)?,
+                    deleted_at: row.get(8)?,
                 })
             },
         )?;
@@ -710,7 +729,8 @@ impl DbHandle {
         let mut stmt = conn.prepare(
             "SELECT m.id, m.title, m.status, m.created_at,
                     m.started_at, m.ended_at, m.duration_ms,
-                    COUNT(ts.id) as segment_count
+                    COUNT(ts.id) as segment_count,
+                    m.deleted_at
              FROM meeting m
              LEFT JOIN transcript_segment ts ON ts.meeting_id = m.id
              WHERE m.id = ?1
@@ -726,6 +746,7 @@ impl DbHandle {
                 ended_at: row.get(5)?,
                 duration_ms: row.get(6)?,
                 segment_count: row.get(7)?,
+                deleted_at: row.get(8)?,
             })
         })?;
         rows.next().transpose().map_err(DbError::from)
@@ -756,10 +777,66 @@ impl DbHandle {
         Ok(())
     }
 
+    /// Moves a session to trash (soft delete). Idempotent if already trashed.
     pub fn delete_meeting(&self, meeting_id: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        let now = now_ms();
+        conn.execute(
+            "UPDATE meeting SET deleted_at = ?1 WHERE id = ?2 AND deleted_at IS NULL",
+            params![now, meeting_id],
+        )?;
+        refresh_meeting_search_row(&conn, meeting_id)?;
+        Ok(())
+    }
+
+    pub fn list_trashed_meetings(&self) -> Result<Vec<MeetingRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT m.id, m.title, m.status, m.created_at,
+                    m.started_at, m.ended_at, m.duration_ms,
+                    COUNT(ts.id) as segment_count,
+                    m.deleted_at
+             FROM meeting m
+             LEFT JOIN transcript_segment ts ON ts.meeting_id = m.id
+             WHERE m.deleted_at IS NOT NULL
+             GROUP BY m.id
+             ORDER BY m.deleted_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(MeetingRow {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                status: row.get(2)?,
+                created_at: row.get(3)?,
+                started_at: row.get(4)?,
+                ended_at: row.get(5)?,
+                duration_ms: row.get(6)?,
+                segment_count: row.get(7)?,
+                deleted_at: row.get(8)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+    }
+
+    pub fn restore_meeting(&self, meeting_id: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE meeting SET deleted_at = NULL WHERE id = ?1",
+            params![meeting_id],
+        )?;
+        refresh_meeting_search_row(&conn, meeting_id)?;
+        Ok(())
+    }
+
+    /// Permanently removes a session and all related rows (cannot be undone).
+    pub fn permanently_delete_meeting(&self, meeting_id: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        Self::hard_delete_meeting_in_conn(&conn, meeting_id)
+    }
+
+    fn hard_delete_meeting_in_conn(conn: &Connection, meeting_id: &str) -> Result<(), DbError> {
         // transcript_segment, speaker, summary have no CASCADE in original schema
         // so we delete them manually before removing the meeting row.
-        let conn = self.conn.lock().unwrap();
         conn.execute(
             "DELETE FROM meeting_search WHERE meeting_id = ?1",
             params![meeting_id],
@@ -782,10 +859,46 @@ impl DbHandle {
             params![meeting_id],
         )?;
         conn.execute("DELETE FROM speaker WHERE meeting_id = ?1", params![meeting_id])?;
+        conn.execute(
+            "DELETE FROM speaker_embedding WHERE speaker_id IN (SELECT id FROM speaker WHERE meeting_id = ?1)",
+            params![meeting_id],
+        )?;
         conn.execute("DELETE FROM private_note WHERE meeting_id = ?1", params![meeting_id])?;
         conn.execute("DELETE FROM recording WHERE meeting_id = ?1", params![meeting_id])?;
         conn.execute("DELETE FROM meeting WHERE id = ?1", params![meeting_id])?;
         Ok(())
+    }
+
+    pub fn empty_trash(&self) -> Result<usize, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let ids: Vec<String> = {
+            let mut stmt = conn.prepare("SELECT id FROM meeting WHERE deleted_at IS NOT NULL")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let n = ids.len();
+        for id in ids {
+            Self::hard_delete_meeting_in_conn(&conn, &id)?;
+        }
+        Ok(n)
+    }
+
+    /// Removes trashed sessions older than [`TRASH_RETENTION_MS`].
+    pub fn purge_expired_trash(&self) -> Result<usize, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let cutoff = now_ms().saturating_sub(TRASH_RETENTION_MS);
+        let ids: Vec<String> = {
+            let mut stmt = conn.prepare(
+                "SELECT id FROM meeting WHERE deleted_at IS NOT NULL AND deleted_at < ?1",
+            )?;
+            let rows = stmt.query_map(params![cutoff], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let n = ids.len();
+        for id in ids {
+            Self::hard_delete_meeting_in_conn(&conn, &id)?;
+        }
+        Ok(n)
     }
 
     // -------------------------------------------------------------------------
@@ -1305,7 +1418,7 @@ impl DbHandle {
                 MAX(m.created_at) AS last_seen_at
              FROM voice_profile vp
              LEFT JOIN speaker sp ON sp.voice_profile_id = vp.id
-             LEFT JOIN meeting m ON m.id = sp.meeting_id
+             LEFT JOIN meeting m ON m.id = sp.meeting_id AND m.deleted_at IS NULL
              LEFT JOIN transcript_segment ts ON ts.speaker_id = sp.id
              GROUP BY vp.id, vp.name
              ORDER BY sessions_attended DESC, total_speaking_ms DESC, vp.created_at ASC",
@@ -1340,7 +1453,7 @@ impl DbHandle {
              FROM speaker sp
              JOIN meeting m ON m.id = sp.meeting_id
              LEFT JOIN transcript_segment ts ON ts.speaker_id = sp.id
-             WHERE sp.voice_profile_id = ?1
+             WHERE sp.voice_profile_id = ?1 AND m.deleted_at IS NULL
              GROUP BY m.id, m.title, m.created_at, m.duration_ms
              ORDER BY m.created_at DESC",
         )?;
@@ -1405,7 +1518,7 @@ impl DbHandle {
              FROM speaker sp
              JOIN meeting m ON m.id = sp.meeting_id
              LEFT JOIN transcript_segment ts ON ts.speaker_id = sp.id
-             WHERE sp.voice_profile_id = ?1
+             WHERE sp.voice_profile_id = ?1 AND m.deleted_at IS NULL
              GROUP BY sp.id, sp.meeting_id, m.title, sp.label, sp.name
              ORDER BY m.created_at DESC",
         )?;
@@ -1897,6 +2010,15 @@ fn refresh_meeting_search_row(conn: &Connection, meeting_id: &str) -> Result<(),
         return Ok(());
     }
 
+    let deleted_at: Option<i64> = conn.query_row(
+        "SELECT deleted_at FROM meeting WHERE id = ?1",
+        params![meeting_id],
+        |r| r.get(0),
+    )?;
+    if deleted_at.is_some() {
+        return Ok(());
+    }
+
     conn.execute(
         "INSERT INTO meeting_search(meeting_id, content)
          SELECT
@@ -1974,7 +2096,8 @@ fn rebuild_meeting_search_index(conn: &Connection) -> Result<(), DbError> {
                     WHERE sp.meeting_id = m.id
                 ), '')
             ))
-         FROM meeting m",
+         FROM meeting m
+         WHERE m.deleted_at IS NULL",
         [],
     )?;
     Ok(())

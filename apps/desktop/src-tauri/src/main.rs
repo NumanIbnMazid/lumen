@@ -26,7 +26,10 @@ use db::DbHandle;
 use ipc::diagnostics::{get_diagnostic_info, open_external_url};
 use ipc::{
     margins::{add_note, delete_note, list_notes, update_note},
-    meetings::{delete_meeting, get_meeting, list_meetings, rename_meeting, search_meetings},
+    meetings::{
+        delete_meeting, empty_trash, get_meeting, list_meetings, list_trashed_meetings,
+        permanently_delete_meeting, rename_meeting, restore_meeting, search_meetings,
+    },
     pipeline::{
         assign_sentence_speaker, assign_speaker_name, confirm_speaker_match, generate_summary,
         run_meeting_followup, sync_summary_document, update_summary_section,
@@ -302,6 +305,12 @@ fn main() {
                 Err(e) => log::warn!("recover orphaned meetings: {e}"),
             }
 
+            match db.purge_expired_trash() {
+                Ok(0) => {}
+                Ok(n) => log::info!("permanently removed {n} trashed session(s) past the 30-day retention"),
+                Err(e) => log::warn!("purge expired trash: {e}"),
+            }
+
             app.manage(Arc::new(db));
             log::info!(
                 "lumen {} starting ({} / {})",
@@ -356,6 +365,10 @@ fn main() {
             get_meeting,
             rename_meeting,
             delete_meeting,
+            list_trashed_meetings,
+            restore_meeting,
+            permanently_delete_meeting,
+            empty_trash,
             // margins (private notes)
             add_note,
             list_notes,
