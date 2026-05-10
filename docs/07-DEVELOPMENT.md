@@ -53,6 +53,10 @@ pnpm bench                    # micro-benchmarks
 
 Rotating log files, Help → diagnostics, and how UI errors reach disk are documented in [`docs/12-LOGGING-AND-ERRORS.md`](./12-LOGGING-AND-ERRORS.md).
 
+### Session Trash (soft delete)
+
+[`docs/13-SESSION-TRASH.md`](./13-SESSION-TRASH.md) describes `deleted_at`, retention, and IPC.
+
 ---
 
 ## 2. Repository structure recap

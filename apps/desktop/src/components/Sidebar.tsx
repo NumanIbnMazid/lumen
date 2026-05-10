@@ -40,6 +40,19 @@ const NAV_ITEMS: NavItem[] = [
     ),
   },
   {
+    to: '/trash',
+    label: 'Trash',
+    icon: (
+      <svg viewBox="0 0 20 20" fill="currentColor" className="h-4.5 w-4.5" aria-hidden="true">
+        <path
+          fillRule="evenodd"
+          d="M8.75 1A2.75 2.75 0 006 3.75v.443c-.795.077-1.584.176-2.365.298a.75.75 0 10.149 1.493l.956-.119A24.83 24.83 0 0112 5c2.358 0 4.668.227 6.933.675a.75.75 0 10.149-1.493 4.038-.598C17.723 4.472 16.365 4 15 4h-1V3.75A2.75 2.75 0 0011.25 1h-2.5zM8 7a.75.75 0 01.75.75v6a.75.75 0 01-1.5 0v-6A.75.75 0 018 7zm4 0a.75.75 0 01.75.75v6a.75.75 0 01-1.5 0v-6A.75.75 0 0112 7z"
+          clipRule="evenodd"
+        />
+      </svg>
+    ),
+  },
+  {
     to: '/settings',
     label: 'Settings',
     icon: (

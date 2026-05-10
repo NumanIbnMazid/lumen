@@ -6,6 +6,7 @@ import { Home } from './pages/Home.js';
 import { SessionDetail } from './pages/SessionDetail.js';
 import { SessionsList } from './pages/SessionsList.js';
 import { SettingsPage } from './pages/Settings.js';
+import { TrashList } from './pages/TrashList.js';
 import { VoicesLibraryPage } from './pages/VoicesLibrary.js';
 import { Main } from './windows/Main.js';
 import { Pulse } from './windows/Pulse.js';
@@ -26,6 +27,7 @@ function GatedAppBody() {
         <Route path="/" element={<Main />}>
           <Route index element={<Home />} />
           <Route path="sessions" element={<SessionsList />} />
+          <Route path="trash" element={<TrashList />} />
           <Route path="sessions/:id" element={<SessionDetail />} />
           <Route path="sessions/:id/playback" element={<SessionDetail />} />
           <Route path="sessions/:id/video-playback" element={<SessionDetail />} />
