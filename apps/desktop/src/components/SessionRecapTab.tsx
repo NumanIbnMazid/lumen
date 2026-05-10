@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+
 import { listen } from '@tauri-apps/api/event';
 import {
   Component,
@@ -14,6 +15,8 @@ import {
 } from 'react';
 import { useLocation } from 'react-router-dom';
 import { useSettings } from '../hooks/useSettings.js';
+import { presentAppError } from '../lib/globalErrorHandlers.js';
+import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import {
   clearPipelineState,
   readPipelineState,
@@ -262,8 +265,9 @@ function SessionRecapTabInner({
           generationBaselineCreatedAtRef.current = null;
           void onReloadSession();
         }
-      } catch {
+      } catch (e) {
         if (!silent) {
+          presentAppError(e);
           setSummary(null);
         }
       } finally {
@@ -387,7 +391,7 @@ function SessionRecapTabInner({
           clearPipelineState(meetingId);
           setPhase('error');
           generationBaselineCreatedAtRef.current = null;
-          setError(String(payload.message ?? 'Recap generation failed'));
+          presentAppError(payload.message ?? 'Recap generation failed');
         },
       ],
     ];
@@ -455,24 +459,21 @@ function SessionRecapTabInner({
     const t = Date.now();
     writePipelineState(meetingId, 'summarizing', t);
     setPhase('summarizing');
-    try {
-      await invoke('generate_summary', {
-        meeting_id: meetingId,
-        meetingId,
-        template: sessionTemplate,
-        output_language: sessionLanguage,
-        outputLanguage: sessionLanguage,
-        detail_level: sessionDetailLevel,
-        detailLevel: sessionDetailLevel,
-      });
-    } catch (e) {
+    const gen = await invokeWithFeedback<void>('generate_summary', {
+      meeting_id: meetingId,
+      meetingId,
+      template: sessionTemplate,
+      output_language: sessionLanguage,
+      outputLanguage: sessionLanguage,
+      detail_level: sessionDetailLevel,
+      detailLevel: sessionDetailLevel,
+    });
+    if (!gen.ok) {
       clearPipelineState(meetingId);
       setPhase('error');
       generationBaselineCreatedAtRef.current = null;
-      setError(String(e));
-    } finally {
-      setRegenBusy(false);
     }
+    setRegenBusy(false);
   };
 
   const setSummaryLanguage = async (code: string) => {

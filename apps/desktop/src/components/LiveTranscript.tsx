@@ -1,4 +1,3 @@
-import { invoke } from '@tauri-apps/api/core';
 import {
   type WheelEvent,
   useCallback,
@@ -11,6 +10,7 @@ import {
 import type { HtmlMediaClockMs } from '../hooks/useHtmlMediaClock.js';
 import { useSpeakers } from '../hooks/useSpeakers.js';
 import { useTranscript } from '../hooks/useTranscript.js';
+import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import {
   SMOOTH_JUMP_SUPPRESS_MS,
   distanceFromBottom,
@@ -502,17 +502,19 @@ export function LiveTranscript({
                         style={{ color: 'var(--lumen-text-secondary)' }}
                         onClick={() => {
                           if (!meetingId) return;
-                          void invoke('assign_sentence_speaker', {
-                            meeting_id: meetingId,
-                            meetingId,
-                            start_ms: s.startMs,
-                            startMs: s.startMs,
-                            end_ms: s.endMs,
-                            endMs: s.endMs,
-                            speaker_id: targetSpeakerId || null,
-                            speakerId: targetSpeakerId || null,
-                          }).catch(() => {});
-                          setEditingSentenceId(null);
+                          void (async () => {
+                            const r = await invokeWithFeedback<void>('assign_sentence_speaker', {
+                              meeting_id: meetingId,
+                              meetingId,
+                              start_ms: s.startMs,
+                              startMs: s.startMs,
+                              end_ms: s.endMs,
+                              endMs: s.endMs,
+                              speaker_id: targetSpeakerId || null,
+                              speakerId: targetSpeakerId || null,
+                            });
+                            if (r.ok) setEditingSentenceId(null);
+                          })();
                         }}
                       >
                         Apply

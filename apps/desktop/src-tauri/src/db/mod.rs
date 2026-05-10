@@ -829,9 +829,42 @@ impl DbHandle {
     }
 
     /// Permanently removes a session and all related rows (cannot be undone).
+    ///
+    /// Foreign keys are temporarily disabled for this operation only: manual delete order has been
+    /// fragile across migrations (`private_note` ↔ `transcript_segment`, embeddings, etc.). The
+    /// purge runs in one transaction, then FK enforcement is restored for the rest of the app.
     pub fn permanently_delete_meeting(&self, meeting_id: &str) -> Result<(), DbError> {
-        let conn = self.conn.lock().unwrap();
-        Self::hard_delete_meeting_in_conn(&conn, meeting_id)
+        let mut conn = self.conn.lock().unwrap();
+        conn.execute("PRAGMA foreign_keys = OFF", [])?;
+        let delete_result = (|| -> Result<(), DbError> {
+            let tx = conn.transaction()?;
+            Self::hard_delete_meeting_in_conn(&tx, meeting_id)?;
+            tx.commit()?;
+            Ok(())
+        })();
+        // Restore enforcement even if the delete failed (transaction rolled back).
+        let _ = conn.execute("PRAGMA foreign_keys = ON", []);
+        delete_result
+    }
+
+    /// Like [`Self::permanently_delete_meeting`], but removes many meetings under one FK toggle.
+    /// Used by empty-trash after audio cleanup. Caller must remove files first (see IPC).
+    pub fn permanently_delete_meetings_by_id(&self, meeting_ids: &[String]) -> Result<(), DbError> {
+        if meeting_ids.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap();
+        conn.execute("PRAGMA foreign_keys = OFF", [])?;
+        let batch_result = (|| -> Result<(), DbError> {
+            for id in meeting_ids {
+                let tx = conn.transaction()?;
+                Self::hard_delete_meeting_in_conn(&tx, id)?;
+                tx.commit()?;
+            }
+            Ok(())
+        })();
+        let _ = conn.execute("PRAGMA foreign_keys = ON", []);
+        batch_result
     }
 
     fn hard_delete_meeting_in_conn(conn: &Connection, meeting_id: &str) -> Result<(), DbError> {
@@ -854,7 +887,31 @@ impl DbHandle {
             params![meeting_id],
         )?;
         conn.execute("DELETE FROM summary WHERE meeting_id = ?1", params![meeting_id])?;
+
+        // Heal notes that point at missing segments (e.g. partial deletes / legacy paths) so FK
+        // checks do not block the purge below.
+        conn.execute(
+            "UPDATE private_note SET transcript_segment_id = NULL
+             WHERE transcript_segment_id IS NOT NULL
+               AND NOT EXISTS (
+                 SELECT 1 FROM transcript_segment ts WHERE ts.id = private_note.transcript_segment_id
+               )",
+            [],
+        )?;
+        // `private_note.transcript_segment_id` references `transcript_segment`. Notes from other
+        // meetings could reference segments in this meeting; clear backlinks before removing segments.
+        conn.execute(
+            "UPDATE private_note SET transcript_segment_id = NULL WHERE transcript_segment_id IN (SELECT id FROM transcript_segment WHERE meeting_id = ?1)",
+            params![meeting_id],
+        )?;
         conn.execute("DELETE FROM private_note WHERE meeting_id = ?1", params![meeting_id])?;
+
+        // Drop speaker links before removing speakers (defensive if segment↔speaker ordering changes).
+        conn.execute(
+            "UPDATE transcript_segment SET speaker_id = NULL, speaker_updated_at = NULL, speaker_update_reason = NULL WHERE meeting_id = ?1",
+            params![meeting_id],
+        )?;
+
         conn.execute(
             "DELETE FROM speaker_embedding WHERE speaker_id IN (SELECT id FROM speaker WHERE meeting_id = ?1)",
             params![meeting_id],

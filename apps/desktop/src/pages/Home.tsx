@@ -1,9 +1,9 @@
-import { invoke } from '@tauri-apps/api/core';
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useRecording } from '../hooks/useRecording.js';
 import { formatDuration, formatSessionDate, useSessions } from '../hooks/useSessions.js';
 import { APP_NAME } from '../lib/brand.js';
+import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
 
 export function Home() {
@@ -196,11 +196,18 @@ function VoicesLibraryOverviewCard() {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
+    let cancelled = false;
     setLoading(true);
-    invoke<VoiceLibraryProfile[]>('list_voice_library_profiles')
-      .then(setProfiles)
-      .catch(() => setProfiles([]))
-      .finally(() => setLoading(false));
+    void (async () => {
+      const r = await invokeWithFeedback<VoiceLibraryProfile[]>('list_voice_library_profiles');
+      if (cancelled) return;
+      if (r.ok) setProfiles(r.data);
+      else setProfiles([]);
+      setLoading(false);
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const stats = useMemo(
