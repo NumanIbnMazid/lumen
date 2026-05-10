@@ -44,11 +44,10 @@ const NAV_ITEMS: NavItem[] = [
     label: 'Trash',
     icon: (
       <svg viewBox="0 0 20 20" fill="currentColor" className="h-4.5 w-4.5" aria-hidden="true">
-        <path
-          fillRule="evenodd"
-          d="M8.75 1A2.75 2.75 0 006 3.75v.443c-.795.077-1.584.176-2.365.298a.75.75 0 10.149 1.493l.956-.119A24.83 24.83 0 0112 5c2.358 0 4.668.227 6.933.675a.75.75 0 10.149-1.493 4.038-.598C17.723 4.472 16.365 4 15 4h-1V3.75A2.75 2.75 0 0011.25 1h-2.5zM8 7a.75.75 0 01.75.75v6a.75.75 0 01-1.5 0v-6A.75.75 0 018 7zm4 0a.75.75 0 01.75.75v6a.75.75 0 01-1.5 0v-6A.75.75 0 0112 7z"
-          clipRule="evenodd"
-        />
+        {/* Classic bin silhouette (read clearly at 18px); centered from 16×16 artwork */}
+        <g transform="translate(2 2)">
+          <path d="M2.5 1a1 1 0 0 0-1 1v1a1 1 0 0 0 1 1H3v9a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2V4h.5a1 1 0 0 0 1-1V2a1 1 0 0 0-1-1H10a1 1 0 0 0-1-1H7a1 1 0 0 0-1 1H2.5zm3 4a.5.5 0 0 1 .5.5v7a.5.5 0 0 1-1 0v-7a.5.5 0 0 1 .5-.5zM8 5a.5.5 0 0 1 .5.5v7a.5.5 0 0 1-1 0v-7A.5.5 0 0 1 8 5zm3 .5v7a.5.5 0 0 1-1 0v-7a.5.5 0 0 1 1 0z" />
+        </g>
       </svg>
     ),
   },
