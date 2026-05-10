@@ -1,0 +1,27 @@
+---
+description: Use Lumen theme tokens so UI works in light (daybreak) and dark (midnight/eclipse) modes.
+alwaysApply: true
+---
+
+# Lumen theming (required)
+
+The active theme is `data-theme` on `<html>` (`midnight`, `eclipse`, `daybreak`). Tokens live in `apps/desktop/src/themes.css`.
+
+## Rules for any UI work
+
+1. **Do not hardcode colors** that assume a dark canvas (for example `#121218`, `#fafafa` pairs, `rgba(255,255,255,0.08)` borders, or light pink error text) unless you also provide a matching light-theme path via tokens.
+
+2. **Prefer `--lumen-*` variables** for surfaces, text, borders, accents, and status:
+   - Text: `--lumen-text-primary`, `--lumen-text-secondary`, `--lumen-text-muted`
+   - Glass surfaces: `--lumen-glass-fill`, `--lumen-glass-fill-strong`, `--lumen-glass-border`, `--lumen-glass-border-strong`, `--lumen-glass-shadow-strong`
+   - Inputs / nested panels: `--lumen-input-fill`, `--lumen-input-border`
+   - Errors: `--lumen-error`
+   - Modal backdrop: `--lumen-modal-scrim`
+   - Interactive wash: `--lumen-hover-surface`
+   - Primary CTA tint: `--lumen-accent-from` (with white text only when contrast is sufficient)
+
+3. **Overlays and dialogs** (including programmatic DOM such as `globalErrorHandlers.ts`) must use the same tokens so they remain readable in **daybreak** (light). Use scrim + glass fill, not fixed dark panel backgrounds.
+
+4. **Verify in both themes**: after changing styles, spot-check **Settings → theme → daybreak** and a dark theme.
+
+5. **Fallbacks**: if you must use `var(--lumen-…, fallback)`, ensure the fallback works on both light and dark—or rely on tokens defined for every theme block in `themes.css`.

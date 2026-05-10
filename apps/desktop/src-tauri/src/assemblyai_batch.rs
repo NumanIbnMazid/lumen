@@ -39,10 +39,14 @@ fn upload_audio(api_key: &str, audio_bytes: &[u8]) -> Result<String, String> {
     let status = resp.status();
     let body = resp.bytes().map_err(|e| e.to_string())?;
     if !status.is_success() {
-        let snip = String::from_utf8_lossy(&body).chars().take(400).collect::<String>();
+        let snip = String::from_utf8_lossy(&body)
+            .chars()
+            .take(400)
+            .collect::<String>();
         return Err(format!("AssemblyAI upload HTTP {status}: {snip}"));
     }
-    let v: Value = serde_json::from_slice(&body).map_err(|e| format!("AssemblyAI upload parse: {e}"))?;
+    let v: Value =
+        serde_json::from_slice(&body).map_err(|e| format!("AssemblyAI upload parse: {e}"))?;
     v.get("upload_url")
         .and_then(|x| x.as_str())
         .map(std::string::ToString::to_string)
@@ -60,10 +64,14 @@ fn transcript_status(api_key: &str, id: &str) -> Result<String, String> {
     let status = resp.status();
     let body = resp.bytes().map_err(|e| e.to_string())?;
     if !status.is_success() {
-        let snip = String::from_utf8_lossy(&body).chars().take(400).collect::<String>();
+        let snip = String::from_utf8_lossy(&body)
+            .chars()
+            .take(400)
+            .collect::<String>();
         return Err(format!("AssemblyAI poll HTTP {status}: {snip}"));
     }
-    let v: Value = serde_json::from_slice(&body).map_err(|e| format!("AssemblyAI poll parse: {e}"))?;
+    let v: Value =
+        serde_json::from_slice(&body).map_err(|e| format!("AssemblyAI poll parse: {e}"))?;
     v.get("status")
         .and_then(|x| x.as_str())
         .map(std::string::ToString::to_string)
@@ -81,7 +89,10 @@ fn fetch_transcript_result(api_key: &str, id: &str) -> Result<Value, String> {
     let status = resp.status();
     let body = resp.bytes().map_err(|e| e.to_string())?;
     if !status.is_success() {
-        let snip = String::from_utf8_lossy(&body).chars().take(400).collect::<String>();
+        let snip = String::from_utf8_lossy(&body)
+            .chars()
+            .take(400)
+            .collect::<String>();
         return Err(format!("AssemblyAI fetch HTTP {status}: {snip}"));
     }
     serde_json::from_slice(&body).map_err(|e| format!("AssemblyAI transcript parse: {e}"))
@@ -117,7 +128,7 @@ fn wait_completed<F: Fn() -> bool>(
     }
 }
 
-/// Full path: WAV bytes → transcript job → segments `(start_ms, end_ms, text, speaker_tag)`.
+/// Full path: WAV bytes → transcript job → segments `(start_ms, end_ms, text, speaker_tag, asr_language)`.
 /// `speech_models` must be non-empty; matches AssemblyAI’s `speech_models` array (routing order).
 pub fn transcribe_wav<F: Fn() -> bool>(
     api_key: &str,
@@ -125,7 +136,7 @@ pub fn transcribe_wav<F: Fn() -> bool>(
     language_hint: Option<&str>,
     speech_models: &[String],
     should_abort: F,
-) -> Result<Vec<(i64, i64, String, Option<String>)>, String> {
+) -> Result<Vec<(i64, i64, String, Option<String>, Option<String>)>, String> {
     let api_key = api_key.trim();
     if api_key.is_empty() {
         return Err("AssemblyAI API key is empty.".into());
@@ -167,10 +178,14 @@ pub fn transcribe_wav<F: Fn() -> bool>(
     let status = resp.status();
     let raw = resp.bytes().map_err(|e| e.to_string())?;
     if !status.is_success() {
-        let snip = String::from_utf8_lossy(&raw).chars().take(450).collect::<String>();
+        let snip = String::from_utf8_lossy(&raw)
+            .chars()
+            .take(450)
+            .collect::<String>();
         return Err(format!("AssemblyAI submit HTTP {status}: {snip}"));
     }
-    let v: Value = serde_json::from_slice(&raw).map_err(|e| format!("AssemblyAI submit parse: {e}"))?;
+    let v: Value =
+        serde_json::from_slice(&raw).map_err(|e| format!("AssemblyAI submit parse: {e}"))?;
     let id = v
         .get("id")
         .and_then(|x| x.as_str())
@@ -179,7 +194,7 @@ pub fn transcribe_wav<F: Fn() -> bool>(
     wait_completed(api_key, id, &should_abort)?;
     let root = fetch_transcript_result(api_key, id)?;
 
-    let mut segments: Vec<(i64, i64, String, Option<String>)> = Vec::new();
+    let mut segments: Vec<(i64, i64, String, Option<String>, Option<String>)> = Vec::new();
     if let Some(arr) = root.get("utterances").and_then(|x| x.as_array()) {
         for u in arr {
             let text = u
@@ -212,7 +227,7 @@ pub fn transcribe_wav<F: Fn() -> bool>(
                 x.as_i64().map(|n| format!("Speaker {n}"))
             });
 
-            segments.push((start_ms, end_ms.max(start_ms), text, sp));
+            segments.push((start_ms, end_ms.max(start_ms), text, sp, None));
         }
     }
 
@@ -220,7 +235,7 @@ pub fn transcribe_wav<F: Fn() -> bool>(
         if let Some(t) = root.get("text").and_then(|x| x.as_str()) {
             let t = t.trim().to_string();
             if !t.is_empty() {
-                segments.push((0, 0, t, None));
+                segments.push((0, 0, t, None, None));
             }
         }
     }

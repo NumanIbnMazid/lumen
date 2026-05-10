@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-
 SIDEPIP = (
-    "Install apps/sidecar dependencies first "
-    "(from repo root: cd apps/sidecar && pip install -e .)."
+    "Install apps/sidecar dependencies first (from repo root: cd apps/sidecar && pip install -e .)."
 )
 
 
@@ -16,9 +14,7 @@ def import_anthropic():
 
         return anthropic
     except ModuleNotFoundError as e:
-        raise ImportError(
-            f"{SIDEPIP} Missing anthropic (pip install anthropic)."
-        ) from e
+        raise ImportError(f"{SIDEPIP} Missing anthropic (pip install anthropic).") from e
 
 
 def openai_client_cls():

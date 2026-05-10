@@ -3,8 +3,7 @@
 
 use crate::db::DbHandle;
 
-pub const POST_PROCESSING_ABORTED_MSG: &str =
-    "Session was deleted; background processing stopped.";
+pub const POST_PROCESSING_ABORTED_MSG: &str = "Session was deleted; background processing stopped.";
 
 pub fn should_abort_post_processing(db: &DbHandle, meeting_id: &str) -> bool {
     db.meeting_exists(meeting_id)

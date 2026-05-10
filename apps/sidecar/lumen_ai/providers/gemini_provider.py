@@ -73,4 +73,3 @@ def generate_summary(
         raw = raw.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
     logger.debug("[gemini] raw prefix: %s", raw[:220])
     return json.loads(raw)
-

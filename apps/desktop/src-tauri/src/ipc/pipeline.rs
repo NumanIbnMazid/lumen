@@ -85,7 +85,7 @@ pub fn assign_sentence_speaker(
             "manual_sentence_reset"
         },
     )
-        .map_err(|e| e.to_string())?;
+    .map_err(|e| e.to_string())?;
     if let Some(speaker_id) = speaker_id {
         db.set_speaker_match_source(&speaker_id, "manual")
             .map_err(|e| e.to_string())?;
@@ -105,7 +105,9 @@ pub fn generate_summary(
     sidecar: tauri::State<'_, crate::SidecarState>,
 ) -> Result<(), String> {
     {
-        let mut in_flight = SUMMARY_IN_FLIGHT.lock().map_err(|_| "lock poisoned".to_string())?;
+        let mut in_flight = SUMMARY_IN_FLIGHT
+            .lock()
+            .map_err(|_| "lock poisoned".to_string())?;
         if in_flight.contains(&meeting_id) {
             return Err("Summary generation is already in progress for this session.".to_string());
         }
@@ -113,11 +115,9 @@ pub fn generate_summary(
     }
     let settings = get_settings();
     let sidecar_base = if recap_requires_sidecar(&settings) {
-        Some(
-            sidecar
-                .base_url()
-                .map_err(|e| format!("Recap engine not ready ({e}). Restart Lumen if this persists."))?,
-        )
+        Some(sidecar.base_url().map_err(|e| {
+            format!("Recap engine not ready ({e}). Restart Lumen if this persists.")
+        })?)
     } else {
         None
     };
@@ -234,7 +234,9 @@ pub fn run_meeting_followup(
     sidecar: tauri::State<'_, crate::SidecarState>,
 ) -> Result<(), String> {
     {
-        let mut in_flight = SUMMARY_IN_FLIGHT.lock().map_err(|_| "lock poisoned".to_string())?;
+        let mut in_flight = SUMMARY_IN_FLIGHT
+            .lock()
+            .map_err(|_| "lock poisoned".to_string())?;
         if in_flight.contains(&meeting_id) {
             return Ok(());
         }
@@ -242,11 +244,9 @@ pub fn run_meeting_followup(
     }
     let settings = get_settings();
     let sidecar_base = if recap_requires_sidecar(&settings) {
-        Some(
-            sidecar
-                .base_url()
-                .map_err(|e| format!("Recap engine not ready ({e}). Restart Lumen if this persists."))?,
-        )
+        Some(sidecar.base_url().map_err(|e| {
+            format!("Recap engine not ready ({e}). Restart Lumen if this persists.")
+        })?)
     } else {
         None
     };
@@ -333,10 +333,7 @@ pub fn sync_summary_document(
     action_items: Vec<String>,
     db: tauri::State<'_, Arc<DbHandle>>,
 ) -> Result<SummaryRow, String> {
-    let pairs: Vec<(String, String)> = sections
-        .into_iter()
-        .map(|s| (s.title, s.content))
-        .collect();
+    let pairs: Vec<(String, String)> = sections.into_iter().map(|s| (s.title, s.content)).collect();
     db.sync_summary_document(&meeting_id, &summary_id, &title, &pairs, &action_items)
         .map_err(|e| e.to_string())?;
     db.get_summary(&meeting_id)

@@ -1,4 +1,3 @@
-import { invoke } from '@tauri-apps/api/core';
 import { useCallback, useEffect, useState } from 'react';
 import DatePicker from 'react-datepicker';
 import { createPortal } from 'react-dom';
@@ -10,6 +9,7 @@ import {
   formatSessionDate,
   useSessions,
 } from '../hooks/useSessions.js';
+import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import 'react-datepicker/dist/react-datepicker.css';
 import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
 
@@ -113,13 +113,22 @@ export function SessionsList() {
     setDeleting(true);
 
     if (bulkDeleteIds?.length) {
-      await Promise.all(
-        bulkDeleteIds.map((id) => invoke('delete_meeting', { id }).catch(() => {}))
-      );
-      setSelectedIds((prev) => prev.filter((id) => !bulkDeleteIds.includes(id)));
+      let bulkOk = true;
+      for (const delId of bulkDeleteIds) {
+        const r = await invokeWithFeedback<void>('delete_meeting', { id: delId });
+        if (!r.ok) {
+          bulkOk = false;
+          break;
+        }
+      }
+      if (bulkOk) {
+        setSelectedIds((prev) => prev.filter((delId) => !bulkDeleteIds.includes(delId)));
+      }
     } else if (deleteTarget) {
-      await invoke('delete_meeting', { id: deleteTarget.id }).catch(() => {});
-      setSelectedIds((prev) => prev.filter((id) => id !== deleteTarget.id));
+      const r = await invokeWithFeedback<void>('delete_meeting', { id: deleteTarget.id });
+      if (r.ok) {
+        setSelectedIds((prev) => prev.filter((sid) => sid !== deleteTarget.id));
+      }
     }
 
     setDeleting(false);
@@ -518,9 +527,12 @@ function SessionCard({
       setRenaming(false);
       return;
     }
-    await invoke('rename_meeting', { id: session.id, title: renameValue.trim() }).catch(() => {});
+    const r = await invokeWithFeedback<void>('rename_meeting', {
+      id: session.id,
+      title: renameValue.trim(),
+    });
     setRenaming(false);
-    onRename();
+    if (r.ok) onRename();
   }, [renameValue, session.id, onRename]);
 
   const openDeleteConfirm = useCallback(

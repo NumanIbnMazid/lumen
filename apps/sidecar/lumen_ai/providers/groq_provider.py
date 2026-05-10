@@ -33,7 +33,7 @@ def generate_summary(
     extra_instructions: str = "",
     template_extra_guidance: str | None = None,
 ) -> dict[str, object]:
-    OpenAI = openai_client_cls()
+    openai_cls = openai_client_cls()
 
     guide = combined_template_guidance(template, template_extra_guidance)
     sys_parts = [
@@ -59,7 +59,7 @@ def generate_summary(
         "Produce valid JSON matching the schema now."
     )
 
-    client = OpenAI(api_key=api_key, base_url=_BASE_URL)
+    client = openai_cls(api_key=api_key, base_url=_BASE_URL)
     resp = client.chat.completions.create(
         model=_MODEL,
         messages=[

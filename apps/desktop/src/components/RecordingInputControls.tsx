@@ -1,8 +1,11 @@
-import { invoke } from '@tauri-apps/api/core';
 import { useEffect, useState } from 'react';
 import { useRecording } from '../hooks/useRecording.js';
 import { type Settings, useSettings } from '../hooks/useSettings.js';
-import { TRANSCRIPTION_LANGUAGE_OPTIONS } from '../lib/transcriptionLanguageOptions.js';
+import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
+import {
+  TRANSCRIPTION_LANGUAGE_AUTO_HINT,
+  TRANSCRIPTION_LANGUAGE_OPTIONS,
+} from '../lib/transcriptionLanguageOptions.js';
 
 interface AudioDeviceRow {
   name: string;
@@ -22,9 +25,9 @@ export function RecordingInputControls({ className = '' }: { className?: string 
   const lockInputs = liveSession;
 
   useEffect(() => {
-    invoke<AudioDeviceRow[]>('list_audio_input_devices')
-      .then(setDevices)
-      .catch(() => {});
+    void invokeWithFeedback<AudioDeviceRow[]>('list_audio_input_devices').then((r) => {
+      if (r.ok) setDevices(r.data);
+    });
   }, []);
 
   const patch = async (partial: Partial<Settings>) => {
@@ -38,10 +41,8 @@ export function RecordingInputControls({ className = '' }: { className?: string 
       partial.captureSystemAudio !== prevCapture &&
       liveSession
     ) {
-      await invoke('set_capture_system_audio_live', {
+      await invokeWithFeedback<void>('set_capture_system_audio_live', {
         enabled: next.captureSystemAudio,
-      }).catch((e) => {
-        console.error('[lumen] set_capture_system_audio_live', e);
       });
     }
   };
@@ -120,6 +121,14 @@ export function RecordingInputControls({ className = '' }: { className?: string 
             </svg>
           </div>
         </div>
+        {(settings?.transcriptionLanguage ?? 'auto').toLowerCase() === 'auto' ? (
+          <p
+            className="text-[9px] leading-snug px-0.5"
+            style={{ color: 'var(--lumen-text-muted)' }}
+          >
+            {TRANSCRIPTION_LANGUAGE_AUTO_HINT}
+          </p>
+        ) : null}
       </div>
 
       <label

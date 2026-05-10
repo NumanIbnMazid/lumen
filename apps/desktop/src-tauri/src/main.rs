@@ -5,12 +5,13 @@ mod assemblyai_batch;
 mod assemblyai_gateway_recap;
 mod audio;
 mod batch_transcript_persist;
-mod meeting_abort;
 mod crypto;
 mod db;
 mod ipc;
+mod meeting_abort;
 mod pipeline;
 mod post_meeting;
+mod recording_cleanup;
 mod speechmatics_batch;
 mod transcription;
 
@@ -31,20 +32,19 @@ use ipc::{
         permanently_delete_meeting, rename_meeting, restore_meeting, search_meetings,
     },
     pipeline::{
-        assign_sentence_speaker, assign_speaker_name, confirm_speaker_match, generate_summary,
-        run_meeting_followup, sync_summary_document, update_summary_section,
-        delete_voice_profile, get_meeting_playback_path, get_speakers, get_summary,
+        assign_sentence_speaker, assign_speaker_name, confirm_speaker_match, delete_voice_profile,
+        generate_summary, get_meeting_playback_path, get_speakers, get_summary,
         get_voice_profile_sessions, get_voice_profile_speakers, list_voice_library_profiles,
-        merge_voice_profiles, prepare_playback, rename_voice_profile,
-        unlink_speaker_from_voice_profile,
+        merge_voice_profiles, prepare_playback, rename_voice_profile, run_meeting_followup,
+        sync_summary_document, unlink_speaker_from_voice_profile, update_summary_section,
     },
     recording::{
         check_screen_recording_permission, close_pulse_window, focus_main_window,
-        get_active_meeting_id, get_audio_level, get_recording_duration_ms, is_recording_muted,
-        hide_pulse_window, list_audio_input_devices, minimize_pulse_window, mute_audio,
-        open_pulse_window, resize_pulse_window, pause_recording, request_screen_recording_permission,
-        resume_recording, set_capture_system_audio_live,
-        start_recording, stop_recording, is_pulse_window_hidden,
+        get_active_meeting_id, get_audio_level, get_recording_duration_ms, hide_pulse_window,
+        is_pulse_window_hidden, is_recording_muted, list_audio_input_devices,
+        minimize_pulse_window, mute_audio, open_pulse_window, pause_recording,
+        request_screen_recording_permission, resize_pulse_window, resume_recording,
+        set_capture_system_audio_live, start_recording, stop_recording,
     },
     settings::{get_settings, save_settings},
     transcription::{
@@ -305,7 +305,7 @@ fn main() {
                 Err(e) => log::warn!("recover orphaned meetings: {e}"),
             }
 
-            match db.purge_expired_trash() {
+            match recording_cleanup::purge_expired_trash(&db) {
                 Ok(0) => {}
                 Ok(n) => log::info!("permanently removed {n} trashed session(s) past the 30-day retention"),
                 Err(e) => log::warn!("purge expired trash: {e}"),

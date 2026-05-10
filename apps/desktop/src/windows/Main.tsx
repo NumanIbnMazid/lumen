@@ -1,10 +1,10 @@
-import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useEffect } from 'react';
 import { Outlet, useNavigate } from 'react-router-dom';
 import { Sidebar } from '../components/Sidebar.js';
 import { useDesktopNotificationWarmup } from '../hooks/useDesktopNotificationWarmup.js';
 import { useKeyboardShortcuts } from '../hooks/useKeyboardShortcuts.js';
+import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import { writePipelineState } from '../lib/meetingSummaryPipelineStorage.js';
 
 export function Main() {
@@ -20,7 +20,7 @@ export function Main() {
       if (!meetingId) return;
       writePipelineState(meetingId, 'diarizing', Date.now());
       navigate(`/sessions/${meetingId}`, { replace: true });
-      void invoke('focus_main_window').catch(() => {});
+      void invokeWithFeedback<void>('focus_main_window');
     }).then((fn) => {
       unlisten = fn;
     });

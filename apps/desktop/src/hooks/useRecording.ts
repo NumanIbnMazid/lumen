@@ -1,6 +1,9 @@
 import { invoke } from '@tauri-apps/api/core';
+
 import { type UnlistenFn, listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { presentAppError } from '../lib/globalErrorHandlers.js';
+import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 
 type RecordingStatus = 'idle' | 'recording' | 'paused' | 'stopping' | 'stopped';
 
@@ -258,36 +261,32 @@ export function useRecording(): UseRecordingReturn {
       startListening();
 
       // Transcription failure is non-fatal — audio still records fine.
-      await invoke('start_transcription', {
+      await invokeWithFeedback<void>('start_transcription', {
         meeting_id: meeting_id,
         meetingId: meeting_id,
         model: null,
-      }).catch((err: unknown) => {
-        setState((s) => ({ ...s, error: `Transcription unavailable: ${err}` }));
       });
 
-      // Pulse window opens automatically; transcript overlay is user-triggered
-      await invoke('open_pulse_window', { meeting_id: meeting_id, meetingId: meeting_id }).catch(
-        () => {}
-      );
+      await invokeWithFeedback<void>('open_pulse_window', {
+        meeting_id: meeting_id,
+        meetingId: meeting_id,
+      });
     } catch (e) {
       const msg = String(e);
       if (msg.toLowerCase().includes('already recording')) {
-        // Rust has an active recording that React lost track of (e.g. hot-reload).
-        // Sync state from Rust and surface the Pulse window.
         const id = await invoke<string | null>('get_active_meeting_id').catch(() => null);
         if (id) {
           setState((s) => ({ ...s, status: 'recording', meetingId: id, error: null }));
           startListening();
-          await invoke('open_pulse_window', { meeting_id: id, meetingId: id }).catch(() => {});
+          await invokeWithFeedback<void>('open_pulse_window', { meeting_id: id, meetingId: id });
         }
         return;
       }
-      // start_recording itself failed — clean up and reset to idle
       if (recordingStarted) {
-        await invoke('stop_recording').catch(() => {});
+        await invokeWithFeedback<void>('stop_recording');
       }
-      setState((s) => ({ ...s, status: 'idle', error: msg }));
+      presentAppError(e);
+      setState((s) => ({ ...s, status: 'idle', error: null }));
     }
   }, [startListening]);
 
@@ -297,28 +296,23 @@ export function useRecording(): UseRecordingReturn {
     stopListening();
     setState((s) => ({ ...s, status: 'stopping', audioLevel: 0, error: null }));
     try {
-      await invoke('stop_transcription');
-      // stop_recording must come BEFORE closing the Pulse window.
-      // If stop() is called FROM the Pulse window, close_pulse_window destroys
-      // the JS context; anything awaited after it is never executed, meaning
-      // stop_recording would never fire and the recording would keep going.
-      const res = await invoke<{ meetingId: string; path: string }>('stop_recording');
+      await invokeWithFeedback<void>('stop_transcription');
+      const sr = await invokeWithFeedback<{ meetingId: string; path: string }>('stop_recording');
+      if (!sr.ok) {
+        setState((s) => ({ ...s, status: 'idle', error: null }));
+        return;
+      }
+      const res = sr.data;
       const followupId = res.meetingId;
       const encPath = res.path;
-      void invoke('run_meeting_followup', {
+      void invokeWithFeedback<void>('run_meeting_followup', {
         meeting_id: followupId,
         meetingId: followupId,
         encrypted_path: encPath,
         encryptedPath: encPath,
-      }).catch((err: unknown) => {
-        setState((s) => ({
-          ...s,
-          error: `Recap follow-up failed to start: ${String(err)}. You can retry from the session Recap tab.`,
-        }));
       });
-      // Rust emits "recording-stopped" here — other windows sync via the listener above.
-      await invoke('close_overlay_window').catch(() => {});
-      await invoke('close_pulse_window').catch(() => {});
+      await invokeWithFeedback<void>('close_overlay_window');
+      await invokeWithFeedback<void>('close_pulse_window');
       setState((s) => ({
         ...s,
         status: 'stopped',
@@ -334,28 +328,23 @@ export function useRecording(): UseRecordingReturn {
         setState((s) => (s.status === 'stopped' ? { ...s, status: 'idle' } : s));
       }, 1500);
     } catch (e) {
-      setState((s) => ({ ...s, status: 'idle', error: String(e) }));
+      presentAppError(e);
+      setState((s) => ({ ...s, status: 'idle', error: null }));
     } finally {
       stoppingRef.current = false;
     }
   }, [stopListening]);
 
   const pause = useCallback(async () => {
-    try {
-      await invoke('pause_recording');
-      setState((s) => ({ ...s, status: 'paused' }));
-    } catch (e) {
-      setState((s) => ({ ...s, error: String(e) }));
-    }
+    const r = await invokeWithFeedback<void>('pause_recording');
+    if (!r.ok) return;
+    setState((s) => ({ ...s, status: 'paused' }));
   }, []);
 
   const resume = useCallback(async () => {
-    try {
-      await invoke('resume_recording');
-      setState((s) => ({ ...s, status: 'recording' }));
-    } catch (e) {
-      setState((s) => ({ ...s, error: String(e) }));
-    }
+    const r = await invokeWithFeedback<void>('resume_recording');
+    if (!r.ok) return;
+    setState((s) => ({ ...s, status: 'recording' }));
   }, []);
 
   const dismissSystemAudioWarning = useCallback(() => {

@@ -6,17 +6,16 @@ use serde_json::json;
 use tauri::{AppHandle, Emitter};
 
 use crate::{
-    assemblyai_batch, assemblyai_gateway_recap,
-    batch_transcript_persist,
-    crypto,
+    assemblyai_batch, assemblyai_gateway_recap, batch_transcript_persist, crypto,
     db::{DbHandle, SummarySectionDraft},
-    meeting_abort::{should_abort_post_processing, POST_PROCESSING_ABORTED_MSG},
     ipc::{
         settings::Settings,
         sidecar_summarize::{
-            summarize_transcript, transcript_lines_from_segments, LlmSummaryPack, TranscriptLineJson,
+            summarize_transcript, transcript_lines_from_segments, LlmSummaryPack,
+            TranscriptLineJson,
         },
     },
+    meeting_abort::{should_abort_post_processing, POST_PROCESSING_ABORTED_MSG},
     pipeline::{notify_summary_ready, SummaryCompletePayload},
     speechmatics_batch,
 };
@@ -39,7 +38,10 @@ fn assembly_language_hint(settings: &Settings) -> Option<&str> {
     }
 }
 
-fn transcript_lines_from_db(db: &DbHandle, meeting_id: &str) -> Result<Vec<TranscriptLineJson>, String> {
+fn transcript_lines_from_db(
+    db: &DbHandle,
+    meeting_id: &str,
+) -> Result<Vec<TranscriptLineJson>, String> {
     let segs = db
         .get_transcript_segments(meeting_id)
         .map_err(|e| e.to_string())?;
@@ -103,7 +105,17 @@ fn primary_recap_section_title(template_id: &str) -> String {
     s.to_string()
 }
 
-fn recap_sidecar(pack: LlmSummaryPack, recap_tpl: &str) -> (String, Vec<SummarySectionDraft>, String, Option<String>, Vec<String>, Vec<(String, f64)>) {
+fn recap_sidecar(
+    pack: LlmSummaryPack,
+    recap_tpl: &str,
+) -> (
+    String,
+    Vec<SummarySectionDraft>,
+    String,
+    Option<String>,
+    Vec<String>,
+    Vec<(String, f64)>,
+) {
     let mut title = pack.title.trim().to_string();
     if title.is_empty() || title.eq_ignore_ascii_case("meeting recap") {
         if let Some(ref st) = pack.session_list_title {
@@ -165,14 +177,27 @@ fn run_recap_and_persist(
         .meeting_has_summary(meeting_id)
         .map_err(|e| format!("meeting_has_summary: {e}"))?;
 
-    let (title_display, sections, provider, fallback, action_rows, time_rows, session_list_for_meeting) =
-        if mode == "sidecar_llm" {
+    let (
+        title_display,
+        sections,
+        provider,
+        fallback,
+        action_rows,
+        time_rows,
+        session_list_for_meeting,
+    ) = if mode == "sidecar_llm" {
         let base =
             sidecar_base_url.ok_or_else(|| {
                 "Recap provider is Sidecar — start the desktop sidecar process (packaged with Lumen) or switch Recap to AssemblyAI LLM Gateway in Settings.".to_string()
             })?;
-        let pack =
-            summarize_transcript(base, settings, recap_tpl, recap_lang, recap_detail, transcript_lines)?;
+        let pack = summarize_transcript(
+            base,
+            settings,
+            recap_tpl,
+            recap_lang,
+            recap_detail,
+            transcript_lines,
+        )?;
         let session_list_for_meeting = pack.session_list_title.clone();
         let tuple = recap_sidecar(pack, recap_tpl);
         (
@@ -307,12 +332,13 @@ pub fn run_post_meeting(
             return Err(POST_PROCESSING_ABORTED_MSG.into());
         }
 
-        let tmp_wav =
-            crypto::decrypt_to_temp(encrypted_path, meeting_id).map_err(|e| format!("decrypt failed: {e}"))?;
+        let tmp_wav = crypto::decrypt_to_temp(encrypted_path, meeting_id)
+            .map_err(|e| format!("decrypt failed: {e}"))?;
 
         let db_abort = Arc::clone(db);
         let mid_abort = meeting_id.to_string();
-        let should_abort = move || should_abort_post_processing(db_abort.as_ref(), mid_abort.as_str());
+        let should_abort =
+            move || should_abort_post_processing(db_abort.as_ref(), mid_abort.as_str());
 
         let lines_res = (|| -> Result<Vec<TranscriptLineJson>, String> {
             let store_lang = batch_store_language(settings);
@@ -368,12 +394,18 @@ pub fn run_post_meeting(
                                 .to_string()
                         })?;
 
-                    let sm_lang = batch_store_language(settings);
+                    let sm_fallback = settings.summary_output_language.trim();
+                    let sm_fallback = if sm_fallback.is_empty() {
+                        "en"
+                    } else {
+                        sm_fallback
+                    };
                     let outcome = speechmatics_batch::transcribe_wav(
                         meeting_id,
                         key,
                         &tmp_wav,
-                        sm_lang.as_str(),
+                        settings.transcription_language.as_str(),
+                        sm_fallback,
                         replace_live_transcript,
                         db.as_ref(),
                         app,

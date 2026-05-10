@@ -1,7 +1,4 @@
-use std::{
-    collections::HashMap,
-    path::PathBuf,
-};
+use std::{collections::HashMap, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tauri::Emitter;
@@ -84,7 +81,9 @@ fn template_completeness_score(t: &SummaryCustomTemplate) -> u32 {
 }
 
 /// Drop ephemeral `sys-*` rows, fix blank ids, collapse duplicate ids (keep richest copy).
-pub fn sanitize_summary_custom_templates(templates: Vec<SummaryCustomTemplate>) -> Vec<SummaryCustomTemplate> {
+pub fn sanitize_summary_custom_templates(
+    templates: Vec<SummaryCustomTemplate>,
+) -> Vec<SummaryCustomTemplate> {
     let mut by_id: HashMap<String, SummaryCustomTemplate> = HashMap::new();
     for mut t in templates {
         let trimmed = t.id.trim().to_string();
@@ -130,11 +129,12 @@ pub fn sanitize_summary_custom_templates(templates: Vec<SummaryCustomTemplate>) 
                 by_id.insert(t.id.clone(), t);
             }
             Some(existing) => {
-                let keep = if template_completeness_score(&t) > template_completeness_score(&existing) {
-                    t
-                } else {
-                    existing
-                };
+                let keep =
+                    if template_completeness_score(&t) > template_completeness_score(&existing) {
+                        t
+                    } else {
+                        existing
+                    };
                 by_id.insert(keep.id.clone(), keep);
             }
         }
@@ -248,6 +248,9 @@ pub struct Settings {
     /// known voice profile. Lower = more aggressive matching.
     #[serde(default = "default_speaker_match_threshold")]
     pub speaker_match_threshold: f32,
+    /// Absolute path for encrypted recordings (`<dir>/<meeting_id>/…wav.enc`). Empty uses `~/.lumen/recordings`.
+    #[serde(default)]
+    pub recordings_directory: String,
 }
 
 fn default_llm_provider() -> String {
@@ -357,8 +360,39 @@ impl Default for Settings {
             capture_system_audio: false,
             theme: default_theme(),
             speaker_match_threshold: default_speaker_match_threshold(),
+            recordings_directory: String::new(),
         }
     }
+}
+
+/// Default base directory when [`Settings::recordings_directory`] is empty (`~/.lumen/recordings`).
+pub fn default_recordings_directory_base() -> PathBuf {
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".lumen")
+        .join("recordings")
+}
+
+/// Expands `~/…` and resolves empty string to [`default_recordings_directory_base`].
+pub fn expand_recordings_dir(raw: &str) -> PathBuf {
+    let t = raw.trim();
+    if t.is_empty() {
+        return default_recordings_directory_base();
+    }
+    if let Some(rest) = t.strip_prefix("~/") {
+        return dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(rest);
+    }
+    if t == "~" {
+        return dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    }
+    PathBuf::from(t)
+}
+
+/// Active recordings root from saved Settings (persists across restarts).
+pub fn resolved_recordings_directory() -> PathBuf {
+    expand_recordings_dir(&get_settings().recordings_directory)
 }
 
 fn settings_path() -> PathBuf {
@@ -413,9 +447,7 @@ pub fn get_settings() -> Settings {
         migrated = true;
     }
     let rs = s.recap_summarizer.trim().to_ascii_lowercase();
-    if rs.is_empty()
-        || (rs != "sidecar_llm" && rs != "assemblyai_llm_gateway")
-    {
+    if rs.is_empty() || (rs != "sidecar_llm" && rs != "assemblyai_llm_gateway") {
         s.recap_summarizer = default_recap_summarizer();
         migrated = true;
     }
@@ -432,7 +464,8 @@ pub fn get_settings() -> Settings {
     }
 
     let orig = s.summary_custom_templates.clone();
-    let sanitized = sanitize_summary_custom_templates(std::mem::take(&mut s.summary_custom_templates));
+    let sanitized =
+        sanitize_summary_custom_templates(std::mem::take(&mut s.summary_custom_templates));
     let templates_changed = sanitized != orig;
     s.summary_custom_templates = sanitized;
     let asm_before = s.assembly_ai_speech_models.clone();
@@ -441,7 +474,8 @@ pub fn get_settings() -> Settings {
     let asm_changed = asm_before != s.assembly_ai_speech_models;
     let template_before = s.summary_template.clone();
     s.summary_template = crate::db::sanitize_recap_template_id(&s.summary_template);
-    let healed = migrated || templates_changed || s.summary_template != template_before || asm_changed;
+    let healed =
+        migrated || templates_changed || s.summary_template != template_before || asm_changed;
     if healed {
         s.config_revision = s.config_revision.saturating_add(1);
         if let Ok(json) = serde_json::to_string_pretty(&s) {
@@ -452,7 +486,10 @@ pub fn get_settings() -> Settings {
 }
 
 #[tauri::command]
-pub fn save_settings(app_handle: tauri::AppHandle, mut settings: Settings) -> Result<Settings, String> {
+pub fn save_settings(
+    app_handle: tauri::AppHandle,
+    mut settings: Settings,
+) -> Result<Settings, String> {
     let path = settings_path();
     if let Some(p) = path.parent() {
         std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
@@ -466,9 +503,7 @@ pub fn save_settings(app_handle: tauri::AppHandle, mut settings: Settings) -> Re
         Settings::default()
     };
     if settings.config_revision < current.config_revision {
-        return Err(
-            "stale settings revision: reload settings before saving and retry".to_string(),
-        );
+        return Err("stale settings revision: reload settings before saving and retry".to_string());
     }
     if settings.summary_template_store_version.is_none() {
         settings.summary_template_store_version = current
@@ -494,16 +529,13 @@ pub fn save_settings(app_handle: tauri::AppHandle, mut settings: Settings) -> Re
         .assembly_ai_llm_gateway_region
         .trim()
         .to_ascii_lowercase();
-    settings.assembly_ai_llm_gateway_region = if rg == "eu" {
-        "eu".into()
-    } else {
-        "us".into()
-    };
+    settings.assembly_ai_llm_gateway_region = if rg == "eu" { "eu".into() } else { "us".into() };
     if settings.assembly_ai_llm_gateway_model.trim().is_empty() {
         settings.assembly_ai_llm_gateway_model = default_assembly_ai_llm_gateway_model();
     }
     settings.assembly_ai_speech_models =
         sanitize_assembly_ai_speech_models(std::mem::take(&mut settings.assembly_ai_speech_models));
+    settings.recordings_directory = settings.recordings_directory.trim().to_string();
     settings.config_revision = current.config_revision + 1;
     let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
     std::fs::write(&path, json).map_err(|e| e.to_string())?;

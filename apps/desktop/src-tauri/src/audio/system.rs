@@ -400,6 +400,10 @@ mod imp {
     struct Handle {
         _stream: cpal::Stream,
     }
+    // SAFETY: `cpal::Stream` is not `Send` on ALSA, but the handle is only ever
+    // stored inside the recording mutex and dropped on the same flow that
+    // created it (no cross-thread moves of the inner stream).
+    unsafe impl Send for Handle {}
     impl super::StopImpl for Handle {}
 
     pub fn is_supported() -> bool {
@@ -465,7 +469,9 @@ mod imp {
             other => return Err(format!("unsupported sample format: {other:?}")),
         };
 
-        stream.play().map_err(|e| format!("cpal stream.play: {e}"))?;
+        stream
+            .play()
+            .map_err(|e| format!("cpal stream.play: {e}"))?;
         Ok(super::SystemAudioHandle(Box::new(Handle {
             _stream: stream,
         })))

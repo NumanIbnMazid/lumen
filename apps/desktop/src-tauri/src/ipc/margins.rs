@@ -25,11 +25,7 @@ pub fn list_notes(
 }
 
 #[tauri::command]
-pub fn update_note(
-    id: String,
-    text: String,
-    db: State<'_, Arc<DbHandle>>,
-) -> Result<(), String> {
+pub fn update_note(id: String, text: String, db: State<'_, Arc<DbHandle>>) -> Result<(), String> {
     db.update_private_note(&id, &text)
         .map_err(|e| e.to_string())
 }
