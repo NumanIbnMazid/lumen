@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+
 import { LogicalSize } from '@tauri-apps/api/dpi';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -16,6 +17,7 @@ import { useRecording } from '../hooks/useRecording.js';
 import { useSettings } from '../hooks/useSettings.js';
 import { useSpeakers } from '../hooks/useSpeakers.js';
 import { useTranscript } from '../hooks/useTranscript.js';
+import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import {
   SMOOTH_JUMP_SUPPRESS_MS,
   distanceFromBottom,
@@ -125,6 +127,18 @@ export function Pulse() {
 
   /** Serialized so overlapping invokes (expand transcript vs collapse) finish in order — last wins. */
   const resizeChainRef = useRef(Promise.resolve());
+
+  const minimizeAndFocusMain = useCallback(async () => {
+    const m = await invokeWithFeedback<void>('minimize_pulse_window');
+    const f = await invokeWithFeedback<void>('focus_main_window');
+    if (!m.ok || !f.ok) {
+      try {
+        await getCurrentWindow().minimize();
+      } catch {
+        /* ignore */
+      }
+    }
+  }, []);
 
   const applyPulseSize = useCallback(async (height: number) => {
     resizeChainRef.current = resizeChainRef.current.then(async () => {
@@ -338,16 +352,14 @@ export function Pulse() {
     const next = { ...settings, captureSystemAudio: enabled };
     await save(next);
     if (enabled !== prev && liveSession) {
-      await invoke('set_capture_system_audio_live', { enabled }).catch((e) =>
-        console.error('[pulse] set_capture_system_audio_live', e)
-      );
+      await invokeWithFeedback<void>('set_capture_system_audio_live', { enabled });
     }
   };
 
   const toggleMute = async () => {
     const next = !muted;
     setMuted(next);
-    await invoke('mute_audio', { muted: next }).catch(() => {});
+    await invokeWithFeedback<void>('mute_audio', { muted: next });
   };
 
   return (
@@ -397,11 +409,7 @@ export function Pulse() {
                 </span>
                 <button
                   type="button"
-                  onClick={() =>
-                    void invoke('minimize_pulse_window')
-                      .then(() => invoke('focus_main_window'))
-                      .catch(() => getCurrentWindow().minimize())
-                  }
+                  onClick={() => void minimizeAndFocusMain()}
                   aria-label="Minimize"
                   className="lumen-interactive-hover flex h-6 w-6 items-center justify-center rounded-md"
                   style={{ color: 'var(--lumen-text-muted)' }}
@@ -601,11 +609,7 @@ export function Pulse() {
                 </span>
                 <button
                   type="button"
-                  onClick={() =>
-                    void invoke('minimize_pulse_window')
-                      .then(() => invoke('focus_main_window'))
-                      .catch(() => getCurrentWindow().minimize())
-                  }
+                  onClick={() => void minimizeAndFocusMain()}
                   aria-label="Minimize"
                   className="lumen-interactive-hover flex h-7 w-7 shrink-0 items-center justify-center rounded-md"
                   style={{ color: 'var(--lumen-text-muted)' }}
@@ -751,11 +755,7 @@ export function Pulse() {
             {!showRecordingChrome && (
               <button
                 type="button"
-                onClick={() =>
-                  void invoke('minimize_pulse_window')
-                    .then(() => invoke('focus_main_window'))
-                    .catch(() => getCurrentWindow().minimize())
-                }
+                onClick={() => void minimizeAndFocusMain()}
                 aria-label="Minimize"
                 className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition-opacity hover:opacity-80 active:opacity-70"
                 style={{ color: 'var(--lumen-text-muted)' }}

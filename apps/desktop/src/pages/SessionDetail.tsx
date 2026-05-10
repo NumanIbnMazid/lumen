@@ -15,7 +15,7 @@ import {
 } from '../hooks/useSessions.js';
 import { useSpeakers } from '../hooks/useSpeakers.js';
 import { useTranscript } from '../hooks/useTranscript.js';
-import { presentAppError } from '../lib/globalErrorHandlers.js';
+import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
 import { groupIntoSentences } from '../lib/transcript.js';
 
@@ -102,13 +102,10 @@ export function SessionDetail() {
 
   const handleRestoreSession = useCallback(async () => {
     if (!id || isLive) return;
-    try {
-      await invoke('restore_meeting', { id });
-      await reload();
-      navigate('/sessions');
-    } catch (e) {
-      presentAppError(e);
-    }
+    const r = await invokeWithFeedback<void>('restore_meeting', { id });
+    if (!r.ok) return;
+    await reload();
+    navigate('/sessions');
   }, [id, isLive, navigate, reload]);
 
   const handleDeleteSession = useCallback(async () => {
@@ -116,14 +113,12 @@ export function SessionDetail() {
     setIsDeleting(true);
     try {
       if (session?.deletedAt) {
-        await invoke('permanently_delete_meeting', { id });
-        navigate('/trash');
+        const r = await invokeWithFeedback<void>('permanently_delete_meeting', { id });
+        if (r.ok) navigate('/trash');
       } else {
-        await invoke('delete_meeting', { id });
-        navigate('/sessions');
+        const r = await invokeWithFeedback<void>('delete_meeting', { id });
+        if (r.ok) navigate('/sessions');
       }
-    } catch (e) {
-      presentAppError(e);
     } finally {
       setIsDeleting(false);
       setShowDeleteConfirm(false);
@@ -194,9 +189,9 @@ export function SessionDetail() {
       setRenaming(false);
       return;
     }
-    await invoke('rename_meeting', { id, title: next }).catch(() => {});
+    const r = await invokeWithFeedback<void>('rename_meeting', { id, title: next });
     setRenaming(false);
-    await reload();
+    if (r.ok) await reload();
   }, [id, session, renameValue, displayTitle, reload]);
 
   if (loading) {
@@ -359,12 +354,12 @@ export function SessionDetail() {
             {/* Segment count intentionally hidden per product decision.
                 Keep this block commented for quick restore if needed. */}
             {/*
-              {session.segmentCount > 0 && (
-                <>
-                  <span>·</span>
-                  <span>{session.segmentCount} segments</span>
-                </>
-              )}
+            {session.segmentCount > 0 && (
+              <>
+                <span>·</span>
+                <span>{session.segmentCount} segments</span>
+              </>
+            )}
             */}
           </div>
         </div>
@@ -523,12 +518,12 @@ function EchoTab({
 
   const submitSpeakerName = useCallback(async () => {
     if (!editingSpeakerId) return;
-    await invoke('assign_speaker_name', {
+    const r = await invokeWithFeedback<void>('assign_speaker_name', {
       speaker_id: editingSpeakerId,
       speakerId: editingSpeakerId,
       name: speakerName.trim(),
-    }).catch(() => {});
-    setEditingSpeakerId(null);
+    });
+    if (r.ok) setEditingSpeakerId(null);
   }, [editingSpeakerId, speakerName]);
 
   return (

@@ -59,9 +59,10 @@ pub fn permanently_delete_meeting(id: String, db: State<'_, Arc<DbHandle>>) -> R
 pub fn empty_trash(db: State<'_, Arc<DbHandle>>) -> Result<usize, String> {
     let ids = db.trashed_meeting_ids().map_err(|e| e.to_string())?;
     let n = ids.len();
-    for id in ids {
-        crate::recording_cleanup::delete_meeting_audio_files(db.as_ref(), &id)?;
-        db.permanently_delete_meeting(&id).map_err(|e| e.to_string())?;
+    for id in &ids {
+        crate::recording_cleanup::delete_meeting_audio_files(db.as_ref(), id)?;
     }
+    db.permanently_delete_meetings_by_id(&ids)
+        .map_err(|e| e.to_string())?;
     Ok(n)
 }

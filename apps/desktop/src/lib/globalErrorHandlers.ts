@@ -4,7 +4,8 @@ import { recordClientError } from './clientErrorBuffer.js';
 import { type UserFacingError, describeUnknownError } from './userFacingError.js';
 
 let installed = false;
-let dialogContainer: HTMLDialogElement | null = null;
+let overlayRoot: HTMLDivElement | null = null;
+let escapeHandler: ((e: KeyboardEvent) => void) | null = null;
 
 function escapeHtml(s: string): string {
   return s
@@ -14,69 +15,163 @@ function escapeHtml(s: string): string {
     .replace(/"/g, '&quot;');
 }
 
-function ensureDialog(): HTMLDialogElement {
-  if (dialogContainer?.isConnected) return dialogContainer;
+function closeErrorOverlay(): void {
+  if (!overlayRoot?.isConnected) return;
+  overlayRoot.style.display = 'none';
+  const expanded = overlayRoot.querySelector('#lumen-ge-expanded') as HTMLElement | null;
+  const chevron = overlayRoot.querySelector('#lumen-ge-chevron') as HTMLElement | null;
+  const expandBtn = overlayRoot.querySelector('#lumen-ge-expand-row') as HTMLElement | null;
+  if (expanded) expanded.style.display = 'none';
+  if (chevron) chevron.style.transform = 'rotate(0deg)';
+  if (expandBtn) expandBtn.setAttribute('aria-expanded', 'false');
+  if (escapeHandler) {
+    document.removeEventListener('keydown', escapeHandler);
+    escapeHandler = null;
+  }
+}
 
-  const dlg = document.createElement('dialog');
-  dlg.setAttribute('aria-modal', 'true');
-  dlg.setAttribute('role', 'alertdialog');
-  dlg.style.cssText = [
-    'border:none',
-    'border-radius:14px',
-    'padding:0',
-    'max-width:min(420px,calc(100vw - 32px))',
-    'background:var(--lumen-bg,#121218)',
-    'color:var(--lumen-text-primary,#fafafa)',
-    'box-shadow:0 24px 48px rgba(0,0,0,0.45)',
+function ensureErrorOverlay(): HTMLDivElement {
+  if (overlayRoot?.isConnected) return overlayRoot;
+
+  const overlay = document.createElement('div');
+  overlay.id = 'lumen-ge-overlay';
+  overlay.setAttribute('aria-hidden', 'true');
+  overlay.style.cssText = [
+    'display:none',
+    'position:fixed',
+    'inset:0',
+    'z-index:2147483000',
+    'flex-direction:row',
+    'align-items:center',
+    'justify-content:center',
+    'background:var(--lumen-modal-scrim, rgba(0,0,0,0.55))',
+    'padding:20px',
+    'box-sizing:border-box',
   ].join(';');
 
-  dlg.innerHTML = `
-    <div style="padding:20px 20px 16px;font-family:system-ui,sans-serif;">
-      <h2 id="lumen-ge-title" style="margin:0 0 10px;font-size:17px;font-weight:600;color:#fecaca;">
+  overlay.innerHTML = `
+    <div
+      id="lumen-ge-panel"
+      role="alertdialog"
+      aria-modal="true"
+      aria-labelledby="lumen-ge-title"
+      style="width:100%;max-width:min(440px,calc(100vw - 32px));border-radius:14px;padding:20px 20px 16px;font-family:system-ui,-apple-system,sans-serif;background:var(--lumen-glass-fill-strong);color:var(--lumen-text-primary);box-shadow:var(--lumen-glass-shadow-strong);border:1px solid var(--lumen-glass-border-strong);backdrop-filter:blur(var(--lumen-glass-blur));-webkit-backdrop-filter:blur(var(--lumen-glass-blur))"
+      tabindex="-1"
+    >
+      <h2 id="lumen-ge-title" style="margin:0 0 10px;font-size:17px;font-weight:600;color:var(--lumen-error);line-height:1.3;">
         Title
       </h2>
-      <p id="lumen-ge-body" style="margin:0;font-size:14px;line-height:1.45;color:var(--lumen-text-secondary,#d4d4d8);">
+      <p id="lumen-ge-body" style="margin:0;font-size:14px;line-height:1.5;color:var(--lumen-text-secondary);">
         Message
       </p>
-      <p style="margin:12px 0 0;font-size:11px;line-height:1.4;color:var(--lumen-text-muted,#a1a1aa);">
-        Details were saved to the local log. Use <strong>Copy details</strong> when reporting this issue.
+      <button
+        type="button"
+        id="lumen-ge-expand-row"
+        aria-expanded="false"
+        aria-controls="lumen-ge-expanded"
+        style="display:flex;align-items:center;gap:8px;margin-top:14px;padding:6px 0;background:transparent;border:none;color:var(--lumen-text-muted);cursor:pointer;font-size:12px;font-weight:500;text-align:left;width:100%;"
+      >
+        <svg id="lumen-ge-chevron" width="16" height="16" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true" style="flex-shrink:0;transition:transform 0.15s ease;">
+          <path fill-rule="evenodd" d="M8.22 5.22a.75.75 0 0 1 1.06 0l4.25 4.25a.75.75 0 0 1 0 1.06L9.28 14.78a.75.75 0 0 1-1.06-1.06L11.94 10 8.22 6.28a.75.75 0 0 1 0-1.06Z" clip-rule="evenodd" />
+        </svg>
+        <span id="lumen-ge-expand-label">Details</span>
+      </button>
+      <pre
+        id="lumen-ge-expanded"
+        hidden
+        style="display:none;margin:10px 0 0;padding:12px;border-radius:10px;background:var(--lumen-input-fill);border:1px solid var(--lumen-input-border);font-size:11px;line-height:1.45;color:var(--lumen-text-secondary);white-space:pre-wrap;word-break:break-word;max-height:min(280px,42vh);overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;"
+      ></pre>
+      <p style="margin:12px 0 0;font-size:11px;line-height:1.45;color:var(--lumen-text-muted);">
+        A short entry was saved to the local log. Expand <strong>Details</strong> to preview what “Copy details” will include.
       </p>
-      <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:18px;justify-content:flex-end;">
-        <button type="button" id="lumen-ge-copy" style="cursor:pointer;border-radius:10px;border:1px solid rgba(255,255,255,0.14);background:rgba(255,255,255,0.06);color:inherit;padding:8px 14px;font-size:13px;">
+      <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:16px;justify-content:flex-end;">
+        <button type="button" id="lumen-ge-copy" style="cursor:pointer;border-radius:10px;border:1px solid var(--lumen-glass-border-strong);background:var(--lumen-hover-surface);color:var(--lumen-text-primary);padding:8px 14px;font-size:13px;">
           Copy details
         </button>
-        <button type="button" id="lumen-ge-close" style="cursor:pointer;border-radius:10px;border:none;background:#6366f1;color:#fff;padding:8px 16px;font-size:13px;font-weight:500;">
+        <button type="button" id="lumen-ge-close" style="cursor:pointer;border-radius:10px;border:none;background:var(--lumen-accent-from);color:#fff;padding:8px 16px;font-size:13px;font-weight:500;">
           OK
         </button>
       </div>
     </div>`;
 
-  document.body.appendChild(dlg);
+  document.body.appendChild(overlay);
 
-  const copyBtn = dlg.querySelector('#lumen-ge-copy');
-  const closeBtn = dlg.querySelector('#lumen-ge-close');
+  const panel = overlay.querySelector('#lumen-ge-panel') as HTMLElement;
+  const expandedEl = overlay.querySelector('#lumen-ge-expanded') as HTMLElement;
+  const expandBtn = overlay.querySelector('#lumen-ge-expand-row') as HTMLButtonElement;
+  const chevron = overlay.querySelector('#lumen-ge-chevron') as HTMLElement;
+  const copyBtn = overlay.querySelector('#lumen-ge-copy');
+  const closeBtn = overlay.querySelector('#lumen-ge-close');
 
-  copyBtn?.addEventListener('click', () => {
-    const payload = dlg.dataset.copyPayload ?? '';
+  panel.addEventListener('click', (e) => e.stopPropagation());
+
+  expandBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const isCollapsed = expandedEl.hasAttribute('hidden') || expandedEl.style.display !== 'block';
+    if (isCollapsed) {
+      expandedEl.style.display = 'block';
+      expandedEl.removeAttribute('hidden');
+      expandBtn.setAttribute('aria-expanded', 'true');
+      chevron.style.transform = 'rotate(90deg)';
+    } else {
+      expandedEl.style.display = 'none';
+      expandedEl.setAttribute('hidden', '');
+      expandBtn.setAttribute('aria-expanded', 'false');
+      chevron.style.transform = 'rotate(0deg)';
+    }
+  });
+
+  overlay.addEventListener('click', () => closeErrorOverlay());
+
+  copyBtn?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const payload = overlay.dataset.copyPayload ?? '';
     void navigator.clipboard.writeText(payload).catch(() => {});
   });
-  closeBtn?.addEventListener('click', () => dlg.close());
-  dlg.addEventListener('cancel', (e) => {
-    e.preventDefault();
-    dlg.close();
+
+  closeBtn?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    closeErrorOverlay();
   });
 
-  dialogContainer = dlg;
-  return dlg;
+  overlayRoot = overlay as HTMLDivElement;
+  overlay.style.display = 'none';
+  return overlayRoot;
+}
+
+function openErrorOverlay(): void {
+  const el = ensureErrorOverlay();
+  el.style.display = 'flex';
+  el.setAttribute('aria-hidden', 'false');
+
+  escapeHandler = (e: KeyboardEvent) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeErrorOverlay();
+    }
+  };
+  document.addEventListener('keydown', escapeHandler);
 }
 
 /**
- * Shows a modal with user-safe wording and a copy bundle for bug reports.
- * Logs a single-line digest (no stack traces from here).
+ * Shows a centered modal with user-safe wording, expandable details (same text as copy bundle),
+ * and Copy details for bug reports.
  */
 export function presentAppError(reason: unknown): UserFacingError {
+  closeErrorOverlay();
   const described = describeUnknownError(reason);
-  const dlg = ensureDialog();
+  const dlg = ensureErrorOverlay();
+
+  const expandedEl = dlg.querySelector('#lumen-ge-expanded') as HTMLElement;
+  const expandBtn = dlg.querySelector('#lumen-ge-expand-row') as HTMLButtonElement;
+  const chevron = dlg.querySelector('#lumen-ge-chevron') as HTMLElement;
+
+  expandedEl.textContent = described.copyReportText;
+  expandedEl.style.display = 'none';
+  expandedEl.setAttribute('hidden', '');
+  expandBtn.setAttribute('aria-expanded', 'false');
+  chevron.style.transform = 'rotate(0deg)';
+
   const titleEl = dlg.querySelector('#lumen-ge-title');
   const bodyEl = dlg.querySelector('#lumen-ge-body');
   if (titleEl) titleEl.innerHTML = escapeHtml(described.title);
@@ -87,18 +182,17 @@ export function presentAppError(reason: unknown): UserFacingError {
   recordClientError(digest);
   void logToFile(digest).catch(() => {});
 
-  if (typeof dlg.showModal === 'function') {
-    dlg.showModal();
-  } else {
-    dlg.setAttribute('open', '');
-  }
+  openErrorOverlay();
+
+  const panel = dlg.querySelector('#lumen-ge-panel') as HTMLElement | null;
+  queueMicrotask(() => panel?.focus());
 
   return described;
 }
 
 /**
- * Captures uncaught JS errors and promise rejections, writes them via `tauri-plugin-log`,
- * and shows an in-app dialog with copy-safe reporting text.
+ * Captures uncaught promise rejections and shows the standard dialog.
+ * Synchronous window.onerror is logged only (React boundary handles render failures).
  */
 export function installGlobalErrorHandlers(): void {
   if (installed) return;
@@ -112,8 +206,6 @@ export function installGlobalErrorHandlers(): void {
     const digest = `Uncaught: ${msg}`;
     recordClientError(digest);
     void logToFile(digest).catch(() => {});
-    // Avoid a second modal here: React surfaces render errors via AppErrorBoundary; listing every
-    // script error would be noisy. Promise rejections (e.g. failed commands) use unhandledrejection.
   });
 
   window.addEventListener('unhandledrejection', (event) => {

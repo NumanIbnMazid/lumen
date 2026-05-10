@@ -1,25 +1,22 @@
-import { invoke } from '@tauri-apps/api/core';
 import { useCallback, useEffect, useState } from 'react';
 
 import { getRecentClientErrors } from '../lib/clientErrorBuffer.js';
 import type { DiagnosticInfo } from '../lib/diagnosticsTypes.js';
+import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 
 const ISSUES_URL = 'https://github.com/NumanIbnMazid/lumen/issues/new?labels=bug&template=blank';
 
 export function HelpDiagnosticsPanel() {
   const [info, setInfo] = useState<DiagnosticInfo | null>(null);
-  const [loadErr, setLoadErr] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
   const [copied, setCopied] = useState(false);
 
   const load = useCallback(async () => {
-    try {
-      const row = await invoke<DiagnosticInfo>('get_diagnostic_info');
-      setInfo(row);
-      setLoadErr(null);
-    } catch (e) {
-      setLoadErr(String(e));
-      setInfo(null);
-    }
+    setLoading(true);
+    const r = await invokeWithFeedback<DiagnosticInfo>('get_diagnostic_info');
+    if (r.ok) setInfo(r.data);
+    else setInfo(null);
+    setLoading(false);
   }, []);
 
   useEffect(() => {
@@ -57,11 +54,11 @@ export function HelpDiagnosticsPanel() {
   }, [buildReport]);
 
   const openIssues = useCallback(() => {
-    void invoke('open_external_url', { url: ISSUES_URL }).catch(() => {});
+    void invokeWithFeedback<void>('open_external_url', { url: ISSUES_URL });
   }, []);
 
   const revealLogFolder = useCallback(() => {
-    void invoke('reveal_log_folder').catch(() => {});
+    void invokeWithFeedback<void>('reveal_log_folder');
   }, []);
 
   return (
@@ -79,8 +76,10 @@ export function HelpDiagnosticsPanel() {
         </p>
       </section>
 
-      {loadErr ? (
-        <p className="text-sm text-rose-300">{loadErr}</p>
+      {loading ? (
+        <p className="text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
+          Loading…
+        </p>
       ) : info ? (
         <section className="glass rounded-2xl p-5 space-y-3 text-sm">
           <dl className="grid gap-2 text-xs sm:grid-cols-[140px_1fr]">
@@ -102,7 +101,8 @@ export function HelpDiagnosticsPanel() {
         </section>
       ) : (
         <p className="text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
-          Loading…
+          Could not load diagnostics. If a dialog appeared, use Copy details when reporting the
+          issue.
         </p>
       )}
 

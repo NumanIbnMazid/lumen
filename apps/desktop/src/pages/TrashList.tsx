@@ -1,4 +1,3 @@
-import { invoke } from '@tauri-apps/api/core';
 import { useCallback, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
@@ -7,13 +6,14 @@ import {
   formatSessionDate,
   useTrashedSessions,
 } from '../hooks/useSessions.js';
-import { presentAppError } from '../lib/globalErrorHandlers.js';
+import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
 
 export function TrashList() {
   const { sessions, loading, reload } = useTrashedSessions();
   const navigate = useNavigate();
   const [emptying, setEmptying] = useState(false);
+  const [emptyTrashConfirmOpen, setEmptyTrashConfirmOpen] = useState(false);
   const [restoreId, setRestoreId] = useState<string | null>(null);
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [working, setWorking] = useState(false);
@@ -30,10 +30,8 @@ export function TrashList() {
       setRestoreId(id);
       setWorking(true);
       try {
-        await invoke('restore_meeting', { id });
-        await reload();
-      } catch (e) {
-        presentAppError(e);
+        const r = await invokeWithFeedback<void>('restore_meeting', { id });
+        if (r.ok) await reload();
       } finally {
         setWorking(false);
         setRestoreId(null);
@@ -46,11 +44,11 @@ export function TrashList() {
     async (id: string) => {
       setWorking(true);
       try {
-        await invoke('permanently_delete_meeting', { id });
-        setDeleteId(null);
-        await reload();
-      } catch (e) {
-        presentAppError(e);
+        const r = await invokeWithFeedback<void>('permanently_delete_meeting', { id });
+        if (r.ok) {
+          setDeleteId(null);
+          await reload();
+        }
       } finally {
         setWorking(false);
       }
@@ -61,10 +59,11 @@ export function TrashList() {
   const onEmptyTrash = useCallback(async () => {
     setEmptying(true);
     try {
-      await invoke<number>('empty_trash');
-      await reload();
-    } catch (e) {
-      presentAppError(e);
+      const r = await invokeWithFeedback<number>('empty_trash');
+      if (r.ok) {
+        setEmptyTrashConfirmOpen(false);
+        await reload();
+      }
     } finally {
       setEmptying(false);
     }
@@ -90,11 +89,11 @@ export function TrashList() {
           <div className="flex justify-end">
             <button
               type="button"
-              onClick={() => void onEmptyTrash()}
+              onClick={() => setEmptyTrashConfirmOpen(true)}
               disabled={emptying}
               className="lumen-btn-danger rounded-xl px-4 py-2 text-sm font-medium disabled:opacity-50"
             >
-              {emptying ? 'Emptying…' : 'Empty Trash'}
+              Empty Trash
             </button>
           </div>
         )}
@@ -161,6 +160,52 @@ export function TrashList() {
           </ul>
         )}
       </div>
+
+      {emptyTrashConfirmOpen && (
+        <dialog
+          open
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="empty-trash-title"
+          className="fixed inset-0 z-[999] m-0 flex h-full w-full items-center justify-center px-4"
+          style={{ background: 'var(--lumen-modal-scrim)' }}
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !emptying) setEmptyTrashConfirmOpen(false);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape' && !emptying) setEmptyTrashConfirmOpen(false);
+          }}
+          aria-label="Empty Trash confirmation"
+        >
+          <div className="lumen-modal-panel max-w-md space-y-3 rounded-2xl">
+            <h3 id="empty-trash-title">Empty Trash?</h3>
+            <p style={{ color: 'var(--lumen-text-muted)' }}>
+              This permanently deletes all {sessions.length}{' '}
+              {sessions.length === 1 ? 'session' : 'sessions'} in Trash — recordings, transcripts,
+              notes, and recaps. This cannot be undone.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setEmptyTrashConfirmOpen(false)}
+                disabled={emptying}
+                className="lumen-interactive-hover rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-50"
+                style={{ color: 'var(--lumen-text-secondary)' }}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void onEmptyTrash()}
+                disabled={emptying}
+                className="lumen-btn-danger rounded-lg px-3 py-1.5 text-xs font-medium"
+              >
+                {emptying ? 'Emptying…' : 'Empty Trash'}
+              </button>
+            </div>
+          </div>
+        </dialog>
+      )}
 
       {deleteId && (
         <dialog

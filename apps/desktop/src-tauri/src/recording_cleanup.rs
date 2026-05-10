@@ -85,9 +85,10 @@ pub fn purge_expired_trash(db: &DbHandle) -> Result<usize, String> {
         .expired_trashed_meeting_ids()
         .map_err(|e| e.to_string())?;
     let n = ids.len();
-    for id in ids {
-        delete_meeting_audio_files(db, &id)?;
-        db.permanently_delete_meeting(&id).map_err(|e| e.to_string())?;
+    for id in &ids {
+        delete_meeting_audio_files(db, id)?;
     }
+    db.permanently_delete_meetings_by_id(&ids)
+        .map_err(|e| e.to_string())?;
     Ok(n)
 }

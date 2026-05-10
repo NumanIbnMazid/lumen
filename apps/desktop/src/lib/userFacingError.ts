@@ -45,7 +45,8 @@ export function describeUnknownError(reason: unknown): UserFacingError {
   const raw = redactPaths(compact(stringifyReason(reason)));
   const lower = raw.toLowerCase();
 
-  if (lower.includes('foreign key constraint') || lower.includes('constraint failed')) {
+  // SQLite: only FK misuse gets the “dependency” copy; other constraints are broader DB issues.
+  if (lower.includes('foreign key constraint')) {
     return {
       title: 'Could not complete the action',
       userMessage:
@@ -54,6 +55,24 @@ export function describeUnknownError(reason: unknown): UserFacingError {
       copyReportText: buildCopyBlock(
         C_DATA_CONSTRAINT,
         'Data dependency prevented completing the action. Try again after restarting the app.'
+      ),
+    };
+  }
+
+  if (
+    lower.includes('not null constraint') ||
+    lower.includes('unique constraint') ||
+    lower.includes('check constraint') ||
+    lower.includes('constraint failed')
+  ) {
+    return {
+      title: 'Could not save changes',
+      userMessage:
+        'There was a problem updating your local library. Try again. If it continues, restart the app.',
+      code: C_DATABASE,
+      copyReportText: buildCopyBlock(
+        C_DATABASE,
+        'A database constraint prevented completing the action.'
       ),
     };
   }
