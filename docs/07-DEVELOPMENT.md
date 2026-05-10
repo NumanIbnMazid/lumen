@@ -49,6 +49,10 @@ pnpm format                   # auto-fix
 pnpm bench                    # micro-benchmarks
 ```
 
+### Logging and error reporting
+
+Rotating log files, Help → diagnostics, and how UI errors reach disk are documented in [`docs/12-LOGGING-AND-ERRORS.md`](./12-LOGGING-AND-ERRORS.md).
+
 ---
 
 ## 2. Repository structure recap

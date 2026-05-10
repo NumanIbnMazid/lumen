@@ -25,6 +25,7 @@ On startup the webview installs:
 
 - **`window` `error`** and **`unhandledrejection`** listeners — each event is appended to a small in-memory ring buffer and written through the log plugin so it appears in the same log files as Rust logs.
 - **`AppErrorBoundary`** — catches React render errors in the tree, logs them the same way, and shows a minimal recovery UI.
+- **`SettingsErrorBoundary`** — same logging path for failures confined to the Settings page.
 
 ## Reporting problems
 
