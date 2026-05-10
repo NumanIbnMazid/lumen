@@ -22,6 +22,53 @@ body {
   overflow-x: hidden;
 }
 
+/* Pulse recording window — no document scroll; shell sizes the native window. */
+html:has(body.pulse-window),
+body.pulse-window {
+  overflow: hidden;
+}
+
+body.pulse-window #root {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/**
+ * Theme-aware surface (uses `--lumen-bg-deep`, aura tokens). Scaled for the small floating window.
+ */
+.pulse-shell-bg {
+  position: relative;
+  isolation: isolate;
+  background-color: var(--lumen-bg-deep);
+  background-image: radial-gradient(
+      ellipse 95% 70% at 50% -15%,
+      var(--lumen-bg-aura-1),
+      transparent 58%
+    ), radial-gradient(ellipse 75% 50% at 100% 35%, var(--lumen-bg-aura-2), transparent 52%),
+    radial-gradient(ellipse 70% 45% at 0% 95%, var(--lumen-bg-aura-3), transparent 48%);
+}
+
+.pulse-shell-bg::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  border-radius: inherit;
+  background-image: radial-gradient(rgba(255, 255, 255, 0.06) 1px, transparent 1px);
+  background-size: 3px 3px;
+  opacity: var(--lumen-noise-opacity);
+  mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.35), transparent 72%);
+  -webkit-mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.35), transparent 72%);
+}
+
+.pulse-shell-bg > * {
+  position: relative;
+  z-index: 1;
+}
+
 /* Consistent interactive affordance across the app. */
 button,
 a[href],
@@ -114,6 +161,58 @@ button:disabled,
   outline: none;
 }
 
+/* Pulse chrome, icon buttons — uses `--lumen-hover-surface` / `--lumen-active-surface` per theme */
+.lumen-interactive-hover {
+  transition: background-color 150ms ease;
+}
+.lumen-interactive-hover:hover:not(:disabled) {
+  background-color: var(--lumen-hover-surface);
+}
+.lumen-interactive-hover:active:not(:disabled) {
+  background-color: var(--lumen-active-surface);
+}
+
+/* Modal destructive confirm — `--lumen-error` is tuned per theme (not Tailwind rose pastels). */
+.lumen-btn-danger {
+  color: var(--lumen-error);
+  background: color-mix(in srgb, var(--lumen-error) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--lumen-error) 32%, transparent);
+  transition: background-color 150ms ease, border-color 150ms ease;
+}
+.lumen-btn-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--lumen-error) 24%, transparent);
+  border-color: color-mix(in srgb, var(--lumen-error) 48%, transparent);
+}
+.lumen-btn-danger:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* Compact dialogs — glass-strong fill + theme text (readable on daybreak, not washed-out glass). */
+.lumen-modal-panel {
+  width: 100%;
+  padding: 1.25rem;
+  background-color: var(--lumen-glass-fill-strong);
+  border: 1px solid var(--lumen-glass-border-strong);
+  backdrop-filter: blur(var(--lumen-glass-blur-strong)) saturate(var(--lumen-glass-saturate-strong));
+  -webkit-backdrop-filter: blur(var(--lumen-glass-blur-strong))
+    saturate(var(--lumen-glass-saturate-strong));
+  box-shadow: inset 0 1px 0 0 var(--lumen-glass-inset-strong), var(--lumen-glass-shadow-strong);
+  color: var(--lumen-text-primary);
+}
+.lumen-modal-panel > h2,
+.lumen-modal-panel > h3 {
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  font-weight: 600;
+  color: var(--lumen-text-primary);
+}
+.lumen-modal-panel > p {
+  font-size: 0.875rem;
+  line-height: 1.375rem;
+  color: var(--lumen-text-secondary);
+}
+
 /* ─── Scrollbar polish ─────────────────────────────────────────────────── */
 ::-webkit-scrollbar {
   width: 10px;
@@ -169,12 +268,12 @@ button:disabled,
 @keyframes transcript-active-pulse {
   0%,
   100% {
-    background-color: rgb(99 102 241 / 0.08);
-    box-shadow: inset 0 0 0 1px rgb(99 102 241 / 0.18);
+    background-color: var(--lumen-transcript-active-bg);
+    box-shadow: inset 0 0 0 1px var(--lumen-transcript-active-border);
   }
   50% {
-    background-color: rgb(99 102 241 / 0.16);
-    box-shadow: inset 0 0 0 1px rgb(99 102 241 / 0.32);
+    background-color: var(--lumen-transcript-active-bg-mid);
+    box-shadow: inset 0 0 0 1px var(--lumen-transcript-active-border-strong);
   }
 }
 

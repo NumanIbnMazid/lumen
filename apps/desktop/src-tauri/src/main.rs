@@ -5,6 +5,7 @@ mod assemblyai_batch;
 mod assemblyai_gateway_recap;
 mod audio;
 mod batch_transcript_persist;
+mod meeting_abort;
 mod crypto;
 mod db;
 mod ipc;
@@ -38,7 +39,7 @@ use ipc::{
         get_active_meeting_id, get_audio_level, get_recording_duration_ms, is_recording_muted,
         hide_pulse_window, list_audio_input_devices, minimize_pulse_window, mute_audio,
         open_pulse_window, resize_pulse_window, pause_recording, request_screen_recording_permission,
-        resume_recording,
+        resume_recording, set_capture_system_audio_live,
         start_recording, stop_recording, is_pulse_window_hidden,
     },
     settings::{get_settings, save_settings},
@@ -286,6 +287,7 @@ fn main() {
             stop_recording,
             pause_recording,
             resume_recording,
+            set_capture_system_audio_live,
             get_audio_level,
             get_recording_duration_ms,
             get_active_meeting_id,

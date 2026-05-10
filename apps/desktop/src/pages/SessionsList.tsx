@@ -3,7 +3,6 @@ import { useCallback, useEffect, useState } from 'react';
 import DatePicker from 'react-datepicker';
 import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
-import { SparkButton } from '../components/SparkButton.js';
 import {
   type SessionRow,
   type SessionsFilter,
@@ -159,22 +158,17 @@ export function SessionsList() {
     <div className="flex h-full flex-col px-8 py-8 overflow-y-auto">
       <div className="fade-up space-y-6">
         {/* Header */}
-        <div className="flex items-center justify-between">
-          <div>
-            <h1
-              className="text-2xl font-bold tracking-tight"
-              style={{ color: 'var(--lumen-text-primary)' }}
-            >
-              Sessions
-            </h1>
-            <p className="mt-1 text-xs" style={{ color: 'var(--lumen-text-tertiary)' }}>
-              Total sessions:{' '}
-              <span style={{ color: 'var(--lumen-text-secondary)' }}>{sessions.length}</span>
-            </p>
-          </div>
-          <div className="w-32">
-            <SparkButton />
-          </div>
+        <div>
+          <h1
+            className="text-2xl font-bold tracking-tight"
+            style={{ color: 'var(--lumen-text-primary)' }}
+          >
+            Sessions
+          </h1>
+          <p className="mt-1 text-xs" style={{ color: 'var(--lumen-text-tertiary)' }}>
+            Total sessions:{' '}
+            <span style={{ color: 'var(--lumen-text-secondary)' }}>{sessions.length}</span>
+          </p>
         </div>
 
         <div className="glass rounded-2xl p-3">
@@ -316,7 +310,7 @@ export function SessionsList() {
                   <button
                     type="button"
                     onClick={openBulkDelete}
-                    className="rounded-lg bg-rose-500/25 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-500/35"
+                    className="lumen-btn-danger rounded-lg px-3 py-1.5 text-xs font-medium"
                   >
                     Delete selected
                   </button>
@@ -681,7 +675,8 @@ function DeleteConfirmModal({
   return (
     <dialog
       open
-      className="fixed inset-0 z-[999] m-0 flex h-full w-full items-center justify-center bg-black/50 px-4"
+      className="fixed inset-0 z-[999] m-0 flex h-full w-full items-center justify-center px-4"
+      style={{ background: 'var(--lumen-modal-scrim)' }}
       onClick={(e) => {
         if (e.target === e.currentTarget) onCancel();
       }}
@@ -691,19 +686,15 @@ function DeleteConfirmModal({
       onClose={onCancel}
       aria-label="Delete recording confirmation"
     >
-      <div className="glass w-full max-w-md rounded-2xl p-5">
-        <h3 className="text-sm font-semibold" style={{ color: 'var(--lumen-text-primary)' }}>
-          {title}
-        </h3>
-        <p className="mt-2 text-sm" style={{ color: 'var(--lumen-text-secondary)' }}>
-          {body}
-        </p>
-        <div className="mt-4 flex items-center justify-end gap-2">
+      <div className="lumen-modal-panel max-w-md space-y-3 rounded-2xl">
+        <h3>{title}</h3>
+        <p>{body}</p>
+        <div className="flex items-center justify-end gap-2 pt-1">
           <button
             type="button"
             onClick={onCancel}
             disabled={deleting}
-            className="rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-white/[0.08] disabled:opacity-50"
+            className="lumen-interactive-hover rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-50"
             style={{ color: 'var(--lumen-text-secondary)' }}
           >
             Cancel
@@ -712,7 +703,7 @@ function DeleteConfirmModal({
             type="button"
             onClick={onConfirm}
             disabled={deleting}
-            className="rounded-lg bg-rose-500/25 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-500/35 disabled:opacity-50"
+            className="lumen-btn-danger rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-50"
           >
             {deleting ? 'Deleting…' : 'Delete'}
           </button>

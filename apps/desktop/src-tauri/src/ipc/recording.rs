@@ -109,6 +109,31 @@ pub fn request_screen_recording_permission() -> bool {
     crate::audio::system::request_screen_recording_permission()
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemAudioLiveStatus {
+    pub system_audio_active: bool,
+    pub system_audio_warning: Option<String>,
+}
+
+/// Apply Settings → capture system audio while recording (macOS loopback / WASAPI / Pulse monitor).
+#[tauri::command]
+pub fn set_capture_system_audio_live(
+    app: tauri::AppHandle,
+    handle: State<'_, Arc<RecordingHandle>>,
+    enabled: bool,
+) -> Result<SystemAudioLiveStatus, String> {
+    let (active, warning) = handle
+        .set_capture_system_audio(enabled)
+        .map_err(|e| e.to_string())?;
+    let payload = SystemAudioLiveStatus {
+        system_audio_active: active,
+        system_audio_warning: warning.clone(),
+    };
+    let _ = app.emit("system-audio-live-changed", &payload);
+    Ok(payload)
+}
+
 #[tauri::command]
 pub fn stop_recording(
     app: tauri::AppHandle,
@@ -164,7 +189,8 @@ pub fn resize_pulse_window(app: tauri::AppHandle, width: f64, height: f64) -> Re
     let Some(w) = app.get_webview_window("pulse") else {
         return Err("pulse window not found".to_string());
     };
-    let _ = w.set_min_size(Some(tauri::LogicalSize::new(400.0, 260.0)));
+    // Must stay ≤ Pulse `PULSE_COLLAPSED_FLOOR_COMPACT_H` so compact layouts can shrink (apps/desktop/src/windows/Pulse.tsx).
+    let _ = w.set_min_size(Some(tauri::LogicalSize::new(400.0, 180.0)));
     w.set_size(tauri::LogicalSize::new(width, height))
         .map_err(|e| e.to_string())
 }
@@ -182,9 +208,9 @@ pub fn open_pulse_window(app: tauri::AppHandle, meeting_id: String) -> Result<()
     let url = format!("/?pulse=true&meetingId={}", meeting_id);
     tauri::WebviewWindowBuilder::new(&app, "pulse", tauri::WebviewUrl::App(url.into()))
         .title("Lumen Recording")
-        // Match `CONTROLS_ONLY_H` in `Pulse.tsx` so the default view is not clipped.
-        .inner_size(440.0, 330.0)
-        .min_inner_size(400.0, 280.0)
+        // Match `PULSE_COLLAPSED_FLOOR_FULL_CHROME_H` / Pulse.tsx first paint; TS resizes after measure.
+        .inner_size(440.0, 350.0)
+        .min_inner_size(400.0, 180.0)
         .devtools(false)
         .resizable(true)
         .skip_taskbar(false)

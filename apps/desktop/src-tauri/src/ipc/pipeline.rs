@@ -11,6 +11,7 @@ use tauri::Emitter;
 use crate::{
     db::{DbHandle, SummaryRow},
     ipc::settings::{get_settings, Settings},
+    meeting_abort::POST_PROCESSING_ABORTED_MSG,
 };
 
 static SUMMARY_IN_FLIGHT: LazyLock<Mutex<HashSet<String>>> =
@@ -206,6 +207,13 @@ pub fn generate_summary(
             &db_c,
             &app_c,
         ) {
+            if e == POST_PROCESSING_ABORTED_MSG {
+                let _ = app_c.emit(
+                    "post-processing-cancelled",
+                    serde_json::json!({ "meetingId": meeting_id }),
+                );
+                return;
+            }
             eprintln!("[lumen] summary error: {e}");
             let _ = app_c.emit(
                 "summary-error",
@@ -291,6 +299,13 @@ pub fn run_meeting_followup(
             &db_c,
             &app_c,
         ) {
+            if e == POST_PROCESSING_ABORTED_MSG {
+                let _ = app_c.emit(
+                    "post-processing-cancelled",
+                    serde_json::json!({ "meetingId": mid }),
+                );
+                return;
+            }
             eprintln!("[lumen] meeting follow-up error: {e}");
             let _ = app_c.emit(
                 "summary-error",

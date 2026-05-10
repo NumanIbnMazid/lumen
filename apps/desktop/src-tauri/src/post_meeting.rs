@@ -10,6 +10,7 @@ use crate::{
     batch_transcript_persist,
     crypto,
     db::{DbHandle, SummarySectionDraft},
+    meeting_abort::{should_abort_post_processing, POST_PROCESSING_ABORTED_MSG},
     ipc::{
         settings::Settings,
         sidecar_summarize::{
@@ -154,6 +155,10 @@ fn run_recap_and_persist(
     db: &Arc<DbHandle>,
     app: &AppHandle,
 ) -> Result<(), String> {
+    if should_abort_post_processing(db.as_ref(), meeting_id) {
+        return Err(POST_PROCESSING_ABORTED_MSG.into());
+    }
+
     let mode = settings.recap_summarizer.trim().to_ascii_lowercase();
 
     let is_first_summary = !db
@@ -213,6 +218,10 @@ fn run_recap_and_persist(
         )
     };
 
+    if should_abort_post_processing(db.as_ref(), meeting_id) {
+        return Err(POST_PROCESSING_ABORTED_MSG.into());
+    }
+
     let summary_row = db
         .insert_summary(
             meeting_id,
@@ -267,6 +276,10 @@ pub fn run_post_meeting(
         ));
     }
 
+    if should_abort_post_processing(db.as_ref(), meeting_id) {
+        return Err(POST_PROCESSING_ABORTED_MSG.into());
+    }
+
     let recap_tpl = crate::db::sanitize_recap_template_id(recap_template_id);
     let recap_lang = recap_output_language.trim();
     let recap_lang = if recap_lang.is_empty() {
@@ -290,8 +303,16 @@ pub fn run_post_meeting(
     let transcript_lines = if !need_stt {
         existing_lines
     } else {
+        if should_abort_post_processing(db.as_ref(), meeting_id) {
+            return Err(POST_PROCESSING_ABORTED_MSG.into());
+        }
+
         let tmp_wav =
             crypto::decrypt_to_temp(encrypted_path, meeting_id).map_err(|e| format!("decrypt failed: {e}"))?;
+
+        let db_abort = Arc::clone(db);
+        let mid_abort = meeting_id.to_string();
+        let should_abort = move || should_abort_post_processing(db_abort.as_ref(), mid_abort.as_str());
 
         let lines_res = (|| -> Result<Vec<TranscriptLineJson>, String> {
             let store_lang = batch_store_language(settings);
@@ -320,6 +341,7 @@ pub fn run_post_meeting(
                         &tmp_wav,
                         assembly_language_hint(settings),
                         settings.assembly_ai_speech_models.as_slice(),
+                        should_abort,
                     )?;
 
                     let out_lines = transcript_lines_from_segments(segs.clone());
@@ -355,6 +377,7 @@ pub fn run_post_meeting(
                         replace_live_transcript,
                         db.as_ref(),
                         app,
+                        should_abort,
                     )?;
                     Ok(outcome.transcript_lines)
                 }
@@ -367,6 +390,10 @@ pub fn run_post_meeting(
 
     if transcript_lines.is_empty() {
         return Err("Transcription produced no usable lines.".into());
+    }
+
+    if should_abort_post_processing(db.as_ref(), meeting_id) {
+        return Err(POST_PROCESSING_ABORTED_MSG.into());
     }
 
     run_recap_and_persist(

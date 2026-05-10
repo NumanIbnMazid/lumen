@@ -1,5 +1,13 @@
 import { invoke } from '@tauri-apps/api/core';
-import { type WheelEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  type WheelEvent,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import type { HtmlMediaClockMs } from '../hooks/useHtmlMediaClock.js';
 import { useSpeakers } from '../hooks/useSpeakers.js';
 import { useTranscript } from '../hooks/useTranscript.js';
@@ -21,6 +29,29 @@ import {
   speakerOrder,
 } from '../lib/transcript.js';
 
+/** 70% of `window.innerHeight` — used for Audio Playback tab (scroll parent may grow past the window). */
+function computeLiveTranscriptShellHeightPx(): number {
+  if (typeof window === 'undefined') return 560;
+  const rem = Number.parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+  const h = window.innerHeight;
+  const minPx = 17.5 * rem;
+  return Math.max(minPx, Math.round(h * 0.7));
+}
+
+function useLiveTranscriptShellHeightPx(enabled: boolean): number {
+  const [px, setPx] = useState(() => (enabled ? computeLiveTranscriptShellHeightPx() : 0));
+
+  useLayoutEffect(() => {
+    if (!enabled) return;
+    const sync = () => setPx(computeLiveTranscriptShellHeightPx());
+    sync();
+    window.addEventListener('resize', sync);
+    return () => window.removeEventListener('resize', sync);
+  }, [enabled]);
+
+  return px;
+}
+
 interface Props {
   meetingId: string | null;
   onSeek?: (ms: number) => void;
@@ -33,6 +64,11 @@ interface Props {
    */
   playbackClock?: HtmlMediaClockMs | null;
   enableSpeakerActions?: boolean;
+  /**
+   * `column-fill`: stretch with parent flex column (session Transcript tab — uses main webview height, not full monitor).
+   * `viewport` (default): fixed height from `window.innerHeight` (Audio Playback transcript panel).
+   */
+  layout?: 'viewport' | 'column-fill';
 }
 
 function formatTime(ms: number): string {
@@ -99,6 +135,7 @@ export function LiveTranscript({
   recordingElapsedMs = undefined,
   playbackClock = null,
   enableSpeakerActions = false,
+  layout = 'viewport',
 }: Props) {
   const { segments } = useTranscript(meetingId);
   const { speakers, speakerMap, speakerStatusMap } = useSpeakers(meetingId);
@@ -255,8 +292,27 @@ export function LiveTranscript({
     if (distanceFromBottom(el) > 24) setAtBottom(false);
   }, []);
 
+  const useViewportHeight = layout === 'viewport';
+  const shellHeightPx = useLiveTranscriptShellHeightPx(useViewportHeight);
+  const shellHeightCss = `${shellHeightPx}px`;
+  const fillColumn = layout === 'column-fill';
+
   return (
-    <div className="glass flex h-[56vh] min-h-[320px] max-h-[560px] flex-col overflow-hidden rounded-3xl">
+    <div
+      className={[
+        'glass flex flex-col overflow-hidden rounded-3xl',
+        fillColumn ? 'min-h-0 h-full flex-1' : 'shrink-0',
+      ].join(' ')}
+      style={
+        fillColumn
+          ? undefined
+          : {
+              height: shellHeightCss,
+              minHeight: shellHeightCss,
+              maxHeight: shellHeightCss,
+            }
+      }
+    >
       <div
         className="flex items-center justify-between border-b px-5 py-3"
         style={{ borderColor: 'var(--lumen-glass-border)' }}
@@ -309,7 +365,7 @@ export function LiveTranscript({
                 isLatest &&
                 recordingClockAligned;
               const isSpeakingNow = isPlaybackHighlight || isLiveTailHighlight;
-              const sentenceSpanClass = `${color.text} ${s.isComplete ? '' : 'opacity-90'} ${isPlaybackHighlight ? 'font-semibold' : ''} ${isSpeakingNow ? 'transcript-active inline' : ''}`;
+              const sentenceSpanClass = `${s.isComplete ? '' : 'opacity-90'} ${isPlaybackHighlight ? 'font-semibold' : ''} ${isSpeakingNow ? 'transcript-active inline' : ''}`;
               const speakerName = displaySpeakerName(s.speakerId, speakerMap, order);
               const speakerStatus = s.speakerId
                 ? speakerStatusMap.get(s.speakerId) || 'unknown'
@@ -337,7 +393,8 @@ export function LiveTranscript({
                       <button
                         type="button"
                         onClick={() => onSeek(seekMs)}
-                        className={`shrink-0 pt-1 font-mono text-[10px] tabular-nums ${color.label} hover:underline`}
+                        className="shrink-0 pt-1 font-mono text-[10px] tabular-nums hover:underline"
+                        style={color.labelStyle}
                         title="Seek playback to this time"
                       >
                         {formatTime(displayMs)}
@@ -346,10 +403,11 @@ export function LiveTranscript({
                         {canEdit ? (
                           <button
                             type="button"
-                            className={`mr-2 inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${color.label} hover:bg-white/[0.16]`}
+                            className="lumen-interactive-hover mr-2 inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide"
                             style={{
                               borderColor: 'var(--lumen-glass-border-strong)',
                               background: 'var(--lumen-glass-fill-strong)',
+                              ...color.labelStyle,
                             }}
                             onClick={(e) => {
                               e.stopPropagation();
@@ -362,10 +420,11 @@ export function LiveTranscript({
                           </button>
                         ) : (
                           <span
-                            className={`mr-2 inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${color.label}`}
+                            className="mr-2 inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide"
                             style={{
                               borderColor: 'var(--lumen-glass-border-strong)',
                               background: 'var(--lumen-glass-fill-strong)',
+                              ...color.labelStyle,
                             }}
                             title={speakerMetaTitle}
                           >
@@ -378,7 +437,7 @@ export function LiveTranscript({
                           className="inline text-left"
                           title="Seek playback to this segment"
                         >
-                          <span className={sentenceSpanClass}>
+                          <span className={sentenceSpanClass} style={color.lineStyle}>
                             {s.text}
                             {!s.isComplete && (
                               <span
@@ -393,22 +452,24 @@ export function LiveTranscript({
                   ) : (
                     <>
                       <span
-                        className={`shrink-0 pt-1 font-mono text-[10px] tabular-nums ${color.label}`}
+                        className="shrink-0 pt-1 font-mono text-[10px] tabular-nums"
+                        style={color.labelStyle}
                       >
                         {formatTime(displayMs)}
                       </span>
                       <p className="text-sm">
                         <span
-                          className={`mr-2 inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${color.label}`}
+                          className="mr-2 inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide"
                           style={{
                             borderColor: 'var(--lumen-glass-border-strong)',
                             background: 'var(--lumen-glass-fill-strong)',
+                            ...color.labelStyle,
                           }}
                           title={speakerMetaTitle}
                         >
                           {speakerName}
                         </span>
-                        <span className={sentenceSpanClass}>
+                        <span className={sentenceSpanClass} style={color.lineStyle}>
                           {s.text}
                           {!s.isComplete && (
                             <span
