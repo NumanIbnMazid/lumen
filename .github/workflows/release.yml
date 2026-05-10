@@ -73,6 +73,12 @@ jobs:
       # ── Python / sidecar ──────────────────────────────────────────
       - uses: astral-sh/setup-uv@v5
 
+      # PyTorch torchcodec wheels link FFmpeg’s libavutil; brew ships compatible dylibs so
+      # pyannote import during PyInstaller analysis doesn’t spam dlopen warnings on Apple runners.
+      - name: Install FFmpeg (macOS sidecar / torchcodec)
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
+
       - name: Install Linux system libs (sidecar deps)
         if: runner.os == 'Linux'
         run: |
@@ -157,7 +163,6 @@ jobs:
           # APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           # TAURI_PRIVATE_KEY: ${{ secrets.TAURI_PRIVATE_KEY }}
           # TAURI_KEY_PASSWORD: ${{ secrets.TAURI_KEY_PASSWORD }}
-          TAURI_SIGNING_PRIVATE_KEY: ''
 
       # ── Upload ────────────────────────────────────────────────────
       - name: Upload installer

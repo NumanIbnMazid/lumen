@@ -311,31 +311,39 @@ mod imp {
         mixer: &Arc<Mixer>,
         stop_rx: &std::sync::mpsc::Receiver<()>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        initialize_mta()
-            .ok()
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("initialize_mta: {e}")))?;
+        initialize_mta().ok().map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::Other, format!("initialize_mta: {e}"))
+        })?;
 
         let enumerator = DeviceEnumerator::new().map_err(|e| {
-            std::io::Error::new(std::io::ErrorKind::Other, format!("DeviceEnumerator::new: {e}"))
+            std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!("DeviceEnumerator::new: {e}"),
+            )
         })?;
-        let device = enumerator.get_default_device(&Direction::Render).map_err(|e| {
-            std::io::Error::new(std::io::ErrorKind::Other, format!("get_default_device: {e}"))
-        })?;
+        let device = enumerator
+            .get_default_device(&Direction::Render)
+            .map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    format!("get_default_device: {e}"),
+                )
+            })?;
         let mut audio_client = device.get_iaudioclient()?;
 
-        let (_, mix_format) = audio_client.get_mixformat()?;
-        let blockalign = mix_format.get_blockalign();
+        let mix_format = audio_client.get_mixformat()?;
+        let blockalign = mix_format.get_blockalign() as usize;
         let sample_rate = mix_format.get_samplespersec();
         let channels = mix_format.get_nchannels() as usize;
 
-        let desired_period_ns = 200_0000i64; // 200 ms in 100-ns units
-        audio_client.initialize_client(
-            &mix_format,
-            desired_period_ns,
-            &Direction::Capture,
-            &ShareMode::Shared,
-            true, // loopback
-        )?;
+        // Shared render-device loopback: initialize for capture + LOOPBACK flag (wasapi 0.23).
+        // Buffer duration in 100-ns units (10_000 = 1 ms).
+        let buffer_duration_hns: i64 = 200 * 10_000; // 200 ms
+        let stream_mode = StreamMode::EventsShared {
+            autoconvert: true,
+            buffer_duration_hns,
+        };
+        audio_client.initialize_client(&mix_format, &Direction::Capture, &stream_mode)?;
 
         let h_event = audio_client.set_get_eventhandle()?;
         let capture_client = audio_client.get_audiocaptureclient()?;
@@ -349,18 +357,16 @@ mod imp {
                 break;
             }
 
-            h_event.wait_for_event(100)?;
+            let _ = h_event.wait_for_event(100);
 
-            let (data, _flags) = capture_client
-                .get_next_packet_size()
-                .and_then(|count| {
-                    if count > 0 {
-                        capture_client.read_from_device(blockalign as usize, count)
-                    } else {
-                        Ok((vec![], 0))
-                    }
-                })
-                .unwrap_or_default();
+            let packet_frames = match capture_client.get_next_packet_size()? {
+                Some(n) if n > 0 => n,
+                _ => continue,
+            };
+
+            let nbytes = packet_frames as usize * blockalign;
+            let mut data = vec![0u8; nbytes];
+            let (_frames, _info) = capture_client.read_from_device(&mut data)?;
 
             if data.is_empty() {
                 continue;
