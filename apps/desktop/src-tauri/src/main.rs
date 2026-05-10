@@ -267,6 +267,14 @@ fn main() {
         }
     });
 
+    match db.recover_orphaned_meetings_after_unclean_shutdown() {
+        Ok(0) => {}
+        Ok(n) => eprintln!(
+            "[lumen] marked {n} session(s) as done after unclean shutdown (were stuck as recording)"
+        ),
+        Err(e) => eprintln!("[lumen] recover orphaned meetings: {e}"),
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .manage(SidecarState {
