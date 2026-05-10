@@ -48,7 +48,9 @@ jobs:
           - os: windows-2022
             target: x86_64-pc-windows-msvc
             sidecar_suffix: x86_64-pc-windows-msvc
-            bundle_glob: 'apps/desktop/src-tauri/target/release/bundle/msi/*.msi'
+            bundle_glob: |
+              apps/desktop/src-tauri/target/release/bundle/nsis/*setup*.exe
+              apps/desktop/src-tauri/target/release/bundle/msi/*.msi
             artifact_name: lumen-windows-x64
 
     runs-on: ${{ matrix.os }}
@@ -189,7 +191,7 @@ jobs:
             | **macOS Apple Silicon** | `lumen-macos-arm64` → `.dmg` |
             | **macOS Intel** | `lumen-macos-x64` → `.dmg` |
             | **Linux x64** | `lumen-linux-x64` → `.deb` and `.AppImage` |
-            | **Windows x64** | `lumen-windows-x64` → `.msi` |
+            | **Windows x64** | `lumen-windows-x64` → **`*-setup.exe`** (NSIS, recommended) and **`.msi`** (WiX) |
 
             Version tag **${{ github.ref_name }}** is written into `package.json`, `Cargo.toml`, and `tauri.conf.json` before each build, so **Settings → About** matches this release.
           files: dist/**/*

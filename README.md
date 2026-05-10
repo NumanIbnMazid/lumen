@@ -230,7 +230,7 @@ pnpm check-version             # fail if any manifest disagrees (runs in CI)
 node scripts/sync-app-version.mjs --set 0.2.0   # bump all manifests to 0.2.0
 ```
 
-- **Shipping:** Push an annotated tag `v*` (for example `v0.2.0`). [`.github/workflows/release.yml`](.github/workflows/release.yml) aligns manifests to the tag, builds **macOS arm64/x64**, **Linux x64** (`.deb` + `.AppImage`), and **Windows x64** (`.msi`), uploads each installer as an artifact, then creates a **published** GitHub Release with all assets attached. Tags containing `-` (for example `v1.0.0-rc.1`) are marked **prerelease**.
+- **Shipping:** Push an annotated tag `v*` (for example `v0.2.0`). [`.github/workflows/release.yml`](.github/workflows/release.yml) aligns manifests to the tag, builds **macOS arm64/x64**, **Linux x64** (`.deb` + `.AppImage`), and **Windows x64** (**`*-setup.exe`** via NSIS plus **`.msi`** via WiX), uploads each installer as an artifact, then creates a **published** GitHub Release with all assets attached. Tags containing `-` (for example `v1.0.0-rc.1`) are marked **prerelease**. Regenerate branded installer bitmaps after changing colors: `pnpm generate-installer-assets`.
 
 ---
 
