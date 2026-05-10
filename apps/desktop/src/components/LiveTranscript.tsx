@@ -63,7 +63,7 @@ function indexByNormalizedTimeline(
   if (!Number.isFinite(transcriptTailMs) || transcriptTailMs <= 0) return null;
   const clamped = Math.min(Math.max(positionMs, 0), durationMs);
   const mappedTranscriptMs = (clamped / durationMs) * transcriptTailMs;
-  return sentenceIndexAtPlayhead(sentences, mappedTranscriptMs);
+  return sentenceIndexAtPlayhead(sentences, mappedTranscriptMs, 'latest-contained');
 }
 
 function needsSyntheticPlaybackTimeline(sentences: Sentence[]): boolean {
@@ -145,24 +145,28 @@ export function LiveTranscript({
   const playbackHighlightIdx = useMemo(() => {
     if (sentences.length === 0) return null;
     if (playbackClock) {
-      const byNormalizedTimeline = indexByNormalizedTimeline(
-        sentences,
-        playbackClock.positionMs,
-        playbackClock.durationMs,
-        transcriptTailMs
-      );
-      if (byNormalizedTimeline !== null) return byNormalizedTimeline;
-      return computeFilePlaybackKaraokeIndex(
-        sentences.length,
-        playbackClock.positionMs,
-        playbackClock.durationMs,
-        transcriptTailMs
-      );
+      const pos = playbackClock.positionMs;
+      const dur = playbackClock.durationMs;
+
+      // Degenerate timestamps (e.g. all zeros): equal slices track scrubbing without skew.
+      if (useSyntheticTimeline) {
+        return computeFilePlaybackKaraokeIndex(sentences.length, pos, dur, transcriptTailMs);
+      }
+
+      // Usable segment times are on the same ms timeline as the WAV (`currentTime * 1000`).
+      // Normalizing by `transcriptTailMs / durationMs` skews early when the file is longer than
+      // the last transcript timestamp (silence tail), which keeps the highlight on the prior line.
+      const direct = sentenceIndexAtPlayhead(sentences, pos, 'latest-contained');
+      if (direct !== null) return direct;
+
+      const normalized = indexByNormalizedTimeline(sentences, pos, dur, transcriptTailMs);
+      if (normalized !== null) return normalized;
+      return computeFilePlaybackKaraokeIndex(sentences.length, pos, dur, transcriptTailMs);
     }
     if (activeMs == null) return null;
     if (!Number.isFinite(activeMs)) return null;
     return sentenceIndexAtPlayhead(sentences, activeMs);
-  }, [sentences, playbackClock, transcriptTailMs, activeMs]);
+  }, [sentences, playbackClock, transcriptTailMs, activeMs, useSyntheticTimeline]);
 
   const syncPlaybackScroll = inFilePlaybackSync || (activeMs != null && Number.isFinite(activeMs));
 

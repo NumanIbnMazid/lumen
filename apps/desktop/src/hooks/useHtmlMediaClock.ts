@@ -9,8 +9,8 @@ function readClock(el: HTMLMediaElement): HtmlMediaClockMs {
   const t = el.currentTime;
   const d = el.duration;
   return {
-    positionMs: Number.isFinite(t) ? Math.floor(t * 1000) : 0,
-    durationMs: Number.isFinite(d) && d > 0 ? Math.floor(d * 1000) : 0,
+    positionMs: Number.isFinite(t) ? Math.round(t * 1000) : 0,
+    durationMs: Number.isFinite(d) && d > 0 ? Math.round(d * 1000) : 0,
   };
 }
 

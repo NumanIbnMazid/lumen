@@ -31,6 +31,16 @@ describe('sentenceIndexAtPlayhead', () => {
     expect(sentenceIndexAtPlayhead(sentences, 3001)).toBe(1);
   });
 
+  it('latest-contained mode advances to the newer overlapping utterance (file playback karaoke)', () => {
+    const sentences = [
+      S({ id: 'a', startMs: 0, endMs: 3000, text: 'First.', isComplete: true }),
+      S({ id: 'b', startMs: 2500, endMs: 4000, text: 'Second.', isComplete: true }),
+    ];
+    expect(sentenceIndexAtPlayhead(sentences, 2600, 'latest-contained')).toBe(1);
+    expect(sentenceIndexAtPlayhead(sentences, 3000, 'latest-contained')).toBe(1);
+    expect(sentenceIndexAtPlayhead(sentences, 3001, 'latest-contained')).toBe(1);
+  });
+
   it('falls back to last started sentence in gaps', () => {
     const sentences = [
       S({ id: 'a', startMs: 0, endMs: 1000, text: 'One.', isComplete: true }),
