@@ -151,19 +151,10 @@ jobs:
 
       # Pass `--target` to the Tauri CLI (`tauri build -t`), not after `--` as runner-only args.
       # Otherwise Cargo emits `target/<triple>/release/` but the bundler resolves `target/release/` -> ENOENT.
+      # Code signing: add an `env:` block under this step when repo secrets exist.
       - name: Build Tauri app
         working-directory: apps/desktop
         run: pnpm tauri build --target ${{ matrix.target }}
-        env:
-          # Code signing placeholders - add secrets to repo settings when ready.
-          # APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          # APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          # APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          # APPLE_ID: ${{ secrets.APPLE_ID }}
-          # APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          # APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          # TAURI_PRIVATE_KEY: ${{ secrets.TAURI_PRIVATE_KEY }}
-          # TAURI_KEY_PASSWORD: ${{ secrets.TAURI_KEY_PASSWORD }}
 
       # -- Upload --
       - name: Upload installer
