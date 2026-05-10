@@ -48,22 +48,20 @@ async def test_summarize_claude() -> None:
 
 
 @pytest.mark.asyncio
-async def test_summarize_ollama() -> None:
-    with patch("lumen_ai.providers.ollama.generate_summary", return_value=_FAKE_RESPONSE):
-        async with AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-            resp = await client.post(
-                "/summarize",
-                json={
-                    "transcript": _TRANSCRIPT,
-                    "template": "standup",
-                    "provider": "ollama",
-                    "ollama_model": "llama3.2",
-                },
-            )
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["title"] == "Weekly Sync"
-    assert body["provider_used"] == "ollama"
+async def test_summarize_ollama_rejected() -> None:
+    """Ollama is not a /summarize provider; live local LLM is not wired through this path."""
+    async with AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post(
+            "/summarize",
+            json={
+                "transcript": _TRANSCRIPT,
+                "template": "standup",
+                "provider": "ollama",
+                "ollama_model": "llama3.2",
+            },
+        )
+    assert resp.status_code == 422
+    assert "unknown provider" in (resp.json().get("detail") or "").lower()
 
 
 @pytest.mark.asyncio
@@ -116,16 +114,13 @@ async def test_summarize_session_list_title_in_provider_json() -> None:
 
 
 @pytest.mark.asyncio
-async def test_summarize_gemini_quota_falls_back_to_ollama() -> None:
+async def test_summarize_gemini_error_returns_502() -> None:
     def gemini_quota_error(**_: object) -> None:
         raise RuntimeError(
             "Quota exceeded for generativelanguage.googleapis.com/generate_content_free_tier_requests"
         )
 
-    with (
-        patch("lumen_ai.providers.gemini_provider.generate_summary", side_effect=gemini_quota_error),
-        patch("lumen_ai.providers.ollama.generate_summary", return_value=_FAKE_RESPONSE),
-    ):
+    with patch("lumen_ai.providers.gemini_provider.generate_summary", side_effect=gemini_quota_error):
         async with AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
             resp = await client.post(
                 "/summarize",
@@ -134,14 +129,12 @@ async def test_summarize_gemini_quota_falls_back_to_ollama() -> None:
                     "template": "meeting",
                     "provider": "gemini",
                     "api_key": "AI-test-key",
-                    "ollama_model": "llama3.2",
                 },
             )
-    assert resp.status_code == 200
-    data = resp.json()
-    assert data["provider_used"] == "ollama"
-    assert data.get("fallback_notice")
-    assert "Ollama" in (data["fallback_notice"] or "")
+    assert resp.status_code == 502
+    body = resp.json()
+    assert "detail" in body
+    assert "gemini" in (body.get("detail") or "").lower()
 
 
 @pytest.mark.asyncio
