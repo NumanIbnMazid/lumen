@@ -2,6 +2,7 @@ import { error as logToFile } from '@tauri-apps/plugin-log';
 import { Component, type ErrorInfo, type ReactNode } from 'react';
 
 import { recordClientError } from '../lib/clientErrorBuffer.js';
+import { describeUnknownError } from '../lib/userFacingError.js';
 
 interface Props {
   children: ReactNode;
@@ -29,6 +30,7 @@ export class AppErrorBoundary extends Component<Props, State> {
 
   override render(): ReactNode {
     if (this.state.error) {
+      const { title, userMessage, copyReportText } = describeUnknownError(this.state.error);
       return (
         <div
           className="flex min-h-screen flex-col items-center justify-center gap-4 px-8 py-12"
@@ -37,21 +39,29 @@ export class AppErrorBoundary extends Component<Props, State> {
             color: 'var(--lumen-text-primary, #f4f4f5)',
           }}
         >
-          <p className="text-lg font-semibold text-rose-300">Something went wrong</p>
-          <pre className="max-h-48 max-w-xl overflow-auto whitespace-pre-wrap rounded-xl bg-black/40 p-4 text-xs text-rose-100/90">
-            {this.state.error.message}
+          <p className="text-lg font-semibold text-rose-300">{title}</p>
+          <pre className="max-h-48 max-w-xl overflow-auto whitespace-pre-wrap rounded-xl bg-black/40 p-4 text-sm text-rose-100/90">
+            {userMessage}
           </pre>
           <p className="max-w-md text-center text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
-            Details were written to the app log. Use Settings → Help → Report a problem to copy
-            diagnostics.
+            A short report was written to the local log. Copy details below if you contact support.
           </p>
-          <button
-            type="button"
-            className="rounded-xl bg-white/10 px-4 py-2 text-sm hover:bg-white/15"
-            onClick={() => this.setState({ error: null })}
-          >
-            Try again
-          </button>
+          <div className="flex flex-wrap items-center justify-center gap-3">
+            <button
+              type="button"
+              className="rounded-xl bg-white/10 px-4 py-2 text-sm hover:bg-white/15"
+              onClick={() => void navigator.clipboard.writeText(copyReportText)}
+            >
+              Copy details
+            </button>
+            <button
+              type="button"
+              className="rounded-xl bg-indigo-500/90 px-4 py-2 text-sm text-white hover:bg-indigo-500"
+              onClick={() => this.setState({ error: null })}
+            >
+              Try again
+            </button>
+          </div>
         </div>
       );
     }
