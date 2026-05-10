@@ -1,7 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { SparkButton } from '../components/SparkButton.js';
 import { useRecording } from '../hooks/useRecording.js';
 import { formatDuration, formatSessionDate, useSessions } from '../hooks/useSessions.js';
 import { APP_NAME } from '../lib/brand.js';
@@ -9,8 +8,7 @@ import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
 
 export function Home() {
   const navigate = useNavigate();
-  const { status, error, dismissError } = useRecording();
-  const isActive = status === 'recording' || status === 'paused';
+  const { error, dismissError } = useRecording();
 
   return (
     <div className="flex h-full flex-col items-center justify-center px-8 pb-12 overflow-y-auto">
@@ -79,11 +77,6 @@ export function Home() {
               See every meeting clearly.
             </p>
           </div>
-          {!isActive && (
-            <div className="mx-auto w-48">
-              <SparkButton />
-            </div>
-          )}
         </div>
 
         {/* Recent recordings strip */}

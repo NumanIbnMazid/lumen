@@ -42,12 +42,18 @@ export function TranscriptOverlay({ meetingId }: Props) {
   return (
     <div
       className="flex h-screen flex-col select-none overflow-hidden"
-      style={{ background: 'linear-gradient(160deg, #0d0d14 0%, #11111d 100%)' }}
+      style={{
+        background: 'var(--lumen-bg-deep)',
+        backgroundImage: `radial-gradient(ellipse 85% 60% at 50% -20%, var(--lumen-bg-aura-1), transparent 55%),
+          radial-gradient(ellipse 70% 50% at 100% 40%, var(--lumen-bg-aura-2), transparent 50%),
+          radial-gradient(ellipse 65% 45% at 0% 100%, var(--lumen-bg-aura-3), transparent 45%)`,
+        color: 'var(--lumen-text-primary)',
+      }}
     >
       {/* ── Title bar ─────────────────────────────────────────────────── */}
       <div
         className="flex shrink-0 items-center justify-between border-b px-4 py-2.5"
-        style={{ borderColor: 'rgba(255,255,255,0.07)', cursor: 'default' }}
+        style={{ borderColor: 'var(--lumen-glass-border)', cursor: 'default' }}
         data-tauri-drag-region
       >
         <div className="flex items-center gap-2.5">
@@ -56,11 +62,14 @@ export function TranscriptOverlay({ meetingId }: Props) {
             <span className="absolute inset-0 animate-ping rounded-full bg-rose-500 opacity-60" />
             <span className="relative h-2 w-2 rounded-full bg-rose-400" />
           </span>
-          <span className="text-[11px] font-semibold uppercase tracking-[0.18em] text-white/40">
+          <span
+            className="text-[11px] font-semibold uppercase tracking-[0.18em]"
+            style={{ color: 'var(--lumen-text-tertiary)' }}
+          >
             Live Captions
           </span>
         </div>
-        <span className="text-[10px] tabular-nums text-white/25">
+        <span className="text-[10px] tabular-nums" style={{ color: 'var(--lumen-text-muted)' }}>
           {sentences.length > 0
             ? `${sentences.length} ${sentences.length === 1 ? 'line' : 'lines'}`
             : 'Waiting…'}
@@ -71,7 +80,9 @@ export function TranscriptOverlay({ meetingId }: Props) {
       <div className="flex-1 overflow-y-auto px-4 py-3 space-y-1">
         {sentences.length === 0 ? (
           <div className="flex h-full items-center justify-center">
-            <p className="text-xs italic text-white/20">Listening for speech…</p>
+            <p className="text-xs italic" style={{ color: 'var(--lumen-text-muted)' }}>
+              Listening for speech…
+            </p>
           </div>
         ) : (
           sentences.map((s, idx) => {
@@ -82,34 +93,40 @@ export function TranscriptOverlay({ meetingId }: Props) {
               <div
                 key={s.id}
                 className={`flex items-start gap-3 rounded-xl px-3 py-2 transition-colors ${
-                  isLatest ? 'bg-white/[0.04]' : ''
+                  isLatest ? 'bg-black/[0.04] dark:bg-white/[0.04]' : ''
                 }`}
               >
                 {/* Timestamp */}
                 <span
-                  className={`shrink-0 pt-px font-mono text-[10px] tabular-nums leading-5 ${color.label} opacity-60`}
+                  className="shrink-0 pt-px font-mono text-[10px] tabular-nums leading-5 opacity-75"
+                  style={color.labelStyle}
                 >
                   {formatTime(s.startMs)}
                 </span>
 
                 {/* Text */}
                 <p
-                  className={`text-[13px] leading-relaxed ${color.text} ${
-                    isLatest ? 'opacity-100' : 'opacity-60'
+                  className={`text-[13px] leading-relaxed ${
+                    isLatest ? 'opacity-100' : 'opacity-75'
                   }`}
+                  style={color.lineStyle}
                 >
                   <span
-                    className={`mr-2 inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${color.label}`}
+                    className="mr-2 inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide"
                     style={{
-                      borderColor: 'rgba(255,255,255,0.35)',
-                      background: 'rgba(255,255,255,0.12)',
+                      borderColor: 'var(--lumen-glass-border-strong)',
+                      background: 'var(--lumen-glass-fill-strong)',
+                      ...color.labelStyle,
                     }}
                   >
                     {speakerName}
                   </span>
                   {s.text}
                   {!s.isComplete && (
-                    <span className="ml-1 inline-block h-3.5 w-0.5 animate-pulse rounded-full bg-white/50 align-middle" />
+                    <span
+                      className="ml-1 inline-block h-3.5 w-0.5 animate-pulse rounded-full align-middle"
+                      style={{ background: 'var(--lumen-text-muted)' }}
+                    />
                   )}
                 </p>
               </div>

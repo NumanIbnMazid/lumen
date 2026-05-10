@@ -14,7 +14,6 @@ import { SummaryTemplateManagerModal } from '../components/SummaryTemplateManage
 import { ThemePicker } from '../components/ThemePicker.js';
 import { type Settings, normalizeSettingsInbound, useSettings } from '../hooks/useSettings.js';
 import type { ThemeKey } from '../hooks/useTheme.js';
-import { APP_NAME } from '../lib/brand.js';
 
 /** Offline AssemblyAI `speech_models` — order matters for routing fallback. */
 const ASM_AI_TRANSCRIPTION_MODELS: Record<
@@ -90,16 +89,11 @@ class SettingsErrorBoundary extends Component<{ children: ReactNode }, SettingsE
   }
 }
 
-interface AudioDeviceInfo {
-  name: string;
-  isDefault: boolean;
-}
-
 type SettingsTabId = 'general' | 'transcription' | 'recap';
 
 const SETTINGS_TABS: { id: SettingsTabId; label: string; hint: string }[] = [
-  { id: 'general', label: 'General', hint: 'Theme, mic, system audio' },
-  { id: 'transcription', label: 'Transcription', hint: 'Providers, keys, language' },
+  { id: 'general', label: 'General', hint: 'Theme' },
+  { id: 'transcription', label: 'Transcription', hint: 'Providers & API keys' },
   { id: 'recap', label: 'Recap', hint: 'AI recap engine & defaults' },
 ];
 
@@ -107,8 +101,6 @@ export function SettingsPage() {
   const { settings, saving, save } = useSettings();
   const [form, setForm] = useState<Settings | null>(null);
   const [activeTab, setActiveTab] = useState<SettingsTabId>('general');
-  const [audioDevices, setAudioDevices] = useState<AudioDeviceInfo[]>([]);
-  const [screenRecordingGranted, setScreenRecordingGranted] = useState<boolean | null>(null);
   const [activeTranscriptionBackend, setActiveTranscriptionBackend] = useState<string | null>(null);
   const [templateModalOpen, setTemplateModalOpen] = useState(false);
   const [templateModalCreate, setTemplateModalCreate] = useState(false);
@@ -116,15 +108,6 @@ export function SettingsPage() {
   /** Always latest form for debounced save (avoids persisting a stale snapshot). */
   const formRef = useRef<Settings | null>(null);
   formRef.current = form;
-
-  useEffect(() => {
-    invoke<AudioDeviceInfo[]>('list_audio_input_devices')
-      .then(setAudioDevices)
-      .catch(() => {});
-    invoke<boolean>('check_screen_recording_permission')
-      .then(setScreenRecordingGranted)
-      .catch(() => setScreenRecordingGranted(null));
-  }, []);
 
   useEffect(() => {
     let unlistenFn: (() => void) | null = null;
@@ -313,85 +296,6 @@ export function SettingsPage() {
                     />
                   </Field>
                 </Section>
-
-                <Section title="Voice & Capture">
-                  <Field label="Microphone" hint="Input device for your voice">
-                    <select
-                      className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm outline-none focus:glass-input-focus"
-                      style={{ color: 'var(--lumen-text-primary)' }}
-                      value={form.micDevice ?? ''}
-                      onChange={(e) => set('micDevice', e.target.value || null)}
-                    >
-                      <option value="">System Default</option>
-                      {audioDevices.map((d) => (
-                        <option key={d.name} value={d.name}>
-                          {d.name}
-                          {d.isDefault ? ' (default)' : ''}
-                        </option>
-                      ))}
-                    </select>
-                  </Field>
-
-                  <Field label="System Audio" hint="Capture meeting audio from other participants">
-                    <label
-                      className="flex cursor-pointer items-start gap-2.5 rounded-xl px-3.5 py-2.5"
-                      style={{ background: 'var(--lumen-glass-fill)' }}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={form.captureSystemAudio}
-                        onChange={(e) => {
-                          const next = e.target.checked;
-                          set('captureSystemAudio', next);
-                          if (next && screenRecordingGranted === false) {
-                            invoke<boolean>('request_screen_recording_permission')
-                              .then(setScreenRecordingGranted)
-                              .catch(() => {});
-                          }
-                        }}
-                        className="mt-0.5 h-4 w-4 cursor-pointer accent-indigo-400"
-                      />
-                      <span className="flex flex-col gap-0.5">
-                        <span className="text-sm" style={{ color: 'var(--lumen-text-primary)' }}>
-                          Also capture what the system is playing
-                        </span>
-                        <span
-                          className="text-[10px] leading-snug"
-                          style={{ color: 'var(--lumen-text-muted)' }}
-                        >
-                          Records meeting participants' voices, video audio, etc. No extra software
-                          needed.
-                        </span>
-                      </span>
-                    </label>
-                    {form.captureSystemAudio && screenRecordingGranted === false && (
-                      <div className="mt-2 rounded-xl bg-amber-500/10 px-3 py-2 text-[11px] leading-snug text-amber-200/90">
-                        <p className="font-medium text-amber-100">
-                          Screen Recording permission required
-                        </p>
-                        <p className="mt-1 text-amber-200/80">
-                          Open{' '}
-                          <span className="font-medium">
-                            System Settings → Privacy &amp; Security → Screen &amp; System Audio
-                            Recording
-                          </span>
-                          , enable {APP_NAME}, then quit &amp; relaunch.
-                        </p>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            invoke<boolean>('request_screen_recording_permission')
-                              .then(setScreenRecordingGranted)
-                              .catch(() => {});
-                          }}
-                          className="mt-1.5 text-amber-100 underline underline-offset-2 hover:text-white"
-                        >
-                          Open permission prompt
-                        </button>
-                      </div>
-                    )}
-                  </Field>
-                </Section>
               </>
             ) : null}
 
@@ -410,28 +314,6 @@ export function SettingsPage() {
                     >
                       <option value="speechmatics">Speechmatics batch</option>
                       <option value="assemblyai">AssemblyAI</option>
-                    </select>
-                  </Field>
-
-                  <Field label="Spoken language" hint="Speechmatics live uses this when not Auto">
-                    <select
-                      className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm outline-none focus:glass-input-focus"
-                      style={{ color: 'var(--lumen-text-primary)' }}
-                      value={form.transcriptionLanguage}
-                      onChange={(e) => set('transcriptionLanguage', e.target.value)}
-                    >
-                      <option value="auto">Auto</option>
-                      <option value="en">English</option>
-                      <option value="bn">Bengali (বাংলা)</option>
-                      <option value="hi">Hindi (हिन्दी)</option>
-                      <option value="es">Spanish</option>
-                      <option value="fr">French</option>
-                      <option value="de">German</option>
-                      <option value="ja">Japanese</option>
-                      <option value="zh">Chinese (Mandarin)</option>
-                      <option value="ar">Arabic</option>
-                      <option value="pt">Portuguese</option>
-                      <option value="ru">Russian</option>
                     </select>
                   </Field>
 

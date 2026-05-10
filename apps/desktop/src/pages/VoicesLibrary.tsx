@@ -417,8 +417,7 @@ export function VoicesLibraryPage() {
                     type="button"
                     onClick={() => setShowDeleteConfirm(true)}
                     disabled={deleting}
-                    className="rounded-lg px-3 py-2 text-xs hover:bg-rose-500/20 disabled:opacity-50"
-                    style={{ color: 'var(--lumen-text-tertiary)' }}
+                    className="lumen-btn-danger rounded-lg px-3 py-2 text-xs disabled:opacity-50"
                   >
                     {deleting ? 'Deleting…' : 'Delete'}
                   </button>
@@ -620,7 +619,8 @@ export function VoicesLibraryPage() {
       {showDeleteConfirm && selected && (
         <dialog
           open
-          className="fixed inset-0 z-[999] m-0 flex h-full w-full items-center justify-center bg-black/50 px-4"
+          className="fixed inset-0 z-[999] m-0 flex h-full w-full items-center justify-center px-4"
+          style={{ background: 'var(--lumen-modal-scrim)' }}
           onClick={(e) => {
             if (e.target === e.currentTarget && !deleting) setShowDeleteConfirm(false);
           }}
@@ -629,19 +629,15 @@ export function VoicesLibraryPage() {
           }}
           aria-label="Delete speaker profile confirmation"
         >
-          <div className="glass w-full max-w-md rounded-2xl p-5 space-y-3">
-            <h3 className="text-sm font-semibold" style={{ color: 'var(--lumen-text-primary)' }}>
-              Delete this speaker profile?
-            </h3>
-            <p className="text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
-              This will remove voice memory for "{selected.name}" across sessions.
-            </p>
+          <div className="lumen-modal-panel max-w-md space-y-3 rounded-2xl">
+            <h3>Delete this speaker profile?</h3>
+            <p>This will remove voice memory for "{selected.name}" across sessions.</p>
             <div className="flex justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setShowDeleteConfirm(false)}
                 disabled={deleting}
-                className="rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-white/[0.08] disabled:opacity-50 disabled:cursor-not-allowed"
+                className="lumen-interactive-hover rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-50 disabled:cursor-not-allowed"
                 style={{ color: 'var(--lumen-text-secondary)' }}
               >
                 Cancel
@@ -650,7 +646,7 @@ export function VoicesLibraryPage() {
                 type="button"
                 onClick={() => void deleteSelected()}
                 disabled={deleting}
-                className="rounded-lg px-3 py-1.5 text-xs font-medium bg-rose-500/20 text-rose-300 hover:bg-rose-500/30 disabled:opacity-50 disabled:cursor-not-allowed"
+                className="lumen-btn-danger rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 {deleting ? 'Deleting...' : 'Delete'}
               </button>
@@ -661,7 +657,8 @@ export function VoicesLibraryPage() {
       {showMergeConfirm && selected && (
         <dialog
           open
-          className="fixed inset-0 z-[999] m-0 flex h-full w-full items-center justify-center bg-black/50 px-4"
+          className="fixed inset-0 z-[999] m-0 flex h-full w-full items-center justify-center px-4"
+          style={{ background: 'var(--lumen-modal-scrim)' }}
           onClick={(e) => {
             if (e.target === e.currentTarget && !merging) setShowMergeConfirm(false);
           }}
@@ -670,11 +667,9 @@ export function VoicesLibraryPage() {
           }}
           aria-label="Merge speaker profile confirmation"
         >
-          <div className="glass w-full max-w-md rounded-2xl p-5 space-y-3">
-            <h3 className="text-sm font-semibold" style={{ color: 'var(--lumen-text-primary)' }}>
-              Merge speaker profiles?
-            </h3>
-            <p className="text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
+          <div className="lumen-modal-panel max-w-md space-y-3 rounded-2xl">
+            <h3>Merge speaker profiles?</h3>
+            <p>
               Merge "{selected.name}" into "
               {profiles.find((p) => p.id === mergeTargetId)?.name ?? 'selected target'}"?
             </p>
@@ -683,7 +678,7 @@ export function VoicesLibraryPage() {
                 type="button"
                 onClick={() => setShowMergeConfirm(false)}
                 disabled={merging}
-                className="rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-white/[0.08] disabled:opacity-50 disabled:cursor-not-allowed"
+                className="lumen-interactive-hover rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-50 disabled:cursor-not-allowed"
                 style={{ color: 'var(--lumen-text-secondary)' }}
               >
                 Cancel
@@ -692,8 +687,12 @@ export function VoicesLibraryPage() {
                 type="button"
                 onClick={() => void mergeSelectedIntoTarget()}
                 disabled={merging}
-                className="rounded-lg px-3 py-1.5 text-xs font-medium bg-indigo-500/20 hover:bg-indigo-500/30 disabled:opacity-50 disabled:cursor-not-allowed"
-                style={{ color: 'var(--lumen-text-primary)' }}
+                className="rounded-lg border px-3 py-1.5 text-xs font-medium transition-[background-color,border-color,opacity] hover:opacity-90 active:opacity-80 disabled:opacity-50 disabled:cursor-not-allowed"
+                style={{
+                  color: 'var(--lumen-accent-from)',
+                  borderColor: 'color-mix(in srgb, var(--lumen-accent-from) 38%, transparent)',
+                  background: 'color-mix(in srgb, var(--lumen-accent-from) 18%, transparent)',
+                }}
               >
                 {merging ? 'Merging...' : 'Merge'}
               </button>

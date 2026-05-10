@@ -2,7 +2,16 @@ import { invoke } from '@tauri-apps/api/core';
 import { LogicalSize } from '@tauri-apps/api/dpi';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { type WheelEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  type WheelEvent,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import { flushSync } from 'react-dom';
 import { useRecording } from '../hooks/useRecording.js';
 import { useSettings } from '../hooks/useSettings.js';
 import { useSpeakers } from '../hooks/useSpeakers.js';
@@ -18,24 +27,37 @@ import {
   speakerColor,
   speakerOrder,
 } from '../lib/transcript.js';
-
-interface AudioDeviceInfo {
-  name: string;
-  id: string;
-}
+import { TRANSCRIPTION_LANGUAGE_OPTIONS } from '../lib/transcriptionLanguageOptions.js';
 
 const WAVE_BARS = 40;
-/** Tight fit: recording chrome + compact two-button strip (no dead space below). */
-const CONTROLS_ONLY_H = 330;
-const TRANSCRIPT_ONLY_H = 390;
-const BOTH_VISIBLE_H = 600;
+/** Full chrome + expanded transcript panel (fixed — panel uses flex-1). */
+const BOTH_VISIBLE_H = 670;
+/** Compact upper area + expanded transcript panel (approx.; compact chrome includes timer row). */
+const COMPACT_WITH_TRANSCRIPT_H = 590;
 const WINDOW_W = 440;
+/**
+ * Min window height when transcript is collapsed and full recording chrome is shown — guards low
+ * layout reads. Align with `open_pulse_window` inner height in `recording.rs` (first paint).
+ */
+const PULSE_COLLAPSED_FLOOR_FULL_CHROME_H = 350;
+/** Min height when transcript collapsed + compact chrome — keep in sync with `resize_pulse_window` min (Rust). */
+const PULSE_COLLAPSED_FLOOR_COMPACT_H = 180;
+/** Shrink OS window before measuring compact chrome — avoids shell laying out to the old tall webview. */
+const PULSE_COMPACT_PRIMING_H = 292;
+/** If compact UI still measures taller than this after priming, prime again (shell was stuck). */
+const PULSE_COMPACT_STUCK_THRESHOLD_H = 400;
 
-function pulseWindowHeight(controls: boolean, transcript: boolean): number {
-  if (controls && transcript) return BOTH_VISIBLE_H;
-  if (controls && !transcript) return CONTROLS_ONLY_H;
-  if (!controls && transcript) return TRANSCRIPT_ONLY_H;
-  return CONTROLS_ONLY_H;
+/** Prefer summing direct children — shell `getBoundingClientRect` can match the webview while it’s still tall. */
+function collapsedShellContentHeight(shell: HTMLElement): number {
+  let n = 0;
+  for (let i = 0; i < shell.children.length; i++) {
+    n += (shell.children[i] as HTMLElement).offsetHeight;
+  }
+  return Math.ceil(n);
+}
+
+function pulseExpandedWindowHeight(fullRecordingChrome: boolean): number {
+  return fullRecordingChrome ? BOTH_VISIBLE_H : COMPACT_WITH_TRANSCRIPT_H;
 }
 
 function formatTime(ms: number): string {
@@ -68,18 +90,19 @@ export function Pulse() {
     dismissError,
     transcriptionBackend,
   } = useRecording();
-  const { settings, save } = useSettings();
+  const { settings, save, saving } = useSettings();
   const [muted, setMuted] = useState(false);
   const [bars, setBars] = useState<number[]>(Array(WAVE_BARS).fill(0));
   const [showTranscript, setShowTranscript] = useState(false);
-  const [showControls, setShowControls] = useState(true);
-  const [devices, setDevices] = useState<AudioDeviceInfo[]>([]);
+  /** Full header / waveform / capture summary vs compact (transport + system-audio only). */
+  const [showRecordingChrome, setShowRecordingChrome] = useState(true);
   const [atBottom, setAtBottom] = useState(true);
   const hasSeenActiveRef = useRef(false);
   /** While `Date.now() < value`, ignore transcript `onScroll` (programmatic scroll noise). */
   const suppressScrollHandlerUntilRef = useRef(0);
   const transcriptScrollRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
+  const shellRef = useRef<HTMLDivElement>(null);
 
   // meetingId comes from URL params; hook.meetingId is always null in Pulse
   // since start() is never called from this window.
@@ -92,60 +115,112 @@ export function Pulse() {
   const sentences = useMemo(() => groupIntoSentences(segments), [segments]);
   const order = useMemo(() => speakerOrder(sentences), [sentences]);
 
-  const targetWindowHeight = useMemo(
-    () => pulseWindowHeight(showControls, showTranscript),
-    [showControls, showTranscript]
+  const expandedWindowHeight = useMemo(
+    () => pulseExpandedWindowHeight(showRecordingChrome),
+    [showRecordingChrome]
   );
 
+  /** Serialized so overlapping invokes (expand transcript vs collapse) finish in order — last wins. */
+  const resizeChainRef = useRef(Promise.resolve());
+
   const applyPulseSize = useCallback(async (height: number) => {
-    try {
-      // Prefer Rust: resizes the labeled `pulse` window and bypasses ACL gaps on the webview.
-      await invoke('resize_pulse_window', { width: WINDOW_W, height });
-    } catch (err) {
-      console.warn('[pulse] resize_pulse_window failed', err);
+    resizeChainRef.current = resizeChainRef.current.then(async () => {
       try {
-        const win = getCurrentWindow();
-        await win.setMinSize(new LogicalSize(400, 260));
-        await win.setSize(new LogicalSize(WINDOW_W, height));
-      } catch (fallback) {
-        console.warn('[pulse] fallback window.resize failed', fallback);
+        await invoke('resize_pulse_window', { width: WINDOW_W, height });
+      } catch (err) {
+        console.warn('[pulse] resize_pulse_window failed', err);
+        try {
+          const win = getCurrentWindow();
+          await win.setMinSize(new LogicalSize(400, PULSE_COLLAPSED_FLOOR_COMPACT_H));
+          await win.setSize(new LogicalSize(WINDOW_W, height));
+        } catch (fallback) {
+          console.warn('[pulse] fallback window.resize failed', fallback);
+        }
       }
-    }
+    });
+    return resizeChainRef.current;
   }, []);
 
-  // Keep the native window in sync whenever layout mode changes. A follow-up pass
-  // catches races where the first setSize runs before the webview reports the new inner height.
+  // Transcript expanded: fixed heights so the scroll panel’s flex-1 region is predictable.
   useEffect(() => {
+    if (!showTranscript) return;
     let cancelled = false;
     const run = async () => {
-      await applyPulseSize(targetWindowHeight);
+      await applyPulseSize(expandedWindowHeight);
       await new Promise<void>((r) => requestAnimationFrame(() => r()));
-      if (!cancelled) await applyPulseSize(targetWindowHeight);
+      if (!cancelled) await applyPulseSize(expandedWindowHeight);
     };
     void run();
     return () => {
       cancelled = true;
     };
-  }, [targetWindowHeight, applyPulseSize]);
+  }, [showTranscript, expandedWindowHeight, applyPulseSize]);
+
+  // Transcript collapsed: keep native window height matched to the shell (errors / settings can reflow).
+  useLayoutEffect(() => {
+    if (showTranscript) return;
+    const el = shellRef.current;
+    if (!el) return;
+    const sync = () => {
+      void el.offsetHeight;
+      const h = collapsedShellContentHeight(el);
+      if (h < 120) return;
+      const floor = showRecordingChrome
+        ? PULSE_COLLAPSED_FLOOR_FULL_CHROME_H
+        : PULSE_COLLAPSED_FLOOR_COMPACT_H;
+      // Compact chrome while the webview is still tall often measures as the old height; prime down first.
+      if (!showRecordingChrome && !showTranscript && h > PULSE_COMPACT_STUCK_THRESHOLD_H) {
+        void applyPulseSize(PULSE_COMPACT_PRIMING_H);
+        requestAnimationFrame(() => requestAnimationFrame(() => sync()));
+        return;
+      }
+      void applyPulseSize(Math.max(floor, h));
+    };
+    requestAnimationFrame(() => requestAnimationFrame(sync));
+    const ro = new ResizeObserver(() => requestAnimationFrame(() => requestAnimationFrame(sync)));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [showTranscript, showRecordingChrome, applyPulseSize]);
 
   const resizeThen = useCallback(
-    async (next: { showControls: boolean; showTranscript: boolean }, applyState: () => void) => {
-      await applyPulseSize(pulseWindowHeight(next.showControls, next.showTranscript));
-      applyState();
+    async (
+      next: { showRecordingChrome: boolean; showTranscript: boolean },
+      applyState: () => void
+    ) => {
+      if (next.showTranscript) {
+        await applyPulseSize(pulseExpandedWindowHeight(next.showRecordingChrome));
+      }
+      flushSync(() => {
+        applyState();
+      });
+      if (!next.showTranscript) {
+        if (!next.showRecordingChrome) {
+          await applyPulseSize(PULSE_COMPACT_PRIMING_H);
+        }
+        await new Promise<void>((r) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => r()))
+        );
+        const el = shellRef.current;
+        if (!el) return;
+        void el.offsetHeight;
+        let h = collapsedShellContentHeight(el);
+        if (!next.showRecordingChrome && h > PULSE_COMPACT_STUCK_THRESHOLD_H) {
+          await applyPulseSize(PULSE_COMPACT_PRIMING_H);
+          await new Promise<void>((r) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => r()))
+          );
+          void el.offsetHeight;
+          h = collapsedShellContentHeight(el);
+        }
+        if (h < 120) return;
+        const floor = next.showRecordingChrome
+          ? PULSE_COLLAPSED_FLOOR_FULL_CHROME_H
+          : PULSE_COLLAPSED_FLOOR_COMPACT_H;
+        await applyPulseSize(Math.max(floor, h));
+      }
     },
     [applyPulseSize]
   );
-
-  // Never leave the window empty: at least one of controls or transcript stays visible.
-  useEffect(() => {
-    if (!showControls && !showTranscript) setShowControls(true);
-  }, [showControls, showTranscript]);
-
-  useEffect(() => {
-    invoke<AudioDeviceInfo[]>('list_audio_input_devices')
-      .then(setDevices)
-      .catch(() => {});
-  }, []);
 
   // Accumulate waveform history
   useEffect(() => {
@@ -196,7 +271,7 @@ export function Pulse() {
   useEffect(() => {
     if (!atBottom || !showTranscript) return;
     scheduleInstantScrollToBottom(transcriptScrollRef.current, suppressScrollHandlerUntilRef);
-  }, [targetWindowHeight, atBottom, showTranscript]);
+  }, [expandedWindowHeight, atBottom, showTranscript]);
 
   const handleScroll = useCallback(() => {
     const el = transcriptScrollRef.current;
@@ -245,24 +320,41 @@ export function Pulse() {
           ? 'AssemblyAI'
           : '—';
 
+  const spokenLanguageLabel = useMemo(() => {
+    const v = settings?.transcriptionLanguage ?? 'auto';
+    return TRANSCRIPTION_LANGUAGE_OPTIONS.find((o) => o.value === v)?.label ?? v;
+  }, [settings?.transcriptionLanguage]);
+
+  const micSummary = settings?.micDevice?.trim() ? settings.micDevice : 'System default';
+
+  const liveSession = status === 'recording' || status === 'paused';
+
+  const setCaptureSystemAudio = async (enabled: boolean) => {
+    if (!settings) return;
+    const prev = settings.captureSystemAudio;
+    const next = { ...settings, captureSystemAudio: enabled };
+    await save(next);
+    if (enabled !== prev && liveSession) {
+      await invoke('set_capture_system_audio_live', { enabled }).catch((e) =>
+        console.error('[pulse] set_capture_system_audio_live', e)
+      );
+    }
+  };
+
   const toggleMute = async () => {
     const next = !muted;
     setMuted(next);
     await invoke('mute_audio', { muted: next }).catch(() => {});
   };
 
-  const handleDeviceChange = async (val: string) => {
-    if (!settings) return;
-    await save({ ...settings, micDevice: val || null });
-  };
-
   return (
     <div
-      className="flex h-full min-h-0 flex-col overflow-hidden select-none"
-      style={{ background: 'var(--lumen-bg-deep)', color: 'var(--lumen-text-primary)' }}
+      ref={shellRef}
+      className={`pulse-shell-bg flex min-h-0 w-full flex-col overflow-hidden select-none self-start ${showTranscript ? 'h-full' : 'h-fit'}`}
+      style={{ color: 'var(--lumen-text-primary)' }}
     >
-      {showControls && (
-        <>
+      <>
+        {showRecordingChrome ? (
           <div className="shrink-0">
             {/* ── Header: status dot + label + timer + close ── */}
             <div className="flex items-center justify-between px-5 py-3">
@@ -308,7 +400,7 @@ export function Pulse() {
                       .catch(() => getCurrentWindow().minimize())
                   }
                   aria-label="Minimize"
-                  className="flex h-6 w-6 items-center justify-center rounded-md transition-colors hover:bg-white/[0.08] active:bg-white/[0.04]"
+                  className="lumen-interactive-hover flex h-6 w-6 items-center justify-center rounded-md"
                   style={{ color: 'var(--lumen-text-muted)' }}
                 >
                   <svg
@@ -350,46 +442,6 @@ export function Pulse() {
                     }}
                   />
                 ))}
-              </div>
-            </div>
-
-            {/* ── Input device ── */}
-            <div className="px-5 pb-3">
-              <div className="flex items-center gap-2">
-                <MicSmallIcon />
-                <div className="relative flex-1">
-                  <select
-                    value={settings?.micDevice ?? ''}
-                    onChange={(e) => void handleDeviceChange(e.target.value)}
-                    disabled={isStopping || settings === null}
-                    className="glass-input w-full appearance-none rounded-lg px-3 py-2 pr-7 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-40"
-                    style={{ color: 'var(--lumen-text-secondary)' }}
-                  >
-                    <option value="">System Default</option>
-                    {devices.map((d) => (
-                      <option key={d.id} value={d.name}>
-                        {d.name}
-                      </option>
-                    ))}
-                  </select>
-                  <div
-                    className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2"
-                    style={{ color: 'var(--lumen-text-muted)' }}
-                  >
-                    <svg
-                      className="h-3 w-3"
-                      viewBox="0 0 20 20"
-                      fill="currentColor"
-                      aria-hidden="true"
-                    >
-                      <path
-                        fillRule="evenodd"
-                        d="M5.22 8.22a.75.75 0 0 1 1.06 0L10 11.94l3.72-3.72a.75.75 0 1 1 1.06 1.06l-4.25 4.25a.75.75 0 0 1-1.06 0L5.22 9.28a.75.75 0 0 1 0-1.06Z"
-                        clipRule="evenodd"
-                      />
-                    </svg>
-                  </div>
-                </div>
               </div>
             </div>
 
@@ -452,83 +504,215 @@ export function Pulse() {
                 <span>{isIdle ? 'Close' : 'Stop'}</span>
               </CtrlButton>
             </div>
-          </div>
 
-          {/* Toggle strip: ↑ hide controls (when transcript is open) · Transcript ↑/↓ */}
-          <div
-            className="flex shrink-0 divide-x border-t"
-            style={{
-              borderColor: 'var(--lumen-glass-border)',
-              background: 'var(--lumen-glass-fill)',
-            }}
-          >
-            <button
-              type="button"
-              disabled={!showTranscript}
-              onClick={() => {
-                if (!showTranscript) return;
-                void resizeThen({ showControls: false, showTranscript: true }, () =>
-                  setShowControls(false)
-                );
+            {/* Saved prefs from the sidebar (system audio may change mid-session) */}
+            <div
+              className="mx-5 mb-2 rounded-lg px-3 py-2 space-y-1"
+              style={{
+                background: 'var(--lumen-glass-fill)',
+                border: '1px solid var(--lumen-glass-border)',
               }}
-              className="flex flex-1 items-center justify-center gap-1 py-1.5 text-[11px] font-medium transition-colors hover:bg-white/[0.06] disabled:cursor-not-allowed disabled:opacity-35"
-              style={{ color: 'var(--lumen-text-secondary)' }}
             >
-              <ChevronUpIcon className="h-3.5 w-3.5 shrink-0 opacity-90" />
-              <span>Controls</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                if (showTranscript) {
-                  void resizeThen({ showControls: true, showTranscript: false }, () =>
-                    setShowTranscript(false)
-                  );
-                } else {
-                  void resizeThen({ showControls: true, showTranscript: true }, () => {
-                    setShowTranscript(true);
-                    setAtBottom(true);
-                  });
-                }
-              }}
-              className="flex flex-1 items-center justify-center gap-1 py-1.5 text-[11px] font-medium transition-colors hover:bg-white/[0.06]"
-              style={{ color: 'var(--lumen-text-secondary)' }}
-            >
-              <span>Transcript</span>
-              {showTranscript ? (
-                <ChevronUpIcon className="h-3.5 w-3.5 shrink-0 opacity-90" />
-              ) : (
-                <ChevronDownIcon className="h-3.5 w-3.5 shrink-0 opacity-90" />
-              )}
-            </button>
+              <p
+                className="text-[9px] font-semibold uppercase tracking-[0.14em]"
+                style={{ color: 'var(--lumen-text-tertiary)' }}
+              >
+                Capture settings
+              </p>
+              <dl className="space-y-0.5 text-[11px] leading-snug">
+                <div className="flex justify-between gap-x-3">
+                  <dt style={{ color: 'var(--lumen-text-muted)' }} className="shrink-0">
+                    Input
+                  </dt>
+                  <dd
+                    className="min-w-0 text-right font-medium truncate"
+                    style={{ color: 'var(--lumen-text-secondary)' }}
+                    title={micSummary}
+                  >
+                    {micSummary}
+                  </dd>
+                </div>
+                <div className="flex justify-between gap-x-3">
+                  <dt style={{ color: 'var(--lumen-text-muted)' }} className="shrink-0">
+                    Language
+                  </dt>
+                  <dd
+                    className="min-w-0 text-right font-medium truncate"
+                    style={{ color: 'var(--lumen-text-secondary)' }}
+                    title={spokenLanguageLabel}
+                  >
+                    {spokenLanguageLabel}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-x-3 pt-0.5">
+                  <dt style={{ color: 'var(--lumen-text-muted)' }} className="shrink-0 text-[11px]">
+                    System audio
+                  </dt>
+                  <dd className="m-0">
+                    <input
+                      type="checkbox"
+                      checked={settings?.captureSystemAudio ?? false}
+                      onChange={(e) => void setCaptureSystemAudio(e.target.checked)}
+                      disabled={!settings || saving}
+                      className="h-4 w-4 cursor-pointer accent-indigo-400 disabled:cursor-not-allowed disabled:opacity-40"
+                      aria-label="Capture system audio"
+                    />
+                  </dd>
+                </div>
+              </dl>
+            </div>
           </div>
-        </>
-      )}
+        ) : (
+          <div className="shrink-0 border-b" style={{ borderColor: 'var(--lumen-glass-border)' }}>
+            {/* Status + elapsed time (same info as full chrome header) */}
+            <div className="flex items-center justify-between gap-3 px-5 pt-3 pb-2">
+              <div className="flex min-w-0 items-center gap-2">
+                <StatusDot
+                  status={
+                    isStopping ? 'stopping' : isIdle ? 'idle' : isPaused ? 'paused' : 'recording'
+                  }
+                />
+                <span className="truncate text-xs font-semibold tracking-tight">
+                  {isStopping ? 'Stopping…' : isIdle ? 'Idle' : isPaused ? 'Paused' : 'Recording'}
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <span
+                  className="font-mono text-xl font-semibold tabular-nums leading-none"
+                  style={{
+                    color:
+                      isStopping || isIdle
+                        ? 'var(--lumen-text-muted)'
+                        : 'var(--lumen-text-primary)',
+                  }}
+                >
+                  {mins}:{secs}
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void invoke('minimize_pulse_window')
+                      .then(() => invoke('focus_main_window'))
+                      .catch(() => getCurrentWindow().minimize())
+                  }
+                  aria-label="Minimize"
+                  className="lumen-interactive-hover flex h-7 w-7 shrink-0 items-center justify-center rounded-md"
+                  style={{ color: 'var(--lumen-text-muted)' }}
+                >
+                  <svg
+                    viewBox="0 0 16 16"
+                    fill="currentColor"
+                    className="h-3.5 w-3.5"
+                    aria-hidden="true"
+                  >
+                    <path d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06z" />
+                  </svg>
+                </button>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 px-5 pb-2">
+              <CtrlButton
+                onClick={() => void toggleMute()}
+                ariaLabel={muted ? 'Unmute' : 'Mute'}
+                active={muted}
+                disabled={isStopping}
+              >
+                {muted ? <MutedIcon /> : <MicIcon />}
+                <span>{muted ? 'Unmute' : 'Mute'}</span>
+              </CtrlButton>
+
+              <CtrlButton
+                onClick={() => void (isPaused ? resume() : pause())}
+                ariaLabel={isPaused ? 'Resume' : 'Pause'}
+                disabled={isStopping || isIdle}
+              >
+                {isPaused ? <PlayIcon /> : <PauseIcon />}
+                <span>{isPaused ? 'Resume' : 'Pause'}</span>
+              </CtrlButton>
+
+              <div className="flex-1" />
+
+              <CtrlButton
+                onClick={() => void (isIdle ? getCurrentWindow().close() : stop())}
+                ariaLabel={isIdle ? 'Close window' : 'Stop recording'}
+                danger={!isIdle}
+                disabled={isStopping}
+              >
+                {isIdle ? <CloseIcon /> : <StopIcon />}
+                <span>{isIdle ? 'Close' : 'Stop'}</span>
+              </CtrlButton>
+            </div>
+
+            <label className="flex cursor-pointer items-center gap-2 px-5 pb-3 text-[11px]">
+              <input
+                type="checkbox"
+                checked={settings?.captureSystemAudio ?? false}
+                onChange={(e) => void setCaptureSystemAudio(e.target.checked)}
+                disabled={!settings || saving}
+                className="h-4 w-4 shrink-0 cursor-pointer accent-indigo-400 disabled:cursor-not-allowed disabled:opacity-40"
+              />
+              <span style={{ color: 'var(--lumen-text-primary)' }}>Capture system audio</span>
+            </label>
+          </div>
+        )}
+
+        {/* Toggle strip: collapse/expand recording chrome · Transcript */}
+        <div
+          className="flex shrink-0 divide-x border-t"
+          style={{
+            borderColor: 'var(--lumen-glass-border)',
+            background: 'var(--lumen-glass-fill)',
+          }}
+        >
+          <button
+            type="button"
+            onClick={() => {
+              const next = !showRecordingChrome;
+              void resizeThen({ showRecordingChrome: next, showTranscript }, () =>
+                setShowRecordingChrome(next)
+              );
+            }}
+            className="lumen-interactive-hover flex flex-1 items-center justify-center gap-1 py-1.5 text-[11px] font-medium"
+            style={{ color: 'var(--lumen-text-secondary)' }}
+          >
+            {showRecordingChrome ? (
+              <ChevronUpIcon className="h-3.5 w-3.5 shrink-0 opacity-90" />
+            ) : (
+              <ChevronDownIcon className="h-3.5 w-3.5 shrink-0 opacity-90" />
+            )}
+            <span>Controls</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              if (showTranscript) {
+                void resizeThen({ showRecordingChrome, showTranscript: false }, () =>
+                  setShowTranscript(false)
+                );
+              } else {
+                void resizeThen({ showRecordingChrome, showTranscript: true }, () => {
+                  setShowTranscript(true);
+                  setAtBottom(true);
+                });
+              }
+            }}
+            className="lumen-interactive-hover flex flex-1 items-center justify-center gap-1 py-1.5 text-[11px] font-medium"
+            style={{ color: 'var(--lumen-text-secondary)' }}
+          >
+            <span>Transcript</span>
+            {showTranscript ? (
+              <ChevronUpIcon className="h-3.5 w-3.5 shrink-0 opacity-90" />
+            ) : (
+              <ChevronDownIcon className="h-3.5 w-3.5 shrink-0 opacity-90" />
+            )}
+          </button>
+        </div>
+      </>
 
       {/* ── Live transcript panel ── */}
       {showTranscript && (
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          {/* Top of lower layout — bring back controls when transcript-only. */}
-          {!showControls && (
-            <button
-              type="button"
-              onClick={() => {
-                void resizeThen({ showControls: true, showTranscript: true }, () =>
-                  setShowControls(true)
-                );
-              }}
-              className="flex w-full shrink-0 items-center justify-center gap-1.5 border-b py-1.5 text-[11px] font-medium transition-colors hover:bg-white/[0.06]"
-              style={{
-                borderColor: 'var(--lumen-glass-border)',
-                color: 'var(--lumen-text-secondary)',
-                background: 'var(--lumen-bg-deep)',
-              }}
-            >
-              <ChevronDownIcon className="h-3.5 w-3.5 shrink-0 opacity-90" />
-              <span>Controls</span>
-            </button>
-          )}
-
           {/* panel header */}
           <div
             className="flex shrink-0 items-center gap-2 px-5 py-2.5 border-b"
@@ -553,7 +737,7 @@ export function Pulse() {
                 {sentences.length} {sentences.length === 1 ? 'sentence' : 'sentences'}
               </span>
             )}
-            {!showControls && (
+            {!showRecordingChrome && (
               <button
                 type="button"
                 onClick={() =>
@@ -562,7 +746,7 @@ export function Pulse() {
                     .catch(() => getCurrentWindow().minimize())
                 }
                 aria-label="Minimize"
-                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition-colors hover:bg-white/[0.08] active:bg-white/[0.04]"
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition-opacity hover:opacity-80 active:opacity-70"
                 style={{ color: 'var(--lumen-text-muted)' }}
               >
                 <svg
@@ -601,25 +785,27 @@ export function Pulse() {
                     s.startMs <= elapsedMs - LIVE_TRANSCRIPT_HIGHLIGHT_LAG_MS;
                   const isSpeakingNow = !s.isComplete && isLatest && recordingClockAligned;
                   const speakerName = displaySpeakerName(s.speakerId, speakerMap, order);
-                  const sentenceSpanClass = `${color.text} ${s.isComplete ? '' : 'opacity-90'} ${isSpeakingNow ? 'transcript-active inline' : ''}`;
+                  const sentenceSpanClass = `${s.isComplete ? '' : 'opacity-90'} ${isSpeakingNow ? 'transcript-active inline' : ''}`;
                   return (
                     <div key={s.id} className="flex gap-3 leading-relaxed">
                       <span
-                        className={`shrink-0 pt-0.5 font-mono text-[10px] tabular-nums ${color.label}`}
+                        className="shrink-0 pt-0.5 font-mono text-[10px] tabular-nums"
+                        style={color.labelStyle}
                       >
                         {formatTime(s.startMs)}
                       </span>
                       <p className="text-[13px]">
                         <span
-                          className={`mr-2 inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${color.label}`}
+                          className="mr-2 inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide"
                           style={{
                             borderColor: 'var(--lumen-glass-border-strong)',
                             background: 'var(--lumen-glass-fill-strong)',
+                            ...color.labelStyle,
                           }}
                         >
                           {speakerName}
                         </span>
-                        <span className={sentenceSpanClass}>
+                        <span className={sentenceSpanClass} style={color.lineStyle}>
                           {s.text}
                           {!s.isComplete && (
                             <span
@@ -712,15 +898,22 @@ function CtrlButton({
       className={[
         'flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium transition-all',
         disabled ? 'cursor-not-allowed opacity-35' : 'cursor-pointer active:scale-95',
-        active
-          ? 'bg-indigo-500/20 text-indigo-200'
-          : danger
-            ? 'bg-rose-500/10 text-rose-400 hover:bg-rose-500/20 hover:text-rose-300'
-            : 'hover:bg-white/[0.07]',
+        active ? '' : danger ? 'bg-rose-500/10 hover:bg-rose-500/20' : 'lumen-interactive-hover',
       ].join(' ')}
       style={{
-        color: active || danger ? undefined : 'var(--lumen-text-secondary)',
-        border: `1px solid ${danger ? 'rgb(244 63 94 / 0.2)' : 'var(--lumen-glass-border)'}`,
+        ...(active
+          ? {
+              background: 'color-mix(in srgb, var(--lumen-accent-from) 22%, transparent)',
+              color: 'var(--lumen-accent-from)',
+            }
+          : danger
+            ? { color: 'var(--lumen-error)' }
+            : { color: 'var(--lumen-text-secondary)' }),
+        border: `1px solid ${
+          danger
+            ? 'color-mix(in srgb, var(--lumen-error) 32%, transparent)'
+            : 'var(--lumen-glass-border)'
+        }`,
       }}
     >
       {children}
@@ -752,21 +945,6 @@ function ChevronUpIcon({ className }: { className?: string }) {
         d="M10 17a.75.75 0 0 1-.75-.75V5.612l-3.96 4.158a.75.75 0 1 1-1.08-1.04l5.25-5.5a.75.75 0 0 1 1.08 0l5.25 5.5a.75.75 0 1 1-1.08 1.04l-3.96-4.158V16.25A.75.75 0 0 1 10 17Z"
         clipRule="evenodd"
       />
-    </svg>
-  );
-}
-
-function MicSmallIcon() {
-  return (
-    <svg
-      viewBox="0 0 16 16"
-      fill="currentColor"
-      className="h-3.5 w-3.5 shrink-0"
-      style={{ color: 'var(--lumen-text-muted)' }}
-      aria-hidden="true"
-    >
-      <path d="M8 1a2 2 0 0 0-2 2v4a2 2 0 1 0 4 0V3a2 2 0 0 0-2-2z" />
-      <path d="M4.5 7.5a.5.5 0 0 0-1 0v.5a4.5 4.5 0 0 0 4 4.48V14H6a.5.5 0 0 0 0 1h4a.5.5 0 0 0 0-1H8.5v-1.52A4.5 4.5 0 0 0 12.5 8v-.5a.5.5 0 0 0-1 0V8a3.5 3.5 0 0 1-7 0v-.5z" />
     </svg>
   );
 }

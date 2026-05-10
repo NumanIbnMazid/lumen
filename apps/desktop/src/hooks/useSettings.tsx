@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import {
   type ReactNode,
   createContext,
@@ -210,6 +211,20 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     reload().catch(console.error);
+  }, [reload]);
+
+  // Other webview windows (e.g. Pulse) persist settings via `save_settings`; Rust emits
+  // `settings-changed` so every window reloads from disk and stays in sync.
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    listen('settings-changed', () => {
+      reload().catch(console.error);
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
   }, [reload]);
 
   const save = useCallback(async (s: Settings): Promise<Settings> => {
