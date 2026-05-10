@@ -4,6 +4,7 @@
 mod assemblyai_batch;
 mod assemblyai_gateway_recap;
 mod audio;
+mod batch_transcript_persist;
 mod crypto;
 mod db;
 mod ipc;

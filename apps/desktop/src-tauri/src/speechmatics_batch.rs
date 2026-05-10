@@ -4,11 +4,7 @@
 //!
 //! [`operating_point`](https://docs.speechmatics.com/speech-to-text/languages): **`standard`** for speed vs `enhanced`.
 
-use std::{
-    collections::HashMap,
-    path::Path,
-    time::Duration,
-};
+use std::{path::Path, time::Duration};
 
 use reqwest::header::{HeaderValue, CONTENT_TYPE};
 
@@ -379,43 +375,14 @@ pub fn transcribe_wav(
         crate::ipc::sidecar_summarize::transcript_lines_from_segments(segments.clone());
 
     if replace_live_transcript {
-        db.clear_meeting_live_transcript_and_speakers(meeting_id)
-            .map_err(|e| format!("clear transcript: {e}"))?;
-
-        let mut label_to_id: HashMap<String, String> = HashMap::new();
-        for (start_ms, end_ms, text, sp_label) in segments {
-            let speaker_id = if let Some(ref lab) = sp_label {
-                if let Some(id) = label_to_id.get(lab) {
-                    Some(id.clone())
-                } else {
-                    let row = db
-                        .upsert_speaker_by_label(meeting_id, lab)
-                        .map_err(|e| format!("speaker: {e}"))?;
-                    let _ = db.set_speaker_match_source(&row.id, "speechmatics_batch");
-                    label_to_id.insert(lab.clone(), row.id.clone());
-                    Some(row.id)
-                }
-            } else {
-                None
-            };
-
-            let row = db
-                .insert_transcript_segment(
-                    meeting_id,
-                    start_ms,
-                    end_ms,
-                    &text,
-                    Some(asr_lang),
-                    None,
-                )
-                .map_err(|e| format!("insert segment: {e}"))?;
-            if let Some(ref sid) = speaker_id {
-                db.assign_speaker_to_segment(&row.id, sid, "speechmatics_batch")
-                    .map_err(|e| format!("assign speaker: {e}"))?;
-            }
-        }
-
-        let _ = app.emit("speaker-updated", meeting_id.to_string());
+        crate::batch_transcript_persist::persist_batch_segments_replace_live(
+            db,
+            meeting_id,
+            segments,
+            "speechmatics_batch",
+            Some(asr_lang),
+            app,
+        )?;
     }
 
     Ok(SpeechmaticsTranscribeOutcome { transcript_lines })
