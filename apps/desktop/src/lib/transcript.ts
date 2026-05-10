@@ -33,7 +33,11 @@ export function groupIntoSentences(segments: TranscriptSegment[]): Sentence[] {
   for (const seg of segments) {
     const text = seg.text.trim();
     if (!text) continue;
-    const speakerId = seg.speaker_id ?? null;
+    const speakerId = seg.speaker_id ?? seg.speakerId ?? null;
+    const startMs = Number(seg.start_ms ?? seg.startMs ?? 0);
+    const endMs = Number(seg.end_ms ?? seg.endMs ?? startMs);
+    const startMsSafe = Number.isFinite(startMs) ? startMs : 0;
+    const endMsSafe = Number.isFinite(endMs) ? endMs : startMsSafe;
 
     const shouldStartNew = !current || current.speakerId !== speakerId || current.isComplete;
 
@@ -41,8 +45,8 @@ export function groupIntoSentences(segments: TranscriptSegment[]): Sentence[] {
       current = {
         id: seg.id,
         speakerId,
-        startMs: seg.start_ms,
-        endMs: seg.end_ms,
+        startMs: startMsSafe,
+        endMs: endMsSafe,
         text,
         speakerUpdatedAt: seg.speaker_updated_at ?? null,
         speakerUpdateReason: seg.speaker_update_reason ?? null,
@@ -54,7 +58,7 @@ export function groupIntoSentences(segments: TranscriptSegment[]): Sentence[] {
       const c = current as Sentence;
       const sep = /[.,!?:;]$/.test(c.text) ? ' ' : ' ';
       c.text = `${c.text}${sep}${text}`;
-      c.endMs = seg.end_ms;
+      c.endMs = endMsSafe;
       const segUpdatedAt = seg.speaker_updated_at ?? null;
       if (segUpdatedAt && (!c.speakerUpdatedAt || segUpdatedAt >= c.speakerUpdatedAt)) {
         c.speakerUpdatedAt = segUpdatedAt;
@@ -65,6 +69,92 @@ export function groupIntoSentences(segments: TranscriptSegment[]): Sentence[] {
   }
 
   return sentences;
+}
+
+/**
+ * Playback highlighting should lag the live transcription glow slightly so streaming
+ * partials (which often lead wall-clock perception) don't pulse before matching audio.
+ */
+export const LIVE_TRANSCRIPT_HIGHLIGHT_LAG_MS = 160;
+
+/**
+ * Gives point-like `[t,t]` segments a nonzero span so containment matches real playback ticks.
+ */
+const PLAYBACK_UTTERANCE_MIN_SPAN_MS = 50;
+
+/**
+ * Earliest-started sentence whose `[start,end]` window still contains `tMs`.
+ * Among overlaps, this keeps the highlight on the prior line until its `endMs` passes.
+ */
+function indexOfContainedUtterance(sentences: Sentence[], tMs: number): number | null {
+  let bestIdx: number | null = null;
+  let bestStart = Number.POSITIVE_INFINITY;
+
+  for (let i = 0; i < sentences.length; i++) {
+    const s = sentences[i];
+    if (!s) continue;
+    const start = s.startMs;
+    const end = Math.max(s.endMs, start + PLAYBACK_UTTERANCE_MIN_SPAN_MS);
+    if (tMs < start || tMs > end) continue;
+    if (start < bestStart || (start === bestStart && (bestIdx === null || i < bestIdx))) {
+      bestStart = start;
+      bestIdx = i;
+    }
+  }
+  return bestIdx;
+}
+
+/**
+ * Among sentences with `startMs <= tMs`, pick the **largest** `startMs` (most recently begun).
+ * When many lines share the same `startMs` (missing ASR times often collapse to 0), keep the
+ * **earliest** index — binary search used to return the **last** matching index and froze the glow
+ * on the final row for the whole playback.
+ */
+function indexOfLatestStartNotAfter(sentences: Sentence[], tMs: number): number | null {
+  let bestIdx: number | null = null;
+  let bestStart = Number.NEGATIVE_INFINITY;
+
+  for (let i = 0; i < sentences.length; i++) {
+    const s = sentences[i];
+    if (!s || s.startMs > tMs) continue;
+    if (s.startMs > bestStart) {
+      bestStart = s.startMs;
+      bestIdx = i;
+    } else if (s.startMs === bestStart && bestIdx !== null && i < bestIdx) {
+      bestIdx = i;
+    }
+  }
+  return bestIdx;
+}
+
+/**
+ * Index of the sentence aligned with playback time `tMs`:
+ *
+ * - Prefer an utterance whose `[startMs, endMs]` window **contains** `tMs`. When Speechmatics
+ *   (and similar backends) emits **overlapping** utterances, this avoids advancing the highlight
+ *   to the next line as soon as its `start_ms` ticks, while the previous line's audio End is
+ *   still playing.
+ *
+ * - If none contain `tMs`: use the latest `startMs` still ≤ `tMs`, breaking ties on **earliest**
+ *   transcript row (handles duplicate / zero `start_ms` without sticking on the last line).
+ */
+export function sentenceIndexAtPlayhead(sentences: Sentence[], tMs: number): number | null {
+  if (sentences.length === 0 || !Number.isFinite(tMs)) return null;
+
+  const contained = indexOfContainedUtterance(sentences, tMs);
+  if (contained !== null) return contained;
+
+  const byStart = indexOfLatestStartNotAfter(sentences, tMs);
+  if (byStart !== null) return byStart;
+
+  const first = sentences[0];
+  // Batch timestamps often skip leading silence; WAV playback still starts at t=0 until first words.
+  // Without this, no segment has startMs <= playhead and karaoke never appears at the start.
+  if (first !== undefined && tMs >= 0 && tMs < first.startMs) {
+    return 0;
+  }
+
+  return null;
 }
 
 /**

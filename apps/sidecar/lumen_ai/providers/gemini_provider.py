@@ -10,8 +10,10 @@ from lumen_ai.prompts.summary import (
     detail_instructions,
     language_display,
     language_instruction,
+    recap_user_turn_prefix,
     summary_completion_max_tokens,
     summary_json_instructions,
+    system_role,
 )
 from lumen_ai.providers.deps import import_gemini
 
@@ -35,7 +37,7 @@ def generate_summary(
     guide = combined_template_guidance(template, template_extra_guidance)
     preamble = "\n\n".join(
         [
-            "You are an expert meeting analyst.",
+            system_role(),
             summary_json_instructions(),
             detail_instructions(detail_level),
             language_instruction(language_display(output_language)),
@@ -47,8 +49,10 @@ def generate_summary(
             ),
         ]
     )
+    nip = recap_user_turn_prefix().strip()
     prompt = preamble + (
         "\n\n---\n"
+        f"{nip}\n\n"
         f"Template id: {template}\n\n"
         f"Transcript:\n{transcript_text}\n\n"
         "Produce ONLY JSON per the schema. No prose before or after."

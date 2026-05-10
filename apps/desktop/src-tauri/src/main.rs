@@ -1,13 +1,16 @@
 // Prevents a console window from appearing on Windows in release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod asr;
+mod assemblyai_batch;
+mod assemblyai_gateway_recap;
 mod audio;
+mod batch_transcript_persist;
 mod crypto;
 mod db;
 mod ipc;
-mod models;
 mod pipeline;
+mod post_meeting;
+mod speechmatics_batch;
 mod transcription;
 
 use std::{
@@ -27,7 +30,7 @@ use ipc::{
         run_meeting_followup, sync_summary_document, update_summary_section,
         delete_voice_profile, get_meeting_playback_path, get_speakers, get_summary,
         get_voice_profile_sessions, get_voice_profile_speakers, list_voice_library_profiles,
-        merge_voice_profiles, prepare_playback, rename_voice_profile, run_diarization,
+        merge_voice_profiles, prepare_playback, rename_voice_profile,
         unlink_speaker_from_voice_profile,
     },
     recording::{
@@ -272,7 +275,6 @@ fn main() {
         })
         .manage(Arc::new(RecordingHandle::new()))
         .manage(TranscriptionHandle::new())
-        .manage(Arc::new(asr::WhisperBackend::new()))
         .manage(db)
         .invoke_handler(tauri::generate_handler![
             // sidecar
@@ -321,15 +323,7 @@ fn main() {
             list_notes,
             update_note,
             delete_note,
-            // models
-            models::download_whisper_model,
-            models::cancel_whisper_download,
-            models::installed_whisper_models,
-            models::supported_whisper_models,
-            // asr
-            asr::get_asr_info,
             // pipeline
-            run_diarization,
             assign_speaker_name,
             confirm_speaker_match,
             assign_sentence_speaker,

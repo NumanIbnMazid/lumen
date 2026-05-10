@@ -10,8 +10,10 @@ from lumen_ai.prompts.summary import (
     detail_instructions,
     language_display,
     language_instruction,
+    recap_user_turn_prefix,
     summary_completion_max_tokens,
     summary_json_instructions,
+    system_role,
 )
 from lumen_ai.providers.deps import openai_client_cls
 
@@ -35,7 +37,7 @@ def generate_summary(
 
     guide = combined_template_guidance(template, template_extra_guidance)
     sys_parts = [
-        "You are an expert meeting analyst.",
+        system_role(),
         summary_json_instructions(),
         detail_instructions(detail_level),
         language_instruction(language_display(output_language)),
@@ -45,7 +47,9 @@ def generate_summary(
         sys_parts.append(f"Additional user instructions:\n{extra_instructions.strip()}")
     system = "\n\n".join(sys_parts)
 
+    nip = recap_user_turn_prefix().strip()
     user = (
+        f"{nip}\n\n"
         f"Template id: {template}\n\n"
         f"Transcript (timestamped):\n{transcript_text}\n\n"
         "Produce valid JSON matching the schema now."

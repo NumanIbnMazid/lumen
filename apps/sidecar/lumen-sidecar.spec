@@ -10,6 +10,8 @@
 
 # ruff: noqa: F821, E501
 
+from pathlib import Path
+
 from PyInstaller.utils.hooks import collect_all, collect_submodules
 
 
@@ -42,6 +44,11 @@ for _pkg in _pkgs:
     datas += d
     binaries += b
     hiddenimports += h
+
+# Editable recap prompts (Markdown) loaded at runtime by `lumen_ai.prompts.load`.
+_prompt_lib = Path(__file__).resolve().parent / "lumen_ai" / "prompt_library"
+if _prompt_lib.is_dir():
+    datas.append((_prompt_lib, "lumen_ai/prompt_library"))
 
 # LLM clients are imported lazily inside provider modules — Analysis would miss them.
 for _extra in ("google.generativeai", "openai", "anthropic", "ollama"):

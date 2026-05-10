@@ -6,6 +6,7 @@ use aes_gcm::{
 };
 use rand::RngCore;
 use thiserror::Error;
+use uuid::Uuid;
 
 #[derive(Debug, Error)]
 pub enum CryptoError {
@@ -81,13 +82,34 @@ pub fn encrypt_file(src: &Path) -> Result<PathBuf, CryptoError> {
     Ok(enc_path)
 }
 
-/// Decrypt `src` into a temp file inside `~/.lumen/tmp/<meeting_id>.wav` and return that path.
-/// The caller is responsible for deleting the file when done.
+/// Decrypt `src` into a unique file under `~/.lumen/tmp/` and return that path.
+///
+/// **Never reuse a deterministic path per meeting:** post-meeting batch STT (`run_post_meeting`)
+/// and in-app playback both decrypt the same ciphertext; overwriting one shared `.wav` while the
+/// WebView `<audio>` element streams another copy corrupts decoding (duration collapses to 0).
+///
+/// Each call writes `{meeting_id}_{uuid}.wav`. Old files are left on disk until optional cleanup later.
+///
+/// Uses [`dirs::home_dir`] (not only `$HOME`) so Windows resolves `%USERPROFILE%` — paths stay under
+/// `.lumen/` and match Tauri `assetProtocol.scope` (`$HOME/.lumen/**`).
 pub fn decrypt_to_temp(src: &Path, meeting_id: &str) -> Result<PathBuf, CryptoError> {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    let tmp_dir = PathBuf::from(home).join(".lumen").join("tmp");
+    let base = dirs::home_dir()
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let tmp_dir = base.join(".lumen").join("tmp");
     std::fs::create_dir_all(&tmp_dir)?;
-    let dst = tmp_dir.join(format!("{meeting_id}.wav"));
+
+    let safe_prefix: String = meeting_id
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .take(160)
+        .collect();
+    let prefix = if safe_prefix.is_empty() {
+        "meeting".to_string()
+    } else {
+        safe_prefix
+    };
+
+    let dst = tmp_dir.join(format!("{}_{}.wav", prefix, Uuid::new_v4()));
     decrypt_file(src, &dst)?;
     Ok(dst)
 }

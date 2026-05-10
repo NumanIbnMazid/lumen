@@ -1,4 +1,4 @@
-"""POST /summarize — structured meeting summaries via Claude, OpenAI, Groq, OpenRouter, Gemini, Mistral, or Ollama."""
+"""POST /summarize — structured meeting summaries via configured cloud LLM providers."""
 
 from __future__ import annotations
 
@@ -20,8 +20,13 @@ _PROVIDER_LABEL = {
     "openrouter": "OpenRouter",
     "claude": "Claude",
     "mistral": "Mistral",
-    "ollama": "Ollama (local)",
 }
+
+# Shown in product UI — never enumerate vendors/models to end users here.
+_GENERIC_FALLBACK_NOTICE = (
+    "This recap finished using an alternate processor than your default configuration. "
+    "You may regenerate from the session Recap tab if you want another pass."
+)
 
 VALID_TEMPLATES = frozenset(
     {
@@ -60,58 +65,6 @@ def _invoke_llm_raw(run: Callable[[], dict[str, object]]) -> dict[str, object]:
     return run()
 
 
-def _should_fallback_to_ollama(exc: BaseException) -> bool:
-    """True for quota / rate limits where local Ollama is a reasonable backup."""
-    blob = (str(exc) + repr(exc)).lower()
-    class_name = type(exc).__name__
-    if any(
-        x in class_name
-        for x in (
-            "ResourceExhausted",
-            "TooManyRequests",
-            "RateLimit",
-            "ResourceExhaustedError",
-        )
-    ):
-        return True
-    needles = (
-        "quota exceeded",
-        "resource exhausted",
-        "rate limit",
-        "ratelimit",
-        "too many requests",
-        "429",
-        "free_tier",
-        "limit: 0",
-        "generativelanguage.googleapis.com",
-        "retry in",
-        "usage limit",
-        "billing",
-    )
-    return any(n in blob for n in needles)
-
-
-def _quota_fallback_notice(requested: str) -> str:
-    name = _PROVIDER_LABEL.get(requested, requested.title())
-    return (
-        f"{name} hit a usage or rate limit (or is temporarily unavailable). "
-        "This summary was generated with **Ollama** on your machine instead. "
-        "You can switch the default provider in Settings, or wait and retry the cloud model later."
-    )
-
-
-def _import_fallback_notice(requested: str, err: BaseException) -> str:
-    name = _PROVIDER_LABEL.get(requested, requested.title())
-    hint = str(err).strip()
-    if len(hint) > 220:
-        hint = hint[:217] + "…"
-    return (
-        f"{name} could not be started ({hint}). "
-        "This summary was generated with **Ollama** instead. "
-        "Install missing packages in apps/sidecar if you want the cloud provider."
-    )
-
-
 def _friendly_cloud_error(provider: str, exc: BaseException) -> str:
     name = _PROVIDER_LABEL.get(provider, provider.title())
     msg = str(exc).strip()
@@ -126,24 +79,10 @@ def _friendly_cloud_error(provider: str, exc: BaseException) -> str:
     )
 
 
-def _both_failed_message(
-    requested: str, cloud_exc: BaseException, ollama_exc: BaseException
-) -> str:
-    rname = _PROVIDER_LABEL.get(requested, requested)
-    c = str(cloud_exc).strip()[:280]
-    o = str(ollama_exc).strip()[:280]
+def _missing_deps_message(msg: str) -> str:
     return (
-        f"{rname} failed ({c}). "
-        f"We tried local Ollama next, but that also failed ({o}). "
-        "Start Ollama (`ollama serve`), pull a model, and confirm Settings → Ollama host / model, then retry."
-    )
-
-
-def _combo_missing_deps(cloud_msg: str, ollama_msg: str) -> str:
-    return (
-        "Neither your selected cloud provider nor Ollama could run. "
-        f"Cloud: {cloud_msg[:200]} Ollama packages: {ollama_msg[:200]} "
-        "Install sidecar dependencies: cd apps/sidecar && pip install -e ."
+        "The selected provider could not run because a required package is missing. "
+        f"Details: {msg[:240]} Install sidecar dependencies: cd apps/sidecar && pip install -e ."
     )
 
 
@@ -157,7 +96,7 @@ class TranscriptLine(BaseModel):
 class SummarizeRequest(BaseModel):
     transcript: list[TranscriptLine]
     template: str
-    provider: str  # claude | openai | groq | openrouter | gemini | mistral | ollama
+    provider: str  # claude | openai | groq | openrouter | gemini | mistral
     api_key: Optional[str] = None
     ollama_model: str = "llama3.2"
     ollama_host: str = "http://127.0.0.1:11434"
@@ -287,6 +226,23 @@ def _maybe_compact_transcript_for_llm(
     return _join_line_parts(head + [omit] + tail), True
 
 
+def _markdown_field_from_llm(val: Any) -> str:
+    """Normalize section body fields — models sometimes return arrays of strings/blocks."""
+    if val is None:
+        return ""
+    if isinstance(val, str):
+        return val
+    if isinstance(val, list):
+        chunks = [_markdown_field_from_llm(x) for x in val]
+        return "\n\n".join(c for c in chunks if c.strip())
+    if isinstance(val, dict):
+        for key in ("content", "text", "body"):
+            if key in val:
+                return _markdown_field_from_llm(val[key])
+        return ""
+    return str(val)
+
+
 def _coerce_sections(raw_sections: Any) -> list[SectionOut]:
     if not isinstance(raw_sections, list):
         return []
@@ -295,7 +251,7 @@ def _coerce_sections(raw_sections: Any) -> list[SectionOut]:
         if not isinstance(s, dict):
             continue
         title = str(s.get("title", "Section")).strip() or "Section"
-        content = str(s.get("content", ""))
+        content = _markdown_field_from_llm(s.get("content"))
         sp = s.get("speakers")
         if isinstance(sp, list):
             speakers = [str(x) for x in sp if isinstance(x, (str, int, float))]
@@ -309,10 +265,11 @@ def _coerce_sections(raw_sections: Any) -> list[SectionOut]:
             speakers = [lone_s] if lone_s else []
         st = s.get("start_time_s") if s.get("start_time_s") is not None else s.get("startTimeS")
         en = s.get("end_time_s") if s.get("end_time_s") is not None else s.get("endTimeS")
-        ev = s.get("transcript_evidence")
-        if ev is None:
-            ev = s.get("transcriptEvidence")
-        ev = ev if isinstance(ev, str) else None
+        ev_raw = s.get("transcript_evidence")
+        if ev_raw is None:
+            ev_raw = s.get("transcriptEvidence")
+        ev_joined = _markdown_field_from_llm(ev_raw).strip()
+        ev = ev_joined if ev_joined else None
 
         def _fnum(v: object) -> float | None:
             if isinstance(v, (int, float)):
@@ -388,7 +345,6 @@ def _parse_response(
         alt_ai = raw.get("actionItems")
         actions = alt_ai if isinstance(alt_ai, list) else []
     action_items = [str(a).strip() for a in actions if str(a).strip()]
-    title = str(raw.get("title", "Meeting recap")).strip() or "Meeting recap"
 
     session_raw = raw.get("session_list_title")
     if session_raw is None:
@@ -401,6 +357,10 @@ def _parse_response(
         if st:
             session_list_title = st[:160]
 
+    title = str(raw.get("title", "Meeting recap")).strip() or "Meeting recap"
+    if session_list_title and title.lower() == "meeting recap":
+        title = session_list_title[:120]
+
     return SummarizeResponse(
         title=title,
         session_list_title=session_list_title,
@@ -410,6 +370,33 @@ def _parse_response(
         provider_used=provider_used,
         fallback_notice=fallback_notice,
     )
+
+
+def _is_effectively_empty_response(resp: SummarizeResponse) -> bool:
+    title = (resp.title or "").strip()
+    title_is_default = (not title) or (title.lower() == "meeting recap")
+    has_actions = any((a or "").strip() for a in resp.action_items)
+    has_timestamps = any((t.label or "").strip() for t in resp.key_timestamps)
+    has_meaningful_section = False
+    for sec in resp.sections:
+        st = (sec.title or "").strip().lower()
+        sc = (sec.content or "").strip().lower()
+        if not sc:
+            continue
+        if st == "summary" and sc == "(empty)":
+            continue
+        has_meaningful_section = True
+        break
+    return (not has_meaningful_section) and (not has_actions) and (not has_timestamps) and title_is_default
+
+
+def _empty_retry_extra(extra: str) -> str:
+    from lumen_ai.prompts.summary import retry_empty_extra_block
+
+    strict = retry_empty_extra_block()
+    if extra.strip():
+        return f"{extra.strip()}\n\n{strict}"
+    return strict
 
 
 def _cloud_generate(req: SummarizeRequest, transcript_text: str, langs: str, detail: str, extra: str) -> dict[str, object]:
@@ -501,21 +488,6 @@ def _cloud_generate(req: SummarizeRequest, transcript_text: str, langs: str, det
     raise HTTPException(status_code=422, detail=f"unknown cloud provider: {req.provider!r}")
 
 
-def _ollama_generate(req: SummarizeRequest, transcript_text: str, langs: str, detail: str, extra: str) -> dict[str, object]:
-    from lumen_ai.providers import ollama as ollama_prov
-
-    return ollama_prov.generate_summary(
-        transcript_text=transcript_text,
-        template=req.template,
-        model=req.ollama_model,
-        host=req.ollama_host,
-        output_language=langs,
-        detail_level=detail,
-        extra_instructions=extra,
-        template_extra_guidance=req.template_extra_guidance,
-    )
-
-
 @router.post("/summarize", response_model=SummarizeResponse)
 def summarize(req: SummarizeRequest) -> SummarizeResponse:
     if req.template not in VALID_TEMPLATES:
@@ -527,7 +499,7 @@ def summarize(req: SummarizeRequest) -> SummarizeResponse:
             detail="template_extra_guidance is required when template is 'custom'",
         )
 
-    if req.provider not in ("claude", "openai", "groq", "openrouter", "gemini", "mistral", "ollama"):
+    if req.provider not in ("claude", "openai", "groq", "openrouter", "gemini", "mistral"):
         raise HTTPException(status_code=422, detail=f"unknown provider: {req.provider!r}")
 
     transcript_text, transcript_truncated = _maybe_compact_transcript_for_llm(
@@ -548,52 +520,30 @@ def summarize(req: SummarizeRequest) -> SummarizeResponse:
     fallback_notice: Optional[str] = None
     raw: dict[str, object]
 
-    if req.provider == "ollama":
-        raw = _run_with_optional_llm_sdk(
-            lambda: _ollama_generate(req, transcript_text, langs, detail, extra)
-        )
-        logger.debug("[summarize] provider=ollama template=%s", req.template)
-        return _parse_response(raw, provider_used="ollama", fallback_notice=None)
-
     try:
         raw = _invoke_llm_raw(lambda: _cloud_generate(req, transcript_text, langs, detail, extra))
     except ImportError as imp_err:
-        logger.warning("[summarize] %s SDK missing — trying Ollama: %s", req.provider, imp_err)
-        try:
-            raw = _invoke_llm_raw(lambda: _ollama_generate(req, transcript_text, langs, detail, extra))
-            used = "ollama"
-            fallback_notice = _import_fallback_notice(req.provider, imp_err)
-        except ImportError as o_err:
-            raise HTTPException(
-                status_code=503,
-                detail=_combo_missing_deps(str(imp_err), str(o_err)),
-            ) from o_err
+        logger.warning("[summarize] %s SDK missing: %s", req.provider, imp_err)
+        raise HTTPException(status_code=503, detail=_missing_deps_message(str(imp_err))) from imp_err
     except HTTPException:
         raise
     except Exception as api_err:
-        if _should_fallback_to_ollama(api_err):
-            logger.warning("[summarize] %s transient failure — falling back to Ollama: %s", req.provider, api_err)
-            try:
-                raw = _invoke_llm_raw(lambda: _ollama_generate(req, transcript_text, langs, detail, extra))
-                used = "ollama"
-                fallback_notice = _quota_fallback_notice(req.provider)
-            except ImportError as o_err:
-                raise HTTPException(
-                    status_code=503,
-                    detail=_friendly_cloud_error(req.provider, api_err)
-                    + " "
-                    + f"Ollama could not start: {str(o_err)[:200]}",
-                ) from o_err
-            except Exception as ollama_err:
-                raise HTTPException(
-                    status_code=502,
-                    detail=_both_failed_message(req.provider, api_err, ollama_err),
-                ) from ollama_err
-        else:
-            raise HTTPException(
-                status_code=502,
-                detail=_friendly_cloud_error(req.provider, api_err),
-            ) from api_err
+        raise HTTPException(
+            status_code=502,
+            detail=_friendly_cloud_error(req.provider, api_err),
+        ) from api_err
 
-    logger.debug("[summarize] provider_used=%s requested=%s template=%s", used, req.provider, req.template)
-    return _parse_response(raw, provider_used=used, fallback_notice=fallback_notice)
+    parsed = _parse_response(raw, provider_used=used, fallback_notice=fallback_notice)
+    if not _is_effectively_empty_response(parsed):
+        logger.debug("[summarize] provider_used=%s requested=%s template=%s", used, req.provider, req.template)
+        return parsed
+
+    logger.warning("[summarize] provider %s returned empty payload", used)
+
+    raise HTTPException(
+        status_code=502,
+        detail=(
+            f"{_PROVIDER_LABEL.get(used, used.title())} returned an empty summary payload. "
+            "Try another provider/model or check API/billing."
+        ),
+    )

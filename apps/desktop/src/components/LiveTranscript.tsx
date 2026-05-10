@@ -1,13 +1,37 @@
 import { invoke } from '@tauri-apps/api/core';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type WheelEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { HtmlMediaClockMs } from '../hooks/useHtmlMediaClock.js';
 import { useSpeakers } from '../hooks/useSpeakers.js';
 import { useTranscript } from '../hooks/useTranscript.js';
-import { groupIntoSentences, speakerColor, speakerOrder } from '../lib/transcript.js';
+import {
+  SMOOTH_JUMP_SUPPRESS_MS,
+  distanceFromBottom,
+  scheduleInstantScrollToBottom,
+} from '../lib/liveTranscriptScroll.js';
+import {
+  computeFilePlaybackKaraokeIndex,
+  maxTranscriptSpanMs,
+} from '../lib/playbackTranscriptHighlight.js';
+import {
+  LIVE_TRANSCRIPT_HIGHLIGHT_LAG_MS,
+  type Sentence,
+  groupIntoSentences,
+  sentenceIndexAtPlayhead,
+  speakerColor,
+  speakerOrder,
+} from '../lib/transcript.js';
 
 interface Props {
   meetingId: string | null;
   onSeek?: (ms: number) => void;
   activeMs?: number | null;
+  /** Live recording timeline (Rust heartbeat). Gates the streaming tail glow so partial ASR leads audio less. */
+  recordingElapsedMs?: number | null;
+  /**
+   * Playhead from `useHtmlMediaClock(sessionAudioElement)` while the file playback transcript is open.
+   * Omit on Echo / live so highlights use `activeMs` + segment timestamps.
+   */
+  playbackClock?: HtmlMediaClockMs | null;
   enableSpeakerActions?: boolean;
 }
 
@@ -29,10 +53,51 @@ function displaySpeakerName(
   return idx >= 0 ? `S${idx + 1}` : 'Speaker';
 }
 
+function indexByNormalizedTimeline(
+  sentences: Sentence[],
+  positionMs: number,
+  durationMs: number,
+  transcriptTailMs: number
+): number | null {
+  if (!Number.isFinite(positionMs) || !Number.isFinite(durationMs) || durationMs <= 0) return null;
+  if (!Number.isFinite(transcriptTailMs) || transcriptTailMs <= 0) return null;
+  const clamped = Math.min(Math.max(positionMs, 0), durationMs);
+  const mappedTranscriptMs = (clamped / durationMs) * transcriptTailMs;
+  return sentenceIndexAtPlayhead(sentences, mappedTranscriptMs);
+}
+
+function needsSyntheticPlaybackTimeline(sentences: Sentence[]): boolean {
+  if (sentences.length < 2) return false;
+  let nonZero = 0;
+  const distinct = new Set<number>();
+  for (const s of sentences) {
+    if (s.startMs > 0) nonZero++;
+    distinct.add(Math.floor(s.startMs));
+  }
+  // Common broken DB case: every sentence starts at 0 (or almost no variation).
+  return nonZero <= Math.ceil(sentences.length * 0.1) || distinct.size <= 1;
+}
+
+function shouldSortByTimestamp(sentences: Sentence[]): boolean {
+  if (sentences.length < 2) return false;
+  let distinctStarts = 0;
+  let prev: number | null = null;
+  for (const s of sentences) {
+    if (prev === null || s.startMs !== prev) {
+      distinctStarts++;
+      prev = s.startMs;
+    }
+  }
+  // If most starts are identical/zero, preserve ingest order from transcript segments.
+  return distinctStarts >= Math.ceil(sentences.length * 0.35);
+}
+
 export function LiveTranscript({
   meetingId,
   onSeek,
   activeMs = null,
+  recordingElapsedMs = undefined,
+  playbackClock = null,
   enableSpeakerActions = false,
 }: Props) {
   const { segments } = useTranscript(meetingId);
@@ -45,16 +110,67 @@ export function LiveTranscript({
   const activeLineRef = useRef<HTMLDivElement>(null);
   const didInitialPlaybackAlignRef = useRef(false);
   const lastAutoCenteredSentenceRef = useRef<string | null>(null);
-  const autoScrollUntilRef = useRef(0);
+  /** While `Date.now() < value`, ignore `onScroll` for stick-to-bottom (programmatic scroll noise). */
+  const suppressScrollHandlerUntilRef = useRef(0);
+  const atBottomRef = useRef(atBottom);
 
   useEffect(() => {
-    void activeMs;
+    atBottomRef.current = atBottom;
+  }, [atBottom]);
+
+  const sentences = useMemo(() => {
+    const s = groupIntoSentences(segments);
+    if (s.length <= 1) return s;
+    if (!shouldSortByTimestamp(s)) return s;
+    return [...s].sort((a, b) => a.startMs - b.startMs || a.id.localeCompare(b.id));
+  }, [segments]);
+  const order = useMemo(() => speakerOrder(sentences), [sentences]);
+  const transcriptTailMs = useMemo(() => maxTranscriptSpanMs(segments), [segments]);
+
+  const inFilePlaybackSync = playbackClock != null;
+  const useSyntheticTimeline = useMemo(
+    () => inFilePlaybackSync && needsSyntheticPlaybackTimeline(sentences),
+    [inFilePlaybackSync, sentences]
+  );
+  const syntheticStartMs = useMemo(() => {
+    if (!useSyntheticTimeline || sentences.length === 0) return [];
+    const duration =
+      playbackClock && playbackClock.durationMs > 0
+        ? playbackClock.durationMs
+        : Math.max(transcriptTailMs, sentences.length * 1000);
+    if (duration <= 0) return sentences.map(() => 0);
+    return sentences.map((_, idx) => Math.floor((idx / sentences.length) * duration));
+  }, [useSyntheticTimeline, sentences, playbackClock, transcriptTailMs]);
+
+  const playbackHighlightIdx = useMemo(() => {
+    if (sentences.length === 0) return null;
+    if (playbackClock) {
+      const byNormalizedTimeline = indexByNormalizedTimeline(
+        sentences,
+        playbackClock.positionMs,
+        playbackClock.durationMs,
+        transcriptTailMs
+      );
+      if (byNormalizedTimeline !== null) return byNormalizedTimeline;
+      return computeFilePlaybackKaraokeIndex(
+        sentences.length,
+        playbackClock.positionMs,
+        playbackClock.durationMs,
+        transcriptTailMs
+      );
+    }
+    if (activeMs == null) return null;
+    if (!Number.isFinite(activeMs)) return null;
+    return sentenceIndexAtPlayhead(sentences, activeMs);
+  }, [sentences, playbackClock, transcriptTailMs, activeMs]);
+
+  const syncPlaybackScroll = inFilePlaybackSync || (activeMs != null && Number.isFinite(activeMs));
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset alignment when switching sessions or opening file karaoke
+  useEffect(() => {
     didInitialPlaybackAlignRef.current = false;
     lastAutoCenteredSentenceRef.current = null;
-  }, [activeMs]);
-
-  const sentences = useMemo(() => groupIntoSentences(segments), [segments]);
-  const order = useMemo(() => speakerOrder(sentences), [sentences]);
+  }, [meetingId, inFilePlaybackSync]);
 
   const liveTailKey =
     sentences.length > 0
@@ -62,22 +178,26 @@ export function LiveTranscript({
       : 'empty';
   // biome-ignore lint/correctness/useExhaustiveDependencies: scroll on new sentence
   useEffect(() => {
-    if (activeMs !== null) return;
-    if (atBottom) {
-      autoScrollUntilRef.current = Date.now() + 420;
-      bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-      setTimeout(() => {
-        const el = scrollRef.current;
-        if (!el) return;
-        const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-        setAtBottom(distFromBottom <= 72);
-      }, 430);
-    }
-  }, [liveTailKey, atBottom, activeMs]);
+    if (inFilePlaybackSync || activeMs !== null) return;
+    if (!atBottom) return;
+    scheduleInstantScrollToBottom(scrollRef.current, suppressScrollHandlerUntilRef);
+  }, [liveTailKey, atBottom, activeMs, inFilePlaybackSync]);
+
+  // Resize / fonts / split-pane layout can shift scroll metrics without the user scrolling away.
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => {
+      if (!atBottomRef.current) return;
+      scheduleInstantScrollToBottom(el, suppressScrollHandlerUntilRef);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   useEffect(() => {
-    if (activeMs === null || didInitialPlaybackAlignRef.current) return;
-    if (!sentences.length) return;
+    if (!syncPlaybackScroll || didInitialPlaybackAlignRef.current) return;
+    if (!sentences.length || playbackHighlightIdx === null) return;
 
     const timer = setTimeout(() => {
       if (activeLineRef.current) {
@@ -88,46 +208,47 @@ export function LiveTranscript({
     }, 0);
 
     return () => clearTimeout(timer);
-  }, [activeMs, sentences]);
+  }, [syncPlaybackScroll, sentences, playbackHighlightIdx]);
 
   useEffect(() => {
-    if (activeMs === null) return;
-    if (!sentences.length) return;
+    if (!syncPlaybackScroll) return;
+    if (!sentences.length || playbackHighlightIdx === null) return;
 
-    const activeSentence = sentences.find(
-      (s) => activeMs >= s.startMs && activeMs <= Math.max(s.endMs, s.startMs + 1)
-    );
+    const activeSentence = sentences[playbackHighlightIdx];
     if (!activeSentence) return;
     if (lastAutoCenteredSentenceRef.current === activeSentence.id) return;
 
     lastAutoCenteredSentenceRef.current = activeSentence.id;
-    autoScrollUntilRef.current = Date.now() + 300;
+    suppressScrollHandlerUntilRef.current = Date.now() + 650;
     activeLineRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  }, [activeMs, sentences]);
+  }, [syncPlaybackScroll, sentences, playbackHighlightIdx]);
 
   const handleScroll = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
-    if (Date.now() < autoScrollUntilRef.current) return;
-    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (Date.now() < suppressScrollHandlerUntilRef.current) return;
+    const dist = distanceFromBottom(el);
     // Hysteresis prevents flicker when the user is near the bottom boundary.
     setAtBottom((prev) => {
-      if (distFromBottom <= 12) return true;
-      if (distFromBottom >= 72) return false;
+      if (dist <= 8) return true;
+      if (dist >= 96) return false;
       return prev;
     });
   }, []);
 
   const scrollToBottom = useCallback(() => {
-    autoScrollUntilRef.current = Date.now() + 450;
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    suppressScrollHandlerUntilRef.current = Date.now() + SMOOTH_JUMP_SUPPRESS_MS;
     setAtBottom(true);
-    setTimeout(() => {
-      const el = scrollRef.current;
-      if (!el) return;
-      const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-      setAtBottom(distFromBottom <= 72);
-    }, 480);
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  }, []);
+
+  const handleWheel = useCallback((e: WheelEvent<HTMLDivElement>) => {
+    if (Date.now() < suppressScrollHandlerUntilRef.current) return;
+    if (Math.abs(e.deltaY) < Math.abs(e.deltaX)) return;
+    if (e.deltaY >= 0) return;
+    const el = scrollRef.current;
+    if (!el) return;
+    if (distanceFromBottom(el) > 24) setAtBottom(false);
   }, []);
 
   return (
@@ -157,6 +278,7 @@ export function LiveTranscript({
         <div
           ref={scrollRef}
           onScroll={handleScroll}
+          onWheel={handleWheel}
           className="h-full space-y-3 overflow-y-auto px-5 py-4 pb-16"
         >
           {sentences.length === 0 ? (
@@ -166,13 +288,24 @@ export function LiveTranscript({
           ) : (
             sentences.map((s, idx) => {
               const color = speakerColor(s.speakerId, order);
-              const isActive =
-                activeMs !== null &&
-                activeMs >= s.startMs &&
-                activeMs <= Math.max(s.endMs, s.startMs + 1);
+              const isPlaybackHighlight =
+                playbackHighlightIdx !== null &&
+                idx === playbackHighlightIdx &&
+                (inFilePlaybackSync || (activeMs != null && Number.isFinite(activeMs)));
               const isLatest = idx === sentences.length - 1;
-              const isSpeakingNow = isActive || (activeMs === null && !s.isComplete && isLatest);
-              const textClass = `text-sm ${color.text} ${s.isComplete ? '' : 'opacity-90'} ${isActive ? 'font-semibold' : ''} ${isSpeakingNow ? 'transcript-active' : ''}`;
+              const recordingClockAligned =
+                recordingElapsedMs === undefined ||
+                recordingElapsedMs === null ||
+                !Number.isFinite(recordingElapsedMs) ||
+                s.startMs <= recordingElapsedMs - LIVE_TRANSCRIPT_HIGHLIGHT_LAG_MS;
+              const isLiveTailHighlight =
+                !inFilePlaybackSync &&
+                activeMs === null &&
+                !s.isComplete &&
+                isLatest &&
+                recordingClockAligned;
+              const isSpeakingNow = isPlaybackHighlight || isLiveTailHighlight;
+              const sentenceSpanClass = `${color.text} ${s.isComplete ? '' : 'opacity-90'} ${isPlaybackHighlight ? 'font-semibold' : ''} ${isSpeakingNow ? 'transcript-active inline' : ''}`;
               const speakerName = displaySpeakerName(s.speakerId, speakerMap, order);
               const speakerStatus = s.speakerId
                 ? speakerStatusMap.get(s.speakerId) || 'unknown'
@@ -184,28 +317,28 @@ export function LiveTranscript({
                 enableSpeakerActions
               );
               const canEdit = enableSpeakerActions && !!meetingId;
+              const seekMs = useSyntheticTimeline
+                ? (syntheticStartMs[idx] ?? s.startMs)
+                : s.startMs;
+              const displayMs =
+                useSyntheticTimeline && s.startMs <= 0 && inFilePlaybackSync ? seekMs : s.startMs;
               return (
                 <div
                   key={s.id}
                   className="flex gap-3 leading-relaxed"
-                  ref={isActive ? activeLineRef : null}
+                  ref={isPlaybackHighlight ? activeLineRef : null}
                 >
                   {onSeek ? (
                     <>
                       <button
                         type="button"
-                        onClick={() => onSeek(s.startMs)}
+                        onClick={() => onSeek(seekMs)}
                         className={`shrink-0 pt-1 font-mono text-[10px] tabular-nums ${color.label} hover:underline`}
                         title="Seek playback to this time"
                       >
-                        {formatTime(s.startMs)}
+                        {formatTime(displayMs)}
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => onSeek(s.startMs)}
-                        className={`text-left ${textClass}`}
-                        title="Seek playback to this segment"
-                      >
+                      <div className="text-left text-sm">
                         {canEdit ? (
                           <button
                             type="button"
@@ -235,23 +368,32 @@ export function LiveTranscript({
                             {speakerName}
                           </span>
                         )}
-                        {s.text}
-                        {!s.isComplete && (
-                          <span
-                            className="ml-1 inline-block h-3 w-[2px] animate-pulse align-middle"
-                            style={{ background: 'var(--lumen-text-muted)' }}
-                          />
-                        )}
-                      </button>
+                        <button
+                          type="button"
+                          onClick={() => onSeek(seekMs)}
+                          className="inline text-left"
+                          title="Seek playback to this segment"
+                        >
+                          <span className={sentenceSpanClass}>
+                            {s.text}
+                            {!s.isComplete && (
+                              <span
+                                className="ml-1 inline-block h-3 w-[2px] animate-pulse align-middle"
+                                style={{ background: 'var(--lumen-text-muted)' }}
+                              />
+                            )}
+                          </span>
+                        </button>
+                      </div>
                     </>
                   ) : (
                     <>
                       <span
                         className={`shrink-0 pt-1 font-mono text-[10px] tabular-nums ${color.label}`}
                       >
-                        {formatTime(s.startMs)}
+                        {formatTime(displayMs)}
                       </span>
-                      <p className={textClass}>
+                      <p className="text-sm">
                         <span
                           className={`mr-2 inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${color.label}`}
                           style={{
@@ -262,13 +404,15 @@ export function LiveTranscript({
                         >
                           {speakerName}
                         </span>
-                        {s.text}
-                        {!s.isComplete && (
-                          <span
-                            className="ml-1 inline-block h-3 w-[2px] animate-pulse align-middle"
-                            style={{ background: 'var(--lumen-text-muted)' }}
-                          />
-                        )}
+                        <span className={sentenceSpanClass}>
+                          {s.text}
+                          {!s.isComplete && (
+                            <span
+                              className="ml-1 inline-block h-3 w-[2px] animate-pulse align-middle"
+                              style={{ background: 'var(--lumen-text-muted)' }}
+                            />
+                          )}
+                        </span>
                       </p>
                     </>
                   )}

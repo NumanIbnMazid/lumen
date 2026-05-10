@@ -2,12 +2,22 @@ import { invoke } from '@tauri-apps/api/core';
 import { LogicalSize } from '@tauri-apps/api/dpi';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type WheelEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRecording } from '../hooks/useRecording.js';
 import { useSettings } from '../hooks/useSettings.js';
 import { useSpeakers } from '../hooks/useSpeakers.js';
 import { useTranscript } from '../hooks/useTranscript.js';
-import { groupIntoSentences, speakerColor, speakerOrder } from '../lib/transcript.js';
+import {
+  SMOOTH_JUMP_SUPPRESS_MS,
+  distanceFromBottom,
+  scheduleInstantScrollToBottom,
+} from '../lib/liveTranscriptScroll.js';
+import {
+  LIVE_TRANSCRIPT_HIGHLIGHT_LAG_MS,
+  groupIntoSentences,
+  speakerColor,
+  speakerOrder,
+} from '../lib/transcript.js';
 
 interface AudioDeviceInfo {
   name: string;
@@ -66,7 +76,8 @@ export function Pulse() {
   const [devices, setDevices] = useState<AudioDeviceInfo[]>([]);
   const [atBottom, setAtBottom] = useState(true);
   const hasSeenActiveRef = useRef(false);
-  const autoScrollUntilRef = useRef(0);
+  /** While `Date.now() < value`, ignore transcript `onScroll` (programmatic scroll noise). */
+  const suppressScrollHandlerUntilRef = useRef(0);
   const transcriptScrollRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
 
@@ -175,41 +186,43 @@ export function Pulse() {
       : 'empty';
   // biome-ignore lint/correctness/useExhaustiveDependencies: scroll on new sentence
   useEffect(() => {
-    if (atBottom && showTranscript) {
-      autoScrollUntilRef.current = Date.now() + 420;
-      bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-      setTimeout(() => {
-        const el = transcriptScrollRef.current;
-        if (!el) return;
-        const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-        setAtBottom(distFromBottom <= 72);
-      }, 430);
-    }
+    if (!atBottom || !showTranscript) return;
+    scheduleInstantScrollToBottom(transcriptScrollRef.current, suppressScrollHandlerUntilRef);
   }, [liveTailKey, atBottom, showTranscript]);
+
+  // Window/panel height changes (resize, show controls) move the scroll viewport without user intent;
+  // re-pin when we were following the live tail.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: only re-pin on layout height changes
+  useEffect(() => {
+    if (!atBottom || !showTranscript) return;
+    scheduleInstantScrollToBottom(transcriptScrollRef.current, suppressScrollHandlerUntilRef);
+  }, [targetWindowHeight, atBottom, showTranscript]);
 
   const handleScroll = useCallback(() => {
     const el = transcriptScrollRef.current;
     if (!el) return;
-    if (Date.now() < autoScrollUntilRef.current) return;
-    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    // Hysteresis prevents jump-button flicker near the bottom boundary.
+    if (Date.now() < suppressScrollHandlerUntilRef.current) return;
+    const dist = distanceFromBottom(el);
     setAtBottom((prev) => {
-      if (distFromBottom <= 12) return true;
-      if (distFromBottom >= 72) return false;
+      if (dist <= 8) return true;
+      if (dist >= 96) return false;
       return prev;
     });
   }, []);
 
   const scrollToBottom = useCallback(() => {
-    autoScrollUntilRef.current = Date.now() + 450;
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    suppressScrollHandlerUntilRef.current = Date.now() + SMOOTH_JUMP_SUPPRESS_MS;
     setAtBottom(true);
-    setTimeout(() => {
-      const el = transcriptScrollRef.current;
-      if (!el) return;
-      const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-      setAtBottom(distFromBottom <= 72);
-    }, 480);
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  }, []);
+
+  const handleTranscriptWheel = useCallback((e: WheelEvent<HTMLDivElement>) => {
+    if (Date.now() < suppressScrollHandlerUntilRef.current) return;
+    if (Math.abs(e.deltaY) < Math.abs(e.deltaX)) return;
+    if (e.deltaY >= 0) return;
+    const el = transcriptScrollRef.current;
+    if (!el) return;
+    if (distanceFromBottom(el) > 24) setAtBottom(false);
   }, []);
 
   const mins = Math.floor(elapsedMs / 60000)
@@ -222,13 +235,14 @@ export function Pulse() {
   const isPaused = status === 'paused';
   const isStopping = status === 'stopping';
   const isIdle = status === 'idle';
+  const pulseBackend = transcriptionBackend;
   const transcriptionBackendLabel =
-    transcriptionBackend === 'voxtral'
+    pulseBackend === 'voxtral'
       ? 'Voxtral'
-      : transcriptionBackend === 'speechmatics'
+      : pulseBackend === 'speechmatics'
         ? 'Speechmatics'
-        : transcriptionBackend === 'whisper'
-          ? 'Whisper'
+        : pulseBackend === 'assemblyai'
+          ? 'AssemblyAI'
           : '—';
 
   const toggleMute = async () => {
@@ -568,6 +582,7 @@ export function Pulse() {
             <div
               ref={transcriptScrollRef}
               onScroll={handleScroll}
+              onWheel={handleTranscriptWheel}
               className="h-full overflow-y-auto px-5 py-3 space-y-2.5"
             >
               {sentences.length === 0 ? (
@@ -581,8 +596,12 @@ export function Pulse() {
                 sentences.map((s, idx) => {
                   const color = speakerColor(s.speakerId, order);
                   const isLatest = idx === sentences.length - 1;
-                  const isSpeakingNow = !s.isComplete && isLatest;
+                  const recordingClockAligned =
+                    Number.isFinite(elapsedMs) &&
+                    s.startMs <= elapsedMs - LIVE_TRANSCRIPT_HIGHLIGHT_LAG_MS;
+                  const isSpeakingNow = !s.isComplete && isLatest && recordingClockAligned;
                   const speakerName = displaySpeakerName(s.speakerId, speakerMap, order);
+                  const sentenceSpanClass = `${color.text} ${s.isComplete ? '' : 'opacity-90'} ${isSpeakingNow ? 'transcript-active inline' : ''}`;
                   return (
                     <div key={s.id} className="flex gap-3 leading-relaxed">
                       <span
@@ -590,9 +609,7 @@ export function Pulse() {
                       >
                         {formatTime(s.startMs)}
                       </span>
-                      <p
-                        className={`text-[13px] ${color.text} ${s.isComplete ? '' : 'opacity-90'} ${isSpeakingNow ? 'transcript-active' : ''}`}
-                      >
+                      <p className="text-[13px]">
                         <span
                           className={`mr-2 inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${color.label}`}
                           style={{
@@ -602,13 +619,15 @@ export function Pulse() {
                         >
                           {speakerName}
                         </span>
-                        {s.text}
-                        {!s.isComplete && (
-                          <span
-                            className="ml-1 inline-block h-3 w-[2px] animate-pulse align-middle"
-                            style={{ background: 'var(--lumen-text-muted)' }}
-                          />
-                        )}
+                        <span className={sentenceSpanClass}>
+                          {s.text}
+                          {!s.isComplete && (
+                            <span
+                              className="ml-1 inline-block h-3 w-[2px] animate-pulse align-middle"
+                              style={{ background: 'var(--lumen-text-muted)' }}
+                            />
+                          )}
+                        </span>
                       </p>
                     </div>
                   );

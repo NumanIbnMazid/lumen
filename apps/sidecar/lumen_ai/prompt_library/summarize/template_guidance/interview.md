@@ -1,0 +1,1 @@
+Hiring interview: assess role fit with evidence. Include strengths, gaps, seniority signal, red flags, and a clear hiring recommendation (or what would be needed in a follow-up). Quote short candidate answers only when it sharpens the assessment.

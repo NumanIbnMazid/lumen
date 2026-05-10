@@ -233,13 +233,10 @@ export function useRecording(): UseRecordingReturn {
       startListening();
 
       // Transcription failure is non-fatal — audio still records fine.
-      const settings = await invoke<{ whisperModel: string }>('get_settings').catch(() => ({
-        whisperModel: '',
-      }));
       await invoke('start_transcription', {
         meeting_id: meeting_id,
         meetingId: meeting_id,
-        model: settings.whisperModel || null,
+        model: null,
       }).catch((err: unknown) => {
         setState((s) => ({ ...s, error: `Transcription unavailable: ${err}` }));
       });
@@ -291,7 +288,7 @@ export function useRecording(): UseRecordingReturn {
       }).catch((err: unknown) => {
         setState((s) => ({
           ...s,
-          error: `Summary follow-up failed to start: ${String(err)}. You can retry from the session summary page.`,
+          error: `Recap follow-up failed to start: ${String(err)}. You can retry from the session Recap tab.`,
         }));
       });
       // Rust emits "recording-stopped" here — other windows sync via the listener above.
