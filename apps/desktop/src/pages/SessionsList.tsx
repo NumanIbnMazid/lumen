@@ -535,6 +535,10 @@ function SessionCard({
     <span className="rounded-full bg-rose-500/15 px-2 py-0.5 text-[10px] font-medium text-rose-300">
       Live
     </span>
+  ) : session.status === 'interrupted' ? (
+    <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-300">
+      Interrupted
+    </span>
   ) : session.status === 'done' ? (
     <span className="rounded-full bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-400">
       Done
