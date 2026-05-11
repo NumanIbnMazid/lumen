@@ -433,7 +433,7 @@ export function SessionDetail() {
           </div>
         )}
         {activeTab === 'audioPlayback' && (
-          <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
             <PlaybackTab meetingId={id ?? null} isLive={isLive} />
           </div>
         )}
@@ -822,221 +822,230 @@ function PlaybackTab({ meetingId, isLive }: { meetingId: string | null; isLive: 
   }, [sentences, tapeClock.durationMs]);
 
   return (
-    <div className="space-y-4">
-      <div className="glass rounded-2xl p-5 space-y-5">
-        <div className="flex items-center justify-between">
-          <div>
-            <h2 className="text-sm font-semibold" style={{ color: 'var(--lumen-text-primary)' }}>
-              Audio Playback
-            </h2>
-            <p className="text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
-              Space: Play/Pause • ←/→: 5s seek
-            </p>
-          </div>
-          <div className="flex items-center gap-2">
-            <select
-              aria-label="Playback speed"
-              value={String(playbackRate)}
-              onChange={(e) => setPlaybackRate(Number(e.target.value))}
-              className="rounded-lg px-2 py-1 text-xs glass-input"
-              style={{ color: 'var(--lumen-text-secondary)' }}
-            >
-              <option value="0.75">0.75x</option>
-              <option value="1">1x</option>
-              <option value="1.25">1.25x</option>
-              <option value="1.5">1.5x</option>
-              <option value="2">2x</option>
-            </select>
-            <button
-              type="button"
-              onClick={() => setShowTranscript((s) => !s)}
-              className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-white/[0.06]"
-              style={{ color: 'var(--lumen-text-secondary)' }}
-            >
-              <svg
-                viewBox="0 0 20 20"
-                fill="currentColor"
-                className="h-3.5 w-3.5"
-                aria-hidden="true"
+    <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-hidden">
+      <section className="shrink-0 space-y-4" aria-label="Session audio player">
+        <div className="glass rounded-2xl p-5 space-y-5">
+          <div className="flex items-center justify-between">
+            <div>
+              <h2 className="text-sm font-semibold" style={{ color: 'var(--lumen-text-primary)' }}>
+                Audio Playback
+              </h2>
+              <p className="text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
+                Space: Play/Pause • ←/→: 5s seek
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <select
+                aria-label="Playback speed"
+                value={String(playbackRate)}
+                onChange={(e) => setPlaybackRate(Number(e.target.value))}
+                className="rounded-lg px-2 py-1 text-xs glass-input"
+                style={{ color: 'var(--lumen-text-secondary)' }}
               >
-                <path d="M3.5 4.75A1.75 1.75 0 015.25 3h9.5A1.75 1.75 0 0116.5 4.75v8.5A1.75 1.75 0 0114.75 15h-3.3l-2.92 2.5a.75.75 0 01-1.23-.57V15h-2.05A1.75 1.75 0 013.5 13.25v-8.5z" />
-              </svg>
-              {showTranscript ? 'Hide Transcript' : 'Show Transcript'}
-            </button>
-          </div>
-        </div>
-        {loading ? (
-          <p className="text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
-            Preparing recording...
-          </p>
-        ) : audioSrc ? (
-          <div className="space-y-3">
-            {/* explicit autoPlay=false: WebViews must not resume/decoding-prime into audible playback */}
-            {/* biome-ignore lint/a11y/useMediaCaption: session audio is raw recording; transcript lives on Transcript tab */}
-            <audio
-              key={audioSrc}
-              ref={setTapeAudioRef}
-              preload="metadata"
-              autoPlay={false}
-              src={audioSrc}
-              onPlay={() => setIsPlaying(true)}
-              onPause={() => setIsPlaying(false)}
-              onError={(ev) => {
-                const src = audioSrc;
-                const err = audioRef.current?.error;
-                const code = err?.code;
-                const message = err?.message ?? '(no MediaError)';
-                console.error('[lumen] audio playback failed', {
-                  src,
-                  code,
-                  message,
-                  nativeEvent: ev,
-                });
-                retryLoadPlaybackAfterError();
-              }}
-              onEnded={() => setIsPlaying(false)}
-            />
-            <div
-              className="rounded-xl border p-3"
-              style={{ borderColor: 'var(--lumen-glass-border)' }}
-            >
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={togglePlay}
-                  className="inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-medium hover:bg-white/[0.08]"
-                  style={{ color: 'var(--lumen-text-primary)' }}
+                <option value="0.75">0.75x</option>
+                <option value="1">1x</option>
+                <option value="1.25">1.25x</option>
+                <option value="1.5">1.5x</option>
+                <option value="2">2x</option>
+              </select>
+              <button
+                type="button"
+                onClick={() => setShowTranscript((s) => !s)}
+                className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-white/[0.06]"
+                style={{ color: 'var(--lumen-text-secondary)' }}
+              >
+                <svg
+                  viewBox="0 0 20 20"
+                  fill="currentColor"
+                  className="h-3.5 w-3.5"
+                  aria-hidden="true"
                 >
-                  {isPlaying ? (
-                    <svg
-                      viewBox="0 0 20 20"
-                      fill="currentColor"
-                      className="h-3.5 w-3.5"
-                      aria-hidden="true"
-                    >
-                      <path d="M5.75 4A1.75 1.75 0 004 5.75v8.5C4 15.216 4.784 16 5.75 16h.5A1.75 1.75 0 008 14.25v-8.5A1.75 1.75 0 006.25 4h-.5zm8 0A1.75 1.75 0 0012 5.75v8.5c0 .966.784 1.75 1.75 1.75h.5A1.75 1.75 0 0016 14.25v-8.5A1.75 1.75 0 0014.25 4h-.5z" />
-                    </svg>
-                  ) : (
-                    <svg
-                      viewBox="0 0 20 20"
-                      fill="currentColor"
-                      className="h-3.5 w-3.5"
-                      aria-hidden="true"
-                    >
-                      <path d="M6.5 4.25A1.25 1.25 0 004.625 5.33v9.34A1.25 1.25 0 006.5 15.75l8-4.67a1.25 1.25 0 000-2.16l-8-4.67z" />
-                    </svg>
-                  )}
-                  <span>{isPlaying ? 'Pause' : 'Play'}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => seekSentence(-1)}
-                  className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-white/[0.08]"
-                  style={{ color: 'var(--lumen-text-secondary)' }}
-                  title="Previous sentence"
-                >
-                  Prev line
-                </button>
-                <button
-                  type="button"
-                  onClick={() => seekBy(-10000)}
-                  className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-white/[0.08]"
-                  style={{ color: 'var(--lumen-text-secondary)' }}
-                >
-                  <svg
-                    viewBox="0 0 20 20"
-                    fill="currentColor"
-                    className="h-3.5 w-3.5"
-                    aria-hidden="true"
-                  >
-                    <path d="M9.5 5.75a.75.75 0 00-1.28-.53L4.97 8.47a1.75 1.75 0 000 2.47l3.25 3.25a.75.75 0 101.06-1.06L6.56 10.4h8.19a.75.75 0 000-1.5H6.56l2.72-2.72a.75.75 0 00.22-.53z" />
-                  </svg>
-                  -10s
-                </button>
-                <button
-                  type="button"
-                  onClick={() => seekBy(10000)}
-                  className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-white/[0.08]"
-                  style={{ color: 'var(--lumen-text-secondary)' }}
-                >
-                  <svg
-                    viewBox="0 0 20 20"
-                    fill="currentColor"
-                    className="h-3.5 w-3.5"
-                    aria-hidden="true"
-                  >
-                    <path d="M10.5 5.75a.75.75 0 011.28-.53l3.25 3.25a1.75 1.75 0 010 2.47l-3.25 3.25a.75.75 0 11-1.06-1.06l2.72-2.72H5.25a.75.75 0 010-1.5h8.19l-2.72-2.72a.75.75 0 01-.22-.53z" />
-                  </svg>
-                  +10s
-                </button>
-                <button
-                  type="button"
-                  onClick={() => seekSentence(1)}
-                  className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-white/[0.08]"
-                  style={{ color: 'var(--lumen-text-secondary)' }}
-                  title="Next sentence"
-                >
-                  Next line
-                </button>
-                <span
-                  className="ml-auto text-xs tabular-nums"
-                  style={{ color: 'var(--lumen-text-muted)' }}
-                >
-                  {formatClock(positionMsUi)} / {formatClock(tapeClock.durationMs)}
-                </span>
-              </div>
-              <input
-                type="range"
-                min={0}
-                max={durationMsUi}
-                value={Math.min(Math.max(positionMsUi, 0), durationMsUi)}
-                onChange={(e) => handleSlider(Number(e.target.value))}
-                className="w-full cursor-pointer"
-              />
-              {chapterMarkers.length > 1 && (
-                <div className="mt-1">
-                  <div
-                    className="relative h-2 w-full"
-                    role="presentation"
-                    aria-label="Transcript chapter markers"
-                  >
-                    {chapterMarkers.map((ms) => {
-                      const left = Math.min(100, Math.max(0, (ms / durationMsUi) * 100));
-                      return (
-                        <button
-                          key={`marker-${ms}`}
-                          type="button"
-                          onClick={() => seek(ms, false)}
-                          className="absolute top-0 h-2 w-[2px] -translate-x-1/2 rounded-full bg-white/45 hover:bg-indigo-300"
-                          style={{ left: `${left}%` }}
-                          title={`Jump to ${formatClock(ms)}`}
-                          aria-label={`Jump to ${formatClock(ms)}`}
-                        />
-                      );
-                    })}
-                  </div>
-                  <p className="mt-1 text-[10px]" style={{ color: 'var(--lumen-text-muted)' }}>
-                    Chapter markers from transcript sentence starts
-                  </p>
-                </div>
-              )}
+                  <path d="M3.5 4.75A1.75 1.75 0 015.25 3h9.5A1.75 1.75 0 0116.5 4.75v8.5A1.75 1.75 0 0114.75 15h-3.3l-2.92 2.5a.75.75 0 01-1.23-.57V15h-2.05A1.75 1.75 0 013.5 13.25v-8.5z" />
+                </svg>
+                {showTranscript ? 'Hide Transcript' : 'Show Transcript'}
+              </button>
             </div>
           </div>
-        ) : (
-          <p className="text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
-            {isLive
-              ? 'Stop recording to play back this session’s audio.'
-              : 'Recording file is not available for this recording yet.'}
-          </p>
-        )}
-      </div>
+          {loading ? (
+            <p className="text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
+              Preparing recording...
+            </p>
+          ) : audioSrc ? (
+            <div className="space-y-3">
+              {/* explicit autoPlay=false: WebViews must not resume/decoding-prime into audible playback */}
+              {/* biome-ignore lint/a11y/useMediaCaption: session audio is raw recording; transcript lives on Transcript tab */}
+              <audio
+                key={audioSrc}
+                ref={setTapeAudioRef}
+                preload="metadata"
+                autoPlay={false}
+                src={audioSrc}
+                onPlay={() => setIsPlaying(true)}
+                onPause={() => setIsPlaying(false)}
+                onError={(ev) => {
+                  const src = audioSrc;
+                  const err = audioRef.current?.error;
+                  const code = err?.code;
+                  const message = err?.message ?? '(no MediaError)';
+                  console.error('[lumen] audio playback failed', {
+                    src,
+                    code,
+                    message,
+                    nativeEvent: ev,
+                  });
+                  retryLoadPlaybackAfterError();
+                }}
+                onEnded={() => setIsPlaying(false)}
+              />
+              <div
+                className="rounded-xl border p-3"
+                style={{ borderColor: 'var(--lumen-glass-border)' }}
+              >
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={togglePlay}
+                    className="inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-medium hover:bg-white/[0.08]"
+                    style={{ color: 'var(--lumen-text-primary)' }}
+                  >
+                    {isPlaying ? (
+                      <svg
+                        viewBox="0 0 20 20"
+                        fill="currentColor"
+                        className="h-3.5 w-3.5"
+                        aria-hidden="true"
+                      >
+                        <path d="M5.75 4A1.75 1.75 0 004 5.75v8.5C4 15.216 4.784 16 5.75 16h.5A1.75 1.75 0 008 14.25v-8.5A1.75 1.75 0 006.25 4h-.5zm8 0A1.75 1.75 0 0012 5.75v8.5c0 .966.784 1.75 1.75 1.75h.5A1.75 1.75 0 0016 14.25v-8.5A1.75 1.75 0 0014.25 4h-.5z" />
+                      </svg>
+                    ) : (
+                      <svg
+                        viewBox="0 0 20 20"
+                        fill="currentColor"
+                        className="h-3.5 w-3.5"
+                        aria-hidden="true"
+                      >
+                        <path d="M6.5 4.25A1.25 1.25 0 004.625 5.33v9.34A1.25 1.25 0 006.5 15.75l8-4.67a1.25 1.25 0 000-2.16l-8-4.67z" />
+                      </svg>
+                    )}
+                    <span>{isPlaying ? 'Pause' : 'Play'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => seekSentence(-1)}
+                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-white/[0.08]"
+                    style={{ color: 'var(--lumen-text-secondary)' }}
+                    title="Previous sentence"
+                  >
+                    Prev line
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => seekBy(-10000)}
+                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-white/[0.08]"
+                    style={{ color: 'var(--lumen-text-secondary)' }}
+                  >
+                    <svg
+                      viewBox="0 0 20 20"
+                      fill="currentColor"
+                      className="h-3.5 w-3.5"
+                      aria-hidden="true"
+                    >
+                      <path d="M9.5 5.75a.75.75 0 00-1.28-.53L4.97 8.47a1.75 1.75 0 000 2.47l3.25 3.25a.75.75 0 101.06-1.06L6.56 10.4h8.19a.75.75 0 000-1.5H6.56l2.72-2.72a.75.75 0 00.22-.53z" />
+                    </svg>
+                    -10s
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => seekBy(10000)}
+                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-white/[0.08]"
+                    style={{ color: 'var(--lumen-text-secondary)' }}
+                  >
+                    <svg
+                      viewBox="0 0 20 20"
+                      fill="currentColor"
+                      className="h-3.5 w-3.5"
+                      aria-hidden="true"
+                    >
+                      <path d="M10.5 5.75a.75.75 0 011.28-.53l3.25 3.25a1.75 1.75 0 010 2.47l-3.25 3.25a.75.75 0 11-1.06-1.06l2.72-2.72H5.25a.75.75 0 010-1.5h8.19l-2.72-2.72a.75.75 0 01-.22-.53z" />
+                    </svg>
+                    +10s
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => seekSentence(1)}
+                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-white/[0.08]"
+                    style={{ color: 'var(--lumen-text-secondary)' }}
+                    title="Next sentence"
+                  >
+                    Next line
+                  </button>
+                  <span
+                    className="ml-auto text-xs tabular-nums"
+                    style={{ color: 'var(--lumen-text-muted)' }}
+                  >
+                    {formatClock(positionMsUi)} / {formatClock(tapeClock.durationMs)}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={durationMsUi}
+                  value={Math.min(Math.max(positionMsUi, 0), durationMsUi)}
+                  onChange={(e) => handleSlider(Number(e.target.value))}
+                  className="w-full cursor-pointer"
+                />
+                {chapterMarkers.length > 1 && (
+                  <div className="mt-1">
+                    <div
+                      className="relative h-2 w-full"
+                      role="presentation"
+                      aria-label="Transcript chapter markers"
+                    >
+                      {chapterMarkers.map((ms) => {
+                        const left = Math.min(100, Math.max(0, (ms / durationMsUi) * 100));
+                        return (
+                          <button
+                            key={`marker-${ms}`}
+                            type="button"
+                            onClick={() => seek(ms, false)}
+                            className="absolute top-0 h-2 w-[2px] -translate-x-1/2 rounded-full bg-white/45 hover:bg-indigo-300"
+                            style={{ left: `${left}%` }}
+                            title={`Jump to ${formatClock(ms)}`}
+                            aria-label={`Jump to ${formatClock(ms)}`}
+                          />
+                        );
+                      })}
+                    </div>
+                    <p className="mt-1 text-[10px]" style={{ color: 'var(--lumen-text-muted)' }}>
+                      Chapter markers from transcript sentence starts
+                    </p>
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : (
+            <p className="text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
+              {isLive
+                ? 'Stop recording to play back this session’s audio.'
+                : 'Recording file is not available for this recording yet.'}
+            </p>
+          )}
+        </div>
+      </section>
       {showTranscript && (
-        <LiveTranscript
-          meetingId={meetingId}
-          onSeek={(ms) => seek(ms, true)}
-          playbackClock={tapeClock}
-          enableSpeakerActions
-        />
+        <section
+          className="flex min-h-0 flex-1 flex-col overflow-hidden border-t pt-1"
+          style={{ borderColor: 'var(--lumen-glass-border)' }}
+          aria-label="Playback transcript"
+        >
+          <LiveTranscript
+            meetingId={meetingId}
+            onSeek={(ms) => seek(ms, true)}
+            playbackClock={tapeClock}
+            enableSpeakerActions
+            layout="column-fill"
+          />
+        </section>
       )}
     </div>
   );
