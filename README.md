@@ -68,6 +68,8 @@ pnpm install
 pnpm sidecar:install        # cd apps/sidecar && uv sync --dev
 ```
 
+**Windows:** from the cloned folder in **PowerShell** or **cmd**, run the same two `pnpm` lines (`pnpm sidecar:install` runs `uv sync --dev` under `apps/sidecar`).
+
 The Python workspace pulls FastAPI-sidecar dependencies used for the bundled subprocess and for sharing recap prompt files with the Rust host (prompt text is **included at compile time** from `apps/sidecar/…`).
 
 ---
@@ -76,11 +78,28 @@ The Python workspace pulls FastAPI-sidecar dependencies used for the bundled sub
 
 ### Option A — Convenience script (recommended for dev)
 
-From the repo root, `./scripts/start.sh` ensures a sidecar is available (PyInstaller bundle **or** `apps/sidecar/.venv`), installs JS deps if needed, then runs the desktop app:
+These scripts check that a sidecar is available (PyInstaller bundle **or** `apps/sidecar/.venv`), run `pnpm install` at the repo root if `apps/desktop/node_modules` is missing, then start **`pnpm dev`** under `apps/desktop`.
+
+**macOS / Linux** — Bash (`start.sh` looks for `apps/sidecar/.venv/bin/python` or the non-`.exe` bundle):
 
 ```bash
 ./scripts/start.sh
 ```
+
+**Windows** — use `start.cmd` / `start.ps1` (they resolve `apps\sidecar\.venv\Scripts\python.exe` and `lumen-sidecar.exe`; `start.sh` alone is not enough on Windows):
+
+```powershell
+# cmd.exe, from repo root
+scripts\start.cmd
+```
+
+```powershell
+# PowerShell, from repo root
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start.ps1
+```
+
+On Windows, if script execution is restricted, either pass `-ExecutionPolicy Bypass` as above or run once:  
+`Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser`.
 
 ### Option B — Desktop package directly
 
@@ -88,6 +107,8 @@ From the repo root, `./scripts/start.sh` ensures a sidecar is available (PyInsta
 cd apps/desktop
 pnpm dev          # Vite + `tauri dev` (Rust rebuilds as needed)
 ```
+
+Same from **PowerShell** on Windows: `cd apps\desktop` then `pnpm dev`.
 
 ### External sidecar (Docker or manual)
 
@@ -97,6 +118,15 @@ If something is already listening on the expected port, point the app at it so s
 export LUMEN_SIDECAR_HOST=127.0.0.1
 export LUMEN_SIDECAR_PORT=8765
 cd apps/desktop && pnpm dev
+```
+
+**Windows (PowerShell):**
+
+```powershell
+$env:LUMEN_SIDECAR_HOST = "127.0.0.1"
+$env:LUMEN_SIDECAR_PORT = "8765"
+cd apps\desktop
+pnpm dev
 ```
 
 ```bash
