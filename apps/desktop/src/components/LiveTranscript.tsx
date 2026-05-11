@@ -338,9 +338,12 @@ export function LiveTranscript({
     );
   }
 
-  // When following the live tail, keep the last row inside the window so
-  // stick-to-bottom uses real DOM (bottomSpacerPx will be 0 after expansion).
-  if (shouldVirtualize && isLiveTailFollowMode && sentences.length > 0) {
+  // When following the live tail OR when the user has parked the scroll at
+  // the bottom (e.g. just pressed "Jump to bottom"), keep the last row inside
+  // the rendered window so the bottom spacer collapses to 0. Without this the
+  // virtual scroll height stays an *estimate* and a smooth `scrollIntoView`
+  // lands a few hundred px short of the true end on long sessions.
+  if (shouldVirtualize && (isLiveTailFollowMode || atBottom) && sentences.length > 0) {
     virtualWindow = expandWindowToIncludeIndex(
       virtualWindow,
       sentences.length - 1,
@@ -420,11 +423,39 @@ export function LiveTranscript({
     });
   }, []);
 
+  /**
+   * Jump-to-bottom request flag. We can't `scrollIntoView` immediately on
+   * click for virtualized lists: the last row only exists in the DOM after
+   * the next render (we expand `virtualWindow` to include it once `atBottom`
+   * flips to true). The layout effect below picks up the request after the
+   * expanded render and does the actual scroll against now-accurate
+   * `scrollHeight`.
+   */
+  const pendingJumpToBottomRef = useRef(false);
   const scrollToBottom = useCallback(() => {
     suppressScrollHandlerUntilRef.current = Date.now() + SMOOTH_JUMP_SUPPRESS_MS;
+    pendingJumpToBottomRef.current = true;
     setAtBottom(true);
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, []);
+
+  useLayoutEffect(() => {
+    if (!pendingJumpToBottomRef.current) return;
+    const el = scrollRef.current;
+    if (!el) {
+      pendingJumpToBottomRef.current = false;
+      return;
+    }
+    // `atBottom` is true and the virtualizer has expanded to include the
+    // last row → `bottomSpacerPx` is 0 and `scrollHeight` is exact.
+    el.scrollTop = el.scrollHeight;
+    // One more frame to absorb any post-paint reflow (font metrics, content
+    // measure after layout) so the final position is the true bottom.
+    requestAnimationFrame(() => {
+      const inner = scrollRef.current;
+      if (inner) inner.scrollTop = inner.scrollHeight;
+    });
+    pendingJumpToBottomRef.current = false;
+  });
 
   const handleWheel = useCallback((e: WheelEvent<HTMLDivElement>) => {
     if (Date.now() < suppressScrollHandlerUntilRef.current) return;

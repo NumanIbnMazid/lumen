@@ -899,39 +899,56 @@ function PlaybackTab({ meetingId, isLive }: { meetingId: string | null; isLive: 
       : tapeClock.positionMs;
   /**
    * Positions (ms along the audio timeline) where the chapter-marker pips sit
-   * over the seek bar. Two paths:
+   * over the seek bar.
    *
-   *   1. Real `startMs` is usable (varied per sentence) — emit one marker per
-   *      unique start, capped so the bar stays legible on hour-long sessions.
+   * The hard part is that transcript `startMs` is **not** reliable on every
+   * session. We've seen three common failure modes that all manifest as
+   * "markers pile up at the start of the bar":
    *
-   *   2. Older transcript ingests collapse every sentence to `startMs = 0` (or
-   *      a handful of clustered values). Stacking all pips at the same x makes
-   *      the markers look like a single thick line at the start of the bar.
-   *      In that case distribute the markers **evenly** across the duration so
-   *      the row visibly maps to the sentence count — same fallback the live
-   *      transcript already uses for karaoke highlighting.
+   *   - all sentences ingest with `startMs = 0` (old transcript pipeline),
+   *   - every sentence shares one clustered value (broken diarization),
+   *   - timestamps are real but cluster in the first few percent of the
+   *     audio because the transcript spans a tiny window of the source.
+   *
+   * Solution: trust real timestamps **only** when they (a) come in 4 or more
+   * unique values and (b) span at least 30% of the audio duration. Anything
+   * less and we synthesize an evenly spaced marker per sentence — the
+   * "chapters" then map proportionally to the audio timeline, which is the
+   * useful interpretation when actual times aren't trustworthy.
    */
   const chapterMarkers = useMemo(() => {
-    if (tapeClock.durationMs <= 0 || sentences.length === 0) return [];
+    const dur = tapeClock.durationMs;
+    if (dur <= 0 || sentences.length === 0) return [];
     const MAX_MARKERS = 120;
-    if (needsSyntheticPlaybackTimeline(sentences)) {
-      const count = Math.min(sentences.length, MAX_MARKERS);
-      if (count < 2) return [];
-      const dur = tapeClock.durationMs;
-      const out: number[] = [];
-      for (let i = 0; i < count; i++) {
-        out.push(Math.floor((i / count) * dur));
-      }
-      return out;
-    }
-    const uniq = new Set<number>();
+
+    const real: number[] = [];
     for (const s of sentences) {
       const ms = Math.floor(s.startMs);
-      if (!Number.isFinite(ms) || ms < 0 || ms > tapeClock.durationMs) continue;
-      uniq.add(ms);
-      if (uniq.size >= MAX_MARKERS) break;
+      if (!Number.isFinite(ms) || ms < 0 || ms > dur) continue;
+      real.push(ms);
+      if (real.length >= MAX_MARKERS) break;
     }
-    return Array.from(uniq).sort((a, b) => a - b);
+    real.sort((a, b) => a - b);
+    const uniq: number[] = [];
+    for (const m of real) {
+      const tail = uniq.length > 0 ? uniq[uniq.length - 1] : null;
+      if (tail === null || m !== tail) uniq.push(m);
+    }
+
+    const first = uniq[0];
+    const last = uniq[uniq.length - 1];
+    const span = first !== undefined && last !== undefined ? last - first : 0;
+    const realUsable =
+      uniq.length >= 4 && span >= dur * 0.3 && !needsSyntheticPlaybackTimeline(sentences);
+    if (realUsable) return uniq;
+
+    const count = Math.min(sentences.length, MAX_MARKERS);
+    if (count < 2) return [];
+    const out: number[] = [];
+    for (let i = 0; i < count; i++) {
+      out.push(Math.floor((i / count) * dur));
+    }
+    return out;
   }, [sentences, tapeClock.durationMs]);
 
   return (
