@@ -587,11 +587,21 @@ export function LiveTranscript({
           </span>
           Transcript
         </div>
-        {sentences.length > 0 && (
-          <span className="text-[10px] tabular-nums" style={{ color: 'var(--lumen-text-muted)' }}>
-            {sentences.length} {sentences.length === 1 ? 'sentence' : 'sentences'}
-          </span>
-        )}
+        <div
+          className="flex items-center gap-3 text-[10px]"
+          style={{ color: 'var(--lumen-text-muted)' }}
+        >
+          {onSeek && sentences.length > 0 && (
+            <span title="Click a timestamp on any line to seek the audio">
+              Tap a timestamp to jump in audio
+            </span>
+          )}
+          {sentences.length > 0 && (
+            <span className="tabular-nums">
+              {sentences.length} {sentences.length === 1 ? 'sentence' : 'sentences'}
+            </span>
+          )}
+        </div>
       </div>
 
       <div className="relative flex-1 overflow-hidden">
@@ -705,22 +715,15 @@ export function LiveTranscript({
                                 {speakerName}
                               </span>
                             )}
-                            <button
-                              type="button"
-                              onClick={() => onSeek(seekMs)}
-                              className="inline text-left"
-                              title="Seek playback to this segment"
-                            >
-                              <span className={sentenceSpanClass} style={color.lineStyle}>
-                                {s.text}
-                                {!s.isComplete && (
-                                  <span
-                                    className="ml-1 inline-block h-3 w-[2px] animate-pulse align-middle"
-                                    style={{ background: 'var(--lumen-text-muted)' }}
-                                  />
-                                )}
-                              </span>
-                            </button>
+                            <span className={sentenceSpanClass} style={color.lineStyle}>
+                              {s.text}
+                              {!s.isComplete && (
+                                <span
+                                  className="ml-1 inline-block h-3 w-[2px] animate-pulse align-middle"
+                                  style={{ background: 'var(--lumen-text-muted)' }}
+                                />
+                              )}
+                            </span>
                           </div>
                         </>
                       ) : (
