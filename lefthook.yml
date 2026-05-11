@@ -1,3 +1,17 @@
+# All Node-based commands invoke `pnpm` through `corepack` so the hooks work
+# on every developer machine regardless of whether the contributor has run
+# `corepack enable` (which requires admin on Windows). `corepack` ships with
+# Node 16.10+ and reads the pinned pnpm version from `packageManager` in
+# package.json, so there is no version drift between developers and CI.
+#
+# Cargo-based commands assume `cargo` is on PATH (rustup install).
+#
+# IMPORTANT: keep this file cross-platform. The previous version hard-coded a
+# macOS Homebrew path (`/opt/homebrew/lib/node_modules/corepack/shims/pnpm`)
+# which silently turned every hook into an `exit 127` no-op on Windows and
+# Linux contributors' checkouts, letting `cargo fmt` and biome drift land on
+# `main`.
+
 pre-commit:
   parallel: true
   commands:
@@ -5,15 +19,21 @@ pre-commit:
       glob: "*.{ts,tsx,js,jsx,json}"
       exclude:
         - "apps/desktop/src-tauri/**"
-      run: /opt/homebrew/lib/node_modules/corepack/shims/pnpm biome check --write --staged {staged_files}
+      run: corepack pnpm biome check --write --staged {staged_files}
+
     typecheck:
-      # Run tsc per-package to avoid turbo needing pnpm in PATH.
+      # Per-package tsc avoids needing turbo wired up for hooks.
       run: |
-        PNPM=/opt/homebrew/lib/node_modules/corepack/shims/pnpm
-        $PNPM --filter @lumen/core exec tsc --noEmit &&
-        $PNPM --filter @lumen/desktop exec tsc --noEmit
+        corepack pnpm --filter @lumen/core exec tsc --noEmit &&
+        corepack pnpm --filter @lumen/desktop exec tsc --noEmit
+
+    cargo-fmt:
+      # Mirror CI's `Lint (Rust)` job. PR #15 burned two CI cycles on
+      # formatting drift that this hook was meant to prevent locally.
+      glob: "apps/desktop/src-tauri/**/*.rs"
+      run: cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --all -- --check
 
 commit-msg:
   commands:
     commitlint:
-      run: /opt/homebrew/lib/node_modules/corepack/shims/pnpm commitlint --edit {1}
+      run: corepack pnpm commitlint --edit {1}

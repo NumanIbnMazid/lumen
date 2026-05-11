@@ -35,7 +35,11 @@ pub fn rename_meeting(
 }
 
 #[tauri::command]
-pub fn delete_meeting(id: String, db: State<'_, Arc<DbHandle>>, app: AppHandle) -> Result<(), String> {
+pub fn delete_meeting(
+    id: String,
+    db: State<'_, Arc<DbHandle>>,
+    app: AppHandle,
+) -> Result<(), String> {
     db.delete_meeting(&id).map_err(|e| e.to_string())?;
     let _ = app.emit(
         "post-processing-cancelled",
