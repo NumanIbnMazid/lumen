@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 
 use crate::db::{DbHandle, MeetingRow};
 
@@ -35,8 +35,13 @@ pub fn rename_meeting(
 }
 
 #[tauri::command]
-pub fn delete_meeting(id: String, db: State<'_, Arc<DbHandle>>) -> Result<(), String> {
-    db.delete_meeting(&id).map_err(|e| e.to_string())
+pub fn delete_meeting(id: String, db: State<'_, Arc<DbHandle>>, app: AppHandle) -> Result<(), String> {
+    db.delete_meeting(&id).map_err(|e| e.to_string())?;
+    let _ = app.emit(
+        "post-processing-cancelled",
+        serde_json::json!({ "meetingId": id }),
+    );
+    Ok(())
 }
 
 #[tauri::command]

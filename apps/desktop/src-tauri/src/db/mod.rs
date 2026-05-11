@@ -973,9 +973,13 @@ impl DbHandle {
 
     /// Returns whether a `meeting` row still exists (used to abort background post-processing if the
     /// user deletes the session while batch transcription or recap is running).
-    pub fn meeting_exists(&self, meeting_id: &str) -> Result<bool, DbError> {
+    /// `true` when the meeting row exists and is **not** in trash (`deleted_at IS NULL`).
+    /// Used so post-recording work stops after soft-delete while the row still exists.
+    pub fn meeting_is_active_not_trashed(&self, meeting_id: &str) -> Result<bool, DbError> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT 1 FROM meeting WHERE id = ?1 LIMIT 1")?;
+        let mut stmt = conn.prepare(
+            "SELECT 1 FROM meeting WHERE id = ?1 AND deleted_at IS NULL LIMIT 1",
+        )?;
         stmt.exists(params![meeting_id]).map_err(DbError::from)
     }
 
