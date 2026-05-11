@@ -289,11 +289,13 @@ button:disabled,
   0%,
   100% {
     background-color: var(--lumen-transcript-active-bg);
-    box-shadow: inset 0 0 0 1px var(--lumen-transcript-active-border);
+    box-shadow: inset 0 0 0 1px var(--lumen-transcript-active-border), 0 0 8px -2px
+      var(--lumen-transcript-active-glow, transparent);
   }
   50% {
     background-color: var(--lumen-transcript-active-bg-mid);
-    box-shadow: inset 0 0 0 1px var(--lumen-transcript-active-border-strong);
+    box-shadow: inset 0 0 0 1px var(--lumen-transcript-active-border-strong), 0 0 14px -2px
+      var(--lumen-transcript-active-glow, transparent);
   }
 }
 
@@ -310,11 +312,18 @@ button:disabled,
  * `will-change` is set so the renderer keeps the painted region on its own
  * composite layer; combined with the pulsing animation, this keeps the
  * highlight smooth without bleeding into the rest of the transcript line.
+ *
+ * Theme tokens are bumped so the live tail is unambiguously visible:
+ *   - bg / bg-mid: the fill the pulse animates between
+ *   - border / border-strong: the inset stroke at the rest / peak of the pulse
+ *   - glow: a soft outer halo that makes the active text the obvious
+ *     focal point of the transcript without bleeding into neighbouring rows
  */
 .transcript-active {
   border-radius: 0.35rem;
   background-color: var(--lumen-transcript-active-bg);
-  box-shadow: inset 0 0 0 1px var(--lumen-transcript-active-border);
+  box-shadow: inset 0 0 0 1px var(--lumen-transcript-active-border), 0 0 8px -2px
+    var(--lumen-transcript-active-glow, transparent);
   animation: transcript-active-pulse 1.6s ease-in-out infinite;
   will-change: background-color, box-shadow;
 }

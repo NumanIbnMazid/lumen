@@ -74,10 +74,11 @@
   --lumen-speaker-label-4: rgb(125 211 252);
   --lumen-speaker-line-5: rgb(254 205 211);
   --lumen-speaker-label-5: rgb(253 164 175);
-  --lumen-transcript-active-bg: rgb(99 102 241 / 0.08);
-  --lumen-transcript-active-bg-mid: rgb(99 102 241 / 0.16);
-  --lumen-transcript-active-border: rgb(99 102 241 / 0.18);
-  --lumen-transcript-active-border-strong: rgb(99 102 241 / 0.32);
+  --lumen-transcript-active-bg: rgb(129 140 248 / 0.18);
+  --lumen-transcript-active-bg-mid: rgb(129 140 248 / 0.32);
+  --lumen-transcript-active-border: rgb(129 140 248 / 0.4);
+  --lumen-transcript-active-border-strong: rgb(165 180 252 / 0.6);
+  --lumen-transcript-active-glow: rgb(165 180 252 / 0.5);
 
   /* Icon buttons, strips — replaces fixed white-alpha hovers (invisible on daybreak) */
   --lumen-hover-surface: rgb(255 255 255 / 0.08);
@@ -147,10 +148,11 @@
   --lumen-speaker-label-4: rgb(125 211 252);
   --lumen-speaker-line-5: rgb(254 205 211);
   --lumen-speaker-label-5: rgb(253 164 175);
-  --lumen-transcript-active-bg: rgb(99 102 241 / 0.08);
-  --lumen-transcript-active-bg-mid: rgb(99 102 241 / 0.16);
-  --lumen-transcript-active-border: rgb(99 102 241 / 0.18);
-  --lumen-transcript-active-border-strong: rgb(99 102 241 / 0.32);
+  --lumen-transcript-active-bg: rgb(129 140 248 / 0.18);
+  --lumen-transcript-active-bg-mid: rgb(129 140 248 / 0.32);
+  --lumen-transcript-active-border: rgb(129 140 248 / 0.4);
+  --lumen-transcript-active-border-strong: rgb(165 180 252 / 0.6);
+  --lumen-transcript-active-glow: rgb(165 180 252 / 0.5);
 
   --lumen-hover-surface: rgb(255 255 255 / 0.08);
   --lumen-active-surface: rgb(255 255 255 / 0.04);
@@ -220,10 +222,11 @@
   --lumen-speaker-label-4: rgb(3 105 161);
   --lumen-speaker-line-5: rgb(159 18 57);
   --lumen-speaker-label-5: rgb(190 24 93);
-  --lumen-transcript-active-bg: rgb(99 102 241 / 0.12);
-  --lumen-transcript-active-bg-mid: rgb(99 102 241 / 0.2);
-  --lumen-transcript-active-border: rgb(99 102 241 / 0.35);
-  --lumen-transcript-active-border-strong: rgb(99 102 241 / 0.5);
+  --lumen-transcript-active-bg: rgb(79 70 229 / 0.16);
+  --lumen-transcript-active-bg-mid: rgb(79 70 229 / 0.28);
+  --lumen-transcript-active-border: rgb(79 70 229 / 0.48);
+  --lumen-transcript-active-border-strong: rgb(79 70 229 / 0.7);
+  --lumen-transcript-active-glow: rgb(99 102 241 / 0.35);
 
   --lumen-hover-surface: rgb(0 0 0 / 0.06);
   --lumen-active-surface: rgb(0 0 0 / 0.03);

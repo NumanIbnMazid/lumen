@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import {
+  applyPartialUpdate,
   highestCursorMs,
+  inheritSpeakerForPartial,
   mergeTranscriptDelta,
   normalizeSegment,
   rowCursorMs,
@@ -176,5 +178,92 @@ describe('segmentsEqual', () => {
     const a = mkRow('a', 0, { speakerId: null });
     const b = mkRow('a', 0, { speakerId: 'sp1' });
     expect(segmentsEqual(a, b)).toBe(false);
+  });
+});
+
+describe('inheritSpeakerForPartial', () => {
+  const PARTIAL_ID = 'partial:m1';
+
+  it('returns null when prev is empty', () => {
+    expect(inheritSpeakerForPartial([], PARTIAL_ID)).toBeNull();
+  });
+
+  it('returns null when no segment has a labelled speaker', () => {
+    const prev = [mkRow('a', 0), mkRow('b', 1000)];
+    expect(inheritSpeakerForPartial(prev, PARTIAL_ID)).toBeNull();
+  });
+
+  it('returns the most recent labelled speaker id', () => {
+    const prev = [
+      mkRow('a', 0, { speakerId: 'sp1' }),
+      mkRow('b', 1000, { speakerId: 'sp2' }),
+      mkRow('c', 2000, { speakerId: null }),
+    ];
+    expect(inheritSpeakerForPartial(prev, PARTIAL_ID)).toBe('sp2');
+  });
+
+  it('skips the in-flight partial row when scanning for a speaker', () => {
+    const prev = [
+      mkRow('a', 0, { speakerId: 'sp1' }),
+      { ...mkRow(PARTIAL_ID, 1500, { speakerId: null }), id: PARTIAL_ID },
+    ] as TranscriptSegment[];
+    expect(inheritSpeakerForPartial(prev, PARTIAL_ID)).toBe('sp1');
+  });
+
+  it('falls back to camelCase speakerId when only the camel form is set', () => {
+    const partialRow = {
+      ...mkRow('a', 0),
+      speaker_id: null,
+      speakerId: 'sp-camel',
+    } as TranscriptSegment;
+    expect(inheritSpeakerForPartial([partialRow], PARTIAL_ID)).toBe('sp-camel');
+  });
+});
+
+describe('applyPartialUpdate', () => {
+  const PARTIAL_ID = 'partial:m1';
+
+  it('appends the partial when none exists yet, preserving the speaker label', () => {
+    const prev = [mkRow('a', 0, { speakerId: 'sp1' })];
+    const partial = mkRow('p', 1500, { speakerId: 'sp1', text: 'hel' });
+    const next = applyPartialUpdate(prev, partial, PARTIAL_ID);
+    expect(next).toHaveLength(2);
+    expect(next[1]?.id).toBe(PARTIAL_ID);
+    expect(next[1]?.text).toBe('hel');
+    expect(next[1]?.speaker_id).toBe('sp1');
+  });
+
+  it('replaces an existing partial in-place (one tail row at a time)', () => {
+    const partialFirst = mkRow('p', 1500, { speakerId: 'sp1', text: 'hel' });
+    const prev = applyPartialUpdate(
+      [mkRow('a', 0, { speakerId: 'sp1' })],
+      partialFirst,
+      PARTIAL_ID
+    );
+    const partialSecond = mkRow('p', 1500, { speakerId: 'sp1', text: 'hello world' });
+    const next = applyPartialUpdate(prev, partialSecond, PARTIAL_ID);
+    expect(next).toHaveLength(2);
+    expect(next.filter((r) => r.id === PARTIAL_ID)).toHaveLength(1);
+    expect(next[1]?.text).toBe('hello world');
+  });
+
+  it('attributes an unlabelled partial to the most recent labelled segment', () => {
+    const prev = [mkRow('a', 0, { speakerId: 'sp1' }), mkRow('b', 1000, { speakerId: 'sp2' })];
+    const partial = mkRow('p', 1500, { speakerId: null, text: 'hel' });
+    const next = applyPartialUpdate(prev, partial, PARTIAL_ID);
+    expect(next[2]?.speaker_id).toBe('sp2');
+  });
+
+  it('keeps the partial speaker null when no prior labelled segment exists', () => {
+    const partial = mkRow('p', 0, { speakerId: null, text: 'hel' });
+    const next = applyPartialUpdate([], partial, PARTIAL_ID);
+    expect(next[0]?.speaker_id).toBeNull();
+  });
+
+  it('preserves an explicit partial speaker, even when a different label dominates prev', () => {
+    const prev = [mkRow('a', 0, { speakerId: 'sp1' })];
+    const partial = mkRow('p', 1500, { speakerId: 'sp9', text: 'hel' });
+    const next = applyPartialUpdate(prev, partial, PARTIAL_ID);
+    expect(next[1]?.speaker_id).toBe('sp9');
   });
 });

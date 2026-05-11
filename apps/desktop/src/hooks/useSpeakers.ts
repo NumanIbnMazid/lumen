@@ -12,6 +12,34 @@ export interface Speaker {
   matchSource?: string;
 }
 
+/**
+ * Structural equality on the fields we actually render. The backend
+ * occasionally re-emits identical speaker lists (during live recording,
+ * for example, when the Rust path keeps the `speaker-updated` event for
+ * brand-new speakers only — but other code paths may still kick the
+ * channel without a real change). Without this dedupe, `setSpeakers`
+ * would receive a new array reference every time and React would
+ * propagate the change through `useTranscript`, `LiveTranscript`, and
+ * the glass-wrapped transcript section. On Windows WebView2 that shows
+ * up as a faint periodic blink.
+ */
+export function speakerListsEqual(a: Speaker[], b: Speaker[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (!x || !y) return false;
+    if (x.id !== y.id) return false;
+    if (x.label !== y.label) return false;
+    if ((x.name ?? null) !== (y.name ?? null)) return false;
+    const xSource = x.matchSource ?? x.match_source ?? null;
+    const ySource = y.matchSource ?? y.match_source ?? null;
+    if (xSource !== ySource) return false;
+  }
+  return true;
+}
+
 export function useSpeakers(meetingId: string | null) {
   const [speakers, setSpeakers] = useState<Speaker[]>([]);
 
@@ -27,7 +55,7 @@ export function useSpeakers(meetingId: string | null) {
       invoke<Speaker[]>('get_speakers', { meeting_id: meetingId, meetingId })
         .then((rows) => {
           if (cancelled) return;
-          setSpeakers(rows);
+          setSpeakers((prev) => (speakerListsEqual(prev, rows) ? prev : rows));
         })
         .catch(() => {});
     };

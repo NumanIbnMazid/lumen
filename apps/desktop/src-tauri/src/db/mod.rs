@@ -1541,15 +1541,25 @@ impl DbHandle {
     /// (cheap), otherwise inserts a new one without refreshing FTS. Used
     /// by the Speechmatics live path; the burst-end refresh is handled by
     /// [`Self::refresh_meeting_search`] from the stop-finalize thread.
+    ///
+    /// Returns the speaker row along with a boolean indicating whether
+    /// a brand-new row was inserted (`true`) or an existing one was
+    /// returned unchanged (`false`). Callers use this flag to decide
+    /// whether to fan a `speaker-updated` UI event; emitting on every
+    /// existing-speaker hit during live transcription causes the
+    /// frontend's `useSpeakers` to re-load and the transcript section
+    /// to visibly blink on Windows WebView2 (~once per Speechmatics
+    /// `max_delay`, ≈ 0.7 s).
     pub fn upsert_speaker_by_label_streaming(
         &self,
         meeting_id: &str,
         label: &str,
-    ) -> Result<SpeakerRow, DbError> {
+    ) -> Result<(SpeakerRow, bool), DbError> {
         if let Some(existing) = self.get_speaker_by_label(meeting_id, label)? {
-            return Ok(existing);
+            return Ok((existing, false));
         }
-        self.insert_speaker_streaming(meeting_id, label)
+        let row = self.insert_speaker_streaming(meeting_id, label)?;
+        Ok((row, true))
     }
 
     pub fn get_speaker(&self, speaker_id: &str) -> Result<Option<SpeakerRow>, DbError> {
@@ -2870,10 +2880,14 @@ mod streaming_insert_tests {
     fn streaming_speaker_insert_does_not_refresh_fts_row() {
         let (db, mid) = fresh_db_with_meeting();
 
-        db.upsert_speaker_by_label_streaming(&mid, "S1")
+        let (_, s1_is_new) = db
+            .upsert_speaker_by_label_streaming(&mid, "S1")
             .expect("streaming speaker");
-        db.upsert_speaker_by_label_streaming(&mid, "S2")
+        let (_, s2_is_new) = db
+            .upsert_speaker_by_label_streaming(&mid, "S2")
             .expect("streaming speaker");
+        assert!(s1_is_new, "S1 should be inserted on first sight");
+        assert!(s2_is_new, "S2 should be inserted on first sight");
 
         let after = fts_content(&db, &mid).unwrap_or_default();
         assert!(!after.contains("S1"));
@@ -2883,6 +2897,33 @@ mod streaming_insert_tests {
         let refreshed = fts_content(&db, &mid).unwrap_or_default();
         assert!(refreshed.to_lowercase().contains("s1"));
         assert!(refreshed.to_lowercase().contains("s2"));
+    }
+
+    #[test]
+    fn upsert_streaming_speaker_reports_existing_vs_new() {
+        // The "is new" flag is the gate behind the `speaker-updated` event
+        // emitted by `transcription::speechmatics`. The Speechmatics live
+        // path calls `upsert_speaker_by_label_streaming` for every word
+        // chunk; if this returned `true` (new) every time, the frontend's
+        // `useSpeakers` would re-fetch and the transcript section would
+        // visibly blink at the Speechmatics `max_delay` cadence.
+        let (db, mid) = fresh_db_with_meeting();
+
+        let (first, is_new_first) = db
+            .upsert_speaker_by_label_streaming(&mid, "S1")
+            .expect("first upsert");
+        assert!(is_new_first);
+
+        let (second, is_new_second) = db
+            .upsert_speaker_by_label_streaming(&mid, "S1")
+            .expect("second upsert");
+        assert!(!is_new_second, "S1 already exists — must report not-new");
+        assert_eq!(first.id, second.id, "must return the same speaker row id");
+
+        let (_, is_new_third) = db
+            .upsert_speaker_by_label_streaming(&mid, "S2")
+            .expect("third upsert");
+        assert!(is_new_third, "S2 is a new label — must report new");
     }
 
     #[test]

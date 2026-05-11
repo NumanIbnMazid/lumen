@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useEffect, useRef, useState } from 'react';
 import {
+  applyPartialUpdate,
   highestCursorMs,
   mergeTranscriptDelta,
   normalizeSegment,
@@ -190,11 +191,14 @@ export function useTranscript(
     // applier collapses every burst into one commit per frame (≤ 60 Hz),
     // which is indistinguishable from "instant" to the user but eliminates
     // the redraw storm.
+    // `applyPartialUpdate` attributes the partial to the most recent
+    // labelled segment when Speechmatics's partial channel arrives
+    // without diarization (it usually does), so the in-flight text
+    // grows under the current speaker's bubble instead of flashing up
+    // as a generic "Speaker" sentence. See `inheritSpeakerForPartial`
+    // in `lib/transcriptCursor.ts` for the rationale.
     const applyPartial = (payload: TranscriptSegment) => {
-      setSegments((prev) => {
-        const stable = prev.filter((s) => s.id !== partialId);
-        return [...stable, { ...payload, id: partialId }];
-      });
+      setSegments((prev) => applyPartialUpdate(prev, payload, partialId));
     };
     const partialCoalescer = makePartialCoalescer<TranscriptSegment>({ apply: applyPartial });
 

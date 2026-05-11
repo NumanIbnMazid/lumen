@@ -1,0 +1,72 @@
+import { describe, expect, it } from 'vitest';
+import { type Speaker, speakerListsEqual } from './useSpeakers.js';
+
+function mk(
+  id: string,
+  opts: { label?: string; name?: string | null; match?: string | null } = {}
+): Speaker {
+  return {
+    id,
+    meeting_id: 'm1',
+    label: opts.label ?? id,
+    name: opts.name ?? null,
+    match_source: opts.match ?? 'unknown',
+  };
+}
+
+describe('speakerListsEqual', () => {
+  it('returns true for the same reference', () => {
+    const list: Speaker[] = [mk('a')];
+    expect(speakerListsEqual(list, list)).toBe(true);
+  });
+
+  it('returns true for structurally identical clones', () => {
+    const a: Speaker[] = [mk('a', { label: 'S1', name: 'Alex' })];
+    const b: Speaker[] = [mk('a', { label: 'S1', name: 'Alex' })];
+    expect(speakerListsEqual(a, b)).toBe(true);
+  });
+
+  it('detects length difference', () => {
+    expect(speakerListsEqual([mk('a')], [mk('a'), mk('b')])).toBe(false);
+  });
+
+  it('detects id reorder (positional comparison is intentional)', () => {
+    const a: Speaker[] = [mk('a'), mk('b')];
+    const b: Speaker[] = [mk('b'), mk('a')];
+    expect(speakerListsEqual(a, b)).toBe(false);
+  });
+
+  it('detects name edit', () => {
+    const a: Speaker[] = [mk('a', { name: 'Alex' })];
+    const b: Speaker[] = [mk('a', { name: 'Alexandra' })];
+    expect(speakerListsEqual(a, b)).toBe(false);
+  });
+
+  it('detects label change', () => {
+    const a: Speaker[] = [mk('a', { label: 'S1' })];
+    const b: Speaker[] = [mk('a', { label: 'S2' })];
+    expect(speakerListsEqual(a, b)).toBe(false);
+  });
+
+  it('detects match_source change (auto -> manual)', () => {
+    const a: Speaker[] = [mk('a', { match: 'auto' })];
+    const b: Speaker[] = [mk('a', { match: 'manual' })];
+    expect(speakerListsEqual(a, b)).toBe(false);
+  });
+
+  it('treats matchSource (camel) and match_source (snake) as equivalent fallbacks', () => {
+    const a: Speaker[] = [{ ...mk('a'), match_source: 'auto', matchSource: 'auto' }];
+    const b: Speaker[] = [{ ...mk('a'), match_source: 'auto' }];
+    expect(speakerListsEqual(a, b)).toBe(true);
+  });
+
+  it('treats undefined name as equivalent to null name', () => {
+    const a: Speaker[] = [{ ...mk('a'), name: null }];
+    const b: Speaker[] = [{ ...mk('a'), name: null as string | null }];
+    expect(speakerListsEqual(a, b)).toBe(true);
+  });
+
+  it('empty lists are equal', () => {
+    expect(speakerListsEqual([], [])).toBe(true);
+  });
+});
