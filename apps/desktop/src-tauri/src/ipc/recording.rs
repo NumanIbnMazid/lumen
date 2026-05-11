@@ -1,13 +1,44 @@
 use std::{sync::Arc, time::Duration};
 
 use serde::Serialize;
-use tauri::{Emitter, Manager, State};
+use tauri::{webview::Color, Emitter, Manager, State};
 use uuid::Uuid;
 
 use crate::{
     audio::{mic::AudioDeviceInfo, RecordingHandle},
     db::DbHandle,
 };
+
+/// Delay before the heartbeat starts hammering `recording-state` events.
+///
+/// **Windows root-cause for the blank Pulse window**: `WebviewWindowBuilder::build`
+/// creates a fresh WebView2 instance whose initialization (loading `index.html`,
+/// the Vite/Tauri-asset bundle, paint, and processing window messages) all has
+/// to run on the Tauri main UI thread. If we start emitting events at 10 Hz to
+/// *all* windows the moment `start_recording` returns, the new Pulse webview is
+/// starved for main-thread time and the user sees a white, unresponsive shell
+/// whose own OS title-bar buttons stop responding. Waiting ~1.5 s gives Pulse
+/// time to mount + paint before any storm of cross-window emits kicks in.
+const HEARTBEAT_WARMUP_MS: u64 = 1500;
+
+/// Heartbeat tick interval while recording. 4 Hz is plenty for the elapsed-time
+/// readout and waveform animation; the React polling fallback at 300 ms fills
+/// any gap. The old 10 Hz value was the chief contributor to main-thread
+/// saturation on Windows when Pulse was opening.
+const HEARTBEAT_INTERVAL_MS: u64 = 250;
+
+/// Matches `--lumen-bg-deep` for each theme so the OS-level HWND background
+/// behind the still-loading WebView2 paints the same color the body will use
+/// once tokens apply. Without this, every new webview flashes white on Windows
+/// while WebView2 navigates and parses CSS.
+fn pulse_hwnd_background(theme: &str) -> Color {
+    match theme {
+        "daybreak" => Color(247, 245, 240, 255), // #f7f5f0
+        "eclipse" => Color(0, 0, 0, 255),
+        // midnight and "system" both render against dark surfaces by default.
+        _ => Color(7, 7, 11, 255), // #07070b
+    }
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -65,13 +96,16 @@ pub fn start_recording(
         )
         .map_err(|e| e.to_string())?;
 
-    // Heartbeat thread — emits recording-state every 100ms while recording.
-    // Stops automatically when the recording ends (is_active() returns false).
+    // Heartbeat thread — emits recording-state to every window while recording.
+    // We delay the first emit so the Pulse WebView2 (which the frontend opens
+    // immediately after `start_recording` returns) can finish initializing
+    // before the main UI thread is asked to marshal events at every tick.
     let rh = Arc::clone(&handle);
     let app_clone = app.clone();
     std::thread::Builder::new()
         .name("lumen-heartbeat".into())
         .spawn(move || {
+            std::thread::sleep(Duration::from_millis(HEARTBEAT_WARMUP_MS));
             while rh.is_active() {
                 let _ = app_clone.emit(
                     "recording-state",
@@ -82,7 +116,7 @@ pub fn start_recording(
                         is_paused: rh.is_paused(),
                     },
                 );
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(HEARTBEAT_INTERVAL_MS));
             }
         })
         .ok();
@@ -200,12 +234,19 @@ pub fn open_pulse_window(app: tauri::AppHandle, meeting_id: String) -> Result<()
         w.set_focus().map_err(|e| e.to_string())?;
         return Ok(());
     }
+    let settings = crate::ipc::settings::get_settings();
     let url = format!("/?pulse=true&meetingId={}", meeting_id);
     tauri::WebviewWindowBuilder::new(&app, "pulse", tauri::WebviewUrl::App(url.into()))
         .title("Lumen Recording")
         // Match `PULSE_COLLAPSED_FLOOR_FULL_CHROME_H` / Pulse.tsx first paint; TS resizes after measure.
         .inner_size(440.0, 350.0)
         .min_inner_size(400.0, 180.0)
+        // Paint the HWND with the same color the body will use once tokens
+        // apply, so the user does not see WebView2's default white while the
+        // new webview navigates and the CSS arrives. Critical on Windows where
+        // a fresh WebView2 can take noticeable time to first paint, especially
+        // while audio/transcription startup is also using the main thread.
+        .background_color(pulse_hwnd_background(&settings.theme))
         .devtools(false)
         .resizable(true)
         .skip_taskbar(false)
