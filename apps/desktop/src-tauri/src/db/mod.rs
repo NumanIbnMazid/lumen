@@ -749,7 +749,9 @@ impl DbHandle {
             params![meeting_id],
             |row| row.get(0),
         )?;
-        if !prev_title.is_empty() && !is_session_generated_placeholder_title(&prev_title, meeting_id) {
+        if !prev_title.is_empty()
+            && !is_session_generated_placeholder_title(&prev_title, meeting_id)
+        {
             return Ok(());
         }
 
@@ -2430,10 +2432,7 @@ fn unix_ms_to_date_label(ms: i64) -> String {
     let t = unix_ms_to_utc_ymdhms(ms);
     format!(
         "Session — {} {}, {:02}:{:02}",
-        MONTH_NAMES[t.month0],
-        t.day,
-        t.hour,
-        t.minute
+        MONTH_NAMES[t.month0], t.day, t.hour, t.minute
     )
 }
 
@@ -2509,14 +2508,19 @@ mod session_placeholder_title_tests {
         assert!(!is_session_datetime_placeholder_title(
             "Session-2026-01-15-143052+toolong"
         ));
-        assert!(!is_session_datetime_placeholder_title("Session-2026-01-15-14+a3Z9"));
+        assert!(!is_session_datetime_placeholder_title(
+            "Session-2026-01-15-14+a3Z9"
+        ));
         assert!(!is_session_datetime_placeholder_title("Custom title+a3Z9"));
     }
 
     #[test]
     fn legacy_uuid_hex_placeholder_still_recognized() {
         let id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
-        assert!(is_session_generated_placeholder_title("Session-aaaaaaaa", id));
+        assert!(is_session_generated_placeholder_title(
+            "Session-aaaaaaaa",
+            id
+        ));
         assert!(is_session_generated_placeholder_title(
             "Session-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
             id
