@@ -260,16 +260,23 @@ export function useRecording(): UseRecordingReturn {
 
       startListening();
 
+      // Open Pulse FIRST so its WebView2 can mount in calm conditions. On
+      // Windows, opening Pulse *after* start_transcription means the new
+      // webview races against the Speechmatics WebSocket handshake + the
+      // heartbeat thread already firing events at the main UI thread, which
+      // can leave Pulse stuck on a white shell with unresponsive title-bar
+      // controls. Pulse handles a still-idle UI gracefully (the heartbeat
+      // listener flips its status to "recording" once the warm-up elapses).
+      await invokeWithFeedback<void>('open_pulse_window', {
+        meeting_id: meeting_id,
+        meetingId: meeting_id,
+      });
+
       // Transcription failure is non-fatal — audio still records fine.
       await invokeWithFeedback<void>('start_transcription', {
         meeting_id: meeting_id,
         meetingId: meeting_id,
         model: null,
-      });
-
-      await invokeWithFeedback<void>('open_pulse_window', {
-        meeting_id: meeting_id,
-        meetingId: meeting_id,
       });
     } catch (e) {
       const msg = String(e);
@@ -312,7 +319,7 @@ export function useRecording(): UseRecordingReturn {
         encryptedPath: encPath,
       });
       await invokeWithFeedback<void>('close_overlay_window');
-      await invokeWithFeedback<void>('close_pulse_window');
+      await invokeWithFeedback<void>('hide_pulse_window');
       setState((s) => ({
         ...s,
         status: 'stopped',

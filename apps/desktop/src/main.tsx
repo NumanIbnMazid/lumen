@@ -1,11 +1,8 @@
-import { invoke } from '@tauri-apps/api/core';
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App';
 import { AppErrorBoundary } from './components/AppErrorBoundary.js';
 import { ThemeProvider } from './components/ThemeProvider.js';
-import type { Settings } from './hooks/useSettings.js';
-import { type ThemeKey, applyDocumentTheme } from './lib/documentTheme.js';
 import { installGlobalErrorHandlers } from './lib/globalErrorHandlers.js';
 import './index.css';
 
@@ -39,26 +36,21 @@ function installDesktopGuards() {
 installDesktopGuards();
 installGlobalErrorHandlers();
 
-async function bootstrap() {
-  let initialTheme: ThemeKey = 'system';
-  try {
-    const settings = await invoke<Settings>('get_settings');
-    initialTheme = (settings.theme as ThemeKey) || 'system';
-  } catch {
-    // use default
-  }
-
+function bootstrap() {
   const rootEl = document.getElementById('root');
   if (!rootEl) throw new Error('#root element not found');
 
-  // Before first paint: Pulse and other extra webviews otherwise render with undefined
-  // `--lumen-*` tokens until React's first `useEffect` runs (blank / white shell on Windows).
-  applyDocumentTheme(initialTheme);
-
+  // Mount React synchronously. `public/theme-boot.js` already seeds
+  // `<html data-theme="…">` from the OS preference before this bundle even
+  // runs, and `ThemeProvider` listens for `settings-changed` so any persisted
+  // theme override re-applies at runtime. Doing an `await invoke('get_settings')`
+  // here used to block first paint of every webview, including Pulse — on
+  // Windows that compounded with the heartbeat + transcription startup and
+  // left the new Pulse webview stuck on a white, unresponsive shell.
   ReactDOM.createRoot(rootEl).render(
     <React.StrictMode>
       <AppErrorBoundary>
-        <ThemeProvider initialTheme={initialTheme}>
+        <ThemeProvider initialTheme="system">
           <App />
         </ThemeProvider>
       </AppErrorBoundary>
@@ -66,4 +58,4 @@ async function bootstrap() {
   );
 }
 
-bootstrap().catch(console.error);
+bootstrap();

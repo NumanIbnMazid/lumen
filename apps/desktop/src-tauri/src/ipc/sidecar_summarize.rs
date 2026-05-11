@@ -222,7 +222,10 @@ pub fn sidecar_builtin_template_id(recap_template_id: &str) -> &'static str {
 
 #[cfg(test)]
 mod sidecar_summarize_unit_tests {
-    use super::{sidecar_builtin_template_id, transcript_lines_from_segments, transcript_lines_to_timestamped_transcript, TranscriptLineJson};
+    use super::{
+        sidecar_builtin_template_id, transcript_lines_from_segments,
+        transcript_lines_to_timestamped_transcript, TranscriptLineJson,
+    };
 
     #[test]
     fn sidecar_builtin_maps_daily_standup_and_custom() {
@@ -234,7 +237,13 @@ mod sidecar_summarize_unit_tests {
     #[test]
     fn transcript_lines_skips_empty_text() {
         let lines = transcript_lines_from_segments(vec![
-            (0_i64, 1000_i64, "Hello".to_string(), Some("SPK".into()), None),
+            (
+                0_i64,
+                1000_i64,
+                "Hello".to_string(),
+                Some("SPK".into()),
+                None,
+            ),
             (
                 1000_i64,
                 2000_i64,

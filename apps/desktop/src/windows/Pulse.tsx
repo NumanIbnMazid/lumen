@@ -109,9 +109,36 @@ export function Pulse() {
   const bottomRef = useRef<HTMLDivElement>(null);
   const shellRef = useRef<HTMLDivElement>(null);
 
-  // meetingId comes from URL params; hook.meetingId is always null in Pulse
-  // since start() is never called from this window.
-  const meetingId = useMemo(() => new URLSearchParams(window.location.search).get('meetingId'), []);
+  // Pulse is preloaded hidden at app startup with no meetingId, then the main
+  // process emits `pulse-set-meeting-id` when a recording actually starts so
+  // this window binds to the right session. Initial URL param is kept as a
+  // fallback for the on-demand build path (preload failure).
+  const initialMeetingId = useMemo(
+    () => new URLSearchParams(window.location.search).get('meetingId'),
+    []
+  );
+  const [meetingId, setMeetingId] = useState<string | null>(initialMeetingId);
+
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    listen<string>('pulse-set-meeting-id', ({ payload }) => {
+      if (cancelled) return;
+      const next = (payload ?? '').trim() || null;
+      setMeetingId((prev) => (prev === next ? prev : next));
+      // A new session starting on the preloaded shell: clear the "we have
+      // seen an active recording" latch so the stop-cleanup effect does not
+      // immediately hide this window.
+      hasSeenActiveRef.current = false;
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
 
   // Always subscribe to transcript events so segments accumulate even when
   // the panel is hidden — no missed events when the user opens the panel.
@@ -249,20 +276,24 @@ export function Pulse() {
     });
   }, [audioLevel]);
 
-  // Auto-close once recording finishes (but not on initial idle mount)
+  // Auto-hide once recording finishes (but not on initial idle mount). We hide
+  // rather than close so the preloaded webview survives for the next session;
+  // re-creating the WebView2 on demand was the source of the Windows blank-
+  // shell hang.
   useEffect(() => {
     if (status === 'recording' || status === 'paused') hasSeenActiveRef.current = true;
     if (hasSeenActiveRef.current && (status === 'stopped' || status === 'idle')) {
-      void getCurrentWindow().close();
+      void invokeWithFeedback<void>('hide_pulse_window');
     }
   }, [status]);
 
-  // Close orphaned Pulse window: if recording-stopped fires but we never saw
-  // an active recording, this window was left open from a previous failed session.
+  // Hide orphaned Pulse window: if recording-stopped fires but we never saw
+  // an active recording, this window was left visible from a previous failed
+  // session. Hide instead of close to keep the preload around.
   useEffect(() => {
     let unlistenFn: (() => void) | null = null;
     listen<string>('recording-stopped', () => {
-      if (!hasSeenActiveRef.current) void getCurrentWindow().close();
+      if (!hasSeenActiveRef.current) void invokeWithFeedback<void>('hide_pulse_window');
     }).then((fn) => {
       unlistenFn = fn;
     });
@@ -506,7 +537,9 @@ export function Pulse() {
               <div className="flex-1" />
 
               <CtrlButton
-                onClick={() => void (isIdle ? getCurrentWindow().close() : stop())}
+                onClick={() =>
+                  void (isIdle ? invokeWithFeedback<void>('hide_pulse_window') : stop())
+                }
                 ariaLabel={isIdle ? 'Close window' : 'Stop recording'}
                 danger={!isIdle}
                 disabled={isStopping}
@@ -649,7 +682,9 @@ export function Pulse() {
               <div className="flex-1" />
 
               <CtrlButton
-                onClick={() => void (isIdle ? getCurrentWindow().close() : stop())}
+                onClick={() =>
+                  void (isIdle ? invokeWithFeedback<void>('hide_pulse_window') : stop())
+                }
                 ariaLabel={isIdle ? 'Close window' : 'Stop recording'}
                 danger={!isIdle}
                 disabled={isStopping}

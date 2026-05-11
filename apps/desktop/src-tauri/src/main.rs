@@ -38,12 +38,12 @@ use ipc::{
         sync_summary_document, unlink_speaker_from_voice_profile, update_summary_section,
     },
     recording::{
-        check_screen_recording_permission, close_pulse_window, focus_main_window,
-        get_active_meeting_id, get_audio_level, get_recording_duration_ms, hide_pulse_window,
-        is_pulse_window_hidden, is_recording_muted, list_audio_input_devices,
-        minimize_pulse_window, mute_audio, open_pulse_window, pause_recording,
-        request_screen_recording_permission, resize_pulse_window, resume_recording,
-        set_capture_system_audio_live, start_recording, stop_recording,
+        check_screen_recording_permission, focus_main_window, get_active_meeting_id,
+        get_audio_level, get_recording_duration_ms, hide_pulse_window, is_pulse_window_hidden,
+        is_recording_muted, list_audio_input_devices, minimize_pulse_window, mute_audio,
+        open_pulse_window, pause_recording, request_screen_recording_permission,
+        resize_pulse_window, resume_recording, set_capture_system_audio_live, start_recording,
+        stop_recording,
     },
     settings::{get_settings, save_settings},
     transcription::{
@@ -51,7 +51,7 @@ use ipc::{
         open_overlay_window, show_overlay_window, start_transcription, stop_transcription,
     },
 };
-use tauri::Manager;
+use tauri::{Manager, WindowEvent};
 use tauri_plugin_log::{RotationStrategy, Target, TargetKind, TimezoneStrategy};
 use transcription::TranscriptionHandle;
 
@@ -166,10 +166,7 @@ fn find_bundled_sidecar() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("LUMEN_SIDECAR_BIN") {
         let p = PathBuf::from(p);
         if p.is_file() {
-            log_bootstrap(&format!(
-                "sidecar: using LUMEN_SIDECAR_BIN={}",
-                p.display()
-            ));
+            log_bootstrap(&format!("sidecar: using LUMEN_SIDECAR_BIN={}", p.display()));
             return Some(p);
         }
     }
@@ -273,9 +270,7 @@ fn spawn_and_read_port(mut cmd: Command, label: &str) -> (Option<u16>, Option<Ch
             Ok(_) => {
                 if let Some(port_str) = line.trim().strip_prefix("LUMEN_PORT=") {
                     if let Ok(port) = port_str.parse::<u16>() {
-                        log_bootstrap(&format!(
-                            "[lumen] sidecar ({label}) ready on port {port}"
-                        ));
+                        log_bootstrap(&format!("[lumen] sidecar ({label}) ready on port {port}"));
                         eprintln!("[lumen] sidecar ({label}) ready on port {port}");
                         break port;
                     }
@@ -419,6 +414,32 @@ fn main() {
                 std::env::consts::OS,
                 std::env::consts::ARCH
             );
+
+            // Preload the Pulse window hidden. On Windows, building a fresh
+            // WebView2 in the middle of `start_recording` shares the main UI
+            // thread with audio startup, the heartbeat emit loop, and the
+            // Speechmatics handshake. Starvation of that thread used to leave
+            // Pulse stuck on a black/white unresponsive shell. Doing the
+            // expensive cold-start while the app is otherwise idle (right
+            // after main window setup) eliminates that race - `open_pulse_window`
+            // then only has to `show()` an already-mounted webview.
+            let handle = app.handle().clone();
+            if let Err(e) = crate::ipc::recording::build_pulse_window(&handle, None, false) {
+                log::warn!("preload pulse window failed (fallback will build on demand): {e}");
+            } else if let Some(pulse) = app.get_webview_window("pulse") {
+                // Intercept the OS title-bar X so closing the window only hides
+                // it; the preloaded webview stays around so the *next* recording
+                // session is also fast. Pulse.tsx mirrors this with
+                // `hide_pulse_window` on its in-app close affordances.
+                let pulse_handle = pulse.clone();
+                pulse.on_window_event(move |event| {
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        let _ = pulse_handle.hide();
+                    }
+                });
+            }
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -445,7 +466,6 @@ fn main() {
             // pulse window
             open_pulse_window,
             resize_pulse_window,
-            close_pulse_window,
             hide_pulse_window,
             minimize_pulse_window,
             is_pulse_window_hidden,
