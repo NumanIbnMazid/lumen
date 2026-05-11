@@ -127,62 +127,36 @@ export function Pulse() {
 
   /** Serialized so overlapping invokes (expand transcript vs collapse) finish in order — last wins. */
   const resizeChainRef = useRef(Promise.resolve());
-  /** After programmatic `resize_pulse_window`, ignore ResizeObserver bursts (Windows WebView2 can loop). */
-  const suppressPulseResizeUntilRef = useRef(0);
-  const lastPulseResizeRef = useRef<{ h: number; t: number }>({ h: 0, t: 0 });
 
-  const markPulseResizeProgrammatic = useCallback(() => {
-    suppressPulseResizeUntilRef.current = Date.now() + 450;
-  }, []);
-
-  /** Dock to taskbar / main — avoid awaiting Rust on Windows (IPC + layout feedback could stall the UI). */
-  const minimizeAndFocusMain = useCallback(() => {
-    void getCurrentWindow()
-      .minimize()
-      .catch(() => {});
-    void invoke('focus_main_window').catch(() => {});
-  }, []);
-
-  /** Close this webview; recording continues in the Rust host. */
-  const dismissPulseWindow = useCallback(() => {
-    void getCurrentWindow()
-      .close()
-      .catch(() => {
-        void invoke('close_pulse_window').catch(() => {});
-      });
-  }, []);
-
-  const applyPulseSize = useCallback(
-    async (height: number) => {
-      const rounded = Math.round(height);
-      const now = Date.now();
-      const prev = lastPulseResizeRef.current;
-      if (Math.abs(prev.h - rounded) < 2 && now - prev.t < 120) {
-        return resizeChainRef.current;
+  const minimizeAndFocusMain = useCallback(async () => {
+    const m = await invokeWithFeedback<void>('minimize_pulse_window');
+    const f = await invokeWithFeedback<void>('focus_main_window');
+    if (!m.ok || !f.ok) {
+      try {
+        await getCurrentWindow().minimize();
+      } catch {
+        /* ignore */
       }
-      lastPulseResizeRef.current = { h: rounded, t: now };
-      markPulseResizeProgrammatic();
+    }
+  }, []);
 
-      resizeChainRef.current = resizeChainRef.current.then(async () => {
+  const applyPulseSize = useCallback(async (height: number) => {
+    resizeChainRef.current = resizeChainRef.current.then(async () => {
+      try {
+        await invoke('resize_pulse_window', { width: WINDOW_W, height });
+      } catch (err) {
+        console.warn('[pulse] resize_pulse_window failed', err);
         try {
-          await invoke('resize_pulse_window', { width: WINDOW_W, height: rounded });
-        } catch (err) {
-          console.warn('[pulse] resize_pulse_window failed', err);
-          try {
-            const win = getCurrentWindow();
-            await win.setMinSize(new LogicalSize(400, PULSE_COLLAPSED_FLOOR_COMPACT_H));
-            await win.setSize(new LogicalSize(WINDOW_W, rounded));
-          } catch (fallback) {
-            console.warn('[pulse] fallback window.resize failed', fallback);
-          }
-        } finally {
-          suppressPulseResizeUntilRef.current = Date.now() + 220;
+          const win = getCurrentWindow();
+          await win.setMinSize(new LogicalSize(400, PULSE_COLLAPSED_FLOOR_COMPACT_H));
+          await win.setSize(new LogicalSize(WINDOW_W, height));
+        } catch (fallback) {
+          console.warn('[pulse] fallback window.resize failed', fallback);
         }
-      });
-      return resizeChainRef.current;
-    },
-    [markPulseResizeProgrammatic]
-  );
+      }
+    });
+    return resizeChainRef.current;
+  }, []);
 
   // Transcript expanded: fixed heights so the scroll panel’s flex-1 region is predictable.
   useEffect(() => {
@@ -204,11 +178,7 @@ export function Pulse() {
     if (showTranscript) return;
     const el = shellRef.current;
     if (!el) return;
-
-    const sync = (depth: number) => {
-      if (depth > 8) return;
-      if (Date.now() < suppressPulseResizeUntilRef.current) return;
-
+    const sync = () => {
       void el.offsetHeight;
       const h = collapsedShellContentHeight(el);
       if (h < 120) return;
@@ -218,28 +188,15 @@ export function Pulse() {
       // Compact chrome while the webview is still tall often measures as the old height; prime down first.
       if (!showRecordingChrome && !showTranscript && h > PULSE_COMPACT_STUCK_THRESHOLD_H) {
         void applyPulseSize(PULSE_COMPACT_PRIMING_H);
-        requestAnimationFrame(() => requestAnimationFrame(() => sync(depth + 1)));
+        requestAnimationFrame(() => requestAnimationFrame(() => sync()));
         return;
       }
       void applyPulseSize(Math.max(floor, h));
     };
-
-    let roRaf = 0;
-    const scheduleFromResizeObserver = () => {
-      if (Date.now() < suppressPulseResizeUntilRef.current) return;
-      cancelAnimationFrame(roRaf);
-      roRaf = requestAnimationFrame(() => {
-        requestAnimationFrame(() => sync(0));
-      });
-    };
-
-    requestAnimationFrame(() => requestAnimationFrame(() => sync(0)));
-    const ro = new ResizeObserver(scheduleFromResizeObserver);
+    requestAnimationFrame(() => requestAnimationFrame(sync));
+    const ro = new ResizeObserver(() => requestAnimationFrame(() => requestAnimationFrame(sync)));
     ro.observe(el);
-    return () => {
-      cancelAnimationFrame(roRaf);
-      ro.disconnect();
-    };
+    return () => ro.disconnect();
   }, [showTranscript, showRecordingChrome, applyPulseSize]);
 
   const resizeThen = useCallback(
@@ -414,7 +371,7 @@ export function Pulse() {
       <>
         {showRecordingChrome ? (
           <div className="shrink-0">
-            {/* ── Header: status dot + label + timer + window controls ── */}
+            {/* ── Header: status dot + label + timer + close ── */}
             <div className="flex items-center justify-between px-5 py-3">
               <div className="flex flex-col gap-1">
                 <div className="flex items-center gap-2.5">
@@ -450,28 +407,22 @@ export function Pulse() {
                 >
                   {mins}:{secs}
                 </span>
-                <div className="flex items-center gap-0.5">
-                  <button
-                    type="button"
-                    onClick={minimizeAndFocusMain}
-                    aria-label="Minimize to taskbar"
-                    title="Minimize"
-                    className="lumen-interactive-hover flex h-6 w-6 items-center justify-center rounded-md"
-                    style={{ color: 'var(--lumen-text-muted)' }}
+                <button
+                  type="button"
+                  onClick={() => void minimizeAndFocusMain()}
+                  aria-label="Minimize"
+                  className="lumen-interactive-hover flex h-6 w-6 items-center justify-center rounded-md"
+                  style={{ color: 'var(--lumen-text-muted)' }}
+                >
+                  <svg
+                    viewBox="0 0 16 16"
+                    fill="currentColor"
+                    className="h-3.5 w-3.5"
+                    aria-hidden="true"
                   >
-                    <MinimizeDockIcon className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={dismissPulseWindow}
-                    aria-label="Close recording window"
-                    title="Close (recording continues)"
-                    className="lumen-interactive-hover flex h-6 w-6 items-center justify-center rounded-md"
-                    style={{ color: 'var(--lumen-text-muted)' }}
-                  >
-                    <DismissWindowIcon className="h-3.5 w-3.5" />
-                  </button>
-                </div>
+                    <path d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06z" />
+                  </svg>
+                </button>
               </div>
             </div>
 
@@ -656,28 +607,22 @@ export function Pulse() {
                 >
                   {mins}:{secs}
                 </span>
-                <div className="flex shrink-0 items-center gap-0.5">
-                  <button
-                    type="button"
-                    onClick={minimizeAndFocusMain}
-                    aria-label="Minimize to taskbar"
-                    title="Minimize"
-                    className="lumen-interactive-hover flex h-7 w-7 shrink-0 items-center justify-center rounded-md"
-                    style={{ color: 'var(--lumen-text-muted)' }}
+                <button
+                  type="button"
+                  onClick={() => void minimizeAndFocusMain()}
+                  aria-label="Minimize"
+                  className="lumen-interactive-hover flex h-7 w-7 shrink-0 items-center justify-center rounded-md"
+                  style={{ color: 'var(--lumen-text-muted)' }}
+                >
+                  <svg
+                    viewBox="0 0 16 16"
+                    fill="currentColor"
+                    className="h-3.5 w-3.5"
+                    aria-hidden="true"
                   >
-                    <MinimizeDockIcon className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={dismissPulseWindow}
-                    aria-label="Close recording window"
-                    title="Close (recording continues)"
-                    className="lumen-interactive-hover flex h-7 w-7 shrink-0 items-center justify-center rounded-md"
-                    style={{ color: 'var(--lumen-text-muted)' }}
-                  >
-                    <DismissWindowIcon className="h-3.5 w-3.5" />
-                  </button>
-                </div>
+                    <path d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06z" />
+                  </svg>
+                </button>
               </div>
             </div>
 
@@ -808,28 +753,22 @@ export function Pulse() {
               </span>
             )}
             {!showRecordingChrome && (
-              <div className="flex shrink-0 items-center gap-0.5">
-                <button
-                  type="button"
-                  onClick={minimizeAndFocusMain}
-                  aria-label="Minimize to taskbar"
-                  title="Minimize"
-                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition-opacity hover:opacity-80 active:opacity-70"
-                  style={{ color: 'var(--lumen-text-muted)' }}
+              <button
+                type="button"
+                onClick={() => void minimizeAndFocusMain()}
+                aria-label="Minimize"
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition-opacity hover:opacity-80 active:opacity-70"
+                style={{ color: 'var(--lumen-text-muted)' }}
+              >
+                <svg
+                  viewBox="0 0 16 16"
+                  fill="currentColor"
+                  className="h-3.5 w-3.5"
+                  aria-hidden="true"
                 >
-                  <MinimizeDockIcon className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={dismissPulseWindow}
-                  aria-label="Close recording window"
-                  title="Close (recording continues)"
-                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition-opacity hover:opacity-80 active:opacity-70"
-                  style={{ color: 'var(--lumen-text-muted)' }}
-                >
-                  <DismissWindowIcon className="h-3.5 w-3.5" />
-                </button>
-              </div>
+                  <path d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06z" />
+                </svg>
+              </button>
             )}
           </div>
 
@@ -1084,22 +1023,6 @@ function StopIcon() {
       aria-hidden="true"
     >
       <path d="M5.25 3A2.25 2.25 0 003 5.25v9.5A2.25 2.25 0 005.25 17h9.5A2.25 2.25 0 0017 14.75v-9.5A2.25 2.25 0 0014.75 3h-9.5z" />
-    </svg>
-  );
-}
-
-function MinimizeDockIcon({ className }: { className?: string }) {
-  return (
-    <svg viewBox="0 0 16 16" fill="currentColor" className={className} aria-hidden="true">
-      <path d="M3 8a1 1 0 011-1h8a1 1 0 110 2H4a1 1 0 01-1-1z" />
-    </svg>
-  );
-}
-
-function DismissWindowIcon({ className }: { className?: string }) {
-  return (
-    <svg viewBox="0 0 16 16" fill="currentColor" className={className} aria-hidden="true">
-      <path d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06z" />
     </svg>
   );
 }
