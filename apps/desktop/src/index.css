@@ -297,10 +297,32 @@ button:disabled,
   }
 }
 
+/*
+ * Live-tail highlight.
+ *
+ * Properties are intentionally paint-only — no `padding`, `margin`, or
+ * `border` declarations — so the inline span can be promoted to / demoted
+ * from `transcript-active` mid-sentence without reflowing the surrounding
+ * text. The previous implementation added 0.12rem 0.4rem of padding, which
+ * pushed neighbouring words around on every Speechmatics partial commit
+ * and visibly flickered on Windows WebView2.
+ *
+ * `will-change` is set so the renderer keeps the painted region on its own
+ * composite layer; combined with the pulsing animation, this keeps the
+ * highlight smooth without bleeding into the rest of the transcript line.
+ */
 .transcript-active {
-  border-radius: 0.5rem;
-  padding: 0.12rem 0.4rem;
+  border-radius: 0.35rem;
+  background-color: var(--lumen-transcript-active-bg);
+  box-shadow: inset 0 0 0 1px var(--lumen-transcript-active-border);
   animation: transcript-active-pulse 1.6s ease-in-out infinite;
+  will-change: background-color, box-shadow;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .transcript-active {
+    animation: none;
+  }
 }
 
 /* Session recap: summary / diarization pipeline */

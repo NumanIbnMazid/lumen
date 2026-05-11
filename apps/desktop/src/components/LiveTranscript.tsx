@@ -22,7 +22,6 @@ import {
   needsSyntheticPlaybackTimeline,
 } from '../lib/playbackTranscriptHighlight.js';
 import {
-  LIVE_TRANSCRIPT_HIGHLIGHT_LAG_MS,
   type Sentence,
   groupIntoSentences,
   sentenceIndexAtPlayhead,
@@ -233,10 +232,15 @@ export function LiveTranscript({
     lastAutoCenteredSentenceRef.current = null;
   }, [meetingId, inFilePlaybackSync]);
 
+  // Stick-to-bottom on new sentence only — not on every partial growth.
+  // Partial text growth is handled by the ResizeObserver below, which
+  // re-pins the bottom whenever the scroll container's content height
+  // changes while the user is still parked at the tail. Without this
+  // simplification, every partial commit re-ran `scheduleInstantScrollToBottom`,
+  // which on Windows WebView2 stacked redundant scroll animations and
+  // visibly stuttered the live transcript.
   const liveTailKey =
-    sentences.length > 0
-      ? `${sentences[sentences.length - 1]?.id}:${sentences[sentences.length - 1]?.text.length ?? 0}`
-      : 'empty';
+    sentences.length > 0 ? (sentences[sentences.length - 1]?.id ?? 'empty') : 'empty';
   // biome-ignore lint/correctness/useExhaustiveDependencies: scroll on new sentence
   useEffect(() => {
     if (inFilePlaybackSync || activeMs !== null) return;
@@ -634,18 +638,22 @@ export function LiveTranscript({
                     idx === playbackHighlightIdx &&
                     (inFilePlaybackSync || (activeMs != null && Number.isFinite(activeMs)));
                   const isLatest = idx === sentences.length - 1;
-                  const recordingClockAligned =
-                    recordingElapsedMs === undefined ||
-                    recordingElapsedMs === null ||
-                    !Number.isFinite(recordingElapsedMs) ||
-                    s.startMs <= recordingElapsedMs - LIVE_TRANSCRIPT_HIGHLIGHT_LAG_MS;
+                  // The previous "wait until the recording clock has caught
+                  // up to the sentence's startMs" gate strobed the highlight
+                  // on/off at the heartbeat frequency (~10 Hz), because
+                  // Speechmatics partials regularly report a `startMs` a
+                  // few hundred ms ahead of the wall-clock heartbeat. By
+                  // definition, the last in-progress sentence is the one
+                  // being spoken **now** — no clock alignment is needed.
+                  // Dropping the gate also removes `recordingElapsedMs`
+                  // from this render path, so the rows no longer reconcile
+                  // 10× per second during recording.
                   const isLiveTailHighlight =
                     !inFilePlaybackSync &&
                     activeMs === null &&
                     isFollowingLiveRecording &&
                     !s.isComplete &&
-                    isLatest &&
-                    recordingClockAligned;
+                    isLatest;
                   const isSpeakingNow = isPlaybackHighlight || isLiveTailHighlight;
                   const sentenceSpanClass = `${s.isComplete ? '' : 'opacity-90'} ${isPlaybackHighlight ? 'font-semibold' : ''} ${isSpeakingNow ? 'transcript-active inline' : ''}`;
                   const speakerName = displaySpeakerName(s.speakerId, speakerMap, order);

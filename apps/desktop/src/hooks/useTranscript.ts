@@ -8,6 +8,7 @@ import {
   rowCursorMs,
   segmentsEqual,
 } from '../lib/transcriptCursor.js';
+import { makePartialCoalescer } from '../lib/transcriptPartialCoalescer.js';
 
 export interface TranscriptSegment {
   id: string;
@@ -182,13 +183,25 @@ export function useTranscript(
       }
     });
 
-    listen<TranscriptSegment>('transcript-partial', (event) => {
-      const payload = normalizeSegment(event.payload);
-      if (cancelled || payload.meeting_id !== meetingId) return;
+    // Speechmatics partials arrive every ~100–200 ms while a sentence is
+    // forming. Without coalescing, each one becomes its own React commit
+    // and the last line visibly flickers on Windows WebView2 as the text
+    // node is swapped many times per heartbeat. A rAF-batched latest-wins
+    // applier collapses every burst into one commit per frame (≤ 60 Hz),
+    // which is indistinguishable from "instant" to the user but eliminates
+    // the redraw storm.
+    const applyPartial = (payload: TranscriptSegment) => {
       setSegments((prev) => {
         const stable = prev.filter((s) => s.id !== partialId);
         return [...stable, { ...payload, id: partialId }];
       });
+    };
+    const partialCoalescer = makePartialCoalescer<TranscriptSegment>({ apply: applyPartial });
+
+    listen<TranscriptSegment>('transcript-partial', (event) => {
+      const payload = normalizeSegment(event.payload);
+      if (cancelled || payload.meeting_id !== meetingId) return;
+      partialCoalescer.enqueue(payload);
     }).then((fn) => {
       if (cancelled) {
         fn();
@@ -216,6 +229,7 @@ export function useTranscript(
       clearInterval(pollTimer);
       document.removeEventListener('visibilitychange', onVisible);
       window.removeEventListener('focus', onFocus);
+      partialCoalescer.cancel();
       unlisten?.();
       unlistenPartial?.();
       unlistenSpeakerUpdated?.();

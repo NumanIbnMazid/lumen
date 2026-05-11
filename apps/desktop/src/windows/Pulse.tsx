@@ -23,12 +23,7 @@ import {
   distanceFromBottom,
   scheduleInstantScrollToBottom,
 } from '../lib/liveTranscriptScroll.js';
-import {
-  LIVE_TRANSCRIPT_HIGHLIGHT_LAG_MS,
-  groupIntoSentences,
-  speakerColor,
-  speakerOrder,
-} from '../lib/transcript.js';
+import { groupIntoSentences, speakerColor, speakerOrder } from '../lib/transcript.js';
 import {
   TRANSCRIPTION_LANGUAGE_AUTO_HINT,
   TRANSCRIPTION_LANGUAGE_OPTIONS,
@@ -827,10 +822,12 @@ export function Pulse() {
                 sentences.map((s, idx) => {
                   const color = speakerColor(s.speakerId, order);
                   const isLatest = idx === sentences.length - 1;
-                  const recordingClockAligned =
-                    Number.isFinite(elapsedMs) &&
-                    s.startMs <= elapsedMs - LIVE_TRANSCRIPT_HIGHLIGHT_LAG_MS;
-                  const isSpeakingNow = !s.isComplete && isLatest && recordingClockAligned;
+                  // No clock-alignment gate — see `LiveTranscript.tsx` for
+                  // the rationale. The latest in-progress sentence is the
+                  // live tail by definition; gating on the heartbeat made
+                  // the highlight strobe at ~10 Hz against Speechmatics's
+                  // forward-looking partial timestamps.
+                  const isSpeakingNow = !s.isComplete && isLatest;
                   const speakerName = displaySpeakerName(s.speakerId, speakerMap, order);
                   const sentenceSpanClass = `${s.isComplete ? '' : 'opacity-90'} ${isSpeakingNow ? 'transcript-active inline' : ''}`;
                   return (
