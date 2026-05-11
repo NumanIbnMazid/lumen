@@ -63,7 +63,10 @@ interface Props {
   meetingId: string | null;
   onSeek?: (ms: number) => void;
   activeMs?: number | null;
-  /** Live recording timeline (Rust heartbeat). Gates the streaming tail glow so partial ASR leads audio less. */
+  /**
+   * Live recording timeline (Rust heartbeat). Gates the streaming tail glow so partial ASR leads audio less.
+   * When omitted or `null`, the transcript is treated as **read-only review** (starts at the top, no stick-to-bottom).
+   */
   recordingElapsedMs?: number | null;
   /**
    * Playhead from `useHtmlMediaClock(sessionAudioElement)` while the file playback transcript is open.
@@ -152,8 +155,17 @@ export function LiveTranscript({
   isActive = false,
 }: Props) {
   const inFilePlaybackSync = playbackClock != null;
-  /** Live tail only: file karaoke / playhead sync must not use “stick to bottom” (resize would jump to end). */
-  const isLiveTailFollowMode = !inFilePlaybackSync && activeMs === null;
+  /** True while Echo / Pulse-style live recording is wired (`recordingElapsedMs` is the Rust heartbeat). */
+  const isFollowingLiveRecording =
+    recordingElapsedMs != null && Number.isFinite(recordingElapsedMs);
+  /**
+   * Stick-to-bottom + live-tail highlight only while a recording is actually in
+   * progress. Archived sessions pass `recordingElapsedMs={null}` from EchoTab
+   * so the list starts at the top like Audio Playback; without this gate,
+   * `activeMs === null` alone made every completed session look like a live
+   * chat tail (scrolled to the end).
+   */
+  const isLiveTailFollowMode = !inFilePlaybackSync && activeMs === null && isFollowingLiveRecording;
 
   const { segments } = useTranscript(meetingId, { isActive });
   const { speakers, speakerMap, speakerStatusMap } = useSpeakers(meetingId);
@@ -239,9 +251,10 @@ export function LiveTranscript({
   // biome-ignore lint/correctness/useExhaustiveDependencies: scroll on new sentence
   useEffect(() => {
     if (inFilePlaybackSync || activeMs !== null) return;
+    if (!isLiveTailFollowMode) return;
     if (!atBottom) return;
     scheduleInstantScrollToBottom(scrollRef.current, suppressScrollHandlerUntilRef);
-  }, [liveTailKey, atBottom, activeMs, inFilePlaybackSync]);
+  }, [liveTailKey, atBottom, activeMs, inFilePlaybackSync, isLiveTailFollowMode]);
 
   // Resize / fonts / split-pane layout can shift scroll metrics without the user scrolling away.
   useEffect(() => {
@@ -477,6 +490,7 @@ export function LiveTranscript({
                   const isLiveTailHighlight =
                     !inFilePlaybackSync &&
                     activeMs === null &&
+                    isFollowingLiveRecording &&
                     !s.isComplete &&
                     isLatest &&
                     recordingClockAligned;
