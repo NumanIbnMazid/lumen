@@ -137,9 +137,13 @@ export function LiveTranscript({
   enableSpeakerActions = false,
   layout = 'viewport',
 }: Props) {
+  const inFilePlaybackSync = playbackClock != null;
+  /** Live tail only: file karaoke / playhead sync must not use “stick to bottom” (resize would jump to end). */
+  const isLiveTailFollowMode = !inFilePlaybackSync && activeMs === null;
+
   const { segments } = useTranscript(meetingId);
   const { speakers, speakerMap, speakerStatusMap } = useSpeakers(meetingId);
-  const [atBottom, setAtBottom] = useState(true);
+  const [atBottom, setAtBottom] = useState(isLiveTailFollowMode);
   const [editingSentenceId, setEditingSentenceId] = useState<string | null>(null);
   const [targetSpeakerId, setTargetSpeakerId] = useState('');
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -150,6 +154,8 @@ export function LiveTranscript({
   /** While `Date.now() < value`, ignore `onScroll` for stick-to-bottom (programmatic scroll noise). */
   const suppressScrollHandlerUntilRef = useRef(0);
   const atBottomRef = useRef(atBottom);
+  const isLiveTailFollowModeRef = useRef(isLiveTailFollowMode);
+  isLiveTailFollowModeRef.current = isLiveTailFollowMode;
 
   useEffect(() => {
     atBottomRef.current = atBottom;
@@ -164,7 +170,6 @@ export function LiveTranscript({
   const order = useMemo(() => speakerOrder(sentences), [sentences]);
   const transcriptTailMs = useMemo(() => maxTranscriptSpanMs(segments), [segments]);
 
-  const inFilePlaybackSync = playbackClock != null;
   const useSyntheticTimeline = useMemo(
     () => inFilePlaybackSync && needsSyntheticPlaybackTimeline(sentences),
     [inFilePlaybackSync, sentences]
@@ -229,6 +234,7 @@ export function LiveTranscript({
     const el = scrollRef.current;
     if (!el) return;
     const ro = new ResizeObserver(() => {
+      if (!isLiveTailFollowModeRef.current) return;
       if (!atBottomRef.current) return;
       scheduleInstantScrollToBottom(el, suppressScrollHandlerUntilRef);
     });
