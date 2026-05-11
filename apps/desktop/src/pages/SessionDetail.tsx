@@ -1,6 +1,6 @@
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { LiveTranscript } from '../components/LiveTranscript.js';
 import { SessionRecapTab } from '../components/SessionRecapTab.js';
@@ -22,6 +22,58 @@ import { groupIntoSentences } from '../lib/transcript.js';
 
 type Tab = 'summary' | 'transcript' | 'notes' | 'audioPlayback' | 'videoPlayback';
 const playbackPathCache = new Map<string, string>();
+
+const TAB_DEFINITIONS: ReadonlyArray<{ id: Tab; label: string }> = [
+  { id: 'summary', label: 'Recap' },
+  { id: 'transcript', label: 'Transcript' },
+  { id: 'notes', label: 'Notes' },
+  { id: 'audioPlayback', label: 'Audio Playback' },
+  { id: 'videoPlayback', label: 'Video Playback' },
+];
+
+/**
+ * Memoised tab strip — re-renders only when `activeTab` or `setTab` changes.
+ *
+ * `SessionDetail` re-renders at ~10 Hz during live recording (the Rust
+ * heartbeat drives `useRecording().elapsedMs` and we read it on the page).
+ * Without this memo, the tab buttons reconcile on every heartbeat, which
+ * on Windows WebView2 produces a subtle gray flicker as the inline color
+ * style + `transition-*` is re-evaluated each frame. Memoisation cuts
+ * that work to "only when the tab actually changes". We also use
+ * `transition-colors` instead of `transition-all` so a paint inside a
+ * button doesn't bleed into a full property transition restart.
+ */
+const SessionDetailTabs = memo(function SessionDetailTabs({
+  activeTab,
+  onSelect,
+}: {
+  activeTab: Tab;
+  onSelect: (tab: Tab) => void;
+}) {
+  return (
+    <div className="flex gap-1 rounded-xl p-1 glass w-fit">
+      {TAB_DEFINITIONS.map((tab) => (
+        <button
+          key={tab.id}
+          type="button"
+          onClick={() => onSelect(tab.id)}
+          className={[
+            'rounded-lg px-4 py-1.5 text-sm font-medium transition-colors',
+            activeTab === tab.id
+              ? 'bg-gradient-to-r from-indigo-500/30 to-fuchsia-500/20'
+              : 'lumen-interactive-hover',
+          ].join(' ')}
+          style={{
+            color:
+              activeTab === tab.id ? 'var(--lumen-text-primary)' : 'var(--lumen-text-secondary)',
+          }}
+        >
+          {tab.label}
+        </button>
+      ))}
+    </div>
+  );
+});
 
 type SessionDetailLocationState = {
   session?: SessionRow;
@@ -53,14 +105,19 @@ export function SessionDetail() {
           ? 'notes'
           : 'summary';
 
-  const setTab = (tab: Tab) => {
-    const base = `/sessions/${id}`;
-    if (tab === 'summary') navigate(base);
-    else if (tab === 'audioPlayback') navigate(`${base}/playback`);
-    else if (tab === 'videoPlayback') navigate(`${base}/video-playback`);
-    else if (tab === 'transcript') navigate(`${base}/echo`);
-    else navigate(`${base}/margins`);
-  };
+  // Stable callback so `SessionDetailTabs` memo holds across the 10 Hz
+  // heartbeat re-renders of the parent.
+  const setTab = useCallback(
+    (tab: Tab) => {
+      const base = `/sessions/${id}`;
+      if (tab === 'summary') navigate(base);
+      else if (tab === 'audioPlayback') navigate(`${base}/playback`);
+      else if (tab === 'videoPlayback') navigate(`${base}/video-playback`);
+      else if (tab === 'transcript') navigate(`${base}/echo`);
+      else navigate(`${base}/margins`);
+    },
+    [id, navigate]
+  );
 
   const isLive = id === activeMeetingId;
 
@@ -199,7 +256,7 @@ export function SessionDetail() {
     return (
       <div className="flex h-full items-center justify-center">
         <div className="relative h-8 w-8">
-          <span className="absolute inset-0 animate-spin rounded-full border-2 border-white/10 border-t-indigo-400" />
+          <span className="lumen-spinner absolute inset-0 border-2" />
         </div>
       </div>
     );
@@ -230,7 +287,7 @@ export function SessionDetail() {
         <button
           type="button"
           onClick={() => navigate(inTrash ? '/trash' : '/sessions')}
-          className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors hover:bg-white/[0.06]"
+          className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors lumen-interactive-hover"
           style={{ color: 'var(--lumen-text-secondary)' }}
         >
           <svg viewBox="0 0 20 20" fill="currentColor" className="h-3 w-3" aria-hidden="true">
@@ -255,8 +312,12 @@ export function SessionDetail() {
             <button
               type="button"
               onClick={() => void handleRestoreSession()}
-              className="shrink-0 rounded-lg bg-white/10 px-4 py-2 text-xs font-medium hover:bg-white/15"
-              style={{ color: 'var(--lumen-text-primary)' }}
+              className="lumen-interactive-hover shrink-0 rounded-lg px-4 py-2 text-xs font-medium"
+              style={{
+                color: 'var(--lumen-text-primary)',
+                backgroundColor: 'var(--lumen-hover-surface)',
+                border: '1px solid var(--lumen-glass-border)',
+              }}
             >
               Restore to Sessions
             </button>
@@ -290,16 +351,22 @@ export function SessionDetail() {
               </h1>
             )}
             {isLive && (
-              <span className="flex items-center gap-1.5 rounded-full bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium text-rose-300">
+              <span className="lumen-pill lumen-pill-live gap-1.5 px-2.5 py-1 text-[11px]">
                 <span className="relative flex h-1.5 w-1.5">
-                  <span className="absolute inset-0 animate-ping rounded-full bg-rose-400 opacity-75" />
-                  <span className="relative h-1.5 w-1.5 rounded-full bg-rose-400" />
+                  <span
+                    className="absolute inset-0 animate-ping rounded-full opacity-75"
+                    style={{ backgroundColor: 'var(--lumen-status-live-text)' }}
+                  />
+                  <span
+                    className="relative h-1.5 w-1.5 rounded-full"
+                    style={{ backgroundColor: 'var(--lumen-status-live-text)' }}
+                  />
                 </span>
                 Live
               </span>
             )}
             {!isLive && session.status === 'interrupted' && !inTrash ? (
-              <span className="rounded-full bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium text-amber-300">
+              <span className="lumen-pill lumen-pill-warn px-2.5 py-1 text-[11px]">
                 Interrupted
               </span>
             ) : null}
@@ -307,7 +374,7 @@ export function SessionDetail() {
               type="button"
               onClick={startRename}
               title="Rename recording"
-              className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium hover:bg-white/[0.08] transition-colors"
+              className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium lumen-interactive-hover transition-colors"
               style={{ color: 'var(--lumen-text-tertiary)' }}
             >
               <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5" aria-hidden="true">
@@ -325,7 +392,7 @@ export function SessionDetail() {
               <button
                 type="button"
                 onClick={() => setShowDeleteConfirm(true)}
-                className="ml-auto inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-rose-500/20 hover:text-rose-300 transition-colors"
+                className="lumen-danger-hover ml-auto inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium"
                 style={{ color: 'var(--lumen-text-tertiary)' }}
                 title={inTrash ? 'Delete permanently' : 'Move to Trash'}
               >
@@ -366,37 +433,7 @@ export function SessionDetail() {
         </div>
 
         {/* Tabs */}
-        <div className="flex gap-1 rounded-xl p-1 glass w-fit">
-          {(['summary', 'transcript', 'notes', 'audioPlayback', 'videoPlayback'] as const).map(
-            (tab) => (
-              <button
-                key={tab}
-                type="button"
-                onClick={() => setTab(tab)}
-                className={[
-                  'rounded-lg px-4 py-1.5 text-sm font-medium transition-all',
-                  activeTab === tab
-                    ? 'bg-gradient-to-r from-indigo-500/30 to-fuchsia-500/20'
-                    : 'hover:bg-white/[0.05]',
-                ].join(' ')}
-                style={{
-                  color:
-                    activeTab === tab ? 'var(--lumen-text-primary)' : 'var(--lumen-text-secondary)',
-                }}
-              >
-                {tab === 'summary'
-                  ? 'Recap'
-                  : tab === 'transcript'
-                    ? 'Transcript'
-                    : tab === 'notes'
-                      ? 'Notes'
-                      : tab === 'audioPlayback'
-                        ? 'Audio Playback'
-                        : 'Video Playback'}
-              </button>
-            )
-          )}
-        </div>
+        <SessionDetailTabs activeTab={activeTab} onSelect={setTab} />
       </div>
 
       <div className="mt-6 flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -437,7 +474,7 @@ export function SessionDetail() {
         )}
         {activeTab === 'audioPlayback' && (
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-            <PlaybackTab meetingId={id ?? null} isLive={isLive} />
+            <PlaybackTab meetingId={id ?? null} isLive={isLive} elapsedMs={elapsedMs} />
           </div>
         )}
         {activeTab === 'videoPlayback' && (
@@ -633,7 +670,15 @@ const DECRYPT_STAGE_LABEL: Record<DecryptStage, string> = {
   writing: 'Caching audio for playback…',
 };
 
-function PlaybackTab({ meetingId, isLive }: { meetingId: string | null; isLive: boolean }) {
+function PlaybackTab({
+  meetingId,
+  isLive,
+  elapsedMs,
+}: {
+  meetingId: string | null;
+  isLive: boolean;
+  elapsedMs: number;
+}) {
   const { segments } = useTranscript(meetingId, { isActive: isLive });
   const sentences = useMemo(() => groupIntoSentences(segments), [segments]);
   const [audioSrc, setAudioSrc] = useState<string | null>(null);
@@ -642,6 +687,18 @@ function PlaybackTab({ meetingId, isLive }: { meetingId: string | null; isLive: 
   const [decryptProgress, setDecryptProgress] = useState<{
     percent: number;
     stage: DecryptStage;
+  } | null>(null);
+  /**
+   * Definitive playback-unavailable state — populated when the backend
+   * tells us decryption can't be attempted (no recording file, missing
+   * on disk, zero-byte, etc.) or decryption itself errored. Rendering
+   * this instead of the loader is what stops the Audio Playback tab
+   * from getting stuck on "Preparing audio…" after an interrupted
+   * recording.
+   */
+  const [playbackUnavailable, setPlaybackUnavailable] = useState<{
+    code: string;
+    message: string;
   } | null>(null);
   const [showTranscript, setShowTranscript] = useState(true);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -664,12 +721,17 @@ function PlaybackTab({ meetingId, isLive }: { meetingId: string | null; isLive: 
   // performs the AES decrypt on a worker thread and emits `playback-ready`
   // when it completes. Subscribe once per `meetingId` so the audio appears as
   // soon as decryption finishes without blocking this effect. We also listen
-  // for `playback-progress` to drive the loader's percentage ring.
+  // for `playback-progress` to drive the loader's percentage ring, and for
+  // `playback-failed` to render the "recording unavailable" state when
+  // there is nothing to decrypt (interrupted recording, missing file,
+  // zero-byte file, or decrypt error). Without the failure listener the
+  // tab would sit on "Preparing audio…" forever.
   useEffect(() => {
     if (!meetingId) return;
     let cancelled = false;
     let unlistenReady: (() => void) | null = null;
     let unlistenProgress: (() => void) | null = null;
+    let unlistenFailed: (() => void) | null = null;
     listen<{ meetingId: string; path: string }>('playback-ready', ({ payload }) => {
       if (cancelled || payload.meetingId !== meetingId) return;
       const src = payload.path ? convertFileSrc(payload.path) : null;
@@ -677,6 +739,7 @@ function PlaybackTab({ meetingId, isLive }: { meetingId: string | null; isLive: 
       setAudioSrc(src);
       setLoading(false);
       setDecryptProgress(null);
+      setPlaybackUnavailable(null);
     }).then((fn) => {
       if (cancelled) fn();
       else unlistenReady = fn;
@@ -697,10 +760,28 @@ function PlaybackTab({ meetingId, isLive }: { meetingId: string | null; isLive: 
       if (cancelled) fn();
       else unlistenProgress = fn;
     });
+    listen<{ meetingId: string; code: string; message: string }>(
+      'playback-failed',
+      ({ payload }) => {
+        if (cancelled || payload.meetingId !== meetingId) return;
+        playbackPathCache.delete(meetingId);
+        setAudioSrc(null);
+        setLoading(false);
+        setDecryptProgress(null);
+        setPlaybackUnavailable({
+          code: payload.code ?? 'unknown',
+          message: payload.message ?? 'Audio playback is not available for this recording.',
+        });
+      }
+    ).then((fn) => {
+      if (cancelled) fn();
+      else unlistenFailed = fn;
+    });
     return () => {
       cancelled = true;
       unlistenReady?.();
       unlistenProgress?.();
+      unlistenFailed?.();
     };
   }, [meetingId]);
 
@@ -716,6 +797,7 @@ function PlaybackTab({ meetingId, isLive }: { meetingId: string | null; isLive: 
       setAudioSrc(null);
       setIsPlaying(false);
       setLoading(false);
+      setPlaybackUnavailable(null);
       return;
     }
 
@@ -726,10 +808,12 @@ function PlaybackTab({ meetingId, isLive }: { meetingId: string | null; isLive: 
       setAudioSrc(null);
       setIsPlaying(false);
       setLoading(false);
+      setPlaybackUnavailable(null);
       return;
     }
 
     playbackErrorRetryRef.current = false;
+    setPlaybackUnavailable(null);
     const cached = playbackPathCache.get(meetingId);
     if (cached !== undefined) {
       setAudioSrc(cached);
@@ -739,9 +823,10 @@ function PlaybackTab({ meetingId, isLive }: { meetingId: string | null; isLive: 
 
     setLoading(true);
     setAudioSrc(null);
-    // Returns the path on cache hit (server-side cache) or null while a
-    // background decrypt runs. In the null case the `playback-ready` listener
-    // above takes over once decryption finishes.
+    // Returns the path on cache hit (server-side cache) or null when the
+    // Rust side either started a background decrypt OR determined that
+    // the recording is unavailable. In either null case the Tauri event
+    // listeners above (`playback-ready` / `playback-failed`) take over.
     invoke<string | null>('get_meeting_playback_path', { meeting_id: meetingId, meetingId })
       .then((path) => {
         if (path) {
@@ -751,9 +836,16 @@ function PlaybackTab({ meetingId, isLive }: { meetingId: string | null; isLive: 
           setLoading(false);
         }
       })
-      .catch(() => {
+      .catch((err) => {
         setAudioSrc(null);
         setLoading(false);
+        setPlaybackUnavailable({
+          code: 'invoke_failed',
+          message:
+            typeof err === 'string'
+              ? err
+              : ((err as Error)?.message ?? 'Could not load this recording for playback.'),
+        });
       });
   }, [meetingId, isLive]);
 
@@ -940,7 +1032,7 @@ function PlaybackTab({ meetingId, isLive }: { meetingId: string | null; isLive: 
               <button
                 type="button"
                 onClick={() => setShowTranscript((s) => !s)}
-                className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-white/[0.06]"
+                className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium lumen-interactive-hover"
                 style={{ color: 'var(--lumen-text-secondary)' }}
               >
                 <svg
@@ -955,7 +1047,12 @@ function PlaybackTab({ meetingId, isLive }: { meetingId: string | null; isLive: 
               </button>
             </div>
           </div>
-          {loading ? (
+          {playbackUnavailable ? (
+            <PlaybackUnavailable
+              code={playbackUnavailable.code}
+              message={playbackUnavailable.message}
+            />
+          ) : loading ? (
             <PlaybackLoader progress={decryptProgress} />
           ) : audioSrc ? (
             <div className="space-y-3 lumen-mount-rise">
@@ -992,7 +1089,7 @@ function PlaybackTab({ meetingId, isLive }: { meetingId: string | null; isLive: 
                   <button
                     type="button"
                     onClick={togglePlay}
-                    className="inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-medium hover:bg-white/[0.08]"
+                    className="inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-medium lumen-interactive-hover"
                     style={{ color: 'var(--lumen-text-primary)' }}
                   >
                     {isPlaying ? (
@@ -1019,7 +1116,7 @@ function PlaybackTab({ meetingId, isLive }: { meetingId: string | null; isLive: 
                   <button
                     type="button"
                     onClick={() => seekSentence(-1)}
-                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-white/[0.08]"
+                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium lumen-interactive-hover"
                     style={{ color: 'var(--lumen-text-secondary)' }}
                     title="Previous sentence"
                   >
@@ -1028,7 +1125,7 @@ function PlaybackTab({ meetingId, isLive }: { meetingId: string | null; isLive: 
                   <button
                     type="button"
                     onClick={() => seekBy(-10000)}
-                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-white/[0.08]"
+                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium lumen-interactive-hover"
                     style={{ color: 'var(--lumen-text-secondary)' }}
                   >
                     <svg
@@ -1044,7 +1141,7 @@ function PlaybackTab({ meetingId, isLive }: { meetingId: string | null; isLive: 
                   <button
                     type="button"
                     onClick={() => seekBy(10000)}
-                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-white/[0.08]"
+                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium lumen-interactive-hover"
                     style={{ color: 'var(--lumen-text-secondary)' }}
                   >
                     <svg
@@ -1060,7 +1157,7 @@ function PlaybackTab({ meetingId, isLive }: { meetingId: string | null; isLive: 
                   <button
                     type="button"
                     onClick={() => seekSentence(1)}
-                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-white/[0.08]"
+                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium lumen-interactive-hover"
                     style={{ color: 'var(--lumen-text-secondary)' }}
                     title="Next sentence"
                   >
@@ -1133,14 +1230,83 @@ function PlaybackTab({ meetingId, isLive }: { meetingId: string | null; isLive: 
           <LiveTranscript
             meetingId={meetingId}
             onSeek={(ms) => seek(ms, true)}
-            playbackClock={tapeClock}
+            // Live recording: behave like the Echo tab — follow the bottom
+            // of the transcript as new segments arrive. The playback clock
+            // is meaningless during recording (audio isn't decrypted yet),
+            // so we suppress it to unblock live-tail mode in
+            // `LiveTranscript` (which gates live-tail on
+            // `playbackClock == null && recordingElapsedMs != null`).
+            // Post-recording: revert to file-playback sync so karaoke
+            // highlighting tracks `tapeClock.positionMs`.
+            playbackClock={isLive ? null : tapeClock}
+            recordingElapsedMs={isLive ? elapsedMs : null}
             enableSpeakerActions
             layout="column-fill"
-            isActive={false}
+            isActive={isLive}
           />
         </section>
       )}
     </div>
+  );
+}
+
+/**
+ * Renders the "Audio Playback is unavailable for this recording" panel.
+ *
+ * This is the explicit fallback when the backend reports that the
+ * recording either has no audio file (interrupted recording, missing
+ * encrypted source on disk, zero-byte file) or that decryption itself
+ * errored out. The previous build had no equivalent UI — a failing
+ * `get_meeting_playback_path` simply returned `null`, the frontend
+ * waited for a `playback-ready` event that never arrived, and the
+ * "Preparing audio…" loader stayed on screen forever.
+ *
+ * The body text comes verbatim from the Rust side, which is the only
+ * code path with the context to describe the precise failure (missing
+ * file path, IO error, decrypt error, …). The `code` is reserved for
+ * future per-reason illustrations and is currently used only as data
+ * for QA.
+ */
+function PlaybackUnavailable({ code, message }: { code: string; message: string }) {
+  void code;
+  return (
+    <section
+      className="glass flex flex-col items-center justify-center gap-3 rounded-2xl px-6 py-10 text-center lumen-mount-rise"
+      style={{ borderColor: 'var(--lumen-glass-border)' }}
+      aria-live="polite"
+    >
+      <div
+        className="flex h-12 w-12 items-center justify-center rounded-full"
+        style={{
+          background: 'var(--lumen-glass-fill-strong)',
+          color: 'var(--lumen-text-secondary)',
+        }}
+        aria-hidden="true"
+      >
+        <svg viewBox="0 0 24 24" fill="none" className="h-6 w-6" aria-hidden="true">
+          <path
+            d="M12 8.25v3.75m0 3v.01M4.5 19.25h15a1.5 1.5 0 0 0 1.3-2.247l-7.5-12.998a1.5 1.5 0 0 0-2.6 0L3.2 17.003a1.5 1.5 0 0 0 1.3 2.247Z"
+            stroke="currentColor"
+            strokeWidth="1.5"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      </div>
+      <h3 className="text-sm font-semibold" style={{ color: 'var(--lumen-text-primary)' }}>
+        Audio playback unavailable
+      </h3>
+      <p
+        className="max-w-md text-xs leading-relaxed"
+        style={{ color: 'var(--lumen-text-secondary)' }}
+      >
+        {message}
+      </p>
+      <p className="text-[10px]" style={{ color: 'var(--lumen-text-muted)' }}>
+        The transcript on the Transcript tab is still available if any speech was captured before
+        the recording stopped.
+      </p>
+    </section>
   );
 }
 
@@ -1356,8 +1522,12 @@ function MarginsTab({
             type="button"
             onClick={() => void submit()}
             disabled={!input.trim()}
-            className="rounded-xl px-4 py-1.5 text-sm font-medium transition-all bg-indigo-500/20 hover:bg-indigo-500/30 disabled:opacity-40 disabled:cursor-not-allowed"
-            style={{ color: 'var(--lumen-text-primary)' }}
+            className="rounded-xl px-4 py-1.5 text-sm font-medium transition-all disabled:opacity-40 disabled:cursor-not-allowed"
+            style={{
+              color: 'var(--lumen-status-info-text)',
+              backgroundColor: 'var(--lumen-status-info-bg)',
+              border: '1px solid var(--lumen-status-info-border)',
+            }}
           >
             Save
           </button>
@@ -1425,7 +1595,7 @@ function NoteCard({
               type="button"
               onClick={onStartEdit}
               title="Edit note"
-              className="rounded-lg p-1 hover:bg-white/[0.08]"
+              className="rounded-lg p-1 lumen-interactive-hover"
               style={{ color: 'var(--lumen-text-tertiary)' }}
             >
               <svg viewBox="0 0 16 16" fill="none" className="h-3 w-3" aria-hidden="true">

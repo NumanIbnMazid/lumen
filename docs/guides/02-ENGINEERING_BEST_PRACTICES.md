@@ -185,6 +185,20 @@ Before marking work done:
 - [ ] UI text/labels align with current product terminology.
 - [ ] Error path and recovery path were tested mentally or practically.
 - [ ] Cross-layer contracts still match (Rust IPC <-> TS invoke/listen payloads).
+- [ ] **Theming respected on every theme** (see §6.1). UI was verified on at least one dark theme **and** the `daybreak` (light) theme — including all error/empty/loading states, badges, hover affordances, and any new colours introduced.
+
+### 6.1 Theming (mandatory for every UI change)
+
+Every new or refactored UI surface MUST work on all three themes (`midnight`, `eclipse`, `daybreak`). This is non-negotiable: a feature that ships unreadable on `daybreak` is broken.
+
+Rules:
+1. **Use theme tokens, not raw Tailwind colour utilities.** Read tokens from `apps/desktop/src/themes.css` (`--lumen-text-*`, `--lumen-glass-*`, `--lumen-input-*`, `--lumen-status-*`, `--lumen-hover-surface`, `--lumen-danger-hover-*`, etc.).
+2. **Do not hardcode** `bg-white/<n>`, `bg-black/<n>`, `text-rose-300`, `text-amber-300`, `text-indigo-200`, or any other dark-only Tailwind colour — these are tuned for dark surfaces and turn unreadable on cream/light. Reach for the existing utility class (`lumen-pill-{live|warn|success|info|neutral}`, `lumen-interactive-hover`, `lumen-danger-hover`, `lumen-spinner`, `glass`, `glass-input`, `lumen-modal-panel`, …) or write inline `style={{ … }}` against a `--lumen-*` token.
+3. **If a needed token is missing, add it to all three theme blocks** in `themes.css` simultaneously. Never define a token in `midnight` only.
+4. **Status pills, error states, loaders, and destructive affordances** must use the status / danger / spinner tokens — these are the surfaces most often reported as unreadable on light theme.
+5. **Boot-time correctness.** The persisted user theme (`Settings.theme`) is the authority on subsequent launches — not the OS preference. Code that reads or applies the theme must round-trip through `get_settings` / `settings-changed`, never default silently to OS preference.
+6. **Verification.** Before opening the PR, switch the theme to `daybreak` (Settings → Theme → Daybreak) and exercise every changed surface — including hover, focus, disabled, loading, empty, and error states. Spot-check at least one dark theme too.
+7. **Authoritative reference.** `.cursor/rules/lumen-theming.mdc` and this section are the source of truth. If they conflict, update both in the same PR.
 
 ---
 

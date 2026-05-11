@@ -337,7 +337,7 @@ export function VoicesLibraryPage() {
                 setProfilesPage(1);
               }}
               placeholder="Search speakers..."
-              className="mb-2 w-full rounded-lg border border-white/[0.12] bg-transparent px-3 py-2 text-sm outline-none"
+              className="mb-2 w-full rounded-lg border border-[var(--lumen-glass-border-strong)] bg-transparent px-3 py-2 text-sm outline-none"
               style={{ color: 'var(--lumen-text-primary)' }}
             />
             {loading ? (
@@ -355,7 +355,7 @@ export function VoicesLibraryPage() {
                     key={p.id}
                     type="button"
                     onClick={() => setSelectedId(p.id)}
-                    className="w-full rounded-lg px-3 py-2 text-left hover:bg-white/[0.06]"
+                    className="w-full rounded-lg px-3 py-2 text-left lumen-interactive-hover"
                     style={{
                       background:
                         selectedId === p.id ? 'var(--lumen-glass-fill-strong)' : 'transparent',
@@ -394,7 +394,7 @@ export function VoicesLibraryPage() {
                   <input
                     value={draftName}
                     onChange={(e) => setDraftName(e.target.value)}
-                    className="min-w-[200px] flex-1 rounded-lg border border-white/[0.12] bg-transparent px-3 py-2 text-sm outline-none"
+                    className="min-w-[200px] flex-1 rounded-lg border border-[var(--lumen-glass-border-strong)] bg-transparent px-3 py-2 text-sm outline-none"
                     style={{ color: 'var(--lumen-text-primary)' }}
                   />
                   <button
@@ -403,7 +403,7 @@ export function VoicesLibraryPage() {
                     disabled={
                       renaming || draftName.trim() === '' || draftName.trim() === selected.name
                     }
-                    className="rounded-lg px-3 py-2 text-xs hover:bg-white/[0.08] disabled:opacity-50"
+                    className="rounded-lg px-3 py-2 text-xs lumen-interactive-hover disabled:opacity-50"
                     style={{ color: 'var(--lumen-text-tertiary)' }}
                   >
                     {renaming ? 'Saving…' : 'Rename'}
@@ -428,7 +428,7 @@ export function VoicesLibraryPage() {
                   />
                 </div>
 
-                <div className="rounded-xl border border-white/[0.08] p-3">
+                <div className="rounded-xl border border-[var(--lumen-glass-border)] p-3">
                   <p
                     className="mb-2 text-xs font-medium"
                     style={{ color: 'var(--lumen-text-tertiary)' }}
@@ -440,7 +440,7 @@ export function VoicesLibraryPage() {
                       value={mergeQuery}
                       onChange={(e) => setMergeQuery(e.target.value)}
                       placeholder="Search target speaker..."
-                      className="w-full rounded-md border border-white/[0.12] bg-transparent px-2 py-2 text-xs outline-none"
+                      className="w-full rounded-md border border-[var(--lumen-glass-border-strong)] bg-transparent px-2 py-2 text-xs outline-none"
                       style={{ color: 'var(--lumen-text-primary)' }}
                       disabled={merging || profiles.length < 2}
                     />
@@ -450,7 +450,7 @@ export function VoicesLibraryPage() {
                           key={p.id}
                           type="button"
                           onClick={() => setMergeTargetId(p.id)}
-                          className="flex w-full items-center justify-between rounded px-2 py-1 text-left text-xs hover:bg-white/[0.06]"
+                          className="flex w-full items-center justify-between rounded px-2 py-1 text-left text-xs lumen-interactive-hover"
                           style={{
                             color: 'var(--lumen-text-secondary)',
                             background:
@@ -475,7 +475,7 @@ export function VoicesLibraryPage() {
                       type="button"
                       onClick={() => setShowMergeConfirm(true)}
                       disabled={merging || !mergeTargetId || profiles.length < 2}
-                      className="rounded-md px-3 py-2 text-xs hover:bg-white/[0.08] disabled:opacity-50"
+                      className="rounded-md px-3 py-2 text-xs lumen-interactive-hover disabled:opacity-50"
                       style={{ color: 'var(--lumen-text-tertiary)' }}
                     >
                       {merging ? 'Merging…' : 'Merge'}
@@ -484,7 +484,7 @@ export function VoicesLibraryPage() {
                 </div>
 
                 <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
-                  <div className="rounded-xl border border-white/[0.08] p-3">
+                  <div className="rounded-xl border border-[var(--lumen-glass-border)] p-3">
                     <p
                       className="mb-2 text-xs font-medium"
                       style={{ color: 'var(--lumen-text-tertiary)' }}
@@ -506,7 +506,7 @@ export function VoicesLibraryPage() {
                             key={s.meetingId}
                             type="button"
                             onClick={() => navigate(`/sessions/${s.meetingId}`)}
-                            className="flex w-full items-center justify-between rounded px-2 py-1.5 text-left hover:bg-white/[0.06]"
+                            className="flex w-full items-center justify-between rounded px-2 py-1.5 text-left lumen-interactive-hover"
                           >
                             <span
                               className="truncate text-xs"
@@ -538,7 +538,7 @@ export function VoicesLibraryPage() {
                     )}
                   </div>
 
-                  <div className="rounded-xl border border-white/[0.08] p-3">
+                  <div className="rounded-xl border border-[var(--lumen-glass-border)] p-3">
                     <p
                       className="mb-2 text-xs font-medium"
                       style={{ color: 'var(--lumen-text-tertiary)' }}
@@ -558,7 +558,7 @@ export function VoicesLibraryPage() {
                         {pagedSpeakers.rows.map((sp) => (
                           <div
                             key={sp.speakerId}
-                            className="flex items-center justify-between rounded px-2 py-1.5 hover:bg-white/[0.06]"
+                            className="flex items-center justify-between rounded px-2 py-1.5 lumen-interactive-hover"
                           >
                             <button
                               type="button"
@@ -583,7 +583,7 @@ export function VoicesLibraryPage() {
                               type="button"
                               onClick={() => void unlinkSpeaker(sp)}
                               disabled={unlikingSpeakerId === sp.speakerId}
-                              className="ml-2 rounded px-2 py-1 text-[10px] hover:bg-amber-500/20 disabled:opacity-50"
+                              className="lumen-interactive-hover ml-2 rounded px-2 py-1 text-[10px] disabled:opacity-50"
                               style={{ color: 'var(--lumen-text-tertiary)' }}
                             >
                               {unlikingSpeakerId === sp.speakerId ? 'Removing…' : 'Unlink'}
@@ -735,7 +735,7 @@ function Pager({
       <select
         value={pageSize}
         onChange={(e) => onPageSizeChange(Number(e.target.value))}
-        className="rounded-md border border-white/[0.12] bg-transparent px-1.5 py-1 text-[10px] outline-none"
+        className="rounded-md border border-[var(--lumen-glass-border-strong)] bg-transparent px-1.5 py-1 text-[10px] outline-none"
         style={{ color: 'var(--lumen-text-tertiary)' }}
       >
         <option value={5}>5</option>
@@ -747,7 +747,7 @@ function Pager({
         type="button"
         onClick={onPrev}
         disabled={page <= 1}
-        className="rounded-md px-2 py-1 text-[11px] hover:bg-white/[0.08] disabled:opacity-50"
+        className="rounded-md px-2 py-1 text-[11px] lumen-interactive-hover disabled:opacity-50"
         style={{ color: 'var(--lumen-text-tertiary)' }}
       >
         Prev
@@ -759,7 +759,7 @@ function Pager({
         type="button"
         onClick={onNext}
         disabled={page >= totalPages}
-        className="rounded-md px-2 py-1 text-[11px] hover:bg-white/[0.08] disabled:opacity-50"
+        className="rounded-md px-2 py-1 text-[11px] lumen-interactive-hover disabled:opacity-50"
         style={{ color: 'var(--lumen-text-tertiary)' }}
       >
         Next

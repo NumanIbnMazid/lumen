@@ -62,14 +62,23 @@ export function SparkButton({ collapsed = false }: Props) {
         }
         className={[
           'group flex items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm font-medium transition-all',
-          'bg-rose-500/10 hover:bg-rose-500/20',
           collapsed ? 'justify-center' : 'w-full',
         ].join(' ')}
-        style={{ color: 'var(--lumen-rec)' }}
+        style={{
+          color: 'var(--lumen-status-live-text)',
+          backgroundColor: 'var(--lumen-status-live-bg)',
+          border: '1px solid var(--lumen-status-live-border)',
+        }}
       >
         <span className="relative flex h-2 w-2 shrink-0">
-          <span className="absolute inset-0 animate-ping rounded-full bg-rose-400 opacity-75" />
-          <span className="relative h-2 w-2 rounded-full bg-rose-400" />
+          <span
+            className="absolute inset-0 animate-ping rounded-full opacity-75"
+            style={{ backgroundColor: 'var(--lumen-status-live-text)' }}
+          />
+          <span
+            className="relative h-2 w-2 rounded-full"
+            style={{ backgroundColor: 'var(--lumen-status-live-text)' }}
+          />
         </span>
         {!collapsed && (
           <span className="truncate">
@@ -93,12 +102,18 @@ export function SparkButton({ collapsed = false }: Props) {
         }
         className={[
           'group flex items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm font-medium transition-all',
-          'bg-amber-500/10 hover:bg-amber-500/20',
           collapsed ? 'justify-center' : 'w-full',
         ].join(' ')}
-        style={{ color: 'var(--lumen-warning)' }}
+        style={{
+          color: 'var(--lumen-status-warn-text)',
+          backgroundColor: 'var(--lumen-status-warn-bg)',
+          border: '1px solid var(--lumen-status-warn-border)',
+        }}
       >
-        <span className="h-2 w-2 rounded-full bg-amber-400 shrink-0" />
+        <span
+          className="h-2 w-2 rounded-full shrink-0"
+          style={{ backgroundColor: 'var(--lumen-status-warn-text)' }}
+        />
         {!collapsed && (
           <span className="truncate">
             Paused • {mins}:{secs}

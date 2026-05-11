@@ -73,12 +73,6 @@ export function groupIntoSentences(segments: TranscriptSegment[]): Sentence[] {
 }
 
 /**
- * Playback highlighting should lag the live transcription glow slightly so streaming
- * partials (which often lead wall-clock perception) don't pulse before matching audio.
- */
-export const LIVE_TRANSCRIPT_HIGHLIGHT_LAG_MS = 160;
-
-/**
  * Gives point-like `[t,t]` segments a nonzero span so containment matches real playback ticks.
  */
 const PLAYBACK_UTTERANCE_MIN_SPAN_MS = 50;

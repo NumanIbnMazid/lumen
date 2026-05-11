@@ -303,7 +303,7 @@ export function RecapTemplatePicker({
         <div className="mt-1 border-t pt-1" style={{ borderColor: 'rgba(255,255,255,0.1)' }}>
           <button
             type="button"
-            className="flex w-full items-center justify-between rounded-lg px-2 py-2 text-left text-xs transition-colors hover:bg-white/10"
+            className="flex w-full items-center justify-between rounded-lg px-2 py-2 text-left text-xs transition-colors lumen-interactive-hover"
             style={{ color: 'var(--lumen-text-secondary)' }}
             onClick={() => {
               setTemplatePickerOpen(false);
@@ -317,7 +317,7 @@ export function RecapTemplatePicker({
           </button>
           <button
             type="button"
-            className="flex w-full items-center justify-between rounded-lg px-2 py-2 text-left text-xs transition-colors hover:bg-white/10"
+            className="flex w-full items-center justify-between rounded-lg px-2 py-2 text-left text-xs transition-colors lumen-interactive-hover"
             style={{ color: 'var(--lumen-text-secondary)' }}
             onClick={() => {
               setTemplatePickerOpen(false);

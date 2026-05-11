@@ -123,7 +123,10 @@ function RecentSessions({ onNavigate }: { onNavigate: () => void }) {
 
       {loading ? (
         <div className="glass rounded-2xl px-5 py-8 animate-pulse">
-          <div className="h-4 w-36 rounded-md bg-white/[0.06]" />
+          <div
+            className="h-4 w-36 rounded-md"
+            style={{ backgroundColor: 'var(--lumen-hover-surface)' }}
+          />
         </div>
       ) : recent.length === 0 ? (
         <div className="glass rounded-2xl px-5 py-8 text-center">
@@ -138,7 +141,7 @@ function RecentSessions({ onNavigate }: { onNavigate: () => void }) {
               key={s.id}
               type="button"
               onClick={() => navigate(`/sessions/${s.id}`, { state: { session: s } })}
-              className="flex w-full items-center justify-between px-5 py-3.5 text-left transition-colors hover:bg-white/[0.04] first:rounded-t-2xl last:rounded-b-2xl"
+              className="flex w-full items-center justify-between px-5 py-3.5 text-left transition-colors lumen-interactive-hover first:rounded-t-2xl last:rounded-b-2xl"
             >
               <span
                 className="truncate text-sm font-medium"
@@ -224,7 +227,7 @@ function VoicesLibraryOverviewCard() {
     <button
       type="button"
       onClick={() => navigate('/voices-library')}
-      className="glass w-full rounded-2xl p-5 text-left transition-colors hover:bg-white/[0.04]"
+      className="glass w-full rounded-2xl p-5 text-left transition-colors lumen-interactive-hover"
     >
       <div className="flex items-center justify-between">
         <h3 className="text-sm font-semibold" style={{ color: 'var(--lumen-text-primary)' }}>

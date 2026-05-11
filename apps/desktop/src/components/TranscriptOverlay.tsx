@@ -61,8 +61,14 @@ export function TranscriptOverlay({ meetingId }: Props) {
         <div className="flex items-center gap-2.5">
           {/* Live recording dot */}
           <span className="relative flex h-2 w-2">
-            <span className="absolute inset-0 animate-ping rounded-full bg-rose-500 opacity-60" />
-            <span className="relative h-2 w-2 rounded-full bg-rose-400" />
+            <span
+              className="absolute inset-0 animate-ping rounded-full opacity-60"
+              style={{ backgroundColor: 'var(--lumen-status-live-text)' }}
+            />
+            <span
+              className="relative h-2 w-2 rounded-full"
+              style={{ backgroundColor: 'var(--lumen-status-live-text)' }}
+            />
           </span>
           <span
             className="text-[11px] font-semibold uppercase tracking-[0.18em]"
@@ -94,9 +100,8 @@ export function TranscriptOverlay({ meetingId }: Props) {
             return (
               <div
                 key={s.id}
-                className={`flex items-start gap-3 rounded-xl px-3 py-2 transition-colors ${
-                  isLatest ? 'bg-black/[0.04] dark:bg-white/[0.04]' : ''
-                }`}
+                className="flex items-start gap-3 rounded-xl px-3 py-2 transition-colors"
+                style={isLatest ? { backgroundColor: 'var(--lumen-hover-surface)' } : undefined}
               >
                 {/* Timestamp */}
                 <span

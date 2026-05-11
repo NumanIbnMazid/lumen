@@ -23,12 +23,7 @@ import {
   distanceFromBottom,
   scheduleInstantScrollToBottom,
 } from '../lib/liveTranscriptScroll.js';
-import {
-  LIVE_TRANSCRIPT_HIGHLIGHT_LAG_MS,
-  groupIntoSentences,
-  speakerColor,
-  speakerOrder,
-} from '../lib/transcript.js';
+import { groupIntoSentences, speakerColor, speakerOrder } from '../lib/transcript.js';
 import {
   TRANSCRIPTION_LANGUAGE_AUTO_HINT,
   TRANSCRIPTION_LANGUAGE_OPTIONS,
@@ -770,8 +765,14 @@ export function Pulse() {
             style={{ borderColor: 'var(--lumen-glass-border)' }}
           >
             <span className="relative flex h-1.5 w-1.5 shrink-0">
-              <span className="absolute inset-0 animate-ping rounded-full bg-emerald-400 opacity-75" />
-              <span className="relative h-1.5 w-1.5 rounded-full bg-emerald-400" />
+              <span
+                className="absolute inset-0 animate-ping rounded-full opacity-75"
+                style={{ backgroundColor: 'var(--lumen-status-success-text)' }}
+              />
+              <span
+                className="relative h-1.5 w-1.5 rounded-full"
+                style={{ backgroundColor: 'var(--lumen-status-success-text)' }}
+              />
             </span>
             <span
               className="text-[10px] font-semibold uppercase tracking-[0.2em]"
@@ -827,10 +828,12 @@ export function Pulse() {
                 sentences.map((s, idx) => {
                   const color = speakerColor(s.speakerId, order);
                   const isLatest = idx === sentences.length - 1;
-                  const recordingClockAligned =
-                    Number.isFinite(elapsedMs) &&
-                    s.startMs <= elapsedMs - LIVE_TRANSCRIPT_HIGHLIGHT_LAG_MS;
-                  const isSpeakingNow = !s.isComplete && isLatest && recordingClockAligned;
+                  // No clock-alignment gate — see `LiveTranscript.tsx` for
+                  // the rationale. The latest in-progress sentence is the
+                  // live tail by definition; gating on the heartbeat made
+                  // the highlight strobe at ~10 Hz against Speechmatics's
+                  // forward-looking partial timestamps.
+                  const isSpeakingNow = !s.isComplete && isLatest;
                   const speakerName = displaySpeakerName(s.speakerId, speakerMap, order);
                   const sentenceSpanClass = `${s.isComplete ? '' : 'opacity-90'} ${isSpeakingNow ? 'transcript-active inline' : ''}`;
                   return (
@@ -906,13 +909,24 @@ function StatusDot({ status }: { status: 'recording' | 'paused' | 'stopping' | '
   if (status === 'recording') {
     return (
       <span className="relative flex h-2.5 w-2.5 shrink-0">
-        <span className="absolute inset-0 animate-ping rounded-full bg-rose-400 opacity-75" />
-        <span className="relative h-2.5 w-2.5 rounded-full bg-rose-400" />
+        <span
+          className="absolute inset-0 animate-ping rounded-full opacity-75"
+          style={{ backgroundColor: 'var(--lumen-status-live-text)' }}
+        />
+        <span
+          className="relative h-2.5 w-2.5 rounded-full"
+          style={{ backgroundColor: 'var(--lumen-status-live-text)' }}
+        />
       </span>
     );
   }
   if (status === 'paused')
-    return <span className="h-2.5 w-2.5 rounded-full bg-amber-400 shrink-0" />;
+    return (
+      <span
+        className="h-2.5 w-2.5 rounded-full shrink-0"
+        style={{ backgroundColor: 'var(--lumen-status-warn-text)' }}
+      />
+    );
   return (
     <span
       className="h-2.5 w-2.5 rounded-full shrink-0"
@@ -945,7 +959,7 @@ function CtrlButton({
       className={[
         'flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium transition-all',
         disabled ? 'cursor-not-allowed opacity-35' : 'cursor-pointer active:scale-95',
-        active ? '' : danger ? 'bg-rose-500/10 hover:bg-rose-500/20' : 'lumen-interactive-hover',
+        active ? '' : danger ? 'lumen-danger-hover' : 'lumen-interactive-hover',
       ].join(' ')}
       style={{
         ...(active
@@ -954,12 +968,13 @@ function CtrlButton({
               color: 'var(--lumen-accent-from)',
             }
           : danger
-            ? { color: 'var(--lumen-error)' }
+            ? {
+                color: 'var(--lumen-status-live-text)',
+                backgroundColor: 'var(--lumen-status-live-bg)',
+              }
             : { color: 'var(--lumen-text-secondary)' }),
         border: `1px solid ${
-          danger
-            ? 'color-mix(in srgb, var(--lumen-error) 32%, transparent)'
-            : 'var(--lumen-glass-border)'
+          danger ? 'var(--lumen-status-live-border)' : 'var(--lumen-glass-border)'
         }`,
       }}
     >
