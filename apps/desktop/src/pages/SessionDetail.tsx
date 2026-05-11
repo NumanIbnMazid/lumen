@@ -1,6 +1,6 @@
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { LiveTranscript } from '../components/LiveTranscript.js';
 import { SessionRecapTab } from '../components/SessionRecapTab.js';
@@ -22,6 +22,58 @@ import { groupIntoSentences } from '../lib/transcript.js';
 
 type Tab = 'summary' | 'transcript' | 'notes' | 'audioPlayback' | 'videoPlayback';
 const playbackPathCache = new Map<string, string>();
+
+const TAB_DEFINITIONS: ReadonlyArray<{ id: Tab; label: string }> = [
+  { id: 'summary', label: 'Recap' },
+  { id: 'transcript', label: 'Transcript' },
+  { id: 'notes', label: 'Notes' },
+  { id: 'audioPlayback', label: 'Audio Playback' },
+  { id: 'videoPlayback', label: 'Video Playback' },
+];
+
+/**
+ * Memoised tab strip — re-renders only when `activeTab` or `setTab` changes.
+ *
+ * `SessionDetail` re-renders at ~10 Hz during live recording (the Rust
+ * heartbeat drives `useRecording().elapsedMs` and we read it on the page).
+ * Without this memo, the tab buttons reconcile on every heartbeat, which
+ * on Windows WebView2 produces a subtle gray flicker as the inline color
+ * style + `transition-*` is re-evaluated each frame. Memoisation cuts
+ * that work to "only when the tab actually changes". We also use
+ * `transition-colors` instead of `transition-all` so a paint inside a
+ * button doesn't bleed into a full property transition restart.
+ */
+const SessionDetailTabs = memo(function SessionDetailTabs({
+  activeTab,
+  onSelect,
+}: {
+  activeTab: Tab;
+  onSelect: (tab: Tab) => void;
+}) {
+  return (
+    <div className="flex gap-1 rounded-xl p-1 glass w-fit">
+      {TAB_DEFINITIONS.map((tab) => (
+        <button
+          key={tab.id}
+          type="button"
+          onClick={() => onSelect(tab.id)}
+          className={[
+            'rounded-lg px-4 py-1.5 text-sm font-medium transition-colors',
+            activeTab === tab.id
+              ? 'bg-gradient-to-r from-indigo-500/30 to-fuchsia-500/20'
+              : 'hover:bg-white/[0.05]',
+          ].join(' ')}
+          style={{
+            color:
+              activeTab === tab.id ? 'var(--lumen-text-primary)' : 'var(--lumen-text-secondary)',
+          }}
+        >
+          {tab.label}
+        </button>
+      ))}
+    </div>
+  );
+});
 
 type SessionDetailLocationState = {
   session?: SessionRow;
@@ -53,14 +105,19 @@ export function SessionDetail() {
           ? 'notes'
           : 'summary';
 
-  const setTab = (tab: Tab) => {
-    const base = `/sessions/${id}`;
-    if (tab === 'summary') navigate(base);
-    else if (tab === 'audioPlayback') navigate(`${base}/playback`);
-    else if (tab === 'videoPlayback') navigate(`${base}/video-playback`);
-    else if (tab === 'transcript') navigate(`${base}/echo`);
-    else navigate(`${base}/margins`);
-  };
+  // Stable callback so `SessionDetailTabs` memo holds across the 10 Hz
+  // heartbeat re-renders of the parent.
+  const setTab = useCallback(
+    (tab: Tab) => {
+      const base = `/sessions/${id}`;
+      if (tab === 'summary') navigate(base);
+      else if (tab === 'audioPlayback') navigate(`${base}/playback`);
+      else if (tab === 'videoPlayback') navigate(`${base}/video-playback`);
+      else if (tab === 'transcript') navigate(`${base}/echo`);
+      else navigate(`${base}/margins`);
+    },
+    [id, navigate]
+  );
 
   const isLive = id === activeMeetingId;
 
@@ -366,37 +423,7 @@ export function SessionDetail() {
         </div>
 
         {/* Tabs */}
-        <div className="flex gap-1 rounded-xl p-1 glass w-fit">
-          {(['summary', 'transcript', 'notes', 'audioPlayback', 'videoPlayback'] as const).map(
-            (tab) => (
-              <button
-                key={tab}
-                type="button"
-                onClick={() => setTab(tab)}
-                className={[
-                  'rounded-lg px-4 py-1.5 text-sm font-medium transition-all',
-                  activeTab === tab
-                    ? 'bg-gradient-to-r from-indigo-500/30 to-fuchsia-500/20'
-                    : 'hover:bg-white/[0.05]',
-                ].join(' ')}
-                style={{
-                  color:
-                    activeTab === tab ? 'var(--lumen-text-primary)' : 'var(--lumen-text-secondary)',
-                }}
-              >
-                {tab === 'summary'
-                  ? 'Recap'
-                  : tab === 'transcript'
-                    ? 'Transcript'
-                    : tab === 'notes'
-                      ? 'Notes'
-                      : tab === 'audioPlayback'
-                        ? 'Audio Playback'
-                        : 'Video Playback'}
-              </button>
-            )
-          )}
-        </div>
+        <SessionDetailTabs activeTab={activeTab} onSelect={setTab} />
       </div>
 
       <div className="mt-6 flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -437,7 +464,7 @@ export function SessionDetail() {
         )}
         {activeTab === 'audioPlayback' && (
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-            <PlaybackTab meetingId={id ?? null} isLive={isLive} />
+            <PlaybackTab meetingId={id ?? null} isLive={isLive} elapsedMs={elapsedMs} />
           </div>
         )}
         {activeTab === 'videoPlayback' && (
@@ -633,7 +660,15 @@ const DECRYPT_STAGE_LABEL: Record<DecryptStage, string> = {
   writing: 'Caching audio for playback…',
 };
 
-function PlaybackTab({ meetingId, isLive }: { meetingId: string | null; isLive: boolean }) {
+function PlaybackTab({
+  meetingId,
+  isLive,
+  elapsedMs,
+}: {
+  meetingId: string | null;
+  isLive: boolean;
+  elapsedMs: number;
+}) {
   const { segments } = useTranscript(meetingId, { isActive: isLive });
   const sentences = useMemo(() => groupIntoSentences(segments), [segments]);
   const [audioSrc, setAudioSrc] = useState<string | null>(null);
@@ -1133,10 +1168,19 @@ function PlaybackTab({ meetingId, isLive }: { meetingId: string | null; isLive: 
           <LiveTranscript
             meetingId={meetingId}
             onSeek={(ms) => seek(ms, true)}
-            playbackClock={tapeClock}
+            // Live recording: behave like the Echo tab — follow the bottom
+            // of the transcript as new segments arrive. The playback clock
+            // is meaningless during recording (audio isn't decrypted yet),
+            // so we suppress it to unblock live-tail mode in
+            // `LiveTranscript` (which gates live-tail on
+            // `playbackClock == null && recordingElapsedMs != null`).
+            // Post-recording: revert to file-playback sync so karaoke
+            // highlighting tracks `tapeClock.positionMs`.
+            playbackClock={isLive ? null : tapeClock}
+            recordingElapsedMs={isLive ? elapsedMs : null}
             enableSpeakerActions
             layout="column-fill"
-            isActive={false}
+            isActive={isLive}
           />
         </section>
       )}
