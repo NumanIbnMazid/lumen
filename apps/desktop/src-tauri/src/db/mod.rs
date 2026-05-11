@@ -475,6 +475,7 @@ struct UtcYmdHms {
     day: i64,
     hour: i64,
     minute: i64,
+    #[allow(dead_code)]
     second: i64,
 }
 
@@ -532,19 +533,20 @@ fn random_session_suffix4() -> String {
         .collect()
 }
 
-/// Initial list title: `Session-YYYY-MM-DD-HHmmss+RRRR` (UTC, `RRRR` = 4 alphanumeric).
+/// Initial list title: `Session-YYMMDD-HHmm-RRRR` (UTC, compact date/time, `RRRR` = 4 alphanumeric).
 fn session_placeholder_title(now_ms: i64) -> String {
     let t = unix_ms_to_utc_ymdhms(now_ms);
-    let month = t.month0 + 1;
+    let yy = (t.year.rem_euclid(100)) as u32;
+    let month = (t.month0 + 1) as u32;
+    let day = t.day as u32;
     let rand4 = random_session_suffix4();
     format!(
-        "Session-{y:04}-{mo:02}-{d:02}-{hh:02}{mm:02}{ss:02}+{rand4}",
-        y = t.year,
+        "Session-{yy:02}{mo:02}{day:02}-{hh:02}{mm:02}-{rand4}",
+        yy = yy,
         mo = month,
-        d = t.day,
+        day = day,
         hh = t.hour,
         mm = t.minute,
-        ss = t.second,
         rand4 = rand4,
     )
 }
@@ -564,8 +566,30 @@ fn is_session_generated_placeholder_title(title: &str, meeting_id: &str) -> bool
     is_session_datetime_placeholder_title(title)
 }
 
-/// `Session-YYYY-MM-DD-HHmmss+RRRR` (UTC), `RRRR` = 4 alphanumeric.
-fn is_session_datetime_placeholder_title(title: &str) -> bool {
+/// `Session-YYMMDD-HHmm-RRRR` (UTC), `RRRR` = 4 alphanumeric (no `+`).
+fn is_session_datetime_placeholder_title_short(title: &str) -> bool {
+    let Some(inner) = title.strip_prefix("Session-") else {
+        return false;
+    };
+    let parts: Vec<&str> = inner.split('-').collect();
+    if parts.len() != 3 {
+        return false;
+    }
+    let (d6, t4, suf) = (parts[0], parts[1], parts[2]);
+    if d6.len() != 6 || !d6.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    if t4.len() != 4 || !t4.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    if suf.len() != 4 || !suf.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return false;
+    }
+    true
+}
+
+/// Legacy `Session-YYYY-MM-DD-HHmmss+RRRR` (UTC) from older builds — still treated as auto-replaceable.
+fn is_session_datetime_placeholder_title_legacy_plus(title: &str) -> bool {
     let Some(inner) = title.strip_prefix("Session-") else {
         return false;
     };
@@ -593,6 +617,11 @@ fn is_session_datetime_placeholder_title(title: &str) -> bool {
         return false;
     }
     true
+}
+
+fn is_session_datetime_placeholder_title(title: &str) -> bool {
+    is_session_datetime_placeholder_title_short(title)
+        || is_session_datetime_placeholder_title_legacy_plus(title)
 }
 
 pub struct DbHandle {
@@ -2488,20 +2517,27 @@ mod session_placeholder_title_tests {
     };
 
     #[test]
-    fn placeholder_has_session_date_time_plus_suffix() {
+    fn placeholder_is_short_session_yymmdd_hhmm_suffix() {
         let t = session_placeholder_title(1_704_067_200_000);
+        assert!(!t.contains('+'), "{t}");
         assert!(t.starts_with("Session-"));
-        assert!(t.contains('+'), "{t}");
-        let (left, suf) = t.rsplit_once('+').unwrap();
-        assert_eq!(suf.len(), 4);
-        assert!(suf.chars().all(|c| c.is_ascii_alphanumeric()));
-        assert!(left.starts_with("Session-20"));
-        // `Session-YYYY-MM-DD-HHmmss` → four `-` before `+`.
-        assert_eq!(left.matches('-').count(), 4);
+        let inner = t.strip_prefix("Session-").unwrap();
+        let parts: Vec<&str> = inner.split('-').collect();
+        assert_eq!(parts.len(), 3, "{t}");
+        assert_eq!(parts[0].len(), 6);
+        assert!(parts[0].chars().all(|c| c.is_ascii_digit()));
+        assert_eq!(parts[1].len(), 4);
+        assert!(parts[1].chars().all(|c| c.is_ascii_digit()));
+        assert_eq!(parts[2].len(), 4);
+        assert!(parts[2].chars().all(|c| c.is_ascii_alphanumeric()));
     }
 
     #[test]
     fn datetime_placeholder_detection() {
+        assert!(is_session_datetime_placeholder_title("Session-260115-1430-a3Z9"));
+        assert!(!is_session_datetime_placeholder_title("Session-260115-143-a3Z9"));
+        assert!(!is_session_datetime_placeholder_title("Session-260115-1430-a3Z"));
+        assert!(!is_session_datetime_placeholder_title("Custom title+a3Z9"));
         assert!(is_session_datetime_placeholder_title(
             "Session-2026-01-15-143052+a3Z9"
         ));
@@ -2511,7 +2547,6 @@ mod session_placeholder_title_tests {
         assert!(!is_session_datetime_placeholder_title(
             "Session-2026-01-15-14+a3Z9"
         ));
-        assert!(!is_session_datetime_placeholder_title("Custom title+a3Z9"));
     }
 
     #[test]
