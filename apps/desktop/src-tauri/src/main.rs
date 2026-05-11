@@ -38,12 +38,12 @@ use ipc::{
         sync_summary_document, unlink_speaker_from_voice_profile, update_summary_section,
     },
     recording::{
-        check_screen_recording_permission, close_pulse_window, focus_main_window,
-        get_active_meeting_id, get_audio_level, get_recording_duration_ms, hide_pulse_window,
-        is_pulse_window_hidden, is_recording_muted, list_audio_input_devices,
-        minimize_pulse_window, mute_audio, open_pulse_window, pause_recording,
-        request_screen_recording_permission, resize_pulse_window, resume_recording,
-        set_capture_system_audio_live, start_recording, stop_recording,
+        check_screen_recording_permission, focus_main_window, get_active_meeting_id,
+        get_audio_level, get_recording_duration_ms, hide_pulse_window, is_pulse_window_hidden,
+        is_recording_muted, list_audio_input_devices, minimize_pulse_window, mute_audio,
+        open_pulse_window, pause_recording, request_screen_recording_permission,
+        resize_pulse_window, resume_recording, set_capture_system_audio_live, start_recording,
+        stop_recording,
     },
     settings::{get_settings, save_settings},
     transcription::{
@@ -471,7 +471,6 @@ fn main() {
             // pulse window
             open_pulse_window,
             resize_pulse_window,
-            close_pulse_window,
             hide_pulse_window,
             minimize_pulse_window,
             is_pulse_window_hidden,

@@ -319,7 +319,7 @@ export function useRecording(): UseRecordingReturn {
         encryptedPath: encPath,
       });
       await invokeWithFeedback<void>('close_overlay_window');
-      await invokeWithFeedback<void>('close_pulse_window');
+      await invokeWithFeedback<void>('hide_pulse_window');
       setState((s) => ({
         ...s,
         status: 'stopped',

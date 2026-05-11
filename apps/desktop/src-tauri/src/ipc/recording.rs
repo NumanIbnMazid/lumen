@@ -9,28 +9,10 @@ use crate::{
     db::DbHandle,
 };
 
-/// Delay before the heartbeat starts hammering `recording-state` events.
-///
-/// **Windows root-cause for the blank Pulse window**: `WebviewWindowBuilder::build`
-/// creates a fresh WebView2 instance whose initialization (loading `index.html`,
-/// the Vite/Tauri-asset bundle, paint, and processing window messages) all has
-/// to run on the Tauri main UI thread. If we start emitting events at 10 Hz to
-/// *all* windows the moment `start_recording` returns, the new Pulse webview is
-/// starved for main-thread time and the user sees a white, unresponsive shell
-/// whose own OS title-bar buttons stop responding. Waiting ~1.5 s gives Pulse
-/// time to mount + paint before any storm of cross-window emits kicks in.
-const HEARTBEAT_WARMUP_MS: u64 = 1500;
-
-/// Heartbeat tick interval while recording. 4 Hz is plenty for the elapsed-time
-/// readout and waveform animation; the React polling fallback at 300 ms fills
-/// any gap. The old 10 Hz value was the chief contributor to main-thread
-/// saturation on Windows when Pulse was opening.
-const HEARTBEAT_INTERVAL_MS: u64 = 250;
-
 /// Matches `--lumen-bg-deep` for each theme so the OS-level HWND background
 /// behind the still-loading WebView2 paints the same color the body will use
-/// once tokens apply. Without this, every new webview flashes white on Windows
-/// while WebView2 navigates and parses CSS.
+/// once tokens apply. Used by the on-demand fallback build path so a fresh
+/// webview does not flash white on Windows while CSS arrives.
 fn pulse_hwnd_background(theme: &str) -> Color {
     match theme {
         "daybreak" => Color(247, 245, 240, 255), // #f7f5f0
@@ -96,16 +78,13 @@ pub fn start_recording(
         )
         .map_err(|e| e.to_string())?;
 
-    // Heartbeat thread — emits recording-state to every window while recording.
-    // We delay the first emit so the Pulse WebView2 (which the frontend opens
-    // immediately after `start_recording` returns) can finish initializing
-    // before the main UI thread is asked to marshal events at every tick.
+    // Heartbeat thread — emits recording-state every 100ms while recording.
+    // Stops automatically when the recording ends (is_active() returns false).
     let rh = Arc::clone(&handle);
     let app_clone = app.clone();
     std::thread::Builder::new()
         .name("lumen-heartbeat".into())
         .spawn(move || {
-            std::thread::sleep(Duration::from_millis(HEARTBEAT_WARMUP_MS));
             while rh.is_active() {
                 let _ = app_clone.emit(
                     "recording-state",
@@ -116,7 +95,7 @@ pub fn start_recording(
                         is_paused: rh.is_paused(),
                     },
                 );
-                std::thread::sleep(Duration::from_millis(HEARTBEAT_INTERVAL_MS));
+                std::thread::sleep(Duration::from_millis(100));
             }
         })
         .ok();
@@ -225,16 +204,10 @@ pub fn resize_pulse_window(app: tauri::AppHandle, width: f64, height: f64) -> Re
 }
 
 /// Build the Pulse window. When `visible` is false the webview is created
-/// hidden so we can preload it at app startup; on first record click we just
-/// `show()` instead of building a fresh WebView2 in the middle of `start_recording`.
-///
-/// On Windows the cost of cold-starting WebView2 (CoreWebView2 init, HTML/CSS
-/// parse, ES module load + execute, React mount) all has to share the Tauri
-/// main UI thread with whatever else the app is doing. When this used to run
-/// during recording start the new webview was starved of main-thread time and
-/// the user saw a black, unresponsive Pulse shell whose own OS title-bar
-/// buttons stopped working - the only way out was force-killing the app.
-/// Preloading sidesteps the race entirely.
+/// hidden so the app can preload it at startup; on first record click we just
+/// `show()` instead of cold-starting a fresh WebView2 in the middle of
+/// `start_recording`, which previously left users staring at a black,
+/// unresponsive Pulse shell on Windows.
 pub(crate) fn build_pulse_window(
     app: &tauri::AppHandle,
     meeting_id: Option<&str>,
@@ -253,14 +226,8 @@ pub(crate) fn build_pulse_window(
         // TS resizes after measure.
         .inner_size(440.0, 350.0)
         .min_inner_size(400.0, 180.0)
-        // Paint the HWND with the same color the body will use once tokens
-        // apply, so the user does not see WebView2's default white while the
-        // new webview navigates and the CSS arrives.
         .background_color(pulse_hwnd_background(&settings.theme))
-        // Enable devtools in debug builds so a regression like the previous
-        // black-shell hang can be inspected via right-click. Release builds
-        // stay locked down.
-        .devtools(cfg!(debug_assertions))
+        .devtools(false)
         .resizable(true)
         .skip_taskbar(false)
         .visible(visible)
@@ -288,19 +255,10 @@ pub fn open_pulse_window(app: tauri::AppHandle, meeting_id: String) -> Result<()
     build_pulse_window(&app, Some(&meeting_id), true)
 }
 
-/// "Close" Pulse from the perspective of the user / recording lifecycle. We
-/// only **hide** the webview here so the preloaded instance survives for the
-/// next recording session - rebuilding WebView2 on demand was the original
-/// source of the Windows black-shell hang.
-#[tauri::command]
-pub fn close_pulse_window(app: tauri::AppHandle) -> Result<(), String> {
-    if let Some(w) = app.get_webview_window("pulse") {
-        w.hide().map_err(|e| e.to_string())
-    } else {
-        Ok(())
-    }
-}
-
+/// Hide Pulse without destroying it. Used by the in-app Close button, the
+/// stop-recording flow, and the OS title-bar `CloseRequested` interceptor in
+/// `main.rs`. Keeping the preloaded WebView2 alive across sessions avoids the
+/// Windows black-shell cold-start hang.
 #[tauri::command]
 pub fn hide_pulse_window(app: tauri::AppHandle) -> Result<(), String> {
     if let Some(w) = app.get_webview_window("pulse") {
