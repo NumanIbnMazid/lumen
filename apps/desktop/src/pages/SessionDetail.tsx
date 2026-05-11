@@ -678,6 +678,18 @@ function PlaybackTab({
     percent: number;
     stage: DecryptStage;
   } | null>(null);
+  /**
+   * Definitive playback-unavailable state — populated when the backend
+   * tells us decryption can't be attempted (no recording file, missing
+   * on disk, zero-byte, etc.) or decryption itself errored. Rendering
+   * this instead of the loader is what stops the Audio Playback tab
+   * from getting stuck on "Preparing audio…" after an interrupted
+   * recording.
+   */
+  const [playbackUnavailable, setPlaybackUnavailable] = useState<{
+    code: string;
+    message: string;
+  } | null>(null);
   const [showTranscript, setShowTranscript] = useState(true);
   const [isPlaying, setIsPlaying] = useState(false);
   const [playbackRate, setPlaybackRate] = useState(1);
@@ -699,12 +711,17 @@ function PlaybackTab({
   // performs the AES decrypt on a worker thread and emits `playback-ready`
   // when it completes. Subscribe once per `meetingId` so the audio appears as
   // soon as decryption finishes without blocking this effect. We also listen
-  // for `playback-progress` to drive the loader's percentage ring.
+  // for `playback-progress` to drive the loader's percentage ring, and for
+  // `playback-failed` to render the "recording unavailable" state when
+  // there is nothing to decrypt (interrupted recording, missing file,
+  // zero-byte file, or decrypt error). Without the failure listener the
+  // tab would sit on "Preparing audio…" forever.
   useEffect(() => {
     if (!meetingId) return;
     let cancelled = false;
     let unlistenReady: (() => void) | null = null;
     let unlistenProgress: (() => void) | null = null;
+    let unlistenFailed: (() => void) | null = null;
     listen<{ meetingId: string; path: string }>('playback-ready', ({ payload }) => {
       if (cancelled || payload.meetingId !== meetingId) return;
       const src = payload.path ? convertFileSrc(payload.path) : null;
@@ -712,6 +729,7 @@ function PlaybackTab({
       setAudioSrc(src);
       setLoading(false);
       setDecryptProgress(null);
+      setPlaybackUnavailable(null);
     }).then((fn) => {
       if (cancelled) fn();
       else unlistenReady = fn;
@@ -732,10 +750,28 @@ function PlaybackTab({
       if (cancelled) fn();
       else unlistenProgress = fn;
     });
+    listen<{ meetingId: string; code: string; message: string }>(
+      'playback-failed',
+      ({ payload }) => {
+        if (cancelled || payload.meetingId !== meetingId) return;
+        playbackPathCache.delete(meetingId);
+        setAudioSrc(null);
+        setLoading(false);
+        setDecryptProgress(null);
+        setPlaybackUnavailable({
+          code: payload.code ?? 'unknown',
+          message: payload.message ?? 'Audio playback is not available for this recording.',
+        });
+      }
+    ).then((fn) => {
+      if (cancelled) fn();
+      else unlistenFailed = fn;
+    });
     return () => {
       cancelled = true;
       unlistenReady?.();
       unlistenProgress?.();
+      unlistenFailed?.();
     };
   }, [meetingId]);
 
@@ -751,6 +787,7 @@ function PlaybackTab({
       setAudioSrc(null);
       setIsPlaying(false);
       setLoading(false);
+      setPlaybackUnavailable(null);
       return;
     }
 
@@ -761,10 +798,12 @@ function PlaybackTab({
       setAudioSrc(null);
       setIsPlaying(false);
       setLoading(false);
+      setPlaybackUnavailable(null);
       return;
     }
 
     playbackErrorRetryRef.current = false;
+    setPlaybackUnavailable(null);
     const cached = playbackPathCache.get(meetingId);
     if (cached !== undefined) {
       setAudioSrc(cached);
@@ -774,9 +813,10 @@ function PlaybackTab({
 
     setLoading(true);
     setAudioSrc(null);
-    // Returns the path on cache hit (server-side cache) or null while a
-    // background decrypt runs. In the null case the `playback-ready` listener
-    // above takes over once decryption finishes.
+    // Returns the path on cache hit (server-side cache) or null when the
+    // Rust side either started a background decrypt OR determined that
+    // the recording is unavailable. In either null case the Tauri event
+    // listeners above (`playback-ready` / `playback-failed`) take over.
     invoke<string | null>('get_meeting_playback_path', { meeting_id: meetingId, meetingId })
       .then((path) => {
         if (path) {
@@ -786,9 +826,16 @@ function PlaybackTab({
           setLoading(false);
         }
       })
-      .catch(() => {
+      .catch((err) => {
         setAudioSrc(null);
         setLoading(false);
+        setPlaybackUnavailable({
+          code: 'invoke_failed',
+          message:
+            typeof err === 'string'
+              ? err
+              : ((err as Error)?.message ?? 'Could not load this recording for playback.'),
+        });
       });
   }, [meetingId, isLive]);
 
@@ -990,7 +1037,12 @@ function PlaybackTab({
               </button>
             </div>
           </div>
-          {loading ? (
+          {playbackUnavailable ? (
+            <PlaybackUnavailable
+              code={playbackUnavailable.code}
+              message={playbackUnavailable.message}
+            />
+          ) : loading ? (
             <PlaybackLoader progress={decryptProgress} />
           ) : audioSrc ? (
             <div className="space-y-3 lumen-mount-rise">
@@ -1185,6 +1237,66 @@ function PlaybackTab({
         </section>
       )}
     </div>
+  );
+}
+
+/**
+ * Renders the "Audio Playback is unavailable for this recording" panel.
+ *
+ * This is the explicit fallback when the backend reports that the
+ * recording either has no audio file (interrupted recording, missing
+ * encrypted source on disk, zero-byte file) or that decryption itself
+ * errored out. The previous build had no equivalent UI — a failing
+ * `get_meeting_playback_path` simply returned `null`, the frontend
+ * waited for a `playback-ready` event that never arrived, and the
+ * "Preparing audio…" loader stayed on screen forever.
+ *
+ * The body text comes verbatim from the Rust side, which is the only
+ * code path with the context to describe the precise failure (missing
+ * file path, IO error, decrypt error, …). The `code` is reserved for
+ * future per-reason illustrations and is currently used only as data
+ * for QA.
+ */
+function PlaybackUnavailable({ code, message }: { code: string; message: string }) {
+  void code;
+  return (
+    <section
+      className="glass flex flex-col items-center justify-center gap-3 rounded-2xl px-6 py-10 text-center lumen-mount-rise"
+      style={{ borderColor: 'var(--lumen-glass-border)' }}
+      aria-live="polite"
+    >
+      <div
+        className="flex h-12 w-12 items-center justify-center rounded-full"
+        style={{
+          background: 'var(--lumen-glass-fill-strong)',
+          color: 'var(--lumen-text-secondary)',
+        }}
+        aria-hidden="true"
+      >
+        <svg viewBox="0 0 24 24" fill="none" className="h-6 w-6" aria-hidden="true">
+          <path
+            d="M12 8.25v3.75m0 3v.01M4.5 19.25h15a1.5 1.5 0 0 0 1.3-2.247l-7.5-12.998a1.5 1.5 0 0 0-2.6 0L3.2 17.003a1.5 1.5 0 0 0 1.3 2.247Z"
+            stroke="currentColor"
+            strokeWidth="1.5"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      </div>
+      <h3 className="text-sm font-semibold" style={{ color: 'var(--lumen-text-primary)' }}>
+        Audio playback unavailable
+      </h3>
+      <p
+        className="max-w-md text-xs leading-relaxed"
+        style={{ color: 'var(--lumen-text-secondary)' }}
+      >
+        {message}
+      </p>
+      <p className="text-[10px]" style={{ color: 'var(--lumen-text-muted)' }}>
+        The transcript on the Transcript tab is still available if any speech was captured before
+        the recording stopped.
+      </p>
+    </section>
   );
 }
 
