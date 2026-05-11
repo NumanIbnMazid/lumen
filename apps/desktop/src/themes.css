@@ -59,6 +59,43 @@
   --lumen-warning: #fbbf24;
   --lumen-error: #fb7185;
 
+  /*
+   * Status pills (Live / Interrupted / Done / Info).
+   *
+   * Token triples (`-bg`, `-text`, `-border`) drive the `.lumen-pill-*`
+   * utility classes in `index.css`. They MUST exist in every theme block
+   * so a session badge reads cleanly on midnight glass (white-alpha
+   * canvas), eclipse pure-black, and daybreak cream. The previous
+   * implementation hardcoded `bg-rose-500/15 text-rose-300` etc. via
+   * Tailwind utilities — those values are tuned for dark backgrounds
+   * only and turned the "Interrupted" badge nearly invisible on light.
+   */
+  --lumen-status-live-bg: rgb(251 113 133 / 0.18);
+  --lumen-status-live-text: rgb(252 165 165);
+  --lumen-status-live-border: rgb(251 113 133 / 0.4);
+
+  --lumen-status-warn-bg: rgb(251 191 36 / 0.18);
+  --lumen-status-warn-text: rgb(253 224 71);
+  --lumen-status-warn-border: rgb(251 191 36 / 0.4);
+
+  --lumen-status-success-bg: rgb(52 211 153 / 0.16);
+  --lumen-status-success-text: rgb(110 231 183);
+  --lumen-status-success-border: rgb(52 211 153 / 0.32);
+
+  --lumen-status-info-bg: rgb(99 102 241 / 0.18);
+  --lumen-status-info-text: rgb(165 180 252);
+  --lumen-status-info-border: rgb(129 140 248 / 0.4);
+
+  /*
+   * Danger affordances (destructive hover wash, "Move to Trash", "Delete forever").
+   * Mirrors the live pill family but lives separately because the hover
+   * surface is sometimes paired with the body text colour rather than the
+   * pill text colour, and the alpha is intentionally a touch higher to
+   * make the destructive action obvious.
+   */
+  --lumen-danger-hover-bg: rgb(251 113 133 / 0.2);
+  --lumen-danger-hover-text: rgb(254 205 211);
+
   --lumen-modal-scrim: rgb(0 0 0 / 0.55);
 
   /* Diarized transcript lines (LiveTranscript, Pulse, overlay) — tuned for dark surfaces */
@@ -74,11 +111,16 @@
   --lumen-speaker-label-4: rgb(125 211 252);
   --lumen-speaker-line-5: rgb(254 205 211);
   --lumen-speaker-label-5: rgb(253 164 175);
-  --lumen-transcript-active-bg: rgb(129 140 248 / 0.18);
-  --lumen-transcript-active-bg-mid: rgb(129 140 248 / 0.32);
-  --lumen-transcript-active-border: rgb(129 140 248 / 0.4);
-  --lumen-transcript-active-border-strong: rgb(165 180 252 / 0.6);
-  --lumen-transcript-active-glow: rgb(165 180 252 / 0.5);
+  /*
+   * Live-tail highlight on dark surfaces (`glass` is rgba white at low alpha).
+   * Indigo brand colour at a medium opacity reads clearly without dominating
+   * the line; the slightly lighter inset stroke defines the bounds. The
+   * `bg-mid` value is the peak of the slow pulse — narrow range on purpose so
+   * the breathing motion stays calm.
+   */
+  --lumen-transcript-active-bg: rgb(99 102 241 / 0.22);
+  --lumen-transcript-active-bg-mid: rgb(99 102 241 / 0.32);
+  --lumen-transcript-active-border: rgb(129 140 248 / 0.45);
 
   /* Icon buttons, strips — replaces fixed white-alpha hovers (invisible on daybreak) */
   --lumen-hover-surface: rgb(255 255 255 / 0.08);
@@ -134,6 +176,22 @@
   --lumen-warning: #fbbf24;
   --lumen-error: #fb7185;
 
+  /* See midnight block above for the status-pill / danger contract. */
+  --lumen-status-live-bg: rgb(251 113 133 / 0.18);
+  --lumen-status-live-text: rgb(252 165 165);
+  --lumen-status-live-border: rgb(251 113 133 / 0.4);
+  --lumen-status-warn-bg: rgb(251 191 36 / 0.18);
+  --lumen-status-warn-text: rgb(253 224 71);
+  --lumen-status-warn-border: rgb(251 191 36 / 0.4);
+  --lumen-status-success-bg: rgb(52 211 153 / 0.16);
+  --lumen-status-success-text: rgb(110 231 183);
+  --lumen-status-success-border: rgb(52 211 153 / 0.32);
+  --lumen-status-info-bg: rgb(99 102 241 / 0.18);
+  --lumen-status-info-text: rgb(165 180 252);
+  --lumen-status-info-border: rgb(129 140 248 / 0.4);
+  --lumen-danger-hover-bg: rgb(251 113 133 / 0.22);
+  --lumen-danger-hover-text: rgb(254 205 211);
+
   --lumen-modal-scrim: rgb(0 0 0 / 0.55);
 
   --lumen-speaker-line-0: rgb(199 210 254);
@@ -148,11 +206,10 @@
   --lumen-speaker-label-4: rgb(125 211 252);
   --lumen-speaker-line-5: rgb(254 205 211);
   --lumen-speaker-label-5: rgb(253 164 175);
-  --lumen-transcript-active-bg: rgb(129 140 248 / 0.18);
-  --lumen-transcript-active-bg-mid: rgb(129 140 248 / 0.32);
-  --lumen-transcript-active-border: rgb(129 140 248 / 0.4);
-  --lumen-transcript-active-border-strong: rgb(165 180 252 / 0.6);
-  --lumen-transcript-active-glow: rgb(165 180 252 / 0.5);
+  /* See midnight block above for rationale. Eclipse keeps the same values. */
+  --lumen-transcript-active-bg: rgb(99 102 241 / 0.22);
+  --lumen-transcript-active-bg-mid: rgb(99 102 241 / 0.32);
+  --lumen-transcript-active-border: rgb(129 140 248 / 0.45);
 
   --lumen-hover-surface: rgb(255 255 255 / 0.08);
   --lumen-active-surface: rgb(255 255 255 / 0.04);
@@ -207,6 +264,29 @@
   --lumen-warning: #d97706;
   --lumen-error: #e11d48;
 
+  /*
+   * Light-surface status pills. Cream-on-white backgrounds need
+   * stronger text and slightly more saturated fills so the badge
+   * reads at a glance. Text colours are intentionally deep (700/800
+   * range) — pairing a light rose-300 on rose-500/15 like the dark
+   * themes do produced yellow-on-cream invisibility for the
+   * "Interrupted" pill.
+   */
+  --lumen-status-live-bg: rgb(225 29 72 / 0.12);
+  --lumen-status-live-text: rgb(159 18 57);
+  --lumen-status-live-border: rgb(225 29 72 / 0.32);
+  --lumen-status-warn-bg: rgb(217 119 6 / 0.14);
+  --lumen-status-warn-text: rgb(146 64 14);
+  --lumen-status-warn-border: rgb(217 119 6 / 0.4);
+  --lumen-status-success-bg: rgb(5 150 105 / 0.12);
+  --lumen-status-success-text: rgb(6 95 70);
+  --lumen-status-success-border: rgb(5 150 105 / 0.32);
+  --lumen-status-info-bg: rgb(99 102 241 / 0.14);
+  --lumen-status-info-text: rgb(55 48 163);
+  --lumen-status-info-border: rgb(67 56 202 / 0.4);
+  --lumen-danger-hover-bg: rgb(225 29 72 / 0.14);
+  --lumen-danger-hover-text: rgb(159 18 57);
+
   --lumen-modal-scrim: rgb(15 23 42 / 0.28);
 
   /* Saturated diarization colors for light backgrounds (WCAG-friendly on cream/off-white) */
@@ -222,11 +302,17 @@
   --lumen-speaker-label-4: rgb(3 105 161);
   --lumen-speaker-line-5: rgb(159 18 57);
   --lumen-speaker-label-5: rgb(190 24 93);
+  /*
+   * Live-tail highlight on the cream daybreak canvas. Light surfaces need
+   * a slightly deeper / more saturated indigo for the fill to register
+   * the same way the brand colour does on dark — but the alpha stays
+   * conservative so the underlying text and speaker label remain the
+   * focal point. Border uses a darker indigo for crisp contrast at the
+   * 1 px stroke width.
+   */
   --lumen-transcript-active-bg: rgb(79 70 229 / 0.16);
-  --lumen-transcript-active-bg-mid: rgb(79 70 229 / 0.28);
-  --lumen-transcript-active-border: rgb(79 70 229 / 0.48);
-  --lumen-transcript-active-border-strong: rgb(79 70 229 / 0.7);
-  --lumen-transcript-active-glow: rgb(99 102 241 / 0.35);
+  --lumen-transcript-active-bg-mid: rgb(79 70 229 / 0.24);
+  --lumen-transcript-active-border: rgb(67 56 202 / 0.55);
 
   --lumen-hover-surface: rgb(0 0 0 / 0.06);
   --lumen-active-surface: rgb(0 0 0 / 0.03);

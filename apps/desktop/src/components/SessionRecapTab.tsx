@@ -575,7 +575,7 @@ function SessionRecapTabInner({
   if (loading && !summary && !showProgress) {
     return (
       <div className="glass rounded-2xl p-10 text-center">
-        <span className="mx-auto inline-block h-8 w-8 animate-spin rounded-full border-2 border-white/10 border-t-indigo-400" />
+        <span className="lumen-spinner mx-auto h-8 w-8 border-2" />
         <p className="mt-4 text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
           Loading recap…
         </p>
@@ -663,7 +663,7 @@ function SessionRecapTabInner({
           onClick={() => void copyAll()}
           disabled={summaryPipelineBusy || !summary}
           aria-label={copyAllConfirmed ? 'Copied to clipboard' : 'Copy full recap as Markdown'}
-          className="ml-auto inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors hover:bg-white/[0.08] disabled:opacity-40"
+          className="lumen-interactive-hover ml-auto inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-40"
           style={{
             color: copyAllConfirmed ? 'rgb(167 243 208)' : 'var(--lumen-text-secondary)',
           }}
@@ -747,32 +747,35 @@ function SessionRecapTabInner({
                 </p>
               </div>
               <ul
-                className="list-none space-y-1.5 border-t border-white/[0.06] pt-2 text-[11px] leading-snug"
-                style={{ color: 'var(--lumen-text-tertiary)' }}
+                className="list-none space-y-1.5 border-t pt-2 text-[11px] leading-snug"
+                style={{
+                  color: 'var(--lumen-text-tertiary)',
+                  borderColor: 'var(--lumen-glass-border)',
+                }}
               >
                 {phase === 'diarizing' ? (
                   <>
                     <li className="flex gap-2">
-                      <span className="font-mono text-indigo-300/90 tabular-nums">1</span>
+                      <span className="font-mono tabular-nums">1</span>
                       <span>Secure upload and batch audio processing</span>
                     </li>
                     <li className="flex gap-2">
-                      <span className="font-mono text-indigo-300/90 tabular-nums">2</span>
+                      <span className="font-mono tabular-nums">2</span>
                       <span>Transcription and speaker separation</span>
                     </li>
                   </>
                 ) : (
                   <>
                     <li className="flex gap-2">
-                      <span className="font-mono text-indigo-300/90 tabular-nums">1</span>
+                      <span className="font-mono tabular-nums">1</span>
                       <span>Applying your recap template and length settings</span>
                     </li>
                     <li className="flex gap-2">
-                      <span className="font-mono text-indigo-300/90 tabular-nums">2</span>
+                      <span className="font-mono tabular-nums">2</span>
                       <span>Summarizing the transcript into structured sections</span>
                     </li>
                     <li className="flex gap-2">
-                      <span className="font-mono text-indigo-300/90 tabular-nums">3</span>
+                      <span className="font-mono tabular-nums">3</span>
                       <span>This panel updates automatically when the recap is ready</span>
                     </li>
                   </>
@@ -815,7 +818,7 @@ function SessionRecapTabInner({
                 aria-label="Recap text — rich editor loading"
               >
                 <div className="flex shrink-0 items-start gap-2">
-                  <span className="mt-0.5 inline-block h-3.5 w-3.5 animate-spin rounded-full border-2 border-white/10 border-t-indigo-400" />
+                  <span className="lumen-spinner mt-0.5 h-3.5 w-3.5 border-2" />
                   <p
                     className="text-xs leading-relaxed"
                     style={{ color: 'var(--lumen-text-muted)' }}

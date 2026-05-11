@@ -228,7 +228,7 @@ export function SessionsList() {
                 <button
                   type="button"
                   onClick={() => applyDatePreset(0)}
-                  className="rounded-lg px-2 py-1 text-[11px] hover:bg-white/[0.06]"
+                  className="rounded-lg px-2 py-1 text-[11px] lumen-interactive-hover"
                   style={{ color: 'var(--lumen-text-secondary)' }}
                 >
                   Today
@@ -236,7 +236,7 @@ export function SessionsList() {
                 <button
                   type="button"
                   onClick={() => applyDatePreset(7)}
-                  className="rounded-lg px-2 py-1 text-[11px] hover:bg-white/[0.06]"
+                  className="rounded-lg px-2 py-1 text-[11px] lumen-interactive-hover"
                   style={{ color: 'var(--lumen-text-secondary)' }}
                 >
                   Last 7 days
@@ -244,7 +244,7 @@ export function SessionsList() {
                 <button
                   type="button"
                   onClick={() => applyDatePreset(30)}
-                  className="rounded-lg px-2 py-1 text-[11px] hover:bg-white/[0.06]"
+                  className="rounded-lg px-2 py-1 text-[11px] lumen-interactive-hover"
                   style={{ color: 'var(--lumen-text-secondary)' }}
                 >
                   Last 30 days
@@ -256,7 +256,7 @@ export function SessionsList() {
                     setToDate('');
                     setPage(1);
                   }}
-                  className="rounded-lg px-2 py-1 text-[11px] hover:bg-white/[0.06]"
+                  className="rounded-lg px-2 py-1 text-[11px] lumen-interactive-hover"
                   style={{ color: 'var(--lumen-text-tertiary)' }}
                 >
                   Clear
@@ -264,7 +264,7 @@ export function SessionsList() {
                 <button
                   type="button"
                   onClick={clearAllFilters}
-                  className="rounded-lg px-2 py-1 text-[11px] hover:bg-white/[0.06]"
+                  className="rounded-lg px-2 py-1 text-[11px] lumen-interactive-hover"
                   style={{ color: 'var(--lumen-text-secondary)' }}
                 >
                   Clear all
@@ -311,7 +311,7 @@ export function SessionsList() {
                   <button
                     type="button"
                     onClick={() => setSelectedIds([])}
-                    className="rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-white/[0.06]"
+                    className="rounded-lg px-3 py-1.5 text-xs font-medium lumen-interactive-hover"
                     style={{ color: 'var(--lumen-text-secondary)' }}
                   >
                     Clear
@@ -387,7 +387,7 @@ export function SessionsList() {
                     type="button"
                     onClick={() => setPage((p) => Math.max(1, p - 1))}
                     disabled={safePage === 1}
-                    className="rounded-lg px-2 py-1 text-xs font-medium hover:bg-white/[0.06] disabled:opacity-40 disabled:cursor-not-allowed"
+                    className="rounded-lg px-2 py-1 text-xs font-medium lumen-interactive-hover disabled:opacity-40 disabled:cursor-not-allowed"
                     style={{ color: 'var(--lumen-text-secondary)' }}
                   >
                     ‹
@@ -416,7 +416,7 @@ export function SessionsList() {
                             'min-w-8 rounded-md px-2 py-1 text-xs font-medium transition-all',
                             item === safePage
                               ? 'bg-gradient-to-r from-indigo-500/30 to-fuchsia-500/20'
-                              : 'hover:bg-white/[0.06]',
+                              : 'lumen-interactive-hover',
                           ].join(' ')}
                           style={{
                             color:
@@ -434,7 +434,7 @@ export function SessionsList() {
                     type="button"
                     onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
                     disabled={safePage === totalPages}
-                    className="rounded-lg px-2 py-1 text-xs font-medium hover:bg-white/[0.06] disabled:opacity-40 disabled:cursor-not-allowed"
+                    className="rounded-lg px-2 py-1 text-xs font-medium lumen-interactive-hover disabled:opacity-40 disabled:cursor-not-allowed"
                     style={{ color: 'var(--lumen-text-secondary)' }}
                   >
                     ›
@@ -471,13 +471,22 @@ function LiveRow({ onClick }: { onClick: () => void }) {
     <button
       type="button"
       onClick={onClick}
-      className="w-full text-left glass rounded-2xl px-5 py-4 transition-all hover:bg-white/[0.04] active:scale-[0.995] ring-1 ring-rose-500/30"
+      className="w-full text-left glass rounded-2xl px-5 py-4 transition-all active:scale-[0.995]"
+      style={{
+        boxShadow: 'inset 0 0 0 1px var(--lumen-status-live-border)',
+      }}
     >
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-3">
           <span className="relative flex h-2 w-2">
-            <span className="absolute inset-0 animate-ping rounded-full bg-rose-400 opacity-75" />
-            <span className="relative h-2 w-2 rounded-full bg-rose-400" />
+            <span
+              className="absolute inset-0 animate-ping rounded-full opacity-75"
+              style={{ backgroundColor: 'var(--lumen-status-live-text)' }}
+            />
+            <span
+              className="relative h-2 w-2 rounded-full"
+              style={{ backgroundColor: 'var(--lumen-status-live-text)' }}
+            />
           </span>
           <span className="text-sm font-medium" style={{ color: 'var(--lumen-text-primary)' }}>
             Live recording in progress
@@ -544,28 +553,17 @@ function SessionCard({
   );
 
   const statusPill = isActive ? (
-    <span className="rounded-full bg-rose-500/15 px-2 py-0.5 text-[10px] font-medium text-rose-300">
-      Live
-    </span>
+    <span className="lumen-pill lumen-pill-live px-2 py-0.5 text-[10px]">Live</span>
   ) : session.status === 'interrupted' ? (
-    <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-300">
-      Interrupted
-    </span>
+    <span className="lumen-pill lumen-pill-warn px-2 py-0.5 text-[10px]">Interrupted</span>
   ) : session.status === 'done' ? (
-    <span className="rounded-full bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-400">
-      Done
-    </span>
+    <span className="lumen-pill lumen-pill-success px-2 py-0.5 text-[10px]">Done</span>
   ) : (
-    <span
-      className="rounded-full bg-white/[0.08] px-2 py-0.5 text-[10px] font-medium"
-      style={{ color: 'var(--lumen-text-tertiary)' }}
-    >
-      {session.status}
-    </span>
+    <span className="lumen-pill lumen-pill-neutral px-2 py-0.5 text-[10px]">{session.status}</span>
   );
 
   return (
-    <div className="group glass rounded-2xl transition-all active:scale-[0.995] relative overflow-hidden hover:bg-white/[0.04]">
+    <div className="group glass rounded-2xl transition-all active:scale-[0.995] relative overflow-hidden lumen-interactive-hover">
       {!renaming && (
         <button
           type="button"
@@ -640,7 +638,7 @@ function SessionCard({
             type="button"
             onClick={startRename}
             title="Rename"
-            className="rounded-lg p-1 opacity-100 transition-opacity hover:bg-white/[0.08] md:opacity-0 md:group-hover:opacity-100"
+            className="rounded-lg p-1 opacity-100 transition-opacity lumen-interactive-hover md:opacity-0 md:group-hover:opacity-100"
             style={{ color: 'var(--lumen-text-tertiary)' }}
           >
             <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5" aria-hidden="true">
@@ -658,7 +656,7 @@ function SessionCard({
               type="button"
               onClick={openDeleteConfirm}
               title="Move to Trash"
-              className="rounded-lg p-1 opacity-100 transition-all hover:bg-white/[0.08] md:opacity-0 md:group-hover:opacity-100"
+              className="rounded-lg p-1 opacity-100 transition-all lumen-interactive-hover md:opacity-0 md:group-hover:opacity-100"
               style={{ color: 'var(--lumen-text-tertiary)' }}
             >
               <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5" aria-hidden="true">
@@ -734,8 +732,14 @@ function SessionsSkeleton() {
     <div className="space-y-2">
       {[1, 2, 3].map((i) => (
         <div key={i} className="glass rounded-2xl px-5 py-4 animate-pulse">
-          <div className="h-4 w-48 rounded-md bg-white/[0.06]" />
-          <div className="mt-2 h-3 w-32 rounded-md bg-white/[0.04]" />
+          <div
+            className="h-4 w-48 rounded-md"
+            style={{ backgroundColor: 'var(--lumen-hover-surface)' }}
+          />
+          <div
+            className="mt-2 h-3 w-32 rounded-md"
+            style={{ backgroundColor: 'var(--lumen-active-surface)' }}
+          />
         </div>
       ))}
     </div>
@@ -745,7 +749,10 @@ function SessionsSkeleton() {
 function EmptyState() {
   return (
     <div className="glass rounded-2xl px-8 py-16 text-center space-y-4">
-      <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-white/[0.06]">
+      <div
+        className="mx-auto flex h-12 w-12 items-center justify-center rounded-full"
+        style={{ backgroundColor: 'var(--lumen-hover-surface)' }}
+      >
         <svg
           viewBox="0 0 20 20"
           fill="currentColor"

@@ -100,7 +100,7 @@ export function TrashList() {
 
         {loading ? (
           <div className="flex justify-center py-16">
-            <span className="h-8 w-8 animate-spin rounded-full border-2 border-white/10 border-t-indigo-400" />
+            <span className="lumen-spinner h-8 w-8 border-2" />
           </div>
         ) : sessions.length === 0 ? (
           <div
@@ -138,8 +138,11 @@ export function TrashList() {
                         type="button"
                         onClick={() => void onRestore(s.id)}
                         disabled={working && restoreId === s.id}
-                        className="rounded-lg bg-white/10 px-3 py-1.5 text-xs font-medium hover:bg-white/15 disabled:opacity-50"
-                        style={{ color: 'var(--lumen-text-primary)' }}
+                        className="lumen-interactive-hover rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-50"
+                        style={{
+                          color: 'var(--lumen-text-primary)',
+                          backgroundColor: 'var(--lumen-hover-surface)',
+                        }}
                       >
                         {working && restoreId === s.id ? 'Restoring…' : 'Restore'}
                       </button>
@@ -147,7 +150,7 @@ export function TrashList() {
                         type="button"
                         onClick={() => setDeleteId(s.id)}
                         disabled={working}
-                        className="rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-rose-500/15 hover:text-rose-300 disabled:opacity-50"
+                        className="lumen-danger-hover rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-50"
                         style={{ color: 'var(--lumen-text-tertiary)' }}
                       >
                         Delete forever

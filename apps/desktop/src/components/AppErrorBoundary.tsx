@@ -35,12 +35,21 @@ export class AppErrorBoundary extends Component<Props, State> {
         <div
           className="flex min-h-screen flex-col items-center justify-center gap-4 px-8 py-12"
           style={{
-            background: 'var(--lumen-bg, #0f0f12)',
-            color: 'var(--lumen-text-primary, #f4f4f5)',
+            background: 'var(--lumen-bg-deep)',
+            color: 'var(--lumen-text-primary)',
           }}
         >
-          <p className="text-lg font-semibold text-rose-300">{title}</p>
-          <pre className="max-h-48 max-w-xl overflow-auto whitespace-pre-wrap rounded-xl bg-black/40 p-4 text-sm text-rose-100/90">
+          <p className="text-lg font-semibold" style={{ color: 'var(--lumen-status-live-text)' }}>
+            {title}
+          </p>
+          <pre
+            className="max-h-48 max-w-xl overflow-auto whitespace-pre-wrap rounded-xl p-4 text-sm"
+            style={{
+              backgroundColor: 'var(--lumen-status-live-bg)',
+              color: 'var(--lumen-status-live-text)',
+              border: '1px solid var(--lumen-status-live-border)',
+            }}
+          >
             {userMessage}
           </pre>
           <p className="max-w-md text-center text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
@@ -49,14 +58,25 @@ export class AppErrorBoundary extends Component<Props, State> {
           <div className="flex flex-wrap items-center justify-center gap-3">
             <button
               type="button"
-              className="rounded-xl bg-white/10 px-4 py-2 text-sm hover:bg-white/15"
+              className="lumen-interactive-hover rounded-xl px-4 py-2 text-sm"
+              style={{
+                color: 'var(--lumen-text-primary)',
+                backgroundColor: 'var(--lumen-hover-surface)',
+                border: '1px solid var(--lumen-glass-border)',
+              }}
               onClick={() => void navigator.clipboard.writeText(copyReportText)}
             >
               Copy details
             </button>
             <button
               type="button"
-              className="rounded-xl bg-indigo-500/90 px-4 py-2 text-sm text-white hover:bg-indigo-500"
+              className="rounded-xl px-4 py-2 text-sm font-medium"
+              style={{
+                color: '#ffffff',
+                backgroundImage:
+                  'linear-gradient(135deg, var(--lumen-accent-from), var(--lumen-accent-via))',
+                boxShadow: '0 0 0 1px var(--lumen-input-border-focus)',
+              }}
               onClick={() => this.setState({ error: null })}
             >
               Try again

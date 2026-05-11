@@ -208,6 +208,97 @@ button:disabled,
   cursor: not-allowed;
 }
 
+/*
+ * Status pills — theme-aware Live / Interrupted / Done / Info badges.
+ *
+ * Every pill draws from `--lumen-status-{live|warn|success|info}-bg|text|border`
+ * tokens (see `themes.css`) so the badge reads with proper contrast on
+ * midnight glass, eclipse black, AND the cream daybreak canvas. The
+ * previous implementation used raw Tailwind colour utilities
+ * (`bg-rose-500/15 text-rose-300` etc.) which are tuned for dark
+ * backgrounds and turned light-amber-on-cream nearly invisible — that
+ * was the unreadable "Interrupted" badge.
+ *
+ * Use these classes by composing layout utilities on top:
+ *   <span className="lumen-pill lumen-pill-warn ...">Interrupted</span>
+ */
+.lumen-pill {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 9999px;
+  border: 1px solid transparent;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.lumen-pill-live {
+  background-color: var(--lumen-status-live-bg);
+  color: var(--lumen-status-live-text);
+  border-color: var(--lumen-status-live-border);
+}
+.lumen-pill-warn {
+  background-color: var(--lumen-status-warn-bg);
+  color: var(--lumen-status-warn-text);
+  border-color: var(--lumen-status-warn-border);
+}
+.lumen-pill-success {
+  background-color: var(--lumen-status-success-bg);
+  color: var(--lumen-status-success-text);
+  border-color: var(--lumen-status-success-border);
+}
+.lumen-pill-info {
+  background-color: var(--lumen-status-info-bg);
+  color: var(--lumen-status-info-text);
+  border-color: var(--lumen-status-info-border);
+}
+.lumen-pill-neutral {
+  background-color: var(--lumen-hover-surface);
+  color: var(--lumen-text-tertiary);
+  border-color: var(--lumen-glass-border);
+}
+
+/*
+ * Inline spinner — themed track + accent top. The track uses
+ * `--lumen-input-border` (low-contrast border colour) and the spinning
+ * arc uses `--lumen-accent-from`. Sized via Tailwind utilities at the
+ * call site, e.g. `<span className="lumen-spinner h-8 w-8 border-2" />`.
+ *
+ * Replaces hardcoded `border-white/10 border-t-indigo-400` which made
+ * the track invisible on light surfaces (daybreak).
+ */
+@keyframes lumen-spinner-rotate {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.lumen-spinner {
+  display: inline-block;
+  border-radius: 9999px;
+  border-style: solid;
+  border-color: var(--lumen-input-border);
+  border-top-color: var(--lumen-accent-from);
+  animation: lumen-spinner-rotate 1s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .lumen-spinner {
+    animation: none;
+  }
+}
+
+/*
+ * Destructive hover affordance — "Move to Trash", "Delete forever",
+ * Pulse stop button, etc. Reads correctly on both light and dark
+ * themes because the bg + text + border come from `--lumen-danger-*`
+ * tokens. Pair with `transition-colors` from Tailwind when needed.
+ */
+.lumen-danger-hover {
+  transition: background-color 150ms ease, color 150ms ease;
+}
+.lumen-danger-hover:hover:not(:disabled),
+.lumen-danger-hover:focus-visible:not(:disabled) {
+  background-color: var(--lumen-danger-hover-bg);
+  color: var(--lumen-danger-hover-text);
+}
+
 /* Compact dialogs — glass-strong fill + theme text (readable on daybreak, not washed-out glass). */
 .lumen-modal-panel {
   width: 100%;
@@ -285,47 +376,52 @@ button:disabled,
   animation: fade-up 300ms ease-out forwards;
 }
 
+/*
+ * Live-tail highlight.
+ *
+ * A standard "this line is being spoken now" treatment: a solid fill
+ * with a thin inset stroke, gently breathing between two close-by
+ * tints. Deliberately not fancy — no outer glow halo, no
+ * border-thickness shift, no animated stroke — just a calm,
+ * unambiguous highlight that reads the same way as a focused list
+ * item or a marker pass on paper. Colours come from `themes.css` so
+ * the indicator looks correct on midnight, eclipse, and the
+ * cream-on-light daybreak surface.
+ *
+ * Constraints:
+ *   - Paint-only — no `padding`, `margin`, or `border` declarations —
+ *     so the inline span can be promoted to / demoted from
+ *     `transcript-active` mid-sentence without reflowing surrounding
+ *     text. The previous implementation added 0.12rem 0.4rem of
+ *     padding, which pushed neighbouring words around on every
+ *     Speechmatics partial commit and flickered on Windows WebView2.
+ *   - The inset stroke and border radius are constant; only
+ *     `background-color` animates. That single-property animation is
+ *     the cheapest possible repaint and stays GPU-composited.
+ *   - `will-change` keeps the painted region on its own composite
+ *     layer so the pulse doesn't bleed into neighbouring rows.
+ *
+ * Theme tokens:
+ *   - `--lumen-transcript-active-bg` / `-bg-mid`: the two tints the
+ *     pulse animates between (low → mid alpha of the same hue).
+ *   - `--lumen-transcript-active-border`: the inset stroke (constant).
+ */
 @keyframes transcript-active-pulse {
   0%,
   100% {
     background-color: var(--lumen-transcript-active-bg);
-    box-shadow: inset 0 0 0 1px var(--lumen-transcript-active-border), 0 0 8px -2px
-      var(--lumen-transcript-active-glow, transparent);
   }
   50% {
     background-color: var(--lumen-transcript-active-bg-mid);
-    box-shadow: inset 0 0 0 1px var(--lumen-transcript-active-border-strong), 0 0 14px -2px
-      var(--lumen-transcript-active-glow, transparent);
   }
 }
 
-/*
- * Live-tail highlight.
- *
- * Properties are intentionally paint-only — no `padding`, `margin`, or
- * `border` declarations — so the inline span can be promoted to / demoted
- * from `transcript-active` mid-sentence without reflowing the surrounding
- * text. The previous implementation added 0.12rem 0.4rem of padding, which
- * pushed neighbouring words around on every Speechmatics partial commit
- * and visibly flickered on Windows WebView2.
- *
- * `will-change` is set so the renderer keeps the painted region on its own
- * composite layer; combined with the pulsing animation, this keeps the
- * highlight smooth without bleeding into the rest of the transcript line.
- *
- * Theme tokens are bumped so the live tail is unambiguously visible:
- *   - bg / bg-mid: the fill the pulse animates between
- *   - border / border-strong: the inset stroke at the rest / peak of the pulse
- *   - glow: a soft outer halo that makes the active text the obvious
- *     focal point of the transcript without bleeding into neighbouring rows
- */
 .transcript-active {
   border-radius: 0.35rem;
   background-color: var(--lumen-transcript-active-bg);
-  box-shadow: inset 0 0 0 1px var(--lumen-transcript-active-border), 0 0 8px -2px
-    var(--lumen-transcript-active-glow, transparent);
-  animation: transcript-active-pulse 1.6s ease-in-out infinite;
-  will-change: background-color, box-shadow;
+  box-shadow: inset 0 0 0 1px var(--lumen-transcript-active-border);
+  animation: transcript-active-pulse 2.4s ease-in-out infinite;
+  will-change: background-color;
 }
 
 @media (prefers-reduced-motion: reduce) {

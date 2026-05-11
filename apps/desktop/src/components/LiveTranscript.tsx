@@ -586,8 +586,14 @@ export function LiveTranscript({
           style={{ color: 'var(--lumen-text-tertiary)' }}
         >
           <span className="relative flex h-1.5 w-1.5">
-            <span className="absolute inset-0 animate-ping rounded-full bg-emerald-400 opacity-75" />
-            <span className="relative h-1.5 w-1.5 rounded-full bg-emerald-400" />
+            <span
+              className="absolute inset-0 animate-ping rounded-full opacity-75"
+              style={{ backgroundColor: 'var(--lumen-status-success-text)' }}
+            />
+            <span
+              className="relative h-1.5 w-1.5 rounded-full"
+              style={{ backgroundColor: 'var(--lumen-status-success-text)' }}
+            />
           </span>
           Transcript
         </div>
@@ -783,7 +789,7 @@ export function LiveTranscript({
                           </select>
                           <button
                             type="button"
-                            className="rounded px-2 py-1 text-xs hover:bg-white/[0.08]"
+                            className="rounded px-2 py-1 text-xs lumen-interactive-hover"
                             style={{ color: 'var(--lumen-text-secondary)' }}
                             onClick={() => {
                               if (!meetingId) return;
@@ -809,7 +815,7 @@ export function LiveTranscript({
                           </button>
                           <button
                             type="button"
-                            className="rounded px-2 py-1 text-xs hover:bg-white/[0.08]"
+                            className="rounded px-2 py-1 text-xs lumen-interactive-hover"
                             style={{ color: 'var(--lumen-text-muted)' }}
                             onClick={() => setEditingSentenceId(null)}
                           >

@@ -61,7 +61,7 @@ const SessionDetailTabs = memo(function SessionDetailTabs({
             'rounded-lg px-4 py-1.5 text-sm font-medium transition-colors',
             activeTab === tab.id
               ? 'bg-gradient-to-r from-indigo-500/30 to-fuchsia-500/20'
-              : 'hover:bg-white/[0.05]',
+              : 'lumen-interactive-hover',
           ].join(' ')}
           style={{
             color:
@@ -256,7 +256,7 @@ export function SessionDetail() {
     return (
       <div className="flex h-full items-center justify-center">
         <div className="relative h-8 w-8">
-          <span className="absolute inset-0 animate-spin rounded-full border-2 border-white/10 border-t-indigo-400" />
+          <span className="lumen-spinner absolute inset-0 border-2" />
         </div>
       </div>
     );
@@ -287,7 +287,7 @@ export function SessionDetail() {
         <button
           type="button"
           onClick={() => navigate(inTrash ? '/trash' : '/sessions')}
-          className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors hover:bg-white/[0.06]"
+          className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors lumen-interactive-hover"
           style={{ color: 'var(--lumen-text-secondary)' }}
         >
           <svg viewBox="0 0 20 20" fill="currentColor" className="h-3 w-3" aria-hidden="true">
@@ -312,8 +312,12 @@ export function SessionDetail() {
             <button
               type="button"
               onClick={() => void handleRestoreSession()}
-              className="shrink-0 rounded-lg bg-white/10 px-4 py-2 text-xs font-medium hover:bg-white/15"
-              style={{ color: 'var(--lumen-text-primary)' }}
+              className="lumen-interactive-hover shrink-0 rounded-lg px-4 py-2 text-xs font-medium"
+              style={{
+                color: 'var(--lumen-text-primary)',
+                backgroundColor: 'var(--lumen-hover-surface)',
+                border: '1px solid var(--lumen-glass-border)',
+              }}
             >
               Restore to Sessions
             </button>
@@ -347,16 +351,22 @@ export function SessionDetail() {
               </h1>
             )}
             {isLive && (
-              <span className="flex items-center gap-1.5 rounded-full bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium text-rose-300">
+              <span className="lumen-pill lumen-pill-live gap-1.5 px-2.5 py-1 text-[11px]">
                 <span className="relative flex h-1.5 w-1.5">
-                  <span className="absolute inset-0 animate-ping rounded-full bg-rose-400 opacity-75" />
-                  <span className="relative h-1.5 w-1.5 rounded-full bg-rose-400" />
+                  <span
+                    className="absolute inset-0 animate-ping rounded-full opacity-75"
+                    style={{ backgroundColor: 'var(--lumen-status-live-text)' }}
+                  />
+                  <span
+                    className="relative h-1.5 w-1.5 rounded-full"
+                    style={{ backgroundColor: 'var(--lumen-status-live-text)' }}
+                  />
                 </span>
                 Live
               </span>
             )}
             {!isLive && session.status === 'interrupted' && !inTrash ? (
-              <span className="rounded-full bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium text-amber-300">
+              <span className="lumen-pill lumen-pill-warn px-2.5 py-1 text-[11px]">
                 Interrupted
               </span>
             ) : null}
@@ -364,7 +374,7 @@ export function SessionDetail() {
               type="button"
               onClick={startRename}
               title="Rename recording"
-              className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium hover:bg-white/[0.08] transition-colors"
+              className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium lumen-interactive-hover transition-colors"
               style={{ color: 'var(--lumen-text-tertiary)' }}
             >
               <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5" aria-hidden="true">
@@ -382,7 +392,7 @@ export function SessionDetail() {
               <button
                 type="button"
                 onClick={() => setShowDeleteConfirm(true)}
-                className="ml-auto inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-rose-500/20 hover:text-rose-300 transition-colors"
+                className="lumen-danger-hover ml-auto inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium"
                 style={{ color: 'var(--lumen-text-tertiary)' }}
                 title={inTrash ? 'Delete permanently' : 'Move to Trash'}
               >
@@ -1022,7 +1032,7 @@ function PlaybackTab({
               <button
                 type="button"
                 onClick={() => setShowTranscript((s) => !s)}
-                className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-white/[0.06]"
+                className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium lumen-interactive-hover"
                 style={{ color: 'var(--lumen-text-secondary)' }}
               >
                 <svg
@@ -1079,7 +1089,7 @@ function PlaybackTab({
                   <button
                     type="button"
                     onClick={togglePlay}
-                    className="inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-medium hover:bg-white/[0.08]"
+                    className="inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-medium lumen-interactive-hover"
                     style={{ color: 'var(--lumen-text-primary)' }}
                   >
                     {isPlaying ? (
@@ -1106,7 +1116,7 @@ function PlaybackTab({
                   <button
                     type="button"
                     onClick={() => seekSentence(-1)}
-                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-white/[0.08]"
+                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium lumen-interactive-hover"
                     style={{ color: 'var(--lumen-text-secondary)' }}
                     title="Previous sentence"
                   >
@@ -1115,7 +1125,7 @@ function PlaybackTab({
                   <button
                     type="button"
                     onClick={() => seekBy(-10000)}
-                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-white/[0.08]"
+                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium lumen-interactive-hover"
                     style={{ color: 'var(--lumen-text-secondary)' }}
                   >
                     <svg
@@ -1131,7 +1141,7 @@ function PlaybackTab({
                   <button
                     type="button"
                     onClick={() => seekBy(10000)}
-                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-white/[0.08]"
+                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium lumen-interactive-hover"
                     style={{ color: 'var(--lumen-text-secondary)' }}
                   >
                     <svg
@@ -1147,7 +1157,7 @@ function PlaybackTab({
                   <button
                     type="button"
                     onClick={() => seekSentence(1)}
-                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-white/[0.08]"
+                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium lumen-interactive-hover"
                     style={{ color: 'var(--lumen-text-secondary)' }}
                     title="Next sentence"
                   >
@@ -1512,8 +1522,12 @@ function MarginsTab({
             type="button"
             onClick={() => void submit()}
             disabled={!input.trim()}
-            className="rounded-xl px-4 py-1.5 text-sm font-medium transition-all bg-indigo-500/20 hover:bg-indigo-500/30 disabled:opacity-40 disabled:cursor-not-allowed"
-            style={{ color: 'var(--lumen-text-primary)' }}
+            className="rounded-xl px-4 py-1.5 text-sm font-medium transition-all disabled:opacity-40 disabled:cursor-not-allowed"
+            style={{
+              color: 'var(--lumen-status-info-text)',
+              backgroundColor: 'var(--lumen-status-info-bg)',
+              border: '1px solid var(--lumen-status-info-border)',
+            }}
           >
             Save
           </button>
@@ -1581,7 +1595,7 @@ function NoteCard({
               type="button"
               onClick={onStartEdit}
               title="Edit note"
-              className="rounded-lg p-1 hover:bg-white/[0.08]"
+              className="rounded-lg p-1 lumen-interactive-hover"
               style={{ color: 'var(--lumen-text-tertiary)' }}
             >
               <svg viewBox="0 0 16 16" fill="none" className="h-3 w-3" aria-hidden="true">
