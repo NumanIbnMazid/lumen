@@ -19,6 +19,7 @@ import {
 import {
   computeFilePlaybackKaraokeIndex,
   maxTranscriptSpanMs,
+  needsSyntheticPlaybackTimeline,
 } from '../lib/playbackTranscriptHighlight.js';
 import {
   LIVE_TRANSCRIPT_HIGHLIGHT_LAG_MS,
@@ -116,18 +117,6 @@ function indexByNormalizedTimeline(
   const clamped = Math.min(Math.max(positionMs, 0), durationMs);
   const mappedTranscriptMs = (clamped / durationMs) * transcriptTailMs;
   return sentenceIndexAtPlayhead(sentences, mappedTranscriptMs, 'latest-contained');
-}
-
-function needsSyntheticPlaybackTimeline(sentences: Sentence[]): boolean {
-  if (sentences.length < 2) return false;
-  let nonZero = 0;
-  const distinct = new Set<number>();
-  for (const s of sentences) {
-    if (s.startMs > 0) nonZero++;
-    distinct.add(Math.floor(s.startMs));
-  }
-  // Common broken DB case: every sentence starts at 0 (or almost no variation).
-  return nonZero <= Math.ceil(sentences.length * 0.1) || distinct.size <= 1;
 }
 
 function shouldSortByTimestamp(sentences: Sentence[]): boolean {

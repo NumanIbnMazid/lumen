@@ -1,4 +1,5 @@
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
+import type { Sentence } from './transcript.js';
 
 /**
  * Largest timestamp seen in transcript rows (start/end). Used only when decoded
@@ -42,4 +43,21 @@ export function computeFilePlaybackKaraokeIndex(
   const clamped = Math.min(Math.max(positionMs, 0), D);
   const idx = Math.min(n - 1, Math.floor((n * clamped) / D));
   return Math.max(0, idx);
+}
+
+/**
+ * Detect the "all sentences share one `startMs`" failure mode (commonly every
+ * row is `0` from an older transcript ingest). Callers fall back to an evenly
+ * distributed synthetic timeline so karaoke and chapter markers don't collapse
+ * onto a single point.
+ */
+export function needsSyntheticPlaybackTimeline(sentences: Sentence[]): boolean {
+  if (sentences.length < 2) return false;
+  let nonZero = 0;
+  const distinct = new Set<number>();
+  for (const s of sentences) {
+    if (s.startMs > 0) nonZero++;
+    distinct.add(Math.floor(s.startMs));
+  }
+  return nonZero <= Math.ceil(sentences.length * 0.1) || distinct.size <= 1;
 }

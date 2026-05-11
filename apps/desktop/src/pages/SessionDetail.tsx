@@ -17,6 +17,7 @@ import { useSpeakers } from '../hooks/useSpeakers.js';
 import { useTranscript } from '../hooks/useTranscript.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
+import { needsSyntheticPlaybackTimeline } from '../lib/playbackTranscriptHighlight.js';
 import { groupIntoSentences } from '../lib/transcript.js';
 
 type Tab = 'summary' | 'transcript' | 'notes' | 'audioPlayback' | 'videoPlayback';
@@ -896,14 +897,39 @@ function PlaybackTab({ meetingId, isLive }: { meetingId: string | null; isLive: 
     tapeClock.durationMs > 0
       ? Math.min(tapeClock.positionMs, tapeClock.durationMs)
       : tapeClock.positionMs;
+  /**
+   * Positions (ms along the audio timeline) where the chapter-marker pips sit
+   * over the seek bar. Two paths:
+   *
+   *   1. Real `startMs` is usable (varied per sentence) — emit one marker per
+   *      unique start, capped so the bar stays legible on hour-long sessions.
+   *
+   *   2. Older transcript ingests collapse every sentence to `startMs = 0` (or
+   *      a handful of clustered values). Stacking all pips at the same x makes
+   *      the markers look like a single thick line at the start of the bar.
+   *      In that case distribute the markers **evenly** across the duration so
+   *      the row visibly maps to the sentence count — same fallback the live
+   *      transcript already uses for karaoke highlighting.
+   */
   const chapterMarkers = useMemo(() => {
     if (tapeClock.durationMs <= 0 || sentences.length === 0) return [];
+    const MAX_MARKERS = 120;
+    if (needsSyntheticPlaybackTimeline(sentences)) {
+      const count = Math.min(sentences.length, MAX_MARKERS);
+      if (count < 2) return [];
+      const dur = tapeClock.durationMs;
+      const out: number[] = [];
+      for (let i = 0; i < count; i++) {
+        out.push(Math.floor((i / count) * dur));
+      }
+      return out;
+    }
     const uniq = new Set<number>();
     for (const s of sentences) {
       const ms = Math.floor(s.startMs);
       if (!Number.isFinite(ms) || ms < 0 || ms > tapeClock.durationMs) continue;
       uniq.add(ms);
-      if (uniq.size >= 120) break;
+      if (uniq.size >= MAX_MARKERS) break;
     }
     return Array.from(uniq).sort((a, b) => a - b);
   }, [sentences, tapeClock.durationMs]);
