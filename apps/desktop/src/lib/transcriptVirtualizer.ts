@@ -120,27 +120,63 @@ export function expandWindowToIncludeIndex(
 }
 
 /**
- * Running average of observed row heights. Bounded — we only need an
- * estimate, not a precise per-row cache. New samples have decaying weight
- * (exponential moving average) so an early outlier doesn't pin the
- * estimate forever.
+ * Maximum samples consumed by [`RowHeightEstimator`]. Once the estimator has
+ * absorbed this many observations it freezes; further calls to `observe` are
+ * no-ops.
+ *
+ * Why this matters for UX: spacer heights are computed as
+ * `firstIndex * estimator.current` — if the estimator continues to drift as
+ * the user scrolls (different rows have different heights), every render
+ * subtly moves the rendered slice relative to `scrollTop`. The user perceives
+ * that as scroll lag, sudden jumps, or "auto-scrolls backwards" (the case
+ * when the estimate grows). Freezing after a small number of samples gives
+ * us a stable virtual coordinate system at the cost of <1 viewport of
+ * imprecision in the scroll-bar thumb position over very long sessions.
+ */
+export const ROW_HEIGHT_ESTIMATOR_MAX_OBSERVATIONS = 48;
+
+/**
+ * Running average of observed row heights. New samples have decaying weight
+ * (exponential moving average) so an early outlier doesn't pin the estimate
+ * forever, and the estimator **freezes** after
+ * `ROW_HEIGHT_ESTIMATOR_MAX_OBSERVATIONS` samples (see comment above for the
+ * UX reasoning).
+ *
+ * The estimate is also rounded to the nearest integer pixel: sub-pixel jitter
+ * in `Math.round(estimate)` produces no observable benefit and would otherwise
+ * shift spacer math by fractional pixels on every render.
  */
 export class RowHeightEstimator {
   private avg: number;
   /** Larger `alpha` = faster adaptation to new samples; smaller = smoother. */
   private readonly alpha: number;
+  private observations = 0;
+  private readonly maxObservations: number;
 
-  constructor(initial: number = DEFAULT_ESTIMATED_ROW_HEIGHT_PX, alpha = 0.15) {
+  constructor(
+    initial: number = DEFAULT_ESTIMATED_ROW_HEIGHT_PX,
+    alpha = 0.15,
+    maxObservations: number = ROW_HEIGHT_ESTIMATOR_MAX_OBSERVATIONS
+  ) {
     this.avg = Math.max(1, initial);
     this.alpha = Math.max(0.01, Math.min(1, alpha));
+    this.maxObservations = Math.max(1, Math.floor(maxObservations));
   }
 
   observe(samplePx: number): void {
+    if (this.observations >= this.maxObservations) return;
     if (!Number.isFinite(samplePx) || samplePx <= 0) return;
     this.avg = this.avg + this.alpha * (samplePx - this.avg);
+    this.observations++;
   }
 
+  /** Read the current estimate, rounded to the nearest integer pixel. */
   get current(): number {
-    return this.avg;
+    return Math.max(1, Math.round(this.avg));
+  }
+
+  /** `true` once the estimator has consumed its full sample budget. */
+  get isFrozen(): boolean {
+    return this.observations >= this.maxObservations;
   }
 }

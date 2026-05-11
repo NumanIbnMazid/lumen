@@ -307,26 +307,7 @@ export function LiveTranscript({
     return () => ro.disconnect();
   }, []);
 
-  // Feed the row-height estimator from a few currently-rendered rows. We sample
-  // the first non-spacer rows of the scroll container so the running average
-  // tracks real layout (sentence length varies, speaker chips wrap, etc.). The
-  // estimator's exponential decay keeps a stray outlier from skewing spacers.
-  useLayoutEffect(() => {
-    if (!shouldVirtualize) return;
-    const el = scrollRef.current;
-    if (!el) return;
-    let sampled = 0;
-    for (const child of Array.from(el.children) as HTMLElement[]) {
-      if (sampled >= 8) break;
-      if (child.dataset.testid === 'transcript-top-spacer') continue;
-      if (child.dataset.testid === 'transcript-bottom-spacer') continue;
-      const h = child.offsetHeight;
-      if (h > 0) {
-        rowEstimatorRef.current.observe(h);
-        sampled++;
-      }
-    }
-  });
+  const lastEstimateRef = useRef(rowEstimatorRef.current.current);
 
   let virtualWindow = useMemo(() => {
     if (!shouldVirtualize) {
@@ -367,6 +348,61 @@ export function LiveTranscript({
       sentences.length
     );
   }
+
+  /**
+   * Feed the row-height estimator from currently-rendered rows. Sampling is
+   * gated on the visible window actually shifting (or the meeting/sentence
+   * count changing) — otherwise this effect would run on every render and
+   * sample the same rows repeatedly, which combined with the EMA can cause
+   * the estimator to drift continuously and the visible content to slip
+   * relative to `scrollTop` (the "auto-scrolls backwards" bug). The
+   * estimator itself also caps at `ROW_HEIGHT_ESTIMATOR_MAX_OBSERVATIONS`
+   * so spacer math becomes stable after a short warm-up.
+   */
+  // biome-ignore lint/correctness/useExhaustiveDependencies: window indices + sentence count are intentional triggers, not referenced inside.
+  useLayoutEffect(() => {
+    if (!shouldVirtualize) return;
+    if (rowEstimatorRef.current.isFrozen) return;
+    const el = scrollRef.current;
+    if (!el) return;
+    let sampled = 0;
+    for (const child of Array.from(el.children) as HTMLElement[]) {
+      if (sampled >= 8) break;
+      if (child.dataset.testid === 'transcript-top-spacer') continue;
+      if (child.dataset.testid === 'transcript-bottom-spacer') continue;
+      const h = child.offsetHeight;
+      if (h > 0) {
+        rowEstimatorRef.current.observe(h);
+        sampled++;
+      }
+    }
+  }, [shouldVirtualize, virtualWindow.firstIndex, virtualWindow.endIndex, sentences.length]);
+
+  /**
+   * Anchor compensation. When the estimator shifts between renders, the top
+   * spacer's height changes (`firstIndex * estimate`). Without correction the
+   * rendered slice would move relative to the user's `scrollTop`, which the
+   * user perceives as a sudden jump (forward if estimate shrank, backward if
+   * it grew). We track the last estimate and re-apply the delta to
+   * `scrollTop` so the visible rows stay anchored on the screen.
+   */
+  useLayoutEffect(() => {
+    if (!shouldVirtualize) return;
+    const el = scrollRef.current;
+    if (!el) return;
+    const newEstimate = rowEstimatorRef.current.current;
+    const oldEstimate = lastEstimateRef.current;
+    lastEstimateRef.current = newEstimate;
+    if (newEstimate === oldEstimate) return;
+    if (virtualWindow.firstIndex <= 0) return;
+    const delta = (newEstimate - oldEstimate) * virtualWindow.firstIndex;
+    if (Math.abs(delta) < 1) return;
+    suppressScrollHandlerUntilRef.current = Math.max(
+      suppressScrollHandlerUntilRef.current,
+      Date.now() + 120
+    );
+    el.scrollTop += delta;
+  });
 
   const handleScroll = useCallback(() => {
     const el = scrollRef.current;

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_ESTIMATED_ROW_HEIGHT_PX,
+  ROW_HEIGHT_ESTIMATOR_MAX_OBSERVATIONS,
   RowHeightEstimator,
   VIRTUALIZATION_THRESHOLD_ROWS,
   computeVirtualWindow,
@@ -159,5 +160,34 @@ describe('RowHeightEstimator', () => {
     for (let i = 0; i < 50; i++) est.observe(120);
     expect(est.current).toBeGreaterThan(118);
     expect(est.current).toBeLessThan(122);
+  });
+
+  it('freezes after the maximum number of observations', () => {
+    const est = new RowHeightEstimator(50, 0.5, 4);
+    est.observe(100);
+    est.observe(100);
+    est.observe(100);
+    est.observe(100);
+    expect(est.isFrozen).toBe(true);
+    const before = est.current;
+    est.observe(1000);
+    est.observe(1000);
+    expect(est.current).toBe(before);
+  });
+
+  it('exports a positive default cap so unbounded drift is impossible', () => {
+    expect(ROW_HEIGHT_ESTIMATOR_MAX_OBSERVATIONS).toBeGreaterThan(0);
+    const est = new RowHeightEstimator();
+    for (let i = 0; i < ROW_HEIGHT_ESTIMATOR_MAX_OBSERVATIONS + 5; i++) {
+      est.observe(200);
+    }
+    expect(est.isFrozen).toBe(true);
+  });
+
+  it('reports rounded integer pixel values to keep spacer math stable', () => {
+    const est = new RowHeightEstimator(50, 1);
+    est.observe(73.6);
+    expect(Number.isInteger(est.current)).toBe(true);
+    expect(est.current).toBe(74);
   });
 });
