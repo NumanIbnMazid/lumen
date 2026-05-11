@@ -605,7 +605,7 @@ function EchoTab({
         )}
       </section>
       <section
-        className="flex min-h-0 flex-1 flex-col overflow-hidden border-t pt-1"
+        className="flex min-h-0 flex-1 flex-col overflow-hidden border-t pt-1 lumen-mount-rise"
         style={{ borderColor: 'var(--lumen-glass-border)' }}
         aria-label="Transcript content"
       >
@@ -624,11 +624,24 @@ function EchoTab({
   );
 }
 
+type DecryptStage = 'reading' | 'decrypting' | 'writing';
+
+const DECRYPT_STAGE_LABEL: Record<DecryptStage, string> = {
+  reading: 'Reading encrypted audio…',
+  decrypting: 'Decrypting…',
+  writing: 'Caching audio for playback…',
+};
+
 function PlaybackTab({ meetingId, isLive }: { meetingId: string | null; isLive: boolean }) {
   const { segments } = useTranscript(meetingId, { isActive: isLive });
   const sentences = useMemo(() => groupIntoSentences(segments), [segments]);
   const [audioSrc, setAudioSrc] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  /** Decrypt progress for the "Preparing audio…" card. `null` while unknown. */
+  const [decryptProgress, setDecryptProgress] = useState<{
+    percent: number;
+    stage: DecryptStage;
+  } | null>(null);
   const [showTranscript, setShowTranscript] = useState(true);
   const [isPlaying, setIsPlaying] = useState(false);
   const [playbackRate, setPlaybackRate] = useState(1);
@@ -649,26 +662,52 @@ function PlaybackTab({ meetingId, isLive }: { meetingId: string | null; isLive: 
   // `get_meeting_playback_path` may return null on a cold open: the Rust side
   // performs the AES decrypt on a worker thread and emits `playback-ready`
   // when it completes. Subscribe once per `meetingId` so the audio appears as
-  // soon as decryption finishes without blocking this effect.
+  // soon as decryption finishes without blocking this effect. We also listen
+  // for `playback-progress` to drive the loader's percentage ring.
   useEffect(() => {
     if (!meetingId) return;
     let cancelled = false;
-    let unlisten: (() => void) | null = null;
+    let unlistenReady: (() => void) | null = null;
+    let unlistenProgress: (() => void) | null = null;
     listen<{ meetingId: string; path: string }>('playback-ready', ({ payload }) => {
       if (cancelled || payload.meetingId !== meetingId) return;
       const src = payload.path ? convertFileSrc(payload.path) : null;
       if (src) playbackPathCache.set(meetingId, src);
       setAudioSrc(src);
       setLoading(false);
+      setDecryptProgress(null);
     }).then((fn) => {
       if (cancelled) fn();
-      else unlisten = fn;
+      else unlistenReady = fn;
+    });
+    listen<{ meetingId: string; percent: number; stage: DecryptStage }>(
+      'playback-progress',
+      ({ payload }) => {
+        if (cancelled || payload.meetingId !== meetingId) return;
+        // Defensive clamp; the Rust side already guarantees 0..=100.
+        const percent = Math.max(0, Math.min(100, Math.floor(payload.percent)));
+        setDecryptProgress((prev) =>
+          prev && prev.percent === percent && prev.stage === payload.stage
+            ? prev
+            : { percent, stage: payload.stage }
+        );
+      }
+    ).then((fn) => {
+      if (cancelled) fn();
+      else unlistenProgress = fn;
     });
     return () => {
       cancelled = true;
-      unlisten?.();
+      unlistenReady?.();
+      unlistenProgress?.();
     };
   }, [meetingId]);
+
+  // Clear stale progress when the meeting changes or playback transitions out
+  // of the "loading" state (cache hit, error, or live session).
+  useEffect(() => {
+    if (!loading) setDecryptProgress(null);
+  }, [loading]);
 
   useEffect(() => {
     if (!meetingId) {
@@ -915,11 +954,9 @@ function PlaybackTab({ meetingId, isLive }: { meetingId: string | null; isLive: 
             </div>
           </div>
           {loading ? (
-            <p className="text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
-              Preparing audio…
-            </p>
+            <PlaybackLoader progress={decryptProgress} />
           ) : audioSrc ? (
-            <div className="space-y-3">
+            <div className="space-y-3 lumen-mount-rise">
               {/* explicit autoPlay=false: WebViews must not resume/decoding-prime into audible playback */}
               {/* biome-ignore lint/a11y/useMediaCaption: session audio is raw recording; transcript lives on Transcript tab */}
               <audio
@@ -1082,7 +1119,7 @@ function PlaybackTab({ meetingId, isLive }: { meetingId: string | null; isLive: 
       </section>
       {showTranscript && (
         <section
-          className="flex min-h-0 flex-1 flex-col overflow-hidden border-t pt-1"
+          className="flex min-h-0 flex-1 flex-col overflow-hidden border-t pt-1 lumen-mount-rise"
           style={{ borderColor: 'var(--lumen-glass-border)' }}
           aria-label="Playback transcript"
         >
@@ -1110,6 +1147,87 @@ function VideoPlaybackTab() {
         Session video support will appear here once capture/export is available.
       </p>
     </div>
+  );
+}
+
+/**
+ * Loader card shown while a session's encrypted audio is being decrypted on
+ * a Rust worker thread (see `playback-progress` event). Renders a circular
+ * SVG ring whose fill follows the reported percent, plus a three-bar audio
+ * "wave" heartbeat in the centre. When no progress has arrived yet (very
+ * early ms after invoke) the ring is rendered empty with an indeterminate
+ * spinner-like ambient pulse from the bars alone — still visually alive.
+ *
+ * The percent ring uses a smooth CSS transition (`stroke-dashoffset`) so the
+ * value glides between Rust progress events rather than snapping.
+ */
+function PlaybackLoader({
+  progress,
+}: {
+  progress: { percent: number; stage: DecryptStage } | null;
+}) {
+  const percent = progress?.percent ?? 0;
+  const stage = progress?.stage ?? null;
+
+  // SVG ring geometry. r = 28 → circumference ~ 175.93px.
+  const RADIUS = 28;
+  const STROKE = 4;
+  const SIZE = (RADIUS + STROKE) * 2;
+  const CIRC = 2 * Math.PI * RADIUS;
+  const dashOffset = CIRC * (1 - percent / 100);
+
+  const stageLabel = stage ? DECRYPT_STAGE_LABEL[stage] : 'Preparing audio…';
+
+  return (
+    <output
+      className="flex flex-col items-center justify-center gap-4 py-2 lumen-mount-rise"
+      aria-live="polite"
+      aria-label={`${stageLabel} ${percent}%`}
+    >
+      <div
+        className="relative flex items-center justify-center"
+        style={{ width: SIZE, height: SIZE }}
+      >
+        <svg width={SIZE} height={SIZE} viewBox={`0 0 ${SIZE} ${SIZE}`} aria-hidden="true">
+          <defs>
+            <linearGradient id="lumen-playback-loader-gradient" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stopColor="var(--lumen-accent-from)" />
+              <stop offset="100%" stopColor="var(--lumen-accent-to, var(--lumen-accent-from))" />
+            </linearGradient>
+          </defs>
+          <circle
+            className="lumen-playback-loader-ring-bg"
+            cx={SIZE / 2}
+            cy={SIZE / 2}
+            r={RADIUS}
+          />
+          <circle
+            className="lumen-playback-loader-ring-fg"
+            cx={SIZE / 2}
+            cy={SIZE / 2}
+            r={RADIUS}
+            strokeDasharray={CIRC}
+            strokeDashoffset={dashOffset}
+          />
+        </svg>
+        <div className="absolute inset-0 flex items-end justify-center gap-1 pb-3">
+          <span className="lumen-playback-loader-bar" />
+          <span className="lumen-playback-loader-bar" />
+          <span className="lumen-playback-loader-bar" />
+        </div>
+      </div>
+      <div className="flex flex-col items-center gap-1">
+        <p
+          className="text-sm font-medium tabular-nums"
+          style={{ color: 'var(--lumen-text-primary)' }}
+        >
+          {percent}%
+        </p>
+        <p className="text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
+          {stageLabel}
+        </p>
+      </div>
+    </output>
   );
 }
 

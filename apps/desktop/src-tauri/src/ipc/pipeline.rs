@@ -51,6 +51,16 @@ struct PlaybackFailedEvent {
     message: String,
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlaybackProgressEvent {
+    meeting_id: String,
+    /// Monotonic 0..=100.
+    percent: u8,
+    /// One of `reading` | `decrypting` | `writing` (see `crypto::DecryptStage`).
+    stage: &'static str,
+}
+
 /// Invalidate any cached plaintext temp file for a meeting. Called when a
 /// recording is finalized or moved to trash so a subsequent playback opens
 /// the freshly-encrypted source.
@@ -583,7 +593,24 @@ pub fn get_meeting_playback_path(
                 meeting_id: meeting_id_clone.clone(),
             };
 
-            match crate::crypto::decrypt_to_temp(&encrypted_path_for_thread, &meeting_id_clone) {
+            let progress_meeting_id = meeting_id_clone.clone();
+            let progress_app = app_clone.clone();
+            let on_progress = move |percent: u8, stage: crate::crypto::DecryptStage| {
+                let _ = progress_app.emit(
+                    "playback-progress",
+                    PlaybackProgressEvent {
+                        meeting_id: progress_meeting_id.clone(),
+                        percent,
+                        stage: stage.as_str(),
+                    },
+                );
+            };
+            let decrypt_result = crate::crypto::decrypt_to_temp_with_progress(
+                &encrypted_path_for_thread,
+                &meeting_id_clone,
+                Some(&on_progress),
+            );
+            match decrypt_result {
                 Ok(plaintext_path) => {
                     cache_store(
                         &meeting_id_clone,
