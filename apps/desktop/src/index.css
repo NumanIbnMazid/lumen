@@ -455,6 +455,27 @@ button:disabled,
   animation: lumen-mount-rise 420ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
+/* Chapter markers — themed pips that sit just under the playback seek bar.
+ * Theming notes: colors come from `--lumen-*` tokens so they remain visible in
+ * both midnight and daybreak. The track sits in a subtle rail so even on light
+ * canvases the tick row reads as an actionable strip, and hover lifts the
+ * active tick with the accent color. */
+.lumen-chapter-track {
+  background: linear-gradient(to bottom, transparent, var(--lumen-glass-border) 50%, transparent);
+  border-radius: 9999px;
+}
+.lumen-chapter-tick {
+  background-color: var(--lumen-text-muted);
+  opacity: 0.7;
+  transition: background-color 120ms ease, opacity 120ms ease, transform 120ms ease;
+}
+.lumen-chapter-tick:hover,
+.lumen-chapter-tick:focus-visible {
+  background-color: var(--lumen-accent-from);
+  opacity: 1;
+  transform: translateX(-50%) scaleY(1.15);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .lumen-playback-loader-bar {
     animation: none;
@@ -466,6 +487,9 @@ button:disabled,
   }
   .lumen-mount-rise {
     animation: none;
+  }
+  .lumen-chapter-tick {
+    transition: none;
   }
 }
 

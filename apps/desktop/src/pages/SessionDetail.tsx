@@ -17,7 +17,7 @@ import { useSpeakers } from '../hooks/useSpeakers.js';
 import { useTranscript } from '../hooks/useTranscript.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
-import { needsSyntheticPlaybackTimeline } from '../lib/playbackTranscriptHighlight.js';
+import { buildChapterMarkers } from '../lib/playbackTranscriptHighlight.js';
 import { groupIntoSentences } from '../lib/transcript.js';
 
 type Tab = 'summary' | 'transcript' | 'notes' | 'audioPlayback' | 'videoPlayback';
@@ -898,58 +898,17 @@ function PlaybackTab({ meetingId, isLive }: { meetingId: string | null; isLive: 
       ? Math.min(tapeClock.positionMs, tapeClock.durationMs)
       : tapeClock.positionMs;
   /**
-   * Positions (ms along the audio timeline) where the chapter-marker pips sit
-   * over the seek bar.
+   * Chapter markers laid across the playback seek bar.
    *
-   * The hard part is that transcript `startMs` is **not** reliable on every
-   * session. We've seen three common failure modes that all manifest as
-   * "markers pile up at the start of the bar":
-   *
-   *   - all sentences ingest with `startMs = 0` (old transcript pipeline),
-   *   - every sentence shares one clustered value (broken diarization),
-   *   - timestamps are real but cluster in the first few percent of the
-   *     audio because the transcript spans a tiny window of the source.
-   *
-   * Solution: trust real timestamps **only** when they (a) come in 4 or more
-   * unique values and (b) span at least 30% of the audio duration. Anything
-   * less and we synthesize an evenly spaced marker per sentence — the
-   * "chapters" then map proportionally to the audio timeline, which is the
-   * useful interpretation when actual times aren't trustworthy.
+   * Delegated to `buildChapterMarkers` so the heuristics are unit-tested.
+   * The helper covers the long-session "cluster at the start" regression
+   * that the previous inline implementation produced when a fixed marker cap
+   * silently clipped collection to the first N sentences chronologically.
    */
-  const chapterMarkers = useMemo(() => {
-    const dur = tapeClock.durationMs;
-    if (dur <= 0 || sentences.length === 0) return [];
-    const MAX_MARKERS = 120;
-
-    const real: number[] = [];
-    for (const s of sentences) {
-      const ms = Math.floor(s.startMs);
-      if (!Number.isFinite(ms) || ms < 0 || ms > dur) continue;
-      real.push(ms);
-      if (real.length >= MAX_MARKERS) break;
-    }
-    real.sort((a, b) => a - b);
-    const uniq: number[] = [];
-    for (const m of real) {
-      const tail = uniq.length > 0 ? uniq[uniq.length - 1] : null;
-      if (tail === null || m !== tail) uniq.push(m);
-    }
-
-    const first = uniq[0];
-    const last = uniq[uniq.length - 1];
-    const span = first !== undefined && last !== undefined ? last - first : 0;
-    const realUsable =
-      uniq.length >= 4 && span >= dur * 0.3 && !needsSyntheticPlaybackTimeline(sentences);
-    if (realUsable) return uniq;
-
-    const count = Math.min(sentences.length, MAX_MARKERS);
-    if (count < 2) return [];
-    const out: number[] = [];
-    for (let i = 0; i < count; i++) {
-      out.push(Math.floor((i / count) * dur));
-    }
-    return out;
-  }, [sentences, tapeClock.durationMs]);
+  const chapterMarkers = useMemo(
+    () => buildChapterMarkers(sentences, tapeClock.durationMs),
+    [sentences, tapeClock.durationMs]
+  );
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-hidden">
@@ -1125,27 +1084,30 @@ function PlaybackTab({ meetingId, isLive }: { meetingId: string | null; isLive: 
                 {chapterMarkers.length > 1 && (
                   <div className="mt-1">
                     <div
-                      className="relative h-2 w-full"
+                      className="lumen-chapter-track relative h-3 w-full"
                       role="presentation"
                       aria-label="Transcript chapter markers"
                     >
-                      {chapterMarkers.map((ms) => {
-                        const left = Math.min(100, Math.max(0, (ms / durationMsUi) * 100));
+                      {chapterMarkers.map((m) => {
+                        const left = Math.min(100, Math.max(0, (m.ms / durationMsUi) * 100));
+                        const tooltip = m.label
+                          ? `${formatClock(m.ms)} — ${m.label}`
+                          : `Jump to ${formatClock(m.ms)}`;
                         return (
                           <button
-                            key={`marker-${ms}`}
+                            key={`marker-${m.ms}`}
                             type="button"
-                            onClick={() => seek(ms, false)}
-                            className="absolute top-0 h-2 w-[2px] -translate-x-1/2 rounded-full bg-white/45 hover:bg-indigo-300"
+                            onClick={() => seek(m.ms, false)}
+                            className="lumen-chapter-tick absolute top-0 h-3 w-[3px] -translate-x-1/2 rounded-full"
                             style={{ left: `${left}%` }}
-                            title={`Jump to ${formatClock(ms)}`}
-                            aria-label={`Jump to ${formatClock(ms)}`}
+                            title={tooltip}
+                            aria-label={tooltip}
                           />
                         );
                       })}
                     </div>
                     <p className="mt-1 text-[10px]" style={{ color: 'var(--lumen-text-muted)' }}>
-                      Chapter markers from transcript sentence starts
+                      {chapterMarkers.length} chapter markers · hover for preview, click to jump
                     </p>
                   </div>
                 )}

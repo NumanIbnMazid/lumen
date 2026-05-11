@@ -33,6 +33,7 @@
 - Brief 0010 phase 2E+: transcript speaker badges now show audit tooltips (source + timestamp) derived from sentence-level assignment metadata
 - Brief 0010 UI polish: transcript metadata tokens (status/correct labels) collapsed into tooltips; transcript lines now show only speaker name/label while preserving correction via speaker-name click and tooltip guidance
 - Brief 0011 (perf): long-session responsiveness — two-phase `stop_recording` (capture join returns immediately; AES encrypt + DB finalize run on a worker thread, emitting `recording-finalized`); background playback decrypt + in-process cache (emits `playback-ready`); adaptive transcript polling (500ms while active, 5s when idle, suspended when hidden); dependency-free transcript virtualizer for sessions with > 200 sentences (Pulse, Echo, Session Transcript, Audio Playback). Eliminates the multi-second freezes on Stop and on opening Audio Playback / Transcript for long recordings.
+- Brief 0011 (fix): chapter markers no longer cluster at the start of the seek bar on 30+ min sessions. Extracted `buildChapterMarkers` into a unit-tested helper that collects every valid `startMs` first (instead of capping during collection), downsamples to ~12 evenly-distributed pips, requires the latest timestamp to reach ≥60% of the audio before trusting real timings, and labels each marker with a short sentence preview. Marker styling now uses Lumen tokens so the strip remains legible on midnight and daybreak.
 
 ## TODO Items:
 
