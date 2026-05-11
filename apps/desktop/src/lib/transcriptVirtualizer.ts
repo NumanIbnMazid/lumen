@@ -94,6 +94,78 @@ export function computeVirtualWindow(input: ComputeWindowInput): VirtualWindow {
 }
 
 /**
+ * Variant that uses per-row heights instead of a single uniform estimate.
+ *
+ * For each row index, `getRowHeight(i)` returns the row's measured height in
+ * pixels (or a sensible fallback for unmeasured rows). Spacers are computed
+ * from cumulative real heights for rows outside the rendered slice, so the
+ * scroll bar position and `scrollHeight` reflect actual layout — the user
+ * does not feel the virtualizer "drifting" as different-height rows render
+ * into and out of view.
+ *
+ * Complexity is O(totalRows) per call: the algorithm walks the full row list
+ * twice (once to find the visible range, once to sum tail heights). For our
+ * use case — a few thousand sentences and at most ~60 scroll events per
+ * second — this stays well under a millisecond per call, so the simpler
+ * straight-walk is preferred over a prefix-sum cache that would have to be
+ * invalidated whenever a row height changes.
+ */
+export interface ComputeWindowFromHeightsInput {
+  totalRows: number;
+  scrollTopPx: number;
+  viewportPx: number;
+  /** Measured height (px) of row `index`, or a fallback if unmeasured. */
+  getRowHeight: (index: number) => number;
+  overscanRows?: number;
+}
+
+export function computeVirtualWindowFromHeights(
+  input: ComputeWindowFromHeightsInput
+): VirtualWindow {
+  const total = Math.max(0, Math.floor(input.totalRows));
+  const overscan = Math.max(0, Math.floor(input.overscanRows ?? 12));
+  if (total === 0) {
+    return { firstIndex: 0, endIndex: 0, topSpacerPx: 0, bottomSpacerPx: 0 };
+  }
+
+  const scrollTop = Math.max(0, input.scrollTopPx);
+  const viewport = Math.max(0, input.viewportPx);
+
+  let visibleStart = 0;
+  let yAccum = 0;
+  for (let i = 0; i < total; i++) {
+    const h = Math.max(1, input.getRowHeight(i));
+    if (yAccum + h > scrollTop) {
+      visibleStart = i;
+      break;
+    }
+    yAccum += h;
+    visibleStart = i + 1;
+  }
+  if (visibleStart >= total) visibleStart = total - 1;
+
+  let visibleEnd = total;
+  let viewportY = 0;
+  for (let i = visibleStart; i < total; i++) {
+    viewportY += Math.max(1, input.getRowHeight(i));
+    if (viewportY >= viewport) {
+      visibleEnd = i + 1;
+      break;
+    }
+  }
+
+  const firstIndex = Math.max(0, visibleStart - overscan);
+  const endIndex = Math.min(total, Math.max(firstIndex, visibleEnd + overscan));
+
+  let topSpacerPx = 0;
+  for (let i = 0; i < firstIndex; i++) topSpacerPx += Math.max(1, input.getRowHeight(i));
+  let bottomSpacerPx = 0;
+  for (let i = endIndex; i < total; i++) bottomSpacerPx += Math.max(1, input.getRowHeight(i));
+
+  return { firstIndex, endIndex, topSpacerPx, bottomSpacerPx };
+}
+
+/**
  * Inflate the window so a given `targetIndex` (e.g. the active-line ref or
  * the live-tail row) is always inside the rendered range. Used after seeking
  * to keep `scrollIntoView` reliable: the row must exist in the DOM before
@@ -117,6 +189,32 @@ export function expandWindowToIncludeIndex(
     topSpacerPx: firstIndex * rowHeightPx,
     bottomSpacerPx: Math.max(0, totalRows - endIndex) * rowHeightPx,
   };
+}
+
+/**
+ * Per-row heights variant of [`expandWindowToIncludeIndex`]. Spacers are
+ * recomputed from the cumulative real heights of unrendered rows so they
+ * stay consistent with [`computeVirtualWindowFromHeights`].
+ */
+export function expandWindowToIncludeIndexWithHeights(
+  window: VirtualWindow,
+  targetIndex: number,
+  getRowHeight: (index: number) => number,
+  totalRows: number,
+  pad = 8
+): VirtualWindow {
+  if (targetIndex < 0 || targetIndex >= totalRows) return window;
+  if (targetIndex >= window.firstIndex && targetIndex < window.endIndex) return window;
+
+  const firstIndex = Math.max(0, Math.min(window.firstIndex, targetIndex - pad));
+  const endIndex = Math.min(totalRows, Math.max(window.endIndex, targetIndex + pad + 1));
+
+  let topSpacerPx = 0;
+  for (let i = 0; i < firstIndex; i++) topSpacerPx += Math.max(1, getRowHeight(i));
+  let bottomSpacerPx = 0;
+  for (let i = endIndex; i < totalRows; i++) bottomSpacerPx += Math.max(1, getRowHeight(i));
+
+  return { firstIndex, endIndex, topSpacerPx, bottomSpacerPx };
 }
 
 /**

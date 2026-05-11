@@ -33,8 +33,8 @@ import {
   DEFAULT_ESTIMATED_ROW_HEIGHT_PX,
   RowHeightEstimator,
   VIRTUALIZATION_THRESHOLD_ROWS,
-  computeVirtualWindow,
-  expandWindowToIncludeIndex,
+  computeVirtualWindowFromHeights,
+  expandWindowToIncludeIndexWithHeights,
 } from '../lib/transcriptVirtualizer.js';
 
 /** 70% of `window.innerHeight` — used for Audio Playback tab (scroll parent may grow past the window). */
@@ -290,10 +290,32 @@ export function LiveTranscript({
   // Below the threshold we render the full list (no risk to active-line scroll
   // alignment). Above it, we only render rows whose estimated `top` falls
   // within `[scrollTop − overscan, scrollTop + viewport + overscan]`.
+  //
+  // Row heights are tracked **per row** in `rowHeightCacheRef` (keyed by
+  // sentence id) so the virtualizer's spacer math reflects real layout once
+  // a row has been on screen even once. Unmeasured rows fall back to the
+  // estimator. This is what keeps the rendered slice anchored to `scrollTop`
+  // as the user scrolls past rows of varying length — without it, a uniform
+  // estimate makes the visible content slip in virtual space and the user
+  // perceives the scroll as glitchy or "snapping".
   const shouldVirtualize = sentences.length > VIRTUALIZATION_THRESHOLD_ROWS;
   const rowEstimatorRef = useRef(new RowHeightEstimator(DEFAULT_ESTIMATED_ROW_HEIGHT_PX));
+  const rowHeightCacheRef = useRef<Map<string, number>>(new Map());
   const [scrollTopPx, setScrollTopPx] = useState(0);
   const [viewportPx, setViewportPx] = useState(0);
+  // Bumped whenever the cache is updated; included in `useMemo` deps so the
+  // window recomputes against the latest measurements.
+  const [heightCacheVersion, setHeightCacheVersion] = useState(0);
+
+  // Reset per-row heights and the estimator when the underlying meeting
+  // changes — the new meeting has different sentences and likely different
+  // layout (longer/shorter speakers, different font fallback timing).
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `meetingId` is the intentional reset trigger; refs are read inside.
+  useEffect(() => {
+    rowHeightCacheRef.current = new Map();
+    rowEstimatorRef.current = new RowHeightEstimator(DEFAULT_ESTIMATED_ROW_HEIGHT_PX);
+    setHeightCacheVersion(0);
+  }, [meetingId]);
 
   useLayoutEffect(() => {
     const el = scrollRef.current;
@@ -307,8 +329,17 @@ export function LiveTranscript({
     return () => ro.disconnect();
   }, []);
 
-  const lastEstimateRef = useRef(rowEstimatorRef.current.current);
+  const getRowHeight = useCallback(
+    (index: number): number => {
+      const id = sentences[index]?.id;
+      const cached = id ? rowHeightCacheRef.current.get(id) : undefined;
+      if (cached !== undefined) return cached;
+      return rowEstimatorRef.current.current;
+    },
+    [sentences]
+  );
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `heightCacheVersion` is the cache-invalidation trigger; read indirectly via `getRowHeight`.
   let virtualWindow = useMemo(() => {
     if (!shouldVirtualize) {
       return {
@@ -318,22 +349,29 @@ export function LiveTranscript({
         bottomSpacerPx: 0,
       };
     }
-    return computeVirtualWindow({
+    return computeVirtualWindowFromHeights({
       totalRows: sentences.length,
       scrollTopPx,
       viewportPx,
-      estimatedRowHeightPx: rowEstimatorRef.current.current,
+      getRowHeight,
       overscanRows: 24,
     });
-  }, [shouldVirtualize, sentences.length, scrollTopPx, viewportPx]);
+  }, [
+    shouldVirtualize,
+    sentences.length,
+    scrollTopPx,
+    viewportPx,
+    getRowHeight,
+    heightCacheVersion,
+  ]);
 
   // Keep the playback-highlighted row inside the rendered window so
   // `scrollIntoView` always lands on a real DOM node.
   if (shouldVirtualize && playbackHighlightIdx !== null) {
-    virtualWindow = expandWindowToIncludeIndex(
+    virtualWindow = expandWindowToIncludeIndexWithHeights(
       virtualWindow,
       playbackHighlightIdx,
-      rowEstimatorRef.current.current,
+      getRowHeight,
       sentences.length
     );
   }
@@ -344,61 +382,80 @@ export function LiveTranscript({
   // virtual scroll height stays an *estimate* and a smooth `scrollIntoView`
   // lands a few hundred px short of the true end on long sessions.
   if (shouldVirtualize && (isLiveTailFollowMode || atBottom) && sentences.length > 0) {
-    virtualWindow = expandWindowToIncludeIndex(
+    virtualWindow = expandWindowToIncludeIndexWithHeights(
       virtualWindow,
       sentences.length - 1,
-      rowEstimatorRef.current.current,
+      getRowHeight,
       sentences.length
     );
   }
 
   /**
-   * Feed the row-height estimator from currently-rendered rows. Sampling is
-   * gated on the visible window actually shifting (or the meeting/sentence
-   * count changing) — otherwise this effect would run on every render and
-   * sample the same rows repeatedly, which combined with the EMA can cause
-   * the estimator to drift continuously and the visible content to slip
-   * relative to `scrollTop` (the "auto-scrolls backwards" bug). The
-   * estimator itself also caps at `ROW_HEIGHT_ESTIMATOR_MAX_OBSERVATIONS`
-   * so spacer math becomes stable after a short warm-up.
+   * Measure currently-rendered rows after each layout, updating the per-id
+   * cache and the running estimator. The cache version bumps only when a
+   * height value actually changes (or a brand-new row is observed) so we do
+   * not trigger a re-render storm on every scroll event when measurements
+   * are stable.
    */
-  // biome-ignore lint/correctness/useExhaustiveDependencies: window indices + sentence count are intentional triggers, not referenced inside.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: trigger conditions
   useLayoutEffect(() => {
     if (!shouldVirtualize) return;
-    if (rowEstimatorRef.current.isFrozen) return;
     const el = scrollRef.current;
     if (!el) return;
-    let sampled = 0;
+    const cache = rowHeightCacheRef.current;
+    let renderedIdx = virtualWindow.firstIndex;
+    let changed = false;
     for (const child of Array.from(el.children) as HTMLElement[]) {
-      if (sampled >= 8) break;
-      if (child.dataset.testid === 'transcript-top-spacer') continue;
-      if (child.dataset.testid === 'transcript-bottom-spacer') continue;
+      const testid = child.dataset.testid;
+      if (
+        testid === 'transcript-top-spacer' ||
+        testid === 'transcript-bottom-spacer' ||
+        testid === 'transcript-bottom-marker'
+      ) {
+        continue;
+      }
       const h = child.offsetHeight;
-      if (h > 0) {
-        rowEstimatorRef.current.observe(h);
-        sampled++;
+      const id = sentences[renderedIdx]?.id;
+      renderedIdx++;
+      if (!id || h <= 0) continue;
+      const prev = cache.get(id);
+      if (prev === undefined || Math.abs(prev - h) >= 1) {
+        cache.set(id, h);
+        changed = true;
+        if (!rowEstimatorRef.current.isFrozen) rowEstimatorRef.current.observe(h);
       }
     }
-  }, [shouldVirtualize, virtualWindow.firstIndex, virtualWindow.endIndex, sentences.length]);
+    if (changed) {
+      setHeightCacheVersion((v) => v + 1);
+    }
+  }, [shouldVirtualize, virtualWindow.firstIndex, virtualWindow.endIndex, sentences]);
 
   /**
-   * Anchor compensation. When the estimator shifts between renders, the top
-   * spacer's height changes (`firstIndex * estimate`). Without correction the
-   * rendered slice would move relative to the user's `scrollTop`, which the
-   * user perceives as a sudden jump (forward if estimate shrank, backward if
-   * it grew). We track the last estimate and re-apply the delta to
-   * `scrollTop` so the visible rows stay anchored on the screen.
+   * Anchor compensation. When per-row measurements land for rows ABOVE the
+   * current viewport, `topSpacerPx` changes for the same `firstIndex` — that
+   * would shift the visible content under the user's cursor. We adjust
+   * `scrollTop` by the delta so the rendered slice stays locked to the
+   * screen. Only active when `firstIndex` is unchanged between renders
+   * (otherwise the change is user-driven scrolling, not measurement drift).
    */
+  const lastWindowRef = useRef<{ firstIndex: number; topSpacerPx: number }>({
+    firstIndex: 0,
+    topSpacerPx: 0,
+  });
   useLayoutEffect(() => {
-    if (!shouldVirtualize) return;
+    if (!shouldVirtualize) {
+      lastWindowRef.current = { firstIndex: 0, topSpacerPx: 0 };
+      return;
+    }
     const el = scrollRef.current;
     if (!el) return;
-    const newEstimate = rowEstimatorRef.current.current;
-    const oldEstimate = lastEstimateRef.current;
-    lastEstimateRef.current = newEstimate;
-    if (newEstimate === oldEstimate) return;
-    if (virtualWindow.firstIndex <= 0) return;
-    const delta = (newEstimate - oldEstimate) * virtualWindow.firstIndex;
+    const last = lastWindowRef.current;
+    lastWindowRef.current = {
+      firstIndex: virtualWindow.firstIndex,
+      topSpacerPx: virtualWindow.topSpacerPx,
+    };
+    if (last.firstIndex !== virtualWindow.firstIndex) return;
+    const delta = virtualWindow.topSpacerPx - last.topSpacerPx;
     if (Math.abs(delta) < 1) return;
     suppressScrollHandlerUntilRef.current = Math.max(
       suppressScrollHandlerUntilRef.current,
@@ -407,19 +464,29 @@ export function LiveTranscript({
     el.scrollTop += delta;
   });
 
+  /**
+   * Scroll handler is rAF-throttled so a flurry of native scroll events
+   * (≈ 60+ per second on a high-DPI trackpad) results in at most one React
+   * re-render per frame. Without this the virtualizer recomputed its window
+   * on every notch, which was the dominant source of the "scrolling feels
+   * glitchy" complaint on long sessions.
+   */
+  const scrollFrameScheduledRef = useRef(false);
   const handleScroll = useCallback(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    // Capture scroll position for the virtualizer (cheap; React batches
-    // the resulting state update). The hysteresis logic below stays the same.
-    setScrollTopPx(el.scrollTop);
-    if (Date.now() < suppressScrollHandlerUntilRef.current) return;
-    const dist = distanceFromBottom(el);
-    // Hysteresis prevents flicker when the user is near the bottom boundary.
-    setAtBottom((prev) => {
-      if (dist <= 8) return true;
-      if (dist >= 96) return false;
-      return prev;
+    if (scrollFrameScheduledRef.current) return;
+    scrollFrameScheduledRef.current = true;
+    requestAnimationFrame(() => {
+      scrollFrameScheduledRef.current = false;
+      const el = scrollRef.current;
+      if (!el) return;
+      setScrollTopPx(el.scrollTop);
+      if (Date.now() < suppressScrollHandlerUntilRef.current) return;
+      const dist = distanceFromBottom(el);
+      setAtBottom((prev) => {
+        if (dist <= 8) return true;
+        if (dist >= 96) return false;
+        return prev;
+      });
     });
   }, []);
 
@@ -428,8 +495,11 @@ export function LiveTranscript({
    * click for virtualized lists: the last row only exists in the DOM after
    * the next render (we expand `virtualWindow` to include it once `atBottom`
    * flips to true). The layout effect below picks up the request after the
-   * expanded render and does the actual scroll against now-accurate
-   * `scrollHeight`.
+   * expanded render and re-applies `scrollTop = scrollHeight` until it stays
+   * stable across two consecutive frames — that absorbs every relayout
+   * cascade (mount-rise animation, font metrics settling, virtualizer
+   * recomputing after the synthetic scroll) so the view truly lands at the
+   * last sentence on Echo as well as Audio Playback.
    */
   const pendingJumpToBottomRef = useRef(false);
   const scrollToBottom = useCallback(() => {
@@ -445,16 +515,32 @@ export function LiveTranscript({
       pendingJumpToBottomRef.current = false;
       return;
     }
-    // `atBottom` is true and the virtualizer has expanded to include the
-    // last row → `bottomSpacerPx` is 0 and `scrollHeight` is exact.
-    el.scrollTop = el.scrollHeight;
-    // One more frame to absorb any post-paint reflow (font metrics, content
-    // measure after layout) so the final position is the true bottom.
-    requestAnimationFrame(() => {
-      const inner = scrollRef.current;
-      if (inner) inner.scrollTop = inner.scrollHeight;
-    });
     pendingJumpToBottomRef.current = false;
+    let frames = 0;
+    const MAX_FRAMES = 10;
+    let stable = 0;
+    let lastHeight = -1;
+    const settle = () => {
+      const inner = scrollRef.current;
+      if (!inner) return;
+      suppressScrollHandlerUntilRef.current = Math.max(
+        suppressScrollHandlerUntilRef.current,
+        Date.now() + 60
+      );
+      inner.scrollTop = inner.scrollHeight;
+      const h = inner.scrollHeight;
+      if (h === lastHeight) {
+        stable++;
+        if (stable >= 2) return;
+      } else {
+        stable = 0;
+        lastHeight = h;
+      }
+      frames++;
+      if (frames >= MAX_FRAMES) return;
+      requestAnimationFrame(settle);
+    };
+    settle();
   });
 
   const handleWheel = useCallback((e: WheelEvent<HTMLDivElement>) => {
@@ -732,7 +818,7 @@ export function LiveTranscript({
               )}
             </>
           )}
-          <div ref={bottomRef} />
+          <div ref={bottomRef} data-testid="transcript-bottom-marker" />
         </div>
         {!atBottom && (
           <button

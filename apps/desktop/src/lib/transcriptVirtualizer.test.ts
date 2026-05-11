@@ -5,7 +5,9 @@ import {
   RowHeightEstimator,
   VIRTUALIZATION_THRESHOLD_ROWS,
   computeVirtualWindow,
+  computeVirtualWindowFromHeights,
   expandWindowToIncludeIndex,
+  expandWindowToIncludeIndexWithHeights,
 } from './transcriptVirtualizer.js';
 
 describe('computeVirtualWindow', () => {
@@ -189,5 +191,82 @@ describe('RowHeightEstimator', () => {
     est.observe(73.6);
     expect(Number.isInteger(est.current)).toBe(true);
     expect(est.current).toBe(74);
+  });
+});
+
+describe('computeVirtualWindowFromHeights', () => {
+  it('returns an empty window for zero rows', () => {
+    const w = computeVirtualWindowFromHeights({
+      totalRows: 0,
+      scrollTopPx: 0,
+      viewportPx: 600,
+      getRowHeight: () => 50,
+    });
+    expect(w).toEqual({ firstIndex: 0, endIndex: 0, topSpacerPx: 0, bottomSpacerPx: 0 });
+  });
+
+  it('uses real per-row heights to size top and bottom spacers exactly', () => {
+    const heights = [40, 60, 80, 40, 60, 80, 40, 60, 80, 40];
+    const w = computeVirtualWindowFromHeights({
+      totalRows: heights.length,
+      scrollTopPx: 100,
+      viewportPx: 100,
+      getRowHeight: (i) => heights[i] ?? 50,
+      overscanRows: 0,
+    });
+    expect(w.firstIndex).toBe(2);
+    expect(w.endIndex).toBeGreaterThan(w.firstIndex);
+    // topSpacer is the sum of heights of rows 0 and 1 (40 + 60).
+    expect(w.topSpacerPx).toBe(100);
+    // Spacers + rendered slice reconstruct the total content height.
+    const renderedHeight = heights.slice(w.firstIndex, w.endIndex).reduce((acc, h) => acc + h, 0);
+    const total = heights.reduce((a, b) => a + b, 0);
+    expect(w.topSpacerPx + renderedHeight + w.bottomSpacerPx).toBe(total);
+  });
+
+  it('handles tall rows that exceed the viewport in a single line', () => {
+    const heights = [400, 400, 400, 400];
+    const w = computeVirtualWindowFromHeights({
+      totalRows: heights.length,
+      scrollTopPx: 800,
+      viewportPx: 300,
+      getRowHeight: (i) => heights[i] ?? 0,
+      overscanRows: 0,
+    });
+    expect(w.firstIndex).toBe(2);
+    expect(w.topSpacerPx).toBe(800);
+  });
+
+  it('falls back gracefully when getRowHeight returns 0 or negative', () => {
+    const w = computeVirtualWindowFromHeights({
+      totalRows: 5,
+      scrollTopPx: 0,
+      viewportPx: 200,
+      getRowHeight: () => 0,
+      overscanRows: 1,
+    });
+    // Heights are clamped to >= 1, so we still get a sensible window.
+    expect(w.firstIndex).toBeGreaterThanOrEqual(0);
+    expect(w.endIndex).toBeLessThanOrEqual(5);
+    expect(w.endIndex).toBeGreaterThan(w.firstIndex);
+  });
+});
+
+describe('expandWindowToIncludeIndexWithHeights', () => {
+  it('expands forward using cumulative real heights', () => {
+    const heights = [40, 60, 80, 40, 60, 80, 40, 60, 80, 40, 60, 80];
+    const total = heights.length;
+    const w = { firstIndex: 1, endIndex: 4, topSpacerPx: 40, bottomSpacerPx: 360 };
+    const expanded = expandWindowToIncludeIndexWithHeights(w, 10, (i) => heights[i] ?? 0, total, 2);
+    expect(expanded.endIndex).toBeGreaterThanOrEqual(11);
+    // bottomSpacer == sum of heights for [endIndex, total)
+    const expectedBottom = heights.slice(expanded.endIndex).reduce((acc, h) => acc + h, 0);
+    expect(expanded.bottomSpacerPx).toBe(expectedBottom);
+  });
+
+  it('returns the same window when target is already inside', () => {
+    const w = { firstIndex: 100, endIndex: 200, topSpacerPx: 5000, bottomSpacerPx: 10000 };
+    const same = expandWindowToIncludeIndexWithHeights(w, 150, () => 50, 1000);
+    expect(same).toEqual(w);
   });
 });
