@@ -6,10 +6,6 @@ use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 
-use crate::{
-    db::SummarySectionDraft,
-    meeting_abort::POST_PROCESSING_ABORTED_MSG,
-};
 use crate::ipc::{
     recap_prompt::{
         builtin_template_notes, detail_block, json_schema_instructions, language_instruction,
@@ -22,6 +18,7 @@ use crate::ipc::{
         TranscriptLineJson,
     },
 };
+use crate::{db::SummarySectionDraft, meeting_abort::POST_PROCESSING_ABORTED_MSG};
 
 /// LLMs sometimes return `content` as a JSON array of strings/blocks instead of one Markdown string.
 fn markdown_content_from_value(v: &serde_json::Value) -> String {

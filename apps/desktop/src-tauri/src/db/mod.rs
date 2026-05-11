@@ -977,9 +977,8 @@ impl DbHandle {
     /// Used so post-recording work stops after soft-delete while the row still exists.
     pub fn meeting_is_active_not_trashed(&self, meeting_id: &str) -> Result<bool, DbError> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT 1 FROM meeting WHERE id = ?1 AND deleted_at IS NULL LIMIT 1",
-        )?;
+        let mut stmt =
+            conn.prepare("SELECT 1 FROM meeting WHERE id = ?1 AND deleted_at IS NULL LIMIT 1")?;
         stmt.exists(params![meeting_id]).map_err(DbError::from)
     }
 
@@ -2538,9 +2537,15 @@ mod session_placeholder_title_tests {
 
     #[test]
     fn datetime_placeholder_detection() {
-        assert!(is_session_datetime_placeholder_title("Session-260115-1430-a3Z9"));
-        assert!(!is_session_datetime_placeholder_title("Session-260115-143-a3Z9"));
-        assert!(!is_session_datetime_placeholder_title("Session-260115-1430-a3Z"));
+        assert!(is_session_datetime_placeholder_title(
+            "Session-260115-1430-a3Z9"
+        ));
+        assert!(!is_session_datetime_placeholder_title(
+            "Session-260115-143-a3Z9"
+        ));
+        assert!(!is_session_datetime_placeholder_title(
+            "Session-260115-1430-a3Z"
+        ));
         assert!(!is_session_datetime_placeholder_title("Custom title+a3Z9"));
         assert!(is_session_datetime_placeholder_title(
             "Session-2026-01-15-143052+a3Z9"
