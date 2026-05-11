@@ -1,6 +1,13 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import {
+  highestCursorMs,
+  mergeTranscriptDelta,
+  normalizeSegment,
+  rowCursorMs,
+  segmentsEqual,
+} from '../lib/transcriptCursor.js';
 
 export interface TranscriptSegment {
   id: string;
@@ -19,6 +26,9 @@ export interface TranscriptSegment {
   speakerUpdatedAt?: number | null;
   speaker_update_reason?: string | null;
   speakerUpdateReason?: string | null;
+  /** Server-side `now_ms()` at insert. Used as a cursor for incremental polling. */
+  created_at?: number;
+  createdAt?: number;
 }
 
 interface UseTranscriptReturn {
@@ -39,6 +49,13 @@ interface UseTranscriptReturn {
  *     can land minutes after recording stops; we still refetch on focus and
  *     visibility, so 5 s is just a long-tail fallback).
  *
+ * **Important on long sessions**: the polling path is **incremental** —
+ * after the initial snapshot we only fetch rows whose `created_at` or
+ * `speaker_updated_at` is greater than the high-water-mark cursor. This
+ * avoids the historical "every poll re-reads the entire transcript"
+ * pattern, which on Windows starved the global SQLite mutex and froze
+ * Speechmatics flushes during long recordings (briefs/0012).
+ *
  * Polling is also suspended whenever the page is not visible.
  */
 export function useTranscript(
@@ -47,73 +64,60 @@ export function useTranscript(
 ): UseTranscriptReturn {
   const [segments, setSegments] = useState<TranscriptSegment[]>([]);
   const isActive = options?.isActive ?? false;
+  // Cursor refs survive React StrictMode double-effect and concurrent
+  // polls without resetting the high-water mark.
+  const cursorRef = useRef<number>(0);
+  const seenIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     if (!meetingId) {
       setSegments([]);
+      cursorRef.current = 0;
+      seenIdsRef.current = new Set();
       return;
     }
 
-    // Track effect lifecycle. If the cleanup fires before listen() resolves,
-    // we set `cancelled = true` so the resolved unlisten is invoked
-    // immediately instead of being stored — preventing duplicate listeners
-    // under React StrictMode (which runs effects twice in dev).
     let cancelled = false;
     let unlisten: (() => void) | null = null;
     let unlistenPartial: (() => void) | null = null;
     let unlistenSpeakerUpdated: (() => void) | null = null;
-    const seenIds = new Set<string>();
     const partialId = `partial:${meetingId}`;
-    const normalizeMs = (snakeMs: number | undefined, camelMs: number | undefined): number => {
-      const a = Number(snakeMs);
-      const b = Number(camelMs);
-      const aOk = Number.isFinite(a) && a >= 0;
-      const bOk = Number.isFinite(b) && b >= 0;
-      if (aOk && bOk) {
-        // Post-processing payloads sometimes include one timestamp field as 0; keep the non-zero twin.
-        if (a === 0 && b > 0) return b;
-        if (b === 0 && a > 0) return a;
-        return Math.max(a, b);
-      }
-      if (aOk) return a;
-      if (bOk) return b;
-      return 0;
-    };
-    const normalize = (segment: TranscriptSegment): TranscriptSegment => ({
-      ...segment,
-      meeting_id: segment.meeting_id ?? segment.meetingId ?? '',
-      start_ms: normalizeMs(segment.start_ms, segment.startMs),
-      end_ms: normalizeMs(segment.end_ms, segment.endMs),
-      speaker_id: segment.speaker_id ?? segment.speakerId ?? null,
-      speaker_updated_at: segment.speaker_updated_at ?? segment.speakerUpdatedAt ?? null,
-      speaker_update_reason: segment.speaker_update_reason ?? segment.speakerUpdateReason ?? null,
-      language: segment.language ?? null,
-    });
 
-    const sameSegment = (a: TranscriptSegment, b: TranscriptSegment): boolean =>
-      a.id === b.id &&
-      a.meeting_id === b.meeting_id &&
-      a.start_ms === b.start_ms &&
-      a.end_ms === b.end_ms &&
-      a.text === b.text &&
-      a.language === b.language &&
-      (a.speaker_id ?? null) === (b.speaker_id ?? null) &&
-      (a.speaker_updated_at ?? null) === (b.speaker_updated_at ?? null) &&
-      (a.speaker_update_reason ?? null) === (b.speaker_update_reason ?? null);
+    // Reset cursor on every new meeting id.
+    cursorRef.current = 0;
+    seenIdsRef.current = new Set();
 
     const applySnapshot = (rows: TranscriptSegment[]) => {
-      const normalized = rows.map(normalize);
-      seenIds.clear();
-      for (const row of normalized) seenIds.add(row.id);
+      const normalized = rows.map(normalizeSegment);
+      const seen = new Set<string>();
+      for (const row of normalized) seen.add(row.id);
+      seenIdsRef.current = seen;
+      cursorRef.current = highestCursorMs(normalized);
       setSegments((prev) => {
         if (prev.length !== normalized.length) return normalized;
         for (let i = 0; i < normalized.length; i++) {
           const next = normalized[i];
           const cur = prev[i];
-          if (!next || !cur || !sameSegment(cur, next)) return normalized;
+          if (!next || !cur || !segmentsEqual(cur, next)) return normalized;
         }
         return prev;
       });
+    };
+
+    const applyDelta = (rows: TranscriptSegment[]) => {
+      if (rows.length === 0) return;
+      const normalized = rows.map(normalizeSegment);
+      // Advance the cursor monotonically from the rows we actually accept.
+      // We keep `seenIds` as a secondary guard in case `created_at` ever
+      // collides with a partial we already merged via the event channel.
+      let nextCursor = cursorRef.current;
+      for (const row of normalized) {
+        const c = rowCursorMs(row);
+        if (c > nextCursor) nextCursor = c;
+        seenIdsRef.current.add(row.id);
+      }
+      cursorRef.current = nextCursor;
+      setSegments((prev) => mergeTranscriptDelta(prev, normalized));
     };
 
     invoke<TranscriptSegment[]>('get_transcript_segments', { meeting_id: meetingId, meetingId })
@@ -123,15 +127,26 @@ export function useTranscript(
       })
       .catch(() => {});
 
-    // Adaptive safety-net poll. Live recordings need a short interval so any
-    // dropped Tauri event is recovered quickly; post-recording sessions can
-    // afford a slow tail (event listeners + focus/visibility refetch carry
-    // most of the freshness). Without this, a 60-min completed session would
-    // be re-fetching the entire transcript every 350ms forever — hundreds of
-    // KB of payload + N-row deep-equality work per tick.
+    // Safety-net poll — events are the primary path. Delta cursor keeps
+    // each poll cheap regardless of transcript length.
     const intervalMs = isActive ? 500 : 5000;
-    const poll = () => {
+    const pollDelta = () => {
       if (cancelled || document.visibilityState !== 'visible') return;
+      invoke<TranscriptSegment[]>('get_transcript_segments_since', {
+        meeting_id: meetingId,
+        meetingId,
+        cursor_ms: cursorRef.current,
+        cursorMs: cursorRef.current,
+      })
+        .then((rows) => {
+          if (cancelled) return;
+          applyDelta(rows);
+        })
+        .catch(() => {});
+    };
+    const pollTimer = setInterval(pollDelta, intervalMs);
+
+    const refetchSnapshotNow = () => {
       invoke<TranscriptSegment[]>('get_transcript_segments', { meeting_id: meetingId, meetingId })
         .then((rows) => {
           if (cancelled) return;
@@ -139,29 +154,25 @@ export function useTranscript(
         })
         .catch(() => {});
     };
-    const pollTimer = setInterval(poll, intervalMs);
 
-    const refetchNow = () => {
-      invoke<TranscriptSegment[]>('get_transcript_segments', { meeting_id: meetingId, meetingId })
-        .then((rows) => {
-          if (cancelled) return;
-          applySnapshot(rows);
-        })
-        .catch(() => {});
-    };
-
+    // Visibility / focus refetch the full snapshot — these are rare events,
+    // and the full read is the simplest way to reconcile after the page
+    // was hidden for a while (delta query would still work, but the cost
+    // savings don't matter on a one-shot recovery path).
     const onVisible = () => {
-      if (document.visibilityState === 'visible') refetchNow();
+      if (document.visibilityState === 'visible') refetchSnapshotNow();
     };
-    const onFocus = () => refetchNow();
+    const onFocus = () => refetchSnapshotNow();
     document.addEventListener('visibilitychange', onVisible);
     window.addEventListener('focus', onFocus);
 
     listen<TranscriptSegment>('transcript-segment', (event) => {
-      const payload = normalize(event.payload);
+      const payload = normalizeSegment(event.payload);
       if (cancelled || payload.meeting_id !== meetingId) return;
-      if (seenIds.has(payload.id)) return;
-      seenIds.add(payload.id);
+      if (seenIdsRef.current.has(payload.id)) return;
+      seenIdsRef.current.add(payload.id);
+      const cursor = rowCursorMs(payload);
+      if (cursor > cursorRef.current) cursorRef.current = cursor;
       setSegments((prev) => [...prev.filter((s) => s.id !== partialId), payload]);
     }).then((fn) => {
       if (cancelled) {
@@ -172,7 +183,7 @@ export function useTranscript(
     });
 
     listen<TranscriptSegment>('transcript-partial', (event) => {
-      const payload = normalize(event.payload);
+      const payload = normalizeSegment(event.payload);
       if (cancelled || payload.meeting_id !== meetingId) return;
       setSegments((prev) => {
         const stable = prev.filter((s) => s.id !== partialId);
@@ -188,7 +199,10 @@ export function useTranscript(
 
     listen<string>('speaker-updated', ({ payload }) => {
       if (cancelled || payload !== meetingId) return;
-      refetchNow();
+      // Speaker changes patch existing rows; a delta poll catches them
+      // because the backend includes rows whose `speaker_updated_at`
+      // advanced. No full snapshot needed.
+      pollDelta();
     }).then((fn) => {
       if (cancelled) {
         fn();
@@ -213,6 +227,10 @@ export function useTranscript(
 
   return {
     segments,
-    clear: () => setSegments([]),
+    clear: () => {
+      setSegments([]);
+      cursorRef.current = 0;
+      seenIdsRef.current = new Set();
+    },
   };
 }
