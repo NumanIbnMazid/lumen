@@ -1082,9 +1082,9 @@ function PlaybackTab({ meetingId, isLive }: { meetingId: string | null; isLive: 
                   className="w-full cursor-pointer"
                 />
                 {chapterMarkers.length > 1 && (
-                  <div className="mt-1">
+                  <div className="mt-2">
                     <div
-                      className="lumen-chapter-track relative h-3 w-full"
+                      className="lumen-chapter-track relative h-4 w-full"
                       role="presentation"
                       aria-label="Transcript chapter markers"
                     >
@@ -1095,14 +1095,16 @@ function PlaybackTab({ meetingId, isLive }: { meetingId: string | null; isLive: 
                           : `Jump to ${formatClock(m.ms)}`;
                         return (
                           <button
-                            key={`marker-${m.ms}`}
+                            key={`marker-${m.sentenceIndex}-${m.ms}`}
                             type="button"
-                            onClick={() => seek(m.ms, false)}
-                            className="lumen-chapter-tick absolute top-0 h-3 w-[3px] -translate-x-1/2 rounded-full"
+                            onClick={() => seek(m.ms)}
+                            className="lumen-chapter-tick absolute top-1/2 -translate-x-1/2 -translate-y-1/2"
                             style={{ left: `${left}%` }}
                             title={tooltip}
                             aria-label={tooltip}
-                          />
+                          >
+                            <span className="lumen-chapter-tick-pip" aria-hidden="true" />
+                          </button>
                         );
                       })}
                     </div>

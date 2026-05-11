@@ -456,24 +456,51 @@ button:disabled,
 }
 
 /* Chapter markers — themed pips that sit just under the playback seek bar.
- * Theming notes: colors come from `--lumen-*` tokens so they remain visible in
- * both midnight and daybreak. The track sits in a subtle rail so even on light
- * canvases the tick row reads as an actionable strip, and hover lifts the
- * active tick with the accent color. */
+ *
+ * Each marker is a transparent click hit area (≈ 14×18px) wrapping a slim
+ * visible pip (2×12px). The hit area is intentionally much bigger than the
+ * visible bar so even on long sessions with hundreds of markers users can
+ * actually click one. Colors come from `--lumen-*` tokens so the strip stays
+ * legible on both midnight and daybreak.
+ */
 .lumen-chapter-track {
+  position: relative;
   background: linear-gradient(to bottom, transparent, var(--lumen-glass-border) 50%, transparent);
   border-radius: 9999px;
 }
 .lumen-chapter-tick {
-  background-color: var(--lumen-text-muted);
-  opacity: 0.7;
-  transition: background-color 120ms ease, opacity 120ms ease, transform 120ms ease;
+  width: 14px;
+  height: 18px;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1;
 }
-.lumen-chapter-tick:hover,
 .lumen-chapter-tick:focus-visible {
+  outline: 2px solid var(--lumen-accent-from);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+.lumen-chapter-tick-pip {
+  display: block;
+  width: 2px;
+  height: 12px;
+  background-color: var(--lumen-text-muted);
+  opacity: 0.75;
+  border-radius: 9999px;
+  pointer-events: none;
+  transition: background-color 120ms ease, opacity 120ms ease, height 120ms ease, width 120ms ease;
+}
+.lumen-chapter-tick:hover .lumen-chapter-tick-pip,
+.lumen-chapter-tick:focus-visible .lumen-chapter-tick-pip {
   background-color: var(--lumen-accent-from);
   opacity: 1;
-  transform: translateX(-50%) scaleY(1.15);
+  height: 16px;
+  width: 3px;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -488,7 +515,7 @@ button:disabled,
   .lumen-mount-rise {
     animation: none;
   }
-  .lumen-chapter-tick {
+  .lumen-chapter-tick-pip {
     transition: none;
   }
 }

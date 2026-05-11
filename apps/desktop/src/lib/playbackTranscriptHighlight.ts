@@ -68,12 +68,15 @@ export interface ChapterMarker {
   ms: number;
   /** Short preview text shown in tooltip / aria-label so each marker is meaningful. */
   label: string;
+  /** Index of the sentence this marker corresponds to (for keying / debugging). */
+  sentenceIndex: number;
 }
 
-/** How many marker ticks we aim to render on the bar. Kept low so each tick is visually distinct. */
-export const CHAPTER_MARKER_TARGET = 12;
-/** Soft cap for sessions where we accept real timestamps but want to downsample. */
-export const CHAPTER_MARKER_MAX = 16;
+/**
+ * Hard ceiling on emitted markers — only triggers on pathological transcripts
+ * (10k+ sentences). For normal sessions we render one marker per sentence.
+ */
+export const CHAPTER_MARKER_HARD_CAP = 1000;
 /** Tooltip preview length (chars) for each marker. */
 const CHAPTER_LABEL_MAX = 80;
 
@@ -84,19 +87,20 @@ function shortLabel(text: string): string {
 }
 
 /**
- * Build chapter markers for the playback seek bar.
+ * Build chapter markers for the playback seek bar — **one per sentence**.
  *
  * Long sessions historically clustered every marker at the start of the bar
  * because we capped collection at the first N sentences chronologically — the
  * "real timestamps" heuristic then happily declared the truncated set usable.
- * This implementation gathers **every** valid timestamp first, then either:
  *
- *   - downsamples real timestamps evenly when they cover the audio plausibly, or
- *   - lays markers evenly across the audio when timestamps are degenerate or
- *     only cover a small leading window.
+ * This implementation walks every sentence and either:
+ *   - uses its real `startMs` when timestamps are usable (covering ≥ 60% of
+ *     the audio with at least 4 distinct values), or
+ *   - lays the marker at `i / N * dur` along the audio when timestamps are
+ *     degenerate or only cover a small leading window.
  *
- * Markers always carry a short label so hovering reveals which sentence the
- * tick represents — useful when timestamps are synthetic.
+ * The output preserves sentence order so the i-th marker always corresponds
+ * to the i-th sentence in `sentences` (whose text becomes the label).
  */
 export function buildChapterMarkers(
   sentences: Sentence[],
@@ -106,67 +110,59 @@ export function buildChapterMarkers(
   if (!Number.isFinite(dur) || dur <= 0) return [];
   if (sentences.length === 0) return [];
 
-  type Entry = { ms: number; idx: number };
-  const valid: Entry[] = [];
-  for (let i = 0; i < sentences.length; i++) {
-    const s = sentences[i];
-    if (!s) continue;
+  // Decide whether real timestamps are trustworthy across the bar.
+  let validCount = 0;
+  let maxValidMs = 0;
+  const distinct = new Set<number>();
+  for (const s of sentences) {
     const ms = Math.floor(s.startMs);
     if (!Number.isFinite(ms) || ms < 0 || ms > dur) continue;
-    valid.push({ ms, idx: i });
+    validCount += 1;
+    if (ms > maxValidMs) maxValidMs = ms;
+    distinct.add(ms);
   }
-  valid.sort((a, b) => a.ms - b.ms);
-  const uniq: Entry[] = [];
-  for (const e of valid) {
-    const tail = uniq.length > 0 ? uniq[uniq.length - 1] : null;
-    if (!tail || tail.ms !== e.ms) uniq.push(e);
-  }
-
-  const first = uniq[0];
-  const last = uniq[uniq.length - 1];
-  // We trust real timestamps only when they cover most of the audio. Requiring
-  // the latest one to reach ≥ 60% of `dur` prevents the "first-N-sentences
-  // cluster at the start of a long bar" bug — the previous heuristic only
-  // looked at `span >= dur*0.3` which truncated collections also satisfied.
   const realUsable =
-    uniq.length >= 4 &&
-    !!first &&
-    !!last &&
-    last.ms >= dur * 0.6 &&
+    distinct.size >= 4 &&
+    maxValidMs >= dur * 0.6 &&
+    validCount >= Math.ceil(sentences.length * 0.5) &&
     !needsSyntheticPlaybackTimeline(sentences);
 
+  const n = sentences.length;
+  const stride = n > CHAPTER_MARKER_HARD_CAP ? Math.ceil(n / CHAPTER_MARKER_HARD_CAP) : 1;
+
   if (realUsable) {
-    if (uniq.length <= CHAPTER_MARKER_MAX) {
-      return uniq.map((e) => ({
-        ms: e.ms,
-        label: shortLabel(sentences[e.idx]?.text ?? ''),
-      }));
+    // Walk in chronological order so adjacent markers also sit adjacent on the
+    // bar — the natural input order of `sentences` may not be guaranteed if
+    // the ingestion ever reorders.
+    const indices = sentences
+      .map((_, i) => i)
+      .sort((a, b) => (sentences[a]?.startMs ?? 0) - (sentences[b]?.startMs ?? 0));
+    const real: ChapterMarker[] = [];
+    let lastEmittedMs = -1;
+    for (let k = 0; k < indices.length; k += stride) {
+      const i = indices[k];
+      if (i === undefined) continue;
+      const s = sentences[i];
+      if (!s) continue;
+      const ms = Math.floor(s.startMs);
+      if (!Number.isFinite(ms) || ms < 0 || ms > dur) continue;
+      // Skip back-to-back duplicates so we don't stack multiple ticks at the
+      // same audio position (clicks would land on whichever paints last).
+      if (ms === lastEmittedMs) continue;
+      lastEmittedMs = ms;
+      real.push({ ms, label: shortLabel(s.text ?? ''), sentenceIndex: i });
     }
-    // Downsample evenly along the sorted unique set.
-    const out: ChapterMarker[] = [];
-    const step = uniq.length / CHAPTER_MARKER_TARGET;
-    const seen = new Set<number>();
-    for (let i = 0; i < CHAPTER_MARKER_TARGET; i++) {
-      const pickIdx = Math.min(uniq.length - 1, Math.floor(i * step + step / 2));
-      const e = uniq[pickIdx];
-      if (!e || seen.has(e.ms)) continue;
-      seen.add(e.ms);
-      out.push({ ms: e.ms, label: shortLabel(sentences[e.idx]?.text ?? '') });
-    }
-    return out;
+    if (real.length >= 2) return real;
+    // Otherwise fall through to synthetic so the bar still shows pips.
   }
 
-  const count = Math.min(sentences.length, CHAPTER_MARKER_TARGET);
-  if (count < 2) return [];
-  const out: ChapterMarker[] = [];
-  for (let i = 1; i <= count; i++) {
-    // Skip endpoints (0 and dur) — the slider already conveys them.
-    const ms = Math.max(0, Math.min(dur, Math.floor((i / (count + 1)) * dur)));
-    const sentenceIdx = Math.min(
-      sentences.length - 1,
-      Math.floor((i - 1) * (sentences.length / count))
-    );
-    out.push({ ms, label: shortLabel(sentences[sentenceIdx]?.text ?? '') });
+  if (n < 2) return [];
+  const synthetic: ChapterMarker[] = [];
+  for (let i = 0; i < n; i += stride) {
+    const s = sentences[i];
+    if (!s) continue;
+    const ms = Math.max(0, Math.min(dur, Math.floor(((i + 0.5) / n) * dur)));
+    synthetic.push({ ms, label: shortLabel(s.text ?? ''), sentenceIndex: i });
   }
-  return out;
+  return synthetic;
 }

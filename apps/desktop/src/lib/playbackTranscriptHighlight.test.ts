@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  CHAPTER_MARKER_MAX,
-  CHAPTER_MARKER_TARGET,
+  CHAPTER_MARKER_HARD_CAP,
   buildChapterMarkers,
   computeFilePlaybackKaraokeIndex,
   needsSyntheticPlaybackTimeline,
@@ -92,20 +91,19 @@ describe('buildChapterMarkers', () => {
     expect(buildChapterMarkers([mkSentence('a', 0)], Number.NaN)).toEqual([]);
   });
 
-  it('spreads markers across the full bar for long sessions (regression: cluster-at-start)', () => {
+  it('emits one marker per sentence and spans the full bar (regression: cluster-at-start)', () => {
     // 45-minute session, 300 sentences evenly spaced across the audio.
     const dur = 45 * 60 * 1000;
     const sentences = Array.from({ length: 300 }, (_, i) =>
       mkSentence(`s${i}`, Math.floor((i / 300) * dur))
     );
     const markers = buildChapterMarkers(sentences, dur);
-    expect(markers.length).toBeGreaterThanOrEqual(8);
-    expect(markers.length).toBeLessThanOrEqual(CHAPTER_MARKER_MAX);
+    expect(markers.length).toBe(300);
     const firstMs = markers[0]?.ms ?? -1;
     const lastMs = markers[markers.length - 1]?.ms ?? -1;
-    expect(firstMs).toBeLessThan(dur * 0.2);
+    expect(firstMs).toBeLessThan(dur * 0.05);
     // Last marker must land near the end of the audio, not near the start.
-    expect(lastMs).toBeGreaterThan(dur * 0.7);
+    expect(lastMs).toBeGreaterThan(dur * 0.9);
   });
 
   it('falls back to evenly distributed timeline when timestamps cluster at the start', () => {
@@ -115,27 +113,26 @@ describe('buildChapterMarkers', () => {
       mkSentence(`s${i}`, Math.floor((i / 200) * 5 * 60 * 1000))
     );
     const markers = buildChapterMarkers(sentences, dur);
-    expect(markers.length).toBeGreaterThan(2);
+    expect(markers.length).toBe(200);
     const lastMs = markers[markers.length - 1]?.ms ?? -1;
-    expect(lastMs).toBeGreaterThan(dur * 0.7);
+    expect(lastMs).toBeGreaterThan(dur * 0.9);
   });
 
-  it('synthesises markers when every sentence shares startMs', () => {
+  it('synthesises one marker per sentence when every sentence shares startMs', () => {
     const dur = 10 * 60 * 1000;
     const sentences = Array.from({ length: 20 }, (_, i) => mkSentence(`s${i}`, 0));
     const markers = buildChapterMarkers(sentences, dur);
-    expect(markers.length).toBeGreaterThan(2);
+    expect(markers.length).toBe(20);
     const firstMs = markers[0]?.ms ?? -1;
     const lastMs = markers[markers.length - 1]?.ms ?? -1;
     expect(firstMs).toBeGreaterThan(0);
     expect(lastMs).toBeLessThan(dur);
-    // Markers should be monotonically increasing.
     for (let i = 1; i < markers.length; i++) {
       expect(markers[i]?.ms ?? 0).toBeGreaterThan(markers[i - 1]?.ms ?? 0);
     }
   });
 
-  it('uses real timestamps unchanged when there are fewer than the cap', () => {
+  it('uses real timestamps unchanged for small sessions', () => {
     const dur = 10 * 60 * 1000;
     const sentences = [
       mkSentence('a', 0),
@@ -145,19 +142,21 @@ describe('buildChapterMarkers', () => {
     ];
     const markers = buildChapterMarkers(sentences, dur);
     expect(markers.map((m) => m.ms)).toEqual([0, 120_000, 300_000, 480_000]);
+    expect(markers.map((m) => m.sentenceIndex)).toEqual([0, 1, 2, 3]);
   });
 
-  it('caps the marker count to CHAPTER_MARKER_MAX', () => {
+  it('respects CHAPTER_MARKER_HARD_CAP for pathological transcripts', () => {
     const dur = 60 * 60 * 1000;
-    const sentences = Array.from({ length: 500 }, (_, i) =>
-      mkSentence(`s${i}`, Math.floor((i / 500) * dur))
+    const n = CHAPTER_MARKER_HARD_CAP * 3;
+    const sentences = Array.from({ length: n }, (_, i) =>
+      mkSentence(`s${i}`, Math.floor((i / n) * dur))
     );
     const markers = buildChapterMarkers(sentences, dur);
-    expect(markers.length).toBeLessThanOrEqual(CHAPTER_MARKER_MAX);
-    expect(markers.length).toBeGreaterThanOrEqual(CHAPTER_MARKER_TARGET);
+    expect(markers.length).toBeLessThanOrEqual(CHAPTER_MARKER_HARD_CAP);
+    expect(markers.length).toBeGreaterThan(CHAPTER_MARKER_HARD_CAP / 2);
   });
 
-  it('attaches a label preview from the corresponding sentence', () => {
+  it('attaches the corresponding sentence text as the marker label', () => {
     const dur = 5 * 60 * 1000;
     const sentences = [
       { ...mkSentence('a', 0), text: 'Welcome to the meeting everyone' },
@@ -168,6 +167,24 @@ describe('buildChapterMarkers', () => {
     const markers = buildChapterMarkers(sentences, dur);
     expect(markers.every((m) => m.label.length > 0)).toBe(true);
     expect(markers[0]?.label).toContain('Welcome');
+    expect(markers[1]?.label).toContain('roadmap');
+    expect(markers[2]?.label).toContain('sprint review');
+    expect(markers[3]?.label).toContain('action items');
+  });
+
+  it('clicking-on-marker semantics: markers preserve sentence index for accurate seek', () => {
+    const dur = 5 * 60 * 1000;
+    const sentences = [
+      mkSentence('a', 0),
+      mkSentence('b', 60_000),
+      mkSentence('c', 120_000),
+      mkSentence('d', 200_000),
+    ];
+    const markers = buildChapterMarkers(sentences, dur);
+    // Every marker's ms must equal the corresponding sentence's startMs.
+    for (const m of markers) {
+      expect(m.ms).toBe(sentences[m.sentenceIndex]?.startMs);
+    }
   });
 
   it('drops sentences whose startMs exceeds the audio duration', () => {
