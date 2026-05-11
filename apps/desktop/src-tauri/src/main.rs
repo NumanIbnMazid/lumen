@@ -51,7 +51,7 @@ use ipc::{
         open_overlay_window, show_overlay_window, start_transcription, stop_transcription,
     },
 };
-use tauri::Manager;
+use tauri::{Manager, WindowEvent};
 use tauri_plugin_log::{RotationStrategy, Target, TargetKind, TimezoneStrategy};
 use transcription::TranscriptionHandle;
 
@@ -419,6 +419,32 @@ fn main() {
                 std::env::consts::OS,
                 std::env::consts::ARCH
             );
+
+            // Preload the Pulse window hidden. On Windows, building a fresh
+            // WebView2 in the middle of `start_recording` shares the main UI
+            // thread with audio startup, the heartbeat emit loop, and the
+            // Speechmatics handshake. Starvation of that thread used to leave
+            // Pulse stuck on a black/white unresponsive shell. Doing the
+            // expensive cold-start while the app is otherwise idle (right
+            // after main window setup) eliminates that race - `open_pulse_window`
+            // then only has to `show()` an already-mounted webview.
+            let handle = app.handle().clone();
+            if let Err(e) = crate::ipc::recording::build_pulse_window(&handle, None, false) {
+                log::warn!("preload pulse window failed (fallback will build on demand): {e}");
+            } else if let Some(pulse) = app.get_webview_window("pulse") {
+                // Intercept the OS title-bar X so closing the window only hides
+                // it; the preloaded webview stays around so the *next* recording
+                // session is also fast. Pulse.tsx mirrors this with
+                // `hide_pulse_window` on its in-app close affordances.
+                let pulse_handle = pulse.clone();
+                pulse.on_window_event(move |event| {
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        let _ = pulse_handle.hide();
+                    }
+                });
+            }
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
