@@ -1,5 +1,24 @@
 import { describe, expect, it } from 'vitest';
-import { computeFilePlaybackKaraokeIndex } from './playbackTranscriptHighlight.js';
+import {
+  CHAPTER_MARKER_HARD_CAP,
+  buildChapterMarkers,
+  computeFilePlaybackKaraokeIndex,
+  needsSyntheticPlaybackTimeline,
+} from './playbackTranscriptHighlight.js';
+import type { Sentence } from './transcript.js';
+
+function mkSentence(id: string, startMs: number, endMs: number = startMs + 1000): Sentence {
+  return {
+    id,
+    speakerId: null,
+    startMs,
+    endMs,
+    text: id,
+    speakerUpdatedAt: null,
+    speakerUpdateReason: null,
+    isComplete: true,
+  };
+}
 
 describe('computeFilePlaybackKaraokeIndex', () => {
   it('returns null for bad input', () => {
@@ -27,5 +46,155 @@ describe('computeFilePlaybackKaraokeIndex', () => {
   it('single sentence is always index 0', () => {
     expect(computeFilePlaybackKaraokeIndex(1, 0, 0, 0)).toBe(0);
     expect(computeFilePlaybackKaraokeIndex(1, 123_456, 9000, 0)).toBe(0);
+  });
+});
+
+describe('needsSyntheticPlaybackTimeline', () => {
+  it('returns false for < 2 sentences', () => {
+    expect(needsSyntheticPlaybackTimeline([])).toBe(false);
+    expect(needsSyntheticPlaybackTimeline([mkSentence('a', 0)])).toBe(false);
+  });
+
+  it('returns true when every sentence starts at 0', () => {
+    const all = ['a', 'b', 'c', 'd', 'e'].map((id) => mkSentence(id, 0));
+    expect(needsSyntheticPlaybackTimeline(all)).toBe(true);
+  });
+
+  it('returns true when only one distinct startMs is present', () => {
+    const all = ['a', 'b', 'c', 'd'].map((id) => mkSentence(id, 1234));
+    expect(needsSyntheticPlaybackTimeline(all)).toBe(true);
+  });
+
+  it('returns false when starts are well distributed', () => {
+    const all = [
+      mkSentence('a', 0),
+      mkSentence('b', 4_000),
+      mkSentence('c', 9_500),
+      mkSentence('d', 18_200),
+    ];
+    expect(needsSyntheticPlaybackTimeline(all)).toBe(false);
+  });
+
+  it('returns true when ≤ 10% have non-zero starts (legacy ingest)', () => {
+    const all = [
+      ...Array.from({ length: 19 }, (_, i) => mkSentence(`z${i}`, 0)),
+      mkSentence('one', 5_000),
+    ];
+    expect(needsSyntheticPlaybackTimeline(all)).toBe(true);
+  });
+});
+
+describe('buildChapterMarkers', () => {
+  it('returns [] for empty or invalid input', () => {
+    expect(buildChapterMarkers([], 60_000)).toEqual([]);
+    expect(buildChapterMarkers([mkSentence('a', 0)], 0)).toEqual([]);
+    expect(buildChapterMarkers([mkSentence('a', 0)], Number.NaN)).toEqual([]);
+  });
+
+  it('emits one marker per sentence and spans the full bar (regression: cluster-at-start)', () => {
+    // 45-minute session, 300 sentences evenly spaced across the audio.
+    const dur = 45 * 60 * 1000;
+    const sentences = Array.from({ length: 300 }, (_, i) =>
+      mkSentence(`s${i}`, Math.floor((i / 300) * dur))
+    );
+    const markers = buildChapterMarkers(sentences, dur);
+    expect(markers.length).toBe(300);
+    const firstMs = markers[0]?.ms ?? -1;
+    const lastMs = markers[markers.length - 1]?.ms ?? -1;
+    expect(firstMs).toBeLessThan(dur * 0.05);
+    // Last marker must land near the end of the audio, not near the start.
+    expect(lastMs).toBeGreaterThan(dur * 0.9);
+  });
+
+  it('falls back to evenly distributed timeline when timestamps cluster at the start', () => {
+    const dur = 60 * 60 * 1000; // 1 hour
+    // 200 sentences all timestamped within the first 5 minutes (broken pipeline).
+    const sentences = Array.from({ length: 200 }, (_, i) =>
+      mkSentence(`s${i}`, Math.floor((i / 200) * 5 * 60 * 1000))
+    );
+    const markers = buildChapterMarkers(sentences, dur);
+    expect(markers.length).toBe(200);
+    const lastMs = markers[markers.length - 1]?.ms ?? -1;
+    expect(lastMs).toBeGreaterThan(dur * 0.9);
+  });
+
+  it('synthesises one marker per sentence when every sentence shares startMs', () => {
+    const dur = 10 * 60 * 1000;
+    const sentences = Array.from({ length: 20 }, (_, i) => mkSentence(`s${i}`, 0));
+    const markers = buildChapterMarkers(sentences, dur);
+    expect(markers.length).toBe(20);
+    const firstMs = markers[0]?.ms ?? -1;
+    const lastMs = markers[markers.length - 1]?.ms ?? -1;
+    expect(firstMs).toBeGreaterThan(0);
+    expect(lastMs).toBeLessThan(dur);
+    for (let i = 1; i < markers.length; i++) {
+      expect(markers[i]?.ms ?? 0).toBeGreaterThan(markers[i - 1]?.ms ?? 0);
+    }
+  });
+
+  it('uses real timestamps unchanged for small sessions', () => {
+    const dur = 10 * 60 * 1000;
+    const sentences = [
+      mkSentence('a', 0),
+      mkSentence('b', 2 * 60 * 1000),
+      mkSentence('c', 5 * 60 * 1000),
+      mkSentence('d', 8 * 60 * 1000),
+    ];
+    const markers = buildChapterMarkers(sentences, dur);
+    expect(markers.map((m) => m.ms)).toEqual([0, 120_000, 300_000, 480_000]);
+    expect(markers.map((m) => m.sentenceIndex)).toEqual([0, 1, 2, 3]);
+  });
+
+  it('respects CHAPTER_MARKER_HARD_CAP for pathological transcripts', () => {
+    const dur = 60 * 60 * 1000;
+    const n = CHAPTER_MARKER_HARD_CAP * 3;
+    const sentences = Array.from({ length: n }, (_, i) =>
+      mkSentence(`s${i}`, Math.floor((i / n) * dur))
+    );
+    const markers = buildChapterMarkers(sentences, dur);
+    expect(markers.length).toBeLessThanOrEqual(CHAPTER_MARKER_HARD_CAP);
+    expect(markers.length).toBeGreaterThan(CHAPTER_MARKER_HARD_CAP / 2);
+  });
+
+  it('attaches the corresponding sentence text as the marker label', () => {
+    const dur = 5 * 60 * 1000;
+    const sentences = [
+      { ...mkSentence('a', 0), text: 'Welcome to the meeting everyone' },
+      { ...mkSentence('b', 60_000), text: 'Today we cover the roadmap' },
+      { ...mkSentence('c', 150_000), text: 'Then the sprint review' },
+      { ...mkSentence('d', 240_000), text: 'Wrap-up and action items follow' },
+    ];
+    const markers = buildChapterMarkers(sentences, dur);
+    expect(markers.every((m) => m.label.length > 0)).toBe(true);
+    expect(markers[0]?.label).toContain('Welcome');
+    expect(markers[1]?.label).toContain('roadmap');
+    expect(markers[2]?.label).toContain('sprint review');
+    expect(markers[3]?.label).toContain('action items');
+  });
+
+  it('clicking-on-marker semantics: markers preserve sentence index for accurate seek', () => {
+    const dur = 5 * 60 * 1000;
+    const sentences = [
+      mkSentence('a', 0),
+      mkSentence('b', 60_000),
+      mkSentence('c', 120_000),
+      mkSentence('d', 200_000),
+    ];
+    const markers = buildChapterMarkers(sentences, dur);
+    // Every marker's ms must equal the corresponding sentence's startMs.
+    for (const m of markers) {
+      expect(m.ms).toBe(sentences[m.sentenceIndex]?.startMs);
+    }
+  });
+
+  it('drops sentences whose startMs exceeds the audio duration', () => {
+    const dur = 10_000;
+    const sentences = [
+      mkSentence('a', 0),
+      mkSentence('b', 5_000),
+      mkSentence('c', 999_999), // bogus, should be filtered
+    ];
+    const markers = buildChapterMarkers(sentences, dur);
+    expect(markers.every((m) => m.ms <= dur)).toBe(true);
   });
 });

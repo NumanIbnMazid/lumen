@@ -37,6 +37,16 @@ pub enum AudioError {
     Io(#[from] std::io::Error),
 }
 
+/// First-phase result of stopping a recording. Capture has been halted, the
+/// raw WAV writer has been finalized, and the file at `wav_path` is complete
+/// on disk but **not yet encrypted**. Encryption runs on a worker thread via
+/// [`RecordingHandle::finalize_encryption`].
+pub struct StopCapture {
+    pub meeting_id: String,
+    pub wav_path: PathBuf,
+    pub duration_ms: u64,
+}
+
 struct ActiveRecording {
     meeting_id: String,
     wav_path: PathBuf,
@@ -214,7 +224,11 @@ impl RecordingHandle {
         }
     }
 
-    pub fn stop(&self) -> Result<(String, String, u64), AudioError> {
+    /// Result of phase 1 of stopping: capture has been halted and the raw WAV
+    /// is finalized on disk. The expensive encryption step still needs to run
+    /// on a background thread via [`finalize_encryption`] so the IPC caller
+    /// can return immediately.
+    pub fn stop_capture(&self) -> Result<StopCapture, AudioError> {
         let mut guard = self.inner.lock().unwrap();
         let active = guard.take().ok_or(AudioError::NotRecording)?;
         let duration_ms = active.started_at.elapsed().as_millis() as u64;
@@ -244,14 +258,26 @@ impl RecordingHandle {
         drop(writer_guard);
         writer.finalize()?;
 
-        let enc_path = crypto::encrypt_file(&active.wav_path)?;
-        std::fs::remove_file(&active.wav_path)?;
-
-        Ok((
-            active.meeting_id,
-            enc_path.to_string_lossy().to_string(),
+        Ok(StopCapture {
+            meeting_id: active.meeting_id,
+            wav_path: active.wav_path,
             duration_ms,
-        ))
+        })
+    }
+
+    /// Phase 2 of stop: AES-encrypt the raw WAV produced by [`stop_capture`]
+    /// and remove the plaintext. This is the CPU/IO-heavy step; the IPC layer
+    /// runs it on a worker thread so the UI never waits on it.
+    pub fn finalize_encryption(wav_path: &std::path::Path) -> Result<PathBuf, AudioError> {
+        let enc_path = crypto::encrypt_file(wav_path)?;
+        // Best-effort cleanup; the encrypted artifact is the source of truth.
+        if let Err(e) = std::fs::remove_file(wav_path) {
+            eprintln!(
+                "[lumen] failed to remove plaintext WAV after encrypt ({}): {e}",
+                wav_path.display()
+            );
+        }
+        Ok(enc_path)
     }
 
     pub fn mute(&self, muted: bool) {
@@ -359,5 +385,59 @@ mod resample_tests {
         let samples: Vec<i16> = vec![0_i16; 48_000];
         let out = resample_to_16k(&samples, 48_000);
         assert!(out.len() <= 17_000 && out.len() >= 15_000);
+    }
+}
+
+#[cfg(test)]
+mod stop_phase_tests {
+    //! These tests cover the two-phase stop contract introduced for the long-
+    //! session responsiveness fix: phase 1 returns immediately with the raw
+    //! WAV path; phase 2 (`finalize_encryption`) runs on a worker thread and
+    //! produces the encrypted artifact, cleaning up the plaintext.
+    //!
+    //! We avoid touching audio capture (cpal / SCK) here so the tests run in
+    //! CI without device permissions — we exercise `finalize_encryption`
+    //! directly with a synthetic WAV-like blob.
+
+    use super::RecordingHandle;
+    use std::path::PathBuf;
+
+    fn tmp_wav(bytes: &[u8]) -> PathBuf {
+        let mut path = std::env::temp_dir();
+        let nonce = format!(
+            "lumen-test-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        path.push(nonce);
+        std::fs::write(&path, bytes).expect("write test wav");
+        path
+    }
+
+    #[test]
+    fn finalize_encryption_produces_encrypted_file_and_removes_plaintext() {
+        let wav = tmp_wav(b"RIFF\x10\x00\x00\x00WAVEfake-payload");
+        let wav_clone = wav.clone();
+        let enc = RecordingHandle::finalize_encryption(&wav).expect("encrypt");
+
+        // Encrypted artifact lives next to the WAV with the `.wav.enc` extension.
+        assert!(
+            enc.exists(),
+            "encrypted file should exist at {}",
+            enc.display()
+        );
+        assert_eq!(
+            enc.extension().and_then(|s| s.to_str()),
+            Some("enc"),
+            "encrypted extension preserved"
+        );
+
+        // Plaintext is removed after a successful encrypt.
+        assert!(!wav_clone.exists(), "plaintext WAV should be deleted");
+
+        let _ = std::fs::remove_file(&enc);
     }
 }

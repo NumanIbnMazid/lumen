@@ -142,7 +142,8 @@ export function Pulse() {
 
   // Always subscribe to transcript events so segments accumulate even when
   // the panel is hidden — no missed events when the user opens the panel.
-  const { segments } = useTranscript(meetingId);
+  // Pulse only opens during an active recording, so the polling can run fast.
+  const { segments } = useTranscript(meetingId, { isActive: true });
   const { speakerMap } = useSpeakers(meetingId);
   const sentences = useMemo(() => groupIntoSentences(segments), [segments]);
   const order = useMemo(() => speakerOrder(sentences), [sentences]);

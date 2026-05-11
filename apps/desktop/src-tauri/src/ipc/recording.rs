@@ -30,11 +30,29 @@ pub struct StartResponse {
     pub system_audio_warning: Option<String>,
 }
 
+/// Phase-1 response returned immediately when the user hits Stop. The
+/// expensive AES encryption + DB finalize runs on a worker thread and emits
+/// a `recording-finalized` event with the encrypted path when complete.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StopResponse {
     pub meeting_id: String,
-    pub path: String,
+    pub duration_ms: u64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RecordingFinalizedEvent {
+    meeting_id: String,
+    encrypted_path: String,
+    duration_ms: u64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RecordingFinalizeFailedEvent {
+    meeting_id: String,
+    message: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -142,21 +160,85 @@ pub fn set_capture_system_audio_live(
     Ok(payload)
 }
 
+/// Two-phase stop. Phase 1 (this synchronous call) joins audio threads, finalizes
+/// the WAV writer, and returns immediately so the UI can flip out of "Stopping…"
+/// regardless of how long the recording is. Phase 2 (background thread) encrypts
+/// the WAV, deletes the plaintext, writes the three `db.finish_*` rows, and
+/// emits `recording-finalized` with the encrypted path. The frontend triggers
+/// `run_meeting_followup` off that event.
 #[tauri::command]
 pub fn stop_recording(
     app: tauri::AppHandle,
     handle: State<'_, Arc<RecordingHandle>>,
     db: State<'_, Arc<DbHandle>>,
 ) -> Result<StopResponse, String> {
-    let (meeting_id, path, duration_ms) = handle.stop().map_err(|e| e.to_string())?;
-    db.finish_recording(&meeting_id, &path, duration_ms as i64)
-        .map_err(|e| e.to_string())?;
-    db.finish_meeting(&meeting_id, duration_ms as i64)
-        .map_err(|e| e.to_string())?;
-    let _ = db.auto_title_meeting(&meeting_id);
-    // Broadcast to all windows so both main and Pulse can sync their state
+    let capture = handle.stop_capture().map_err(|e| e.to_string())?;
+    let meeting_id = capture.meeting_id.clone();
+    let duration_ms = capture.duration_ms;
+
+    // Capture is halted now. Broadcast `recording-stopped` immediately so
+    // every window (main + Pulse + overlay) can clear its active state.
     let _ = app.emit("recording-stopped", &meeting_id);
-    Ok(StopResponse { meeting_id, path })
+
+    // Phase 2: encryption + DB finalize on a worker thread.
+    let db_clone = Arc::clone(&db);
+    let app_clone = app.clone();
+    std::thread::Builder::new()
+        .name("lumen-stop-finalize".into())
+        .spawn(move || {
+            let crate::audio::StopCapture {
+                meeting_id,
+                wav_path,
+                duration_ms,
+            } = capture;
+            let encrypted_path = match crate::audio::RecordingHandle::finalize_encryption(&wav_path)
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("[lumen] stop finalize encryption failed: {e}");
+                    let _ = app_clone.emit(
+                        "recording-finalize-failed",
+                        RecordingFinalizeFailedEvent {
+                            meeting_id,
+                            message: e.to_string(),
+                        },
+                    );
+                    return;
+                }
+            };
+            let encrypted_path_str = encrypted_path.to_string_lossy().to_string();
+
+            if let Err(e) =
+                db_clone.finish_recording(&meeting_id, &encrypted_path_str, duration_ms as i64)
+            {
+                eprintln!("[lumen] finish_recording failed: {e}");
+            }
+            if let Err(e) = db_clone.finish_meeting(&meeting_id, duration_ms as i64) {
+                eprintln!("[lumen] finish_meeting failed: {e}");
+            }
+            if let Err(e) = db_clone.auto_title_meeting(&meeting_id) {
+                eprintln!("[lumen] auto_title_meeting failed: {e}");
+            }
+            // Any prior decrypted playback temp for this meeting is now stale —
+            // drop the cache so the next Audio Playback open decrypts the new
+            // encrypted source.
+            crate::ipc::pipeline::invalidate_playback_cache(&meeting_id);
+
+            let _ = app_clone.emit(
+                "recording-finalized",
+                RecordingFinalizedEvent {
+                    meeting_id,
+                    encrypted_path: encrypted_path_str,
+                    duration_ms,
+                },
+            );
+        })
+        .map_err(|e| format!("failed to spawn finalize thread: {e}"))?;
+
+    Ok(StopResponse {
+        meeting_id,
+        duration_ms,
+    })
 }
 
 #[tauri::command]
