@@ -44,13 +44,17 @@ export function useRecording(): UseRecordingReturn {
   const unlistenHeartbeatRef = useRef<UnlistenFn | null>(null);
   const unlistenTranscriptErrorRef = useRef<UnlistenFn | null>(null);
   const unlistenRecordingStoppedRef = useRef<UnlistenFn | null>(null);
+  const unlistenRecordingFinalizedRef = useRef<UnlistenFn | null>(null);
+  const unlistenRecordingFinalizeFailedRef = useRef<UnlistenFn | null>(null);
   const unlistenBackendChangedRef = useRef<UnlistenFn | null>(null);
   const unlistenSystemAudioLiveRef = useRef<UnlistenFn | null>(null);
   const lastHeartbeatMsRef = useRef(0);
-  // Reentrancy guard: stop() involves an audio-thread join + AES file encrypt
-  // that can take 1–3s. Without this, repeated clicks while pending would fire
-  // additional `stop_recording` invocations that error out with `NotRecording`
-  // and clobber the original call's success state.
+  // Reentrancy guard so repeat-clicks while phase 1 is in flight don't fire
+  // additional `stop_recording` invocations that would error out with
+  // `NotRecording`. Phase 2 (encryption + DB finalize) happens on a Rust
+  // worker thread and we no longer await it here, so the guard is released
+  // as soon as phase 1 returns (typically a few hundred ms even for long
+  // recordings, vs. tens of seconds previously when we awaited encryption).
   const stoppingRef = useRef(false);
 
   const stopListening = useCallback(() => {
@@ -196,6 +200,50 @@ export function useRecording(): UseRecordingReturn {
     };
   }, []);
 
+  // `recording-finalized` fires after encryption + DB finalize finishes on the
+  // Rust worker thread (phase 2 of stop). Kick off the post-meeting followup
+  // and stamp the encrypted path into state. Rust's `SUMMARY_IN_FLIGHT` dedupes
+  // if multiple windows hear the event.
+  useEffect(() => {
+    listen<{ meetingId: string; encryptedPath: string; durationMs: number }>(
+      'recording-finalized',
+      ({ payload }) => {
+        const { meetingId, encryptedPath } = payload;
+        if (!meetingId || !encryptedPath) return;
+        setState((s) => (s.encryptedPath === encryptedPath ? s : { ...s, encryptedPath }));
+        void invokeWithFeedback<void>('run_meeting_followup', {
+          meeting_id: meetingId,
+          meetingId,
+          encrypted_path: encryptedPath,
+          encryptedPath,
+        });
+      }
+    ).then((fn) => {
+      unlistenRecordingFinalizedRef.current = fn;
+    });
+    return () => {
+      unlistenRecordingFinalizedRef.current?.();
+      unlistenRecordingFinalizedRef.current = null;
+    };
+  }, []);
+
+  // Surface phase-2 encryption errors. Audio capture already succeeded by this
+  // point, so this is a "finalization" error — most often a disk/IO issue.
+  useEffect(() => {
+    listen<{ meetingId: string; message: string }>('recording-finalize-failed', ({ payload }) => {
+      setState((s) => ({
+        ...s,
+        error: `Could not finalize recording: ${payload.message}`,
+      }));
+    }).then((fn) => {
+      unlistenRecordingFinalizeFailedRef.current = fn;
+    });
+    return () => {
+      unlistenRecordingFinalizeFailedRef.current?.();
+      unlistenRecordingFinalizeFailedRef.current = null;
+    };
+  }, []);
+
   // Fallback when heartbeat events are delayed/missing: keep timer and level live
   // via direct IPC polling so recording UI does not freeze at 00:00.
   useEffect(() => {
@@ -304,27 +352,22 @@ export function useRecording(): UseRecordingReturn {
     setState((s) => ({ ...s, status: 'stopping', audioLevel: 0, error: null }));
     try {
       await invokeWithFeedback<void>('stop_transcription');
-      const sr = await invokeWithFeedback<{ meetingId: string; path: string }>('stop_recording');
+      // Phase 1: capture stop. Returns within a few hundred ms even for long
+      // recordings. Encryption + DB finalize + followup happen off-thread on
+      // the Rust side; the frontend listens for `recording-finalized`.
+      const sr = await invokeWithFeedback<{ meetingId: string; durationMs: number }>(
+        'stop_recording'
+      );
       if (!sr.ok) {
         setState((s) => ({ ...s, status: 'idle', error: null }));
         return;
       }
-      const res = sr.data;
-      const followupId = res.meetingId;
-      const encPath = res.path;
-      void invokeWithFeedback<void>('run_meeting_followup', {
-        meeting_id: followupId,
-        meetingId: followupId,
-        encrypted_path: encPath,
-        encryptedPath: encPath,
-      });
       await invokeWithFeedback<void>('close_overlay_window');
       await invokeWithFeedback<void>('hide_pulse_window');
       setState((s) => ({
         ...s,
         status: 'stopped',
         audioLevel: 0,
-        encryptedPath: res.path,
         meetingId: null,
         systemAudioActive: false,
         systemAudioWarning: null,

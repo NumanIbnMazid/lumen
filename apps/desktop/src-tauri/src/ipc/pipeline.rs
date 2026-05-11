@@ -1,8 +1,9 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, LazyLock, Mutex},
+    time::SystemTime,
 };
 
 use tauri::AppHandle;
@@ -16,6 +17,96 @@ use crate::{
 
 static SUMMARY_IN_FLIGHT: LazyLock<Mutex<HashSet<String>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
+
+#[derive(Clone)]
+struct PlaybackCacheEntry {
+    encrypted_path: PathBuf,
+    encrypted_mtime: SystemTime,
+    plaintext_path: PathBuf,
+}
+
+/// Cache of decrypted playback temp files keyed by `meeting_id`. Repeated opens
+/// of Audio Playback reuse the same plaintext WAV until the encrypted source
+/// changes (e.g. post-meeting re-encryption) or the temp file is deleted.
+static PLAYBACK_PATH_CACHE: LazyLock<Mutex<HashMap<String, PlaybackCacheEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// `meeting_id`s currently being decrypted in a background thread. Repeated
+/// IPC calls while a decrypt is in flight return `null` immediately and rely
+/// on the in-flight thread to emit `playback-ready` when it finishes.
+static PLAYBACK_DECRYPT_IN_FLIGHT: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlaybackReadyEvent {
+    meeting_id: String,
+    path: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlaybackFailedEvent {
+    meeting_id: String,
+    message: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlaybackProgressEvent {
+    meeting_id: String,
+    /// Monotonic 0..=100.
+    percent: u8,
+    /// One of `reading` | `decrypting` | `writing` (see `crypto::DecryptStage`).
+    stage: &'static str,
+}
+
+/// Invalidate any cached plaintext temp file for a meeting. Called when a
+/// recording is finalized or moved to trash so a subsequent playback opens
+/// the freshly-encrypted source.
+pub fn invalidate_playback_cache(meeting_id: &str) {
+    if let Ok(mut cache) = PLAYBACK_PATH_CACHE.lock() {
+        cache.remove(meeting_id);
+    }
+}
+
+fn cache_lookup(meeting_id: &str, encrypted_path: &PathBuf) -> Option<PathBuf> {
+    let cache = PLAYBACK_PATH_CACHE.lock().ok()?;
+    let entry = cache.get(meeting_id)?;
+    if entry.encrypted_path != *encrypted_path {
+        return None;
+    }
+    let mtime = std::fs::metadata(&entry.encrypted_path)
+        .ok()?
+        .modified()
+        .ok()?;
+    if mtime != entry.encrypted_mtime {
+        return None;
+    }
+    if !entry.plaintext_path.exists() {
+        return None;
+    }
+    Some(entry.plaintext_path.clone())
+}
+
+fn cache_store(meeting_id: &str, encrypted_path: PathBuf, plaintext_path: PathBuf) {
+    let Ok(meta) = std::fs::metadata(&encrypted_path) else {
+        return;
+    };
+    let Ok(mtime) = meta.modified() else {
+        return;
+    };
+    if let Ok(mut cache) = PLAYBACK_PATH_CACHE.lock() {
+        cache.insert(
+            meeting_id.to_string(),
+            PlaybackCacheEntry {
+                encrypted_path,
+                encrypted_mtime: mtime,
+                plaintext_path,
+            },
+        );
+    }
+}
 
 #[tauri::command]
 pub fn assign_speaker_name(
@@ -452,18 +543,102 @@ pub fn prepare_playback(meeting_id: String, encrypted_path: String) -> Result<St
 pub fn get_meeting_playback_path(
     meeting_id: String,
     db: tauri::State<'_, Arc<DbHandle>>,
+    app: AppHandle,
 ) -> Result<Option<String>, String> {
-    let Some(encrypted_path) = db
+    let Some(encrypted_path_str) = db
         .get_meeting_recording_path(&meeting_id)
         .map_err(|e| e.to_string())?
     else {
         return Ok(None);
     };
-    let path = crate::crypto::decrypt_to_temp(&PathBuf::from(&encrypted_path), &meeting_id)
-        .map_err(|e| e.to_string())?;
-    let path = path
-        .to_str()
-        .map(|s| s.to_string())
-        .ok_or_else(|| "temp path is not valid UTF-8".to_string())?;
-    Ok(Some(path))
+    let encrypted_path = PathBuf::from(&encrypted_path_str);
+
+    // Cache hit: identical encrypted source + mtime + temp file still present.
+    if let Some(cached) = cache_lookup(&meeting_id, &encrypted_path) {
+        return cached
+            .to_str()
+            .map(|s| Some(s.to_string()))
+            .ok_or_else(|| "temp path is not valid UTF-8".to_string());
+    }
+
+    // Coalesce concurrent calls — if a decrypt is already in flight, the
+    // existing thread will emit `playback-ready` when it finishes.
+    {
+        let mut in_flight = PLAYBACK_DECRYPT_IN_FLIGHT
+            .lock()
+            .map_err(|_| "lock poisoned".to_string())?;
+        if in_flight.contains(&meeting_id) {
+            return Ok(None);
+        }
+        in_flight.insert(meeting_id.clone());
+    }
+
+    let app_clone = app.clone();
+    let meeting_id_clone = meeting_id.clone();
+    let encrypted_path_for_thread = encrypted_path.clone();
+    std::thread::Builder::new()
+        .name("lumen-playback-decrypt".into())
+        .spawn(move || {
+            struct InFlightGuard {
+                meeting_id: String,
+            }
+            impl Drop for InFlightGuard {
+                fn drop(&mut self) {
+                    if let Ok(mut in_flight) = PLAYBACK_DECRYPT_IN_FLIGHT.lock() {
+                        in_flight.remove(&self.meeting_id);
+                    }
+                }
+            }
+            let _guard = InFlightGuard {
+                meeting_id: meeting_id_clone.clone(),
+            };
+
+            let progress_meeting_id = meeting_id_clone.clone();
+            let progress_app = app_clone.clone();
+            let on_progress = move |percent: u8, stage: crate::crypto::DecryptStage| {
+                let _ = progress_app.emit(
+                    "playback-progress",
+                    PlaybackProgressEvent {
+                        meeting_id: progress_meeting_id.clone(),
+                        percent,
+                        stage: stage.as_str(),
+                    },
+                );
+            };
+            let decrypt_result = crate::crypto::decrypt_to_temp_with_progress(
+                &encrypted_path_for_thread,
+                &meeting_id_clone,
+                Some(&on_progress),
+            );
+            match decrypt_result {
+                Ok(plaintext_path) => {
+                    cache_store(
+                        &meeting_id_clone,
+                        encrypted_path_for_thread,
+                        plaintext_path.clone(),
+                    );
+                    let path_str = plaintext_path.to_string_lossy().to_string();
+                    let _ = app_clone.emit(
+                        "playback-ready",
+                        PlaybackReadyEvent {
+                            meeting_id: meeting_id_clone,
+                            path: path_str,
+                        },
+                    );
+                }
+                Err(e) => {
+                    eprintln!("[lumen] playback decrypt failed: {e}");
+                    let _ = app_clone.emit(
+                        "playback-failed",
+                        PlaybackFailedEvent {
+                            meeting_id: meeting_id_clone,
+                            message: e.to_string(),
+                        },
+                    );
+                }
+            }
+        })
+        .map_err(|e| format!("failed to spawn decrypt thread: {e}"))?;
+
+    Ok(None)
 }

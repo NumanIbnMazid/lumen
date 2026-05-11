@@ -26,7 +26,9 @@ function displaySpeakerName(
 }
 
 export function TranscriptOverlay({ meetingId }: Props) {
-  const { segments } = useTranscript(meetingId);
+  // Overlay window only exists during an active recording, so the polling
+  // safety net should run fast (500ms) to recover from any dropped events.
+  const { segments } = useTranscript(meetingId, { isActive: true });
   const { speakerMap } = useSpeakers(meetingId);
   const bottomRef = useRef<HTMLDivElement>(null);
 
