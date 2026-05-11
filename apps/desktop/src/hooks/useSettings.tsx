@@ -132,7 +132,7 @@ export function normalizeSettingsInbound(s: Settings): Settings {
     assemblyAiLlmGatewayModel:
       typeof s.assemblyAiLlmGatewayModel === 'string' && s.assemblyAiLlmGatewayModel.trim()
         ? s.assemblyAiLlmGatewayModel.trim()
-        : 'gpt-5.2',
+        : 'gpt-5.1',
     assemblyAiLlmGatewayRegion: (() => {
       const r =
         typeof s.assemblyAiLlmGatewayRegion === 'string'
