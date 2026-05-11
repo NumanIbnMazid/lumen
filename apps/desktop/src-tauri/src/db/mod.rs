@@ -1,5 +1,6 @@
 use std::{path::PathBuf, sync::Mutex};
 
+use rand::Rng;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use thiserror::Error;
@@ -467,13 +468,131 @@ pub struct VoiceLibrarySpeakerRow {
 // Handle
 // ---------------------------------------------------------------------------
 
-/// Short default session label: `Session-` + first 8 hex chars of the UUID (hyphens stripped).
-fn session_placeholder_title(meeting_id: &str) -> String {
-    let short: String = meeting_id.chars().filter(|c| *c != '-').take(8).collect();
-    if short.is_empty() {
-        return format!("Session-{}", meeting_id.chars().take(8).collect::<String>());
+/// UTC calendar parts from Unix epoch milliseconds (same calendar rules as list-date labels).
+struct UtcYmdHms {
+    year: i64,
+    month0: usize,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    second: i64,
+}
+
+fn unix_ms_to_utc_ymdhms(ms: i64) -> UtcYmdHms {
+    let secs = ms / 1000;
+    let days_total = secs / 86400;
+
+    let mut year = 1970i64;
+    let mut days_remaining = days_total;
+    loop {
+        let days_in_year = if is_leap(year) { 366 } else { 365 };
+        if days_remaining < days_in_year {
+            break;
+        }
+        days_remaining -= days_in_year;
+        year += 1;
     }
-    format!("Session-{short}")
+
+    let month_days: [i64; 12] = if is_leap(year) {
+        [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    } else {
+        [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    };
+
+    let mut month = 0usize;
+    for &m in &month_days {
+        if days_remaining < m {
+            break;
+        }
+        days_remaining -= m;
+        month += 1;
+    }
+    let day = days_remaining + 1;
+
+    let time_of_day = secs.rem_euclid(86400);
+    let hour = time_of_day / 3600;
+    let minute = (time_of_day % 3600) / 60;
+    let second = time_of_day % 60;
+
+    UtcYmdHms {
+        year,
+        month0: month,
+        day,
+        hour,
+        minute,
+        second,
+    }
+}
+
+fn random_session_suffix4() -> String {
+    const CHARSET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let mut rng = rand::thread_rng();
+    (0..4)
+        .map(|_| CHARSET[rng.gen_range(0..CHARSET.len())] as char)
+        .collect()
+}
+
+/// Initial list title: `Session-YYYY-MM-DD-HHmmss+RRRR` (UTC, `RRRR` = 4 alphanumeric).
+fn session_placeholder_title(now_ms: i64) -> String {
+    let t = unix_ms_to_utc_ymdhms(now_ms);
+    let month = t.month0 + 1;
+    let rand4 = random_session_suffix4();
+    format!(
+        "Session-{y:04}-{mo:02}-{d:02}-{hh:02}{mm:02}{ss:02}+{rand4}",
+        y = t.year,
+        mo = month,
+        d = t.day,
+        hh = t.hour,
+        mm = t.minute,
+        ss = t.second,
+        rand4 = rand4,
+    )
+}
+
+/// True if `title` is an auto-generated session label we may replace after recording (legacy UUID-based or new datetime-based).
+fn is_session_generated_placeholder_title(title: &str, meeting_id: &str) -> bool {
+    if title.is_empty() {
+        return true;
+    }
+    if title == format!("Session-{meeting_id}") {
+        return true;
+    }
+    let short: String = meeting_id.chars().filter(|c| *c != '-').take(8).collect();
+    if !short.is_empty() && title == format!("Session-{short}") {
+        return true;
+    }
+    is_session_datetime_placeholder_title(title)
+}
+
+/// `Session-YYYY-MM-DD-HHmmss+RRRR` (UTC), `RRRR` = 4 alphanumeric.
+fn is_session_datetime_placeholder_title(title: &str) -> bool {
+    let Some(inner) = title.strip_prefix("Session-") else {
+        return false;
+    };
+    let Some((stamp, suffix)) = inner.rsplit_once('+') else {
+        return false;
+    };
+    if suffix.len() != 4 || !suffix.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return false;
+    }
+    let parts: Vec<&str> = stamp.split('-').collect();
+    if parts.len() != 4 {
+        return false;
+    }
+    let (y, mo, d, hms) = (parts[0], parts[1], parts[2], parts[3]);
+    if y.len() != 4 || !y.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    if mo.len() != 2 || !mo.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    if d.len() != 2 || !d.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    if hms.len() != 6 || !hms.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    true
 }
 
 pub struct DbHandle {
@@ -534,7 +653,7 @@ impl DbHandle {
 
     pub fn insert_meeting(&self, meeting_id: &str) -> Result<(), DbError> {
         let now = now_ms();
-        let title = session_placeholder_title(meeting_id);
+        let title = session_placeholder_title(now);
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT OR IGNORE INTO meeting (id, title, status, created_at, started_at)
@@ -616,6 +735,24 @@ impl DbHandle {
     pub fn auto_title_meeting(&self, meeting_id: &str) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
 
+        let manual: i64 = conn.query_row(
+            "SELECT COALESCE(title_regen_after_stop, 0) FROM meeting WHERE id = ?1",
+            params![meeting_id],
+            |row| row.get(0),
+        )?;
+        if manual != 0 {
+            return Ok(());
+        }
+
+        let prev_title: String = conn.query_row(
+            "SELECT COALESCE(title, '') FROM meeting WHERE id = ?1",
+            params![meeting_id],
+            |row| row.get(0),
+        )?;
+        if !prev_title.is_empty() && !is_session_generated_placeholder_title(&prev_title, meeting_id) {
+            return Ok(());
+        }
+
         let segment_text: Option<String> = {
             let mut stmt = conn.prepare(
                 "SELECT text FROM transcript_segment
@@ -658,14 +795,11 @@ impl DbHandle {
             None => unix_ms_to_date_label(created_at),
         };
 
-        let ph = session_placeholder_title(meeting_id);
-        let ph_legacy = format!("Session-{}", meeting_id);
         conn.execute(
             "UPDATE meeting
              SET title = ?1
-             WHERE id = ?2 AND COALESCE(title_regen_after_stop, 0) = 0
-               AND (title IS NULL OR title = ?3 OR title = ?4)",
-            params![title, meeting_id, ph, ph_legacy],
+             WHERE id = ?2 AND COALESCE(title_regen_after_stop, 0) = 0 AND COALESCE(title, '') = ?3",
+            params![title, meeting_id, prev_title],
         )?;
         refresh_meeting_search_row(&conn, meeting_id)?;
         Ok(())
@@ -2290,46 +2424,16 @@ fn build_broad_fts_query(query: &str) -> String {
 
 /// Simple UTC date label for auto-title fallback: "Session — May 7, 14:02"
 fn unix_ms_to_date_label(ms: i64) -> String {
-    let secs = ms / 1000;
-    let days_total = secs / 86400;
-
-    let mut year = 1970i64;
-    let mut days_remaining = days_total;
-    loop {
-        let days_in_year = if is_leap(year) { 366 } else { 365 };
-        if days_remaining < days_in_year {
-            break;
-        }
-        days_remaining -= days_in_year;
-        year += 1;
-    }
-
-    let month_days: [i64; 12] = if is_leap(year) {
-        [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-    } else {
-        [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-    };
     const MONTH_NAMES: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-
-    let mut month = 0usize;
-    for &m in &month_days {
-        if days_remaining < m {
-            break;
-        }
-        days_remaining -= m;
-        month += 1;
-    }
-    let day = days_remaining + 1;
-
-    let time_of_day = secs % 86400;
-    let hour = time_of_day / 3600;
-    let minute = (time_of_day % 3600) / 60;
-
+    let t = unix_ms_to_utc_ymdhms(ms);
     format!(
         "Session — {} {}, {:02}:{:02}",
-        MONTH_NAMES[month], day, hour, minute
+        MONTH_NAMES[t.month0],
+        t.day,
+        t.hour,
+        t.minute
     )
 }
 
@@ -2374,6 +2478,49 @@ mod sanitize_recap_template_id_tests {
     fn preserves_user_template_ids() {
         assert_eq!(sanitize_recap_template_id("weekly_sync"), "weekly_sync");
         assert_eq!(sanitize_recap_template_id(" My Title "), "My Title");
+    }
+}
+
+#[cfg(test)]
+mod session_placeholder_title_tests {
+    use super::{
+        is_session_datetime_placeholder_title, is_session_generated_placeholder_title,
+        session_placeholder_title,
+    };
+
+    #[test]
+    fn placeholder_has_session_date_time_plus_suffix() {
+        let t = session_placeholder_title(1_704_067_200_000);
+        assert!(t.starts_with("Session-"));
+        assert!(t.contains('+'), "{t}");
+        let (left, suf) = t.rsplit_once('+').unwrap();
+        assert_eq!(suf.len(), 4);
+        assert!(suf.chars().all(|c| c.is_ascii_alphanumeric()));
+        assert!(left.starts_with("Session-20"));
+        // `Session-YYYY-MM-DD-HHmmss` → four `-` before `+`.
+        assert_eq!(left.matches('-').count(), 4);
+    }
+
+    #[test]
+    fn datetime_placeholder_detection() {
+        assert!(is_session_datetime_placeholder_title(
+            "Session-2026-01-15-143052+a3Z9"
+        ));
+        assert!(!is_session_datetime_placeholder_title(
+            "Session-2026-01-15-143052+toolong"
+        ));
+        assert!(!is_session_datetime_placeholder_title("Session-2026-01-15-14+a3Z9"));
+        assert!(!is_session_datetime_placeholder_title("Custom title+a3Z9"));
+    }
+
+    #[test]
+    fn legacy_uuid_hex_placeholder_still_recognized() {
+        let id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        assert!(is_session_generated_placeholder_title("Session-aaaaaaaa", id));
+        assert!(is_session_generated_placeholder_title(
+            "Session-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            id
+        ));
     }
 }
 
