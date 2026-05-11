@@ -231,14 +231,14 @@ fn default_transcription_backend() -> String {
 }
 
 fn default_assembly_ai_llm_gateway_model() -> String {
-    "gemini-2.5-flash-lite".to_string()
+    "gpt-5.2".to_string()
 }
 
 fn default_assembly_ai_llm_gateway_region() -> String {
     "us".to_string()
 }
 fn default_speechmatics_region() -> String {
-    "eu2".to_string()
+    "eu1".to_string()
 }
 fn default_theme() -> String {
     "system".to_string()

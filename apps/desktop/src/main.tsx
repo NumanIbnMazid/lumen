@@ -5,7 +5,7 @@ import App from './App';
 import { AppErrorBoundary } from './components/AppErrorBoundary.js';
 import { ThemeProvider } from './components/ThemeProvider.js';
 import type { Settings } from './hooks/useSettings.js';
-import type { ThemeKey } from './hooks/useTheme.js';
+import { type ThemeKey, applyDocumentTheme } from './lib/documentTheme.js';
 import { installGlobalErrorHandlers } from './lib/globalErrorHandlers.js';
 import './index.css';
 
@@ -50,6 +50,10 @@ async function bootstrap() {
 
   const rootEl = document.getElementById('root');
   if (!rootEl) throw new Error('#root element not found');
+
+  // Before first paint: Pulse and other extra webviews otherwise render with undefined
+  // `--lumen-*` tokens until React's first `useEffect` runs (blank / white shell on Windows).
+  applyDocumentTheme(initialTheme);
 
   ReactDOM.createRoot(rootEl).render(
     <React.StrictMode>

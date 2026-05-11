@@ -292,11 +292,7 @@ fn finish_chat(
     let region = settings.assembly_ai_llm_gateway_region.as_str();
     let url = gateway_base_url(region);
     let model = settings.assembly_ai_llm_gateway_model.trim();
-    let model_use = if model.is_empty() {
-        "gemini-2.5-flash-lite"
-    } else {
-        model
-    };
+    let model_use = if model.is_empty() { "gpt-5.2" } else { model };
 
     let nip = recap_user_turn_prefix_block().trim();
     let user = format!(

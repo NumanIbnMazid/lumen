@@ -44,7 +44,7 @@ pub fn start_transcription(
 
     let mut region = settings.speechmatics_region.trim().to_ascii_lowercase();
     if region.is_empty() {
-        region = "eu2".to_string();
+        region = "eu1".to_string();
     }
 
     transcription

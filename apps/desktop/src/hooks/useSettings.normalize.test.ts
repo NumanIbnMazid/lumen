@@ -16,10 +16,10 @@ function baseSettings(overrides: Partial<Settings> = {}): Settings {
     firstRunComplete: true,
     transcriptionBackend: 'speechmatics',
     assemblyAiApiKey: null,
-    assemblyAiLlmGatewayModel: 'gemini-2.5-flash-lite',
+    assemblyAiLlmGatewayModel: 'gpt-5.2',
     assemblyAiLlmGatewayRegion: 'us',
     speechmaticsApiKey: 'k',
-    speechmaticsRegion: 'eu2',
+    speechmaticsRegion: 'eu1',
     micDevice: null,
     captureSystemAudio: false,
     theme: 'system',
@@ -39,7 +39,7 @@ describe('normalizeSettingsInbound', () => {
 
   it('defaults empty gateway model', () => {
     const n = normalizeSettingsInbound(baseSettings({ assemblyAiLlmGatewayModel: '  ' }));
-    expect(n.assemblyAiLlmGatewayModel).toBe('gemini-2.5-flash-lite');
+    expect(n.assemblyAiLlmGatewayModel).toBe('gpt-5.2');
   });
 
   it('normalizes gateway region to us or eu', () => {
@@ -99,6 +99,6 @@ describe('normalizeSettingsInbound', () => {
 
   it('defaults speechmatics region', () => {
     const n = normalizeSettingsInbound(baseSettings({ speechmaticsRegion: '' }));
-    expect(n.speechmaticsRegion).toBe('eu2');
+    expect(n.speechmaticsRegion).toBe('eu1');
   });
 });

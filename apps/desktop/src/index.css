@@ -22,6 +22,26 @@ body {
   overflow-x: hidden;
 }
 
+/* Native `<select>` / `<option>` — WebView2 often ignores app text color until tokens + scheme apply. */
+select,
+select.glass-input {
+  background-color: var(--lumen-input-fill);
+  color: var(--lumen-text-primary);
+  border-color: var(--lumen-input-border);
+}
+
+select:focus,
+select.glass-input:focus {
+  background-color: var(--lumen-input-fill-focus);
+  border-color: var(--lumen-input-border-focus);
+}
+
+option,
+optgroup {
+  background-color: var(--lumen-bg-deep);
+  color: var(--lumen-text-primary);
+}
+
 /* Pulse recording window — no document scroll; shell sizes the native window. */
 html:has(body.pulse-window),
 body.pulse-window {
