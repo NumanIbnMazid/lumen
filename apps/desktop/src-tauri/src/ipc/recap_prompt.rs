@@ -132,7 +132,10 @@ mod recap_prompt_tests {
 
     #[test]
     fn builtin_template_notes_standup_distinct_from_meeting() {
-        assert_ne!(builtin_template_notes("standup"), builtin_template_notes("meeting"));
+        assert_ne!(
+            builtin_template_notes("standup"),
+            builtin_template_notes("meeting")
+        );
     }
 
     #[test]

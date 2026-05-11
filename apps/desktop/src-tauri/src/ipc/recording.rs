@@ -1,13 +1,26 @@
 use std::{sync::Arc, time::Duration};
 
 use serde::Serialize;
-use tauri::{Emitter, Manager, State};
+use tauri::{webview::Color, Emitter, Manager, State};
 use uuid::Uuid;
 
 use crate::{
     audio::{mic::AudioDeviceInfo, RecordingHandle},
     db::DbHandle,
 };
+
+/// Matches `--lumen-bg-deep` for each theme so the OS-level HWND background
+/// behind the still-loading WebView2 paints the same color the body will use
+/// once tokens apply. Used by the on-demand fallback build path so a fresh
+/// webview does not flash white on Windows while CSS arrives.
+fn pulse_hwnd_background(theme: &str) -> Color {
+    match theme {
+        "daybreak" => Color(247, 245, 240, 255), // #f7f5f0
+        "eclipse" => Color(0, 0, 0, 255),
+        // midnight and "system" both render against dark surfaces by default.
+        _ => Color(7, 7, 11, 255), // #07070b
+    }
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -190,40 +203,62 @@ pub fn resize_pulse_window(app: tauri::AppHandle, width: f64, height: f64) -> Re
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-pub fn open_pulse_window(app: tauri::AppHandle, meeting_id: String) -> Result<(), String> {
-    // Fast path: if Pulse already exists (often minimized/hidden), bring it
-    // back in one click.
-    if let Some(w) = app.get_webview_window("pulse") {
-        let _ = w.unminimize();
-        w.show().map_err(|e| e.to_string())?;
-        w.set_focus().map_err(|e| e.to_string())?;
-        return Ok(());
-    }
-    let url = format!("/?pulse=true&meetingId={}", meeting_id);
-    tauri::WebviewWindowBuilder::new(&app, "pulse", tauri::WebviewUrl::App(url.into()))
+/// Build the Pulse window. When `visible` is false the webview is created
+/// hidden so the app can preload it at startup; on first record click we just
+/// `show()` instead of cold-starting a fresh WebView2 in the middle of
+/// `start_recording`, which previously left users staring at a black,
+/// unresponsive Pulse shell on Windows.
+pub(crate) fn build_pulse_window(
+    app: &tauri::AppHandle,
+    meeting_id: Option<&str>,
+    visible: bool,
+) -> Result<(), String> {
+    let settings = crate::ipc::settings::get_settings();
+    let url = match meeting_id {
+        Some(id) => format!("/?pulse=true&meetingId={id}"),
+        // Preloaded shell; Pulse.tsx listens for `pulse-set-meeting-id` to
+        // bind to a session once recording actually starts.
+        None => "/?pulse=true".to_string(),
+    };
+    tauri::WebviewWindowBuilder::new(app, "pulse", tauri::WebviewUrl::App(url.into()))
         .title("Lumen Recording")
-        // Match `PULSE_COLLAPSED_FLOOR_FULL_CHROME_H` / Pulse.tsx first paint; TS resizes after measure.
+        // Match `PULSE_COLLAPSED_FLOOR_FULL_CHROME_H` / Pulse.tsx first paint;
+        // TS resizes after measure.
         .inner_size(440.0, 350.0)
         .min_inner_size(400.0, 180.0)
+        .background_color(pulse_hwnd_background(&settings.theme))
         .devtools(false)
         .resizable(true)
         .skip_taskbar(false)
-        .focused(true)
+        .visible(visible)
+        .focused(visible)
         .build()
         .map(|_| ())
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn close_pulse_window(app: tauri::AppHandle) -> Result<(), String> {
+pub fn open_pulse_window(app: tauri::AppHandle, meeting_id: String) -> Result<(), String> {
+    // Fast path: Pulse was preloaded at app startup (or is already showing for
+    // an earlier session). Tell it which meeting to bind to, then bring it
+    // forward. No new WebView2 is created here, so there is no cold-start race
+    // against the heartbeat + transcription startup that follows.
     if let Some(w) = app.get_webview_window("pulse") {
-        w.close().map_err(|e| e.to_string())
-    } else {
-        Ok(())
+        let _ = app.emit_to("pulse", "pulse-set-meeting-id", meeting_id.clone());
+        let _ = w.unminimize();
+        w.show().map_err(|e| e.to_string())?;
+        w.set_focus().map_err(|e| e.to_string())?;
+        return Ok(());
     }
+    // Fallback: preload was somehow lost (e.g. user closed Pulse via OS X and
+    // we have not yet re-preloaded). Build a fresh visible window.
+    build_pulse_window(&app, Some(&meeting_id), true)
 }
 
+/// Hide Pulse without destroying it. Used by the in-app Close button, the
+/// stop-recording flow, and the OS title-bar `CloseRequested` interceptor in
+/// `main.rs`. Keeping the preloaded WebView2 alive across sessions avoids the
+/// Windows black-shell cold-start hang.
 #[tauri::command]
 pub fn hide_pulse_window(app: tauri::AppHandle) -> Result<(), String> {
     if let Some(w) = app.get_webview_window("pulse") {
