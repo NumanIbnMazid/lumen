@@ -394,6 +394,16 @@ function SessionRecapTabInner({
           presentAppError(payload.message ?? 'Recap generation failed');
         },
       ],
+      [
+        'post-processing-cancelled',
+        (payload) => {
+          if (payloadMeetingId(payload) !== meetingId) return;
+          clearPipelineState(meetingId);
+          setPhase('idle');
+          generationBaselineCreatedAtRef.current = null;
+          setRegenBusy(false);
+        },
+      ],
     ];
     for (const [ev, fn] of handlers) {
       listen(ev, ({ payload }) => {

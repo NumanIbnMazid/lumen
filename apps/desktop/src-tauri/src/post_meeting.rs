@@ -98,12 +98,17 @@ fn run_recap_and_persist(
         .meeting_has_summary(meeting_id)
         .map_err(|e| format!("meeting_has_summary: {e}"))?;
 
+    let db_recap_abort = Arc::clone(db);
+    let mid_recap_abort = meeting_id.to_string();
+    let mut should_abort_recap =
+        || should_abort_post_processing(db_recap_abort.as_ref(), mid_recap_abort.as_str());
     let out = assemblyai_gateway_recap::summarize_transcript_via_assembly_gateway(
         settings,
         recap_tpl,
         recap_lang,
         recap_detail,
         transcript_lines,
+        &mut should_abort_recap,
     )?;
 
     let session_list_for_meeting = out.session_list_title.clone();

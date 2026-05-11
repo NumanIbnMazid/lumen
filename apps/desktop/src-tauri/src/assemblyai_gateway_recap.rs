@@ -6,7 +6,10 @@ use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 
-use crate::db::SummarySectionDraft;
+use crate::{
+    db::SummarySectionDraft,
+    meeting_abort::POST_PROCESSING_ABORTED_MSG,
+};
 use crate::ipc::{
     recap_prompt::{
         builtin_template_notes, detail_block, json_schema_instructions, language_instruction,
@@ -218,6 +221,7 @@ pub fn summarize_transcript_via_assembly_gateway(
     output_language: &str,
     detail_level: &str,
     transcript: &[TranscriptLineJson],
+    should_abort: &mut impl FnMut() -> bool,
 ) -> Result<GatewayRecapOut, String> {
     let key = settings
         .assembly_ai_api_key
@@ -231,6 +235,10 @@ pub fn summarize_transcript_via_assembly_gateway(
 
     if transcript.is_empty() {
         return Err("No transcript lines to recap.".into());
+    }
+
+    if should_abort() {
+        return Err(POST_PROCESSING_ABORTED_MSG.to_string());
     }
 
     let tpl = sidecar_builtin_template_id(recap_template_id);
@@ -278,9 +286,9 @@ pub fn summarize_transcript_via_assembly_gateway(
 
     if !extras.is_empty() {
         let sys_ex = sys + &format!("\n\nAdditional user instructions:\n{extras}");
-        return finish_chat(key, settings, transcript_eff, sys_ex);
+        return finish_chat(key, settings, transcript_eff, sys_ex, should_abort);
     }
-    finish_chat(key, settings, transcript_eff, sys)
+    finish_chat(key, settings, transcript_eff, sys, should_abort)
 }
 
 fn finish_chat(
@@ -288,6 +296,7 @@ fn finish_chat(
     settings: &Settings,
     transcript_eff: String,
     system: String,
+    should_abort: &mut impl FnMut() -> bool,
 ) -> Result<GatewayRecapOut, String> {
     let region = settings.assembly_ai_llm_gateway_region.as_str();
     let url = gateway_base_url(region);
@@ -326,6 +335,10 @@ fn finish_chat(
     );
     hdr.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
+    if should_abort() {
+        return Err(POST_PROCESSING_ABORTED_MSG.to_string());
+    }
+
     let c = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(30))
         .timeout(Duration::from_secs(300))
@@ -338,8 +351,18 @@ fn finish_chat(
         .json(&req)
         .send()
         .map_err(|e| format!("AssemblyAI LLM Gateway: {e}"))?;
+
+    if should_abort() {
+        drop(resp);
+        return Err(POST_PROCESSING_ABORTED_MSG.to_string());
+    }
+
     let status = resp.status();
     let body_txt = resp.text().map_err(|e| e.to_string())?;
+
+    if should_abort() {
+        return Err(POST_PROCESSING_ABORTED_MSG.to_string());
+    }
     if !status.is_success() {
         let hint = body_txt.trim();
         let short = if hint.len() > 600 {
