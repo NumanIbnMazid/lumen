@@ -676,6 +676,26 @@ impl DbHandle {
         })
     }
 
+    /// Test-only constructor: runs `SCHEMA` + every migration on an
+    /// in-memory SQLite, then wraps the connection in `DbHandle`. Used by
+    /// unit tests so they can exercise the same public methods as
+    /// production code without touching the user's `~/.lumen/lumen.db`.
+    #[cfg(test)]
+    pub(crate) fn open_in_memory() -> Result<Self, DbError> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(SCHEMA)?;
+        for migration in MIGRATIONS.iter() {
+            conn.execute_batch(migration)?;
+        }
+        ensure_speaker_match_source_column(&conn)?;
+        ensure_transcript_segment_speaker_audit_columns(&conn)?;
+        ensure_summary_output_language_columns(&conn)?;
+        ensure_summary_section_end_time_s(&conn)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
     // -------------------------------------------------------------------------
     // Meeting helpers
     // -------------------------------------------------------------------------
@@ -1307,7 +1327,40 @@ impl DbHandle {
     // Transcript helpers
     // -------------------------------------------------------------------------
 
+    /// Inserts a transcript segment and refreshes the meeting's FTS row.
+    ///
+    /// **Do not call this from the live recording hot path** — the FTS
+    /// refresh is `O(N)` over the meeting's entire transcript-to-date
+    /// (group_concat over every segment + summary + speaker), so calling
+    /// it per Speechmatics final makes long sessions go quadratic and
+    /// starves the global `Mutex<Connection>` on Windows. The live path
+    /// uses [`Self::insert_transcript_segment_streaming`] and re-runs FTS
+    /// exactly once in the stop-finalize thread via
+    /// [`Self::refresh_meeting_search`].
     pub fn insert_transcript_segment(
+        &self,
+        meeting_id: &str,
+        start_ms: i64,
+        end_ms: i64,
+        text: &str,
+        language: Option<&str>,
+        confidence: Option<f64>,
+    ) -> Result<TranscriptSegmentRow, DbError> {
+        let row = self.insert_transcript_segment_streaming(
+            meeting_id, start_ms, end_ms, text, language, confidence,
+        )?;
+        {
+            let conn = self.conn.lock().unwrap();
+            refresh_meeting_search_row(&conn, meeting_id)?;
+        }
+        Ok(row)
+    }
+
+    /// Streaming variant of [`Self::insert_transcript_segment`] — inserts
+    /// the row but does **not** refresh the FTS index. The caller is
+    /// responsible for invoking [`Self::refresh_meeting_search`] once the
+    /// streaming burst ends (typically from the stop-finalize thread).
+    pub fn insert_transcript_segment_streaming(
         &self,
         meeting_id: &str,
         start_ms: i64,
@@ -1326,7 +1379,6 @@ impl DbHandle {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, NULL, ?8)",
                 params![id, meeting_id, start_ms, end_ms, text, language, confidence, now],
             )?;
-            refresh_meeting_search_row(&conn, meeting_id)?;
         }
         Ok(TranscriptSegmentRow {
             id,
@@ -1341,6 +1393,54 @@ impl DbHandle {
             speaker_update_reason: None,
             created_at: now,
         })
+    }
+
+    /// Public hook for callers to rebuild the meeting's FTS row after a
+    /// streaming insert burst. Idempotent and cheap-ish at one O(N) call
+    /// per recording.
+    pub fn refresh_meeting_search(&self, meeting_id: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        refresh_meeting_search_row(&conn, meeting_id)
+    }
+
+    /// Returns transcript segments whose `created_at` **or**
+    /// `speaker_updated_at` is strictly greater than `cursor_ms`.
+    ///
+    /// Used by the frontend's safety-net poll during live recording: it
+    /// keeps a high-water-mark cursor and pulls only new segments and
+    /// rows whose speaker assignment changed since the last tick. Replaces
+    /// the full-table `get_transcript_segments` poll, cutting the DB lock
+    /// hold time from `O(N)` to `O(new rows)` per tick.
+    pub fn get_transcript_segments_since(
+        &self,
+        meeting_id: &str,
+        cursor_ms: i64,
+    ) -> Result<Vec<TranscriptSegmentRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, meeting_id, start_ms, end_ms, text, language, confidence, speaker_id,
+                    speaker_updated_at, speaker_update_reason, created_at
+             FROM transcript_segment
+             WHERE meeting_id = ?1
+               AND (created_at > ?2 OR (speaker_updated_at IS NOT NULL AND speaker_updated_at > ?2))
+             ORDER BY start_ms",
+        )?;
+        let rows = stmt.query_map(params![meeting_id, cursor_ms], |row| {
+            Ok(TranscriptSegmentRow {
+                id: row.get(0)?,
+                meeting_id: row.get(1)?,
+                start_ms: row.get(2)?,
+                end_ms: row.get(3)?,
+                text: row.get(4)?,
+                language: row.get(5)?,
+                confidence: row.get(6)?,
+                speaker_id: row.get(7)?,
+                speaker_updated_at: row.get(8)?,
+                speaker_update_reason: row.get(9)?,
+                created_at: row.get(10)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
     }
 
     /// Clears live-capture transcript rows so cloud batch (or reload) can repopulate
@@ -1397,6 +1497,24 @@ impl DbHandle {
     // -------------------------------------------------------------------------
 
     pub fn insert_speaker(&self, meeting_id: &str, label: &str) -> Result<SpeakerRow, DbError> {
+        let row = self.insert_speaker_streaming(meeting_id, label)?;
+        {
+            let conn = self.conn.lock().unwrap();
+            refresh_meeting_search_row(&conn, meeting_id)?;
+        }
+        Ok(row)
+    }
+
+    /// Streaming variant of [`Self::insert_speaker`] — inserts the row but
+    /// skips the per-call FTS refresh. The live recording path uses this
+    /// alongside [`Self::insert_transcript_segment_streaming`]; the
+    /// stop-finalize thread runs [`Self::refresh_meeting_search`] once
+    /// when the burst ends.
+    pub fn insert_speaker_streaming(
+        &self,
+        meeting_id: &str,
+        label: &str,
+    ) -> Result<SpeakerRow, DbError> {
         let id = Uuid::new_v4().to_string();
         let now = now_ms();
         {
@@ -1407,7 +1525,6 @@ impl DbHandle {
                  VALUES (?1, ?2, ?3, NULL, NULL, 'unknown', ?4)",
                 params![id, meeting_id, label, now],
             )?;
-            refresh_meeting_search_row(&conn, meeting_id)?;
         }
         Ok(SpeakerRow {
             id,
@@ -1418,6 +1535,31 @@ impl DbHandle {
             match_source: "unknown".to_string(),
             created_at: now,
         })
+    }
+
+    /// Streaming upsert by label. Looks up the existing speaker row first
+    /// (cheap), otherwise inserts a new one without refreshing FTS. Used
+    /// by the Speechmatics live path; the burst-end refresh is handled by
+    /// [`Self::refresh_meeting_search`] from the stop-finalize thread.
+    ///
+    /// Returns the speaker row along with a boolean indicating whether
+    /// a brand-new row was inserted (`true`) or an existing one was
+    /// returned unchanged (`false`). Callers use this flag to decide
+    /// whether to fan a `speaker-updated` UI event; emitting on every
+    /// existing-speaker hit during live transcription causes the
+    /// frontend's `useSpeakers` to re-load and the transcript section
+    /// to visibly blink on Windows WebView2 (~once per Speechmatics
+    /// `max_delay`, ≈ 0.7 s).
+    pub fn upsert_speaker_by_label_streaming(
+        &self,
+        meeting_id: &str,
+        label: &str,
+    ) -> Result<(SpeakerRow, bool), DbError> {
+        if let Some(existing) = self.get_speaker_by_label(meeting_id, label)? {
+            return Ok((existing, false));
+        }
+        let row = self.insert_speaker_streaming(meeting_id, label)?;
+        Ok((row, true))
     }
 
     pub fn get_speaker(&self, speaker_id: &str) -> Result<Option<SpeakerRow>, DbError> {
@@ -2635,5 +2777,230 @@ mod overlapping_schema_migration_tests {
             .unwrap()
             .is_some();
         assert!(present_after);
+    }
+}
+
+#[cfg(test)]
+mod streaming_insert_tests {
+    use super::*;
+
+    /// Returns whatever the meeting_search row says, or `None` when the row
+    /// is missing entirely. Used to assert FTS deferral / refresh behaviour.
+    fn fts_content(db: &DbHandle, meeting_id: &str) -> Option<String> {
+        let conn = db.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT content FROM meeting_search WHERE meeting_id = ?1",
+            params![meeting_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .unwrap()
+    }
+
+    fn fresh_db_with_meeting() -> (DbHandle, String) {
+        let db = DbHandle::open_in_memory().expect("open in-memory DB");
+        let meeting_id = "m-test".to_string();
+        db.insert_meeting(&meeting_id).expect("insert meeting");
+        (db, meeting_id)
+    }
+
+    #[test]
+    fn streaming_insert_does_not_refresh_fts_row() {
+        let (db, mid) = fresh_db_with_meeting();
+        let before = fts_content(&db, &mid).unwrap_or_default();
+
+        // Streaming inserts add transcript text but the FTS row should still
+        // reflect the pre-insert state — we deliberately defer the refresh
+        // so live recording avoids the O(N) group_concat per segment.
+        for i in 0..5 {
+            db.insert_transcript_segment_streaming(
+                &mid,
+                i * 1000,
+                (i + 1) * 1000,
+                &format!("hello world {i}"),
+                Some("en"),
+                None,
+            )
+            .expect("streaming insert");
+        }
+
+        let after = fts_content(&db, &mid).unwrap_or_default();
+        assert_eq!(
+            before, after,
+            "streaming insert must not touch meeting_search"
+        );
+        assert!(!after.contains("hello world"));
+    }
+
+    #[test]
+    fn refresh_meeting_search_picks_up_streaming_inserts() {
+        let (db, mid) = fresh_db_with_meeting();
+
+        for i in 0..3 {
+            db.insert_transcript_segment_streaming(
+                &mid,
+                i * 1000,
+                (i + 1) * 1000,
+                &format!("sentence{i}"),
+                Some("en"),
+                None,
+            )
+            .expect("streaming insert");
+        }
+        // Burst end — the stop-finalize thread would call this once.
+        db.refresh_meeting_search(&mid)
+            .expect("refresh meeting search");
+
+        let after = fts_content(&db, &mid).unwrap_or_default();
+        for i in 0..3 {
+            assert!(
+                after.contains(&format!("sentence{i}")),
+                "FTS row missing sentence{i} after refresh: {after}"
+            );
+        }
+    }
+
+    #[test]
+    fn eager_insert_keeps_fts_row_current_per_call() {
+        let (db, mid) = fresh_db_with_meeting();
+
+        // The non-streaming variant is what notes/imports use — it still
+        // refreshes FTS per call so search stays usable for those paths.
+        db.insert_transcript_segment(&mid, 0, 1000, "alpha bravo", Some("en"), None)
+            .expect("eager insert");
+
+        let after = fts_content(&db, &mid).unwrap_or_default();
+        assert!(
+            after.contains("alpha bravo"),
+            "eager insert should refresh FTS: {after}"
+        );
+    }
+
+    #[test]
+    fn streaming_speaker_insert_does_not_refresh_fts_row() {
+        let (db, mid) = fresh_db_with_meeting();
+
+        let (_, s1_is_new) = db
+            .upsert_speaker_by_label_streaming(&mid, "S1")
+            .expect("streaming speaker");
+        let (_, s2_is_new) = db
+            .upsert_speaker_by_label_streaming(&mid, "S2")
+            .expect("streaming speaker");
+        assert!(s1_is_new, "S1 should be inserted on first sight");
+        assert!(s2_is_new, "S2 should be inserted on first sight");
+
+        let after = fts_content(&db, &mid).unwrap_or_default();
+        assert!(!after.contains("S1"));
+        assert!(!after.contains("S2"));
+
+        db.refresh_meeting_search(&mid).expect("refresh");
+        let refreshed = fts_content(&db, &mid).unwrap_or_default();
+        assert!(refreshed.to_lowercase().contains("s1"));
+        assert!(refreshed.to_lowercase().contains("s2"));
+    }
+
+    #[test]
+    fn upsert_streaming_speaker_reports_existing_vs_new() {
+        // The "is new" flag is the gate behind the `speaker-updated` event
+        // emitted by `transcription::speechmatics`. The Speechmatics live
+        // path calls `upsert_speaker_by_label_streaming` for every word
+        // chunk; if this returned `true` (new) every time, the frontend's
+        // `useSpeakers` would re-fetch and the transcript section would
+        // visibly blink at the Speechmatics `max_delay` cadence.
+        let (db, mid) = fresh_db_with_meeting();
+
+        let (first, is_new_first) = db
+            .upsert_speaker_by_label_streaming(&mid, "S1")
+            .expect("first upsert");
+        assert!(is_new_first);
+
+        let (second, is_new_second) = db
+            .upsert_speaker_by_label_streaming(&mid, "S1")
+            .expect("second upsert");
+        assert!(!is_new_second, "S1 already exists — must report not-new");
+        assert_eq!(first.id, second.id, "must return the same speaker row id");
+
+        let (_, is_new_third) = db
+            .upsert_speaker_by_label_streaming(&mid, "S2")
+            .expect("third upsert");
+        assert!(is_new_third, "S2 is a new label — must report new");
+    }
+
+    #[test]
+    fn get_transcript_segments_since_returns_only_rows_past_cursor() {
+        let (db, mid) = fresh_db_with_meeting();
+
+        // Insert four segments; the streaming inserts assign created_at
+        // = now_ms() at call time. Spacing them via sleep is too flaky in
+        // CI, so we patch the cursor with the first row's created_at and
+        // verify the subsequent rows are returned.
+        let _row_a = db
+            .insert_transcript_segment_streaming(&mid, 0, 1000, "a", Some("en"), None)
+            .expect("insert a");
+        // Force a 2ms gap so created_at moves forward.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let row_b = db
+            .insert_transcript_segment_streaming(&mid, 1000, 2000, "b", Some("en"), None)
+            .expect("insert b");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let row_c = db
+            .insert_transcript_segment_streaming(&mid, 2000, 3000, "c", Some("en"), None)
+            .expect("insert c");
+
+        // Cursor = b.created_at means we should see only `c` (rows strictly
+        // after the cursor).
+        let after_b = db
+            .get_transcript_segments_since(&mid, row_b.created_at)
+            .expect("delta query");
+        assert_eq!(
+            after_b.len(),
+            1,
+            "expected only c past cursor, got: {after_b:?}"
+        );
+        assert_eq!(after_b[0].text, "c");
+
+        // Cursor = c.created_at returns empty (nothing newer).
+        let after_c = db
+            .get_transcript_segments_since(&mid, row_c.created_at)
+            .expect("delta query");
+        assert!(
+            after_c.is_empty(),
+            "expected no rows past cursor, got: {after_c:?}"
+        );
+
+        // Cursor = 0 returns everything (used as the initial value before
+        // the frontend hydrates from the snapshot).
+        let all = db
+            .get_transcript_segments_since(&mid, 0)
+            .expect("delta query");
+        assert_eq!(all.len(), 3);
+    }
+
+    #[test]
+    fn get_transcript_segments_since_picks_up_speaker_assignment_changes() {
+        let (db, mid) = fresh_db_with_meeting();
+
+        let row = db
+            .insert_transcript_segment_streaming(&mid, 0, 1000, "hi", Some("en"), None)
+            .expect("insert");
+        let after_insert = row.created_at;
+        // Cursor at row.created_at returns nothing yet.
+        let none = db
+            .get_transcript_segments_since(&mid, after_insert)
+            .expect("delta query");
+        assert!(none.is_empty());
+
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let speaker = db.insert_speaker_streaming(&mid, "S1").expect("speaker");
+        db.assign_speaker_to_segment(&row.id, &speaker.id, "test")
+            .expect("assign");
+
+        // Cursor at the original created_at should now pick up the row
+        // because speaker_updated_at advanced past it.
+        let updated = db
+            .get_transcript_segments_since(&mid, after_insert)
+            .expect("delta query");
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].speaker_id.as_deref(), Some(speaker.id.as_str()));
     }
 }

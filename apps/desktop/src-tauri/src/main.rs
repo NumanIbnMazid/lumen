@@ -48,7 +48,8 @@ use ipc::{
     settings::{get_settings, save_settings},
     transcription::{
         close_overlay_window, get_active_transcription_backend, get_transcript_segments,
-        open_overlay_window, show_overlay_window, start_transcription, stop_transcription,
+        get_transcript_segments_since, open_overlay_window, show_overlay_window,
+        start_transcription, stop_transcription,
     },
 };
 use tauri::{Manager, WindowEvent};
@@ -475,6 +476,7 @@ fn main() {
             stop_transcription,
             get_active_transcription_backend,
             get_transcript_segments,
+            get_transcript_segments_since,
             open_overlay_window,
             show_overlay_window,
             close_overlay_window,

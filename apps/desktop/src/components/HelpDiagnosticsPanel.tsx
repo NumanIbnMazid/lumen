@@ -119,7 +119,7 @@ export function HelpDiagnosticsPanel() {
           type="button"
           onClick={() => void revealLogFolder()}
           disabled={!info?.logDirectory}
-          className="rounded-xl border px-4 py-2.5 text-sm font-medium transition-colors hover:bg-white/[0.06] disabled:cursor-not-allowed disabled:opacity-40"
+          className="rounded-xl border px-4 py-2.5 text-sm font-medium transition-colors lumen-interactive-hover disabled:cursor-not-allowed disabled:opacity-40"
           style={{
             borderColor: 'var(--lumen-glass-border)',
             color: 'var(--lumen-text-secondary)',
@@ -131,7 +131,7 @@ export function HelpDiagnosticsPanel() {
         <button
           type="button"
           onClick={() => void openIssues()}
-          className="rounded-xl border px-4 py-2.5 text-sm font-medium transition-colors hover:bg-white/[0.06]"
+          className="rounded-xl border px-4 py-2.5 text-sm font-medium transition-colors lumen-interactive-hover"
           style={{
             borderColor: 'var(--lumen-glass-border)',
             color: 'var(--lumen-text-secondary)',

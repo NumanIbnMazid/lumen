@@ -48,7 +48,80 @@ struct PlaybackReadyEvent {
 #[serde(rename_all = "camelCase")]
 struct PlaybackFailedEvent {
     meeting_id: String,
+    /// Machine-readable reason. The frontend uses this to choose the
+    /// fallback UI:
+    ///
+    ///   - `no_recording`: the meeting was interrupted before an audio
+    ///     file was finalized — there is no encrypted source to decrypt.
+    ///   - `missing_file`: the DB has an encrypted path but the file is
+    ///     gone (deleted out-of-band, disk error, etc.).
+    ///   - `empty_file`: the encrypted file exists but is 0 bytes — also
+    ///     consistent with an interrupted finalize.
+    ///   - `decrypt_failed`: the file is present but AES decryption
+    ///     errored. `message` contains the underlying error string.
+    code: &'static str,
     message: String,
+}
+
+/// Why a playback request can't be satisfied immediately. Returned by
+/// [`assess_playback_source`] so the IPC layer (and tests) can decide
+/// between fanning a synchronous `playback-failed` event or starting a
+/// background decrypt.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PlaybackAvailability {
+    /// On-disk encrypted file is present and non-empty; safe to decrypt.
+    Ready(PathBuf),
+    /// DB has no `recording_path` for this meeting (interrupted recording).
+    NoRecording,
+    /// DB points at a path that does not exist on disk.
+    MissingFile(PathBuf),
+    /// DB-referenced file exists but is 0 bytes — consistent with an
+    /// interrupted finalize before the encrypted payload was written.
+    EmptyFile(PathBuf),
+}
+
+impl PlaybackAvailability {
+    pub(crate) fn failure_code(&self) -> Option<&'static str> {
+        match self {
+            PlaybackAvailability::Ready(_) => None,
+            PlaybackAvailability::NoRecording => Some("no_recording"),
+            PlaybackAvailability::MissingFile(_) => Some("missing_file"),
+            PlaybackAvailability::EmptyFile(_) => Some("empty_file"),
+        }
+    }
+
+    pub(crate) fn failure_message(&self) -> Option<String> {
+        match self {
+            PlaybackAvailability::Ready(_) => None,
+            PlaybackAvailability::NoRecording => {
+                Some("This recording has no audio file. The recording was likely interrupted before it could be saved.".to_string())
+            }
+            PlaybackAvailability::MissingFile(path) => {
+                Some(format!("Recording file is missing from disk: {}", path.display()))
+            }
+            PlaybackAvailability::EmptyFile(path) => {
+                Some(format!("Recording file is empty (the recording was interrupted before finalising): {}", path.display()))
+            }
+        }
+    }
+}
+
+/// Decide whether the encrypted source for `recording_path_in_db` is in a
+/// state that can be decrypted. Pure aside from the filesystem checks, so
+/// it can be unit-tested without spinning up Tauri or a full database.
+pub(crate) fn assess_playback_source(recording_path_in_db: Option<&str>) -> PlaybackAvailability {
+    let Some(raw) = recording_path_in_db else {
+        return PlaybackAvailability::NoRecording;
+    };
+    if raw.trim().is_empty() {
+        return PlaybackAvailability::NoRecording;
+    }
+    let path = PathBuf::from(raw);
+    match std::fs::metadata(&path) {
+        Ok(meta) if meta.len() == 0 => PlaybackAvailability::EmptyFile(path),
+        Ok(_) => PlaybackAvailability::Ready(path),
+        Err(_) => PlaybackAvailability::MissingFile(path),
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -545,13 +618,35 @@ pub fn get_meeting_playback_path(
     db: tauri::State<'_, Arc<DbHandle>>,
     app: AppHandle,
 ) -> Result<Option<String>, String> {
-    let Some(encrypted_path_str) = db
+    let recording_path = db
         .get_meeting_recording_path(&meeting_id)
-        .map_err(|e| e.to_string())?
-    else {
-        return Ok(None);
+        .map_err(|e| e.to_string())?;
+    let availability = assess_playback_source(recording_path.as_deref());
+
+    // Before the recording is even finalised — or after an interrupted
+    // recording — there is no encrypted file to decrypt. Fanning a
+    // `playback-failed` event here is what unblocks the frontend: without
+    // it, the Audio Playback tab sees `Ok(None)` and assumes a background
+    // decrypt is in flight, leaving the "Preparing audio…" loader on
+    // screen forever.
+    let encrypted_path = match availability {
+        PlaybackAvailability::Ready(path) => path,
+        unavailable => {
+            if let (Some(code), Some(message)) =
+                (unavailable.failure_code(), unavailable.failure_message())
+            {
+                let _ = app.emit(
+                    "playback-failed",
+                    PlaybackFailedEvent {
+                        meeting_id: meeting_id.clone(),
+                        code,
+                        message,
+                    },
+                );
+            }
+            return Ok(None);
+        }
     };
-    let encrypted_path = PathBuf::from(&encrypted_path_str);
 
     // Cache hit: identical encrypted source + mtime + temp file still present.
     if let Some(cached) = cache_lookup(&meeting_id, &encrypted_path) {
@@ -632,6 +727,7 @@ pub fn get_meeting_playback_path(
                         "playback-failed",
                         PlaybackFailedEvent {
                             meeting_id: meeting_id_clone,
+                            code: "decrypt_failed",
                             message: e.to_string(),
                         },
                     );
@@ -641,4 +737,131 @@ pub fn get_meeting_playback_path(
         .map_err(|e| format!("failed to spawn decrypt thread: {e}"))?;
 
     Ok(None)
+}
+
+#[cfg(test)]
+mod playback_availability_tests {
+    //! Pure tests for `assess_playback_source`. The function takes a raw
+    //! filesystem path (or `None`) so we can exercise every branch
+    //! without spinning up Tauri, the DB, or the crypto pipeline.
+
+    use super::{assess_playback_source, PlaybackAvailability};
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static UNIQUE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    /// Build a unique temp directory for the current test. We avoid the
+    /// `tempfile` crate so we don't add a new dependency just for these
+    /// tests. The directory and any files inside are removed on drop.
+    struct TestDir(PathBuf);
+    impl TestDir {
+        fn new() -> Self {
+            let n = UNIQUE_COUNTER.fetch_add(1, Ordering::SeqCst);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let path = std::env::temp_dir().join(format!(
+                "lumen-playback-availability-test-{nanos}-{n}-{}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).expect("create test dir");
+            Self(path)
+        }
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn none_input_reports_no_recording() {
+        assert_eq!(
+            assess_playback_source(None),
+            PlaybackAvailability::NoRecording
+        );
+    }
+
+    #[test]
+    fn empty_string_reports_no_recording() {
+        // The DB column is nullable but some legacy rows hold an empty
+        // string instead of NULL. Treat both as "interrupted recording".
+        assert_eq!(
+            assess_playback_source(Some("")),
+            PlaybackAvailability::NoRecording
+        );
+        assert_eq!(
+            assess_playback_source(Some("   ")),
+            PlaybackAvailability::NoRecording
+        );
+    }
+
+    #[test]
+    fn missing_path_on_disk_reports_missing_file() {
+        let dir = TestDir::new();
+        let phantom = dir.path().join("never-existed.lumen");
+        let phantom_str = phantom.to_string_lossy().to_string();
+        match assess_playback_source(Some(&phantom_str)) {
+            PlaybackAvailability::MissingFile(p) => assert_eq!(p, phantom),
+            other => panic!("expected MissingFile, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn zero_byte_file_reports_empty_file() {
+        let dir = TestDir::new();
+        let path = dir.path().join("empty.lumen");
+        std::fs::File::create(&path).expect("create");
+        let path_str = path.to_string_lossy().to_string();
+        match assess_playback_source(Some(&path_str)) {
+            PlaybackAvailability::EmptyFile(p) => assert_eq!(p, path),
+            other => panic!("expected EmptyFile, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn non_empty_file_reports_ready() {
+        let dir = TestDir::new();
+        let path = dir.path().join("payload.lumen");
+        let mut f = std::fs::File::create(&path).expect("create");
+        f.write_all(b"non-empty").expect("write");
+        let path_str = path.to_string_lossy().to_string();
+        match assess_playback_source(Some(&path_str)) {
+            PlaybackAvailability::Ready(p) => assert_eq!(p, path),
+            other => panic!("expected Ready, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn failure_metadata_is_user_facing() {
+        // Every non-Ready variant must produce a code+message so the IPC
+        // command can emit `playback-failed`. Drift would silently mute
+        // the failure event and re-introduce the "stuck on Preparing
+        // audio…" bug.
+        for variant in [
+            PlaybackAvailability::NoRecording,
+            PlaybackAvailability::MissingFile("/tmp/missing".into()),
+            PlaybackAvailability::EmptyFile("/tmp/empty".into()),
+        ] {
+            let code = variant.failure_code();
+            let msg = variant.failure_message();
+            assert!(code.is_some(), "missing code for {variant:?}");
+            assert!(msg.is_some(), "missing message for {variant:?}");
+            let msg = msg.unwrap();
+            assert!(
+                !msg.trim().is_empty(),
+                "message must be non-empty for {variant:?}"
+            );
+        }
+        // Ready never emits a failure.
+        let ready = PlaybackAvailability::Ready("/tmp/ok".into());
+        assert!(ready.failure_code().is_none());
+        assert!(ready.failure_message().is_none());
+    }
 }

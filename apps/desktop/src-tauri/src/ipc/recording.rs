@@ -219,6 +219,12 @@ pub fn stop_recording(
             if let Err(e) = db_clone.auto_title_meeting(&meeting_id) {
                 eprintln!("[lumen] auto_title_meeting failed: {e}");
             }
+            // Live transcript inserts skipped FTS refresh to keep the DB
+            // mutex free during recording. Rebuild the meeting's search
+            // row exactly once now that the meeting is closed.
+            if let Err(e) = db_clone.refresh_meeting_search(&meeting_id) {
+                eprintln!("[lumen] refresh_meeting_search failed: {e}");
+            }
             // Any prior decrypted playback temp for this meeting is now stale —
             // drop the cache so the next Audio Playback open decrypts the new
             // encrypted source.

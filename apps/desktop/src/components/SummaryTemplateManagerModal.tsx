@@ -532,9 +532,12 @@ export function SummaryTemplateManagerModal({
                   type="button"
                   onClick={() => setCategory(c)}
                   className={`w-full rounded-lg px-3 py-2 text-left text-sm ${
-                    category === c ? 'bg-white/[0.08]' : 'hover:bg-white/[0.05]'
+                    category === c ? '' : 'lumen-interactive-hover'
                   }`}
-                  style={{ color: 'var(--lumen-text-secondary)' }}
+                  style={{
+                    color: 'var(--lumen-text-secondary)',
+                    backgroundColor: category === c ? 'var(--lumen-hover-surface)' : undefined,
+                  }}
                 >
                   {c === 'default' ? 'Default' : 'Personal'}
                 </button>
@@ -543,7 +546,7 @@ export function SummaryTemplateManagerModal({
             <button
               type="button"
               onClick={createTemplate}
-              className="mt-4 w-full rounded-lg border px-3 py-2 text-sm hover:bg-white/[0.05]"
+              className="mt-4 w-full rounded-lg border px-3 py-2 text-sm lumen-interactive-hover"
               style={{
                 borderColor: 'var(--lumen-glass-border)',
                 color: 'var(--lumen-text-secondary)',
@@ -554,7 +557,7 @@ export function SummaryTemplateManagerModal({
             <button
               type="button"
               onClick={exportPersonalTemplates}
-              className="mt-2 w-full rounded-lg border px-3 py-2 text-sm hover:bg-white/[0.05]"
+              className="mt-2 w-full rounded-lg border px-3 py-2 text-sm lumen-interactive-hover"
               style={{
                 borderColor: 'var(--lumen-glass-border)',
                 color: 'var(--lumen-text-secondary)',
@@ -565,7 +568,7 @@ export function SummaryTemplateManagerModal({
             <button
               type="button"
               onClick={() => importInputRef.current?.click()}
-              className="mt-2 w-full rounded-lg border px-3 py-2 text-sm hover:bg-white/[0.05]"
+              className="mt-2 w-full rounded-lg border px-3 py-2 text-sm lumen-interactive-hover"
               style={{
                 borderColor: 'var(--lumen-glass-border)',
                 color: 'var(--lumen-text-secondary)',
@@ -600,7 +603,7 @@ export function SummaryTemplateManagerModal({
                   <button
                     type="button"
                     onClick={() => void confirmImportPlan()}
-                    className="rounded border px-2 py-1 hover:bg-white/[0.05]"
+                    className="rounded border px-2 py-1 lumen-interactive-hover"
                     style={{
                       borderColor: 'var(--lumen-glass-border)',
                       color: 'var(--lumen-text-secondary)',
@@ -611,7 +614,7 @@ export function SummaryTemplateManagerModal({
                   <button
                     type="button"
                     onClick={() => setPendingImport(null)}
-                    className="rounded border px-2 py-1 hover:bg-white/[0.05]"
+                    className="rounded border px-2 py-1 lumen-interactive-hover"
                     style={{
                       borderColor: 'var(--lumen-glass-border)',
                       color: 'var(--lumen-text-muted)',
@@ -639,8 +642,13 @@ export function SummaryTemplateManagerModal({
                     type="button"
                     onClick={() => setSelectedId(t.id)}
                     className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left ${
-                      selectedId === t.id ? 'bg-white/[0.09]' : 'hover:bg-white/[0.05]'
+                      selectedId === t.id ? '' : 'lumen-interactive-hover'
                     }`}
+                    style={
+                      selectedId === t.id
+                        ? { backgroundColor: 'var(--lumen-hover-surface)' }
+                        : undefined
+                    }
                   >
                     <span>{templateIconEmoji(t.icon)}</span>
                     <span
@@ -672,7 +680,7 @@ export function SummaryTemplateManagerModal({
                           <button
                             type="button"
                             onClick={() => void duplicateTemplate()}
-                            className="rounded-lg px-3 py-1.5 text-xs hover:bg-white/[0.06]"
+                            className="rounded-lg px-3 py-1.5 text-xs lumen-interactive-hover"
                             style={{ color: 'var(--lumen-text-secondary)' }}
                           >
                             Duplicate
@@ -696,14 +704,19 @@ export function SummaryTemplateManagerModal({
                       <button
                         type="button"
                         onClick={applySelected}
-                        className="rounded-lg bg-indigo-500/25 px-3 py-1.5 text-xs font-medium text-indigo-200 hover:bg-indigo-500/35"
+                        className="rounded-lg px-3 py-1.5 text-xs font-medium"
+                        style={{
+                          color: 'var(--lumen-status-info-text)',
+                          backgroundColor: 'var(--lumen-status-info-bg)',
+                          border: '1px solid var(--lumen-status-info-border)',
+                        }}
                       >
                         Apply template
                       </button>
                       <button
                         type="button"
                         onClick={onClose}
-                        className="rounded-lg px-3 py-1.5 text-xs hover:bg-white/[0.06]"
+                        className="lumen-interactive-hover rounded-lg px-3 py-1.5 text-xs"
                         style={{ color: 'var(--lumen-text-secondary)' }}
                       >
                         Close
@@ -745,7 +758,7 @@ export function SummaryTemplateManagerModal({
                         <button
                           type="button"
                           onClick={() => setShowIconPicker((x) => !x)}
-                          className="rounded-lg border px-3 py-2 text-sm hover:bg-white/[0.05]"
+                          className="rounded-lg border px-3 py-2 text-sm lumen-interactive-hover"
                           style={{
                             borderColor: 'var(--lumen-glass-border)',
                             color: 'var(--lumen-text-secondary)',
@@ -764,7 +777,7 @@ export function SummaryTemplateManagerModal({
                                   updateDraft({ icon: ic.id });
                                   setShowIconPicker(false);
                                 }}
-                                className="rounded p-1.5 hover:bg-white/[0.08]"
+                                className="rounded p-1.5 lumen-interactive-hover"
                               >
                                 {ic.emoji}
                               </button>
@@ -801,7 +814,7 @@ export function SummaryTemplateManagerModal({
                           <button
                             type="button"
                             onClick={addSection}
-                            className="rounded-lg border px-2 py-1 text-xs hover:bg-white/[0.06]"
+                            className="rounded-lg border px-2 py-1 text-xs lumen-interactive-hover"
                             style={{
                               borderColor: 'var(--lumen-glass-border)',
                               color: 'var(--lumen-text-secondary)',
@@ -823,10 +836,14 @@ export function SummaryTemplateManagerModal({
                               <div
                                 key={s.id}
                                 data-template-section-id={s.id}
-                                className={`rounded-lg border p-2 transition-colors ${
-                                  dragOverSectionId === s.id ? 'bg-white/[0.08]' : ''
-                                }`}
-                                style={{ borderColor: 'var(--lumen-glass-border)' }}
+                                className="rounded-lg border p-2 transition-colors"
+                                style={{
+                                  borderColor: 'var(--lumen-glass-border)',
+                                  backgroundColor:
+                                    dragOverSectionId === s.id
+                                      ? 'var(--lumen-hover-surface)'
+                                      : undefined,
+                                }}
                               >
                                 <div className="flex flex-col gap-1.5">
                                   <div className="flex items-center gap-2">
@@ -837,15 +854,20 @@ export function SummaryTemplateManagerModal({
                                         e.preventDefault();
                                       }}
                                       className={`cursor-grab rounded border px-1.5 py-0.5 text-[11px] font-semibold ${
-                                        draggingSectionId === s.id
-                                          ? 'bg-indigo-500/20 text-indigo-200'
-                                          : 'hover:bg-white/[0.06]'
+                                        draggingSectionId === s.id ? '' : 'lumen-interactive-hover'
                                       }`}
                                       style={{
-                                        borderColor: 'var(--lumen-glass-border)',
+                                        borderColor:
+                                          draggingSectionId === s.id
+                                            ? 'var(--lumen-status-info-border)'
+                                            : 'var(--lumen-glass-border)',
+                                        backgroundColor:
+                                          draggingSectionId === s.id
+                                            ? 'var(--lumen-status-info-bg)'
+                                            : undefined,
                                         color:
                                           draggingSectionId === s.id
-                                            ? 'rgb(199 210 254)'
+                                            ? 'var(--lumen-status-info-text)'
                                             : 'var(--lumen-text-secondary)',
                                       }}
                                       aria-label="Drag to reorder section"
@@ -855,7 +877,7 @@ export function SummaryTemplateManagerModal({
                                     </button>
                                     <button
                                       type="button"
-                                      className="rounded p-1 text-[10px] leading-none hover:bg-white/[0.06] disabled:opacity-35 disabled:hover:bg-transparent"
+                                      className="rounded p-1 text-[10px] leading-none lumen-interactive-hover disabled:opacity-35 disabled:hover:bg-transparent"
                                       style={{ color: 'var(--lumen-text-secondary)' }}
                                       onClick={() => moveSection(s.id, 'up')}
                                       aria-label="Move section up"
@@ -866,7 +888,7 @@ export function SummaryTemplateManagerModal({
                                     </button>
                                     <button
                                       type="button"
-                                      className="rounded p-1 text-[10px] leading-none hover:bg-white/[0.06] disabled:opacity-35 disabled:hover:bg-transparent"
+                                      className="rounded p-1 text-[10px] leading-none lumen-interactive-hover disabled:opacity-35 disabled:hover:bg-transparent"
                                       style={{ color: 'var(--lumen-text-secondary)' }}
                                       onClick={() => moveSection(s.id, 'down')}
                                       aria-label="Move section down"
@@ -888,7 +910,7 @@ export function SummaryTemplateManagerModal({
                                     />
                                     <button
                                       type="button"
-                                      className="rounded px-2 py-1 text-xs hover:bg-white/[0.06]"
+                                      className="rounded px-2 py-1 text-xs lumen-interactive-hover"
                                       style={{ color: 'var(--lumen-text-secondary)' }}
                                       onClick={() =>
                                         setExpandedSections((prev) => ({

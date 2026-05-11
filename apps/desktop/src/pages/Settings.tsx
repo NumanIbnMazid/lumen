@@ -51,13 +51,27 @@ class SettingsErrorBoundary extends Component<{ children: ReactNode }, SettingsE
     if (this.state.error) {
       return (
         <div className="flex min-h-[50vh] flex-col gap-4 px-8 py-10">
-          <p className="text-base font-medium text-rose-200">Settings couldn’t load</p>
-          <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-xl bg-black/50 p-4 text-xs text-rose-100/90">
+          <p className="text-base font-medium" style={{ color: 'var(--lumen-status-live-text)' }}>
+            Settings couldn’t load
+          </p>
+          <pre
+            className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-xl p-4 text-xs"
+            style={{
+              backgroundColor: 'var(--lumen-status-live-bg)',
+              color: 'var(--lumen-status-live-text)',
+              border: '1px solid var(--lumen-status-live-border)',
+            }}
+          >
             {this.state.error.message}
           </pre>
           <button
             type="button"
-            className="self-start rounded-lg bg-white/10 px-4 py-2 text-sm text-white hover:bg-white/15"
+            className="lumen-interactive-hover self-start rounded-lg px-4 py-2 text-sm"
+            style={{
+              color: 'var(--lumen-text-primary)',
+              backgroundColor: 'var(--lumen-hover-surface)',
+              border: '1px solid var(--lumen-glass-border)',
+            }}
             onClick={() => this.setState({ error: null })}
           >
             Try again

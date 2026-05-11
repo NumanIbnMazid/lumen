@@ -75,6 +75,25 @@ pub fn get_transcript_segments(
         .map_err(|e| e.to_string())
 }
 
+/// Incremental transcript fetch used by `useTranscript`'s safety-net poll
+/// during live recording.
+///
+/// Returns segments whose `created_at` or `speaker_updated_at` is strictly
+/// greater than `cursor_ms`. The frontend keeps a high-water-mark cursor
+/// so each poll only ships the delta (0–2 rows in steady state) instead of
+/// the entire transcript — the full poll variant would hold the global
+/// `Mutex<Connection>` for ~O(transcript length) per tick, which is what
+/// caused the Windows live-recording hangs (briefs/0012).
+#[tauri::command]
+pub fn get_transcript_segments_since(
+    meeting_id: String,
+    cursor_ms: i64,
+    db: State<'_, Arc<DbHandle>>,
+) -> Result<Vec<TranscriptSegmentRow>, String> {
+    db.get_transcript_segments_since(&meeting_id, cursor_ms)
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub fn get_active_transcription_backend(
     transcription: State<'_, TranscriptionHandle>,

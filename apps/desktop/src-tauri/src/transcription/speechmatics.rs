@@ -397,13 +397,38 @@ fn emit_segment(v: &Value, meeting_id: &str, db: &Arc<DbHandle>, app: &tauri::Ap
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    match db.insert_transcript_segment(meeting_id, start_ms, end_ms, &text, Some(&lang), None) {
+    // Use the streaming insert variants so we don't run the O(N)
+    // `refresh_meeting_search_row` per segment. The stop-finalize thread
+    // rebuilds the FTS row exactly once after `finish_meeting`, which is
+    // when search becomes useful for this meeting anyway.
+    match db.insert_transcript_segment_streaming(
+        meeting_id,
+        start_ms,
+        end_ms,
+        &text,
+        Some(&lang),
+        None,
+    ) {
         Ok(mut row) => {
             if let Some(label) = speaker_label {
-                if let Ok(speaker) = db.upsert_speaker_by_label(meeting_id, &label) {
+                if let Ok((speaker, is_new)) =
+                    db.upsert_speaker_by_label_streaming(meeting_id, &label)
+                {
                     let _ = db.assign_speaker_to_segment(&row.id, &speaker.id, "speechmatics_live");
                     row.speaker_id = Some(speaker.id);
-                    let _ = app.emit("speaker-updated", meeting_id.to_string());
+                    // Only fan a `speaker-updated` UI event when a brand-new
+                    // speaker row was created. The per-segment speaker
+                    // assignment itself rides on the `transcript-segment`
+                    // event below (its `speaker_id` is populated), so the
+                    // frontend doesn't need a separate kick to refresh.
+                    // Emitting on every existing-speaker hit was forcing
+                    // `useSpeakers` to re-fetch ~once per Speechmatics
+                    // `max_delay` (~0.7 s), which on Windows WebView2
+                    // re-rasterised the glass-wrapped transcript section
+                    // and the user saw it as a periodic gray blink.
+                    if is_new {
+                        let _ = app.emit("speaker-updated", meeting_id.to_string());
+                    }
                 }
             }
             let _ = app.emit(
