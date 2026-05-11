@@ -147,11 +147,11 @@ const MIGRATIONS: &[&str] = &[
         embedding  BLOB NOT NULL,
         created_at INTEGER NOT NULL
      );",
-    // v4 → v5: persist provenance of speaker naming.
-    "ALTER TABLE speaker ADD COLUMN match_source TEXT NOT NULL DEFAULT 'unknown';",
-    // v5 → v6: track speaker assignment audit metadata per transcript segment.
-    "ALTER TABLE transcript_segment ADD COLUMN speaker_updated_at INTEGER;
-     ALTER TABLE transcript_segment ADD COLUMN speaker_update_reason TEXT;",
+    // v4 → v5: match_source — baseline `SCHEMA` already defines this column on new installs.
+    // Legacy DBs are healed by `ensure_speaker_match_source_column` after the migration loop.
+    "SELECT 1;",
+    // v5 → v6: transcript speaker audit columns — same overlap with `SCHEMA`; heal below.
+    "SELECT 1;",
     // v6 → v7: summary sections carry speaker attribution + evidence for recap UI.
     "ALTER TABLE summary_section ADD COLUMN speakers_json TEXT;
      ALTER TABLE summary_section ADD COLUMN anchor_time_s REAL;
@@ -165,9 +165,8 @@ const MIGRATIONS: &[&str] = &[
      );",
     // v9 → v10: track whether title was manually set (disable auto-title for that meeting).
     "ALTER TABLE meeting ADD COLUMN title_regen_after_stop INTEGER NOT NULL DEFAULT 0;",
-    // v10 → v11: store per-summary generation config for session-specific recap controls.
-    "ALTER TABLE summary ADD COLUMN output_language TEXT;
-     ALTER TABLE summary ADD COLUMN detail_level TEXT;",
+    // v10 → v11: summary output_language/detail_level — `SCHEMA` already includes these; heal below.
+    "SELECT 1;",
     // v11 → v12: merge duplicate speakers per (meeting_id, label) and re-link references.
     "CREATE TEMP TABLE IF NOT EXISTS _speaker_dedupe_map (
         dup_id       TEXT PRIMARY KEY,
@@ -213,6 +212,54 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE meeting ADD COLUMN deleted_at INTEGER;
      CREATE INDEX IF NOT EXISTS idx_meeting_deleted_at ON meeting(deleted_at);",
 ];
+
+/// `SCHEMA` creates several columns that older incremental migrations also added. New DBs must
+/// not run those `ALTER TABLE ... ADD COLUMN` statements twice. Legacy DBs that predate the
+/// `SCHEMA` update still need the columns once — detect via `pragma_table_info`.
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, DbError> {
+    let sql = format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1 LIMIT 1");
+    let exists = conn
+        .query_row(&sql, params![column], |_| Ok(()))
+        .optional()?;
+    Ok(exists.is_some())
+}
+
+fn ensure_speaker_match_source_column(conn: &Connection) -> Result<(), DbError> {
+    if table_has_column(conn, "speaker", "match_source")? {
+        return Ok(());
+    }
+    conn.execute(
+        "ALTER TABLE speaker ADD COLUMN match_source TEXT NOT NULL DEFAULT 'unknown';",
+        [],
+    )?;
+    Ok(())
+}
+
+fn ensure_transcript_segment_speaker_audit_columns(conn: &Connection) -> Result<(), DbError> {
+    if !table_has_column(conn, "transcript_segment", "speaker_updated_at")? {
+        conn.execute(
+            "ALTER TABLE transcript_segment ADD COLUMN speaker_updated_at INTEGER;",
+            [],
+        )?;
+    }
+    if !table_has_column(conn, "transcript_segment", "speaker_update_reason")? {
+        conn.execute(
+            "ALTER TABLE transcript_segment ADD COLUMN speaker_update_reason TEXT;",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+fn ensure_summary_output_language_columns(conn: &Connection) -> Result<(), DbError> {
+    if !table_has_column(conn, "summary", "output_language")? {
+        conn.execute("ALTER TABLE summary ADD COLUMN output_language TEXT;", [])?;
+    }
+    if !table_has_column(conn, "summary", "detail_level")? {
+        conn.execute("ALTER TABLE summary ADD COLUMN detail_level TEXT;", [])?;
+    }
+    Ok(())
+}
 
 /// Trash older than this is permanently removed on startup (30 days).
 pub const TRASH_RETENTION_MS: i64 = 30_i64 * 24 * 60 * 60 * 1000;
@@ -450,6 +497,12 @@ impl DbHandle {
                 conn.execute_batch(&format!("PRAGMA user_version = {}", i + 1))?;
             }
         }
+
+        // Columns present in `SCHEMA` for fresh installs; migrations v4→v6 / v10→v11 are no-ops
+        // for them — add here only when missing (older on-disk DBs).
+        ensure_speaker_match_source_column(&conn)?;
+        ensure_transcript_segment_speaker_audit_columns(&conn)?;
+        ensure_summary_output_language_columns(&conn)?;
 
         // Heal DBs where `user_version` does not match actual columns (restore, crashed migration).
         ensure_summary_section_end_time_s(&conn)?;
@@ -2321,5 +2374,69 @@ mod sanitize_recap_template_id_tests {
     fn preserves_user_template_ids() {
         assert_eq!(sanitize_recap_template_id("weekly_sync"), "weekly_sync");
         assert_eq!(sanitize_recap_template_id(" My Title "), "My Title");
+    }
+}
+
+#[cfg(test)]
+mod overlapping_schema_migration_tests {
+    use rusqlite::{Connection, OptionalExtension};
+
+    use super::{
+        ensure_speaker_match_source_column, ensure_summary_output_language_columns,
+        ensure_transcript_segment_speaker_audit_columns, MIGRATIONS, SCHEMA,
+    };
+
+    /// Mirrors `DbHandle::open` migration + heal path on an empty in-memory DB (all platforms).
+    #[test]
+    fn fresh_db_schema_plus_migrations_and_heals_succeed() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, 0);
+        for (i, migration) in MIGRATIONS.iter().enumerate() {
+            conn.execute_batch(migration).unwrap();
+            conn.execute_batch(&format!("PRAGMA user_version = {}", i + 1))
+                .unwrap();
+        }
+        ensure_speaker_match_source_column(&conn).unwrap();
+        ensure_transcript_segment_speaker_audit_columns(&conn).unwrap();
+        ensure_summary_output_language_columns(&conn).unwrap();
+    }
+
+    #[test]
+    fn heal_adds_match_source_on_legacy_speaker_table() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE speaker (
+                id TEXT PRIMARY KEY,
+                meeting_id TEXT NOT NULL,
+                label TEXT NOT NULL,
+                name TEXT,
+                voice_profile_id TEXT,
+                created_at INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+        let missing_before = conn
+            .query_row(
+                "SELECT 1 FROM pragma_table_info('speaker') WHERE name = 'match_source' LIMIT 1",
+                [],
+                |_| Ok(()),
+            )
+            .optional()
+            .unwrap()
+            .is_none();
+        assert!(missing_before);
+        ensure_speaker_match_source_column(&conn).unwrap();
+        let present_after = conn
+            .query_row(
+                "SELECT 1 FROM pragma_table_info('speaker') WHERE name = 'match_source' LIMIT 1",
+                [],
+                |_| Ok(()),
+            )
+            .optional()
+            .unwrap()
+            .is_some();
+        assert!(present_after);
     }
 }
