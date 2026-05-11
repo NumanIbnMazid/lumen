@@ -7,10 +7,7 @@ use tauri::{AppHandle, Emitter};
 use crate::{
     assemblyai_gateway_recap, crypto,
     db::{DbHandle, SummarySectionDraft},
-    ipc::{
-        settings::Settings,
-        sidecar_summarize::TranscriptLineJson,
-    },
+    ipc::{settings::Settings, sidecar_summarize::TranscriptLineJson},
     meeting_abort::{should_abort_post_processing, POST_PROCESSING_ABORTED_MSG},
     pipeline::{notify_summary_ready, SummaryCompletePayload},
     speechmatics_batch,

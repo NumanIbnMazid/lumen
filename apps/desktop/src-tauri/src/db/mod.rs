@@ -2391,7 +2391,9 @@ mod overlapping_schema_migration_tests {
     fn fresh_db_schema_plus_migrations_and_heals_succeed() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(SCHEMA).unwrap();
-        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(version, 0);
         for (i, migration) in MIGRATIONS.iter().enumerate() {
             conn.execute_batch(migration).unwrap();

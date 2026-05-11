@@ -166,10 +166,7 @@ fn find_bundled_sidecar() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("LUMEN_SIDECAR_BIN") {
         let p = PathBuf::from(p);
         if p.is_file() {
-            log_bootstrap(&format!(
-                "sidecar: using LUMEN_SIDECAR_BIN={}",
-                p.display()
-            ));
+            log_bootstrap(&format!("sidecar: using LUMEN_SIDECAR_BIN={}", p.display()));
             return Some(p);
         }
     }
@@ -273,9 +270,7 @@ fn spawn_and_read_port(mut cmd: Command, label: &str) -> (Option<u16>, Option<Ch
             Ok(_) => {
                 if let Some(port_str) = line.trim().strip_prefix("LUMEN_PORT=") {
                     if let Ok(port) = port_str.parse::<u16>() {
-                        log_bootstrap(&format!(
-                            "[lumen] sidecar ({label}) ready on port {port}"
-                        ));
+                        log_bootstrap(&format!("[lumen] sidecar ({label}) ready on port {port}"));
                         eprintln!("[lumen] sidecar ({label}) ready on port {port}");
                         break port;
                     }

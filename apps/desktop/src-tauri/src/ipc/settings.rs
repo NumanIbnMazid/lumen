@@ -441,7 +441,11 @@ mod sanitize_summary_templates_tests {
         }
     }
 
-    fn template(id: &str, name: &str, sections: Vec<SummaryCustomTemplateSection>) -> SummaryCustomTemplate {
+    fn template(
+        id: &str,
+        name: &str,
+        sections: Vec<SummaryCustomTemplateSection>,
+    ) -> SummaryCustomTemplate {
         SummaryCustomTemplate {
             id: id.into(),
             name: name.into(),
