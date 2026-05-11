@@ -420,12 +420,14 @@ export function SessionDetail() {
           </div>
         )}
         {activeTab === 'transcript' && (
-          <EchoTab
-            meetingId={id ?? null}
-            isLive={isLive}
-            elapsedMs={elapsedMs}
-            onSeek={(ms) => navigate(`/sessions/${id}/playback?t=${Math.floor(ms)}`)}
-          />
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+            <EchoTab
+              meetingId={id ?? null}
+              isLive={isLive}
+              elapsedMs={elapsedMs}
+              onSeek={(ms) => navigate(`/sessions/${id}/playback?t=${Math.floor(ms)}`)}
+            />
+          </div>
         )}
         {activeTab === 'notes' && (
           <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
@@ -527,88 +529,96 @@ function EchoTab({
   }, [editingSpeakerId, speakerName]);
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-3">
-      <div className="flex shrink-0 items-center gap-2">
-        <h2
-          className="text-xs font-semibold uppercase tracking-wider"
-          style={{ color: 'var(--lumen-text-tertiary)' }}
-        >
-          Transcript
-        </h2>
-        {isLive && (
-          <span className="text-[10px]" style={{ color: 'var(--lumen-text-muted)' }}>
-            · streaming live
-          </span>
-        )}
-      </div>
-      {speakers.length > 0 && (
-        <div className="glass shrink-0 rounded-2xl p-3">
-          <p
-            className="mb-2 text-[11px] uppercase tracking-wider"
+    <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-hidden">
+      <section className="shrink-0 space-y-3" aria-label="Transcript header">
+        <div className="flex items-center gap-2">
+          <h2
+            className="text-xs font-semibold uppercase tracking-wider"
             style={{ color: 'var(--lumen-text-tertiary)' }}
           >
-            Speakers
-          </p>
-          <div className="flex flex-wrap gap-2">
-            {speakers.map((s) => (
-              <div
-                key={s.id}
-                className="flex items-center gap-2 rounded-lg border px-2.5 py-1.5"
-                style={{
-                  background: 'var(--lumen-glass-fill)',
-                  borderColor: 'var(--lumen-glass-border)',
-                }}
-                title={`Match: ${
-                  (s.matchSource ?? s.match_source) === 'auto'
-                    ? 'Auto'
-                    : (s.matchSource ?? s.match_source) === 'manual'
-                      ? 'Manual'
-                      : 'Unknown'
-                }`}
-              >
-                <span className="text-xs" style={{ color: 'var(--lumen-text-secondary)' }}>
-                  {s.label}
-                </span>
-                {editingSpeakerId === s.id ? (
-                  <input
-                    // biome-ignore lint/a11y/noAutofocus: user initiated rename flow
-                    autoFocus
-                    value={speakerName}
-                    onChange={(e) => setSpeakerName(e.target.value)}
-                    onBlur={() => void submitSpeakerName()}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') void submitSpeakerName();
-                      if (e.key === 'Escape') setEditingSpeakerId(null);
-                    }}
-                    className="glass-input rounded px-2 py-0.5 text-xs outline-none"
-                    placeholder="Name"
-                    style={{ color: 'var(--lumen-text-primary)' }}
-                  />
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => startEditingSpeaker(s.id, s.name)}
-                    className="lumen-interactive-hover rounded px-1.5 py-0.5 text-xs"
-                    style={{ color: 'var(--lumen-text-primary)' }}
-                    title="Edit speaker label"
-                  >
-                    {s.name?.trim() || 'Set name'}
-                  </button>
-                )}
-              </div>
-            ))}
-          </div>
+            Transcript
+          </h2>
+          {isLive && (
+            <span className="text-[10px]" style={{ color: 'var(--lumen-text-muted)' }}>
+              · streaming live
+            </span>
+          )}
         </div>
-      )}
-      <LiveTranscript
-        key={anchorParam ?? 'live'}
-        meetingId={meetingId}
-        onSeek={onSeek}
-        activeMs={transcriptAnchorMs}
-        recordingElapsedMs={isLive ? elapsedMs : null}
-        enableSpeakerActions
-        layout="column-fill"
-      />
+        {speakers.length > 0 && (
+          <div className="glass rounded-2xl p-3">
+            <p
+              className="mb-2 text-[11px] uppercase tracking-wider"
+              style={{ color: 'var(--lumen-text-tertiary)' }}
+            >
+              Speakers
+            </p>
+            <div className="flex flex-wrap gap-2">
+              {speakers.map((s) => (
+                <div
+                  key={s.id}
+                  className="flex items-center gap-2 rounded-lg border px-2.5 py-1.5"
+                  style={{
+                    background: 'var(--lumen-glass-fill)',
+                    borderColor: 'var(--lumen-glass-border)',
+                  }}
+                  title={`Match: ${
+                    (s.matchSource ?? s.match_source) === 'auto'
+                      ? 'Auto'
+                      : (s.matchSource ?? s.match_source) === 'manual'
+                        ? 'Manual'
+                        : 'Unknown'
+                  }`}
+                >
+                  <span className="text-xs" style={{ color: 'var(--lumen-text-secondary)' }}>
+                    {s.label}
+                  </span>
+                  {editingSpeakerId === s.id ? (
+                    <input
+                      // biome-ignore lint/a11y/noAutofocus: user initiated rename flow
+                      autoFocus
+                      value={speakerName}
+                      onChange={(e) => setSpeakerName(e.target.value)}
+                      onBlur={() => void submitSpeakerName()}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') void submitSpeakerName();
+                        if (e.key === 'Escape') setEditingSpeakerId(null);
+                      }}
+                      className="glass-input rounded px-2 py-0.5 text-xs outline-none"
+                      placeholder="Name"
+                      style={{ color: 'var(--lumen-text-primary)' }}
+                    />
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => startEditingSpeaker(s.id, s.name)}
+                      className="lumen-interactive-hover rounded px-1.5 py-0.5 text-xs"
+                      style={{ color: 'var(--lumen-text-primary)' }}
+                      title="Edit speaker label"
+                    >
+                      {s.name?.trim() || 'Set name'}
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </section>
+      <section
+        className="flex min-h-0 flex-1 flex-col overflow-hidden border-t pt-1"
+        style={{ borderColor: 'var(--lumen-glass-border)' }}
+        aria-label="Transcript content"
+      >
+        <LiveTranscript
+          key={anchorParam ?? 'live'}
+          meetingId={meetingId}
+          onSeek={onSeek}
+          activeMs={transcriptAnchorMs}
+          recordingElapsedMs={isLive ? elapsedMs : null}
+          enableSpeakerActions
+          layout="column-fill"
+        />
+      </section>
     </div>
   );
 }
