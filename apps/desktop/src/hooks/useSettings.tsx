@@ -122,7 +122,7 @@ export function normalizeSettingsInbound(s: Settings): Settings {
   const region =
     typeof s.speechmaticsRegion === 'string' && s.speechmaticsRegion.trim()
       ? s.speechmaticsRegion.trim().toLowerCase()
-      : 'eu2';
+      : 'eu1';
 
   return {
     ...s,
@@ -132,7 +132,7 @@ export function normalizeSettingsInbound(s: Settings): Settings {
     assemblyAiLlmGatewayModel:
       typeof s.assemblyAiLlmGatewayModel === 'string' && s.assemblyAiLlmGatewayModel.trim()
         ? s.assemblyAiLlmGatewayModel.trim()
-        : 'gemini-2.5-flash-lite',
+        : 'gpt-5.2',
     assemblyAiLlmGatewayRegion: (() => {
       const r =
         typeof s.assemblyAiLlmGatewayRegion === 'string'

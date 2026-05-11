@@ -1,41 +1,36 @@
 import { type UnlistenFn, listen } from '@tauri-apps/api/event';
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useState } from 'react';
 import type { Settings } from '../hooks/useSettings.js';
-import type { ThemeKey } from '../hooks/useTheme.js';
+import { type ThemeKey, applyDocumentTheme } from '../lib/documentTheme.js';
 
 interface Props {
   initialTheme: ThemeKey;
   children: React.ReactNode;
 }
 
-function resolveTheme(theme: ThemeKey): 'midnight' | 'eclipse' | 'daybreak' {
-  if (theme !== 'system') return theme;
-  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'midnight' : 'daybreak';
-}
-
 export function ThemeProvider({ initialTheme, children }: Props) {
   const [theme, setTheme] = useState<ThemeKey>(initialTheme);
 
-  // Resolve and apply theme to <html data-theme="…">
-  useEffect(() => {
-    const apply = (t: ThemeKey) => {
-      document.documentElement.setAttribute('data-theme', resolveTheme(t));
-    };
-    apply(theme);
+  useLayoutEffect(() => {
+    applyDocumentTheme(theme);
+  }, [theme]);
 
+  useEffect(() => {
     if (theme === 'system') {
       const mq = window.matchMedia('(prefers-color-scheme: dark)');
-      const handler = () => apply('system');
+      const handler = () => applyDocumentTheme('system');
       mq.addEventListener('change', handler);
       return () => mq.removeEventListener('change', handler);
     }
   }, [theme]);
 
-  // Listen for settings-changed events (cross-window sync)
   useEffect(() => {
     let unlisten: UnlistenFn | null = null;
-    listen<Settings>('settings-changed', ({ payload }) => {
-      setTheme((payload.theme as ThemeKey) || 'system');
+    listen<Settings>('settings-changed', (event) => {
+      const raw = event.payload?.theme;
+      if (typeof raw === 'string' && raw.trim()) {
+        setTheme((raw as ThemeKey) || 'system');
+      }
     }).then((fn) => {
       unlisten = fn;
     });

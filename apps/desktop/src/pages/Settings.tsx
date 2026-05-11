@@ -19,6 +19,7 @@ import { ThemePicker } from '../components/ThemePicker.js';
 import { type Settings, normalizeSettingsInbound, useSettings } from '../hooks/useSettings.js';
 import type { ThemeKey } from '../hooks/useTheme.js';
 import { recordClientError } from '../lib/clientErrorBuffer.js';
+import { resolvedThemeKey } from '../lib/documentTheme.js';
 import {
   TRANSCRIPTION_LANGUAGE_AUTO_HINT,
   TRANSCRIPTION_LANGUAGE_OPTIONS,
@@ -428,11 +429,11 @@ export function SettingsPage() {
                     <select
                       className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm outline-none focus:glass-input-focus"
                       style={{ color: 'var(--lumen-text-primary)' }}
-                      value={form.speechmaticsRegion || 'eu2'}
+                      value={form.speechmaticsRegion || 'eu1'}
                       onChange={(e) => set('speechmaticsRegion', e.target.value)}
                     >
-                      <option value="eu2">EU West (eu2)</option>
                       <option value="eu1">EU (eu1)</option>
+                      <option value="eu2">EU West (eu2)</option>
                       <option value="us1">US (us1)</option>
                       <option value="us2">US (us2)</option>
                       <option value="uk">UK (uk)</option>
@@ -496,7 +497,7 @@ export function SettingsPage() {
                   <Field
                     label="LLM Gateway model"
                     requirement="optional"
-                    hint='AssemblyAI model slug (fast default "gemini-2.5-flash-lite"); check AssemblyAI docs for current ids'
+                    hint='AssemblyAI model slug (default "gpt-5.2"); check AssemblyAI docs for current ids'
                   >
                     <input
                       type="text"
@@ -617,10 +618,7 @@ export function SettingsPage() {
 }
 
 function resolveThemeForPreview(theme: ThemeKey): 'midnight' | 'eclipse' | 'daybreak' {
-  if (theme === 'system') {
-    return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'midnight' : 'daybreak';
-  }
-  return theme;
+  return resolvedThemeKey(theme);
 }
 
 function RequiredBadge() {

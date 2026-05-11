@@ -23,14 +23,14 @@ fn realtime_ws_host_for_batch_region(batch_region_slug: &str) -> &'static str {
         "eu2" => "eu2.rt.speechmatics.com",
         // AU batch exists; public RT table lists EU + US only — EU RT is the documented default pairing.
         "au1" => "eu.rt.speechmatics.com",
-        // Unknown slug: keep legacy pattern that worked for EU2 on-demand.
-        _ => "eu2.rt.speechmatics.com",
+        // Unknown slug: default to EU RT (same family as eu1 keys).
+        _ => "eu.rt.speechmatics.com",
     }
 }
 
 fn realtime_ws_endpoint(region_slug: &str) -> String {
     let trimmed = region_slug.trim();
-    let region = if trimmed.is_empty() { "eu2" } else { trimmed };
+    let region = if trimmed.is_empty() { "eu1" } else { trimmed };
     let host = realtime_ws_host_for_batch_region(region);
     format!("wss://{}/v2", host)
 }
