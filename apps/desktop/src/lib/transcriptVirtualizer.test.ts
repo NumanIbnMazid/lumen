@@ -1,0 +1,163 @@
+import { describe, expect, it } from 'vitest';
+import {
+  DEFAULT_ESTIMATED_ROW_HEIGHT_PX,
+  RowHeightEstimator,
+  VIRTUALIZATION_THRESHOLD_ROWS,
+  computeVirtualWindow,
+  expandWindowToIncludeIndex,
+} from './transcriptVirtualizer.js';
+
+describe('computeVirtualWindow', () => {
+  it('returns an empty window for zero rows', () => {
+    expect(computeVirtualWindow({ totalRows: 0, scrollTopPx: 0, viewportPx: 600 })).toEqual({
+      firstIndex: 0,
+      endIndex: 0,
+      topSpacerPx: 0,
+      bottomSpacerPx: 0,
+    });
+  });
+
+  it('renders the head of the list when scrolled to the top', () => {
+    const w = computeVirtualWindow({
+      totalRows: 2000,
+      scrollTopPx: 0,
+      viewportPx: 600,
+      estimatedRowHeightPx: 50,
+      overscanRows: 4,
+    });
+    expect(w.firstIndex).toBe(0);
+    expect(w.endIndex).toBeGreaterThan(0);
+    expect(w.endIndex).toBeLessThan(2000);
+    expect(w.topSpacerPx).toBe(0);
+    expect(w.bottomSpacerPx).toBeGreaterThan(0);
+  });
+
+  it('renders the tail of the list when scrolled to the bottom', () => {
+    const rowH = 50;
+    const total = 2000;
+    const viewport = 600;
+    const totalHeight = total * rowH;
+    const scroll = totalHeight - viewport;
+
+    const w = computeVirtualWindow({
+      totalRows: total,
+      scrollTopPx: scroll,
+      viewportPx: viewport,
+      estimatedRowHeightPx: rowH,
+      overscanRows: 4,
+    });
+
+    expect(w.endIndex).toBe(total);
+    expect(w.bottomSpacerPx).toBe(0);
+    expect(w.firstIndex).toBeGreaterThan(0);
+  });
+
+  it('keeps a middle slice within bounds and produces consistent spacer math', () => {
+    const rowH = 60;
+    const total = 5000;
+    const viewport = 720;
+    const scroll = rowH * 2500; // mid-list
+
+    const w = computeVirtualWindow({
+      totalRows: total,
+      scrollTopPx: scroll,
+      viewportPx: viewport,
+      estimatedRowHeightPx: rowH,
+      overscanRows: 8,
+    });
+
+    expect(w.firstIndex).toBeGreaterThan(2000);
+    expect(w.endIndex).toBeLessThan(3500);
+    // Rendered range is non-empty.
+    expect(w.endIndex).toBeGreaterThan(w.firstIndex);
+    // Spacers + rendered rows reconstruct the full virtual height.
+    const renderedRows = w.endIndex - w.firstIndex;
+    expect(w.topSpacerPx + renderedRows * rowH + w.bottomSpacerPx).toBe(total * rowH);
+  });
+
+  it('honors overscan rows on each side', () => {
+    const rowH = 50;
+    const w = computeVirtualWindow({
+      totalRows: 1000,
+      scrollTopPx: 5000, // start at row 100
+      viewportPx: 500, // 10 rows
+      estimatedRowHeightPx: rowH,
+      overscanRows: 20,
+    });
+    // Visible would be [100, 111). With overscan 20: [80, 131).
+    expect(w.firstIndex).toBe(80);
+    expect(w.endIndex).toBeGreaterThanOrEqual(130);
+  });
+
+  it('falls back to the default row height when none is supplied', () => {
+    const w = computeVirtualWindow({ totalRows: 100, scrollTopPx: 0, viewportPx: 600 });
+    // No throw, and we get something in range.
+    expect(w.firstIndex).toBe(0);
+    expect(w.endIndex).toBeGreaterThan(0);
+    expect(DEFAULT_ESTIMATED_ROW_HEIGHT_PX).toBeGreaterThan(0);
+  });
+
+  it('VIRTUALIZATION_THRESHOLD_ROWS is a sensible positive integer', () => {
+    expect(Number.isInteger(VIRTUALIZATION_THRESHOLD_ROWS)).toBe(true);
+    expect(VIRTUALIZATION_THRESHOLD_ROWS).toBeGreaterThan(0);
+  });
+});
+
+describe('expandWindowToIncludeIndex', () => {
+  it('returns the window unchanged when target is already inside', () => {
+    const w = { firstIndex: 100, endIndex: 200, topSpacerPx: 5000, bottomSpacerPx: 10000 };
+    const same = expandWindowToIncludeIndex(w, 150, 50, 1000);
+    expect(same).toEqual(w);
+  });
+
+  it('expands forward when target is past the end', () => {
+    const w = { firstIndex: 100, endIndex: 200, topSpacerPx: 5000, bottomSpacerPx: 40000 };
+    const expanded = expandWindowToIncludeIndex(w, 500, 50, 1000, 5);
+    expect(expanded.firstIndex).toBe(100);
+    expect(expanded.endIndex).toBeGreaterThanOrEqual(506);
+    expect(expanded.bottomSpacerPx).toBe((1000 - expanded.endIndex) * 50);
+  });
+
+  it('expands backward when target is before the start', () => {
+    const w = { firstIndex: 400, endIndex: 500, topSpacerPx: 20000, bottomSpacerPx: 25000 };
+    const expanded = expandWindowToIncludeIndex(w, 10, 50, 1000, 5);
+    expect(expanded.firstIndex).toBeLessThanOrEqual(5);
+    expect(expanded.endIndex).toBe(500);
+    expect(expanded.topSpacerPx).toBe(expanded.firstIndex * 50);
+  });
+
+  it('clamps to valid bounds when target is out of range', () => {
+    const w = { firstIndex: 0, endIndex: 50, topSpacerPx: 0, bottomSpacerPx: 47500 };
+    expect(expandWindowToIncludeIndex(w, -5, 50, 1000)).toEqual(w);
+    expect(expandWindowToIncludeIndex(w, 1000, 50, 1000)).toEqual(w);
+  });
+});
+
+describe('RowHeightEstimator', () => {
+  it('starts at the seeded value', () => {
+    const est = new RowHeightEstimator(56);
+    expect(est.current).toBe(56);
+  });
+
+  it('moves toward observed samples without overshooting in one step', () => {
+    const est = new RowHeightEstimator(50, 0.5);
+    est.observe(100);
+    expect(est.current).toBeGreaterThan(50);
+    expect(est.current).toBeLessThan(100);
+  });
+
+  it('ignores non-positive samples', () => {
+    const est = new RowHeightEstimator(50, 0.5);
+    est.observe(0);
+    est.observe(-10);
+    est.observe(Number.NaN);
+    expect(est.current).toBe(50);
+  });
+
+  it('converges toward a stable sample value over many observations', () => {
+    const est = new RowHeightEstimator(50, 0.3);
+    for (let i = 0; i < 50; i++) est.observe(120);
+    expect(est.current).toBeGreaterThan(118);
+    expect(est.current).toBeLessThan(122);
+  });
+});

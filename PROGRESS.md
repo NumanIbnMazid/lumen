@@ -32,6 +32,7 @@
 - Brief 0010 phase 2E: speaker assignment audit metadata added on transcript segments (`speaker_updated_at`, `speaker_update_reason`) with reasoned writes for live assignment, diarization overlap, manual assign, and manual reset paths
 - Brief 0010 phase 2E+: transcript speaker badges now show audit tooltips (source + timestamp) derived from sentence-level assignment metadata
 - Brief 0010 UI polish: transcript metadata tokens (status/correct labels) collapsed into tooltips; transcript lines now show only speaker name/label while preserving correction via speaker-name click and tooltip guidance
+- Brief 0011 (perf): long-session responsiveness — two-phase `stop_recording` (capture join returns immediately; AES encrypt + DB finalize run on a worker thread, emitting `recording-finalized`); background playback decrypt + in-process cache (emits `playback-ready`); adaptive transcript polling (500ms while active, 5s when idle, suspended when hidden); dependency-free transcript virtualizer for sessions with > 200 sentences (Pulse, Echo, Session Transcript, Audio Playback). Eliminates the multi-second freezes on Stop and on opening Audio Playback / Transcript for long recordings.
 
 ## TODO Items:
 

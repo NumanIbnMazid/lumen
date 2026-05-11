@@ -617,6 +617,7 @@ function EchoTab({
           recordingElapsedMs={isLive ? elapsedMs : null}
           enableSpeakerActions
           layout="column-fill"
+          isActive={isLive}
         />
       </section>
     </div>
@@ -624,7 +625,7 @@ function EchoTab({
 }
 
 function PlaybackTab({ meetingId, isLive }: { meetingId: string | null; isLive: boolean }) {
-  const { segments } = useTranscript(meetingId);
+  const { segments } = useTranscript(meetingId, { isActive: isLive });
   const sentences = useMemo(() => groupIntoSentences(segments), [segments]);
   const [audioSrc, setAudioSrc] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -644,6 +645,30 @@ function PlaybackTab({ meetingId, isLive }: { meetingId: string | null; isLive: 
   const tapeClock = useHtmlMediaClock(tapeAudioEl);
   /** One automatic re-resolve after a decode/network error (e.g. temp path races before unique decrypt files). */
   const playbackErrorRetryRef = useRef(false);
+
+  // `get_meeting_playback_path` may return null on a cold open: the Rust side
+  // performs the AES decrypt on a worker thread and emits `playback-ready`
+  // when it completes. Subscribe once per `meetingId` so the audio appears as
+  // soon as decryption finishes without blocking this effect.
+  useEffect(() => {
+    if (!meetingId) return;
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    listen<{ meetingId: string; path: string }>('playback-ready', ({ payload }) => {
+      if (cancelled || payload.meetingId !== meetingId) return;
+      const src = payload.path ? convertFileSrc(payload.path) : null;
+      if (src) playbackPathCache.set(meetingId, src);
+      setAudioSrc(src);
+      setLoading(false);
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [meetingId]);
 
   useEffect(() => {
     if (!meetingId) {
@@ -674,14 +699,22 @@ function PlaybackTab({ meetingId, isLive }: { meetingId: string | null; isLive: 
 
     setLoading(true);
     setAudioSrc(null);
+    // Returns the path on cache hit (server-side cache) or null while a
+    // background decrypt runs. In the null case the `playback-ready` listener
+    // above takes over once decryption finishes.
     invoke<string | null>('get_meeting_playback_path', { meeting_id: meetingId, meetingId })
       .then((path) => {
-        const src = path ? convertFileSrc(path) : null;
-        if (src) playbackPathCache.set(meetingId, src);
-        setAudioSrc(src);
+        if (path) {
+          const src = convertFileSrc(path);
+          playbackPathCache.set(meetingId, src);
+          setAudioSrc(src);
+          setLoading(false);
+        }
       })
-      .catch(() => setAudioSrc(null))
-      .finally(() => setLoading(false));
+      .catch(() => {
+        setAudioSrc(null);
+        setLoading(false);
+      });
   }, [meetingId, isLive]);
 
   const retryLoadPlaybackAfterError = useCallback(() => {
@@ -691,12 +724,17 @@ function PlaybackTab({ meetingId, isLive }: { meetingId: string | null; isLive: 
     setLoading(true);
     invoke<string | null>('get_meeting_playback_path', { meeting_id: meetingId, meetingId })
       .then((path) => {
-        const src = path ? convertFileSrc(path) : null;
-        if (src) playbackPathCache.set(meetingId, src);
-        setAudioSrc(src);
+        if (path) {
+          const src = convertFileSrc(path);
+          playbackPathCache.set(meetingId, src);
+          setAudioSrc(src);
+          setLoading(false);
+        }
       })
-      .catch(() => setAudioSrc(null))
-      .finally(() => setLoading(false));
+      .catch(() => {
+        setAudioSrc(null);
+        setLoading(false);
+      });
   }, [meetingId, isLive]);
 
   useEffect(() => {
@@ -878,7 +916,7 @@ function PlaybackTab({ meetingId, isLive }: { meetingId: string | null; isLive: 
           </div>
           {loading ? (
             <p className="text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
-              Preparing recording...
+              Preparing audio…
             </p>
           ) : audioSrc ? (
             <div className="space-y-3">
@@ -1054,6 +1092,7 @@ function PlaybackTab({ meetingId, isLive }: { meetingId: string | null; isLive: 
             playbackClock={tapeClock}
             enableSpeakerActions
             layout="column-fill"
+            isActive={false}
           />
         </section>
       )}

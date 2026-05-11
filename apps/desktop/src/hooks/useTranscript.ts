@@ -26,8 +26,27 @@ interface UseTranscriptReturn {
   clear: () => void;
 }
 
-export function useTranscript(meetingId: string | null): UseTranscriptReturn {
+/**
+ * `useTranscript(meetingId, options)` — subscribe to a meeting's transcript.
+ *
+ * The hook listens for `transcript-segment`, `transcript-partial`, and
+ * `speaker-updated` events. It also runs an **adaptive** safety-net poll
+ * (some windows occasionally miss live Tauri events). The poll interval is
+ * tied to whether this meeting is the one currently being recorded:
+ *
+ *   - `isActive: true`  → poll every 500 ms (Pulse / Echo while live).
+ *   - `isActive: false` → poll every 5000 ms (post-meeting batch transcript
+ *     can land minutes after recording stops; we still refetch on focus and
+ *     visibility, so 5 s is just a long-tail fallback).
+ *
+ * Polling is also suspended whenever the page is not visible.
+ */
+export function useTranscript(
+  meetingId: string | null,
+  options?: { isActive?: boolean }
+): UseTranscriptReturn {
   const [segments, setSegments] = useState<TranscriptSegment[]>([]);
+  const isActive = options?.isActive ?? false;
 
   useEffect(() => {
     if (!meetingId) {
@@ -104,17 +123,23 @@ export function useTranscript(meetingId: string | null): UseTranscriptReturn {
       })
       .catch(() => {});
 
-    // Some windows (notably secondary WebviewWindows) can miss live Tauri
-    // events intermittently. Polling the DB keeps transcript UI live even when
-    // an event was dropped.
-    const pollTimer = setInterval(() => {
+    // Adaptive safety-net poll. Live recordings need a short interval so any
+    // dropped Tauri event is recovered quickly; post-recording sessions can
+    // afford a slow tail (event listeners + focus/visibility refetch carry
+    // most of the freshness). Without this, a 60-min completed session would
+    // be re-fetching the entire transcript every 350ms forever — hundreds of
+    // KB of payload + N-row deep-equality work per tick.
+    const intervalMs = isActive ? 500 : 5000;
+    const poll = () => {
+      if (cancelled || document.visibilityState !== 'visible') return;
       invoke<TranscriptSegment[]>('get_transcript_segments', { meeting_id: meetingId, meetingId })
         .then((rows) => {
           if (cancelled) return;
           applySnapshot(rows);
         })
         .catch(() => {});
-    }, 350);
+    };
+    const pollTimer = setInterval(poll, intervalMs);
 
     const refetchNow = () => {
       invoke<TranscriptSegment[]>('get_transcript_segments', { meeting_id: meetingId, meetingId })
@@ -184,7 +209,7 @@ export function useTranscript(meetingId: string | null): UseTranscriptReturn {
       unlistenPartial = null;
       unlistenSpeakerUpdated = null;
     };
-  }, [meetingId]);
+  }, [meetingId, isActive]);
 
   return {
     segments,

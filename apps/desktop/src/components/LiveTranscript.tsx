@@ -28,6 +28,13 @@ import {
   speakerColor,
   speakerOrder,
 } from '../lib/transcript.js';
+import {
+  DEFAULT_ESTIMATED_ROW_HEIGHT_PX,
+  RowHeightEstimator,
+  VIRTUALIZATION_THRESHOLD_ROWS,
+  computeVirtualWindow,
+  expandWindowToIncludeIndex,
+} from '../lib/transcriptVirtualizer.js';
 
 /** 70% of `window.innerHeight` — used for Audio Playback tab (scroll parent may grow past the window). */
 function computeLiveTranscriptShellHeightPx(): number {
@@ -69,6 +76,12 @@ interface Props {
    * `viewport` (default): fixed height from `window.innerHeight` (Audio Playback transcript panel).
    */
   layout?: 'viewport' | 'column-fill';
+  /**
+   * Whether this transcript belongs to the currently active recording. Drives
+   * the safety-net poll interval inside `useTranscript`: fast (500ms) while
+   * recording, slow (5s) otherwise. Defaults to `false` for safety.
+   */
+  isActive?: boolean;
 }
 
 function formatTime(ms: number): string {
@@ -136,12 +149,13 @@ export function LiveTranscript({
   playbackClock = null,
   enableSpeakerActions = false,
   layout = 'viewport',
+  isActive = false,
 }: Props) {
   const inFilePlaybackSync = playbackClock != null;
   /** Live tail only: file karaoke / playhead sync must not use “stick to bottom” (resize would jump to end). */
   const isLiveTailFollowMode = !inFilePlaybackSync && activeMs === null;
 
-  const { segments } = useTranscript(meetingId);
+  const { segments } = useTranscript(meetingId, { isActive });
   const { speakers, speakerMap, speakerStatusMap } = useSpeakers(meetingId);
   const [atBottom, setAtBottom] = useState(isLiveTailFollowMode);
   const [editingSentenceId, setEditingSentenceId] = useState<string | null>(null);
@@ -270,9 +284,94 @@ export function LiveTranscript({
     activeLineRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }, [syncPlaybackScroll, sentences, playbackHighlightIdx]);
 
+  // ── Virtualization state ─────────────────────────────────────────────────
+  // Below the threshold we render the full list (no risk to active-line scroll
+  // alignment). Above it, we only render rows whose estimated `top` falls
+  // within `[scrollTop − overscan, scrollTop + viewport + overscan]`.
+  const shouldVirtualize = sentences.length > VIRTUALIZATION_THRESHOLD_ROWS;
+  const rowEstimatorRef = useRef(new RowHeightEstimator(DEFAULT_ESTIMATED_ROW_HEIGHT_PX));
+  const [scrollTopPx, setScrollTopPx] = useState(0);
+  const [viewportPx, setViewportPx] = useState(0);
+
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const sync = () => {
+      setViewportPx(el.clientHeight);
+    };
+    sync();
+    const ro = new ResizeObserver(sync);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // Feed the row-height estimator from a few currently-rendered rows. We sample
+  // the first non-spacer rows of the scroll container so the running average
+  // tracks real layout (sentence length varies, speaker chips wrap, etc.). The
+  // estimator's exponential decay keeps a stray outlier from skewing spacers.
+  useLayoutEffect(() => {
+    if (!shouldVirtualize) return;
+    const el = scrollRef.current;
+    if (!el) return;
+    let sampled = 0;
+    for (const child of Array.from(el.children) as HTMLElement[]) {
+      if (sampled >= 8) break;
+      if (child.dataset.testid === 'transcript-top-spacer') continue;
+      if (child.dataset.testid === 'transcript-bottom-spacer') continue;
+      const h = child.offsetHeight;
+      if (h > 0) {
+        rowEstimatorRef.current.observe(h);
+        sampled++;
+      }
+    }
+  });
+
+  let virtualWindow = useMemo(() => {
+    if (!shouldVirtualize) {
+      return {
+        firstIndex: 0,
+        endIndex: sentences.length,
+        topSpacerPx: 0,
+        bottomSpacerPx: 0,
+      };
+    }
+    return computeVirtualWindow({
+      totalRows: sentences.length,
+      scrollTopPx,
+      viewportPx,
+      estimatedRowHeightPx: rowEstimatorRef.current.current,
+      overscanRows: 24,
+    });
+  }, [shouldVirtualize, sentences.length, scrollTopPx, viewportPx]);
+
+  // Keep the playback-highlighted row inside the rendered window so
+  // `scrollIntoView` always lands on a real DOM node.
+  if (shouldVirtualize && playbackHighlightIdx !== null) {
+    virtualWindow = expandWindowToIncludeIndex(
+      virtualWindow,
+      playbackHighlightIdx,
+      rowEstimatorRef.current.current,
+      sentences.length
+    );
+  }
+
+  // When following the live tail, keep the last row inside the window so
+  // stick-to-bottom uses real DOM (bottomSpacerPx will be 0 after expansion).
+  if (shouldVirtualize && isLiveTailFollowMode && sentences.length > 0) {
+    virtualWindow = expandWindowToIncludeIndex(
+      virtualWindow,
+      sentences.length - 1,
+      rowEstimatorRef.current.current,
+      sentences.length
+    );
+  }
+
   const handleScroll = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
+    // Capture scroll position for the virtualizer (cheap; React batches
+    // the resulting state update). The hysteresis logic below stays the same.
+    setScrollTopPx(el.scrollTop);
     if (Date.now() < suppressScrollHandlerUntilRef.current) return;
     const dist = distanceFromBottom(el);
     // Hysteresis prevents flicker when the user is near the bottom boundary.
@@ -352,192 +451,216 @@ export function LiveTranscript({
               Listening… first words appear after ~2 seconds of speech.
             </p>
           ) : (
-            sentences.map((s, idx) => {
-              const color = speakerColor(s.speakerId, order);
-              const isPlaybackHighlight =
-                playbackHighlightIdx !== null &&
-                idx === playbackHighlightIdx &&
-                (inFilePlaybackSync || (activeMs != null && Number.isFinite(activeMs)));
-              const isLatest = idx === sentences.length - 1;
-              const recordingClockAligned =
-                recordingElapsedMs === undefined ||
-                recordingElapsedMs === null ||
-                !Number.isFinite(recordingElapsedMs) ||
-                s.startMs <= recordingElapsedMs - LIVE_TRANSCRIPT_HIGHLIGHT_LAG_MS;
-              const isLiveTailHighlight =
-                !inFilePlaybackSync &&
-                activeMs === null &&
-                !s.isComplete &&
-                isLatest &&
-                recordingClockAligned;
-              const isSpeakingNow = isPlaybackHighlight || isLiveTailHighlight;
-              const sentenceSpanClass = `${s.isComplete ? '' : 'opacity-90'} ${isPlaybackHighlight ? 'font-semibold' : ''} ${isSpeakingNow ? 'transcript-active inline' : ''}`;
-              const speakerName = displaySpeakerName(s.speakerId, speakerMap, order);
-              const speakerStatus = s.speakerId
-                ? speakerStatusMap.get(s.speakerId) || 'unknown'
-                : 'unknown';
-              const speakerMetaTitle = buildSpeakerMetaTitle(
-                speakerStatus,
-                s.speakerUpdateReason,
-                s.speakerUpdatedAt,
-                enableSpeakerActions
-              );
-              const canEdit = enableSpeakerActions && !!meetingId;
-              const seekMs = useSyntheticTimeline
-                ? (syntheticStartMs[idx] ?? s.startMs)
-                : s.startMs;
-              const displayMs =
-                useSyntheticTimeline && s.startMs <= 0 && inFilePlaybackSync ? seekMs : s.startMs;
-              return (
+            <>
+              {virtualWindow.topSpacerPx > 0 && (
                 <div
-                  key={s.id}
-                  className="flex gap-3 leading-relaxed"
-                  ref={isPlaybackHighlight ? activeLineRef : null}
-                >
-                  {onSeek ? (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => onSeek(seekMs)}
-                        className="shrink-0 pt-1 font-mono text-[10px] tabular-nums hover:underline"
-                        style={color.labelStyle}
-                        title="Seek playback to this time"
-                      >
-                        {formatTime(displayMs)}
-                      </button>
-                      <div className="text-left text-sm">
-                        {canEdit ? (
+                  style={{ height: virtualWindow.topSpacerPx }}
+                  aria-hidden="true"
+                  data-testid="transcript-top-spacer"
+                />
+              )}
+              {sentences
+                .slice(virtualWindow.firstIndex, virtualWindow.endIndex)
+                .map((s, sliceIdx) => {
+                  const idx = virtualWindow.firstIndex + sliceIdx;
+                  const color = speakerColor(s.speakerId, order);
+                  const isPlaybackHighlight =
+                    playbackHighlightIdx !== null &&
+                    idx === playbackHighlightIdx &&
+                    (inFilePlaybackSync || (activeMs != null && Number.isFinite(activeMs)));
+                  const isLatest = idx === sentences.length - 1;
+                  const recordingClockAligned =
+                    recordingElapsedMs === undefined ||
+                    recordingElapsedMs === null ||
+                    !Number.isFinite(recordingElapsedMs) ||
+                    s.startMs <= recordingElapsedMs - LIVE_TRANSCRIPT_HIGHLIGHT_LAG_MS;
+                  const isLiveTailHighlight =
+                    !inFilePlaybackSync &&
+                    activeMs === null &&
+                    !s.isComplete &&
+                    isLatest &&
+                    recordingClockAligned;
+                  const isSpeakingNow = isPlaybackHighlight || isLiveTailHighlight;
+                  const sentenceSpanClass = `${s.isComplete ? '' : 'opacity-90'} ${isPlaybackHighlight ? 'font-semibold' : ''} ${isSpeakingNow ? 'transcript-active inline' : ''}`;
+                  const speakerName = displaySpeakerName(s.speakerId, speakerMap, order);
+                  const speakerStatus = s.speakerId
+                    ? speakerStatusMap.get(s.speakerId) || 'unknown'
+                    : 'unknown';
+                  const speakerMetaTitle = buildSpeakerMetaTitle(
+                    speakerStatus,
+                    s.speakerUpdateReason,
+                    s.speakerUpdatedAt,
+                    enableSpeakerActions
+                  );
+                  const canEdit = enableSpeakerActions && !!meetingId;
+                  const seekMs = useSyntheticTimeline
+                    ? (syntheticStartMs[idx] ?? s.startMs)
+                    : s.startMs;
+                  const displayMs =
+                    useSyntheticTimeline && s.startMs <= 0 && inFilePlaybackSync
+                      ? seekMs
+                      : s.startMs;
+                  return (
+                    <div
+                      key={s.id}
+                      className="flex gap-3 leading-relaxed"
+                      ref={isPlaybackHighlight ? activeLineRef : null}
+                    >
+                      {onSeek ? (
+                        <>
                           <button
                             type="button"
-                            className="lumen-interactive-hover mr-2 inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide"
-                            style={{
-                              borderColor: 'var(--lumen-glass-border-strong)',
-                              background: 'var(--lumen-glass-fill-strong)',
-                              ...color.labelStyle,
-                            }}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setEditingSentenceId(s.id);
-                              setTargetSpeakerId(s.speakerId ?? '');
-                            }}
-                            title={speakerMetaTitle}
+                            onClick={() => onSeek(seekMs)}
+                            className="shrink-0 pt-1 font-mono text-[10px] tabular-nums hover:underline"
+                            style={color.labelStyle}
+                            title="Seek playback to this time"
                           >
-                            {speakerName}
+                            {formatTime(displayMs)}
                           </button>
-                        ) : (
-                          <span
-                            className="mr-2 inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide"
-                            style={{
-                              borderColor: 'var(--lumen-glass-border-strong)',
-                              background: 'var(--lumen-glass-fill-strong)',
-                              ...color.labelStyle,
-                            }}
-                            title={speakerMetaTitle}
-                          >
-                            {speakerName}
-                          </span>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => onSeek(seekMs)}
-                          className="inline text-left"
-                          title="Seek playback to this segment"
-                        >
-                          <span className={sentenceSpanClass} style={color.lineStyle}>
-                            {s.text}
-                            {!s.isComplete && (
+                          <div className="text-left text-sm">
+                            {canEdit ? (
+                              <button
+                                type="button"
+                                className="lumen-interactive-hover mr-2 inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide"
+                                style={{
+                                  borderColor: 'var(--lumen-glass-border-strong)',
+                                  background: 'var(--lumen-glass-fill-strong)',
+                                  ...color.labelStyle,
+                                }}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setEditingSentenceId(s.id);
+                                  setTargetSpeakerId(s.speakerId ?? '');
+                                }}
+                                title={speakerMetaTitle}
+                              >
+                                {speakerName}
+                              </button>
+                            ) : (
                               <span
-                                className="ml-1 inline-block h-3 w-[2px] animate-pulse align-middle"
-                                style={{ background: 'var(--lumen-text-muted)' }}
-                              />
+                                className="mr-2 inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide"
+                                style={{
+                                  borderColor: 'var(--lumen-glass-border-strong)',
+                                  background: 'var(--lumen-glass-fill-strong)',
+                                  ...color.labelStyle,
+                                }}
+                                title={speakerMetaTitle}
+                              >
+                                {speakerName}
+                              </span>
                             )}
+                            <button
+                              type="button"
+                              onClick={() => onSeek(seekMs)}
+                              className="inline text-left"
+                              title="Seek playback to this segment"
+                            >
+                              <span className={sentenceSpanClass} style={color.lineStyle}>
+                                {s.text}
+                                {!s.isComplete && (
+                                  <span
+                                    className="ml-1 inline-block h-3 w-[2px] animate-pulse align-middle"
+                                    style={{ background: 'var(--lumen-text-muted)' }}
+                                  />
+                                )}
+                              </span>
+                            </button>
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          <span
+                            className="shrink-0 pt-1 font-mono text-[10px] tabular-nums"
+                            style={color.labelStyle}
+                          >
+                            {formatTime(displayMs)}
                           </span>
-                        </button>
-                      </div>
-                    </>
-                  ) : (
-                    <>
-                      <span
-                        className="shrink-0 pt-1 font-mono text-[10px] tabular-nums"
-                        style={color.labelStyle}
-                      >
-                        {formatTime(displayMs)}
-                      </span>
-                      <p className="text-sm">
-                        <span
-                          className="mr-2 inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide"
-                          style={{
-                            borderColor: 'var(--lumen-glass-border-strong)',
-                            background: 'var(--lumen-glass-fill-strong)',
-                            ...color.labelStyle,
-                          }}
-                          title={speakerMetaTitle}
-                        >
-                          {speakerName}
-                        </span>
-                        <span className={sentenceSpanClass} style={color.lineStyle}>
-                          {s.text}
-                          {!s.isComplete && (
+                          <p className="text-sm">
                             <span
-                              className="ml-1 inline-block h-3 w-[2px] animate-pulse align-middle"
-                              style={{ background: 'var(--lumen-text-muted)' }}
-                            />
-                          )}
-                        </span>
-                      </p>
-                    </>
-                  )}
-                  {canEdit && editingSentenceId === s.id && (
-                    <div className="ml-14 mt-1 flex items-center gap-2">
-                      <select
-                        value={targetSpeakerId}
-                        onChange={(e) => setTargetSpeakerId(e.target.value)}
-                        className="glass-input rounded px-2 py-1 text-xs"
-                        style={{ color: 'var(--lumen-text-primary)' }}
-                      >
-                        <option value="">Unassigned</option>
-                        {speakers.map((sp) => (
-                          <option key={sp.id} value={sp.id}>
-                            {sp.name?.trim() || sp.label}
-                          </option>
-                        ))}
-                      </select>
-                      <button
-                        type="button"
-                        className="rounded px-2 py-1 text-xs hover:bg-white/[0.08]"
-                        style={{ color: 'var(--lumen-text-secondary)' }}
-                        onClick={() => {
-                          if (!meetingId) return;
-                          void (async () => {
-                            const r = await invokeWithFeedback<void>('assign_sentence_speaker', {
-                              meeting_id: meetingId,
-                              meetingId,
-                              start_ms: s.startMs,
-                              startMs: s.startMs,
-                              end_ms: s.endMs,
-                              endMs: s.endMs,
-                              speaker_id: targetSpeakerId || null,
-                              speakerId: targetSpeakerId || null,
-                            });
-                            if (r.ok) setEditingSentenceId(null);
-                          })();
-                        }}
-                      >
-                        Apply
-                      </button>
-                      <button
-                        type="button"
-                        className="rounded px-2 py-1 text-xs hover:bg-white/[0.08]"
-                        style={{ color: 'var(--lumen-text-muted)' }}
-                        onClick={() => setEditingSentenceId(null)}
-                      >
-                        Cancel
-                      </button>
+                              className="mr-2 inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide"
+                              style={{
+                                borderColor: 'var(--lumen-glass-border-strong)',
+                                background: 'var(--lumen-glass-fill-strong)',
+                                ...color.labelStyle,
+                              }}
+                              title={speakerMetaTitle}
+                            >
+                              {speakerName}
+                            </span>
+                            <span className={sentenceSpanClass} style={color.lineStyle}>
+                              {s.text}
+                              {!s.isComplete && (
+                                <span
+                                  className="ml-1 inline-block h-3 w-[2px] animate-pulse align-middle"
+                                  style={{ background: 'var(--lumen-text-muted)' }}
+                                />
+                              )}
+                            </span>
+                          </p>
+                        </>
+                      )}
+                      {canEdit && editingSentenceId === s.id && (
+                        <div className="ml-14 mt-1 flex items-center gap-2">
+                          <select
+                            value={targetSpeakerId}
+                            onChange={(e) => setTargetSpeakerId(e.target.value)}
+                            className="glass-input rounded px-2 py-1 text-xs"
+                            style={{ color: 'var(--lumen-text-primary)' }}
+                          >
+                            <option value="">Unassigned</option>
+                            {speakers.map((sp) => (
+                              <option key={sp.id} value={sp.id}>
+                                {sp.name?.trim() || sp.label}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            className="rounded px-2 py-1 text-xs hover:bg-white/[0.08]"
+                            style={{ color: 'var(--lumen-text-secondary)' }}
+                            onClick={() => {
+                              if (!meetingId) return;
+                              void (async () => {
+                                const r = await invokeWithFeedback<void>(
+                                  'assign_sentence_speaker',
+                                  {
+                                    meeting_id: meetingId,
+                                    meetingId,
+                                    start_ms: s.startMs,
+                                    startMs: s.startMs,
+                                    end_ms: s.endMs,
+                                    endMs: s.endMs,
+                                    speaker_id: targetSpeakerId || null,
+                                    speakerId: targetSpeakerId || null,
+                                  }
+                                );
+                                if (r.ok) setEditingSentenceId(null);
+                              })();
+                            }}
+                          >
+                            Apply
+                          </button>
+                          <button
+                            type="button"
+                            className="rounded px-2 py-1 text-xs hover:bg-white/[0.08]"
+                            style={{ color: 'var(--lumen-text-muted)' }}
+                            onClick={() => setEditingSentenceId(null)}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      )}
                     </div>
-                  )}
-                </div>
-              );
-            })
+                  );
+                })}
+              {virtualWindow.bottomSpacerPx > 0 && (
+                <div
+                  style={{ height: virtualWindow.bottomSpacerPx }}
+                  aria-hidden="true"
+                  data-testid="transcript-bottom-spacer"
+                />
+              )}
+            </>
           )}
           <div ref={bottomRef} />
         </div>
