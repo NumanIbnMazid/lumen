@@ -360,6 +360,9 @@ fn launch_sidecar() -> (String, Option<u16>, Option<Child>) {
 /// Loads, in order: repository root `.env`, `apps/desktop/.env`,
 /// `apps/desktop/src-tauri/.env`.
 ///
+/// `CARGO_MANIFEST_DIR` is `apps/desktop/src-tauri`, so the workspace root is **three**
+/// `..` segments up (`../../../.env`), not two — two would resolve to `apps/.env`.
+///
 /// The **root** file uses [`dotenvy::from_path`] so a value already exported in the
 /// shell is not overwritten. **Desktop** and **src-tauri** use
 /// [`dotenvy::from_path_override`] so they can replace empty placeholders from the
@@ -367,7 +370,7 @@ fn launch_sidecar() -> (String, Option<u16>, Option<Child>) {
 fn load_optional_dotenv_files() {
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let chain = [
-        (crate_dir.join("../../.env"), false),
+        (crate_dir.join("../../../.env"), false),
         (crate_dir.join("../.env"), true),
         (crate_dir.join(".env"), true),
     ];
