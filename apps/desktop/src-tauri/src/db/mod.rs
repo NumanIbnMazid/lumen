@@ -72,6 +72,7 @@ PRAGMA foreign_keys = ON;
 /// - `private_note(transcript_segment_id)` — heal path on hard-delete.
 /// - `voice_embedding(voice_profile_id)` — diarization match read.
 /// - `voice_profile_identifier(voice_profile_id)` — vendor-mapped speaker memory.
+/// - Cloud sync (brief 0014 §B): `user_id` / `updated_at` / `deleted_at` hot paths + sync queue.
 const RUNTIME_INDEXES: &str = "
 CREATE INDEX IF NOT EXISTS idx_ts_meeting_start
     ON transcript_segment(meeting_id, start_ms);
@@ -103,6 +104,16 @@ CREATE INDEX IF NOT EXISTS idx_voice_profile_identifier_profile
     ON voice_profile_identifier(voice_profile_id);
 CREATE INDEX IF NOT EXISTS idx_meeting_created
     ON meeting(created_at);
+CREATE INDEX IF NOT EXISTS idx_meeting_user_updated
+    ON meeting(user_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_recording_user_updated
+    ON recording(user_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_ts_user_updated
+    ON transcript_segment(user_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_device_user_last
+    ON device(user_id, last_seen_at);
+CREATE INDEX IF NOT EXISTS idx_sync_state_table_state
+    ON sync_state(table_name, state);
 ";
 
 const SCHEMA: &str = "
@@ -307,7 +318,99 @@ const MIGRATIONS: &[&str] = &[
     // this migration render as "no markers" — same visual as a fresh, un-edited recap.
     "ALTER TABLE summary_section ADD COLUMN original_content TEXT;
      ALTER TABLE summary_section ADD COLUMN manually_edited_at INTEGER;",
+    // v16 → v17: Brief 0014 §B — cloud sync prep (`user_id`, `updated_at`, per-table `deleted_at`,
+    // `recording.origin_device_id`), device registry, `sync_state` / `sync_cursor`.
+    M17_CLOUD_SYNC_LOCAL_SCHEMA,
 ];
+
+/// v16 → v17 — local schema for user profiles + cloud sync (brief 0014 §B).
+const M17_CLOUD_SYNC_LOCAL_SCHEMA: &str = "
+BEGIN;
+CREATE TABLE IF NOT EXISTS device (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL DEFAULT '',
+    label TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    last_seen_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sync_state (
+    table_name TEXT NOT NULL,
+    row_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    last_error TEXT,
+    server_version INTEGER,
+    PRIMARY KEY (table_name, row_id)
+);
+CREATE TABLE IF NOT EXISTS sync_cursor (
+    user_id TEXT PRIMARY KEY,
+    pulled_through INTEGER NOT NULL DEFAULT 0,
+    last_synced_at INTEGER
+);
+ALTER TABLE meeting ADD COLUMN user_id TEXT;
+ALTER TABLE meeting ADD COLUMN updated_at INTEGER;
+ALTER TABLE recording ADD COLUMN user_id TEXT;
+ALTER TABLE recording ADD COLUMN updated_at INTEGER;
+ALTER TABLE recording ADD COLUMN origin_device_id TEXT;
+ALTER TABLE recording ADD COLUMN deleted_at INTEGER;
+ALTER TABLE transcript_segment ADD COLUMN user_id TEXT;
+ALTER TABLE transcript_segment ADD COLUMN updated_at INTEGER;
+ALTER TABLE transcript_segment ADD COLUMN deleted_at INTEGER;
+ALTER TABLE speaker ADD COLUMN user_id TEXT;
+ALTER TABLE speaker ADD COLUMN updated_at INTEGER;
+ALTER TABLE speaker ADD COLUMN deleted_at INTEGER;
+ALTER TABLE speaker_embedding ADD COLUMN user_id TEXT;
+ALTER TABLE speaker_embedding ADD COLUMN updated_at INTEGER;
+ALTER TABLE speaker_embedding ADD COLUMN deleted_at INTEGER;
+ALTER TABLE voice_profile ADD COLUMN user_id TEXT;
+ALTER TABLE voice_profile ADD COLUMN updated_at INTEGER;
+ALTER TABLE voice_profile ADD COLUMN deleted_at INTEGER;
+ALTER TABLE voice_embedding ADD COLUMN user_id TEXT;
+ALTER TABLE voice_embedding ADD COLUMN updated_at INTEGER;
+ALTER TABLE voice_embedding ADD COLUMN deleted_at INTEGER;
+ALTER TABLE voice_profile_identifier ADD COLUMN user_id TEXT;
+ALTER TABLE voice_profile_identifier ADD COLUMN updated_at INTEGER;
+ALTER TABLE voice_profile_identifier ADD COLUMN deleted_at INTEGER;
+ALTER TABLE summary ADD COLUMN user_id TEXT;
+ALTER TABLE summary ADD COLUMN updated_at INTEGER;
+ALTER TABLE summary ADD COLUMN deleted_at INTEGER;
+ALTER TABLE summary_section ADD COLUMN user_id TEXT;
+ALTER TABLE summary_section ADD COLUMN updated_at INTEGER;
+ALTER TABLE summary_section ADD COLUMN deleted_at INTEGER;
+ALTER TABLE summary_action_item ADD COLUMN user_id TEXT;
+ALTER TABLE summary_action_item ADD COLUMN updated_at INTEGER;
+ALTER TABLE summary_action_item ADD COLUMN deleted_at INTEGER;
+ALTER TABLE summary_timestamp ADD COLUMN user_id TEXT;
+ALTER TABLE summary_timestamp ADD COLUMN updated_at INTEGER;
+ALTER TABLE summary_timestamp ADD COLUMN deleted_at INTEGER;
+ALTER TABLE private_note ADD COLUMN user_id TEXT;
+ALTER TABLE private_note ADD COLUMN deleted_at INTEGER;
+UPDATE meeting SET updated_at = COALESCE(started_at, created_at) WHERE updated_at IS NULL;
+UPDATE recording SET updated_at = created_at WHERE updated_at IS NULL;
+UPDATE transcript_segment SET updated_at = created_at WHERE updated_at IS NULL;
+UPDATE speaker SET updated_at = created_at WHERE updated_at IS NULL;
+UPDATE speaker_embedding SET updated_at = created_at WHERE updated_at IS NULL;
+UPDATE voice_profile SET updated_at = created_at WHERE updated_at IS NULL;
+UPDATE voice_embedding SET updated_at = created_at WHERE updated_at IS NULL;
+UPDATE voice_profile_identifier SET updated_at = created_at WHERE updated_at IS NULL;
+UPDATE summary SET updated_at = created_at WHERE updated_at IS NULL;
+UPDATE summary_section
+   SET updated_at = (
+         SELECT s.created_at FROM summary s WHERE s.id = summary_section.summary_id LIMIT 1
+       )
+ WHERE updated_at IS NULL;
+UPDATE summary_action_item
+   SET updated_at = (
+         SELECT s.created_at FROM summary s WHERE s.id = summary_action_item.summary_id LIMIT 1
+       )
+ WHERE updated_at IS NULL;
+UPDATE summary_timestamp
+   SET updated_at = (
+         SELECT s.created_at FROM summary s WHERE s.id = summary_timestamp.summary_id LIMIT 1
+       )
+ WHERE updated_at IS NULL;
+COMMIT;
+";
 
 /// `SCHEMA` creates several columns that older incremental migrations also added. New DBs must
 /// not run those `ALTER TABLE ... ADD COLUMN` statements twice. Legacy DBs that predate the
@@ -391,6 +494,20 @@ fn ensure_summary_section_edit_columns(conn: &Connection) -> Result<(), DbError>
             "ALTER TABLE summary_section ADD COLUMN manually_edited_at INTEGER;",
             [],
         )?;
+    }
+    Ok(())
+}
+
+/// Brief 0014 §B — heal DBs missing the cloud-sync column set (restore / crashed migration).
+fn ensure_cloud_sync_schema(conn: &Connection) -> Result<(), DbError> {
+    if table_has_column(conn, "recording", "origin_device_id")? {
+        return Ok(());
+    }
+    conn.execute_batch(M17_CLOUD_SYNC_LOCAL_SCHEMA)?;
+    let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let target = MIGRATIONS.len() as i64;
+    if v < target {
+        conn.execute_batch(&format!("PRAGMA user_version = {target}"))?;
     }
     Ok(())
 }
@@ -789,6 +906,7 @@ impl DbHandle {
         // Heal DBs where `user_version` does not match actual columns (restore, crashed migration).
         ensure_summary_section_end_time_s(&conn)?;
         ensure_summary_section_edit_columns(&conn)?;
+        ensure_cloud_sync_schema(&conn)?;
 
         // Secondary indexes on the IPC hot paths. `IF NOT EXISTS` so this
         // is free on every subsequent open and idempotent on existing DBs.
@@ -2932,8 +3050,9 @@ mod overlapping_schema_migration_tests {
     use rusqlite::{Connection, OptionalExtension};
 
     use super::{
-        ensure_speaker_match_source_column, ensure_summary_output_language_columns,
-        ensure_transcript_segment_speaker_audit_columns, MIGRATIONS, SCHEMA,
+        ensure_cloud_sync_schema, ensure_speaker_match_source_column,
+        ensure_summary_output_language_columns, ensure_transcript_segment_speaker_audit_columns,
+        MIGRATIONS, SCHEMA,
     };
 
     /// Mirrors `DbHandle::open` migration + heal path on an empty in-memory DB (all platforms).
@@ -2953,6 +3072,70 @@ mod overlapping_schema_migration_tests {
         ensure_speaker_match_source_column(&conn).unwrap();
         ensure_transcript_segment_speaker_audit_columns(&conn).unwrap();
         ensure_summary_output_language_columns(&conn).unwrap();
+        ensure_cloud_sync_schema(&conn).unwrap();
+        assert!(conn
+            .query_row(
+                "SELECT 1 FROM pragma_table_info('meeting') WHERE name = 'user_id' LIMIT 1",
+                [],
+                |_| Ok(()),
+            )
+            .optional()
+            .unwrap()
+            .is_some());
+        assert!(conn
+            .query_row(
+                "SELECT 1 FROM pragma_table_info('recording') WHERE name = 'origin_device_id' LIMIT 1",
+                [],
+                |_| Ok(()),
+            )
+            .optional()
+            .unwrap()
+            .is_some());
+        let sync_tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('device', 'sync_state', 'sync_cursor')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sync_tables, 3);
+    }
+
+    #[test]
+    fn cloud_sync_schema_heal_applies_v17_when_migrations_stopped_early() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        let target = MIGRATIONS.len();
+        assert!(target >= 1);
+        for (i, migration) in MIGRATIONS.iter().take(target - 1).enumerate() {
+            conn.execute_batch(migration).unwrap();
+            conn.execute_batch(&format!("PRAGMA user_version = {}", i + 1))
+                .unwrap();
+        }
+        let before: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM pragma_table_info('recording') WHERE name = 'origin_device_id' LIMIT 1",
+                [],
+                |_| Ok(1i64),
+            )
+            .optional()
+            .unwrap();
+        assert!(before.is_none());
+        ensure_cloud_sync_schema(&conn).unwrap();
+        let after: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM pragma_table_info('recording') WHERE name = 'origin_device_id' LIMIT 1",
+                [],
+                |_| Ok(1i64),
+            )
+            .optional()
+            .unwrap();
+        assert!(after.is_some());
+        let v: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, target as i64);
+        ensure_cloud_sync_schema(&conn).unwrap();
     }
 
     #[test]
