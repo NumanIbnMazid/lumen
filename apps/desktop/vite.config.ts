@@ -27,5 +27,29 @@ export default defineConfig({
     sourcemap: debug,
     // One large app chunk is expected; avoid noisy “>500 kB” warnings in CI.
     chunkSizeWarningLimit: 1200,
+    rollupOptions: {
+      output: {
+        // Split heavy, rarely-changing vendor code so:
+        //   1. The Pulse webview's cold start can reuse the same `react` /
+        //      `react-router` chunks the main window already parsed (the
+        //      WebView's HTTP cache is shared across windows in the same
+        //      app session).
+        //   2. App-code patches ship a smaller invalidating chunk while
+        //      vendor stays cached across versions — material on Windows /
+        //      Linux where WebView2 / WebKitGTK caches are smaller than
+        //      macOS WKWebView's.
+        // Anything not matched here stays in the default `index.*.js` bundle.
+        manualChunks: {
+          'vendor-react': ['react', 'react-dom', 'react/jsx-runtime'],
+          'vendor-router': ['react-router-dom'],
+          'vendor-tauri': [
+            '@tauri-apps/api/core',
+            '@tauri-apps/api/event',
+            '@tauri-apps/api/webviewWindow',
+            '@tauri-apps/api/window',
+          ],
+        },
+      },
+    },
   },
 });

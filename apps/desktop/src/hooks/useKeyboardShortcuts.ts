@@ -1,10 +1,10 @@
 import { useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { useRecording } from './useRecording.js';
+import { useRecordingStable } from './useRecording.js';
 
 export function useKeyboardShortcuts() {
   const navigate = useNavigate();
-  const { start, status } = useRecording();
+  const { start, status } = useRecordingStable();
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {

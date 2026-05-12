@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { useRecording } from '../hooks/useRecording.js';
+import { useRecordingStable } from '../hooks/useRecording.js';
 import { type Settings, useSettings } from '../hooks/useSettings.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import {
@@ -64,7 +64,7 @@ const RECAP_LANGUAGE_OPTIONS: { value: string; label: string }[] = [
  */
 export function RecordingInputControls({ className = '' }: { className?: string }) {
   const { settings, save, saving } = useSettings();
-  const { status } = useRecording();
+  const { status } = useRecordingStable();
   const [devices, setDevices] = useState<AudioDeviceRow[]>([]);
   // Collapsible recap-defaults panel — hidden by default; survives
   // reloads via localStorage.
