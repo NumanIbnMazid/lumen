@@ -3,9 +3,9 @@
 //! When `LUMEN_CLOUD_SYNC_URL` is non-empty, a Tokio interval task runs every
 //! two minutes. If `LUMEN_CLOUD_SYNC_AUTH_TOKEN` is also set, the tick pings the
 //! remote libSQL endpoint. After a **successful** ping it claims a batch of
-//! `pending_push` rows, upserts `meeting` rows to Turso, and reverts or marks
-//! clean in `sync_state`. Other tables are reverted with a diagnostic
-//! `last_error` until their push paths exist.
+//! `pending_push` rows, upserts `meeting` then `recording` rows to Turso (FK
+//! order), and reverts or marks clean in `sync_state`. Other tables are reverted
+//! with a diagnostic `last_error` until their push paths exist.
 
 use std::{
     sync::atomic::{AtomicBool, AtomicU8, Ordering},
@@ -111,13 +111,15 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
     }
 
     let meeting_table = super::SyncPushTable::Meeting.as_str();
+    let recording_table = super::SyncPushTable::Recording.as_str();
     let mut unsupported: Vec<(String, String)> = Vec::new();
     let mut meeting_ids: Vec<String> = Vec::new();
+    let mut recording_ids: Vec<String> = Vec::new();
     for row in &claimed {
-        if row.table_name == meeting_table {
-            meeting_ids.push(row.row_id.clone());
-        } else {
-            unsupported.push((row.table_name.clone(), row.row_id.clone()));
+        match row.table_name.as_str() {
+            t if t == meeting_table => meeting_ids.push(row.row_id.clone()),
+            t if t == recording_table => recording_ids.push(row.row_id.clone()),
+            _ => unsupported.push((row.table_name.clone(), row.row_id.clone())),
         }
     }
 
@@ -127,7 +129,7 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
         tokio::task::spawn_blocking(move || {
             dbu.sync_revert_in_flight_to_pending_push(
                 &keys,
-                "push: table not implemented yet (only `meeting` is pushed)",
+                "push: table not implemented yet (only `meeting` and `recording`)",
             )
         })
         .await
@@ -172,6 +174,45 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
                 log::warn!("cloud sync push meeting {}: {}", snap.id, e);
                 let dbf = db.clone();
                 let key = vec![(meeting_table.to_string(), snap.id.clone())];
+                let err = clip_push_error_message(&e);
+                tokio::task::spawn_blocking(move || {
+                    dbf.sync_revert_in_flight_to_pending_push(&key, &err)
+                })
+                .await
+                .map_err(|e2| format!("revert after upsert join: {e2}"))?
+                .map_err(|e2| format!("revert after upsert: {e2}"))?;
+            }
+        }
+    }
+
+    for rid in recording_ids {
+        let recording_id = rid.clone();
+        let db_read = db.clone();
+        let snapshot = tokio::task::spawn_blocking(move || {
+            db_read.recording_row_for_cloud_push(&recording_id)
+        })
+        .await
+        .map_err(|e| format!("recording read join: {e}"))?
+        .map_err(|e| format!("recording read: {e}"))?;
+
+        let Some(snap) = snapshot else {
+            let dbf = db.clone();
+            let key = vec![(recording_table.to_string(), rid)];
+            tokio::task::spawn_blocking(move || {
+                dbf.sync_revert_in_flight_to_pending_push(&key, "recording row missing locally")
+            })
+            .await
+            .map_err(|e| format!("revert missing join: {e}"))?
+            .map_err(|e| format!("revert missing: {e}"))?;
+            continue;
+        };
+
+        match super::turso::upsert_recording_remote(&remote_conn, &snap).await {
+            Ok(()) => succeeded.push((recording_table.to_string(), snap.id.clone())),
+            Err(e) => {
+                log::warn!("cloud sync push recording {}: {}", snap.id, e);
+                let dbf = db.clone();
+                let key = vec![(recording_table.to_string(), snap.id.clone())];
                 let err = clip_push_error_message(&e);
                 tokio::task::spawn_blocking(move || {
                     dbf.sync_revert_in_flight_to_pending_push(&key, &err)

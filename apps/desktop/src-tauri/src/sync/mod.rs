@@ -11,7 +11,7 @@
 //!
 //! [`push_tick`] starts a background interval when `LUMEN_CLOUD_SYNC_URL` is
 //! set; with `LUMEN_CLOUD_SYNC_AUTH_TOKEN` it pings Turso via [`turso`] and
-//! pushes `meeting` rows when the remote database mirrors the local `meeting`
+//! pushes `meeting` and `recording` rows when the remote database mirrors local
 //! DDL.
 //!
 //! Other tables and states from the brief (`pending_delete`, tombstones) land
@@ -98,4 +98,19 @@ pub struct MeetingPushRow {
     pub deleted_at: Option<i64>,
     pub user_id: Option<String>,
     pub updated_at: Option<i64>,
+}
+
+/// Columns read from local `recording` for `INSERT OR REPLACE` into a remote libSQL DB.
+#[derive(Debug, Clone)]
+pub struct RecordingPushRow {
+    pub id: String,
+    pub meeting_id: String,
+    pub status: String,
+    pub encrypted_path: Option<String>,
+    pub duration_ms: Option<i64>,
+    pub created_at: i64,
+    pub user_id: Option<String>,
+    pub updated_at: Option<i64>,
+    pub origin_device_id: Option<String>,
+    pub deleted_at: Option<i64>,
 }

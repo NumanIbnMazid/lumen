@@ -55,3 +55,30 @@ pub async fn upsert_meeting_remote(
     .map_err(|e| format!("libsql execute: {e}"))?;
     Ok(())
 }
+
+/// Upserts one `recording` row. The remote database must define the same columns as local SQLite.
+pub async fn upsert_recording_remote(
+    conn: &libsql::Connection,
+    row: &super::RecordingPushRow,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR REPLACE INTO recording (id, meeting_id, status, encrypted_path, duration_ms, \
+         created_at, user_id, updated_at, origin_device_id, deleted_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        (
+            row.id.clone(),
+            row.meeting_id.clone(),
+            row.status.clone(),
+            row.encrypted_path.clone(),
+            row.duration_ms,
+            row.created_at,
+            row.user_id.clone(),
+            row.updated_at,
+            row.origin_device_id.clone(),
+            row.deleted_at,
+        ),
+    )
+    .await
+    .map_err(|e| format!("libsql execute: {e}"))?;
+    Ok(())
+}

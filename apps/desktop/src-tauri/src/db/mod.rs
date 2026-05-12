@@ -1459,6 +1459,36 @@ impl DbHandle {
         Ok(row)
     }
 
+    /// Reads one `recording` row for upsert into a Turso / libSQL remote that mirrors local DDL.
+    pub fn recording_row_for_cloud_push(
+        &self,
+        recording_id: &str,
+    ) -> Result<Option<crate::sync::RecordingPushRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, meeting_id, status, encrypted_path, duration_ms, created_at,
+                    user_id, updated_at, origin_device_id, deleted_at
+             FROM recording WHERE id = ?1",
+        )?;
+        let row = stmt
+            .query_row(params![recording_id], |r| {
+                Ok(crate::sync::RecordingPushRow {
+                    id: r.get(0)?,
+                    meeting_id: r.get(1)?,
+                    status: r.get(2)?,
+                    encrypted_path: r.get(3)?,
+                    duration_ms: r.get(4)?,
+                    created_at: r.get(5)?,
+                    user_id: r.get(6)?,
+                    updated_at: r.get(7)?,
+                    origin_device_id: r.get(8)?,
+                    deleted_at: r.get(9)?,
+                })
+            })
+            .optional()?;
+        Ok(row)
+    }
+
     pub fn insert_meeting(&self, meeting_id: &str) -> Result<(), DbError> {
         let now = now_ms();
         let title = session_placeholder_title(now);
@@ -3891,6 +3921,23 @@ mod overlapping_schema_migration_tests {
         assert_eq!(row.status, "recording");
         assert!(row.created_at > 0);
         assert!(db.meeting_row_for_cloud_push("no-such").unwrap().is_none());
+    }
+
+    #[test]
+    fn recording_row_for_cloud_push_reads_snapshot() {
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-rec-snap").unwrap();
+        db.insert_recording("rec-snap", "m-rec-snap").unwrap();
+        let row = db
+            .recording_row_for_cloud_push("rec-snap")
+            .unwrap()
+            .expect("recording");
+        assert_eq!(row.id, "rec-snap");
+        assert_eq!(row.meeting_id, "m-rec-snap");
+        assert_eq!(row.status, "recording");
+        assert!(row.created_at > 0);
+        assert!(db.recording_row_for_cloud_push("nope").unwrap().is_none());
     }
 
     #[test]
