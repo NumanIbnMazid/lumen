@@ -186,10 +186,13 @@ export function HelpDiagnosticsPanel() {
           <p className="text-[11px] leading-relaxed" style={{ color: 'var(--lumen-text-muted)' }}>
             <code className="font-mono text-[10px]">LUMEN_CLOUD_SYNC_*</code> values come from
             process env: the app reads <code className="font-mono text-[10px]">.env</code> once at
-            startup (repo root or <code className="font-mono text-[10px]">apps/desktop/</code>, see{' '}
-            <code className="font-mono text-[10px]">.env.example</code>). After editing{' '}
-            <code className="font-mono text-[10px]">.env</code>, restart Lumen, open Help again, or
-            click refresh below.
+            Rust startup (repo root or <code className="font-mono text-[10px]">apps/desktop/</code>,
+            see <code className="font-mono text-[10px]">.env.example</code>). When you run{' '}
+            <code className="font-mono text-[10px]">pnpm tauri dev</code>, watch the same terminal
+            for <code className="font-mono text-[10px]">[lumen] loaded env file</code> or{' '}
+            <code className="font-mono text-[10px]">[lumen] cloud sync:</code> lines. After editing{' '}
+            <code className="font-mono text-[10px]">.env</code>, stop and restart the dev session,
+            then refresh below.
           </p>
           <div className="flex flex-wrap justify-end gap-2">
             <button
