@@ -430,6 +430,51 @@ button:disabled,
   }
 }
 
+/* ─── Deep-link "jumped here" flash on the Transcript / Echo tab ──────── */
+/* When the user lands on the Echo tab via `?t=<ms>` (e.g. clicking a
+ * citation pill in the recap, or a timestamp from any other surface),
+ * we paint a single, noticeable pulse on the matching sentence so the
+ * arrival is unmissable. After ~1.6s the JS state flips off and the
+ * row falls back to the calm `.transcript-active` baseline pulse.
+ *
+ * We layer on top of `.transcript-active` (which is also applied on
+ * the same span), so `box-shadow` here merges the calm inset stroke
+ * with an animated outer ring — the row therefore still keeps its
+ * subtle identity even while the flash is running. */
+@keyframes transcript-jump-flash {
+  0% {
+    box-shadow: inset 0 0 0 1px var(--lumen-transcript-active-border), 0 0 0 0
+      var(--lumen-accent-from);
+    background-color: color-mix(in srgb, var(--lumen-accent-from) 30%, transparent);
+  }
+  35% {
+    box-shadow: inset 0 0 0 1px var(--lumen-transcript-active-border), 0 0 0 5px
+      color-mix(in srgb, var(--lumen-accent-from) 45%, transparent);
+    background-color: color-mix(in srgb, var(--lumen-accent-from) 22%, transparent);
+  }
+  100% {
+    box-shadow: inset 0 0 0 1px var(--lumen-transcript-active-border), 0 0 0 0 transparent;
+    background-color: var(--lumen-transcript-active-bg);
+  }
+}
+
+.transcript-jump-flash {
+  /* Run once; the JS state machine drops the class afterwards so the
+   * `.transcript-active` calm pulse can take over without overlap. */
+  animation: transcript-jump-flash 1.6s cubic-bezier(0.16, 1, 0.3, 1) 1 both;
+  border-radius: 0.4rem;
+  padding-left: 0.25rem;
+  padding-right: 0.25rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .transcript-jump-flash {
+    animation: none;
+    background-color: var(--lumen-transcript-active-bg);
+    box-shadow: inset 0 0 0 1px var(--lumen-transcript-active-border);
+  }
+}
+
 /* Session recap: summary / diarization pipeline */
 @keyframes recap-spinner {
   to {
@@ -764,22 +809,65 @@ button:disabled,
   pointer-events: none;
 }
 
-/* ─── Recap inline citation jump badges (brief 0013) ───────────────────── */
+/* ─── Recap inline citation jump pills (brief 0013) ────────────────────── */
 
-/* Wrap follows the closing `]` of a citation. Theme-aware: it pulls
- * `--lumen-text-secondary` for the glyph colour and lifts on hover via
- * `--lumen-hover-surface`. */
-.recap-citation-badges {
+/* The original `[MM:SS-...]` text in the document is wrapped in this
+ * class by an inline decoration. We hide it entirely — the pill cluster
+ * that follows is the visible affordance. The text still exists in the
+ * ProseMirror doc (and therefore in the Markdown the editor saves), so
+ * `parseTimestampCitations` keeps finding the spans on every reload. */
+.recap-citation-source {
+  display: none;
+}
+
+/* One cluster per citation. Multiple pills inside the cluster when the
+ * citation contains multiple ranges. */
+.recap-citation-cluster {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 2px;
-  margin-left: 4px;
+  gap: 4px;
+  margin-left: 2px;
   vertical-align: baseline;
-  /* Decorations are non-editable; make sure the cursor reflects that. */
   user-select: none;
 }
 
-.recap-citation-badge {
+/* A single labelled pill: range label on the left, two glyph buttons
+ * on the right. Theme-aware via `--lumen-*` tokens so it reads on
+ * midnight, eclipse, and daybreak. */
+.recap-citation-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 4px 1px 7px;
+  border: 1px solid var(--lumen-glass-border);
+  border-radius: 999px;
+  background: var(--lumen-glass-fill);
+  color: var(--lumen-text-secondary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  line-height: 1.4;
+  white-space: nowrap;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.recap-citation-pill:hover {
+  background: var(--lumen-hover-surface);
+  border-color: var(--lumen-glass-border-strong);
+  color: var(--lumen-text-primary);
+}
+
+.recap-citation-pill__label {
+  letter-spacing: 0.01em;
+}
+
+.recap-citation-pill__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+}
+
+.recap-citation-icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -787,31 +875,29 @@ button:disabled,
   height: 18px;
   padding: 0;
   margin: 0;
-  border: 1px solid var(--lumen-glass-border);
+  border: 0;
   border-radius: 5px;
-  background: var(--lumen-glass-fill);
-  color: var(--lumen-text-secondary);
+  background: transparent;
+  color: inherit;
   cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease, transform
-    120ms ease;
+  transition: background-color 100ms ease, color 100ms ease, transform 80ms ease;
 }
 
-.recap-citation-badge:hover {
-  background: var(--lumen-hover-surface);
+.recap-citation-icon:hover {
+  background: color-mix(in srgb, var(--lumen-accent-from) 18%, transparent);
   color: var(--lumen-text-primary);
-  border-color: var(--lumen-glass-border-strong);
 }
 
-.recap-citation-badge:active {
-  transform: scale(0.94);
+.recap-citation-icon:active {
+  transform: scale(0.92);
 }
 
-.recap-citation-badge:focus-visible {
+.recap-citation-icon:focus-visible {
   outline: 2px solid var(--lumen-accent-from);
   outline-offset: 1px;
 }
 
-.recap-citation-badge svg {
+.recap-citation-icon svg {
   display: block;
   width: 11px;
   height: 11px;

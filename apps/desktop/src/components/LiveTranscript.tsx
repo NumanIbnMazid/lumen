@@ -175,6 +175,37 @@ export function LiveTranscript({
     atBottomRef.current = atBottom;
   }, [atBottom]);
 
+  /**
+   * One-shot "jumped here" flash for the row the user just landed on
+   * via a deep link (`?t=<ms>` on the Echo / Transcript tab — e.g. a
+   * citation pill in the recap, or a click on a transcript timestamp
+   * from another surface). The Echo tab already remounts this component
+   * on every new anchor (`key={anchorParam ?? 'live'}`), so on mount we
+   * paint the flash for ~1.6s and then drop the class so the calm
+   * `.transcript-active` pulse takes over as the steady-state highlight.
+   *
+   * The flash never fires for playback-driven highlights (audio is
+   * audibly playing — the highlight follows naturally and a flash would
+   * be noise) and never fires when there is no `activeMs` (live tail
+   * mode).
+   */
+  const [showJumpFlash, setShowJumpFlash] = useState<boolean>(
+    activeMs != null && Number.isFinite(activeMs) && !inFilePlaybackSync
+  );
+  useEffect(() => {
+    if (inFilePlaybackSync) {
+      setShowJumpFlash(false);
+      return;
+    }
+    if (activeMs == null || !Number.isFinite(activeMs)) {
+      setShowJumpFlash(false);
+      return;
+    }
+    setShowJumpFlash(true);
+    const t = window.setTimeout(() => setShowJumpFlash(false), 1600);
+    return () => window.clearTimeout(t);
+  }, [activeMs, inFilePlaybackSync]);
+
   const sentences = useMemo(() => {
     const s = groupIntoSentences(segments);
     if (s.length <= 1) return s;
@@ -661,7 +692,17 @@ export function LiveTranscript({
                     !s.isComplete &&
                     isLatest;
                   const isSpeakingNow = isPlaybackHighlight || isLiveTailHighlight;
-                  const sentenceSpanClass = `${s.isComplete ? '' : 'opacity-90'} ${isPlaybackHighlight ? 'font-semibold' : ''} ${isSpeakingNow ? 'transcript-active inline' : ''}`;
+                  // Flash only the row we just jumped to, and only while the
+                  // one-shot timer is live. The flash sits on the same `<span>`
+                  // as `.transcript-active`, so once `showJumpFlash` flips off
+                  // we're back to the calm pulse without a re-render of the
+                  // sentence's DOM identity.
+                  const isJumpFlash = isPlaybackHighlight && !inFilePlaybackSync && showJumpFlash;
+                  const sentenceSpanClass = `${s.isComplete ? '' : 'opacity-90'} ${
+                    isPlaybackHighlight ? 'font-semibold' : ''
+                  } ${isSpeakingNow ? 'transcript-active inline' : ''} ${
+                    isJumpFlash ? 'transcript-jump-flash' : ''
+                  }`;
                   const speakerName = displaySpeakerName(s.speakerId, speakerMap, order);
                   const speakerStatus = s.speakerId
                     ? speakerStatusMap.get(s.speakerId) || 'unknown'
