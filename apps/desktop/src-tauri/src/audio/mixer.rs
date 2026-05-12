@@ -169,6 +169,18 @@ fn mixer_loop(state: Arc<MixerState>) {
     let tick = Duration::from_millis(TICK_MS);
     let mut next = Instant::now() + tick;
 
+    // Hot-path scratch buffers — allocated once per recording, drained and
+    // refilled every 20 ms tick. Prior code allocated four fresh `Vec`s per
+    // tick (mic chunk, sys chunk, mixed f32, i16 PCM) which on a 60-minute
+    // session totals ~720 000 short-lived allocations on the mixer thread.
+    // Reusing the buffers keeps the recording allocator-quiet, which matters
+    // on Windows / Linux where the system allocator is more contended than
+    // macOS's libmalloc.
+    let mut mic_chunk: Vec<f32> = Vec::with_capacity(TICK_SAMPLES);
+    let mut sys_chunk: Vec<f32> = Vec::with_capacity(TICK_SAMPLES);
+    let mut mixed: Vec<f32> = vec![0.0; TICK_SAMPLES];
+    let mut i16_mixed: Vec<i16> = vec![0; TICK_SAMPLES];
+
     while !state.stop_flag.load(Ordering::SeqCst) {
         let now = Instant::now();
         if now < next {
@@ -181,35 +193,66 @@ fn mixer_loop(state: Arc<MixerState>) {
             continue;
         }
 
-        drain_one_chunk(&state);
+        drain_one_chunk(
+            &state,
+            &mut mic_chunk,
+            &mut sys_chunk,
+            &mut mixed,
+            &mut i16_mixed,
+        );
     }
 
     // Final drain so the WAV file ends with everything that was queued.
-    while drain_one_chunk(&state) {}
+    while drain_one_chunk(
+        &state,
+        &mut mic_chunk,
+        &mut sys_chunk,
+        &mut mixed,
+        &mut i16_mixed,
+    ) {}
 }
 
 /// Returns true if any samples were written this call.
-fn drain_one_chunk(state: &MixerState) -> bool {
-    let mic_chunk = take_up_to(&state.mic_buf, TICK_SAMPLES);
-    let sys_chunk = if state.has_system.load(Ordering::Relaxed) {
-        take_up_to(&state.sys_buf, TICK_SAMPLES)
-    } else {
-        Vec::new()
-    };
+///
+/// `mic_chunk` / `sys_chunk` / `mixed` / `i16_mixed` are scratch buffers
+/// owned by the mixer worker thread and reused tick-over-tick — see
+/// `mixer_loop`. Treat their contents as undefined on entry; this function
+/// `clear()`s them or overwrites them fully before any read.
+fn drain_one_chunk(
+    state: &MixerState,
+    mic_chunk: &mut Vec<f32>,
+    sys_chunk: &mut Vec<f32>,
+    mixed: &mut Vec<f32>,
+    i16_mixed: &mut Vec<i16>,
+) -> bool {
+    drain_up_to(&state.mic_buf, TICK_SAMPLES, mic_chunk);
+    sys_chunk.clear();
+    if state.has_system.load(Ordering::Relaxed) {
+        drain_up_to(&state.sys_buf, TICK_SAMPLES, sys_chunk);
+    }
     if mic_chunk.is_empty() && sys_chunk.is_empty() {
         return false;
     }
 
-    let mic_gain = update_agc(&state.mic_gain, &mic_chunk);
-    let sys_gain = update_agc(&state.sys_gain, &sys_chunk);
-    let deecho_mic_factor = duplicate_mic_suppression(&mic_chunk, &sys_chunk);
+    let mic_gain = update_agc(&state.mic_gain, mic_chunk);
+    let sys_gain = update_agc(&state.sys_gain, sys_chunk);
+    let deecho_mic_factor = duplicate_mic_suppression(mic_chunk, sys_chunk);
 
     // Sum sample-by-sample. Missing samples on either side are zero-padded.
-    let mut mixed = vec![0.0f32; TICK_SAMPLES];
-    for (i, slot) in mixed.iter_mut().enumerate() {
-        let m = mic_chunk.get(i).copied().unwrap_or(0.0) * mic_gain * deecho_mic_factor;
-        let s = sys_chunk.get(i).copied().unwrap_or(0.0) * sys_gain;
-        *slot = soft_clip(m + s);
+    // Iterator zips elide per-element bounds checks compared to the previous
+    // `mic_chunk.get(i).copied().unwrap_or(0.0)` pattern (which compiled to
+    // an `Option` dance even when the slice was definitely populated).
+    mixed.clear();
+    mixed.resize(TICK_SAMPLES, 0.0);
+    let mic_g = mic_gain * deecho_mic_factor;
+    for (dst, &src) in mixed.iter_mut().zip(mic_chunk.iter()) {
+        *dst = src * mic_g;
+    }
+    for (dst, &src) in mixed.iter_mut().zip(sys_chunk.iter()) {
+        *dst += src * sys_gain;
+    }
+    for slot in mixed.iter_mut() {
+        *slot = soft_clip(*slot);
     }
 
     // RMS for the level meter — represents what's actually being captured.
@@ -217,18 +260,20 @@ fn drain_one_chunk(state: &MixerState) -> bool {
     let rms = (sum_sq / mixed.len() as f32).sqrt();
     *state.rms_out.lock().unwrap() = rms;
 
-    let i16_mixed: Vec<i16> = mixed
-        .iter()
-        .map(|&s| (s * 32767.0).clamp(-32768.0, 32767.0) as i16)
-        .collect();
+    i16_mixed.clear();
+    i16_mixed.extend(
+        mixed
+            .iter()
+            .map(|&s| (s * 32767.0).clamp(-32768.0, 32767.0) as i16),
+    );
 
     if let Some(w) = state.writer.lock().unwrap().as_mut() {
-        for &s in &i16_mixed {
+        for &s in i16_mixed.iter() {
             let _ = w.write_sample(s);
         }
     }
 
-    state.output_ring.push(&i16_mixed);
+    state.output_ring.push(i16_mixed);
     true
 }
 
@@ -278,13 +323,21 @@ fn norm_corr(a: &[f32], b: &[f32], lag: isize) -> f32 {
     }
 }
 
-fn take_up_to(buf: &Mutex<VecDeque<f32>>, n: usize) -> Vec<f32> {
+/// Drain at most `n` samples from `buf` into `out`, reusing `out`'s capacity.
+/// `out` is `clear()`ed first so callers can pass a scratch buffer that was
+/// last used the previous tick. Holds the source mutex only for the drain
+/// itself; the destination grows in place without touching the lock again.
+fn drain_up_to(buf: &Mutex<VecDeque<f32>>, n: usize, out: &mut Vec<f32>) {
+    out.clear();
     let mut b = buf.lock().unwrap();
     let take = b.len().min(n);
     if take == 0 {
-        return Vec::new();
+        return;
     }
-    b.drain(..take).collect()
+    out.reserve(take);
+    for s in b.drain(..take) {
+        out.push(s);
+    }
 }
 
 /// Per-source AGC: tracks the recent peak and adjusts a smoothed gain so the

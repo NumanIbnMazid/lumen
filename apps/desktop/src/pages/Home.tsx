@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { useRecording } from '../hooks/useRecording.js';
+import { useRecordingStable } from '../hooks/useRecording.js';
 import { formatDuration, formatSessionDate, useSessions } from '../hooks/useSessions.js';
 import { APP_NAME } from '../lib/brand.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
@@ -8,7 +8,7 @@ import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
 
 export function Home() {
   const navigate = useNavigate();
-  const { error, dismissError } = useRecording();
+  const { error, dismissError } = useRecordingStable();
 
   return (
     <div className="flex h-full flex-col items-center justify-center px-8 pb-12 overflow-y-auto">

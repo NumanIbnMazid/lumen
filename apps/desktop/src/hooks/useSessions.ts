@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useCallback, useEffect, useState } from 'react';
-import { useRecording } from './useRecording.js';
+import { useRecordingStable } from './useRecording.js';
 
 export interface SessionRow {
   id: string;
@@ -31,7 +31,7 @@ export interface SessionsFilter {
 export function useSessions(filter: SessionsFilter = {}): UseSessionsReturn {
   const [sessions, setSessions] = useState<SessionRow[]>([]);
   const [loading, setLoading] = useState(true);
-  const { meetingId: activeMeetingId, status } = useRecording();
+  const { meetingId: activeMeetingId, status } = useRecordingStable();
   const query = filter.query?.trim() ?? '';
   const fromMs = filter.fromMs ?? null;
   const toMs = filter.toMs ?? null;

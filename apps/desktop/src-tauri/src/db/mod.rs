@@ -16,6 +16,95 @@ pub enum DbError {
     NotFound,
 }
 
+/// Per-connection runtime PRAGMAs applied on `open()` and `open_in_memory()`.
+///
+/// These knobs are **not** persisted on disk and must be re-issued each time
+/// the connection is opened. Picked for a single-writer desktop SQLite:
+///
+/// - `journal_mode = WAL`: better concurrent reader / writer behaviour on
+///   long sessions; persisted on disk after the first run but cheap to repeat.
+/// - `synchronous = NORMAL`: safe in WAL mode (the WAL itself is fsync'd at
+///   checkpoint); cuts every COMMIT from one fsync to ~zero. Order-of-magnitude
+///   win for the live transcript insert hot path.
+/// - `temp_store = MEMORY`: keep sorting / temp tables in RAM instead of
+///   spilling to disk. Used heavily by FTS rebuild + `search_meetings` CTE.
+/// - `cache_size = -16384`: 16 MiB page cache per connection (default ~2 MiB).
+///   Big enough to hold the working set of an active recording entirely.
+/// - `mmap_size = 268435456`: 256 MiB memory-map ceiling; SQLite skips
+///   pread/pwrite for pages that fit. Free read perf on macOS / Linux; Windows
+///   honours it up to address-space limits.
+/// - `busy_timeout = 5000`: 5 s polite wait instead of immediate `SQLITE_BUSY`
+///   if a writer holds the lock (e.g. encrypt-finalize thread vs. a UI poll).
+/// - `foreign_keys = ON`: integrity for our manual cascade paths.
+const RUNTIME_PRAGMAS: &str = "
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA temp_store = MEMORY;
+PRAGMA cache_size = -16384;
+PRAGMA mmap_size = 268435456;
+PRAGMA busy_timeout = 5000;
+PRAGMA foreign_keys = ON;
+";
+
+/// Indexes used by the IPC hot paths. Idempotent (`IF NOT EXISTS`) so this
+/// runs every `open()` and no-ops once present. Schema-evolution work that
+/// adds new tables/columns belongs in `MIGRATIONS`; pure secondary-index
+/// additions live here because they are free to add after the fact and we
+/// want existing on-disk databases to gain them without a version bump.
+///
+/// Coverage rationale:
+///
+/// - `transcript_segment(meeting_id, start_ms)` — every transcript fetch
+///   (`get_transcript_segments`, sentence grouping, FTS rebuild) filters by
+///   `meeting_id` and orders by `start_ms`. Composite covers both.
+/// - `transcript_segment(meeting_id, created_at)` — `get_transcript_segments_since`
+///   polls on the `created_at` cursor while the live recording is streaming.
+///   Without this the safety-net poll scans the whole transcript every 500 ms.
+/// - `transcript_segment(meeting_id, speaker_updated_at)` — same poll path
+///   detects speaker reassignments via the high-water-mark cursor.
+/// - `speaker(meeting_id)` — `get_speakers`, transcript joins.
+/// - `speaker(voice_profile_id)` — voice-library queries.
+/// - `recording(meeting_id)` — playback path lookup, hard-delete cleanup.
+/// - `summary(meeting_id, created_at)` — `get_summary` picks the newest row.
+/// - `summary_section(summary_id, position)` — `get_summary` ordered fetch.
+/// - `summary_action_item(summary_id, position)` — same.
+/// - `summary_timestamp(summary_id, time_s)` — same.
+/// - `private_note(transcript_segment_id)` — heal path on hard-delete.
+/// - `voice_embedding(voice_profile_id)` — diarization match read.
+/// - `voice_profile_identifier(voice_profile_id)` — vendor-mapped speaker memory.
+const RUNTIME_INDEXES: &str = "
+CREATE INDEX IF NOT EXISTS idx_ts_meeting_start
+    ON transcript_segment(meeting_id, start_ms);
+CREATE INDEX IF NOT EXISTS idx_ts_meeting_created
+    ON transcript_segment(meeting_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_ts_meeting_speaker_updated
+    ON transcript_segment(meeting_id, speaker_updated_at);
+CREATE INDEX IF NOT EXISTS idx_ts_speaker
+    ON transcript_segment(speaker_id);
+CREATE INDEX IF NOT EXISTS idx_speaker_meeting
+    ON speaker(meeting_id);
+CREATE INDEX IF NOT EXISTS idx_speaker_voice_profile
+    ON speaker(voice_profile_id);
+CREATE INDEX IF NOT EXISTS idx_recording_meeting
+    ON recording(meeting_id);
+CREATE INDEX IF NOT EXISTS idx_summary_meeting_created
+    ON summary(meeting_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_summary_section_summary
+    ON summary_section(summary_id, position);
+CREATE INDEX IF NOT EXISTS idx_summary_action_item_summary
+    ON summary_action_item(summary_id, position);
+CREATE INDEX IF NOT EXISTS idx_summary_timestamp_summary
+    ON summary_timestamp(summary_id, time_s);
+CREATE INDEX IF NOT EXISTS idx_private_note_segment
+    ON private_note(transcript_segment_id);
+CREATE INDEX IF NOT EXISTS idx_voice_embedding_profile
+    ON voice_embedding(voice_profile_id);
+CREATE INDEX IF NOT EXISTS idx_voice_profile_identifier_profile
+    ON voice_profile_identifier(voice_profile_id);
+CREATE INDEX IF NOT EXISTS idx_meeting_created
+    ON meeting(created_at);
+";
+
 const SCHEMA: &str = "
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
@@ -676,6 +765,10 @@ impl DbHandle {
             std::fs::create_dir_all(p)?;
         }
         let conn = Connection::open(&path)?;
+        // Apply runtime PRAGMAs **before** running `SCHEMA` so the migration /
+        // initial CREATEs themselves benefit from the bigger cache and the
+        // skipped fsyncs on every statement.
+        conn.execute_batch(RUNTIME_PRAGMAS)?;
         conn.execute_batch(SCHEMA)?;
 
         // Run pending migrations
@@ -696,6 +789,10 @@ impl DbHandle {
         // Heal DBs where `user_version` does not match actual columns (restore, crashed migration).
         ensure_summary_section_end_time_s(&conn)?;
         ensure_summary_section_edit_columns(&conn)?;
+
+        // Secondary indexes on the IPC hot paths. `IF NOT EXISTS` so this
+        // is free on every subsequent open and idempotent on existing DBs.
+        conn.execute_batch(RUNTIME_INDEXES)?;
 
         // Switching to per-meeting FTS refresh: one full rebuild so older DBs stay consistent.
         let flagged: Option<i64> = conn
@@ -725,6 +822,7 @@ impl DbHandle {
     #[cfg(test)]
     pub(crate) fn open_in_memory() -> Result<Self, DbError> {
         let conn = Connection::open_in_memory()?;
+        conn.execute_batch(RUNTIME_PRAGMAS)?;
         conn.execute_batch(SCHEMA)?;
         for migration in MIGRATIONS.iter() {
             conn.execute_batch(migration)?;
@@ -733,6 +831,7 @@ impl DbHandle {
         ensure_transcript_segment_speaker_audit_columns(&conn)?;
         ensure_summary_output_language_columns(&conn)?;
         ensure_summary_section_end_time_s(&conn)?;
+        conn.execute_batch(RUNTIME_INDEXES)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -1341,14 +1440,22 @@ impl DbHandle {
         encrypted_path: &str,
         duration_ms: i64,
     ) -> Result<(), DbError> {
-        self.conn.lock().unwrap().execute(
+        // Two writes — wrap in one transaction so the mutex is acquired once
+        // and the recording / meeting rows flip to `done` atomically. Prior
+        // code took the lock twice, which both doubled contention with the
+        // stop-finalize thread and left a window where the recording row
+        // showed `done` but the meeting row still showed `recording`.
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
             "UPDATE recording SET status = 'done', encrypted_path = ?1, duration_ms = ?2 WHERE id = ?3",
             params![encrypted_path, duration_ms, recording_id],
         )?;
-        self.conn.lock().unwrap().execute(
+        tx.execute(
             "UPDATE meeting SET status = 'done' WHERE id = (SELECT meeting_id FROM recording WHERE id = ?1)",
             params![recording_id],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -2286,11 +2393,18 @@ impl DbHandle {
         if title.is_none() && content.is_none() {
             return Ok(());
         }
-        // Pull meeting_id + the per-section state we need to compute `manually_edited_at`.
+        // Single lock + single transaction: previously this acquired the
+        // mutex once to read `original_content`, dropped it, then re-acquired
+        // it to write. That widened a TOCTOU window where another writer
+        // could change the section in between, and doubled the mutex
+        // contention with the live-transcript insert path. Reading inside
+        // the same `tx` also gives us read-your-writes for the row we are
+        // about to update without any extra round-trip.
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
         type Row = (String, Option<String>, Option<i64>);
         let row: Option<Row> = {
-            let conn = self.conn.lock().unwrap();
-            let mut stmt = conn.prepare(
+            let mut stmt = tx.prepare(
                 "SELECT summary.meeting_id, summary_section.original_content, summary_section.manually_edited_at
                  FROM summary_section
                  JOIN summary ON summary_section.summary_id = summary.id
@@ -2307,33 +2421,31 @@ impl DbHandle {
         };
         let (meeting_id, original_content, prior_edited_at) = row.ok_or(DbError::NotFound)?;
 
-        {
-            let conn = self.conn.lock().unwrap();
-            if let Some(t) = title {
-                conn.execute(
-                    "UPDATE summary_section SET title = ?1 WHERE id = ?2",
-                    params![t, section_id],
-                )?;
-            }
-            if let Some(c) = content {
-                let new_edited_at: Option<i64> = match original_content.as_deref() {
-                    Some(orig) if orig == c => None,
-                    Some(_) => Some(prior_edited_at.unwrap_or_else(now_ms)),
-                    None => {
-                        if c.trim().is_empty() {
-                            prior_edited_at
-                        } else {
-                            Some(prior_edited_at.unwrap_or_else(now_ms))
-                        }
-                    }
-                };
-                conn.execute(
-                    "UPDATE summary_section SET content = ?1, manually_edited_at = ?2 WHERE id = ?3",
-                    params![c, new_edited_at, section_id],
-                )?;
-            }
-            refresh_meeting_search_row(&conn, &meeting_id)?;
+        if let Some(t) = title {
+            tx.execute(
+                "UPDATE summary_section SET title = ?1 WHERE id = ?2",
+                params![t, section_id],
+            )?;
         }
+        if let Some(c) = content {
+            let new_edited_at: Option<i64> = match original_content.as_deref() {
+                Some(orig) if orig == c => None,
+                Some(_) => Some(prior_edited_at.unwrap_or_else(now_ms)),
+                None => {
+                    if c.trim().is_empty() {
+                        prior_edited_at
+                    } else {
+                        Some(prior_edited_at.unwrap_or_else(now_ms))
+                    }
+                }
+            };
+            tx.execute(
+                "UPDATE summary_section SET content = ?1, manually_edited_at = ?2 WHERE id = ?3",
+                params![c, new_edited_at, section_id],
+            )?;
+        }
+        refresh_meeting_search_row(&tx, &meeting_id)?;
+        tx.commit()?;
         Ok(())
     }
 
