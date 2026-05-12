@@ -5,6 +5,7 @@ import {
   formatCitationRange,
   formatTimestampLabel,
   parseTimestampCitations,
+  stripTimestampCitations,
 } from './summaryTimestampCitations.js';
 
 function only(parsed: ParsedCitation[]): ParsedCitation {
@@ -169,6 +170,58 @@ describe('formatTimestampLabel', () => {
     expect(formatTimestampLabel(-1)).toBe('00:00');
     expect(formatTimestampLabel(Number.NaN)).toBe('00:00');
     expect(formatTimestampLabel(Number.POSITIVE_INFINITY)).toBe('00:00');
+  });
+});
+
+describe('stripTimestampCitations', () => {
+  it('removes a single inline citation along with its leading space', () => {
+    expect(stripTimestampCitations('- Plan cutover [04:35-07:27].')).toBe('- Plan cutover.');
+  });
+
+  it('removes multiple ranges from one bullet', () => {
+    expect(
+      stripTimestampCitations('- Clarify API documentation access [00:24-02:17, 44:26-45:02].')
+    ).toBe('- Clarify API documentation access.');
+  });
+
+  it('removes multiple citations across a paragraph', () => {
+    const before = 'First point [00:10]. Second point [01:00-01:20]. Third point.';
+    expect(stripTimestampCitations(before)).toBe('First point. Second point. Third point.');
+  });
+
+  it('leaves invalid bracketed text untouched', () => {
+    const before = '- Unsupported [N/A] item — see [link][ref] for more.';
+    expect(stripTimestampCitations(before)).toBe(before);
+  });
+
+  it('does not eat a non-space character that precedes a valid citation', () => {
+    // The LLM is told to put a space before `[`; if it forgot, only the
+    // bracket itself is removed and no surrounding text is harmed.
+    expect(stripTimestampCitations('Plan[00:30].')).toBe('Plan.');
+  });
+
+  it('preserves newlines / paragraph breaks between bullets', () => {
+    const before = '- A [00:10].\n- B [00:30-00:40].\n- C generalises.';
+    expect(stripTimestampCitations(before)).toBe('- A.\n- B.\n- C generalises.');
+  });
+
+  it('is a no-op for text without citations', () => {
+    const before = '- Plain bullet.\n- Another plain bullet.';
+    expect(stripTimestampCitations(before)).toBe(before);
+  });
+
+  it('handles citations at the very start of the text', () => {
+    expect(stripTimestampCitations('[00:30] kicks off')).toBe(' kicks off');
+  });
+
+  it('handles citations at the very end of the text', () => {
+    expect(stripTimestampCitations('Final point [02:00-03:00]')).toBe('Final point');
+  });
+
+  it('returns the original input for empty / non-string defensive inputs', () => {
+    expect(stripTimestampCitations('')).toBe('');
+    expect(stripTimestampCitations(null as unknown as string)).toBe(null);
+    expect(stripTimestampCitations(undefined as unknown as string)).toBe(undefined);
   });
 });
 

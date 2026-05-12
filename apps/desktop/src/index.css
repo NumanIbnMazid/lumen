@@ -821,7 +821,15 @@ button:disabled,
 }
 
 /* One cluster per citation. Multiple pills inside the cluster when the
- * citation contains multiple ranges. */
+ * citation contains multiple ranges.
+ *
+ * Selection hardening: the entire cluster — and every descendant — is
+ * non-selectable. When the user drags across recap text the pills are
+ * skipped (no caret can land on them and they never become part of
+ * the selected range), so multi-portion copies don't pick up the
+ * timestamp text. The `::selection` rule below additionally suppresses
+ * the highlight colour for any pill text that might be transiently
+ * crossed during the drag. */
 .recap-citation-cluster {
   display: inline-flex;
   flex-wrap: wrap;
@@ -830,6 +838,21 @@ button:disabled,
   margin-left: 2px;
   vertical-align: baseline;
   user-select: none;
+  -webkit-user-select: none;
+  -moz-user-select: none;
+}
+
+.recap-citation-cluster,
+.recap-citation-cluster * {
+  user-select: none;
+  -webkit-user-select: none;
+  -moz-user-select: none;
+}
+
+.recap-citation-cluster::selection,
+.recap-citation-cluster *::selection {
+  background: transparent;
+  color: inherit;
 }
 
 /* A single labelled pill: range label on the left, two glyph buttons

@@ -5,7 +5,10 @@ import { EditorContent, useEditor } from '@tiptap/react';
 import StarterKit from '@tiptap/starter-kit';
 import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
 import { parseSummaryMarkdown, recapSectionHeadingElements } from '../lib/summaryMarkdown.js';
-import { SummaryCitationBadges } from '../lib/tiptap/summaryCitationBadges.js';
+import {
+  SummaryCitationBadges,
+  pushCitationBadgesEnabled,
+} from '../lib/tiptap/summaryCitationBadges.js';
 import {
   type RecapSectionEditMeta,
   SummaryEditMarkers,
@@ -64,6 +67,13 @@ type Props = {
   onJumpAudio: (ms: number) => void;
   /** Transcript (Echo) jump target — scrolls to the matching sentence. */
   onJumpTranscript: (ms: number) => void;
+  /**
+   * Whether to render the clickable timestamp pills in the editor.
+   * Hidden by default; the recap toolbar's eye toggle flips this on.
+   * When `false` the raw `[MM:SS-...]` text is still hidden so the
+   * recap reads without any timestamp clutter.
+   */
+  showCitations?: boolean;
   onSynced: (row: SummaryPayload) => void;
 };
 
@@ -78,6 +88,7 @@ export const SummaryMarkdownEditor = forwardRef<SummaryMarkdownEditorHandle, Pro
       sectionsMeta,
       onJumpAudio,
       onJumpTranscript,
+      showCitations = false,
       onSynced,
     },
     ref
@@ -102,6 +113,11 @@ export const SummaryMarkdownEditor = forwardRef<SummaryMarkdownEditorHandle, Pro
     const initialSectionsMetaRef = useRef<RecapSectionEditMeta[]>(sectionsMeta);
     initialSectionsMetaRef.current = sectionsMeta;
 
+    // Initial pill visibility captured at editor mount; subsequent
+    // toggles are delivered via `pushCitationBadgesEnabled` so the
+    // editor doesn't tear down when the user flips the switch.
+    const initialShowCitationsRef = useRef<boolean>(showCitations);
+
     const editor = useEditor(
       {
         extensions: [
@@ -117,6 +133,7 @@ export const SummaryMarkdownEditor = forwardRef<SummaryMarkdownEditorHandle, Pro
           SummaryCitationBadges.configure({
             onJumpAudio: (ms) => callbacksRef.current.onJumpAudio(ms),
             onJumpTranscript: (ms) => callbacksRef.current.onJumpTranscript(ms),
+            enabled: initialShowCitationsRef.current,
           }),
           SummaryEditMarkers.configure({ sections: initialSectionsMetaRef.current }),
         ],
@@ -183,6 +200,12 @@ export const SummaryMarkdownEditor = forwardRef<SummaryMarkdownEditorHandle, Pro
       if (!editor) return;
       pushSectionsMeta(editor.view, sectionsMeta);
     }, [editor, sectionsMeta]);
+
+    // Live-toggle pill visibility without tearing down the editor.
+    useEffect(() => {
+      if (!editor) return;
+      pushCitationBadgesEnabled(editor.view, showCitations);
+    }, [editor, showCitations]);
 
     useImperativeHandle(
       ref,

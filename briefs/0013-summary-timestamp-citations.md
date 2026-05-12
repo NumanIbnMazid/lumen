@@ -198,6 +198,45 @@ Edge cases handled:
   visual as a fresh, un-edited recap, which matches expectation for
   historical recaps generated before this feature shipped.
 
+## Follow-up — visibility, selection, and clipboard hygiene
+
+A second round of user feedback added three requirements:
+
+1. **Show / hide the timestamp pills** with a recap-toolbar toggle.
+   Pills are **hidden by default**; the preference is persisted in
+   `localStorage` under `lumen.recap.showCitations` (viewing preference
+   only, not part of the saved recap). The TipTap citation extension
+   gained an `enabled: boolean` option; the toolbar calls
+   `pushCitationBadgesEnabled(view, enabled)` to flip it live without
+   tearing down the editor. When the toggle is off the inline-hide
+   decoration still applies, so the raw `[MM:SS-...]` text never
+   re-appears — the recap simply reads timestamp-free.
+
+2. **Pills are never part of text selection.** The cluster and every
+   descendant carry `user-select: none` plus a `::selection {
+   background: transparent }` rule, and the cluster wrap stays
+   `contenteditable="false"`. Combined with the existing
+   `Decoration.widget` (which is not part of the document), this means
+   a multi-portion Cmd+drag selection skips the pills entirely and
+   they never paint with the selection colour.
+
+3. **Citations are stripped from clipboard payloads.**
+   - The **"Copy all"** button runs the recap markdown through
+     `stripTimestampCitations` before writing to the clipboard.
+   - **Multi-portion Cmd+C** is intercepted by the citation extension:
+     `clipboardTextSerializer` strips the bracket text from the
+     `text/plain` payload, and a `handleDOMEvents.copy` hook
+     re-serializes the slice via the schema's `DOMSerializer`, walks
+     the fragment's text nodes to strip citations there too, and
+     writes both `text/plain` and `text/html` itself.
+
+`stripTimestampCitations(text)` lives in
+`apps/desktop/src/lib/summaryTimestampCitations.ts` and ships with
+ten dedicated Vitest cases covering single citations, multi-range
+citations, citations at start / end of text, citations adjacent to
+non-space characters, no-op text, and invalid bracket shapes
+(`[N/A]`, Markdown references `[link][ref]`).
+
 ## Out of scope
 
 - A timeline visualisation of `key_timestamps` (already on

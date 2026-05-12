@@ -29,6 +29,7 @@ import {
   normalizeRecapTemplateId,
   sectionGroupsAlignedWithSummary,
 } from '../lib/summaryTemplateCatalog.js';
+import { stripTimestampCitations } from '../lib/summaryTimestampCitations.js';
 import { RecapTemplatePicker } from './RecapTemplatePicker.js';
 import {
   SummaryMarkdownEditor,
@@ -36,6 +37,30 @@ import {
   type SummaryPayload,
 } from './SummaryMarkdownEditor.js';
 import { SummaryTemplateManagerModal } from './SummaryTemplateManagerModal.js';
+
+/**
+ * LocalStorage key for the recap timestamp-pill visibility preference.
+ * Single boolean shared across all sessions because the toggle is a
+ * viewing preference, not part of the saved recap.
+ */
+const SHOW_CITATIONS_STORAGE_KEY = 'lumen.recap.showCitations';
+
+function readShowCitationsPref(): boolean {
+  try {
+    return globalThis.localStorage?.getItem(SHOW_CITATIONS_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function writeShowCitationsPref(enabled: boolean): void {
+  try {
+    globalThis.localStorage?.setItem(SHOW_CITATIONS_STORAGE_KEY, enabled ? 'true' : 'false');
+  } catch {
+    // localStorage may be unavailable (private mode, sandbox) — preference
+    // simply doesn't persist; current-session behaviour is unaffected.
+  }
+}
 
 const LANG_OPTIONS: { code: string; label: string; flag: string }[] = [
   { code: 'en', label: 'English', flag: '🇬🇧' },
@@ -235,6 +260,14 @@ function SessionRecapTabInner({
   const [copyAllConfirmed, setCopyAllConfirmed] = useState(false);
   const copyAllResetTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [editorReady, setEditorReady] = useState(false);
+  // Pill visibility — off by default, persisted locally so the user's
+  // preference survives reloads. Persistence is intentionally
+  // localStorage-scoped (not workspace settings) because it's a viewing
+  // preference, not part of the saved recap.
+  const [showCitations, setShowCitations] = useState<boolean>(() => readShowCitationsPref());
+  useEffect(() => {
+    writeShowCitationsPref(showCitations);
+  }, [showCitations]);
   const localConfigDirtyRef = useRef(false);
   const generationBaselineCreatedAtRef = useRef<number | null>(null);
   const hydratedMeetingIdRef = useRef<string | null>(null);
@@ -441,7 +474,17 @@ function SessionRecapTabInner({
   }, [phase, meetingId]);
 
   const copyAll = async () => {
-    const md = editorMdRef.current?.getMarkdown().trim() || recapMarkdownDoc.trim() || '';
+    const raw = editorMdRef.current?.getMarkdown().trim() || recapMarkdownDoc.trim() || '';
+    if (!raw) return;
+    // Always strip inline `[MM:SS-...]` citations from the clipboard
+    // payload — the recap reads cleanly without them when pasted into
+    // another tool. The badges' UI-only visibility toggle does not
+    // affect this; raw bracket markers should never leak to the
+    // clipboard regardless of how the pills are currently being
+    // displayed in the editor.
+    const md = stripTimestampCitations(raw)
+      .replace(/[ \t]+\n/g, '\n')
+      .trim();
     if (!md) return;
     try {
       await navigator.clipboard.writeText(md);
@@ -704,10 +747,59 @@ function SessionRecapTabInner({
         </label>
         <button
           type="button"
+          onClick={() => setShowCitations((v) => !v)}
+          disabled={summaryPipelineBusy || !summary}
+          aria-pressed={showCitations}
+          aria-label={showCitations ? 'Hide timestamp badges' : 'Show timestamp badges'}
+          title={showCitations ? 'Hide timestamps' : 'Show timestamps'}
+          className="lumen-interactive-hover ml-auto inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium disabled:opacity-40"
+          style={{
+            color: showCitations
+              ? 'var(--lumen-accent-from, var(--lumen-text-primary))'
+              : 'var(--lumen-text-secondary)',
+          }}
+        >
+          {showCitations ? (
+            <svg
+              viewBox="0 0 16 16"
+              fill="none"
+              className="h-3.5 w-3.5 shrink-0"
+              aria-hidden
+              stroke="currentColor"
+              strokeWidth="1.6"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <title>Timestamps visible</title>
+              <path d="M1.5 8s2.5-4.5 6.5-4.5S14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8Z" />
+              <circle cx="8" cy="8" r="2" />
+            </svg>
+          ) : (
+            <svg
+              viewBox="0 0 16 16"
+              fill="none"
+              className="h-3.5 w-3.5 shrink-0"
+              aria-hidden
+              stroke="currentColor"
+              strokeWidth="1.6"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <title>Timestamps hidden</title>
+              <path d="M2 2 14 14" />
+              <path d="M3.3 5.3C2.2 6.5 1.5 8 1.5 8s2.5 4.5 6.5 4.5c1.3 0 2.4-.3 3.4-.8" />
+              <path d="M6.4 3.7C6.9 3.6 7.4 3.5 8 3.5 12 3.5 14.5 8 14.5 8s-.5.9-1.4 1.9" />
+              <path d="M6.4 6.4a2 2 0 0 0 2.8 2.8" />
+            </svg>
+          )}
+          {showCitations ? 'Hide timestamps' : 'Show timestamps'}
+        </button>
+        <button
+          type="button"
           onClick={() => void copyAll()}
           disabled={summaryPipelineBusy || !summary}
           aria-label={copyAllConfirmed ? 'Copied to clipboard' : 'Copy full recap as Markdown'}
-          className="lumen-interactive-hover ml-auto inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-40"
+          className="lumen-interactive-hover inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-40"
           style={{
             color: copyAllConfirmed ? 'rgb(167 243 208)' : 'var(--lumen-text-secondary)',
           }}
@@ -896,6 +988,7 @@ function SessionRecapTabInner({
                   sectionsMeta={sectionsMeta}
                   onJumpAudio={handleJumpAudio}
                   onJumpTranscript={handleJumpTranscript}
+                  showCitations={showCitations}
                   onSynced={(row) => setSummary(normalizeSummaryPayload(row))}
                 />
               </RecapMarkdownEditorBoundary>

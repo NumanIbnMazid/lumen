@@ -205,3 +205,36 @@ export function formatCitationRange(range: CitationRange): string {
   if (range.endMs == null) return formatTimestampLabel(range.startMs);
   return `${formatTimestampLabel(range.startMs)}-${formatTimestampLabel(range.endMs)}`;
 }
+
+/**
+ * Remove every valid `[MM:SS-...]` citation (and the single whitespace
+ * that precedes it, when present) from `text`. Used when the user
+ * copies the recap to the clipboard so the brackets don't pollute the
+ * destination document.
+ *
+ * Invalid bracketed text is left untouched — `[N/A]`, `[??:??]`,
+ * Markdown reference shapes like `[label][id]`, etc. don't match the
+ * citation grammar and so are not citations to strip.
+ *
+ * Newlines and other whitespace are preserved; we only consume **one**
+ * leading space character to keep the bullet text natural after the
+ * citation goes away. Trailing punctuation (the LLM is told to place
+ * citations after the period) is also preserved.
+ */
+export function stripTimestampCitations(text: string): string {
+  if (!text || typeof text !== 'string') return text;
+  const cites = parseTimestampCitations(text);
+  if (cites.length === 0) return text;
+  // Walk in reverse so each splice doesn't shift earlier indices.
+  let out = text;
+  for (let i = cites.length - 1; i >= 0; i--) {
+    // biome-ignore lint/style/noNonNullAssertion: bounded loop index
+    const c = cites[i]!;
+    let from = c.index;
+    // Consume one immediately-preceding space so removing `foo [00:30].`
+    // leaves `foo.`, not `foo .`.
+    if (from > 0 && out.charAt(from - 1) === ' ') from -= 1;
+    out = out.slice(0, from) + out.slice(c.index + c.length);
+  }
+  return out;
+}
