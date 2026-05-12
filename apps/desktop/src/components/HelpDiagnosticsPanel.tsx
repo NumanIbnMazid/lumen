@@ -10,16 +10,25 @@ import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 
 const ISSUES_URL = 'https://github.com/NumanIbnMazid/lumen/issues/new?labels=bug&template=blank';
 
-/** Human-readable Turso ping line for Help UI and copied bundles (no secrets). */
-function formatCloudSyncLastPing(cloud: CloudSyncDiagnostics): string {
+type CloudSyncPingFormat = 'ui' | 'report';
+
+/** Turso ping line for Help UI (compact) vs copied bundle (verbose). No secrets. */
+function formatCloudSyncLastPing(cloud: CloudSyncDiagnostics, format: CloudSyncPingFormat): string {
+  const verbose = format === 'report';
   if (!cloud.urlConfigured) {
-    return 'n/a — LUMEN_CLOUD_SYNC_URL not set (remote checks off; see .env.example)';
+    return verbose
+      ? 'n/a — LUMEN_CLOUD_SYNC_URL not set (remote checks off; see .env.example)'
+      : 'n/a · see .env.example';
   }
   if (!cloud.authTokenConfigured) {
-    return 'n/a — LUMEN_CLOUD_SYNC_AUTH_TOKEN not set (ping needs URL + token)';
+    return verbose
+      ? 'n/a — LUMEN_CLOUD_SYNC_AUTH_TOKEN not set (ping needs URL + token)'
+      : 'n/a · add LUMEN_CLOUD_SYNC_AUTH_TOKEN';
   }
   if (cloud.lastRemotePingSucceeded === null) {
-    return 'not yet — background tick runs about every 2 min while the app is open';
+    return verbose
+      ? 'not yet — background tick runs about every 2 min while the app is open'
+      : 'not yet (~2 min)';
   }
   return cloud.lastRemotePingSucceeded ? 'ok' : 'failed';
 }
@@ -80,7 +89,7 @@ export function HelpDiagnosticsPanel() {
       '--- Cloud sync remote (brief 0014) ---',
       `LUMEN_CLOUD_SYNC_URL set: ${info?.cloudSync.urlConfigured ?? '?'}`,
       `LUMEN_CLOUD_SYNC_AUTH_TOKEN set: ${info?.cloudSync.authTokenConfigured ?? '?'}`,
-      `Last remote ping: ${info?.cloudSync ? formatCloudSyncLastPing(info.cloudSync) : '?'}`,
+      `Last remote ping: ${info?.cloudSync ? formatCloudSyncLastPing(info.cloudSync, 'report') : '?'}`,
       '',
     ];
     if (peekRows && peekRows.length > 0) {
@@ -164,7 +173,7 @@ export function HelpDiagnosticsPanel() {
               URL configured: {info.cloudSync.urlConfigured ? 'yes' : 'no'} · Token configured:{' '}
               {info.cloudSync.authTokenConfigured ? 'yes' : 'no'}
               <br />
-              Last ping: {formatCloudSyncLastPing(info.cloudSync)}
+              Last ping: {formatCloudSyncLastPing(info.cloudSync, 'ui')}
             </dd>
           </dl>
           <div
