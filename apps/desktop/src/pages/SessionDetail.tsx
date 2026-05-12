@@ -719,10 +719,47 @@ function PlaybackTab({
    * transcript at the previous position.
    */
   const appliedSeekTokenRef = useRef<string | null>(null);
-  const setTapeAudioRef = useCallback((node: HTMLAudioElement | null) => {
-    audioRef.current = node;
-    setTapeAudioEl(node);
-  }, []);
+  /**
+   * Surface the underlying `<audio>` element to `tapeClock` —
+   * **except** when a `?t=` deep-link seek is pending.
+   *
+   * If we wire `tapeAudioEl` immediately on mount, `tapeClock` reports
+   * `{ positionMs: 0 }` for the ~150 ms between audio decode and the
+   * seek effect calling `audio.currentTime = targetSec`. During that
+   * window `LiveTranscript`'s playback-highlight effect computes
+   * `playbackHighlightIdx = 0` and scrolls the transcript to sentence 0,
+   * only for the seek to land moments later and produce a second scroll
+   * to the deep-link target. The user sees a visible double-jump: the
+   * transcript snaps to the top, then snaps to the actual destination.
+   *
+   * Deferring the wiring until the seek lands collapses the two scrolls
+   * into one — the transcript stays at its initial position until the
+   * playback clock reports the *correct* position, at which point
+   * `LiveTranscript`'s settle loop centres on the deep-link sentence in
+   * a single motion.
+   *
+   * Sessions without `?t=` (cold open of the playback tab) are
+   * unaffected: we wire immediately so karaoke is live the moment the
+   * audio is decoded.
+   */
+  const setTapeAudioRef = useCallback(
+    (node: HTMLAudioElement | null) => {
+      audioRef.current = node;
+      if (node === null) {
+        setTapeAudioEl(null);
+        return;
+      }
+      const rawT = searchParams.get('t');
+      if (rawT == null || rawT === '') {
+        setTapeAudioEl(node);
+        return;
+      }
+      // Deep-link present: the seek effect below will surface the
+      // element once `currentTime` has been written. Leave `tapeAudioEl`
+      // null until then.
+    },
+    [searchParams]
+  );
 
   const tapeClock = useHtmlMediaClock(tapeAudioEl);
   /** One automatic re-resolve after a decode/network error (e.g. temp path races before unique decrypt files). */
@@ -895,6 +932,10 @@ function PlaybackTab({
       audio.currentTime = targetSec;
       audio.play().catch(() => {});
       setIsPlaying(true);
+      // Surface the audio element to `tapeClock` now that
+      // `currentTime` has been written to the deep-link target — see
+      // the `setTapeAudioRef` comment for why this is deferred.
+      setTapeAudioEl(audio);
       appliedSeekTokenRef.current = seekToken;
     }, 150);
     return () => clearTimeout(timer);
