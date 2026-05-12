@@ -716,22 +716,24 @@ export function LiveTranscript({
       {/*
        * TEMPORARY DIAGNOSTIC OVERLAY — remove once the recap-pill
        * audio-jump highlight bug is reproduced and diagnosed. Shows the
-       * runtime state we care about so we can see at a glance whether
-       * `playbackHighlightIdx` is firing, whether the clock is
-       * advancing, etc., without asking the user to open DevTools.
+       * runtime state we care about plus a manual "scroll to active"
+       * trigger so we can tell whether the auto-scroll machinery is
+       * silently no-op'ing or whether the highlight class itself isn't
+       * being applied to sentence `idx`.
        */}
       <div
-        className="pointer-events-none absolute right-2 top-2 z-50 rounded-md px-2 py-1 font-mono text-[10px] leading-tight tabular-nums"
+        className="absolute right-2 top-2 z-50 rounded-md px-2 py-1.5 font-mono text-[10px] leading-tight tabular-nums"
         style={{
-          background: 'rgba(0,0,0,0.78)',
+          background: 'rgba(0,0,0,0.85)',
           color: '#e8eaff',
-          border: '1px solid rgba(255,255,255,0.15)',
-          maxWidth: '260px',
+          border: '1px solid rgba(255,255,255,0.18)',
+          maxWidth: '300px',
         }}
       >
         <div>
           sync={String(inFilePlaybackSync)} idx=
-          {playbackHighlightIdx === null ? 'null' : playbackHighlightIdx}
+          {playbackHighlightIdx === null ? 'null' : playbackHighlightIdx} ref=
+          {activeLineRef.current ? 'ON' : 'OFF'}
         </div>
         <div>
           pos={playbackClock ? playbackClock.positionMs : '—'} dur=
@@ -742,8 +744,71 @@ export function LiveTranscript({
           {String(showJumpFlash)}
         </div>
         <div>
-          activeMs={activeMs ?? 'null'} aligned=
-          {String(didInitialPlaybackAlignRef.current)}
+          aligned={String(didInitialPlaybackAlignRef.current)} last=
+          {lastAutoCenteredSentenceRef.current
+            ? lastAutoCenteredSentenceRef.current.slice(0, 6)
+            : 'null'}
+        </div>
+        <div>
+          scrollTop={scrollRef.current?.scrollTop ?? '—'} scrollH=
+          {scrollRef.current?.scrollHeight ?? '—'} clientH=
+          {scrollRef.current?.clientHeight ?? '—'}
+        </div>
+        <div style={{ marginTop: '4px', color: '#9ca3ff' }}>
+          active=
+          {playbackHighlightIdx !== null && sentences[playbackHighlightIdx]
+            ? `"${(sentences[playbackHighlightIdx]?.text ?? '').slice(0, 40)}"`
+            : '—'}
+        </div>
+        <div style={{ marginTop: '4px', display: 'flex', gap: '4px' }}>
+          <button
+            type="button"
+            onClick={() => {
+              const el = activeLineRef.current;
+              if (el) {
+                el.scrollIntoView({ behavior: 'auto', block: 'center' });
+                window.alert(
+                  'Manual scrollIntoView fired on active line.\nIs the highlight now visible?'
+                );
+              } else {
+                window.alert(
+                  'activeLineRef is NULL — no DOM node is currently bound as the active line. The highlight class is not applied to any rendered sentence.'
+                );
+              }
+            }}
+            style={{
+              background: '#3b3bff',
+              color: 'white',
+              padding: '2px 6px',
+              borderRadius: '3px',
+              fontSize: '10px',
+              cursor: 'pointer',
+            }}
+          >
+            ↓ Scroll to active
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const el = scrollRef.current;
+              if (!el) return;
+              const allActive = el.querySelectorAll('.transcript-active');
+              const allFlash = el.querySelectorAll('.transcript-jump-flash');
+              window.alert(
+                `Rendered DOM has ${allActive.length} element(s) with class \"transcript-active\" and ${allFlash.length} with \"transcript-jump-flash\".`
+              );
+            }}
+            style={{
+              background: '#7c3aed',
+              color: 'white',
+              padding: '2px 6px',
+              borderRadius: '3px',
+              fontSize: '10px',
+              cursor: 'pointer',
+            }}
+          >
+            count classes
+          </button>
         </div>
       </div>
       <div
