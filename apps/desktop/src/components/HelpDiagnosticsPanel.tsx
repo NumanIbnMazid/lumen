@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 
 import { getRecentClientErrors } from '../lib/clientErrorBuffer.js';
-import type { DiagnosticInfo } from '../lib/diagnosticsTypes.js';
+import type { DiagnosticInfo, SyncQueuePeekRow } from '../lib/diagnosticsTypes.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 
 const ISSUES_URL = 'https://github.com/NumanIbnMazid/lumen/issues/new?labels=bug&template=blank';
@@ -10,9 +10,14 @@ export function HelpDiagnosticsPanel() {
   const [info, setInfo] = useState<DiagnosticInfo | null>(null);
   const [loading, setLoading] = useState(true);
   const [copied, setCopied] = useState(false);
+  const [peekRows, setPeekRows] = useState<SyncQueuePeekRow[] | null>(null);
+  const [peekLoading, setPeekLoading] = useState(false);
+  const [peekLoadFailed, setPeekLoadFailed] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
+    setPeekRows(null);
+    setPeekLoadFailed(false);
     const r = await invokeWithFeedback<DiagnosticInfo>('get_diagnostic_info');
     if (r.ok) setInfo(r.data);
     else setInfo(null);
@@ -22,6 +27,20 @@ export function HelpDiagnosticsPanel() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  const loadPeekSample = useCallback(async () => {
+    if (!info) return;
+    setPeekLoading(true);
+    setPeekLoadFailed(false);
+    const r = await invokeWithFeedback<SyncQueuePeekRow[]>('peek_sync_queue', { limit: 50 });
+    setPeekLoading(false);
+    if (r.ok) {
+      setPeekRows(r.data);
+    } else {
+      setPeekRows(null);
+      setPeekLoadFailed(true);
+    }
+  }, [info]);
 
   const buildReport = useCallback(() => {
     const lines: string[] = [
@@ -40,15 +59,23 @@ export function HelpDiagnosticsPanel() {
       `  pending_delete: ${info?.syncQueue.pendingDelete ?? '?'}`,
       `  clean: ${info?.syncQueue.clean ?? '?'}`,
       '',
+    ];
+    if (peekRows && peekRows.length > 0) {
+      lines.push('--- sync_state sample (up to 50 rows) ---');
+      for (const row of peekRows) {
+        lines.push(`${row.tableName}\t${row.rowId}\t${row.state}`);
+      }
+      lines.push('');
+    }
+    lines.push(
       '--- Recent UI errors (buffer) ---',
       getRecentClientErrors(),
       '',
-      '--- User notes ---',
-      '(Describe what you were doing when the problem occurred)',
-      '',
-    ];
+      '--- User notes ---'
+    );
+    lines.push('(Describe what you were doing when the problem occurred)', '');
     return lines.join('\n');
-  }, [info]);
+  }, [info, peekRows]);
 
   const copyDiagnostics = useCallback(async () => {
     try {
@@ -110,6 +137,97 @@ export function HelpDiagnosticsPanel() {
               {info.syncQueue.totalRows} rows total
             </dd>
           </dl>
+          <div
+            className="border-t pt-3 space-y-2"
+            style={{ borderColor: 'var(--lumen-glass-border)' }}
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void loadPeekSample()}
+                disabled={peekLoading}
+                className="rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors lumen-interactive-hover disabled:opacity-50"
+                style={{
+                  borderColor: 'var(--lumen-glass-border)',
+                  color: 'var(--lumen-text-secondary)',
+                }}
+              >
+                {peekLoading ? 'Loading…' : 'Load sync queue sample'}
+              </button>
+              {peekRows !== null ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPeekRows(null);
+                    setPeekLoadFailed(false);
+                  }}
+                  className="text-xs underline-offset-2 hover:underline"
+                  style={{ color: 'var(--lumen-text-tertiary)' }}
+                >
+                  Clear sample
+                </button>
+              ) : null}
+            </div>
+            <p className="text-[11px] leading-relaxed" style={{ color: 'var(--lumen-text-muted)' }}>
+              Read-only peek at <code className="font-mono text-[10px]">sync_state</code> (brief
+              0014). Included in the copied report after you load a sample.
+            </p>
+            {peekRows !== null && peekRows.length > 0 ? (
+              <div
+                className="max-h-48 overflow-auto rounded-lg border text-[11px] font-mono"
+                style={{
+                  borderColor: 'var(--lumen-glass-border)',
+                  background: 'var(--lumen-input-fill)',
+                  color: 'var(--lumen-text-secondary)',
+                }}
+              >
+                <table className="w-full border-collapse text-left">
+                  <thead>
+                    <tr style={{ borderBottom: '1px solid var(--lumen-glass-border)' }}>
+                      <th
+                        className="px-2 py-1 font-medium"
+                        style={{ color: 'var(--lumen-text-muted)' }}
+                      >
+                        table
+                      </th>
+                      <th
+                        className="px-2 py-1 font-medium"
+                        style={{ color: 'var(--lumen-text-muted)' }}
+                      >
+                        row id
+                      </th>
+                      <th
+                        className="px-2 py-1 font-medium"
+                        style={{ color: 'var(--lumen-text-muted)' }}
+                      >
+                        state
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {peekRows.map((row) => (
+                      <tr
+                        key={`${row.tableName}:${row.rowId}:${row.state}`}
+                        style={{ borderTop: '1px solid var(--lumen-glass-border)' }}
+                      >
+                        <td className="px-2 py-1 align-top whitespace-nowrap">{row.tableName}</td>
+                        <td className="px-2 py-1 align-top break-all">{row.rowId}</td>
+                        <td className="px-2 py-1 align-top whitespace-nowrap">{row.state}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : peekLoadFailed ? (
+              <p className="text-xs" style={{ color: 'var(--lumen-status-live-text)' }}>
+                Could not load sync queue sample. Try again or check the error dialog.
+              </p>
+            ) : peekRows !== null ? (
+              <p className="text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
+                No rows in sync_state (queue is empty).
+              </p>
+            ) : null}
+          </div>
         </section>
       ) : (
         <p className="text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
