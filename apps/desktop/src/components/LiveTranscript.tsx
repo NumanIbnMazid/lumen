@@ -178,24 +178,31 @@ export function LiveTranscript({
 
   /**
    * One-shot "jumped here" flash for the row the user just landed on
-   * via a deep link (`?t=<ms>` on the Echo / Transcript tab — e.g. a
-   * citation pill in the recap, or a click on a transcript timestamp
-   * from another surface). The Echo tab already remounts this component
-   * on every new anchor (`key={anchorParam ?? 'live'}`), so on mount we
-   * paint the flash for ~1.6s and then drop the class so the calm
-   * `.transcript-active` pulse takes over as the steady-state highlight.
+   * after a deep link or a large playback jump.
    *
-   * The flash never fires for playback-driven highlights (audio is
-   * audibly playing — the highlight follows naturally and a flash would
-   * be noise) and never fires when there is no `activeMs` (live tail
-   * mode).
+   * - **Echo tab (`activeMs` deep link, no playback clock)**: the parent
+   *   remounts this component on every new anchor (`key={anchorParam}`),
+   *   so on mount we paint the flash for ~1.6 s and then drop it.
+   * - **Audio Playback tab (`playbackClock` driven)**: previously the
+   *   flash was suppressed entirely because the calm `.transcript-active`
+   *   pulse was assumed to be enough. In practice the calm pulse is
+   *   easy to miss when the deep-link target lands well below the
+   *   viewport (e.g. clicking a recap pill in the middle of a long
+   *   recording) — the user just sees an unhighlighted transcript
+   *   while audio plays. We now fire the flash imperatively from
+   *   Effect B whenever it executes an **instant** re-center
+   *   (`chooseSeekBehavior` → `'auto'`), which catches the first
+   *   playback-clock landing and any large user scrub, but stays
+   *   quiet during steady-state karaoke advances.
    */
+  const jumpFlashTimerRef = useRef<number | null>(null);
   const [showJumpFlash, setShowJumpFlash] = useState<boolean>(
-    activeMs != null && Number.isFinite(activeMs) && !inFilePlaybackSync
+    activeMs != null && Number.isFinite(activeMs)
   );
   useEffect(() => {
     if (inFilePlaybackSync) {
-      setShowJumpFlash(false);
+      // Playback-clock-driven flashes are kicked off from Effect B
+      // below; here we only handle the Echo-tab path.
       return;
     }
     if (activeMs == null || !Number.isFinite(activeMs)) {
@@ -206,6 +213,15 @@ export function LiveTranscript({
     const t = window.setTimeout(() => setShowJumpFlash(false), 1600);
     return () => window.clearTimeout(t);
   }, [activeMs, inFilePlaybackSync]);
+  /** Clear any lingering flash timer when the component unmounts. */
+  useEffect(() => {
+    return () => {
+      if (jumpFlashTimerRef.current != null) {
+        window.clearTimeout(jumpFlashTimerRef.current);
+        jumpFlashTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const sentences = useMemo(() => {
     const s = groupIntoSentences(segments);
@@ -352,6 +368,7 @@ export function LiveTranscript({
    * virtualization window expansion just happened in this same
    * render), retry the scroll on the next animation frame.
    */
+  // biome-ignore lint/correctness/useExhaustiveDependencies: inFilePlaybackSync is a derived alias of `playbackClock != null`. Re-firing this effect every time the parent's clock object identity changes would re-flash on every karaoke advance.
   useEffect(() => {
     if (!syncPlaybackScroll) return;
     if (!sentences.length || playbackHighlightIdx === null) return;
@@ -366,6 +383,27 @@ export function LiveTranscript({
 
     lastAutoCenteredSentenceRef.current = activeSentence.id;
     suppressScrollHandlerUntilRef.current = Date.now() + 650;
+
+    // An instant re-center means we just teleported the highlight (deep
+    // link, large user scrub) — paint the prominent jump-flash so the
+    // user can see where they landed even when the calm pulse alone
+    // would blend in. Steady-state karaoke advances use `'smooth'` and
+    // skip this so the row doesn't strobe every few seconds. We also
+    // skip the trivial "you just opened the player at sentence 0" case
+    // (`playbackHighlightIdx === 0` with no previous center) since the
+    // top of the transcript is already in view and a flash there
+    // would be noise.
+    const isTrivialStartLanding = prevIdx < 0 && playbackHighlightIdx === 0;
+    if (behavior === 'auto' && inFilePlaybackSync && !isTrivialStartLanding) {
+      setShowJumpFlash(true);
+      if (jumpFlashTimerRef.current != null) {
+        window.clearTimeout(jumpFlashTimerRef.current);
+      }
+      jumpFlashTimerRef.current = window.setTimeout(() => {
+        setShowJumpFlash(false);
+        jumpFlashTimerRef.current = null;
+      }, 1600);
+    }
 
     const performScroll = (): boolean => {
       if (!activeLineRef.current) return false;
@@ -764,7 +802,10 @@ export function LiveTranscript({
                   // as `.transcript-active`, so once `showJumpFlash` flips off
                   // we're back to the calm pulse without a re-render of the
                   // sentence's DOM identity.
-                  const isJumpFlash = isPlaybackHighlight && !inFilePlaybackSync && showJumpFlash;
+                  // Flash fires for both Echo-tab deep links and playback-tab
+                  // landings (the latter is driven by Effect B's instant
+                  // re-center, see the comment on `showJumpFlash` above).
+                  const isJumpFlash = isPlaybackHighlight && showJumpFlash;
                   const sentenceSpanClass = `${s.isComplete ? '' : 'opacity-90'} ${
                     isPlaybackHighlight ? 'font-semibold' : ''
                   } ${isSpeakingNow ? 'transcript-active inline' : ''} ${
