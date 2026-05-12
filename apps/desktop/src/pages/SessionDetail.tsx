@@ -708,39 +708,16 @@ function PlaybackTab({
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [searchParams] = useSearchParams();
   /**
-   * Token of the most recently applied deep-link seek
-   * (`<meetingId>:<audioSrc>:<t>`). The `t` segment is critical — when
-   * the user is already on the playback tab for this session and
-   * clicks a **different** citation pill in Recap (same session,
-   * different `?t=`), React Router updates the URL in place without
-   * remounting this component. Keying the token on `t` lets the seek
-   * effect re-apply for every new deep-link target instead of
-   * short-circuiting on the first one and stranding the audio +
-   * transcript at the previous position.
+   * Last applied deep-link seek (`meetingId:audioSrc:rawT`). Including
+   * `rawT` is required: same session + same `audioSrc` but a new `?t=`
+   * must re-run the seek effect (Router in-place URL update, no remount).
    */
   const appliedSeekTokenRef = useRef<string | null>(null);
   /**
-   * Surface the underlying `<audio>` element to `tapeClock` —
-   * **except** when a `?t=` deep-link seek is pending.
-   *
-   * If we wire `tapeAudioEl` immediately on mount, `tapeClock` reports
-   * `{ positionMs: 0 }` for the ~150 ms between audio decode and the
-   * seek effect calling `audio.currentTime = targetSec`. During that
-   * window `LiveTranscript`'s playback-highlight effect computes
-   * `playbackHighlightIdx = 0` and scrolls the transcript to sentence 0,
-   * only for the seek to land moments later and produce a second scroll
-   * to the deep-link target. The user sees a visible double-jump: the
-   * transcript snaps to the top, then snaps to the actual destination.
-   *
-   * Deferring the wiring until the seek lands collapses the two scrolls
-   * into one — the transcript stays at its initial position until the
-   * playback clock reports the *correct* position, at which point
-   * `LiveTranscript`'s settle loop centres on the deep-link sentence in
-   * a single motion.
-   *
-   * Sessions without `?t=` (cold open of the playback tab) are
-   * unaffected: we wire immediately so karaoke is live the moment the
-   * audio is decoded.
+   * Callback ref for `<audio>`. With `?t=` in the URL, defer `setTapeAudioEl`
+   * until the seek effect sets `currentTime` — otherwise `tapeClock` would
+   * briefly read `{0,0}` and the transcript would flash sentence 0 before the
+   * deep link lands. Without `?t=`, wire immediately for live karaoke.
    */
   const setTapeAudioRef = useCallback(
     (node: HTMLAudioElement | null) => {
@@ -932,9 +909,6 @@ function PlaybackTab({
       audio.currentTime = targetSec;
       audio.play().catch(() => {});
       setIsPlaying(true);
-      // Surface the audio element to `tapeClock` now that
-      // `currentTime` has been written to the deep-link target — see
-      // the `setTapeAudioRef` comment for why this is deferred.
       setTapeAudioEl(audio);
       appliedSeekTokenRef.current = seekToken;
     }, 150);
@@ -1282,23 +1256,9 @@ function PlaybackTab({
           <LiveTranscript
             meetingId={meetingId}
             onSeek={(ms) => seek(ms, true)}
-            // Live recording: behave like the Echo tab — follow the bottom
-            // of the transcript as new segments arrive. The playback clock
-            // is meaningless during recording (audio isn't decrypted yet),
-            // so we suppress it to unblock live-tail mode in
-            // `LiveTranscript` (which gates live-tail on
-            // `playbackClock == null && recordingElapsedMs != null`).
-            //
-            // Post-recording: pass `tapeClock` only after `tapeAudioEl`
-            // is wired. `useHtmlMediaClock(null)` returns
-            // `{ positionMs: 0, durationMs: 0 }` (a truthy object!), so
-            // forwarding it before the element is attached makes
-            // `LiveTranscript` engage playback-sync at ms=0 and centre
-            // on sentence 0 for one paint. After the deep-link seek
-            // lands (`setTapeAudioEl(audio)` inside the seek effect),
-            // the prop transitions from null → real clock, and the
-            // playback re-centre effect runs exactly once on the
-            // correct sentence.
+            // Live: no playback clock (live-tail uses `recordingElapsedMs`). Playback:
+            // pass `tapeClock` only once `tapeAudioEl` is set — `useHtmlMediaClock(null)`
+            // is still a truthy `{0,0}` object and would otherwise sync at sentence 0.
             playbackClock={isLive || tapeAudioEl == null ? null : tapeClock}
             recordingElapsedMs={isLive ? elapsedMs : null}
             enableSpeakerActions

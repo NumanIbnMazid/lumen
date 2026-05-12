@@ -623,14 +623,9 @@ function SessionRecapTabInner({
   }, [summary]);
 
   /**
-   * Jump targets for the inline citation badges. Both callbacks dispatch
-   * a route change so the existing `?t=<ms>` deep-link wiring in
-   * `SessionDetail.tsx` does the actual playback / scroll work.
-   *
-   * Audio playback uses {@link applyRecapCitationPlaybackSeekMs} so the
-   * URL `t` is slightly **after** the citation start — exact starts often
-   * sit on sentence boundaries and would otherwise briefly highlight the
-   * prior line. Echo / transcript jump keeps the exact ms.
+   * Citation badge jumps: route to playback / echo; `SessionDetail` applies `?t=`.
+   * Playback passes {@link applyRecapCitationPlaybackSeekMs} so `t` clears
+   * second-resolution boundary flicker; echo uses exact ms.
    */
   const handleJumpAudio = useCallback(
     (ms: number) => {

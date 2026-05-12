@@ -17,27 +17,20 @@ function readClock(el: HTMLMediaElement): HtmlMediaClockMs {
 }
 
 /**
- * Low-latency playhead reader for `<audio>` / `<video>`: samples `currentTime` and `duration` from
- * the **live DOM node** each animation frame plus on standard media events.
+ * Samples `<audio>` / `<video>` `currentTime` / `duration` from the live DOM
+ * each animation frame (plus media events). State updates only when rounded ms
+ * change.
  *
- * React state (`useState`) is updated only when millisecond-rounded values change, so parents can
- * drive karaoke sliders without trusting coalesced `timeupdate` in WebViews.
- *
- * When `element` transitions from `null` to a media node, the clock is re-seeded **synchronously
- * inside render** (React's documented "store information from previous renders" pattern). Without
- * that, the first render after wiring up the element surfaces a stale `{0, 0}` for one paint
- * cycle while the listener-setup `useEffect` is still queued. Consumers like `LiveTranscript`'s
- * playback-highlight effect would briefly act on `positionMs = 0` and scroll the transcript to
- * sentence 0 before the real playhead arrived one render later — a visible double-jump.
+ * When `element` changes, re-seed **in render** (`lastElementRef` pattern) so
+ * consumers never paint one frame of stale `{0,0}` before `useEffect` attaches
+ * listeners.
  */
 export function useHtmlMediaClock(element: HTMLMediaElement | null): HtmlMediaClockMs {
   const [clock, setClock] = useState<HtmlMediaClockMs>(() =>
     element ? readClock(element) : ZERO_CLOCK
   );
 
-  // Detect mid-life `element` transitions and re-seed `clock` in the same render so consumers
-  // never see a stale `{0, 0}` paint. `useState` initialisers run only once at mount; this
-  // covers the (more common) case where the audio element is mounted *after* the component.
+  // Mid-life `element` swap: re-seed in this render (initial `useState` runs once at mount).
   const lastElementRef = useRef<HTMLMediaElement | null>(element);
   let effectiveClock = clock;
   if (lastElementRef.current !== element) {

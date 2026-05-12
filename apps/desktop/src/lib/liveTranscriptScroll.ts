@@ -1,13 +1,12 @@
 /**
- * Live transcript “stick to bottom”: smooth programmatic scroll fires many scroll events
- * and often outlasts a short timeout, so the scroll handler mistakes mid-animation positions
- * for “user scrolled up”. Use instant scroll for auto-follow and suppress the handler briefly.
+ * Live transcript stick-to-bottom: programmatic scroll still fires `scroll`
+ * events; suppress the handler briefly so follow-mode does not drop.
  */
 
-/** Ignore `onScroll` updates right after we set `scrollTop` (layout + one paint). */
+/** Ignore `onScroll` right after we assign `scrollTop` (layout + one paint). */
 export const LIVE_TAIL_SCROLL_SUPPRESS_MS = 180;
 
-/** Smooth `scrollIntoView` can take 500ms+; keep handler suppressed for the full animation. */
+/** Smooth `scrollTo` can take 500ms+; keep the handler suppressed for the full run. */
 export const SMOOTH_JUMP_SUPPRESS_MS = 950;
 
 export function scheduleInstantScrollToBottom(
@@ -28,33 +27,15 @@ export function distanceFromBottom(el: HTMLElement): number {
 }
 
 /**
- * Threshold above which a playback-driven highlight re-center is treated
- * as a **jump** rather than a steady-state karaoke advance. Adjacent
- * advances (1–3 sentences) feel best with smooth scrolling; larger
- * jumps — typically a deep-link `?t=` landing or a chapter scrub — need
- * **instant** scrolling because a smooth `scrollIntoView` racing the
- * very re-render that produced the new highlight index can land the
- * scroll short of the target and leave the highlighted line below the
- * visible viewport.
- *
- * The number is conservative; raise it cautiously if karaoke ever
- * starts feeling jerky during normal playback.
+ * Sentence-index delta above which re-centre uses instant scroll (deep link,
+ * scrub) instead of smooth karaoke. Conservative; raise slowly if playback
+ * feels jerky.
  */
 export const PLAYBACK_SCROLL_JUMP_THRESHOLD = 3;
 
 /**
- * Decide how a karaoke re-center should scroll given the previously
- * centered sentence index (`prevIdx`, or `-1` on the very first
- * re-center after mount) and the new active sentence index
- * (`nextIdx`).
- *
- * - First re-center after mount → `'auto'` (instant). The transcript
- *   needs to "land here" reliably; a smooth scroll racing the seek
- *   event's re-render frequently undershoots the target.
- * - Large jump (more than `PLAYBACK_SCROLL_JUMP_THRESHOLD` sentences)
- *   → `'auto'`. Deep-link landings, scrubbing, chapter jumps.
- * - Steady-state advance → `'smooth'`. The audio is playing and the
- *   user is reading along; a calm scroll feels right.
+ * `'auto'` on first centre after mount or large index jumps; `'smooth'` for
+ * small adjacent advances during playback.
  */
 export function chooseSeekBehavior(prevIdx: number, nextIdx: number): ScrollBehavior {
   if (prevIdx < 0) return 'auto';
@@ -78,21 +59,8 @@ export interface CenteringScrollInput {
 }
 
 /**
- * Compute the `scrollTop` that places the target row at the **vertical
- * center** of the scroll container, clamped to the legal scroll range.
- *
- * Why this exists: native `Element.scrollIntoView({ block: 'center' })`
- * on a deeply-nested row inside a virtualised list often silently no-ops
- * when (a) a parent has `overflow: hidden`, (b) the virtualization
- * window just expanded in the same render so spacer heights are still
- * settling, or (c) the WebView under Tauri implements the algorithm
- * differently from the spec. Direct `scrollTop` math sidesteps all
- * three: we own the read, the arithmetic, and the write.
- *
- * The function is pure — passes raw numbers in, returns the desired
- * scrollTop. The DOM wrapper [`centerActiveLineInContainer`] handles
- * actually reading rects and applying the result so this part stays
- * trivially unit-testable.
+ * Desired `scrollTop` to vertically centre a row, clamped. Prefer this over
+ * `scrollIntoView` inside virtualised + WebView layouts (no-ops / wrong scroll).
  */
 export function computeCenteringScrollTop(input: CenteringScrollInput): number {
   const targetTopInContainer = input.targetTop - input.containerTop + input.currentScrollTop;
@@ -103,13 +71,8 @@ export function computeCenteringScrollTop(input: CenteringScrollInput): number {
 }
 
 /**
- * Scroll `container` so `target` is vertically centred inside it.
- *
- * Returns `false` when either ref is unattached so callers can retry
- * on the next animation frame (e.g. while a virtualization-window
- * expansion is still committing). Uses direct `scrollTop` assignment
- * for `'auto'` and `container.scrollTo({ behavior: 'smooth' })` for
- * `'smooth'` — both bypass the broken `scrollIntoView` path.
+ * Centre `target` in `container`; `'auto'` assigns `scrollTop`, `'smooth'`
+ * uses `scrollTo`. Returns false if refs are not attached (caller may retry).
  */
 export function centerActiveLineInContainer(
   container: HTMLElement | null,
@@ -152,32 +115,9 @@ export interface SettleHandle {
 }
 
 /**
- * Robustly centre `target` inside `container` even when the container
- * uses a virtualised list whose layout shifts in response to the
- * scroll itself.
- *
- * Why a single scroll write isn't enough: setting `container.scrollTop = X`
- * dispatches a `scroll` event → React state update → re-render. If the
- * re-render's new virtualization window unmounts the rows above the
- * viewport, the resulting top-spacer height (computed from estimates
- * or older cached measurements) almost always differs from the actual
- * cumulative heights those rows occupied. That difference shifts
- * every rendered row up or down by tens to hundreds of pixels —
- * including our target — and the browser, seeing `scrollHeight` shrink,
- * may also clamp `scrollTop` to a value smaller than what we wrote.
- * Net result: the centred row ends up below (or above) the viewport.
- *
- * The fix is to *keep checking*. Each animation frame we read the
- * target's actual `getBoundingClientRect()`, compute its offset from
- * the container's centre, and nudge `scrollTop` by that delta. After
- * two consecutive frames where the target is within
- * `CENTER_TOLERANCE_PX` of centre we stop. After `SETTLE_MAX_FRAMES`
- * we stop unconditionally — even on a pathological case, ~166 ms of
- * correction is preferable to spinning forever.
- *
- * Returns a handle so the caller can cancel the loop if the active
- * line changes mid-settle (e.g. the playback clock advances to a new
- * sentence while we're still settling on the previous one).
+ * RAF loop: nudge `scrollTop` until the target sits centred, correcting for
+ * virtualiser layout shifts after programmatic scroll. Cancel via returned
+ * handle when the active line changes.
  */
 export function settleActiveLineToCenter(
   getContainer: () => HTMLElement | null,

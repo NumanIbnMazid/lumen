@@ -90,17 +90,9 @@ body.pulse-window #root {
 }
 
 /*
- * Consistent interactive affordance across the app.
- *
- * Tailwind v4's preflight ships `button { cursor: default }` inside
- * `@layer base`. Per the CSS cascade, unlayered rules should win over
- * any layered rule, but WebView2 / WKWebView have been observed
- * resolving the layered preflight first in some build configurations —
- * leaving every interactive control with the default arrow cursor.
- * `!important` forces the affordance to be honoured regardless of
- * which side of the layer boundary wins on a given platform, and the
- * scope is narrow enough (clickables only) that it can't accidentally
- * stomp a deliberate cursor override elsewhere.
+ * Pointer on interactive controls. Tailwind v4 preflight uses `button { cursor: default }`
+ * in `@layer base`; some WebViews resolve that after unlayered rules, hiding the hand cursor.
+ * Scoped `!important` on clickables only.
  */
 button,
 a[href],

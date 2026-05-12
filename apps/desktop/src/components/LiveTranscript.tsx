@@ -136,6 +136,39 @@ function shouldSortByTimestamp(sentences: Sentence[]): boolean {
   return distinctStarts >= Math.ceil(sentences.length * 0.35);
 }
 
+/** Measure rendered virtual rows into `cache`; returns whether any height changed. */
+function measureVirtualizedTranscriptRowHeights(
+  scrollEl: HTMLDivElement,
+  sentences: Sentence[],
+  firstIndex: number,
+  cache: Map<string, number>,
+  estimator: RowHeightEstimator
+): boolean {
+  let renderedIdx = firstIndex;
+  let changed = false;
+  for (const child of Array.from(scrollEl.children) as HTMLElement[]) {
+    const testid = child.dataset.testid;
+    if (
+      testid === 'transcript-top-spacer' ||
+      testid === 'transcript-bottom-spacer' ||
+      testid === 'transcript-bottom-marker'
+    ) {
+      continue;
+    }
+    const h = child.offsetHeight;
+    const id = sentences[renderedIdx]?.id;
+    renderedIdx++;
+    if (!id || h <= 0) continue;
+    const prev = cache.get(id);
+    if (prev === undefined || Math.abs(prev - h) >= 1) {
+      cache.set(id, h);
+      changed = true;
+      if (!estimator.isFrozen) estimator.observe(h);
+    }
+  }
+  return changed;
+}
+
 export function LiveTranscript({
   meetingId,
   onSeek,
@@ -169,13 +202,7 @@ export function LiveTranscript({
   const activeLineRef = useRef<HTMLDivElement>(null);
   const didInitialPlaybackAlignRef = useRef(false);
   const lastAutoCenteredSentenceRef = useRef<string | null>(null);
-  /**
-   * Handle to the in-flight settle loop, if any. Cancelled when the
-   * active sentence changes (new settle takes over) or when the
-   * component unmounts. Lives at component scope so successive
-   * `useLayoutEffect` runs can supersede the previous loop without
-   * leaving zombies running after the user has already moved on.
-   */
+  /** In-flight `settleActiveLineToCenter` handle — superseded when the active sentence changes. */
   const settleHandleRef = useRef<SettleHandle | null>(null);
   /** While `Date.now() < value`, ignore `onScroll` for stick-to-bottom (programmatic scroll noise). */
   const suppressScrollHandlerUntilRef = useRef(0);
@@ -188,23 +215,10 @@ export function LiveTranscript({
   }, [atBottom]);
 
   /**
-   * One-shot "jumped here" flash for the row the user just landed on
-   * after a deep link or a large playback jump.
-   *
-   * - **Echo tab (`activeMs` deep link, no playback clock)**: the parent
-   *   remounts this component on every new anchor (`key={anchorParam}`),
-   *   so on mount we paint the flash for ~1.6 s and then drop it.
-   * - **Audio Playback tab (`playbackClock` driven)**: previously the
-   *   flash was suppressed entirely because the calm `.transcript-active`
-   *   pulse was assumed to be enough. In practice the calm pulse is
-   *   easy to miss when the deep-link target lands well below the
-   *   viewport (e.g. clicking a recap pill in the middle of a long
-   *   recording) — the user just sees an unhighlighted transcript
-   *   while audio plays. We now fire the flash imperatively from
-   *   Effect B whenever it executes an **instant** re-center
-   *   (`chooseSeekBehavior` → `'auto'`), which catches the first
-   *   playback-clock landing and any large user scrub, but stays
-   *   quiet during steady-state karaoke advances.
+   * One-shot flash on the row landed on after an Echo `activeMs` anchor or
+   * an instant playback re-centre (deep link / large scrub). Playback tab
+   * also sets this from the re-centre layout effect when `chooseSeekBehavior`
+   * returns `'auto'`.
    */
   const jumpFlashTimerRef = useRef<number | null>(null);
   const [showJumpFlash, setShowJumpFlash] = useState<boolean>(
@@ -212,8 +226,7 @@ export function LiveTranscript({
   );
   useEffect(() => {
     if (inFilePlaybackSync) {
-      // Playback-clock-driven flashes are kicked off from Effect B
-      // below; here we only handle the Echo-tab path.
+      // Playback-tab flash is driven from the re-centre layout effect.
       return;
     }
     if (activeMs == null || !Number.isFinite(activeMs)) {
@@ -337,10 +350,6 @@ export function LiveTranscript({
   const rowEstimatorRef = useRef(new RowHeightEstimator(DEFAULT_ESTIMATED_ROW_HEIGHT_PX));
   const rowHeightCacheRef = useRef<Map<string, number>>(new Map());
   const [scrollTopPx, setScrollTopPx] = useState(0);
-  /** Mirror DOM `scrollTop` into React state immediately after programmatic writes (virtualizer input). */
-  const commitVirtualScrollTop = useCallback((top: number) => {
-    setScrollTopPx(top);
-  }, []);
   const [viewportPx, setViewportPx] = useState(0);
   // Bumped whenever the cache is updated; included in `useMemo` deps so the
   // window recomputes against the latest measurements.
@@ -404,8 +413,8 @@ export function LiveTranscript({
     heightCacheVersion,
   ]);
 
-  // Keep the playback-highlighted row inside the rendered window so
-  // `scrollIntoView` always lands on a real DOM node.
+  // Keep the playback-highlighted row inside the rendered window so centre
+  // math always runs against a real DOM node.
   if (shouldVirtualize && playbackHighlightIdx !== null) {
     virtualWindow = expandWindowToIncludeIndexWithHeights(
       virtualWindow,
@@ -417,9 +426,9 @@ export function LiveTranscript({
 
   // When following the live tail OR when the user has parked the scroll at
   // the bottom (e.g. just pressed "Jump to bottom"), keep the last row inside
-  // the rendered window so the bottom spacer collapses to 0. Without this the
-  // virtual scroll height stays an *estimate* and a smooth `scrollIntoView`
-  // lands a few hundred px short of the true end on long sessions.
+  // the rendered window so the bottom spacer collapses to 0. Without this,
+  // virtual scroll height stays an *estimate* and programmatic scroll
+  // to the end lands short of the true bottom on long sessions.
   if (shouldVirtualize && (isLiveTailFollowMode || atBottom) && sentences.length > 0) {
     virtualWindow = expandWindowToIncludeIndexWithHeights(
       virtualWindow,
@@ -441,49 +450,23 @@ export function LiveTranscript({
     if (!shouldVirtualize) return;
     const el = scrollRef.current;
     if (!el) return;
-    const cache = rowHeightCacheRef.current;
-    let renderedIdx = virtualWindow.firstIndex;
-    let changed = false;
-    for (const child of Array.from(el.children) as HTMLElement[]) {
-      const testid = child.dataset.testid;
-      if (
-        testid === 'transcript-top-spacer' ||
-        testid === 'transcript-bottom-spacer' ||
-        testid === 'transcript-bottom-marker'
-      ) {
-        continue;
-      }
-      const h = child.offsetHeight;
-      const id = sentences[renderedIdx]?.id;
-      renderedIdx++;
-      if (!id || h <= 0) continue;
-      const prev = cache.get(id);
-      if (prev === undefined || Math.abs(prev - h) >= 1) {
-        cache.set(id, h);
-        changed = true;
-        if (!rowEstimatorRef.current.isFrozen) rowEstimatorRef.current.observe(h);
-      }
-    }
-    if (changed) {
+    if (
+      measureVirtualizedTranscriptRowHeights(
+        el,
+        sentences,
+        virtualWindow.firstIndex,
+        rowHeightCacheRef.current,
+        rowEstimatorRef.current
+      )
+    ) {
       setHeightCacheVersion((v) => v + 1);
     }
   }, [shouldVirtualize, virtualWindow.firstIndex, virtualWindow.endIndex, sentences]);
 
   /**
-   * Centre the playback-active sentence whenever `playbackHighlightIdx`
-   * changes. Placed after virtualization state + row measurement so we
-   * can pre-fill `rowHeightCacheRef`, bump `heightCacheVersion` when
-   * those writes change spacer math, and — critically — call
-   * `commitVirtualScrollTop` after every programmatic `scrollTop`
-   * assignment.
-   *
-   * `computeVirtualWindowFromHeights` keys off `scrollTopPx`, but the
-   * scroll handler only updates that state on the next animation frame.
-   * If we centre the active line in a layout effect without syncing
-   * immediately, one paint shows the **old** virtual window (often the
-   * top of the transcript) while `playbackHighlightIdx` already points
-   * at the deep-link sentence — the user reads that as "jumped to the
-   * previous line, then the real one".
+   * Playback / Echo anchor: centre the active sentence. After programmatic
+   * `scrollTop` writes, call `setScrollTopPx` immediately so the virtualizer
+   * (which keys off `scrollTopPx`) does not paint one frame with stale scroll.
    */
   // biome-ignore lint/correctness/useExhaustiveDependencies: `inFilePlaybackSync` is a derived alias of `playbackClock != null`. Re-running this layout effect on every clock-object identity change would re-fire the flash on every karaoke advance.
   useLayoutEffect(() => {
@@ -515,31 +498,15 @@ export function LiveTranscript({
     }
 
     if (shouldVirtualize && scrollRef.current) {
-      const el = scrollRef.current;
-      const cache = rowHeightCacheRef.current;
-      let renderedIdx = virtualWindow.firstIndex;
-      let cacheChanged = false;
-      for (const child of Array.from(el.children) as HTMLElement[]) {
-        const testid = child.dataset.testid;
-        if (
-          testid === 'transcript-top-spacer' ||
-          testid === 'transcript-bottom-spacer' ||
-          testid === 'transcript-bottom-marker'
-        ) {
-          continue;
-        }
-        const h = child.offsetHeight;
-        const id = sentences[renderedIdx]?.id;
-        renderedIdx++;
-        if (!id || h <= 0) continue;
-        const prev = cache.get(id);
-        if (prev === undefined || Math.abs(prev - h) >= 1) {
-          cache.set(id, h);
-          cacheChanged = true;
-          if (!rowEstimatorRef.current.isFrozen) rowEstimatorRef.current.observe(h);
-        }
-      }
-      if (cacheChanged) {
+      if (
+        measureVirtualizedTranscriptRowHeights(
+          scrollRef.current,
+          sentences,
+          virtualWindow.firstIndex,
+          rowHeightCacheRef.current,
+          rowEstimatorRef.current
+        )
+      ) {
         setHeightCacheVersion((v) => v + 1);
       }
     }
@@ -555,7 +522,7 @@ export function LiveTranscript({
           scrollRef.current,
           activeLineRef.current,
           'smooth',
-          commitVirtualScrollTop
+          setScrollTopPx
         )
       ) {
         setAtBottom(false);
@@ -567,7 +534,7 @@ export function LiveTranscript({
     settleHandleRef.current = settleActiveLineToCenter(
       () => scrollRef.current,
       () => activeLineRef.current,
-      commitVirtualScrollTop
+      setScrollTopPx
     );
   }, [
     syncPlaybackScroll,
@@ -576,7 +543,7 @@ export function LiveTranscript({
     shouldVirtualize,
     virtualWindow.firstIndex,
     virtualWindow.endIndex,
-    commitVirtualScrollTop,
+    setScrollTopPx,
   ]);
 
   useEffect(() => {
@@ -620,7 +587,7 @@ export function LiveTranscript({
       Date.now() + 120
     );
     el.scrollTop += delta;
-    commitVirtualScrollTop(el.scrollTop);
+    setScrollTopPx(el.scrollTop);
   });
 
   /**
@@ -650,8 +617,8 @@ export function LiveTranscript({
   }, []);
 
   /**
-   * Jump-to-bottom request flag. We can't `scrollIntoView` immediately on
-   * click for virtualized lists: the last row only exists in the DOM after
+   * Jump-to-bottom request flag. We can't scroll the last row into view
+   * immediately on click for virtualized lists: the last row only exists in
    * the next render (we expand `virtualWindow` to include it once `atBottom`
    * flips to true). The layout effect below picks up the request after the
    * expanded render and re-applies `scrollTop = scrollHeight` until it stays
