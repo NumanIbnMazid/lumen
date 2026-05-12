@@ -9,6 +9,7 @@ import {
   formatSessionDate,
   useSessions,
 } from '../hooks/useSessions.js';
+import { formatDevicePlatform } from '../lib/deviceDisplay.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import 'react-datepicker/dist/react-datepicker.css';
 import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
@@ -500,6 +501,23 @@ function LiveRow({ onClick }: { onClick: () => void }) {
   );
 }
 
+function sessionAudioChip(session: SessionRow): { short: string; title: string } | null {
+  if (!session.audioOriginDeviceId?.trim() && !session.audioDeviceLabel?.trim()) {
+    return null;
+  }
+  if (session.audioOnThisInstall) {
+    return {
+      short: 'This device',
+      title: 'Audio is stored on this device.',
+    };
+  }
+  const label = session.audioDeviceLabel?.trim() || 'Other device';
+  const plat = formatDevicePlatform(session.audioDevicePlatform);
+  const title = plat.length > 0 ? `Audio is on ${label} (${plat}).` : `Audio is on ${label}.`;
+  const short = label.length > 18 ? `${label.slice(0, 16)}…` : label;
+  return { short, title };
+}
+
 function SessionCard({
   session,
   isActive,
@@ -633,6 +651,17 @@ function SessionCard({
         </div>
 
         <div className="pointer-events-auto flex shrink-0 items-center gap-1.5">
+          {(() => {
+            const chip = sessionAudioChip(session);
+            return chip ? (
+              <span
+                className="lumen-pill lumen-pill-info max-w-[9rem] shrink-0 truncate px-2 py-0.5 text-[10px]"
+                title={chip.title}
+              >
+                {chip.short}
+              </span>
+            ) : null;
+          })()}
           {statusPill}
           <button
             type="button"

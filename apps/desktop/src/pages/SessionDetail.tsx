@@ -15,6 +15,7 @@ import {
 } from '../hooks/useSessions.js';
 import { useSpeakers } from '../hooks/useSpeakers.js';
 import { useTranscript } from '../hooks/useTranscript.js';
+import { formatDevicePlatform } from '../lib/deviceDisplay.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
 import { buildChapterMarkers } from '../lib/playbackTranscriptHighlight.js';
@@ -1418,17 +1419,6 @@ function PlaybackTab({
  * (missing file path, decrypt error, …). `code` selects tailored panels
  * (e.g. cross-device audio per brief 0014 §E).
  */
-function formatDevicePlatform(slug: string | undefined): string {
-  if (!slug) return '';
-  const m: Record<string, string> = {
-    macos: 'macOS',
-    windows: 'Windows',
-    linux: 'Linux',
-    unknown: '',
-  };
-  return m[slug] ?? slug;
-}
-
 function PlaybackUnavailable({
   code,
   message,

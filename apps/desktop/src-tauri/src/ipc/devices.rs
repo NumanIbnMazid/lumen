@@ -1,0 +1,21 @@
+use std::sync::Arc;
+
+use tauri::State;
+
+use crate::db::{DbHandle, DeviceRow};
+
+#[tauri::command]
+pub fn get_install_device_id(db: State<'_, Arc<DbHandle>>) -> Result<Option<String>, String> {
+    db.install_device_id().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_devices(db: State<'_, Arc<DbHandle>>) -> Result<Vec<DeviceRow>, String> {
+    db.list_devices_visible().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn remove_device(device_id: String, db: State<'_, Arc<DbHandle>>) -> Result<(), String> {
+    db.mark_device_removed(&device_id)
+        .map_err(|e| e.to_string())
+}

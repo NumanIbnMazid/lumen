@@ -25,6 +25,7 @@ use audio::RecordingHandle;
 use db::DbHandle;
 use ipc::diagnostics::{get_diagnostic_info, open_external_url, reveal_log_folder};
 use ipc::{
+    devices::{get_install_device_id, list_devices, remove_device},
     margins::{add_note, delete_note, list_notes, update_note},
     meetings::{
         delete_meeting, empty_trash, get_meeting, list_meetings, list_trashed_meetings,
@@ -483,6 +484,9 @@ fn main() {
             // settings
             get_settings,
             save_settings,
+            list_devices,
+            remove_device,
+            get_install_device_id,
             // meetings (sessions library)
             list_meetings,
             search_meetings,

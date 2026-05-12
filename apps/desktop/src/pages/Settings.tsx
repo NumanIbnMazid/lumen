@@ -12,6 +12,7 @@ import {
   useState,
 } from 'react';
 import { AboutPanel } from '../components/AboutPanel.js';
+import { DevicesSettingsPanel } from '../components/DevicesSettingsPanel.js';
 import { HelpDiagnosticsPanel } from '../components/HelpDiagnosticsPanel.js';
 import { RecapTemplatePicker } from '../components/RecapTemplatePicker.js';
 import { SummaryTemplateManagerModal } from '../components/SummaryTemplateManagerModal.js';
@@ -83,10 +84,11 @@ class SettingsErrorBoundary extends Component<{ children: ReactNode }, SettingsE
   }
 }
 
-type SettingsTabId = 'general' | 'transcription' | 'recap' | 'about' | 'help';
+type SettingsTabId = 'general' | 'devices' | 'transcription' | 'recap' | 'about' | 'help';
 
 const SETTINGS_TABS: { id: SettingsTabId; label: string; hint: string }[] = [
   { id: 'general', label: 'General', hint: 'Theme' },
+  { id: 'devices', label: 'Devices', hint: 'Registered machines' },
   { id: 'transcription', label: 'Transcription', hint: 'Providers & API keys' },
   { id: 'recap', label: 'Recap', hint: 'AI recap engine & defaults' },
   { id: 'about', label: 'About', hint: 'Version & links' },
@@ -375,6 +377,8 @@ export function SettingsPage() {
                 </Section>
               </>
             ) : null}
+
+            {activeTab === 'devices' ? <DevicesSettingsPanel /> : null}
 
             {activeTab === 'transcription' ? (
               <>

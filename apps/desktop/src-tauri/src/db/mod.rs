@@ -14,6 +14,8 @@ pub enum DbError {
     Io(#[from] std::io::Error),
     #[error("not found")]
     NotFound,
+    #[error("cannot remove the device registered for this install")]
+    CannotRemoveOwnInstall,
 }
 
 /// Per-connection runtime PRAGMAs applied on `open()` and `open_in_memory()`.
@@ -112,6 +114,8 @@ CREATE INDEX IF NOT EXISTS idx_ts_user_updated
     ON transcript_segment(user_id, updated_at);
 CREATE INDEX IF NOT EXISTS idx_device_user_last
     ON device(user_id, last_seen_at);
+CREATE INDEX IF NOT EXISTS idx_device_active_last_seen
+    ON device(last_seen_at) WHERE removed_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_sync_state_table_state
     ON sync_state(table_name, state);
 ";
@@ -321,6 +325,8 @@ const MIGRATIONS: &[&str] = &[
     // v16 → v17: Brief 0014 §B — cloud sync prep (`user_id`, `updated_at`, per-table `deleted_at`,
     // `recording.origin_device_id`), device registry, `sync_state` / `sync_cursor`.
     M17_CLOUD_SYNC_LOCAL_SCHEMA,
+    // v17 → v18: soft-remove devices from Settings without deleting meeting rows (brief 0014 §E.3).
+    "ALTER TABLE device ADD COLUMN removed_at INTEGER;",
 ];
 
 /// v16 → v17 — local schema for user profiles + cloud sync (brief 0014 §B).
@@ -505,9 +511,13 @@ fn ensure_cloud_sync_schema(conn: &Connection) -> Result<(), DbError> {
     }
     conn.execute_batch(M17_CLOUD_SYNC_LOCAL_SCHEMA)?;
     let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    let target = MIGRATIONS.len() as i64;
-    if v < target {
-        conn.execute_batch(&format!("PRAGMA user_version = {target}"))?;
+    let floor_after_m17 = MIGRATIONS
+        .iter()
+        .position(|&m| m == M17_CLOUD_SYNC_LOCAL_SCHEMA)
+        .expect("M17 migration present") as i64
+        + 1;
+    if v < floor_after_m17 {
+        conn.execute_batch(&format!("PRAGMA user_version = {floor_after_m17}"))?;
     }
     Ok(())
 }
@@ -541,6 +551,28 @@ const FTS_FULL_BACKFILL_KEY: &str = "meeting_search_full_backfill_v1";
 /// (brief 0014 §B). Not synced; other devices' rows arrive via cloud pull later.
 const INSTALL_DEVICE_ID_META_KEY: &str = "install_device_id";
 
+#[inline]
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// Correlated columns for which device holds a meeting's encrypted audio (brief 0014 §E).
+/// `meeting_id_col` must be exactly `m.id` or `f.id`.
+fn meeting_audio_device_select_sql(meeting_id_col: &str) -> String {
+    debug_assert!(meeting_id_col == "m.id" || meeting_id_col == "f.id");
+    let key_esc = INSTALL_DEVICE_ID_META_KEY.replace('\'', "''");
+    format!(
+        r"(SELECT r.origin_device_id FROM recording r WHERE r.meeting_id = {c} ORDER BY r.created_at DESC LIMIT 1) AS audio_origin_device_id,
+         (SELECT d.label FROM recording r JOIN device d ON d.id = r.origin_device_id WHERE r.meeting_id = {c} ORDER BY r.created_at DESC LIMIT 1) AS audio_device_label,
+         (SELECT d.platform FROM recording r JOIN device d ON d.id = r.origin_device_id WHERE r.meeting_id = {c} ORDER BY r.created_at DESC LIMIT 1) AS audio_device_platform,
+         (CASE WHEN (SELECT r.origin_device_id FROM recording r WHERE r.meeting_id = {c} ORDER BY r.created_at DESC LIMIT 1) IS NOT NULL
+              AND (SELECT r.origin_device_id FROM recording r WHERE r.meeting_id = {c} ORDER BY r.created_at DESC LIMIT 1) = (SELECT value FROM app_meta WHERE key = '{key_esc}' LIMIT 1)
+              THEN 1 ELSE 0 END) AS audio_on_this_install",
+        c = meeting_id_col,
+        key_esc = key_esc,
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Row types returned to the IPC layer
 // ---------------------------------------------------------------------------
@@ -559,6 +591,25 @@ pub struct MeetingRow {
     /// Unix ms when the session was moved to trash, or `None` when active.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deleted_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_origin_device_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_device_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_device_platform: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub audio_on_this_install: bool,
+}
+
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceRow {
+    pub id: String,
+    pub user_id: String,
+    pub label: String,
+    pub platform: String,
+    pub created_at: i64,
+    pub last_seen_at: i64,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -1073,6 +1124,47 @@ impl DbHandle {
         .map_err(DbError::from)
     }
 
+    pub fn list_devices_visible(&self) -> Result<Vec<DeviceRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, user_id, label, platform, created_at, last_seen_at
+             FROM device
+             WHERE removed_at IS NULL
+             ORDER BY last_seen_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(DeviceRow {
+                id: row.get(0)?,
+                user_id: row.get(1)?,
+                label: row.get(2)?,
+                platform: row.get(3)?,
+                created_at: row.get(4)?,
+                last_seen_at: row.get(5)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+    }
+
+    /// Soft-removes a device from Settings (brief 0014 §E.3). Never deletes this install's row.
+    pub fn mark_device_removed(&self, device_id: &str) -> Result<(), DbError> {
+        let trimmed = device_id.trim();
+        if trimmed.is_empty() {
+            return Err(DbError::NotFound);
+        }
+        if self.install_device_id()?.as_deref() == Some(trimmed) {
+            return Err(DbError::CannotRemoveOwnInstall);
+        }
+        let now = now_ms();
+        let n = self.conn.lock().unwrap().execute(
+            "UPDATE device SET removed_at = ?1 WHERE id = ?2 AND removed_at IS NULL",
+            params![now, trimmed],
+        )?;
+        if n == 0 {
+            return Err(DbError::NotFound);
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn recording_row_origin_device_id(
         &self,
@@ -1250,17 +1342,20 @@ impl DbHandle {
 
     pub fn list_meetings(&self) -> Result<Vec<MeetingRow>, DbError> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
+        let audio = meeting_audio_device_select_sql("m.id");
+        let sql = format!(
             "SELECT m.id, m.title, m.status, m.created_at,
                     m.started_at, m.ended_at, m.duration_ms,
                     COUNT(ts.id) as segment_count,
-                    m.deleted_at
+                    m.deleted_at,
+                    {audio}
              FROM meeting m
              LEFT JOIN transcript_segment ts ON ts.meeting_id = m.id
              WHERE m.deleted_at IS NULL
              GROUP BY m.id
              ORDER BY m.created_at DESC",
-        )?;
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], |row| {
             Ok(MeetingRow {
                 id: row.get(0)?,
@@ -1272,6 +1367,10 @@ impl DbHandle {
                 duration_ms: row.get(6)?,
                 segment_count: row.get(7)?,
                 deleted_at: row.get(8)?,
+                audio_origin_device_id: row.get(9)?,
+                audio_device_label: row.get(10)?,
+                audio_device_platform: row.get(11)?,
+                audio_on_this_install: row.get::<_, i64>(12)? != 0,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
@@ -1291,8 +1390,8 @@ impl DbHandle {
         let q_like = q_norm.as_ref().map(|q| format!("%{q}%"));
         let fts_phrase = q_norm.as_ref().map(|q| format!("\"{}\"", fts_escape(q)));
         let fts_broad = q_norm.as_ref().map(|q| build_broad_fts_query(q));
-
-        let mut stmt = conn.prepare(
+        let audio_f = meeting_audio_device_select_sql("f.id");
+        let sql = format!(
             "WITH filtered AS (
                 SELECT m.id, m.title, m.status, m.created_at,
                        m.started_at, m.ended_at, m.duration_ms,
@@ -1330,12 +1429,14 @@ impl DbHandle {
                 GROUP BY meeting_id
              )
              SELECT f.id, f.title, f.status, f.created_at,
-                    f.started_at, f.ended_at, f.duration_ms, f.segment_count, f.deleted_at
+                    f.started_at, f.ended_at, f.duration_ms, f.segment_count, f.deleted_at,
+                    {audio_f}
              FROM filtered f
              LEFT JOIN ranked r ON r.meeting_id = f.id
              WHERE (?3 IS NULL OR r.best_score IS NOT NULL)
              ORDER BY COALESCE(r.best_score, 0) DESC, f.created_at DESC",
-        )?;
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(
             params![from_ms, to_ms, q_norm, q_like, fts_phrase, fts_broad],
             |row| {
@@ -1349,6 +1450,10 @@ impl DbHandle {
                     duration_ms: row.get(6)?,
                     segment_count: row.get(7)?,
                     deleted_at: row.get(8)?,
+                    audio_origin_device_id: row.get(9)?,
+                    audio_device_label: row.get(10)?,
+                    audio_device_platform: row.get(11)?,
+                    audio_on_this_install: row.get::<_, i64>(12)? != 0,
                 })
             },
         )?;
@@ -1357,16 +1462,19 @@ impl DbHandle {
 
     pub fn get_meeting(&self, meeting_id: &str) -> Result<Option<MeetingRow>, DbError> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
+        let audio = meeting_audio_device_select_sql("m.id");
+        let sql = format!(
             "SELECT m.id, m.title, m.status, m.created_at,
                     m.started_at, m.ended_at, m.duration_ms,
                     COUNT(ts.id) as segment_count,
-                    m.deleted_at
+                    m.deleted_at,
+                    {audio}
              FROM meeting m
              LEFT JOIN transcript_segment ts ON ts.meeting_id = m.id
              WHERE m.id = ?1
              GROUP BY m.id",
-        )?;
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let mut rows = stmt.query_map(params![meeting_id], |row| {
             Ok(MeetingRow {
                 id: row.get(0)?,
@@ -1378,6 +1486,10 @@ impl DbHandle {
                 duration_ms: row.get(6)?,
                 segment_count: row.get(7)?,
                 deleted_at: row.get(8)?,
+                audio_origin_device_id: row.get(9)?,
+                audio_device_label: row.get(10)?,
+                audio_device_platform: row.get(11)?,
+                audio_on_this_install: row.get::<_, i64>(12)? != 0,
             })
         })?;
         rows.next().transpose().map_err(DbError::from)
@@ -1423,17 +1535,20 @@ impl DbHandle {
 
     pub fn list_trashed_meetings(&self) -> Result<Vec<MeetingRow>, DbError> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
+        let audio = meeting_audio_device_select_sql("m.id");
+        let sql = format!(
             "SELECT m.id, m.title, m.status, m.created_at,
                     m.started_at, m.ended_at, m.duration_ms,
                     COUNT(ts.id) as segment_count,
-                    m.deleted_at
+                    m.deleted_at,
+                    {audio}
              FROM meeting m
              LEFT JOIN transcript_segment ts ON ts.meeting_id = m.id
              WHERE m.deleted_at IS NOT NULL
              GROUP BY m.id
              ORDER BY m.deleted_at DESC",
-        )?;
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], |row| {
             Ok(MeetingRow {
                 id: row.get(0)?,
@@ -1445,6 +1560,10 @@ impl DbHandle {
                 duration_ms: row.get(6)?,
                 segment_count: row.get(7)?,
                 deleted_at: row.get(8)?,
+                audio_origin_device_id: row.get(9)?,
+                audio_device_label: row.get(10)?,
+                audio_device_platform: row.get(11)?,
+                audio_on_this_install: row.get::<_, i64>(12)? != 0,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
@@ -3214,7 +3333,7 @@ mod overlapping_schema_migration_tests {
     use super::{
         ensure_cloud_sync_schema, ensure_speaker_match_source_column,
         ensure_summary_output_language_columns, ensure_transcript_segment_speaker_audit_columns,
-        MIGRATIONS, SCHEMA,
+        M17_CLOUD_SYNC_LOCAL_SCHEMA, MIGRATIONS, SCHEMA,
     };
 
     /// Mirrors `DbHandle::open` migration + heal path on an empty in-memory DB (all platforms).
@@ -3267,9 +3386,11 @@ mod overlapping_schema_migration_tests {
     fn cloud_sync_schema_heal_applies_v17_when_migrations_stopped_early() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(SCHEMA).unwrap();
-        let target = MIGRATIONS.len();
-        assert!(target >= 1);
-        for (i, migration) in MIGRATIONS.iter().take(target - 1).enumerate() {
+        let m17_i = MIGRATIONS
+            .iter()
+            .position(|&m| m == M17_CLOUD_SYNC_LOCAL_SCHEMA)
+            .expect("M17");
+        for (i, migration) in MIGRATIONS.iter().take(m17_i).enumerate() {
             conn.execute_batch(migration).unwrap();
             conn.execute_batch(&format!("PRAGMA user_version = {}", i + 1))
                 .unwrap();
@@ -3296,7 +3417,7 @@ mod overlapping_schema_migration_tests {
         let v: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, target as i64);
+        assert_eq!(v, m17_i as i64 + 1);
         ensure_cloud_sync_schema(&conn).unwrap();
     }
 
@@ -3310,6 +3431,24 @@ mod overlapping_schema_migration_tests {
         db.insert_recording("m-dev", "m-dev").unwrap();
         let origin = db.recording_row_origin_device_id("m-dev").unwrap();
         assert_eq!(origin.as_deref(), Some(did.as_str()));
+    }
+
+    #[test]
+    fn list_devices_includes_local_install() {
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        let id = db.install_device_id().unwrap().expect("install id");
+        let rows = db.list_devices_visible().unwrap();
+        assert!(rows.iter().any(|r| r.id == id));
+    }
+
+    #[test]
+    fn remove_own_install_device_is_rejected() {
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        let id = db.install_device_id().unwrap().expect("install id");
+        let err = db.mark_device_removed(&id).unwrap_err();
+        assert!(matches!(err, super::DbError::CannotRemoveOwnInstall));
     }
 
     #[test]

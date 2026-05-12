@@ -13,6 +13,12 @@ export interface SessionRow {
   segmentCount: number;
   /** Unix ms when moved to trash; omitted or null when active. */
   deletedAt?: number | null;
+  /** Latest recording `origin_device_id`, when set. */
+  audioOriginDeviceId?: string | null;
+  audioDeviceLabel?: string | null;
+  audioDevicePlatform?: string | null;
+  /** True when `audioOriginDeviceId` matches this install (brief 0014 §E). */
+  audioOnThisInstall?: boolean;
 }
 
 interface UseSessionsReturn {
