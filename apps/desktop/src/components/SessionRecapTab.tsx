@@ -30,7 +30,7 @@ import {
   sectionGroupsAlignedWithSummary,
 } from '../lib/summaryTemplateCatalog.js';
 import {
-  applyRecapCitationPlaybackSeekMs,
+  applyRecapCitationSeekMs,
   stripTimestampCitations,
 } from '../lib/summaryTimestampCitations.js';
 import { RecapTemplatePicker } from './RecapTemplatePicker.js';
@@ -624,12 +624,13 @@ function SessionRecapTabInner({
 
   /**
    * Citation badge jumps: route to playback / echo; `SessionDetail` applies `?t=`.
-   * Playback passes {@link applyRecapCitationPlaybackSeekMs} so `t` clears
-   * second-resolution boundary flicker; echo uses exact ms.
+   * Both paths pass `t` through {@link applyRecapCitationSeekMs} so the floor
+   * of the LLM's second-resolution citation clears the prior sentence's overlap
+   * window — otherwise the first highlight briefly lands on the previous line.
    */
   const handleJumpAudio = useCallback(
     (ms: number) => {
-      const t = applyRecapCitationPlaybackSeekMs(ms);
+      const t = applyRecapCitationSeekMs(ms);
       navigate(`/sessions/${meetingId}/playback?t=${t}`);
     },
     [meetingId, navigate]
@@ -637,7 +638,7 @@ function SessionRecapTabInner({
 
   const handleJumpTranscript = useCallback(
     (ms: number) => {
-      const t = Math.max(0, Math.floor(ms));
+      const t = applyRecapCitationSeekMs(ms);
       navigate(`/sessions/${meetingId}/echo?t=${t}`);
     },
     [meetingId, navigate]

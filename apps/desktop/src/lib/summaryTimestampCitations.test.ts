@@ -2,8 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
   type CitationRange,
   type ParsedCitation,
-  RECAP_CITATION_PLAYBACK_SEEK_OFFSET_MS,
-  applyRecapCitationPlaybackSeekMs,
+  RECAP_CITATION_SEEK_OFFSET_MS,
+  applyRecapCitationSeekMs,
   formatCitationRange,
   formatTimestampLabel,
   parseTimestampCitations,
@@ -20,19 +20,24 @@ function range(startMs: number, endMs: number | null, label: string): CitationRa
   return { startMs, endMs, label };
 }
 
-describe('applyRecapCitationPlaybackSeekMs', () => {
-  it('floors then adds the recap → playback offset', () => {
-    expect(applyRecapCitationPlaybackSeekMs(1000.7)).toBe(
-      1000 + RECAP_CITATION_PLAYBACK_SEEK_OFFSET_MS
-    );
+describe('applyRecapCitationSeekMs', () => {
+  it('floors then adds the recap citation seek offset', () => {
+    expect(applyRecapCitationSeekMs(1000.7)).toBe(1000 + RECAP_CITATION_SEEK_OFFSET_MS);
   });
 
   it('clamps at zero when floored ms plus offset is still negative', () => {
-    // Pick a value comfortably more negative than the offset so the
-    // assertion stays meaningful if the constant is tuned.
-    expect(applyRecapCitationPlaybackSeekMs(-(RECAP_CITATION_PLAYBACK_SEEK_OFFSET_MS + 500))).toBe(
-      0
-    );
+    // Comfortably more negative than the offset so the assertion stays meaningful if tuned.
+    expect(applyRecapCitationSeekMs(-(RECAP_CITATION_SEEK_OFFSET_MS + 500))).toBe(0);
+  });
+
+  it('produces identical output for the same input regardless of audio/echo caller', () => {
+    // Pin the contract that recap → playback and recap → echo share the offset.
+    // If the helper ever splits per-target, this test should be replaced with
+    // two assertions against the new helpers and updated jump call sites.
+    const samples = [0, 1, 999, 60_000, 3_600_000];
+    for (const ms of samples) {
+      expect(applyRecapCitationSeekMs(ms)).toBe(Math.max(0, Math.floor(ms)) + 1500);
+    }
   });
 });
 

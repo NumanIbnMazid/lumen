@@ -30,18 +30,28 @@
  */
 
 /**
- * Ms added for recap → **Audio Playback** `?t=` only. Second-resolution citations
- * often floor to the prior sentence's window; nudging forward keeps the first
- * highlight on the cited line. Echo / transcript jumps use exact ms.
+ * Ms added to recap → **Audio Playback** and **Echo / transcript** `?t=` jumps.
+ *
+ * LLM-emitted citations are second-resolution (`MM:SS`) so the parsed ms is the
+ * floor of that whole second. Both consumers — `sentenceIndexAtPlayhead` in
+ * playback (`'latest-contained'`) and in echo (`'earliest-contained'`) — can
+ * resolve the **previous** overlapping utterance whose `[start, end]` window
+ * still contains the floored ms, briefly highlighting the wrong line before
+ * the real one. A forward bias clears that boundary in every realistic case
+ * (typical utterance ≥ 2 s) without overshooting into the next sentence.
+ *
+ * Kept as a single constant: the two code paths use different overlap modes
+ * but observe the same off-by-one symptom and tolerate the same nudge. Split
+ * into per-target constants only if the LLM moves to sub-second citations.
  */
-export const RECAP_CITATION_PLAYBACK_SEEK_OFFSET_MS = 1500;
+export const RECAP_CITATION_SEEK_OFFSET_MS = 1500;
 
 /**
- * Floors the source ms, adds {@link RECAP_CITATION_PLAYBACK_SEEK_OFFSET_MS},
- * and clamps at zero — use for `?t=` when navigating Recap → playback.
+ * Floors the source ms, adds {@link RECAP_CITATION_SEEK_OFFSET_MS}, and clamps
+ * at zero — use for `?t=` when navigating Recap → playback **or** Recap → echo.
  */
-export function applyRecapCitationPlaybackSeekMs(ms: number): number {
-  return Math.max(0, Math.floor(ms) + RECAP_CITATION_PLAYBACK_SEEK_OFFSET_MS);
+export function applyRecapCitationSeekMs(ms: number): number {
+  return Math.max(0, Math.floor(ms) + RECAP_CITATION_SEEK_OFFSET_MS);
 }
 
 export interface CitationRange {
