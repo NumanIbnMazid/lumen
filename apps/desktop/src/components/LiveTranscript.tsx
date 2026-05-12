@@ -13,6 +13,7 @@ import { useTranscript } from '../hooks/useTranscript.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import {
   SMOOTH_JUMP_SUPPRESS_MS,
+  centerActiveLineInContainer,
   chooseSeekBehavior,
   distanceFromBottom,
   scheduleInstantScrollToBottom,
@@ -311,65 +312,50 @@ export function LiveTranscript({
   }, []);
 
   /**
-   * Initial playback align — one-shot scroll the active sentence into
-   * view the first time `playbackHighlightIdx` becomes non-null after
-   * the playback clock takes over (Audio Playback tab) or an
-   * `activeMs` deep-link arrives (Echo tab). Uses **instant** scroll
-   * because this is a "land me here" jump, not a karaoke advance — a
-   * smooth scroll fired while the seek event is still propagating
-   * regularly leaves the highlighted line below the viewport, which
-   * is the exact bug the recap-pill audio jump used to exhibit.
+   * Centre the playback-active sentence inside the scroll container
+   * whenever it changes.
    *
-   * The scroll is deferred one animation frame so the virtualization
-   * window expansion (which mounts the target row when it would
-   * otherwise be outside the rendered range) has committed before we
-   * read the row's geometry. If the ref still isn't attached on the
-   * next frame we give it one more retry — that catches the case
-   * where a long jump expanded the window in a single React commit
-   * but the DOM measurement requires another layout pass.
+   * This is **one** `useLayoutEffect` that handles both the initial
+   * landing (Audio Playback deep link via `?t=`, Echo deep link via
+   * `activeMs`) and the steady-state karaoke advance during playback.
+   * The replaced two-effect version used `Element.scrollIntoView`,
+   * which silently no-ops under Tauri's WebView for deeply-nested
+   * rows when (a) a parent has `overflow: hidden`, (b) the
+   * virtualisation window just expanded in the same render so spacer
+   * heights are still settling, or (c) the browser's
+   * `scrollIntoView` heuristics decide the element is "already
+   * visible" for some idiosyncratic definition. The recap-pill audio
+   * jump was landing on the correct sentence (highlight class
+   * applied) but the scroll never moved off `scrollTop = 0` so the
+   * line sat well below the visible viewport — confirmed by the user
+   * with the diagnostic overlay.
+   *
+   * Fix: drive the scroll directly via
+   * `centerActiveLineInContainer`, which reads
+   * `getBoundingClientRect` on both the row and the container and
+   * writes the resulting `scrollTop` ourselves. `useLayoutEffect`
+   * (not `useEffect`) so the write lands **before paint** and the
+   * user never sees the wrong scroll position flash by. Refs are
+   * always bound by the time `useLayoutEffect` runs, so the rAF
+   * retries that the previous implementation needed are gone — they
+   * existed only to paper over `scrollIntoView` race conditions that
+   * the new helper sidesteps entirely.
+   *
+   * `chooseSeekBehavior` decides whether the centering is instant
+   * (first re-center after mount, or any jump larger than three
+   * sentences — deep-link landings, chapter scrubs) or smooth
+   * (adjacent karaoke advance). The instant path is what makes
+   * the deep-link "click audio pill" landing reliable; smooth
+   * keeps steady playback feeling calm.
+   *
+   * A trivial "you just opened the player at sentence 0" case
+   * (`prevIdx < 0 && idx === 0`) is excluded from the prominent
+   * jump-flash — the top of the transcript is already visible so a
+   * flash would be noise — but every other instant re-center fires
+   * the flash for ~1.6 s as the unmistakable "you landed here" cue.
    */
-  useEffect(() => {
-    if (!syncPlaybackScroll || didInitialPlaybackAlignRef.current) return;
-    if (!sentences.length || playbackHighlightIdx === null) return;
-
-    let raf1 = 0;
-    let raf2 = 0;
-    const performAlign = (): boolean => {
-      if (!activeLineRef.current) return false;
-      activeLineRef.current.scrollIntoView({ behavior: 'auto', block: 'center' });
-      setAtBottom(false);
-      return true;
-    };
-    raf1 = requestAnimationFrame(() => {
-      if (performAlign()) {
-        didInitialPlaybackAlignRef.current = true;
-        return;
-      }
-      raf2 = requestAnimationFrame(() => {
-        performAlign();
-        didInitialPlaybackAlignRef.current = true;
-      });
-    });
-
-    return () => {
-      if (raf1) cancelAnimationFrame(raf1);
-      if (raf2) cancelAnimationFrame(raf2);
-    };
-  }, [syncPlaybackScroll, sentences, playbackHighlightIdx]);
-
-  /**
-   * Continuous re-center — keeps the active sentence in view as the
-   * playback clock advances (or as the parent updates `activeMs`).
-   * Scrolls smoothly for adjacent steady-state advances and
-   * **instantly** for large jumps via `chooseSeekBehavior`; the instant
-   * jump path is what makes the deep-link "click audio pill" landing
-   * reliable when the deep-link target sits well below the viewport
-   * the recap loaded into. If the active row isn't yet mounted (the
-   * virtualization window expansion just happened in this same
-   * render), retry the scroll on the next animation frame.
-   */
-  // biome-ignore lint/correctness/useExhaustiveDependencies: inFilePlaybackSync is a derived alias of `playbackClock != null`. Re-firing this effect every time the parent's clock object identity changes would re-flash on every karaoke advance.
-  useEffect(() => {
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `inFilePlaybackSync` is a derived alias of `playbackClock != null`. Re-running this layout effect on every clock-object identity change would re-fire the flash on every karaoke advance.
+  useLayoutEffect(() => {
     if (!syncPlaybackScroll) return;
     if (!sentences.length || playbackHighlightIdx === null) return;
 
@@ -382,17 +368,9 @@ export function LiveTranscript({
     const behavior = chooseSeekBehavior(prevIdx, playbackHighlightIdx);
 
     lastAutoCenteredSentenceRef.current = activeSentence.id;
+    didInitialPlaybackAlignRef.current = true;
     suppressScrollHandlerUntilRef.current = Date.now() + 650;
 
-    // An instant re-center means we just teleported the highlight (deep
-    // link, large user scrub) — paint the prominent jump-flash so the
-    // user can see where they landed even when the calm pulse alone
-    // would blend in. Steady-state karaoke advances use `'smooth'` and
-    // skip this so the row doesn't strobe every few seconds. We also
-    // skip the trivial "you just opened the player at sentence 0" case
-    // (`playbackHighlightIdx === 0` with no previous center) since the
-    // top of the transcript is already in view and a flash there
-    // would be noise.
     const isTrivialStartLanding = prevIdx < 0 && playbackHighlightIdx === 0;
     if (behavior === 'auto' && inFilePlaybackSync && !isTrivialStartLanding) {
       setShowJumpFlash(true);
@@ -405,25 +383,22 @@ export function LiveTranscript({
       }, 1600);
     }
 
-    const performScroll = (): boolean => {
-      if (!activeLineRef.current) return false;
-      activeLineRef.current.scrollIntoView({ behavior, block: 'center' });
-      return true;
-    };
+    const ok = centerActiveLineInContainer(scrollRef.current, activeLineRef.current, behavior);
+    if (ok) {
+      setAtBottom(false);
+      return;
+    }
 
-    if (performScroll()) return;
-    let raf1 = 0;
-    let raf2 = 0;
-    raf1 = requestAnimationFrame(() => {
-      if (performScroll()) return;
-      raf2 = requestAnimationFrame(() => {
-        performScroll();
-      });
+    // Defensive fallback for the edge case where the active row's ref
+    // hasn't bound by the time this layout effect runs (extremely
+    // unlikely given React's commit ordering, but cheap to guard
+    // against). Retry once on the next frame.
+    const raf = requestAnimationFrame(() => {
+      if (centerActiveLineInContainer(scrollRef.current, activeLineRef.current, behavior)) {
+        setAtBottom(false);
+      }
     });
-    return () => {
-      if (raf1) cancelAnimationFrame(raf1);
-      if (raf2) cancelAnimationFrame(raf2);
-    };
+    return () => cancelAnimationFrame(raf);
   }, [syncPlaybackScroll, sentences, playbackHighlightIdx]);
 
   // ── Virtualization state ─────────────────────────────────────────────────
@@ -700,7 +675,7 @@ export function LiveTranscript({
   return (
     <div
       className={[
-        'glass flex flex-col overflow-hidden rounded-3xl relative',
+        'glass flex flex-col overflow-hidden rounded-3xl',
         fillColumn ? 'min-h-0 h-full flex-1' : 'shrink-0',
       ].join(' ')}
       style={
@@ -713,104 +688,6 @@ export function LiveTranscript({
             }
       }
     >
-      {/*
-       * TEMPORARY DIAGNOSTIC OVERLAY — remove once the recap-pill
-       * audio-jump highlight bug is reproduced and diagnosed. Shows the
-       * runtime state we care about plus a manual "scroll to active"
-       * trigger so we can tell whether the auto-scroll machinery is
-       * silently no-op'ing or whether the highlight class itself isn't
-       * being applied to sentence `idx`.
-       */}
-      <div
-        className="absolute right-2 top-2 z-50 rounded-md px-2 py-1.5 font-mono text-[10px] leading-tight tabular-nums"
-        style={{
-          background: 'rgba(0,0,0,0.85)',
-          color: '#e8eaff',
-          border: '1px solid rgba(255,255,255,0.18)',
-          maxWidth: '300px',
-        }}
-      >
-        <div>
-          sync={String(inFilePlaybackSync)} idx=
-          {playbackHighlightIdx === null ? 'null' : playbackHighlightIdx} ref=
-          {activeLineRef.current ? 'ON' : 'OFF'}
-        </div>
-        <div>
-          pos={playbackClock ? playbackClock.positionMs : '—'} dur=
-          {playbackClock ? playbackClock.durationMs : '—'}
-        </div>
-        <div>
-          sents={sentences.length} synth={String(useSyntheticTimeline)} flash=
-          {String(showJumpFlash)}
-        </div>
-        <div>
-          aligned={String(didInitialPlaybackAlignRef.current)} last=
-          {lastAutoCenteredSentenceRef.current
-            ? lastAutoCenteredSentenceRef.current.slice(0, 6)
-            : 'null'}
-        </div>
-        <div>
-          scrollTop={scrollRef.current?.scrollTop ?? '—'} scrollH=
-          {scrollRef.current?.scrollHeight ?? '—'} clientH=
-          {scrollRef.current?.clientHeight ?? '—'}
-        </div>
-        <div style={{ marginTop: '4px', color: '#9ca3ff' }}>
-          active=
-          {playbackHighlightIdx !== null && sentences[playbackHighlightIdx]
-            ? `"${(sentences[playbackHighlightIdx]?.text ?? '').slice(0, 40)}"`
-            : '—'}
-        </div>
-        <div style={{ marginTop: '4px', display: 'flex', gap: '4px' }}>
-          <button
-            type="button"
-            onClick={() => {
-              const el = activeLineRef.current;
-              if (el) {
-                el.scrollIntoView({ behavior: 'auto', block: 'center' });
-                window.alert(
-                  'Manual scrollIntoView fired on active line.\nIs the highlight now visible?'
-                );
-              } else {
-                window.alert(
-                  'activeLineRef is NULL — no DOM node is currently bound as the active line. The highlight class is not applied to any rendered sentence.'
-                );
-              }
-            }}
-            style={{
-              background: '#3b3bff',
-              color: 'white',
-              padding: '2px 6px',
-              borderRadius: '3px',
-              fontSize: '10px',
-              cursor: 'pointer',
-            }}
-          >
-            ↓ Scroll to active
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              const el = scrollRef.current;
-              if (!el) return;
-              const allActive = el.querySelectorAll('.transcript-active');
-              const allFlash = el.querySelectorAll('.transcript-jump-flash');
-              window.alert(
-                `Rendered DOM has ${allActive.length} element(s) with class \"transcript-active\" and ${allFlash.length} with \"transcript-jump-flash\".`
-              );
-            }}
-            style={{
-              background: '#7c3aed',
-              color: 'white',
-              padding: '2px 6px',
-              borderRadius: '3px',
-              fontSize: '10px',
-              cursor: 'pointer',
-            }}
-          >
-            count classes
-          </button>
-        </div>
-      </div>
       <div
         className="flex items-center justify-between border-b px-5 py-3"
         style={{ borderColor: 'var(--lumen-glass-border)' }}
