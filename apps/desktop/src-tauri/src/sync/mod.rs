@@ -11,8 +11,8 @@
 //!
 //! [`push_tick`] starts a background interval when `LUMEN_CLOUD_SYNC_URL` is
 //! set; with `LUMEN_CLOUD_SYNC_AUTH_TOKEN` it pings Turso via [`turso`] and
-//! pushes `meeting` and `recording` rows when the remote database mirrors local
-//! DDL.
+//! pushes `meeting`, `recording`, and `transcript_segment` rows when the remote
+//! database mirrors local DDL.
 //!
 //! Other tables and states from the brief (`pending_delete`, tombstones) land
 //! in follow-up work.
@@ -112,5 +112,24 @@ pub struct RecordingPushRow {
     pub user_id: Option<String>,
     pub updated_at: Option<i64>,
     pub origin_device_id: Option<String>,
+    pub deleted_at: Option<i64>,
+}
+
+/// Columns read from local `transcript_segment` for `INSERT OR REPLACE` into a remote libSQL DB.
+#[derive(Debug, Clone)]
+pub struct TranscriptSegmentPushRow {
+    pub id: String,
+    pub meeting_id: String,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub text: String,
+    pub language: Option<String>,
+    pub confidence: Option<f64>,
+    pub speaker_id: Option<String>,
+    pub speaker_updated_at: Option<i64>,
+    pub speaker_update_reason: Option<String>,
+    pub created_at: i64,
+    pub user_id: Option<String>,
+    pub updated_at: Option<i64>,
     pub deleted_at: Option<i64>,
 }

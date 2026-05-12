@@ -1489,6 +1489,40 @@ impl DbHandle {
         Ok(row)
     }
 
+    /// Reads one `transcript_segment` row for upsert into a Turso / libSQL remote that mirrors local DDL.
+    pub fn transcript_segment_row_for_cloud_push(
+        &self,
+        segment_id: &str,
+    ) -> Result<Option<crate::sync::TranscriptSegmentPushRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, meeting_id, start_ms, end_ms, text, language, confidence, speaker_id,
+                    speaker_updated_at, speaker_update_reason, created_at, user_id, updated_at, deleted_at
+             FROM transcript_segment WHERE id = ?1",
+        )?;
+        let row = stmt
+            .query_row(params![segment_id], |r| {
+                Ok(crate::sync::TranscriptSegmentPushRow {
+                    id: r.get(0)?,
+                    meeting_id: r.get(1)?,
+                    start_ms: r.get(2)?,
+                    end_ms: r.get(3)?,
+                    text: r.get(4)?,
+                    language: r.get(5)?,
+                    confidence: r.get(6)?,
+                    speaker_id: r.get(7)?,
+                    speaker_updated_at: r.get(8)?,
+                    speaker_update_reason: r.get(9)?,
+                    created_at: r.get(10)?,
+                    user_id: r.get(11)?,
+                    updated_at: r.get(12)?,
+                    deleted_at: r.get(13)?,
+                })
+            })
+            .optional()?;
+        Ok(row)
+    }
+
     pub fn insert_meeting(&self, meeting_id: &str) -> Result<(), DbError> {
         let now = now_ms();
         let title = session_placeholder_title(now);
@@ -3938,6 +3972,29 @@ mod overlapping_schema_migration_tests {
         assert_eq!(row.status, "recording");
         assert!(row.created_at > 0);
         assert!(db.recording_row_for_cloud_push("nope").unwrap().is_none());
+    }
+
+    #[test]
+    fn transcript_segment_row_for_cloud_push_reads_snapshot() {
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-ts-snap").unwrap();
+        let seg = db
+            .insert_transcript_segment_streaming("m-ts-snap", 0, 500, "hello", Some("en"), None)
+            .unwrap();
+        let row = db
+            .transcript_segment_row_for_cloud_push(&seg.id)
+            .unwrap()
+            .expect("segment");
+        assert_eq!(row.id, seg.id);
+        assert_eq!(row.meeting_id, "m-ts-snap");
+        assert_eq!(row.text, "hello");
+        assert_eq!(row.start_ms, 0);
+        assert_eq!(row.end_ms, 500);
+        assert!(db
+            .transcript_segment_row_for_cloud_push("missing")
+            .unwrap()
+            .is_none());
     }
 
     #[test]

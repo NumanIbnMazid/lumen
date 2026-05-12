@@ -82,3 +82,35 @@ pub async fn upsert_recording_remote(
     .map_err(|e| format!("libsql execute: {e}"))?;
     Ok(())
 }
+
+/// Upserts one `transcript_segment` row. The remote database must define the same columns as local SQLite.
+pub async fn upsert_transcript_segment_remote(
+    conn: &libsql::Connection,
+    row: &super::TranscriptSegmentPushRow,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR REPLACE INTO transcript_segment (id, meeting_id, start_ms, end_ms, text, \
+         language, confidence, speaker_id, speaker_updated_at, speaker_update_reason, created_at, \
+         user_id, updated_at, deleted_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        (
+            row.id.clone(),
+            row.meeting_id.clone(),
+            row.start_ms,
+            row.end_ms,
+            row.text.clone(),
+            row.language.clone(),
+            row.confidence,
+            row.speaker_id.clone(),
+            row.speaker_updated_at,
+            row.speaker_update_reason.clone(),
+            row.created_at,
+            row.user_id.clone(),
+            row.updated_at,
+            row.deleted_at,
+        ),
+    )
+    .await
+    .map_err(|e| format!("libsql execute: {e}"))?;
+    Ok(())
+}
