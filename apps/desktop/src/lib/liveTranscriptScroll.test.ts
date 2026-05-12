@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   LIVE_TAIL_SCROLL_SUPPRESS_MS,
+  PLAYBACK_ACTIVE_LINE_VERTICAL_BIAS_PX,
   PLAYBACK_SCROLL_JUMP_THRESHOLD,
   SMOOTH_JUMP_SUPPRESS_MS,
   chooseSeekBehavior,
@@ -191,6 +192,19 @@ describe('computeCenteringScrollTop', () => {
     });
     expect(result).toBe(0);
   });
+
+  it('applies optional scrollTopOffsetPx after centre math', () => {
+    const result = computeCenteringScrollTop({
+      targetTop: 14820,
+      targetHeight: 60,
+      containerTop: 0,
+      currentScrollTop: 0,
+      containerHeight: 600,
+      scrollHeight: 16800,
+      scrollTopOffsetPx: PLAYBACK_ACTIVE_LINE_VERTICAL_BIAS_PX,
+    });
+    expect(result).toBe(14550 + PLAYBACK_ACTIVE_LINE_VERTICAL_BIAS_PX);
+  });
 });
 
 /**
@@ -304,7 +318,7 @@ describe('settleActiveLineToCenter', () => {
     // Synchronous step already ran and saw the target centred (one
     // stable frame). One more rAF tick should confirm and stop.
     tickFrames(3);
-    expect(container.scrollTop).toBe(0);
+    expect(container.scrollTop).toBe(PLAYBACK_ACTIVE_LINE_VERTICAL_BIAS_PX);
   });
 
   it('keeps correcting when the post-scroll layout shifts the target out of centre', () => {
@@ -350,8 +364,8 @@ describe('settleActiveLineToCenter', () => {
     expect(container.scrollTop).toBe(5000);
     tickFrames(1); // frame 2: detect the 400 px drift and correct
     expect(container.scrollTop).toBe(5400);
-    tickFrames(3); // frames 3-5: confirm stability and exit
-    expect(container.scrollTop).toBe(5400);
+    tickFrames(3); // frames 3-5: confirm stability, apply bias, exit
+    expect(container.scrollTop).toBe(5400 + PLAYBACK_ACTIVE_LINE_VERTICAL_BIAS_PX);
   });
 
   it('clamps to maxScrollTop so we never request scrolling past the end', () => {

@@ -43,6 +43,14 @@ export function distanceFromBottom(el: HTMLElement): number {
 export const PLAYBACK_SCROLL_JUMP_THRESHOLD = 3;
 
 /**
+ * Extra `scrollTop` after geometric centre for playback transcript jumps
+ * (deep link, large scrub). Nudges the active line slightly higher in the
+ * viewport; helps WebView rounding and transcript chrome so the glow does
+ * not sit on the row above.
+ */
+export const PLAYBACK_ACTIVE_LINE_VERTICAL_BIAS_PX = 40;
+
+/**
  * Decide how a karaoke re-center should scroll given the previously
  * centered sentence index (`prevIdx`, or `-1` on the very first
  * re-center after mount) and the new active sentence index
@@ -75,6 +83,11 @@ export interface CenteringScrollInput {
   containerHeight: number;
   /** Scroll container's `scrollHeight` (total scrollable height). */
   scrollHeight: number;
+  /**
+   * Added to the ideal `scrollTop` before clamping. Playback uses
+   * {@link PLAYBACK_ACTIVE_LINE_VERTICAL_BIAS_PX}; tests omit for pure geometry.
+   */
+  scrollTopOffsetPx?: number;
 }
 
 /**
@@ -98,8 +111,9 @@ export function computeCenteringScrollTop(input: CenteringScrollInput): number {
   const targetTopInContainer = input.targetTop - input.containerTop + input.currentScrollTop;
   const idealScrollTop =
     targetTopInContainer - Math.max(0, input.containerHeight - input.targetHeight) / 2;
+  const bias = input.scrollTopOffsetPx ?? 0;
   const maxScrollTop = Math.max(0, input.scrollHeight - input.containerHeight);
-  return Math.max(0, Math.min(maxScrollTop, idealScrollTop));
+  return Math.max(0, Math.min(maxScrollTop, idealScrollTop + bias));
 }
 
 /**
@@ -128,6 +142,7 @@ export function centerActiveLineInContainer(
     currentScrollTop: container.scrollTop,
     containerHeight: container.clientHeight,
     scrollHeight: container.scrollHeight,
+    scrollTopOffsetPx: PLAYBACK_ACTIVE_LINE_VERTICAL_BIAS_PX,
   });
   if (behavior === 'smooth') {
     container.scrollTo({ top, behavior: 'smooth' });
@@ -211,10 +226,21 @@ export function settleActiveLineToCenter(
     const offset = targetCentre - containerCentre;
 
     if (Math.abs(offset) < CENTER_TOLERANCE_PX) {
-      // Already centred. Two stable frames in a row → we're done.
+      // Already centred. Two stable frames in a row → apply playback bias
+      // (same nudge as {@link computeCenteringScrollTop} with offset) and stop.
       stableFrames++;
       if (stableFrames >= SETTLE_STABLE_FRAMES_NEEDED) {
-        onScrollTopCommitted?.(container.scrollTop);
+        const maxScrollTop = Math.max(0, container.scrollHeight - container.clientHeight);
+        const biased = Math.min(
+          maxScrollTop,
+          container.scrollTop + PLAYBACK_ACTIVE_LINE_VERTICAL_BIAS_PX
+        );
+        if (biased !== container.scrollTop) {
+          container.scrollTop = biased;
+          onScrollTopCommitted?.(biased);
+        } else {
+          onScrollTopCommitted?.(container.scrollTop);
+        }
         return;
       }
     } else {
