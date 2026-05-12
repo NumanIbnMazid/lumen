@@ -385,6 +385,43 @@ export function LiveTranscript({
       }, 1600);
     }
 
+    // Pre-measure every currently rendered row into `rowHeightCacheRef`
+    // **before** we issue the scroll. Why: the scroll fires a
+    // `scroll` event → `setScrollTopPx` → React re-render whose new
+    // virtualization window unmounts the rows above the viewport
+    // and replaces them with a single top spacer. That spacer's
+    // height is `Σ getRowHeight(0..firstIndex-1)`, which falls back to
+    // a 56 px **estimate** for any row not yet in
+    // `rowHeightCacheRef`. The row-measurement useLayoutEffect runs
+    // *after* ours in this commit, so without this pre-pass the
+    // post-scroll render uses estimates for rows 35-218 and the top
+    // spacer ends up tens of pixels off from the cumulative real
+    // heights — every rendered row shifts and the target leaves the
+    // viewport for one paint cycle (visible to the user as "lands on
+    // the previous sentence and then snaps to the right one").
+    // Doing the measurement here makes the very next render's spacer
+    // accurate, so the layout doesn't move and the settle loop
+    // converges in a single frame.
+    if (shouldVirtualize && scrollRef.current) {
+      const el = scrollRef.current;
+      const cache = rowHeightCacheRef.current;
+      let renderedIdx = virtualWindow.firstIndex;
+      for (const child of Array.from(el.children) as HTMLElement[]) {
+        const testid = child.dataset.testid;
+        if (
+          testid === 'transcript-top-spacer' ||
+          testid === 'transcript-bottom-spacer' ||
+          testid === 'transcript-bottom-marker'
+        ) {
+          continue;
+        }
+        const h = child.offsetHeight;
+        const id = sentences[renderedIdx]?.id;
+        renderedIdx++;
+        if (id && h > 0) cache.set(id, h);
+      }
+    }
+
     // Tear down any previous settle loop so we don't have two of them
     // fighting over the scroll position.
     if (settleHandleRef.current) {
