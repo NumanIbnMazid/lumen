@@ -3105,6 +3105,9 @@ impl DbHandle {
         Ok(())
     }
 
+    /// Per-speaker embedding for recall matching. No production writer calls this yet; cloud push
+    /// tests use it to seed [`Self::speaker_embedding_row_for_cloud_push`].
+    #[cfg(test)]
     pub fn upsert_speaker_embedding(
         &self,
         speaker_id: &str,
