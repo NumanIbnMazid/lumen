@@ -6,11 +6,57 @@ import {
   TRANSCRIPTION_LANGUAGE_AUTO_HINT,
   TRANSCRIPTION_LANGUAGE_OPTIONS,
 } from '../lib/transcriptionLanguageOptions.js';
+import { RecapTemplatePicker } from './RecapTemplatePicker.js';
+import { SummaryTemplateManagerModal } from './SummaryTemplateManagerModal.js';
 
 interface AudioDeviceRow {
   name: string;
   isDefault: boolean;
 }
+
+/**
+ * Sidebar recap-defaults collapsible state. Persisted in localStorage so
+ * the user's preference for showing or hiding the recap defaults panel
+ * survives reloads. Default is **collapsed** — the panel is a power-user
+ * affordance and most users won't touch it during a recording.
+ */
+const RECAP_PANEL_STORAGE_KEY = 'lumen.sidebar.recapDefaultsExpanded';
+
+function readRecapPanelPref(): boolean {
+  try {
+    return globalThis.localStorage?.getItem(RECAP_PANEL_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function writeRecapPanelPref(expanded: boolean): void {
+  try {
+    globalThis.localStorage?.setItem(RECAP_PANEL_STORAGE_KEY, expanded ? 'true' : 'false');
+  } catch {
+    // localStorage may be unavailable (private mode, sandbox) — current
+    // session behaviour is unaffected; we just don't persist.
+  }
+}
+
+/**
+ * ISO language codes the recap LLM is allowed to render output in.
+ * Mirrors the catalogue used by the Settings page's "Recap prose
+ * language" field so the two surfaces stay in lockstep.
+ */
+const RECAP_LANGUAGE_OPTIONS: { value: string; label: string }[] = [
+  { value: 'en', label: 'English' },
+  { value: 'es', label: 'Español' },
+  { value: 'fr', label: 'Français' },
+  { value: 'de', label: 'Deutsch' },
+  { value: 'bn', label: 'বাংলা' },
+  { value: 'hi', label: 'हिन्दी' },
+  { value: 'ja', label: '日本語' },
+  { value: 'zh', label: '中文' },
+  { value: 'pt', label: 'Português' },
+  { value: 'ar', label: 'العربية' },
+  { value: 'ru', label: 'Русский' },
+];
 
 /**
  * Mic, language, and system audio capture — persisted settings (sidebar only).
@@ -20,6 +66,18 @@ export function RecordingInputControls({ className = '' }: { className?: string 
   const { settings, save, saving } = useSettings();
   const { status } = useRecording();
   const [devices, setDevices] = useState<AudioDeviceRow[]>([]);
+  // Collapsible recap-defaults panel — hidden by default; survives
+  // reloads via localStorage.
+  const [recapExpanded, setRecapExpanded] = useState<boolean>(() => readRecapPanelPref());
+  useEffect(() => {
+    writeRecapPanelPref(recapExpanded);
+  }, [recapExpanded]);
+  // Manage-templates modal — opened from the embedded picker's
+  // "Browse all" / "Create new" affordances so the user can manage
+  // recap templates straight from the sidebar without navigating
+  // away to Settings.
+  const [templateModalOpen, setTemplateModalOpen] = useState(false);
+  const [templateModalCreate, setTemplateModalCreate] = useState(false);
 
   const liveSession = status === 'recording' || status === 'paused';
   const lockInputs = liveSession;
@@ -131,6 +189,147 @@ export function RecordingInputControls({ className = '' }: { className?: string 
         ) : null}
       </div>
 
+      {/* Collapsible "Recap defaults" — language / template / length.
+       *
+       * These mirror the "First recap defaults" section in the Settings
+       * page; both surfaces read and write the same `summaryTemplate`,
+       * `summaryOutputLanguage`, `summaryDetailLevel` keys through the
+       * shared settings store. When the user changes them here the
+       * Settings page reflects the new value, and the SessionRecapTab
+       * picks them up too (via its existing hydration: it falls back
+       * to `settings.summary*` whenever a session's persisted summary
+       * doesn't already carry an explicit override). Hidden by
+       * default; the toggle persists in localStorage.
+       */}
+      <div className="space-y-1">
+        <button
+          type="button"
+          onClick={() => setRecapExpanded((v) => !v)}
+          aria-expanded={recapExpanded}
+          aria-controls="sidebar-recap-defaults-panel"
+          className="flex w-full items-center justify-between rounded-lg px-1.5 py-1 transition-colors hover:bg-[var(--lumen-hover-surface)]"
+          style={{ color: 'var(--lumen-text-tertiary)' }}
+        >
+          <span className={labelCls}>Recap defaults</span>
+          <svg
+            viewBox="0 0 20 20"
+            fill="currentColor"
+            aria-hidden="true"
+            className={`h-3 w-3 transition-transform ${recapExpanded ? 'rotate-180' : ''}`}
+          >
+            <path
+              fillRule="evenodd"
+              d="M5.22 8.22a.75.75 0 0 1 1.06 0L10 11.94l3.72-3.72a.75.75 0 1 1 1.06 1.06l-4.25 4.25a.75.75 0 0 1-1.06 0L5.22 9.28a.75.75 0 0 1 0-1.06Z"
+              clipRule="evenodd"
+            />
+          </svg>
+        </button>
+        {recapExpanded ? (
+          <div id="sidebar-recap-defaults-panel" className="space-y-2 pt-1">
+            <div className="space-y-1">
+              <div className={labelCls} style={{ color: 'var(--lumen-text-tertiary)' }}>
+                Recap language
+              </div>
+              <div className="relative">
+                <select
+                  value={settings?.summaryOutputLanguage ?? 'en'}
+                  onChange={(e) => void patch({ summaryOutputLanguage: e.target.value })}
+                  disabled={!settings || saving}
+                  className={selectCls}
+                  style={{ color: 'var(--lumen-text-secondary)' }}
+                  aria-label="Default recap output language"
+                >
+                  {RECAP_LANGUAGE_OPTIONS.map((o) => (
+                    <option key={o.value} value={o.value}>
+                      {o.label}
+                    </option>
+                  ))}
+                </select>
+                <div
+                  className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2"
+                  style={{ color: 'var(--lumen-text-muted)' }}
+                >
+                  <svg
+                    className="h-3 w-3"
+                    viewBox="0 0 20 20"
+                    fill="currentColor"
+                    aria-hidden="true"
+                  >
+                    <path
+                      fillRule="evenodd"
+                      d="M5.22 8.22a.75.75 0 0 1 1.06 0L10 11.94l3.72-3.72a.75.75 0 1 1 1.06 1.06l-4.25 4.25a.75.75 0 0 1-1.06 0L5.22 9.28a.75.75 0 0 1 0-1.06Z"
+                      clipRule="evenodd"
+                    />
+                  </svg>
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <div className={labelCls} style={{ color: 'var(--lumen-text-tertiary)' }}>
+                Recap template
+              </div>
+              <RecapTemplatePicker
+                variant="settings"
+                summaryCustomTemplates={settings?.summaryCustomTemplates ?? []}
+                value={settings?.summaryTemplate || 'meeting'}
+                onChange={(id) => void patch({ summaryTemplate: id })}
+                disabled={!settings || saving}
+                onManageTemplates={(mode) => {
+                  setTemplateModalCreate(mode === 'create');
+                  setTemplateModalOpen(true);
+                }}
+              />
+            </div>
+
+            <div className="space-y-1">
+              <div className={labelCls} style={{ color: 'var(--lumen-text-tertiary)' }}>
+                Recap length
+              </div>
+              <div className="relative">
+                <select
+                  value={settings?.summaryDetailLevel ?? 'standard'}
+                  onChange={(e) => void patch({ summaryDetailLevel: e.target.value })}
+                  disabled={!settings || saving}
+                  className={selectCls}
+                  style={{ color: 'var(--lumen-text-secondary)' }}
+                  aria-label="Default recap length"
+                >
+                  <option value="concise">Concise</option>
+                  <option value="standard">Standard</option>
+                  <option value="detailed">Detailed</option>
+                </select>
+                <div
+                  className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2"
+                  style={{ color: 'var(--lumen-text-muted)' }}
+                >
+                  <svg
+                    className="h-3 w-3"
+                    viewBox="0 0 20 20"
+                    fill="currentColor"
+                    aria-hidden="true"
+                  >
+                    <path
+                      fillRule="evenodd"
+                      d="M5.22 8.22a.75.75 0 0 1 1.06 0L10 11.94l3.72-3.72a.75.75 0 1 1 1.06 1.06l-4.25 4.25a.75.75 0 0 1-1.06 0L5.22 9.28a.75.75 0 0 1 0-1.06Z"
+                      clipRule="evenodd"
+                    />
+                  </svg>
+                </div>
+              </div>
+            </div>
+
+            <p
+              className="text-[9px] leading-snug px-0.5"
+              style={{ color: 'var(--lumen-text-muted)' }}
+            >
+              Applied to new recaps. Existing recaps keep their own template, language, and length
+              until you regenerate from the Recap tab.
+            </p>
+          </div>
+        ) : null}
+      </div>
+
       <label
         className="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5"
         style={{ background: 'var(--lumen-glass-fill)' }}
@@ -152,6 +351,24 @@ export function RecordingInputControls({ className = '' }: { className?: string 
           Microphone and spoken language apply when you start a new recording.
         </p>
       )}
+
+      {settings && templateModalOpen ? (
+        <SummaryTemplateManagerModal
+          open={templateModalOpen}
+          startCreate={templateModalCreate}
+          onClose={() => {
+            setTemplateModalOpen(false);
+            setTemplateModalCreate(false);
+          }}
+          settings={settings}
+          save={save}
+          onApplyTemplate={(id) => {
+            void patch({ summaryTemplate: id });
+            setTemplateModalOpen(false);
+            setTemplateModalCreate(false);
+          }}
+        />
+      ) : null}
     </div>
   );
 }
