@@ -20,7 +20,7 @@ pub enum DbError {
     CannotRemoveOwnInstall,
     /// Claimed `pending_push` keys did not all update — should not happen on the single-writer path.
     /// (Returned from [`DbHandle::sync_claim_pending_push_batch`]; the binary does not call that yet.)
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))]
     #[error("sync queue claim mismatch")]
     SyncQueueClaimMismatch,
 }
@@ -1325,7 +1325,7 @@ impl DbHandle {
     /// Atomically moves up to `limit` `pending_push` rows to `in_flight` in
     /// `table_name` / `row_id` order. Returns the claimed keys with state
     /// `in_flight`. `limit` is clamped to 1..=500.
-    #[allow(dead_code)] // unit tests today; `sync::push_tick` will call once push is implemented
+    #[cfg_attr(not(test), allow(dead_code))] // brief 0014: `push_tick` will call once row push lands
     pub fn sync_claim_pending_push_batch(
         &self,
         limit: usize,
@@ -1376,7 +1376,7 @@ impl DbHandle {
     /// Marks claimed rows as successfully synced (`clean`). Only rows still in
     /// `in_flight` with matching keys are updated. `server_version`: `None`
     /// leaves the column unchanged; `Some(n)` sets it to `n`.
-    #[allow(dead_code)] // unit tests today; push worker will call after Turso upsert
+    #[cfg_attr(not(test), allow(dead_code))] // brief 0014: push worker after Turso upsert
     pub fn sync_mark_in_flight_as_clean(
         &self,
         rows: &[(String, String)],
@@ -1406,7 +1406,7 @@ impl DbHandle {
 
     /// Returns rows that failed to push back to `pending_push` with a diagnostic
     /// `last_error`. Only rows still `in_flight` with matching keys are touched.
-    #[allow(dead_code)] // unit tests today; push worker will call on transport errors
+    #[cfg_attr(not(test), allow(dead_code))] // brief 0014: push worker on transport / upsert errors
     pub fn sync_revert_in_flight_to_pending_push(
         &self,
         rows: &[(String, String)],
