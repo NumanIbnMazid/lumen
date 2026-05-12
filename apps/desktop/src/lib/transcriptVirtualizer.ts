@@ -196,6 +196,36 @@ export function expandWindowToIncludeIndex(
  * recomputed from the cumulative real heights of unrendered rows so they
  * stay consistent with [`computeVirtualWindowFromHeights`].
  */
+
+/**
+ * Scroll offset that vertically centers `targetIndex` in a viewport of
+ * `viewportPx`, using the same per-row heights as the transcript virtualizer.
+ * Callers should assign this to the scroll container’s `scrollTop` **and**
+ * mirror it into any React state that drives `scrollTopPx` — otherwise the
+ * next render recomputes the virtual window from `scrollTop === 0` and clips
+ * the highlighted row back out of the DOM.
+ */
+export function scrollTopToCenterRowIndex(
+  targetIndex: number,
+  totalRows: number,
+  viewportPx: number,
+  getRowHeight: (index: number) => number
+): number {
+  if (totalRows <= 0 || viewportPx <= 0) return 0;
+  const idx = Math.max(0, Math.min(Math.floor(targetIndex), totalRows - 1));
+  let totalH = 0;
+  let before = 0;
+  for (let i = 0; i < totalRows; i++) {
+    const h = Math.max(1, getRowHeight(i));
+    totalH += h;
+    if (i < idx) before += h;
+  }
+  const rowH = Math.max(1, getRowHeight(idx));
+  const ideal = before - viewportPx / 2 + rowH / 2;
+  const maxScroll = Math.max(0, totalH - viewportPx);
+  return Math.max(0, Math.min(ideal, maxScroll));
+}
+
 export function expandWindowToIncludeIndexWithHeights(
   window: VirtualWindow,
   targetIndex: number,
