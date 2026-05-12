@@ -14,5 +14,32 @@ pub const STATE_PENDING_PUSH: &str = "pending_push";
 /// `sync_state.state` — a round-trip is in progress (worker must not clobber).
 pub const STATE_IN_FLIGHT: &str = "in_flight";
 
-pub const TABLE_MEETING: &str = "meeting";
-pub const TABLE_RECORDING: &str = "recording";
+/// Tables that participate in the future cloud push queue (`sync_state.table_name`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncPushTable {
+    Meeting,
+    Recording,
+    TranscriptSegment,
+    Speaker,
+    PrivateNote,
+    Summary,
+    SummarySection,
+    SummaryActionItem,
+    SummaryTimestamp,
+}
+
+impl SyncPushTable {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Meeting => "meeting",
+            Self::Recording => "recording",
+            Self::TranscriptSegment => "transcript_segment",
+            Self::Speaker => "speaker",
+            Self::PrivateNote => "private_note",
+            Self::Summary => "summary",
+            Self::SummarySection => "summary_section",
+            Self::SummaryActionItem => "summary_action_item",
+            Self::SummaryTimestamp => "summary_timestamp",
+        }
+    }
+}

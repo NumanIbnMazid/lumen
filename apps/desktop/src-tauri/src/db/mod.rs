@@ -6,6 +6,8 @@ use serde::Serialize;
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::sync::SyncPushTable;
+
 #[derive(Debug, Error)]
 pub enum DbError {
     #[error("rusqlite: {0}")]
@@ -1184,8 +1186,13 @@ impl DbHandle {
     // Meeting helpers
     // -------------------------------------------------------------------------
 
-    /// Queues a `meeting` primary key for a future cloud push (brief 0014 D.4). No network I/O.
-    fn sync_enqueue_meeting_push_conn(conn: &Connection, meeting_id: &str) -> Result<(), DbError> {
+    /// Queues a primary key for a future cloud push (brief 0014 D.4). No network I/O.
+    fn sync_enqueue_row_push_conn(
+        conn: &Connection,
+        table: crate::sync::SyncPushTable,
+        row_id: &str,
+    ) -> Result<(), DbError> {
+        let t = table.as_str();
         conn.execute(
             r#"INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
                VALUES (?1, ?2, ?3, NULL, NULL)
@@ -1193,8 +1200,8 @@ impl DbHandle {
                  state = IIF(sync_state.state = ?4, sync_state.state, ?3),
                  last_error = IIF(sync_state.state = ?4, sync_state.last_error, NULL)"#,
             params![
-                crate::sync::TABLE_MEETING,
-                meeting_id,
+                t,
+                row_id,
                 crate::sync::STATE_PENDING_PUSH,
                 crate::sync::STATE_IN_FLIGHT,
             ],
@@ -1202,24 +1209,31 @@ impl DbHandle {
         Ok(())
     }
 
-    /// Queues a `recording` primary key for a future cloud push (brief 0014 D.4). No network I/O.
-    fn sync_enqueue_recording_push_conn(
-        conn: &Connection,
-        recording_id: &str,
-    ) -> Result<(), DbError> {
-        conn.execute(
-            r#"INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
-               VALUES (?1, ?2, ?3, NULL, NULL)
-               ON CONFLICT(table_name, row_id) DO UPDATE SET
-                 state = IIF(sync_state.state = ?4, sync_state.state, ?3),
-                 last_error = IIF(sync_state.state = ?4, sync_state.last_error, NULL)"#,
-            params![
-                crate::sync::TABLE_RECORDING,
-                recording_id,
-                crate::sync::STATE_PENDING_PUSH,
-                crate::sync::STATE_IN_FLIGHT,
-            ],
-        )?;
+    /// Drops every `sync_state` row tied to a meeting before the meeting subtree is purged.
+    fn sync_purge_meeting_scope(conn: &Connection, meeting_id: &str) -> Result<(), DbError> {
+        use crate::sync::SyncPushTable as T;
+        let sql = format!(
+            "DELETE FROM sync_state WHERE
+              (table_name = '{}' AND row_id = ?1)
+              OR (table_name = '{}' AND row_id IN (SELECT id FROM recording WHERE meeting_id = ?1))
+              OR (table_name = '{}' AND row_id IN (SELECT id FROM transcript_segment WHERE meeting_id = ?1))
+              OR (table_name = '{}' AND row_id IN (SELECT id FROM speaker WHERE meeting_id = ?1))
+              OR (table_name = '{}' AND row_id IN (SELECT id FROM private_note WHERE meeting_id = ?1))
+              OR (table_name = '{}' AND row_id IN (SELECT id FROM summary WHERE meeting_id = ?1))
+              OR (table_name = '{}' AND row_id IN (SELECT ss.id FROM summary_section ss INNER JOIN summary s ON ss.summary_id = s.id WHERE s.meeting_id = ?1))
+              OR (table_name = '{}' AND row_id IN (SELECT sai.id FROM summary_action_item sai INNER JOIN summary s ON sai.summary_id = s.id WHERE s.meeting_id = ?1))
+              OR (table_name = '{}' AND row_id IN (SELECT st.id FROM summary_timestamp st INNER JOIN summary s ON st.summary_id = s.id WHERE s.meeting_id = ?1))",
+            T::Meeting.as_str(),
+            T::Recording.as_str(),
+            T::TranscriptSegment.as_str(),
+            T::Speaker.as_str(),
+            T::PrivateNote.as_str(),
+            T::Summary.as_str(),
+            T::SummarySection.as_str(),
+            T::SummaryActionItem.as_str(),
+            T::SummaryTimestamp.as_str(),
+        );
+        conn.execute(&sql, params![meeting_id])?;
         Ok(())
     }
 
@@ -1233,7 +1247,7 @@ impl DbHandle {
             params![meeting_id, title, now],
         )?;
         refresh_meeting_search_row(&conn, meeting_id)?;
-        Self::sync_enqueue_meeting_push_conn(&conn, meeting_id)?;
+        Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Meeting, meeting_id)?;
         Ok(())
     }
 
@@ -1245,7 +1259,7 @@ impl DbHandle {
             "UPDATE meeting SET status = 'done', ended_at = ?1, duration_ms = ?2 WHERE id = ?3",
             params![now, duration_ms, meeting_id],
         )?;
-        Self::sync_enqueue_meeting_push_conn(&conn, meeting_id)?;
+        Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Meeting, meeting_id)?;
         Ok(())
     }
 
@@ -1293,13 +1307,13 @@ impl DbHandle {
             )?;
 
             refresh_meeting_search_row(&conn, &meeting_id)?;
-            Self::sync_enqueue_meeting_push_conn(&conn, &meeting_id)?;
+            Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Meeting, &meeting_id)?;
             let mut stmt = conn.prepare("SELECT id FROM recording WHERE meeting_id = ?1")?;
             let rec_ids: Vec<String> = stmt
                 .query_map(params![&meeting_id], |row| row.get::<_, String>(0))?
                 .collect::<Result<Vec<_>, _>>()?;
             for rid in rec_ids {
-                Self::sync_enqueue_recording_push_conn(&conn, &rid)?;
+                Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Recording, &rid)?;
             }
             count += 1;
         }
@@ -1387,7 +1401,7 @@ impl DbHandle {
             params![title, meeting_id, prev_title],
         )?;
         refresh_meeting_search_row(&conn, meeting_id)?;
-        Self::sync_enqueue_meeting_push_conn(&conn, meeting_id)?;
+        Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Meeting, meeting_id)?;
         Ok(())
     }
 
@@ -1568,7 +1582,7 @@ impl DbHandle {
                 params![title, meeting_id],
             )?;
             refresh_meeting_search_row(&conn, meeting_id)?;
-            Self::sync_enqueue_meeting_push_conn(&conn, meeting_id)?;
+            Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Meeting, meeting_id)?;
         }
         Ok(())
     }
@@ -1582,7 +1596,7 @@ impl DbHandle {
             params![now, meeting_id],
         )?;
         refresh_meeting_search_row(&conn, meeting_id)?;
-        Self::sync_enqueue_meeting_push_conn(&conn, meeting_id)?;
+        Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Meeting, meeting_id)?;
         Ok(())
     }
 
@@ -1629,7 +1643,7 @@ impl DbHandle {
             params![meeting_id],
         )?;
         refresh_meeting_search_row(&conn, meeting_id)?;
-        Self::sync_enqueue_meeting_push_conn(&conn, meeting_id)?;
+        Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Meeting, meeting_id)?;
         Ok(())
     }
 
@@ -1679,6 +1693,7 @@ impl DbHandle {
             "DELETE FROM meeting_search WHERE meeting_id = ?1",
             params![meeting_id],
         )?;
+        Self::sync_purge_meeting_scope(conn, meeting_id)?;
         conn.execute(
             "DELETE FROM summary_action_item WHERE summary_id IN (SELECT id FROM summary WHERE meeting_id = ?1)",
             params![meeting_id],
@@ -1736,16 +1751,6 @@ impl DbHandle {
             params![meeting_id],
         )?;
         conn.execute(
-            "DELETE FROM sync_state
-             WHERE (table_name = ?1 AND row_id = ?2)
-                OR (table_name = ?3 AND row_id IN (SELECT id FROM recording WHERE meeting_id = ?2))",
-            params![
-                crate::sync::TABLE_MEETING,
-                meeting_id,
-                crate::sync::TABLE_RECORDING,
-            ],
-        )?;
-        conn.execute(
             "DELETE FROM recording WHERE meeting_id = ?1",
             params![meeting_id],
         )?;
@@ -1801,12 +1806,15 @@ impl DbHandle {
     ) -> Result<PrivateNoteRow, DbError> {
         let id = Uuid::new_v4().to_string();
         let now = now_ms();
-        self.conn.lock().unwrap().execute(
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
             "INSERT INTO private_note
              (id, meeting_id, timestamp_ms, transcript_segment_id, text, created_at, updated_at)
              VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?5)",
             params![id, meeting_id, timestamp_ms, text, now],
         )?;
+        Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::PrivateNote, &id)?;
+        Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Meeting, meeting_id)?;
         Ok(PrivateNoteRow {
             id,
             meeting_id: meeting_id.to_string(),
@@ -1840,18 +1848,38 @@ impl DbHandle {
 
     pub fn update_private_note(&self, note_id: &str, text: &str) -> Result<(), DbError> {
         let now = now_ms();
-        self.conn.lock().unwrap().execute(
+        let conn = self.conn.lock().unwrap();
+        let meeting_id: Option<String> = conn
+            .query_row(
+                "SELECT meeting_id FROM private_note WHERE id = ?1",
+                params![note_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        conn.execute(
             "UPDATE private_note SET text = ?1, updated_at = ?2 WHERE id = ?3",
             params![text, now, note_id],
         )?;
+        Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::PrivateNote, note_id)?;
+        if let Some(ref mid) = meeting_id {
+            Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Meeting, mid)?;
+        }
         Ok(())
     }
 
     pub fn delete_private_note(&self, note_id: &str) -> Result<(), DbError> {
-        self.conn
-            .lock()
-            .unwrap()
-            .execute("DELETE FROM private_note WHERE id = ?1", params![note_id])?;
+        let conn = self.conn.lock().unwrap();
+        let meeting_id: Option<String> = conn
+            .query_row(
+                "SELECT meeting_id FROM private_note WHERE id = ?1",
+                params![note_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        conn.execute("DELETE FROM private_note WHERE id = ?1", params![note_id])?;
+        if let Some(ref mid) = meeting_id {
+            Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Meeting, mid)?;
+        }
         Ok(())
     }
 
@@ -1874,8 +1902,8 @@ impl DbHandle {
              VALUES (?1, ?2, 'recording', ?3, ?4)",
             params![recording_id, meeting_id, now, origin],
         )?;
-        Self::sync_enqueue_recording_push_conn(&conn, recording_id)?;
-        Self::sync_enqueue_meeting_push_conn(&conn, meeting_id)?;
+        Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Recording, recording_id)?;
+        Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Meeting, meeting_id)?;
         Ok(())
     }
 
@@ -1905,8 +1933,8 @@ impl DbHandle {
             "UPDATE meeting SET status = 'done' WHERE id = (SELECT meeting_id FROM recording WHERE id = ?1)",
             params![recording_id],
         )?;
-        Self::sync_enqueue_recording_push_conn(&*tx, recording_id)?;
-        Self::sync_enqueue_meeting_push_conn(&*tx, &meeting_id)?;
+        Self::sync_enqueue_row_push_conn(&*tx, SyncPushTable::Recording, recording_id)?;
+        Self::sync_enqueue_row_push_conn(&*tx, SyncPushTable::Meeting, &meeting_id)?;
         tx.commit()?;
         Ok(())
     }
@@ -2000,6 +2028,8 @@ impl DbHandle {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, NULL, ?8)",
                 params![id, meeting_id, start_ms, end_ms, text, language, confidence, now],
             )?;
+            Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::TranscriptSegment, &id)?;
+            Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Meeting, meeting_id)?;
         }
         Ok(TranscriptSegmentRow {
             id,
@@ -2146,6 +2176,8 @@ impl DbHandle {
                  VALUES (?1, ?2, ?3, NULL, NULL, 'unknown', ?4)",
                 params![id, meeting_id, label, now],
             )?;
+            Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Speaker, &id)?;
+            Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Meeting, meeting_id)?;
         }
         Ok(SpeakerRow {
             id,
@@ -2277,16 +2309,27 @@ impl DbHandle {
                  WHERE meeting_id = ?2 AND label = ?3",
                 params![name, meeting_id, label],
             )?;
+            let mut stmt =
+                conn.prepare("SELECT id FROM speaker WHERE meeting_id = ?1 AND label = ?2")?;
+            let ids: Vec<String> = stmt
+                .query_map(params![&meeting_id, label], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            for sid in ids {
+                Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Speaker, &sid)?;
+            }
+            Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Meeting, &meeting_id)?;
             refresh_meeting_search_row(&conn, &meeting_id)?;
         }
         Ok(())
     }
 
     pub fn set_speaker_match_source(&self, speaker_id: &str, source: &str) -> Result<(), DbError> {
-        self.conn.lock().unwrap().execute(
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
             "UPDATE speaker SET match_source = ?1 WHERE id = ?2",
             params![source, speaker_id],
         )?;
+        Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Speaker, speaker_id)?;
         Ok(())
     }
 
@@ -2295,10 +2338,12 @@ impl DbHandle {
         speaker_id: &str,
         voice_profile_id: &str,
     ) -> Result<(), DbError> {
-        self.conn.lock().unwrap().execute(
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
             "UPDATE speaker SET voice_profile_id = ?1 WHERE id = ?2",
             params![voice_profile_id, speaker_id],
         )?;
+        Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Speaker, speaker_id)?;
         Ok(())
     }
 
@@ -2716,6 +2761,7 @@ impl DbHandle {
             )?;
             if rows > 0 {
                 refresh_meeting_search_row(&conn, meeting_id)?;
+                Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Meeting, meeting_id)?;
             }
         }
         Ok(())
@@ -2756,8 +2802,10 @@ impl DbHandle {
                     now
                 ],
             )?;
+            let mut section_ids: Vec<String> = Vec::with_capacity(sections.len());
             for (pos, draft) in sections.iter().enumerate() {
                 let sec_id = Uuid::new_v4().to_string();
+                section_ids.push(sec_id.clone());
                 let speakers_json =
                     serde_json::to_string(&draft.speakers).unwrap_or_else(|_| "[]".to_string());
                 // Snapshot the LLM-generated body into `original_content` at insert time so
@@ -2780,21 +2828,36 @@ impl DbHandle {
                     ],
                 )?;
             }
+            let mut action_item_ids: Vec<String> = Vec::with_capacity(action_items.len());
             for (pos, text) in action_items.iter().enumerate() {
                 let item_id = Uuid::new_v4().to_string();
+                action_item_ids.push(item_id.clone());
                 tx.execute(
                     "INSERT INTO summary_action_item (id, summary_id, position, text)
                      VALUES (?1, ?2, ?3, ?4)",
                     params![item_id, summary_id, pos as i64, text],
                 )?;
             }
+            let mut timestamp_ids: Vec<String> = Vec::with_capacity(key_timestamps.len());
             for (label, time_s) in key_timestamps.iter() {
                 let ts_id = Uuid::new_v4().to_string();
+                timestamp_ids.push(ts_id.clone());
                 tx.execute(
                     "INSERT INTO summary_timestamp (id, summary_id, label, time_s)
                      VALUES (?1, ?2, ?3, ?4)",
                     params![ts_id, summary_id, label, time_s],
                 )?;
+            }
+            Self::sync_enqueue_row_push_conn(&*tx, SyncPushTable::Summary, &summary_id)?;
+            Self::sync_enqueue_row_push_conn(&*tx, SyncPushTable::Meeting, meeting_id)?;
+            for sid in &section_ids {
+                Self::sync_enqueue_row_push_conn(&*tx, SyncPushTable::SummarySection, sid)?;
+            }
+            for aid in &action_item_ids {
+                Self::sync_enqueue_row_push_conn(&*tx, SyncPushTable::SummaryActionItem, aid)?;
+            }
+            for tid in &timestamp_ids {
+                Self::sync_enqueue_row_push_conn(&*tx, SyncPushTable::SummaryTimestamp, tid)?;
             }
             refresh_meeting_search_row(&tx, meeting_id)?;
             tx.commit()?;
@@ -2916,6 +2979,8 @@ impl DbHandle {
                 params![c, new_edited_at, section_id],
             )?;
         }
+        Self::sync_enqueue_row_push_conn(&tx, SyncPushTable::SummarySection, section_id)?;
+        Self::sync_enqueue_row_push_conn(&tx, SyncPushTable::Meeting, &meeting_id)?;
         refresh_meeting_search_row(&tx, &meeting_id)?;
         tx.commit()?;
         Ok(())
@@ -3022,6 +3087,7 @@ impl DbHandle {
                     "UPDATE summary_section SET position = ?1, title = ?2, content = ?3, manually_edited_at = ?4 WHERE id = ?5",
                     params![i as i64, t, c, new_edited_at, id],
                 )?;
+                Self::sync_enqueue_row_push_conn(&*tx, SyncPushTable::SummarySection, id)?;
             } else {
                 // Section added by the user inside the editor — no LLM baseline ever existed,
                 // so `original_content` is NULL and the row is "manually edited" from birth.
@@ -3032,6 +3098,7 @@ impl DbHandle {
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, NULL, NULL, ?7)",
                     params![sec_id, summary_id, i as i64, t, c, "[]", stamp],
                 )?;
+                Self::sync_enqueue_row_push_conn(&*tx, SyncPushTable::SummarySection, &sec_id)?;
             }
         }
 
@@ -3046,7 +3113,11 @@ impl DbHandle {
                  VALUES (?1, ?2, ?3, ?4)",
                 params![item_id, summary_id, pos as i64, text],
             )?;
+            Self::sync_enqueue_row_push_conn(&*tx, SyncPushTable::SummaryActionItem, &item_id)?;
         }
+
+        Self::sync_enqueue_row_push_conn(&*tx, SyncPushTable::Summary, summary_id)?;
+        Self::sync_enqueue_row_push_conn(&*tx, SyncPushTable::Meeting, meeting_id)?;
 
         tx.commit()?;
         refresh_meeting_search_row(&conn, meeting_id)?;
@@ -3628,6 +3699,29 @@ mod overlapping_schema_migration_tests {
             .unwrap()
         };
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn sync_purge_clears_transcript_and_note_queue_rows() {
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-purge").unwrap();
+        db.insert_transcript_segment_streaming("m-purge", 0, 100, "hi", Some("en"), None)
+            .unwrap();
+        db.insert_private_note("m-purge", 0, "note").unwrap();
+        let before: i64 = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row("SELECT COUNT(*) FROM sync_state", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert!(before >= 3);
+        db.permanently_delete_meeting("m-purge").unwrap();
+        let after: i64 = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row("SELECT COUNT(*) FROM sync_state", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(after, 0);
     }
 
     #[test]
