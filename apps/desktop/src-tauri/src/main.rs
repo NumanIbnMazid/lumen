@@ -386,7 +386,13 @@ fn load_optional_dotenv_files() {
             dotenvy::from_path(&path)
         };
         match load_result {
-            Ok(()) => log_bootstrap_echo(&format!("loaded env file {}", path.display())),
+            Ok(()) => {
+                let shown = path
+                    .canonicalize()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| path.display().to_string());
+                log_bootstrap_echo(&format!("loaded env file {shown}"));
+            }
             Err(e) => log_bootstrap_echo(&format!(
                 "warning: could not parse env file {}: {e}",
                 path.display()

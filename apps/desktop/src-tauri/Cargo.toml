@@ -46,7 +46,7 @@ tauri-plugin-log = { version = "2", features = ["colored"] }
 tauri-plugin-dialog = "2"
 log = "0.4"
 open = "5"
-libsql = { version = "0.9.30", default-features = false, features = ["core", "remote"] }
+libsql = { version = "0.9.30", default-features = false, features = ["core", "remote", "tls"] }
 
 # ScreenCaptureKit bindings for macOS system-audio loopback (macOS 12.3+).
 [target.'cfg(target_os = "macos")'.dependencies]
