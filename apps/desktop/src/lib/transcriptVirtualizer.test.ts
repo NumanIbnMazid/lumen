@@ -8,6 +8,7 @@ import {
   computeVirtualWindowFromHeights,
   expandWindowToIncludeIndex,
   expandWindowToIncludeIndexWithHeights,
+  scrollTopToCenterRowIndex,
 } from './transcriptVirtualizer.js';
 
 describe('computeVirtualWindow', () => {
@@ -268,5 +269,31 @@ describe('expandWindowToIncludeIndexWithHeights', () => {
     const w = { firstIndex: 100, endIndex: 200, topSpacerPx: 5000, bottomSpacerPx: 10000 };
     const same = expandWindowToIncludeIndexWithHeights(w, 150, () => 50, 1000);
     expect(same).toEqual(w);
+  });
+});
+
+describe('scrollTopToCenterRowIndex', () => {
+  it('returns 0 for empty list', () => {
+    expect(scrollTopToCenterRowIndex(0, 0, 400, () => 50)).toBe(0);
+  });
+
+  it('centers a middle row with uniform height', () => {
+    const h = 40;
+    const getRowHeight = () => h;
+    const total = 10;
+    const viewport = 200;
+    const idx = 5;
+    const before = idx * h;
+    const expected = before - viewport / 2 + h / 2;
+    expect(scrollTopToCenterRowIndex(idx, total, viewport, getRowHeight)).toBe(expected);
+  });
+
+  it('clamps to max scroll when centering the last row', () => {
+    const getRowHeight = () => 10;
+    const total = 20;
+    const viewport = 100;
+    const totalH = total * 10;
+    const maxScroll = Math.max(0, totalH - viewport);
+    expect(scrollTopToCenterRowIndex(19, total, viewport, getRowHeight)).toBe(maxScroll);
   });
 });

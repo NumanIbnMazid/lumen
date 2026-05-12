@@ -35,6 +35,7 @@ import {
   VIRTUALIZATION_THRESHOLD_ROWS,
   computeVirtualWindowFromHeights,
   expandWindowToIncludeIndexWithHeights,
+  scrollTopToCenterRowIndex,
 } from '../lib/transcriptVirtualizer.js';
 
 /** 70% of `window.innerHeight` — used for Audio Playback tab (scroll parent may grow past the window). */
@@ -318,49 +319,6 @@ export function LiveTranscript({
 
   const shouldVirtualize = sentences.length > VIRTUALIZATION_THRESHOLD_ROWS;
 
-  useLayoutEffect(() => {
-    if (!syncPlaybackScroll) return;
-    if (!sentences.length || playbackHighlightIdx === null) return;
-
-    const activeSentence = sentences[playbackHighlightIdx];
-    if (!activeSentence) return;
-    if (lastAutoCenteredSentenceRef.current === activeSentence.id) return;
-
-    lastAutoCenteredSentenceRef.current = activeSentence.id;
-    suppressScrollHandlerUntilRef.current = Date.now() + 650;
-    const instantScroll =
-      (!inFilePlaybackSync && activeMs != null && Number.isFinite(activeMs)) ||
-      (playbackHighlightMsOverride != null && Number.isFinite(playbackHighlightMsOverride));
-    const scroller = scrollRef.current;
-    const row = activeLineRef.current;
-    if (scroller && row) {
-      scrollChildIntoScroller(scroller, row, 'center');
-      if (shouldVirtualize && instantScroll) {
-        requestAnimationFrame(() => {
-          const s = scrollRef.current;
-          const r = activeLineRef.current;
-          if (s && r) scrollChildIntoScroller(s, r, 'center');
-        });
-      }
-    } else {
-      activeLineRef.current?.scrollIntoView({
-        behavior: instantScroll ? 'instant' : 'smooth',
-        block: 'center',
-      });
-    }
-    if (instantScroll) {
-      setAtBottom(false);
-    }
-  }, [
-    syncPlaybackScroll,
-    sentences,
-    playbackHighlightIdx,
-    activeMs,
-    inFilePlaybackSync,
-    playbackHighlightMsOverride,
-    shouldVirtualize,
-  ]);
-
   // ── Virtualization state ─────────────────────────────────────────────────
   // Below the threshold we render the full list (no risk to active-line scroll
   // alignment). Above it, we only render rows whose estimated `top` falls
@@ -536,7 +494,71 @@ export function LiveTranscript({
       Date.now() + 120
     );
     el.scrollTop += delta;
+    setScrollTopPx(el.scrollTop);
   });
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `heightCacheVersion` re-runs after virtual row measure so we can fine-tune scroll once real heights land.
+  useLayoutEffect(() => {
+    if (!syncPlaybackScroll || !sentences.length || playbackHighlightIdx === null) return;
+
+    const activeSentence = sentences[playbackHighlightIdx];
+    if (!activeSentence) return;
+
+    const instantDeepLinkScroll =
+      (playbackHighlightMsOverride != null && Number.isFinite(playbackHighlightMsOverride)) ||
+      (!inFilePlaybackSync && activeMs != null && Number.isFinite(activeMs) && showJumpFlash);
+
+    const sc = scrollRef.current;
+    if (!sc) return;
+    const viewH = sc.clientHeight > 0 ? sc.clientHeight : viewportPx;
+    if (viewH <= 0) return;
+
+    if (instantDeepLinkScroll) {
+      suppressScrollHandlerUntilRef.current = Date.now() + 650;
+      const nextTop = scrollTopToCenterRowIndex(
+        playbackHighlightIdx,
+        sentences.length,
+        viewH,
+        getRowHeight
+      );
+      sc.scrollTop = nextTop;
+      setScrollTopPx(nextTop);
+      lastAutoCenteredSentenceRef.current = activeSentence.id;
+      setAtBottom(false);
+      if (shouldVirtualize) {
+        requestAnimationFrame(() => {
+          const s = scrollRef.current;
+          const r = activeLineRef.current;
+          if (!s || s.clientHeight <= 0) return;
+          if (r) scrollChildIntoScroller(s, r, 'center');
+          setScrollTopPx(s.scrollTop);
+        });
+      }
+      return;
+    }
+
+    if (lastAutoCenteredSentenceRef.current === activeSentence.id) return;
+
+    suppressScrollHandlerUntilRef.current = Date.now() + 650;
+    const row = activeLineRef.current;
+    if (row) {
+      scrollChildIntoScroller(sc, row, 'center');
+      setScrollTopPx(sc.scrollTop);
+      lastAutoCenteredSentenceRef.current = activeSentence.id;
+    }
+  }, [
+    syncPlaybackScroll,
+    sentences,
+    playbackHighlightIdx,
+    activeMs,
+    inFilePlaybackSync,
+    playbackHighlightMsOverride,
+    showJumpFlash,
+    getRowHeight,
+    shouldVirtualize,
+    viewportPx,
+    heightCacheVersion,
+  ]);
 
   /**
    * Scroll handler is rAF-throttled so a flurry of native scroll events
