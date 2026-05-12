@@ -707,6 +707,17 @@ function PlaybackTab({
   const [tapeAudioEl, setTapeAudioEl] = useState<HTMLAudioElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [searchParams] = useSearchParams();
+  const urlAnchorSig = searchParams.get('t') ?? '';
+  const urlAnchorMs = useMemo(() => {
+    if (urlAnchorSig === '') return null;
+    const n = Number(urlAnchorSig);
+    if (!Number.isFinite(n) || n < 0) return null;
+    return Math.floor(n);
+  }, [urlAnchorSig]);
+  /** Until `audio.seeked`, `tapeClock` can sit at 0 while `?t=` targets mid-file — karaoke uses this as a playhead hint. */
+  const [playbackHighlightMsOverride, setPlaybackHighlightMsOverride] = useState<number | null>(
+    null
+  );
   const initialSeekAppliedRef = useRef<string | null>(null);
   const setTapeAudioRef = useCallback((node: HTMLAudioElement | null) => {
     audioRef.current = node;
@@ -716,6 +727,14 @@ function PlaybackTab({
   const tapeClock = useHtmlMediaClock(tapeAudioEl);
   /** One automatic re-resolve after a decode/network error (e.g. temp path races before unique decrypt files). */
   const playbackErrorRetryRef = useRef(false);
+
+  useLayoutEffect(() => {
+    if (!meetingId || urlAnchorMs == null) {
+      setPlaybackHighlightMsOverride(null);
+      return;
+    }
+    setPlaybackHighlightMsOverride(urlAnchorMs);
+  }, [meetingId, urlAnchorMs]);
 
   // `get_meeting_playback_path` may return null on a cold open: the Rust side
   // performs the AES decrypt on a worker thread and emits `playback-ready`
@@ -871,9 +890,9 @@ function PlaybackTab({
 
   useEffect(() => {
     if (!audioSrc) return;
-    const seekToken = `${meetingId ?? 'none'}:${audioSrc}`;
-    if (initialSeekAppliedRef.current === seekToken) return;
     const rawT = searchParams.get('t');
+    const seekToken = `${meetingId ?? 'none'}:${audioSrc}:${rawT ?? ''}`;
+    if (initialSeekAppliedRef.current === seekToken) return;
     if (rawT == null || rawT === '') return;
     const t = Number(rawT);
     if (!Number.isFinite(t) || t < 0) return;
@@ -881,6 +900,16 @@ function PlaybackTab({
     const timer = setTimeout(() => {
       const audio = audioRef.current;
       if (!audio) return;
+      let fallbackTimer: number | undefined;
+      const settleOverride = () => {
+        if (fallbackTimer !== undefined) {
+          window.clearTimeout(fallbackTimer);
+          fallbackTimer = undefined;
+        }
+        setPlaybackHighlightMsOverride(null);
+      };
+      fallbackTimer = window.setTimeout(settleOverride, 2500);
+      audio.addEventListener('seeked', settleOverride, { once: true });
       audio.currentTime = targetSec;
       audio.play().catch(() => {});
       setIsPlaying(true);
@@ -1239,6 +1268,7 @@ function PlaybackTab({
             // Post-recording: revert to file-playback sync so karaoke
             // highlighting tracks `tapeClock.positionMs`.
             playbackClock={isLive ? null : tapeClock}
+            playbackHighlightMsOverride={isLive ? null : playbackHighlightMsOverride}
             recordingElapsedMs={isLive ? elapsedMs : null}
             enableSpeakerActions
             layout="column-fill"
