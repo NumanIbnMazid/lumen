@@ -700,7 +700,7 @@ export function LiveTranscript({
   return (
     <div
       className={[
-        'glass flex flex-col overflow-hidden rounded-3xl',
+        'glass flex flex-col overflow-hidden rounded-3xl relative',
         fillColumn ? 'min-h-0 h-full flex-1' : 'shrink-0',
       ].join(' ')}
       style={
@@ -713,6 +713,39 @@ export function LiveTranscript({
             }
       }
     >
+      {/*
+       * TEMPORARY DIAGNOSTIC OVERLAY — remove once the recap-pill
+       * audio-jump highlight bug is reproduced and diagnosed. Shows the
+       * runtime state we care about so we can see at a glance whether
+       * `playbackHighlightIdx` is firing, whether the clock is
+       * advancing, etc., without asking the user to open DevTools.
+       */}
+      <div
+        className="pointer-events-none absolute right-2 top-2 z-50 rounded-md px-2 py-1 font-mono text-[10px] leading-tight tabular-nums"
+        style={{
+          background: 'rgba(0,0,0,0.78)',
+          color: '#e8eaff',
+          border: '1px solid rgba(255,255,255,0.15)',
+          maxWidth: '260px',
+        }}
+      >
+        <div>
+          sync={String(inFilePlaybackSync)} idx=
+          {playbackHighlightIdx === null ? 'null' : playbackHighlightIdx}
+        </div>
+        <div>
+          pos={playbackClock ? playbackClock.positionMs : '—'} dur=
+          {playbackClock ? playbackClock.durationMs : '—'}
+        </div>
+        <div>
+          sents={sentences.length} synth={String(useSyntheticTimeline)} flash=
+          {String(showJumpFlash)}
+        </div>
+        <div>
+          activeMs={activeMs ?? 'null'} aligned=
+          {String(didInitialPlaybackAlignRef.current)}
+        </div>
+      </div>
       <div
         className="flex items-center justify-between border-b px-5 py-3"
         style={{ borderColor: 'var(--lumen-glass-border)' }}
