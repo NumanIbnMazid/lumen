@@ -707,7 +707,18 @@ function PlaybackTab({
   const [tapeAudioEl, setTapeAudioEl] = useState<HTMLAudioElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [searchParams] = useSearchParams();
-  const initialSeekAppliedRef = useRef<string | null>(null);
+  /**
+   * Token of the most recently applied deep-link seek
+   * (`<meetingId>:<audioSrc>:<t>`). The `t` segment is critical — when
+   * the user is already on the playback tab for this session and
+   * clicks a **different** citation pill in Recap (same session,
+   * different `?t=`), React Router updates the URL in place without
+   * remounting this component. Keying the token on `t` lets the seek
+   * effect re-apply for every new deep-link target instead of
+   * short-circuiting on the first one and stranding the audio +
+   * transcript at the previous position.
+   */
+  const appliedSeekTokenRef = useRef<string | null>(null);
   const setTapeAudioRef = useCallback((node: HTMLAudioElement | null) => {
     audioRef.current = node;
     setTapeAudioEl(node);
@@ -871,12 +882,12 @@ function PlaybackTab({
 
   useEffect(() => {
     if (!audioSrc) return;
-    const seekToken = `${meetingId ?? 'none'}:${audioSrc}`;
-    if (initialSeekAppliedRef.current === seekToken) return;
     const rawT = searchParams.get('t');
     if (rawT == null || rawT === '') return;
     const t = Number(rawT);
     if (!Number.isFinite(t) || t < 0) return;
+    const seekToken = `${meetingId ?? 'none'}:${audioSrc}:${rawT}`;
+    if (appliedSeekTokenRef.current === seekToken) return;
     const targetSec = Math.max(0, t / 1000);
     const timer = setTimeout(() => {
       const audio = audioRef.current;
@@ -884,7 +895,7 @@ function PlaybackTab({
       audio.currentTime = targetSec;
       audio.play().catch(() => {});
       setIsPlaying(true);
-      initialSeekAppliedRef.current = seekToken;
+      appliedSeekTokenRef.current = seekToken;
     }, 150);
     return () => clearTimeout(timer);
   }, [audioSrc, meetingId, searchParams]);

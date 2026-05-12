@@ -13,6 +13,7 @@ import { useTranscript } from '../hooks/useTranscript.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import {
   SMOOTH_JUMP_SUPPRESS_MS,
+  chooseSeekBehavior,
   distanceFromBottom,
   scheduleInstantScrollToBottom,
 } from '../lib/liveTranscriptScroll.js';
@@ -293,21 +294,64 @@ export function LiveTranscript({
     return () => ro.disconnect();
   }, []);
 
+  /**
+   * Initial playback align — one-shot scroll the active sentence into
+   * view the first time `playbackHighlightIdx` becomes non-null after
+   * the playback clock takes over (Audio Playback tab) or an
+   * `activeMs` deep-link arrives (Echo tab). Uses **instant** scroll
+   * because this is a "land me here" jump, not a karaoke advance — a
+   * smooth scroll fired while the seek event is still propagating
+   * regularly leaves the highlighted line below the viewport, which
+   * is the exact bug the recap-pill audio jump used to exhibit.
+   *
+   * The scroll is deferred one animation frame so the virtualization
+   * window expansion (which mounts the target row when it would
+   * otherwise be outside the rendered range) has committed before we
+   * read the row's geometry. If the ref still isn't attached on the
+   * next frame we give it one more retry — that catches the case
+   * where a long jump expanded the window in a single React commit
+   * but the DOM measurement requires another layout pass.
+   */
   useEffect(() => {
     if (!syncPlaybackScroll || didInitialPlaybackAlignRef.current) return;
     if (!sentences.length || playbackHighlightIdx === null) return;
 
-    const timer = setTimeout(() => {
-      if (activeLineRef.current) {
-        activeLineRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        setAtBottom(false);
+    let raf1 = 0;
+    let raf2 = 0;
+    const performAlign = (): boolean => {
+      if (!activeLineRef.current) return false;
+      activeLineRef.current.scrollIntoView({ behavior: 'auto', block: 'center' });
+      setAtBottom(false);
+      return true;
+    };
+    raf1 = requestAnimationFrame(() => {
+      if (performAlign()) {
+        didInitialPlaybackAlignRef.current = true;
+        return;
       }
-      didInitialPlaybackAlignRef.current = true;
-    }, 0);
+      raf2 = requestAnimationFrame(() => {
+        performAlign();
+        didInitialPlaybackAlignRef.current = true;
+      });
+    });
 
-    return () => clearTimeout(timer);
+    return () => {
+      if (raf1) cancelAnimationFrame(raf1);
+      if (raf2) cancelAnimationFrame(raf2);
+    };
   }, [syncPlaybackScroll, sentences, playbackHighlightIdx]);
 
+  /**
+   * Continuous re-center — keeps the active sentence in view as the
+   * playback clock advances (or as the parent updates `activeMs`).
+   * Scrolls smoothly for adjacent steady-state advances and
+   * **instantly** for large jumps via `chooseSeekBehavior`; the instant
+   * jump path is what makes the deep-link "click audio pill" landing
+   * reliable when the deep-link target sits well below the viewport
+   * the recap loaded into. If the active row isn't yet mounted (the
+   * virtualization window expansion just happened in this same
+   * render), retry the scroll on the next animation frame.
+   */
   useEffect(() => {
     if (!syncPlaybackScroll) return;
     if (!sentences.length || playbackHighlightIdx === null) return;
@@ -316,9 +360,32 @@ export function LiveTranscript({
     if (!activeSentence) return;
     if (lastAutoCenteredSentenceRef.current === activeSentence.id) return;
 
+    const prevId = lastAutoCenteredSentenceRef.current;
+    const prevIdx = prevId ? sentences.findIndex((s) => s.id === prevId) : -1;
+    const behavior = chooseSeekBehavior(prevIdx, playbackHighlightIdx);
+
     lastAutoCenteredSentenceRef.current = activeSentence.id;
     suppressScrollHandlerUntilRef.current = Date.now() + 650;
-    activeLineRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+
+    const performScroll = (): boolean => {
+      if (!activeLineRef.current) return false;
+      activeLineRef.current.scrollIntoView({ behavior, block: 'center' });
+      return true;
+    };
+
+    if (performScroll()) return;
+    let raf1 = 0;
+    let raf2 = 0;
+    raf1 = requestAnimationFrame(() => {
+      if (performScroll()) return;
+      raf2 = requestAnimationFrame(() => {
+        performScroll();
+      });
+    });
+    return () => {
+      if (raf1) cancelAnimationFrame(raf1);
+      if (raf2) cancelAnimationFrame(raf2);
+    };
   }, [syncPlaybackScroll, sentences, playbackHighlightIdx]);
 
   // ── Virtualization state ─────────────────────────────────────────────────

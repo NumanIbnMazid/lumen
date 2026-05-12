@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   LIVE_TAIL_SCROLL_SUPPRESS_MS,
+  PLAYBACK_SCROLL_JUMP_THRESHOLD,
   SMOOTH_JUMP_SUPPRESS_MS,
+  chooseSeekBehavior,
   distanceFromBottom,
   scheduleInstantScrollToBottom,
 } from './liveTranscriptScroll.js';
@@ -54,5 +56,40 @@ describe('constants', () => {
   it('exposes expected suppress durations', () => {
     expect(LIVE_TAIL_SCROLL_SUPPRESS_MS).toBe(180);
     expect(SMOOTH_JUMP_SUPPRESS_MS).toBe(950);
+  });
+});
+
+describe('chooseSeekBehavior', () => {
+  it('uses instant on the very first re-center after mount (prevIdx < 0)', () => {
+    expect(chooseSeekBehavior(-1, 0)).toBe('auto');
+    expect(chooseSeekBehavior(-1, 42)).toBe('auto');
+  });
+
+  it('uses smooth for steady-state karaoke advances of 1 sentence', () => {
+    expect(chooseSeekBehavior(5, 6)).toBe('smooth');
+    expect(chooseSeekBehavior(99, 100)).toBe('smooth');
+  });
+
+  it('uses smooth for small jitter up to the jump threshold', () => {
+    for (let delta = 1; delta <= PLAYBACK_SCROLL_JUMP_THRESHOLD; delta++) {
+      expect(chooseSeekBehavior(10, 10 + delta)).toBe('smooth');
+      expect(chooseSeekBehavior(10, 10 - delta)).toBe('smooth');
+    }
+  });
+
+  it('uses instant when the jump exceeds the threshold (deep-link landings)', () => {
+    expect(chooseSeekBehavior(0, PLAYBACK_SCROLL_JUMP_THRESHOLD + 1)).toBe('auto');
+    expect(chooseSeekBehavior(2, 100)).toBe('auto');
+    expect(chooseSeekBehavior(100, 2)).toBe('auto');
+  });
+
+  it('defends against non-finite indices by falling back to instant', () => {
+    expect(chooseSeekBehavior(Number.NaN, 10)).toBe('auto');
+    expect(chooseSeekBehavior(10, Number.NaN)).toBe('auto');
+    expect(chooseSeekBehavior(Number.POSITIVE_INFINITY, 10)).toBe('auto');
+  });
+
+  it('treats no-change deltas as smooth (idempotent for the boundary case)', () => {
+    expect(chooseSeekBehavior(7, 7)).toBe('smooth');
   });
 });
