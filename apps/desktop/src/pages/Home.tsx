@@ -17,11 +17,11 @@ export function Home() {
         {/* Error banner */}
         {error && (
           <div
-            className="flex items-start gap-3 rounded-xl px-4 py-3 text-sm"
+            className="flex items-start gap-3 rounded-xl border px-4 py-3 text-sm"
             style={{
-              background: 'rgb(244 63 94 / 0.1)',
-              border: '1px solid rgb(244 63 94 / 0.25)',
-              color: 'rgb(251 113 133)',
+              background: 'var(--lumen-status-live-bg)',
+              borderColor: 'var(--lumen-status-live-border)',
+              color: 'var(--lumen-status-live-text)',
             }}
           >
             <svg
@@ -40,7 +40,8 @@ export function Home() {
             <button
               type="button"
               onClick={dismissError}
-              className="shrink-0 opacity-60 hover:opacity-100 transition-opacity"
+              className="shrink-0 opacity-60 hover:opacity-100 transition-opacity lumen-interactive-hover rounded-md"
+              style={{ color: 'var(--lumen-status-live-text)' }}
               aria-label="Dismiss"
             >
               <svg
@@ -57,8 +58,21 @@ export function Home() {
 
         {/* Hero */}
         <div className="text-center space-y-4">
-          <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-2xl bg-gradient-to-br from-indigo-400 to-fuchsia-500 shadow-2xl shadow-indigo-500/40">
-            <svg viewBox="0 0 24 24" fill="none" className="h-8 w-8 text-white" aria-hidden="true">
+          <div
+            className="mx-auto flex h-16 w-16 items-center justify-center rounded-2xl"
+            style={{
+              background:
+                'linear-gradient(135deg, var(--lumen-accent-from), var(--lumen-accent-via) 52%, var(--lumen-accent-to))',
+              boxShadow: '0 18px 38px -14px var(--lumen-accent-glow)',
+            }}
+          >
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              className="h-8 w-8"
+              style={{ color: 'white' }}
+              aria-hidden="true"
+            >
               <path
                 d="M12 3v2m0 14v2m9-9h-2M5 12H3m15.364-6.364l-1.414 1.414M6.05 17.95l-1.414 1.414m0-13.728l1.414 1.414m11.314 11.314l1.414 1.414"
                 stroke="currentColor"
