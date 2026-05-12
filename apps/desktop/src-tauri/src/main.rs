@@ -12,6 +12,7 @@ mod pipeline;
 mod post_meeting;
 mod recording_cleanup;
 mod speechmatics_batch;
+mod sync;
 mod transcription;
 
 use std::{

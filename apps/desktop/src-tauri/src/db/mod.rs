@@ -1184,6 +1184,45 @@ impl DbHandle {
     // Meeting helpers
     // -------------------------------------------------------------------------
 
+    /// Queues a `meeting` primary key for a future cloud push (brief 0014 D.4). No network I/O.
+    fn sync_enqueue_meeting_push_conn(conn: &Connection, meeting_id: &str) -> Result<(), DbError> {
+        conn.execute(
+            r#"INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
+               VALUES (?1, ?2, ?3, NULL, NULL)
+               ON CONFLICT(table_name, row_id) DO UPDATE SET
+                 state = IIF(sync_state.state = ?4, sync_state.state, ?3),
+                 last_error = IIF(sync_state.state = ?4, sync_state.last_error, NULL)"#,
+            params![
+                crate::sync::TABLE_MEETING,
+                meeting_id,
+                crate::sync::STATE_PENDING_PUSH,
+                crate::sync::STATE_IN_FLIGHT,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Queues a `recording` primary key for a future cloud push (brief 0014 D.4). No network I/O.
+    fn sync_enqueue_recording_push_conn(
+        conn: &Connection,
+        recording_id: &str,
+    ) -> Result<(), DbError> {
+        conn.execute(
+            r#"INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
+               VALUES (?1, ?2, ?3, NULL, NULL)
+               ON CONFLICT(table_name, row_id) DO UPDATE SET
+                 state = IIF(sync_state.state = ?4, sync_state.state, ?3),
+                 last_error = IIF(sync_state.state = ?4, sync_state.last_error, NULL)"#,
+            params![
+                crate::sync::TABLE_RECORDING,
+                recording_id,
+                crate::sync::STATE_PENDING_PUSH,
+                crate::sync::STATE_IN_FLIGHT,
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn insert_meeting(&self, meeting_id: &str) -> Result<(), DbError> {
         let now = now_ms();
         let title = session_placeholder_title(now);
@@ -1194,16 +1233,19 @@ impl DbHandle {
             params![meeting_id, title, now],
         )?;
         refresh_meeting_search_row(&conn, meeting_id)?;
+        Self::sync_enqueue_meeting_push_conn(&conn, meeting_id)?;
         Ok(())
     }
 
     /// Mark a meeting as completed and store its duration.
     pub fn finish_meeting(&self, meeting_id: &str, duration_ms: i64) -> Result<(), DbError> {
         let now = now_ms();
-        self.conn.lock().unwrap().execute(
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
             "UPDATE meeting SET status = 'done', ended_at = ?1, duration_ms = ?2 WHERE id = ?3",
             params![now, duration_ms, meeting_id],
         )?;
+        Self::sync_enqueue_meeting_push_conn(&conn, meeting_id)?;
         Ok(())
     }
 
@@ -1251,6 +1293,14 @@ impl DbHandle {
             )?;
 
             refresh_meeting_search_row(&conn, &meeting_id)?;
+            Self::sync_enqueue_meeting_push_conn(&conn, &meeting_id)?;
+            let mut stmt = conn.prepare("SELECT id FROM recording WHERE meeting_id = ?1")?;
+            let rec_ids: Vec<String> = stmt
+                .query_map(params![&meeting_id], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            for rid in rec_ids {
+                Self::sync_enqueue_recording_push_conn(&conn, &rid)?;
+            }
             count += 1;
         }
 
@@ -1337,6 +1387,7 @@ impl DbHandle {
             params![title, meeting_id, prev_title],
         )?;
         refresh_meeting_search_row(&conn, meeting_id)?;
+        Self::sync_enqueue_meeting_push_conn(&conn, meeting_id)?;
         Ok(())
     }
 
@@ -1517,6 +1568,7 @@ impl DbHandle {
                 params![title, meeting_id],
             )?;
             refresh_meeting_search_row(&conn, meeting_id)?;
+            Self::sync_enqueue_meeting_push_conn(&conn, meeting_id)?;
         }
         Ok(())
     }
@@ -1530,6 +1582,7 @@ impl DbHandle {
             params![now, meeting_id],
         )?;
         refresh_meeting_search_row(&conn, meeting_id)?;
+        Self::sync_enqueue_meeting_push_conn(&conn, meeting_id)?;
         Ok(())
     }
 
@@ -1576,6 +1629,7 @@ impl DbHandle {
             params![meeting_id],
         )?;
         refresh_meeting_search_row(&conn, meeting_id)?;
+        Self::sync_enqueue_meeting_push_conn(&conn, meeting_id)?;
         Ok(())
     }
 
@@ -1680,6 +1734,16 @@ impl DbHandle {
         conn.execute(
             "DELETE FROM speaker WHERE meeting_id = ?1",
             params![meeting_id],
+        )?;
+        conn.execute(
+            "DELETE FROM sync_state
+             WHERE (table_name = ?1 AND row_id = ?2)
+                OR (table_name = ?3 AND row_id IN (SELECT id FROM recording WHERE meeting_id = ?2))",
+            params![
+                crate::sync::TABLE_MEETING,
+                meeting_id,
+                crate::sync::TABLE_RECORDING,
+            ],
         )?;
         conn.execute(
             "DELETE FROM recording WHERE meeting_id = ?1",
@@ -1810,6 +1874,8 @@ impl DbHandle {
              VALUES (?1, ?2, 'recording', ?3, ?4)",
             params![recording_id, meeting_id, now, origin],
         )?;
+        Self::sync_enqueue_recording_push_conn(&conn, recording_id)?;
+        Self::sync_enqueue_meeting_push_conn(&conn, meeting_id)?;
         Ok(())
     }
 
@@ -1826,6 +1892,11 @@ impl DbHandle {
         // showed `done` but the meeting row still showed `recording`.
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
+        let meeting_id: String = tx.query_row(
+            "SELECT meeting_id FROM recording WHERE id = ?1",
+            params![recording_id],
+            |r| r.get(0),
+        )?;
         tx.execute(
             "UPDATE recording SET status = 'done', encrypted_path = ?1, duration_ms = ?2 WHERE id = ?3",
             params![encrypted_path, duration_ms, recording_id],
@@ -1834,6 +1905,8 @@ impl DbHandle {
             "UPDATE meeting SET status = 'done' WHERE id = (SELECT meeting_id FROM recording WHERE id = ?1)",
             params![recording_id],
         )?;
+        Self::sync_enqueue_recording_push_conn(&*tx, recording_id)?;
+        Self::sync_enqueue_meeting_push_conn(&*tx, &meeting_id)?;
         tx.commit()?;
         Ok(())
     }
@@ -3482,6 +3555,79 @@ mod overlapping_schema_migration_tests {
             db.get_device_label_platform(other_id).unwrap(),
             Some(("Other Mac".to_string(), "macos".to_string()))
         );
+    }
+
+    #[test]
+    fn sync_state_meeting_row_pending_push_on_insert_and_rename() {
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-sync-q").unwrap();
+        let n: i64 = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM sync_state WHERE table_name = 'meeting' AND row_id = 'm-sync-q' AND state = 'pending_push'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(n, 1);
+        db.rename_meeting("m-sync-q", "Renamed").unwrap();
+        let n2: i64 = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM sync_state WHERE table_name = 'meeting' AND row_id = 'm-sync-q'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(n2, 1);
+    }
+
+    #[test]
+    fn sync_state_preserves_in_flight_on_meeting_touch() {
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-if").unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE sync_state SET state = 'in_flight', server_version = 1 WHERE table_name = 'meeting' AND row_id = 'm-if'",
+                [],
+            )
+            .unwrap();
+        }
+        db.rename_meeting("m-if", "Touched").unwrap();
+        let state: String = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT state FROM sync_state WHERE table_name = 'meeting' AND row_id = 'm-if'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(state, "in_flight");
+    }
+
+    #[test]
+    fn sync_state_cleared_when_meeting_hard_deleted() {
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-del").unwrap();
+        db.insert_recording("rec-del", "m-del").unwrap();
+        db.permanently_delete_meeting("m-del").unwrap();
+        let n: i64 = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM sync_state WHERE row_id IN ('m-del', 'rec-del')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(n, 0);
     }
 
     #[test]
