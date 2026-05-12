@@ -18,6 +18,9 @@ pub enum DbError {
     NotFound,
     #[error("cannot remove the device registered for this install")]
     CannotRemoveOwnInstall,
+    /// Claimed `pending_push` keys did not all update — should not happen on the single-writer path.
+    #[error("sync queue claim mismatch")]
+    SyncQueueClaimMismatch,
 }
 
 /// Per-connection runtime PRAGMAs applied on `open()` and `open_in_memory()`.
@@ -1301,6 +1304,70 @@ impl DbHandle {
             },
         )?;
         rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+    }
+
+    /// After an unclean shutdown, any `in_flight` rows never received a server
+    /// ack — treat them as dirty again so a future push worker can retry.
+    pub fn recover_sync_queue_stale_in_flight(&self) -> Result<usize, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE sync_state SET state = ?1, last_error = NULL WHERE state = ?2",
+            params![
+                crate::sync::STATE_PENDING_PUSH,
+                crate::sync::STATE_IN_FLIGHT,
+            ],
+        )?;
+        Ok(n)
+    }
+
+    /// Atomically moves up to `limit` `pending_push` rows to `in_flight` in
+    /// `table_name` / `row_id` order. Returns the claimed keys with state
+    /// `in_flight`. `limit` is clamped to 1..=500.
+    pub fn sync_claim_pending_push_batch(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<crate::sync::SyncQueuePeekRow>, DbError> {
+        let cap = limit.clamp(1, 500) as i64;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut stmt = tx.prepare(
+            "SELECT table_name, row_id FROM sync_state
+             WHERE state = ?1
+             ORDER BY table_name, row_id
+             LIMIT ?2",
+        )?;
+        let keys: Vec<(String, String)> = stmt
+            .query_map(params![crate::sync::STATE_PENDING_PUSH, cap], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        for (table_name, row_id) in &keys {
+            let updated = tx.execute(
+                "UPDATE sync_state SET state = ?1, last_error = NULL
+                 WHERE table_name = ?2 AND row_id = ?3 AND state = ?4",
+                params![
+                    crate::sync::STATE_IN_FLIGHT,
+                    table_name,
+                    row_id,
+                    crate::sync::STATE_PENDING_PUSH,
+                ],
+            )?;
+            if updated != 1 {
+                return Err(DbError::SyncQueueClaimMismatch);
+            }
+        }
+        tx.commit()?;
+
+        Ok(keys
+            .into_iter()
+            .map(|(table_name, row_id)| crate::sync::SyncQueuePeekRow {
+                table_name,
+                row_id,
+                state: crate::sync::STATE_IN_FLIGHT.to_string(),
+            })
+            .collect())
     }
 
     pub fn insert_meeting(&self, meeting_id: &str) -> Result<(), DbError> {
@@ -3815,6 +3882,85 @@ mod overlapping_schema_migration_tests {
             }),
             "{rows:?}"
         );
+    }
+
+    #[test]
+    fn recover_sync_queue_stale_in_flight_resets_to_pending_push() {
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-rec").unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE sync_state SET state = 'in_flight', server_version = 7 WHERE table_name = 'meeting' AND row_id = 'm-rec'",
+                [],
+            )
+            .unwrap();
+        }
+        let n = db.recover_sync_queue_stale_in_flight().unwrap();
+        assert_eq!(n, 1);
+        let state: String = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT state FROM sync_state WHERE table_name = 'meeting' AND row_id = 'm-rec'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(state, "pending_push");
+        let last_err: Option<String> = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT last_error FROM sync_state WHERE table_name = 'meeting' AND row_id = 'm-rec'",
+                [],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(last_err, None);
+    }
+
+    #[test]
+    fn sync_claim_pending_push_batch_moves_ordered_slice() {
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-b").unwrap();
+        db.insert_meeting("m-a").unwrap();
+        let claimed = db.sync_claim_pending_push_batch(1).unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].table_name, "meeting");
+        assert_eq!(claimed[0].row_id, "m-a");
+        assert_eq!(claimed[0].state, "in_flight");
+
+        let pending: i64 = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM sync_state WHERE state = 'pending_push'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert!(pending >= 1);
+        let in_flight: i64 = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM sync_state WHERE table_name = 'meeting' AND row_id = 'm-a' AND state = 'in_flight'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(in_flight, 1);
+    }
+
+    #[test]
+    fn sync_claim_pending_push_batch_empty_queue() {
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        let claimed = db.sync_claim_pending_push_batch(10).unwrap();
+        assert!(claimed.is_empty());
     }
 
     #[test]

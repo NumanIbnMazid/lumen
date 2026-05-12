@@ -397,6 +397,14 @@ fn main() {
                 }
             };
 
+            match db.recover_sync_queue_stale_in_flight() {
+                Ok(0) => {}
+                Ok(n) => log::info!(
+                    "reset {n} sync_state row(s) from in_flight to pending_push after restart"
+                ),
+                Err(e) => log::warn!("recover sync queue in_flight: {e}"),
+            }
+
             match db.recover_orphaned_meetings_after_unclean_shutdown() {
                 Ok(0) => {}
                 Ok(n) => log::info!(

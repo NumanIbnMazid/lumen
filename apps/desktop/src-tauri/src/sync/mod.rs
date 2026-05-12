@@ -1,9 +1,13 @@
 //! Cloud library sync (brief 0014).
 //!
-//! The **push/pull engine, Turso, and auth** are not wired yet. This module
-//! holds the shared vocabulary for `sync_state.state` and table names so
-//! [`crate::db::DbHandle`] can enqueue rows when local data changes. A later
-//! change will spawn a Tokio task that drains `pending_push` rows.
+//! The **Turso client and Supabase auth** are not wired yet. This module holds
+//! the shared vocabulary for `sync_state.state` and table names so
+//! [`crate::db::DbHandle`] can enqueue rows when local data changes.
+//!
+//! [`DbHandle::sync_claim_pending_push_batch`] is the hook a future Tokio push
+//! task will use after moving work to `in_flight`. On every process start we
+//! call [`DbHandle::recover_sync_queue_stale_in_flight`] so a crash mid-push
+//! does not strand rows in `in_flight` forever.
 //!
 //! Other states from the brief (`pending_delete`, `clean`) will be used once
 //! the worker marks round-trips and tombstones.
