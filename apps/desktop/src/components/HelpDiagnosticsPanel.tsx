@@ -41,18 +41,25 @@ export function HelpDiagnosticsPanel() {
   const [peekLoading, setPeekLoading] = useState(false);
   const [peekLoadFailed, setPeekLoadFailed] = useState(false);
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setPeekRows(null);
-    setPeekLoadFailed(false);
+  const load = useCallback(async (mode: 'initial' | 'refresh' = 'initial') => {
+    if (mode === 'initial') {
+      setLoading(true);
+      setPeekRows(null);
+      setPeekLoadFailed(false);
+    }
     const r = await invokeWithFeedback<DiagnosticInfo>('get_diagnostic_info');
-    if (r.ok) setInfo(r.data);
-    else setInfo(null);
-    setLoading(false);
+    if (r.ok) {
+      setInfo(r.data);
+    } else {
+      setInfo(null);
+    }
+    if (mode === 'initial') {
+      setLoading(false);
+    }
   }, []);
 
   useEffect(() => {
-    void load();
+    void load('initial');
   }, [load]);
 
   const loadPeekSample = useCallback(async () => {
@@ -176,6 +183,27 @@ export function HelpDiagnosticsPanel() {
               Last ping: {formatCloudSyncLastPing(info.cloudSync, 'ui')}
             </dd>
           </dl>
+          <p className="text-[11px] leading-relaxed" style={{ color: 'var(--lumen-text-muted)' }}>
+            <code className="font-mono text-[10px]">LUMEN_CLOUD_SYNC_*</code> values come from
+            process env: the app reads <code className="font-mono text-[10px]">.env</code> once at
+            startup (repo root or <code className="font-mono text-[10px]">apps/desktop/</code>, see{' '}
+            <code className="font-mono text-[10px]">.env.example</code>). After editing{' '}
+            <code className="font-mono text-[10px]">.env</code>, restart Lumen, open Help again, or
+            click refresh below.
+          </p>
+          <div className="flex flex-wrap justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => void load('refresh')}
+              className="rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors lumen-interactive-hover"
+              style={{
+                borderColor: 'var(--lumen-glass-border)',
+                color: 'var(--lumen-text-secondary)',
+              }}
+            >
+              Refresh diagnostics
+            </button>
+          </div>
           <div
             className="border-t pt-3 space-y-2"
             style={{ borderColor: 'var(--lumen-glass-border)' }}
