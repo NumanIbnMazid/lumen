@@ -174,6 +174,41 @@ export function sentenceIndexAtPlayhead(
 }
 
 /**
+ * Highlight index for discrete jumps (recap citations, `?t=` deep links).
+ *
+ * Uses the same **contained** + `latest-contained` overlap rules as file karaoke so
+ * overlapping ASR rows still match playback. When `tMs` falls in a **gap** between
+ * windows, {@link sentenceIndexAtPlayhead} falls back to the latest row that *started*
+ * before `tMs`, which pins the glow on the **previous** line when the citation ms sits
+ * just before the next `startMs` (rounding / segment vs sentence grouping). Here we
+ * prefer the **earliest** sentence with `startMs >= tMs` instead; if none (t past the
+ * tail), the last row is used.
+ */
+export function sentenceIndexAtRecapJump(sentences: Sentence[], tMs: number): number | null {
+  if (sentences.length === 0 || !Number.isFinite(tMs)) return null;
+
+  const contained = indexOfContainedUtterance(sentences, tMs, 'latest-contained');
+  if (contained !== null) return contained;
+
+  let bestIdx: number | null = null;
+  let bestStart = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < sentences.length; i++) {
+    const s = sentences[i];
+    if (!s || s.startMs < tMs) continue;
+    if (
+      bestIdx === null ||
+      s.startMs < bestStart ||
+      (s.startMs === bestStart && bestIdx !== null && i < bestIdx)
+    ) {
+      bestStart = s.startMs;
+      bestIdx = i;
+    }
+  }
+  if (bestIdx !== null) return bestIdx;
+  return sentences.length - 1;
+}
+
+/**
  * Theme-aware diarization colors (`themes.css`: `--lumen-speaker-line-*` / `--lumen-speaker-label-*`).
  * Replaces Tailwind pastels that were only legible on dark backgrounds.
  */

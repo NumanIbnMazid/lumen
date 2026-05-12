@@ -26,6 +26,7 @@ import {
   type Sentence,
   groupIntoSentences,
   sentenceIndexAtPlayhead,
+  sentenceIndexAtRecapJump,
   speakerColor,
   speakerOrder,
 } from '../lib/transcript.js';
@@ -94,6 +95,19 @@ interface Props {
    * anchor here until the element has `seeked` to within range of the clock.
    */
   playbackHighlightMsOverride?: number | null;
+  /**
+   * Parsed `?t=` anchor for Audio Playback (same ms as {@link playbackHighlightMsOverride}
+   * while the seek latch is open). Used to suppress synthetic karaoke and to keep
+   * {@link sentenceIndexAtRecapJump} aligned when the latch has cleared but the clock
+   * has not caught up to `currentTime` yet.
+   */
+  playbackUrlAnchorMs?: number | null;
+  /**
+   * True when the route has a `t=` query (or equivalent) but the resolved
+   * anchor ms is not yet available — suppress live-tail follow so the list
+   * does not flash the streaming tail before the deep link resolves.
+   */
+  transcriptJumpAnchorPending?: boolean;
 }
 
 function formatTime(ms: number): string {
@@ -151,11 +165,18 @@ export function LiveTranscript({
   layout = 'viewport',
   isActive = false,
   playbackHighlightMsOverride = null,
+  playbackUrlAnchorMs = null,
+  transcriptJumpAnchorPending = false,
 }: Props) {
   const inFilePlaybackSync = playbackClock != null;
   /** True while Echo / Pulse-style live recording is wired (`recordingElapsedMs` is the Rust heartbeat). */
   const isFollowingLiveRecording =
     recordingElapsedMs != null && Number.isFinite(recordingElapsedMs);
+  const hasTranscriptDeepLinkPlayhead =
+    (activeMs != null && Number.isFinite(activeMs)) ||
+    (playbackHighlightMsOverride != null && Number.isFinite(playbackHighlightMsOverride)) ||
+    (inFilePlaybackSync && playbackUrlAnchorMs != null && Number.isFinite(playbackUrlAnchorMs)) ||
+    transcriptJumpAnchorPending;
   /**
    * Stick-to-bottom + live-tail highlight only while a recording is actually in
    * progress. Archived sessions pass `recordingElapsedMs={null}` from EchoTab
@@ -163,7 +184,8 @@ export function LiveTranscript({
    * `activeMs === null` alone made every completed session look like a live
    * chat tail (scrolled to the end).
    */
-  const isLiveTailFollowMode = !inFilePlaybackSync && activeMs === null && isFollowingLiveRecording;
+  const isLiveTailFollowMode =
+    !inFilePlaybackSync && !hasTranscriptDeepLinkPlayhead && isFollowingLiveRecording;
 
   const { segments } = useTranscript(meetingId, { isActive });
   const { speakers, speakerMap, speakerStatusMap } = useSpeakers(meetingId);
@@ -189,10 +211,9 @@ export function LiveTranscript({
    * One-shot "jumped here" flash for the row the user just landed on
    * via a deep link (`?t=<ms>` on the Echo / Transcript tab — e.g. a
    * citation pill in the recap, or a click on a transcript timestamp
-   * from another surface). The Echo tab already remounts this component
-   * on every new anchor (`key={anchorParam ?? 'live'}`), so on mount we
-   * paint the flash for ~1.6s and then drop the class so the calm
-   * `.transcript-active` pulse takes over as the steady-state highlight.
+   * from another surface). On mount / anchor change we paint the flash for
+   * ~1.6s and then drop the class so the calm `.transcript-active` pulse
+   * takes over as the steady-state highlight.
    *
    * The flash never fires for playback-driven highlights (audio is
    * audibly playing — the highlight follows naturally and a flash would
@@ -222,12 +243,12 @@ export function LiveTranscript({
     const echoDeepLink = !inFilePlaybackSync && activeMs != null && Number.isFinite(activeMs);
     const playbackDeepLink =
       inFilePlaybackSync &&
-      playbackHighlightMsOverride != null &&
-      Number.isFinite(playbackHighlightMsOverride);
+      ((playbackHighlightMsOverride != null && Number.isFinite(playbackHighlightMsOverride)) ||
+        (playbackUrlAnchorMs != null && Number.isFinite(playbackUrlAnchorMs)));
     const forceChronological = echoDeepLink || playbackDeepLink;
     if (!forceChronological && !shouldSortByTimestamp(s)) return s;
     return [...s].sort((a, b) => a.startMs - b.startMs || a.id.localeCompare(b.id));
-  }, [segments, activeMs, inFilePlaybackSync, playbackHighlightMsOverride]);
+  }, [segments, activeMs, inFilePlaybackSync, playbackHighlightMsOverride, playbackUrlAnchorMs]);
   const order = useMemo(() => speakerOrder(sentences), [sentences]);
   const transcriptTailMs = useMemo(() => maxTranscriptSpanMs(segments), [segments]);
 
@@ -245,36 +266,66 @@ export function LiveTranscript({
     return sentences.map((_, idx) => Math.floor((idx / sentences.length) * duration));
   }, [useSyntheticTimeline, sentences, playbackClock, transcriptTailMs]);
 
+  /** Audio pill: clock still near start while `?t=` targets deep — treat like deep-link scroll. */
+  const scrollDeepLinkPlaybackBootstrap = useMemo(() => {
+    if (!inFilePlaybackSync || !playbackClock) return false;
+    const urlA =
+      playbackUrlAnchorMs != null && Number.isFinite(playbackUrlAnchorMs)
+        ? Math.floor(playbackUrlAnchorMs)
+        : null;
+    if (urlA == null || urlA <= 4000) return false;
+    if (playbackHighlightMsOverride != null && Number.isFinite(playbackHighlightMsOverride)) {
+      return false;
+    }
+    const rawPos = playbackClock.positionMs;
+    return rawPos < 800 && rawPos + 1500 < urlA;
+  }, [inFilePlaybackSync, playbackClock, playbackUrlAnchorMs, playbackHighlightMsOverride]);
+
   const playbackHighlightIdx = useMemo(() => {
     if (sentences.length === 0) return null;
     if (playbackClock) {
       const rawPos = playbackClock.positionMs;
       const dur = playbackClock.durationMs;
-      // While the parent still holds a URL anchor override (cleared on `seeked`),
-      // always index from that ms — comparing to `rawPos` broke early timestamps
-      // (<~1s) where the clock is already "close" to zero.
-      const pos =
+      const urlA =
+        playbackUrlAnchorMs != null && Number.isFinite(playbackUrlAnchorMs)
+          ? Math.floor(playbackUrlAnchorMs)
+          : null;
+
+      const overrideMs =
         playbackHighlightMsOverride != null && Number.isFinite(playbackHighlightMsOverride)
           ? playbackHighlightMsOverride
-          : rawPos;
+          : null;
+      const overrideOk = overrideMs !== null;
 
-      // Synthetic karaoke collapses degenerate timestamps onto equal slices; it
-      // must not drive the first frames of a recap `?t=` jump — `needsSynthetic`
-      // can flip once more rows load, which used to repaint the highlight on the
-      // wrong line before snapping to the real sentence index.
+      /**
+       * After a recap audio jump the media clock can sit near 0 while `?t=` targets
+       * deep audio — `sentenceIndexAtPlayhead(0)` pins an early row. Drive the
+       * highlight from the URL anchor until the clock has moved into the file.
+       */
+      const playbackDeepSeekBootstrap =
+        urlA != null && urlA > 4000 && rawPos + 1500 < urlA && rawPos < 800 && !overrideOk;
+
+      let pos: number;
+      if (overrideMs !== null) {
+        pos = overrideMs;
+      } else if (playbackDeepSeekBootstrap && urlA !== null) {
+        pos = urlA;
+      } else {
+        pos = rawPos;
+      }
+
       const useSyntheticHighlight =
-        useSyntheticTimeline &&
-        !(playbackHighlightMsOverride != null && Number.isFinite(playbackHighlightMsOverride));
+        useSyntheticTimeline && !overrideOk && !playbackDeepSeekBootstrap;
 
-      // Degenerate timestamps (e.g. all zeros): equal slices track scrubbing without skew.
       if (useSyntheticHighlight) {
         return computeFilePlaybackKaraokeIndex(sentences.length, pos, dur, transcriptTailMs);
       }
 
-      // Usable segment times are on the same ms timeline as the WAV (`currentTime * 1000`).
-      // Normalizing by `transcriptTailMs / durationMs` skews early when the file is longer than
-      // the last transcript timestamp (silence tail), which keeps the highlight on the prior line.
-      const direct = sentenceIndexAtPlayhead(sentences, pos, 'latest-contained');
+      const useRecapJumpIndex = overrideOk || playbackDeepSeekBootstrap;
+
+      const direct = useRecapJumpIndex
+        ? sentenceIndexAtRecapJump(sentences, pos)
+        : sentenceIndexAtPlayhead(sentences, pos, 'latest-contained');
       if (direct !== null) return direct;
 
       const normalized = indexByNormalizedTimeline(sentences, pos, dur, transcriptTailMs);
@@ -283,9 +334,9 @@ export function LiveTranscript({
     }
     if (activeMs == null) return null;
     if (!Number.isFinite(activeMs)) return null;
-    // Match file-playback karaoke (`latest-contained`) so a recap jump lands on
-    // the same line as when audio reaches this instant (overlapping ASR rows).
-    return sentenceIndexAtPlayhead(sentences, activeMs, 'latest-contained');
+    // Discrete anchors (`?t=`, recap pills): gap-safe indexing so ms just before the
+    // next `startMs` does not highlight the prior row.
+    return sentenceIndexAtRecapJump(sentences, activeMs);
   }, [
     sentences,
     playbackClock,
@@ -293,6 +344,7 @@ export function LiveTranscript({
     activeMs,
     useSyntheticTimeline,
     playbackHighlightMsOverride,
+    playbackUrlAnchorMs,
   ]);
 
   const syncPlaybackScroll = inFilePlaybackSync || (activeMs != null && Number.isFinite(activeMs));
@@ -521,6 +573,7 @@ export function LiveTranscript({
 
     const instantDeepLinkScroll =
       (playbackHighlightMsOverride != null && Number.isFinite(playbackHighlightMsOverride)) ||
+      scrollDeepLinkPlaybackBootstrap ||
       (!inFilePlaybackSync && activeMs != null && Number.isFinite(activeMs) && showJumpFlash);
 
     const sc = scrollRef.current;
@@ -572,11 +625,54 @@ export function LiveTranscript({
     activeMs,
     inFilePlaybackSync,
     playbackHighlightMsOverride,
+    scrollDeepLinkPlaybackBootstrap,
     showJumpFlash,
     getRowHeight,
     shouldVirtualize,
     viewportPx,
     heightCacheVersion,
+  ]);
+
+  const hadPlaybackOverrideRef = useRef(false);
+  useLayoutEffect(() => {
+    const on = playbackHighlightMsOverride != null && Number.isFinite(playbackHighlightMsOverride);
+    if (hadPlaybackOverrideRef.current && !on) {
+      lastAutoCenteredSentenceRef.current = null;
+    }
+    hadPlaybackOverrideRef.current = on;
+  }, [playbackHighlightMsOverride]);
+
+  /**
+   * Deep-link scroll runs before the virtualized row sometimes mounts (or before
+   * row heights are measured). Re-run when the highlight index / measurements change
+   * so the cited line lands in the transcript shell viewport.
+   */
+  // biome-ignore lint/correctness/useExhaustiveDependencies: heightCacheVersion/viewportPx must re-run after virtualizer measures so the row exists
+  useLayoutEffect(() => {
+    const instantDeep =
+      (playbackHighlightMsOverride != null && Number.isFinite(playbackHighlightMsOverride)) ||
+      scrollDeepLinkPlaybackBootstrap ||
+      (!inFilePlaybackSync && activeMs != null && Number.isFinite(activeMs) && showJumpFlash);
+    if (!instantDeep || playbackHighlightIdx === null) return;
+    const sc = scrollRef.current;
+    const shell = transcriptShellRef.current;
+    const row = activeLineRef.current;
+    if (!sc || !shell || !row) return;
+    suppressScrollHandlerUntilRef.current = Math.max(
+      suppressScrollHandlerUntilRef.current,
+      Date.now() + 650
+    );
+    scrollRowToCenterInTranscriptShell(shell, sc, row);
+    setScrollTopPx(sc.scrollTop);
+  }, [
+    playbackHighlightIdx,
+    playbackHighlightMsOverride,
+    scrollDeepLinkPlaybackBootstrap,
+    activeMs,
+    showJumpFlash,
+    inFilePlaybackSync,
+    heightCacheVersion,
+    viewportPx,
   ]);
 
   /**
