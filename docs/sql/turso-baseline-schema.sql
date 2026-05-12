@@ -7,7 +7,10 @@
 -- Apply once to an empty Turso database (replace YOUR_DB):
 --   turso db shell YOUR_DB < docs/sql/turso-baseline-schema.sql
 --
--- Or from the Turso SQL editor: paste this file and run.
+-- If `turso` is not installed:
+--   curl -sSfL https://get.tur.so/install.sh | bash
+--   source ~/.zshrc   # or open a new terminal (~/.turso/ on PATH)
+-- Or use the Turso web dashboard SQL editor: paste this entire file and execute.
 --
 -- Omitted on purpose (local-only or rebuilt client-side):
 --   app_meta, meeting_search (FTS5), sync_state, sync_cursor
