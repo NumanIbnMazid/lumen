@@ -1245,6 +1245,25 @@ impl DbHandle {
         Ok(())
     }
 
+    /// Drops `sync_state` rows for a voice profile and its child embeddings / identifiers (before local deletes).
+    fn sync_purge_voice_profile_scope_conn(
+        conn: &Connection,
+        voice_profile_id: &str,
+    ) -> Result<(), DbError> {
+        use crate::sync::SyncPushTable as T;
+        let sql = format!(
+            "DELETE FROM sync_state WHERE
+              (table_name = '{}' AND row_id = ?1)
+              OR (table_name = '{}' AND row_id IN (SELECT id FROM voice_embedding WHERE voice_profile_id = ?1))
+              OR (table_name = '{}' AND row_id IN (SELECT id FROM voice_profile_identifier WHERE voice_profile_id = ?1))",
+            T::VoiceProfile.as_str(),
+            T::VoiceEmbedding.as_str(),
+            T::VoiceProfileIdentifier.as_str(),
+        );
+        conn.execute(&sql, params![voice_profile_id])?;
+        Ok(())
+    }
+
     /// Counts `sync_state` rows by `state` for diagnostics and a future push worker.
     pub fn sync_queue_snapshot(&self) -> Result<crate::sync::SyncQueueSnapshot, DbError> {
         let conn = self.conn.lock().unwrap();
@@ -1751,6 +1770,84 @@ impl DbHandle {
                     created_at: r.get(4)?,
                     last_seen_at: r.get(5)?,
                     removed_at: r.get(6)?,
+                })
+            })
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Reads one `voice_profile` row for upsert into a Turso / libSQL remote that mirrors local DDL.
+    pub fn voice_profile_row_for_cloud_push(
+        &self,
+        profile_id: &str,
+    ) -> Result<Option<crate::sync::VoiceProfilePushRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, created_at, user_id, updated_at, deleted_at
+             FROM voice_profile WHERE id = ?1",
+        )?;
+        let row = stmt
+            .query_row(params![profile_id], |r| {
+                Ok(crate::sync::VoiceProfilePushRow {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    created_at: r.get(2)?,
+                    user_id: r.get(3)?,
+                    updated_at: r.get(4)?,
+                    deleted_at: r.get(5)?,
+                })
+            })
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Reads one `voice_embedding` row for upsert into a Turso / libSQL remote that mirrors local DDL.
+    pub fn voice_embedding_row_for_cloud_push(
+        &self,
+        embedding_id: &str,
+    ) -> Result<Option<crate::sync::VoiceEmbeddingPushRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, voice_profile_id, embedding, created_at, user_id, updated_at, deleted_at
+             FROM voice_embedding WHERE id = ?1",
+        )?;
+        let row = stmt
+            .query_row(params![embedding_id], |r| {
+                Ok(crate::sync::VoiceEmbeddingPushRow {
+                    id: r.get(0)?,
+                    voice_profile_id: r.get(1)?,
+                    embedding: r.get(2)?,
+                    created_at: r.get(3)?,
+                    user_id: r.get(4)?,
+                    updated_at: r.get(5)?,
+                    deleted_at: r.get(6)?,
+                })
+            })
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Reads one `voice_profile_identifier` row for upsert into a Turso / libSQL remote that mirrors local DDL.
+    pub fn voice_profile_identifier_row_for_cloud_push(
+        &self,
+        identifier_id: &str,
+    ) -> Result<Option<crate::sync::VoiceProfileIdentifierPushRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, voice_profile_id, vendor, identifier, created_at, user_id, updated_at, deleted_at
+             FROM voice_profile_identifier WHERE id = ?1",
+        )?;
+        let row = stmt
+            .query_row(params![identifier_id], |r| {
+                Ok(crate::sync::VoiceProfileIdentifierPushRow {
+                    id: r.get(0)?,
+                    voice_profile_id: r.get(1)?,
+                    vendor: r.get(2)?,
+                    identifier: r.get(3)?,
+                    created_at: r.get(4)?,
+                    user_id: r.get(5)?,
+                    updated_at: r.get(6)?,
+                    deleted_at: r.get(7)?,
                 })
             })
             .optional()?;
@@ -2859,11 +2956,21 @@ impl DbHandle {
         voice_profile_id: &str,
     ) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
+        let meeting_id: Option<String> = conn
+            .query_row(
+                "SELECT meeting_id FROM speaker WHERE id = ?1",
+                params![speaker_id],
+                |r| r.get(0),
+            )
+            .optional()?;
         conn.execute(
             "UPDATE speaker SET voice_profile_id = ?1 WHERE id = ?2",
             params![voice_profile_id, speaker_id],
         )?;
         Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Speaker, speaker_id)?;
+        if let Some(ref mid) = meeting_id {
+            Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Meeting, mid)?;
+        }
         Ok(())
     }
 
@@ -2885,6 +2992,7 @@ impl DbHandle {
             "INSERT INTO voice_profile (id, name, created_at) VALUES (?1, ?2, ?3)",
             params![id, cleaned, now_ms()],
         )?;
+        Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::VoiceProfile, &id)?;
         Ok(id)
     }
 
@@ -2896,12 +3004,16 @@ impl DbHandle {
     ) -> Result<(), DbError> {
         let now = now_ms();
         let id = Uuid::new_v4().to_string();
-        self.conn.lock().unwrap().execute(
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
             "INSERT OR IGNORE INTO voice_profile_identifier
              (id, voice_profile_id, vendor, identifier, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![id, voice_profile_id, vendor, identifier, now],
         )?;
+        if n > 0 {
+            Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::VoiceProfileIdentifier, &id)?;
+        }
         Ok(())
     }
 
@@ -2914,11 +3026,13 @@ impl DbHandle {
             return Ok(());
         }
         let id = Uuid::new_v4().to_string();
-        self.conn.lock().unwrap().execute(
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
             "INSERT INTO voice_embedding (id, voice_profile_id, embedding, created_at)
              VALUES (?1, ?2, ?3, ?4)",
             params![id, voice_profile_id, f32_to_blob(embedding), now_ms()],
         )?;
+        Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::VoiceEmbedding, &id)?;
         Ok(())
     }
 
@@ -3104,7 +3218,17 @@ impl DbHandle {
     }
 
     pub fn delete_voice_profile(&self, voice_profile_id: &str) -> Result<(), DbError> {
+        let speaker_rows: Vec<(String, String)> = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt =
+                conn.prepare("SELECT id, meeting_id FROM speaker WHERE voice_profile_id = ?1")?;
+            let rows: Vec<(String, String)> = stmt
+                .query_map(params![voice_profile_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
         let conn = self.conn.lock().unwrap();
+        Self::sync_purge_voice_profile_scope_conn(&conn, voice_profile_id)?;
         conn.execute(
             "UPDATE speaker SET voice_profile_id = NULL, match_source = 'unknown' WHERE voice_profile_id = ?1",
             params![voice_profile_id],
@@ -3121,6 +3245,10 @@ impl DbHandle {
             "DELETE FROM voice_profile WHERE id = ?1",
             params![voice_profile_id],
         )?;
+        for (spk_id, mid) in speaker_rows {
+            Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Speaker, &spk_id)?;
+            Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Meeting, &mid)?;
+        }
         Ok(())
     }
 
@@ -3134,6 +3262,7 @@ impl DbHandle {
             "UPDATE voice_profile SET name = ?1 WHERE id = ?2",
             params![trimmed, voice_profile_id],
         )?;
+        Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::VoiceProfile, voice_profile_id)?;
         Ok(())
     }
 
@@ -3174,10 +3303,21 @@ impl DbHandle {
 
     pub fn unlink_speaker_from_voice_profile(&self, speaker_id: &str) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
+        let meeting_id: Option<String> = conn
+            .query_row(
+                "SELECT meeting_id FROM speaker WHERE id = ?1",
+                params![speaker_id],
+                |r| r.get(0),
+            )
+            .optional()?;
         conn.execute(
             "UPDATE speaker SET voice_profile_id = NULL, match_source = 'unknown' WHERE id = ?1",
             params![speaker_id],
         )?;
+        Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Speaker, speaker_id)?;
+        if let Some(ref mid) = meeting_id {
+            Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Meeting, mid)?;
+        }
         Ok(())
     }
 
@@ -3188,6 +3328,28 @@ impl DbHandle {
     ) -> Result<(), DbError> {
         if source_profile_id == target_profile_id {
             return Ok(());
+        }
+        let speakers: Vec<(String, String)> = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt =
+                conn.prepare("SELECT id, meeting_id FROM speaker WHERE voice_profile_id = ?1")?;
+            let rows: Vec<(String, String)> = stmt
+                .query_map(params![source_profile_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        let embedding_ids: Vec<String> = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt =
+                conn.prepare("SELECT id FROM voice_embedding WHERE voice_profile_id = ?1")?;
+            let rows: Vec<String> = stmt
+                .query_map(params![source_profile_id], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        {
+            let conn = self.conn.lock().unwrap();
+            Self::sync_purge_voice_profile_scope_conn(&conn, source_profile_id)?;
         }
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
@@ -3215,6 +3377,26 @@ impl DbHandle {
             params![source_profile_id],
         )?;
         tx.commit()?;
+
+        Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::VoiceProfile, target_profile_id)?;
+        for eid in &embedding_ids {
+            Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::VoiceEmbedding, eid)?;
+        }
+        let identifier_ids: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT id FROM voice_profile_identifier WHERE voice_profile_id = ?1")?;
+            let rows: Vec<String> = stmt
+                .query_map(params![target_profile_id], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        for iid in identifier_ids {
+            Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::VoiceProfileIdentifier, &iid)?;
+        }
+        for (spk_id, mid) in &speakers {
+            Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Speaker, spk_id)?;
+            Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Meeting, mid)?;
+        }
         Ok(())
     }
 
@@ -4460,6 +4642,57 @@ mod overlapping_schema_migration_tests {
 
         assert!(db
             .device_row_for_cloud_push("missing-device")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn voice_stack_row_for_cloud_push_reads_snapshots() {
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        mark_install_device_sync_clean(&db);
+        let pid = db.upsert_voice_profile_by_name("Alice").unwrap();
+        assert!(!pid.is_empty());
+        db.insert_voice_profile_identifier(&pid, "speechmatics", "id-1")
+            .unwrap();
+        db.insert_voice_embedding(&pid, &[0.25_f32]).unwrap();
+        let vp = db
+            .voice_profile_row_for_cloud_push(&pid)
+            .unwrap()
+            .expect("vp");
+        assert_eq!(vp.name, "Alice");
+        let eid: String = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT id FROM voice_embedding WHERE voice_profile_id = ?1 LIMIT 1",
+                params![pid],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let emb = db
+            .voice_embedding_row_for_cloud_push(&eid)
+            .unwrap()
+            .expect("emb");
+        assert_eq!(emb.voice_profile_id, pid);
+        assert_eq!(emb.embedding.len(), 4);
+        let iid: String = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT id FROM voice_profile_identifier WHERE voice_profile_id = ?1 LIMIT 1",
+                params![pid],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let idn = db
+            .voice_profile_identifier_row_for_cloud_push(&iid)
+            .unwrap()
+            .expect("idn");
+        assert_eq!(idn.vendor, "speechmatics");
+        assert_eq!(idn.identifier, "id-1");
+        assert!(db
+            .voice_profile_row_for_cloud_push("nope")
             .unwrap()
             .is_none());
     }

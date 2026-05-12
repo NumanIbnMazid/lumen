@@ -11,7 +11,8 @@
 //!
 //! [`push_tick`] starts a background interval when `LUMEN_CLOUD_SYNC_URL` is
 //! set; with `LUMEN_CLOUD_SYNC_AUTH_TOKEN` it pings Turso via [`turso`] and
-//! pushes `meeting`, `device`, `speaker`, `speaker_embedding`, `recording`,
+//! pushes `meeting`, `device`, the voice library (`voice_profile`, `voice_embedding`,
+//! `voice_profile_identifier`), `speaker`, `speaker_embedding`, `recording`,
 //! `transcript_segment`, then the recap stack (`summary`, `summary_section`,
 //! `summary_action_item`, `summary_timestamp`), then `private_note` when the
 //! remote database mirrors local DDL.
@@ -41,6 +42,9 @@ pub const STATE_IN_FLIGHT: &str = "in_flight";
 pub enum SyncPushTable {
     Meeting,
     Device,
+    VoiceProfile,
+    VoiceEmbedding,
+    VoiceProfileIdentifier,
     Recording,
     TranscriptSegment,
     Speaker,
@@ -57,6 +61,9 @@ impl SyncPushTable {
         match self {
             Self::Meeting => "meeting",
             Self::Device => "device",
+            Self::VoiceProfile => "voice_profile",
+            Self::VoiceEmbedding => "voice_embedding",
+            Self::VoiceProfileIdentifier => "voice_profile_identifier",
             Self::Recording => "recording",
             Self::TranscriptSegment => "transcript_segment",
             Self::Speaker => "speaker",
@@ -246,4 +253,37 @@ pub struct DevicePushRow {
     pub created_at: i64,
     pub last_seen_at: i64,
     pub removed_at: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VoiceProfilePushRow {
+    pub id: String,
+    pub name: String,
+    pub created_at: i64,
+    pub user_id: Option<String>,
+    pub updated_at: Option<i64>,
+    pub deleted_at: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VoiceEmbeddingPushRow {
+    pub id: String,
+    pub voice_profile_id: String,
+    pub embedding: Vec<u8>,
+    pub created_at: i64,
+    pub user_id: Option<String>,
+    pub updated_at: Option<i64>,
+    pub deleted_at: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VoiceProfileIdentifierPushRow {
+    pub id: String,
+    pub voice_profile_id: String,
+    pub vendor: String,
+    pub identifier: String,
+    pub created_at: i64,
+    pub user_id: Option<String>,
+    pub updated_at: Option<i64>,
+    pub deleted_at: Option<i64>,
 }

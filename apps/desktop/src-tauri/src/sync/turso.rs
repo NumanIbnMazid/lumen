@@ -80,6 +80,77 @@ pub async fn upsert_device_remote(
     Ok(())
 }
 
+/// Upserts one `voice_profile` row. The remote database must define the same columns as local SQLite.
+pub async fn upsert_voice_profile_remote(
+    conn: &libsql::Connection,
+    row: &super::VoiceProfilePushRow,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR REPLACE INTO voice_profile (id, name, created_at, user_id, updated_at, deleted_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        (
+            row.id.clone(),
+            row.name.clone(),
+            row.created_at,
+            row.user_id.clone(),
+            row.updated_at,
+            row.deleted_at,
+        ),
+    )
+    .await
+    .map_err(|e| format!("libsql execute: {e}"))?;
+    Ok(())
+}
+
+/// Upserts one `voice_embedding` row. The remote database must define the same columns as local SQLite.
+pub async fn upsert_voice_embedding_remote(
+    conn: &libsql::Connection,
+    row: &super::VoiceEmbeddingPushRow,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR REPLACE INTO voice_embedding (id, voice_profile_id, embedding, created_at, user_id, \
+         updated_at, deleted_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        (
+            row.id.clone(),
+            row.voice_profile_id.clone(),
+            row.embedding.clone(),
+            row.created_at,
+            row.user_id.clone(),
+            row.updated_at,
+            row.deleted_at,
+        ),
+    )
+    .await
+    .map_err(|e| format!("libsql execute: {e}"))?;
+    Ok(())
+}
+
+/// Upserts one `voice_profile_identifier` row. The remote database must define the same columns as local SQLite.
+pub async fn upsert_voice_profile_identifier_remote(
+    conn: &libsql::Connection,
+    row: &super::VoiceProfileIdentifierPushRow,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR REPLACE INTO voice_profile_identifier (id, voice_profile_id, vendor, identifier, \
+         created_at, user_id, updated_at, deleted_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        (
+            row.id.clone(),
+            row.voice_profile_id.clone(),
+            row.vendor.clone(),
+            row.identifier.clone(),
+            row.created_at,
+            row.user_id.clone(),
+            row.updated_at,
+            row.deleted_at,
+        ),
+    )
+    .await
+    .map_err(|e| format!("libsql execute: {e}"))?;
+    Ok(())
+}
+
 /// Upserts one `speaker` row. The remote database must define the same columns as local SQLite.
 pub async fn upsert_speaker_remote(
     conn: &libsql::Connection,
