@@ -14,9 +14,9 @@
 --
 -- Omitted on purpose (local-only or rebuilt client-side):
 --   app_meta, meeting_search (FTS5), sync_state, sync_cursor
-
-PRAGMA journal_mode = WAL;
-PRAGMA foreign_keys = ON;
+--
+-- Turso hosted libSQL does not allow `PRAGMA journal_mode` / similar on remote
+-- connections; omit PRAGMAs here. The desktop app still sets them locally.
 
 CREATE TABLE IF NOT EXISTS meeting (
     id TEXT PRIMARY KEY,
