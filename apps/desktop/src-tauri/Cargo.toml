@@ -34,6 +34,9 @@ uuid = { version = "1", features = ["v4"] }
 # Cross-platform user home (~/.lumen vs %USERPROFILE%\.lumen)
 dirs = "5"
 
+# Optional `.env` for local dev (see repo `.env.example`)
+dotenvy = "0.15"
+
 # SQLite — bundled so no system libsqlite3 dependency required
 rusqlite = { version = "0.32", features = ["bundled"] }
 

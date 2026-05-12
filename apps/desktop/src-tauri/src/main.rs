@@ -17,7 +17,7 @@ mod transcription;
 
 use std::{
     io::{BufRead, BufReader},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
 };
@@ -347,12 +347,40 @@ fn launch_sidecar() -> (String, Option<u16>, Option<Child>) {
     (host, port, child)
 }
 
+/// Load optional `.env` files before anything reads process env (sidecar, cloud sync).
+///
+/// Searches, in order: repository root `.env`, `apps/desktop/.env`,
+/// `apps/desktop/src-tauri/.env`. Each step only sets variables that are **not**
+/// already in the process environment, so later files override earlier ones and
+/// shell exports always win.
+fn load_optional_dotenv_files() {
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let chain = [
+        crate_dir.join("../../.env"),
+        crate_dir.join("../.env"),
+        crate_dir.join(".env"),
+    ];
+    for path in chain {
+        if !path.is_file() {
+            continue;
+        }
+        match dotenvy::from_path(&path) {
+            Ok(()) => log_bootstrap(&format!("loaded env file {}", path.display())),
+            Err(e) => log_bootstrap(&format!(
+                "warning: could not parse env file {}: {e}",
+                path.display()
+            )),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 
 fn main() {
     install_bootstrap_panic_hook();
+    load_optional_dotenv_files();
     log_bootstrap(&format!(
         "Lumen {} ({}) starting",
         env!("CARGO_PKG_VERSION"),
