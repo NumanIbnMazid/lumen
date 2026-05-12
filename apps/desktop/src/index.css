@@ -89,17 +89,37 @@ body.pulse-window #root {
   z-index: 1;
 }
 
-/* Consistent interactive affordance across the app. */
+/*
+ * Consistent interactive affordance across the app.
+ *
+ * Tailwind v4's preflight ships `button { cursor: default }` inside
+ * `@layer base`. Per the CSS cascade, unlayered rules should win over
+ * any layered rule, but WebView2 / WKWebView have been observed
+ * resolving the layered preflight first in some build configurations —
+ * leaving every interactive control with the default arrow cursor.
+ * `!important` forces the affordance to be honoured regardless of
+ * which side of the layer boundary wins on a given platform, and the
+ * scope is narrow enough (clickables only) that it can't accidentally
+ * stomp a deliberate cursor override elsewhere.
+ */
 button,
 a[href],
 [role="button"],
 summary {
-  cursor: pointer;
+  cursor: pointer !important;
+}
+
+input[type="checkbox"]:not(:disabled),
+input[type="radio"]:not(:disabled),
+label:has(> input[type="checkbox"]),
+label:has(> input[type="radio"]),
+select:not(:disabled) {
+  cursor: pointer !important;
 }
 
 audio[controls],
 video[controls] {
-  cursor: pointer;
+  cursor: pointer !important;
 }
 
 audio[controls]::-webkit-media-controls-play-button,
@@ -109,12 +129,15 @@ audio[controls]::-webkit-media-controls-current-time-display,
 audio[controls]::-webkit-media-controls-time-remaining-display,
 audio[controls]::-webkit-media-controls-volume-slider,
 audio[controls]::-webkit-media-controls-fullscreen-button {
-  cursor: pointer;
+  cursor: pointer !important;
 }
 
 button:disabled,
-[role="button"][aria-disabled="true"] {
-  cursor: not-allowed;
+[role="button"][aria-disabled="true"],
+input:disabled,
+select:disabled,
+textarea:disabled {
+  cursor: not-allowed !important;
 }
 
 /* ─── Ambient background ───────────────────────────────────────────────── */
