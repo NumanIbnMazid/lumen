@@ -11,8 +11,10 @@
 //!
 //! [`push_tick`] starts a background interval when `LUMEN_CLOUD_SYNC_URL` is
 //! set; with `LUMEN_CLOUD_SYNC_AUTH_TOKEN` it pings Turso via [`turso`] and
-//! pushes `meeting`, `speaker`, `speaker_embedding`, `recording`, and
-//! `transcript_segment` rows when the remote database mirrors local DDL.
+//! pushes `meeting`, `speaker`, `speaker_embedding`, `recording`,
+//! `transcript_segment`, then the recap stack (`summary`, `summary_section`,
+//! `summary_action_item`, `summary_timestamp`) when the remote database mirrors
+//! local DDL.
 //!
 //! Other tables and states from the brief (`pending_delete`, tombstones) land
 //! in follow-up work.
@@ -157,6 +159,62 @@ pub struct SpeakerEmbeddingPushRow {
     pub speaker_id: String,
     pub embedding: Vec<u8>,
     pub created_at: i64,
+    pub user_id: Option<String>,
+    pub updated_at: Option<i64>,
+    pub deleted_at: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SummaryPushRow {
+    pub id: String,
+    pub meeting_id: String,
+    pub title: String,
+    pub template: String,
+    pub output_language: Option<String>,
+    pub detail_level: Option<String>,
+    pub provider: String,
+    pub created_at: i64,
+    pub fallback_notice: Option<String>,
+    pub user_id: Option<String>,
+    pub updated_at: Option<i64>,
+    pub deleted_at: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SummarySectionPushRow {
+    pub id: String,
+    pub summary_id: String,
+    pub position: i64,
+    pub title: String,
+    pub content: String,
+    pub speakers_json: Option<String>,
+    pub anchor_time_s: Option<f64>,
+    pub transcript_context: Option<String>,
+    pub end_time_s: Option<f64>,
+    pub original_content: Option<String>,
+    pub manually_edited_at: Option<i64>,
+    pub user_id: Option<String>,
+    pub updated_at: Option<i64>,
+    pub deleted_at: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SummaryActionItemPushRow {
+    pub id: String,
+    pub summary_id: String,
+    pub position: i64,
+    pub text: String,
+    pub user_id: Option<String>,
+    pub updated_at: Option<i64>,
+    pub deleted_at: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SummaryTimestampPushRow {
+    pub id: String,
+    pub summary_id: String,
+    pub label: String,
+    pub time_s: f64,
     pub user_id: Option<String>,
     pub updated_at: Option<i64>,
     pub deleted_at: Option<i64>,

@@ -1580,6 +1580,125 @@ impl DbHandle {
         Ok(row)
     }
 
+    /// Reads one `summary` row for upsert into a Turso / libSQL remote that mirrors local DDL.
+    pub fn summary_row_for_cloud_push(
+        &self,
+        summary_id: &str,
+    ) -> Result<Option<crate::sync::SummaryPushRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, meeting_id, title, template, output_language, detail_level, provider,
+                    created_at, fallback_notice, user_id, updated_at, deleted_at
+             FROM summary WHERE id = ?1",
+        )?;
+        let row = stmt
+            .query_row(params![summary_id], |r| {
+                Ok(crate::sync::SummaryPushRow {
+                    id: r.get(0)?,
+                    meeting_id: r.get(1)?,
+                    title: r.get(2)?,
+                    template: r.get(3)?,
+                    output_language: r.get(4)?,
+                    detail_level: r.get(5)?,
+                    provider: r.get(6)?,
+                    created_at: r.get(7)?,
+                    fallback_notice: r.get(8)?,
+                    user_id: r.get(9)?,
+                    updated_at: r.get(10)?,
+                    deleted_at: r.get(11)?,
+                })
+            })
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Reads one `summary_section` row for upsert into a Turso / libSQL remote that mirrors local DDL.
+    pub fn summary_section_row_for_cloud_push(
+        &self,
+        section_id: &str,
+    ) -> Result<Option<crate::sync::SummarySectionPushRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, summary_id, position, title, content, speakers_json, anchor_time_s,
+                    transcript_context, end_time_s, original_content, manually_edited_at,
+                    user_id, updated_at, deleted_at
+             FROM summary_section WHERE id = ?1",
+        )?;
+        let row = stmt
+            .query_row(params![section_id], |r| {
+                Ok(crate::sync::SummarySectionPushRow {
+                    id: r.get(0)?,
+                    summary_id: r.get(1)?,
+                    position: r.get(2)?,
+                    title: r.get(3)?,
+                    content: r.get(4)?,
+                    speakers_json: r.get(5)?,
+                    anchor_time_s: r.get(6)?,
+                    transcript_context: r.get(7)?,
+                    end_time_s: r.get(8)?,
+                    original_content: r.get(9)?,
+                    manually_edited_at: r.get(10)?,
+                    user_id: r.get(11)?,
+                    updated_at: r.get(12)?,
+                    deleted_at: r.get(13)?,
+                })
+            })
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Reads one `summary_action_item` row for upsert into a Turso / libSQL remote that mirrors local DDL.
+    pub fn summary_action_item_row_for_cloud_push(
+        &self,
+        item_id: &str,
+    ) -> Result<Option<crate::sync::SummaryActionItemPushRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, summary_id, position, text, user_id, updated_at, deleted_at
+             FROM summary_action_item WHERE id = ?1",
+        )?;
+        let row = stmt
+            .query_row(params![item_id], |r| {
+                Ok(crate::sync::SummaryActionItemPushRow {
+                    id: r.get(0)?,
+                    summary_id: r.get(1)?,
+                    position: r.get(2)?,
+                    text: r.get(3)?,
+                    user_id: r.get(4)?,
+                    updated_at: r.get(5)?,
+                    deleted_at: r.get(6)?,
+                })
+            })
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Reads one `summary_timestamp` row for upsert into a Turso / libSQL remote that mirrors local DDL.
+    pub fn summary_timestamp_row_for_cloud_push(
+        &self,
+        timestamp_id: &str,
+    ) -> Result<Option<crate::sync::SummaryTimestampPushRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, summary_id, label, time_s, user_id, updated_at, deleted_at
+             FROM summary_timestamp WHERE id = ?1",
+        )?;
+        let row = stmt
+            .query_row(params![timestamp_id], |r| {
+                Ok(crate::sync::SummaryTimestampPushRow {
+                    id: r.get(0)?,
+                    summary_id: r.get(1)?,
+                    label: r.get(2)?,
+                    time_s: r.get(3)?,
+                    user_id: r.get(4)?,
+                    updated_at: r.get(5)?,
+                    deleted_at: r.get(6)?,
+                })
+            })
+            .optional()?;
+        Ok(row)
+    }
+
     pub fn insert_meeting(&self, meeting_id: &str) -> Result<(), DbError> {
         let now = now_ms();
         let title = session_placeholder_title(now);
@@ -4089,6 +4208,91 @@ mod overlapping_schema_migration_tests {
         assert!(row.created_at > 0);
         assert!(db
             .speaker_embedding_row_for_cloud_push("missing")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn summary_stack_row_for_cloud_push_reads_snapshots() {
+        use super::{DbHandle, SummarySectionDraft};
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-sum-stack").unwrap();
+        let draft = SummarySectionDraft {
+            title: "Sec".into(),
+            content: "Body".into(),
+            speakers: vec![],
+            anchor_time_s: None,
+            end_time_s: None,
+            transcript_context: None,
+        };
+        let sum = db
+            .insert_summary(
+                "m-sum-stack",
+                "Recap",
+                "meeting",
+                None,
+                None,
+                "openai",
+                None,
+                &[draft],
+                &["Do it".into()],
+                &[("Top".into(), 42.0)],
+            )
+            .unwrap();
+        let s_row = db
+            .summary_row_for_cloud_push(&sum.id)
+            .unwrap()
+            .expect("summary");
+        assert_eq!(s_row.meeting_id, "m-sum-stack");
+        assert_eq!(s_row.title, "Recap");
+        assert_eq!(s_row.template, "meeting");
+        assert_eq!(s_row.provider, "openai");
+
+        let sec_id = sum.sections[0].id.clone();
+        let sec = db
+            .summary_section_row_for_cloud_push(&sec_id)
+            .unwrap()
+            .expect("section");
+        assert_eq!(sec.summary_id, sum.id);
+        assert_eq!(sec.title, "Sec");
+        assert_eq!(sec.content, "Body");
+        assert_eq!(sec.position, 0);
+        assert_eq!(sec.speakers_json.as_deref(), Some("[]"));
+
+        let aid: String = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT id FROM summary_action_item WHERE summary_id = ?1 LIMIT 1",
+                params![sum.id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let ai = db
+            .summary_action_item_row_for_cloud_push(&aid)
+            .unwrap()
+            .expect("action");
+        assert_eq!(ai.text, "Do it");
+        assert_eq!(ai.position, 0);
+
+        let tid: String = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT id FROM summary_timestamp WHERE summary_id = ?1 LIMIT 1",
+                params![sum.id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let ts = db
+            .summary_timestamp_row_for_cloud_push(&tid)
+            .unwrap()
+            .expect("timestamp");
+        assert_eq!(ts.label, "Top");
+        assert!((ts.time_s - 42.0).abs() < 1e-9);
+
+        assert!(db
+            .summary_row_for_cloud_push("missing-sum")
             .unwrap()
             .is_none());
     }

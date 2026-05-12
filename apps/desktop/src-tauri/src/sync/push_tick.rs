@@ -4,8 +4,9 @@
 //! two minutes. If `LUMEN_CLOUD_SYNC_AUTH_TOKEN` is also set, the tick pings the
 //! remote libSQL endpoint. After a **successful** ping it claims a batch of
 //! `pending_push` rows, upserts in dependency order (`meeting` → `speaker` →
-//! `speaker_embedding` → `recording` → `transcript_segment`), then marks rows
-//! `clean` or reverts with `last_error`. Other tables are reverted until their
+//! `speaker_embedding` → `recording` → `transcript_segment` → `summary` →
+//! `summary_section` → `summary_action_item` → `summary_timestamp`), then marks
+//! rows `clean` or reverts with `last_error`. Other tables are reverted until their
 //! push paths exist.
 
 use std::{
@@ -116,12 +117,20 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
     let speaker_embedding_table = super::SyncPushTable::SpeakerEmbedding.as_str();
     let recording_table = super::SyncPushTable::Recording.as_str();
     let transcript_table = super::SyncPushTable::TranscriptSegment.as_str();
+    let summary_table = super::SyncPushTable::Summary.as_str();
+    let summary_section_table = super::SyncPushTable::SummarySection.as_str();
+    let summary_action_item_table = super::SyncPushTable::SummaryActionItem.as_str();
+    let summary_timestamp_table = super::SyncPushTable::SummaryTimestamp.as_str();
     let mut unsupported: Vec<(String, String)> = Vec::new();
     let mut meeting_ids: Vec<String> = Vec::new();
     let mut speaker_ids: Vec<String> = Vec::new();
     let mut speaker_embedding_ids: Vec<String> = Vec::new();
     let mut recording_ids: Vec<String> = Vec::new();
     let mut transcript_segment_ids: Vec<String> = Vec::new();
+    let mut summary_ids: Vec<String> = Vec::new();
+    let mut summary_section_ids: Vec<String> = Vec::new();
+    let mut summary_action_item_ids: Vec<String> = Vec::new();
+    let mut summary_timestamp_ids: Vec<String> = Vec::new();
     for row in &claimed {
         match row.table_name.as_str() {
             t if t == meeting_table => meeting_ids.push(row.row_id.clone()),
@@ -129,6 +138,10 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
             t if t == speaker_embedding_table => speaker_embedding_ids.push(row.row_id.clone()),
             t if t == recording_table => recording_ids.push(row.row_id.clone()),
             t if t == transcript_table => transcript_segment_ids.push(row.row_id.clone()),
+            t if t == summary_table => summary_ids.push(row.row_id.clone()),
+            t if t == summary_section_table => summary_section_ids.push(row.row_id.clone()),
+            t if t == summary_action_item_table => summary_action_item_ids.push(row.row_id.clone()),
+            t if t == summary_timestamp_table => summary_timestamp_ids.push(row.row_id.clone()),
             _ => unsupported.push((row.table_name.clone(), row.row_id.clone())),
         }
     }
@@ -139,7 +152,7 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
         tokio::task::spawn_blocking(move || {
             dbu.sync_revert_in_flight_to_pending_push(
                 &keys,
-                "push: table not implemented yet (see meeting / speaker / speaker_embedding / recording / transcript_segment)",
+                "push: table not implemented yet (private_note, voice_*, device, …)",
             )
         })
         .await
@@ -351,6 +364,169 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
                 log::warn!("cloud sync push transcript_segment {}: {}", snap.id, e);
                 let dbf = db.clone();
                 let key = vec![(transcript_table.to_string(), snap.id.clone())];
+                let err = clip_push_error_message(&e);
+                tokio::task::spawn_blocking(move || {
+                    dbf.sync_revert_in_flight_to_pending_push(&key, &err)
+                })
+                .await
+                .map_err(|e2| format!("revert after upsert join: {e2}"))?
+                .map_err(|e2| format!("revert after upsert: {e2}"))?;
+            }
+        }
+    }
+
+    for sum_id in summary_ids {
+        let summary_id = sum_id.clone();
+        let db_read = db.clone();
+        let snapshot =
+            tokio::task::spawn_blocking(move || db_read.summary_row_for_cloud_push(&summary_id))
+                .await
+                .map_err(|e| format!("summary read join: {e}"))?
+                .map_err(|e| format!("summary read: {e}"))?;
+
+        let Some(snap) = snapshot else {
+            let dbf = db.clone();
+            let key = vec![(summary_table.to_string(), sum_id)];
+            tokio::task::spawn_blocking(move || {
+                dbf.sync_revert_in_flight_to_pending_push(&key, "summary row missing locally")
+            })
+            .await
+            .map_err(|e| format!("revert missing join: {e}"))?
+            .map_err(|e| format!("revert missing: {e}"))?;
+            continue;
+        };
+
+        match super::turso::upsert_summary_remote(&remote_conn, &snap).await {
+            Ok(()) => succeeded.push((summary_table.to_string(), snap.id.clone())),
+            Err(e) => {
+                log::warn!("cloud sync push summary {}: {}", snap.id, e);
+                let dbf = db.clone();
+                let key = vec![(summary_table.to_string(), snap.id.clone())];
+                let err = clip_push_error_message(&e);
+                tokio::task::spawn_blocking(move || {
+                    dbf.sync_revert_in_flight_to_pending_push(&key, &err)
+                })
+                .await
+                .map_err(|e2| format!("revert after upsert join: {e2}"))?
+                .map_err(|e2| format!("revert after upsert: {e2}"))?;
+            }
+        }
+    }
+
+    for sec_id in summary_section_ids {
+        let section_id = sec_id.clone();
+        let db_read = db.clone();
+        let snapshot = tokio::task::spawn_blocking(move || {
+            db_read.summary_section_row_for_cloud_push(&section_id)
+        })
+        .await
+        .map_err(|e| format!("summary_section read join: {e}"))?
+        .map_err(|e| format!("summary_section read: {e}"))?;
+
+        let Some(snap) = snapshot else {
+            let dbf = db.clone();
+            let key = vec![(summary_section_table.to_string(), sec_id)];
+            tokio::task::spawn_blocking(move || {
+                dbf.sync_revert_in_flight_to_pending_push(
+                    &key,
+                    "summary_section row missing locally",
+                )
+            })
+            .await
+            .map_err(|e| format!("revert missing join: {e}"))?
+            .map_err(|e| format!("revert missing: {e}"))?;
+            continue;
+        };
+
+        match super::turso::upsert_summary_section_remote(&remote_conn, &snap).await {
+            Ok(()) => succeeded.push((summary_section_table.to_string(), snap.id.clone())),
+            Err(e) => {
+                log::warn!("cloud sync push summary_section {}: {}", snap.id, e);
+                let dbf = db.clone();
+                let key = vec![(summary_section_table.to_string(), snap.id.clone())];
+                let err = clip_push_error_message(&e);
+                tokio::task::spawn_blocking(move || {
+                    dbf.sync_revert_in_flight_to_pending_push(&key, &err)
+                })
+                .await
+                .map_err(|e2| format!("revert after upsert join: {e2}"))?
+                .map_err(|e2| format!("revert after upsert: {e2}"))?;
+            }
+        }
+    }
+
+    for item_id in summary_action_item_ids {
+        let aid = item_id.clone();
+        let db_read = db.clone();
+        let snapshot = tokio::task::spawn_blocking(move || {
+            db_read.summary_action_item_row_for_cloud_push(&aid)
+        })
+        .await
+        .map_err(|e| format!("summary_action_item read join: {e}"))?
+        .map_err(|e| format!("summary_action_item read: {e}"))?;
+
+        let Some(snap) = snapshot else {
+            let dbf = db.clone();
+            let key = vec![(summary_action_item_table.to_string(), item_id)];
+            tokio::task::spawn_blocking(move || {
+                dbf.sync_revert_in_flight_to_pending_push(
+                    &key,
+                    "summary_action_item row missing locally",
+                )
+            })
+            .await
+            .map_err(|e| format!("revert missing join: {e}"))?
+            .map_err(|e| format!("revert missing: {e}"))?;
+            continue;
+        };
+
+        match super::turso::upsert_summary_action_item_remote(&remote_conn, &snap).await {
+            Ok(()) => succeeded.push((summary_action_item_table.to_string(), snap.id.clone())),
+            Err(e) => {
+                log::warn!("cloud sync push summary_action_item {}: {}", snap.id, e);
+                let dbf = db.clone();
+                let key = vec![(summary_action_item_table.to_string(), snap.id.clone())];
+                let err = clip_push_error_message(&e);
+                tokio::task::spawn_blocking(move || {
+                    dbf.sync_revert_in_flight_to_pending_push(&key, &err)
+                })
+                .await
+                .map_err(|e2| format!("revert after upsert join: {e2}"))?
+                .map_err(|e2| format!("revert after upsert: {e2}"))?;
+            }
+        }
+    }
+
+    for ts_id in summary_timestamp_ids {
+        let tid = ts_id.clone();
+        let db_read = db.clone();
+        let snapshot =
+            tokio::task::spawn_blocking(move || db_read.summary_timestamp_row_for_cloud_push(&tid))
+                .await
+                .map_err(|e| format!("summary_timestamp read join: {e}"))?
+                .map_err(|e| format!("summary_timestamp read: {e}"))?;
+
+        let Some(snap) = snapshot else {
+            let dbf = db.clone();
+            let key = vec![(summary_timestamp_table.to_string(), ts_id)];
+            tokio::task::spawn_blocking(move || {
+                dbf.sync_revert_in_flight_to_pending_push(
+                    &key,
+                    "summary_timestamp row missing locally",
+                )
+            })
+            .await
+            .map_err(|e| format!("revert missing join: {e}"))?
+            .map_err(|e| format!("revert missing: {e}"))?;
+            continue;
+        };
+
+        match super::turso::upsert_summary_timestamp_remote(&remote_conn, &snap).await {
+            Ok(()) => succeeded.push((summary_timestamp_table.to_string(), snap.id.clone())),
+            Err(e) => {
+                log::warn!("cloud sync push summary_timestamp {}: {}", snap.id, e);
+                let dbf = db.clone();
+                let key = vec![(summary_timestamp_table.to_string(), snap.id.clone())];
                 let err = clip_push_error_message(&e);
                 tokio::task::spawn_blocking(move || {
                     dbf.sync_revert_in_flight_to_pending_push(&key, &err)

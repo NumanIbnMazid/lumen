@@ -164,3 +164,112 @@ pub async fn upsert_transcript_segment_remote(
     .map_err(|e| format!("libsql execute: {e}"))?;
     Ok(())
 }
+
+/// Upserts one `summary` row. The remote database must define the same columns as local SQLite.
+pub async fn upsert_summary_remote(
+    conn: &libsql::Connection,
+    row: &super::SummaryPushRow,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR REPLACE INTO summary (id, meeting_id, title, template, output_language, \
+         detail_level, provider, created_at, fallback_notice, user_id, updated_at, deleted_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        (
+            row.id.clone(),
+            row.meeting_id.clone(),
+            row.title.clone(),
+            row.template.clone(),
+            row.output_language.clone(),
+            row.detail_level.clone(),
+            row.provider.clone(),
+            row.created_at,
+            row.fallback_notice.clone(),
+            row.user_id.clone(),
+            row.updated_at,
+            row.deleted_at,
+        ),
+    )
+    .await
+    .map_err(|e| format!("libsql execute: {e}"))?;
+    Ok(())
+}
+
+/// Upserts one `summary_section` row. The remote database must define the same columns as local SQLite.
+pub async fn upsert_summary_section_remote(
+    conn: &libsql::Connection,
+    row: &super::SummarySectionPushRow,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR REPLACE INTO summary_section (id, summary_id, position, title, content, \
+         speakers_json, anchor_time_s, transcript_context, end_time_s, original_content, \
+         manually_edited_at, user_id, updated_at, deleted_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        (
+            row.id.clone(),
+            row.summary_id.clone(),
+            row.position,
+            row.title.clone(),
+            row.content.clone(),
+            row.speakers_json.clone(),
+            row.anchor_time_s,
+            row.transcript_context.clone(),
+            row.end_time_s,
+            row.original_content.clone(),
+            row.manually_edited_at,
+            row.user_id.clone(),
+            row.updated_at,
+            row.deleted_at,
+        ),
+    )
+    .await
+    .map_err(|e| format!("libsql execute: {e}"))?;
+    Ok(())
+}
+
+/// Upserts one `summary_action_item` row. The remote database must define the same columns as local SQLite.
+pub async fn upsert_summary_action_item_remote(
+    conn: &libsql::Connection,
+    row: &super::SummaryActionItemPushRow,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR REPLACE INTO summary_action_item (id, summary_id, position, text, user_id, \
+         updated_at, deleted_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        (
+            row.id.clone(),
+            row.summary_id.clone(),
+            row.position,
+            row.text.clone(),
+            row.user_id.clone(),
+            row.updated_at,
+            row.deleted_at,
+        ),
+    )
+    .await
+    .map_err(|e| format!("libsql execute: {e}"))?;
+    Ok(())
+}
+
+/// Upserts one `summary_timestamp` row. The remote database must define the same columns as local SQLite.
+pub async fn upsert_summary_timestamp_remote(
+    conn: &libsql::Connection,
+    row: &super::SummaryTimestampPushRow,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR REPLACE INTO summary_timestamp (id, summary_id, label, time_s, user_id, \
+         updated_at, deleted_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        (
+            row.id.clone(),
+            row.summary_id.clone(),
+            row.label.clone(),
+            row.time_s,
+            row.user_id.clone(),
+            row.updated_at,
+            row.deleted_at,
+        ),
+    )
+    .await
+    .map_err(|e| format!("libsql execute: {e}"))?;
+    Ok(())
+}
