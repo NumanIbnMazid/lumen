@@ -1370,6 +1370,64 @@ impl DbHandle {
             .collect())
     }
 
+    /// Marks claimed rows as successfully synced (`clean`). Only rows still in
+    /// `in_flight` with matching keys are updated. `server_version`: `None`
+    /// leaves the column unchanged; `Some(n)` sets it to `n`.
+    pub fn sync_mark_in_flight_as_clean(
+        &self,
+        rows: &[(String, String)],
+        server_version: Option<i64>,
+    ) -> Result<usize, DbError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut total = 0;
+        for (table_name, row_id) in rows {
+            let n = tx.execute(
+                "UPDATE sync_state SET state = ?1, last_error = NULL,
+                     server_version = COALESCE(?2, server_version)
+                 WHERE table_name = ?3 AND row_id = ?4 AND state = ?5",
+                params![
+                    crate::sync::STATE_CLEAN,
+                    server_version,
+                    table_name,
+                    row_id,
+                    crate::sync::STATE_IN_FLIGHT,
+                ],
+            )?;
+            total += n;
+        }
+        tx.commit()?;
+        Ok(total)
+    }
+
+    /// Returns rows that failed to push back to `pending_push` with a diagnostic
+    /// `last_error`. Only rows still `in_flight` with matching keys are touched.
+    pub fn sync_revert_in_flight_to_pending_push(
+        &self,
+        rows: &[(String, String)],
+        last_error: &str,
+    ) -> Result<usize, DbError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut total = 0;
+        for (table_name, row_id) in rows {
+            let n = tx.execute(
+                "UPDATE sync_state SET state = ?1, last_error = ?2
+                 WHERE table_name = ?3 AND row_id = ?4 AND state = ?5",
+                params![
+                    crate::sync::STATE_PENDING_PUSH,
+                    last_error,
+                    table_name,
+                    row_id,
+                    crate::sync::STATE_IN_FLIGHT,
+                ],
+            )?;
+            total += n;
+        }
+        tx.commit()?;
+        Ok(total)
+    }
+
     pub fn insert_meeting(&self, meeting_id: &str) -> Result<(), DbError> {
         let now = now_ms();
         let title = session_placeholder_title(now);
@@ -3961,6 +4019,85 @@ mod overlapping_schema_migration_tests {
         let db = DbHandle::open_in_memory().unwrap();
         let claimed = db.sync_claim_pending_push_batch(10).unwrap();
         assert!(claimed.is_empty());
+    }
+
+    #[test]
+    fn sync_mark_in_flight_as_clean_updates_matching_rows() {
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-cln").unwrap();
+        let claimed = db.sync_claim_pending_push_batch(5).unwrap();
+        assert_eq!(claimed.len(), 1);
+        let keys = vec![(claimed[0].table_name.clone(), claimed[0].row_id.clone())];
+        let n = db.sync_mark_in_flight_as_clean(&keys, Some(42)).unwrap();
+        assert_eq!(n, 1);
+        let (state, ver): (String, i64) = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT state, IFNULL(server_version, -1) FROM sync_state WHERE table_name = 'meeting' AND row_id = 'm-cln'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(state, "clean");
+        assert_eq!(ver, 42);
+    }
+
+    #[test]
+    fn sync_revert_in_flight_to_pending_push_sets_error() {
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-rev").unwrap();
+        let claimed = db.sync_claim_pending_push_batch(5).unwrap();
+        let keys: Vec<(String, String)> = claimed
+            .iter()
+            .map(|r| (r.table_name.clone(), r.row_id.clone()))
+            .collect();
+        let n = db
+            .sync_revert_in_flight_to_pending_push(&keys, "unit test failure")
+            .unwrap();
+        assert_eq!(n, 1);
+        let (state, err): (String, String) = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT state, IFNULL(last_error, '') FROM sync_state WHERE table_name = 'meeting' AND row_id = 'm-rev'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(state, "pending_push");
+        assert_eq!(err, "unit test failure");
+    }
+
+    #[test]
+    fn sync_mark_in_flight_as_clean_preserves_server_version_when_none() {
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-p").unwrap();
+        let claimed = db.sync_claim_pending_push_batch(1).unwrap();
+        let keys = vec![(claimed[0].table_name.clone(), claimed[0].row_id.clone())];
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE sync_state SET server_version = 99 WHERE table_name = 'meeting' AND row_id = 'm-p'",
+                [],
+            )
+            .unwrap();
+        }
+        let n = db.sync_mark_in_flight_as_clean(&keys, None).unwrap();
+        assert_eq!(n, 1);
+        let ver: i64 = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT IFNULL(server_version, -1) FROM sync_state WHERE table_name = 'meeting' AND row_id = 'm-p'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(ver, 99);
     }
 
     #[test]

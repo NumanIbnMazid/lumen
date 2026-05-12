@@ -9,8 +9,13 @@
 //! call [`DbHandle::recover_sync_queue_stale_in_flight`] so a crash mid-push
 //! does not strand rows in `in_flight` forever.
 //!
+//! [`push_tick`] starts a background interval when `LUMEN_CLOUD_SYNC_URL` is
+//! set (stub until Turso is wired).
+//!
 //! Other states from the brief (`pending_delete`, `clean`) will be used once
 //! the worker marks round-trips and tombstones.
+
+pub mod push_tick;
 
 use serde::Serialize;
 

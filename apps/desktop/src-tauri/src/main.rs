@@ -419,7 +419,9 @@ fn main() {
                 Err(e) => log::warn!("purge expired trash: {e}"),
             }
 
-            app.manage(Arc::new(db));
+            let db = Arc::new(db);
+            crate::sync::push_tick::spawn_background_worker(db.clone());
+            app.manage(db);
             log::info!(
                 "lumen {} starting ({} / {})",
                 env!("CARGO_PKG_VERSION"),
