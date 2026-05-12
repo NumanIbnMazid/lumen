@@ -1,19 +1,21 @@
 //! Cloud library sync (brief 0014).
 //!
-//! The **Turso client and Supabase auth** are not wired yet. This module holds
-//! the shared vocabulary for `sync_state.state` and table names so
-//! [`crate::db::DbHandle`] can enqueue rows when local data changes.
+//! Supabase auth is not wired yet. This module holds the shared vocabulary for
+//! `sync_state.state` and table names so [`crate::db::DbHandle`] can enqueue
+//! rows when local data changes.
 //!
-//! [`DbHandle::sync_claim_pending_push_batch`] is the hook a future Tokio push
-//! task will use after moving work to `in_flight`. On every process start we
-//! call [`DbHandle::recover_sync_queue_stale_in_flight`] so a crash mid-push
-//! does not strand rows in `in_flight` forever.
+//! [`DbHandle::sync_claim_pending_push_batch`] is used by [`push_tick`] after a
+//! successful Turso ping. On every process start we call
+//! [`DbHandle::recover_sync_queue_stale_in_flight`] so a crash mid-push does not
+//! strand rows in `in_flight` forever.
 //!
 //! [`push_tick`] starts a background interval when `LUMEN_CLOUD_SYNC_URL` is
-//! set; with `LUMEN_CLOUD_SYNC_AUTH_TOKEN` it pings Turso via [`turso`].
+//! set; with `LUMEN_CLOUD_SYNC_AUTH_TOKEN` it pings Turso via [`turso`] and
+//! pushes `meeting` rows when the remote database mirrors the local `meeting`
+//! DDL.
 //!
-//! Other states from the brief (`pending_delete`, `clean`) will be used once
-//! the worker marks round-trips and tombstones.
+//! Other tables and states from the brief (`pending_delete`, tombstones) land
+//! in follow-up work.
 
 pub mod push_tick;
 pub mod turso;
@@ -71,7 +73,7 @@ pub struct SyncQueuePeekRow {
     pub state: String,
 }
 
-/// Row counts in `sync_state` by queue phase (local-only until a push worker exists).
+/// Row counts in `sync_state` by queue phase.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncQueueSnapshot {
@@ -80,4 +82,20 @@ pub struct SyncQueueSnapshot {
     pub in_flight: i64,
     pub pending_delete: i64,
     pub clean: i64,
+}
+
+/// Columns read from local `meeting` for `INSERT OR REPLACE` into a remote libSQL DB.
+#[derive(Debug, Clone)]
+pub struct MeetingPushRow {
+    pub id: String,
+    pub title: Option<String>,
+    pub status: String,
+    pub created_at: i64,
+    pub started_at: Option<i64>,
+    pub ended_at: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub title_regen_after_stop: i64,
+    pub deleted_at: Option<i64>,
+    pub user_id: Option<String>,
+    pub updated_at: Option<i64>,
 }

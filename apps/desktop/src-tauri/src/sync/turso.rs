@@ -27,3 +27,31 @@ pub async fn ping_remote(url: &str, token: &str) -> Result<(), String> {
         .map_err(|e| format!("libsql execute: {e}"))?;
     Ok(())
 }
+
+/// Upserts one `meeting` row. The remote database must define the same columns as local SQLite.
+pub async fn upsert_meeting_remote(
+    conn: &libsql::Connection,
+    row: &super::MeetingPushRow,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR REPLACE INTO meeting (id, title, status, created_at, started_at, ended_at, \
+         duration_ms, title_regen_after_stop, deleted_at, user_id, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        (
+            row.id.clone(),
+            row.title.clone(),
+            row.status.clone(),
+            row.created_at,
+            row.started_at,
+            row.ended_at,
+            row.duration_ms,
+            row.title_regen_after_stop,
+            row.deleted_at,
+            row.user_id.clone(),
+            row.updated_at,
+        ),
+    )
+    .await
+    .map_err(|e| format!("libsql execute: {e}"))?;
+    Ok(())
+}

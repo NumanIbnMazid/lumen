@@ -19,8 +19,6 @@ pub enum DbError {
     #[error("cannot remove the device registered for this install")]
     CannotRemoveOwnInstall,
     /// Claimed `pending_push` keys did not all update — should not happen on the single-writer path.
-    /// (Returned from [`DbHandle::sync_claim_pending_push_batch`]; the binary does not call that yet.)
-    #[cfg_attr(not(test), allow(dead_code))]
     #[error("sync queue claim mismatch")]
     SyncQueueClaimMismatch,
 }
@@ -1325,7 +1323,6 @@ impl DbHandle {
     /// Atomically moves up to `limit` `pending_push` rows to `in_flight` in
     /// `table_name` / `row_id` order. Returns the claimed keys with state
     /// `in_flight`. `limit` is clamped to 1..=500.
-    #[cfg_attr(not(test), allow(dead_code))] // brief 0014: `push_tick` will call once row push lands
     pub fn sync_claim_pending_push_batch(
         &self,
         limit: usize,
@@ -1376,7 +1373,6 @@ impl DbHandle {
     /// Marks claimed rows as successfully synced (`clean`). Only rows still in
     /// `in_flight` with matching keys are updated. `server_version`: `None`
     /// leaves the column unchanged; `Some(n)` sets it to `n`.
-    #[cfg_attr(not(test), allow(dead_code))] // brief 0014: push worker after Turso upsert
     pub fn sync_mark_in_flight_as_clean(
         &self,
         rows: &[(String, String)],
@@ -1406,7 +1402,6 @@ impl DbHandle {
 
     /// Returns rows that failed to push back to `pending_push` with a diagnostic
     /// `last_error`. Only rows still `in_flight` with matching keys are touched.
-    #[cfg_attr(not(test), allow(dead_code))] // brief 0014: push worker on transport / upsert errors
     pub fn sync_revert_in_flight_to_pending_push(
         &self,
         rows: &[(String, String)],
@@ -1431,6 +1426,37 @@ impl DbHandle {
         }
         tx.commit()?;
         Ok(total)
+    }
+
+    /// Reads one `meeting` row for upsert into a Turso / libSQL remote that mirrors local DDL.
+    pub fn meeting_row_for_cloud_push(
+        &self,
+        meeting_id: &str,
+    ) -> Result<Option<crate::sync::MeetingPushRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, title, status, created_at, started_at, ended_at, duration_ms,
+                    title_regen_after_stop, deleted_at, user_id, updated_at
+             FROM meeting WHERE id = ?1",
+        )?;
+        let row = stmt
+            .query_row(params![meeting_id], |r| {
+                Ok(crate::sync::MeetingPushRow {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    status: r.get(2)?,
+                    created_at: r.get(3)?,
+                    started_at: r.get(4)?,
+                    ended_at: r.get(5)?,
+                    duration_ms: r.get(6)?,
+                    title_regen_after_stop: r.get(7)?,
+                    deleted_at: r.get(8)?,
+                    user_id: r.get(9)?,
+                    updated_at: r.get(10)?,
+                })
+            })
+            .optional()?;
+        Ok(row)
     }
 
     pub fn insert_meeting(&self, meeting_id: &str) -> Result<(), DbError> {
@@ -3850,6 +3876,21 @@ mod overlapping_schema_migration_tests {
             .unwrap()
         };
         assert_eq!(n2, 1);
+    }
+
+    #[test]
+    fn meeting_row_for_cloud_push_reads_snapshot() {
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-snap").unwrap();
+        let row = db
+            .meeting_row_for_cloud_push("m-snap")
+            .unwrap()
+            .expect("meeting");
+        assert_eq!(row.id, "m-snap");
+        assert_eq!(row.status, "recording");
+        assert!(row.created_at > 0);
+        assert!(db.meeting_row_for_cloud_push("no-such").unwrap().is_none());
     }
 
     #[test]

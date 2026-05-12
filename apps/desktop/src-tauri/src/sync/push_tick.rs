@@ -2,7 +2,10 @@
 //!
 //! When `LUMEN_CLOUD_SYNC_URL` is non-empty, a Tokio interval task runs every
 //! two minutes. If `LUMEN_CLOUD_SYNC_AUTH_TOKEN` is also set, the tick pings the
-//! remote libSQL endpoint. Actual row push/pull is still TODO.
+//! remote libSQL endpoint. After a **successful** ping it claims a batch of
+//! `pending_push` rows, upserts `meeting` rows to Turso, and reverts or marks
+//! clean in `sync_state`. Other tables are reverted with a diagnostic
+//! `last_error` until their push paths exist.
 
 use std::{
     sync::atomic::{AtomicBool, AtomicU8, Ordering},
@@ -51,12 +54,25 @@ pub fn cloud_sync_url_configured_without_token() -> bool {
         .unwrap_or(true)
 }
 
-/// Runs one interval tick: optional Turso ping, then any synchronous DB work.
+fn clip_push_error_message(msg: &str) -> String {
+    const MAX_CHARS: usize = 400;
+    let mut it = msg.chars();
+    let head: String = it.by_ref().take(MAX_CHARS).collect();
+    if it.next().is_none() {
+        head
+    } else {
+        format!("{head}…")
+    }
+}
+
+/// Runs one interval tick: optional Turso ping, then a push slice when ping succeeded.
 pub async fn run_cloud_sync_tick(db: &std::sync::Arc<crate::db::DbHandle>) {
+    let mut remote_reachable = false;
     match super::turso::remote_credentials() {
         Some((url, token)) => match super::turso::ping_remote(&url, &token).await {
             Ok(()) => {
                 record_remote_ping_outcome(true);
+                remote_reachable = true;
             }
             Err(e) => {
                 record_remote_ping_outcome(false);
@@ -74,18 +90,108 @@ pub async fn run_cloud_sync_tick(db: &std::sync::Arc<crate::db::DbHandle>) {
         }
     }
 
-    let db2 = db.clone();
-    match tokio::task::spawn_blocking(move || run_cloud_sync_push_tick_blocking(&db2)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => log::warn!("cloud sync tick (local db): {e}"),
-        Err(e) => log::warn!("cloud sync tick join error: {e}"),
+    if remote_reachable {
+        if let Err(e) = push_once_after_ping(db).await {
+            log::warn!("cloud sync push: {e}");
+        }
     }
 }
 
-/// Placeholder for future claim / upsert / mark-clean work on the blocking pool.
-pub fn run_cloud_sync_push_tick_blocking(
-    _db: &crate::db::DbHandle,
-) -> Result<(), crate::db::DbError> {
+async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Result<(), String> {
+    let (url, token) = super::turso::remote_credentials().ok_or("remote credentials missing")?;
+
+    let db_claim = db.clone();
+    let claimed = tokio::task::spawn_blocking(move || db_claim.sync_claim_pending_push_batch(50))
+        .await
+        .map_err(|e| format!("sync claim join: {e}"))?
+        .map_err(|e| format!("sync claim: {e}"))?;
+
+    if claimed.is_empty() {
+        return Ok(());
+    }
+
+    let meeting_table = super::SyncPushTable::Meeting.as_str();
+    let mut unsupported: Vec<(String, String)> = Vec::new();
+    let mut meeting_ids: Vec<String> = Vec::new();
+    for row in &claimed {
+        if row.table_name == meeting_table {
+            meeting_ids.push(row.row_id.clone());
+        } else {
+            unsupported.push((row.table_name.clone(), row.row_id.clone()));
+        }
+    }
+
+    if !unsupported.is_empty() {
+        let dbu = db.clone();
+        let keys = unsupported.clone();
+        tokio::task::spawn_blocking(move || {
+            dbu.sync_revert_in_flight_to_pending_push(
+                &keys,
+                "push: table not implemented yet (only `meeting` is pushed)",
+            )
+        })
+        .await
+        .map_err(|e| format!("revert unsupported join: {e}"))?
+        .map_err(|e| format!("revert unsupported: {e}"))?;
+    }
+
+    let remote_db = libsql::Builder::new_remote(url, token)
+        .build()
+        .await
+        .map_err(|e| format!("libsql build: {e}"))?;
+    let remote_conn = remote_db
+        .connect()
+        .map_err(|e| format!("libsql connect: {e}"))?;
+
+    let mut succeeded: Vec<(String, String)> = Vec::new();
+
+    for mid in meeting_ids {
+        let meeting_id = mid.clone();
+        let db_read = db.clone();
+        let snapshot =
+            tokio::task::spawn_blocking(move || db_read.meeting_row_for_cloud_push(&meeting_id))
+                .await
+                .map_err(|e| format!("meeting read join: {e}"))?
+                .map_err(|e| format!("meeting read: {e}"))?;
+
+        let Some(snap) = snapshot else {
+            let dbf = db.clone();
+            let key = vec![(meeting_table.to_string(), mid)];
+            tokio::task::spawn_blocking(move || {
+                dbf.sync_revert_in_flight_to_pending_push(&key, "meeting row missing locally")
+            })
+            .await
+            .map_err(|e| format!("revert missing join: {e}"))?
+            .map_err(|e| format!("revert missing: {e}"))?;
+            continue;
+        };
+
+        match super::turso::upsert_meeting_remote(&remote_conn, &snap).await {
+            Ok(()) => succeeded.push((meeting_table.to_string(), snap.id.clone())),
+            Err(e) => {
+                log::warn!("cloud sync push meeting {}: {}", snap.id, e);
+                let dbf = db.clone();
+                let key = vec![(meeting_table.to_string(), snap.id.clone())];
+                let err = clip_push_error_message(&e);
+                tokio::task::spawn_blocking(move || {
+                    dbf.sync_revert_in_flight_to_pending_push(&key, &err)
+                })
+                .await
+                .map_err(|e2| format!("revert after upsert join: {e2}"))?
+                .map_err(|e2| format!("revert after upsert: {e2}"))?;
+            }
+        }
+    }
+
+    if !succeeded.is_empty() {
+        let dbc = db.clone();
+        let keys = succeeded.clone();
+        tokio::task::spawn_blocking(move || dbc.sync_mark_in_flight_as_clean(&keys, None))
+            .await
+            .map_err(|e| format!("mark clean join: {e}"))?
+            .map_err(|e| format!("mark clean: {e}"))?;
+    }
+
     Ok(())
 }
 
