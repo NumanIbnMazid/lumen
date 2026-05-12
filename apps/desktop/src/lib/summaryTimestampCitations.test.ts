@@ -28,7 +28,11 @@ describe('applyRecapCitationPlaybackSeekMs', () => {
   });
 
   it('clamps at zero when floored ms plus offset is still negative', () => {
-    expect(applyRecapCitationPlaybackSeekMs(-300)).toBe(0);
+    // Pick a value comfortably more negative than the offset so the
+    // assertion stays meaningful if the constant is tuned.
+    expect(applyRecapCitationPlaybackSeekMs(-(RECAP_CITATION_PLAYBACK_SEEK_OFFSET_MS + 500))).toBe(
+      0
+    );
   });
 });
 

@@ -31,11 +31,23 @@
 
 /**
  * Milliseconds added to recap citation times when opening **Audio Playback**
- * only. Citation starts often sit on ASR / sentence boundaries; seeking
- * exactly there can make karaoke briefly resolve to the **previous** line
- * until the playhead advances into the cited utterance.
+ * only.
+ *
+ * The LLM emits citations in second-resolution `MM:SS` form, so the parsed
+ * ms is the **start of that whole second** — anywhere from ~500 ms before
+ * to ~500 ms after the utterance's audible onset. ASR utterance boundaries
+ * also rarely line up cleanly with the LLM's chosen cue. Without a forward
+ * bias, `sentenceIndexAtPlayhead(t, 'latest-contained')` can resolve to
+ * the **previous** sentence — its `[start, end]` window still contains the
+ * floor-of-second value — and karaoke flashes that line before the
+ * playhead crosses into the cited utterance and we re-highlight.
+ *
+ * 1500 ms is large enough to clear the boundary in every realistic case
+ * (typical conversational utterances last ≥ 2 s) while staying inside the
+ * cited sentence so we never overshoot into the **next** one. Tune here
+ * if the LLM ever moves to sub-second citations.
  */
-export const RECAP_CITATION_PLAYBACK_SEEK_OFFSET_MS = 150;
+export const RECAP_CITATION_PLAYBACK_SEEK_OFFSET_MS = 1500;
 
 /**
  * Floors the source ms, adds {@link RECAP_CITATION_PLAYBACK_SEEK_OFFSET_MS},
