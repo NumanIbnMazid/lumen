@@ -219,9 +219,15 @@ export function LiveTranscript({
   const sentences = useMemo(() => {
     const s = groupIntoSentences(segments);
     if (s.length <= 1) return s;
-    if (!shouldSortByTimestamp(s)) return s;
+    const echoDeepLink = !inFilePlaybackSync && activeMs != null && Number.isFinite(activeMs);
+    const playbackDeepLink =
+      inFilePlaybackSync &&
+      playbackHighlightMsOverride != null &&
+      Number.isFinite(playbackHighlightMsOverride);
+    const forceChronological = echoDeepLink || playbackDeepLink;
+    if (!forceChronological && !shouldSortByTimestamp(s)) return s;
     return [...s].sort((a, b) => a.startMs - b.startMs || a.id.localeCompare(b.id));
-  }, [segments]);
+  }, [segments, activeMs, inFilePlaybackSync, playbackHighlightMsOverride]);
   const order = useMemo(() => speakerOrder(sentences), [sentences]);
   const transcriptTailMs = useMemo(() => maxTranscriptSpanMs(segments), [segments]);
 
@@ -252,8 +258,16 @@ export function LiveTranscript({
           ? playbackHighlightMsOverride
           : rawPos;
 
+      // Synthetic karaoke collapses degenerate timestamps onto equal slices; it
+      // must not drive the first frames of a recap `?t=` jump — `needsSynthetic`
+      // can flip once more rows load, which used to repaint the highlight on the
+      // wrong line before snapping to the real sentence index.
+      const useSyntheticHighlight =
+        useSyntheticTimeline &&
+        !(playbackHighlightMsOverride != null && Number.isFinite(playbackHighlightMsOverride));
+
       // Degenerate timestamps (e.g. all zeros): equal slices track scrubbing without skew.
-      if (useSyntheticTimeline) {
+      if (useSyntheticHighlight) {
         return computeFilePlaybackKaraokeIndex(sentences.length, pos, dur, transcriptTailMs);
       }
 
