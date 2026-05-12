@@ -15,6 +15,7 @@ import {
   SMOOTH_JUMP_SUPPRESS_MS,
   distanceFromBottom,
   scheduleInstantScrollToBottom,
+  scrollChildIntoScroller,
 } from '../lib/liveTranscriptScroll.js';
 import {
   computeFilePlaybackKaraokeIndex,
@@ -241,10 +242,11 @@ export function LiveTranscript({
     if (playbackClock) {
       const rawPos = playbackClock.positionMs;
       const dur = playbackClock.durationMs;
+      // While the parent still holds a URL anchor override (cleared on `seeked`),
+      // always index from that ms — comparing to `rawPos` broke early timestamps
+      // (<~1s) where the clock is already "close" to zero.
       const pos =
-        playbackHighlightMsOverride != null &&
-        Number.isFinite(playbackHighlightMsOverride) &&
-        (Number.isFinite(rawPos) ? Math.abs(rawPos - playbackHighlightMsOverride) > 1200 : true)
+        playbackHighlightMsOverride != null && Number.isFinite(playbackHighlightMsOverride)
           ? playbackHighlightMsOverride
           : rawPos;
 
@@ -265,7 +267,9 @@ export function LiveTranscript({
     }
     if (activeMs == null) return null;
     if (!Number.isFinite(activeMs)) return null;
-    return sentenceIndexAtPlayhead(sentences, activeMs);
+    // Match file-playback karaoke (`latest-contained`) so a recap jump lands on
+    // the same line as when audio reaches this instant (overlapping ASR rows).
+    return sentenceIndexAtPlayhead(sentences, activeMs, 'latest-contained');
   }, [
     sentences,
     playbackClock,
@@ -312,6 +316,8 @@ export function LiveTranscript({
     return () => ro.disconnect();
   }, []);
 
+  const shouldVirtualize = sentences.length > VIRTUALIZATION_THRESHOLD_ROWS;
+
   useLayoutEffect(() => {
     if (!syncPlaybackScroll) return;
     if (!sentences.length || playbackHighlightIdx === null) return;
@@ -325,10 +331,23 @@ export function LiveTranscript({
     const instantScroll =
       (!inFilePlaybackSync && activeMs != null && Number.isFinite(activeMs)) ||
       (playbackHighlightMsOverride != null && Number.isFinite(playbackHighlightMsOverride));
-    activeLineRef.current?.scrollIntoView({
-      behavior: instantScroll ? 'instant' : 'smooth',
-      block: 'center',
-    });
+    const scroller = scrollRef.current;
+    const row = activeLineRef.current;
+    if (scroller && row) {
+      scrollChildIntoScroller(scroller, row, 'center');
+      if (shouldVirtualize && instantScroll) {
+        requestAnimationFrame(() => {
+          const s = scrollRef.current;
+          const r = activeLineRef.current;
+          if (s && r) scrollChildIntoScroller(s, r, 'center');
+        });
+      }
+    } else {
+      activeLineRef.current?.scrollIntoView({
+        behavior: instantScroll ? 'instant' : 'smooth',
+        block: 'center',
+      });
+    }
     if (instantScroll) {
       setAtBottom(false);
     }
@@ -339,6 +358,7 @@ export function LiveTranscript({
     activeMs,
     inFilePlaybackSync,
     playbackHighlightMsOverride,
+    shouldVirtualize,
   ]);
 
   // ── Virtualization state ─────────────────────────────────────────────────
@@ -353,7 +373,6 @@ export function LiveTranscript({
   // as the user scrolls past rows of varying length — without it, a uniform
   // estimate makes the visible content slip in virtual space and the user
   // perceives the scroll as glitchy or "snapping".
-  const shouldVirtualize = sentences.length > VIRTUALIZATION_THRESHOLD_ROWS;
   const rowEstimatorRef = useRef(new RowHeightEstimator(DEFAULT_ESTIMATED_ROW_HEIGHT_PX));
   const rowHeightCacheRef = useRef<Map<string, number>>(new Map());
   const [scrollTopPx, setScrollTopPx] = useState(0);

@@ -716,7 +716,13 @@ function PlaybackTab({
   }, [urlAnchorSig]);
   /** Until `audio.seeked`, `tapeClock` can sit at 0 while `?t=` targets mid-file — karaoke uses this as a playhead hint. */
   const [playbackHighlightMsOverride, setPlaybackHighlightMsOverride] = useState<number | null>(
-    null
+    () => {
+      const raw = searchParams.get('t');
+      if (raw == null || raw === '') return null;
+      const n = Number(raw);
+      if (!Number.isFinite(n) || n < 0) return null;
+      return Math.floor(n);
+    }
   );
   const initialSeekAppliedRef = useRef<string | null>(null);
   const setTapeAudioRef = useCallback((node: HTMLAudioElement | null) => {
