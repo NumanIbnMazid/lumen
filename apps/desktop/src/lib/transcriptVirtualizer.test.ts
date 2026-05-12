@@ -3,6 +3,7 @@ import {
   DEFAULT_ESTIMATED_ROW_HEIGHT_PX,
   ROW_HEIGHT_ESTIMATOR_MAX_OBSERVATIONS,
   RowHeightEstimator,
+  TRANSCRIPT_INTER_ROW_GAP_PX,
   VIRTUALIZATION_THRESHOLD_ROWS,
   computeVirtualWindow,
   computeVirtualWindowFromHeights,
@@ -10,6 +11,29 @@ import {
   expandWindowToIncludeIndexWithHeights,
   scrollTopToCenterRowIndex,
 } from './transcriptVirtualizer.js';
+
+function contentOffsetBeforeRow(heights: number[], rowIndex: number): number {
+  const g = TRANSCRIPT_INTER_ROW_GAP_PX;
+  const totalRows = heights.length;
+  const raw = Math.max(0, Math.floor(rowIndex));
+  const idx = Math.min(raw, totalRows);
+  let y = 0;
+  for (let i = 0; i < idx; i++) {
+    y += heights[i] ?? 0;
+    if (i < totalRows - 1) y += g;
+  }
+  return y;
+}
+
+function totalContentHeight(heights: number[]): number {
+  const g = TRANSCRIPT_INTER_ROW_GAP_PX;
+  let y = 0;
+  for (let i = 0; i < heights.length; i++) {
+    y += heights[i] ?? 0;
+    if (i < heights.length - 1) y += g;
+  }
+  return y;
+}
 
 describe('computeVirtualWindow', () => {
   it('returns an empty window for zero rows', () => {
@@ -40,7 +64,8 @@ describe('computeVirtualWindow', () => {
     const rowH = 50;
     const total = 2000;
     const viewport = 600;
-    const totalHeight = total * rowH;
+    const gap = TRANSCRIPT_INTER_ROW_GAP_PX;
+    const totalHeight = total * rowH + (total - 1) * gap;
     const scroll = totalHeight - viewport;
 
     const w = computeVirtualWindow({
@@ -60,7 +85,9 @@ describe('computeVirtualWindow', () => {
     const rowH = 60;
     const total = 5000;
     const viewport = 720;
-    const scroll = rowH * 2500; // mid-list
+    const gap = TRANSCRIPT_INTER_ROW_GAP_PX;
+    const pitch = rowH + gap;
+    const scroll = Math.floor(2500 * pitch);
 
     const w = computeVirtualWindow({
       totalRows: total,
@@ -74,21 +101,23 @@ describe('computeVirtualWindow', () => {
     expect(w.endIndex).toBeLessThan(3500);
     // Rendered range is non-empty.
     expect(w.endIndex).toBeGreaterThan(w.firstIndex);
-    // Spacers + rendered rows reconstruct the full virtual height.
-    const renderedRows = w.endIndex - w.firstIndex;
-    expect(w.topSpacerPx + renderedRows * rowH + w.bottomSpacerPx).toBe(total * rowH);
+    const totalH = total * rowH + (total - 1) * gap;
+    const sliceH =
+      (w.endIndex - w.firstIndex) * rowH + Math.max(0, w.endIndex - w.firstIndex - 1) * gap;
+    expect(w.topSpacerPx + sliceH + w.bottomSpacerPx).toBe(totalH);
   });
 
   it('honors overscan rows on each side', () => {
     const rowH = 50;
+    const gap = TRANSCRIPT_INTER_ROW_GAP_PX;
+    const pitch = rowH + gap;
     const w = computeVirtualWindow({
       totalRows: 1000,
-      scrollTopPx: 5000, // start at row 100
-      viewportPx: 500, // 10 rows
+      scrollTopPx: 100 * pitch,
+      viewportPx: 500,
       estimatedRowHeightPx: rowH,
       overscanRows: 20,
     });
-    // Visible would be [100, 111). With overscan 20: [80, 131).
     expect(w.firstIndex).toBe(80);
     expect(w.endIndex).toBeGreaterThanOrEqual(130);
   });
@@ -117,17 +146,25 @@ describe('expandWindowToIncludeIndex', () => {
   it('expands forward when target is past the end', () => {
     const w = { firstIndex: 100, endIndex: 200, topSpacerPx: 5000, bottomSpacerPx: 40000 };
     const expanded = expandWindowToIncludeIndex(w, 500, 50, 1000, 5);
+    const gap = TRANSCRIPT_INTER_ROW_GAP_PX;
+    const totalH = 1000 * 50 + 999 * gap;
     expect(expanded.firstIndex).toBe(100);
     expect(expanded.endIndex).toBeGreaterThanOrEqual(506);
-    expect(expanded.bottomSpacerPx).toBe((1000 - expanded.endIndex) * 50);
+    let yBeforeEnd = 0;
+    for (let i = 0; i < expanded.endIndex; i++) {
+      yBeforeEnd += 50;
+      if (i < 999) yBeforeEnd += gap;
+    }
+    expect(expanded.bottomSpacerPx).toBe(totalH - yBeforeEnd);
   });
 
   it('expands backward when target is before the start', () => {
     const w = { firstIndex: 400, endIndex: 500, topSpacerPx: 20000, bottomSpacerPx: 25000 };
     const expanded = expandWindowToIncludeIndex(w, 10, 50, 1000, 5);
+    const gap = TRANSCRIPT_INTER_ROW_GAP_PX;
     expect(expanded.firstIndex).toBeLessThanOrEqual(5);
     expect(expanded.endIndex).toBe(500);
-    expect(expanded.topSpacerPx).toBe(expanded.firstIndex * 50);
+    expect(expanded.topSpacerPx).toBe(expanded.firstIndex * 50 + expanded.firstIndex * gap);
   });
 
   it('clamps to valid bounds when target is out of range', () => {
@@ -215,14 +252,13 @@ describe('computeVirtualWindowFromHeights', () => {
       getRowHeight: (i) => heights[i] ?? 50,
       overscanRows: 0,
     });
-    expect(w.firstIndex).toBe(2);
+    expect(w.firstIndex).toBe(1);
     expect(w.endIndex).toBeGreaterThan(w.firstIndex);
-    // topSpacer is the sum of heights of rows 0 and 1 (40 + 60).
-    expect(w.topSpacerPx).toBe(100);
-    // Spacers + rendered slice reconstruct the total content height.
-    const renderedHeight = heights.slice(w.firstIndex, w.endIndex).reduce((acc, h) => acc + h, 0);
-    const total = heights.reduce((a, b) => a + b, 0);
-    expect(w.topSpacerPx + renderedHeight + w.bottomSpacerPx).toBe(total);
+    expect(w.topSpacerPx).toBe(40 + TRANSCRIPT_INTER_ROW_GAP_PX);
+    const totalH = totalContentHeight(heights);
+    const mid =
+      contentOffsetBeforeRow(heights, w.endIndex) - contentOffsetBeforeRow(heights, w.firstIndex);
+    expect(w.topSpacerPx + mid + w.bottomSpacerPx).toBe(totalH);
   });
 
   it('handles tall rows that exceed the viewport in a single line', () => {
@@ -234,8 +270,8 @@ describe('computeVirtualWindowFromHeights', () => {
       getRowHeight: (i) => heights[i] ?? 0,
       overscanRows: 0,
     });
-    expect(w.firstIndex).toBe(2);
-    expect(w.topSpacerPx).toBe(800);
+    expect(w.firstIndex).toBe(1);
+    expect(w.topSpacerPx).toBe(400 + TRANSCRIPT_INTER_ROW_GAP_PX);
   });
 
   it('falls back gracefully when getRowHeight returns 0 or negative', () => {
@@ -260,9 +296,10 @@ describe('expandWindowToIncludeIndexWithHeights', () => {
     const w = { firstIndex: 1, endIndex: 4, topSpacerPx: 40, bottomSpacerPx: 360 };
     const expanded = expandWindowToIncludeIndexWithHeights(w, 10, (i) => heights[i] ?? 0, total, 2);
     expect(expanded.endIndex).toBeGreaterThanOrEqual(11);
-    // bottomSpacer == sum of heights for [endIndex, total)
-    const expectedBottom = heights.slice(expanded.endIndex).reduce((acc, h) => acc + h, 0);
-    expect(expanded.bottomSpacerPx).toBe(expectedBottom);
+    const totalH = totalContentHeight(heights);
+    expect(expanded.bottomSpacerPx).toBe(
+      totalH - contentOffsetBeforeRow(heights, expanded.endIndex)
+    );
   });
 
   it('returns the same window when target is already inside', () => {
@@ -283,7 +320,8 @@ describe('scrollTopToCenterRowIndex', () => {
     const total = 10;
     const viewport = 200;
     const idx = 5;
-    const before = idx * h;
+    const gap = TRANSCRIPT_INTER_ROW_GAP_PX;
+    const before = idx * h + idx * gap;
     const expected = before - viewport / 2 + h / 2;
     expect(scrollTopToCenterRowIndex(idx, total, viewport, getRowHeight)).toBe(expected);
   });
@@ -292,7 +330,8 @@ describe('scrollTopToCenterRowIndex', () => {
     const getRowHeight = () => 10;
     const total = 20;
     const viewport = 100;
-    const totalH = total * 10;
+    const gap = TRANSCRIPT_INTER_ROW_GAP_PX;
+    const totalH = total * 10 + (total - 1) * gap;
     const maxScroll = Math.max(0, totalH - viewport);
     expect(scrollTopToCenterRowIndex(19, total, viewport, getRowHeight)).toBe(maxScroll);
   });
