@@ -1288,9 +1288,18 @@ function PlaybackTab({
             // so we suppress it to unblock live-tail mode in
             // `LiveTranscript` (which gates live-tail on
             // `playbackClock == null && recordingElapsedMs != null`).
-            // Post-recording: revert to file-playback sync so karaoke
-            // highlighting tracks `tapeClock.positionMs`.
-            playbackClock={isLive ? null : tapeClock}
+            //
+            // Post-recording: pass `tapeClock` only after `tapeAudioEl`
+            // is wired. `useHtmlMediaClock(null)` returns
+            // `{ positionMs: 0, durationMs: 0 }` (a truthy object!), so
+            // forwarding it before the element is attached makes
+            // `LiveTranscript` engage playback-sync at ms=0 and centre
+            // on sentence 0 for one paint. After the deep-link seek
+            // lands (`setTapeAudioEl(audio)` inside the seek effect),
+            // the prop transitions from null → real clock, and the
+            // playback re-centre effect runs exactly once on the
+            // correct sentence.
+            playbackClock={isLive || tapeAudioEl == null ? null : tapeClock}
             recordingElapsedMs={isLive ? elapsedMs : null}
             enableSpeakerActions
             layout="column-fill"
