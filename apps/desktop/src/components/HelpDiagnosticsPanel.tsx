@@ -1,10 +1,28 @@
 import { useCallback, useEffect, useState } from 'react';
 
 import { getRecentClientErrors } from '../lib/clientErrorBuffer.js';
-import type { DiagnosticInfo, SyncQueuePeekRow } from '../lib/diagnosticsTypes.js';
+import type {
+  CloudSyncDiagnostics,
+  DiagnosticInfo,
+  SyncQueuePeekRow,
+} from '../lib/diagnosticsTypes.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 
 const ISSUES_URL = 'https://github.com/NumanIbnMazid/lumen/issues/new?labels=bug&template=blank';
+
+/** Human-readable Turso ping line for Help UI and copied bundles (no secrets). */
+function formatCloudSyncLastPing(cloud: CloudSyncDiagnostics): string {
+  if (!cloud.urlConfigured) {
+    return 'n/a — LUMEN_CLOUD_SYNC_URL not set (remote checks off; see .env.example)';
+  }
+  if (!cloud.authTokenConfigured) {
+    return 'n/a — LUMEN_CLOUD_SYNC_AUTH_TOKEN not set (ping needs URL + token)';
+  }
+  if (cloud.lastRemotePingSucceeded === null) {
+    return 'not yet — background tick runs about every 2 min while the app is open';
+  }
+  return cloud.lastRemotePingSucceeded ? 'ok' : 'failed';
+}
 
 export function HelpDiagnosticsPanel() {
   const [info, setInfo] = useState<DiagnosticInfo | null>(null);
@@ -62,13 +80,7 @@ export function HelpDiagnosticsPanel() {
       '--- Cloud sync remote (brief 0014) ---',
       `LUMEN_CLOUD_SYNC_URL set: ${info?.cloudSync.urlConfigured ?? '?'}`,
       `LUMEN_CLOUD_SYNC_AUTH_TOKEN set: ${info?.cloudSync.authTokenConfigured ?? '?'}`,
-      `Last remote ping: ${
-        info?.cloudSync.lastRemotePingSucceeded == null
-          ? 'not attempted yet'
-          : info.cloudSync.lastRemotePingSucceeded
-            ? 'ok'
-            : 'failed'
-      }`,
+      `Last remote ping: ${info?.cloudSync ? formatCloudSyncLastPing(info.cloudSync) : '?'}`,
       '',
     ];
     if (peekRows && peekRows.length > 0) {
@@ -152,12 +164,7 @@ export function HelpDiagnosticsPanel() {
               URL configured: {info.cloudSync.urlConfigured ? 'yes' : 'no'} · Token configured:{' '}
               {info.cloudSync.authTokenConfigured ? 'yes' : 'no'}
               <br />
-              Last ping:{' '}
-              {info.cloudSync.lastRemotePingSucceeded == null
-                ? 'not yet (background tick every 2 min when URL is set)'
-                : info.cloudSync.lastRemotePingSucceeded
-                  ? 'ok'
-                  : 'failed'}
+              Last ping: {formatCloudSyncLastPing(info.cloudSync)}
             </dd>
           </dl>
           <div
