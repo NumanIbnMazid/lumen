@@ -52,6 +52,15 @@ impl SyncPushTable {
     }
 }
 
+/// One row from `sync_state` for debugging / a future push worker.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncQueuePeekRow {
+    pub table_name: String,
+    pub row_id: String,
+    pub state: String,
+}
+
 /// Row counts in `sync_state` by queue phase (local-only until a push worker exists).
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]

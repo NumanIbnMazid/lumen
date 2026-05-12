@@ -1268,6 +1268,41 @@ impl DbHandle {
         })
     }
 
+    /// Sample rows from `sync_state` (read-only). `limit` is clamped to 1..=500.
+    pub fn sync_queue_peek(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<crate::sync::SyncQueuePeekRow>, DbError> {
+        let cap = limit.clamp(1, 500) as i64;
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT table_name, row_id, state FROM sync_state
+             ORDER BY CASE state
+               WHEN ?1 THEN 0
+               WHEN ?2 THEN 1
+               ELSE 2
+             END,
+             table_name,
+             row_id
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                crate::sync::STATE_PENDING_PUSH,
+                crate::sync::STATE_IN_FLIGHT,
+                cap
+            ],
+            |row| {
+                Ok(crate::sync::SyncQueuePeekRow {
+                    table_name: row.get(0)?,
+                    row_id: row.get(1)?,
+                    state: row.get(2)?,
+                })
+            },
+        )?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+    }
+
     pub fn insert_meeting(&self, meeting_id: &str) -> Result<(), DbError> {
         let now = now_ms();
         let title = session_placeholder_title(now);
@@ -3766,6 +3801,20 @@ mod overlapping_schema_migration_tests {
         let s2 = db.sync_queue_snapshot().unwrap();
         assert!(s2.total_rows >= 1);
         assert!(s2.pending_push >= 1);
+    }
+
+    #[test]
+    fn sync_queue_peek_returns_pending_rows() {
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-peek").unwrap();
+        let rows = db.sync_queue_peek(10).unwrap();
+        assert!(
+            rows.iter().any(|r| {
+                r.table_name == "meeting" && r.row_id == "m-peek" && r.state == "pending_push"
+            }),
+            "{rows:?}"
+        );
     }
 
     #[test]

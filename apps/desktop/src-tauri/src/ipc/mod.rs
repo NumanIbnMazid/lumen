@@ -7,4 +7,5 @@ pub mod recap_prompt;
 pub mod recording;
 pub mod settings;
 pub mod sidecar_summarize;
+pub mod sync_queue;
 pub mod transcription;

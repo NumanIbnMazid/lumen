@@ -25,6 +25,7 @@ use std::{
 use audio::RecordingHandle;
 use db::DbHandle;
 use ipc::diagnostics::{get_diagnostic_info, open_external_url, reveal_log_folder};
+use ipc::sync_queue::peek_sync_queue;
 use ipc::{
     devices::{get_install_device_id, list_devices, remove_device},
     margins::{add_note, delete_note, list_notes, update_note},
@@ -452,6 +453,7 @@ fn main() {
             get_diagnostic_info,
             open_external_url,
             reveal_log_folder,
+            peek_sync_queue,
             // recording
             list_audio_input_devices,
             start_recording,
