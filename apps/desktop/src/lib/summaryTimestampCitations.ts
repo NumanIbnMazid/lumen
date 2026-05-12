@@ -29,6 +29,22 @@
  * All times normalise to **milliseconds from the start of the recording**.
  */
 
+/**
+ * Milliseconds added to recap citation times when opening **Audio Playback**
+ * only. Citation starts often sit on ASR / sentence boundaries; seeking
+ * exactly there can make karaoke briefly resolve to the **previous** line
+ * until the playhead advances into the cited utterance.
+ */
+export const RECAP_CITATION_PLAYBACK_SEEK_OFFSET_MS = 150;
+
+/**
+ * Floors the source ms, adds {@link RECAP_CITATION_PLAYBACK_SEEK_OFFSET_MS},
+ * and clamps at zero — use for `?t=` when navigating Recap → playback.
+ */
+export function applyRecapCitationPlaybackSeekMs(ms: number): number {
+  return Math.max(0, Math.floor(ms) + RECAP_CITATION_PLAYBACK_SEEK_OFFSET_MS);
+}
+
 export interface CitationRange {
   /** Inclusive start in ms (0-based from recording start). */
   startMs: number;
