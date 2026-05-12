@@ -3,9 +3,10 @@
 //! When `LUMEN_CLOUD_SYNC_URL` is non-empty, a Tokio interval task runs every
 //! two minutes. If `LUMEN_CLOUD_SYNC_AUTH_TOKEN` is also set, the tick pings the
 //! remote libSQL endpoint. After a **successful** ping it claims a batch of
-//! `pending_push` rows, upserts `meeting` then `recording` then `transcript_segment`
-//! rows to Turso (dependency order), and reverts or marks clean in `sync_state`.
-//! Other tables are reverted with a diagnostic `last_error` until their push paths exist.
+//! `pending_push` rows, upserts in dependency order (`meeting` → `speaker` →
+//! `speaker_embedding` → `recording` → `transcript_segment`), then marks rows
+//! `clean` or reverts with `last_error`. Other tables are reverted until their
+//! push paths exist.
 
 use std::{
     sync::atomic::{AtomicBool, AtomicU8, Ordering},
@@ -111,15 +112,21 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
     }
 
     let meeting_table = super::SyncPushTable::Meeting.as_str();
+    let speaker_table = super::SyncPushTable::Speaker.as_str();
+    let speaker_embedding_table = super::SyncPushTable::SpeakerEmbedding.as_str();
     let recording_table = super::SyncPushTable::Recording.as_str();
     let transcript_table = super::SyncPushTable::TranscriptSegment.as_str();
     let mut unsupported: Vec<(String, String)> = Vec::new();
     let mut meeting_ids: Vec<String> = Vec::new();
+    let mut speaker_ids: Vec<String> = Vec::new();
+    let mut speaker_embedding_ids: Vec<String> = Vec::new();
     let mut recording_ids: Vec<String> = Vec::new();
     let mut transcript_segment_ids: Vec<String> = Vec::new();
     for row in &claimed {
         match row.table_name.as_str() {
             t if t == meeting_table => meeting_ids.push(row.row_id.clone()),
+            t if t == speaker_table => speaker_ids.push(row.row_id.clone()),
+            t if t == speaker_embedding_table => speaker_embedding_ids.push(row.row_id.clone()),
             t if t == recording_table => recording_ids.push(row.row_id.clone()),
             t if t == transcript_table => transcript_segment_ids.push(row.row_id.clone()),
             _ => unsupported.push((row.table_name.clone(), row.row_id.clone())),
@@ -132,7 +139,7 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
         tokio::task::spawn_blocking(move || {
             dbu.sync_revert_in_flight_to_pending_push(
                 &keys,
-                "push: table not implemented yet (`meeting`, `recording`, `transcript_segment` only)",
+                "push: table not implemented yet (see meeting / speaker / speaker_embedding / recording / transcript_segment)",
             )
         })
         .await
@@ -177,6 +184,92 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
                 log::warn!("cloud sync push meeting {}: {}", snap.id, e);
                 let dbf = db.clone();
                 let key = vec![(meeting_table.to_string(), snap.id.clone())];
+                let err = clip_push_error_message(&e);
+                tokio::task::spawn_blocking(move || {
+                    dbf.sync_revert_in_flight_to_pending_push(&key, &err)
+                })
+                .await
+                .map_err(|e2| format!("revert after upsert join: {e2}"))?
+                .map_err(|e2| format!("revert after upsert: {e2}"))?;
+            }
+        }
+    }
+
+    for spk in speaker_ids {
+        let speaker_id = spk.clone();
+        let db_read = db.clone();
+        let snapshot =
+            tokio::task::spawn_blocking(move || db_read.speaker_row_for_cloud_push(&speaker_id))
+                .await
+                .map_err(|e| format!("speaker read join: {e}"))?
+                .map_err(|e| format!("speaker read: {e}"))?;
+
+        let Some(snap) = snapshot else {
+            let dbf = db.clone();
+            let key = vec![(speaker_table.to_string(), spk)];
+            tokio::task::spawn_blocking(move || {
+                dbf.sync_revert_in_flight_to_pending_push(&key, "speaker row missing locally")
+            })
+            .await
+            .map_err(|e| format!("revert missing join: {e}"))?
+            .map_err(|e| format!("revert missing: {e}"))?;
+            continue;
+        };
+
+        match super::turso::upsert_speaker_remote(&remote_conn, &snap).await {
+            Ok(()) => succeeded.push((speaker_table.to_string(), snap.id.clone())),
+            Err(e) => {
+                log::warn!("cloud sync push speaker {}: {}", snap.id, e);
+                let dbf = db.clone();
+                let key = vec![(speaker_table.to_string(), snap.id.clone())];
+                let err = clip_push_error_message(&e);
+                tokio::task::spawn_blocking(move || {
+                    dbf.sync_revert_in_flight_to_pending_push(&key, &err)
+                })
+                .await
+                .map_err(|e2| format!("revert after upsert join: {e2}"))?
+                .map_err(|e2| format!("revert after upsert: {e2}"))?;
+            }
+        }
+    }
+
+    for se_id in speaker_embedding_ids {
+        let speaker_id = se_id.clone();
+        let db_read = db.clone();
+        let snapshot = tokio::task::spawn_blocking(move || {
+            db_read.speaker_embedding_row_for_cloud_push(&speaker_id)
+        })
+        .await
+        .map_err(|e| format!("speaker_embedding read join: {e}"))?
+        .map_err(|e| format!("speaker_embedding read: {e}"))?;
+
+        let Some(snap) = snapshot else {
+            let dbf = db.clone();
+            let key = vec![(speaker_embedding_table.to_string(), se_id)];
+            tokio::task::spawn_blocking(move || {
+                dbf.sync_revert_in_flight_to_pending_push(
+                    &key,
+                    "speaker_embedding row missing locally",
+                )
+            })
+            .await
+            .map_err(|e| format!("revert missing join: {e}"))?
+            .map_err(|e| format!("revert missing: {e}"))?;
+            continue;
+        };
+
+        match super::turso::upsert_speaker_embedding_remote(&remote_conn, &snap).await {
+            Ok(()) => {
+                succeeded.push((speaker_embedding_table.to_string(), snap.speaker_id.clone()))
+            }
+            Err(e) => {
+                log::warn!(
+                    "cloud sync push speaker_embedding {}: {}",
+                    snap.speaker_id,
+                    e
+                );
+                let dbf = db.clone();
+                let key = vec![(speaker_embedding_table.to_string(), snap.speaker_id.clone())];
                 let err = clip_push_error_message(&e);
                 tokio::task::spawn_blocking(move || {
                     dbf.sync_revert_in_flight_to_pending_push(&key, &err)

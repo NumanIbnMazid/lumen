@@ -1221,6 +1221,7 @@ impl DbHandle {
               OR (table_name = '{}' AND row_id IN (SELECT id FROM recording WHERE meeting_id = ?1))
               OR (table_name = '{}' AND row_id IN (SELECT id FROM transcript_segment WHERE meeting_id = ?1))
               OR (table_name = '{}' AND row_id IN (SELECT id FROM speaker WHERE meeting_id = ?1))
+              OR (table_name = '{}' AND row_id IN (SELECT speaker_id FROM speaker_embedding WHERE speaker_id IN (SELECT id FROM speaker WHERE meeting_id = ?1)))
               OR (table_name = '{}' AND row_id IN (SELECT id FROM private_note WHERE meeting_id = ?1))
               OR (table_name = '{}' AND row_id IN (SELECT id FROM summary WHERE meeting_id = ?1))
               OR (table_name = '{}' AND row_id IN (SELECT ss.id FROM summary_section ss INNER JOIN summary s ON ss.summary_id = s.id WHERE s.meeting_id = ?1))
@@ -1230,6 +1231,7 @@ impl DbHandle {
             T::Recording.as_str(),
             T::TranscriptSegment.as_str(),
             T::Speaker.as_str(),
+            T::SpeakerEmbedding.as_str(),
             T::PrivateNote.as_str(),
             T::Summary.as_str(),
             T::SummarySection.as_str(),
@@ -1517,6 +1519,61 @@ impl DbHandle {
                     user_id: r.get(11)?,
                     updated_at: r.get(12)?,
                     deleted_at: r.get(13)?,
+                })
+            })
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Reads one `speaker` row for upsert into a Turso / libSQL remote that mirrors local DDL.
+    pub fn speaker_row_for_cloud_push(
+        &self,
+        speaker_id: &str,
+    ) -> Result<Option<crate::sync::SpeakerPushRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, meeting_id, label, name, voice_profile_id, match_source, created_at,
+                    user_id, updated_at, deleted_at
+             FROM speaker WHERE id = ?1",
+        )?;
+        let row = stmt
+            .query_row(params![speaker_id], |r| {
+                Ok(crate::sync::SpeakerPushRow {
+                    id: r.get(0)?,
+                    meeting_id: r.get(1)?,
+                    label: r.get(2)?,
+                    name: r.get(3)?,
+                    voice_profile_id: r.get(4)?,
+                    match_source: r.get(5)?,
+                    created_at: r.get(6)?,
+                    user_id: r.get(7)?,
+                    updated_at: r.get(8)?,
+                    deleted_at: r.get(9)?,
+                })
+            })
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Reads one `speaker_embedding` row for upsert into a Turso / libSQL remote that mirrors local DDL.
+    pub fn speaker_embedding_row_for_cloud_push(
+        &self,
+        speaker_id: &str,
+    ) -> Result<Option<crate::sync::SpeakerEmbeddingPushRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT speaker_id, embedding, created_at, user_id, updated_at, deleted_at
+             FROM speaker_embedding WHERE speaker_id = ?1",
+        )?;
+        let row = stmt
+            .query_row(params![speaker_id], |r| {
+                Ok(crate::sync::SpeakerEmbeddingPushRow {
+                    speaker_id: r.get(0)?,
+                    embedding: r.get(1)?,
+                    created_at: r.get(2)?,
+                    user_id: r.get(3)?,
+                    updated_at: r.get(4)?,
+                    deleted_at: r.get(5)?,
                 })
             })
             .optional()?;
@@ -2688,7 +2745,6 @@ impl DbHandle {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub fn upsert_speaker_embedding(
         &self,
         speaker_id: &str,
@@ -2697,12 +2753,14 @@ impl DbHandle {
         if embedding.is_empty() {
             return Ok(());
         }
-        self.conn.lock().unwrap().execute(
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
             "INSERT INTO speaker_embedding (speaker_id, embedding, created_at)
              VALUES (?1, ?2, ?3)
              ON CONFLICT(speaker_id) DO UPDATE SET embedding = excluded.embedding, created_at = excluded.created_at",
             params![speaker_id, f32_to_blob(embedding), now_ms()],
         )?;
+        Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::SpeakerEmbedding, speaker_id)?;
         Ok(())
     }
 
@@ -3993,6 +4051,44 @@ mod overlapping_schema_migration_tests {
         assert_eq!(row.end_ms, 500);
         assert!(db
             .transcript_segment_row_for_cloud_push("missing")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn speaker_row_for_cloud_push_reads_snapshot() {
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-spk-snap").unwrap();
+        let spk = db.insert_speaker_streaming("m-spk-snap", "A").unwrap();
+        let row = db
+            .speaker_row_for_cloud_push(&spk.id)
+            .unwrap()
+            .expect("speaker");
+        assert_eq!(row.id, spk.id);
+        assert_eq!(row.meeting_id, "m-spk-snap");
+        assert_eq!(row.label, "A");
+        assert_eq!(row.match_source, "unknown");
+        assert!(db.speaker_row_for_cloud_push("nope").unwrap().is_none());
+    }
+
+    #[test]
+    fn speaker_embedding_row_for_cloud_push_reads_snapshot() {
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-emb-snap").unwrap();
+        let spk = db.insert_speaker_streaming("m-emb-snap", "B").unwrap();
+        db.upsert_speaker_embedding(&spk.id, &[0.0_f32, 1.0_f32, -1.0_f32])
+            .unwrap();
+        let row = db
+            .speaker_embedding_row_for_cloud_push(&spk.id)
+            .unwrap()
+            .expect("embedding");
+        assert_eq!(row.speaker_id, spk.id);
+        assert_eq!(row.embedding.len(), 12);
+        assert!(row.created_at > 0);
+        assert!(db
+            .speaker_embedding_row_for_cloud_push("missing")
             .unwrap()
             .is_none());
     }

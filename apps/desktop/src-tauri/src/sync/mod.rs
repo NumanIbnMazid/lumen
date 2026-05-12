@@ -11,8 +11,8 @@
 //!
 //! [`push_tick`] starts a background interval when `LUMEN_CLOUD_SYNC_URL` is
 //! set; with `LUMEN_CLOUD_SYNC_AUTH_TOKEN` it pings Turso via [`turso`] and
-//! pushes `meeting`, `recording`, and `transcript_segment` rows when the remote
-//! database mirrors local DDL.
+//! pushes `meeting`, `speaker`, `speaker_embedding`, `recording`, and
+//! `transcript_segment` rows when the remote database mirrors local DDL.
 //!
 //! Other tables and states from the brief (`pending_delete`, tombstones) land
 //! in follow-up work.
@@ -41,6 +41,7 @@ pub enum SyncPushTable {
     Recording,
     TranscriptSegment,
     Speaker,
+    SpeakerEmbedding,
     PrivateNote,
     Summary,
     SummarySection,
@@ -55,6 +56,7 @@ impl SyncPushTable {
             Self::Recording => "recording",
             Self::TranscriptSegment => "transcript_segment",
             Self::Speaker => "speaker",
+            Self::SpeakerEmbedding => "speaker_embedding",
             Self::PrivateNote => "private_note",
             Self::Summary => "summary",
             Self::SummarySection => "summary_section",
@@ -128,6 +130,32 @@ pub struct TranscriptSegmentPushRow {
     pub speaker_id: Option<String>,
     pub speaker_updated_at: Option<i64>,
     pub speaker_update_reason: Option<String>,
+    pub created_at: i64,
+    pub user_id: Option<String>,
+    pub updated_at: Option<i64>,
+    pub deleted_at: Option<i64>,
+}
+
+/// Columns read from local `speaker` for `INSERT OR REPLACE` into a remote libSQL DB.
+#[derive(Debug, Clone)]
+pub struct SpeakerPushRow {
+    pub id: String,
+    pub meeting_id: String,
+    pub label: String,
+    pub name: Option<String>,
+    pub voice_profile_id: Option<String>,
+    pub match_source: String,
+    pub created_at: i64,
+    pub user_id: Option<String>,
+    pub updated_at: Option<i64>,
+    pub deleted_at: Option<i64>,
+}
+
+/// One `speaker_embedding` row (`speaker_id` is primary key) for remote upsert.
+#[derive(Debug, Clone)]
+pub struct SpeakerEmbeddingPushRow {
+    pub speaker_id: String,
+    pub embedding: Vec<u8>,
     pub created_at: i64,
     pub user_id: Option<String>,
     pub updated_at: Option<i64>,

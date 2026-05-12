@@ -56,6 +56,56 @@ pub async fn upsert_meeting_remote(
     Ok(())
 }
 
+/// Upserts one `speaker` row. The remote database must define the same columns as local SQLite.
+pub async fn upsert_speaker_remote(
+    conn: &libsql::Connection,
+    row: &super::SpeakerPushRow,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR REPLACE INTO speaker (id, meeting_id, label, name, voice_profile_id, \
+         match_source, created_at, user_id, updated_at, deleted_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        (
+            row.id.clone(),
+            row.meeting_id.clone(),
+            row.label.clone(),
+            row.name.clone(),
+            row.voice_profile_id.clone(),
+            row.match_source.clone(),
+            row.created_at,
+            row.user_id.clone(),
+            row.updated_at,
+            row.deleted_at,
+        ),
+    )
+    .await
+    .map_err(|e| format!("libsql execute: {e}"))?;
+    Ok(())
+}
+
+/// Upserts one `speaker_embedding` row (`speaker_id` is the primary key).
+pub async fn upsert_speaker_embedding_remote(
+    conn: &libsql::Connection,
+    row: &super::SpeakerEmbeddingPushRow,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR REPLACE INTO speaker_embedding (speaker_id, embedding, created_at, user_id, \
+         updated_at, deleted_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        (
+            row.speaker_id.clone(),
+            row.embedding.clone(),
+            row.created_at,
+            row.user_id.clone(),
+            row.updated_at,
+            row.deleted_at,
+        ),
+    )
+    .await
+    .map_err(|e| format!("libsql execute: {e}"))?;
+    Ok(())
+}
+
 /// Upserts one `recording` row. The remote database must define the same columns as local SQLite.
 pub async fn upsert_recording_remote(
     conn: &libsql::Connection,
