@@ -764,6 +764,107 @@ button:disabled,
   pointer-events: none;
 }
 
+/* ─── Recap inline citation jump badges (brief 0013) ───────────────────── */
+
+/* Wrap follows the closing `]` of a citation. Theme-aware: it pulls
+ * `--lumen-text-secondary` for the glyph colour and lifts on hover via
+ * `--lumen-hover-surface`. */
+.recap-citation-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: 4px;
+  vertical-align: baseline;
+  /* Decorations are non-editable; make sure the cursor reflects that. */
+  user-select: none;
+}
+
+.recap-citation-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  margin: 0;
+  border: 1px solid var(--lumen-glass-border);
+  border-radius: 5px;
+  background: var(--lumen-glass-fill);
+  color: var(--lumen-text-secondary);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease, transform
+    120ms ease;
+}
+
+.recap-citation-badge:hover {
+  background: var(--lumen-hover-surface);
+  color: var(--lumen-text-primary);
+  border-color: var(--lumen-glass-border-strong);
+}
+
+.recap-citation-badge:active {
+  transform: scale(0.94);
+}
+
+.recap-citation-badge:focus-visible {
+  outline: 2px solid var(--lumen-accent-from);
+  outline-offset: 1px;
+}
+
+.recap-citation-badge svg {
+  display: block;
+  width: 11px;
+  height: 11px;
+}
+
+/* ─── Recap manual-edit markers (brief 0013) ───────────────────────────── */
+
+/* `Decoration.node` adds this class to paragraph/list-item nodes whose
+ * trimmed text doesn't match any line from the LLM-generated original.
+ * The marker is intentionally subtle: a 2px tinted left edge + a faint
+ * background wash so the recap stays readable even when most lines are
+ * user-authored. */
+.recap-md-editor .ProseMirror .recap-line-edited {
+  position: relative;
+  padding-left: 8px;
+  /* `--lumen-accent-from` provides good contrast on all three themes; the
+   * mix gives us a subtle tint that doesn't overpower the text. */
+  background: color-mix(in srgb, var(--lumen-accent-from) 6%, transparent);
+  border-radius: 4px;
+  transition: background-color 150ms ease;
+}
+
+.recap-md-editor .ProseMirror .recap-line-edited::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0.15em;
+  bottom: 0.15em;
+  width: 2px;
+  background: var(--lumen-accent-from);
+  border-radius: 2px;
+  opacity: 0.55;
+}
+
+.recap-md-editor .ProseMirror .recap-line-edited:hover {
+  background: color-mix(in srgb, var(--lumen-accent-from) 11%, transparent);
+}
+
+/* Inside list items, the marker should hug the bullet's content area, not
+ * the list marker itself. `li > .recap-line-edited p` covers the
+ * paragraph-inside-list case TipTap normally produces. */
+.recap-md-editor .ProseMirror li.recap-line-edited {
+  padding-left: 4px;
+  /* List markers sit just outside; keep the tint inside the content box. */
+  background: color-mix(in srgb, var(--lumen-accent-from) 5%, transparent);
+}
+
+.recap-md-editor .ProseMirror li.recap-line-edited::before {
+  /* Hide the absolute-positioned bar — for list items the row already has
+   * the list marker visible, an extra bar makes the page noisy. */
+  display: none;
+}
+
 /* ─── Theme transition ─────────────────────────────────────────────────── */
 @media not (prefers-reduced-motion: reduce) {
   html {

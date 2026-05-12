@@ -5,6 +5,12 @@ import { EditorContent, useEditor } from '@tiptap/react';
 import StarterKit from '@tiptap/starter-kit';
 import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
 import { parseSummaryMarkdown, recapSectionHeadingElements } from '../lib/summaryMarkdown.js';
+import { SummaryCitationBadges } from '../lib/tiptap/summaryCitationBadges.js';
+import {
+  type RecapSectionEditMeta,
+  SummaryEditMarkers,
+  pushSectionsMeta,
+} from '../lib/tiptap/summaryEditMarkers.js';
 
 type SummarySection = {
   id: string;
@@ -14,6 +20,11 @@ type SummarySection = {
   anchorTimeS?: number | null;
   endTimeS?: number | null;
   transcriptContext?: string | null;
+  /** LLM-generated body captured at recap insert time. Drives the
+   * "edited" markers in the editor (see brief 0013). */
+  originalContent?: string | null;
+  /** First-divergence stamp from Rust. Drives the tooltip. */
+  manuallyEditedAt?: number | null;
 };
 
 export type SummaryPayload = {
@@ -43,15 +54,53 @@ type Props = {
   summaryId: string;
   /** Initial markdown for this summary (remount when `summaryId` changes). */
   initialMarkdown: string;
+  /** Per-section edit metadata for the manual-edit indicators. Refreshed
+   * after every sync via `onSynced`. */
+  sectionsMeta: RecapSectionEditMeta[];
+  /**
+   * Audio Playback jump target. Should both seek and start playback,
+   * matching `SessionDetail.seek(ms, true)` semantics.
+   */
+  onJumpAudio: (ms: number) => void;
+  /** Transcript (Echo) jump target — scrolls to the matching sentence. */
+  onJumpTranscript: (ms: number) => void;
   onSynced: (row: SummaryPayload) => void;
 };
 
 const SYNC_MS = 600;
 
 export const SummaryMarkdownEditor = forwardRef<SummaryMarkdownEditorHandle, Props>(
-  function SummaryMarkdownEditor({ meetingId, summaryId, initialMarkdown, onSynced }, ref) {
+  function SummaryMarkdownEditor(
+    {
+      meetingId,
+      summaryId,
+      initialMarkdown,
+      sectionsMeta,
+      onJumpAudio,
+      onJumpTranscript,
+      onSynced,
+    },
+    ref
+  ) {
     const syncTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
     const lastSent = useRef<string | null>(null);
+
+    // Callbacks are read at click time, so a stable ref keeps the editor
+    // from being torn down when the parent passes new function identities.
+    const callbacksRef = useRef({ onJumpAudio, onJumpTranscript });
+    useEffect(() => {
+      callbacksRef.current.onJumpAudio = onJumpAudio;
+      callbacksRef.current.onJumpTranscript = onJumpTranscript;
+    }, [onJumpAudio, onJumpTranscript]);
+
+    // Snapshot of `sectionsMeta` at the time the editor was created.
+    // `useEditor` is keyed to `summaryId`, so this only re-captures when
+    // the user switches between summaries; for all interim updates within
+    // a summary lifecycle we dispatch a `pushSectionsMeta` meta
+    // transaction (see the `useEffect` below). Stashing in a ref keeps
+    // the closure stable and avoids a TipTap rebuild on parent re-render.
+    const initialSectionsMetaRef = useRef<RecapSectionEditMeta[]>(sectionsMeta);
+    initialSectionsMetaRef.current = sectionsMeta;
 
     const editor = useEditor(
       {
@@ -65,6 +114,11 @@ export const SummaryMarkdownEditor = forwardRef<SummaryMarkdownEditorHandle, Pro
             placeholder:
               'Write in Markdown — one page. Use # for the title, ## for sections. **bold**, lists, `code`.',
           }),
+          SummaryCitationBadges.configure({
+            onJumpAudio: (ms) => callbacksRef.current.onJumpAudio(ms),
+            onJumpTranscript: (ms) => callbacksRef.current.onJumpTranscript(ms),
+          }),
+          SummaryEditMarkers.configure({ sections: initialSectionsMetaRef.current }),
         ],
         content: initialMarkdown,
         contentType: 'markdown',
@@ -121,6 +175,14 @@ export const SummaryMarkdownEditor = forwardRef<SummaryMarkdownEditorHandle, Pro
         if (syncTimer.current) clearTimeout(syncTimer.current);
       };
     }, []);
+
+    // Refresh per-section edit metadata in-place. The TipTap doc is not
+    // remounted — we just dispatch a plugin-state meta transaction so
+    // the decorations rebuild against the new originals / stamps.
+    useEffect(() => {
+      if (!editor) return;
+      pushSectionsMeta(editor.view, sectionsMeta);
+    }, [editor, sectionsMeta]);
 
     useImperativeHandle(
       ref,

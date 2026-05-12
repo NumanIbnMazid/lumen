@@ -13,7 +13,7 @@ import {
   useRef,
   useState,
 } from 'react';
-import { useLocation } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { useSettings } from '../hooks/useSettings.js';
 import { presentAppError } from '../lib/globalErrorHandlers.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
@@ -66,6 +66,11 @@ function normalizeSummaryPayload(row: SummaryPayload | null): SummaryPayload | n
         endTimeS:
           typeof s?.endTimeS === 'number' && Number.isFinite(s.endTimeS) ? s.endTimeS : null,
         transcriptContext: typeof s?.transcriptContext === 'string' ? s.transcriptContext : null,
+        originalContent: typeof s?.originalContent === 'string' ? s.originalContent : null,
+        manuallyEditedAt:
+          typeof s?.manuallyEditedAt === 'number' && Number.isFinite(s.manuallyEditedAt)
+            ? s.manuallyEditedAt
+            : null,
       }))
     : [];
   const keyTimestamps = Array.isArray(row.keyTimestamps)
@@ -215,6 +220,7 @@ function SessionRecapTabInner({
 }) {
   const { settings, save } = useSettings();
   const location = useLocation();
+  const navigate = useNavigate();
   const [summary, setSummary] = useState<SummaryPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [phase, setPhase] = useState<Phase>('idle');
@@ -553,6 +559,44 @@ function SessionRecapTabInner({
   /** True while diarization / summarization is running (events) or Regenerate is awaiting `generate_summary`. */
   const summaryPipelineBusy = showProgress || regenBusy;
 
+  /**
+   * Per-section edit metadata for the TipTap edit-marker extension.
+   *
+   * The extension keys decoration ranges by section heading text, so the
+   * `title` here MUST match the heading the editor will see after
+   * `buildDocumentMarkdown`. Built from `summary.sections` directly (in
+   * the same order TipTap will render them).
+   */
+  const sectionsMeta = useMemo(() => {
+    if (!summary) return [];
+    return summary.sections.map((s) => ({
+      title: s.title,
+      originalContent: s.originalContent ?? null,
+      manuallyEditedAt: s.manuallyEditedAt ?? null,
+    }));
+  }, [summary]);
+
+  /**
+   * Jump targets for the inline citation badges. Both callbacks dispatch
+   * a route change so the existing `?t=<ms>` deep-link wiring in
+   * `SessionDetail.tsx` does the actual playback / scroll work.
+   */
+  const handleJumpAudio = useCallback(
+    (ms: number) => {
+      const t = Math.max(0, Math.floor(ms));
+      navigate(`/sessions/${meetingId}/playback?t=${t}`);
+    },
+    [meetingId, navigate]
+  );
+
+  const handleJumpTranscript = useCallback(
+    (ms: number) => {
+      const t = Math.max(0, Math.floor(ms));
+      navigate(`/sessions/${meetingId}/echo?t=${t}`);
+    },
+    [meetingId, navigate]
+  );
+
   const recapMarkdownDoc = useMemo(() => {
     if (!summary) return '';
     const customs = settings?.summaryCustomTemplates ?? [];
@@ -849,6 +893,9 @@ function SessionRecapTabInner({
                   meetingId={meetingId}
                   summaryId={summary.id}
                   initialMarkdown={recapMarkdownDoc}
+                  sectionsMeta={sectionsMeta}
+                  onJumpAudio={handleJumpAudio}
+                  onJumpTranscript={handleJumpTranscript}
                   onSynced={(row) => setSummary(normalizeSummaryPayload(row))}
                 />
               </RecapMarkdownEditorBoundary>

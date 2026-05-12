@@ -28,6 +28,19 @@ Quality requirements:
 - `transcript_evidence` should be short quotes, not a full reprint of the transcript.
 - `key_timestamps` should reflect moments a reader would jump to (decisions, pivot points, demos, conflicts). If few timestamps exist, return a small set or an empty array rather than padding with guesses.
 
+Inline timestamp citations (REQUIRED inside `content` Markdown):
+- Every bullet, action item, or sentence that maps to a **specific** transcript span MUST end with a bracketed citation referring to the `[MM:SS]` markers in the transcript you were given. The desktop app converts these citations into clickable jump-to-audio / jump-to-transcript controls, so they are user-facing affordances, not metadata.
+- Allowed citation forms — use exactly these shapes, nothing else:
+  - `[MM:SS]` — a single instant.
+  - `[MM:SS-MM:SS]` — a single contiguous span (start hyphen end).
+  - `[MM:SS-MM:SS, MM:SS-MM:SS]` — multiple ranges discussed for the same point, comma-separated, with a single space after each comma.
+  - `[HH:MM:SS]` / `[HH:MM:SS-HH:MM:SS]` — same shapes with hours when the meeting runs past 60 minutes. Do not pad short meetings with hours.
+- Placement: the citation goes at the very end of the bullet text, after the closing period, preceded by a single space. Example: `- Clarify API documentation access for partners and internal teams (pre-screen, DataBridge). [00:24-02:17, 44:26-45:02]`
+- Scope: cite the **narrowest** transcript span that genuinely supports the bullet. A 30 s range is far more useful than a 12 min range. If the discussion returns to the same point later, use multi-range form rather than widening to a single huge span.
+- If a bullet generalises across the whole meeting and no specific transcript span supports it (e.g. a high-level summary line, a header gloss, a meta observation), **omit the citation entirely**. Do not write `[N/A]`, `[??:??]`, `[unknown]`, `[various]`, or an empty `[]`. A bullet without a citation is correct and expected.
+- Apply the same rule to `action_items[]` strings — append a citation when the action ties to a specific commitment moment in the transcript, omit when the action is implied across multiple moments.
+- Citations and `key_timestamps` are independent: `key_timestamps` is the table of contents for the whole recording; inline citations are line-level support. Both can be present without redundancy.
+
 SELF-CHECK before returning JSON:
 - If you cannot support a bullet with the transcript, remove or rephrase it.
 - If action items are implied, list them with the clearest owner/timing the transcript allows; do not add owners that were never discussed.
