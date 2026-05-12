@@ -59,6 +59,17 @@ export function HelpDiagnosticsPanel() {
       `  pending_delete: ${info?.syncQueue.pendingDelete ?? '?'}`,
       `  clean: ${info?.syncQueue.clean ?? '?'}`,
       '',
+      '--- Cloud sync remote (brief 0014) ---',
+      `LUMEN_CLOUD_SYNC_URL set: ${info?.cloudSync.urlConfigured ?? '?'}`,
+      `LUMEN_CLOUD_SYNC_AUTH_TOKEN set: ${info?.cloudSync.authTokenConfigured ?? '?'}`,
+      `Last remote ping: ${
+        info?.cloudSync.lastRemotePingSucceeded == null
+          ? 'not attempted yet'
+          : info.cloudSync.lastRemotePingSucceeded
+            ? 'ok'
+            : 'failed'
+      }`,
+      '',
     ];
     if (peekRows && peekRows.length > 0) {
       lines.push('--- sync_state sample (up to 50 rows) ---');
@@ -135,6 +146,18 @@ export function HelpDiagnosticsPanel() {
             <dd style={{ color: 'var(--lumen-text-secondary)' }}>
               {info.syncQueue.pendingPush} pending_push · {info.syncQueue.inFlight} in_flight ·{' '}
               {info.syncQueue.totalRows} rows total
+            </dd>
+            <dt style={{ color: 'var(--lumen-text-muted)' }}>Turso (remote)</dt>
+            <dd style={{ color: 'var(--lumen-text-secondary)' }}>
+              URL configured: {info.cloudSync.urlConfigured ? 'yes' : 'no'} · Token configured:{' '}
+              {info.cloudSync.authTokenConfigured ? 'yes' : 'no'}
+              <br />
+              Last ping:{' '}
+              {info.cloudSync.lastRemotePingSucceeded == null
+                ? 'not yet (background tick every 2 min when URL is set)'
+                : info.cloudSync.lastRemotePingSucceeded
+                  ? 'ok'
+                  : 'failed'}
             </dd>
           </dl>
           <div

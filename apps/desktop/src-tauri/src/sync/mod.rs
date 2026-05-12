@@ -10,12 +10,13 @@
 //! does not strand rows in `in_flight` forever.
 //!
 //! [`push_tick`] starts a background interval when `LUMEN_CLOUD_SYNC_URL` is
-//! set (stub until Turso is wired).
+//! set; with `LUMEN_CLOUD_SYNC_AUTH_TOKEN` it pings Turso via [`turso`].
 //!
 //! Other states from the brief (`pending_delete`, `clean`) will be used once
 //! the worker marks round-trips and tombstones.
 
 pub mod push_tick;
+pub mod turso;
 
 use serde::Serialize;
 

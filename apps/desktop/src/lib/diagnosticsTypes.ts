@@ -1,4 +1,4 @@
-/** Mirrors Rust `ipc::diagnostics::DiagnosticInfo` (camelCase). */
+/** Mirrors Rust `sync::SyncQueueSnapshot` (camelCase). */
 export interface SyncQueueSnapshot {
   totalRows: number;
   pendingPush: number;
@@ -14,6 +14,13 @@ export interface SyncQueuePeekRow {
   state: string;
 }
 
+/** Mirrors Rust `ipc::diagnostics::CloudSyncDiagnostics` (camelCase). */
+export interface CloudSyncDiagnostics {
+  urlConfigured: boolean;
+  authTokenConfigured: boolean;
+  lastRemotePingSucceeded: boolean | null;
+}
+
 /** Mirrors Rust `ipc::diagnostics::DiagnosticInfo` (camelCase). */
 export interface DiagnosticInfo {
   appVersion: string;
@@ -23,4 +30,5 @@ export interface DiagnosticInfo {
   logDirectory: string | null;
   primaryLogFileHint: string | null;
   syncQueue: SyncQueueSnapshot;
+  cloudSync: CloudSyncDiagnostics;
 }

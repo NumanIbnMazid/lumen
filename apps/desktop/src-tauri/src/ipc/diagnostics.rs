@@ -3,7 +3,18 @@ use std::sync::Arc;
 use tauri::{AppHandle, Manager, State};
 
 use crate::db::DbHandle;
+use crate::sync::push_tick;
 use crate::sync::SyncQueueSnapshot;
+
+/// Turso / libSQL connectivity hints for support (no secrets).
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudSyncDiagnostics {
+    pub url_configured: bool,
+    pub auth_token_configured: bool,
+    /// `None` until a ping has been attempted with both URL and token (e.g. background tick).
+    pub last_remote_ping_succeeded: Option<bool>,
+}
 
 /// Snapshot for bug reports and support (paths are OS-standard per Tauri).
 #[derive(Debug, Serialize)]
@@ -19,6 +30,7 @@ pub struct DiagnosticInfo {
     pub primary_log_file_hint: Option<String>,
     /// Local `sync_state` queue (brief 0014); zeros until writes enqueue rows.
     pub sync_queue: SyncQueueSnapshot,
+    pub cloud_sync: CloudSyncDiagnostics,
 }
 
 #[tauri::command]
@@ -41,6 +53,18 @@ pub fn get_diagnostic_info(
         .sync_queue_snapshot()
         .map_err(|e| format!("sync queue snapshot: {e}"))?;
 
+    let url_configured = std::env::var("LUMEN_CLOUD_SYNC_URL")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let auth_token_configured = std::env::var("LUMEN_CLOUD_SYNC_AUTH_TOKEN")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let cloud_sync = CloudSyncDiagnostics {
+        url_configured,
+        auth_token_configured,
+        last_remote_ping_succeeded: push_tick::last_remote_ping_succeeded(),
+    };
+
     Ok(DiagnosticInfo {
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         platform: std::env::consts::OS.to_string(),
@@ -49,6 +73,7 @@ pub fn get_diagnostic_info(
         log_directory,
         primary_log_file_hint,
         sync_queue,
+        cloud_sync,
     })
 }
 
