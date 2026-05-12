@@ -3328,7 +3328,7 @@ mod session_placeholder_title_tests {
 
 #[cfg(test)]
 mod overlapping_schema_migration_tests {
-    use rusqlite::{Connection, OptionalExtension};
+    use rusqlite::{params, Connection, OptionalExtension};
 
     use super::{
         ensure_cloud_sync_schema, ensure_speaker_match_source_column,
@@ -3449,6 +3449,39 @@ mod overlapping_schema_migration_tests {
         let id = db.install_device_id().unwrap().expect("install id");
         let err = db.mark_device_removed(&id).unwrap_err();
         assert!(matches!(err, super::DbError::CannotRemoveOwnInstall));
+    }
+
+    /// Brief 0014 §E.3 — soft-remove hides the row in Settings but playback / session chips
+    /// still resolve the label so "audio on other device" stays honest.
+    #[test]
+    fn get_device_label_platform_includes_soft_removed_devices() {
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        let other_id = "00000000-0000-0000-0000-00000000aaaa";
+        let now = super::now_ms();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO device (id, user_id, label, platform, created_at, last_seen_at)
+                 VALUES (?1, '', 'Other Mac', 'macos', ?2, ?2)",
+                params![other_id, now],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            db.get_device_label_platform(other_id).unwrap(),
+            Some(("Other Mac".to_string(), "macos".to_string()))
+        );
+        db.mark_device_removed(other_id).unwrap();
+        assert!(db
+            .list_devices_visible()
+            .unwrap()
+            .iter()
+            .all(|r| r.id != other_id));
+        assert_eq!(
+            db.get_device_label_platform(other_id).unwrap(),
+            Some(("Other Mac".to_string(), "macos".to_string()))
+        );
     }
 
     #[test]
