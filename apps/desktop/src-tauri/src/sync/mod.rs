@@ -10,16 +10,14 @@
 //! strand rows in `in_flight` forever.
 //!
 //! [`push_tick`] starts a background interval when `LUMEN_CLOUD_SYNC_URL` is
-//! set; with `LUMEN_CLOUD_SYNC_AUTH_TOKEN` it pings Turso via [`turso`] and
-//! pushes `meeting`, `device`, the voice library (`voice_profile`, `voice_embedding`,
-//! `voice_profile_identifier`), `speaker`, `speaker_embedding`, `recording`,
-//! `transcript_segment`, then the recap stack (`summary`, `summary_section`,
-//! `summary_action_item`, `summary_timestamp`), then `private_note` when the
-//! remote database mirrors local DDL.
+//! set; with `LUMEN_CLOUD_SYNC_AUTH_TOKEN` it pings Turso via [`turso`],
+//! pushes local changes, then runs [`pull_tick::pull_once_after_ping`] to
+//! merge remote `meeting` rows (first pull slice) using [`sync_cursor`].
 //!
 //! Other tables and states from the brief (`pending_delete`, tombstones) land
 //! in follow-up work.
 
+pub mod pull_tick;
 pub mod push_tick;
 pub mod turso;
 
@@ -36,6 +34,9 @@ pub const STATE_PENDING_PUSH: &str = "pending_push";
 
 /// `sync_state.state` — a round-trip is in progress (worker must not clobber).
 pub const STATE_IN_FLIGHT: &str = "in_flight";
+
+/// Placeholder `sync_cursor.user_id` until Supabase auth supplies `auth.uid()` (brief 0014 §A).
+pub const SYNC_PULL_DEFAULT_USER_ID: &str = "";
 
 /// Tables that participate in the future cloud push queue (`sync_state.table_name`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -8,7 +8,8 @@
 //! `speaker_embedding` → `recording` → `transcript_segment` → `summary` →
 //! `summary_section` → `summary_action_item` → `summary_timestamp` →
 //! `private_note`), then marks rows `clean` or reverts with `last_error`. Other
-//! tables are reverted until their push paths exist.
+//! tables are reverted until their push paths exist. It then runs a Turso → local
+//! `meeting` pull slice ([`super::pull_tick::pull_once_after_ping`]).
 
 use std::{
     sync::atomic::{AtomicBool, AtomicU8, Ordering},
@@ -68,7 +69,7 @@ fn clip_push_error_message(msg: &str) -> String {
     }
 }
 
-/// Runs one interval tick: optional Turso ping, then a push slice when ping succeeded.
+/// Runs one interval tick: optional Turso ping, then push and meeting pull when ping succeeded.
 pub async fn run_cloud_sync_tick(db: &std::sync::Arc<crate::db::DbHandle>) {
     let mut remote_reachable = false;
     match super::turso::remote_credentials() {
@@ -96,6 +97,9 @@ pub async fn run_cloud_sync_tick(db: &std::sync::Arc<crate::db::DbHandle>) {
     if remote_reachable {
         if let Err(e) = push_once_after_ping(db).await {
             log::warn!("cloud sync push: {e}");
+        }
+        if let Err(e) = super::pull_tick::pull_once_after_ping(db).await {
+            log::warn!("cloud sync pull: {e}");
         }
     }
 }

@@ -394,3 +394,44 @@ pub async fn upsert_private_note_remote(
     .map_err(|e| format!("libsql execute: {e}"))?;
     Ok(())
 }
+
+/// Fetches `meeting` rows changed after `since_exclusive` for the Turso → local pull path.
+pub async fn fetch_meetings_changed_since_remote(
+    conn: &libsql::Connection,
+    since_exclusive: i64,
+    limit: i64,
+) -> Result<Vec<super::MeetingPushRow>, String> {
+    let mut rows = conn
+        .query(
+            "SELECT id, title, status, created_at, started_at, ended_at, duration_ms, \
+             title_regen_after_stop, deleted_at, user_id, updated_at \
+             FROM meeting \
+             WHERE COALESCE(updated_at, started_at, created_at) > ?1 \
+             ORDER BY COALESCE(updated_at, started_at, created_at) ASC \
+             LIMIT ?2",
+            libsql::params![since_exclusive, limit],
+        )
+        .await
+        .map_err(|e| format!("libsql meeting pull: {e}"))?;
+    let mut out = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .await
+        .map_err(|e| format!("libsql meeting pull row: {e}"))?
+    {
+        out.push(super::MeetingPushRow {
+            id: row.get(0).map_err(|e| format!("{e}"))?,
+            title: row.get(1).map_err(|e| format!("{e}"))?,
+            status: row.get(2).map_err(|e| format!("{e}"))?,
+            created_at: row.get(3).map_err(|e| format!("{e}"))?,
+            started_at: row.get(4).map_err(|e| format!("{e}"))?,
+            ended_at: row.get(5).map_err(|e| format!("{e}"))?,
+            duration_ms: row.get(6).map_err(|e| format!("{e}"))?,
+            title_regen_after_stop: row.get(7).map_err(|e| format!("{e}"))?,
+            deleted_at: row.get(8).map_err(|e| format!("{e}"))?,
+            user_id: row.get(9).map_err(|e| format!("{e}"))?,
+            updated_at: row.get(10).map_err(|e| format!("{e}"))?,
+        });
+    }
+    Ok(out)
+}

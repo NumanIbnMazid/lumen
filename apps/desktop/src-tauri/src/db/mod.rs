@@ -1264,6 +1264,45 @@ impl DbHandle {
         Ok(())
     }
 
+    // -------------------------------------------------------------------------
+    // Cloud pull cursor (brief 0014 D.2). `user_id` becomes Supabase `auth.uid()` when wired.
+    // -------------------------------------------------------------------------
+
+    /// Ensures a `sync_cursor` row exists for `user_id`.
+    pub fn sync_cursor_ensure_row(&self, user_id: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO sync_cursor (user_id, pulled_through, last_synced_at) VALUES (?1, 0, NULL)",
+            params![user_id],
+        )?;
+        Ok(())
+    }
+
+    /// Returns `sync_cursor.pulled_through` for `user_id` (row must exist — call [`Self::sync_cursor_ensure_row`] first).
+    pub fn sync_cursor_pulled_through(&self, user_id: &str) -> Result<i64, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let v: i64 = conn.query_row(
+            "SELECT pulled_through FROM sync_cursor WHERE user_id = ?1",
+            params![user_id],
+            |r| r.get(0),
+        )?;
+        Ok(v)
+    }
+
+    pub fn sync_cursor_set_pulled_through(
+        &self,
+        user_id: &str,
+        pulled_through: i64,
+        last_synced_at_ms: i64,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE sync_cursor SET pulled_through = ?1, last_synced_at = ?2 WHERE user_id = ?3",
+            params![pulled_through, last_synced_at_ms, user_id],
+        )?;
+        Ok(())
+    }
+
     /// Counts `sync_state` rows by `state` for diagnostics and a future push worker.
     pub fn sync_queue_snapshot(&self) -> Result<crate::sync::SyncQueueSnapshot, DbError> {
         let conn = self.conn.lock().unwrap();
@@ -1865,6 +1904,36 @@ impl DbHandle {
         )?;
         refresh_meeting_search_row(&conn, meeting_id)?;
         Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Meeting, meeting_id)?;
+        Ok(())
+    }
+
+    /// Applies a `meeting` row from Turso into the local DB without touching `sync_state`
+    /// (brief 0014 D.2 pull path).
+    pub fn apply_meeting_from_remote_pull(
+        &self,
+        row: &crate::sync::MeetingPushRow,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO meeting (
+                 id, title, status, created_at, started_at, ended_at, duration_ms,
+                 title_regen_after_stop, deleted_at, user_id, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                row.id,
+                row.title,
+                row.status,
+                row.created_at,
+                row.started_at,
+                row.ended_at,
+                row.duration_ms,
+                row.title_regen_after_stop,
+                row.deleted_at,
+                row.user_id,
+                row.updated_at,
+            ],
+        )?;
+        refresh_meeting_search_row(&conn, &row.id)?;
         Ok(())
     }
 
@@ -4383,6 +4452,100 @@ mod overlapping_schema_migration_tests {
         assert_eq!(row.status, "recording");
         assert!(row.created_at > 0);
         assert!(db.meeting_row_for_cloud_push("no-such").unwrap().is_none());
+    }
+
+    #[test]
+    fn sync_cursor_round_trip() {
+        use super::DbHandle;
+        use crate::sync::SYNC_PULL_DEFAULT_USER_ID;
+        let db = DbHandle::open_in_memory().unwrap();
+        db.sync_cursor_ensure_row(SYNC_PULL_DEFAULT_USER_ID)
+            .unwrap();
+        assert_eq!(
+            db.sync_cursor_pulled_through(SYNC_PULL_DEFAULT_USER_ID)
+                .unwrap(),
+            0
+        );
+        db.sync_cursor_set_pulled_through(SYNC_PULL_DEFAULT_USER_ID, 42, 9_001)
+            .unwrap();
+        assert_eq!(
+            db.sync_cursor_pulled_through(SYNC_PULL_DEFAULT_USER_ID)
+                .unwrap(),
+            42
+        );
+        let last_ms: Option<i64> = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT last_synced_at FROM sync_cursor WHERE user_id = ?1",
+                params![SYNC_PULL_DEFAULT_USER_ID],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(last_ms, Some(9_001));
+    }
+
+    #[test]
+    fn apply_meeting_from_remote_pull_does_not_enqueue_sync_state() {
+        use super::DbHandle;
+        use crate::sync::{MeetingPushRow, SYNC_PULL_DEFAULT_USER_ID};
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-remote-pull").unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "DELETE FROM sync_state WHERE table_name = 'meeting' AND row_id = ?1",
+                params!["m-remote-pull"],
+            )
+            .unwrap();
+        }
+        let before: i64 = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM sync_state WHERE table_name = 'meeting' AND row_id = ?1",
+                params!["m-remote-pull"],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(before, 0);
+
+        let base = db
+            .meeting_row_for_cloud_push("m-remote-pull")
+            .unwrap()
+            .expect("meeting");
+        let remote = MeetingPushRow {
+            title: Some("From Turso".to_string()),
+            updated_at: Some(base.created_at.saturating_add(60)),
+            ..base
+        };
+        db.apply_meeting_from_remote_pull(&remote).unwrap();
+
+        let after: i64 = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM sync_state WHERE table_name = 'meeting' AND row_id = ?1",
+                params!["m-remote-pull"],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(after, 0);
+
+        let title: String = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT title FROM meeting WHERE id = ?1",
+                params!["m-remote-pull"],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(title, "From Turso");
+
+        // Unrelated: ensure cursor helpers still work with the default tenant id.
+        db.sync_cursor_ensure_row(SYNC_PULL_DEFAULT_USER_ID)
+            .unwrap();
     }
 
     #[test]
