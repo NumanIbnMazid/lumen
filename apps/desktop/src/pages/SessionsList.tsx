@@ -9,7 +9,7 @@ import {
   formatSessionDate,
   useSessions,
 } from '../hooks/useSessions.js';
-import { formatDevicePlatform } from '../lib/deviceDisplay.js';
+import { sessionAudioChip } from '../lib/deviceDisplay.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import 'react-datepicker/dist/react-datepicker.css';
 import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
@@ -499,23 +499,6 @@ function LiveRow({ onClick }: { onClick: () => void }) {
       </div>
     </button>
   );
-}
-
-function sessionAudioChip(session: SessionRow): { short: string; title: string } | null {
-  if (!session.audioOriginDeviceId?.trim() && !session.audioDeviceLabel?.trim()) {
-    return null;
-  }
-  if (session.audioOnThisInstall) {
-    return {
-      short: 'This device',
-      title: 'Audio is stored on this device.',
-    };
-  }
-  const label = session.audioDeviceLabel?.trim() || 'Other device';
-  const plat = formatDevicePlatform(session.audioDevicePlatform);
-  const title = plat.length > 0 ? `Audio is on ${label} (${plat}).` : `Audio is on ${label}.`;
-  const short = label.length > 18 ? `${label.slice(0, 16)}…` : label;
-  return { short, title };
 }
 
 function SessionCard({

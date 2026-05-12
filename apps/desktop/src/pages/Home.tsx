@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { useRecordingStable } from '../hooks/useRecording.js';
 import { formatDuration, formatSessionDate, useSessions } from '../hooks/useSessions.js';
 import { APP_NAME } from '../lib/brand.js';
+import { sessionAudioChip } from '../lib/deviceDisplay.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
 
@@ -135,29 +136,42 @@ function RecentSessions({ onNavigate }: { onNavigate: () => void }) {
           </p>
         </div>
       ) : (
-        <div className="glass rounded-2xl divide-y divide-white/[0.04]">
-          {recent.map((s) => (
-            <button
-              key={s.id}
-              type="button"
-              onClick={() => navigate(`/sessions/${s.id}`, { state: { session: s } })}
-              className="flex w-full items-center justify-between px-5 py-3.5 text-left transition-colors lumen-interactive-hover first:rounded-t-2xl last:rounded-b-2xl"
-            >
-              <span
-                className="truncate text-sm font-medium"
-                style={{ color: 'var(--lumen-text-primary)' }}
+        <div className="glass rounded-2xl divide-y divide-[color:var(--lumen-glass-border)]">
+          {recent.map((s) => {
+            const chip = sessionAudioChip(s);
+            return (
+              <button
+                key={s.id}
+                type="button"
+                onClick={() => navigate(`/sessions/${s.id}`, { state: { session: s } })}
+                className="flex w-full items-center justify-between gap-3 px-5 py-3.5 text-left transition-colors lumen-interactive-hover first:rounded-t-2xl last:rounded-b-2xl"
               >
-                {s.title ?? fallbackMeetingTitle(s.id)}
-              </span>
-              <div
-                className="ml-4 shrink-0 flex items-center gap-2.5 text-xs"
-                style={{ color: 'var(--lumen-text-tertiary)' }}
-              >
-                {s.durationMs != null && <span>{formatDuration(s.durationMs)}</span>}
-                <span>{formatSessionDate(s.createdAt)}</span>
-              </div>
-            </button>
-          ))}
+                <span
+                  className="min-w-0 flex-1 truncate text-sm font-medium"
+                  style={{ color: 'var(--lumen-text-primary)' }}
+                >
+                  {s.title ?? fallbackMeetingTitle(s.id)}
+                </span>
+                <div className="flex shrink-0 items-center gap-2 text-xs">
+                  {chip ? (
+                    <span
+                      className="lumen-pill lumen-pill-info max-w-[7rem] truncate px-2 py-0.5 text-[10px]"
+                      title={chip.title}
+                    >
+                      {chip.short}
+                    </span>
+                  ) : null}
+                  <div
+                    className="flex shrink-0 items-center gap-2.5"
+                    style={{ color: 'var(--lumen-text-tertiary)' }}
+                  >
+                    {s.durationMs != null && <span>{formatDuration(s.durationMs)}</span>}
+                    <span>{formatSessionDate(s.createdAt)}</span>
+                  </div>
+                </div>
+              </button>
+            );
+          })}
         </div>
       )}
     </div>
