@@ -1699,6 +1699,35 @@ impl DbHandle {
         Ok(row)
     }
 
+    /// Reads one `private_note` row for upsert into a Turso / libSQL remote that mirrors local DDL.
+    pub fn private_note_row_for_cloud_push(
+        &self,
+        note_id: &str,
+    ) -> Result<Option<crate::sync::PrivateNotePushRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, meeting_id, timestamp_ms, transcript_segment_id, text, created_at, updated_at,
+                    user_id, deleted_at
+             FROM private_note WHERE id = ?1",
+        )?;
+        let row = stmt
+            .query_row(params![note_id], |r| {
+                Ok(crate::sync::PrivateNotePushRow {
+                    id: r.get(0)?,
+                    meeting_id: r.get(1)?,
+                    timestamp_ms: r.get(2)?,
+                    transcript_segment_id: r.get(3)?,
+                    text: r.get(4)?,
+                    created_at: r.get(5)?,
+                    updated_at: r.get(6)?,
+                    user_id: r.get(7)?,
+                    deleted_at: r.get(8)?,
+                })
+            })
+            .optional()?;
+        Ok(row)
+    }
+
     pub fn insert_meeting(&self, meeting_id: &str) -> Result<(), DbError> {
         let now = now_ms();
         let title = session_placeholder_title(now);
@@ -4293,6 +4322,58 @@ mod overlapping_schema_migration_tests {
 
         assert!(db
             .summary_row_for_cloud_push("missing-sum")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn private_note_row_for_cloud_push_reads_snapshots() {
+        use super::{DbHandle, Uuid};
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-pn-snap").unwrap();
+        let note = db
+            .insert_private_note("m-pn-snap", 12, "margin text")
+            .unwrap();
+        let row = db
+            .private_note_row_for_cloud_push(&note.id)
+            .unwrap()
+            .expect("private_note");
+        assert_eq!(row.meeting_id, "m-pn-snap");
+        assert_eq!(row.timestamp_ms, 12);
+        assert_eq!(row.text, "margin text");
+        assert_eq!(row.transcript_segment_id, None);
+        assert_eq!(row.created_at, row.updated_at);
+
+        let seg = db
+            .insert_transcript_segment_streaming("m-pn-snap", 0, 100, "seg", Some("en"), None)
+            .unwrap();
+        let note2_id = Uuid::new_v4().to_string();
+        let now = super::now_ms();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO private_note (id, meeting_id, timestamp_ms, transcript_segment_id, text, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    note2_id,
+                    "m-pn-snap",
+                    50_i64,
+                    seg.id,
+                    "anchored",
+                    now,
+                    now
+                ],
+            )
+            .unwrap();
+        }
+        let r2 = db
+            .private_note_row_for_cloud_push(&note2_id)
+            .unwrap()
+            .expect("note2");
+        assert_eq!(r2.transcript_segment_id.as_deref(), Some(seg.id.as_str()));
+
+        assert!(db
+            .private_note_row_for_cloud_push("no-note")
             .unwrap()
             .is_none());
     }

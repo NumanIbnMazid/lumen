@@ -273,3 +273,29 @@ pub async fn upsert_summary_timestamp_remote(
     .map_err(|e| format!("libsql execute: {e}"))?;
     Ok(())
 }
+
+/// Upserts one `private_note` row. The remote database must define the same columns as local SQLite.
+pub async fn upsert_private_note_remote(
+    conn: &libsql::Connection,
+    row: &super::PrivateNotePushRow,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR REPLACE INTO private_note (id, meeting_id, timestamp_ms, transcript_segment_id, \
+         text, created_at, updated_at, user_id, deleted_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        (
+            row.id.clone(),
+            row.meeting_id.clone(),
+            row.timestamp_ms,
+            row.transcript_segment_id.clone(),
+            row.text.clone(),
+            row.created_at,
+            row.updated_at,
+            row.user_id.clone(),
+            row.deleted_at,
+        ),
+    )
+    .await
+    .map_err(|e| format!("libsql execute: {e}"))?;
+    Ok(())
+}

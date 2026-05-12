@@ -13,8 +13,8 @@
 //! set; with `LUMEN_CLOUD_SYNC_AUTH_TOKEN` it pings Turso via [`turso`] and
 //! pushes `meeting`, `speaker`, `speaker_embedding`, `recording`,
 //! `transcript_segment`, then the recap stack (`summary`, `summary_section`,
-//! `summary_action_item`, `summary_timestamp`) when the remote database mirrors
-//! local DDL.
+//! `summary_action_item`, `summary_timestamp`), then `private_note` when the
+//! remote database mirrors local DDL.
 //!
 //! Other tables and states from the brief (`pending_delete`, tombstones) land
 //! in follow-up work.
@@ -217,5 +217,19 @@ pub struct SummaryTimestampPushRow {
     pub time_s: f64,
     pub user_id: Option<String>,
     pub updated_at: Option<i64>,
+    pub deleted_at: Option<i64>,
+}
+
+/// Columns read from local `private_note` for `INSERT OR REPLACE` into a remote libSQL DB.
+#[derive(Debug, Clone)]
+pub struct PrivateNotePushRow {
+    pub id: String,
+    pub meeting_id: String,
+    pub timestamp_ms: i64,
+    pub transcript_segment_id: Option<String>,
+    pub text: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub user_id: Option<String>,
     pub deleted_at: Option<i64>,
 }
