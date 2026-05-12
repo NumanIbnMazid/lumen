@@ -10,25 +10,24 @@ import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 
 const ISSUES_URL = 'https://github.com/NumanIbnMazid/lumen/issues/new?labels=bug&template=blank';
 
-type CloudSyncPingFormat = 'ui' | 'report';
+/** One-line remote status for Help (no secrets). */
+function formatCloudSyncRemoteUi(cloud: CloudSyncDiagnostics): string {
+  if (!cloud.urlConfigured) return 'Off';
+  if (!cloud.authTokenConfigured) return 'URL set · token missing';
+  if (cloud.lastRemotePingSucceeded === null) return 'Pending…';
+  return cloud.lastRemotePingSucceeded ? 'Reachable' : 'Unreachable';
+}
 
-/** Turso ping line for Help UI (compact) vs copied bundle (verbose). No secrets. */
-function formatCloudSyncLastPing(cloud: CloudSyncDiagnostics, format: CloudSyncPingFormat): string {
-  const verbose = format === 'report';
+/** Verbose remote / ping lines for the copied diagnostic bundle (no secrets). */
+function formatCloudSyncForReport(cloud: CloudSyncDiagnostics): string {
   if (!cloud.urlConfigured) {
-    return verbose
-      ? 'n/a — LUMEN_CLOUD_SYNC_URL not set (remote checks off; see .env.example)'
-      : 'n/a · see .env.example';
+    return 'n/a — LUMEN_CLOUD_SYNC_URL not set (remote checks off; see .env.example)';
   }
   if (!cloud.authTokenConfigured) {
-    return verbose
-      ? 'n/a — LUMEN_CLOUD_SYNC_AUTH_TOKEN not set (ping needs URL + token)'
-      : 'n/a · add LUMEN_CLOUD_SYNC_AUTH_TOKEN';
+    return 'n/a — LUMEN_CLOUD_SYNC_AUTH_TOKEN not set (ping needs URL + token)';
   }
   if (cloud.lastRemotePingSucceeded === null) {
-    return verbose
-      ? 'not yet — background tick runs about every 2 min while the app is open'
-      : 'not yet (~2 min)';
+    return 'not yet — background tick runs about every 2 min while the app is open';
   }
   return cloud.lastRemotePingSucceeded ? 'ok' : 'failed';
 }
@@ -86,17 +85,17 @@ export function HelpDiagnosticsPanel() {
       `Log directory: ${info?.logDirectory ?? '(unknown)'}`,
       `Primary log file (hint): ${info?.primaryLogFileHint ?? '(see folder)'}`,
       '',
-      '--- Cloud sync queue (local, brief 0014) ---',
+      '--- Local sync queue ---',
       `Total sync_state rows: ${info?.syncQueue.totalRows ?? '?'}`,
       `  pending_push: ${info?.syncQueue.pendingPush ?? '?'}`,
       `  in_flight: ${info?.syncQueue.inFlight ?? '?'}`,
       `  pending_delete: ${info?.syncQueue.pendingDelete ?? '?'}`,
       `  clean: ${info?.syncQueue.clean ?? '?'}`,
       '',
-      '--- Cloud sync remote (brief 0014) ---',
+      '--- Remote DB (env) ---',
       `LUMEN_CLOUD_SYNC_URL set: ${info?.cloudSync.urlConfigured ?? '?'}`,
       `LUMEN_CLOUD_SYNC_AUTH_TOKEN set: ${info?.cloudSync.authTokenConfigured ?? '?'}`,
-      `Last remote ping: ${info?.cloudSync ? formatCloudSyncLastPing(info.cloudSync, 'report') : '?'}`,
+      `Last remote ping: ${info?.cloudSync ? formatCloudSyncForReport(info.cloudSync) : '?'}`,
       '',
     ];
     if (peekRows && peekRows.length > 0) {
@@ -170,48 +169,32 @@ export function HelpDiagnosticsPanel() {
             <dd className="break-all font-mono" style={{ color: 'var(--lumen-text-secondary)' }}>
               {info.primaryLogFileHint ?? 'lumen.log (rotated when large)'}
             </dd>
-            <dt style={{ color: 'var(--lumen-text-muted)' }}>Sync queue (local)</dt>
+            <dt style={{ color: 'var(--lumen-text-muted)' }}>Sync queue</dt>
             <dd style={{ color: 'var(--lumen-text-secondary)' }}>
               {info.syncQueue.pendingPush} pending_push · {info.syncQueue.inFlight} in_flight ·{' '}
               {info.syncQueue.totalRows} rows total
             </dd>
-            <dt style={{ color: 'var(--lumen-text-muted)' }}>Turso (remote)</dt>
+            <dt style={{ color: 'var(--lumen-text-muted)' }}>Remote DB</dt>
             <dd style={{ color: 'var(--lumen-text-secondary)' }}>
-              URL configured: {info.cloudSync.urlConfigured ? 'yes' : 'no'} · Token configured:{' '}
-              {info.cloudSync.authTokenConfigured ? 'yes' : 'no'}
-              <br />
-              Last ping: {formatCloudSyncLastPing(info.cloudSync, 'ui')}
+              {formatCloudSyncRemoteUi(info.cloudSync)}
             </dd>
           </dl>
-          <p className="text-[11px] leading-relaxed" style={{ color: 'var(--lumen-text-muted)' }}>
-            <code className="font-mono text-[10px]">LUMEN_CLOUD_SYNC_*</code> values come from
-            process env: the app reads <code className="font-mono text-[10px]">.env</code> once at
-            Rust startup (repo root or <code className="font-mono text-[10px]">apps/desktop/</code>,
-            see <code className="font-mono text-[10px]">.env.example</code>). When you run{' '}
-            <code className="font-mono text-[10px]">pnpm tauri dev</code>, watch the same terminal
-            for <code className="font-mono text-[10px]">[lumen] loaded env file</code> or{' '}
-            <code className="font-mono text-[10px]">[lumen] cloud sync:</code> lines. After editing{' '}
-            <code className="font-mono text-[10px]">.env</code>, stop and restart the dev session,
-            then refresh below.
-          </p>
-          <div className="flex flex-wrap justify-end gap-2">
-            <button
-              type="button"
-              onClick={() => void load('refresh')}
-              className="rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors lumen-interactive-hover"
-              style={{
-                borderColor: 'var(--lumen-glass-border)',
-                color: 'var(--lumen-text-secondary)',
-              }}
-            >
-              Refresh diagnostics
-            </button>
-          </div>
           <div
             className="border-t pt-3 space-y-2"
             style={{ borderColor: 'var(--lumen-glass-border)' }}
           >
             <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void load('refresh')}
+                className="rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors lumen-interactive-hover"
+                style={{
+                  borderColor: 'var(--lumen-glass-border)',
+                  color: 'var(--lumen-text-secondary)',
+                }}
+              >
+                Refresh diagnostics
+              </button>
               <button
                 type="button"
                 onClick={() => void loadPeekSample()}
@@ -239,8 +222,8 @@ export function HelpDiagnosticsPanel() {
               ) : null}
             </div>
             <p className="text-[11px] leading-relaxed" style={{ color: 'var(--lumen-text-muted)' }}>
-              Read-only peek at <code className="font-mono text-[10px]">sync_state</code> (brief
-              0014). Included in the copied report after you load a sample.
+              Optional: sample local <code className="font-mono text-[10px]">sync_state</code> for
+              the copied report.
             </p>
             {peekRows !== null && peekRows.length > 0 ? (
               <div

@@ -135,8 +135,7 @@ const APP_IDENTIFIER: &str = "app.lumen.desktop";
 /// Writes one line to `%LOCALAPPDATA%/<identifier>/logs/bootstrap.log` (Windows) or the
 /// equivalent on other OSes. Runs before `tauri_plugin_log` so installs still get a trail
 /// when the sidecar or early startup fails (release builds use `windows_subsystem = "windows"`,
-/// so `eprintln!` is invisible). Does **not** print to stderr — use [`log_bootstrap_echo`] when
-/// devs need to see output in the `tauri dev` terminal.
+/// so `eprintln!` is invisible).
 fn log_bootstrap(msg: &str) {
     use std::io::Write;
     if let Some(base) = dirs::data_local_dir() {
@@ -150,13 +149,6 @@ fn log_bootstrap(msg: &str) {
                 .and_then(|mut f| writeln!(f, "{msg}"));
         }
     }
-}
-
-/// Same as [`log_bootstrap`] but also prints to stderr so `tauri dev` shows early messages
-/// (plugin-log is not initialized yet).
-fn log_bootstrap_echo(msg: &str) {
-    log_bootstrap(msg);
-    eprintln!("[lumen] {msg}");
 }
 
 fn install_bootstrap_panic_hook() {
@@ -391,16 +383,16 @@ fn load_optional_dotenv_files() {
                     .canonicalize()
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|_| path.display().to_string());
-                log_bootstrap_echo(&format!("loaded env file {shown}"));
+                log_bootstrap(&format!("loaded env file {shown}"));
             }
-            Err(e) => log_bootstrap_echo(&format!(
+            Err(e) => log_bootstrap(&format!(
                 "warning: could not parse env file {}: {e}",
                 path.display()
             )),
         }
     }
     if !loaded_any {
-        log_bootstrap_echo(
+        log_bootstrap(
             "no .env file loaded (checked repo root, apps/desktop, src-tauri); use shell env or add .env",
         );
     }
@@ -413,17 +405,15 @@ fn load_optional_dotenv_files() {
         .unwrap_or(false);
     match (url, tok) {
         (true, true) => {
-            log_bootstrap_echo("cloud sync: remote URL and auth token are present in process env");
+            log_bootstrap("cloud sync: remote URL and auth token are present in process env");
         }
-        (true, false) => log_bootstrap_echo(
+        (true, false) => log_bootstrap(
             "cloud sync: remote URL is set; auth token missing (set LUMEN_CLOUD_SYNC_AUTH_TOKEN in .env)",
         ),
-        (false, true) => log_bootstrap_echo(
+        (false, true) => log_bootstrap(
             "cloud sync: auth token is set without URL (set LUMEN_CLOUD_SYNC_URL in .env)",
         ),
-        (false, false) => log_bootstrap_echo(
-            "cloud sync: remote credentials not set (optional; see .env.example)",
-        ),
+        (false, false) => {}
     }
 }
 

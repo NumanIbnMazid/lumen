@@ -16,7 +16,6 @@ const PING_OK: u8 = 1;
 const PING_FAIL: u8 = 2;
 
 static LAST_REMOTE_PING_OUTCOME: AtomicU8 = AtomicU8::new(PING_UNKNOWN);
-static LOGGED_PING_OK_ONCE: AtomicBool = AtomicBool::new(false);
 static WARNED_MISSING_AUTH_TOKEN: AtomicBool = AtomicBool::new(false);
 
 /// Latest Turso ping outcome for diagnostics (`None` if ping never ran with full credentials).
@@ -58,9 +57,6 @@ pub async fn run_cloud_sync_tick(db: &std::sync::Arc<crate::db::DbHandle>) {
         Some((url, token)) => match super::turso::ping_remote(&url, &token).await {
             Ok(()) => {
                 record_remote_ping_outcome(true);
-                if !LOGGED_PING_OK_ONCE.swap(true, Ordering::SeqCst) {
-                    log::info!("Turso / libSQL remote database responded to ping");
-                }
             }
             Err(e) => {
                 record_remote_ping_outcome(false);
