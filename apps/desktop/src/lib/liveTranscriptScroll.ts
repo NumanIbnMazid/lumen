@@ -114,7 +114,9 @@ export function computeCenteringScrollTop(input: CenteringScrollInput): number {
 export function centerActiveLineInContainer(
   container: HTMLElement | null,
   target: HTMLElement | null,
-  behavior: ScrollBehavior = 'auto'
+  behavior: ScrollBehavior = 'auto',
+  /** When the virtualizer mirrors `scrollTop` in React state, call this so the next render's window matches the DOM immediately. */
+  onScrollTopCommitted?: (scrollTop: number) => void
 ): boolean {
   if (!container || !target) return false;
   const containerRect = container.getBoundingClientRect();
@@ -129,8 +131,10 @@ export function centerActiveLineInContainer(
   });
   if (behavior === 'smooth') {
     container.scrollTo({ top, behavior: 'smooth' });
+    onScrollTopCommitted?.(top);
   } else {
     container.scrollTop = top;
+    onScrollTopCommitted?.(container.scrollTop);
   }
   return true;
 }
@@ -177,7 +181,9 @@ export interface SettleHandle {
  */
 export function settleActiveLineToCenter(
   getContainer: () => HTMLElement | null,
-  getTarget: () => HTMLElement | null
+  getTarget: () => HTMLElement | null,
+  /** Keep React `scrollTop` mirror in sync with every programmatic write (virtualizer input). */
+  onScrollTopCommitted?: (scrollTop: number) => void
 ): SettleHandle {
   let rafId: number | null = null;
   let cancelled = false;
@@ -207,12 +213,18 @@ export function settleActiveLineToCenter(
     if (Math.abs(offset) < CENTER_TOLERANCE_PX) {
       // Already centred. Two stable frames in a row → we're done.
       stableFrames++;
-      if (stableFrames >= SETTLE_STABLE_FRAMES_NEEDED) return;
+      if (stableFrames >= SETTLE_STABLE_FRAMES_NEEDED) {
+        onScrollTopCommitted?.(container.scrollTop);
+        return;
+      }
     } else {
       stableFrames = 0;
       const maxScrollTop = Math.max(0, container.scrollHeight - container.clientHeight);
       const next = Math.max(0, Math.min(maxScrollTop, container.scrollTop + offset));
-      container.scrollTop = next;
+      if (container.scrollTop !== next) {
+        container.scrollTop = next;
+        onScrollTopCommitted?.(next);
+      }
     }
 
     if (framesRemaining-- > 0) {

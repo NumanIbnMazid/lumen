@@ -321,144 +321,6 @@ export function LiveTranscript({
     return () => ro.disconnect();
   }, []);
 
-  /**
-   * Centre the playback-active sentence inside the scroll container
-   * whenever it changes.
-   *
-   * Why this is more involved than "set scrollTop and done": the
-   * transcript scroll container hosts a **virtualised** list. The
-   * very act of setting `scrollTop` fires a `scroll` event → React
-   * state update → re-render whose new virtualization window
-   * unmounts rows above the viewport and replaces them with a top
-   * spacer whose height is derived from estimates (for unmeasured
-   * rows) or older cached measurements (for previously-rendered
-   * rows). That spacer height rarely matches the cumulative real
-   * height of the rows it replaces, so every rendered row — including
-   * the target we just centred — shifts up or down by tens to
-   * hundreds of pixels, and the browser, seeing `scrollHeight` shrink,
-   * may also clamp `scrollTop` to a smaller value than what we wrote.
-   * Net result of the previous "single scroll write" fix: the row
-   * was correctly highlighted, but ended up below the viewport
-   * because the post-virtualization layout shift moved it there.
-   *
-   * Solution: a **settle loop** (`settleActiveLineToCenter`) that
-   * keeps re-reading the target's `getBoundingClientRect()` each
-   * animation frame and nudges `scrollTop` by the difference between
-   * the target's centre and the container's centre. After two
-   * consecutive frames within 4 px of centre, we stop. After 10
-   * frames we stop unconditionally — under a frame budget of ~166 ms
-   * the layout always converges.
-   *
-   * For steady-state karaoke advances we still call
-   * `centerActiveLineInContainer` once with `'smooth'` behaviour so
-   * the scroll feels calm; no settle loop is needed there because
-   * the row delta is small (≤ 3 sentences) and the virtualization
-   * window doesn't shift dramatically. Only instant jumps (deep-link
-   * landings, large user scrubs) trigger the settle loop.
-   */
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `inFilePlaybackSync` is a derived alias of `playbackClock != null`. Re-running this layout effect on every clock-object identity change would re-fire the flash on every karaoke advance.
-  useLayoutEffect(() => {
-    if (!syncPlaybackScroll) return;
-    if (!sentences.length || playbackHighlightIdx === null) return;
-
-    const activeSentence = sentences[playbackHighlightIdx];
-    if (!activeSentence) return;
-    if (lastAutoCenteredSentenceRef.current === activeSentence.id) return;
-
-    const prevId = lastAutoCenteredSentenceRef.current;
-    const prevIdx = prevId ? sentences.findIndex((s) => s.id === prevId) : -1;
-    const behavior = chooseSeekBehavior(prevIdx, playbackHighlightIdx);
-
-    lastAutoCenteredSentenceRef.current = activeSentence.id;
-    didInitialPlaybackAlignRef.current = true;
-    suppressScrollHandlerUntilRef.current = Date.now() + 650;
-
-    const isTrivialStartLanding = prevIdx < 0 && playbackHighlightIdx === 0;
-    if (behavior === 'auto' && inFilePlaybackSync && !isTrivialStartLanding) {
-      setShowJumpFlash(true);
-      if (jumpFlashTimerRef.current != null) {
-        window.clearTimeout(jumpFlashTimerRef.current);
-      }
-      jumpFlashTimerRef.current = window.setTimeout(() => {
-        setShowJumpFlash(false);
-        jumpFlashTimerRef.current = null;
-      }, 1600);
-    }
-
-    // Pre-measure every currently rendered row into `rowHeightCacheRef`
-    // **before** we issue the scroll. Why: the scroll fires a
-    // `scroll` event → `setScrollTopPx` → React re-render whose new
-    // virtualization window unmounts the rows above the viewport
-    // and replaces them with a single top spacer. That spacer's
-    // height is `Σ getRowHeight(0..firstIndex-1)`, which falls back to
-    // a 56 px **estimate** for any row not yet in
-    // `rowHeightCacheRef`. The row-measurement useLayoutEffect runs
-    // *after* ours in this commit, so without this pre-pass the
-    // post-scroll render uses estimates for rows 35-218 and the top
-    // spacer ends up tens of pixels off from the cumulative real
-    // heights — every rendered row shifts and the target leaves the
-    // viewport for one paint cycle (visible to the user as "lands on
-    // the previous sentence and then snaps to the right one").
-    // Doing the measurement here makes the very next render's spacer
-    // accurate, so the layout doesn't move and the settle loop
-    // converges in a single frame.
-    if (shouldVirtualize && scrollRef.current) {
-      const el = scrollRef.current;
-      const cache = rowHeightCacheRef.current;
-      let renderedIdx = virtualWindow.firstIndex;
-      for (const child of Array.from(el.children) as HTMLElement[]) {
-        const testid = child.dataset.testid;
-        if (
-          testid === 'transcript-top-spacer' ||
-          testid === 'transcript-bottom-spacer' ||
-          testid === 'transcript-bottom-marker'
-        ) {
-          continue;
-        }
-        const h = child.offsetHeight;
-        const id = sentences[renderedIdx]?.id;
-        renderedIdx++;
-        if (id && h > 0) cache.set(id, h);
-      }
-    }
-
-    // Tear down any previous settle loop so we don't have two of them
-    // fighting over the scroll position.
-    if (settleHandleRef.current) {
-      settleHandleRef.current.cancel();
-      settleHandleRef.current = null;
-    }
-
-    if (behavior === 'smooth') {
-      // Karaoke advance: a single smooth scroll is enough; the row
-      // delta is small (≤ 3) so virtualization doesn't shift the
-      // layout out from under us.
-      if (centerActiveLineInContainer(scrollRef.current, activeLineRef.current, 'smooth')) {
-        setAtBottom(false);
-      }
-      return;
-    }
-
-    // Instant jump (deep-link landing or large scrub): start the
-    // settle loop so we keep correcting through the post-scroll
-    // virtualization-window shift.
-    setAtBottom(false);
-    settleHandleRef.current = settleActiveLineToCenter(
-      () => scrollRef.current,
-      () => activeLineRef.current
-    );
-  }, [syncPlaybackScroll, sentences, playbackHighlightIdx]);
-
-  /** Cancel any in-flight settle loop on unmount so its rAF callbacks don't fire against a stale tree. */
-  useEffect(() => {
-    return () => {
-      if (settleHandleRef.current) {
-        settleHandleRef.current.cancel();
-        settleHandleRef.current = null;
-      }
-    };
-  }, []);
-
   // ── Virtualization state ─────────────────────────────────────────────────
   // Below the threshold we render the full list (no risk to active-line scroll
   // alignment). Above it, we only render rows whose estimated `top` falls
@@ -475,6 +337,10 @@ export function LiveTranscript({
   const rowEstimatorRef = useRef(new RowHeightEstimator(DEFAULT_ESTIMATED_ROW_HEIGHT_PX));
   const rowHeightCacheRef = useRef<Map<string, number>>(new Map());
   const [scrollTopPx, setScrollTopPx] = useState(0);
+  /** Mirror DOM `scrollTop` into React state immediately after programmatic writes (virtualizer input). */
+  const commitVirtualScrollTop = useCallback((top: number) => {
+    setScrollTopPx(top);
+  }, []);
   const [viewportPx, setViewportPx] = useState(0);
   // Bumped whenever the cache is updated; included in `useMemo` deps so the
   // window recomputes against the latest measurements.
@@ -604,6 +470,125 @@ export function LiveTranscript({
   }, [shouldVirtualize, virtualWindow.firstIndex, virtualWindow.endIndex, sentences]);
 
   /**
+   * Centre the playback-active sentence whenever `playbackHighlightIdx`
+   * changes. Placed after virtualization state + row measurement so we
+   * can pre-fill `rowHeightCacheRef`, bump `heightCacheVersion` when
+   * those writes change spacer math, and — critically — call
+   * `commitVirtualScrollTop` after every programmatic `scrollTop`
+   * assignment.
+   *
+   * `computeVirtualWindowFromHeights` keys off `scrollTopPx`, but the
+   * scroll handler only updates that state on the next animation frame.
+   * If we centre the active line in a layout effect without syncing
+   * immediately, one paint shows the **old** virtual window (often the
+   * top of the transcript) while `playbackHighlightIdx` already points
+   * at the deep-link sentence — the user reads that as "jumped to the
+   * previous line, then the real one".
+   */
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `inFilePlaybackSync` is a derived alias of `playbackClock != null`. Re-running this layout effect on every clock-object identity change would re-fire the flash on every karaoke advance.
+  useLayoutEffect(() => {
+    if (!syncPlaybackScroll) return;
+    if (!sentences.length || playbackHighlightIdx === null) return;
+
+    const activeSentence = sentences[playbackHighlightIdx];
+    if (!activeSentence) return;
+    if (lastAutoCenteredSentenceRef.current === activeSentence.id) return;
+
+    const prevId = lastAutoCenteredSentenceRef.current;
+    const prevIdx = prevId ? sentences.findIndex((s) => s.id === prevId) : -1;
+    const behavior = chooseSeekBehavior(prevIdx, playbackHighlightIdx);
+
+    lastAutoCenteredSentenceRef.current = activeSentence.id;
+    didInitialPlaybackAlignRef.current = true;
+    suppressScrollHandlerUntilRef.current = Date.now() + 650;
+
+    const isTrivialStartLanding = prevIdx < 0 && playbackHighlightIdx === 0;
+    if (behavior === 'auto' && inFilePlaybackSync && !isTrivialStartLanding) {
+      setShowJumpFlash(true);
+      if (jumpFlashTimerRef.current != null) {
+        window.clearTimeout(jumpFlashTimerRef.current);
+      }
+      jumpFlashTimerRef.current = window.setTimeout(() => {
+        setShowJumpFlash(false);
+        jumpFlashTimerRef.current = null;
+      }, 1600);
+    }
+
+    if (shouldVirtualize && scrollRef.current) {
+      const el = scrollRef.current;
+      const cache = rowHeightCacheRef.current;
+      let renderedIdx = virtualWindow.firstIndex;
+      let cacheChanged = false;
+      for (const child of Array.from(el.children) as HTMLElement[]) {
+        const testid = child.dataset.testid;
+        if (
+          testid === 'transcript-top-spacer' ||
+          testid === 'transcript-bottom-spacer' ||
+          testid === 'transcript-bottom-marker'
+        ) {
+          continue;
+        }
+        const h = child.offsetHeight;
+        const id = sentences[renderedIdx]?.id;
+        renderedIdx++;
+        if (!id || h <= 0) continue;
+        const prev = cache.get(id);
+        if (prev === undefined || Math.abs(prev - h) >= 1) {
+          cache.set(id, h);
+          cacheChanged = true;
+          if (!rowEstimatorRef.current.isFrozen) rowEstimatorRef.current.observe(h);
+        }
+      }
+      if (cacheChanged) {
+        setHeightCacheVersion((v) => v + 1);
+      }
+    }
+
+    if (settleHandleRef.current) {
+      settleHandleRef.current.cancel();
+      settleHandleRef.current = null;
+    }
+
+    if (behavior === 'smooth') {
+      if (
+        centerActiveLineInContainer(
+          scrollRef.current,
+          activeLineRef.current,
+          'smooth',
+          commitVirtualScrollTop
+        )
+      ) {
+        setAtBottom(false);
+      }
+      return;
+    }
+
+    setAtBottom(false);
+    settleHandleRef.current = settleActiveLineToCenter(
+      () => scrollRef.current,
+      () => activeLineRef.current,
+      commitVirtualScrollTop
+    );
+  }, [
+    syncPlaybackScroll,
+    sentences,
+    playbackHighlightIdx,
+    shouldVirtualize,
+    virtualWindow.firstIndex,
+    virtualWindow.endIndex,
+    commitVirtualScrollTop,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      if (settleHandleRef.current) {
+        settleHandleRef.current.cancel();
+        settleHandleRef.current = null;
+      }
+    };
+  }, []);
+
+  /**
    * Anchor compensation. When per-row measurements land for rows ABOVE the
    * current viewport, `topSpacerPx` changes for the same `firstIndex` — that
    * would shift the visible content under the user's cursor. We adjust
@@ -635,6 +620,7 @@ export function LiveTranscript({
       Date.now() + 120
     );
     el.scrollTop += delta;
+    commitVirtualScrollTop(el.scrollTop);
   });
 
   /**
