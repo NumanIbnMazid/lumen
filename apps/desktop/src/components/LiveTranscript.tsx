@@ -578,46 +578,74 @@ export function LiveTranscript({
 
     const sc = scrollRef.current;
     if (!sc) return;
-    const viewH = sc.clientHeight > 0 ? sc.clientHeight : viewportPx;
-    if (viewH <= 0) return;
 
-    if (instantDeepLinkScroll) {
-      suppressScrollHandlerUntilRef.current = Date.now() + 650;
-      const nextTop = scrollTopToCenterRowIndex(
-        playbackHighlightIdx,
-        sentences.length,
-        viewH,
-        getRowHeight
-      );
-      sc.scrollTop = nextTop;
-      setScrollTopPx(nextTop);
-      lastAutoCenteredSentenceRef.current = activeSentence.id;
-      setAtBottom(false);
-      if (shouldVirtualize) {
-        requestAnimationFrame(() => {
-          const s = scrollRef.current;
+    const runWhenSized = (frame: number) => {
+      const s = scrollRef.current;
+      if (!s) return;
+      const viewH = s.clientHeight > 0 ? s.clientHeight : viewportPx;
+      if (viewH <= 0 && frame < 24) {
+        requestAnimationFrame(() => runWhenSized(frame + 1));
+        return;
+      }
+      if (viewH <= 0) return;
+
+      if (instantDeepLinkScroll) {
+        suppressScrollHandlerUntilRef.current = Date.now() + 650;
+        transcriptShellRef.current?.scrollIntoView({
+          block: 'nearest',
+          behavior: 'instant',
+        });
+        const nextTop = scrollTopToCenterRowIndex(
+          playbackHighlightIdx,
+          sentences.length,
+          viewH,
+          getRowHeight
+        );
+        s.scrollTop = nextTop;
+        setScrollTopPx(nextTop);
+        lastAutoCenteredSentenceRef.current = activeSentence.id;
+        setAtBottom(false);
+
+        const flushRowCenter = (): boolean => {
+          const s2 = scrollRef.current;
           const r = activeLineRef.current;
           const shell = transcriptShellRef.current;
-          if (!s || s.clientHeight <= 0) return;
-          if (r) scrollRowToCenterInTranscriptShell(shell, s, r);
-          setScrollTopPx(s.scrollTop);
-        });
-      } else if (activeLineRef.current) {
-        scrollRowToCenterInTranscriptShell(transcriptShellRef.current, sc, activeLineRef.current);
-        setScrollTopPx(sc.scrollTop);
+          if (!s2 || !r || s2.clientHeight <= 0) return false;
+          scrollRowToCenterInTranscriptShell(shell, s2, r);
+          setScrollTopPx(s2.scrollTop);
+          return true;
+        };
+
+        if (shouldVirtualize) {
+          let settleFrame = 0;
+          const settle = () => {
+            settleFrame++;
+            flushRowCenter();
+            if (settleFrame < 14) {
+              requestAnimationFrame(settle);
+            }
+          };
+          requestAnimationFrame(() => {
+            requestAnimationFrame(settle);
+          });
+        } else if (activeLineRef.current) {
+          flushRowCenter();
+        }
+        return;
       }
-      return;
-    }
 
-    if (lastAutoCenteredSentenceRef.current === activeSentence.id) return;
+      if (lastAutoCenteredSentenceRef.current === activeSentence.id) return;
 
-    suppressScrollHandlerUntilRef.current = Date.now() + 650;
-    const row = activeLineRef.current;
-    if (row) {
-      scrollRowToCenterInTranscriptShell(transcriptShellRef.current, sc, row);
-      setScrollTopPx(sc.scrollTop);
-      lastAutoCenteredSentenceRef.current = activeSentence.id;
-    }
+      suppressScrollHandlerUntilRef.current = Date.now() + 650;
+      const row = activeLineRef.current;
+      if (row) {
+        scrollRowToCenterInTranscriptShell(transcriptShellRef.current, s, row);
+        setScrollTopPx(s.scrollTop);
+        lastAutoCenteredSentenceRef.current = activeSentence.id;
+      }
+    };
+
+    runWhenSized(0);
   }, [
     syncPlaybackScroll,
     sentences,
@@ -654,16 +682,30 @@ export function LiveTranscript({
       scrollDeepLinkPlaybackBootstrap ||
       (!inFilePlaybackSync && activeMs != null && Number.isFinite(activeMs) && showJumpFlash);
     if (!instantDeep || playbackHighlightIdx === null) return;
-    const sc = scrollRef.current;
-    const shell = transcriptShellRef.current;
-    const row = activeLineRef.current;
-    if (!sc || !shell || !row) return;
-    suppressScrollHandlerUntilRef.current = Math.max(
-      suppressScrollHandlerUntilRef.current,
-      Date.now() + 650
-    );
-    scrollRowToCenterInTranscriptShell(shell, sc, row);
-    setScrollTopPx(sc.scrollTop);
+
+    const tryShellCenter = (frame: number) => {
+      const sc = scrollRef.current;
+      const shell = transcriptShellRef.current;
+      const row = activeLineRef.current;
+      if (!sc || !shell) return;
+      if (!row) {
+        if (shouldVirtualize && frame < 32) {
+          requestAnimationFrame(() => tryShellCenter(frame + 1));
+        }
+        return;
+      }
+      suppressScrollHandlerUntilRef.current = Math.max(
+        suppressScrollHandlerUntilRef.current,
+        Date.now() + 650
+      );
+      scrollRowToCenterInTranscriptShell(shell, sc, row);
+      setScrollTopPx(sc.scrollTop);
+      if (shouldVirtualize && frame < 8) {
+        requestAnimationFrame(() => tryShellCenter(frame + 1));
+      }
+    };
+
+    tryShellCenter(0);
   }, [
     playbackHighlightIdx,
     playbackHighlightMsOverride,
@@ -671,6 +713,7 @@ export function LiveTranscript({
     activeMs,
     showJumpFlash,
     inFilePlaybackSync,
+    shouldVirtualize,
     heightCacheVersion,
     viewportPx,
   ]);
