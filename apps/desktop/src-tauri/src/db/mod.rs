@@ -1237,6 +1237,37 @@ impl DbHandle {
         Ok(())
     }
 
+    /// Counts `sync_state` rows by `state` for diagnostics and a future push worker.
+    pub fn sync_queue_snapshot(&self) -> Result<crate::sync::SyncQueueSnapshot, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let total_rows: i64 =
+            conn.query_row("SELECT COUNT(*) FROM sync_state", [], |r| r.get(0))?;
+        let mut pending_push: i64 = 0;
+        let mut in_flight: i64 = 0;
+        let mut pending_delete: i64 = 0;
+        let mut clean: i64 = 0;
+        let mut stmt = conn.prepare("SELECT state, COUNT(*) FROM sync_state GROUP BY state")?;
+        for row in stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })? {
+            let (state, n) = row?;
+            match state.as_str() {
+                s if s == crate::sync::STATE_PENDING_PUSH => pending_push = n,
+                s if s == crate::sync::STATE_IN_FLIGHT => in_flight = n,
+                s if s == crate::sync::STATE_PENDING_DELETE => pending_delete = n,
+                s if s == crate::sync::STATE_CLEAN => clean = n,
+                _ => {}
+            }
+        }
+        Ok(crate::sync::SyncQueueSnapshot {
+            total_rows,
+            pending_push,
+            in_flight,
+            pending_delete,
+            clean,
+        })
+    }
+
     pub fn insert_meeting(&self, meeting_id: &str) -> Result<(), DbError> {
         let now = now_ms();
         let title = session_placeholder_title(now);
@@ -3722,6 +3753,19 @@ mod overlapping_schema_migration_tests {
                 .unwrap()
         };
         assert_eq!(after, 0);
+    }
+
+    #[test]
+    fn sync_queue_snapshot_counts_pending_push() {
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        let s = db.sync_queue_snapshot().unwrap();
+        assert_eq!(s.total_rows, 0);
+        assert_eq!(s.pending_push, 0);
+        db.insert_meeting("m-snap").unwrap();
+        let s2 = db.sync_queue_snapshot().unwrap();
+        assert!(s2.total_rows >= 1);
+        assert!(s2.pending_push >= 1);
     }
 
     #[test]

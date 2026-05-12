@@ -33,6 +33,13 @@ export function HelpDiagnosticsPanel() {
       `Log directory: ${info?.logDirectory ?? '(unknown)'}`,
       `Primary log file (hint): ${info?.primaryLogFileHint ?? '(see folder)'}`,
       '',
+      '--- Cloud sync queue (local, brief 0014) ---',
+      `Total sync_state rows: ${info?.syncQueue.totalRows ?? '?'}`,
+      `  pending_push: ${info?.syncQueue.pendingPush ?? '?'}`,
+      `  in_flight: ${info?.syncQueue.inFlight ?? '?'}`,
+      `  pending_delete: ${info?.syncQueue.pendingDelete ?? '?'}`,
+      `  clean: ${info?.syncQueue.clean ?? '?'}`,
+      '',
       '--- Recent UI errors (buffer) ---',
       getRecentClientErrors(),
       '',
@@ -97,6 +104,11 @@ export function HelpDiagnosticsPanel() {
             <dd className="break-all font-mono" style={{ color: 'var(--lumen-text-secondary)' }}>
               {info.primaryLogFileHint ?? 'lumen.log (rotated when large)'}
             </dd>
+            <dt style={{ color: 'var(--lumen-text-muted)' }}>Sync queue (local)</dt>
+            <dd style={{ color: 'var(--lumen-text-secondary)' }}>
+              {info.syncQueue.pendingPush} pending_push · {info.syncQueue.inFlight} in_flight ·{' '}
+              {info.syncQueue.totalRows} rows total
+            </dd>
           </dl>
         </section>
       ) : (
@@ -110,8 +122,12 @@ export function HelpDiagnosticsPanel() {
         <button
           type="button"
           onClick={() => void copyDiagnostics()}
-          className="rounded-xl bg-gradient-to-r from-indigo-500/30 to-fuchsia-500/20 px-4 py-2.5 text-sm font-medium"
-          style={{ color: 'var(--lumen-text-primary)' }}
+          className="rounded-xl border px-4 py-2.5 text-sm font-medium transition-colors lumen-interactive-hover"
+          style={{
+            borderColor: 'var(--lumen-glass-border-strong)',
+            background: 'var(--lumen-glass-fill)',
+            color: 'var(--lumen-text-primary)',
+          }}
         >
           {copied ? 'Copied' : 'Copy diagnostic report'}
         </button>

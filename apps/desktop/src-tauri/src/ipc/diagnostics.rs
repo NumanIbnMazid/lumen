@@ -1,5 +1,9 @@
 use serde::Serialize;
-use tauri::{AppHandle, Manager};
+use std::sync::Arc;
+use tauri::{AppHandle, Manager, State};
+
+use crate::db::DbHandle;
+use crate::sync::SyncQueueSnapshot;
 
 /// Snapshot for bug reports and support (paths are OS-standard per Tauri).
 #[derive(Debug, Serialize)]
@@ -13,10 +17,15 @@ pub struct DiagnosticInfo {
     pub log_directory: Option<String>,
     /// Typical active log file basename / hint for users opening the folder manually.
     pub primary_log_file_hint: Option<String>,
+    /// Local `sync_state` queue (brief 0014); zeros until writes enqueue rows.
+    pub sync_queue: SyncQueueSnapshot,
 }
 
 #[tauri::command]
-pub fn get_diagnostic_info(app: AppHandle) -> Result<DiagnosticInfo, String> {
+pub fn get_diagnostic_info(
+    app: AppHandle,
+    db: State<'_, Arc<DbHandle>>,
+) -> Result<DiagnosticInfo, String> {
     let log_directory = app
         .path()
         .app_log_dir()
@@ -28,6 +37,10 @@ pub fn get_diagnostic_info(app: AppHandle) -> Result<DiagnosticInfo, String> {
         format!("{dir}{sep}lumen.log")
     });
 
+    let sync_queue = db
+        .sync_queue_snapshot()
+        .map_err(|e| format!("sync queue snapshot: {e}"))?;
+
     Ok(DiagnosticInfo {
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         platform: std::env::consts::OS.to_string(),
@@ -35,6 +48,7 @@ pub fn get_diagnostic_info(app: AppHandle) -> Result<DiagnosticInfo, String> {
         bundle_identifier: "app.lumen.desktop".to_string(),
         log_directory,
         primary_log_file_hint,
+        sync_queue,
     })
 }
 

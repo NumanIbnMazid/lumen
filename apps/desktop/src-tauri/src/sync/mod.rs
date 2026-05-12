@@ -8,6 +8,14 @@
 //! Other states from the brief (`pending_delete`, `clean`) will be used once
 //! the worker marks round-trips and tombstones.
 
+use serde::Serialize;
+
+/// `sync_state.state` — delete should propagate to the cloud (reserved).
+pub const STATE_PENDING_DELETE: &str = "pending_delete";
+
+/// `sync_state.state` — matches server; nothing to send (reserved).
+pub const STATE_CLEAN: &str = "clean";
+
 /// `sync_state.state` — row is dirty and should be upserted to the cloud.
 pub const STATE_PENDING_PUSH: &str = "pending_push";
 
@@ -42,4 +50,15 @@ impl SyncPushTable {
             Self::SummaryTimestamp => "summary_timestamp",
         }
     }
+}
+
+/// Row counts in `sync_state` by queue phase (local-only until a push worker exists).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncQueueSnapshot {
+    pub total_rows: i64,
+    pub pending_push: i64,
+    pub in_flight: i64,
+    pub pending_delete: i64,
+    pub clean: i64,
 }
