@@ -26,3 +26,26 @@ export function scheduleInstantScrollToBottom(
 export function distanceFromBottom(el: HTMLElement): number {
   return el.scrollHeight - el.scrollTop - el.clientHeight;
 }
+
+/**
+ * Scroll `scroller` so `child` is visible — prefers the transcript panel’s own
+ * `overflow` container over `Element.scrollIntoView`, which often walks outer
+ * flex ancestors and misses nested scrollports on session detail layouts.
+ */
+export function scrollChildIntoScroller(
+  scroller: HTMLElement,
+  child: HTMLElement,
+  block: 'center' | 'start' = 'center'
+): void {
+  const scRect = scroller.getBoundingClientRect();
+  const chRect = child.getBoundingClientRect();
+  const childTopInContent = chRect.top - scRect.top + scroller.scrollTop;
+  const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+  let next: number;
+  if (block === 'start') {
+    next = childTopInContent - 8;
+  } else {
+    next = childTopInContent - scroller.clientHeight / 2 + chRect.height / 2;
+  }
+  scroller.scrollTop = Math.max(0, Math.min(next, maxScroll));
+}
