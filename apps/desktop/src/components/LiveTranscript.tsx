@@ -15,7 +15,7 @@ import {
   SMOOTH_JUMP_SUPPRESS_MS,
   distanceFromBottom,
   scheduleInstantScrollToBottom,
-  scrollChildIntoScroller,
+  scrollRowToCenterInTranscriptShell,
 } from '../lib/liveTranscriptScroll.js';
 import {
   computeFilePlaybackKaraokeIndex,
@@ -171,6 +171,7 @@ export function LiveTranscript({
   const [editingSentenceId, setEditingSentenceId] = useState<string | null>(null);
   const [targetSpeakerId, setTargetSpeakerId] = useState('');
   const scrollRef = useRef<HTMLDivElement>(null);
+  const transcriptShellRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const activeLineRef = useRef<HTMLDivElement>(null);
   const lastAutoCenteredSentenceRef = useRef<string | null>(null);
@@ -529,10 +530,14 @@ export function LiveTranscript({
         requestAnimationFrame(() => {
           const s = scrollRef.current;
           const r = activeLineRef.current;
+          const shell = transcriptShellRef.current;
           if (!s || s.clientHeight <= 0) return;
-          if (r) scrollChildIntoScroller(s, r, 'center');
+          if (r) scrollRowToCenterInTranscriptShell(shell, s, r);
           setScrollTopPx(s.scrollTop);
         });
+      } else if (activeLineRef.current) {
+        scrollRowToCenterInTranscriptShell(transcriptShellRef.current, sc, activeLineRef.current);
+        setScrollTopPx(sc.scrollTop);
       }
       return;
     }
@@ -542,7 +547,7 @@ export function LiveTranscript({
     suppressScrollHandlerUntilRef.current = Date.now() + 650;
     const row = activeLineRef.current;
     if (row) {
-      scrollChildIntoScroller(sc, row, 'center');
+      scrollRowToCenterInTranscriptShell(transcriptShellRef.current, sc, row);
       setScrollTopPx(sc.scrollTop);
       lastAutoCenteredSentenceRef.current = activeSentence.id;
     }
@@ -655,6 +660,7 @@ export function LiveTranscript({
 
   return (
     <div
+      ref={transcriptShellRef}
       className={[
         'glass flex flex-col overflow-hidden rounded-3xl',
         fillColumn ? 'min-h-0 h-full flex-1' : 'shrink-0',

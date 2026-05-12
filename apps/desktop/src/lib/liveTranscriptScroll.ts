@@ -49,3 +49,26 @@ export function scrollChildIntoScroller(
   }
   scroller.scrollTop = Math.max(0, Math.min(next, maxScroll));
 }
+
+/**
+ * Vertically align the center of `row` with the center of the transcript **card**
+ * (header + scroll body). Session detail tabs use a short header above the list;
+ * centering only inside `scrollEl` leaves the highlight visually low in the panel.
+ */
+export function scrollRowToCenterInTranscriptShell(
+  shell: HTMLElement | null,
+  scrollEl: HTMLElement,
+  row: HTMLElement
+): void {
+  if (!shell || shell.clientHeight <= 0 || scrollEl.clientHeight <= 0) {
+    scrollChildIntoScroller(scrollEl, row, 'center');
+    return;
+  }
+  const shellRect = shell.getBoundingClientRect();
+  const rowRect = row.getBoundingClientRect();
+  const shellMidY = shellRect.top + shellRect.height / 2;
+  const rowMidY = rowRect.top + rowRect.height / 2;
+  const delta = rowMidY - shellMidY;
+  const maxScroll = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
+  scrollEl.scrollTop = Math.max(0, Math.min(scrollEl.scrollTop + delta, maxScroll));
+}
