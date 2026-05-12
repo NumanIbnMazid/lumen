@@ -1099,6 +1099,7 @@ impl DbHandle {
                 params![&label, now, &id],
             )?;
         }
+        Self::sync_enqueue_row_push_conn(&*tx, SyncPushTable::Device, &id)?;
         tx.commit()?;
         Ok(())
     }
@@ -1160,13 +1161,15 @@ impl DbHandle {
             return Err(DbError::CannotRemoveOwnInstall);
         }
         let now = now_ms();
-        let n = self.conn.lock().unwrap().execute(
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
             "UPDATE device SET removed_at = ?1 WHERE id = ?2 AND removed_at IS NULL",
             params![now, trimmed],
         )?;
         if n == 0 {
             return Err(DbError::NotFound);
         }
+        Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Device, trimmed)?;
         Ok(())
     }
 
@@ -1722,6 +1725,32 @@ impl DbHandle {
                     updated_at: r.get(6)?,
                     user_id: r.get(7)?,
                     deleted_at: r.get(8)?,
+                })
+            })
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Reads one `device` row for upsert into a Turso / libSQL remote that mirrors local DDL.
+    pub fn device_row_for_cloud_push(
+        &self,
+        device_id: &str,
+    ) -> Result<Option<crate::sync::DevicePushRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, user_id, label, platform, created_at, last_seen_at, removed_at
+             FROM device WHERE id = ?1",
+        )?;
+        let row = stmt
+            .query_row(params![device_id], |r| {
+                Ok(crate::sync::DevicePushRow {
+                    id: r.get(0)?,
+                    user_id: r.get(1)?,
+                    label: r.get(2)?,
+                    platform: r.get(3)?,
+                    created_at: r.get(4)?,
+                    last_seen_at: r.get(5)?,
+                    removed_at: r.get(6)?,
                 })
             })
             .optional()?;
@@ -3969,8 +3998,19 @@ mod overlapping_schema_migration_tests {
     use super::{
         ensure_cloud_sync_schema, ensure_speaker_match_source_column,
         ensure_summary_output_language_columns, ensure_transcript_segment_speaker_audit_columns,
-        M17_CLOUD_SYNC_LOCAL_SCHEMA, MIGRATIONS, SCHEMA,
+        DbHandle, M17_CLOUD_SYNC_LOCAL_SCHEMA, MIGRATIONS, SCHEMA,
     };
+
+    /// `open_in_memory` registers the install `device` row and enqueues it for cloud push; tests
+    /// that assert pure `meeting`-only claim behaviour clear this first.
+    fn mark_install_device_sync_clean(db: &DbHandle) {
+        let conn = db.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE sync_state SET state = 'clean' WHERE table_name = 'device'",
+            [],
+        )
+        .unwrap();
+    }
 
     /// Mirrors `DbHandle::open` migration + heal path on an empty in-memory DB (all platforms).
     #[test]
@@ -4379,6 +4419,52 @@ mod overlapping_schema_migration_tests {
     }
 
     #[test]
+    fn device_row_for_cloud_push_reads_snapshot() {
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        let did = db.install_device_id().unwrap().expect("install id");
+        let row = db
+            .device_row_for_cloud_push(&did)
+            .unwrap()
+            .expect("install device");
+        assert_eq!(row.id, did);
+        assert_eq!(row.user_id, "");
+        assert!(!row.label.is_empty());
+        assert!(!row.platform.is_empty());
+        assert_eq!(row.removed_at, None);
+        assert!(row.last_seen_at >= row.created_at);
+
+        let other = "00000000-0000-4000-8000-00000000bbbb";
+        let now = super::now_ms();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO device (id, user_id, label, platform, created_at, last_seen_at)
+                 VALUES (?1, '', 'Other', 'linux', ?2, ?2)",
+                params![other, now],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE device SET removed_at = ?1 WHERE id = ?2",
+                params![now, other],
+            )
+            .unwrap();
+        }
+        let r2 = db
+            .device_row_for_cloud_push(other)
+            .unwrap()
+            .expect("other device");
+        assert_eq!(r2.label, "Other");
+        assert_eq!(r2.platform, "linux");
+        assert_eq!(r2.removed_at, Some(now));
+
+        assert!(db
+            .device_row_for_cloud_push("missing-device")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
     fn sync_state_preserves_in_flight_on_meeting_touch() {
         use super::DbHandle;
         let db = DbHandle::open_in_memory().unwrap();
@@ -4436,14 +4522,22 @@ mod overlapping_schema_migration_tests {
             conn.query_row("SELECT COUNT(*) FROM sync_state", [], |r| r.get(0))
                 .unwrap()
         };
-        assert!(before >= 3);
+        assert!(before >= 4);
         db.permanently_delete_meeting("m-purge").unwrap();
         let after: i64 = {
             let conn = db.conn.lock().unwrap();
             conn.query_row("SELECT COUNT(*) FROM sync_state", [], |r| r.get(0))
                 .unwrap()
         };
-        assert_eq!(after, 0);
+        assert_eq!(after, 1);
+        let lone: String = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row("SELECT table_name FROM sync_state LIMIT 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(lone, "device");
     }
 
     #[test]
@@ -4451,12 +4545,12 @@ mod overlapping_schema_migration_tests {
         use super::DbHandle;
         let db = DbHandle::open_in_memory().unwrap();
         let s = db.sync_queue_snapshot().unwrap();
-        assert_eq!(s.total_rows, 0);
-        assert_eq!(s.pending_push, 0);
+        assert!(s.total_rows >= 1);
+        assert!(s.pending_push >= 1);
         db.insert_meeting("m-snap").unwrap();
         let s2 = db.sync_queue_snapshot().unwrap();
-        assert!(s2.total_rows >= 1);
-        assert!(s2.pending_push >= 1);
+        assert!(s2.total_rows >= s.total_rows);
+        assert!(s2.pending_push >= s.pending_push);
     }
 
     #[test]
@@ -4514,6 +4608,7 @@ mod overlapping_schema_migration_tests {
     fn sync_claim_pending_push_batch_moves_ordered_slice() {
         use super::DbHandle;
         let db = DbHandle::open_in_memory().unwrap();
+        mark_install_device_sync_clean(&db);
         db.insert_meeting("m-b").unwrap();
         db.insert_meeting("m-a").unwrap();
         let claimed = db.sync_claim_pending_push_batch(1).unwrap();
@@ -4548,6 +4643,10 @@ mod overlapping_schema_migration_tests {
     fn sync_claim_pending_push_batch_empty_queue() {
         use super::DbHandle;
         let db = DbHandle::open_in_memory().unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute("DELETE FROM sync_state", []).unwrap();
+        }
         let claimed = db.sync_claim_pending_push_batch(10).unwrap();
         assert!(claimed.is_empty());
     }
@@ -4556,6 +4655,7 @@ mod overlapping_schema_migration_tests {
     fn sync_mark_in_flight_as_clean_updates_matching_rows() {
         use super::DbHandle;
         let db = DbHandle::open_in_memory().unwrap();
+        mark_install_device_sync_clean(&db);
         db.insert_meeting("m-cln").unwrap();
         let claimed = db.sync_claim_pending_push_batch(5).unwrap();
         assert_eq!(claimed.len(), 1);
@@ -4579,6 +4679,7 @@ mod overlapping_schema_migration_tests {
     fn sync_revert_in_flight_to_pending_push_sets_error() {
         use super::DbHandle;
         let db = DbHandle::open_in_memory().unwrap();
+        mark_install_device_sync_clean(&db);
         db.insert_meeting("m-rev").unwrap();
         let claimed = db.sync_claim_pending_push_batch(5).unwrap();
         let keys: Vec<(String, String)> = claimed
@@ -4606,6 +4707,7 @@ mod overlapping_schema_migration_tests {
     fn sync_mark_in_flight_as_clean_preserves_server_version_when_none() {
         use super::DbHandle;
         let db = DbHandle::open_in_memory().unwrap();
+        mark_install_device_sync_clean(&db);
         db.insert_meeting("m-p").unwrap();
         let claimed = db.sync_claim_pending_push_batch(1).unwrap();
         let keys = vec![(claimed[0].table_name.clone(), claimed[0].row_id.clone())];

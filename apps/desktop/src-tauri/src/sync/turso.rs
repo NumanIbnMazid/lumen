@@ -56,6 +56,30 @@ pub async fn upsert_meeting_remote(
     Ok(())
 }
 
+/// Upserts one `device` row. The remote database must define the same columns as local SQLite.
+pub async fn upsert_device_remote(
+    conn: &libsql::Connection,
+    row: &super::DevicePushRow,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR REPLACE INTO device (id, user_id, label, platform, created_at, last_seen_at, \
+         removed_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        (
+            row.id.clone(),
+            row.user_id.clone(),
+            row.label.clone(),
+            row.platform.clone(),
+            row.created_at,
+            row.last_seen_at,
+            row.removed_at,
+        ),
+    )
+    .await
+    .map_err(|e| format!("libsql execute: {e}"))?;
+    Ok(())
+}
+
 /// Upserts one `speaker` row. The remote database must define the same columns as local SQLite.
 pub async fn upsert_speaker_remote(
     conn: &libsql::Connection,

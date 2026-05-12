@@ -11,7 +11,7 @@
 //!
 //! [`push_tick`] starts a background interval when `LUMEN_CLOUD_SYNC_URL` is
 //! set; with `LUMEN_CLOUD_SYNC_AUTH_TOKEN` it pings Turso via [`turso`] and
-//! pushes `meeting`, `speaker`, `speaker_embedding`, `recording`,
+//! pushes `meeting`, `device`, `speaker`, `speaker_embedding`, `recording`,
 //! `transcript_segment`, then the recap stack (`summary`, `summary_section`,
 //! `summary_action_item`, `summary_timestamp`), then `private_note` when the
 //! remote database mirrors local DDL.
@@ -40,6 +40,7 @@ pub const STATE_IN_FLIGHT: &str = "in_flight";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SyncPushTable {
     Meeting,
+    Device,
     Recording,
     TranscriptSegment,
     Speaker,
@@ -55,6 +56,7 @@ impl SyncPushTable {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Meeting => "meeting",
+            Self::Device => "device",
             Self::Recording => "recording",
             Self::TranscriptSegment => "transcript_segment",
             Self::Speaker => "speaker",
@@ -232,4 +234,16 @@ pub struct PrivateNotePushRow {
     pub updated_at: i64,
     pub user_id: Option<String>,
     pub deleted_at: Option<i64>,
+}
+
+/// Columns read from local `device` for `INSERT OR REPLACE` into a remote libSQL DB.
+#[derive(Debug, Clone)]
+pub struct DevicePushRow {
+    pub id: String,
+    pub user_id: String,
+    pub label: String,
+    pub platform: String,
+    pub created_at: i64,
+    pub last_seen_at: i64,
+    pub removed_at: Option<i64>,
 }
