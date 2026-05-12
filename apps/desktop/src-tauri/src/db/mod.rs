@@ -537,6 +537,10 @@ fn ensure_summary_section_end_time_s(conn: &Connection) -> Result<(), DbError> {
 
 const FTS_FULL_BACKFILL_KEY: &str = "meeting_search_full_backfill_v1";
 
+/// Stable UUID for this install — stored in `app_meta` and mirrored in `device.id`
+/// (brief 0014 §B). Not synced; other devices' rows arrive via cloud pull later.
+const INSTALL_DEVICE_ID_META_KEY: &str = "install_device_id";
+
 // ---------------------------------------------------------------------------
 // Row types returned to the IPC layer
 // ---------------------------------------------------------------------------
@@ -567,6 +571,13 @@ pub struct PrivateNoteRow {
     pub text: String,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+/// Latest recording row fields needed for playback + cross-device audio UX (brief 0014 §E).
+#[derive(Debug, Clone, Default)]
+pub struct MeetingRecordingPlaybackInfo {
+    pub encrypted_path: Option<String>,
+    pub origin_device_id: Option<String>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -798,6 +809,33 @@ fn session_placeholder_title(now_ms: i64) -> String {
     )
 }
 
+fn install_device_platform_slug() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else {
+        "unknown"
+    }
+}
+
+/// Best-effort machine name for the local `device` row (editable later in Settings).
+fn install_device_label() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .map(|s| {
+            let t = s.trim();
+            if t.is_empty() {
+                "This device".to_string()
+            } else {
+                t.to_string()
+            }
+        })
+        .unwrap_or_else(|_| "This device".to_string())
+}
+
 /// True if `title` is an auto-generated session label we may replace after recording (legacy UUID-based or new datetime-based).
 fn is_session_generated_placeholder_title(title: &str, meeting_id: &str) -> bool {
     if title.is_empty() {
@@ -928,9 +966,11 @@ impl DbHandle {
             )?;
         }
 
-        Ok(Self {
+        let handle = Self {
             conn: Mutex::new(conn),
-        })
+        };
+        handle.ensure_install_device_registered()?;
+        Ok(handle)
     }
 
     /// Test-only constructor: runs `SCHEMA` + every migration on an
@@ -949,10 +989,103 @@ impl DbHandle {
         ensure_transcript_segment_speaker_audit_columns(&conn)?;
         ensure_summary_output_language_columns(&conn)?;
         ensure_summary_section_end_time_s(&conn)?;
+        ensure_summary_section_edit_columns(&conn)?;
+        ensure_cloud_sync_schema(&conn)?;
         conn.execute_batch(RUNTIME_INDEXES)?;
-        Ok(Self {
+        let handle = Self {
             conn: Mutex::new(conn),
-        })
+        };
+        handle.ensure_install_device_registered()?;
+        Ok(handle)
+    }
+
+    /// Persists `install_device_id` in `app_meta` and ensures a matching `device` row (brief 0014 §B).
+    pub fn ensure_install_device_registered(&self) -> Result<(), DbError> {
+        let now = now_ms();
+        let label = install_device_label();
+        let platform = install_device_platform_slug().to_string();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let id_opt: Option<String> = tx
+            .query_row(
+                "SELECT value FROM app_meta WHERE key = ?1 LIMIT 1",
+                params![INSTALL_DEVICE_ID_META_KEY],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let id = match id_opt {
+            Some(id) if !id.trim().is_empty() => id.trim().to_string(),
+            _ => {
+                let new_id = Uuid::new_v4().to_string();
+                tx.execute(
+                    "INSERT OR REPLACE INTO app_meta (key, value) VALUES (?1, ?2)",
+                    params![INSTALL_DEVICE_ID_META_KEY, &new_id],
+                )?;
+                new_id
+            }
+        };
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM device WHERE id = ?1 LIMIT 1",
+                params![&id],
+                |_| Ok(1i64),
+            )
+            .optional()?;
+        if exists.is_none() {
+            tx.execute(
+                "INSERT INTO device (id, user_id, label, platform, created_at, last_seen_at)
+                 VALUES (?1, '', ?2, ?3, ?4, ?5)",
+                params![&id, &label, &platform, now, now],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE device SET label = ?1, last_seen_at = ?2 WHERE id = ?3",
+                params![&label, now, &id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// UUID for this install (`app_meta.install_device_id`), used as `recording.origin_device_id`.
+    pub fn install_device_id(&self) -> Result<Option<String>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT value FROM app_meta WHERE key = ?1 LIMIT 1",
+            params![INSTALL_DEVICE_ID_META_KEY],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(DbError::from)
+    }
+
+    pub fn get_device_label_platform(
+        &self,
+        device_id: &str,
+    ) -> Result<Option<(String, String)>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT label, platform FROM device WHERE id = ?1 LIMIT 1",
+            params![device_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(DbError::from)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recording_row_origin_device_id(
+        &self,
+        meeting_id: &str,
+    ) -> Result<Option<String>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT origin_device_id FROM recording WHERE meeting_id = ?1 ORDER BY created_at DESC LIMIT 1",
+            params![meeting_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(DbError::from)
     }
 
     // -------------------------------------------------------------------------
@@ -1545,9 +1678,18 @@ impl DbHandle {
 
     pub fn insert_recording(&self, recording_id: &str, meeting_id: &str) -> Result<(), DbError> {
         let now = now_ms();
-        self.conn.lock().unwrap().execute(
-            "INSERT OR IGNORE INTO recording (id, meeting_id, status, created_at) VALUES (?1, ?2, 'recording', ?3)",
-            params![recording_id, meeting_id, now],
+        let conn = self.conn.lock().unwrap();
+        let origin: Option<String> = conn
+            .query_row(
+                "SELECT value FROM app_meta WHERE key = ?1 LIMIT 1",
+                params![INSTALL_DEVICE_ID_META_KEY],
+                |r| r.get(0),
+            )
+            .optional()?;
+        conn.execute(
+            "INSERT OR IGNORE INTO recording (id, meeting_id, status, created_at, origin_device_id)
+             VALUES (?1, ?2, 'recording', ?3, ?4)",
+            params![recording_id, meeting_id, now, origin],
         )?;
         Ok(())
     }
@@ -1577,17 +1719,37 @@ impl DbHandle {
         Ok(())
     }
 
-    pub fn get_meeting_recording_path(&self, meeting_id: &str) -> Result<Option<String>, DbError> {
+    pub fn get_meeting_recording_playback_info(
+        &self,
+        meeting_id: &str,
+    ) -> Result<MeetingRecordingPlaybackInfo, DbError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT encrypted_path
+            "SELECT encrypted_path, origin_device_id
              FROM recording
-             WHERE meeting_id = ?1 AND encrypted_path IS NOT NULL
+             WHERE meeting_id = ?1
+               AND encrypted_path IS NOT NULL
+               AND TRIM(encrypted_path) != ''
              ORDER BY created_at DESC
              LIMIT 1",
         )?;
-        let mut rows = stmt.query_map(params![meeting_id], |row| row.get::<_, String>(0))?;
-        rows.next().transpose().map_err(DbError::from)
+        let mut rows = stmt.query_map(params![meeting_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?;
+        let Some(row) = rows.next().transpose()? else {
+            return Ok(MeetingRecordingPlaybackInfo::default());
+        };
+        let (encrypted_path, origin_device_id) = row;
+        Ok(MeetingRecordingPlaybackInfo {
+            encrypted_path: Some(encrypted_path),
+            origin_device_id,
+        })
+    }
+
+    pub fn get_meeting_recording_path(&self, meeting_id: &str) -> Result<Option<String>, DbError> {
+        Ok(self
+            .get_meeting_recording_playback_info(meeting_id)?
+            .encrypted_path)
     }
 
     // -------------------------------------------------------------------------
@@ -3136,6 +3298,18 @@ mod overlapping_schema_migration_tests {
             .unwrap();
         assert_eq!(v, target as i64);
         ensure_cloud_sync_schema(&conn).unwrap();
+    }
+
+    #[test]
+    fn install_device_registers_and_sets_recording_origin() {
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        let did = db.install_device_id().unwrap().expect("install id");
+        assert!(!did.is_empty());
+        db.insert_meeting("m-dev").unwrap();
+        db.insert_recording("m-dev", "m-dev").unwrap();
+        let origin = db.recording_row_origin_device_id("m-dev").unwrap();
+        assert_eq!(origin.as_deref(), Some(did.as_str()));
     }
 
     #[test]

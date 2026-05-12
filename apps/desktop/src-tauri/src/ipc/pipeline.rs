@@ -48,19 +48,15 @@ struct PlaybackReadyEvent {
 #[serde(rename_all = "camelCase")]
 struct PlaybackFailedEvent {
     meeting_id: String,
-    /// Machine-readable reason. The frontend uses this to choose the
-    /// fallback UI:
-    ///
-    ///   - `no_recording`: the meeting was interrupted before an audio
-    ///     file was finalized — there is no encrypted source to decrypt.
-    ///   - `missing_file`: the DB has an encrypted path but the file is
-    ///     gone (deleted out-of-band, disk error, etc.).
-    ///   - `empty_file`: the encrypted file exists but is 0 bytes — also
-    ///     consistent with an interrupted finalize.
-    ///   - `decrypt_failed`: the file is present but AES decryption
-    ///     errored. `message` contains the underlying error string.
-    code: &'static str,
+    /// Machine-readable reason (`no_recording`, `missing_file`, `empty_file`,
+    /// `decrypt_failed`, `audio_file_lost`, `audio_on_other_device`, …).
+    code: String,
     message: String,
+    /// Present when `code` is `audio_on_other_device` — human-readable source machine.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device_platform: Option<String>,
 }
 
 /// Why a playback request can't be satisfied immediately. Returned by
@@ -103,6 +99,61 @@ impl PlaybackAvailability {
                 Some(format!("Recording file is empty (the recording was interrupted before finalising): {}", path.display()))
             }
         }
+    }
+}
+
+/// When the encrypted file is missing or empty, refine the failure for
+/// cross-device audio (brief 0014 §E).
+pub(crate) fn classify_playback_origin_disk_failure(
+    unavailable: &PlaybackAvailability,
+    origin_device_id: Option<&str>,
+    this_install_device_id: Option<&str>,
+    remote_device: Option<(String, String)>,
+) -> (String, String, Option<String>, Option<String>) {
+    use PlaybackAvailability::*;
+    match unavailable {
+        MissingFile(_) | EmptyFile(_) => {
+            let origin = origin_device_id.map(str::trim).filter(|s| !s.is_empty());
+            let this = this_install_device_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match origin {
+                None => (
+                    unavailable.failure_code().expect("failure code").to_string(),
+                    unavailable.failure_message().expect("failure message"),
+                    None,
+                    None,
+                ),
+                Some(o) if matches!(this, Some(t) if t == o) => (
+                    "audio_file_lost".to_string(),
+                    "The encrypted audio file is no longer on this device. It may have been deleted or moved."
+                        .to_string(),
+                    None,
+                    None,
+                ),
+                Some(_o) => {
+                    let (label, plat) = remote_device.unwrap_or_else(|| {
+                        ("Another device".to_string(), "unknown".to_string())
+                    });
+                    (
+                        "audio_on_other_device".to_string(),
+                        "This session's audio was captured on another device. Open Lumen on that device to listen."
+                            .to_string(),
+                        Some(label),
+                        Some(plat),
+                    )
+                }
+            }
+        }
+        _ => (
+            unavailable
+                .failure_code()
+                .expect("failure code")
+                .to_string(),
+            unavailable.failure_message().expect("failure message"),
+            None,
+            None,
+        ),
     }
 }
 
@@ -618,9 +669,10 @@ pub fn get_meeting_playback_path(
     db: tauri::State<'_, Arc<DbHandle>>,
     app: AppHandle,
 ) -> Result<Option<String>, String> {
-    let recording_path = db
-        .get_meeting_recording_path(&meeting_id)
+    let info = db
+        .get_meeting_recording_playback_info(&meeting_id)
         .map_err(|e| e.to_string())?;
+    let recording_path = info.encrypted_path.clone();
     let availability = assess_playback_source(recording_path.as_deref());
 
     // Before the recording is even finalised — or after an interrupted
@@ -632,18 +684,41 @@ pub fn get_meeting_playback_path(
     let encrypted_path = match availability {
         PlaybackAvailability::Ready(path) => path,
         unavailable => {
-            if let (Some(code), Some(message)) =
-                (unavailable.failure_code(), unavailable.failure_message())
-            {
-                let _ = app.emit(
-                    "playback-failed",
-                    PlaybackFailedEvent {
-                        meeting_id: meeting_id.clone(),
-                        code,
-                        message,
-                    },
-                );
-            }
+            let this_install = db.install_device_id().map_err(|e| e.to_string())?;
+            let trimmed_origin = info
+                .origin_device_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let need_remote = match trimmed_origin {
+                Some(origin) => this_install.as_deref() != Some(origin),
+                None => false,
+            };
+            let remote_device = if need_remote {
+                trimmed_origin
+                    .and_then(|origin| db.get_device_label_platform(origin).ok().flatten())
+            } else {
+                None
+            };
+            let (code, message, dev_label, dev_plat) = classify_playback_origin_disk_failure(
+                &unavailable,
+                trimmed_origin,
+                this_install
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                remote_device,
+            );
+            let _ = app.emit(
+                "playback-failed",
+                PlaybackFailedEvent {
+                    meeting_id: meeting_id.clone(),
+                    code,
+                    message,
+                    device_label: dev_label,
+                    device_platform: dev_plat,
+                },
+            );
             return Ok(None);
         }
     };
@@ -727,8 +802,10 @@ pub fn get_meeting_playback_path(
                         "playback-failed",
                         PlaybackFailedEvent {
                             meeting_id: meeting_id_clone,
-                            code: "decrypt_failed",
+                            code: "decrypt_failed".to_string(),
                             message: e.to_string(),
+                            device_label: None,
+                            device_platform: None,
                         },
                     );
                 }
@@ -745,7 +822,9 @@ mod playback_availability_tests {
     //! filesystem path (or `None`) so we can exercise every branch
     //! without spinning up Tauri, the DB, or the crypto pipeline.
 
-    use super::{assess_playback_source, PlaybackAvailability};
+    use super::{
+        assess_playback_source, classify_playback_origin_disk_failure, PlaybackAvailability,
+    };
     use std::io::Write;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -863,5 +942,36 @@ mod playback_availability_tests {
         let ready = PlaybackAvailability::Ready("/tmp/ok".into());
         assert!(ready.failure_code().is_none());
         assert!(ready.failure_message().is_none());
+    }
+
+    #[test]
+    fn classify_audio_file_lost_when_origin_matches_this_install() {
+        let miss = PlaybackAvailability::MissingFile("/tmp/missing".into());
+        let (code, _, label, plat) =
+            classify_playback_origin_disk_failure(&miss, Some("same-id"), Some("same-id"), None);
+        assert_eq!(code, "audio_file_lost");
+        assert!(label.is_none() && plat.is_none());
+    }
+
+    #[test]
+    fn classify_audio_on_other_device_when_origin_differs() {
+        let miss = PlaybackAvailability::MissingFile("/tmp/missing".into());
+        let (code, _msg, label, plat) = classify_playback_origin_disk_failure(
+            &miss,
+            Some("remote-uuid"),
+            Some("local-uuid"),
+            Some(("Work MBP".to_string(), "macos".to_string())),
+        );
+        assert_eq!(code, "audio_on_other_device");
+        assert_eq!(label.as_deref(), Some("Work MBP"));
+        assert_eq!(plat.as_deref(), Some("macos"));
+    }
+
+    #[test]
+    fn classify_missing_file_legacy_without_origin() {
+        let miss = PlaybackAvailability::MissingFile("/tmp/missing".into());
+        let (code, _, _, _) =
+            classify_playback_origin_disk_failure(&miss, None, Some("local"), None);
+        assert_eq!(code, "missing_file");
     }
 }
