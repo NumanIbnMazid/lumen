@@ -1,9 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 export interface HtmlMediaClockMs {
   positionMs: number;
   durationMs: number;
 }
+
+const ZERO_CLOCK: HtmlMediaClockMs = { positionMs: 0, durationMs: 0 };
 
 function readClock(el: HTMLMediaElement): HtmlMediaClockMs {
   const t = el.currentTime;
@@ -15,18 +17,34 @@ function readClock(el: HTMLMediaElement): HtmlMediaClockMs {
 }
 
 /**
- * Low-latency playhead reader for `<audio>` / `<video>`: samples `currentTime` and `duration` from
- * the **live DOM node** each animation frame plus on standard media events.
+ * Samples `<audio>` / `<video>` `currentTime` / `duration` from the live DOM
+ * each animation frame (plus media events). State updates only when rounded ms
+ * change.
  *
- * React state (`useState`) is updated only when millisecond-rounded values change, so parents can
- * drive karaoke sliders without trusting coalesced `timeupdate` in WebViews.
+ * When `element` changes, re-seed **in render** (`lastElementRef` pattern) so
+ * consumers never paint one frame of stale `{0,0}` before `useEffect` attaches
+ * listeners.
  */
 export function useHtmlMediaClock(element: HTMLMediaElement | null): HtmlMediaClockMs {
-  const [clock, setClock] = useState<HtmlMediaClockMs>({ positionMs: 0, durationMs: 0 });
+  const [clock, setClock] = useState<HtmlMediaClockMs>(() =>
+    element ? readClock(element) : ZERO_CLOCK
+  );
+
+  // Mid-life `element` swap: re-seed in this render (initial `useState` runs once at mount).
+  const lastElementRef = useRef<HTMLMediaElement | null>(element);
+  let effectiveClock = clock;
+  if (lastElementRef.current !== element) {
+    const next = element ? readClock(element) : ZERO_CLOCK;
+    if (clock.positionMs !== next.positionMs || clock.durationMs !== next.durationMs) {
+      setClock(next);
+      effectiveClock = next;
+    }
+    lastElementRef.current = element;
+  }
 
   useEffect(() => {
     if (!element) {
-      setClock({ positionMs: 0, durationMs: 0 });
+      setClock(ZERO_CLOCK);
       return;
     }
 
@@ -65,5 +83,5 @@ export function useHtmlMediaClock(element: HTMLMediaElement | null): HtmlMediaCl
     };
   }, [element]);
 
-  return clock;
+  return effectiveClock;
 }

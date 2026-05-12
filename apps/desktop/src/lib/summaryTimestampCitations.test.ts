@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
   type CitationRange,
   type ParsedCitation,
+  RECAP_CITATION_PLAYBACK_SEEK_OFFSET_MS,
+  applyRecapCitationPlaybackSeekMs,
   formatCitationRange,
   formatTimestampLabel,
   parseTimestampCitations,
@@ -17,6 +19,22 @@ function only(parsed: ParsedCitation[]): ParsedCitation {
 function range(startMs: number, endMs: number | null, label: string): CitationRange {
   return { startMs, endMs, label };
 }
+
+describe('applyRecapCitationPlaybackSeekMs', () => {
+  it('floors then adds the recap → playback offset', () => {
+    expect(applyRecapCitationPlaybackSeekMs(1000.7)).toBe(
+      1000 + RECAP_CITATION_PLAYBACK_SEEK_OFFSET_MS
+    );
+  });
+
+  it('clamps at zero when floored ms plus offset is still negative', () => {
+    // Pick a value comfortably more negative than the offset so the
+    // assertion stays meaningful if the constant is tuned.
+    expect(applyRecapCitationPlaybackSeekMs(-(RECAP_CITATION_PLAYBACK_SEEK_OFFSET_MS + 500))).toBe(
+      0
+    );
+  });
+});
 
 describe('parseTimestampCitations — accepted shapes', () => {
   it('parses a single MM:SS instant', () => {

@@ -707,11 +707,36 @@ function PlaybackTab({
   const [tapeAudioEl, setTapeAudioEl] = useState<HTMLAudioElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [searchParams] = useSearchParams();
-  const initialSeekAppliedRef = useRef<string | null>(null);
-  const setTapeAudioRef = useCallback((node: HTMLAudioElement | null) => {
-    audioRef.current = node;
-    setTapeAudioEl(node);
-  }, []);
+  /**
+   * Last applied deep-link seek (`meetingId:audioSrc:rawT`). Including
+   * `rawT` is required: same session + same `audioSrc` but a new `?t=`
+   * must re-run the seek effect (Router in-place URL update, no remount).
+   */
+  const appliedSeekTokenRef = useRef<string | null>(null);
+  /**
+   * Callback ref for `<audio>`. With `?t=` in the URL, defer `setTapeAudioEl`
+   * until the seek effect sets `currentTime` — otherwise `tapeClock` would
+   * briefly read `{0,0}` and the transcript would flash sentence 0 before the
+   * deep link lands. Without `?t=`, wire immediately for live karaoke.
+   */
+  const setTapeAudioRef = useCallback(
+    (node: HTMLAudioElement | null) => {
+      audioRef.current = node;
+      if (node === null) {
+        setTapeAudioEl(null);
+        return;
+      }
+      const rawT = searchParams.get('t');
+      if (rawT == null || rawT === '') {
+        setTapeAudioEl(node);
+        return;
+      }
+      // Deep-link present: the seek effect below will surface the
+      // element once `currentTime` has been written. Leave `tapeAudioEl`
+      // null until then.
+    },
+    [searchParams]
+  );
 
   const tapeClock = useHtmlMediaClock(tapeAudioEl);
   /** One automatic re-resolve after a decode/network error (e.g. temp path races before unique decrypt files). */
@@ -871,12 +896,12 @@ function PlaybackTab({
 
   useEffect(() => {
     if (!audioSrc) return;
-    const seekToken = `${meetingId ?? 'none'}:${audioSrc}`;
-    if (initialSeekAppliedRef.current === seekToken) return;
     const rawT = searchParams.get('t');
     if (rawT == null || rawT === '') return;
     const t = Number(rawT);
     if (!Number.isFinite(t) || t < 0) return;
+    const seekToken = `${meetingId ?? 'none'}:${audioSrc}:${rawT}`;
+    if (appliedSeekTokenRef.current === seekToken) return;
     const targetSec = Math.max(0, t / 1000);
     const timer = setTimeout(() => {
       const audio = audioRef.current;
@@ -884,7 +909,8 @@ function PlaybackTab({
       audio.currentTime = targetSec;
       audio.play().catch(() => {});
       setIsPlaying(true);
-      initialSeekAppliedRef.current = seekToken;
+      setTapeAudioEl(audio);
+      appliedSeekTokenRef.current = seekToken;
     }, 150);
     return () => clearTimeout(timer);
   }, [audioSrc, meetingId, searchParams]);
@@ -1230,15 +1256,10 @@ function PlaybackTab({
           <LiveTranscript
             meetingId={meetingId}
             onSeek={(ms) => seek(ms, true)}
-            // Live recording: behave like the Echo tab — follow the bottom
-            // of the transcript as new segments arrive. The playback clock
-            // is meaningless during recording (audio isn't decrypted yet),
-            // so we suppress it to unblock live-tail mode in
-            // `LiveTranscript` (which gates live-tail on
-            // `playbackClock == null && recordingElapsedMs != null`).
-            // Post-recording: revert to file-playback sync so karaoke
-            // highlighting tracks `tapeClock.positionMs`.
-            playbackClock={isLive ? null : tapeClock}
+            // Live: no playback clock (live-tail uses `recordingElapsedMs`). Playback:
+            // pass `tapeClock` only once `tapeAudioEl` is set — `useHtmlMediaClock(null)`
+            // is still a truthy `{0,0}` object and would otherwise sync at sentence 0.
+            playbackClock={isLive || tapeAudioEl == null ? null : tapeClock}
             recordingElapsedMs={isLive ? elapsedMs : null}
             enableSpeakerActions
             layout="column-fill"

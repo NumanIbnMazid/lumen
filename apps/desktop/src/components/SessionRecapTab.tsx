@@ -29,7 +29,10 @@ import {
   normalizeRecapTemplateId,
   sectionGroupsAlignedWithSummary,
 } from '../lib/summaryTemplateCatalog.js';
-import { stripTimestampCitations } from '../lib/summaryTimestampCitations.js';
+import {
+  applyRecapCitationPlaybackSeekMs,
+  stripTimestampCitations,
+} from '../lib/summaryTimestampCitations.js';
 import { RecapTemplatePicker } from './RecapTemplatePicker.js';
 import {
   SummaryMarkdownEditor,
@@ -620,13 +623,13 @@ function SessionRecapTabInner({
   }, [summary]);
 
   /**
-   * Jump targets for the inline citation badges. Both callbacks dispatch
-   * a route change so the existing `?t=<ms>` deep-link wiring in
-   * `SessionDetail.tsx` does the actual playback / scroll work.
+   * Citation badge jumps: route to playback / echo; `SessionDetail` applies `?t=`.
+   * Playback passes {@link applyRecapCitationPlaybackSeekMs} so `t` clears
+   * second-resolution boundary flicker; echo uses exact ms.
    */
   const handleJumpAudio = useCallback(
     (ms: number) => {
-      const t = Math.max(0, Math.floor(ms));
+      const t = applyRecapCitationPlaybackSeekMs(ms);
       navigate(`/sessions/${meetingId}/playback?t=${t}`);
     },
     [meetingId, navigate]

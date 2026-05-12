@@ -29,6 +29,21 @@
  * All times normalise to **milliseconds from the start of the recording**.
  */
 
+/**
+ * Ms added for recap → **Audio Playback** `?t=` only. Second-resolution citations
+ * often floor to the prior sentence's window; nudging forward keeps the first
+ * highlight on the cited line. Echo / transcript jumps use exact ms.
+ */
+export const RECAP_CITATION_PLAYBACK_SEEK_OFFSET_MS = 1500;
+
+/**
+ * Floors the source ms, adds {@link RECAP_CITATION_PLAYBACK_SEEK_OFFSET_MS},
+ * and clamps at zero — use for `?t=` when navigating Recap → playback.
+ */
+export function applyRecapCitationPlaybackSeekMs(ms: number): number {
+  return Math.max(0, Math.floor(ms) + RECAP_CITATION_PLAYBACK_SEEK_OFFSET_MS);
+}
+
 export interface CitationRange {
   /** Inclusive start in ms (0-based from recording start). */
   startMs: number;

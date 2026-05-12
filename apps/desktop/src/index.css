@@ -89,17 +89,29 @@ body.pulse-window #root {
   z-index: 1;
 }
 
-/* Consistent interactive affordance across the app. */
+/*
+ * Pointer on interactive controls. Tailwind v4 preflight uses `button { cursor: default }`
+ * in `@layer base`; some WebViews resolve that after unlayered rules, hiding the hand cursor.
+ * Scoped `!important` on clickables only.
+ */
 button,
 a[href],
 [role="button"],
 summary {
-  cursor: pointer;
+  cursor: pointer !important;
+}
+
+input[type="checkbox"]:not(:disabled),
+input[type="radio"]:not(:disabled),
+label:has(> input[type="checkbox"]),
+label:has(> input[type="radio"]),
+select:not(:disabled) {
+  cursor: pointer !important;
 }
 
 audio[controls],
 video[controls] {
-  cursor: pointer;
+  cursor: pointer !important;
 }
 
 audio[controls]::-webkit-media-controls-play-button,
@@ -109,12 +121,15 @@ audio[controls]::-webkit-media-controls-current-time-display,
 audio[controls]::-webkit-media-controls-time-remaining-display,
 audio[controls]::-webkit-media-controls-volume-slider,
 audio[controls]::-webkit-media-controls-fullscreen-button {
-  cursor: pointer;
+  cursor: pointer !important;
 }
 
 button:disabled,
-[role="button"][aria-disabled="true"] {
-  cursor: not-allowed;
+[role="button"][aria-disabled="true"],
+input:disabled,
+select:disabled,
+textarea:disabled {
+  cursor: not-allowed !important;
 }
 
 /* ─── Ambient background ───────────────────────────────────────────────── */
