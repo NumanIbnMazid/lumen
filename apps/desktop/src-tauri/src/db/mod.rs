@@ -212,6 +212,12 @@ const MIGRATIONS: &[&str] = &[
     // v14 → v15: soft-delete (trash) — NULL = active; non-NULL Unix ms = moved to trash at that time.
     "ALTER TABLE meeting ADD COLUMN deleted_at INTEGER;
      CREATE INDEX IF NOT EXISTS idx_meeting_deleted_at ON meeting(deleted_at);",
+    // v15 → v16: persist the LLM-generated `content` per section so the recap editor can
+    // detect manual edits (line-level "edited" markers in the TipTap view), plus stamp the
+    // first divergence time. Both columns are nullable so historical recaps inserted before
+    // this migration render as "no markers" — same visual as a fresh, un-edited recap.
+    "ALTER TABLE summary_section ADD COLUMN original_content TEXT;
+     ALTER TABLE summary_section ADD COLUMN manually_edited_at INTEGER;",
 ];
 
 /// `SCHEMA` creates several columns that older incremental migrations also added. New DBs must
@@ -276,6 +282,28 @@ pub fn sanitize_recap_template_id(raw: &str) -> String {
         | "whisper" | "voxtral" => "meeting".to_string(),
         _ => t.to_string(),
     }
+}
+
+/// Brief 0013: keep `summary_section.original_content` + `manually_edited_at` healed.
+///
+/// Same pattern as `ensure_summary_section_end_time_s` — defensive guard for DBs that
+/// somehow have `user_version >= 16` but are missing the columns (restore from a foreign
+/// backup, manually edited PRAGMA, crashed mid-migration, …). Both columns are nullable
+/// and have no side effects when empty, so adding them post-hoc is safe.
+fn ensure_summary_section_edit_columns(conn: &Connection) -> Result<(), DbError> {
+    if !table_has_column(conn, "summary_section", "original_content")? {
+        conn.execute(
+            "ALTER TABLE summary_section ADD COLUMN original_content TEXT;",
+            [],
+        )?;
+    }
+    if !table_has_column(conn, "summary_section", "manually_edited_at")? {
+        conn.execute(
+            "ALTER TABLE summary_section ADD COLUMN manually_edited_at INTEGER;",
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 fn ensure_summary_section_end_time_s(conn: &Connection) -> Result<(), DbError> {
@@ -409,6 +437,19 @@ pub struct SummarySectionRow {
     pub end_time_s: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transcript_context: Option<String>,
+    /// LLM-generated body snapshot captured at recap insert time. The TipTap
+    /// editor compares the current `content` against this baseline to render
+    /// per-line "edited" markers. `None` for sections the user added by hand
+    /// (no LLM baseline ever existed) and for historical rows inserted before
+    /// brief 0013 (which render as "no markers" — same visual as un-edited).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original_content: Option<String>,
+    /// `now_ms()` at the **first** save where the section diverged from
+    /// `original_content`. Reset to `None` if the user reverts back to the
+    /// exact original text. Drives the "Edited <relative>" tooltip in the
+    /// recap editor.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manually_edited_at: Option<i64>,
 }
 
 /// Input for persisting structured summary sections after LLM generation.
@@ -654,6 +695,7 @@ impl DbHandle {
 
         // Heal DBs where `user_version` does not match actual columns (restore, crashed migration).
         ensure_summary_section_end_time_s(&conn)?;
+        ensure_summary_section_edit_columns(&conn)?;
 
         // Switching to per-meeting FTS refresh: one full rebuild so older DBs stay consistent.
         let flagged: Option<i64> = conn
@@ -2139,9 +2181,12 @@ impl DbHandle {
                 let sec_id = Uuid::new_v4().to_string();
                 let speakers_json =
                     serde_json::to_string(&draft.speakers).unwrap_or_else(|_| "[]".to_string());
+                // Snapshot the LLM-generated body into `original_content` at insert time so
+                // `sync_summary_document` can later detect manual edits. `manually_edited_at`
+                // starts NULL because the recap has not been touched by the user yet.
                 tx.execute(
-                    "INSERT INTO summary_section (id, summary_id, position, title, content, speakers_json, anchor_time_s, end_time_s, transcript_context)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    "INSERT INTO summary_section (id, summary_id, position, title, content, speakers_json, anchor_time_s, end_time_s, transcript_context, original_content, manually_edited_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL)",
                     params![
                         sec_id,
                         summary_id,
@@ -2152,6 +2197,7 @@ impl DbHandle {
                         draft.anchor_time_s,
                         draft.end_time_s,
                         draft.transcript_context,
+                        draft.content,
                     ],
                 )?;
             }
@@ -2177,7 +2223,7 @@ impl DbHandle {
         let sections_out = {
             let conn = self.conn.lock().unwrap();
             let mut stmt = conn.prepare(
-                "SELECT id, title, content, speakers_json, anchor_time_s, end_time_s, transcript_context
+                "SELECT id, title, content, speakers_json, anchor_time_s, end_time_s, transcript_context, original_content, manually_edited_at
                  FROM summary_section WHERE summary_id = ?1 ORDER BY position",
             )?;
             stmt.query_map(params![summary_id], |row| {
@@ -2208,6 +2254,9 @@ impl DbHandle {
         })
     }
 
+    /// Column order MUST match every `SELECT … FROM summary_section` site:
+    ///   0:id, 1:title, 2:content, 3:speakers_json, 4:anchor_time_s,
+    ///   5:end_time_s, 6:transcript_context, 7:original_content, 8:manually_edited_at
     fn summary_section_row_from_sql(
         row: &rusqlite::Row<'_>,
     ) -> rusqlite::Result<SummarySectionRow> {
@@ -2223,6 +2272,8 @@ impl DbHandle {
             anchor_time_s: row.get::<_, Option<f64>>(4)?,
             end_time_s: row.get::<_, Option<f64>>(5)?,
             transcript_context: row.get::<_, Option<String>>(6)?,
+            original_content: row.get::<_, Option<String>>(7)?,
+            manually_edited_at: row.get::<_, Option<i64>>(8)?,
         })
     }
 
@@ -2235,17 +2286,26 @@ impl DbHandle {
         if title.is_none() && content.is_none() {
             return Ok(());
         }
-        let exists: Option<String> = {
+        // Pull meeting_id + the per-section state we need to compute `manually_edited_at`.
+        type Row = (String, Option<String>, Option<i64>);
+        let row: Option<Row> = {
             let conn = self.conn.lock().unwrap();
             let mut stmt = conn.prepare(
-                "SELECT summary.meeting_id FROM summary_section
+                "SELECT summary.meeting_id, summary_section.original_content, summary_section.manually_edited_at
+                 FROM summary_section
                  JOIN summary ON summary_section.summary_id = summary.id
                  WHERE summary_section.id = ?1",
             )?;
-            stmt.query_row(params![section_id], |row| row.get::<_, String>(0))
-                .optional()?
+            stmt.query_row(params![section_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                ))
+            })
+            .optional()?
         };
-        let meeting_id = exists.ok_or(DbError::NotFound)?;
+        let (meeting_id, original_content, prior_edited_at) = row.ok_or(DbError::NotFound)?;
 
         {
             let conn = self.conn.lock().unwrap();
@@ -2256,9 +2316,20 @@ impl DbHandle {
                 )?;
             }
             if let Some(c) = content {
+                let new_edited_at: Option<i64> = match original_content.as_deref() {
+                    Some(orig) if orig == c => None,
+                    Some(_) => Some(prior_edited_at.unwrap_or_else(now_ms)),
+                    None => {
+                        if c.trim().is_empty() {
+                            prior_edited_at
+                        } else {
+                            Some(prior_edited_at.unwrap_or_else(now_ms))
+                        }
+                    }
+                };
                 conn.execute(
-                    "UPDATE summary_section SET content = ?1 WHERE id = ?2",
-                    params![c, section_id],
+                    "UPDATE summary_section SET content = ?1, manually_edited_at = ?2 WHERE id = ?3",
+                    params![c, new_edited_at, section_id],
                 )?;
             }
             refresh_meeting_search_row(&conn, &meeting_id)?;
@@ -2297,16 +2368,21 @@ impl DbHandle {
             params![title, summary_id],
         )?;
 
+        // Per-section state we already had on disk. Fields we don't touch in this
+        // sync (speakers / anchor / context) are read only for completeness; the
+        // fields we DO consult are `id`, `original_content`, and `manually_edited_at`.
         type SecMeta = (
             String,
             Vec<String>,
             Option<f64>,
             Option<f64>,
             Option<String>,
+            Option<String>, // original_content
+            Option<i64>,    // manually_edited_at
         );
         let existing: Vec<SecMeta> = {
             let mut stmt = tx.prepare(
-                "SELECT id, speakers_json, anchor_time_s, end_time_s, transcript_context FROM summary_section
+                "SELECT id, speakers_json, anchor_time_s, end_time_s, transcript_context, original_content, manually_edited_at FROM summary_section
                  WHERE summary_id = ?1 ORDER BY position ASC",
             )?;
             let rows = stmt.query_map(params![summary_id], |row| {
@@ -2320,6 +2396,8 @@ impl DbHandle {
                     row.get::<_, Option<f64>>(2)?,
                     row.get::<_, Option<f64>>(3)?,
                     row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
                 ))
             })?;
             let collected = rows.collect::<Result<Vec<_>, _>>()?;
@@ -2334,18 +2412,41 @@ impl DbHandle {
             }
         }
 
+        let now = now_ms();
         for (i, (t, c)) in sections.iter().enumerate() {
-            if let Some((id, _, _, _, _)) = existing.get(i) {
+            if let Some((id, _, _, _, _, original_content, prior_edited_at)) = existing.get(i) {
+                // Decide the new `manually_edited_at`:
+                //   - If the current content matches the LLM original verbatim → NULL (clean revert).
+                //   - If it differs and we never stamped before → `now` (first divergence).
+                //   - If it differs and we already had a stamp → keep the earlier stamp (the
+                //     useful signal is "when did this stop being LLM output", not "last keystroke").
+                //   - If `original_content` is NULL (historical row predating brief 0013, or a
+                //     section the user originally inserted by hand) → treat any non-empty content
+                //     as edited and stamp lazily on first sync where we observe it.
+                let new_edited_at: Option<i64> = match original_content.as_deref() {
+                    Some(orig) if orig == c.as_str() => None,
+                    Some(_) => Some(prior_edited_at.unwrap_or(now)),
+                    None => {
+                        if c.trim().is_empty() {
+                            *prior_edited_at
+                        } else {
+                            Some(prior_edited_at.unwrap_or(now))
+                        }
+                    }
+                };
                 tx.execute(
-                    "UPDATE summary_section SET position = ?1, title = ?2, content = ?3 WHERE id = ?4",
-                    params![i as i64, t, c, id],
+                    "UPDATE summary_section SET position = ?1, title = ?2, content = ?3, manually_edited_at = ?4 WHERE id = ?5",
+                    params![i as i64, t, c, new_edited_at, id],
                 )?;
             } else {
+                // Section added by the user inside the editor — no LLM baseline ever existed,
+                // so `original_content` is NULL and the row is "manually edited" from birth.
                 let sec_id = Uuid::new_v4().to_string();
+                let stamp = if c.trim().is_empty() { None } else { Some(now) };
                 tx.execute(
-                    "INSERT INTO summary_section (id, summary_id, position, title, content, speakers_json, anchor_time_s, end_time_s, transcript_context)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, NULL)",
-                    params![sec_id, summary_id, i as i64, t, c, "[]"],
+                    "INSERT INTO summary_section (id, summary_id, position, title, content, speakers_json, anchor_time_s, end_time_s, transcript_context, original_content, manually_edited_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, NULL, NULL, ?7)",
+                    params![sec_id, summary_id, i as i64, t, c, "[]", stamp],
                 )?;
             }
         }
@@ -2409,7 +2510,7 @@ impl DbHandle {
 
         let sections: Vec<SummarySectionRow> = {
             let mut stmt = conn.prepare(
-                "SELECT id, title, content, speakers_json, anchor_time_s, end_time_s, transcript_context
+                "SELECT id, title, content, speakers_json, anchor_time_s, end_time_s, transcript_context, original_content, manually_edited_at
                  FROM summary_section WHERE summary_id = ?1 ORDER BY position",
             )?;
             let rows =
@@ -2974,6 +3075,229 @@ mod streaming_insert_tests {
             .get_transcript_segments_since(&mid, 0)
             .expect("delta query");
         assert_eq!(all.len(), 3);
+    }
+
+    #[test]
+    fn insert_summary_snapshots_original_content_and_leaves_edit_stamp_null() {
+        let (db, mid) = fresh_db_with_meeting();
+        let drafts = vec![SummarySectionDraft {
+            title: "Goals".into(),
+            content: "- Decide rollout date [01:00-02:00].".into(),
+            speakers: vec![],
+            anchor_time_s: None,
+            end_time_s: None,
+            transcript_context: None,
+        }];
+        let row = db
+            .insert_summary(
+                &mid,
+                "Meeting summary",
+                "meeting",
+                Some("en"),
+                Some("standard"),
+                "assemblyai_llm_gateway",
+                None,
+                &drafts,
+                &[],
+                &[],
+            )
+            .expect("insert summary");
+        assert_eq!(row.sections.len(), 1);
+        let s = &row.sections[0];
+        assert_eq!(s.original_content.as_deref(), Some(s.content.as_str()));
+        assert_eq!(s.manually_edited_at, None);
+    }
+
+    #[test]
+    fn sync_summary_document_stamps_manually_edited_at_on_first_divergence() {
+        let (db, mid) = fresh_db_with_meeting();
+        let drafts = vec![SummarySectionDraft {
+            title: "Topics".into(),
+            content: "- Original line [00:10].".into(),
+            speakers: vec![],
+            anchor_time_s: None,
+            end_time_s: None,
+            transcript_context: None,
+        }];
+        let inserted = db
+            .insert_summary(
+                &mid,
+                "Meeting",
+                "meeting",
+                None,
+                None,
+                "assemblyai_llm_gateway",
+                None,
+                &drafts,
+                &[],
+                &[],
+            )
+            .expect("insert");
+
+        // Save with identical content — nothing should change.
+        db.sync_summary_document(
+            &mid,
+            &inserted.id,
+            "Meeting",
+            &[("Topics".into(), "- Original line [00:10].".into())],
+            &[],
+        )
+        .expect("identity sync");
+        let after_identity = db.get_summary(&mid).expect("get").expect("present");
+        assert_eq!(after_identity.sections[0].manually_edited_at, None);
+        assert_eq!(
+            after_identity.sections[0].original_content.as_deref(),
+            Some("- Original line [00:10].")
+        );
+
+        // First real edit — stamp the divergence time.
+        db.sync_summary_document(
+            &mid,
+            &inserted.id,
+            "Meeting",
+            &[("Topics".into(), "- User-edited line [00:10].".into())],
+            &[],
+        )
+        .expect("edit sync");
+        let after_edit = db.get_summary(&mid).expect("get").expect("present");
+        let first_stamp = after_edit.sections[0]
+            .manually_edited_at
+            .expect("must stamp on divergence");
+        assert_eq!(
+            after_edit.sections[0].original_content.as_deref(),
+            Some("- Original line [00:10].")
+        );
+
+        // Another save with further drift — the *first* divergence time wins.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        db.sync_summary_document(
+            &mid,
+            &inserted.id,
+            "Meeting",
+            &[("Topics".into(), "- User-edited line v2 [00:10].".into())],
+            &[],
+        )
+        .expect("second edit sync");
+        let after_second = db.get_summary(&mid).expect("get").expect("present");
+        assert_eq!(
+            after_second.sections[0].manually_edited_at,
+            Some(first_stamp),
+            "subsequent edits must keep the *first* divergence stamp"
+        );
+
+        // Reverting back to the original verbatim clears the stamp.
+        db.sync_summary_document(
+            &mid,
+            &inserted.id,
+            "Meeting",
+            &[("Topics".into(), "- Original line [00:10].".into())],
+            &[],
+        )
+        .expect("revert sync");
+        let after_revert = db.get_summary(&mid).expect("get").expect("present");
+        assert_eq!(
+            after_revert.sections[0].manually_edited_at, None,
+            "exact-match revert must clear the edit stamp"
+        );
+    }
+
+    #[test]
+    fn sync_summary_document_marks_new_user_authored_sections_as_edited() {
+        let (db, mid) = fresh_db_with_meeting();
+        let drafts = vec![SummarySectionDraft {
+            title: "Topics".into(),
+            content: "- LLM line.".into(),
+            speakers: vec![],
+            anchor_time_s: None,
+            end_time_s: None,
+            transcript_context: None,
+        }];
+        let inserted = db
+            .insert_summary(
+                &mid,
+                "Meeting",
+                "meeting",
+                None,
+                None,
+                "assemblyai_llm_gateway",
+                None,
+                &drafts,
+                &[],
+                &[],
+            )
+            .expect("insert");
+
+        // User appends a wholly new section. The new row should have
+        // original_content = NULL (no LLM baseline) and manually_edited_at = stamp.
+        db.sync_summary_document(
+            &mid,
+            &inserted.id,
+            "Meeting",
+            &[
+                ("Topics".into(), "- LLM line.".into()),
+                ("Hand-authored".into(), "- A note I wrote myself.".into()),
+            ],
+            &[],
+        )
+        .expect("sync with new section");
+
+        let row = db.get_summary(&mid).expect("get").expect("present");
+        assert_eq!(row.sections.len(), 2);
+        // Section 0 is unchanged.
+        assert_eq!(row.sections[0].manually_edited_at, None);
+        assert_eq!(
+            row.sections[0].original_content.as_deref(),
+            Some("- LLM line.")
+        );
+        // Section 1 is user-authored.
+        assert!(row.sections[1].manually_edited_at.is_some());
+        assert_eq!(row.sections[1].original_content, None);
+    }
+
+    #[test]
+    fn sync_summary_document_does_not_stamp_empty_new_section() {
+        // Edge case: TipTap can momentarily produce an empty trailing section while the
+        // user is typing the heading. Stamping `manually_edited_at` for that would show a
+        // misleading "Edited just now" on a blank line. Empty content => no stamp.
+        let (db, mid) = fresh_db_with_meeting();
+        let drafts = vec![SummarySectionDraft {
+            title: "Topics".into(),
+            content: "- LLM line.".into(),
+            speakers: vec![],
+            anchor_time_s: None,
+            end_time_s: None,
+            transcript_context: None,
+        }];
+        let inserted = db
+            .insert_summary(
+                &mid,
+                "Meeting",
+                "meeting",
+                None,
+                None,
+                "assemblyai_llm_gateway",
+                None,
+                &drafts,
+                &[],
+                &[],
+            )
+            .expect("insert");
+
+        db.sync_summary_document(
+            &mid,
+            &inserted.id,
+            "Meeting",
+            &[
+                ("Topics".into(), "- LLM line.".into()),
+                ("Stub".into(), "   ".into()),
+            ],
+            &[],
+        )
+        .expect("sync with empty new section");
+
+        let row = db.get_summary(&mid).expect("get").expect("present");
+        assert_eq!(row.sections.len(), 2);
+        assert_eq!(row.sections[1].manually_edited_at, None);
     }
 
     #[test]
