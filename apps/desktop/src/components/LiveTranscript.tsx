@@ -85,6 +85,13 @@ interface Props {
    * recording, slow (5s) otherwise. Defaults to `false` for safety.
    */
   isActive?: boolean;
+  /**
+   * While file playback (`playbackClock`) is wired, the media element can
+   * still report `currentTime ≈ 0` for a few frames after navigation with
+   * `?t=<ms>` — karaoke would briefly highlight the wrong line. Pass the URL
+   * anchor here until the element has `seeked` to within range of the clock.
+   */
+  playbackHighlightMsOverride?: number | null;
 }
 
 function formatTime(ms: number): string {
@@ -141,6 +148,7 @@ export function LiveTranscript({
   enableSpeakerActions = false,
   layout = 'viewport',
   isActive = false,
+  playbackHighlightMsOverride = null,
 }: Props) {
   const inFilePlaybackSync = playbackClock != null;
   /** True while Echo / Pulse-style live recording is wired (`recordingElapsedMs` is the Rust heartbeat). */
@@ -163,7 +171,6 @@ export function LiveTranscript({
   const scrollRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const activeLineRef = useRef<HTMLDivElement>(null);
-  const didInitialPlaybackAlignRef = useRef(false);
   const lastAutoCenteredSentenceRef = useRef<string | null>(null);
   /** While `Date.now() < value`, ignore `onScroll` for stick-to-bottom (programmatic scroll noise). */
   const suppressScrollHandlerUntilRef = useRef(0);
@@ -232,8 +239,14 @@ export function LiveTranscript({
   const playbackHighlightIdx = useMemo(() => {
     if (sentences.length === 0) return null;
     if (playbackClock) {
-      const pos = playbackClock.positionMs;
+      const rawPos = playbackClock.positionMs;
       const dur = playbackClock.durationMs;
+      const pos =
+        playbackHighlightMsOverride != null &&
+        Number.isFinite(playbackHighlightMsOverride) &&
+        (Number.isFinite(rawPos) ? Math.abs(rawPos - playbackHighlightMsOverride) > 1200 : true)
+          ? playbackHighlightMsOverride
+          : rawPos;
 
       // Degenerate timestamps (e.g. all zeros): equal slices track scrubbing without skew.
       if (useSyntheticTimeline) {
@@ -253,15 +266,21 @@ export function LiveTranscript({
     if (activeMs == null) return null;
     if (!Number.isFinite(activeMs)) return null;
     return sentenceIndexAtPlayhead(sentences, activeMs);
-  }, [sentences, playbackClock, transcriptTailMs, activeMs, useSyntheticTimeline]);
+  }, [
+    sentences,
+    playbackClock,
+    transcriptTailMs,
+    activeMs,
+    useSyntheticTimeline,
+    playbackHighlightMsOverride,
+  ]);
 
   const syncPlaybackScroll = inFilePlaybackSync || (activeMs != null && Number.isFinite(activeMs));
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: reset alignment when switching sessions or opening file karaoke
-  useEffect(() => {
-    didInitialPlaybackAlignRef.current = false;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset scroll dedupe when anchor context changes
+  useLayoutEffect(() => {
     lastAutoCenteredSentenceRef.current = null;
-  }, [meetingId, inFilePlaybackSync]);
+  }, [meetingId, inFilePlaybackSync, activeMs, playbackHighlightMsOverride]);
 
   // Stick-to-bottom on new sentence only — not on every partial growth.
   // Partial text growth is handled by the ResizeObserver below, which
@@ -293,22 +312,7 @@ export function LiveTranscript({
     return () => ro.disconnect();
   }, []);
 
-  useEffect(() => {
-    if (!syncPlaybackScroll || didInitialPlaybackAlignRef.current) return;
-    if (!sentences.length || playbackHighlightIdx === null) return;
-
-    const timer = setTimeout(() => {
-      if (activeLineRef.current) {
-        activeLineRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        setAtBottom(false);
-      }
-      didInitialPlaybackAlignRef.current = true;
-    }, 0);
-
-    return () => clearTimeout(timer);
-  }, [syncPlaybackScroll, sentences, playbackHighlightIdx]);
-
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!syncPlaybackScroll) return;
     if (!sentences.length || playbackHighlightIdx === null) return;
 
@@ -318,8 +322,24 @@ export function LiveTranscript({
 
     lastAutoCenteredSentenceRef.current = activeSentence.id;
     suppressScrollHandlerUntilRef.current = Date.now() + 650;
-    activeLineRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  }, [syncPlaybackScroll, sentences, playbackHighlightIdx]);
+    const instantScroll =
+      (!inFilePlaybackSync && activeMs != null && Number.isFinite(activeMs)) ||
+      (playbackHighlightMsOverride != null && Number.isFinite(playbackHighlightMsOverride));
+    activeLineRef.current?.scrollIntoView({
+      behavior: instantScroll ? 'instant' : 'smooth',
+      block: 'center',
+    });
+    if (instantScroll) {
+      setAtBottom(false);
+    }
+  }, [
+    syncPlaybackScroll,
+    sentences,
+    playbackHighlightIdx,
+    activeMs,
+    inFilePlaybackSync,
+    playbackHighlightMsOverride,
+  ]);
 
   // ── Virtualization state ─────────────────────────────────────────────────
   // Below the threshold we render the full list (no risk to active-line scroll
