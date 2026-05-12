@@ -349,27 +349,56 @@ fn launch_sidecar() -> (String, Option<u16>, Option<Child>) {
 
 /// Load optional `.env` files before anything reads process env (sidecar, cloud sync).
 ///
-/// Searches, in order: repository root `.env`, `apps/desktop/.env`,
-/// `apps/desktop/src-tauri/.env`. Each step only sets variables that are **not**
-/// already in the process environment, so later files override earlier ones and
-/// shell exports always win.
+/// Loads, in order: repository root `.env`, `apps/desktop/.env`,
+/// `apps/desktop/src-tauri/.env`.
+///
+/// The **root** file uses [`dotenvy::from_path`] so a value already exported in the
+/// shell is not overwritten. **Desktop** and **src-tauri** use
+/// [`dotenvy::from_path_override`] so they can replace empty placeholders from the
+/// root file (a plain `from_path` chain would leave those keys stuck empty).
 fn load_optional_dotenv_files() {
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let chain = [
-        crate_dir.join("../../.env"),
-        crate_dir.join("../.env"),
-        crate_dir.join(".env"),
+        (crate_dir.join("../../.env"), false),
+        (crate_dir.join("../.env"), true),
+        (crate_dir.join(".env"), true),
     ];
-    for path in chain {
+    for (path, override_existing) in chain {
         if !path.is_file() {
             continue;
         }
-        match dotenvy::from_path(&path) {
+        let load_result = if override_existing {
+            dotenvy::from_path_override(&path)
+        } else {
+            dotenvy::from_path(&path)
+        };
+        match load_result {
             Ok(()) => log_bootstrap(&format!("loaded env file {}", path.display())),
             Err(e) => log_bootstrap(&format!(
                 "warning: could not parse env file {}: {e}",
                 path.display()
             )),
+        }
+    }
+
+    let url = std::env::var("LUMEN_CLOUD_SYNC_URL")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let tok = std::env::var("LUMEN_CLOUD_SYNC_AUTH_TOKEN")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    match (url, tok) {
+        (true, true) => {
+            log_bootstrap("cloud sync: remote URL and auth token are present in process env");
+        }
+        (true, false) => log_bootstrap(
+            "cloud sync: remote URL is set; auth token missing (set LUMEN_CLOUD_SYNC_AUTH_TOKEN in .env)",
+        ),
+        (false, true) => log_bootstrap(
+            "cloud sync: auth token is set without URL (set LUMEN_CLOUD_SYNC_URL in .env)",
+        ),
+        (false, false) => {
+            log_bootstrap("cloud sync: remote credentials not set (optional; see .env.example)");
         }
     }
 }
