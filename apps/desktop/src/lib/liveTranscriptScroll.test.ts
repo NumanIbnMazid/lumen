@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   LIVE_TAIL_SCROLL_SUPPRESS_MS,
   PLAYBACK_SCROLL_JUMP_THRESHOLD,
@@ -7,6 +7,7 @@ import {
   computeCenteringScrollTop,
   distanceFromBottom,
   scheduleInstantScrollToBottom,
+  settleActiveLineToCenter,
 } from './liveTranscriptScroll.js';
 
 describe('distanceFromBottom', () => {
@@ -189,5 +190,230 @@ describe('computeCenteringScrollTop', () => {
       scrollHeight: 0,
     });
     expect(result).toBe(0);
+  });
+});
+
+/**
+ * Minimal `HTMLElement` stand-in for the settle-loop tests. Lets us
+ * script the sequence of `getBoundingClientRect()` returns so we can
+ * simulate a virtualised list that shifts its row positions between
+ * animation frames (the exact pathology the settle loop exists to
+ * neutralise).
+ */
+interface MockRect {
+  top: number;
+  height: number;
+}
+
+function makeMockElement(opts: {
+  initialScrollTop?: number;
+  scrollHeight: number;
+  clientHeight: number;
+  rects: MockRect[]; // one entry per call to getBoundingClientRect
+}): HTMLElement & { __callIndex: number } {
+  let callIndex = 0;
+  const el = {
+    scrollTop: opts.initialScrollTop ?? 0,
+    scrollHeight: opts.scrollHeight,
+    clientHeight: opts.clientHeight,
+    getBoundingClientRect() {
+      const idx = Math.min(callIndex, opts.rects.length - 1);
+      const rect = opts.rects[idx] ?? { top: 0, height: 0 };
+      callIndex++;
+      return { top: rect.top, height: rect.height } as DOMRect;
+    },
+    get __callIndex() {
+      return callIndex;
+    },
+  };
+  return el as unknown as HTMLElement & { __callIndex: number };
+}
+
+describe('settleActiveLineToCenter', () => {
+  let rafQueue: Array<() => void> = [];
+  let rafIdCounter = 0;
+  const rafIdMap = new Map<number, () => void>();
+
+  beforeEach(() => {
+    rafQueue = [];
+    rafIdCounter = 0;
+    rafIdMap.clear();
+    vi.stubGlobal('requestAnimationFrame', (cb: () => void) => {
+      const id = ++rafIdCounter;
+      rafIdMap.set(id, cb);
+      rafQueue.push(cb);
+      return id;
+    });
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => {
+      const cb = rafIdMap.get(id);
+      if (cb) {
+        rafIdMap.delete(id);
+        rafQueue = rafQueue.filter((q) => q !== cb);
+      }
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  /** Drain the rAF queue exactly `frames` times (or until empty). */
+  const tickFrames = (frames: number): void => {
+    for (let i = 0; i < frames; i++) {
+      const queue = rafQueue;
+      rafQueue = [];
+      for (const cb of queue) cb();
+      if (rafQueue.length === 0) break;
+    }
+  };
+
+  it('returns a handle even when both refs are null (no-op safe)', () => {
+    const handle = settleActiveLineToCenter(
+      () => null,
+      () => null
+    );
+    expect(handle.cancel).toBeDefined();
+    // Should not throw when cancelled before any frames run.
+    handle.cancel();
+  });
+
+  it('scrolls once and stops when target is centred on the first frame', () => {
+    // Container 600 tall, target 60 tall already at viewport centre
+    // (target centre 300 == container centre 300).
+    const container = makeMockElement({
+      scrollHeight: 16800,
+      clientHeight: 600,
+      rects: [
+        { top: 0, height: 600 }, // container rect, frame 1
+        { top: 0, height: 600 }, // container rect, frame 2
+      ],
+    });
+    const target = makeMockElement({
+      scrollHeight: 60,
+      clientHeight: 60,
+      rects: [
+        { top: 270, height: 60 }, // target rect, frame 1 — centre at 300
+        { top: 270, height: 60 }, // target rect, frame 2 — centre at 300
+      ],
+    });
+
+    settleActiveLineToCenter(
+      () => container,
+      () => target
+    );
+    // Synchronous step already ran and saw the target centred (one
+    // stable frame). One more rAF tick should confirm and stop.
+    tickFrames(3);
+    expect(container.scrollTop).toBe(0);
+  });
+
+  it('keeps correcting when the post-scroll layout shifts the target out of centre', () => {
+    // Initial: target is 5000 px below the viewport centre.
+    // Frame 1: we scroll by +5000 → 5000.
+    // Frame 2: virtualization shifts the target +400 px relative to
+    //   the new scrollTop (the layout-shift bug the loop exists for).
+    // Frame 3: we scroll by +400 → 5400.
+    // Frame 4: target stable at centre.
+    // Frame 5: confirm stable → exit.
+    const containerRect: MockRect = { top: 0, height: 600 };
+    const container = makeMockElement({
+      scrollHeight: 16800,
+      clientHeight: 600,
+      // Container rect is identical every frame — only the target
+      // moves (as it would inside a real virtualised list).
+      rects: new Array(8).fill(containerRect),
+    });
+    const target = makeMockElement({
+      scrollHeight: 60,
+      clientHeight: 60,
+      rects: [
+        // Frame 1: target way below — top at viewport y=5270, centre 5300.
+        { top: 5270, height: 60 },
+        // Frame 2: after scroll by +5000, target should now be at y=270
+        // (centre 300) ideally — but virtualization shifted it down by
+        // 400 px. So bounding rect is y=670 (centre 700).
+        { top: 670, height: 60 },
+        // Frame 3: after second correction by +400, target now at y=270.
+        { top: 270, height: 60 },
+        // Frame 4: still at y=270 → one stable frame logged.
+        { top: 270, height: 60 },
+        // Frame 5: still at y=270 → second stable frame → exit.
+        { top: 270, height: 60 },
+      ],
+    });
+
+    settleActiveLineToCenter(
+      () => container,
+      () => target
+    );
+    // The constructor itself runs frame 1 synchronously.
+    expect(container.scrollTop).toBe(5000);
+    tickFrames(1); // frame 2: detect the 400 px drift and correct
+    expect(container.scrollTop).toBe(5400);
+    tickFrames(3); // frames 3-5: confirm stability and exit
+    expect(container.scrollTop).toBe(5400);
+  });
+
+  it('clamps to maxScrollTop so we never request scrolling past the end', () => {
+    const container = makeMockElement({
+      scrollHeight: 16800,
+      clientHeight: 600,
+      rects: new Array(4).fill({ top: 0, height: 600 } satisfies MockRect),
+    });
+    const target = makeMockElement({
+      scrollHeight: 60,
+      clientHeight: 60,
+      // Target reported 50,000 px below centre — needs to be clamped.
+      rects: new Array(4).fill({ top: 50_300, height: 60 } satisfies MockRect),
+    });
+
+    settleActiveLineToCenter(
+      () => container,
+      () => target
+    );
+    // Max allowed = scrollHeight - clientHeight = 16800 - 600 = 16200.
+    expect(container.scrollTop).toBe(16200);
+  });
+
+  it('cancel() prevents further scroll corrections from firing', () => {
+    const container = makeMockElement({
+      scrollHeight: 16800,
+      clientHeight: 600,
+      rects: new Array(20).fill({ top: 0, height: 600 } satisfies MockRect),
+    });
+    const target = makeMockElement({
+      scrollHeight: 60,
+      clientHeight: 60,
+      // Stays off-centre every frame so the loop would keep correcting
+      // indefinitely if not cancelled.
+      rects: new Array(20).fill({ top: 1000, height: 60 } satisfies MockRect),
+    });
+
+    const handle = settleActiveLineToCenter(
+      () => container,
+      () => target
+    );
+    const scrollTopAfterFirstStep = container.scrollTop;
+    handle.cancel();
+    tickFrames(5);
+    expect(container.scrollTop).toBe(scrollTopAfterFirstStep);
+  });
+
+  it('keeps retrying frame-by-frame while refs are unbound, up to the budget', () => {
+    let attemptedReads = 0;
+    const handle = settleActiveLineToCenter(
+      () => {
+        attemptedReads++;
+        return null;
+      },
+      () => null
+    );
+    // Synchronous step (attempt 1).
+    expect(attemptedReads).toBe(1);
+    tickFrames(15);
+    // 1 sync + up to 10 frames of retry = up to 11 reads on the
+    // container getter. We just want to know we didn't loop forever.
+    expect(attemptedReads).toBeLessThanOrEqual(11);
+    handle.cancel();
   });
 });

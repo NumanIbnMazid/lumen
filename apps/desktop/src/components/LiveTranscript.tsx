@@ -13,10 +13,12 @@ import { useTranscript } from '../hooks/useTranscript.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import {
   SMOOTH_JUMP_SUPPRESS_MS,
+  type SettleHandle,
   centerActiveLineInContainer,
   chooseSeekBehavior,
   distanceFromBottom,
   scheduleInstantScrollToBottom,
+  settleActiveLineToCenter,
 } from '../lib/liveTranscriptScroll.js';
 import {
   computeFilePlaybackKaraokeIndex,
@@ -167,6 +169,14 @@ export function LiveTranscript({
   const activeLineRef = useRef<HTMLDivElement>(null);
   const didInitialPlaybackAlignRef = useRef(false);
   const lastAutoCenteredSentenceRef = useRef<string | null>(null);
+  /**
+   * Handle to the in-flight settle loop, if any. Cancelled when the
+   * active sentence changes (new settle takes over) or when the
+   * component unmounts. Lives at component scope so successive
+   * `useLayoutEffect` runs can supersede the previous loop without
+   * leaving zombies running after the user has already moved on.
+   */
+  const settleHandleRef = useRef<SettleHandle | null>(null);
   /** While `Date.now() < value`, ignore `onScroll` for stick-to-bottom (programmatic scroll noise). */
   const suppressScrollHandlerUntilRef = useRef(0);
   const atBottomRef = useRef(atBottom);
@@ -315,44 +325,36 @@ export function LiveTranscript({
    * Centre the playback-active sentence inside the scroll container
    * whenever it changes.
    *
-   * This is **one** `useLayoutEffect` that handles both the initial
-   * landing (Audio Playback deep link via `?t=`, Echo deep link via
-   * `activeMs`) and the steady-state karaoke advance during playback.
-   * The replaced two-effect version used `Element.scrollIntoView`,
-   * which silently no-ops under Tauri's WebView for deeply-nested
-   * rows when (a) a parent has `overflow: hidden`, (b) the
-   * virtualisation window just expanded in the same render so spacer
-   * heights are still settling, or (c) the browser's
-   * `scrollIntoView` heuristics decide the element is "already
-   * visible" for some idiosyncratic definition. The recap-pill audio
-   * jump was landing on the correct sentence (highlight class
-   * applied) but the scroll never moved off `scrollTop = 0` so the
-   * line sat well below the visible viewport — confirmed by the user
-   * with the diagnostic overlay.
+   * Why this is more involved than "set scrollTop and done": the
+   * transcript scroll container hosts a **virtualised** list. The
+   * very act of setting `scrollTop` fires a `scroll` event → React
+   * state update → re-render whose new virtualization window
+   * unmounts rows above the viewport and replaces them with a top
+   * spacer whose height is derived from estimates (for unmeasured
+   * rows) or older cached measurements (for previously-rendered
+   * rows). That spacer height rarely matches the cumulative real
+   * height of the rows it replaces, so every rendered row — including
+   * the target we just centred — shifts up or down by tens to
+   * hundreds of pixels, and the browser, seeing `scrollHeight` shrink,
+   * may also clamp `scrollTop` to a smaller value than what we wrote.
+   * Net result of the previous "single scroll write" fix: the row
+   * was correctly highlighted, but ended up below the viewport
+   * because the post-virtualization layout shift moved it there.
    *
-   * Fix: drive the scroll directly via
-   * `centerActiveLineInContainer`, which reads
-   * `getBoundingClientRect` on both the row and the container and
-   * writes the resulting `scrollTop` ourselves. `useLayoutEffect`
-   * (not `useEffect`) so the write lands **before paint** and the
-   * user never sees the wrong scroll position flash by. Refs are
-   * always bound by the time `useLayoutEffect` runs, so the rAF
-   * retries that the previous implementation needed are gone — they
-   * existed only to paper over `scrollIntoView` race conditions that
-   * the new helper sidesteps entirely.
+   * Solution: a **settle loop** (`settleActiveLineToCenter`) that
+   * keeps re-reading the target's `getBoundingClientRect()` each
+   * animation frame and nudges `scrollTop` by the difference between
+   * the target's centre and the container's centre. After two
+   * consecutive frames within 4 px of centre, we stop. After 10
+   * frames we stop unconditionally — under a frame budget of ~166 ms
+   * the layout always converges.
    *
-   * `chooseSeekBehavior` decides whether the centering is instant
-   * (first re-center after mount, or any jump larger than three
-   * sentences — deep-link landings, chapter scrubs) or smooth
-   * (adjacent karaoke advance). The instant path is what makes
-   * the deep-link "click audio pill" landing reliable; smooth
-   * keeps steady playback feeling calm.
-   *
-   * A trivial "you just opened the player at sentence 0" case
-   * (`prevIdx < 0 && idx === 0`) is excluded from the prominent
-   * jump-flash — the top of the transcript is already visible so a
-   * flash would be noise — but every other instant re-center fires
-   * the flash for ~1.6 s as the unmistakable "you landed here" cue.
+   * For steady-state karaoke advances we still call
+   * `centerActiveLineInContainer` once with `'smooth'` behaviour so
+   * the scroll feels calm; no settle loop is needed there because
+   * the row delta is small (≤ 3 sentences) and the virtualization
+   * window doesn't shift dramatically. Only instant jumps (deep-link
+   * landings, large user scrubs) trigger the settle loop.
    */
   // biome-ignore lint/correctness/useExhaustiveDependencies: `inFilePlaybackSync` is a derived alias of `playbackClock != null`. Re-running this layout effect on every clock-object identity change would re-fire the flash on every karaoke advance.
   useLayoutEffect(() => {
@@ -383,23 +385,42 @@ export function LiveTranscript({
       }, 1600);
     }
 
-    const ok = centerActiveLineInContainer(scrollRef.current, activeLineRef.current, behavior);
-    if (ok) {
-      setAtBottom(false);
+    // Tear down any previous settle loop so we don't have two of them
+    // fighting over the scroll position.
+    if (settleHandleRef.current) {
+      settleHandleRef.current.cancel();
+      settleHandleRef.current = null;
+    }
+
+    if (behavior === 'smooth') {
+      // Karaoke advance: a single smooth scroll is enough; the row
+      // delta is small (≤ 3) so virtualization doesn't shift the
+      // layout out from under us.
+      if (centerActiveLineInContainer(scrollRef.current, activeLineRef.current, 'smooth')) {
+        setAtBottom(false);
+      }
       return;
     }
 
-    // Defensive fallback for the edge case where the active row's ref
-    // hasn't bound by the time this layout effect runs (extremely
-    // unlikely given React's commit ordering, but cheap to guard
-    // against). Retry once on the next frame.
-    const raf = requestAnimationFrame(() => {
-      if (centerActiveLineInContainer(scrollRef.current, activeLineRef.current, behavior)) {
-        setAtBottom(false);
-      }
-    });
-    return () => cancelAnimationFrame(raf);
+    // Instant jump (deep-link landing or large scrub): start the
+    // settle loop so we keep correcting through the post-scroll
+    // virtualization-window shift.
+    setAtBottom(false);
+    settleHandleRef.current = settleActiveLineToCenter(
+      () => scrollRef.current,
+      () => activeLineRef.current
+    );
   }, [syncPlaybackScroll, sentences, playbackHighlightIdx]);
+
+  /** Cancel any in-flight settle loop on unmount so its rAF callbacks don't fire against a stale tree. */
+  useEffect(() => {
+    return () => {
+      if (settleHandleRef.current) {
+        settleHandleRef.current.cancel();
+        settleHandleRef.current = null;
+      }
+    };
+  }, []);
 
   // ── Virtualization state ─────────────────────────────────────────────────
   // Below the threshold we render the full list (no risk to active-line scroll

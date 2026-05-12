@@ -134,3 +134,101 @@ export function centerActiveLineInContainer(
   }
   return true;
 }
+
+/** Tolerance (px) for "target is already at the centre" — under this and we stop correcting. */
+const CENTER_TOLERANCE_PX = 4;
+/** Max frames the settle loop will keep checking before giving up. */
+const SETTLE_MAX_FRAMES = 10;
+/** Frames in a row the target must remain centred before we declare success and stop. */
+const SETTLE_STABLE_FRAMES_NEEDED = 2;
+
+export interface SettleHandle {
+  /** Cancel the in-flight settle loop (e.g. when the component unmounts or the active sentence changes). */
+  cancel(): void;
+}
+
+/**
+ * Robustly centre `target` inside `container` even when the container
+ * uses a virtualised list whose layout shifts in response to the
+ * scroll itself.
+ *
+ * Why a single scroll write isn't enough: setting `container.scrollTop = X`
+ * dispatches a `scroll` event → React state update → re-render. If the
+ * re-render's new virtualization window unmounts the rows above the
+ * viewport, the resulting top-spacer height (computed from estimates
+ * or older cached measurements) almost always differs from the actual
+ * cumulative heights those rows occupied. That difference shifts
+ * every rendered row up or down by tens to hundreds of pixels —
+ * including our target — and the browser, seeing `scrollHeight` shrink,
+ * may also clamp `scrollTop` to a value smaller than what we wrote.
+ * Net result: the centred row ends up below (or above) the viewport.
+ *
+ * The fix is to *keep checking*. Each animation frame we read the
+ * target's actual `getBoundingClientRect()`, compute its offset from
+ * the container's centre, and nudge `scrollTop` by that delta. After
+ * two consecutive frames where the target is within
+ * `CENTER_TOLERANCE_PX` of centre we stop. After `SETTLE_MAX_FRAMES`
+ * we stop unconditionally — even on a pathological case, ~166 ms of
+ * correction is preferable to spinning forever.
+ *
+ * Returns a handle so the caller can cancel the loop if the active
+ * line changes mid-settle (e.g. the playback clock advances to a new
+ * sentence while we're still settling on the previous one).
+ */
+export function settleActiveLineToCenter(
+  getContainer: () => HTMLElement | null,
+  getTarget: () => HTMLElement | null
+): SettleHandle {
+  let rafId: number | null = null;
+  let cancelled = false;
+  let framesRemaining = SETTLE_MAX_FRAMES;
+  let stableFrames = 0;
+
+  const step = () => {
+    rafId = null;
+    if (cancelled) return;
+    const container = getContainer();
+    const target = getTarget();
+    if (!container || !target) {
+      // Refs not yet attached — try again next frame so long as we
+      // haven't burned our whole budget.
+      if (framesRemaining-- > 0) {
+        rafId = requestAnimationFrame(step);
+      }
+      return;
+    }
+
+    const containerRect = container.getBoundingClientRect();
+    const targetRect = target.getBoundingClientRect();
+    const targetCentre = targetRect.top + targetRect.height / 2;
+    const containerCentre = containerRect.top + containerRect.height / 2;
+    const offset = targetCentre - containerCentre;
+
+    if (Math.abs(offset) < CENTER_TOLERANCE_PX) {
+      // Already centred. Two stable frames in a row → we're done.
+      stableFrames++;
+      if (stableFrames >= SETTLE_STABLE_FRAMES_NEEDED) return;
+    } else {
+      stableFrames = 0;
+      const maxScrollTop = Math.max(0, container.scrollHeight - container.clientHeight);
+      const next = Math.max(0, Math.min(maxScrollTop, container.scrollTop + offset));
+      container.scrollTop = next;
+    }
+
+    if (framesRemaining-- > 0) {
+      rafId = requestAnimationFrame(step);
+    }
+  };
+
+  // First step runs synchronously so the user sees the scroll land in
+  // the same frame the active sentence changed. Subsequent corrections
+  // queue on `requestAnimationFrame`.
+  step();
+
+  return {
+    cancel() {
+      cancelled = true;
+      if (rafId !== null) cancelAnimationFrame(rafId);
+    },
+  };
+}
