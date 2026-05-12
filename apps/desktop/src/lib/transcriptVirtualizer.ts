@@ -31,6 +31,42 @@ export const DEFAULT_ESTIMATED_ROW_HEIGHT_PX = 56;
  *  where a perfectly-aligned active line scrolls out of view. */
 export const VIRTUALIZATION_THRESHOLD_ROWS = 200;
 
+/**
+ * Vertical gap (px) between adjacent sentence rows in `LiveTranscript`’s
+ * scroll body (`space-y-3` ≈ 0.75rem). Cumulative scroll math must include it
+ * or deep seeks land tens of thousands of px short on long sessions.
+ */
+export const TRANSCRIPT_INTER_ROW_GAP_PX = 12;
+
+function yOffsetBeforeRow(
+  getRowHeight: (index: number) => number,
+  rowIndex: number,
+  totalRows: number,
+  gap: number
+): number {
+  const raw = Math.max(0, Math.floor(rowIndex));
+  const idx = Math.min(raw, totalRows);
+  let y = 0;
+  for (let i = 0; i < idx; i++) {
+    y += Math.max(1, getRowHeight(i));
+    if (i < totalRows - 1) y += gap;
+  }
+  return y;
+}
+
+function totalStackHeight(
+  totalRows: number,
+  getRowHeight: (index: number) => number,
+  gap: number
+): number {
+  let y = 0;
+  for (let i = 0; i < totalRows; i++) {
+    y += Math.max(1, getRowHeight(i));
+    if (i < totalRows - 1) y += gap;
+  }
+  return y;
+}
+
 export interface VirtualWindow {
   /** Inclusive first index in the rendered window. */
   firstIndex: number;
@@ -72,12 +108,14 @@ export function computeVirtualWindow(input: ComputeWindowInput): VirtualWindow {
   const viewport = Math.max(0, input.viewportPx);
   const scroll = Math.max(0, input.scrollTopPx);
   const overscan = Math.max(0, Math.floor(input.overscanRows ?? 12));
+  const gap = TRANSCRIPT_INTER_ROW_GAP_PX;
+  const pitch = rowH + gap;
 
   if (total === 0) {
     return { firstIndex: 0, endIndex: 0, topSpacerPx: 0, bottomSpacerPx: 0 };
   }
 
-  const visibleStart = Math.floor(scroll / rowH);
+  const visibleStart = Math.floor(scroll / pitch);
   const visibleCount = Math.ceil(viewport / rowH) + 1;
   const firstIndex = Math.max(0, visibleStart - overscan);
   const endIndex = Math.min(total, visibleStart + visibleCount + overscan);
@@ -88,8 +126,8 @@ export function computeVirtualWindow(input: ComputeWindowInput): VirtualWindow {
   return {
     firstIndex,
     endIndex: endIndexClamped,
-    topSpacerPx: firstIndex * rowH,
-    bottomSpacerPx: Math.max(0, total - endIndexClamped) * rowH,
+    topSpacerPx: firstIndex * pitch,
+    bottomSpacerPx: Math.max(0, total - endIndexClamped) * pitch,
   };
 }
 
@@ -124,6 +162,7 @@ export function computeVirtualWindowFromHeights(
 ): VirtualWindow {
   const total = Math.max(0, Math.floor(input.totalRows));
   const overscan = Math.max(0, Math.floor(input.overscanRows ?? 12));
+  const gap = TRANSCRIPT_INTER_ROW_GAP_PX;
   if (total === 0) {
     return { firstIndex: 0, endIndex: 0, topSpacerPx: 0, bottomSpacerPx: 0 };
   }
@@ -140,6 +179,7 @@ export function computeVirtualWindowFromHeights(
       break;
     }
     yAccum += h;
+    if (i < total - 1) yAccum += gap;
     visibleStart = i + 1;
   }
   if (visibleStart >= total) visibleStart = total - 1;
@@ -152,15 +192,18 @@ export function computeVirtualWindowFromHeights(
       visibleEnd = i + 1;
       break;
     }
+    if (i < total - 1) viewportY += gap;
   }
 
   const firstIndex = Math.max(0, visibleStart - overscan);
   const endIndex = Math.min(total, Math.max(firstIndex, visibleEnd + overscan));
 
-  let topSpacerPx = 0;
-  for (let i = 0; i < firstIndex; i++) topSpacerPx += Math.max(1, input.getRowHeight(i));
-  let bottomSpacerPx = 0;
-  for (let i = endIndex; i < total; i++) bottomSpacerPx += Math.max(1, input.getRowHeight(i));
+  const totalH = totalStackHeight(total, input.getRowHeight, gap);
+  const topSpacerPx = yOffsetBeforeRow(input.getRowHeight, firstIndex, total, gap);
+  const bottomSpacerPx = Math.max(
+    0,
+    totalH - yOffsetBeforeRow(input.getRowHeight, endIndex, total, gap)
+  );
 
   return { firstIndex, endIndex, topSpacerPx, bottomSpacerPx };
 }
@@ -183,11 +226,20 @@ export function expandWindowToIncludeIndex(
 
   const firstIndex = Math.max(0, Math.min(window.firstIndex, targetIndex - pad));
   const endIndex = Math.min(totalRows, Math.max(window.endIndex, targetIndex + pad + 1));
+  const gap = TRANSCRIPT_INTER_ROW_GAP_PX;
+  const getRowHeight = (_i: number) => rowHeightPx;
+  const totalH = totalStackHeight(totalRows, getRowHeight, gap);
+  const topSpacerPx = yOffsetBeforeRow(getRowHeight, firstIndex, totalRows, gap);
+  const bottomSpacerPx = Math.max(
+    0,
+    totalH - yOffsetBeforeRow(getRowHeight, endIndex, totalRows, gap)
+  );
+
   return {
     firstIndex,
     endIndex,
-    topSpacerPx: firstIndex * rowHeightPx,
-    bottomSpacerPx: Math.max(0, totalRows - endIndex) * rowHeightPx,
+    topSpacerPx,
+    bottomSpacerPx,
   };
 }
 
@@ -212,14 +264,10 @@ export function scrollTopToCenterRowIndex(
   getRowHeight: (index: number) => number
 ): number {
   if (totalRows <= 0 || viewportPx <= 0) return 0;
+  const gap = TRANSCRIPT_INTER_ROW_GAP_PX;
   const idx = Math.max(0, Math.min(Math.floor(targetIndex), totalRows - 1));
-  let totalH = 0;
-  let before = 0;
-  for (let i = 0; i < totalRows; i++) {
-    const h = Math.max(1, getRowHeight(i));
-    totalH += h;
-    if (i < idx) before += h;
-  }
+  const before = yOffsetBeforeRow(getRowHeight, idx, totalRows, gap);
+  const totalH = totalStackHeight(totalRows, getRowHeight, gap);
   const rowH = Math.max(1, getRowHeight(idx));
   const ideal = before - viewportPx / 2 + rowH / 2;
   const maxScroll = Math.max(0, totalH - viewportPx);
@@ -238,11 +286,13 @@ export function expandWindowToIncludeIndexWithHeights(
 
   const firstIndex = Math.max(0, Math.min(window.firstIndex, targetIndex - pad));
   const endIndex = Math.min(totalRows, Math.max(window.endIndex, targetIndex + pad + 1));
-
-  let topSpacerPx = 0;
-  for (let i = 0; i < firstIndex; i++) topSpacerPx += Math.max(1, getRowHeight(i));
-  let bottomSpacerPx = 0;
-  for (let i = endIndex; i < totalRows; i++) bottomSpacerPx += Math.max(1, getRowHeight(i));
+  const gap = TRANSCRIPT_INTER_ROW_GAP_PX;
+  const totalH = totalStackHeight(totalRows, getRowHeight, gap);
+  const topSpacerPx = yOffsetBeforeRow(getRowHeight, firstIndex, totalRows, gap);
+  const bottomSpacerPx = Math.max(
+    0,
+    totalH - yOffsetBeforeRow(getRowHeight, endIndex, totalRows, gap)
+  );
 
   return { firstIndex, endIndex, topSpacerPx, bottomSpacerPx };
 }
