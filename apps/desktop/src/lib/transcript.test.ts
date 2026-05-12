@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { type Sentence, sentenceIndexAtPlayhead } from './transcript.js';
+import { type Sentence, sentenceIndexAtPlayhead, sentenceIndexAtRecapJump } from './transcript.js';
 
 function S(
   partial: Pick<Sentence, 'id' | 'startMs' | 'endMs' | 'text'> & Partial<Sentence>
@@ -77,5 +77,41 @@ describe('sentenceIndexAtPlayhead', () => {
     expect(sentenceIndexAtPlayhead(sentences, 120)).toBe(0);
     expect(sentenceIndexAtPlayhead(sentences, 199)).toBe(0);
     expect(sentenceIndexAtPlayhead(sentences, 201)).toBe(1);
+  });
+});
+
+describe('sentenceIndexAtRecapJump', () => {
+  it('advances to the next utterance in gaps where playhead pins the prior row', () => {
+    const sentences = [
+      S({ id: 'a', startMs: 0, endMs: 1000, text: 'One.', isComplete: true }),
+      S({ id: 'b', startMs: 4000, endMs: 5000, text: 'Two.', isComplete: true }),
+    ];
+    expect(sentenceIndexAtPlayhead(sentences, 2500, 'latest-contained')).toBe(0);
+    expect(sentenceIndexAtRecapJump(sentences, 2500)).toBe(1);
+  });
+
+  it('uses the next row when t sits just before that row startMs', () => {
+    const sentences = [
+      S({ id: 'a', startMs: 0, endMs: 1000, text: 'One.', isComplete: true }),
+      S({ id: 'b', startMs: 4000, endMs: 5000, text: 'Two.', isComplete: true }),
+    ];
+    expect(sentenceIndexAtRecapJump(sentences, 3999)).toBe(1);
+  });
+
+  it('matches latest-contained when t is inside overlapping windows', () => {
+    const sentences = [
+      S({ id: 'a', startMs: 0, endMs: 3000, text: 'First.', isComplete: true }),
+      S({ id: 'b', startMs: 2500, endMs: 4000, text: 'Second.', isComplete: true }),
+    ];
+    expect(sentenceIndexAtRecapJump(sentences, 2600)).toBe(1);
+    expect(sentenceIndexAtPlayhead(sentences, 2600, 'latest-contained')).toBe(1);
+  });
+
+  it('returns the last row when t is past all starts', () => {
+    const sentences = [
+      S({ id: 'a', startMs: 0, endMs: 1000, text: 'One.', isComplete: true }),
+      S({ id: 'b', startMs: 2000, endMs: 3000, text: 'Two.', isComplete: true }),
+    ];
+    expect(sentenceIndexAtRecapJump(sentences, 99_000)).toBe(1);
   });
 });

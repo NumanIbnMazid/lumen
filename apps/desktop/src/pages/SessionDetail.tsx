@@ -18,6 +18,11 @@ import { useTranscript } from '../hooks/useTranscript.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
 import { buildChapterMarkers } from '../lib/playbackTranscriptHighlight.js';
+import {
+  type SessionDetailLocationState,
+  locationStateWithoutRecapJump,
+  readRecapJumpMsFromLocationState,
+} from '../lib/recapJumpNavigation.js';
 import { groupIntoSentences } from '../lib/transcript.js';
 
 type Tab = 'summary' | 'transcript' | 'notes' | 'audioPlayback' | 'videoPlayback';
@@ -74,10 +79,6 @@ const SessionDetailTabs = memo(function SessionDetailTabs({
     </div>
   );
 });
-
-type SessionDetailLocationState = {
-  session?: SessionRow;
-};
 
 export function SessionDetail() {
   const { id } = useParams<{ id: string }>();
@@ -541,11 +542,30 @@ function EchoTab({
   onSeek: (ms: number) => void;
 }) {
   const [searchParams] = useSearchParams();
+  const location = useLocation();
+  const navigate = useNavigate();
   const anchorParam = searchParams.get('t');
-  const transcriptAnchorMs =
-    anchorParam != null && anchorParam !== '' && Number.isFinite(Number(anchorParam))
-      ? Number(anchorParam)
-      : null;
+  const transcriptAnchorMs = useMemo(() => {
+    const fromState = readRecapJumpMsFromLocationState(location.state);
+    if (fromState != null) return fromState;
+    if (anchorParam != null && anchorParam !== '') {
+      const n = Number(anchorParam);
+      if (Number.isFinite(n) && n >= 0) return Math.floor(n);
+    }
+    return null;
+  }, [location.state, anchorParam]);
+
+  const transcriptJumpAnchorPending =
+    anchorParam != null && anchorParam !== '' && transcriptAnchorMs == null;
+
+  useEffect(() => {
+    if (readRecapJumpMsFromLocationState(location.state) == null) return;
+    const preserved = locationStateWithoutRecapJump(location.state);
+    navigate(
+      { pathname: location.pathname, search: location.search, hash: location.hash },
+      { replace: true, state: preserved }
+    );
+  }, [location.pathname, location.search, location.hash, location.state, navigate]);
 
   const { speakers } = useSpeakers(meetingId);
   const [editingSpeakerId, setEditingSpeakerId] = useState<string | null>(null);
@@ -648,10 +668,11 @@ function EchoTab({
         aria-label="Transcript content"
       >
         <LiveTranscript
-          key={anchorParam ?? 'live'}
+          key={meetingId ?? 'echo-transcript'}
           meetingId={meetingId}
           onSeek={onSeek}
           activeMs={transcriptAnchorMs}
+          transcriptJumpAnchorPending={transcriptJumpAnchorPending}
           recordingElapsedMs={isLive ? elapsedMs : null}
           enableSpeakerActions
           layout="column-fill"
@@ -679,6 +700,8 @@ function PlaybackTab({
   isLive: boolean;
   elapsedMs: number;
 }) {
+  const location = useLocation();
+  const navigate = useNavigate();
   const { segments } = useTranscript(meetingId, { isActive: isLive });
   const sentences = useMemo(() => groupIntoSentences(segments), [segments]);
   const [audioSrc, setAudioSrc] = useState<string | null>(null);
@@ -714,16 +737,43 @@ function PlaybackTab({
     if (!Number.isFinite(n) || n < 0) return null;
     return Math.floor(n);
   }, [urlAnchorSig]);
-  /** Until `audio.seeked`, `tapeClock` can sit at 0 while `?t=` targets mid-file — karaoke uses this as a playhead hint. */
-  const [playbackHighlightMsOverride, setPlaybackHighlightMsOverride] = useState<number | null>(
-    () => {
-      const raw = searchParams.get('t');
-      if (raw == null || raw === '') return null;
-      const n = Number(raw);
-      if (!Number.isFinite(n) || n < 0) return null;
-      return Math.floor(n);
-    }
-  );
+
+  const mergedPlaybackAnchorMs = useMemo(() => {
+    if (!meetingId) return null;
+    const fromState = readRecapJumpMsFromLocationState(location.state);
+    if (fromState != null) return fromState;
+    return urlAnchorMs;
+  }, [meetingId, location.state, urlAnchorMs]);
+
+  /**
+   * Until `audio.seeked`, `tapeClock` can sit at 0 while `?t=` targets mid-file
+   * — karaoke uses URL / navigation state as a playhead hint. Cleared after
+   * seek settles so the clock drives highlights again.
+   */
+  const [playbackOverrideClearedBySeek, setPlaybackOverrideClearedBySeek] = useState(false);
+  const playbackAnchorLatchKey = `${meetingId ?? 'none'}:${mergedPlaybackAnchorMs ?? 'na'}`;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-open seek latch when merged `?t=` anchor or meeting changes
+  useLayoutEffect(() => {
+    setPlaybackOverrideClearedBySeek(false);
+  }, [playbackAnchorLatchKey]);
+
+  const playbackHighlightMsOverride =
+    !meetingId || playbackOverrideClearedBySeek ? null : mergedPlaybackAnchorMs;
+
+  const livePlaybackTranscriptAnchorMs =
+    isLive && !playbackOverrideClearedBySeek && mergedPlaybackAnchorMs != null
+      ? mergedPlaybackAnchorMs
+      : null;
+
+  useEffect(() => {
+    if (readRecapJumpMsFromLocationState(location.state) == null) return;
+    const preserved = locationStateWithoutRecapJump(location.state);
+    navigate(
+      { pathname: location.pathname, search: location.search, hash: location.hash },
+      { replace: true, state: preserved }
+    );
+  }, [location.pathname, location.search, location.hash, location.state, navigate]);
+
   const initialSeekAppliedRef = useRef<string | null>(null);
   const setTapeAudioRef = useCallback((node: HTMLAudioElement | null) => {
     audioRef.current = node;
@@ -733,14 +783,6 @@ function PlaybackTab({
   const tapeClock = useHtmlMediaClock(tapeAudioEl);
   /** One automatic re-resolve after a decode/network error (e.g. temp path races before unique decrypt files). */
   const playbackErrorRetryRef = useRef(false);
-
-  useLayoutEffect(() => {
-    if (!meetingId || urlAnchorMs == null) {
-      setPlaybackHighlightMsOverride(null);
-      return;
-    }
-    setPlaybackHighlightMsOverride(urlAnchorMs);
-  }, [meetingId, urlAnchorMs]);
 
   // `get_meeting_playback_path` may return null on a cold open: the Rust side
   // performs the AES decrypt on a worker thread and emits `playback-ready`
@@ -903,25 +945,82 @@ function PlaybackTab({
     const t = Number(rawT);
     if (!Number.isFinite(t) || t < 0) return;
     const targetSec = Math.max(0, t / 1000);
+    const targetMs = Math.floor(t);
+
+    let innerDispose: (() => void) | null = null;
+    let seekEffectCancelled = false;
+
     const timer = setTimeout(() => {
+      if (seekEffectCancelled) return;
       const audio = audioRef.current;
       if (!audio) return;
+
       let fallbackTimer: number | undefined;
-      const settleOverride = () => {
+      let timeUpdateHandler: (() => void) | null = null;
+
+      const dispose = () => {
         if (fallbackTimer !== undefined) {
           window.clearTimeout(fallbackTimer);
           fallbackTimer = undefined;
         }
-        setPlaybackHighlightMsOverride(null);
+        if (timeUpdateHandler) {
+          audio.removeEventListener('timeupdate', timeUpdateHandler);
+          timeUpdateHandler = null;
+        }
       };
-      fallbackTimer = window.setTimeout(settleOverride, 2500);
-      audio.addEventListener('seeked', settleOverride, { once: true });
+
+      innerDispose = dispose;
+
+      const releaseLatch = () => {
+        if (seekEffectCancelled) return;
+        dispose();
+        setPlaybackOverrideClearedBySeek(true);
+      };
+
+      /** `seeked` can fire before `currentTime` matches the target in some WebViews — keep URL override until we're close. */
+      const tryReleaseLatch = () => {
+        const el = audioRef.current;
+        if (!el) return;
+        const posMs = Math.round(el.currentTime * 1000);
+        if (Math.abs(posMs - targetMs) <= 900) {
+          requestAnimationFrame(() => {
+            requestAnimationFrame(() => {
+              if (seekEffectCancelled) return;
+              releaseLatch();
+            });
+          });
+        }
+      };
+
+      fallbackTimer = window.setTimeout(releaseLatch, 3500);
+
+      const onSeeked = () => {
+        tryReleaseLatch();
+        const el = audioRef.current;
+        if (!el) return;
+        if (Math.abs(Math.round(el.currentTime * 1000) - targetMs) <= 900) return;
+        if (timeUpdateHandler) return;
+        timeUpdateHandler = () => {
+          tryReleaseLatch();
+        };
+        el.addEventListener('timeupdate', timeUpdateHandler);
+      };
+
+      audio.addEventListener('seeked', onSeeked, { once: true });
       audio.currentTime = targetSec;
+      queueMicrotask(() => {
+        tryReleaseLatch();
+      });
       audio.play().catch(() => {});
       setIsPlaying(true);
       initialSeekAppliedRef.current = seekToken;
     }, 150);
-    return () => clearTimeout(timer);
+
+    return () => {
+      seekEffectCancelled = true;
+      window.clearTimeout(timer);
+      innerDispose?.();
+    };
   }, [audioSrc, meetingId, searchParams]);
 
   const seek = useCallback((ms: number, shouldPlay = true) => {
@@ -1275,6 +1374,11 @@ function PlaybackTab({
             // highlighting tracks `tapeClock.positionMs`.
             playbackClock={isLive ? null : tapeClock}
             playbackHighlightMsOverride={isLive ? null : playbackHighlightMsOverride}
+            playbackUrlAnchorMs={isLive ? null : urlAnchorMs}
+            activeMs={livePlaybackTranscriptAnchorMs}
+            transcriptJumpAnchorPending={
+              isLive && urlAnchorSig !== '' && livePlaybackTranscriptAnchorMs == null
+            }
             recordingElapsedMs={isLive ? elapsedMs : null}
             enableSpeakerActions
             layout="column-fill"

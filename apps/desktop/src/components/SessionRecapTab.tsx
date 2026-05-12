@@ -627,17 +627,29 @@ function SessionRecapTabInner({
   const handleJumpAudio = useCallback(
     (ms: number) => {
       const t = Math.max(0, Math.floor(ms));
-      navigate(`/sessions/${meetingId}/playback?t=${t}`);
+      const prev =
+        location.state != null && typeof location.state === 'object'
+          ? { ...(location.state as Record<string, unknown>) }
+          : {};
+      navigate(`/sessions/${meetingId}/playback?t=${t}`, {
+        state: { ...prev, recapJumpMs: t },
+      });
     },
-    [meetingId, navigate]
+    [meetingId, navigate, location.state]
   );
 
   const handleJumpTranscript = useCallback(
     (ms: number) => {
       const t = Math.max(0, Math.floor(ms));
-      navigate(`/sessions/${meetingId}/echo?t=${t}`);
+      const prev =
+        location.state != null && typeof location.state === 'object'
+          ? { ...(location.state as Record<string, unknown>) }
+          : {};
+      navigate(`/sessions/${meetingId}/echo?t=${t}`, {
+        state: { ...prev, recapJumpMs: t },
+      });
     },
-    [meetingId, navigate]
+    [meetingId, navigate, location.state]
   );
 
   const recapMarkdownDoc = useMemo(() => {
