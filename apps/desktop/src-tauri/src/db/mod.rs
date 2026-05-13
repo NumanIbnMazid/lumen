@@ -10,13 +10,22 @@ use crate::sync::SyncPushTable;
 
 mod blob_storage;
 pub use blob_storage::active_blob_backend;
+mod document_codec;
 mod long_text_backfill;
 mod long_text_codec;
+mod materialised_view;
+mod transcript_document;
+
+pub use transcript_document::{
+    TranscriptJson, TranscriptMetadataJson, TranscriptSegmentJson, TranscriptSpeakerJson,
+};
 
 #[derive(Debug, Error)]
 pub enum DbError {
     #[error("rusqlite: {0}")]
     Rusqlite(#[from] rusqlite::Error),
+    #[error("json: {0}")]
+    SerdeJson(#[from] serde_json::Error),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("not found")]
@@ -225,6 +234,26 @@ USING fts5(
     meeting_id UNINDEXED,
     content,
     tokenize = 'unicode61 remove_diacritics 2'
+);
+
+CREATE TABLE IF NOT EXISTS transcript_document (
+    meeting_id    TEXT PRIMARY KEY REFERENCES meeting(id) ON DELETE CASCADE,
+    content       BLOB NOT NULL,
+    content_size  INTEGER NOT NULL,
+    segment_count INTEGER NOT NULL,
+    doc_schema    INTEGER NOT NULL DEFAULT 1,
+    row_version   INTEGER NOT NULL DEFAULT 1,
+    user_id       TEXT,
+    updated_at    INTEGER NOT NULL,
+    deleted_at    INTEGER,
+    created_at    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_transcript_document_user_updated
+    ON transcript_document(user_id, updated_at);
+
+CREATE TABLE IF NOT EXISTS locally_purged_meeting (
+    id        TEXT PRIMARY KEY,
+    purged_at INTEGER NOT NULL
 );";
 
 /// Incremental migrations — index = (user_version - 1).
@@ -342,7 +371,42 @@ const MIGRATIONS: &[&str] = &[
     // v19 → v20: backfill `sync_state` for rows created before per-change enqueue (otherwise Turso
     // only ever received `device` from `ensure_install_device_registered`).
     M20_SYNC_STATE_BACKFILL,
+    // v20 → v21: local transcript JSON document (brief 0015 phase 2).
+    M21_TRANSCRIPT_DOCUMENT,
+    // v21 → v22: cloud sync uses `transcript_document` only for transcript (brief 0015 phase 4).
+    "DELETE FROM sync_state WHERE table_name IN ('transcript_segment', 'speaker', 'speaker_embedding');\n\
+     INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)\n\
+     SELECT 'transcript_document', meeting_id, 'pending_push', NULL, NULL\n\
+     FROM transcript_document\n\
+     WHERE NOT EXISTS (\n\
+       SELECT 1 FROM sync_state s\n\
+       WHERE s.table_name = 'transcript_document' AND s.row_id = transcript_document.meeting_id\n\
+     );",
+    // v22 → v23: remember meetings permanently removed on this device so Turso pull cannot
+    // resurrect them after `DELETE FROM meeting` (FK off during hard delete skips CASCADE).
+    "CREATE TABLE IF NOT EXISTS locally_purged_meeting (
+        id        TEXT PRIMARY KEY,
+        purged_at INTEGER NOT NULL
+     );",
 ];
+
+/// v20 → v21 — one gzip-compressed JSON blob per meeting (`transcript_document`).
+const M21_TRANSCRIPT_DOCUMENT: &str = "
+CREATE TABLE IF NOT EXISTS transcript_document (
+    meeting_id    TEXT PRIMARY KEY REFERENCES meeting(id) ON DELETE CASCADE,
+    content       BLOB NOT NULL,
+    content_size  INTEGER NOT NULL,
+    segment_count INTEGER NOT NULL,
+    doc_schema    INTEGER NOT NULL DEFAULT 1,
+    row_version   INTEGER NOT NULL DEFAULT 1,
+    user_id       TEXT,
+    updated_at    INTEGER NOT NULL,
+    deleted_at    INTEGER,
+    created_at    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_transcript_document_user_updated
+    ON transcript_document(user_id, updated_at);
+";
 
 /// v16 → v17 — local schema for user profiles + cloud sync (brief 0014 §B).
 const M17_CLOUD_SYNC_LOCAL_SCHEMA: &str = "
@@ -593,6 +657,27 @@ fn ensure_summary_section_edit_columns(conn: &Connection) -> Result<(), DbError>
 }
 
 /// Per-table pull cursor (brief 0014 D.2). Idempotent for DBs that already ran migration v19.
+/// Brief 0015 — `transcript_document` for DBs that skipped migration v21.
+fn ensure_transcript_document_schema(conn: &Connection) -> Result<(), DbError> {
+    let exists = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'transcript_document' LIMIT 1",
+            [],
+            |_| Ok(()),
+        )
+        .optional()?;
+    if exists.is_some() {
+        return Ok(());
+    }
+    conn.execute_batch(M21_TRANSCRIPT_DOCUMENT)?;
+    let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let target = MIGRATIONS.len() as i64;
+    if v < target {
+        conn.execute_batch(&format!("PRAGMA user_version = {target};"))?;
+    }
+    Ok(())
+}
+
 fn ensure_sync_pull_cursor_schema(conn: &Connection) -> Result<(), DbError> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS sync_pull_cursor (
@@ -1077,6 +1162,49 @@ fn is_session_datetime_placeholder_title(title: &str) -> bool {
         || is_session_datetime_placeholder_title_legacy_plus(title)
 }
 
+/// Prefer `meeting.user_id` when set; otherwise the active Supabase session / env override
+/// ([`crate::sync::cloud_sync_actor_user_id`]). Used so replicated rows get a partition key
+/// before Turso push (brief 0014).
+pub(crate) fn resolve_replicated_user_id_for_meeting_conn(
+    conn: &Connection,
+    meeting_id: &str,
+) -> Result<Option<String>, DbError> {
+    let meeting_uid: Option<String> = conn.query_row(
+        "SELECT user_id FROM meeting WHERE id = ?1",
+        params![meeting_id],
+        |r| r.get::<_, Option<String>>(0),
+    )?;
+    if let Some(ref u) = meeting_uid {
+        let t = u.trim();
+        if !t.is_empty() {
+            return Ok(Some(t.to_string()));
+        }
+    }
+    let actor = crate::sync::cloud_sync_actor_user_id();
+    let t = actor.trim();
+    if t.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(t.to_string()))
+    }
+}
+
+/// True after the user permanently deleted this meeting on this device — Turso pull must not
+/// re-insert the meeting (or related rows) while the remote copy still exists.
+pub(super) fn meeting_locally_purged_conn(
+    conn: &Connection,
+    meeting_id: &str,
+) -> Result<bool, DbError> {
+    let hit: Option<()> = conn
+        .query_row(
+            "SELECT 1 FROM locally_purged_meeting WHERE id = ?1 LIMIT 1",
+            params![meeting_id],
+            |_| Ok(()),
+        )
+        .optional()?;
+    Ok(hit.is_some())
+}
+
 pub struct DbHandle {
     conn: Mutex<Connection>,
 }
@@ -1114,6 +1242,7 @@ impl DbHandle {
         ensure_summary_section_edit_columns(&conn)?;
         ensure_cloud_sync_schema(&conn)?;
         ensure_sync_pull_cursor_schema(&conn)?;
+        ensure_transcript_document_schema(&conn)?;
 
         // Secondary indexes on the IPC hot paths. `IF NOT EXISTS` so this
         // is free on every subsequent open and idempotent on existing DBs.
@@ -1135,11 +1264,10 @@ impl DbHandle {
             )?;
         }
 
-        long_text_backfill::run_if_needed(&conn)?;
-
         let handle = Self {
             conn: Mutex::new(conn),
         };
+        long_text_backfill::run_if_needed(&handle)?;
         handle.ensure_install_device_registered()?;
         Ok(handle)
     }
@@ -1163,6 +1291,7 @@ impl DbHandle {
         ensure_summary_section_edit_columns(&conn)?;
         ensure_cloud_sync_schema(&conn)?;
         ensure_sync_pull_cursor_schema(&conn)?;
+        ensure_transcript_document_schema(&conn)?;
         conn.execute_batch(RUNTIME_INDEXES)?;
         let handle = Self {
             conn: Mutex::new(conn),
@@ -1208,8 +1337,7 @@ impl DbHandle {
 
     #[cfg(test)]
     pub(crate) fn test_run_long_text_lz1_backfill(&self) -> Result<(), DbError> {
-        let conn = self.conn.lock().unwrap();
-        long_text_backfill::run_if_needed(&conn)
+        long_text_backfill::run_if_needed(self)
     }
 
     /// Persists `install_device_id` in `app_meta` and ensures a matching `device` row (brief 0014 §B).
@@ -1385,9 +1513,7 @@ impl DbHandle {
             "DELETE FROM sync_state WHERE
               (table_name = '{}' AND row_id = ?1)
               OR (table_name = '{}' AND row_id IN (SELECT id FROM recording WHERE meeting_id = ?1))
-              OR (table_name = '{}' AND row_id IN (SELECT id FROM transcript_segment WHERE meeting_id = ?1))
-              OR (table_name = '{}' AND row_id IN (SELECT id FROM speaker WHERE meeting_id = ?1))
-              OR (table_name = '{}' AND row_id IN (SELECT speaker_id FROM speaker_embedding WHERE speaker_id IN (SELECT id FROM speaker WHERE meeting_id = ?1)))
+              OR (table_name = '{}' AND row_id = ?1)
               OR (table_name = '{}' AND row_id IN (SELECT id FROM private_note WHERE meeting_id = ?1))
               OR (table_name = '{}' AND row_id IN (SELECT id FROM summary WHERE meeting_id = ?1))
               OR (table_name = '{}' AND row_id IN (SELECT ss.id FROM summary_section ss INNER JOIN summary s ON ss.summary_id = s.id WHERE s.meeting_id = ?1))
@@ -1395,9 +1521,7 @@ impl DbHandle {
               OR (table_name = '{}' AND row_id IN (SELECT st.id FROM summary_timestamp st INNER JOIN summary s ON st.summary_id = s.id WHERE s.meeting_id = ?1))",
             T::Meeting.as_str(),
             T::Recording.as_str(),
-            T::TranscriptSegment.as_str(),
-            T::Speaker.as_str(),
-            T::SpeakerEmbedding.as_str(),
+            T::TranscriptDocument.as_str(),
             T::PrivateNote.as_str(),
             T::Summary.as_str(),
             T::SummarySection.as_str(),
@@ -1564,60 +1688,82 @@ impl DbHandle {
             Self::sync_enqueue_row_push_conn(&tx, T::Meeting, &mid)?;
         }
 
-        let segment_rows: Vec<(String, String)> = {
+        let mut transcript_doc_meetings: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+
+        {
             let mut stmt = tx.prepare(&format!(
-                "SELECT id, meeting_id FROM transcript_segment WHERE {NEEDS}"
+                "SELECT DISTINCT meeting_id FROM transcript_segment WHERE {NEEDS}"
             ))?;
             let rows = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .query_map([], |r| r.get::<_, String>(0))?
                 .collect::<Result<Vec<_>, _>>()?;
-            rows
-        };
-        for (id, mid) in segment_rows {
-            tx.execute(
-                "UPDATE transcript_segment SET user_id = ?1 WHERE id = ?2",
-                params![uid, &id],
-            )?;
-            Self::sync_enqueue_row_push_conn(&tx, T::TranscriptSegment, &id)?;
-            Self::sync_enqueue_row_push_conn(&tx, T::Meeting, &mid)?;
+            for mid in rows {
+                transcript_doc_meetings.insert(mid);
+            }
         }
+        tx.execute(
+            &format!("UPDATE transcript_segment SET user_id = ?1 WHERE {NEEDS}"),
+            params![uid],
+        )?;
 
-        let speaker_rows: Vec<(String, String)> = {
-            let mut stmt =
-                tx.prepare(&format!("SELECT id, meeting_id FROM speaker WHERE {NEEDS}"))?;
+        {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT DISTINCT meeting_id FROM speaker WHERE {NEEDS}"
+            ))?;
             let rows = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .query_map([], |r| r.get::<_, String>(0))?
                 .collect::<Result<Vec<_>, _>>()?;
-            rows
-        };
-        for (id, mid) in speaker_rows {
-            tx.execute(
-                "UPDATE speaker SET user_id = ?1 WHERE id = ?2",
-                params![uid, &id],
-            )?;
-            Self::sync_enqueue_row_push_conn(&tx, T::Speaker, &id)?;
-            Self::sync_enqueue_row_push_conn(&tx, T::Meeting, &mid)?;
+            for mid in rows {
+                transcript_doc_meetings.insert(mid);
+            }
         }
+        tx.execute(
+            &format!("UPDATE speaker SET user_id = ?1 WHERE {NEEDS}"),
+            params![uid],
+        )?;
 
-        let se_rows: Vec<(String, String)> = {
+        {
             let mut stmt = tx.prepare(
-                "SELECT se.speaker_id, sp.meeting_id
+                "SELECT DISTINCT sp.meeting_id
                  FROM speaker_embedding se
                  INNER JOIN speaker sp ON sp.id = se.speaker_id
                  WHERE (se.user_id IS NULL OR TRIM(COALESCE(se.user_id, '')) = '')",
             )?;
             let rows = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .query_map([], |r| r.get::<_, String>(0))?
                 .collect::<Result<Vec<_>, _>>()?;
-            rows
-        };
-        for (speaker_id, mid) in se_rows {
+            for mid in rows {
+                transcript_doc_meetings.insert(mid);
+            }
+        }
+        tx.execute(
+            "UPDATE speaker_embedding SET user_id = ?1
+             WHERE (user_id IS NULL OR TRIM(COALESCE(user_id, '')) = '')",
+            params![uid],
+        )?;
+
+        {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT meeting_id FROM transcript_document WHERE {NEEDS}"
+            ))?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            for mid in rows {
+                transcript_doc_meetings.insert(mid);
+            }
+        }
+
+        for mid in &transcript_doc_meetings {
             tx.execute(
-                "UPDATE speaker_embedding SET user_id = ?1 WHERE speaker_id = ?2",
-                params![uid, &speaker_id],
+                "UPDATE transcript_document SET user_id = ?1 WHERE meeting_id = ?2",
+                params![uid, mid],
             )?;
-            Self::sync_enqueue_row_push_conn(&tx, T::SpeakerEmbedding, &speaker_id)?;
-            Self::sync_enqueue_row_push_conn(&tx, T::Speaker, &speaker_id)?;
+        }
+
+        for mid in transcript_doc_meetings {
+            Self::sync_enqueue_row_push_conn(&tx, T::TranscriptDocument, &mid)?;
             Self::sync_enqueue_row_push_conn(&tx, T::Meeting, &mid)?;
         }
 
@@ -1794,9 +1940,7 @@ impl DbHandle {
             T::VoiceEmbedding,
             T::VoiceProfileIdentifier,
             T::Recording,
-            T::TranscriptSegment,
-            T::Speaker,
-            T::SpeakerEmbedding,
+            T::TranscriptDocument,
             T::PrivateNote,
             T::Summary,
             T::SummarySection,
@@ -2137,95 +2281,6 @@ impl DbHandle {
         Ok(row)
     }
 
-    /// Reads one `transcript_segment` row for upsert into a Turso / libSQL remote that mirrors local DDL.
-    pub fn transcript_segment_row_for_cloud_push(
-        &self,
-        segment_id: &str,
-    ) -> Result<Option<crate::sync::TranscriptSegmentPushRow>, DbError> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, meeting_id, start_ms, end_ms, text, language, confidence, speaker_id,
-                    speaker_updated_at, speaker_update_reason, created_at, user_id, updated_at, deleted_at
-             FROM transcript_segment WHERE id = ?1",
-        )?;
-        let row = stmt
-            .query_row(params![segment_id], |r| {
-                Ok(crate::sync::TranscriptSegmentPushRow {
-                    id: r.get(0)?,
-                    meeting_id: r.get(1)?,
-                    start_ms: r.get(2)?,
-                    end_ms: r.get(3)?,
-                    text: r.get(4)?,
-                    language: r.get(5)?,
-                    confidence: r.get(6)?,
-                    speaker_id: r.get(7)?,
-                    speaker_updated_at: r.get(8)?,
-                    speaker_update_reason: r.get(9)?,
-                    created_at: r.get(10)?,
-                    user_id: r.get(11)?,
-                    updated_at: r.get(12)?,
-                    deleted_at: r.get(13)?,
-                })
-            })
-            .optional()?;
-        Ok(row)
-    }
-
-    /// Reads one `speaker` row for upsert into a Turso / libSQL remote that mirrors local DDL.
-    pub fn speaker_row_for_cloud_push(
-        &self,
-        speaker_id: &str,
-    ) -> Result<Option<crate::sync::SpeakerPushRow>, DbError> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, meeting_id, label, name, voice_profile_id, match_source, created_at,
-                    user_id, updated_at, deleted_at
-             FROM speaker WHERE id = ?1",
-        )?;
-        let row = stmt
-            .query_row(params![speaker_id], |r| {
-                Ok(crate::sync::SpeakerPushRow {
-                    id: r.get(0)?,
-                    meeting_id: r.get(1)?,
-                    label: r.get(2)?,
-                    name: r.get(3)?,
-                    voice_profile_id: r.get(4)?,
-                    match_source: r.get(5)?,
-                    created_at: r.get(6)?,
-                    user_id: r.get(7)?,
-                    updated_at: r.get(8)?,
-                    deleted_at: r.get(9)?,
-                })
-            })
-            .optional()?;
-        Ok(row)
-    }
-
-    /// Reads one `speaker_embedding` row for upsert into a Turso / libSQL remote that mirrors local DDL.
-    pub fn speaker_embedding_row_for_cloud_push(
-        &self,
-        speaker_id: &str,
-    ) -> Result<Option<crate::sync::SpeakerEmbeddingPushRow>, DbError> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT speaker_id, embedding, created_at, user_id, updated_at, deleted_at
-             FROM speaker_embedding WHERE speaker_id = ?1",
-        )?;
-        let row = stmt
-            .query_row(params![speaker_id], |r| {
-                Ok(crate::sync::SpeakerEmbeddingPushRow {
-                    speaker_id: r.get(0)?,
-                    embedding: r.get(1)?,
-                    created_at: r.get(2)?,
-                    user_id: r.get(3)?,
-                    updated_at: r.get(4)?,
-                    deleted_at: r.get(5)?,
-                })
-            })
-            .optional()?;
-        Ok(row)
-    }
-
     /// Reads one `summary` row for upsert into a Turso / libSQL remote that mirrors local DDL.
     pub fn summary_row_for_cloud_push(
         &self,
@@ -2487,6 +2542,10 @@ impl DbHandle {
              VALUES (?1, ?2, 'recording', ?3, ?3)",
             params![meeting_id, title, now],
         )?;
+        let _ = conn.execute(
+            "DELETE FROM locally_purged_meeting WHERE id = ?1",
+            params![meeting_id],
+        );
         refresh_meeting_search_row(&conn, meeting_id)?;
         Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Meeting, meeting_id)?;
         Ok(())
@@ -2499,6 +2558,9 @@ impl DbHandle {
         row: &crate::sync::MeetingPushRow,
     ) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
+        if meeting_locally_purged_conn(&conn, &row.id)? {
+            return Ok(());
+        }
         conn.execute(
             "INSERT OR REPLACE INTO meeting (
                  id, title, status, created_at, started_at, ended_at, duration_ms,
@@ -2606,70 +2668,15 @@ impl DbHandle {
         Ok(())
     }
 
-    pub fn apply_speaker_from_remote_pull(
-        &self,
-        row: &crate::sync::SpeakerPushRow,
-    ) -> Result<(), DbError> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT OR REPLACE INTO speaker (id, meeting_id, label, name, voice_profile_id, match_source, created_at, user_id, updated_at, deleted_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![
-                row.id,
-                row.meeting_id,
-                row.label,
-                row.name,
-                row.voice_profile_id,
-                row.match_source,
-                row.created_at,
-                row.user_id,
-                row.updated_at,
-                row.deleted_at,
-            ],
-        )?;
-        refresh_meeting_search_row(&conn, &row.meeting_id)?;
-        Ok(())
-    }
-
-    pub fn apply_speaker_embedding_from_remote_pull(
-        &self,
-        row: &crate::sync::SpeakerEmbeddingPushRow,
-    ) -> Result<(), DbError> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO speaker_embedding (speaker_id, embedding, created_at, user_id, updated_at, deleted_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
-             ON CONFLICT(speaker_id) DO UPDATE SET embedding = excluded.embedding, \
-             created_at = excluded.created_at, user_id = excluded.user_id, \
-             updated_at = excluded.updated_at, deleted_at = excluded.deleted_at",
-            params![
-                row.speaker_id,
-                row.embedding,
-                row.created_at,
-                row.user_id,
-                row.updated_at,
-                row.deleted_at,
-            ],
-        )?;
-        let meeting_id: Option<String> = conn
-            .query_row(
-                "SELECT meeting_id FROM speaker WHERE id = ?1",
-                params![&row.speaker_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(mid) = meeting_id {
-            refresh_meeting_search_row(&conn, &mid)?;
-        }
-        Ok(())
-    }
-
     /// Merges remote recording metadata without clobbering a local `encrypted_path` (brief 0014).
     pub fn apply_recording_from_remote_pull(
         &self,
         row: &crate::sync::RecordingPushRow,
     ) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
+        if meeting_locally_purged_conn(&conn, &row.meeting_id)? {
+            return Ok(());
+        }
         let keep_local_path: Option<String> = conn
             .query_row(
                 "SELECT encrypted_path FROM recording WHERE id = ?1",
@@ -2705,41 +2712,14 @@ impl DbHandle {
         Ok(())
     }
 
-    pub fn apply_transcript_segment_from_remote_pull(
-        &self,
-        row: &crate::sync::TranscriptSegmentPushRow,
-    ) -> Result<(), DbError> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT OR REPLACE INTO transcript_segment (id, meeting_id, start_ms, end_ms, text, language, confidence, \
-             speaker_id, speaker_updated_at, speaker_update_reason, created_at, user_id, updated_at, deleted_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-            params![
-                row.id,
-                row.meeting_id,
-                row.start_ms,
-                row.end_ms,
-                row.text,
-                row.language,
-                row.confidence,
-                row.speaker_id,
-                row.speaker_updated_at,
-                row.speaker_update_reason,
-                row.created_at,
-                row.user_id,
-                row.updated_at,
-                row.deleted_at,
-            ],
-        )?;
-        refresh_meeting_search_row(&conn, &row.meeting_id)?;
-        Ok(())
-    }
-
     pub fn apply_summary_from_remote_pull(
         &self,
         row: &crate::sync::SummaryPushRow,
     ) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
+        if meeting_locally_purged_conn(&conn, &row.meeting_id)? {
+            return Ok(());
+        }
         conn.execute(
             "INSERT OR REPLACE INTO summary (id, meeting_id, title, template, output_language, detail_level, provider, \
              created_at, fallback_notice, user_id, updated_at, deleted_at) \
@@ -2768,6 +2748,18 @@ impl DbHandle {
         row: &crate::sync::SummarySectionPushRow,
     ) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
+        let mid_pre: Option<String> = conn
+            .query_row(
+                "SELECT meeting_id FROM summary WHERE id = ?1",
+                params![&row.summary_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(ref m) = mid_pre {
+            if meeting_locally_purged_conn(&conn, m)? {
+                return Ok(());
+            }
+        }
         conn.execute(
             "INSERT OR REPLACE INTO summary_section (id, summary_id, position, title, content, speakers_json, \
              anchor_time_s, transcript_context, end_time_s, original_content, manually_edited_at, user_id, updated_at, deleted_at) \
@@ -2803,6 +2795,18 @@ impl DbHandle {
         row: &crate::sync::SummaryActionItemPushRow,
     ) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
+        let mid_pre: Option<String> = conn
+            .query_row(
+                "SELECT meeting_id FROM summary WHERE id = ?1",
+                params![&row.summary_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(ref m) = mid_pre {
+            if meeting_locally_purged_conn(&conn, m)? {
+                return Ok(());
+            }
+        }
         conn.execute(
             "INSERT OR REPLACE INTO summary_action_item (id, summary_id, position, text, user_id, updated_at, deleted_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -2830,6 +2834,18 @@ impl DbHandle {
         row: &crate::sync::SummaryTimestampPushRow,
     ) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
+        let mid_pre: Option<String> = conn
+            .query_row(
+                "SELECT meeting_id FROM summary WHERE id = ?1",
+                params![&row.summary_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(ref m) = mid_pre {
+            if meeting_locally_purged_conn(&conn, m)? {
+                return Ok(());
+            }
+        }
         conn.execute(
             "INSERT OR REPLACE INTO summary_timestamp (id, summary_id, label, time_s, user_id, updated_at, deleted_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -2851,6 +2867,9 @@ impl DbHandle {
         row: &crate::sync::PrivateNotePushRow,
     ) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
+        if meeting_locally_purged_conn(&conn, &row.meeting_id)? {
+            return Ok(());
+        }
         conn.execute(
             "INSERT OR REPLACE INTO private_note (id, meeting_id, timestamp_ms, transcript_segment_id, text, created_at, updated_at, user_id, deleted_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -3308,6 +3327,14 @@ impl DbHandle {
     }
 
     fn hard_delete_meeting_in_conn(conn: &Connection, meeting_id: &str) -> Result<(), DbError> {
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM meeting WHERE id = ?1",
+            params![meeting_id],
+            |r| r.get(0),
+        )?;
+        if n == 0 {
+            return Err(DbError::NotFound);
+        }
         // Manual deletes must respect foreign keys: `private_note.transcript_segment_id` references
         // `transcript_segment`, and `speaker_embedding` references `speaker`.
         conn.execute(
@@ -3372,10 +3399,21 @@ impl DbHandle {
             params![meeting_id],
         )?;
         conn.execute(
+            "DELETE FROM transcript_document WHERE meeting_id = ?1",
+            params![meeting_id],
+        )?;
+        conn.execute(
             "DELETE FROM recording WHERE meeting_id = ?1",
             params![meeting_id],
         )?;
-        conn.execute("DELETE FROM meeting WHERE id = ?1", params![meeting_id])?;
+        let deleted = conn.execute("DELETE FROM meeting WHERE id = ?1", params![meeting_id])?;
+        if deleted > 0 {
+            let now = now_ms();
+            conn.execute(
+                "INSERT OR REPLACE INTO locally_purged_meeting (id, purged_at) VALUES (?1, ?2)",
+                params![meeting_id, now],
+            )?;
+        }
         Ok(())
     }
 
@@ -3600,16 +3638,13 @@ impl DbHandle {
     // Transcript helpers
     // -------------------------------------------------------------------------
 
-    /// Inserts a transcript segment and refreshes the meeting's FTS row.
+    /// Inserts a transcript segment, runs [`Self::sync_transcript_document_snapshot`] (relational
+    /// rebuild + FTS), then refreshes FTS again via [`refresh_meeting_search_row`] for parity with
+    /// the eager-insert path.
     ///
-    /// **Do not call this from the live recording hot path** — the FTS
-    /// refresh is `O(N)` over the meeting's entire transcript-to-date
-    /// (group_concat over every segment + summary + speaker), so calling
-    /// it per Speechmatics final makes long sessions go quadratic and
-    /// starves the global `Mutex<Connection>` on Windows. The live path
-    /// uses [`Self::insert_transcript_segment_streaming`] and re-runs FTS
-    /// exactly once in the stop-finalize thread via
-    /// [`Self::refresh_meeting_search`].
+    /// Live ASR uses [`Self::insert_transcript_segment_streaming_no_sync`] and applies the
+    /// document on finalize; keep this for imports, tests, and non-hot callers.
+    #[allow(dead_code)] // Not referenced from the `lumen` binary today; covered by unit tests.
     pub fn insert_transcript_segment(
         &self,
         meeting_id: &str,
@@ -3629,11 +3664,13 @@ impl DbHandle {
         Ok(row)
     }
 
-    /// Streaming variant of [`Self::insert_transcript_segment`] — inserts
-    /// the row but does **not** refresh the FTS index. The caller is
-    /// responsible for invoking [`Self::refresh_meeting_search`] once the
-    /// streaming burst ends (typically from the stop-finalize thread).
-    pub fn insert_transcript_segment_streaming(
+    /// Inserts a transcript row; when `enqueue_sync` is true, enqueues `meeting` and runs
+    /// [`Self::sync_transcript_document_snapshot`] (materialised transcript + `meeting_search` / FTS).
+    ///
+    /// Live Speechmatics uses [`Self::insert_transcript_segment_streaming_no_sync`] instead to avoid
+    /// per-chunk cloud enqueue during capture; this variant remains for tests and DB-layer callers.
+    #[allow(dead_code)] // Only `insert_transcript_segment` + `#[cfg(test)]` call sites in this crate.
+    pub(crate) fn insert_transcript_segment_streaming(
         &self,
         meeting_id: &str,
         start_ms: i64,
@@ -3641,6 +3678,37 @@ impl DbHandle {
         text: &str,
         language: Option<&str>,
         confidence: Option<f64>,
+    ) -> Result<TranscriptSegmentRow, DbError> {
+        self.insert_transcript_segment_streaming_inner(
+            meeting_id, start_ms, end_ms, text, language, confidence, true,
+        )
+    }
+
+    /// Same as [`Self::insert_transcript_segment_streaming`] but skips `sync_state`
+    /// (Speechmatics fallback when no live buffer — brief 0015 phase 3).
+    pub(crate) fn insert_transcript_segment_streaming_no_sync(
+        &self,
+        meeting_id: &str,
+        start_ms: i64,
+        end_ms: i64,
+        text: &str,
+        language: Option<&str>,
+        confidence: Option<f64>,
+    ) -> Result<TranscriptSegmentRow, DbError> {
+        self.insert_transcript_segment_streaming_inner(
+            meeting_id, start_ms, end_ms, text, language, confidence, false,
+        )
+    }
+
+    fn insert_transcript_segment_streaming_inner(
+        &self,
+        meeting_id: &str,
+        start_ms: i64,
+        end_ms: i64,
+        text: &str,
+        language: Option<&str>,
+        confidence: Option<f64>,
+        enqueue_sync: bool,
     ) -> Result<TranscriptSegmentRow, DbError> {
         let id = Uuid::new_v4().to_string();
         let now = now_ms();
@@ -3662,8 +3730,13 @@ impl DbHandle {
                     now
                 ],
             )?;
-            Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::TranscriptSegment, &id)?;
-            Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Meeting, meeting_id)?;
+            if enqueue_sync {
+                Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Meeting, meeting_id)?;
+            }
+        }
+        if enqueue_sync {
+            let _ =
+                self.sync_transcript_document_snapshot(meeting_id, "legacy_streaming_insert")?;
         }
         Ok(TranscriptSegmentRow {
             id,
@@ -3680,9 +3753,32 @@ impl DbHandle {
         })
     }
 
-    /// Public hook for callers to rebuild the meeting's FTS row after a
-    /// streaming insert burst. Idempotent and cheap-ish at one O(N) call
-    /// per recording.
+    /// Writes buffered live transcript into SQLite with the same `sync_state`
+    /// enqueue pattern as [`Self::insert_transcript_segment_streaming`]
+    /// (brief 0015 phase 1 — live capture stays RAM-only until finalize).
+    pub fn flush_live_transcript_buffer(
+        &self,
+        meeting_id: &str,
+        buffer: &crate::live_transcript_buffer::LiveTranscriptBuffer,
+    ) -> Result<(), DbError> {
+        if buffer.meeting_id() != meeting_id {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "flush_live_transcript_buffer: meeting_id mismatch",
+            )
+            .into());
+        }
+        let Some(doc) = transcript_document::transcript_json_from_live_buffer(buffer, "live_only")?
+        else {
+            return Ok(());
+        };
+        self.apply_transcript_document_with_rebuild(meeting_id, &doc)
+    }
+
+    /// Rebuilds the `meeting_search` FTS row for one meeting (full `O(N)` scan over transcript text).
+    ///
+    /// Most writers refresh via [`refresh_meeting_search_row`] or [`Self::sync_transcript_document_snapshot`].
+    #[allow(dead_code)] // Invoked from unit tests; public escape hatch for tooling.
     pub fn refresh_meeting_search(&self, meeting_id: &str) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
         refresh_meeting_search_row(&conn, meeting_id)
@@ -3748,14 +3844,13 @@ impl DbHandle {
             "UPDATE private_note SET transcript_segment_id = NULL WHERE meeting_id = ?1",
             params![meeting_id],
         )?;
-        // Drop queue rows for the segments we're about to delete so they don't survive as
-        // orphans. The batch persistence path inserts fresh segments after this, which
-        // re-enqueues via `sync_enqueue_row_push_conn` — so cloud sync still picks up the
-        // replacement segments.
+        // Drop queue rows for the transcript document we're about to invalidate so they don't
+        // survive as orphans. The batch persistence path replaces the transcript via
+        // `apply_transcript_document_with_rebuild`, which purges legacy per-row `sync_state`
+        // again before inserting (brief 0015 phase 3).
         tx.execute(
             "DELETE FROM sync_state
-             WHERE table_name = 'transcript_segment'
-               AND row_id IN (SELECT id FROM transcript_segment WHERE meeting_id = ?1)",
+             WHERE table_name = 'transcript_document' AND row_id = ?1",
             params![meeting_id],
         )?;
         tx.execute(
@@ -3800,6 +3895,7 @@ impl DbHandle {
     // Speaker helpers
     // -------------------------------------------------------------------------
 
+    #[allow(dead_code)] // Public DB surface; not every consumer is in this crate tree.
     pub fn insert_speaker(&self, meeting_id: &str, label: &str) -> Result<SpeakerRow, DbError> {
         let row = self.insert_speaker_streaming(meeting_id, label)?;
         {
@@ -3814,10 +3910,31 @@ impl DbHandle {
     /// alongside [`Self::insert_transcript_segment_streaming`]; the
     /// stop-finalize thread runs [`Self::refresh_meeting_search`] once
     /// when the burst ends.
-    pub fn insert_speaker_streaming(
+    ///
+    /// Phase 3: prefer [`Self::insert_speaker_streaming_no_sync`] for
+    /// Speechmatics fallback; this variant still enqueues `sync_state` for
+    /// `insert_speaker` and tests inside the `db` module.
+    pub(crate) fn insert_speaker_streaming(
         &self,
         meeting_id: &str,
         label: &str,
+    ) -> Result<SpeakerRow, DbError> {
+        self.insert_speaker_streaming_inner(meeting_id, label, true)
+    }
+
+    pub(crate) fn insert_speaker_streaming_no_sync(
+        &self,
+        meeting_id: &str,
+        label: &str,
+    ) -> Result<SpeakerRow, DbError> {
+        self.insert_speaker_streaming_inner(meeting_id, label, false)
+    }
+
+    fn insert_speaker_streaming_inner(
+        &self,
+        meeting_id: &str,
+        label: &str,
+        enqueue_sync: bool,
     ) -> Result<SpeakerRow, DbError> {
         let id = Uuid::new_v4().to_string();
         let now = now_ms();
@@ -3829,8 +3946,13 @@ impl DbHandle {
                  VALUES (?1, ?2, ?3, NULL, NULL, 'unknown', ?4)",
                 params![id, meeting_id, label, now],
             )?;
-            Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Speaker, &id)?;
-            Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Meeting, meeting_id)?;
+            if enqueue_sync {
+                Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Meeting, meeting_id)?;
+            }
+        }
+        if enqueue_sync {
+            let _ =
+                self.sync_transcript_document_snapshot(meeting_id, "legacy_streaming_speaker")?;
         }
         Ok(SpeakerRow {
             id,
@@ -3864,7 +3986,7 @@ impl DbHandle {
         if let Some(existing) = self.get_speaker_by_label(meeting_id, label)? {
             return Ok((existing, false));
         }
-        let row = self.insert_speaker_streaming(meeting_id, label)?;
+        let row = self.insert_speaker_streaming_no_sync(meeting_id, label)?;
         Ok((row, true))
     }
 
@@ -3913,6 +4035,7 @@ impl DbHandle {
         rows.next().transpose().map_err(DbError::from)
     }
 
+    #[allow(dead_code)] // Public DB surface; not every consumer is in this crate tree.
     pub fn upsert_speaker_by_label(
         &self,
         meeting_id: &str,
@@ -3925,64 +4048,129 @@ impl DbHandle {
     }
 
     pub fn get_speakers(&self, meeting_id: &str) -> Result<Vec<SpeakerRow>, DbError> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, meeting_id, label, name, voice_profile_id, match_source, created_at
-             FROM speaker WHERE meeting_id = ?1 ORDER BY label",
-        )?;
-        let rows = stmt.query_map(params![meeting_id], |row| {
-            Ok(SpeakerRow {
-                id: row.get(0)?,
-                meeting_id: row.get(1)?,
-                label: row.get(2)?,
-                name: row.get(3)?,
-                voice_profile_id: row.get(4)?,
-                match_source: row.get(5)?,
-                created_at: row.get(6)?,
-            })
-        })?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+        let mut out = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare(
+                "SELECT id, meeting_id, label, name, voice_profile_id, match_source, created_at
+                 FROM speaker WHERE meeting_id = ?1 ORDER BY label",
+            )?;
+            let rows = stmt.query_map(params![meeting_id], |row| {
+                Ok(SpeakerRow {
+                    id: row.get(0)?,
+                    meeting_id: row.get(1)?,
+                    label: row.get(2)?,
+                    name: row.get(3)?,
+                    voice_profile_id: row.get(4)?,
+                    match_source: row.get(5)?,
+                    created_at: row.get(6)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut seen: std::collections::HashSet<String> =
+            out.iter().map(|s| s.id.clone()).collect();
+        let segs = self.get_transcript_segments(meeting_id)?;
+        let now = now_ms();
+        for seg in segs {
+            let Some(raw) = seg
+                .speaker_id
+                .as_ref()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if seen.contains(raw) {
+                continue;
+            }
+            if let Some(row) = self.get_speaker(raw)? {
+                if row.meeting_id == meeting_id {
+                    seen.insert(row.id.clone());
+                    out.push(row);
+                } else {
+                    seen.insert(raw.to_string());
+                    out.push(SpeakerRow {
+                        id: raw.to_string(),
+                        meeting_id: meeting_id.to_string(),
+                        label: "Speaker".into(),
+                        name: None,
+                        voice_profile_id: None,
+                        match_source: "unknown".into(),
+                        created_at: now,
+                    });
+                }
+            } else {
+                seen.insert(raw.to_string());
+                out.push(SpeakerRow {
+                    id: raw.to_string(),
+                    meeting_id: meeting_id.to_string(),
+                    label: "Speaker".into(),
+                    name: None,
+                    voice_profile_id: None,
+                    match_source: "unknown".into(),
+                    created_at: seg.created_at,
+                });
+            }
+        }
+
+        out.sort_by(|a, b| {
+            a.label
+                .to_lowercase()
+                .cmp(&b.label.to_lowercase())
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(out)
     }
 
     pub fn update_speaker_name(&self, speaker_id: &str, name: &str) -> Result<(), DbError> {
-        let conn = self.conn.lock().unwrap();
-        let speaker_meta: Option<(String, String)> = conn
-            .query_row(
-                "SELECT meeting_id, label FROM speaker WHERE id = ?1",
-                params![speaker_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        if let Some((meeting_id, label)) = speaker_meta {
-            // Keep same-session speaker labels consistent: if duplicates exist for the same
-            // diarization label, rename all of them together so UI does not show stale rows.
-            conn.execute(
-                "UPDATE speaker
-                 SET name = ?1, match_source = 'manual'
-                 WHERE meeting_id = ?2 AND label = ?3",
-                params![name, meeting_id, label],
-            )?;
-            let mut stmt =
-                conn.prepare("SELECT id FROM speaker WHERE meeting_id = ?1 AND label = ?2")?;
-            let ids: Vec<String> = stmt
-                .query_map(params![&meeting_id, label], |row| row.get::<_, String>(0))?
-                .collect::<Result<Vec<_>, _>>()?;
-            for sid in ids {
-                Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Speaker, &sid)?;
+        let maybe_meeting = {
+            let conn = self.conn.lock().unwrap();
+            let speaker_meta: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT meeting_id, label FROM speaker WHERE id = ?1",
+                    params![speaker_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((meeting_id, label)) = speaker_meta {
+                conn.execute(
+                    "UPDATE speaker
+                     SET name = ?1, match_source = 'manual'
+                     WHERE meeting_id = ?2 AND label = ?3",
+                    params![name, meeting_id, label],
+                )?;
+                refresh_meeting_search_row(&conn, &meeting_id)?;
+                Some(meeting_id)
+            } else {
+                None
             }
-            Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Meeting, &meeting_id)?;
-            refresh_meeting_search_row(&conn, &meeting_id)?;
+        };
+        if let Some(ref mid) = maybe_meeting {
+            let _ = self.sync_transcript_document_snapshot(mid, "speaker_rename")?;
         }
         Ok(())
     }
 
     pub fn set_speaker_match_source(&self, speaker_id: &str, source: &str) -> Result<(), DbError> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE speaker SET match_source = ?1 WHERE id = ?2",
-            params![source, speaker_id],
-        )?;
-        Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Speaker, speaker_id)?;
+        let meeting_id = {
+            let conn = self.conn.lock().unwrap();
+            let meeting_id: Option<String> = conn
+                .query_row(
+                    "SELECT meeting_id FROM speaker WHERE id = ?1",
+                    params![speaker_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            conn.execute(
+                "UPDATE speaker SET match_source = ?1 WHERE id = ?2",
+                params![source, speaker_id],
+            )?;
+            meeting_id
+        };
+        if let Some(ref mid) = meeting_id {
+            let _ = self.sync_transcript_document_snapshot(mid, "match_source")?;
+        }
         Ok(())
     }
 
@@ -3991,21 +4179,23 @@ impl DbHandle {
         speaker_id: &str,
         voice_profile_id: &str,
     ) -> Result<(), DbError> {
-        let conn = self.conn.lock().unwrap();
-        let meeting_id: Option<String> = conn
-            .query_row(
-                "SELECT meeting_id FROM speaker WHERE id = ?1",
-                params![speaker_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        conn.execute(
-            "UPDATE speaker SET voice_profile_id = ?1 WHERE id = ?2",
-            params![voice_profile_id, speaker_id],
-        )?;
-        Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Speaker, speaker_id)?;
+        let meeting_id = {
+            let conn = self.conn.lock().unwrap();
+            let meeting_id: Option<String> = conn
+                .query_row(
+                    "SELECT meeting_id FROM speaker WHERE id = ?1",
+                    params![speaker_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            conn.execute(
+                "UPDATE speaker SET voice_profile_id = ?1 WHERE id = ?2",
+                params![voice_profile_id, speaker_id],
+            )?;
+            meeting_id
+        };
         if let Some(ref mid) = meeting_id {
-            Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Meeting, mid)?;
+            let _ = self.sync_transcript_document_snapshot(mid, "speaker_link")?;
         }
         Ok(())
     }
@@ -4072,8 +4262,7 @@ impl DbHandle {
         Ok(())
     }
 
-    /// Per-speaker embedding for recall matching. No production writer calls this yet; cloud push
-    /// tests use it to seed [`Self::speaker_embedding_row_for_cloud_push`].
+    /// Per-speaker embedding for recall matching. Test-only helper for embedding + document rebuild paths.
     #[cfg(test)]
     pub fn upsert_speaker_embedding(
         &self,
@@ -4083,14 +4272,22 @@ impl DbHandle {
         if embedding.is_empty() {
             return Ok(());
         }
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO speaker_embedding (speaker_id, embedding, created_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(speaker_id) DO UPDATE SET embedding = excluded.embedding, created_at = excluded.created_at",
-            params![speaker_id, f32_to_blob(embedding), now_ms()],
-        )?;
-        Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::SpeakerEmbedding, speaker_id)?;
+        let meeting_id: String = {
+            let conn = self.conn.lock().unwrap();
+            let meeting_id: String = conn.query_row(
+                "SELECT meeting_id FROM speaker WHERE id = ?1",
+                params![speaker_id],
+                |r| r.get(0),
+            )?;
+            conn.execute(
+                "INSERT INTO speaker_embedding (speaker_id, embedding, created_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(speaker_id) DO UPDATE SET embedding = excluded.embedding, created_at = excluded.created_at",
+                params![speaker_id, f32_to_blob(embedding), now_ms()],
+            )?;
+            meeting_id
+        };
+        let _ = self.sync_transcript_document_snapshot(&meeting_id, "test_speaker_embedding")?;
         Ok(())
     }
 
@@ -4161,12 +4358,22 @@ impl DbHandle {
         reason: &str,
     ) -> Result<(), DbError> {
         let now = now_ms();
-        self.conn.lock().unwrap().execute(
-            "UPDATE transcript_segment
-             SET speaker_id = ?1, speaker_updated_at = ?2, speaker_update_reason = ?3
-             WHERE id = ?4",
-            params![speaker_id, now, reason, segment_id],
-        )?;
+        let meeting_id: String = {
+            let conn = self.conn.lock().unwrap();
+            let mid: String = conn.query_row(
+                "SELECT meeting_id FROM transcript_segment WHERE id = ?1",
+                params![segment_id],
+                |r| r.get(0),
+            )?;
+            conn.execute(
+                "UPDATE transcript_segment
+                 SET speaker_id = ?1, speaker_updated_at = ?2, speaker_update_reason = ?3
+                 WHERE id = ?4",
+                params![speaker_id, now, reason, segment_id],
+            )?;
+            mid
+        };
+        let _ = self.sync_transcript_document_snapshot(&meeting_id, "manual_segment_assign")?;
         Ok(())
     }
 
@@ -4188,6 +4395,7 @@ impl DbHandle {
                AND NOT (end_ms < ?5 OR start_ms > ?6)",
             params![speaker_id, now, reason, meeting_id, start_ms, end_ms],
         )?;
+        let _ = self.sync_transcript_document_snapshot(meeting_id, "manual_range_assign")?;
         Ok(())
     }
 
@@ -4266,27 +4474,33 @@ impl DbHandle {
                 .collect::<Result<Vec<_>, _>>()?;
             rows
         };
-        let conn = self.conn.lock().unwrap();
-        Self::sync_purge_voice_profile_scope_conn(&conn, voice_profile_id)?;
-        conn.execute(
-            "UPDATE speaker SET voice_profile_id = NULL, match_source = 'unknown' WHERE voice_profile_id = ?1",
-            params![voice_profile_id],
-        )?;
-        conn.execute(
-            "DELETE FROM voice_profile_identifier WHERE voice_profile_id = ?1",
-            params![voice_profile_id],
-        )?;
-        conn.execute(
-            "DELETE FROM voice_embedding WHERE voice_profile_id = ?1",
-            params![voice_profile_id],
-        )?;
-        conn.execute(
-            "DELETE FROM voice_profile WHERE id = ?1",
-            params![voice_profile_id],
-        )?;
-        for (spk_id, mid) in speaker_rows {
-            Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Speaker, &spk_id)?;
-            Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Meeting, &mid)?;
+        let mut affected_meetings: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for (_spk_id, mid) in &speaker_rows {
+            affected_meetings.insert(mid.clone());
+        }
+        {
+            let conn = self.conn.lock().unwrap();
+            Self::sync_purge_voice_profile_scope_conn(&conn, voice_profile_id)?;
+            conn.execute(
+                "UPDATE speaker SET voice_profile_id = NULL, match_source = 'unknown' WHERE voice_profile_id = ?1",
+                params![voice_profile_id],
+            )?;
+            conn.execute(
+                "DELETE FROM voice_profile_identifier WHERE voice_profile_id = ?1",
+                params![voice_profile_id],
+            )?;
+            conn.execute(
+                "DELETE FROM voice_embedding WHERE voice_profile_id = ?1",
+                params![voice_profile_id],
+            )?;
+            conn.execute(
+                "DELETE FROM voice_profile WHERE id = ?1",
+                params![voice_profile_id],
+            )?;
+        }
+        for mid in affected_meetings {
+            let _ = self.sync_transcript_document_snapshot(&mid, "voice_profile_delete")?;
         }
         Ok(())
     }
@@ -4341,21 +4555,23 @@ impl DbHandle {
     }
 
     pub fn unlink_speaker_from_voice_profile(&self, speaker_id: &str) -> Result<(), DbError> {
-        let conn = self.conn.lock().unwrap();
-        let meeting_id: Option<String> = conn
-            .query_row(
-                "SELECT meeting_id FROM speaker WHERE id = ?1",
+        let meeting_id = {
+            let conn = self.conn.lock().unwrap();
+            let meeting_id: Option<String> = conn
+                .query_row(
+                    "SELECT meeting_id FROM speaker WHERE id = ?1",
+                    params![speaker_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            conn.execute(
+                "UPDATE speaker SET voice_profile_id = NULL, match_source = 'unknown' WHERE id = ?1",
                 params![speaker_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        conn.execute(
-            "UPDATE speaker SET voice_profile_id = NULL, match_source = 'unknown' WHERE id = ?1",
-            params![speaker_id],
-        )?;
-        Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Speaker, speaker_id)?;
+            )?;
+            meeting_id
+        };
         if let Some(ref mid) = meeting_id {
-            Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Meeting, mid)?;
+            let _ = self.sync_transcript_document_snapshot(mid, "speaker_unlink")?;
         }
         Ok(())
     }
@@ -4390,51 +4606,63 @@ impl DbHandle {
             let conn = self.conn.lock().unwrap();
             Self::sync_purge_voice_profile_scope_conn(&conn, source_profile_id)?;
         }
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
-        tx.execute(
-            "UPDATE speaker SET voice_profile_id = ?1, match_source = 'manual' WHERE voice_profile_id = ?2",
-            params![target_profile_id, source_profile_id],
-        )?;
-        tx.execute(
-            "UPDATE voice_embedding SET voice_profile_id = ?1 WHERE voice_profile_id = ?2",
-            params![target_profile_id, source_profile_id],
-        )?;
-        tx.execute(
-            "INSERT OR IGNORE INTO voice_profile_identifier (id, voice_profile_id, vendor, identifier, created_at)
-             SELECT id, ?1, vendor, identifier, created_at
-             FROM voice_profile_identifier
-             WHERE voice_profile_id = ?2",
-            params![target_profile_id, source_profile_id],
-        )?;
-        tx.execute(
-            "DELETE FROM voice_profile_identifier WHERE voice_profile_id = ?1",
-            params![source_profile_id],
-        )?;
-        tx.execute(
-            "DELETE FROM voice_profile WHERE id = ?1",
-            params![source_profile_id],
-        )?;
-        tx.commit()?;
+        let merge_meetings: std::collections::HashSet<String> =
+            speakers.iter().map(|(_, mid)| mid.clone()).collect();
+        {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction()?;
+            tx.execute(
+                "UPDATE speaker SET voice_profile_id = ?1, match_source = 'manual' WHERE voice_profile_id = ?2",
+                params![target_profile_id, source_profile_id],
+            )?;
+            tx.execute(
+                "UPDATE voice_embedding SET voice_profile_id = ?1 WHERE voice_profile_id = ?2",
+                params![target_profile_id, source_profile_id],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO voice_profile_identifier (id, voice_profile_id, vendor, identifier, created_at)
+                 SELECT id, ?1, vendor, identifier, created_at
+                 FROM voice_profile_identifier
+                 WHERE voice_profile_id = ?2",
+                params![target_profile_id, source_profile_id],
+            )?;
+            tx.execute(
+                "DELETE FROM voice_profile_identifier WHERE voice_profile_id = ?1",
+                params![source_profile_id],
+            )?;
+            tx.execute(
+                "DELETE FROM voice_profile WHERE id = ?1",
+                params![source_profile_id],
+            )?;
+            tx.commit()?;
 
-        Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::VoiceProfile, target_profile_id)?;
-        for eid in &embedding_ids {
-            Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::VoiceEmbedding, eid)?;
+            Self::sync_enqueue_row_push_conn(
+                &conn,
+                SyncPushTable::VoiceProfile,
+                target_profile_id,
+            )?;
+            for eid in &embedding_ids {
+                Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::VoiceEmbedding, eid)?;
+            }
+            let identifier_ids: Vec<String> = {
+                let mut stmt = conn.prepare(
+                    "SELECT id FROM voice_profile_identifier WHERE voice_profile_id = ?1",
+                )?;
+                let rows: Vec<String> = stmt
+                    .query_map(params![target_profile_id], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                rows
+            };
+            for iid in identifier_ids {
+                Self::sync_enqueue_row_push_conn(
+                    &conn,
+                    SyncPushTable::VoiceProfileIdentifier,
+                    &iid,
+                )?;
+            }
         }
-        let identifier_ids: Vec<String> = {
-            let mut stmt = conn
-                .prepare("SELECT id FROM voice_profile_identifier WHERE voice_profile_id = ?1")?;
-            let rows: Vec<String> = stmt
-                .query_map(params![target_profile_id], |r| r.get(0))?
-                .collect::<Result<Vec<_>, _>>()?;
-            rows
-        };
-        for iid in identifier_ids {
-            Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::VoiceProfileIdentifier, &iid)?;
-        }
-        for (spk_id, mid) in &speakers {
-            Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Speaker, spk_id)?;
-            Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Meeting, mid)?;
+        for mid in merge_meetings {
+            let _ = self.sync_transcript_document_snapshot(&mid, "voice_profile_merge")?;
         }
         Ok(())
     }
@@ -4448,11 +4676,100 @@ impl DbHandle {
     pub fn meeting_has_summary(&self, meeting_id: &str) -> Result<bool, DbError> {
         let conn = self.conn.lock().unwrap();
         let n: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM summary WHERE meeting_id = ?1",
+            "SELECT COUNT(*) FROM summary WHERE meeting_id = ?1 AND deleted_at IS NULL",
             params![meeting_id],
             |row| row.get(0),
         )?;
         Ok(n > 0)
+    }
+
+    /// Soft-deletes every active summary stack for `meeting_id` (regenerate / replace recap).
+    /// Tombstones sync to Turso via `deleted_at` + push queue.
+    pub fn soft_delete_summaries_for_meeting_regen(&self, meeting_id: &str) -> Result<(), DbError> {
+        use SyncPushTable as T;
+
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let now = now_ms();
+
+        let section_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT ss.id FROM summary_section ss
+                 INNER JOIN summary s ON s.id = ss.summary_id
+                 WHERE s.meeting_id = ?1 AND s.deleted_at IS NULL AND ss.deleted_at IS NULL",
+            )?;
+            let rows = stmt.query_map(params![meeting_id], |r| r.get(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let action_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT sai.id FROM summary_action_item sai
+                 INNER JOIN summary s ON s.id = sai.summary_id
+                 WHERE s.meeting_id = ?1 AND s.deleted_at IS NULL AND sai.deleted_at IS NULL",
+            )?;
+            let rows = stmt.query_map(params![meeting_id], |r| r.get(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let timestamp_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT st.id FROM summary_timestamp st
+                 INNER JOIN summary s ON s.id = st.summary_id
+                 WHERE s.meeting_id = ?1 AND s.deleted_at IS NULL AND st.deleted_at IS NULL",
+            )?;
+            let rows = stmt.query_map(params![meeting_id], |r| r.get(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let summary_ids: Vec<String> = {
+            let mut stmt =
+                tx.prepare("SELECT id FROM summary WHERE meeting_id = ?1 AND deleted_at IS NULL")?;
+            let rows = stmt.query_map(params![meeting_id], |r| r.get(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        if summary_ids.is_empty() {
+            tx.commit()?;
+            refresh_meeting_search_row(&conn, meeting_id)?;
+            return Ok(());
+        }
+
+        tx.execute(
+            "UPDATE summary_section SET deleted_at = ?1, updated_at = ?1
+             WHERE summary_id IN (SELECT id FROM summary WHERE meeting_id = ?2 AND deleted_at IS NULL)",
+            params![now, meeting_id],
+        )?;
+        tx.execute(
+            "UPDATE summary_action_item SET deleted_at = ?1, updated_at = ?1
+             WHERE summary_id IN (SELECT id FROM summary WHERE meeting_id = ?2 AND deleted_at IS NULL)",
+            params![now, meeting_id],
+        )?;
+        tx.execute(
+            "UPDATE summary_timestamp SET deleted_at = ?1, updated_at = ?1
+             WHERE summary_id IN (SELECT id FROM summary WHERE meeting_id = ?2 AND deleted_at IS NULL)",
+            params![now, meeting_id],
+        )?;
+        tx.execute(
+            "UPDATE summary SET deleted_at = ?1, updated_at = ?1
+             WHERE meeting_id = ?2 AND deleted_at IS NULL",
+            params![now, meeting_id],
+        )?;
+
+        for id in &section_ids {
+            Self::sync_enqueue_row_push_conn(&*tx, T::SummarySection, id)?;
+        }
+        for id in &action_ids {
+            Self::sync_enqueue_row_push_conn(&*tx, T::SummaryActionItem, id)?;
+        }
+        for id in &timestamp_ids {
+            Self::sync_enqueue_row_push_conn(&*tx, T::SummaryTimestamp, id)?;
+        }
+        for id in &summary_ids {
+            Self::sync_enqueue_row_push_conn(&*tx, T::Summary, id)?;
+        }
+        Self::sync_enqueue_row_push_conn(&*tx, T::Meeting, meeting_id)?;
+
+        tx.commit()?;
+        refresh_meeting_search_row(&conn, meeting_id)?;
+        Ok(())
     }
 
     /// True when the user manually renamed this meeting and auto-title should never overwrite it.
@@ -4529,9 +4846,20 @@ impl DbHandle {
         {
             let mut conn = self.conn.lock().unwrap();
             let tx = conn.transaction()?;
+            let row_uid = resolve_replicated_user_id_for_meeting_conn(&tx, meeting_id)?;
+            if let Some(ref uid) = row_uid {
+                let n = tx.execute(
+                    "UPDATE meeting SET user_id = ?1, updated_at = ?2
+                     WHERE id = ?3 AND (user_id IS NULL OR TRIM(COALESCE(user_id, '')) = '')",
+                    params![uid, now, meeting_id],
+                )?;
+                if n > 0 {
+                    Self::sync_enqueue_row_push_conn(&*tx, SyncPushTable::Meeting, meeting_id)?;
+                }
+            }
             tx.execute(
-                "INSERT INTO summary (id, meeting_id, title, template, output_language, detail_level, provider, fallback_notice, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT INTO summary (id, meeting_id, title, template, output_language, detail_level, provider, fallback_notice, created_at, user_id, updated_at, deleted_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL)",
                 params![
                     summary_id,
                     meeting_id,
@@ -4541,7 +4869,9 @@ impl DbHandle {
                     detail_level,
                     provider,
                     fallback_notice,
-                    now
+                    now,
+                    row_uid.clone(),
+                    now,
                 ],
             )?;
             let mut section_ids: Vec<String> = Vec::with_capacity(sections.len());
@@ -4560,8 +4890,8 @@ impl DbHandle {
                     .as_deref()
                     .map(long_text_codec::encode_for_sqlite_if_beneficial);
                 tx.execute(
-                    "INSERT INTO summary_section (id, summary_id, position, title, content, speakers_json, anchor_time_s, end_time_s, transcript_context, original_content, manually_edited_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL)",
+                    "INSERT INTO summary_section (id, summary_id, position, title, content, speakers_json, anchor_time_s, end_time_s, transcript_context, original_content, manually_edited_at, user_id, updated_at, deleted_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, ?12, NULL)",
                     params![
                         sec_id,
                         summary_id,
@@ -4573,6 +4903,8 @@ impl DbHandle {
                         draft.end_time_s,
                         enc_ctx,
                         enc_body,
+                        row_uid.clone(),
+                        now,
                     ],
                 )?;
             }
@@ -4582,9 +4914,9 @@ impl DbHandle {
                 action_item_ids.push(item_id.clone());
                 let enc_item = long_text_codec::encode_for_sqlite_if_beneficial(text.as_str());
                 tx.execute(
-                    "INSERT INTO summary_action_item (id, summary_id, position, text)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![item_id, summary_id, pos as i64, enc_item],
+                    "INSERT INTO summary_action_item (id, summary_id, position, text, user_id, updated_at, deleted_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
+                    params![item_id, summary_id, pos as i64, enc_item, row_uid.clone(), now],
                 )?;
             }
             let mut timestamp_ids: Vec<String> = Vec::with_capacity(key_timestamps.len());
@@ -4592,9 +4924,9 @@ impl DbHandle {
                 let ts_id = Uuid::new_v4().to_string();
                 timestamp_ids.push(ts_id.clone());
                 tx.execute(
-                    "INSERT INTO summary_timestamp (id, summary_id, label, time_s)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![ts_id, summary_id, label, time_s],
+                    "INSERT INTO summary_timestamp (id, summary_id, label, time_s, user_id, updated_at, deleted_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
+                    params![ts_id, summary_id, label, time_s, row_uid.clone(), now],
                 )?;
             }
             Self::sync_enqueue_row_push_conn(&*tx, SyncPushTable::Summary, &summary_id)?;
@@ -4758,7 +5090,7 @@ impl DbHandle {
         let tx = conn.transaction()?;
         let ok: Option<String> = tx
             .query_row(
-                "SELECT meeting_id FROM summary WHERE id = ?1 LIMIT 1",
+                "SELECT meeting_id FROM summary WHERE id = ?1 AND deleted_at IS NULL LIMIT 1",
                 params![summary_id],
                 |row| row.get::<_, String>(0),
             )
@@ -4770,9 +5102,27 @@ impl DbHandle {
             return Err(DbError::NotFound);
         }
 
+        let row_uid = resolve_replicated_user_id_for_meeting_conn(&tx, meeting_id)?;
+        let now = now_ms();
+        if let Some(ref uid) = row_uid {
+            let n = tx.execute(
+                "UPDATE meeting SET user_id = ?1, updated_at = ?2
+                 WHERE id = ?3 AND (user_id IS NULL OR TRIM(COALESCE(user_id, '')) = '')",
+                params![uid, now, meeting_id],
+            )?;
+            if n > 0 {
+                Self::sync_enqueue_row_push_conn(&*tx, SyncPushTable::Meeting, meeting_id)?;
+            }
+        }
+
         tx.execute(
-            "UPDATE summary SET title = ?1 WHERE id = ?2",
-            params![title, summary_id],
+            "UPDATE summary SET title = ?1, updated_at = ?2,
+                user_id = CASE
+                  WHEN user_id IS NULL OR TRIM(COALESCE(user_id, '')) = '' THEN ?3
+                  ELSE user_id
+                END
+             WHERE id = ?4",
+            params![title, now, row_uid.clone(), summary_id],
         )?;
 
         // Per-section state we already had on disk. Fields we don't touch in this
@@ -4821,7 +5171,6 @@ impl DbHandle {
             }
         }
 
-        let now = now_ms();
         for (i, (t, c)) in sections.iter().enumerate() {
             if let Some((id, _, _, _, _, original_content, prior_edited_at)) = existing.get(i) {
                 // Decide the new `manually_edited_at`:
@@ -4856,9 +5205,9 @@ impl DbHandle {
                 let stamp = if c.trim().is_empty() { None } else { Some(now) };
                 let enc_content = long_text_codec::encode_for_sqlite_if_beneficial(c.as_str());
                 tx.execute(
-                    "INSERT INTO summary_section (id, summary_id, position, title, content, speakers_json, anchor_time_s, end_time_s, transcript_context, original_content, manually_edited_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, NULL, NULL, ?7)",
-                    params![sec_id, summary_id, i as i64, t, enc_content, "[]", stamp],
+                    "INSERT INTO summary_section (id, summary_id, position, title, content, speakers_json, anchor_time_s, end_time_s, transcript_context, original_content, manually_edited_at, user_id, updated_at, deleted_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, NULL, NULL, ?7, ?8, ?9, NULL)",
+                    params![sec_id, summary_id, i as i64, t, enc_content, "[]", stamp, row_uid.clone(), now],
                 )?;
                 Self::sync_enqueue_row_push_conn(&*tx, SyncPushTable::SummarySection, &sec_id)?;
             }
@@ -4872,9 +5221,9 @@ impl DbHandle {
             let item_id = Uuid::new_v4().to_string();
             let enc_text = long_text_codec::encode_for_sqlite_if_beneficial(text.as_str());
             tx.execute(
-                "INSERT INTO summary_action_item (id, summary_id, position, text)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![item_id, summary_id, pos as i64, enc_text],
+                "INSERT INTO summary_action_item (id, summary_id, position, text, user_id, updated_at, deleted_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
+                params![item_id, summary_id, pos as i64, enc_text, row_uid.clone(), now],
             )?;
             Self::sync_enqueue_row_push_conn(&*tx, SyncPushTable::SummaryActionItem, &item_id)?;
         }
@@ -4892,7 +5241,7 @@ impl DbHandle {
         let summary_opt = {
             let mut stmt = conn.prepare(
                 "SELECT id, meeting_id, title, template, output_language, detail_level, provider, fallback_notice, created_at
-                 FROM summary WHERE meeting_id = ?1 ORDER BY created_at DESC LIMIT 1",
+                 FROM summary WHERE meeting_id = ?1 AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1",
             )?;
             let mut rows = stmt.query_map(params![meeting_id], |row| {
                 Ok((
@@ -4980,6 +5329,28 @@ impl DbHandle {
             created_at,
         }))
     }
+
+    /// Test hook (brief 0015 phase 3): `sync_state` rows for legacy per-row transcript tables
+    /// (`transcript_segment` / `speaker` / `speaker_embedding`) referencing this `meeting_id`.
+    /// The document-level queue uses `table_name = 'transcript_document'` and is not included here.
+    #[cfg(test)]
+    pub(crate) fn count_sync_state_transcript_scope_for_tests(
+        &self,
+        meeting_id: &str,
+    ) -> Result<i64, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let seg = "transcript_segment";
+        let spk = "speaker";
+        let emb = "speaker_embedding";
+        let sql = format!(
+            "SELECT COUNT(*) FROM sync_state WHERE
+              (table_name = '{seg}' AND row_id IN (SELECT id FROM transcript_segment WHERE meeting_id = ?1))
+              OR (table_name = '{spk}' AND row_id IN (SELECT id FROM speaker WHERE meeting_id = ?1))
+              OR (table_name = '{emb}' AND row_id IN (SELECT id FROM speaker WHERE meeting_id = ?1))"
+        );
+        let c: i64 = conn.query_row(&sql, params![meeting_id], |r| r.get(0))?;
+        Ok(c)
+    }
 }
 
 fn db_path() -> Result<PathBuf, DbError> {
@@ -5050,8 +5421,13 @@ pub(crate) fn refresh_meeting_search_row(
     }
 
     {
-        let mut stmt = conn
-            .prepare("SELECT title FROM summary WHERE meeting_id = ?1 ORDER BY created_at ASC")?;
+        // Index only the newest non-deleted recap (matches `get_summary`) so FTS does not retain
+        // duplicate keywords if legacy data ever had more than one active stack.
+        let mut stmt = conn.prepare(
+            "SELECT title FROM summary \
+             WHERE meeting_id = ?1 AND deleted_at IS NULL \
+             ORDER BY created_at DESC LIMIT 1",
+        )?;
         let titles: Vec<String> = stmt
             .query_map(params![meeting_id], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
@@ -5062,9 +5438,13 @@ pub(crate) fn refresh_meeting_search_row(
 
     {
         let mut stmt = conn.prepare(
-            "SELECT ss.title, ss.content FROM summary s \
-             JOIN summary_section ss ON ss.summary_id = s.id \
-             WHERE s.meeting_id = ?1 ORDER BY s.created_at ASC, ss.position ASC",
+            "SELECT ss.title, ss.content FROM summary_section ss \
+             JOIN summary s ON s.id = ss.summary_id \
+             WHERE s.meeting_id = ?1 AND s.deleted_at IS NULL \
+               AND s.id = (SELECT id FROM summary \
+                           WHERE meeting_id = ?1 AND deleted_at IS NULL \
+                           ORDER BY created_at DESC LIMIT 1) \
+             ORDER BY ss.position ASC",
         )?;
         let mut parts: Vec<String> = Vec::new();
         for row in stmt.query_map(params![meeting_id], |r| {
@@ -5081,9 +5461,13 @@ pub(crate) fn refresh_meeting_search_row(
 
     {
         let mut stmt = conn.prepare(
-            "SELECT sai.text FROM summary s \
-             JOIN summary_action_item sai ON sai.summary_id = s.id \
-             WHERE s.meeting_id = ?1 ORDER BY s.created_at ASC, sai.position ASC",
+            "SELECT sai.text FROM summary_action_item sai \
+             JOIN summary s ON s.id = sai.summary_id \
+             WHERE s.meeting_id = ?1 AND s.deleted_at IS NULL \
+               AND s.id = (SELECT id FROM summary \
+                           WHERE meeting_id = ?1 AND deleted_at IS NULL \
+                           ORDER BY created_at DESC LIMIT 1) \
+             ORDER BY sai.position ASC",
         )?;
         let texts: Vec<String> = stmt
             .query_map(params![meeting_id], |r| r.get::<_, String>(0))?
@@ -5169,7 +5553,7 @@ fn is_leap(year: i64) -> bool {
     (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
 }
 
-fn f32_to_blob(v: &[f32]) -> Vec<u8> {
+pub(crate) fn f32_to_blob(v: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(v.len() * 4);
     for n in v {
         out.extend_from_slice(&n.to_le_bytes());
@@ -5177,7 +5561,7 @@ fn f32_to_blob(v: &[f32]) -> Vec<u8> {
     out
 }
 
-fn blob_to_f32(blob: &[u8]) -> Vec<f32> {
+pub(crate) fn blob_to_f32(blob: &[u8]) -> Vec<f32> {
     let mut out = Vec::with_capacity(blob.len() / 4);
     for chunk in blob.chunks_exact(4) {
         out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
@@ -5336,6 +5720,15 @@ mod overlapping_schema_migration_tests {
             )
             .unwrap();
         assert_eq!(sync_tables, 4);
+        assert!(conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'transcript_document' LIMIT 1",
+                [],
+                |_| Ok(()),
+            )
+            .optional()
+            .unwrap()
+            .is_some());
     }
 
     #[test]
@@ -5487,7 +5880,7 @@ mod overlapping_schema_migration_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(cursors, 14);
+        assert_eq!(cursors, 12);
     }
 
     #[test]
@@ -5633,7 +6026,7 @@ mod overlapping_schema_migration_tests {
         use crate::sync::SyncPushTable;
         use crate::sync::SYNC_PULL_DEFAULT_USER_ID;
         let db = DbHandle::open_in_memory().unwrap();
-        let table = SyncPushTable::TranscriptSegment.as_str();
+        let table = SyncPushTable::TranscriptDocument.as_str();
         db.sync_pull_cursor_ensure_row(SYNC_PULL_DEFAULT_USER_ID, table)
             .unwrap();
         assert_eq!(
@@ -5766,62 +6159,28 @@ mod overlapping_schema_migration_tests {
     }
 
     #[test]
-    fn transcript_segment_row_for_cloud_push_reads_snapshot() {
+    fn transcript_document_row_for_cloud_push_reads_snapshot() {
         use super::DbHandle;
         let db = DbHandle::open_in_memory().unwrap();
-        db.insert_meeting("m-ts-snap").unwrap();
-        let seg = db
-            .insert_transcript_segment_streaming("m-ts-snap", 0, 500, "hello", Some("en"), None)
+        db.insert_meeting("m-tdoc-snap").unwrap();
+        db.insert_transcript_segment_streaming("m-tdoc-snap", 0, 500, "hello", Some("en"), None)
+            .unwrap();
+        let spk = db.insert_speaker_streaming("m-tdoc-snap", "S1").unwrap();
+        db.upsert_speaker_embedding(&spk.id, &[1.0_f32, 2.0_f32])
             .unwrap();
         let row = db
-            .transcript_segment_row_for_cloud_push(&seg.id)
+            .transcript_document_row_for_cloud_push("m-tdoc-snap")
             .unwrap()
-            .expect("segment");
-        assert_eq!(row.id, seg.id);
-        assert_eq!(row.meeting_id, "m-ts-snap");
-        assert_eq!(row.text, "hello");
-        assert_eq!(row.start_ms, 0);
-        assert_eq!(row.end_ms, 500);
+            .expect("transcript_document");
+        assert_eq!(row.meeting_id, "m-tdoc-snap");
+        assert!(!row.content.is_empty());
+        assert!(row.content_size > 0);
+        assert_eq!(row.segment_count, 1);
+        assert!(row.doc_schema >= 1);
+        assert!(row.row_version >= 1);
+        assert!(row.updated_at > 0);
         assert!(db
-            .transcript_segment_row_for_cloud_push("missing")
-            .unwrap()
-            .is_none());
-    }
-
-    #[test]
-    fn speaker_row_for_cloud_push_reads_snapshot() {
-        use super::DbHandle;
-        let db = DbHandle::open_in_memory().unwrap();
-        db.insert_meeting("m-spk-snap").unwrap();
-        let spk = db.insert_speaker_streaming("m-spk-snap", "A").unwrap();
-        let row = db
-            .speaker_row_for_cloud_push(&spk.id)
-            .unwrap()
-            .expect("speaker");
-        assert_eq!(row.id, spk.id);
-        assert_eq!(row.meeting_id, "m-spk-snap");
-        assert_eq!(row.label, "A");
-        assert_eq!(row.match_source, "unknown");
-        assert!(db.speaker_row_for_cloud_push("nope").unwrap().is_none());
-    }
-
-    #[test]
-    fn speaker_embedding_row_for_cloud_push_reads_snapshot() {
-        use super::DbHandle;
-        let db = DbHandle::open_in_memory().unwrap();
-        db.insert_meeting("m-emb-snap").unwrap();
-        let spk = db.insert_speaker_streaming("m-emb-snap", "B").unwrap();
-        db.upsert_speaker_embedding(&spk.id, &[0.0_f32, 1.0_f32, -1.0_f32])
-            .unwrap();
-        let row = db
-            .speaker_embedding_row_for_cloud_push(&spk.id)
-            .unwrap()
-            .expect("embedding");
-        assert_eq!(row.speaker_id, spk.id);
-        assert_eq!(row.embedding.len(), 12);
-        assert!(row.created_at > 0);
-        assert!(db
-            .speaker_embedding_row_for_cloud_push("missing")
+            .transcript_document_row_for_cloud_push("missing-meeting")
             .unwrap()
             .is_none());
     }
@@ -6106,6 +6465,103 @@ mod overlapping_schema_migration_tests {
     }
 
     #[test]
+    fn permanent_delete_removes_transcript_document_row() {
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-tdoc-purge").unwrap();
+        db.insert_transcript_segment_streaming("m-tdoc-purge", 0, 500, "hello", Some("en"), None)
+            .expect("segment");
+        let before: i64 = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM transcript_document WHERE meeting_id = ?1",
+                params!["m-tdoc-purge"],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(before, 1, "snapshot should create transcript_document");
+        db.permanently_delete_meeting("m-tdoc-purge").unwrap();
+        let after: i64 = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM transcript_document WHERE meeting_id = ?1",
+                params!["m-tdoc-purge"],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(after, 0);
+    }
+
+    #[test]
+    fn apply_meeting_from_remote_pull_skips_locally_purged_meeting() {
+        use super::DbHandle;
+        use crate::sync::MeetingPushRow;
+
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-purged-block").unwrap();
+        db.permanently_delete_meeting("m-purged-block").unwrap();
+
+        let purged: i64 = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM locally_purged_meeting WHERE id = ?1",
+                params!["m-purged-block"],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(purged, 1);
+
+        let remote = MeetingPushRow {
+            id: "m-purged-block".into(),
+            title: Some("Ghost".into()),
+            status: "done".into(),
+            created_at: 1,
+            started_at: Some(1),
+            ended_at: None,
+            duration_ms: None,
+            title_regen_after_stop: 0,
+            deleted_at: None,
+            user_id: None,
+            updated_at: Some(999),
+        };
+        db.apply_meeting_from_remote_pull(&remote).unwrap();
+
+        let n: i64 = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM meeting WHERE id = ?1",
+                params!["m-purged-block"],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn insert_meeting_clears_locally_purged_stamp_for_reused_id() {
+        use super::DbHandle;
+
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-reuse").unwrap();
+        db.permanently_delete_meeting("m-reuse").unwrap();
+        db.insert_meeting("m-reuse").unwrap();
+        let n: i64 = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM locally_purged_meeting WHERE id = ?1",
+                params!["m-reuse"],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(n, 0);
+    }
+
+    #[test]
     fn sync_purge_clears_transcript_and_note_queue_rows() {
         use super::DbHandle;
         let db = DbHandle::open_in_memory().unwrap();
@@ -6352,10 +6808,10 @@ mod overlapping_schema_migration_tests {
     }
 
     #[test]
-    fn clear_meeting_live_transcript_also_drops_sync_state_for_segments() {
+    fn clear_meeting_live_transcript_also_drops_sync_state_for_transcript_document() {
         // Regression: the live → batch transcript replacement flow used to delete
-        // transcript_segment rows without cleaning sync_state. Every queued live segment
-        // became an orphan that re-entered pending_push forever and stalled cloud sync.
+        // transcript rows without cleaning `sync_state`. A queued `transcript_document`
+        // push for the meeting became an orphan and stalled cloud sync.
         use super::DbHandle;
         let db = DbHandle::open_in_memory().unwrap();
         mark_install_device_sync_clean(&db);
@@ -6367,13 +6823,16 @@ mod overlapping_schema_migration_tests {
         let before: i64 = {
             let conn = db.conn.lock().unwrap();
             conn.query_row(
-                "SELECT COUNT(*) FROM sync_state WHERE table_name = 'transcript_segment'",
+                "SELECT COUNT(*) FROM sync_state WHERE table_name = 'transcript_document' AND row_id = 'm-live'",
                 [],
                 |r| r.get(0),
             )
             .unwrap()
         };
-        assert_eq!(before, 2, "live inserts should enqueue both segments");
+        assert_eq!(
+            before, 1,
+            "streaming inserts should enqueue one transcript_document row per meeting"
+        );
 
         db.clear_meeting_live_transcript_and_speakers("m-live")
             .unwrap();
@@ -6381,7 +6840,7 @@ mod overlapping_schema_migration_tests {
         let after: i64 = {
             let conn = db.conn.lock().unwrap();
             conn.query_row(
-                "SELECT COUNT(*) FROM sync_state WHERE table_name = 'transcript_segment'",
+                "SELECT COUNT(*) FROM sync_state WHERE table_name = 'transcript_document' AND row_id = 'm-live'",
                 [],
                 |r| r.get(0),
             )
@@ -6389,7 +6848,7 @@ mod overlapping_schema_migration_tests {
         };
         assert_eq!(
             after, 0,
-            "clearing live transcript must also drop queue entries"
+            "clearing live transcript must also drop transcript_document queue entry"
         );
     }
 
@@ -6558,19 +7017,17 @@ mod streaming_insert_tests {
     }
 
     #[test]
-    fn streaming_insert_does_not_refresh_fts_row() {
+    fn streaming_insert_refreshes_fts_via_transcript_document_snapshot() {
         let (db, mid) = fresh_db_with_meeting();
-        let before = fts_content(&db, &mid).unwrap_or_default();
 
-        // Streaming inserts add transcript text but the FTS row should still
-        // reflect the pre-insert state — we deliberately defer the refresh
-        // so live recording avoids the O(N) group_concat per segment.
+        // Each streaming insert runs `sync_transcript_document_snapshot`, which rebuilds
+        // relational tables and refreshes `meeting_search` so search stays current during live capture.
         for i in 0..5 {
             db.insert_transcript_segment_streaming(
                 &mid,
                 i * 1000,
                 (i + 1) * 1000,
-                &format!("hello world {i}"),
+                &format!("hello moon {i}"),
                 Some("en"),
                 None,
             )
@@ -6578,11 +7035,12 @@ mod streaming_insert_tests {
         }
 
         let after = fts_content(&db, &mid).unwrap_or_default();
-        assert_eq!(
-            before, after,
-            "streaming insert must not touch meeting_search"
-        );
-        assert!(!after.contains("hello world"));
+        for i in 0..5 {
+            assert!(
+                after.contains(&format!("hello moon {i}")),
+                "FTS should reflect transcript after document snapshot: {after}"
+            );
+        }
     }
 
     #[test]
@@ -6730,6 +7188,26 @@ mod streaming_insert_tests {
     }
 
     #[test]
+    fn get_speakers_includes_orphan_segment_speaker_ids() {
+        let (db, mid) = fresh_db_with_meeting();
+        let orphan_id = "orphan-speaker-id-1";
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO transcript_segment (id, meeting_id, start_ms, end_ms, text, language, confidence, speaker_id, speaker_updated_at, speaker_update_reason, created_at)
+                 VALUES ('seg-orph', ?1, 0, 500, 'hello', 'en', NULL, ?2, NULL, NULL, 1)",
+                rusqlite::params![mid.as_str(), orphan_id],
+            )
+            .expect("insert segment with orphan speaker_id");
+        }
+        let spk = db.get_speakers(&mid).expect("get_speakers");
+        assert_eq!(spk.len(), 1);
+        assert_eq!(spk[0].id, orphan_id);
+        assert_eq!(spk[0].label, "Speaker");
+        assert_eq!(spk[0].match_source, "unknown");
+    }
+
+    #[test]
     fn insert_summary_snapshots_original_content_and_leaves_edit_stamp_null() {
         let (db, mid) = fresh_db_with_meeting();
         let drafts = vec![SummarySectionDraft {
@@ -6758,6 +7236,78 @@ mod streaming_insert_tests {
         let s = &row.sections[0];
         assert_eq!(s.original_content.as_deref(), Some(s.content.as_str()));
         assert_eq!(s.manually_edited_at, None);
+    }
+
+    #[test]
+    fn soft_delete_replaces_recap_stack_and_insert_summary_stamps_user_id() {
+        let (db, mid) = fresh_db_with_meeting();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE meeting SET user_id = 'u-test' WHERE id = ?1",
+                params![&mid],
+            )
+            .expect("stamp meeting user");
+        }
+
+        let insert_one = |title: &str| {
+            db.insert_summary(
+                &mid,
+                title,
+                "meeting",
+                None,
+                None,
+                "assemblyai_llm_gateway",
+                None,
+                &[SummarySectionDraft {
+                    title: "A".into(),
+                    content: format!("body {title}").into(),
+                    speakers: vec![],
+                    anchor_time_s: None,
+                    end_time_s: None,
+                    transcript_context: None,
+                }],
+                &[],
+                &[],
+            )
+            .expect("insert summary")
+        };
+
+        let first = insert_one("first");
+        db.soft_delete_summaries_for_meeting_regen(&mid)
+            .expect("soft delete");
+        let second = insert_one("second");
+
+        let live = db.get_summary(&mid).expect("get").expect("present");
+        assert_eq!(live.title, "second");
+        assert_ne!(live.id, first.id);
+
+        let conn = db.conn.lock().unwrap();
+        let n_total: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM summary WHERE meeting_id = ?1",
+                params![&mid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n_total, 2);
+        let n_live: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM summary WHERE meeting_id = ?1 AND deleted_at IS NULL",
+                params![&mid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n_live, 1);
+
+        let uid: String = conn
+            .query_row(
+                "SELECT user_id FROM summary WHERE id = ?1",
+                params![&second.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(uid, "u-test");
     }
 
     #[test]
@@ -6978,5 +7528,233 @@ mod streaming_insert_tests {
             .expect("delta query");
         assert_eq!(updated.len(), 1);
         assert_eq!(updated[0].speaker_id.as_deref(), Some(speaker.id.as_str()));
+    }
+
+    #[test]
+    fn flush_live_transcript_buffer_matches_streaming_inserts() {
+        let (db, mid) = fresh_db_with_meeting();
+        let buf = crate::live_transcript_buffer::LiveTranscriptBuffer::new(mid.clone());
+        buf.push_final_segment(
+            0,
+            500,
+            "hello flush".into(),
+            Some("en".into()),
+            None,
+            Some("S1"),
+        );
+        db.flush_live_transcript_buffer(&mid, &buf).expect("flush");
+
+        let segments = db.get_transcript_segments(&mid).expect("segments");
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].text, "hello flush");
+        assert!(segments[0].speaker_id.is_some());
+
+        let speakers = db.get_speakers(&mid).expect("speakers");
+        assert_eq!(speakers.len(), 1);
+        assert_eq!(speakers[0].label, "S1");
+    }
+
+    #[test]
+    fn phase3_live_flush_leaves_no_transcript_scope_sync_state() {
+        let (db, mid) = fresh_db_with_meeting();
+        let buf = crate::live_transcript_buffer::LiveTranscriptBuffer::new(mid.clone());
+        buf.push_final_segment(
+            0,
+            500,
+            "hello flush".into(),
+            Some("en".into()),
+            None,
+            Some("S1"),
+        );
+        db.flush_live_transcript_buffer(&mid, &buf).expect("flush");
+        let n = db
+            .count_sync_state_transcript_scope_for_tests(&mid)
+            .expect("count");
+        assert_eq!(
+            n, 0,
+            "expected no transcript/speaker/embedding sync_state rows"
+        );
+    }
+
+    #[test]
+    fn sync_transcript_document_snapshot_round_trips_relational_rows() {
+        let (db, mid) = fresh_db_with_meeting();
+        let buf = crate::live_transcript_buffer::LiveTranscriptBuffer::new(mid.clone());
+        buf.push_final_segment(
+            0,
+            500,
+            "hello doc".into(),
+            Some("en".into()),
+            None,
+            Some("S1"),
+        );
+        db.flush_live_transcript_buffer(&mid, &buf).expect("flush");
+        db.sync_transcript_document_snapshot(&mid, "live_only")
+            .expect("sync doc");
+        let doc = db
+            .test_read_transcript_document_json(&mid)
+            .expect("read")
+            .expect("present");
+        assert_eq!(doc.segments.len(), 1);
+        assert_eq!(doc.segments[0].text, "hello doc");
+        assert_eq!(doc.metadata.source, "live_only");
+        assert_eq!(doc.speakers.len(), 1);
+        assert_eq!(doc.speakers[0].label, "S1");
+    }
+
+    #[test]
+    fn apply_empty_transcript_document_rewrites_blob_and_clears_relational() {
+        let (db, mid) = fresh_db_with_meeting();
+        let buf = crate::live_transcript_buffer::LiveTranscriptBuffer::new(mid.clone());
+        buf.push_final_segment(
+            0,
+            500,
+            "stale blob text".into(),
+            Some("en".into()),
+            None,
+            Some("S1"),
+        );
+        db.flush_live_transcript_buffer(&mid, &buf).expect("flush");
+        let before = db
+            .test_read_transcript_document_json(&mid)
+            .expect("read")
+            .expect("doc");
+        assert_eq!(before.segments.len(), 1);
+
+        let empty = TranscriptJson {
+            schema: 1,
+            speakers: vec![],
+            segments: vec![],
+            metadata: TranscriptMetadataJson {
+                source: "speechmatics_batch".into(),
+                asr_duration_ms: None,
+                language: None,
+            },
+        };
+        db.apply_transcript_document_with_rebuild(&mid, &empty)
+            .expect("apply empty");
+        let after = db
+            .test_read_transcript_document_json(&mid)
+            .expect("read")
+            .expect("doc");
+        assert!(after.segments.is_empty());
+        assert!(after.speakers.is_empty());
+        assert_eq!(after.metadata.source, "speechmatics_batch");
+        assert!(db.get_transcript_segments(&mid).expect("segs").is_empty());
+    }
+
+    #[test]
+    fn sync_transcript_document_snapshot_removes_orphan_document_row() {
+        let (db, mid) = fresh_db_with_meeting();
+        let buf = crate::live_transcript_buffer::LiveTranscriptBuffer::new(mid.clone());
+        buf.push_final_segment(
+            0,
+            500,
+            "only for blob".into(),
+            Some("en".into()),
+            None,
+            Some("S1"),
+        );
+        db.flush_live_transcript_buffer(&mid, &buf).expect("flush");
+        assert!(db
+            .test_read_transcript_document_json(&mid)
+            .expect("read")
+            .is_some());
+        let empty = TranscriptJson {
+            schema: 1,
+            speakers: vec![],
+            segments: vec![],
+            metadata: TranscriptMetadataJson {
+                source: "speechmatics_batch".into(),
+                asr_duration_ms: None,
+                language: None,
+            },
+        };
+        db.apply_transcript_document_with_rebuild(&mid, &empty)
+            .expect("apply empty");
+        assert!(db.get_transcript_segments(&mid).expect("segs").is_empty());
+        db.sync_transcript_document_snapshot(&mid, "live_only")
+            .expect("snapshot with empty relational");
+        assert!(
+            db.test_read_transcript_document_json(&mid)
+                .expect("read")
+                .is_none(),
+            "snapshot should drop transcript_document when relational transcript is gone"
+        );
+    }
+
+    #[test]
+    fn soft_delete_summaries_regen_with_no_summaries_still_refreshes_fts() {
+        let (db, mid) = fresh_db_with_meeting();
+        db.insert_transcript_segment_streaming(
+            &mid,
+            0,
+            1000,
+            "fts_no_summary_unique",
+            Some("en"),
+            None,
+        )
+        .expect("seg");
+        db.refresh_meeting_search(&mid).expect("fts");
+        assert!(fts_content(&db, &mid)
+            .expect("row")
+            .contains("fts_no_summary_unique"));
+        db.soft_delete_summaries_for_meeting_regen(&mid)
+            .expect("noop delete");
+        assert!(
+            fts_content(&db, &mid)
+                .expect("row")
+                .contains("fts_no_summary_unique"),
+            "expected fts to remain after empty soft-delete path"
+        );
+    }
+
+    #[test]
+    fn fts_indexes_only_newest_active_summary_recap_text() {
+        let (db, mid) = fresh_db_with_meeting();
+        let d = |body: &str| SummarySectionDraft {
+            title: "Sec".into(),
+            content: body.into(),
+            speakers: vec![],
+            anchor_time_s: None,
+            end_time_s: None,
+            transcript_context: None,
+        };
+        db.insert_summary(
+            &mid,
+            "older",
+            "meeting",
+            None,
+            None,
+            "assemblyai_llm_gateway",
+            None,
+            &[d("aaa_unique_older_recap_body")],
+            &[],
+            &[],
+        )
+        .unwrap();
+        db.insert_summary(
+            &mid,
+            "newer",
+            "meeting",
+            None,
+            None,
+            "assemblyai_llm_gateway",
+            None,
+            &[d("bbb_unique_newer_recap_body")],
+            &[],
+            &[],
+        )
+        .unwrap();
+        db.refresh_meeting_search(&mid).unwrap();
+        let fts = fts_content(&db, &mid).expect("fts");
+        assert!(
+            fts.contains("bbb_unique_newer_recap_body"),
+            "missing newer recap in fts: {fts}"
+        );
+        assert!(
+            !fts.contains("aaa_unique_older_recap_body"),
+            "expected older recap excluded from fts, got: {fts}"
+        );
     }
 }

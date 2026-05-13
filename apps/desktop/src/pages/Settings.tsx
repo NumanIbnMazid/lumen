@@ -528,7 +528,7 @@ export function SettingsPage() {
                   <Field
                     label="LLM Gateway model"
                     requirement="optional"
-                    hint='AssemblyAI model slug (default "gpt-5.1"); check AssemblyAI docs for current ids'
+                    hint='AssemblyAI model slug (default "gpt-5-nano"); check AssemblyAI docs for current ids'
                   >
                     <input
                       type="text"

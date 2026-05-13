@@ -1,6 +1,34 @@
 //! Remote Turso / libSQL client helpers (brief 0014).
 
-/// Returns `(database_url, auth_token)` when the URL is set and a bearer token is available.
+/// True when local rows are allowed to sync to Turso: signed-in Supabase user (`session_user_id`),
+/// or explicit headless mode (`LUMEN_CLOUD_SYNC_HEADLESS=1` with `LUMEN_CLOUD_SYNC_AUTH_TOKEN`).
+///
+/// Without this gate, a dev `.env` Turso token alone would push `user_id`-NULL rows while the user
+/// appears signed out in the app.
+pub fn cloud_sync_remote_actor_ready() -> bool {
+    if crate::sync::supabase_auth::session_user_id()
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return true;
+    }
+    std::env::var("LUMEN_CLOUD_SYNC_HEADLESS")
+        .map(|s| s.trim() == "1")
+        .unwrap_or(false)
+        && cloud_sync_auth_token_from_env().is_some()
+}
+
+/// Turso libSQL bearer: `LUMEN_CLOUD_SYNC_AUTH_TOKEN` if set, otherwise Supabase access JWT (when
+/// available). Does **not** apply [`cloud_sync_remote_actor_ready`] — use [`remote_credentials`]
+/// for anything that talks to the remote database.
+pub(crate) fn resolved_turso_auth_token() -> Option<String> {
+    cloud_sync_auth_token_from_env()
+        .or_else(|| super::supabase_auth::current_access_token_for_turso())
+}
+
+/// Returns `(database_url, auth_token)` when the URL is set, a bearer token is available, and an
+/// authenticated **actor** is present (see [`cloud_sync_remote_actor_ready`]).
 ///
 /// **Order:** non-empty `LUMEN_CLOUD_SYNC_AUTH_TOKEN` wins (Turso platform token). Otherwise the
 /// Supabase access JWT from [`super::supabase_auth`] after refresh — so you can stay signed in for
@@ -11,8 +39,10 @@ pub fn remote_credentials() -> Option<(String, String)> {
     if url.is_empty() {
         return None;
     }
-    let token = cloud_sync_auth_token_from_env()
-        .or_else(|| super::supabase_auth::current_access_token_for_turso())?;
+    let token = resolved_turso_auth_token()?;
+    if !cloud_sync_remote_actor_ready() {
+        return None;
+    }
     Some((url.to_string(), token))
 }
 
@@ -187,56 +217,6 @@ pub async fn upsert_voice_profile_identifier_remote(
     Ok(())
 }
 
-/// Upserts one `speaker` row. The remote database must define the same columns as local SQLite.
-pub async fn upsert_speaker_remote(
-    conn: &libsql::Connection,
-    row: &super::SpeakerPushRow,
-) -> Result<(), String> {
-    conn.execute(
-        "INSERT OR REPLACE INTO speaker (id, meeting_id, label, name, voice_profile_id, \
-         match_source, created_at, user_id, updated_at, deleted_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-        (
-            row.id.clone(),
-            row.meeting_id.clone(),
-            row.label.clone(),
-            row.name.clone(),
-            row.voice_profile_id.clone(),
-            row.match_source.clone(),
-            row.created_at,
-            row.user_id.clone(),
-            row.updated_at,
-            row.deleted_at,
-        ),
-    )
-    .await
-    .map_err(|e| format!("libsql execute: {e}"))?;
-    Ok(())
-}
-
-/// Upserts one `speaker_embedding` row (`speaker_id` is the primary key).
-pub async fn upsert_speaker_embedding_remote(
-    conn: &libsql::Connection,
-    row: &super::SpeakerEmbeddingPushRow,
-) -> Result<(), String> {
-    conn.execute(
-        "INSERT OR REPLACE INTO speaker_embedding (speaker_id, embedding, created_at, user_id, \
-         updated_at, deleted_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        (
-            row.speaker_id.clone(),
-            row.embedding.clone(),
-            row.created_at,
-            row.user_id.clone(),
-            row.updated_at,
-            row.deleted_at,
-        ),
-    )
-    .await
-    .map_err(|e| format!("libsql execute: {e}"))?;
-    Ok(())
-}
-
 /// Upserts one `recording` row. The remote database must define the same columns as local SQLite.
 pub async fn upsert_recording_remote(
     conn: &libsql::Connection,
@@ -264,31 +244,26 @@ pub async fn upsert_recording_remote(
     Ok(())
 }
 
-/// Upserts one `transcript_segment` row. The remote database must define the same columns as local SQLite.
-pub async fn upsert_transcript_segment_remote(
+/// Upserts one `transcript_document` row (brief 0015 phase 4). `meeting_id` is the logical primary key.
+pub async fn upsert_transcript_document_remote(
     conn: &libsql::Connection,
-    row: &super::TranscriptSegmentPushRow,
+    row: &super::TranscriptDocumentPushRow,
 ) -> Result<(), String> {
     conn.execute(
-        "INSERT OR REPLACE INTO transcript_segment (id, meeting_id, start_ms, end_ms, text, \
-         language, confidence, speaker_id, speaker_updated_at, speaker_update_reason, created_at, \
-         user_id, updated_at, deleted_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        "INSERT OR REPLACE INTO transcript_document (meeting_id, content, content_size, segment_count, \
+         doc_schema, row_version, user_id, updated_at, deleted_at, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         (
-            row.id.clone(),
             row.meeting_id.clone(),
-            row.start_ms,
-            row.end_ms,
-            row.text.clone(),
-            row.language.clone(),
-            row.confidence,
-            row.speaker_id.clone(),
-            row.speaker_updated_at,
-            row.speaker_update_reason.clone(),
-            row.created_at,
+            row.content.clone(),
+            row.content_size,
+            row.segment_count,
+            row.doc_schema,
+            row.row_version,
             row.user_id.clone(),
             row.updated_at,
             row.deleted_at,
+            row.created_at,
         ),
     )
     .await
@@ -644,90 +619,6 @@ pub async fn fetch_voice_profile_identifiers_changed_since_remote(
     Ok(out)
 }
 
-pub(crate) fn speaker_pull_watermark(row: &super::SpeakerPushRow) -> i64 {
-    row.updated_at.unwrap_or(row.created_at)
-}
-
-pub async fn fetch_speakers_changed_since_remote(
-    conn: &libsql::Connection,
-    scope_user_id: &str,
-    since_exclusive: i64,
-    limit: i64,
-) -> Result<Vec<super::SpeakerPushRow>, String> {
-    let mut rows = conn
-        .query(
-            "SELECT id, meeting_id, label, name, voice_profile_id, match_source, created_at, user_id, updated_at, deleted_at \
-             FROM speaker \
-             WHERE COALESCE(updated_at, created_at) > ?1 \
-               AND (?2 = '' OR user_id = ?3) \
-             ORDER BY COALESCE(updated_at, created_at) ASC \
-             LIMIT ?4",
-            libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
-        )
-        .await
-        .map_err(|e| format!("libsql speaker pull: {e}"))?;
-    let mut out = Vec::new();
-    while let Some(row) = rows
-        .next()
-        .await
-        .map_err(|e| format!("libsql speaker pull row: {e}"))?
-    {
-        out.push(super::SpeakerPushRow {
-            id: row.get(0).map_err(|e| format!("{e}"))?,
-            meeting_id: row.get(1).map_err(|e| format!("{e}"))?,
-            label: row.get(2).map_err(|e| format!("{e}"))?,
-            name: row.get(3).map_err(|e| format!("{e}"))?,
-            voice_profile_id: row.get(4).map_err(|e| format!("{e}"))?,
-            match_source: row.get(5).map_err(|e| format!("{e}"))?,
-            created_at: row.get(6).map_err(|e| format!("{e}"))?,
-            user_id: row.get(7).map_err(|e| format!("{e}"))?,
-            updated_at: row.get(8).map_err(|e| format!("{e}"))?,
-            deleted_at: row.get(9).map_err(|e| format!("{e}"))?,
-        });
-    }
-    Ok(out)
-}
-
-pub(crate) fn speaker_embedding_pull_watermark(row: &super::SpeakerEmbeddingPushRow) -> i64 {
-    row.updated_at.unwrap_or(row.created_at)
-}
-
-pub async fn fetch_speaker_embeddings_changed_since_remote(
-    conn: &libsql::Connection,
-    scope_user_id: &str,
-    since_exclusive: i64,
-    limit: i64,
-) -> Result<Vec<super::SpeakerEmbeddingPushRow>, String> {
-    let mut rows = conn
-        .query(
-            "SELECT speaker_id, embedding, created_at, user_id, updated_at, deleted_at \
-             FROM speaker_embedding \
-             WHERE COALESCE(updated_at, created_at) > ?1 \
-               AND (?2 = '' OR user_id = ?3) \
-             ORDER BY COALESCE(updated_at, created_at) ASC \
-             LIMIT ?4",
-            libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
-        )
-        .await
-        .map_err(|e| format!("libsql speaker_embedding pull: {e}"))?;
-    let mut out = Vec::new();
-    while let Some(row) = rows
-        .next()
-        .await
-        .map_err(|e| format!("libsql speaker_embedding pull row: {e}"))?
-    {
-        out.push(super::SpeakerEmbeddingPushRow {
-            speaker_id: row.get(0).map_err(|e| format!("{e}"))?,
-            embedding: row.get(1).map_err(|e| format!("{e}"))?,
-            created_at: row.get(2).map_err(|e| format!("{e}"))?,
-            user_id: row.get(3).map_err(|e| format!("{e}"))?,
-            updated_at: row.get(4).map_err(|e| format!("{e}"))?,
-            deleted_at: row.get(5).map_err(|e| format!("{e}"))?,
-        });
-    }
-    Ok(out)
-}
-
 pub(crate) fn recording_pull_watermark(row: &super::RecordingPushRow) -> i64 {
     row.updated_at.unwrap_or(row.created_at)
 }
@@ -772,50 +663,46 @@ pub async fn fetch_recordings_changed_since_remote(
     Ok(out)
 }
 
-pub(crate) fn transcript_segment_pull_watermark(row: &super::TranscriptSegmentPushRow) -> i64 {
-    row.updated_at.unwrap_or(row.created_at)
+pub(crate) fn transcript_document_pull_watermark(row: &super::TranscriptDocumentPushRow) -> i64 {
+    row.updated_at
 }
 
-pub async fn fetch_transcript_segments_changed_since_remote(
+pub async fn fetch_transcript_documents_changed_since_remote(
     conn: &libsql::Connection,
     scope_user_id: &str,
     since_exclusive: i64,
     limit: i64,
-) -> Result<Vec<super::TranscriptSegmentPushRow>, String> {
+) -> Result<Vec<super::TranscriptDocumentPushRow>, String> {
     let mut rows = conn
         .query(
-            "SELECT id, meeting_id, start_ms, end_ms, text, language, confidence, speaker_id, \
-             speaker_updated_at, speaker_update_reason, created_at, user_id, updated_at, deleted_at \
-             FROM transcript_segment \
-             WHERE COALESCE(updated_at, created_at) > ?1 \
+            "SELECT meeting_id, content, content_size, segment_count, doc_schema, row_version, \
+             user_id, updated_at, deleted_at, created_at \
+             FROM transcript_document \
+             WHERE updated_at > ?1 \
                AND (?2 = '' OR user_id = ?3) \
-             ORDER BY COALESCE(updated_at, created_at) ASC \
+             ORDER BY updated_at ASC \
              LIMIT ?4",
             libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
         )
         .await
-        .map_err(|e| format!("libsql transcript_segment pull: {e}"))?;
+        .map_err(|e| format!("libsql transcript_document pull: {e}"))?;
     let mut out = Vec::new();
     while let Some(row) = rows
         .next()
         .await
-        .map_err(|e| format!("libsql transcript_segment pull row: {e}"))?
+        .map_err(|e| format!("libsql transcript_document pull row: {e}"))?
     {
-        out.push(super::TranscriptSegmentPushRow {
-            id: row.get(0).map_err(|e| format!("{e}"))?,
-            meeting_id: row.get(1).map_err(|e| format!("{e}"))?,
-            start_ms: row.get(2).map_err(|e| format!("{e}"))?,
-            end_ms: row.get(3).map_err(|e| format!("{e}"))?,
-            text: row.get(4).map_err(|e| format!("{e}"))?,
-            language: row.get(5).map_err(|e| format!("{e}"))?,
-            confidence: row.get(6).map_err(|e| format!("{e}"))?,
-            speaker_id: row.get(7).map_err(|e| format!("{e}"))?,
-            speaker_updated_at: row.get(8).map_err(|e| format!("{e}"))?,
-            speaker_update_reason: row.get(9).map_err(|e| format!("{e}"))?,
-            created_at: row.get(10).map_err(|e| format!("{e}"))?,
-            user_id: row.get(11).map_err(|e| format!("{e}"))?,
-            updated_at: row.get(12).map_err(|e| format!("{e}"))?,
-            deleted_at: row.get(13).map_err(|e| format!("{e}"))?,
+        out.push(super::TranscriptDocumentPushRow {
+            meeting_id: row.get(0).map_err(|e| format!("{e}"))?,
+            content: row.get(1).map_err(|e| format!("{e}"))?,
+            content_size: row.get(2).map_err(|e| format!("{e}"))?,
+            segment_count: row.get(3).map_err(|e| format!("{e}"))?,
+            doc_schema: row.get(4).map_err(|e| format!("{e}"))?,
+            row_version: row.get(5).map_err(|e| format!("{e}"))?,
+            user_id: row.get(6).map_err(|e| format!("{e}"))?,
+            updated_at: row.get(7).map_err(|e| format!("{e}"))?,
+            deleted_at: row.get(8).map_err(|e| format!("{e}"))?,
+            created_at: row.get(9).map_err(|e| format!("{e}"))?,
         });
     }
     Ok(out)
@@ -1003,6 +890,136 @@ pub(crate) fn private_note_pull_watermark(row: &super::PrivateNotePushRow) -> i6
     row.updated_at.max(row.created_at)
 }
 
+/// Deletes replicated Turso rows for `meeting_id` in FK-safe order (mirrors local
+/// [`crate::db::DbHandle::hard_delete_meeting_in_conn`], minus `meeting_search` and local-only
+/// tables). Idempotent when remote rows are already absent.
+pub async fn delete_meeting_scope_remote(
+    conn: &libsql::Connection,
+    meeting_id: &str,
+) -> Result<(), String> {
+    let e = |err: libsql::Error| format!("libsql execute: {err}");
+    let mid = meeting_id.to_string();
+
+    conn.execute(
+        "DELETE FROM summary_action_item WHERE summary_id IN (SELECT id FROM summary WHERE meeting_id = ?1)",
+        [mid.clone()],
+    )
+    .await
+    .map_err(e)?;
+    conn.execute(
+        "DELETE FROM summary_section WHERE summary_id IN (SELECT id FROM summary WHERE meeting_id = ?1)",
+        [mid.clone()],
+    )
+    .await
+    .map_err(e)?;
+    conn.execute(
+        "DELETE FROM summary_timestamp WHERE summary_id IN (SELECT id FROM summary WHERE meeting_id = ?1)",
+        [mid.clone()],
+    )
+    .await
+    .map_err(e)?;
+    conn.execute("DELETE FROM summary WHERE meeting_id = ?1", [mid.clone()])
+        .await
+        .map_err(e)?;
+
+    conn
+        .execute(
+            "UPDATE private_note SET transcript_segment_id = NULL
+             WHERE transcript_segment_id IS NOT NULL
+               AND NOT EXISTS (
+                 SELECT 1 FROM transcript_segment ts WHERE ts.id = private_note.transcript_segment_id
+               )",
+            (),
+        )
+        .await
+        .map_err(e)?;
+    conn
+        .execute(
+            "UPDATE private_note SET transcript_segment_id = NULL WHERE transcript_segment_id IN (SELECT id FROM transcript_segment WHERE meeting_id = ?1)",
+            [mid.clone()],
+        )
+        .await
+        .map_err(e)?;
+    conn.execute(
+        "DELETE FROM private_note WHERE meeting_id = ?1",
+        [mid.clone()],
+    )
+    .await
+    .map_err(e)?;
+
+    conn
+        .execute(
+            "UPDATE transcript_segment SET speaker_id = NULL, speaker_updated_at = NULL, speaker_update_reason = NULL WHERE meeting_id = ?1",
+            [mid.clone()],
+        )
+        .await
+        .map_err(e)?;
+    conn
+        .execute(
+            "DELETE FROM speaker_embedding WHERE speaker_id IN (SELECT id FROM speaker WHERE meeting_id = ?1)",
+            [mid.clone()],
+        )
+        .await
+        .map_err(e)?;
+    conn.execute(
+        "DELETE FROM transcript_segment WHERE meeting_id = ?1",
+        [mid.clone()],
+    )
+    .await
+    .map_err(e)?;
+    conn.execute("DELETE FROM speaker WHERE meeting_id = ?1", [mid.clone()])
+        .await
+        .map_err(e)?;
+    conn.execute(
+        "DELETE FROM transcript_document WHERE meeting_id = ?1",
+        [mid.clone()],
+    )
+    .await
+    .map_err(e)?;
+    conn.execute("DELETE FROM recording WHERE meeting_id = ?1", [mid.clone()])
+        .await
+        .map_err(e)?;
+    conn.execute("DELETE FROM meeting WHERE id = ?1", [mid])
+        .await
+        .map_err(e)?;
+    Ok(())
+}
+
+/// Connects to Turso and runs [`delete_meeting_scope_remote`], bounded by [`REMOTE_OP_TIMEOUT`].
+pub async fn delete_meeting_scope_on_remote(
+    url: &str,
+    token: &str,
+    meeting_id: &str,
+) -> Result<(), String> {
+    with_remote_timeout("turso delete meeting scope (connect+exec)", async {
+        let db = libsql::Builder::new_remote(url.to_string(), token.to_string())
+            .build()
+            .await
+            .map_err(|e| format!("libsql build: {e}"))?;
+        let conn = db.connect().map_err(|e| format!("libsql connect: {e}"))?;
+        delete_meeting_scope_remote(&conn, meeting_id).await
+    })
+    .await
+}
+
+/// When [`remote_credentials`] is available, removes the meeting subtree on Turso before local
+/// permanent delete. Logs and swallows errors so offline / flaky networks do not block trash
+/// emptying.
+pub fn try_delete_remote_meeting_scope_best_effort(meeting_id: &str) {
+    let Some((url, tok)) = remote_credentials() else {
+        return;
+    };
+    let mid = meeting_id.to_string();
+    match tauri::async_runtime::block_on(delete_meeting_scope_on_remote(&url, &tok, &mid)) {
+        Ok(()) => {}
+        Err(e) => {
+            log::warn!(
+                "Turso meeting delete failed for {meeting_id} (local permanent delete still proceeds): {e}"
+            );
+        }
+    }
+}
+
 pub async fn fetch_private_notes_changed_since_remote(
     conn: &libsql::Connection,
     scope_user_id: &str,
@@ -1062,6 +1079,27 @@ mod remote_credentials_tests {
         assert_eq!(token, "turso-cli-token");
         std::env::remove_var("LUMEN_CLOUD_SYNC_URL");
         std::env::remove_var("LUMEN_CLOUD_SYNC_AUTH_TOKEN");
+        std::env::remove_var("LUMEN_CLOUD_SYNC_HEADLESS");
+        supabase_auth::test_reset_session_and_disk();
+    }
+
+    #[test]
+    fn env_token_without_signin_requires_headless_flag() {
+        let _g = ENV_LOCK.lock().expect("env test lock");
+        supabase_auth::test_reset_session_and_disk();
+        std::env::set_var("LUMEN_CLOUD_SYNC_URL", "libsql://example.turso.io");
+        std::env::set_var("LUMEN_CLOUD_SYNC_AUTH_TOKEN", "turso-cli-token");
+        std::env::remove_var("LUMEN_CLOUD_SYNC_HEADLESS");
+        assert!(
+            remote_credentials().is_none(),
+            "platform token alone must not enable remote sync without LUMEN_CLOUD_SYNC_HEADLESS=1"
+        );
+        std::env::set_var("LUMEN_CLOUD_SYNC_HEADLESS", "1");
+        let (_, token) = remote_credentials().expect("remote_credentials with headless");
+        assert_eq!(token, "turso-cli-token");
+        std::env::remove_var("LUMEN_CLOUD_SYNC_URL");
+        std::env::remove_var("LUMEN_CLOUD_SYNC_AUTH_TOKEN");
+        std::env::remove_var("LUMEN_CLOUD_SYNC_HEADLESS");
         supabase_auth::test_reset_session_and_disk();
     }
 

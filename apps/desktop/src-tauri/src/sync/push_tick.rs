@@ -10,7 +10,7 @@
 //! Each tick: optional Supabase JWT refresh → Turso ping → up to [`max_push_rounds_per_tick`]
 //! claim/push rounds of [`PUSH_BATCH_SIZE`] rows in dependency order
 //! (`meeting` → `device` → `voice_profile` → `voice_embedding` → `voice_profile_identifier` →
-//! `speaker` → `speaker_embedding` → `recording` → `transcript_segment` → `summary` →
+//! `recording` → `transcript_document` → `summary` →
 //! `summary_section` → `summary_action_item` → `summary_timestamp` → `private_note`) →
 //! [`super::pull_tick::pull_once_after_ping`].
 //!
@@ -151,13 +151,13 @@ fn record_remote_ping_outcome(ok: bool) {
 const PUSH_BATCH_SIZE: usize = 200;
 
 /// Debounce window after a `pulse_local_change` before the worker runs a tick. Short enough to
-/// feel instant ("I just hit Save"); long enough to coalesce a finalize that re-enqueues hundreds
-/// of transcript rows into a single tick.
+/// feel instant ("I just hit Save"); long enough to coalesce streaming transcript updates into
+/// fewer `transcript_document` pushes.
 const DEBOUNCE_IDLE_MS: u64 = 1_500;
 
-/// Longer debounce while a meeting is recording. Live transcription enqueues a transcript_segment
-/// row every few seconds; pushing each one immediately would burn Turso writes and contend with
-/// the audio thread on the SQLite mutex.
+/// Longer debounce while a meeting is recording. Live transcription updates the meeting's
+/// `transcript_document` snapshot periodically; pushing on every small change would burn Turso
+/// writes and contend with the audio thread on the SQLite mutex.
 const DEBOUNCE_RECORDING_MS: u64 = 60_000;
 
 /// Cross-device safety-net interval. When no local writes have happened we still wake every
@@ -334,9 +334,17 @@ pub async fn run_cloud_sync_tick_with_outcome(
                 .map(|s| !s.trim().is_empty())
                 .unwrap_or(false)
             {
-                set_last_turso_ping_diagnostic(Some(
-                    "Missing Turso bearer: set LUMEN_CLOUD_SYNC_AUTH_TOKEN or sign in so Supabase can supply a JWT.",
-                ));
+                if super::turso::resolved_turso_auth_token().is_some()
+                    && !super::turso::cloud_sync_remote_actor_ready()
+                {
+                    set_last_turso_ping_diagnostic(Some(
+                        "Cloud sync URL is set and a Turso token is available, but you are not signed in. Sign in under Settings → Cloud sync (so rows get a user id), or set LUMEN_CLOUD_SYNC_HEADLESS=1 with LUMEN_CLOUD_SYNC_AUTH_TOKEN for headless/CI uploads.",
+                    ));
+                } else {
+                    set_last_turso_ping_diagnostic(Some(
+                        "Missing Turso bearer: set LUMEN_CLOUD_SYNC_AUTH_TOKEN or sign in so Supabase can supply a JWT.",
+                    ));
+                }
             } else {
                 set_last_turso_ping_diagnostic(None);
             }
@@ -426,10 +434,8 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
     let voice_profile_table = super::SyncPushTable::VoiceProfile.as_str();
     let voice_embedding_table = super::SyncPushTable::VoiceEmbedding.as_str();
     let voice_profile_identifier_table = super::SyncPushTable::VoiceProfileIdentifier.as_str();
-    let speaker_table = super::SyncPushTable::Speaker.as_str();
-    let speaker_embedding_table = super::SyncPushTable::SpeakerEmbedding.as_str();
     let recording_table = super::SyncPushTable::Recording.as_str();
-    let transcript_table = super::SyncPushTable::TranscriptSegment.as_str();
+    let transcript_document_table = super::SyncPushTable::TranscriptDocument.as_str();
     let summary_table = super::SyncPushTable::Summary.as_str();
     let summary_section_table = super::SyncPushTable::SummarySection.as_str();
     let summary_action_item_table = super::SyncPushTable::SummaryActionItem.as_str();
@@ -441,10 +447,8 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
     let mut voice_profile_ids: Vec<String> = Vec::new();
     let mut voice_embedding_ids: Vec<String> = Vec::new();
     let mut voice_profile_identifier_ids: Vec<String> = Vec::new();
-    let mut speaker_ids: Vec<String> = Vec::new();
-    let mut speaker_embedding_ids: Vec<String> = Vec::new();
     let mut recording_ids: Vec<String> = Vec::new();
-    let mut transcript_segment_ids: Vec<String> = Vec::new();
+    let mut transcript_document_meeting_ids: Vec<String> = Vec::new();
     let mut summary_ids: Vec<String> = Vec::new();
     let mut summary_section_ids: Vec<String> = Vec::new();
     let mut summary_action_item_ids: Vec<String> = Vec::new();
@@ -459,10 +463,10 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
             t if t == voice_profile_identifier_table => {
                 voice_profile_identifier_ids.push(row.row_id.clone())
             }
-            t if t == speaker_table => speaker_ids.push(row.row_id.clone()),
-            t if t == speaker_embedding_table => speaker_embedding_ids.push(row.row_id.clone()),
             t if t == recording_table => recording_ids.push(row.row_id.clone()),
-            t if t == transcript_table => transcript_segment_ids.push(row.row_id.clone()),
+            t if t == transcript_document_table => {
+                transcript_document_meeting_ids.push(row.row_id.clone())
+            }
             t if t == summary_table => summary_ids.push(row.row_id.clone()),
             t if t == summary_section_table => summary_section_ids.push(row.row_id.clone()),
             t if t == summary_action_item_table => summary_action_item_ids.push(row.row_id.clone()),
@@ -699,92 +703,6 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
         }
     }
 
-    for spk in speaker_ids {
-        let speaker_id = spk.clone();
-        let db_read = db.clone();
-        let snapshot =
-            tokio::task::spawn_blocking(move || db_read.speaker_row_for_cloud_push(&speaker_id))
-                .await
-                .map_err(|e| format!("speaker read join: {e}"))?
-                .map_err(|e| format!("speaker read: {e}"))?;
-
-        let Some(snap) = snapshot else {
-            let dbf = db.clone();
-            let key = vec![(speaker_table.to_string(), spk)];
-            tokio::task::spawn_blocking(move || {
-                dbf.sync_revert_in_flight_to_pending_push(&key, "speaker row missing locally")
-            })
-            .await
-            .map_err(|e| format!("revert missing join: {e}"))?
-            .map_err(|e| format!("revert missing: {e}"))?;
-            continue;
-        };
-
-        match super::turso::upsert_speaker_remote(&remote_conn, &snap).await {
-            Ok(()) => succeeded.push((speaker_table.to_string(), snap.id.clone())),
-            Err(e) => {
-                log::warn!("cloud sync push speaker {}: {}", snap.id, e);
-                let dbf = db.clone();
-                let key = vec![(speaker_table.to_string(), snap.id.clone())];
-                let err = clip_push_error_message(&e);
-                tokio::task::spawn_blocking(move || {
-                    dbf.sync_revert_in_flight_to_pending_push(&key, &err)
-                })
-                .await
-                .map_err(|e2| format!("revert after upsert join: {e2}"))?
-                .map_err(|e2| format!("revert after upsert: {e2}"))?;
-            }
-        }
-    }
-
-    for se_id in speaker_embedding_ids {
-        let speaker_id = se_id.clone();
-        let db_read = db.clone();
-        let snapshot = tokio::task::spawn_blocking(move || {
-            db_read.speaker_embedding_row_for_cloud_push(&speaker_id)
-        })
-        .await
-        .map_err(|e| format!("speaker_embedding read join: {e}"))?
-        .map_err(|e| format!("speaker_embedding read: {e}"))?;
-
-        let Some(snap) = snapshot else {
-            let dbf = db.clone();
-            let key = vec![(speaker_embedding_table.to_string(), se_id)];
-            tokio::task::spawn_blocking(move || {
-                dbf.sync_revert_in_flight_to_pending_push(
-                    &key,
-                    "speaker_embedding row missing locally",
-                )
-            })
-            .await
-            .map_err(|e| format!("revert missing join: {e}"))?
-            .map_err(|e| format!("revert missing: {e}"))?;
-            continue;
-        };
-
-        match super::turso::upsert_speaker_embedding_remote(&remote_conn, &snap).await {
-            Ok(()) => {
-                succeeded.push((speaker_embedding_table.to_string(), snap.speaker_id.clone()))
-            }
-            Err(e) => {
-                log::warn!(
-                    "cloud sync push speaker_embedding {}: {}",
-                    snap.speaker_id,
-                    e
-                );
-                let dbf = db.clone();
-                let key = vec![(speaker_embedding_table.to_string(), snap.speaker_id.clone())];
-                let err = clip_push_error_message(&e);
-                tokio::task::spawn_blocking(move || {
-                    dbf.sync_revert_in_flight_to_pending_push(&key, &err)
-                })
-                .await
-                .map_err(|e2| format!("revert after upsert join: {e2}"))?
-                .map_err(|e2| format!("revert after upsert: {e2}"))?;
-            }
-        }
-    }
-
     for rid in recording_ids {
         let recording_id = rid.clone();
         let db_read = db.clone();
@@ -824,23 +742,23 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
         }
     }
 
-    for sid in transcript_segment_ids {
-        let segment_id = sid.clone();
+    for mid in transcript_document_meeting_ids {
+        let meeting_id = mid.clone();
         let db_read = db.clone();
         let snapshot = tokio::task::spawn_blocking(move || {
-            db_read.transcript_segment_row_for_cloud_push(&segment_id)
+            db_read.transcript_document_row_for_cloud_push(&meeting_id)
         })
         .await
-        .map_err(|e| format!("transcript_segment read join: {e}"))?
-        .map_err(|e| format!("transcript_segment read: {e}"))?;
+        .map_err(|e| format!("transcript_document read join: {e}"))?
+        .map_err(|e| format!("transcript_document read: {e}"))?;
 
         let Some(snap) = snapshot else {
             let dbf = db.clone();
-            let key = vec![(transcript_table.to_string(), sid)];
+            let key = vec![(transcript_document_table.to_string(), mid)];
             tokio::task::spawn_blocking(move || {
                 dbf.sync_revert_in_flight_to_pending_push(
                     &key,
-                    "transcript_segment row missing locally",
+                    "transcript_document row missing locally",
                 )
             })
             .await
@@ -849,12 +767,22 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
             continue;
         };
 
-        match super::turso::upsert_transcript_segment_remote(&remote_conn, &snap).await {
-            Ok(()) => succeeded.push((transcript_table.to_string(), snap.id.clone())),
+        match super::turso::upsert_transcript_document_remote(&remote_conn, &snap).await {
+            Ok(()) => succeeded.push((
+                transcript_document_table.to_string(),
+                snap.meeting_id.clone(),
+            )),
             Err(e) => {
-                log::warn!("cloud sync push transcript_segment {}: {}", snap.id, e);
+                log::warn!(
+                    "cloud sync push transcript_document {}: {}",
+                    snap.meeting_id,
+                    e
+                );
                 let dbf = db.clone();
-                let key = vec![(transcript_table.to_string(), snap.id.clone())];
+                let key = vec![(
+                    transcript_document_table.to_string(),
+                    snap.meeting_id.clone(),
+                )];
                 let err = clip_push_error_message(&e);
                 tokio::task::spawn_blocking(move || {
                     dbf.sync_revert_in_flight_to_pending_push(&key, &err)

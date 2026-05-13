@@ -918,7 +918,7 @@ export function LiveTranscript({
                   // we're back to the calm pulse without a re-render of the
                   // sentence's DOM identity.
                   const isJumpFlash = isPlaybackHighlight && !inFilePlaybackSync && showJumpFlash;
-                  const sentenceSpanClass = `${s.isComplete ? '' : 'opacity-90'} ${
+                  const sentenceSpanClass = `px-1.5 py-0.5 ${s.isComplete ? '' : 'opacity-90'} ${
                     isPlaybackHighlight ? 'font-semibold' : ''
                   } ${isSpeakingNow ? 'transcript-active inline' : ''} ${
                     isJumpFlash ? 'transcript-jump-flash' : ''

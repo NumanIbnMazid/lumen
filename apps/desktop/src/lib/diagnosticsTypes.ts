@@ -34,7 +34,7 @@ export interface CloudSyncDiagnostics {
   lastSyncTickCompletedAtUnixMs: number | null;
   /** How long the last tick took (ms), when known. */
   lastSyncTickDurationMs: number | null;
-  /** Resolved max push batches per sync tick (env `LUMEN_CLOUD_SYNC_MAX_PUSH_ROUNDS`, default 40). */
+  /** Resolved max push batches per sync tick (env `LUMEN_CLOUD_SYNC_MAX_PUSH_ROUNDS`, default 10). */
   maxPushRoundsPerTick: number;
 }
 

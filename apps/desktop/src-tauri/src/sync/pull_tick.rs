@@ -39,10 +39,8 @@ pub async fn pull_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> R
     pull_voice_profiles(&remote_conn, db, &user_id).await?;
     pull_voice_embeddings(&remote_conn, db, &user_id).await?;
     pull_voice_profile_identifiers(&remote_conn, db, &user_id).await?;
-    pull_speakers(&remote_conn, db, &user_id).await?;
-    pull_speaker_embeddings(&remote_conn, db, &user_id).await?;
     pull_recordings(&remote_conn, db, &user_id).await?;
-    pull_transcript_segments(&remote_conn, db, &user_id).await?;
+    pull_transcript_documents(&remote_conn, db, &user_id).await?;
     pull_summaries(&remote_conn, db, &user_id).await?;
     pull_summary_sections(&remote_conn, db, &user_id).await?;
     pull_summary_action_items(&remote_conn, db, &user_id).await?;
@@ -299,98 +297,6 @@ async fn pull_voice_profile_identifiers(
     Ok(())
 }
 
-async fn pull_speakers(
-    remote_conn: &libsql::Connection,
-    db: &std::sync::Arc<crate::db::DbHandle>,
-    user_id: &str,
-) -> Result<(), String> {
-    let table = SyncPushTable::Speaker.as_str();
-    let since = read_pull_cursor(db, user_id, table).await?;
-    let rows = super::turso::fetch_speakers_changed_since_remote(
-        remote_conn,
-        user_id,
-        since,
-        PULL_BATCH_LIMIT,
-    )
-    .await?;
-    if rows.is_empty() {
-        return Ok(());
-    }
-    let partial = rows.len() as i64 >= PULL_BATCH_LIMIT;
-    let batch_max = rows
-        .iter()
-        .map(super::turso::speaker_pull_watermark)
-        .max()
-        .unwrap_or(since);
-    let db_apply = db.clone();
-    let uid = user_id.to_string();
-    let t = table.to_string();
-    tokio::task::spawn_blocking(move || {
-        for r in &rows {
-            db_apply.apply_speaker_from_remote_pull(r)?;
-        }
-        if !partial {
-            db_apply.sync_pull_cursor_set_pulled_through(
-                &uid,
-                &t,
-                batch_max,
-                crate::db::now_ms(),
-            )?;
-        }
-        Ok::<(), crate::db::DbError>(())
-    })
-    .await
-    .map_err(|e| format!("pull speaker apply join: {e}"))?
-    .map_err(|e| format!("pull speaker apply: {e}"))?;
-    Ok(())
-}
-
-async fn pull_speaker_embeddings(
-    remote_conn: &libsql::Connection,
-    db: &std::sync::Arc<crate::db::DbHandle>,
-    user_id: &str,
-) -> Result<(), String> {
-    let table = SyncPushTable::SpeakerEmbedding.as_str();
-    let since = read_pull_cursor(db, user_id, table).await?;
-    let rows = super::turso::fetch_speaker_embeddings_changed_since_remote(
-        remote_conn,
-        user_id,
-        since,
-        PULL_BATCH_LIMIT,
-    )
-    .await?;
-    if rows.is_empty() {
-        return Ok(());
-    }
-    let partial = rows.len() as i64 >= PULL_BATCH_LIMIT;
-    let batch_max = rows
-        .iter()
-        .map(super::turso::speaker_embedding_pull_watermark)
-        .max()
-        .unwrap_or(since);
-    let db_apply = db.clone();
-    let uid = user_id.to_string();
-    let t = table.to_string();
-    tokio::task::spawn_blocking(move || {
-        for r in &rows {
-            db_apply.apply_speaker_embedding_from_remote_pull(r)?;
-        }
-        if !partial {
-            db_apply.sync_pull_cursor_set_pulled_through(
-                &uid,
-                &t,
-                batch_max,
-                crate::db::now_ms(),
-            )?;
-        }
-        Ok::<(), crate::db::DbError>(())
-    })
-    .await
-    .map_err(|e| format!("pull speaker_embedding apply join: {e}"))?
-    .map_err(|e| format!("pull speaker_embedding apply: {e}"))?;
-    Ok(())
-}
-
 async fn pull_recordings(
     remote_conn: &libsql::Connection,
     db: &std::sync::Arc<crate::db::DbHandle>,
@@ -437,14 +343,14 @@ async fn pull_recordings(
     Ok(())
 }
 
-async fn pull_transcript_segments(
+async fn pull_transcript_documents(
     remote_conn: &libsql::Connection,
     db: &std::sync::Arc<crate::db::DbHandle>,
     user_id: &str,
 ) -> Result<(), String> {
-    let table = SyncPushTable::TranscriptSegment.as_str();
+    let table = SyncPushTable::TranscriptDocument.as_str();
     let since = read_pull_cursor(db, user_id, table).await?;
-    let rows = super::turso::fetch_transcript_segments_changed_since_remote(
+    let rows = super::turso::fetch_transcript_documents_changed_since_remote(
         remote_conn,
         user_id,
         since,
@@ -457,7 +363,7 @@ async fn pull_transcript_segments(
     let partial = rows.len() as i64 >= PULL_BATCH_LIMIT;
     let batch_max = rows
         .iter()
-        .map(super::turso::transcript_segment_pull_watermark)
+        .map(super::turso::transcript_document_pull_watermark)
         .max()
         .unwrap_or(since);
     let db_apply = db.clone();
@@ -465,7 +371,7 @@ async fn pull_transcript_segments(
     let t = table.to_string();
     tokio::task::spawn_blocking(move || {
         for r in &rows {
-            db_apply.apply_transcript_segment_from_remote_pull(r)?;
+            db_apply.apply_transcript_document_from_remote_pull(r)?;
         }
         if !partial {
             db_apply.sync_pull_cursor_set_pulled_through(
@@ -478,8 +384,8 @@ async fn pull_transcript_segments(
         Ok::<(), crate::db::DbError>(())
     })
     .await
-    .map_err(|e| format!("pull transcript_segment apply join: {e}"))?
-    .map_err(|e| format!("pull transcript_segment apply: {e}"))?;
+    .map_err(|e| format!("pull transcript_document apply join: {e}"))?
+    .map_err(|e| format!("pull transcript_document apply: {e}"))?;
     Ok(())
 }
 

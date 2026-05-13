@@ -155,7 +155,7 @@ function SidebarAccountSection({ collapsed }: { collapsed: boolean }) {
   }
 
   return (
-    <div ref={rootRef} className="relative px-2">
+    <div ref={rootRef} className="relative z-20 px-2">
       <button
         type="button"
         onClick={() => setOpen((o) => !o)}
@@ -210,7 +210,7 @@ function SidebarAccountSection({ collapsed }: { collapsed: boolean }) {
 
       {open ? (
         <div
-          className="absolute bottom-full left-2 right-2 z-50 mb-1 overflow-hidden rounded-xl border glass shadow-lg"
+          className="absolute bottom-full left-2 right-2 z-[120] mb-3 overflow-hidden rounded-xl border glass shadow-lg"
           style={{ borderColor: 'var(--lumen-glass-border)' }}
           role="menu"
         >
@@ -370,11 +370,11 @@ export function Sidebar() {
       </nav>
 
       <div
-        className="shrink-0 border-t pb-3 pt-2 space-y-2 mt-auto"
+        className="mt-auto shrink-0 border-t pb-3 pt-2"
         style={{ borderTopColor: 'var(--lumen-side-border)' }}
       >
         <div
-          className="mx-3 border-t border-dashed"
+          className="mx-3 mb-4 border-t border-dashed pt-1"
           style={{ borderTopColor: 'var(--lumen-glass-border)' }}
           aria-hidden
         />

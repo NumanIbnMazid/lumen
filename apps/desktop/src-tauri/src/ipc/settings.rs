@@ -267,7 +267,7 @@ fn default_transcription_backend() -> String {
 }
 
 fn default_assembly_ai_llm_gateway_model() -> String {
-    "gpt-5.1".to_string()
+    "gpt-5-nano".to_string()
 }
 
 fn default_assembly_ai_llm_gateway_region() -> String {

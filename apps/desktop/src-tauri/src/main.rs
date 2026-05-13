@@ -7,6 +7,7 @@ mod batch_transcript_persist;
 mod crypto;
 mod db;
 mod ipc;
+mod live_transcript_buffer;
 mod meeting_abort;
 mod pipeline;
 mod post_meeting;
@@ -413,7 +414,7 @@ fn load_optional_dotenv_files() {
     match (url, tok) {
         (true, true) => {
             log_bootstrap(
-                "cloud sync: remote URL and LUMEN_CLOUD_SYNC_AUTH_TOKEN are present in process env",
+                "cloud sync: remote URL and LUMEN_CLOUD_SYNC_AUTH_TOKEN are set; uploads run after you sign in (Settings → Cloud sync), or set LUMEN_CLOUD_SYNC_HEADLESS=1 for token-only/CI sync",
             );
         }
         (true, false) => {

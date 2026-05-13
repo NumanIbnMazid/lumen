@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{hash_map::Entry, HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, LazyLock, Mutex},
     time::SystemTime,
@@ -10,7 +10,7 @@ use tauri::AppHandle;
 use tauri::Emitter;
 
 use crate::{
-    db::{DbHandle, SummaryRow},
+    db::{DbHandle, SpeakerRow, SummaryRow},
     ipc::settings::get_settings,
     meeting_abort::POST_PROCESSING_ABORTED_MSG,
 };
@@ -237,25 +237,46 @@ pub fn assign_speaker_name(
     speaker_id: String,
     name: String,
     db: tauri::State<'_, Arc<DbHandle>>,
+    audio: tauri::State<'_, Arc<crate::audio::RecordingHandle>>,
     app: AppHandle,
 ) -> Result<(), String> {
     db.update_speaker_name(&speaker_id, &name)
         .map_err(|e| e.to_string())?;
+
+    let mut meeting_emit: Option<String> = db
+        .get_speaker(&speaker_id)
+        .map_err(|e| e.to_string())?
+        .map(|s| s.meeting_id);
+
+    if meeting_emit.is_none() {
+        if let Some(buf) = audio.live_buffer_containing_speaker(&speaker_id) {
+            meeting_emit = buf.apply_speaker_name_if_in_buffer(&speaker_id, &name);
+        }
+    }
+
     let trimmed = name.trim();
     if !trimmed.is_empty() {
         let profile_id = db
             .upsert_voice_profile_by_name(trimmed)
             .map_err(|e| e.to_string())?;
         if !profile_id.is_empty() {
-            db.link_speaker_to_voice_profile(&speaker_id, &profile_id)
-                .map_err(|e| e.to_string())?;
-            if let Ok(Some(embedding)) = db.get_speaker_embedding(&speaker_id) {
-                let _ = db.insert_voice_embedding(&profile_id, &embedding);
+            if db
+                .get_speaker(&speaker_id)
+                .map_err(|e| e.to_string())?
+                .is_some()
+            {
+                db.link_speaker_to_voice_profile(&speaker_id, &profile_id)
+                    .map_err(|e| e.to_string())?;
+                if let Ok(Some(embedding)) = db.get_speaker_embedding(&speaker_id) {
+                    let _ = db.insert_voice_embedding(&profile_id, &embedding);
+                }
             }
         }
     }
     if let Ok(Some(speaker)) = db.get_speaker(&speaker_id) {
         let _ = app.emit("speaker-updated", speaker.meeting_id);
+    } else if let Some(mid) = meeting_emit {
+        let _ = app.emit("speaker-updated", mid);
     }
     Ok(())
 }
@@ -403,6 +424,7 @@ pub fn generate_summary(
             recap_lang.as_str(),
             detail_for_ui,
             false,
+            true,
             &settings,
             &db_c,
             &app_c,
@@ -486,6 +508,7 @@ pub fn run_meeting_followup(
             recap_lang,
             detail_for_ui,
             true,
+            true,
             &settings,
             &db_c,
             &app_c,
@@ -551,12 +574,58 @@ pub fn get_summary(
     db.get_summary(&meeting_id).map_err(|e| e.to_string())
 }
 
+/// `get_transcript_segments` reads the in-memory [`crate::live_transcript_buffer::LiveTranscriptBuffer`]
+/// while capture (or post-stop pre-flush) is active; `get_speakers` must do the same or the Transcript
+/// tab has no speaker strip and per-line diarization labels fall back to raw ids.
+pub(crate) fn merge_live_transcript_speakers_with_disk(
+    live_from_buffer: Vec<SpeakerRow>,
+    disk_from_db: Vec<SpeakerRow>,
+) -> Vec<SpeakerRow> {
+    let mut map: HashMap<String, SpeakerRow> = live_from_buffer
+        .into_iter()
+        .map(|s| (s.id.clone(), s))
+        .collect();
+    for d in disk_from_db {
+        match map.entry(d.id.clone()) {
+            Entry::Occupied(mut e) => {
+                let s = e.get_mut();
+                if d.name.as_ref().is_some_and(|n| !n.trim().is_empty()) {
+                    s.name = d.name.clone();
+                }
+                if d.voice_profile_id.is_some() {
+                    s.voice_profile_id = d.voice_profile_id.clone();
+                }
+                if d.match_source != "unknown" {
+                    s.match_source = d.match_source.clone();
+                }
+            }
+            Entry::Vacant(v) => {
+                v.insert(d);
+            }
+        }
+    }
+    let mut out: Vec<_> = map.into_values().collect();
+    out.sort_by(|a, b| {
+        a.label
+            .to_lowercase()
+            .cmp(&b.label.to_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    out
+}
+
 #[tauri::command]
 pub fn get_speakers(
     meeting_id: String,
     db: tauri::State<'_, Arc<DbHandle>>,
-) -> Result<Vec<crate::db::SpeakerRow>, String> {
-    db.get_speakers(&meeting_id).map_err(|e| e.to_string())
+    audio: tauri::State<'_, Arc<crate::audio::RecordingHandle>>,
+) -> Result<Vec<SpeakerRow>, String> {
+    let disk = db.get_speakers(&meeting_id).map_err(|e| e.to_string())?;
+    if let Some(buf) = audio.live_transcript_if_matches(&meeting_id) {
+        let live = buf.snapshot_speakers();
+        return Ok(merge_live_transcript_speakers_with_disk(live, disk));
+    }
+    Ok(disk)
 }
 
 #[tauri::command]
@@ -973,5 +1042,48 @@ mod playback_availability_tests {
         let (code, _, _, _) =
             classify_playback_origin_disk_failure(&miss, None, Some("local"), None);
         assert_eq!(code, "missing_file");
+    }
+}
+
+#[cfg(test)]
+mod merge_live_speakers_tests {
+    use super::{merge_live_transcript_speakers_with_disk, SpeakerRow};
+
+    fn row(
+        id: &str,
+        label: &str,
+        name: Option<&str>,
+        match_source: &str,
+        voice_profile_id: Option<&str>,
+    ) -> SpeakerRow {
+        SpeakerRow {
+            id: id.into(),
+            meeting_id: "m".into(),
+            label: label.into(),
+            name: name.map(String::from),
+            voice_profile_id: voice_profile_id.map(String::from),
+            match_source: match_source.into(),
+            created_at: 1,
+        }
+    }
+
+    #[test]
+    fn merge_prefers_buffer_row_and_enriches_from_disk_same_id() {
+        let live = vec![row("s1", "S1", None, "unknown", None)];
+        let disk = vec![row("s1", "S1", Some("Alice"), "manual", Some("vp1"))];
+        let m = merge_live_transcript_speakers_with_disk(live, disk);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].label, "S1");
+        assert_eq!(m[0].name.as_deref(), Some("Alice"));
+        assert_eq!(m[0].voice_profile_id.as_deref(), Some("vp1"));
+        assert_eq!(m[0].match_source, "manual");
+    }
+
+    #[test]
+    fn merge_keeps_disk_only_speaker_when_buffer_empty() {
+        let disk = vec![row("d2", "S2", None, "unknown", None)];
+        let m = merge_live_transcript_speakers_with_disk(vec![], disk);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].id, "d2");
     }
 }

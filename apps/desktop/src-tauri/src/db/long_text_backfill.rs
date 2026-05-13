@@ -18,16 +18,18 @@ const BATCH: i64 = 200;
 /// Runs once per database (guarded by [`META_KEY`] in `app_meta`). Re-entrant if interrupted
 /// before the flag is written: already-compressed rows are skipped; cloud rows are re-queued when
 /// an update actually changes bytes.
-pub(crate) fn run_if_needed(conn: &Connection) -> Result<(), DbError> {
-    if conn
-        .query_row(
+pub(crate) fn run_if_needed(db: &DbHandle) -> Result<(), DbError> {
+    let skip = {
+        let conn = db.conn.lock().unwrap();
+        conn.query_row(
             "SELECT 1 FROM app_meta WHERE key = ?1 LIMIT 1",
             params![META_KEY],
             |_| Ok(1i64),
         )
         .optional()?
         .is_some()
-    {
+    };
+    if skip {
         return Ok(());
     }
 
@@ -35,26 +37,32 @@ pub(crate) fn run_if_needed(conn: &Connection) -> Result<(), DbError> {
     let mut fts_meetings: HashSet<String> = HashSet::new();
     let mut total: usize = 0;
 
-    total += backfill_transcript_segments(conn, &mut fts_meetings)?;
-    total += backfill_summary_section_content(conn, &mut fts_meetings)?;
-    total += backfill_summary_section_transcript_context(conn, &mut fts_meetings)?;
-    total += backfill_summary_section_original_content(conn, &mut fts_meetings)?;
-    total += backfill_summary_action_items(conn, &mut fts_meetings)?;
-    total += backfill_private_notes(conn, &mut fts_meetings)?;
+    {
+        let conn = db.conn.lock().unwrap();
+        total += backfill_transcript_segments(&conn, &mut fts_meetings)?;
+        total += backfill_summary_section_content(&conn, &mut fts_meetings)?;
+        total += backfill_summary_section_transcript_context(&conn, &mut fts_meetings)?;
+        total += backfill_summary_section_original_content(&conn, &mut fts_meetings)?;
+        total += backfill_summary_action_items(&conn, &mut fts_meetings)?;
+        total += backfill_private_notes(&conn, &mut fts_meetings)?;
 
-    for mid in &fts_meetings {
-        refresh_meeting_search_row(conn, mid)?;
+        for mid in &fts_meetings {
+            refresh_meeting_search_row(&conn, mid)?;
+        }
+
+        conn.execute(
+            "INSERT OR REPLACE INTO app_meta (key, value) VALUES (?1, '1')",
+            params![META_KEY],
+        )?;
     }
 
-    conn.execute(
-        "INSERT OR REPLACE INTO app_meta (key, value) VALUES (?1, '1')",
-        params![META_KEY],
-    )?;
+    for mid in fts_meetings {
+        let _ = db.sync_transcript_document_snapshot(&mid, "lz1_backfill");
+    }
 
     log::info!(
-        "LZ1 long-text backfill: done ({} cell updates, {} meeting_search refreshes)",
+        "LZ1 long-text backfill: done ({} cell updates; transcript_document snapshots refreshed)",
         total,
-        fts_meetings.len()
     );
     Ok(())
 }
@@ -84,7 +92,11 @@ fn backfill_transcript_segments(
                 "UPDATE transcript_segment SET text = ?1 WHERE id = ?2",
                 params![enc, id],
             )?;
-            DbHandle::sync_enqueue_row_push_conn(conn, SyncPushTable::TranscriptSegment, &id)?;
+            DbHandle::sync_enqueue_row_push_conn(
+                conn,
+                SyncPushTable::TranscriptDocument,
+                &meeting_id,
+            )?;
             DbHandle::sync_enqueue_row_push_conn(conn, SyncPushTable::Meeting, &meeting_id)?;
             fts.insert(meeting_id);
             n += 1;

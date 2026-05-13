@@ -16,7 +16,7 @@ function baseSettings(overrides: Partial<Settings> = {}): Settings {
     firstRunComplete: true,
     transcriptionBackend: 'speechmatics',
     assemblyAiApiKey: null,
-    assemblyAiLlmGatewayModel: 'gpt-5.1',
+    assemblyAiLlmGatewayModel: 'gpt-5-nano',
     assemblyAiLlmGatewayRegion: 'us',
     speechmaticsApiKey: 'k',
     speechmaticsRegion: 'eu1',
@@ -47,7 +47,7 @@ describe('normalizeSettingsInbound', () => {
 
   it('defaults empty gateway model', () => {
     const n = normalizeSettingsInbound(baseSettings({ assemblyAiLlmGatewayModel: '  ' }));
-    expect(n.assemblyAiLlmGatewayModel).toBe('gpt-5.1');
+    expect(n.assemblyAiLlmGatewayModel).toBe('gpt-5-nano');
   });
 
   it('normalizes gateway region to us or eu', () => {

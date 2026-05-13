@@ -835,7 +835,7 @@ export function Pulse() {
                   // forward-looking partial timestamps.
                   const isSpeakingNow = !s.isComplete && isLatest;
                   const speakerName = displaySpeakerName(s.speakerId, speakerMap, order);
-                  const sentenceSpanClass = `${s.isComplete ? '' : 'opacity-90'} ${isSpeakingNow ? 'transcript-active inline' : ''}`;
+                  const sentenceSpanClass = `py-0.5 px-1.5 ${s.isComplete ? '' : 'opacity-90'} ${isSpeakingNow ? 'transcript-active inline' : ''}`;
                   return (
                     <div key={s.id} className="flex gap-3 leading-relaxed">
                       <span

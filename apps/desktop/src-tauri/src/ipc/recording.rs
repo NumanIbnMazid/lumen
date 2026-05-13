@@ -7,6 +7,7 @@ use uuid::Uuid;
 use crate::{
     audio::{mic::AudioDeviceInfo, RecordingHandle},
     db::DbHandle,
+    transcription::TranscriptionHandle,
 };
 
 /// Matches `--lumen-bg-deep` for each theme so the OS-level HWND background
@@ -53,6 +54,13 @@ struct RecordingFinalizedEvent {
 struct RecordingFinalizeFailedEvent {
     meeting_id: String,
     message: String,
+}
+
+struct ClearPostStopLive(Arc<RecordingHandle>);
+impl Drop for ClearPostStopLive {
+    fn drop(&mut self) {
+        self.0.clear_post_stop_live();
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -175,10 +183,14 @@ pub fn stop_recording(
     app: tauri::AppHandle,
     handle: State<'_, Arc<RecordingHandle>>,
     db: State<'_, Arc<DbHandle>>,
+    transcription: State<'_, TranscriptionHandle>,
 ) -> Result<StopResponse, String> {
     let capture = handle.stop_capture().map_err(|e| e.to_string())?;
     let meeting_id = capture.meeting_id.clone();
     let duration_ms = capture.duration_ms;
+
+    // Drain live ASR before persisting the buffer so no thread races the flush.
+    transcription.stop_and_join();
 
     // Recording is over — drop the long debounce. The next enqueue from the encrypt /
     // finalize thread (or the recap pipeline that follows) will push within ~1.5 s.
@@ -189,17 +201,34 @@ pub fn stop_recording(
     // every window (main + Pulse + overlay) can clear its active state.
     let _ = app.emit("recording-stopped", &meeting_id);
 
-    // Phase 2: encryption + DB finalize on a worker thread.
+    // Phase 2: flush live transcript, encryption + DB finalize on a worker thread.
     let db_clone = Arc::clone(&db);
     let app_clone = app.clone();
+    let recording = Arc::clone(&handle);
     std::thread::Builder::new()
         .name("lumen-stop-finalize".into())
         .spawn(move || {
+            let _clear_post_stop = ClearPostStopLive(Arc::clone(&recording));
             let crate::audio::StopCapture {
                 meeting_id,
                 wav_path,
                 duration_ms,
+                live_transcript,
             } = capture;
+
+            if let Err(e) = db_clone.flush_live_transcript_buffer(&meeting_id, &live_transcript) {
+                eprintln!("[lumen] flush_live_transcript_buffer failed: {e}");
+            }
+            crate::transcription::speechmatics::replay_pending_speaker_results(
+                &db_clone,
+                &meeting_id,
+                &live_transcript,
+            );
+
+            if let Err(e) = db_clone.sync_transcript_document_snapshot(&meeting_id, "live_only") {
+                eprintln!("[lumen] sync_transcript_document_snapshot failed: {e}");
+            }
+
             let encrypted_path = match crate::audio::RecordingHandle::finalize_encryption(&wav_path)
             {
                 Ok(p) => p,
@@ -228,12 +257,8 @@ pub fn stop_recording(
             if let Err(e) = db_clone.auto_title_meeting(&meeting_id) {
                 eprintln!("[lumen] auto_title_meeting failed: {e}");
             }
-            // Live transcript inserts skipped FTS refresh to keep the DB
-            // mutex free during recording. Rebuild the meeting's search
-            // row exactly once now that the meeting is closed.
-            if let Err(e) = db_clone.refresh_meeting_search(&meeting_id) {
-                eprintln!("[lumen] refresh_meeting_search failed: {e}");
-            }
+            // Live transcript was applied via `flush_live_transcript_buffer` →
+            // `apply_transcript_document_with_rebuild`, which already refreshed FTS once.
             // Any prior decrypted playback temp for this meeting is now stale —
             // drop the cache so the next Audio Playback open decrypts the new
             // encrypted source.

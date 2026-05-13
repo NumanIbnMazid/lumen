@@ -12,8 +12,10 @@
 //! strand rows in `in_flight` forever.
 //!
 //! [`push_tick`] starts a background interval when `LUMEN_CLOUD_SYNC_URL` is
-//! set; with **Turso credentials** (`LUMEN_CLOUD_SYNC_AUTH_TOKEN` when set, otherwise Supabase JWT
-//! from [`supabase_auth`] when signed in) it pings Turso via [`turso`],
+//! set; Turso push/pull runs only when [`turso::remote_credentials`] succeeds: URL + bearer **and**
+//! a signed-in Supabase user (or `LUMEN_CLOUD_SYNC_HEADLESS=1` with `LUMEN_CLOUD_SYNC_AUTH_TOKEN`).
+//! The bearer is `LUMEN_CLOUD_SYNC_AUTH_TOKEN` when set, otherwise the Supabase access JWT from
+//! [`supabase_auth`] when signed in. It pings Turso via [`turso`],
 //! pushes local changes, then runs [`pull_tick::pull_once_after_ping`] to
 //! merge remote rows in dependency order using per-table cursors in
 //! `sync_pull_cursor` (migration v19 seeds the `meeting` cursor from the legacy
@@ -23,8 +25,9 @@
 //! fills NULL or empty `user_id` on local replicated rows and re-enqueues them for push.
 //! `LUMEN_CLOUD_SYNC_USER_ID` remains a dev override when no session exists.
 //!
-//! Other tables and states from the brief (`pending_delete`, tombstones) land
-//! in follow-up work.
+//! The `pending_delete` `sync_state` state remains reserved for a queued tombstone path. Today,
+//! permanent trash delete issues matching `DELETE`s on Turso via
+//! [`turso::try_delete_remote_meeting_scope_best_effort`] when [`turso::remote_credentials`] succeed.
 
 pub mod notifier;
 pub mod pull_tick;
@@ -74,9 +77,7 @@ pub enum SyncPushTable {
     VoiceEmbedding,
     VoiceProfileIdentifier,
     Recording,
-    TranscriptSegment,
-    Speaker,
-    SpeakerEmbedding,
+    TranscriptDocument,
     PrivateNote,
     Summary,
     SummarySection,
@@ -93,9 +94,7 @@ impl SyncPushTable {
             Self::VoiceEmbedding => "voice_embedding",
             Self::VoiceProfileIdentifier => "voice_profile_identifier",
             Self::Recording => "recording",
-            Self::TranscriptSegment => "transcript_segment",
-            Self::Speaker => "speaker",
-            Self::SpeakerEmbedding => "speaker_embedding",
+            Self::TranscriptDocument => "transcript_document",
             Self::PrivateNote => "private_note",
             Self::Summary => "summary",
             Self::SummarySection => "summary_section",
@@ -115,15 +114,13 @@ pub const SYNC_STATE_CLAIM_ORDER_BY: &str = "CASE table_name \
   WHEN 'voice_profile' THEN 2 \
   WHEN 'voice_embedding' THEN 3 \
   WHEN 'voice_profile_identifier' THEN 4 \
-  WHEN 'speaker' THEN 5 \
-  WHEN 'speaker_embedding' THEN 6 \
-  WHEN 'recording' THEN 7 \
-  WHEN 'transcript_segment' THEN 8 \
-  WHEN 'summary' THEN 9 \
-  WHEN 'summary_section' THEN 10 \
-  WHEN 'summary_action_item' THEN 11 \
-  WHEN 'summary_timestamp' THEN 12 \
-  WHEN 'private_note' THEN 13 \
+  WHEN 'recording' THEN 5 \
+  WHEN 'transcript_document' THEN 6 \
+  WHEN 'summary' THEN 7 \
+  WHEN 'summary_section' THEN 8 \
+  WHEN 'summary_action_item' THEN 9 \
+  WHEN 'summary_timestamp' THEN 10 \
+  WHEN 'private_note' THEN 11 \
   ELSE 99 END, row_id";
 
 /// One row from `sync_state` for debugging / a future push worker.
@@ -241,49 +238,19 @@ pub struct RecordingPushRow {
     pub deleted_at: Option<i64>,
 }
 
-/// Columns read from local `transcript_segment` for `INSERT OR REPLACE` into a remote libSQL DB.
+/// Columns read from local `transcript_document` for upsert into Turso / libSQL (brief 0015 phase 4).
 #[derive(Debug, Clone)]
-pub struct TranscriptSegmentPushRow {
-    pub id: String,
+pub struct TranscriptDocumentPushRow {
     pub meeting_id: String,
-    pub start_ms: i64,
-    pub end_ms: i64,
-    pub text: String,
-    pub language: Option<String>,
-    pub confidence: Option<f64>,
-    pub speaker_id: Option<String>,
-    pub speaker_updated_at: Option<i64>,
-    pub speaker_update_reason: Option<String>,
-    pub created_at: i64,
+    pub content: Vec<u8>,
+    pub content_size: i64,
+    pub segment_count: i64,
+    pub doc_schema: i64,
+    pub row_version: i64,
     pub user_id: Option<String>,
-    pub updated_at: Option<i64>,
+    pub updated_at: i64,
     pub deleted_at: Option<i64>,
-}
-
-/// Columns read from local `speaker` for `INSERT OR REPLACE` into a remote libSQL DB.
-#[derive(Debug, Clone)]
-pub struct SpeakerPushRow {
-    pub id: String,
-    pub meeting_id: String,
-    pub label: String,
-    pub name: Option<String>,
-    pub voice_profile_id: Option<String>,
-    pub match_source: String,
     pub created_at: i64,
-    pub user_id: Option<String>,
-    pub updated_at: Option<i64>,
-    pub deleted_at: Option<i64>,
-}
-
-/// One `speaker_embedding` row (`speaker_id` is primary key) for remote upsert.
-#[derive(Debug, Clone)]
-pub struct SpeakerEmbeddingPushRow {
-    pub speaker_id: String,
-    pub embedding: Vec<u8>,
-    pub created_at: i64,
-    pub user_id: Option<String>,
-    pub updated_at: Option<i64>,
-    pub deleted_at: Option<i64>,
 }
 
 #[derive(Debug, Clone)]

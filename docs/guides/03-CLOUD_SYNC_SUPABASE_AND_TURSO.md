@@ -34,9 +34,13 @@ Practical implications for operators:
   `in_flight`, error samples) live behind the *Show technical details*
   disclosure in Settings → Cloud sync — see them when triaging a stuck
   upload, not during normal use.
-- **Audio is never uploaded** (per brief 0014). Only metadata, transcript
-  segments, summaries, notes, and voice memory replicate. Per recorded
-  hour that's roughly 120 KB on Turso.
+- **Audio is never uploaded** (per brief 0014). Only metadata, the
+  **transcript document** (one gzip JSON blob per meeting on Turso; brief
+  0015 phase 4), summaries, notes, and voice memory replicate. Local SQLite
+  still keeps relational `transcript_segment` / `speaker` rows for IPC and
+  FTS; they are **not** pushed row-by-row to the cloud. Per recorded hour
+  the remote payload is still on the order of **~120 KB** on Turso (same
+  ballpark as the old per-segment model; see brief 0015).
 
 ---
 
@@ -130,6 +134,29 @@ turso db shell lumen-sync-dev < docs/sql/turso-baseline-schema.sql
 ```
 
 (or paste the file in the Turso dashboard SQL editor and run).
+
+**Transcript on Turso (brief 0015 phase 4):** The baseline file includes a
+`transcript_document` table (`meeting_id` primary key, gzip `content` BLOB,
+`user_id`, `updated_at`, etc.). The desktop push worker upserts that table;
+pull applies remote documents and rebuilds local relational transcript tables.
+
+**Upgrading an existing Turso database** that was created from an older
+baseline **before** `transcript_document` existed: from the repo root, run:
+
+```bash
+turso db shell YOUR_DB_NAME < docs/sql/turso-migration-0015-transcript-document.sql
+```
+
+The script is idempotent (`CREATE TABLE IF NOT EXISTS`).
+
+**Wipe remote data and recreate tables** (same database URL; local SQLite unchanged):
+
+```bash
+turso db shell YOUR_DB_NAME < docs/sql/turso-flush-replicated-tables.sql
+turso db shell YOUR_DB_NAME < docs/sql/turso-baseline-schema.sql
+```
+
+After sign-in, the desktop app **pushes** rows still marked `pending_push` / `in_flight` in local `sync_state` to Turso, repopulating the cloud from this machine. Rows already marked `clean` are not re-sent until they change locally again.
 
 ---
 
@@ -372,7 +399,7 @@ Supabase access tokens typically use `iss` like `https://YOUR_PROJECT_REF.supaba
 | Sign-in fails with HTTP 400 from `…/auth/v1/token` | Wrong email/password; email confirmation required in Supabase; wrong project URL/anon key. |
 | Turso ping fails **after** sign-in when **`LUMEN_CLOUD_SYNC_AUTH_TOKEN` is unset** | Lumen is using the Supabase JWT as bearer; Turso must trust it (**§6**) **or** set `LUMEN_CLOUD_SYNC_AUTH_TOKEN` so the platform token wins. |
 | JWKS URL returns empty `keys` | Supabase still on symmetric legacy JWT config; migrate to asymmetric signing keys. |
-| Turso dashboard shows **`device` only**, no `meeting` / transcript rows | Usually means local `sync_state` never had `pending_push` rows for those tables (library predates cloud enqueue). **Restart the desktop app once** after upgrading to a build with **DB migration v20** (backfills `sync_state`). Then trigger sync (wait for the interval or use Account after sign-in). Check Help → **Diagnostics** / logs for `cloud sync push meeting` warnings if rows still do not appear. |
+| Turso dashboard shows **`device` only**, no `meeting` / `transcript_document` rows | Usually means local `sync_state` never had `pending_push` rows for those tables (library predates cloud enqueue). **Restart the desktop app once** after upgrading to a build with **DB migration v20** (backfills `sync_state`). Ensure Turso has the **`transcript_document` table** (baseline §3.5 or `docs/sql/turso-migration-0015-transcript-document.sql` on older remotes). Then trigger sync. Check Help → **Diagnostics** / logs for `cloud sync push meeting` or `cloud sync push transcript_document` warnings if rows still do not appear. |
 | Cloud sync UI looks stuck on **Pending** | Open Settings → Cloud sync → **Show technical details**. If "Outstanding changes" stays the same after several seconds, look at "Last ping": **failed** → no network or Turso bearer is rejected (re-check §6); **ok** → check the app log for `cloud sync push <table>` warnings (per-row remote error). The worker retries with each local write, so a single failed push is normal and clears itself. |
 
 ## 9. Security reminders (non-negotiable)
@@ -394,6 +421,10 @@ Supabase access tokens typically use `iss` like `https://YOUR_PROJECT_REF.supaba
 - `apps/desktop/src-tauri/src/sync/turso.rs` — bearer selection order
 - `apps/desktop/src-tauri/src/ipc/cloud_sync.rs` — `trigger_cloud_sync_now`, `get_sync_status_summary`
 - `apps/desktop/src/hooks/useSyncStatus.ts` — UI state mapping (5 user-facing states)
+- `docs/sql/turso-flush-replicated-tables.sql` — `DROP TABLE` all replicated Turso tables before re-applying the baseline
+- `docs/sql/turso-baseline-schema.sql` — empty Turso DB DDL (includes `transcript_document`; brief 0015 phase 4)
+- `docs/sql/turso-migration-0015-transcript-document.sql` — add `transcript_document` to older Turso databases
 - `briefs/0014-cloud-sync-and-profiles.md` — product architecture (see §D.5 for cadence)
+- `briefs/0015-cloud-sync-document-model.md` — transcript document sync and local rebuild model
 
 When changing auth behavior, update **this guide** in the same PR so operators and agents stay aligned.

@@ -1,8 +1,15 @@
 -- Lumen Turso / libSQL baseline (brief 0014)
 --
 -- Matches the desktop SQLite schema through migration v18 (user_version 18),
--- plus optional `row_version` on replicated tables for future conflict
+-- plus `transcript_document` (brief 0015 phase 4) and optional `row_version` on replicated tables for future conflict
 -- handling (defaults to 1; current meeting upserts omit it).
+--
+-- **Full flush + regenerate** (same DB name / URL; wipes remote rows only):
+--   turso db shell YOUR_DB < docs/sql/turso-flush-replicated-tables.sql
+--   turso db shell YOUR_DB < docs/sql/turso-baseline-schema.sql
+--
+-- Local SQLite is unchanged; after sign-in, the next sync **pushes** pending local
+-- rows back to Turso. See comments in `turso-flush-replicated-tables.sql`.
 --
 -- Apply once to an empty Turso database (replace YOUR_DB):
 --   turso db shell YOUR_DB < docs/sql/turso-baseline-schema.sql
@@ -46,6 +53,22 @@ CREATE TABLE IF NOT EXISTS recording (
     deleted_at INTEGER,
     row_version INTEGER NOT NULL DEFAULT 1
 );
+
+CREATE TABLE IF NOT EXISTS transcript_document (
+    meeting_id TEXT PRIMARY KEY REFERENCES meeting (id) ON DELETE CASCADE,
+    content BLOB NOT NULL,
+    content_size INTEGER NOT NULL,
+    segment_count INTEGER NOT NULL,
+    doc_schema INTEGER NOT NULL DEFAULT 1,
+    row_version INTEGER NOT NULL DEFAULT 1,
+    user_id TEXT,
+    updated_at INTEGER NOT NULL,
+    deleted_at INTEGER,
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_transcript_document_user_updated
+    ON transcript_document (user_id, updated_at);
 
 CREATE TABLE IF NOT EXISTS transcript_segment (
     id TEXT PRIMARY KEY,
