@@ -26,6 +26,12 @@ export interface CloudSyncDiagnostics {
   lastRemotePingSucceeded: boolean | null;
   /** True while a full sync tick (remote ping, push, pull) is running. */
   syncTickActive: boolean;
+  /** Wall-clock Unix ms when the last sync tick finished, if any tick has completed. */
+  lastSyncTickCompletedAtUnixMs: number | null;
+  /** How long the last tick took (ms), when known. */
+  lastSyncTickDurationMs: number | null;
+  /** Resolved max push batches per sync tick (env `LUMEN_CLOUD_SYNC_MAX_PUSH_ROUNDS`, default 40). */
+  maxPushRoundsPerTick: number;
 }
 
 /** Mirrors Rust `sync::supabase_auth::SupabaseAuthStatus` (camelCase). */

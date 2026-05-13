@@ -6,7 +6,8 @@
 //! rows when local data changes.
 //!
 //! [`DbHandle::sync_claim_pending_push_batch`] is used by [`push_tick`] after a
-//! successful Turso ping. On every process start we call
+//! successful Turso ping; claims are ordered like the push worker (parents before children),
+//! not raw `table_name` lexicographic order. On every process start we call
 //! [`DbHandle::recover_sync_queue_stale_in_flight`] so a crash mid-push does not
 //! strand rows in `in_flight` forever.
 //!
@@ -102,6 +103,27 @@ impl SyncPushTable {
         }
     }
 }
+
+/// `ORDER BY` clause (including trailing `, row_id`) so [`crate::db::DbHandle::sync_claim_pending_push_batch`]
+/// claims rows in the same dependency order as [`crate::sync::push_tick`] upserts — **not**
+/// lexicographic `table_name` (which would pull `device` before `meeting` and break Turso FK
+/// inserts).
+pub const SYNC_STATE_CLAIM_ORDER_BY: &str = "CASE table_name \
+  WHEN 'meeting' THEN 0 \
+  WHEN 'device' THEN 1 \
+  WHEN 'voice_profile' THEN 2 \
+  WHEN 'voice_embedding' THEN 3 \
+  WHEN 'voice_profile_identifier' THEN 4 \
+  WHEN 'speaker' THEN 5 \
+  WHEN 'speaker_embedding' THEN 6 \
+  WHEN 'recording' THEN 7 \
+  WHEN 'transcript_segment' THEN 8 \
+  WHEN 'summary' THEN 9 \
+  WHEN 'summary_section' THEN 10 \
+  WHEN 'summary_action_item' THEN 11 \
+  WHEN 'summary_timestamp' THEN 12 \
+  WHEN 'private_note' THEN 13 \
+  ELSE 99 END, row_id";
 
 /// One row from `sync_state` for debugging / a future push worker.
 #[derive(Debug, Clone, Serialize)]

@@ -1889,8 +1889,8 @@ impl DbHandle {
     }
 
     /// Atomically moves up to `limit` `pending_push` rows to `in_flight` in
-    /// `table_name` / `row_id` order. Returns the claimed keys with state
-    /// `in_flight`. `limit` is clamped to 1..=500.
+    /// cloud push dependency order (see [`crate::sync::SYNC_STATE_CLAIM_ORDER_BY`]), then by `row_id`.
+    /// Returns the claimed keys with state `in_flight`. `limit` is clamped to 1..=500.
     pub fn sync_claim_pending_push_batch(
         &self,
         limit: usize,
@@ -1898,12 +1898,14 @@ impl DbHandle {
         let cap = limit.clamp(1, 500) as i64;
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
-        let mut stmt = tx.prepare(
+        let sql = format!(
             "SELECT table_name, row_id FROM sync_state
              WHERE state = ?1
-             ORDER BY table_name, row_id
+             ORDER BY {}
              LIMIT ?2",
-        )?;
+            crate::sync::SYNC_STATE_CLAIM_ORDER_BY
+        );
+        let mut stmt = tx.prepare(&sql)?;
         let keys: Vec<(String, String)> = stmt
             .query_map(params![crate::sync::STATE_PENDING_PUSH, cap], |row| {
                 Ok((row.get(0)?, row.get(1)?))
@@ -6136,6 +6138,26 @@ mod overlapping_schema_migration_tests {
             .unwrap()
         };
         assert_eq!(in_flight, 1);
+    }
+
+    #[test]
+    fn sync_claim_pending_push_orders_dependency_not_lexicographic() {
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        mark_install_device_sync_clean(&db);
+        db.insert_meeting("m-ord").unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE sync_state SET state = 'pending_push' WHERE table_name = 'device'",
+                [],
+            )
+            .unwrap();
+        }
+        let claimed = db.sync_claim_pending_push_batch(1).unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].table_name, "meeting");
+        assert_eq!(claimed[0].row_id, "m-ord");
     }
 
     #[test]

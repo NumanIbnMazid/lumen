@@ -24,9 +24,15 @@ pub struct CloudSyncDiagnostics {
     pub supabase_signed_in: bool,
     /// `None` until a ping has been attempted with URL + bearer (e.g. background tick).
     pub last_remote_ping_succeeded: Option<bool>,
-    /// True while a cloud sync tick (ping + push + pull) is running; `sync_state.in_flight` alone
+    /// True while a cloud sync tick (ping + push, pull) is running; `sync_state.in_flight` alone
     /// is often zero because claims finish quickly.
     pub sync_tick_active: bool,
+    /// Wall-clock Unix ms when the last tick finished (any outcome), if a tick has completed.
+    pub last_sync_tick_completed_at_unix_ms: Option<i64>,
+    /// Duration of the last tick in ms (ping + push rounds + pull).
+    pub last_sync_tick_duration_ms: Option<u32>,
+    /// Resolved cap on push batches per sync tick (env `LUMEN_CLOUD_SYNC_MAX_PUSH_ROUNDS`, default 40).
+    pub max_push_rounds_per_tick: u32,
 }
 
 /// Snapshot for bug reports and support (paths are OS-standard per Tauri).
@@ -92,6 +98,9 @@ pub fn get_diagnostic_info(
         supabase_signed_in,
         last_remote_ping_succeeded: push_tick::last_remote_ping_succeeded(),
         sync_tick_active: push_tick::cloud_sync_tick_active(),
+        last_sync_tick_completed_at_unix_ms: push_tick::last_sync_tick_completed_at_unix_ms(),
+        last_sync_tick_duration_ms: push_tick::last_sync_tick_duration_ms(),
+        max_push_rounds_per_tick: push_tick::max_push_rounds_per_tick(),
     };
 
     Ok(DiagnosticInfo {

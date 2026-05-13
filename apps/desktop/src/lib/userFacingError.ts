@@ -41,15 +41,20 @@ function stringifyReason(reason: unknown): string {
 
 /** User-safe copy for cloud OAuth / loopback failures (no ports, URLs, or vendor strings). */
 function userMessageForCloudSignInFailure(lower: string): string {
-  if (lower.includes('another sign-in is already in progress')) {
-    return 'Another sign-in is already in progress. Wait for it to finish, then try again.';
+  if (
+    lower.includes('still waiting for the browser') ||
+    lower.includes('another sign-in is already in progress') ||
+    lower.includes('sign-in attempt is still')
+  ) {
+    return 'A sign-in is still finishing in the background. If you closed the browser tab, wait about a minute, then try Continue with Google again.';
   }
   if (lower.includes('could not open your browser')) {
     return 'Cloud sign-in could not open your browser. Check that a default browser is set, then try again.';
   }
   if (
     lower.includes('did not finish in the browser') ||
-    lower.includes('cloud sign-in did not finish')
+    lower.includes('cloud sign-in did not finish') ||
+    lower.includes('did not complete in the browser')
   ) {
     return 'Cloud sign-in did not finish in the browser. Try again.';
   }
@@ -89,9 +94,12 @@ export function describeUnknownError(reason: unknown): UserFacingError {
   if (
     lower.includes('cloud sign-in could not start') ||
     lower.includes('another sign-in is already in progress') ||
+    lower.includes('sign-in attempt is still') ||
+    lower.includes('still waiting for the browser') ||
     lower.includes('cloud sign-in could not open your browser') ||
     lower.includes('cloud sign-in did not finish') ||
     lower.includes('cloud sign-in could not be verified') ||
+    lower.includes('did not complete in the browser') ||
     lower.includes('sign-in timed out') ||
     lower.includes('address already in use') ||
     lower.includes('57483') ||

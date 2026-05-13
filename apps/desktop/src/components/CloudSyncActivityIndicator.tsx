@@ -16,7 +16,7 @@ export function CloudSyncActivityIndicator() {
       title={
         syncing
           ? 'Cloud library sync in progress'
-          : `${pendingPush} change group(s) waiting to upload when you are online`
+          : `${pendingPush} change group(s) still in the local upload queue (Sync now or when online)`
       }
       aria-live="polite"
     >
@@ -32,7 +32,7 @@ export function CloudSyncActivityIndicator() {
             style={{ backgroundColor: 'var(--lumen-status-warn-text)' }}
             aria-hidden
           />
-          <span>Queued</span>
+          <span>To upload</span>
         </>
       )}
     </div>

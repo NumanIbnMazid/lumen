@@ -28,11 +28,12 @@ const REFRESH_TOKEN_FILENAME: &str = "supabase_refresh_token.json";
 /// Loopback redirect for OAuth (PKCE). Must be allowed in Supabase → Authentication → URL config.
 const OAUTH_CALLBACK_PORT: u16 = 57483;
 const OAUTH_CALLBACK_PATH: &str = "/oauth/callback";
-const OAUTH_BROWSER_WAIT: Duration = Duration::from_secs(120);
+/// Max time to wait for the browser to hit the loopback callback after we open it. Shorter than
+/// the old 120s outer timeout so closing the auth tab releases the in-process mutex quickly.
+const OAUTH_CALLBACK_WAIT: Duration = Duration::from_secs(75);
 
 /// Stable user-facing copy (SignIn + `userFacingError`); technical detail goes to logs + diagnostics only.
-const MSG_OAUTH_ANOTHER_IN_FLIGHT: &str =
-    "Another sign-in is already in progress. Wait for it to finish, then try again.";
+const MSG_OAUTH_ANOTHER_IN_FLIGHT: &str = "A sign-in attempt is still waiting for the browser. If you closed the sign-in tab, wait about a minute, then try Continue with Google again.";
 const MSG_OAUTH_COULD_NOT_START: &str = "Cloud sign-in could not start. Try again in a few seconds. For technical details, open Help and copy the diagnostic report.";
 const MSG_OAUTH_BROWSER: &str =
     "Cloud sign-in could not open your browser. Check that a default browser is set, then try again.";
@@ -477,10 +478,23 @@ async fn sign_in_with_oauth_inner(provider: &str) -> Result<SupabaseAuthStatus, 
         return Err(MSG_OAUTH_BROWSER.to_string());
     }
 
-    let query = read_oauth_callback_once(&listener).await.map_err(|e| {
-        record_auth_diagnostic(format!("oauth callback I/O: {e}"));
-        MSG_OAUTH_COULD_NOT_START.to_string()
-    })?;
+    let query = match timeout(OAUTH_CALLBACK_WAIT, read_oauth_callback_once(&listener)).await {
+        Ok(Ok(q)) => q,
+        Ok(Err(e)) => {
+            record_auth_diagnostic(format!("oauth callback I/O: {e}"));
+            return Err(MSG_OAUTH_COULD_NOT_START.to_string());
+        }
+        Err(_elapsed) => {
+            record_auth_diagnostic(
+                "oauth callback: timed out waiting for browser (tab closed or no redirect)"
+                    .to_string(),
+            );
+            return Err(
+                "Sign-in did not complete in the browser. If you closed the tab, try Continue with Google again."
+                    .to_string(),
+            );
+        }
+    };
     let (code, err) = parse_oauth_callback_query(&query);
     if let Some(e) = err {
         record_auth_diagnostic(format!("oauth callback provider error: {e}"));
@@ -522,14 +536,7 @@ pub async fn sign_in_with_oauth(provider: &str) -> Result<SupabaseAuthStatus, St
         "apple" => "apple",
         _ => return Err("Unsupported provider. Use google or apple.".to_string()),
     };
-    timeout(OAUTH_BROWSER_WAIT, sign_in_with_oauth_inner(provider))
-        .await
-        .map_err(|_| {
-            record_auth_diagnostic(
-                "supabase OAuth: timed out waiting for browser callback (120s)".to_string(),
-            );
-            "Sign-in timed out. Close extra browser tabs and try again.".to_string()
-        })?
+    sign_in_with_oauth_inner(provider).await
 }
 
 /// Refresh grant (`grant_type=refresh_token`).

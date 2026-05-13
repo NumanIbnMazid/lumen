@@ -41,6 +41,9 @@ vi.mock('@tauri-apps/api/core', () => ({
           supabaseSignedIn: false,
           lastRemotePingSucceeded: null,
           syncTickActive: false,
+          lastSyncTickCompletedAtUnixMs: null,
+          lastSyncTickDurationMs: null,
+          maxPushRoundsPerTick: 40,
         },
       });
     }

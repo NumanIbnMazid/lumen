@@ -104,6 +104,9 @@ export function HelpDiagnosticsPanel() {
       `LUMEN_SUPABASE_URL + ANON configured: ${info?.cloudSync.supabaseUrlConfigured ?? '?'}`,
       `Supabase signed in (memory): ${info?.cloudSync.supabaseSignedIn ?? '?'}`,
       `Sync tick active: ${info?.cloudSync.syncTickActive ?? '?'}`,
+      `Last sync tick completed (unix ms): ${info?.cloudSync.lastSyncTickCompletedAtUnixMs ?? 'none'}`,
+      `Last sync tick duration ms: ${info?.cloudSync.lastSyncTickDurationMs ?? 'none'}`,
+      `Max push batches / tick (LUMEN_CLOUD_SYNC_MAX_PUSH_ROUNDS): ${info?.cloudSync.maxPushRoundsPerTick ?? '?'}`,
       `Remote / Turso: ${info?.cloudSync ? formatCloudSyncForReport(info.cloudSync) : '?'}`,
       '',
     ];
@@ -196,11 +199,15 @@ export function HelpDiagnosticsPanel() {
             <dd style={{ color: 'var(--lumen-text-secondary)' }}>
               {info.syncQueue.pendingPush} waiting to upload · {info.syncQueue.inFlight} in flight
               (brief) · {info.syncQueue.totalRows} rows · tick{' '}
-              {info.cloudSync.syncTickActive ? 'active' : 'idle'}
+              {info.cloudSync.syncTickActive ? 'active' : 'not running'}
             </dd>
             <dt style={{ color: 'var(--lumen-text-muted)' }}>Remote DB</dt>
             <dd style={{ color: 'var(--lumen-text-secondary)' }}>
               {formatCloudSyncRemoteUi(info.cloudSync)}
+            </dd>
+            <dt style={{ color: 'var(--lumen-text-muted)' }}>Push batches / tick</dt>
+            <dd style={{ color: 'var(--lumen-text-secondary)' }}>
+              {info.cloudSync.maxPushRoundsPerTick} (env LUMEN_CLOUD_SYNC_MAX_PUSH_ROUNDS, 1–200)
             </dd>
           </dl>
           <div

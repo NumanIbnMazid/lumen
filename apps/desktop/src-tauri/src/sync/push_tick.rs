@@ -9,15 +9,17 @@
 //! `speaker_embedding` → `recording` → `transcript_segment` → `summary` →
 //! `summary_section` → `summary_action_item` → `summary_timestamp` →
 //! `private_note`), then marks rows `clean` or reverts with `last_error`. Other
-//! tables are reverted until their push paths exist. It then runs a Turso → local
-//! `meeting` pull slice ([`super::pull_tick::pull_once_after_ping`]).
+//! tables are reverted until their push paths exist. After ping it runs up to
+//! [`max_push_rounds_per_tick`] push batches per tick (configurable), then two Turso → local pulls
+//! ([`super::pull_tick::pull_once_after_ping`]) so large backlogs spread across ticks unless the cap
+//! is raised.
 
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU8, Ordering},
-        OnceLock,
+        Mutex as StdMutex, OnceLock,
     },
-    time::Duration,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use tokio::sync::Mutex;
@@ -30,6 +32,53 @@ const PING_FAIL: u8 = 2;
 static LAST_REMOTE_PING_OUTCOME: AtomicU8 = AtomicU8::new(PING_UNKNOWN);
 static WARNED_MISSING_AUTH_TOKEN: AtomicBool = AtomicBool::new(false);
 static CLOUD_SYNC_TICK_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// `(end_unix_ms, duration_ms)` from the last completed [`run_cloud_sync_tick`] (any outcome).
+static LAST_SYNC_TICK_SUMMARY: OnceLock<StdMutex<Option<(i64, u32)>>> = OnceLock::new();
+
+fn last_sync_tick_summary_mtx() -> &'static StdMutex<Option<(i64, u32)>> {
+    LAST_SYNC_TICK_SUMMARY.get_or_init(|| StdMutex::new(None))
+}
+
+fn unix_ms_wall_clock() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis().min(i128::from(i64::MAX) as u128) as i64)
+        .unwrap_or(0)
+}
+
+fn record_sync_tick_finished(start: Instant) {
+    let end = unix_ms_wall_clock();
+    let dur_ms =
+        u32::try_from(start.elapsed().as_millis().min(u128::from(u32::MAX))).unwrap_or(u32::MAX);
+    if let Ok(mut g) = last_sync_tick_summary_mtx().lock() {
+        *g = Some((end, dur_ms));
+    }
+}
+
+/// Wall-clock ms (Unix) when the last cloud sync tick finished, if any tick has completed.
+pub fn last_sync_tick_completed_at_unix_ms() -> Option<i64> {
+    last_sync_tick_summary_mtx()
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|(t, _)| *t))
+}
+
+/// How long the last tick took (ping + push rounds + pull), milliseconds.
+pub fn last_sync_tick_duration_ms() -> Option<u32> {
+    last_sync_tick_summary_mtx()
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|(_, d)| *d))
+}
+
+struct SyncTickFinishedRecorder(Instant);
+
+impl Drop for SyncTickFinishedRecorder {
+    fn drop(&mut self) {
+        record_sync_tick_finished(self.0);
+    }
+}
 
 struct CloudSyncTickActiveGuard;
 
@@ -63,6 +112,33 @@ pub fn last_remote_ping_succeeded() -> Option<bool> {
 
 fn record_remote_ping_outcome(ok: bool) {
     LAST_REMOTE_PING_OUTCOME.store(if ok { PING_OK } else { PING_FAIL }, Ordering::SeqCst);
+}
+
+const MAX_PUSH_ROUNDS_ENV: &str = "LUMEN_CLOUD_SYNC_MAX_PUSH_ROUNDS";
+const DEFAULT_MAX_PUSH_ROUNDS: u32 = 40;
+const ABS_MAX_PUSH_ROUNDS_CAP: u32 = 200;
+
+fn parse_max_push_rounds_env_value(s: &str) -> Option<u32> {
+    if s.is_empty() {
+        return None;
+    }
+    s.parse::<u32>().ok()
+}
+
+fn clamp_push_rounds(n: u32) -> u32 {
+    n.clamp(1, ABS_MAX_PUSH_ROUNDS_CAP)
+}
+
+/// How many `sync_claim_pending_push_batch` iterations to run after a successful ping, per tick.
+/// Set `LUMEN_CLOUD_SYNC_MAX_PUSH_ROUNDS` (default **40**, clamped **1..=200**). Higher drains the
+/// queue faster but each tick takes longer.
+#[must_use]
+pub fn max_push_rounds_per_tick() -> u32 {
+    std::env::var(MAX_PUSH_ROUNDS_ENV)
+        .ok()
+        .and_then(|v| parse_max_push_rounds_env_value(v.trim()))
+        .map(clamp_push_rounds)
+        .unwrap_or(DEFAULT_MAX_PUSH_ROUNDS)
 }
 
 /// Non-empty `LUMEN_CLOUD_SYNC_URL` opts into the background sync loop.
@@ -102,6 +178,8 @@ fn clip_push_error_message(msg: &str) -> String {
 /// Runs one interval tick: optional Turso ping, then push and meeting pull when ping succeeded.
 pub async fn run_cloud_sync_tick(db: &std::sync::Arc<crate::db::DbHandle>) {
     let _tick_guard = cloud_sync_tick_mutex().lock().await;
+    let tick_start = Instant::now();
+    let _finished_recorder = SyncTickFinishedRecorder(tick_start);
     CLOUD_SYNC_TICK_ACTIVE.store(true, Ordering::SeqCst);
     let _active_clear = CloudSyncTickActiveGuard;
 
@@ -137,16 +215,35 @@ pub async fn run_cloud_sync_tick(db: &std::sync::Arc<crate::db::DbHandle>) {
     }
 
     if remote_reachable {
-        if let Err(e) = push_once_after_ping(db).await {
-            log::warn!("cloud sync push: {e}");
+        let max_push_rounds = max_push_rounds_per_tick();
+        for round in 0..max_push_rounds {
+            match push_once_after_ping(db).await {
+                Err(e) => {
+                    log::warn!("cloud sync push: {e}");
+                    break;
+                }
+                Ok(false) => break,
+                Ok(true) => {
+                    if round + 1 == max_push_rounds {
+                        log::info!(
+                            "cloud sync push: stopped after {max_push_rounds} batches (env {MAX_PUSH_ROUNDS_ENV}; queue may still have rows)"
+                        );
+                    }
+                }
+            }
         }
         if let Err(e) = super::pull_tick::pull_once_after_ping(db).await {
-            log::warn!("cloud sync pull: {e}");
+            log::warn!("cloud sync pull (1): {e}");
+        }
+        if let Err(e) = super::pull_tick::pull_once_after_ping(db).await {
+            log::warn!("cloud sync pull (2): {e}");
         }
     }
 }
 
-async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Result<(), String> {
+/// One push batch after a successful ping. Returns `Ok(true)` if work was claimed (more batches may
+/// be needed), `Ok(false)` if there was nothing to send.
+async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Result<bool, String> {
     let (url, token) = super::turso::remote_credentials().ok_or("remote credentials missing")?;
 
     let db_claim = db.clone();
@@ -156,7 +253,7 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
         .map_err(|e| format!("sync claim: {e}"))?;
 
     if claimed.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
 
     let meeting_table = super::SyncPushTable::Meeting.as_str();
@@ -814,7 +911,7 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
             .map_err(|e| format!("mark clean: {e}"))?;
     }
 
-    Ok(())
+    Ok(true)
 }
 
 /// Spawns a low-frequency interval task. Call from `main` setup after `DbHandle` is ready.
@@ -830,6 +927,28 @@ pub fn spawn_background_worker(db: std::sync::Arc<crate::db::DbHandle>) {
             run_cloud_sync_tick(&db).await;
         }
     });
+}
+
+#[cfg(test)]
+mod max_push_rounds_tests {
+    use super::clamp_push_rounds;
+    use super::parse_max_push_rounds_env_value;
+
+    #[test]
+    fn parse_accepts_unsigned() {
+        assert_eq!(parse_max_push_rounds_env_value(""), None);
+        assert_eq!(parse_max_push_rounds_env_value("abc"), None);
+        assert_eq!(parse_max_push_rounds_env_value("0"), Some(0));
+        assert_eq!(parse_max_push_rounds_env_value("15"), Some(15));
+    }
+
+    #[test]
+    fn clamp_respects_bounds() {
+        assert_eq!(clamp_push_rounds(0), 1);
+        assert_eq!(clamp_push_rounds(1), 1);
+        assert_eq!(clamp_push_rounds(200), 200);
+        assert_eq!(clamp_push_rounds(201), 200);
+    }
 }
 
 #[cfg(test)]
