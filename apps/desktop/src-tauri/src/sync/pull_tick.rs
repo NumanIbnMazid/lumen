@@ -14,6 +14,14 @@ fn meeting_pull_watermark(row: &crate::sync::MeetingPushRow) -> i64 {
 
 /// Fetches remote changes and applies them locally without enqueueing push (`sync_state` untouched).
 pub async fn pull_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Result<(), String> {
+    if super::supabase_auth::is_supabase_env_configured()
+        && !super::turso::uses_env_token_as_turso_bearer()
+    {
+        super::supabase_auth::ensure_fresh_access_token()
+            .await
+            .map_err(|e| format!("supabase session: {e}"))?;
+    }
+
     let (url, token) = super::turso::remote_credentials().ok_or("remote credentials missing")?;
 
     let remote_db = libsql::Builder::new_remote(url, token)

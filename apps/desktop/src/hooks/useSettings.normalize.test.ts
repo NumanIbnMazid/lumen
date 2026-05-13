@@ -25,6 +25,14 @@ function baseSettings(overrides: Partial<Settings> = {}): Settings {
     theme: 'system',
     speakerMatchThreshold: 0.82,
     recordingsDirectory: '',
+    cloudAccountProfile: {
+      displayName: '',
+      dateOfBirth: '',
+      profession: '',
+      organization: '',
+      jobTitle: '',
+      avatarFileName: null,
+    },
     ...overrides,
   };
 }

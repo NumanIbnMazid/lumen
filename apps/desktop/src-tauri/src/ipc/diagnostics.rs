@@ -2,8 +2,9 @@ use serde::Serialize;
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, State};
 
-use crate::db::DbHandle;
+use crate::db::{active_blob_backend, DbHandle};
 use crate::sync::push_tick;
+use crate::sync::supabase_auth;
 use crate::sync::SyncQueueSnapshot;
 
 /// Turso / libSQL connectivity hints for support (no secrets).
@@ -11,11 +12,21 @@ use crate::sync::SyncQueueSnapshot;
 #[serde(rename_all = "camelCase")]
 pub struct CloudSyncDiagnostics {
     pub url_configured: bool,
+    /// True when Turso can obtain a bearer (admin-configured env token, valid Supabase access JWT,
+    /// or persisted refresh token on disk).
     pub auth_token_configured: bool,
-    /// Non-empty when `LUMEN_CLOUD_SYNC_USER_ID` is set (pull cursor + remote row filter).
+    /// Non-empty resolved [`crate::sync::cloud_sync_actor_user_id`] (Supabase session or
+    /// `LUMEN_CLOUD_SYNC_USER_ID`).
     pub actor_user_id_configured: bool,
-    /// `None` until a ping has been attempted with both URL and token (e.g. background tick).
+    /// `LUMEN_SUPABASE_URL` + `LUMEN_SUPABASE_ANON_KEY` (trimmed, non-empty).
+    pub supabase_url_configured: bool,
+    /// In-memory Supabase session present (may still be refreshing for Turso).
+    pub supabase_signed_in: bool,
+    /// `None` until a ping has been attempted with URL + bearer (e.g. background tick).
     pub last_remote_ping_succeeded: Option<bool>,
+    /// True while a cloud sync tick (ping + push + pull) is running; `sync_state.in_flight` alone
+    /// is often zero because claims finish quickly.
+    pub sync_tick_active: bool,
 }
 
 /// Snapshot for bug reports and support (paths are OS-standard per Tauri).
@@ -30,6 +41,10 @@ pub struct DiagnosticInfo {
     pub log_directory: Option<String>,
     /// Typical active log file basename / hint for users opening the folder manually.
     pub primary_log_file_hint: Option<String>,
+    /// Last browser / loopback OAuth failure (no secrets). Cleared after successful cloud sign-in.
+    pub last_auth_diagnostic: Option<String>,
+    /// Future off-row attachments; today always `None` (see `db::blob_storage`).
+    pub blob_storage_backend: String,
     /// Local `sync_state` queue (brief 0014); zeros until writes enqueue rows.
     pub sync_queue: SyncQueueSnapshot,
     pub cloud_sync: CloudSyncDiagnostics,
@@ -58,17 +73,25 @@ pub fn get_diagnostic_info(
     let url_configured = std::env::var("LUMEN_CLOUD_SYNC_URL")
         .map(|s| !s.trim().is_empty())
         .unwrap_or(false);
-    let auth_token_configured = std::env::var("LUMEN_CLOUD_SYNC_AUTH_TOKEN")
+    let env_auth = std::env::var("LUMEN_CLOUD_SYNC_AUTH_TOKEN")
         .map(|s| !s.trim().is_empty())
         .unwrap_or(false);
-    let actor_user_id_configured = std::env::var("LUMEN_CLOUD_SYNC_USER_ID")
-        .map(|s| !s.trim().is_empty())
+    let auth_token_configured = env_auth
+        || supabase_auth::has_usable_access_token()
+        || supabase_auth::has_persisted_refresh_token();
+    let actor_user_id_configured = !crate::sync::cloud_sync_actor_user_id().is_empty();
+    let supabase_url_configured = supabase_auth::is_supabase_env_configured();
+    let supabase_signed_in = supabase_auth::auth_status()
+        .map(|s| s.signed_in)
         .unwrap_or(false);
     let cloud_sync = CloudSyncDiagnostics {
         url_configured,
         auth_token_configured,
         actor_user_id_configured,
+        supabase_url_configured,
+        supabase_signed_in,
         last_remote_ping_succeeded: push_tick::last_remote_ping_succeeded(),
+        sync_tick_active: push_tick::cloud_sync_tick_active(),
     };
 
     Ok(DiagnosticInfo {
@@ -78,6 +101,8 @@ pub fn get_diagnostic_info(
         bundle_identifier: "app.lumen.desktop".to_string(),
         log_directory,
         primary_log_file_hint,
+        last_auth_diagnostic: supabase_auth::last_auth_diagnostic_snapshot(),
+        blob_storage_backend: active_blob_backend().as_api_str().to_string(),
         sync_queue,
         cloud_sync,
     })

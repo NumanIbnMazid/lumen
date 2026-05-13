@@ -17,10 +17,23 @@ export interface SyncQueuePeekRow {
 /** Mirrors Rust `ipc::diagnostics::CloudSyncDiagnostics` (camelCase). */
 export interface CloudSyncDiagnostics {
   urlConfigured: boolean;
+  /** True when Turso can obtain a bearer (env token, valid Supabase JWT, or stored refresh). */
   authTokenConfigured: boolean;
-  /** True when `LUMEN_CLOUD_SYNC_USER_ID` is set (sync pull cursor + Turso row filter). */
+  /** True when the resolved sync user id is non-empty (Supabase session or `LUMEN_CLOUD_SYNC_USER_ID`). */
   actorUserIdConfigured: boolean;
+  supabaseUrlConfigured: boolean;
+  supabaseSignedIn: boolean;
   lastRemotePingSucceeded: boolean | null;
+  /** True while a full sync tick (remote ping, push, pull) is running. */
+  syncTickActive: boolean;
+}
+
+/** Mirrors Rust `sync::supabase_auth::SupabaseAuthStatus` (camelCase). */
+export interface SupabaseAuthStatus {
+  signedIn: boolean;
+  userId: string | null;
+  userEmail: string | null;
+  supabaseUrlConfigured: boolean;
 }
 
 /** Mirrors Rust `ipc::diagnostics::DiagnosticInfo` (camelCase). */
@@ -31,6 +44,10 @@ export interface DiagnosticInfo {
   bundleIdentifier: string;
   logDirectory: string | null;
   primaryLogFileHint: string | null;
+  /** Last OAuth loopback failure detail for support (no secrets). */
+  lastAuthDiagnostic: string | null;
+  /** Future large-payload storage; `none` until wired. */
+  blobStorageBackend: string;
   syncQueue: SyncQueueSnapshot;
   cloudSync: CloudSyncDiagnostics;
 }

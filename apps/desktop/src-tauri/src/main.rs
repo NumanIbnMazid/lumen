@@ -24,6 +24,8 @@ use std::{
 
 use audio::RecordingHandle;
 use db::DbHandle;
+use ipc::account_profile::{import_profile_avatar, resolve_profile_avatar_path};
+use ipc::cloud_sync::trigger_cloud_sync_now;
 use ipc::diagnostics::{get_diagnostic_info, open_external_url, reveal_log_folder};
 use ipc::sync_queue::peek_sync_queue;
 use ipc::{
@@ -49,6 +51,10 @@ use ipc::{
         stop_recording,
     },
     settings::{get_settings, save_settings},
+    supabase_auth::{
+        get_supabase_auth_status, supabase_delete_my_account, supabase_request_password_reset,
+        supabase_sign_in_with_oauth, supabase_sign_in_with_password, supabase_sign_out,
+    },
     transcription::{
         close_overlay_window, get_active_transcription_backend, get_transcript_segments,
         get_transcript_segments_since, open_overlay_window, show_overlay_window,
@@ -403,17 +409,32 @@ fn load_optional_dotenv_files() {
     let tok = std::env::var("LUMEN_CLOUD_SYNC_AUTH_TOKEN")
         .map(|s| !s.trim().is_empty())
         .unwrap_or(false);
+    let supa = crate::sync::supabase_auth::is_supabase_env_configured();
     match (url, tok) {
         (true, true) => {
-            log_bootstrap("cloud sync: remote URL and auth token are present in process env");
+            log_bootstrap(
+                "cloud sync: remote URL and LUMEN_CLOUD_SYNC_AUTH_TOKEN are present in process env",
+            );
         }
-        (true, false) => log_bootstrap(
-            "cloud sync: remote URL is set; auth token missing (set LUMEN_CLOUD_SYNC_AUTH_TOKEN in .env)",
-        ),
+        (true, false) => {
+            let mut msg =
+                String::from("cloud sync: remote URL is set; LUMEN_CLOUD_SYNC_AUTH_TOKEN missing");
+            if supa {
+                msg.push_str(" (sign in under Settings → Cloud sync, or set a Turso token)");
+            } else {
+                msg.push_str(
+                    " (set LUMEN_SUPABASE_* for sign-in, or set LUMEN_CLOUD_SYNC_AUTH_TOKEN)",
+                );
+            }
+            log_bootstrap(&msg);
+        }
         (false, true) => log_bootstrap(
             "cloud sync: auth token is set without URL (set LUMEN_CLOUD_SYNC_URL in .env)",
         ),
         (false, false) => {}
+    }
+    if supa {
+        log_bootstrap("cloud sync: LUMEN_SUPABASE_URL + LUMEN_SUPABASE_ANON_KEY present (Supabase password sign-in)");
     }
 }
 
@@ -492,7 +513,30 @@ fn main() {
 
             let db = Arc::new(db);
             crate::sync::push_tick::spawn_background_worker(db.clone());
-            app.manage(db);
+            app.manage(db.clone());
+            let db_restore = db.clone();
+            tauri::async_runtime::spawn(async move {
+                if crate::sync::supabase_auth::is_supabase_env_configured() {
+                    match crate::sync::supabase_auth::restore_session_from_disk().await {
+                        Ok(()) => {
+                            if let Some(uid) = crate::sync::supabase_auth::session_user_id() {
+                                match tokio::task::spawn_blocking(move || {
+                                    db_restore.stamp_cloud_actor_user_id_if_missing(&uid)
+                                })
+                                .await
+                                {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(e)) => {
+                                        log::warn!("stamp local user_id after session restore: {e}")
+                                    }
+                                    Err(e) => log::warn!("stamp local user_id join after restore: {e}"),
+                                }
+                            }
+                        }
+                        Err(e) => log::debug!("Supabase session restore skipped: {e}"),
+                    }
+                }
+            });
             log::info!(
                 "lumen {} starting ({} / {})",
                 env!("CARGO_PKG_VERSION"),
@@ -535,6 +579,7 @@ fn main() {
             open_external_url,
             reveal_log_folder,
             peek_sync_queue,
+            trigger_cloud_sync_now,
             // recording
             list_audio_input_devices,
             start_recording,
@@ -568,6 +613,14 @@ fn main() {
             // settings
             get_settings,
             save_settings,
+            get_supabase_auth_status,
+            supabase_sign_in_with_password,
+            supabase_sign_in_with_oauth,
+            supabase_sign_out,
+            supabase_request_password_reset,
+            supabase_delete_my_account,
+            import_profile_avatar,
+            resolve_profile_avatar_path,
             list_devices,
             remove_device,
             get_install_device_id,

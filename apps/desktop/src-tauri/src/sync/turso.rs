@@ -1,18 +1,35 @@
 //! Remote Turso / libSQL client helpers (brief 0014).
 
-/// Returns `(database_url, auth_token)` when both env vars are non-empty after trim.
+/// Returns `(database_url, auth_token)` when the URL is set and a bearer token is available.
+///
+/// **Order:** non-empty `LUMEN_CLOUD_SYNC_AUTH_TOKEN` wins (Turso platform token). Otherwise the
+/// Supabase access JWT from [`super::supabase_auth`] after refresh — so you can stay signed in for
+/// `user.id` / sync cursors while Turso still accepts a CLI-issued token without JWKS bridging.
 pub fn remote_credentials() -> Option<(String, String)> {
     let url = std::env::var("LUMEN_CLOUD_SYNC_URL").ok()?;
     let url = url.trim();
     if url.is_empty() {
         return None;
     }
+    let token = cloud_sync_auth_token_from_env()
+        .or_else(|| super::supabase_auth::current_access_token_for_turso())?;
+    Some((url.to_string(), token))
+}
+
+fn cloud_sync_auth_token_from_env() -> Option<String> {
     let token = std::env::var("LUMEN_CLOUD_SYNC_AUTH_TOKEN").ok()?;
     let token = token.trim();
     if token.is_empty() {
-        return None;
+        None
+    } else {
+        Some(token.to_string())
     }
-    Some((url.to_string(), token.to_string()))
+}
+
+/// True when non-empty `LUMEN_CLOUD_SYNC_AUTH_TOKEN` will be chosen as the libSQL bearer (see
+/// [`remote_credentials`]). Background sync skips Supabase access-token refresh in that case.
+pub(crate) fn uses_env_token_as_turso_bearer() -> bool {
+    cloud_sync_auth_token_from_env().is_some()
 }
 
 /// Lightweight connectivity check (Hrana over HTTPS).
@@ -1004,4 +1021,51 @@ pub async fn fetch_private_notes_changed_since_remote(
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod remote_credentials_tests {
+    use std::sync::Mutex;
+
+    use super::super::supabase_auth;
+    use super::remote_credentials;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn prefers_lumen_cloud_sync_auth_token_over_supabase_access_jwt() {
+        let _g = ENV_LOCK.lock().expect("env test lock");
+        supabase_auth::test_reset_session_and_disk();
+        std::env::set_var("LUMEN_CLOUD_SYNC_URL", "libsql://example.turso.io");
+        std::env::set_var("LUMEN_CLOUD_SYNC_AUTH_TOKEN", "turso-cli-token");
+        supabase_auth::test_seed_session_with_access_token("supabase-access-jwt");
+        let (_, token) = remote_credentials().expect("remote_credentials");
+        assert_eq!(token, "turso-cli-token");
+        std::env::remove_var("LUMEN_CLOUD_SYNC_URL");
+        std::env::remove_var("LUMEN_CLOUD_SYNC_AUTH_TOKEN");
+        supabase_auth::test_reset_session_and_disk();
+    }
+
+    #[test]
+    fn falls_back_to_supabase_when_env_token_missing() {
+        let _g = ENV_LOCK.lock().expect("env test lock");
+        supabase_auth::test_reset_session_and_disk();
+        std::env::set_var("LUMEN_CLOUD_SYNC_URL", "libsql://example.turso.io");
+        supabase_auth::test_seed_session_with_access_token("only-supabase-jwt");
+        let (_, token) = remote_credentials().expect("remote_credentials");
+        assert_eq!(token, "only-supabase-jwt");
+        std::env::remove_var("LUMEN_CLOUD_SYNC_URL");
+        supabase_auth::test_reset_session_and_disk();
+    }
+
+    #[test]
+    fn uses_env_token_flag_trims_empty() {
+        let _g = ENV_LOCK.lock().expect("env test lock");
+        std::env::set_var("LUMEN_CLOUD_SYNC_AUTH_TOKEN", "not-empty");
+        assert!(super::uses_env_token_as_turso_bearer());
+        std::env::set_var("LUMEN_CLOUD_SYNC_AUTH_TOKEN", "   ");
+        assert!(!super::uses_env_token_as_turso_bearer());
+        std::env::remove_var("LUMEN_CLOUD_SYNC_AUTH_TOKEN");
+        assert!(!super::uses_env_token_as_turso_bearer());
+    }
 }

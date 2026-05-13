@@ -212,6 +212,42 @@ pub struct Settings {
     /// Absolute path for encrypted recordings (`<dir>/<meeting_id>/…wav.enc`). Empty uses `~/.lumen/recordings`.
     #[serde(default)]
     pub recordings_directory: String,
+    /// Optional display profile for the signed-in cloud account (stored locally in config.json).
+    #[serde(default)]
+    pub cloud_account_profile: CloudAccountProfile,
+}
+
+/// Optional profile fields shown in Account; stored locally (not the Supabase Auth user table).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudAccountProfile {
+    #[serde(default)]
+    pub display_name: String,
+    /// ISO `YYYY-MM-DD` when set.
+    #[serde(default)]
+    pub date_of_birth: String,
+    #[serde(default)]
+    pub profession: String,
+    #[serde(default)]
+    pub organization: String,
+    #[serde(default)]
+    pub job_title: String,
+    /// File name under `~/.lumen` from [`crate::ipc::account_profile::import_profile_avatar`].
+    #[serde(default)]
+    pub avatar_file_name: Option<String>,
+}
+
+impl Default for CloudAccountProfile {
+    fn default() -> Self {
+        Self {
+            display_name: String::new(),
+            date_of_birth: String::new(),
+            profession: String::new(),
+            organization: String::new(),
+            job_title: String::new(),
+            avatar_file_name: None,
+        }
+    }
 }
 
 fn default_summary_template() -> String {
@@ -271,6 +307,7 @@ impl Default for Settings {
             theme: default_theme(),
             speaker_match_threshold: default_speaker_match_threshold(),
             recordings_directory: String::new(),
+            cloud_account_profile: CloudAccountProfile::default(),
         }
     }
 }

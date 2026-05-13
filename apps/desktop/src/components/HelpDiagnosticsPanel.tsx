@@ -13,7 +13,8 @@ const ISSUES_URL = 'https://github.com/NumanIbnMazid/lumen/issues/new?labels=bug
 /** One-line remote status for Help (no secrets). */
 function formatCloudSyncRemoteUi(cloud: CloudSyncDiagnostics): string {
   if (!cloud.urlConfigured) return 'Off';
-  if (!cloud.authTokenConfigured) return 'URL set · token missing';
+  if (!cloud.authTokenConfigured) return 'URL set · auth missing';
+  if (cloud.syncTickActive) return 'Sync run active…';
   if (cloud.lastRemotePingSucceeded === null) return 'Pending…';
   return cloud.lastRemotePingSucceeded ? 'Reachable' : 'Unreachable';
 }
@@ -24,7 +25,7 @@ function formatCloudSyncForReport(cloud: CloudSyncDiagnostics): string {
     return 'n/a — LUMEN_CLOUD_SYNC_URL not set (remote checks off; see .env.example)';
   }
   if (!cloud.authTokenConfigured) {
-    return 'n/a — LUMEN_CLOUD_SYNC_AUTH_TOKEN not set (ping needs URL + token)';
+    return 'n/a — no Turso bearer (Supabase sign-in, stored refresh, or LUMEN_CLOUD_SYNC_AUTH_TOKEN)';
   }
   if (cloud.lastRemotePingSucceeded === null) {
     return 'not yet — background tick runs about every 2 min while the app is open';
@@ -85,6 +86,10 @@ export function HelpDiagnosticsPanel() {
       `Log directory: ${info?.logDirectory ?? '(unknown)'}`,
       `Primary log file (hint): ${info?.primaryLogFileHint ?? '(see folder)'}`,
       '',
+      '--- Auth / storage hints ---',
+      `Last cloud sign-in diagnostic: ${info?.lastAuthDiagnostic ?? 'none'}`,
+      `Blob storage backend: ${info?.blobStorageBackend ?? '?'}`,
+      '',
       '--- Local sync queue ---',
       `Total sync_state rows: ${info?.syncQueue.totalRows ?? '?'}`,
       `  pending_push: ${info?.syncQueue.pendingPush ?? '?'}`,
@@ -94,9 +99,12 @@ export function HelpDiagnosticsPanel() {
       '',
       '--- Remote DB (env) ---',
       `LUMEN_CLOUD_SYNC_URL set: ${info?.cloudSync.urlConfigured ?? '?'}`,
-      `LUMEN_CLOUD_SYNC_AUTH_TOKEN set: ${info?.cloudSync.authTokenConfigured ?? '?'}`,
-      `LUMEN_CLOUD_SYNC_USER_ID set: ${info?.cloudSync.actorUserIdConfigured ?? '?'}`,
-      `Last remote ping: ${info?.cloudSync ? formatCloudSyncForReport(info.cloudSync) : '?'}`,
+      `Turso bearer available: ${info?.cloudSync.authTokenConfigured ?? '?'}`,
+      `Non-empty sync user id: ${info?.cloudSync.actorUserIdConfigured ?? '?'}`,
+      `LUMEN_SUPABASE_URL + ANON configured: ${info?.cloudSync.supabaseUrlConfigured ?? '?'}`,
+      `Supabase signed in (memory): ${info?.cloudSync.supabaseSignedIn ?? '?'}`,
+      `Sync tick active: ${info?.cloudSync.syncTickActive ?? '?'}`,
+      `Remote / Turso: ${info?.cloudSync ? formatCloudSyncForReport(info.cloudSync) : '?'}`,
       '',
     ];
     if (peekRows && peekRows.length > 0) {
@@ -170,10 +178,25 @@ export function HelpDiagnosticsPanel() {
             <dd className="break-all font-mono" style={{ color: 'var(--lumen-text-secondary)' }}>
               {info.primaryLogFileHint ?? 'lumen.log (rotated when large)'}
             </dd>
+            <dt style={{ color: 'var(--lumen-text-muted)' }}>Blob storage</dt>
+            <dd
+              className="break-all font-mono text-[11px]"
+              style={{ color: 'var(--lumen-text-secondary)' }}
+            >
+              {info.blobStorageBackend}
+            </dd>
+            <dt style={{ color: 'var(--lumen-text-muted)' }}>Last cloud sign-in diagnostic</dt>
+            <dd
+              className="break-words font-mono text-[11px] leading-snug whitespace-pre-wrap"
+              style={{ color: 'var(--lumen-text-secondary)' }}
+            >
+              {info.lastAuthDiagnostic ?? '—'}
+            </dd>
             <dt style={{ color: 'var(--lumen-text-muted)' }}>Sync queue</dt>
             <dd style={{ color: 'var(--lumen-text-secondary)' }}>
-              {info.syncQueue.pendingPush} pending_push · {info.syncQueue.inFlight} in_flight ·{' '}
-              {info.syncQueue.totalRows} rows total
+              {info.syncQueue.pendingPush} waiting to upload · {info.syncQueue.inFlight} in flight
+              (brief) · {info.syncQueue.totalRows} rows · tick{' '}
+              {info.cloudSync.syncTickActive ? 'active' : 'idle'}
             </dd>
             <dt style={{ color: 'var(--lumen-text-muted)' }}>Remote DB</dt>
             <dd style={{ color: 'var(--lumen-text-secondary)' }}>

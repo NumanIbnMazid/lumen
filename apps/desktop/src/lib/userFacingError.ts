@@ -12,6 +12,8 @@ const C_DATABASE = 'DATABASE_ERROR';
 const C_FILE = 'FILE_ACCESS';
 const C_NETWORK = 'NETWORK';
 const C_UNKNOWN = 'UNEXPECTED';
+const C_SIGNIN_CLOUD = 'SIGNIN_CLOUD';
+const C_SIGNIN_CREDENTIALS = 'SIGNIN_CREDENTIALS';
 
 function compact(s: string): string {
   return s.replace(/\s+/g, ' ').trim();
@@ -37,6 +39,29 @@ function stringifyReason(reason: unknown): string {
   }
 }
 
+/** User-safe copy for cloud OAuth / loopback failures (no ports, URLs, or vendor strings). */
+function userMessageForCloudSignInFailure(lower: string): string {
+  if (lower.includes('another sign-in is already in progress')) {
+    return 'Another sign-in is already in progress. Wait for it to finish, then try again.';
+  }
+  if (lower.includes('could not open your browser')) {
+    return 'Cloud sign-in could not open your browser. Check that a default browser is set, then try again.';
+  }
+  if (
+    lower.includes('did not finish in the browser') ||
+    lower.includes('cloud sign-in did not finish')
+  ) {
+    return 'Cloud sign-in did not finish in the browser. Try again.';
+  }
+  if (lower.includes('cloud sign-in could not be verified')) {
+    return 'Cloud sign-in could not be verified. Try again.';
+  }
+  if (lower.includes('sign-in timed out')) {
+    return 'Sign-in timed out. Close extra browser tabs and try again.';
+  }
+  return 'Cloud sign-in could not start. Try again in a few seconds. For technical details, open Help → Diagnostics and copy the diagnostic report.';
+}
+
 /**
  * Maps thrown values (including backend strings) to user-safe copy and a support bundle without
  * exposing implementation details.
@@ -44,6 +69,46 @@ function stringifyReason(reason: unknown): string {
 export function describeUnknownError(reason: unknown): UserFacingError {
   const raw = redactPaths(compact(stringifyReason(reason)));
   const lower = raw.toLowerCase();
+
+  if (
+    lower.includes('invalid login') ||
+    lower.includes('invalid email or password') ||
+    lower.includes('invalid credentials')
+  ) {
+    return {
+      title: 'Could not sign in',
+      userMessage: 'Email or password is incorrect. Try again or use the password reset option.',
+      code: C_SIGNIN_CREDENTIALS,
+      copyReportText: buildCopyBlock(
+        C_SIGNIN_CREDENTIALS,
+        'Email/password sign-in was rejected (invalid credentials).'
+      ),
+    };
+  }
+
+  if (
+    lower.includes('cloud sign-in could not start') ||
+    lower.includes('another sign-in is already in progress') ||
+    lower.includes('cloud sign-in could not open your browser') ||
+    lower.includes('cloud sign-in did not finish') ||
+    lower.includes('cloud sign-in could not be verified') ||
+    lower.includes('sign-in timed out') ||
+    lower.includes('address already in use') ||
+    lower.includes('57483') ||
+    lower.includes('could not listen for oauth') ||
+    lower.includes('oauth/callback') ||
+    lower.includes('allow redirect')
+  ) {
+    return {
+      title: 'Cloud sign-in did not complete',
+      userMessage: userMessageForCloudSignInFailure(lower),
+      code: C_SIGNIN_CLOUD,
+      copyReportText: buildCopyBlock(
+        C_SIGNIN_CLOUD,
+        'Cloud sign-in failed locally (browser or loopback). Use Help → Diagnostics → Copy diagnostic report for technical detail.'
+      ),
+    };
+  }
 
   // SQLite: only FK misuse gets the “dependency” copy; other constraints are broader DB issues.
   if (lower.includes('foreign key constraint')) {

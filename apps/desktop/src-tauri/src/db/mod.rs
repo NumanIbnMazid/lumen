@@ -8,6 +8,11 @@ use uuid::Uuid;
 
 use crate::sync::SyncPushTable;
 
+mod blob_storage;
+pub use blob_storage::active_blob_backend;
+mod long_text_backfill;
+mod long_text_codec;
+
 #[derive(Debug, Error)]
 pub enum DbError {
     #[error("rusqlite: {0}")]
@@ -334,6 +339,9 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE device ADD COLUMN removed_at INTEGER;",
     // v18 → v19: per-table Turso pull cursors (brief 0014 D.2); seeds `meeting` from legacy `sync_cursor`.
     M19_SYNC_PULL_CURSOR,
+    // v19 → v20: backfill `sync_state` for rows created before per-change enqueue (otherwise Turso
+    // only ever received `device` from `ensure_install_device_registered`).
+    M20_SYNC_STATE_BACKFILL,
 ];
 
 /// v16 → v17 — local schema for user profiles + cloud sync (brief 0014 §B).
@@ -437,6 +445,64 @@ CREATE TABLE IF NOT EXISTS sync_pull_cursor (
 );
 INSERT OR IGNORE INTO sync_pull_cursor (user_id, table_name, pulled_through, last_synced_at)
 SELECT user_id, 'meeting', pulled_through, last_synced_at FROM sync_cursor;
+COMMIT;
+";
+
+/// v19 → v20 — queue every replicated row that has no `sync_state` entry yet (legacy DBs).
+const M20_SYNC_STATE_BACKFILL: &str = "
+BEGIN;
+INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
+SELECT 'meeting', m.id, 'pending_push', NULL, NULL
+FROM meeting m
+WHERE NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'meeting' AND s.row_id = m.id);
+INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
+SELECT 'recording', r.id, 'pending_push', NULL, NULL
+FROM recording r
+WHERE NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'recording' AND s.row_id = r.id);
+INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
+SELECT 'transcript_segment', t.id, 'pending_push', NULL, NULL
+FROM transcript_segment t
+WHERE NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'transcript_segment' AND s.row_id = t.id);
+INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
+SELECT 'speaker', sp.id, 'pending_push', NULL, NULL
+FROM speaker sp
+WHERE NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'speaker' AND s.row_id = sp.id);
+INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
+SELECT 'speaker_embedding', e.speaker_id, 'pending_push', NULL, NULL
+FROM speaker_embedding e
+WHERE NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'speaker_embedding' AND s.row_id = e.speaker_id);
+INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
+SELECT 'voice_profile', v.id, 'pending_push', NULL, NULL
+FROM voice_profile v
+WHERE NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'voice_profile' AND s.row_id = v.id);
+INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
+SELECT 'voice_embedding', ve.id, 'pending_push', NULL, NULL
+FROM voice_embedding ve
+WHERE NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'voice_embedding' AND s.row_id = ve.id);
+INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
+SELECT 'voice_profile_identifier', vi.id, 'pending_push', NULL, NULL
+FROM voice_profile_identifier vi
+WHERE NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'voice_profile_identifier' AND s.row_id = vi.id);
+INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
+SELECT 'summary', su.id, 'pending_push', NULL, NULL
+FROM summary su
+WHERE NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'summary' AND s.row_id = su.id);
+INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
+SELECT 'summary_section', sec.id, 'pending_push', NULL, NULL
+FROM summary_section sec
+WHERE NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'summary_section' AND s.row_id = sec.id);
+INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
+SELECT 'summary_action_item', ai.id, 'pending_push', NULL, NULL
+FROM summary_action_item ai
+WHERE NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'summary_action_item' AND s.row_id = ai.id);
+INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
+SELECT 'summary_timestamp', st.id, 'pending_push', NULL, NULL
+FROM summary_timestamp st
+WHERE NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'summary_timestamp' AND s.row_id = st.id);
+INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
+SELECT 'private_note', n.id, 'pending_push', NULL, NULL
+FROM private_note n
+WHERE NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'private_note' AND s.row_id = n.id);
 COMMIT;
 ";
 
@@ -1069,6 +1135,8 @@ impl DbHandle {
             )?;
         }
 
+        long_text_backfill::run_if_needed(&conn)?;
+
         let handle = Self {
             conn: Mutex::new(conn),
         };
@@ -1101,6 +1169,47 @@ impl DbHandle {
         };
         handle.ensure_install_device_registered()?;
         Ok(handle)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_get_transcript_text_raw(&self, segment_id: &str) -> Result<String, DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT text FROM transcript_segment WHERE id = ?1",
+            params![segment_id],
+            |r| r.get(0),
+        )
+        .map_err(DbError::from)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_segment_text_raw(
+        &self,
+        segment_id: &str,
+        text: &str,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE transcript_segment SET text = ?1 WHERE id = ?2",
+            params![text, segment_id],
+        )?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_clear_long_text_backfill_meta(&self) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM app_meta WHERE key = ?1",
+            params![long_text_backfill::META_KEY],
+        )?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_run_long_text_lz1_backfill(&self) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        long_text_backfill::run_if_needed(&conn)
     }
 
     /// Persists `install_device_id` in `app_meta` and ensures a matching `device` row (brief 0014 §B).
@@ -1241,7 +1350,7 @@ impl DbHandle {
     // -------------------------------------------------------------------------
 
     /// Queues a primary key for a future cloud push (brief 0014 D.4). No network I/O.
-    fn sync_enqueue_row_push_conn(
+    pub(crate) fn sync_enqueue_row_push_conn(
         conn: &Connection,
         table: crate::sync::SyncPushTable,
         row_id: &str,
@@ -1396,6 +1505,306 @@ impl DbHandle {
              WHERE user_id = ?3 AND table_name = ?4",
             params![pulled_through, last_synced_at_ms, user_id, table_name],
         )?;
+        Ok(())
+    }
+
+    /// After Supabase sign-in or session restore: sets `user_id` on replicated rows that still have
+    /// NULL or empty `user_id` (legacy data created before auth). Does not overwrite a non-empty
+    /// `user_id`. Re-enqueues touched rows for cloud push and ensures `sync_pull_cursor` rows exist
+    /// for this account (brief 0014).
+    pub fn stamp_cloud_actor_user_id_if_missing(&self, user_id: &str) -> Result<(), DbError> {
+        use SyncPushTable as T;
+
+        let uid = user_id.trim();
+        if uid.is_empty() {
+            return Ok(());
+        }
+
+        const NEEDS: &str = "(user_id IS NULL OR TRIM(COALESCE(user_id, '')) = '')";
+
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+
+        let meeting_ids: Vec<String> = {
+            let mut stmt = tx.prepare(&format!("SELECT id FROM meeting WHERE {NEEDS}"))?;
+            let rows = stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        for id in &meeting_ids {
+            tx.execute(
+                "UPDATE meeting SET user_id = ?1 WHERE id = ?2",
+                params![uid, id],
+            )?;
+            Self::sync_enqueue_row_push_conn(&tx, T::Meeting, id)?;
+        }
+
+        let recording_rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT id, meeting_id FROM recording WHERE {NEEDS}"
+            ))?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        for (id, mid) in recording_rows {
+            tx.execute(
+                "UPDATE recording SET user_id = ?1 WHERE id = ?2",
+                params![uid, &id],
+            )?;
+            Self::sync_enqueue_row_push_conn(&tx, T::Recording, &id)?;
+            Self::sync_enqueue_row_push_conn(&tx, T::Meeting, &mid)?;
+        }
+
+        let segment_rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT id, meeting_id FROM transcript_segment WHERE {NEEDS}"
+            ))?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        for (id, mid) in segment_rows {
+            tx.execute(
+                "UPDATE transcript_segment SET user_id = ?1 WHERE id = ?2",
+                params![uid, &id],
+            )?;
+            Self::sync_enqueue_row_push_conn(&tx, T::TranscriptSegment, &id)?;
+            Self::sync_enqueue_row_push_conn(&tx, T::Meeting, &mid)?;
+        }
+
+        let speaker_rows: Vec<(String, String)> = {
+            let mut stmt =
+                tx.prepare(&format!("SELECT id, meeting_id FROM speaker WHERE {NEEDS}"))?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        for (id, mid) in speaker_rows {
+            tx.execute(
+                "UPDATE speaker SET user_id = ?1 WHERE id = ?2",
+                params![uid, &id],
+            )?;
+            Self::sync_enqueue_row_push_conn(&tx, T::Speaker, &id)?;
+            Self::sync_enqueue_row_push_conn(&tx, T::Meeting, &mid)?;
+        }
+
+        let se_rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT se.speaker_id, sp.meeting_id
+                 FROM speaker_embedding se
+                 INNER JOIN speaker sp ON sp.id = se.speaker_id
+                 WHERE (se.user_id IS NULL OR TRIM(COALESCE(se.user_id, '')) = '')",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        for (speaker_id, mid) in se_rows {
+            tx.execute(
+                "UPDATE speaker_embedding SET user_id = ?1 WHERE speaker_id = ?2",
+                params![uid, &speaker_id],
+            )?;
+            Self::sync_enqueue_row_push_conn(&tx, T::SpeakerEmbedding, &speaker_id)?;
+            Self::sync_enqueue_row_push_conn(&tx, T::Speaker, &speaker_id)?;
+            Self::sync_enqueue_row_push_conn(&tx, T::Meeting, &mid)?;
+        }
+
+        let vp_ids: Vec<String> = {
+            let mut stmt = tx.prepare(&format!("SELECT id FROM voice_profile WHERE {NEEDS}"))?;
+            let rows = stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        for id in &vp_ids {
+            tx.execute(
+                "UPDATE voice_profile SET user_id = ?1 WHERE id = ?2",
+                params![uid, id],
+            )?;
+            Self::sync_enqueue_row_push_conn(&tx, T::VoiceProfile, id)?;
+        }
+
+        let ve_rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT id, voice_profile_id FROM voice_embedding WHERE {NEEDS}"
+            ))?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        for (id, vid) in ve_rows {
+            tx.execute(
+                "UPDATE voice_embedding SET user_id = ?1 WHERE id = ?2",
+                params![uid, &id],
+            )?;
+            Self::sync_enqueue_row_push_conn(&tx, T::VoiceEmbedding, &id)?;
+            Self::sync_enqueue_row_push_conn(&tx, T::VoiceProfile, &vid)?;
+        }
+
+        let vpi_rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT id, voice_profile_id FROM voice_profile_identifier WHERE {NEEDS}"
+            ))?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        for (id, vid) in vpi_rows {
+            tx.execute(
+                "UPDATE voice_profile_identifier SET user_id = ?1 WHERE id = ?2",
+                params![uid, &id],
+            )?;
+            Self::sync_enqueue_row_push_conn(&tx, T::VoiceProfileIdentifier, &id)?;
+            Self::sync_enqueue_row_push_conn(&tx, T::VoiceProfile, &vid)?;
+        }
+
+        let summary_rows: Vec<(String, String)> = {
+            let mut stmt =
+                tx.prepare(&format!("SELECT id, meeting_id FROM summary WHERE {NEEDS}"))?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        for (id, mid) in summary_rows {
+            tx.execute(
+                "UPDATE summary SET user_id = ?1 WHERE id = ?2",
+                params![uid, &id],
+            )?;
+            Self::sync_enqueue_row_push_conn(&tx, T::Summary, &id)?;
+            Self::sync_enqueue_row_push_conn(&tx, T::Meeting, &mid)?;
+        }
+
+        let ss_rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT ss.id, s.meeting_id
+                 FROM summary_section ss
+                 INNER JOIN summary s ON s.id = ss.summary_id
+                 WHERE (ss.user_id IS NULL OR TRIM(COALESCE(ss.user_id, '')) = '')",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        for (id, mid) in ss_rows {
+            tx.execute(
+                "UPDATE summary_section SET user_id = ?1 WHERE id = ?2",
+                params![uid, &id],
+            )?;
+            Self::sync_enqueue_row_push_conn(&tx, T::SummarySection, &id)?;
+            Self::sync_enqueue_row_push_conn(&tx, T::Meeting, &mid)?;
+        }
+
+        let sai_rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT sai.id, s.meeting_id
+                 FROM summary_action_item sai
+                 INNER JOIN summary s ON s.id = sai.summary_id
+                 WHERE (sai.user_id IS NULL OR TRIM(COALESCE(sai.user_id, '')) = '')",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        for (id, mid) in sai_rows {
+            tx.execute(
+                "UPDATE summary_action_item SET user_id = ?1 WHERE id = ?2",
+                params![uid, &id],
+            )?;
+            Self::sync_enqueue_row_push_conn(&tx, T::SummaryActionItem, &id)?;
+            Self::sync_enqueue_row_push_conn(&tx, T::Meeting, &mid)?;
+        }
+
+        let st_rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT st.id, s.meeting_id
+                 FROM summary_timestamp st
+                 INNER JOIN summary s ON s.id = st.summary_id
+                 WHERE (st.user_id IS NULL OR TRIM(COALESCE(st.user_id, '')) = '')",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        for (id, mid) in st_rows {
+            tx.execute(
+                "UPDATE summary_timestamp SET user_id = ?1 WHERE id = ?2",
+                params![uid, &id],
+            )?;
+            Self::sync_enqueue_row_push_conn(&tx, T::SummaryTimestamp, &id)?;
+            Self::sync_enqueue_row_push_conn(&tx, T::Meeting, &mid)?;
+        }
+
+        let note_rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT id, meeting_id FROM private_note WHERE {NEEDS}"
+            ))?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        for (id, mid) in note_rows {
+            tx.execute(
+                "UPDATE private_note SET user_id = ?1 WHERE id = ?2",
+                params![uid, &id],
+            )?;
+            Self::sync_enqueue_row_push_conn(&tx, T::PrivateNote, &id)?;
+            Self::sync_enqueue_row_push_conn(&tx, T::Meeting, &mid)?;
+        }
+
+        let device_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM device WHERE (user_id IS NULL OR TRIM(COALESCE(user_id, '')) = '')",
+            )?;
+            let rows = stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        for id in &device_ids {
+            tx.execute(
+                "UPDATE device SET user_id = ?1 WHERE id = ?2",
+                params![uid, id],
+            )?;
+            Self::sync_enqueue_row_push_conn(&tx, T::Device, id)?;
+        }
+
+        for table in [
+            T::Meeting,
+            T::Device,
+            T::VoiceProfile,
+            T::VoiceEmbedding,
+            T::VoiceProfileIdentifier,
+            T::Recording,
+            T::TranscriptSegment,
+            T::Speaker,
+            T::SpeakerEmbedding,
+            T::PrivateNote,
+            T::Summary,
+            T::SummarySection,
+            T::SummaryActionItem,
+            T::SummaryTimestamp,
+        ] {
+            tx.execute(
+                "INSERT OR IGNORE INTO sync_pull_cursor (user_id, table_name, pulled_through, last_synced_at) \
+                 VALUES (?1, ?2, 0, NULL)",
+                params![uid, table.as_str()],
+            )?;
+        }
+
+        tx.commit()?;
         Ok(())
     }
 
@@ -2489,7 +2898,10 @@ impl DbHandle {
             let collected: Vec<String> = stmt
                 .query_map(params![meeting_id], |row| row.get::<_, String>(0))?
                 .collect::<Result<Vec<_>, _>>()?;
-            collected.into_iter().next()
+            collected
+                .into_iter()
+                .next()
+                .map(|raw| long_text_codec::decode_from_sqlite(&raw))
         };
 
         let created_at: i64 = conn.query_row(
@@ -2936,11 +3348,12 @@ impl DbHandle {
         let id = Uuid::new_v4().to_string();
         let now = now_ms();
         let conn = self.conn.lock().unwrap();
+        let stored_text = long_text_codec::encode_for_sqlite_if_beneficial(text);
         conn.execute(
             "INSERT INTO private_note
              (id, meeting_id, timestamp_ms, transcript_segment_id, text, created_at, updated_at)
              VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?5)",
-            params![id, meeting_id, timestamp_ms, text, now],
+            params![id, meeting_id, timestamp_ms, stored_text, now],
         )?;
         Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::PrivateNote, &id)?;
         Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Meeting, meeting_id)?;
@@ -2962,12 +3375,13 @@ impl DbHandle {
              FROM private_note WHERE meeting_id = ?1 ORDER BY timestamp_ms, created_at",
         )?;
         let rows = stmt.query_map(params![meeting_id], |row| {
+            let raw: String = row.get(4)?;
             Ok(PrivateNoteRow {
                 id: row.get(0)?,
                 meeting_id: row.get(1)?,
                 timestamp_ms: row.get(2)?,
                 transcript_segment_id: row.get(3)?,
-                text: row.get(4)?,
+                text: long_text_codec::decode_from_sqlite(&raw),
                 created_at: row.get(5)?,
                 updated_at: row.get(6)?,
             })
@@ -2985,9 +3399,10 @@ impl DbHandle {
                 |r| r.get(0),
             )
             .optional()?;
+        let stored_text = long_text_codec::encode_for_sqlite_if_beneficial(text);
         conn.execute(
             "UPDATE private_note SET text = ?1, updated_at = ?2 WHERE id = ?3",
-            params![text, now, note_id],
+            params![stored_text, now, note_id],
         )?;
         Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::PrivateNote, note_id)?;
         if let Some(ref mid) = meeting_id {
@@ -3151,11 +3566,21 @@ impl DbHandle {
         let now = now_ms();
         {
             let conn = self.conn.lock().unwrap();
+            let stored_text = long_text_codec::encode_for_sqlite_if_beneficial(text);
             conn.execute(
                 "INSERT INTO transcript_segment
                  (id, meeting_id, start_ms, end_ms, text, language, confidence, speaker_id, speaker_updated_at, speaker_update_reason, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, NULL, ?8)",
-                params![id, meeting_id, start_ms, end_ms, text, language, confidence, now],
+                params![
+                    id,
+                    meeting_id,
+                    start_ms,
+                    end_ms,
+                    stored_text,
+                    language,
+                    confidence,
+                    now
+                ],
             )?;
             Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::TranscriptSegment, &id)?;
             Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Meeting, meeting_id)?;
@@ -3206,12 +3631,13 @@ impl DbHandle {
              ORDER BY start_ms",
         )?;
         let rows = stmt.query_map(params![meeting_id, cursor_ms], |row| {
+            let raw: String = row.get(4)?;
             Ok(TranscriptSegmentRow {
                 id: row.get(0)?,
                 meeting_id: row.get(1)?,
                 start_ms: row.get(2)?,
                 end_ms: row.get(3)?,
-                text: row.get(4)?,
+                text: long_text_codec::decode_from_sqlite(&raw),
                 language: row.get(5)?,
                 confidence: row.get(6)?,
                 speaker_id: row.get(7)?,
@@ -3255,12 +3681,13 @@ impl DbHandle {
              FROM transcript_segment WHERE meeting_id = ?1 ORDER BY start_ms",
         )?;
         let rows = stmt.query_map(params![meeting_id], |row| {
+            let raw: String = row.get(4)?;
             Ok(TranscriptSegmentRow {
                 id: row.get(0)?,
                 meeting_id: row.get(1)?,
                 start_ms: row.get(2)?,
                 end_ms: row.get(3)?,
-                text: row.get(4)?,
+                text: long_text_codec::decode_from_sqlite(&raw),
                 language: row.get(5)?,
                 confidence: row.get(6)?,
                 speaker_id: row.get(7)?,
@@ -4029,6 +4456,12 @@ impl DbHandle {
                 // Snapshot the LLM-generated body into `original_content` at insert time so
                 // `sync_summary_document` can later detect manual edits. `manually_edited_at`
                 // starts NULL because the recap has not been touched by the user yet.
+                let enc_body =
+                    long_text_codec::encode_for_sqlite_if_beneficial(draft.content.as_str());
+                let enc_ctx = draft
+                    .transcript_context
+                    .as_deref()
+                    .map(long_text_codec::encode_for_sqlite_if_beneficial);
                 tx.execute(
                     "INSERT INTO summary_section (id, summary_id, position, title, content, speakers_json, anchor_time_s, end_time_s, transcript_context, original_content, manually_edited_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL)",
@@ -4037,12 +4470,12 @@ impl DbHandle {
                         summary_id,
                         pos as i64,
                         draft.title,
-                        draft.content,
+                        enc_body.clone(),
                         speakers_json,
                         draft.anchor_time_s,
                         draft.end_time_s,
-                        draft.transcript_context,
-                        draft.content,
+                        enc_ctx,
+                        enc_body,
                     ],
                 )?;
             }
@@ -4050,10 +4483,11 @@ impl DbHandle {
             for (pos, text) in action_items.iter().enumerate() {
                 let item_id = Uuid::new_v4().to_string();
                 action_item_ids.push(item_id.clone());
+                let enc_item = long_text_codec::encode_for_sqlite_if_beneficial(text.as_str());
                 tx.execute(
                     "INSERT INTO summary_action_item (id, summary_id, position, text)
                      VALUES (?1, ?2, ?3, ?4)",
-                    params![item_id, summary_id, pos as i64, text],
+                    params![item_id, summary_id, pos as i64, enc_item],
                 )?;
             }
             let mut timestamp_ids: Vec<String> = Vec::with_capacity(key_timestamps.len());
@@ -4127,12 +4561,16 @@ impl DbHandle {
         Ok(SummarySectionRow {
             id: row.get(0)?,
             title: row.get(1)?,
-            content: row.get(2)?,
+            content: long_text_codec::decode_from_sqlite(&row.get::<_, String>(2)?),
             speakers,
             anchor_time_s: row.get::<_, Option<f64>>(4)?,
             end_time_s: row.get::<_, Option<f64>>(5)?,
-            transcript_context: row.get::<_, Option<String>>(6)?,
-            original_content: row.get::<_, Option<String>>(7)?,
+            transcript_context: row
+                .get::<_, Option<String>>(6)?
+                .map(|s| long_text_codec::decode_from_sqlite(&s)),
+            original_content: row
+                .get::<_, Option<String>>(7)?
+                .map(|s| long_text_codec::decode_from_sqlite(&s)),
             manually_edited_at: row.get::<_, Option<i64>>(8)?,
         })
     }
@@ -4166,7 +4604,8 @@ impl DbHandle {
             stmt.query_row(params![section_id], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
-                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(1)?
+                        .map(|s| long_text_codec::decode_from_sqlite(&s)),
                     r.get::<_, Option<i64>>(2)?,
                 ))
             })
@@ -4194,7 +4633,11 @@ impl DbHandle {
             };
             tx.execute(
                 "UPDATE summary_section SET content = ?1, manually_edited_at = ?2 WHERE id = ?3",
-                params![c, new_edited_at, section_id],
+                params![
+                    long_text_codec::encode_for_sqlite_if_beneficial(c),
+                    new_edited_at,
+                    section_id
+                ],
             )?;
         }
         Self::sync_enqueue_row_push_conn(&tx, SyncPushTable::SummarySection, section_id)?;
@@ -4262,8 +4705,10 @@ impl DbHandle {
                     speakers,
                     row.get::<_, Option<f64>>(2)?,
                     row.get::<_, Option<f64>>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(4)?
+                        .map(|s| long_text_codec::decode_from_sqlite(&s)),
+                    row.get::<_, Option<String>>(5)?
+                        .map(|s| long_text_codec::decode_from_sqlite(&s)),
                     row.get::<_, Option<i64>>(6)?,
                 ))
             })?;
@@ -4301,9 +4746,10 @@ impl DbHandle {
                         }
                     }
                 };
+                let enc_content = long_text_codec::encode_for_sqlite_if_beneficial(c.as_str());
                 tx.execute(
                     "UPDATE summary_section SET position = ?1, title = ?2, content = ?3, manually_edited_at = ?4 WHERE id = ?5",
-                    params![i as i64, t, c, new_edited_at, id],
+                    params![i as i64, t, enc_content, new_edited_at, id],
                 )?;
                 Self::sync_enqueue_row_push_conn(&*tx, SyncPushTable::SummarySection, id)?;
             } else {
@@ -4311,10 +4757,11 @@ impl DbHandle {
                 // so `original_content` is NULL and the row is "manually edited" from birth.
                 let sec_id = Uuid::new_v4().to_string();
                 let stamp = if c.trim().is_empty() { None } else { Some(now) };
+                let enc_content = long_text_codec::encode_for_sqlite_if_beneficial(c.as_str());
                 tx.execute(
                     "INSERT INTO summary_section (id, summary_id, position, title, content, speakers_json, anchor_time_s, end_time_s, transcript_context, original_content, manually_edited_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, NULL, NULL, ?7)",
-                    params![sec_id, summary_id, i as i64, t, c, "[]", stamp],
+                    params![sec_id, summary_id, i as i64, t, enc_content, "[]", stamp],
                 )?;
                 Self::sync_enqueue_row_push_conn(&*tx, SyncPushTable::SummarySection, &sec_id)?;
             }
@@ -4326,10 +4773,11 @@ impl DbHandle {
         )?;
         for (pos, text) in action_items.iter().enumerate() {
             let item_id = Uuid::new_v4().to_string();
+            let enc_text = long_text_codec::encode_for_sqlite_if_beneficial(text.as_str());
             tx.execute(
                 "INSERT INTO summary_action_item (id, summary_id, position, text)
                  VALUES (?1, ?2, ?3, ?4)",
-                params![item_id, summary_id, pos as i64, text],
+                params![item_id, summary_id, pos as i64, enc_text],
             )?;
             Self::sync_enqueue_row_push_conn(&*tx, SyncPushTable::SummaryActionItem, &item_id)?;
         }
@@ -4396,7 +4844,10 @@ impl DbHandle {
                 "SELECT text FROM summary_action_item WHERE summary_id = ?1 ORDER BY position",
             )?;
             let v = stmt
-                .query_map(params![sid], |row| row.get::<_, String>(0))?
+                .query_map(params![sid], |row| {
+                    let raw: String = row.get(0)?;
+                    Ok(long_text_codec::decode_from_sqlite(&raw))
+                })?
                 .collect::<Result<Vec<_>, _>>()?;
             v
         };
@@ -4446,7 +4897,10 @@ pub fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
-fn refresh_meeting_search_row(conn: &Connection, meeting_id: &str) -> Result<(), DbError> {
+pub(crate) fn refresh_meeting_search_row(
+    conn: &Connection,
+    meeting_id: &str,
+) -> Result<(), DbError> {
     conn.execute(
         "DELETE FROM meeting_search WHERE meeting_id = ?1",
         params![meeting_id],
@@ -4470,87 +4924,117 @@ fn refresh_meeting_search_row(conn: &Connection, meeting_id: &str) -> Result<(),
         return Ok(());
     }
 
-    conn.execute(
-        "INSERT INTO meeting_search(meeting_id, content)
-         SELECT
-            m.id,
-            lower(trim(
-                COALESCE(m.title, '') || ' ' ||
-                COALESCE((
-                    SELECT group_concat(t.text, ' ')
-                    FROM transcript_segment t
-                    WHERE t.meeting_id = m.id
-                ), '') || ' ' ||
-                COALESCE((
-                    SELECT group_concat(s.title, ' ')
-                    FROM summary s
-                    WHERE s.meeting_id = m.id
-                ), '') || ' ' ||
-                COALESCE((
-                    SELECT group_concat(ss.title || ' ' || ss.content, ' ')
-                    FROM summary s
-                    JOIN summary_section ss ON ss.summary_id = s.id
-                    WHERE s.meeting_id = m.id
-                ), '') || ' ' ||
-                COALESCE((
-                    SELECT group_concat(sai.text, ' ')
-                    FROM summary s
-                    JOIN summary_action_item sai ON sai.summary_id = s.id
-                    WHERE s.meeting_id = m.id
-                ), '') || ' ' ||
-                COALESCE((
-                    SELECT group_concat(COALESCE(sp.name, '') || ' ' || sp.label, ' ')
-                    FROM speaker sp
-                    WHERE sp.meeting_id = m.id
-                ), '')
-            ))
-         FROM meeting m
-         WHERE m.id = ?1",
+    let title: String = conn.query_row(
+        "SELECT COALESCE(title, '') FROM meeting WHERE id = ?1",
         params![meeting_id],
+        |r| r.get(0),
+    )?;
+
+    let mut chunks: Vec<String> = Vec::new();
+    chunks.push(title);
+
+    {
+        let mut stmt = conn.prepare(
+            "SELECT text FROM transcript_segment WHERE meeting_id = ?1 ORDER BY start_ms",
+        )?;
+        let texts: Vec<String> = stmt
+            .query_map(params![meeting_id], |r| r.get::<_, String>(0))?
+            .collect::<Result<_, _>>()?;
+        if !texts.is_empty() {
+            let mut buf = String::new();
+            for t in texts {
+                if !buf.is_empty() {
+                    buf.push(' ');
+                }
+                buf.push_str(&long_text_codec::decode_from_sqlite(&t));
+            }
+            chunks.push(buf);
+        }
+    }
+
+    {
+        let mut stmt = conn
+            .prepare("SELECT title FROM summary WHERE meeting_id = ?1 ORDER BY created_at ASC")?;
+        let titles: Vec<String> = stmt
+            .query_map(params![meeting_id], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        if !titles.is_empty() {
+            chunks.push(titles.join(" "));
+        }
+    }
+
+    {
+        let mut stmt = conn.prepare(
+            "SELECT ss.title, ss.content FROM summary s \
+             JOIN summary_section ss ON ss.summary_id = s.id \
+             WHERE s.meeting_id = ?1 ORDER BY s.created_at ASC, ss.position ASC",
+        )?;
+        let mut parts: Vec<String> = Vec::new();
+        for row in stmt.query_map(params![meeting_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })? {
+            let (st, co) = row?;
+            let dco = long_text_codec::decode_from_sqlite(&co);
+            parts.push(format!("{st} {dco}"));
+        }
+        if !parts.is_empty() {
+            chunks.push(parts.join(" "));
+        }
+    }
+
+    {
+        let mut stmt = conn.prepare(
+            "SELECT sai.text FROM summary s \
+             JOIN summary_action_item sai ON sai.summary_id = s.id \
+             WHERE s.meeting_id = ?1 ORDER BY s.created_at ASC, sai.position ASC",
+        )?;
+        let texts: Vec<String> = stmt
+            .query_map(params![meeting_id], |r| r.get::<_, String>(0))?
+            .collect::<Result<_, _>>()?;
+        if !texts.is_empty() {
+            let decoded: Vec<String> = texts
+                .into_iter()
+                .map(|t| long_text_codec::decode_from_sqlite(&t))
+                .collect();
+            chunks.push(decoded.join(" "));
+        }
+    }
+
+    {
+        let mut stmt = conn.prepare(
+            "SELECT COALESCE(name, ''), label FROM speaker WHERE meeting_id = ?1 ORDER BY created_at ASC",
+        )?;
+        let mut parts: Vec<String> = Vec::new();
+        for row in stmt.query_map(params![meeting_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })? {
+            let (name, label) = row?;
+            parts.push(format!("{name} {label}"));
+        }
+        if !parts.is_empty() {
+            chunks.push(parts.join(" "));
+        }
+    }
+
+    let joined = chunks.join(" ");
+    let content = joined.trim().to_lowercase();
+
+    conn.execute(
+        "INSERT INTO meeting_search(meeting_id, content) VALUES (?1, ?2)",
+        params![meeting_id, content],
     )?;
     Ok(())
 }
 
 fn rebuild_meeting_search_index(conn: &Connection) -> Result<(), DbError> {
     conn.execute("DELETE FROM meeting_search", [])?;
-    conn.execute(
-        "INSERT INTO meeting_search(meeting_id, content)
-         SELECT
-            m.id,
-            lower(trim(
-                COALESCE(m.title, '') || ' ' ||
-                COALESCE((
-                    SELECT group_concat(t.text, ' ')
-                    FROM transcript_segment t
-                    WHERE t.meeting_id = m.id
-                ), '') || ' ' ||
-                COALESCE((
-                    SELECT group_concat(s.title, ' ')
-                    FROM summary s
-                    WHERE s.meeting_id = m.id
-                ), '') || ' ' ||
-                COALESCE((
-                    SELECT group_concat(ss.title || ' ' || ss.content, ' ')
-                    FROM summary s
-                    JOIN summary_section ss ON ss.summary_id = s.id
-                    WHERE s.meeting_id = m.id
-                ), '') || ' ' ||
-                COALESCE((
-                    SELECT group_concat(sai.text, ' ')
-                    FROM summary s
-                    JOIN summary_action_item sai ON sai.summary_id = s.id
-                    WHERE s.meeting_id = m.id
-                ), '') || ' ' ||
-                COALESCE((
-                    SELECT group_concat(COALESCE(sp.name, '') || ' ' || sp.label, ' ')
-                    FROM speaker sp
-                    WHERE sp.meeting_id = m.id
-                ), '')
-            ))
-         FROM meeting m
-         WHERE m.deleted_at IS NULL",
-        [],
-    )?;
+    let mut stmt = conn.prepare("SELECT id FROM meeting WHERE deleted_at IS NULL")?;
+    let ids: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<_, _>>()?;
+    for id in ids {
+        refresh_meeting_search_row(conn, &id)?;
+    }
     Ok(())
 }
 
@@ -4696,7 +5180,7 @@ mod overlapping_schema_migration_tests {
         ensure_cloud_sync_schema, ensure_speaker_match_source_column,
         ensure_summary_output_language_columns, ensure_sync_pull_cursor_schema,
         ensure_transcript_segment_speaker_audit_columns, DbHandle, M17_CLOUD_SYNC_LOCAL_SCHEMA,
-        MIGRATIONS, SCHEMA,
+        M20_SYNC_STATE_BACKFILL, MIGRATIONS, SCHEMA,
     };
 
     /// `open_in_memory` registers the install `device` row and enqueues it for cloud push; tests
@@ -4794,6 +5278,119 @@ mod overlapping_schema_migration_tests {
             .unwrap();
         assert_eq!(v, m17_i as i64 + 1);
         ensure_cloud_sync_schema(&conn).unwrap();
+    }
+
+    /// Meetings created before per-row `sync_state` enqueue never reached Turso; v20 fixes that.
+    #[test]
+    fn migration_m20_backfills_meeting_without_sync_state() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        let before_m20 = MIGRATIONS.len() - 1;
+        for (i, migration) in MIGRATIONS.iter().take(before_m20).enumerate() {
+            conn.execute_batch(migration).unwrap();
+            conn.execute_batch(&format!("PRAGMA user_version = {}", i + 1))
+                .unwrap();
+        }
+        let v: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, before_m20 as i64);
+        conn.execute(
+            "INSERT INTO meeting (id, title, status, created_at, started_at) VALUES ('orphan-m', 'T', 'done', 1, 1)",
+            [],
+        )
+        .unwrap();
+        let missing: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sync_state WHERE table_name = 'meeting' AND row_id = 'orphan-m'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(missing, 0);
+        conn.execute_batch(M20_SYNC_STATE_BACKFILL).unwrap();
+        let pending: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sync_state WHERE table_name = 'meeting' AND row_id = 'orphan-m' AND state = 'pending_push'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending, 1);
+    }
+
+    #[test]
+    fn stamp_cloud_actor_user_id_fills_meeting_device_and_pull_cursors() {
+        let db = DbHandle::open_in_memory().unwrap();
+        mark_install_device_sync_clean(&db);
+        let did = db.install_device_id().unwrap().expect("install id");
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE device SET user_id = '' WHERE id = ?1",
+                params![&did],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE sync_state SET state = 'clean' WHERE table_name = 'device'",
+                [],
+            )
+            .unwrap();
+        }
+        db.insert_meeting("m-stamp").unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute("UPDATE meeting SET user_id = NULL WHERE id = 'm-stamp'", [])
+                .unwrap();
+            conn.execute(
+                "UPDATE sync_state SET state = 'clean' WHERE table_name = 'meeting' AND row_id = 'm-stamp'",
+                [],
+            )
+            .unwrap();
+        }
+        db.stamp_cloud_actor_user_id_if_missing("auth-user-1")
+            .unwrap();
+        let conn = db.conn.lock().unwrap();
+        let dev_uid: String = conn
+            .query_row(
+                "SELECT user_id FROM device WHERE id = ?1",
+                params![&did],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dev_uid, "auth-user-1");
+        let m_uid: String = conn
+            .query_row(
+                "SELECT user_id FROM meeting WHERE id = 'm-stamp'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(m_uid, "auth-user-1");
+        let dev_pending: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sync_state WHERE table_name = 'device' AND row_id = ?1 AND state = 'pending_push'",
+                params![&did],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dev_pending, 1);
+        let m_pending: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sync_state WHERE table_name = 'meeting' AND row_id = 'm-stamp' AND state = 'pending_push'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(m_pending, 1);
+        let cursors: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sync_pull_cursor WHERE user_id = 'auth-user-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cursors, 14);
     }
 
     #[test]
@@ -5695,6 +6292,78 @@ mod streaming_insert_tests {
         let meeting_id = "m-test".to_string();
         db.insert_meeting(&meeting_id).expect("insert meeting");
         (db, meeting_id)
+    }
+
+    #[test]
+    fn long_transcript_compresses_in_sqlite_and_decodes_for_readers() {
+        use super::long_text_codec;
+        let (db, mid) = fresh_db_with_meeting();
+        let unit = "lumen test segment ";
+        let plain: String = unit.repeat(80);
+        assert!(plain.len() >= 1024);
+        let row = db
+            .insert_transcript_segment_streaming(&mid, 0, 1000, &plain, Some("en"), None)
+            .expect("insert");
+        assert_eq!(row.text, plain);
+
+        let raw: String = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT text FROM transcript_segment WHERE id = ?1",
+                params![row.id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert!(
+            raw.starts_with(long_text_codec::PREFIX),
+            "expected compressed storage, got len {}",
+            raw.len()
+        );
+
+        let loaded = db.get_transcript_segments(&mid).expect("get segments");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].text, plain);
+
+        db.refresh_meeting_search(&mid).expect("refresh fts");
+        let fts = fts_content(&db, &mid).expect("fts row");
+        assert!(
+            fts.contains("lumen test segment"),
+            "FTS must index decoded plaintext; fts_prefix={:?}",
+            fts.chars().take(120).collect::<String>()
+        );
+    }
+
+    #[test]
+    fn lz1_backfill_recompresses_plain_legacy_transcript() {
+        use super::long_text_codec;
+        let db = DbHandle::open_in_memory().expect("db");
+        let mid = "m-lz1-backfill";
+        db.insert_meeting(mid).unwrap();
+        let unit = "legacy plain segment ";
+        let plain: String = unit.repeat(80);
+        let seg = db
+            .insert_transcript_segment_streaming(mid, 0, 1000, &plain, Some("en"), None)
+            .unwrap();
+        assert_eq!(seg.text, plain);
+        let raw_after_insert = db.test_get_transcript_text_raw(&seg.id).unwrap();
+        assert!(
+            raw_after_insert.starts_with(long_text_codec::PREFIX),
+            "insert path should compress"
+        );
+
+        db.test_set_segment_text_raw(&seg.id, &plain)
+            .expect("force legacy plaintext");
+        let raw_plain = db.test_get_transcript_text_raw(&seg.id).unwrap();
+        assert!(!raw_plain.starts_with(long_text_codec::PREFIX));
+
+        db.test_clear_long_text_backfill_meta().unwrap();
+        db.test_run_long_text_lz1_backfill().unwrap();
+
+        let raw_final = db.test_get_transcript_text_raw(&seg.id).unwrap();
+        assert!(raw_final.starts_with(long_text_codec::PREFIX));
+
+        db.test_run_long_text_lz1_backfill().unwrap();
     }
 
     #[test]

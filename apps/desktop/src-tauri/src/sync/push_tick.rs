@@ -1,7 +1,8 @@
 //! Background push tick (brief 0014).
 //!
 //! When `LUMEN_CLOUD_SYNC_URL` is non-empty, a Tokio interval task runs every
-//! two minutes. If `LUMEN_CLOUD_SYNC_AUTH_TOKEN` is also set, the tick pings the
+//! two minutes. If Turso auth is available (`LUMEN_CLOUD_SYNC_AUTH_TOKEN` or a signed-in Supabase
+//! access JWT), the tick pings the
 //! remote libSQL endpoint. After a **successful** ping it claims a batch of
 //! `pending_push` rows, upserts in dependency order (`meeting` → `device` → `voice_profile` →
 //! `voice_embedding` → `voice_profile_identifier` → `speaker` →
@@ -12,10 +13,14 @@
 //! `meeting` pull slice ([`super::pull_tick::pull_once_after_ping`]).
 
 use std::{
-    sync::atomic::{AtomicBool, AtomicU8, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicU8, Ordering},
+        OnceLock,
+    },
     time::Duration,
 };
 
+use tokio::sync::Mutex;
 use tokio::time::MissedTickBehavior;
 
 const PING_UNKNOWN: u8 = 0;
@@ -24,6 +29,28 @@ const PING_FAIL: u8 = 2;
 
 static LAST_REMOTE_PING_OUTCOME: AtomicU8 = AtomicU8::new(PING_UNKNOWN);
 static WARNED_MISSING_AUTH_TOKEN: AtomicBool = AtomicBool::new(false);
+static CLOUD_SYNC_TICK_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+struct CloudSyncTickActiveGuard;
+
+impl Drop for CloudSyncTickActiveGuard {
+    fn drop(&mut self) {
+        CLOUD_SYNC_TICK_ACTIVE.store(false, Ordering::SeqCst);
+    }
+}
+
+/// True while [`run_cloud_sync_tick`] holds the tick mutex (ping, push, pull). Diagnostics / UI use
+/// this because `sync_state.in_flight` is usually zero between fast claims and remote upserts.
+pub fn cloud_sync_tick_active() -> bool {
+    CLOUD_SYNC_TICK_ACTIVE.load(Ordering::SeqCst)
+}
+
+/// Serializes [`run_cloud_sync_tick`] so the background interval, `trigger_cloud_sync_now`, and
+/// overlapping `online` handlers never run two ticks against the same DB concurrently.
+fn cloud_sync_tick_mutex() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
 
 /// Latest Turso ping outcome for diagnostics (`None` if ping never ran with full credentials).
 pub fn last_remote_ping_succeeded() -> Option<bool> {
@@ -53,9 +80,12 @@ pub fn cloud_sync_url_configured_without_token() -> bool {
     if !url_ok {
         return false;
     }
-    std::env::var("LUMEN_CLOUD_SYNC_AUTH_TOKEN")
-        .map(|s| s.trim().is_empty())
-        .unwrap_or(true)
+    let env_tok = std::env::var("LUMEN_CLOUD_SYNC_AUTH_TOKEN")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let from_supabase = crate::sync::supabase_auth::has_usable_access_token()
+        || crate::sync::supabase_auth::has_persisted_refresh_token();
+    !(env_tok || from_supabase)
 }
 
 fn clip_push_error_message(msg: &str) -> String {
@@ -71,6 +101,18 @@ fn clip_push_error_message(msg: &str) -> String {
 
 /// Runs one interval tick: optional Turso ping, then push and meeting pull when ping succeeded.
 pub async fn run_cloud_sync_tick(db: &std::sync::Arc<crate::db::DbHandle>) {
+    let _tick_guard = cloud_sync_tick_mutex().lock().await;
+    CLOUD_SYNC_TICK_ACTIVE.store(true, Ordering::SeqCst);
+    let _active_clear = CloudSyncTickActiveGuard;
+
+    if crate::sync::supabase_auth::is_supabase_env_configured()
+        && !super::turso::uses_env_token_as_turso_bearer()
+    {
+        if let Err(e) = crate::sync::supabase_auth::ensure_fresh_access_token().await {
+            log::warn!("Supabase session refresh: {e}");
+        }
+    }
+
     let mut remote_reachable = false;
     match super::turso::remote_credentials() {
         Some((url, token)) => match super::turso::ping_remote(&url, &token).await {
@@ -88,7 +130,7 @@ pub async fn run_cloud_sync_tick(db: &std::sync::Arc<crate::db::DbHandle>) {
                 && !WARNED_MISSING_AUTH_TOKEN.swap(true, Ordering::SeqCst)
             {
                 log::warn!(
-                    "LUMEN_CLOUD_SYNC_URL is set but LUMEN_CLOUD_SYNC_AUTH_TOKEN is empty; set the token to verify Turso connectivity."
+                    "LUMEN_CLOUD_SYNC_URL is set but no Turso bearer token: sign in (Settings → Cloud sync) or set LUMEN_CLOUD_SYNC_AUTH_TOKEN."
                 );
             }
         }
@@ -788,4 +830,14 @@ pub fn spawn_background_worker(db: std::sync::Arc<crate::db::DbHandle>) {
             run_cloud_sync_tick(&db).await;
         }
     });
+}
+
+#[cfg(test)]
+mod cloud_sync_tick_active_tests {
+    use super::cloud_sync_tick_active;
+
+    #[test]
+    fn idle_tick_not_marked_active_outside_run() {
+        assert!(!cloud_sync_tick_active());
+    }
 }

@@ -1,6 +1,7 @@
 //! Cloud library sync (brief 0014).
 //!
-//! Supabase auth is not wired yet. This module holds the shared vocabulary for
+//! Supabase password auth and refresh live in [`supabase_auth`] (brief 0014 §A). This module holds
+//! the shared vocabulary for
 //! `sync_state.state` and table names so [`crate::db::DbHandle`] can enqueue
 //! rows when local data changes.
 //!
@@ -10,18 +11,23 @@
 //! strand rows in `in_flight` forever.
 //!
 //! [`push_tick`] starts a background interval when `LUMEN_CLOUD_SYNC_URL` is
-//! set; with `LUMEN_CLOUD_SYNC_AUTH_TOKEN` it pings Turso via [`turso`],
+//! set; with **Turso credentials** (`LUMEN_CLOUD_SYNC_AUTH_TOKEN` when set, otherwise Supabase JWT
+//! from [`supabase_auth`] when signed in) it pings Turso via [`turso`],
 //! pushes local changes, then runs [`pull_tick::pull_once_after_ping`] to
 //! merge remote rows in dependency order using per-table cursors in
 //! `sync_pull_cursor` (migration v19 seeds the `meeting` cursor from the legacy
 //! `sync_cursor` row when present). [`cloud_sync_actor_user_id`] keys those
-//! cursors and scopes Turso pull queries; set `LUMEN_CLOUD_SYNC_USER_ID` until Supabase auth is wired.
+//! cursors and scopes Turso pull queries. Prefer signing in (Settings) so the Supabase user id is
+//! used; on sign-in / session restore [`crate::db::DbHandle::stamp_cloud_actor_user_id_if_missing`]
+//! fills NULL or empty `user_id` on local replicated rows and re-enqueues them for push.
+//! `LUMEN_CLOUD_SYNC_USER_ID` remains a dev override when no session exists.
 //!
 //! Other tables and states from the brief (`pending_delete`, tombstones) land
 //! in follow-up work.
 
 pub mod pull_tick;
 pub mod push_tick;
+pub mod supabase_auth;
 pub mod turso;
 
 use serde::Serialize;
@@ -42,8 +48,14 @@ pub const STATE_IN_FLIGHT: &str = "in_flight";
 /// `auth.uid()` (brief 0014 §A). Non-empty [`cloud_sync_actor_user_id`] tightens Turso pull queries.
 pub const SYNC_PULL_DEFAULT_USER_ID: &str = "";
 
-/// Resolved sync partition id: `LUMEN_CLOUD_SYNC_USER_ID` when set, otherwise [`SYNC_PULL_DEFAULT_USER_ID`].
+/// Resolved sync partition id: active Supabase session user id, else `LUMEN_CLOUD_SYNC_USER_ID`,
+/// else [`SYNC_PULL_DEFAULT_USER_ID`].
 pub fn cloud_sync_actor_user_id() -> String {
+    if let Some(uid) = supabase_auth::session_user_id() {
+        if !uid.is_empty() {
+            return uid;
+        }
+    }
     std::env::var("LUMEN_CLOUD_SYNC_USER_ID")
         .ok()
         .map(|s| s.trim().to_string())
@@ -304,10 +316,12 @@ pub struct VoiceProfileIdentifierPushRow {
 
 #[cfg(test)]
 mod cloud_sync_actor_user_id_tests {
+    use super::supabase_auth;
     use super::{cloud_sync_actor_user_id, SYNC_PULL_DEFAULT_USER_ID};
 
     #[test]
     fn matches_legacy_placeholder_when_env_unset() {
+        supabase_auth::test_reset_session_and_disk();
         assert_eq!(cloud_sync_actor_user_id(), SYNC_PULL_DEFAULT_USER_ID);
     }
 }
