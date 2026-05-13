@@ -12,7 +12,9 @@
 //! [`push_tick`] starts a background interval when `LUMEN_CLOUD_SYNC_URL` is
 //! set; with `LUMEN_CLOUD_SYNC_AUTH_TOKEN` it pings Turso via [`turso`],
 //! pushes local changes, then runs [`pull_tick::pull_once_after_ping`] to
-//! merge remote `meeting` rows (first pull slice) using [`sync_cursor`].
+//! merge remote rows in dependency order using per-table cursors in
+//! `sync_pull_cursor` (migration v19 seeds the `meeting` cursor from the legacy
+//! `sync_cursor` row when present).
 //!
 //! Other tables and states from the brief (`pending_delete`, tombstones) land
 //! in follow-up work.

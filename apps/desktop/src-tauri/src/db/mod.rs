@@ -332,6 +332,8 @@ const MIGRATIONS: &[&str] = &[
     M17_CLOUD_SYNC_LOCAL_SCHEMA,
     // v17 → v18: soft-remove devices from Settings without deleting meeting rows (brief 0014 §E.3).
     "ALTER TABLE device ADD COLUMN removed_at INTEGER;",
+    // v18 → v19: per-table Turso pull cursors (brief 0014 D.2); seeds `meeting` from legacy `sync_cursor`.
+    M19_SYNC_PULL_CURSOR,
 ];
 
 /// v16 → v17 — local schema for user profiles + cloud sync (brief 0014 §B).
@@ -423,6 +425,21 @@ UPDATE summary_timestamp
 COMMIT;
 ";
 
+/// v18 → v19 — per replicated table for cloud → local pull (`sync_pull_cursor`).
+const M19_SYNC_PULL_CURSOR: &str = "
+BEGIN;
+CREATE TABLE IF NOT EXISTS sync_pull_cursor (
+    user_id TEXT NOT NULL,
+    table_name TEXT NOT NULL,
+    pulled_through INTEGER NOT NULL DEFAULT 0,
+    last_synced_at INTEGER,
+    PRIMARY KEY (user_id, table_name)
+);
+INSERT OR IGNORE INTO sync_pull_cursor (user_id, table_name, pulled_through, last_synced_at)
+SELECT user_id, 'meeting', pulled_through, last_synced_at FROM sync_cursor;
+COMMIT;
+";
+
 /// `SCHEMA` creates several columns that older incremental migrations also added. New DBs must
 /// not run those `ALTER TABLE ... ADD COLUMN` statements twice. Legacy DBs that predate the
 /// `SCHEMA` update still need the columns once — detect via `pragma_table_info`.
@@ -503,6 +520,35 @@ fn ensure_summary_section_edit_columns(conn: &Connection) -> Result<(), DbError>
     if !table_has_column(conn, "summary_section", "manually_edited_at")? {
         conn.execute(
             "ALTER TABLE summary_section ADD COLUMN manually_edited_at INTEGER;",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+/// Per-table pull cursor (brief 0014 D.2). Idempotent for DBs that already ran migration v19.
+fn ensure_sync_pull_cursor_schema(conn: &Connection) -> Result<(), DbError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS sync_pull_cursor (
+            user_id TEXT NOT NULL,
+            table_name TEXT NOT NULL,
+            pulled_through INTEGER NOT NULL DEFAULT 0,
+            last_synced_at INTEGER,
+            PRIMARY KEY (user_id, table_name)
+        );",
+    )?;
+    if conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_cursor' LIMIT 1",
+            [],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some()
+    {
+        conn.execute(
+            "INSERT OR IGNORE INTO sync_pull_cursor (user_id, table_name, pulled_through, last_synced_at)
+             SELECT user_id, 'meeting', pulled_through, last_synced_at FROM sync_cursor",
             [],
         )?;
     }
@@ -1001,6 +1047,7 @@ impl DbHandle {
         ensure_summary_section_end_time_s(&conn)?;
         ensure_summary_section_edit_columns(&conn)?;
         ensure_cloud_sync_schema(&conn)?;
+        ensure_sync_pull_cursor_schema(&conn)?;
 
         // Secondary indexes on the IPC hot paths. `IF NOT EXISTS` so this
         // is free on every subsequent open and idempotent on existing DBs.
@@ -1047,6 +1094,7 @@ impl DbHandle {
         ensure_summary_section_end_time_s(&conn)?;
         ensure_summary_section_edit_columns(&conn)?;
         ensure_cloud_sync_schema(&conn)?;
+        ensure_sync_pull_cursor_schema(&conn)?;
         conn.execute_batch(RUNTIME_INDEXES)?;
         let handle = Self {
             conn: Mutex::new(conn),
@@ -1269,6 +1317,7 @@ impl DbHandle {
     // -------------------------------------------------------------------------
 
     /// Ensures a `sync_cursor` row exists for `user_id`.
+    #[cfg(test)]
     pub fn sync_cursor_ensure_row(&self, user_id: &str) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -1279,6 +1328,7 @@ impl DbHandle {
     }
 
     /// Returns `sync_cursor.pulled_through` for `user_id` (row must exist — call [`Self::sync_cursor_ensure_row`] first).
+    #[cfg(test)]
     pub fn sync_cursor_pulled_through(&self, user_id: &str) -> Result<i64, DbError> {
         let conn = self.conn.lock().unwrap();
         let v: i64 = conn.query_row(
@@ -1289,6 +1339,7 @@ impl DbHandle {
         Ok(v)
     }
 
+    #[cfg(test)]
     pub fn sync_cursor_set_pulled_through(
         &self,
         user_id: &str,
@@ -1299,6 +1350,51 @@ impl DbHandle {
         conn.execute(
             "UPDATE sync_cursor SET pulled_through = ?1, last_synced_at = ?2 WHERE user_id = ?3",
             params![pulled_through, last_synced_at_ms, user_id],
+        )?;
+        Ok(())
+    }
+
+    /// Ensures one `sync_pull_cursor` row per `(user_id, table_name)` (brief 0014 D.2).
+    pub fn sync_pull_cursor_ensure_row(
+        &self,
+        user_id: &str,
+        table_name: &str,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO sync_pull_cursor (user_id, table_name, pulled_through, last_synced_at) \
+             VALUES (?1, ?2, 0, NULL)",
+            params![user_id, table_name],
+        )?;
+        Ok(())
+    }
+
+    pub fn sync_pull_cursor_pulled_through(
+        &self,
+        user_id: &str,
+        table_name: &str,
+    ) -> Result<i64, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let v: i64 = conn.query_row(
+            "SELECT pulled_through FROM sync_pull_cursor WHERE user_id = ?1 AND table_name = ?2",
+            params![user_id, table_name],
+            |r| r.get(0),
+        )?;
+        Ok(v)
+    }
+
+    pub fn sync_pull_cursor_set_pulled_through(
+        &self,
+        user_id: &str,
+        table_name: &str,
+        pulled_through: i64,
+        last_synced_at_ms: i64,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE sync_pull_cursor SET pulled_through = ?1, last_synced_at = ?2 \
+             WHERE user_id = ?3 AND table_name = ?4",
+            params![pulled_through, last_synced_at_ms, user_id, table_name],
         )?;
         Ok(())
     }
@@ -1934,6 +2030,353 @@ impl DbHandle {
             ],
         )?;
         refresh_meeting_search_row(&conn, &row.id)?;
+        Ok(())
+    }
+
+    pub fn apply_device_from_remote_pull(
+        &self,
+        row: &crate::sync::DevicePushRow,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO device (id, user_id, label, platform, created_at, last_seen_at, removed_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                row.id,
+                row.user_id,
+                row.label,
+                row.platform,
+                row.created_at,
+                row.last_seen_at,
+                row.removed_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn apply_voice_profile_from_remote_pull(
+        &self,
+        row: &crate::sync::VoiceProfilePushRow,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO voice_profile (id, name, created_at, user_id, updated_at, deleted_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                row.id,
+                row.name,
+                row.created_at,
+                row.user_id,
+                row.updated_at,
+                row.deleted_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn apply_voice_embedding_from_remote_pull(
+        &self,
+        row: &crate::sync::VoiceEmbeddingPushRow,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO voice_embedding (id, voice_profile_id, embedding, created_at, user_id, updated_at, deleted_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                row.id,
+                row.voice_profile_id,
+                row.embedding,
+                row.created_at,
+                row.user_id,
+                row.updated_at,
+                row.deleted_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn apply_voice_profile_identifier_from_remote_pull(
+        &self,
+        row: &crate::sync::VoiceProfileIdentifierPushRow,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO voice_profile_identifier (id, voice_profile_id, vendor, identifier, created_at, user_id, updated_at, deleted_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                row.id,
+                row.voice_profile_id,
+                row.vendor,
+                row.identifier,
+                row.created_at,
+                row.user_id,
+                row.updated_at,
+                row.deleted_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn apply_speaker_from_remote_pull(
+        &self,
+        row: &crate::sync::SpeakerPushRow,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO speaker (id, meeting_id, label, name, voice_profile_id, match_source, created_at, user_id, updated_at, deleted_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                row.id,
+                row.meeting_id,
+                row.label,
+                row.name,
+                row.voice_profile_id,
+                row.match_source,
+                row.created_at,
+                row.user_id,
+                row.updated_at,
+                row.deleted_at,
+            ],
+        )?;
+        refresh_meeting_search_row(&conn, &row.meeting_id)?;
+        Ok(())
+    }
+
+    pub fn apply_speaker_embedding_from_remote_pull(
+        &self,
+        row: &crate::sync::SpeakerEmbeddingPushRow,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO speaker_embedding (speaker_id, embedding, created_at, user_id, updated_at, deleted_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+             ON CONFLICT(speaker_id) DO UPDATE SET embedding = excluded.embedding, \
+             created_at = excluded.created_at, user_id = excluded.user_id, \
+             updated_at = excluded.updated_at, deleted_at = excluded.deleted_at",
+            params![
+                row.speaker_id,
+                row.embedding,
+                row.created_at,
+                row.user_id,
+                row.updated_at,
+                row.deleted_at,
+            ],
+        )?;
+        let meeting_id: Option<String> = conn
+            .query_row(
+                "SELECT meeting_id FROM speaker WHERE id = ?1",
+                params![&row.speaker_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(mid) = meeting_id {
+            refresh_meeting_search_row(&conn, &mid)?;
+        }
+        Ok(())
+    }
+
+    /// Merges remote recording metadata without clobbering a local `encrypted_path` (brief 0014).
+    pub fn apply_recording_from_remote_pull(
+        &self,
+        row: &crate::sync::RecordingPushRow,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        let keep_local_path: Option<String> = conn
+            .query_row(
+                "SELECT encrypted_path FROM recording WHERE id = ?1",
+                params![&row.id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+            .filter(|s| !s.trim().is_empty());
+
+        let encrypted_path = match keep_local_path {
+            Some(local) => Some(local),
+            None => row.encrypted_path.clone(),
+        };
+
+        conn.execute(
+            "INSERT OR REPLACE INTO recording (id, meeting_id, status, encrypted_path, duration_ms, created_at, \
+             user_id, updated_at, origin_device_id, deleted_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                row.id,
+                row.meeting_id,
+                row.status,
+                encrypted_path,
+                row.duration_ms,
+                row.created_at,
+                row.user_id,
+                row.updated_at,
+                row.origin_device_id,
+                row.deleted_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn apply_transcript_segment_from_remote_pull(
+        &self,
+        row: &crate::sync::TranscriptSegmentPushRow,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO transcript_segment (id, meeting_id, start_ms, end_ms, text, language, confidence, \
+             speaker_id, speaker_updated_at, speaker_update_reason, created_at, user_id, updated_at, deleted_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                row.id,
+                row.meeting_id,
+                row.start_ms,
+                row.end_ms,
+                row.text,
+                row.language,
+                row.confidence,
+                row.speaker_id,
+                row.speaker_updated_at,
+                row.speaker_update_reason,
+                row.created_at,
+                row.user_id,
+                row.updated_at,
+                row.deleted_at,
+            ],
+        )?;
+        refresh_meeting_search_row(&conn, &row.meeting_id)?;
+        Ok(())
+    }
+
+    pub fn apply_summary_from_remote_pull(
+        &self,
+        row: &crate::sync::SummaryPushRow,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO summary (id, meeting_id, title, template, output_language, detail_level, provider, \
+             created_at, fallback_notice, user_id, updated_at, deleted_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                row.id,
+                row.meeting_id,
+                row.title,
+                row.template,
+                row.output_language,
+                row.detail_level,
+                row.provider,
+                row.created_at,
+                row.fallback_notice,
+                row.user_id,
+                row.updated_at,
+                row.deleted_at,
+            ],
+        )?;
+        refresh_meeting_search_row(&conn, &row.meeting_id)?;
+        Ok(())
+    }
+
+    pub fn apply_summary_section_from_remote_pull(
+        &self,
+        row: &crate::sync::SummarySectionPushRow,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO summary_section (id, summary_id, position, title, content, speakers_json, \
+             anchor_time_s, transcript_context, end_time_s, original_content, manually_edited_at, user_id, updated_at, deleted_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                row.id,
+                row.summary_id,
+                row.position,
+                row.title,
+                row.content,
+                row.speakers_json,
+                row.anchor_time_s,
+                row.transcript_context,
+                row.end_time_s,
+                row.original_content,
+                row.manually_edited_at,
+                row.user_id,
+                row.updated_at,
+                row.deleted_at,
+            ],
+        )?;
+        let meeting_id: String = conn.query_row(
+            "SELECT meeting_id FROM summary WHERE id = ?1",
+            params![&row.summary_id],
+            |r| r.get(0),
+        )?;
+        refresh_meeting_search_row(&conn, &meeting_id)?;
+        Ok(())
+    }
+
+    pub fn apply_summary_action_item_from_remote_pull(
+        &self,
+        row: &crate::sync::SummaryActionItemPushRow,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO summary_action_item (id, summary_id, position, text, user_id, updated_at, deleted_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                row.id,
+                row.summary_id,
+                row.position,
+                row.text,
+                row.user_id,
+                row.updated_at,
+                row.deleted_at,
+            ],
+        )?;
+        let meeting_id: String = conn.query_row(
+            "SELECT meeting_id FROM summary WHERE id = ?1",
+            params![&row.summary_id],
+            |r| r.get(0),
+        )?;
+        refresh_meeting_search_row(&conn, &meeting_id)?;
+        Ok(())
+    }
+
+    pub fn apply_summary_timestamp_from_remote_pull(
+        &self,
+        row: &crate::sync::SummaryTimestampPushRow,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO summary_timestamp (id, summary_id, label, time_s, user_id, updated_at, deleted_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                row.id,
+                row.summary_id,
+                row.label,
+                row.time_s,
+                row.user_id,
+                row.updated_at,
+                row.deleted_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn apply_private_note_from_remote_pull(
+        &self,
+        row: &crate::sync::PrivateNotePushRow,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO private_note (id, meeting_id, timestamp_ms, transcript_segment_id, text, created_at, updated_at, user_id, deleted_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                row.id,
+                row.meeting_id,
+                row.timestamp_ms,
+                row.transcript_segment_id,
+                row.text,
+                row.created_at,
+                row.updated_at,
+                row.user_id,
+                row.deleted_at,
+            ],
+        )?;
         Ok(())
     }
 
@@ -4251,8 +4694,9 @@ mod overlapping_schema_migration_tests {
 
     use super::{
         ensure_cloud_sync_schema, ensure_speaker_match_source_column,
-        ensure_summary_output_language_columns, ensure_transcript_segment_speaker_audit_columns,
-        DbHandle, M17_CLOUD_SYNC_LOCAL_SCHEMA, MIGRATIONS, SCHEMA,
+        ensure_summary_output_language_columns, ensure_sync_pull_cursor_schema,
+        ensure_transcript_segment_speaker_audit_columns, DbHandle, M17_CLOUD_SYNC_LOCAL_SCHEMA,
+        MIGRATIONS, SCHEMA,
     };
 
     /// `open_in_memory` registers the install `device` row and enqueues it for cloud push; tests
@@ -4284,6 +4728,7 @@ mod overlapping_schema_migration_tests {
         ensure_transcript_segment_speaker_audit_columns(&conn).unwrap();
         ensure_summary_output_language_columns(&conn).unwrap();
         ensure_cloud_sync_schema(&conn).unwrap();
+        ensure_sync_pull_cursor_schema(&conn).unwrap();
         assert!(conn
             .query_row(
                 "SELECT 1 FROM pragma_table_info('meeting') WHERE name = 'user_id' LIMIT 1",
@@ -4304,12 +4749,12 @@ mod overlapping_schema_migration_tests {
             .is_some());
         let sync_tables: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('device', 'sync_state', 'sync_cursor')",
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('device', 'sync_state', 'sync_cursor', 'sync_pull_cursor')",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(sync_tables, 3);
+        assert_eq!(sync_tables, 4);
     }
 
     #[test]
@@ -4489,6 +4934,29 @@ mod overlapping_schema_migration_tests {
     }
 
     #[test]
+    fn sync_pull_cursor_round_trip() {
+        use super::DbHandle;
+        use crate::sync::SyncPushTable;
+        use crate::sync::SYNC_PULL_DEFAULT_USER_ID;
+        let db = DbHandle::open_in_memory().unwrap();
+        let table = SyncPushTable::TranscriptSegment.as_str();
+        db.sync_pull_cursor_ensure_row(SYNC_PULL_DEFAULT_USER_ID, table)
+            .unwrap();
+        assert_eq!(
+            db.sync_pull_cursor_pulled_through(SYNC_PULL_DEFAULT_USER_ID, table)
+                .unwrap(),
+            0
+        );
+        db.sync_pull_cursor_set_pulled_through(SYNC_PULL_DEFAULT_USER_ID, table, 7, 1234)
+            .unwrap();
+        assert_eq!(
+            db.sync_pull_cursor_pulled_through(SYNC_PULL_DEFAULT_USER_ID, table)
+                .unwrap(),
+            7
+        );
+    }
+
+    #[test]
     fn apply_meeting_from_remote_pull_does_not_enqueue_sync_state() {
         use super::DbHandle;
         use crate::sync::{MeetingPushRow, SYNC_PULL_DEFAULT_USER_ID};
@@ -4546,9 +5014,44 @@ mod overlapping_schema_migration_tests {
         };
         assert_eq!(title, "From Turso");
 
-        // Unrelated: ensure cursor helpers still work with the default tenant id.
-        db.sync_cursor_ensure_row(SYNC_PULL_DEFAULT_USER_ID)
+        db.sync_pull_cursor_ensure_row(SYNC_PULL_DEFAULT_USER_ID, "meeting")
             .unwrap();
+    }
+
+    #[test]
+    fn apply_recording_from_remote_pull_preserves_local_encrypted_path() {
+        use super::DbHandle;
+        use crate::sync::RecordingPushRow;
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-path").unwrap();
+        db.insert_recording("rec-path", "m-path").unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE recording SET encrypted_path = ?1, status = 'done' WHERE id = ?2",
+                params!["/local/secret.enc", "rec-path"],
+            )
+            .unwrap();
+        }
+        let base = db
+            .recording_row_for_cloud_push("rec-path")
+            .unwrap()
+            .expect("recording");
+        let remote = RecordingPushRow {
+            encrypted_path: Some("/cloud/only.enc".to_string()),
+            ..base
+        };
+        db.apply_recording_from_remote_pull(&remote).unwrap();
+        let path: String = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT encrypted_path FROM recording WHERE id = ?1",
+                params!["rec-path"],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(path, "/local/secret.enc");
     }
 
     #[test]
