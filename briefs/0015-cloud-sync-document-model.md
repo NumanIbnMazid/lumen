@@ -1052,3 +1052,714 @@ mock):
 
 Total: ~10 working days end-to-end. Each PR is independently shippable; the
 desktop build remains usable between phases (no half-finished UX).
+
+---
+
+## 14. UI / UX specification
+
+### 14.1 Design principles
+
+The rewrite must remain invisible to the everyday user. Anyone who doesn't
+read changelogs should notice **only** that sync feels faster and that the
+Cloud sync panel uses clearer language. Concrete principles, in priority
+order:
+
+1. **Sync is ambient, not chrome.** The default state is silence — no
+   spinners, no counters, no "uploading" toasts when everything is fine. UI
+   surface area appears only when there is something the user could act on
+   (sign-in required, offline, persistent error).
+2. **One word for one concept.** The status vocabulary is locked at five
+   words: **Saved**, **Saving**, **Pending**, **Offline**, **Sign in**.
+   Same word, same meaning across the sidebar pill, settings panel, account
+   page, and any tooltip. (`Saved` replaces the longer "All changes saved to
+   the cloud" headline in space-constrained contexts; "Synced" from the
+   previous redesign is rebadged as **Saved** for parity with how
+   single-app SaaS like Linear / Notion phrase the same idea.)
+3. **No jargon above the fold.** `sync_state`, `pending_push`, `in_flight`,
+   `row_version`, `transcript_document`, JWT, libsql — none of these appear
+   in any always-visible UI. They are reserved for the **Show technical
+   details** disclosure, the Help → Diagnostics bundle, and log lines.
+4. **Theme consistency.** Every new surface uses the existing
+   `--lumen-*` design tokens (glass, accent gradient, status triples,
+   spinner). Do not introduce new colour ramps. The complete token map is
+   documented in `apps/desktop/src/themes.css`; the brief enumerates the
+   exact tokens each surface must consume (§14.4).
+5. **Progress over precision.** When showing counts to non-technical users,
+   round and humanise (`12 changes`, `~2k changes`) rather than printing
+   exact row counts. Exact numbers stay in technical details.
+6. **Self-healing communicates itself.** When the worker recovers from a
+   stuck queue (orphan drop, conflict-replay, JWT refresh), the UI quietly
+   transitions back to `Saved` without celebratory toasts. Recovery is the
+   expected behaviour.
+
+### 14.2 Surface-by-surface
+
+#### 14.2.1 Sidebar account section (`components/Sidebar.tsx`)
+
+No structural change. The cloud profile pill from brief 0014 (avatar + name)
+already lives at the bottom of the sidebar. Document-model changes ride
+through `useSyncStatus`. The avatar shows a small bottom-right glyph when
+the high-level status is anything other than `Saved` or `Disabled`:
+
+| Status | Glyph | Glyph colour token |
+|---|---|---|
+| Saved | (none) | n/a |
+| Saving | small spinner (`.lumen-spinner` 8 px) | `--lumen-status-info-text` |
+| Pending | filled dot, 8 px | `--lumen-status-info-text` |
+| Offline | filled dot, 8 px | `--lumen-status-warn-text` |
+| Sign in required | filled dot, 8 px | `--lumen-status-warn-text` |
+| Disabled (no `LUMEN_CLOUD_SYNC_URL`) | (none) | n/a |
+
+The glyph has no `title` attribute (it would compete with the avatar
+tooltip). The full status label lives in **the account menu** that opens
+on click — see §14.2.2.
+
+#### 14.2.2 Account dropdown (already exists; add status row)
+
+When the user clicks the sidebar account section, the existing dropdown
+opens. Add a new first row above "Profile & security":
+
+```
+┌─────────────────────────────────────┐
+│ ●  Saved · 8m ago                   │  ← read-only status row
+│ ─────────────────────────────────── │
+│ Profile & security                  │
+│ Switch account                      │
+│ Sign out                            │
+└─────────────────────────────────────┘
+```
+
+The status row is a non-clickable `<div role="status">`. The dot uses the
+same colour map as the sidebar glyph. The text format is
+`{statusWord} · {lastSyncRelative}`. If `status === 'pending'` and a recent
+push error exists, replace the timestamp with `· Couldn't save changes`
+(clipped to one line) — the row remains non-clickable; the actionable
+"Open Cloud sync" lives one level down on the Settings page.
+
+#### 14.2.3 Settings → Cloud sync panel (`CloudSyncSettingsPanel.tsx`)
+
+Restructured to a three-stack layout. Each stack is one
+`glass rounded-2xl p-5` card (existing token). Spacing is `space-y-6`.
+
+**Card 1 — Status & actions.** This is the primary surface.
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                                                              │
+│  ●   Saved                                                   │
+│      Last sync 12 seconds ago                                │
+│                                                              │
+│  Account                                                     │
+│  numan@example.com                                           │
+│                                                              │
+│  [ Sync now ]   [ Sign out ]   [ Profile & security ]        │
+│                                                              │
+└──────────────────────────────────────────────────────────────┘
+```
+
+Headline copy depends on status; the `describeSyncStatus()` helper from
+`hooks/useSyncStatus.ts` is the single source of truth so the sidebar +
+settings + account dropdown agree word-for-word.
+
+| Status | Headline | Detail line |
+|---|---|---|
+| Saved | "Saved" | "Last sync {N} {unit} ago" |
+| Saving | "Saving your library…" | "{pendingChanges} change(s) to upload" |
+| Pending | "{pendingChanges} change(s) waiting to sync" | recentPushError ∥ "Lumen will retry automatically" |
+| Offline | "Offline — will sync when you're back" | "Last sync {N} {unit} ago" (if known) |
+| Sign in required | "Sign in to back up your library" | "Sessions stay on this device only until you sign in" |
+| Disabled | "Cloud sync is off" | "Sessions stay on this device only" |
+
+Buttons:
+- **Sync now**: primary CTA. Gradient background
+  (`linear-gradient(135deg, --lumen-accent-from, --lumen-accent-via 52%,
+  --lumen-accent-to)`), `box-shadow: 0 8px 22px -10px --lumen-accent-glow`.
+  Disabled when `!signedIn` or `status === 'syncing'` (spinner replaces
+  label). Tooltip: "Force an immediate sync — Lumen syncs automatically as
+  you work".
+- **Sign out** / **Sign in**: secondary, bordered. Hidden when
+  `status === 'disabled'`.
+- **Profile & security**: secondary, bordered. Navigates to `/account`.
+
+**Card 2 — Recent error (conditional).** Renders only when
+`summary.recentPushError` is non-null. Uses the warn-status triple:
+`--lumen-status-warn-bg`, `--lumen-status-warn-text`,
+`--lumen-status-warn-border`. Body:
+
+```
+Last sync error
+{message, font-mono text-[11px], wrapped, max 6 lines}
+Lumen keeps retrying. Open Help → Diagnostics if this persists.
+```
+
+A subtle **Retry now** secondary button under the message duplicates the
+primary `Sync now` for users whose eye lands on the error card first.
+
+**Card 3 — Technical details disclosure (`<details>`).** Same as today
+post-redesign. Stays collapsed by default. Contents:
+
+```
+Outstanding changes         {pendingChanges}     (queue rows still being uploaded)
+Last successful sync        {Date.toLocaleString}
+Remote URL configured       yes / no
+Last ping                   ok / failed / pending
+Queue total                 {n} document(s)      ← new wording
+Document compression        {ratio}              ← new: gzipped / uncompressed
+Documents pulled this run   {n}                  ← new
+Document upload throughput  {kb/s, last tick}    ← new
+Worker tick interval        {idle/retry s, current}  ← new
+Build / schema version      {appVersion} / v{user_version}
+```
+
+The four new rows come from extending
+`get_diagnostic_info` (no new IPC — same payload). They're factual,
+boring, and only meaningful inside the disclosure.
+
+#### 14.2.4 Help → Diagnostics panel (`HelpDiagnosticsPanel.tsx`)
+
+Keep the existing structure (Copy diagnostic report, Open log folder, Open
+GitHub issue). Update the headline strip:
+
+```
+Cloud sync          Saved · {lastSync ago}
+Documents           {transcriptDocCount} transcript · {summaryDocCount} summary · {noteDocCount} notes
+Local sync queue    {pendingChanges} outstanding · worker {idle/active}
+Remote reachability {ok / failed / pending}
+```
+
+The "Cloud sync queue sample" button (existing, brief 0014) becomes
+"Sample document queue" and shows the new `sync_state.row_id =
+meeting_id` shape. Power-user only; report bundle keeps the verbose form.
+
+#### 14.2.5 Sidebar activity pill (`CloudSyncActivityIndicator.tsx`)
+
+No structural change. Now hidden when `status === 'saved'` (was already
+hidden on `'synced'` — same semantic, renamed to keep vocabulary
+consistent). Spinner colour = `--lumen-status-info-text`; non-spinner dot
+colour follows the same map as §14.2.1.
+
+#### 14.2.6 First-pull onboarding banner (NEW)
+
+When a brand-new install signs in and there is a backlog to pull (the
+account already has documents in Turso), show a one-time banner at the top
+of the Home page until the first successful pull completes:
+
+```
+┌──────────────────────────────────────────────────────────────────┐
+│ ☁  Catching you up — syncing {N} sessions from your other        │
+│    devices. You can keep working; this happens in the background.│
+│                                                                  │
+│ [progress bar, indeterminate while count unknown,                │
+│  then determinate {pulled} / {total}]                            │
+└──────────────────────────────────────────────────────────────────┘
+```
+
+Card uses the info-status triple
+(`--lumen-status-info-bg/text/border`). The banner dismisses itself
+when `pulled >= total` AND `pendingChanges === 0` AND the user hasn't
+manually closed it. A small `✕` lets the user dismiss early; dismissal
+is remembered for the current process only (`sessionStorage`).
+
+`{N}` is reported by the backend the first time the pull worker sees a
+remote `meeting_count` from the user. Until then the banner says
+"Syncing your library from another device…" with an indeterminate bar.
+
+#### 14.2.7 Per-session UI (transcript / recap / notes views)
+
+Document-model writes are atomic at the meeting level. The existing
+"Saving…" pill in the recap editor (brief 0014) keeps its behaviour:
+the user sees `Saving…` for ~1.5 s after the last keystroke (debounce
+window), then `Saved · just now`. No change needed — the materialised
+view rebuild happens inside the same IPC.
+
+Add one safety net: while a transcript is being rebuilt locally from a
+freshly pulled document (a rare cross-device race), the transcript view
+shows a thin top progress strip
+(`.lumen-spinner` enlarged to full-width bar via CSS animation, 2 px
+tall, accent-from to accent-to gradient) for the rebuild duration. This
+is the **only** new visible artifact added by the rewrite.
+
+#### 14.2.8 First-run wizard
+
+No structural change. The wizard already presents the offline-vs-cloud
+choice. Update the "Use Lumen with cloud sync" subtitle copy to:
+
+> Your sessions back up to your account and sync between your devices.
+> Audio files always stay on the device that recorded them.
+
+Replace the previous mention of "library data" with "sessions"; "sessions"
+is the user-facing term we use everywhere else in the app.
+
+### 14.3 Copy library (locked strings)
+
+To keep the vocabulary consistent and ease localisation, all
+status-related copy lives in **one file**:
+`apps/desktop/src/lib/syncStatusCopy.ts`, exporting a single
+`SYNC_STATUS_COPY` const. No component may inline its own headline /
+detail strings; everything goes through this map. Example shape:
+
+```ts
+export const SYNC_STATUS_COPY = {
+  saved:    { word: 'Saved',    headline: 'Saved', … },
+  saving:   { word: 'Saving',   headline: 'Saving your library…', … },
+  pending:  { word: 'Pending',  headline: '{n} change(s) waiting to sync', … },
+  offline:  { word: 'Offline',  headline: 'Offline — will sync when you’re back', … },
+  signedOut:{ word: 'Sign in',  headline: 'Sign in to back up your library', … },
+  disabled: { word: 'Off',      headline: 'Cloud sync is off', … },
+} as const;
+```
+
+The `{n}`-style placeholders are resolved at render time by a small
+`format(key, params)` helper. Plurals are handled per-key in the helper
+(no `Intl.PluralRules` dependency; English-only first pass).
+
+### 14.4 Theme token usage
+
+Every new component must use only the tokens already exported by
+`themes.css`. The mapping per surface:
+
+| Surface | Background | Text | Border | Status colour |
+|---|---|---|---|---|
+| Card 1 (status) | `--lumen-glass-fill` | `--lumen-text-primary` / secondary | `--lumen-glass-border` | per status (info/warn/success) |
+| Card 2 (error) | `--lumen-status-warn-bg` | `--lumen-status-warn-text` | `--lumen-status-warn-border` | warn |
+| Card 3 (details) | `--lumen-glass-fill` | `--lumen-text-secondary` | `--lumen-glass-border` | n/a |
+| Onboarding banner | `--lumen-status-info-bg` | `--lumen-status-info-text` | `--lumen-status-info-border` | info |
+| Sidebar glyph | (transparent) | (per status) | n/a | per status |
+| Primary CTA | `--lumen-accent-*` gradient | white | (none) | accent |
+| Progress strip | `--lumen-accent-from → to` | (visual only) | (none) | accent |
+
+The dark theme is the only theme today. When a light theme lands later,
+the same tokens get redefined under `@media (prefers-color-scheme: light)`
+and every surface above adapts automatically — no per-component overrides.
+
+### 14.5 Accessibility
+
+- All status surfaces are `role="status"` with `aria-live="polite"`. The
+  sidebar pill is `aria-live="polite"`; the onboarding banner is
+  `aria-live="polite"`. The error overlay (already exists) is
+  `role="alertdialog"`.
+- The disclosure (`<details>`) uses the native element so screen readers
+  announce expanded / collapsed without ARIA.
+- Buttons have visible focus rings inherited from existing
+  `lumen-interactive-hover` + the global focus-visible ring
+  (`focus-visible:ring-2 focus-visible:ring-[color-mix(in_srgb,
+  var(--lumen-accent-from) 55%, transparent)]`). No new focus CSS.
+- Colour contrast against `--lumen-glass-fill` is verified for status
+  text tokens (`--lumen-status-warn-text` etc. already pass AA on the
+  dark background; documented in `themes.tokens.test.ts`).
+- The progress strip uses `aria-hidden="true"`; the screen reader picks
+  up status from the `role="status"` element next to it.
+
+### 14.6 Microcopy guidelines
+
+- Use **second person** ("your library", "you're back online"), not
+  "the user".
+- Use **active voice** ("Lumen will retry", not "will be retried by
+  Lumen").
+- Never use "click" — the app runs on touchpad / keyboard too. Prefer
+  "select" or just the action name ("Sign in").
+- Prefer ordinary words over status codes: `Couldn't save` over
+  `Push failed`; `Try again in a moment` over `Retry in 30s`.
+- Time is humanised: `just now`, `5 minutes ago`, `2 hours ago`,
+  `yesterday`. The exact ISO timestamp lives in the technical-details
+  disclosure.
+
+---
+
+## 15. Observability — errors, logs, telemetry
+
+### 15.1 Existing infrastructure (do not duplicate)
+
+| Layer | Mechanism | File |
+|---|---|---|
+| Backend log file | `tauri_plugin_log` with `LogDir` target + `RotationStrategy::KeepSome(7)`, 5 MB rotation | `apps/desktop/src-tauri/src/main.rs:460` |
+| Backend log macros | `log::info!` / `warn!` / `error!` (env-controlled level, default Info) | throughout |
+| Backend pre-init log | `log_bootstrap()` writes one-line entries to `bootstrap.log` before plugin-log starts | `main.rs:145` |
+| Frontend error overlay | Centred modal with "Copy details" and expandable trace; tied into `--lumen-glass-*` tokens | `lib/globalErrorHandlers.ts` |
+| Frontend recent-error buffer | 40-line in-memory ring buffer; surfaced in the diagnostic bundle | `lib/clientErrorBuffer.ts` |
+| Frontend → file log | `@tauri-apps/plugin-log` `error()` for every overlay display | `globalErrorHandlers.ts:183` |
+| User-safe error mapping | `describeUnknownError(reason)` → `{title, userMessage, code, copyReportText}` | `lib/userFacingError.ts` |
+| `invoke` wrapper | `invokeWithFeedback` shows the overlay on every failed IPC | `lib/invokeWithFeedback.ts` |
+| Help → Diagnostics report | Aggregates app version, log path, sync queue snapshot, recent UI errors | `components/HelpDiagnosticsPanel.tsx` |
+
+The document-model rewrite **does not add new logging primitives** — it
+threads document-aware messages through the existing rails.
+
+### 15.2 New error codes in `userFacingError.ts`
+
+Add five codes to the existing set (don't change wire format of existing
+codes — Help bundles in the wild reference them):
+
+```ts
+const C_DOC_TOO_LARGE        = 'DOCUMENT_TOO_LARGE';      // > 8 MB uncompressed
+const C_DOC_DECODE           = 'DOCUMENT_DECODE';         // gzip / JSON parse failed
+const C_DOC_SCHEMA           = 'DOCUMENT_SCHEMA';         // doc_schema higher than this build supports
+const C_DOC_CONFLICT         = 'DOCUMENT_CONFLICT';       // optimistic-concurrency LWW failed after 3 retries
+const C_DOC_REPLAY_DROPPED   = 'DOCUMENT_REPLAY_DROPPED'; // pending-edits log was capped
+```
+
+Each maps to a user-safe headline + sentence in
+`describeUnknownError`. Examples:
+
+| Code | Headline | User message |
+|---|---|---|
+| `DOCUMENT_TOO_LARGE` | "Session is too large to sync" | "This recording has more text than we can sync right now. You can still see it on this device. Reach out if you need to keep it across devices." |
+| `DOCUMENT_DECODE` | "A session could not be opened" | "One of your sessions saved in an unexpected format. Re-running the post-meeting enhance from Session details may fix it." |
+| `DOCUMENT_SCHEMA` | "Update Lumen to open this session" | "This session was saved by a newer version of Lumen. Update the app to view or edit it." |
+| `DOCUMENT_CONFLICT` | "Could not save changes" | "Another device already updated this session. We pulled the latest version — please reapply your edit." |
+| `DOCUMENT_REPLAY_DROPPED` | "Some pending edits were dropped" | "Lumen could not reconcile a long backlog of unsaved edits with the latest cloud version. Your most recent edit was kept." |
+
+### 15.3 Backend log lines (structured, single-line)
+
+All cloud-sync log lines use a consistent prefix and key=value tail so
+operators can grep without regex pain. **Existing** convention from brief
+0014 is `cloud sync push <table>: ...`; the document model continues this:
+
+```
+cloud sync push transcript_document: meeting=<id> bytes=<n> version=<v> took_ms=<n>
+cloud sync pull transcript_document: meeting=<id> remote_version=<v> took_ms=<n>
+cloud sync conflict transcript_document: meeting=<id> local=<v> remote=<v> replayed=<n>
+cloud sync rebuild materialised: meeting=<id> segments=<n> speakers=<n> took_ms=<n>
+cloud sync backfill: meeting=<id> source=<live|legacy_rows> segments=<n>
+cloud sync drop_orphan: table=<t> row_id=<id> reason=<short>
+```
+
+`took_ms` is wall-clock. Lines are clipped to 500 chars (`log::warn!` over
+that goes through `clip_sync_diag_line`, an existing helper). Meeting IDs
+are not redacted (they're UUIDs without PII); user IDs in log lines are
+**always** redacted to their first 8 chars + `…`.
+
+### 15.4 Telemetry counters (in-memory, surfaced via diagnostics)
+
+The worker keeps a tiny set of process-lifetime counters in
+`crate::sync::push_tick::SyncCounters` (atomic ints), exposed via the
+existing `get_diagnostic_info` IPC under a new `syncCounters` field. **No
+counter is ever sent off-device.** They exist for support / debugging only.
+
+```rust
+pub struct SyncCounters {
+    pub ticks_run:           AtomicU64,
+    pub ticks_clean:         AtomicU64,
+    pub ticks_needs_retry:   AtomicU64,
+    pub ticks_timeout:       AtomicU64,
+    pub documents_pushed:    AtomicU64,
+    pub documents_pulled:    AtomicU64,
+    pub bytes_pushed:        AtomicU64,
+    pub bytes_pulled:        AtomicU64,
+    pub conflicts_resolved:  AtomicU64,
+    pub orphans_dropped:     AtomicU64,
+}
+```
+
+Surfaced in **Help → Diagnostics → Copy diagnostic report** as a single
+block. Not shown in normal UI.
+
+### 15.5 Pending-edit replay log (also a forensic trail)
+
+`transcript_document_pending_edits` (§5.7) doubles as an
+edit-history audit trail. When a row is consumed by a successful push, it
+is deleted (default). For debugging the replay logic, a developer can set
+`LUMEN_KEEP_PENDING_EDITS=1` in the env, which keeps rows for 24 h before
+soft-cleanup. Off by default; not advertised to users.
+
+### 15.6 What we never log
+
+The rewrite tightens these to be explicit, matching brief 0014's
+security stance:
+
+- No Supabase JWT or refresh token, ever.
+- No Turso bearer or full URL (only "url_configured: yes/no").
+- No raw transcript text — log `segments=720` not the first line of the
+  transcript.
+- No private note text. Note IDs are fine; note bodies are not.
+- No file paths from the user's home (already redacted by
+  `redactPaths()` in `userFacingError.ts`).
+
+Reviewer checklist: when adding a new log call in `sync/`, grep for
+`text`, `content`, `body`, `note`, `email`, `password`, `token`, `jwt`,
+`bearer` and confirm none appear in the log line.
+
+### 15.7 Bug-report bundle
+
+The existing "Copy diagnostic report" button (HelpDiagnosticsPanel)
+already aggregates app version, paths, log locations, last UI errors,
+recent push errors. The rewrite extends it with the document-aware
+fields (§14.2.4). The exact format is plain text, line-oriented, max
+~6 KB. No JSON — operators read these as text.
+
+---
+
+## 16. Data structures and algorithms
+
+### 16.1 In-memory live buffer (lock-free hot path)
+
+`LiveTranscriptBuffer` is hit by:
+- The ASR vendor callback thread (Speechmatics gateway / whisper-rs
+  callback / Voxtral worker), once per finalised segment.
+- The IPC thread for `get_transcript_segments`, on each UI poll while
+  recording.
+
+The two contend if naïve `Mutex<Vec<…>>` is used. We use a **shard +
+snapshot** design:
+
+```rust
+struct LiveTranscriptBuffer {
+    // Append-only; only the ASR thread writes. Reads take a small read
+    // lock (parking_lot::RwLock) — segment counts in the hundreds, so
+    // copying for snapshot is microseconds.
+    segments: RwLock<Vec<LiveSegment>>,
+    // Speaker labels are seen out of order; we dedupe with a small map.
+    // Hot only on speaker boundary changes (every few seconds).
+    speakers: RwLock<HashMap<String, LiveSpeaker>>,
+    // Wall-clock generation counter. UI subscribes via Tauri events;
+    // get_transcript_segments_since(cursor) uses this to skip already-seen.
+    generation: AtomicU64,
+    meeting_id: String,
+}
+
+impl LiveTranscriptBuffer {
+    fn push_segment(&self, seg: LiveSegment) {                // O(1) amortised
+        self.segments.write().push(seg);
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+    fn snapshot_since(&self, cursor: u64) -> (Vec<LiveSegment>, u64) {
+        let g = self.generation.load(Ordering::Acquire);
+        if g == cursor { return (vec![], g); }
+        let segs = self.segments.read();
+        // Live buffers stay small (< 5000 segments even for a 4-hour
+        // meeting at one per 3 s). Linear copy is fine.
+        (segs.iter().filter(|s| s.id_seq > cursor).cloned().collect(), g)
+    }
+}
+```
+
+`parking_lot::RwLock` is already a dependency. The buffer's vector
+preallocates 1024 entries to avoid mid-recording reallocations.
+
+### 16.2 Document serialisation
+
+```text
+TranscriptJson (serde-derived)
+    ↓ serde_json::to_vec(canonical, sort_keys)
+JSON bytes
+    ↓ flate2::write::GzEncoder, level 6, FixedHash
+gzipped bytes  → stored in BLOB column
+```
+
+We use **canonical JSON** (sorted keys, no extra whitespace) so two
+clients producing the same logical document produce **byte-identical**
+gzip outputs. That property is required for the materialised-view drift
+check in Phase 2 (§7) and for content-hash equality checks (§16.5).
+
+`flate2` level 6 picks the standard speed/ratio knee. We benchmark
+levels 4 / 6 / 9 in the codec test (§11) and pin whichever is fastest
+per MB while staying within 5% of optimal ratio — historically 6 wins.
+
+### 16.3 Materialised-view rebuild — single-transaction diff
+
+A naïve "DELETE all + INSERT all" pattern works correctly but invalidates
+the FTS index for the whole meeting and triggers SQLite cache churn for
+large meetings. We do better:
+
+```rust
+fn rebuild_for_meeting(meeting_id: &str, new: &TranscriptJson) -> Result<(), DbError> {
+    let tx = conn.transaction()?;
+
+    // 1. Hash the new doc's segment IDs into a HashSet.
+    let new_seg_ids: HashSet<&str> = new.segments.iter().map(|s| s.id.as_str()).collect();
+
+    // 2. SELECT existing segment IDs (one indexed query).
+    let existing_ids = ... ;
+
+    // 3. Compute deletes (existing - new) and inserts (new - existing) and updates (intersection).
+    let to_delete: Vec<&str> = existing_ids.iter()
+        .filter(|id| !new_seg_ids.contains(id.as_str())).collect();
+    let to_insert: Vec<&Segment> = new.segments.iter()
+        .filter(|s| !existing_ids.contains(&s.id)).collect();
+    let to_update: Vec<&Segment> = new.segments.iter()
+        .filter(|s| existing_ids.contains(&s.id)).collect();
+
+    // 4. Apply in order. FK constraints satisfied because parent meeting/recording
+    //    already exist. Speaker rows handled the same way one block above.
+    ...
+    tx.commit()
+}
+```
+
+For a typical batch enhance (which produces fresh UUIDs), `to_update` is
+empty and the algorithm reduces to delete + insert — same as the naïve
+version, just one pass through the data. For a user edit (rename
+speaker), only one row hits the `to_update` branch and everything else
+short-circuits. FTS is rebuilt **once** at the end via
+`refresh_meeting_search_row(meeting_id)`.
+
+Complexity: O(N) where N is segment count. Memory: O(N) for the
+HashSet of existing IDs (one ~16-byte UUID per segment; 720 segments ≈
+12 KB).
+
+### 16.4 Speaker assignment by **interval overlap**
+
+Already implemented in `batch_transcript_persist::best_speaker_id_by_live_overlap`
+(brief 0010 + 0014). The algorithm survives the rewrite; it just operates
+on JSON arrays instead of SQL rows. Complexity is O(N×M) where N is new
+segments and M is the existing live-speakers count — both bounded
+(N ≈ 720, M ≈ 5), so the practical cost is microseconds.
+
+We move the function into `db::materialised_view::speaker_overlap` and
+keep its unit tests (no behavioural change). For very long meetings
+(M > 50, hypothetical), we'd swap to interval-tree / sweep-line — out of
+scope for this brief.
+
+### 16.5 Optimistic-concurrency LWW with replay
+
+```text
+push_document(meeting_id, local_doc):
+    expected = local_doc.row_version
+    remote.execute(
+      INSERT OR REPLACE INTO transcript_document (...)
+      SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+      WHERE NOT EXISTS (
+        SELECT 1 FROM transcript_document
+         WHERE meeting_id = ? AND row_version >= ?
+      ), [..., meeting_id, expected]
+    )
+    if affected_rows > 0:
+        sync_state.row → clean
+    else:
+        remote_doc = remote.fetch(meeting_id)
+        local_doc = apply_pulled(remote_doc)        // overwrites + rebuilds view
+        for edit in transcript_document_pending_edits where meeting_id = ?:
+            local_doc = apply_edit(local_doc, edit)
+        push_document(meeting_id, local_doc)        // recursive, bounded retries
+```
+
+Bounded retries: **3 attempts** with exponential backoff (1 s, 3 s,
+9 s). After 3 failures the row goes back to `pending_push` with
+`last_error = "C_DOC_CONFLICT after 3 retries"`. The worker still retries
+on the next tick — the cap exists so a single push doesn't loop forever
+when two devices are actively writing.
+
+The pending-edit log is read in `id`-ascending order (insertion order;
+the `INTEGER PRIMARY KEY AUTOINCREMENT` is monotonic). The replay is
+applied to the **pulled** document — so the replay function operates on
+JSON values, not SQL. Each `kind` (e.g. `assign_speaker`,
+`rename_speaker`) has a dedicated pure function in
+`sync::conflict::replay`. New kinds are added with a single match arm,
+and each gets a unit test covering "applies cleanly" and "no-op on
+already-applied" (idempotent — if the same edit was already in the
+pulled doc, replay must do nothing).
+
+### 16.6 Pull cursor management
+
+We keep the existing `sync_pull_cursor(user_id, table_name,
+pulled_through, last_synced_at)` table from brief 0014 §D.2 (migration
+v19). Cursor entries are added for the three new document tables. The
+pull worker advances each table's cursor independently, in
+parent-first order (`meeting` → `recording` → documents). If a table's
+pull errors mid-batch, the cursor is **not advanced** for that table
+(existing behaviour) — the same rows reappear on the next tick, which is
+idempotent because writes use `INSERT OR REPLACE`.
+
+### 16.7 LRU cache for hot document reads
+
+The UI re-reads `transcript_document.content` on every navigation to a
+session detail page. Decompressing 30 KB gzip is fast (< 1 ms) but the
+JSON parse for a 1-hr meeting takes ~5 ms — noticeable when tabbing
+between sessions. A tiny LRU cache holds the **parsed** `TranscriptJson`
+keyed by `(meeting_id, row_version)`:
+
+```rust
+static DOC_CACHE: OnceLock<Mutex<LruCache<(String, i64), Arc<TranscriptJson>>>> = OnceLock::new();
+// capacity = 32. Drops oldest on insert. Cache invalidates implicitly by
+// row_version mismatch (write bumps row_version; next read misses and reloads).
+```
+
+The cache is **per-process** (no disk persistence) and is cleared on
+sign-out. Identical pattern for `summary_document` and
+`private_notes_document`. The total memory ceiling is ~32 docs ×
+~150 KB parsed JSON ≈ 5 MB.
+
+### 16.8 Backfill scheduler
+
+The lazy backfill (§8) is paced by a tiny token-bucket so the
+post-upgrade catch-up doesn't spike the CPU / SQLite mutex contention:
+
+```text
+state:
+  budget    : i32      (starts at 0)
+  per_tick  : i32      (50)
+  interval  : Duration (5 s)
+
+every interval:
+  budget += per_tick;
+  while budget > 0 and there are meetings without a document:
+    pick the oldest meeting by created_at, build its document, write it.
+    budget -= 1;
+  sleep until next interval.
+```
+
+50 meetings / 5 s = 10/s. For a 5,000-meeting library the backfill
+completes in ~8 minutes — invisible to the user under the "Catching
+you up" banner. The scheduler stops when no candidates remain; it
+restarts on next app launch if more turn up.
+
+### 16.9 Document-size guard
+
+Before writing a document, the codec checks `content_size` (uncompressed)
+against a hard cap of **8 MB**. The threshold is set to
+~30× the average 1-hour transcript size (≈ 150 KB uncompressed) and
+covers very long, multi-hour meetings with detail. Documents over the
+cap are rejected with `C_DOC_TOO_LARGE`; the recording stays on disk and
+the live materialised view still works locally. Operators / future
+phases can lift the cap by splitting transcripts into multi-document
+chunks if real users hit it (none have, yet).
+
+---
+
+## 17. Performance budgets
+
+The rewrite must not regress any of the following measured budgets. CI
+will get a tiny benchmark suite in `apps/desktop/src-tauri/benches/`
+running these on a synthetic 1-hour meeting:
+
+| Operation | Budget | Notes |
+|---|---|---|
+| `transcript_document::write` (1-hr doc) | < 50 ms (local SQLite, in-process libsql off) | dominated by gzip; 720 segments |
+| `materialised_view::rebuild_for_meeting` (1-hr) | < 20 ms | single transaction |
+| `refresh_meeting_search_row` (existing) | < 30 ms | unchanged |
+| `transcript_document::read` cold (cache miss) | < 8 ms | gunzip + parse |
+| `transcript_document::read` warm (cache hit) | < 100 µs | hashmap lookup |
+| `get_sync_status_summary` IPC (steady state) | < 1 ms | single indexed COUNT(*) |
+| `run_cloud_sync_tick_with_outcome` happy path with 1 dirty doc | < 1 s | dominated by one libsql round-trip |
+| Cold-start initial pull, 100-meeting library | < 30 s | 100 documents × ~30 KB |
+| Live transcription end-to-end latency (ASR vendor → UI event) | unchanged | live_buffer adds ~50 µs |
+
+Anything that violates a budget by > 25% blocks the corresponding PR
+unless explicitly justified in review.
+
+---
+
+## 18. Open questions for follow-up
+
+1. **Chunked transcript documents for ultra-long sessions.** If a real
+   user hits the 8 MB cap, split `transcript_document` into chunks (e.g.
+   per 30 min). Schema would need a `chunk_index` and the materialised
+   view rebuild concatenates. Out of scope for this brief; tracked as a
+   follow-up.
+2. **Embeddings off-row.** `speaker_embedding.embedding` is a fixed-size
+   192-float BLOB inside the transcript document today. For users with
+   many meetings the cumulative embedding bytes inside documents can
+   grow. A future phase could move embeddings to a small dedicated
+   `embedding_blob` table keyed by content hash, deduplicated across
+   meetings. Worth measuring after Phase 4 ships.
+3. **Per-section edit transport.** If single-field edits (one section's
+   `content`) become frequent and large documents make the rewrite cost
+   sting, we can layer a delta-encoded edit channel on top of the
+   document model (a Yjs-style update). The replay log (§5.7 + §16.5)
+   is the foundation for this; no schema change needed.
+4. **Server-side validation.** Turso doesn't run our Rust code, so the
+   cloud accepts whatever a desktop client uploads. A small validation
+   sidecar (`Cloudflare Worker` checking JSON schema before forwarding
+   to libsql) would catch malformed documents from a buggy client
+   version. Out of scope; included here so the team doesn't forget it
+   exists as an option.
