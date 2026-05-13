@@ -95,6 +95,7 @@ export function HelpDiagnosticsPanel() {
       '--- Remote DB (env) ---',
       `LUMEN_CLOUD_SYNC_URL set: ${info?.cloudSync.urlConfigured ?? '?'}`,
       `LUMEN_CLOUD_SYNC_AUTH_TOKEN set: ${info?.cloudSync.authTokenConfigured ?? '?'}`,
+      `LUMEN_CLOUD_SYNC_USER_ID set: ${info?.cloudSync.actorUserIdConfigured ?? '?'}`,
       `Last remote ping: ${info?.cloudSync ? formatCloudSyncForReport(info.cloudSync) : '?'}`,
       '',
     ];

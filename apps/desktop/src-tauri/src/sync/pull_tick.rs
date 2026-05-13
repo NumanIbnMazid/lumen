@@ -4,7 +4,7 @@
 //! high-water mark in [`crate::db::DbHandle::sync_pull_cursor_pulled_through`] so mixed timelines
 //! cannot skip rows. `sync_cursor` remains for compatibility; pull uses `sync_pull_cursor` only.
 
-use super::{SyncPushTable, SYNC_PULL_DEFAULT_USER_ID};
+use super::{cloud_sync_actor_user_id, SyncPushTable};
 
 const PULL_BATCH_LIMIT: i64 = 100;
 
@@ -24,7 +24,7 @@ pub async fn pull_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> R
         .connect()
         .map_err(|e| format!("libsql connect: {e}"))?;
 
-    let user_id = SYNC_PULL_DEFAULT_USER_ID.to_string();
+    let user_id = cloud_sync_actor_user_id();
 
     pull_meetings(&remote_conn, db, &user_id).await?;
     pull_devices(&remote_conn, db, &user_id).await?;
@@ -51,9 +51,13 @@ async fn pull_meetings(
 ) -> Result<(), String> {
     let table = SyncPushTable::Meeting.as_str();
     let since = read_pull_cursor(db, user_id, table).await?;
-    let rows =
-        super::turso::fetch_meetings_changed_since_remote(remote_conn, since, PULL_BATCH_LIMIT)
-            .await?;
+    let rows = super::turso::fetch_meetings_changed_since_remote(
+        remote_conn,
+        user_id,
+        since,
+        PULL_BATCH_LIMIT,
+    )
+    .await?;
     if rows.is_empty() {
         return Ok(());
     }
@@ -110,9 +114,13 @@ async fn pull_devices(
 ) -> Result<(), String> {
     let table = SyncPushTable::Device.as_str();
     let since = read_pull_cursor(db, user_id, table).await?;
-    let rows =
-        super::turso::fetch_devices_changed_since_remote(remote_conn, since, PULL_BATCH_LIMIT)
-            .await?;
+    let rows = super::turso::fetch_devices_changed_since_remote(
+        remote_conn,
+        user_id,
+        since,
+        PULL_BATCH_LIMIT,
+    )
+    .await?;
     if rows.is_empty() {
         return Ok(());
     }
@@ -154,6 +162,7 @@ async fn pull_voice_profiles(
     let since = read_pull_cursor(db, user_id, table).await?;
     let rows = super::turso::fetch_voice_profiles_changed_since_remote(
         remote_conn,
+        user_id,
         since,
         PULL_BATCH_LIMIT,
     )
@@ -199,6 +208,7 @@ async fn pull_voice_embeddings(
     let since = read_pull_cursor(db, user_id, table).await?;
     let rows = super::turso::fetch_voice_embeddings_changed_since_remote(
         remote_conn,
+        user_id,
         since,
         PULL_BATCH_LIMIT,
     )
@@ -244,6 +254,7 @@ async fn pull_voice_profile_identifiers(
     let since = read_pull_cursor(db, user_id, table).await?;
     let rows = super::turso::fetch_voice_profile_identifiers_changed_since_remote(
         remote_conn,
+        user_id,
         since,
         PULL_BATCH_LIMIT,
     )
@@ -287,9 +298,13 @@ async fn pull_speakers(
 ) -> Result<(), String> {
     let table = SyncPushTable::Speaker.as_str();
     let since = read_pull_cursor(db, user_id, table).await?;
-    let rows =
-        super::turso::fetch_speakers_changed_since_remote(remote_conn, since, PULL_BATCH_LIMIT)
-            .await?;
+    let rows = super::turso::fetch_speakers_changed_since_remote(
+        remote_conn,
+        user_id,
+        since,
+        PULL_BATCH_LIMIT,
+    )
+    .await?;
     if rows.is_empty() {
         return Ok(());
     }
@@ -331,6 +346,7 @@ async fn pull_speaker_embeddings(
     let since = read_pull_cursor(db, user_id, table).await?;
     let rows = super::turso::fetch_speaker_embeddings_changed_since_remote(
         remote_conn,
+        user_id,
         since,
         PULL_BATCH_LIMIT,
     )
@@ -374,9 +390,13 @@ async fn pull_recordings(
 ) -> Result<(), String> {
     let table = SyncPushTable::Recording.as_str();
     let since = read_pull_cursor(db, user_id, table).await?;
-    let rows =
-        super::turso::fetch_recordings_changed_since_remote(remote_conn, since, PULL_BATCH_LIMIT)
-            .await?;
+    let rows = super::turso::fetch_recordings_changed_since_remote(
+        remote_conn,
+        user_id,
+        since,
+        PULL_BATCH_LIMIT,
+    )
+    .await?;
     if rows.is_empty() {
         return Ok(());
     }
@@ -418,6 +438,7 @@ async fn pull_transcript_segments(
     let since = read_pull_cursor(db, user_id, table).await?;
     let rows = super::turso::fetch_transcript_segments_changed_since_remote(
         remote_conn,
+        user_id,
         since,
         PULL_BATCH_LIMIT,
     )
@@ -461,9 +482,13 @@ async fn pull_summaries(
 ) -> Result<(), String> {
     let table = SyncPushTable::Summary.as_str();
     let since = read_pull_cursor(db, user_id, table).await?;
-    let rows =
-        super::turso::fetch_summaries_changed_since_remote(remote_conn, since, PULL_BATCH_LIMIT)
-            .await?;
+    let rows = super::turso::fetch_summaries_changed_since_remote(
+        remote_conn,
+        user_id,
+        since,
+        PULL_BATCH_LIMIT,
+    )
+    .await?;
     if rows.is_empty() {
         return Ok(());
     }
@@ -505,6 +530,7 @@ async fn pull_summary_sections(
     let since = read_pull_cursor(db, user_id, table).await?;
     let rows = super::turso::fetch_summary_sections_changed_since_remote(
         remote_conn,
+        user_id,
         since,
         PULL_BATCH_LIMIT,
     )
@@ -550,6 +576,7 @@ async fn pull_summary_action_items(
     let since = read_pull_cursor(db, user_id, table).await?;
     let rows = super::turso::fetch_summary_action_items_changed_since_remote(
         remote_conn,
+        user_id,
         since,
         PULL_BATCH_LIMIT,
     )
@@ -595,6 +622,7 @@ async fn pull_summary_timestamps(
     let since = read_pull_cursor(db, user_id, table).await?;
     let rows = super::turso::fetch_summary_timestamps_changed_since_remote(
         remote_conn,
+        user_id,
         since,
         PULL_BATCH_LIMIT,
     )
@@ -640,6 +668,7 @@ async fn pull_private_notes(
     let since = read_pull_cursor(db, user_id, table).await?;
     let rows = super::turso::fetch_private_notes_changed_since_remote(
         remote_conn,
+        user_id,
         since,
         PULL_BATCH_LIMIT,
     )

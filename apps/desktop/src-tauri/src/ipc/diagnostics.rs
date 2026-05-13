@@ -12,6 +12,8 @@ use crate::sync::SyncQueueSnapshot;
 pub struct CloudSyncDiagnostics {
     pub url_configured: bool,
     pub auth_token_configured: bool,
+    /// Non-empty when `LUMEN_CLOUD_SYNC_USER_ID` is set (pull cursor + remote row filter).
+    pub actor_user_id_configured: bool,
     /// `None` until a ping has been attempted with both URL and token (e.g. background tick).
     pub last_remote_ping_succeeded: Option<bool>,
 }
@@ -59,9 +61,13 @@ pub fn get_diagnostic_info(
     let auth_token_configured = std::env::var("LUMEN_CLOUD_SYNC_AUTH_TOKEN")
         .map(|s| !s.trim().is_empty())
         .unwrap_or(false);
+    let actor_user_id_configured = std::env::var("LUMEN_CLOUD_SYNC_USER_ID")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
     let cloud_sync = CloudSyncDiagnostics {
         url_configured,
         auth_token_configured,
+        actor_user_id_configured,
         last_remote_ping_succeeded: push_tick::last_remote_ping_succeeded(),
     };
 

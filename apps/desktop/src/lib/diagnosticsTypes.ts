@@ -18,6 +18,8 @@ export interface SyncQueuePeekRow {
 export interface CloudSyncDiagnostics {
   urlConfigured: boolean;
   authTokenConfigured: boolean;
+  /** True when `LUMEN_CLOUD_SYNC_USER_ID` is set (sync pull cursor + Turso row filter). */
+  actorUserIdConfigured: boolean;
   lastRemotePingSucceeded: boolean | null;
 }
 

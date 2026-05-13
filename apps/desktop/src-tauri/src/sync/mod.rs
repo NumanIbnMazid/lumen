@@ -14,7 +14,8 @@
 //! pushes local changes, then runs [`pull_tick::pull_once_after_ping`] to
 //! merge remote rows in dependency order using per-table cursors in
 //! `sync_pull_cursor` (migration v19 seeds the `meeting` cursor from the legacy
-//! `sync_cursor` row when present).
+//! `sync_cursor` row when present). [`cloud_sync_actor_user_id`] keys those
+//! cursors and scopes Turso pull queries; set `LUMEN_CLOUD_SYNC_USER_ID` until Supabase auth is wired.
 //!
 //! Other tables and states from the brief (`pending_delete`, tombstones) land
 //! in follow-up work.
@@ -37,8 +38,18 @@ pub const STATE_PENDING_PUSH: &str = "pending_push";
 /// `sync_state.state` — a round-trip is in progress (worker must not clobber).
 pub const STATE_IN_FLIGHT: &str = "in_flight";
 
-/// Placeholder `sync_cursor.user_id` until Supabase auth supplies `auth.uid()` (brief 0014 §A).
+/// Placeholder `sync_pull_cursor.user_id` / row `user_id` filter until Supabase auth supplies
+/// `auth.uid()` (brief 0014 §A). Non-empty [`cloud_sync_actor_user_id`] tightens Turso pull queries.
 pub const SYNC_PULL_DEFAULT_USER_ID: &str = "";
+
+/// Resolved sync partition id: `LUMEN_CLOUD_SYNC_USER_ID` when set, otherwise [`SYNC_PULL_DEFAULT_USER_ID`].
+pub fn cloud_sync_actor_user_id() -> String {
+    std::env::var("LUMEN_CLOUD_SYNC_USER_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| SYNC_PULL_DEFAULT_USER_ID.to_string())
+}
 
 /// Tables that participate in the future cloud push queue (`sync_state.table_name`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -289,4 +300,14 @@ pub struct VoiceProfileIdentifierPushRow {
     pub user_id: Option<String>,
     pub updated_at: Option<i64>,
     pub deleted_at: Option<i64>,
+}
+
+#[cfg(test)]
+mod cloud_sync_actor_user_id_tests {
+    use super::{cloud_sync_actor_user_id, SYNC_PULL_DEFAULT_USER_ID};
+
+    #[test]
+    fn matches_legacy_placeholder_when_env_unset() {
+        assert_eq!(cloud_sync_actor_user_id(), SYNC_PULL_DEFAULT_USER_ID);
+    }
 }

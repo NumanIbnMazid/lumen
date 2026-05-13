@@ -396,8 +396,10 @@ pub async fn upsert_private_note_remote(
 }
 
 /// Fetches `meeting` rows changed after `since_exclusive` for the Turso → local pull path.
+/// When `scope_user_id` is non-empty, only rows with that `user_id` are returned (brief 0014 §A).
 pub async fn fetch_meetings_changed_since_remote(
     conn: &libsql::Connection,
+    scope_user_id: &str,
     since_exclusive: i64,
     limit: i64,
 ) -> Result<Vec<super::MeetingPushRow>, String> {
@@ -407,9 +409,10 @@ pub async fn fetch_meetings_changed_since_remote(
              title_regen_after_stop, deleted_at, user_id, updated_at \
              FROM meeting \
              WHERE COALESCE(updated_at, started_at, created_at) > ?1 \
+               AND (?2 = '' OR user_id = ?3) \
              ORDER BY COALESCE(updated_at, started_at, created_at) ASC \
-             LIMIT ?2",
-            libsql::params![since_exclusive, limit],
+             LIMIT ?4",
+            libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
         )
         .await
         .map_err(|e| format!("libsql meeting pull: {e}"))?;
@@ -445,6 +448,7 @@ pub(crate) fn device_pull_watermark(row: &super::DevicePushRow) -> i64 {
 /// Fetches `device` rows changed after `since_exclusive` (Turso → local pull).
 pub async fn fetch_devices_changed_since_remote(
     conn: &libsql::Connection,
+    scope_user_id: &str,
     since_exclusive: i64,
     limit: i64,
 ) -> Result<Vec<super::DevicePushRow>, String> {
@@ -453,9 +457,10 @@ pub async fn fetch_devices_changed_since_remote(
             "SELECT id, user_id, label, platform, created_at, last_seen_at, removed_at \
              FROM device \
              WHERE COALESCE(removed_at, last_seen_at, created_at) > ?1 \
+               AND (?2 = '' OR user_id = ?3) \
              ORDER BY COALESCE(removed_at, last_seen_at, created_at) ASC \
-             LIMIT ?2",
-            libsql::params![since_exclusive, limit],
+             LIMIT ?4",
+            libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
         )
         .await
         .map_err(|e| format!("libsql device pull: {e}"))?;
@@ -484,6 +489,7 @@ pub(crate) fn voice_profile_pull_watermark(row: &super::VoiceProfilePushRow) -> 
 
 pub async fn fetch_voice_profiles_changed_since_remote(
     conn: &libsql::Connection,
+    scope_user_id: &str,
     since_exclusive: i64,
     limit: i64,
 ) -> Result<Vec<super::VoiceProfilePushRow>, String> {
@@ -492,9 +498,10 @@ pub async fn fetch_voice_profiles_changed_since_remote(
             "SELECT id, name, created_at, user_id, updated_at, deleted_at \
              FROM voice_profile \
              WHERE COALESCE(updated_at, created_at) > ?1 \
+               AND (?2 = '' OR user_id = ?3) \
              ORDER BY COALESCE(updated_at, created_at) ASC \
-             LIMIT ?2",
-            libsql::params![since_exclusive, limit],
+             LIMIT ?4",
+            libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
         )
         .await
         .map_err(|e| format!("libsql voice_profile pull: {e}"))?;
@@ -522,6 +529,7 @@ pub(crate) fn voice_embedding_pull_watermark(row: &super::VoiceEmbeddingPushRow)
 
 pub async fn fetch_voice_embeddings_changed_since_remote(
     conn: &libsql::Connection,
+    scope_user_id: &str,
     since_exclusive: i64,
     limit: i64,
 ) -> Result<Vec<super::VoiceEmbeddingPushRow>, String> {
@@ -530,9 +538,10 @@ pub async fn fetch_voice_embeddings_changed_since_remote(
             "SELECT id, voice_profile_id, embedding, created_at, user_id, updated_at, deleted_at \
              FROM voice_embedding \
              WHERE COALESCE(updated_at, created_at) > ?1 \
+               AND (?2 = '' OR user_id = ?3) \
              ORDER BY COALESCE(updated_at, created_at) ASC \
-             LIMIT ?2",
-            libsql::params![since_exclusive, limit],
+             LIMIT ?4",
+            libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
         )
         .await
         .map_err(|e| format!("libsql voice_embedding pull: {e}"))?;
@@ -563,6 +572,7 @@ pub(crate) fn voice_profile_identifier_pull_watermark(
 
 pub async fn fetch_voice_profile_identifiers_changed_since_remote(
     conn: &libsql::Connection,
+    scope_user_id: &str,
     since_exclusive: i64,
     limit: i64,
 ) -> Result<Vec<super::VoiceProfileIdentifierPushRow>, String> {
@@ -571,9 +581,10 @@ pub async fn fetch_voice_profile_identifiers_changed_since_remote(
             "SELECT id, voice_profile_id, vendor, identifier, created_at, user_id, updated_at, deleted_at \
              FROM voice_profile_identifier \
              WHERE COALESCE(updated_at, created_at) > ?1 \
+               AND (?2 = '' OR user_id = ?3) \
              ORDER BY COALESCE(updated_at, created_at) ASC \
-             LIMIT ?2",
-            libsql::params![since_exclusive, limit],
+             LIMIT ?4",
+            libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
         )
         .await
         .map_err(|e| format!("libsql voice_profile_identifier pull: {e}"))?;
@@ -603,6 +614,7 @@ pub(crate) fn speaker_pull_watermark(row: &super::SpeakerPushRow) -> i64 {
 
 pub async fn fetch_speakers_changed_since_remote(
     conn: &libsql::Connection,
+    scope_user_id: &str,
     since_exclusive: i64,
     limit: i64,
 ) -> Result<Vec<super::SpeakerPushRow>, String> {
@@ -611,9 +623,10 @@ pub async fn fetch_speakers_changed_since_remote(
             "SELECT id, meeting_id, label, name, voice_profile_id, match_source, created_at, user_id, updated_at, deleted_at \
              FROM speaker \
              WHERE COALESCE(updated_at, created_at) > ?1 \
+               AND (?2 = '' OR user_id = ?3) \
              ORDER BY COALESCE(updated_at, created_at) ASC \
-             LIMIT ?2",
-            libsql::params![since_exclusive, limit],
+             LIMIT ?4",
+            libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
         )
         .await
         .map_err(|e| format!("libsql speaker pull: {e}"))?;
@@ -645,6 +658,7 @@ pub(crate) fn speaker_embedding_pull_watermark(row: &super::SpeakerEmbeddingPush
 
 pub async fn fetch_speaker_embeddings_changed_since_remote(
     conn: &libsql::Connection,
+    scope_user_id: &str,
     since_exclusive: i64,
     limit: i64,
 ) -> Result<Vec<super::SpeakerEmbeddingPushRow>, String> {
@@ -653,9 +667,10 @@ pub async fn fetch_speaker_embeddings_changed_since_remote(
             "SELECT speaker_id, embedding, created_at, user_id, updated_at, deleted_at \
              FROM speaker_embedding \
              WHERE COALESCE(updated_at, created_at) > ?1 \
+               AND (?2 = '' OR user_id = ?3) \
              ORDER BY COALESCE(updated_at, created_at) ASC \
-             LIMIT ?2",
-            libsql::params![since_exclusive, limit],
+             LIMIT ?4",
+            libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
         )
         .await
         .map_err(|e| format!("libsql speaker_embedding pull: {e}"))?;
@@ -683,6 +698,7 @@ pub(crate) fn recording_pull_watermark(row: &super::RecordingPushRow) -> i64 {
 
 pub async fn fetch_recordings_changed_since_remote(
     conn: &libsql::Connection,
+    scope_user_id: &str,
     since_exclusive: i64,
     limit: i64,
 ) -> Result<Vec<super::RecordingPushRow>, String> {
@@ -691,9 +707,10 @@ pub async fn fetch_recordings_changed_since_remote(
             "SELECT id, meeting_id, status, encrypted_path, duration_ms, created_at, user_id, updated_at, origin_device_id, deleted_at \
              FROM recording \
              WHERE COALESCE(updated_at, created_at) > ?1 \
+               AND (?2 = '' OR user_id = ?3) \
              ORDER BY COALESCE(updated_at, created_at) ASC \
-             LIMIT ?2",
-            libsql::params![since_exclusive, limit],
+             LIMIT ?4",
+            libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
         )
         .await
         .map_err(|e| format!("libsql recording pull: {e}"))?;
@@ -725,6 +742,7 @@ pub(crate) fn transcript_segment_pull_watermark(row: &super::TranscriptSegmentPu
 
 pub async fn fetch_transcript_segments_changed_since_remote(
     conn: &libsql::Connection,
+    scope_user_id: &str,
     since_exclusive: i64,
     limit: i64,
 ) -> Result<Vec<super::TranscriptSegmentPushRow>, String> {
@@ -734,9 +752,10 @@ pub async fn fetch_transcript_segments_changed_since_remote(
              speaker_updated_at, speaker_update_reason, created_at, user_id, updated_at, deleted_at \
              FROM transcript_segment \
              WHERE COALESCE(updated_at, created_at) > ?1 \
+               AND (?2 = '' OR user_id = ?3) \
              ORDER BY COALESCE(updated_at, created_at) ASC \
-             LIMIT ?2",
-            libsql::params![since_exclusive, limit],
+             LIMIT ?4",
+            libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
         )
         .await
         .map_err(|e| format!("libsql transcript_segment pull: {e}"))?;
@@ -772,6 +791,7 @@ pub(crate) fn summary_pull_watermark(row: &super::SummaryPushRow) -> i64 {
 
 pub async fn fetch_summaries_changed_since_remote(
     conn: &libsql::Connection,
+    scope_user_id: &str,
     since_exclusive: i64,
     limit: i64,
 ) -> Result<Vec<super::SummaryPushRow>, String> {
@@ -781,9 +801,10 @@ pub async fn fetch_summaries_changed_since_remote(
              fallback_notice, user_id, updated_at, deleted_at \
              FROM summary \
              WHERE COALESCE(updated_at, created_at) > ?1 \
+               AND (?2 = '' OR user_id = ?3) \
              ORDER BY COALESCE(updated_at, created_at) ASC \
-             LIMIT ?2",
-            libsql::params![since_exclusive, limit],
+             LIMIT ?4",
+            libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
         )
         .await
         .map_err(|e| format!("libsql summary pull: {e}"))?;
@@ -817,6 +838,7 @@ pub(crate) fn summary_section_pull_watermark(row: &super::SummarySectionPushRow)
 
 pub async fn fetch_summary_sections_changed_since_remote(
     conn: &libsql::Connection,
+    scope_user_id: &str,
     since_exclusive: i64,
     limit: i64,
 ) -> Result<Vec<super::SummarySectionPushRow>, String> {
@@ -826,9 +848,10 @@ pub async fn fetch_summary_sections_changed_since_remote(
              transcript_context, end_time_s, original_content, manually_edited_at, user_id, updated_at, deleted_at \
              FROM summary_section \
              WHERE COALESCE(updated_at, 0) > ?1 \
+               AND (?2 = '' OR user_id = ?3) \
              ORDER BY COALESCE(updated_at, 0) ASC \
-             LIMIT ?2",
-            libsql::params![since_exclusive, limit],
+             LIMIT ?4",
+            libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
         )
         .await
         .map_err(|e| format!("libsql summary_section pull: {e}"))?;
@@ -864,6 +887,7 @@ pub(crate) fn summary_action_item_pull_watermark(row: &super::SummaryActionItemP
 
 pub async fn fetch_summary_action_items_changed_since_remote(
     conn: &libsql::Connection,
+    scope_user_id: &str,
     since_exclusive: i64,
     limit: i64,
 ) -> Result<Vec<super::SummaryActionItemPushRow>, String> {
@@ -872,9 +896,10 @@ pub async fn fetch_summary_action_items_changed_since_remote(
             "SELECT id, summary_id, position, text, user_id, updated_at, deleted_at \
              FROM summary_action_item \
              WHERE COALESCE(updated_at, 0) > ?1 \
+               AND (?2 = '' OR user_id = ?3) \
              ORDER BY COALESCE(updated_at, 0) ASC \
-             LIMIT ?2",
-            libsql::params![since_exclusive, limit],
+             LIMIT ?4",
+            libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
         )
         .await
         .map_err(|e| format!("libsql summary_action_item pull: {e}"))?;
@@ -903,6 +928,7 @@ pub(crate) fn summary_timestamp_pull_watermark(row: &super::SummaryTimestampPush
 
 pub async fn fetch_summary_timestamps_changed_since_remote(
     conn: &libsql::Connection,
+    scope_user_id: &str,
     since_exclusive: i64,
     limit: i64,
 ) -> Result<Vec<super::SummaryTimestampPushRow>, String> {
@@ -911,9 +937,10 @@ pub async fn fetch_summary_timestamps_changed_since_remote(
             "SELECT id, summary_id, label, time_s, user_id, updated_at, deleted_at \
              FROM summary_timestamp \
              WHERE COALESCE(updated_at, 0) > ?1 \
+               AND (?2 = '' OR user_id = ?3) \
              ORDER BY COALESCE(updated_at, 0) ASC \
-             LIMIT ?2",
-            libsql::params![since_exclusive, limit],
+             LIMIT ?4",
+            libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
         )
         .await
         .map_err(|e| format!("libsql summary_timestamp pull: {e}"))?;
@@ -942,6 +969,7 @@ pub(crate) fn private_note_pull_watermark(row: &super::PrivateNotePushRow) -> i6
 
 pub async fn fetch_private_notes_changed_since_remote(
     conn: &libsql::Connection,
+    scope_user_id: &str,
     since_exclusive: i64,
     limit: i64,
 ) -> Result<Vec<super::PrivateNotePushRow>, String> {
@@ -950,9 +978,10 @@ pub async fn fetch_private_notes_changed_since_remote(
             "SELECT id, meeting_id, timestamp_ms, transcript_segment_id, text, created_at, updated_at, user_id, deleted_at \
              FROM private_note \
              WHERE COALESCE(updated_at, created_at) > ?1 \
+               AND (?2 = '' OR user_id = ?3) \
              ORDER BY COALESCE(updated_at, created_at) ASC \
-             LIMIT ?2",
-            libsql::params![since_exclusive, limit],
+             LIMIT ?4",
+            libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
         )
         .await
         .map_err(|e| format!("libsql private_note pull: {e}"))?;
