@@ -16,6 +16,17 @@ vi.mock('@tauri-apps/api/core', () => ({
         supabaseUrlConfigured: true,
       });
     }
+    if (cmd === 'get_sync_status_summary') {
+      return Promise.resolve({
+        status: 'signed_out',
+        pendingChanges: 0,
+        lastSyncedAtUnixMs: null,
+        signedIn: false,
+        userEmail: null,
+        message: 'Sign in to back up your sessions to the cloud.',
+        recentPushError: null,
+      });
+    }
     if (cmd === 'get_diagnostic_info') {
       return Promise.resolve({
         appVersion: '0',
@@ -45,7 +56,7 @@ vi.mock('@tauri-apps/api/core', () => ({
           syncTickActive: false,
           lastSyncTickCompletedAtUnixMs: null,
           lastSyncTickDurationMs: null,
-          maxPushRoundsPerTick: 40,
+          maxPushRoundsPerTick: 10,
         },
       });
     }
@@ -81,7 +92,7 @@ async function flushMicrotasks(): Promise<void> {
 }
 
 describe('CloudSyncSettingsPanel', () => {
-  it('shows sign-in guidance when not signed in', async () => {
+  it('shows sign-in guidance and avoids leaking queue internals', async () => {
     act(() => {
       root?.render(
         <MemoryRouter>
@@ -91,7 +102,11 @@ describe('CloudSyncSettingsPanel', () => {
     });
     await flushMicrotasks();
 
-    expect(container?.textContent).toContain('Sign in required');
-    expect(container?.textContent).toContain('Remote library');
+    const text = container?.textContent ?? '';
+    expect(text).toContain('Sign in required');
+    // The headline should be the high-level plain-English line, not implementation jargon.
+    expect(text).toContain('Sign in to back up your sessions');
+    // Power-user terms must never be in the visible (collapsed) summary.
+    expect(text).not.toMatch(/pending_push|in_flight|change group/i);
   });
 });

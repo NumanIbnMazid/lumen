@@ -1,29 +1,32 @@
-//! Background push tick (brief 0014).
+//! Background push tick (brief 0014 §D.5 v2 — event-driven).
 //!
-//! When `LUMEN_CLOUD_SYNC_URL` is non-empty, a Tokio interval task runs every
-//! two minutes. If Turso auth is available (`LUMEN_CLOUD_SYNC_AUTH_TOKEN` or a signed-in Supabase
-//! access JWT), the tick pings the
-//! remote libSQL endpoint. After a **successful** ping it claims a batch of
-//! `pending_push` rows, upserts in dependency order (`meeting` → `device` → `voice_profile` →
-//! `voice_embedding` → `voice_profile_identifier` → `speaker` →
-//! `speaker_embedding` → `recording` → `transcript_segment` → `summary` →
-//! `summary_section` → `summary_action_item` → `summary_timestamp` →
-//! `private_note`), then marks rows `clean` or reverts with `last_error`. Other
-//! tables are reverted until their push paths exist. After ping it runs up to
-//! [`max_push_rounds_per_tick`] push batches per tick (configurable), then two Turso → local pulls
-//! ([`super::pull_tick::pull_once_after_ping`]) so large backlogs spread across ticks unless the cap
-//! is raised.
+//! When `LUMEN_CLOUD_SYNC_URL` is non-empty, the worker waits on
+//! [`super::notifier::notified`]; every local write that lands in `sync_state` pulses the
+//! notifier from [`crate::db::DbHandle::sync_enqueue_row_push_conn`]. After a pulse the worker
+//! sleeps a short debounce window (1.5 s idle, 60 s while a meeting is recording) and then runs
+//! one [`run_cloud_sync_tick`]. A long idle interval (15 min) is the safety net that picks up
+//! cross-device changes when nothing local has happened.
+//!
+//! Each tick: optional Supabase JWT refresh → Turso ping → up to [`max_push_rounds_per_tick`]
+//! claim/push rounds of [`PUSH_BATCH_SIZE`] rows in dependency order
+//! (`meeting` → `device` → `voice_profile` → `voice_embedding` → `voice_profile_identifier` →
+//! `speaker` → `speaker_embedding` → `recording` → `transcript_segment` → `summary` →
+//! `summary_section` → `summary_action_item` → `summary_timestamp` → `private_note`) →
+//! [`super::pull_tick::pull_once_after_ping`].
+//!
+//! [`flush_with_deadline`] is what `main.rs` calls during shutdown so a user who quits right
+//! after a meeting still gets the recording uploaded (best-effort, bounded by the deadline).
 
 use std::{
     sync::{
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering},
         Mutex as StdMutex, OnceLock,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use tokio::sync::Mutex;
-use tokio::time::MissedTickBehavior;
+use tokio::time::timeout;
 
 const PING_UNKNOWN: u8 = 0;
 const PING_OK: u8 = 1;
@@ -142,9 +145,58 @@ fn record_remote_ping_outcome(ok: bool) {
     LAST_REMOTE_PING_OUTCOME.store(if ok { PING_OK } else { PING_FAIL }, Ordering::SeqCst);
 }
 
+/// Rows claimed per push round. Larger batches reduce per-row overhead; we still upload one
+/// libsql statement per row (the API does not expose multi-row UPSERT), but fewer
+/// transactions on the local SQLite mutex keeps the live recording path responsive.
+const PUSH_BATCH_SIZE: usize = 200;
+
+/// Debounce window after a `pulse_local_change` before the worker runs a tick. Short enough to
+/// feel instant ("I just hit Save"); long enough to coalesce a finalize that re-enqueues hundreds
+/// of transcript rows into a single tick.
+const DEBOUNCE_IDLE_MS: u64 = 1_500;
+
+/// Longer debounce while a meeting is recording. Live transcription enqueues a transcript_segment
+/// row every few seconds; pushing each one immediately would burn Turso writes and contend with
+/// the audio thread on the SQLite mutex.
+const DEBOUNCE_RECORDING_MS: u64 = 60_000;
+
+/// Cross-device safety-net interval. When no local writes have happened we still wake every
+/// fifteen minutes to pull remote changes (e.g. edits on the user's other machine). The 120 s
+/// poll the legacy worker used was excessive for an event-driven design.
+const IDLE_INTERVAL_SECS: u64 = 900;
+
+/// Short retry interval used after a tick that left work undone — i.e. the ping or push
+/// failed but pending rows remain. Avoids waiting the full idle interval after a transient
+/// problem (auth not yet restored, Wi-Fi blip, Turso 5xx). Capped low because each tick is
+/// cheap when there's no work.
+const RETRY_INTERVAL_SECS: u64 = 30;
+
+/// Whole-tick safety-net ceiling. Even with per-call libsql timeouts (10 s each), a slow
+/// network plus a couple of hundred queued rows could exceed normal patience. Anything longer
+/// than this and we abort the tick, mark `NeedsRetry`, and pick up next interval — far better
+/// than a wedged worker silently never progressing.
+const TICK_TIMEOUT_SECS: u64 = 75;
+
 const MAX_PUSH_ROUNDS_ENV: &str = "LUMEN_CLOUD_SYNC_MAX_PUSH_ROUNDS";
-const DEFAULT_MAX_PUSH_ROUNDS: u32 = 40;
+const DEFAULT_MAX_PUSH_ROUNDS: u32 = 10;
 const ABS_MAX_PUSH_ROUNDS_CAP: u32 = 200;
+
+/// Wall-clock Unix ms of the most recent successful Turso ping + push tick (any rows or none).
+/// `0` until the first successful round-trip in this process.
+static LAST_SUCCESSFUL_SYNC_UNIX_MS: AtomicI64 = AtomicI64::new(0);
+
+fn record_successful_sync_now() {
+    LAST_SUCCESSFUL_SYNC_UNIX_MS.store(unix_ms_wall_clock(), Ordering::SeqCst);
+}
+
+/// Wall-clock Unix ms of the most recent successful sync round-trip (push + pull). `None` if
+/// the process has not yet seen a successful tick.
+pub fn last_successful_sync_at_unix_ms() -> Option<i64> {
+    match LAST_SUCCESSFUL_SYNC_UNIX_MS.load(Ordering::SeqCst) {
+        0 => None,
+        n => Some(n),
+    }
+}
 
 fn parse_max_push_rounds_env_value(s: &str) -> Option<u32> {
     if s.is_empty() {
@@ -203,8 +255,50 @@ fn clip_push_error_message(msg: &str) -> String {
     }
 }
 
-/// Runs one interval tick: optional Turso ping, then push and meeting pull when ping succeeded.
+/// Outcome of one [`run_cloud_sync_tick`]. The worker uses this to decide whether to wait the
+/// long idle interval (everything done) or schedule a short retry (work still pending).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncTickOutcome {
+    /// Ping ok, all push rounds succeeded, pull ok. Steady state.
+    Clean,
+    /// Ping failed, credentials missing, or push surfaced an error. Worker should retry soon.
+    NeedsRetry,
+}
+
+/// Runs one interval tick with the standard safety-net timeout. Used by IPC callers and the
+/// shutdown flush — they don't need the outcome, only that a stuck remote can't wedge them.
 pub async fn run_cloud_sync_tick(db: &std::sync::Arc<crate::db::DbHandle>) {
+    let _ = run_cloud_sync_tick_bounded(db).await;
+}
+
+/// Wrap [`run_cloud_sync_tick_with_outcome`] with the whole-tick timeout. Returns
+/// `NeedsRetry` if the timeout fires so the worker schedules a short retry.
+pub async fn run_cloud_sync_tick_bounded(
+    db: &std::sync::Arc<crate::db::DbHandle>,
+) -> SyncTickOutcome {
+    match timeout(
+        Duration::from_secs(TICK_TIMEOUT_SECS),
+        run_cloud_sync_tick_with_outcome(db),
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            set_last_turso_ping_diagnostic(Some(&format!(
+                "Sync attempt exceeded {TICK_TIMEOUT_SECS} s and was cancelled; will retry shortly."
+            )));
+            log::warn!("cloud sync tick: aborted after {TICK_TIMEOUT_SECS} s safety timeout");
+            SyncTickOutcome::NeedsRetry
+        }
+    }
+}
+
+/// Same as [`run_cloud_sync_tick`] but returns whether the tick completed cleanly. Used by the
+/// background worker for its retry-vs-idle decision; the public-facing `run_cloud_sync_tick`
+/// keeps the simple `()` return for IPC callers (`trigger_cloud_sync_now`, shutdown flush).
+pub async fn run_cloud_sync_tick_with_outcome(
+    db: &std::sync::Arc<crate::db::DbHandle>,
+) -> SyncTickOutcome {
     let _tick_guard = cloud_sync_tick_mutex().lock().await;
     let tick_start = Instant::now();
     let _finished_recorder = SyncTickFinishedRecorder(tick_start);
@@ -220,6 +314,7 @@ pub async fn run_cloud_sync_tick(db: &std::sync::Arc<crate::db::DbHandle>) {
     }
 
     let mut remote_reachable = false;
+    let mut credentials_missing = false;
     match super::turso::remote_credentials() {
         Some((url, token)) => match super::turso::ping_remote(&url, &token).await {
             Ok(()) => {
@@ -234,6 +329,7 @@ pub async fn run_cloud_sync_tick(db: &std::sync::Arc<crate::db::DbHandle>) {
             }
         },
         None => {
+            credentials_missing = true;
             if std::env::var("LUMEN_CLOUD_SYNC_URL")
                 .map(|s| !s.trim().is_empty())
                 .unwrap_or(false)
@@ -254,30 +350,57 @@ pub async fn run_cloud_sync_tick(db: &std::sync::Arc<crate::db::DbHandle>) {
         }
     }
 
-    if remote_reachable {
-        let max_push_rounds = max_push_rounds_per_tick();
-        for round in 0..max_push_rounds {
-            match push_once_after_ping(db).await {
-                Err(e) => {
-                    log::warn!("cloud sync push: {e}");
-                    break;
-                }
-                Ok(false) => break,
-                Ok(true) => {
-                    if round + 1 == max_push_rounds {
-                        log::info!(
-                            "cloud sync push: stopped after {max_push_rounds} batches (env {MAX_PUSH_ROUNDS_ENV}; queue may still have rows)"
-                        );
-                    }
+    if !remote_reachable {
+        // Either no bearer/url or the ping failed. Both deserve a short retry so the worker
+        // catches up shortly after Supabase session restoration or after a Wi-Fi blip,
+        // instead of waiting the full 15-min idle interval.
+        let _ = credentials_missing;
+        return SyncTickOutcome::NeedsRetry;
+    }
+
+    let max_push_rounds = max_push_rounds_per_tick();
+    let mut push_ok = true;
+    let mut hit_round_cap = false;
+    for round in 0..max_push_rounds {
+        match push_once_after_ping(db).await {
+            Err(e) => {
+                log::warn!("cloud sync push: {e}");
+                push_ok = false;
+                break;
+            }
+            Ok(false) => break,
+            Ok(true) => {
+                if round + 1 == max_push_rounds {
+                    hit_round_cap = true;
+                    log::info!(
+                        "cloud sync push: stopped after {max_push_rounds} batches (env {MAX_PUSH_ROUNDS_ENV}; queue may still have rows)"
+                    );
                 }
             }
         }
-        if let Err(e) = super::pull_tick::pull_once_after_ping(db).await {
-            log::warn!("cloud sync pull (1): {e}");
+    }
+    // Single pull is enough — the second pass the legacy tick did was a defensive double-take
+    // because pulls and pushes used to run on the same 2-min cadence. With event-driven
+    // wake-ups the next local-or-remote change will trigger another tick anyway.
+    let pull_ok = match super::pull_tick::pull_once_after_ping(db).await {
+        Ok(()) => true,
+        Err(e) => {
+            log::warn!("cloud sync pull: {e}");
+            false
         }
-        if let Err(e) = super::pull_tick::pull_once_after_ping(db).await {
-            log::warn!("cloud sync pull (2): {e}");
-        }
+    };
+    if push_ok && pull_ok {
+        record_successful_sync_now();
+    }
+    // Even when push_ok / pull_ok report no errors, individual rows can have been reverted
+    // back to `pending_push` mid-batch (e.g. a FK constraint failure on Turso). Check the
+    // queue count one more time so a non-empty queue triggers the short retry interval and
+    // we don't appear "Synced" while rows are silently stuck.
+    let pending_after = db.sync_pending_count().unwrap_or(0);
+    if push_ok && pull_ok && !hit_round_cap && pending_after == 0 {
+        SyncTickOutcome::Clean
+    } else {
+        SyncTickOutcome::NeedsRetry
     }
 }
 
@@ -287,10 +410,12 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
     let (url, token) = super::turso::remote_credentials().ok_or("remote credentials missing")?;
 
     let db_claim = db.clone();
-    let claimed = tokio::task::spawn_blocking(move || db_claim.sync_claim_pending_push_batch(50))
-        .await
-        .map_err(|e| format!("sync claim join: {e}"))?
-        .map_err(|e| format!("sync claim: {e}"))?;
+    let claimed = tokio::task::spawn_blocking(move || {
+        db_claim.sync_claim_pending_push_batch(PUSH_BATCH_SIZE)
+    })
+    .await
+    .map_err(|e| format!("sync claim join: {e}"))?
+    .map_err(|e| format!("sync claim: {e}"))?;
 
     if claimed.is_empty() {
         return Ok(false);
@@ -954,19 +1079,65 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
     Ok(true)
 }
 
-/// Spawns a low-frequency interval task. Call from `main` setup after `DbHandle` is ready.
+/// Spawns the event-driven sync worker. Call from `main` setup after `DbHandle` is ready.
+///
+/// The worker awaits [`super::notifier::notified`] (pulsed by every local write that goes into
+/// `sync_state`) and a long idle timeout in parallel. Whichever fires first triggers one
+/// [`run_cloud_sync_tick`] after a short debounce that coalesces bursts of enqueues from a
+/// single transaction.
 pub fn spawn_background_worker(db: std::sync::Arc<crate::db::DbHandle>) {
     if !should_spawn_background_worker() {
         return;
     }
     tauri::async_runtime::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(120));
-        interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        // Brief startup grace so the spawned Supabase session restoration in `main.rs::setup`
+        // has a chance to land before the first tick runs. Without this the initial tick
+        // commonly bails with "Missing Turso bearer" — then the user sees zero sync until
+        // they make a fresh local write that re-pulses the notifier.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let mut last_outcome = run_cloud_sync_tick_bounded(&db).await;
+
         loop {
-            interval.tick().await;
-            run_cloud_sync_tick(&db).await;
+            let wait_secs = match last_outcome {
+                SyncTickOutcome::Clean => IDLE_INTERVAL_SECS,
+                SyncTickOutcome::NeedsRetry => RETRY_INTERVAL_SECS,
+            };
+            let idle = tokio::time::sleep(Duration::from_secs(wait_secs));
+            tokio::pin!(idle);
+            tokio::select! {
+                _ = super::notifier::notified() => {
+                    // Debounce: collapse any further pulses arriving in the same burst. We use
+                    // a sleep (rather than draining a counted queue) because additional pulses
+                    // do not change the work we need to do — they only ask us to run sooner.
+                    let debounce_ms = if super::notifier::is_recording_active() {
+                        DEBOUNCE_RECORDING_MS
+                    } else {
+                        DEBOUNCE_IDLE_MS
+                    };
+                    tokio::time::sleep(Duration::from_millis(debounce_ms)).await;
+                }
+                _ = &mut idle => {}
+            }
+            last_outcome = run_cloud_sync_tick_bounded(&db).await;
         }
     });
+}
+
+/// Runs a final sync tick during application shutdown, bounded by `deadline`. Used by
+/// `main.rs` to intercept the close request so a user who quits right after a meeting still
+/// has their library uploaded. Best-effort — if the deadline elapses we leave any rows still
+/// `pending_push` for the next launch.
+pub async fn flush_with_deadline(db: std::sync::Arc<crate::db::DbHandle>, deadline: Duration) {
+    if !should_spawn_background_worker() {
+        return;
+    }
+    match timeout(deadline, run_cloud_sync_tick(&db)).await {
+        Ok(()) => {}
+        Err(_) => log::warn!(
+            "cloud sync shutdown flush: deadline elapsed after {} ms (uploads will resume on next launch)",
+            deadline.as_millis()
+        ),
+    }
 }
 
 #[cfg(test)]

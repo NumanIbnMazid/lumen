@@ -26,6 +26,9 @@ pub async fn supabase_sign_in_with_password(
             Ok(Err(e)) => log::warn!("stamp local user_id after password sign-in: {e}"),
             Err(e) => log::warn!("stamp local user_id join after password sign-in: {e}"),
         }
+        // Kick the sync worker now that we have a bearer; otherwise it would sit on the long
+        // idle interval until the user makes a fresh local write.
+        crate::sync::notifier::pulse_local_change();
     }
     Ok(status)
 }
@@ -45,6 +48,9 @@ pub async fn supabase_sign_in_with_oauth(
             Ok(Err(e)) => log::warn!("stamp local user_id after OAuth sign-in: {e}"),
             Err(e) => log::warn!("stamp local user_id join after OAuth sign-in: {e}"),
         }
+        // Kick the sync worker now that we have a bearer; otherwise it would sit on the long
+        // idle interval until the user makes a fresh local write.
+        crate::sync::notifier::pulse_local_change();
     }
     Ok(status)
 }

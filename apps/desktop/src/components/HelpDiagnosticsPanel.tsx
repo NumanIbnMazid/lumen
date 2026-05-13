@@ -197,19 +197,15 @@ export function HelpDiagnosticsPanel() {
             >
               {info.lastAuthDiagnostic ?? '—'}
             </dd>
-            <dt style={{ color: 'var(--lumen-text-muted)' }}>Sync queue</dt>
+            <dt style={{ color: 'var(--lumen-text-muted)' }}>Sync queue (technical)</dt>
             <dd style={{ color: 'var(--lumen-text-secondary)' }}>
-              {info.syncQueue.pendingPush} waiting to upload · {info.syncQueue.inFlight} in flight
-              (brief) · {info.syncQueue.totalRows} rows · tick{' '}
-              {info.cloudSync.syncTickActive ? 'active' : 'not running'}
+              {info.syncQueue.pendingPush + info.syncQueue.inFlight} outstanding ·{' '}
+              {info.syncQueue.totalRows} total · worker{' '}
+              {info.cloudSync.syncTickActive ? 'active' : 'idle'}
             </dd>
-            <dt style={{ color: 'var(--lumen-text-muted)' }}>Remote DB</dt>
+            <dt style={{ color: 'var(--lumen-text-muted)' }}>Remote reachability</dt>
             <dd style={{ color: 'var(--lumen-text-secondary)' }}>
               {formatCloudSyncRemoteUi(info.cloudSync)}
-            </dd>
-            <dt style={{ color: 'var(--lumen-text-muted)' }}>Push batches / tick</dt>
-            <dd style={{ color: 'var(--lumen-text-secondary)' }}>
-              {info.cloudSync.maxPushRoundsPerTick} (env LUMEN_CLOUD_SYNC_MAX_PUSH_ROUNDS, 1–200)
             </dd>
           </dl>
           <div

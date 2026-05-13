@@ -1350,6 +1350,11 @@ impl DbHandle {
     // -------------------------------------------------------------------------
 
     /// Queues a primary key for a future cloud push (brief 0014 D.4). No network I/O.
+    ///
+    /// After a successful `INSERT … ON CONFLICT`, pulses [`crate::sync::notifier`] so the
+    /// background worker can debounce-and-push instead of waiting for the next idle tick. The
+    /// pulse is best-effort: a missed notification is recovered by the idle ticker or by the
+    /// shutdown flush wired in `main.rs`.
     pub(crate) fn sync_enqueue_row_push_conn(
         conn: &Connection,
         table: crate::sync::SyncPushTable,
@@ -1369,6 +1374,7 @@ impl DbHandle {
                 crate::sync::STATE_IN_FLIGHT,
             ],
         )?;
+        crate::sync::notifier::pulse_local_change();
         Ok(())
     }
 
@@ -1818,6 +1824,38 @@ impl DbHandle {
         }
     }
 
+    /// Most recent non-empty `sync_state.last_error` from any `pending_push` row. Returned to
+    /// the UI so a stuck queue shows a user-facing reason instead of just sitting on "Pending".
+    /// Single indexed lookup — safe on the UI poll path.
+    pub fn sync_recent_push_error(&self) -> Result<Option<String>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let row: Option<String> = conn
+            .query_row(
+                "SELECT last_error FROM sync_state \
+                 WHERE state = ?1 AND last_error IS NOT NULL AND TRIM(last_error) != '' \
+                 ORDER BY rowid DESC LIMIT 1",
+                params![crate::sync::STATE_PENDING_PUSH],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(row.map(|s| Self::clip_sync_diag_line(&s, 240)))
+    }
+
+    /// Total unsent local changes (`pending_push` + `in_flight`) for the user-facing status
+    /// pill. Single fast indexed query — safe to call on every UI poll.
+    pub fn sync_pending_count(&self) -> Result<i64, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sync_state WHERE state IN (?1, ?2)",
+            params![
+                crate::sync::STATE_PENDING_PUSH,
+                crate::sync::STATE_IN_FLIGHT
+            ],
+            |r| r.get(0),
+        )?;
+        Ok(n)
+    }
+
     /// Counts `sync_state` rows by `state` for diagnostics and a future push worker.
     pub fn sync_queue_snapshot(&self) -> Result<crate::sync::SyncQueueSnapshot, DbError> {
         let conn = self.conn.lock().unwrap();
@@ -1996,26 +2034,42 @@ impl DbHandle {
 
     /// Returns rows that failed to push back to `pending_push` with a diagnostic
     /// `last_error`. Only rows still `in_flight` with matching keys are touched.
+    ///
+    /// Special case: when `last_error` ends with `" row missing locally"` the row is
+    /// **dropped from `sync_state` entirely** instead of being reverted. This is the
+    /// self-healing path for orphan queue entries — a row was enqueued for cloud push, then
+    /// later deleted locally (e.g. live transcript replaced by a batch run), so reverting
+    /// would loop forever with the same "missing locally" error every tick. The orphan can
+    /// never come back; dropping the queue entry lets the rest of the queue drain.
     pub fn sync_revert_in_flight_to_pending_push(
         &self,
         rows: &[(String, String)],
         last_error: &str,
     ) -> Result<usize, DbError> {
+        let drop_orphan = last_error.ends_with(" row missing locally");
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let mut total = 0;
         for (table_name, row_id) in rows {
-            let n = tx.execute(
-                "UPDATE sync_state SET state = ?1, last_error = ?2
-                 WHERE table_name = ?3 AND row_id = ?4 AND state = ?5",
-                params![
-                    crate::sync::STATE_PENDING_PUSH,
-                    last_error,
-                    table_name,
-                    row_id,
-                    crate::sync::STATE_IN_FLIGHT,
-                ],
-            )?;
+            let n = if drop_orphan {
+                tx.execute(
+                    "DELETE FROM sync_state
+                     WHERE table_name = ?1 AND row_id = ?2 AND state = ?3",
+                    params![table_name, row_id, crate::sync::STATE_IN_FLIGHT],
+                )?
+            } else {
+                tx.execute(
+                    "UPDATE sync_state SET state = ?1, last_error = ?2
+                     WHERE table_name = ?3 AND row_id = ?4 AND state = ?5",
+                    params![
+                        crate::sync::STATE_PENDING_PUSH,
+                        last_error,
+                        table_name,
+                        row_id,
+                        crate::sync::STATE_IN_FLIGHT,
+                    ],
+                )?
+            };
             total += n;
         }
         tx.commit()?;
@@ -3678,21 +3732,38 @@ impl DbHandle {
     /// Clears live-capture transcript rows so cloud batch (or reload) can repopulate
     /// them. Keeps existing speaker rows to preserve user-assigned names/matches.
     /// Nulls transcript segment backlinks on notes to satisfy FK constraints.
-    #[allow(dead_code)] // No batch replacement provider wired currently; kept for future use.
+    ///
+    /// Also drops the corresponding `sync_state` rows. Without this, every live segment that
+    /// was enqueued for cloud push by `insert_transcript_segment_streaming` becomes an orphan
+    /// in `sync_state` pointing at a deleted local row — the push worker tries to read it,
+    /// hits "row missing locally", and reverts it back to `pending_push` forever. That's the
+    /// "queue won't drain" failure mode users see after a batch-enhance pipeline runs.
     pub fn clear_meeting_live_transcript_and_speakers(
         &self,
         meeting_id: &str,
     ) -> Result<(), DbError> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
             "UPDATE private_note SET transcript_segment_id = NULL WHERE meeting_id = ?1",
             params![meeting_id],
         )?;
-        conn.execute(
+        // Drop queue rows for the segments we're about to delete so they don't survive as
+        // orphans. The batch persistence path inserts fresh segments after this, which
+        // re-enqueues via `sync_enqueue_row_push_conn` — so cloud sync still picks up the
+        // replacement segments.
+        tx.execute(
+            "DELETE FROM sync_state
+             WHERE table_name = 'transcript_segment'
+               AND row_id IN (SELECT id FROM transcript_segment WHERE meeting_id = ?1)",
+            params![meeting_id],
+        )?;
+        tx.execute(
             "DELETE FROM transcript_segment WHERE meeting_id = ?1",
             params![meeting_id],
         )?;
-        refresh_meeting_search_row(&conn, meeting_id)?;
+        refresh_meeting_search_row(&tx, meeting_id)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -6247,6 +6318,79 @@ mod overlapping_schema_migration_tests {
         };
         assert_eq!(state, "pending_push");
         assert_eq!(err, "unit test failure");
+    }
+
+    #[test]
+    fn sync_revert_drops_orphan_when_row_is_missing_locally() {
+        // The push worker passes "<table> row missing locally" when the queue points at a
+        // row that's been deleted (e.g. live transcript replaced by a batch run). Reverting
+        // would loop forever — the row can never come back. The handler should DELETE the
+        // sync_state entry instead.
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        mark_install_device_sync_clean(&db);
+        db.insert_meeting("m-orphan").unwrap();
+        let claimed = db.sync_claim_pending_push_batch(5).unwrap();
+        let keys: Vec<(String, String)> = claimed
+            .iter()
+            .map(|r| (r.table_name.clone(), r.row_id.clone()))
+            .collect();
+        let n = db
+            .sync_revert_in_flight_to_pending_push(&keys, "meeting row missing locally")
+            .unwrap();
+        assert_eq!(n, 1);
+        let count: i64 = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM sync_state WHERE table_name = 'meeting' AND row_id = 'm-orphan'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(count, 0, "orphan sync_state row should be dropped");
+    }
+
+    #[test]
+    fn clear_meeting_live_transcript_also_drops_sync_state_for_segments() {
+        // Regression: the live → batch transcript replacement flow used to delete
+        // transcript_segment rows without cleaning sync_state. Every queued live segment
+        // became an orphan that re-entered pending_push forever and stalled cloud sync.
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        mark_install_device_sync_clean(&db);
+        db.insert_meeting("m-live").unwrap();
+        db.insert_transcript_segment_streaming("m-live", 0, 500, "hello", Some("en"), None)
+            .unwrap();
+        db.insert_transcript_segment_streaming("m-live", 500, 1000, "world", Some("en"), None)
+            .unwrap();
+        let before: i64 = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM sync_state WHERE table_name = 'transcript_segment'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(before, 2, "live inserts should enqueue both segments");
+
+        db.clear_meeting_live_transcript_and_speakers("m-live")
+            .unwrap();
+
+        let after: i64 = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM sync_state WHERE table_name = 'transcript_segment'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            after, 0,
+            "clearing live transcript must also drop queue entries"
+        );
     }
 
     #[test]

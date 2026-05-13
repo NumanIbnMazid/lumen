@@ -25,7 +25,7 @@ use std::{
 use audio::RecordingHandle;
 use db::DbHandle;
 use ipc::account_profile::{import_profile_avatar, resolve_profile_avatar_path};
-use ipc::cloud_sync::trigger_cloud_sync_now;
+use ipc::cloud_sync::{get_sync_status_summary, trigger_cloud_sync_now};
 use ipc::diagnostics::{get_diagnostic_info, open_external_url, reveal_log_folder};
 use ipc::sync_queue::peek_sync_queue;
 use ipc::{
@@ -514,6 +514,37 @@ fn main() {
             let db = Arc::new(db);
             crate::sync::push_tick::spawn_background_worker(db.clone());
             app.manage(db.clone());
+
+            // Intercept the main window's close so a user who quits right after a meeting still
+            // gets the recording uploaded. The flush is bounded so a stuck network won't trap
+            // the user — see `push_tick::flush_with_deadline`.
+            if let Some(main_win) = app.get_webview_window("main") {
+                let db_flush = db.clone();
+                let app_handle_for_exit = app.handle().clone();
+                let already_flushing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                main_win.on_window_event(move |event| {
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        if already_flushing
+                            .swap(true, std::sync::atomic::Ordering::SeqCst)
+                        {
+                            // Second close request while flush is already running: let it close.
+                            return;
+                        }
+                        api.prevent_close();
+                        let db_for_flush = db_flush.clone();
+                        let app_exit = app_handle_for_exit.clone();
+                        tauri::async_runtime::spawn(async move {
+                            crate::sync::push_tick::flush_with_deadline(
+                                db_for_flush,
+                                std::time::Duration::from_secs(8),
+                            )
+                            .await;
+                            app_exit.exit(0);
+                        });
+                    }
+                });
+            }
+
             let db_restore = db.clone();
             tauri::async_runtime::spawn(async move {
                 if crate::sync::supabase_auth::is_supabase_env_configured() {
@@ -531,6 +562,13 @@ fn main() {
                                     }
                                     Err(e) => log::warn!("stamp local user_id join after restore: {e}"),
                                 }
+                                // Wake the sync worker explicitly: cold-start race protection.
+                                // The first tick may have run before sign-in restored, leaving
+                                // any v20-backfilled queue rows stranded. Stamping above only
+                                // pulses if it actually wrote any rows; this is the
+                                // unconditional kick so the worker re-checks now that we have
+                                // a bearer token.
+                                crate::sync::notifier::pulse_local_change();
                             }
                         }
                         Err(e) => log::debug!("Supabase session restore skipped: {e}"),
@@ -580,6 +618,7 @@ fn main() {
             reveal_log_folder,
             peek_sync_queue,
             trigger_cloud_sync_now,
+            get_sync_status_summary,
             // recording
             list_audio_input_devices,
             start_recording,

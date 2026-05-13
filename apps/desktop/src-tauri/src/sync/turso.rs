@@ -32,16 +32,35 @@ pub(crate) fn uses_env_token_as_turso_bearer() -> bool {
     cloud_sync_auth_token_from_env().is_some()
 }
 
-/// Lightweight connectivity check (Hrana over HTTPS).
+/// Tight per-call timeout so a corporate proxy / hung TLS handshake can't strand the sync
+/// worker on one operation. libsql's lower layers don't surface their own deadline, which is
+/// why the legacy worker appeared to "stick" on `Syncing…` whenever the network was flaky.
+const REMOTE_OP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+async fn with_remote_timeout<T, E, F>(label: &str, fut: F) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+    E: std::fmt::Display,
+{
+    match tokio::time::timeout(REMOTE_OP_TIMEOUT, fut).await {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => Err(format!("{label}: {e}")),
+        Err(_) => Err(format!(
+            "{label}: timed out after {} s",
+            REMOTE_OP_TIMEOUT.as_secs()
+        )),
+    }
+}
+
+/// Lightweight connectivity check (Hrana over HTTPS). Bounded by [`REMOTE_OP_TIMEOUT`].
 pub async fn ping_remote(url: &str, token: &str) -> Result<(), String> {
-    let db = libsql::Builder::new_remote(url.to_string(), token.to_string())
-        .build()
-        .await
-        .map_err(|e| format!("libsql build: {e}"))?;
+    let db = with_remote_timeout(
+        "libsql build",
+        libsql::Builder::new_remote(url.to_string(), token.to_string()).build(),
+    )
+    .await?;
     let conn = db.connect().map_err(|e| format!("libsql connect: {e}"))?;
-    conn.execute("SELECT 1", ())
-        .await
-        .map_err(|e| format!("libsql execute: {e}"))?;
+    with_remote_timeout("libsql execute", conn.execute("SELECT 1", ())).await?;
     Ok(())
 }
 

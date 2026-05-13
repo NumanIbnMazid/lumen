@@ -38,6 +38,37 @@ export interface CloudSyncDiagnostics {
   maxPushRoundsPerTick: number;
 }
 
+/** Mirrors Rust `sync::SyncUserStatus`. */
+export type SyncUserStatus =
+  | 'disabled'
+  | 'signed_out'
+  | 'offline'
+  | 'syncing'
+  | 'pending'
+  | 'synced';
+
+/**
+ * High-level sync state for the UI. Mirrors Rust `sync::SyncStatusSummary` (camelCase).
+ *
+ * This is the *only* sync payload the steady-state UI should poll. Queue internals
+ * (`pending_push`, `in_flight`, error samples) live behind the power-user disclosure in the
+ * Settings panel and the Help → Diagnostics bundle.
+ */
+export interface SyncStatusSummary {
+  status: SyncUserStatus;
+  /** Total outstanding writes (`pending_push` + `in_flight`). Only meaningful in `pending` / `syncing`. */
+  pendingChanges: number;
+  /** Wall-clock Unix ms of the last successful sync round-trip, when known. */
+  lastSyncedAtUnixMs: number | null;
+  signedIn: boolean;
+  userEmail: string | null;
+  /** One-line user-facing note when the last sync attempt had trouble (no secrets). */
+  message: string | null;
+  /** Most recent per-row push error from the local queue (e.g. schema mismatch). Surfaced so
+   *  the user can see *why* sync is stuck on `pending` instead of waiting forever. */
+  recentPushError: string | null;
+}
+
 /** Mirrors Rust `sync::supabase_auth::SupabaseAuthStatus` (camelCase). */
 export interface SupabaseAuthStatus {
   signedIn: boolean;

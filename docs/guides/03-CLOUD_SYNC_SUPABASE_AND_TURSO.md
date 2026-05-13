@@ -9,6 +9,37 @@ This guide is for **humans and coding agents** setting up optional cloud sync (b
 
 ---
 
+## 0. How the sync engine behaves at runtime (May 2026 redesign)
+
+The cloud sync worker is **event-driven**, not timer-driven. Every local
+write that lands in `sync_state` pulses a Tokio `Notify`; the background
+worker awaits that notification, debounces a short window, then runs one
+tick (Turso ping → push → pull). A long idle interval (15 min) is the
+fallback that picks up changes from another signed-in device when nothing
+local has happened.
+
+Practical implications for operators:
+
+- **Sessions sync within a couple of seconds of finishing.** The author of
+  a meeting can quit Lumen right after the recap finishes and the data
+  still reaches the cloud (the app intercepts the main window close and
+  flushes for up to 8 seconds before exiting).
+- **The 2-minute polling tick is gone.** If you have older docs / log
+  snippets that reference a 2-min cadence, treat them as outdated.
+- **`LUMEN_CLOUD_SYNC_MAX_PUSH_ROUNDS` still works** but the default is
+  now **10** instead of 40 — the queue drains continuously rather than in
+  large periodic bursts, so the headline cap matters less than it did.
+- **The UI shows one of five states** (`Synced`, `Syncing`, `Pending`,
+  `Offline`, `Sign in required`). Raw queue counters (`pending_push`,
+  `in_flight`, error samples) live behind the *Show technical details*
+  disclosure in Settings → Cloud sync — see them when triaging a stuck
+  upload, not during normal use.
+- **Audio is never uploaded** (per brief 0014). Only metadata, transcript
+  segments, summaries, notes, and voice memory replicate. Per recorded
+  hour that's roughly 120 KB on Turso.
+
+---
+
 ## 1. What Lumen uses today (mental model)
 
 | Piece | Purpose | Typical source |
@@ -342,6 +373,7 @@ Supabase access tokens typically use `iss` like `https://YOUR_PROJECT_REF.supaba
 | Turso ping fails **after** sign-in when **`LUMEN_CLOUD_SYNC_AUTH_TOKEN` is unset** | Lumen is using the Supabase JWT as bearer; Turso must trust it (**§6**) **or** set `LUMEN_CLOUD_SYNC_AUTH_TOKEN` so the platform token wins. |
 | JWKS URL returns empty `keys` | Supabase still on symmetric legacy JWT config; migrate to asymmetric signing keys. |
 | Turso dashboard shows **`device` only**, no `meeting` / transcript rows | Usually means local `sync_state` never had `pending_push` rows for those tables (library predates cloud enqueue). **Restart the desktop app once** after upgrading to a build with **DB migration v20** (backfills `sync_state`). Then trigger sync (wait for the interval or use Account after sign-in). Check Help → **Diagnostics** / logs for `cloud sync push meeting` warnings if rows still do not appear. |
+| Cloud sync UI looks stuck on **Pending** | Open Settings → Cloud sync → **Show technical details**. If "Outstanding changes" stays the same after several seconds, look at "Last ping": **failed** → no network or Turso bearer is rejected (re-check §6); **ok** → check the app log for `cloud sync push <table>` warnings (per-row remote error). The worker retries with each local write, so a single failed push is normal and clears itself. |
 
 ## 9. Security reminders (non-negotiable)
 
@@ -354,9 +386,14 @@ Supabase access tokens typically use `iss` like `https://YOUR_PROJECT_REF.supaba
 
 ## 10. Related repo files
 
-- `.env.example` — variable names and short comments  
-- `apps/desktop/src-tauri/src/sync/supabase_auth.rs` — GoTrue + on-disk refresh persistence  
-- `apps/desktop/src-tauri/src/sync/turso.rs` — bearer selection order  
-- `briefs/0014-cloud-sync-and-profiles.md` — product architecture
+- `.env.example` — variable names and short comments
+- `apps/desktop/src-tauri/src/sync/notifier.rs` — local-change pulse the worker listens on
+- `apps/desktop/src-tauri/src/sync/push_tick.rs` — event-driven worker, idle ticker, shutdown flush
+- `apps/desktop/src-tauri/src/sync/pull_tick.rs` — Turso → local pull with per-table cursors
+- `apps/desktop/src-tauri/src/sync/supabase_auth.rs` — GoTrue + on-disk refresh persistence
+- `apps/desktop/src-tauri/src/sync/turso.rs` — bearer selection order
+- `apps/desktop/src-tauri/src/ipc/cloud_sync.rs` — `trigger_cloud_sync_now`, `get_sync_status_summary`
+- `apps/desktop/src/hooks/useSyncStatus.ts` — UI state mapping (5 user-facing states)
+- `briefs/0014-cloud-sync-and-profiles.md` — product architecture (see §D.5 for cadence)
 
 When changing auth behavior, update **this guide** in the same PR so operators and agents stay aligned.

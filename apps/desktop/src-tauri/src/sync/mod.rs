@@ -26,6 +26,7 @@
 //! Other tables and states from the brief (`pending_delete`, tombstones) land
 //! in follow-up work.
 
+pub mod notifier;
 pub mod pull_tick;
 pub mod push_tick;
 pub mod supabase_auth;
@@ -132,6 +133,68 @@ pub struct SyncQueuePeekRow {
     pub table_name: String,
     pub row_id: String,
     pub state: String,
+}
+
+/// High-level cloud sync state surfaced to the UI. Maps to one short user-facing line so
+/// settings / sidebar / help all display the same vocabulary — no `pending_push` / `in_flight`
+/// internals leak to end users (those live behind a power-user disclosure).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncUserStatus {
+    /// `LUMEN_CLOUD_SYNC_URL` is not set; sync is intentionally off for this install.
+    Disabled,
+    /// Supabase env is set but no session — the user must sign in to back up.
+    SignedOut,
+    /// Auth is good but the last Turso ping failed or the OS reports no network.
+    Offline,
+    /// A sync tick is actively running (claim → push → pull). UI shows a spinner.
+    Syncing,
+    /// Local changes exist that haven't reached the cloud yet — usually transient between
+    /// `pulse_local_change` and the debounce expiring. Persists if a previous push failed.
+    Pending,
+    /// Everything local has been confirmed by the cloud at least once. Steady-state.
+    Synced,
+}
+
+impl SyncUserStatus {
+    /// Lowercase, snake_case key matching the `#[serde]` rename — handy for log lines and tests.
+    #[allow(dead_code)]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::SignedOut => "signed_out",
+            Self::Offline => "offline",
+            Self::Syncing => "syncing",
+            Self::Pending => "pending",
+            Self::Synced => "synced",
+        }
+    }
+}
+
+/// High-level sync state for the UI. Lightweight — does not touch `sync_state` so it is safe
+/// to poll every second from React without contending with the live recording write path.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncStatusSummary {
+    pub status: SyncUserStatus,
+    /// Outstanding writes still waiting to reach the cloud (pending_push + in_flight). Capped
+    /// to a small computed sample when the queue is huge; the exact number is only meaningful
+    /// in `Pending` / `Syncing`.
+    pub pending_changes: i64,
+    /// Wall-clock Unix ms of the most recent successful sync round-trip, when known.
+    pub last_synced_at_unix_ms: Option<i64>,
+    /// `true` when this install is signed in to a Supabase user (used by the UI to decide
+    /// whether to show "Sign in" or "Sign out").
+    pub signed_in: bool,
+    /// Email of the signed-in user (when available) for sidebar / settings labelling.
+    pub user_email: Option<String>,
+    /// User-safe one-line note when the last attempt failed (e.g. "Cloud database did not
+    /// respond"). Optional — UI hides this on `Synced`.
+    pub message: Option<String>,
+    /// Most recent `sync_state.last_error` from a queued row (no secrets, clipped). Surfaced
+    /// in the UI when the queue stays `Pending` so the user can see *why* and act on it
+    /// (e.g. schema mismatch, FK violation, auth issue) instead of waiting indefinitely.
+    pub recent_push_error: Option<String>,
 }
 
 /// Row counts in `sync_state` by queue phase.

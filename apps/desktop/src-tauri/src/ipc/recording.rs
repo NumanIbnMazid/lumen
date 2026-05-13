@@ -96,6 +96,10 @@ pub fn start_recording(
         )
         .map_err(|e| e.to_string())?;
 
+    // Lengthen the cloud-sync debounce so the live transcript path doesn't trigger a Turso
+    // round-trip every few seconds. Stop / finalize clears the flag again.
+    crate::sync::notifier::set_recording_active(true);
+
     // Heartbeat thread — emits recording-state every 100ms while recording.
     // Stops automatically when the recording ends (is_active() returns false).
     let rh = Arc::clone(&handle);
@@ -175,6 +179,11 @@ pub fn stop_recording(
     let capture = handle.stop_capture().map_err(|e| e.to_string())?;
     let meeting_id = capture.meeting_id.clone();
     let duration_ms = capture.duration_ms;
+
+    // Recording is over — drop the long debounce. The next enqueue from the encrypt /
+    // finalize thread (or the recap pipeline that follows) will push within ~1.5 s.
+    crate::sync::notifier::set_recording_active(false);
+    crate::sync::notifier::pulse_local_change();
 
     // Capture is halted now. Broadcast `recording-stopped` immediately so
     // every window (main + Pulse + overlay) can clear its active state.
