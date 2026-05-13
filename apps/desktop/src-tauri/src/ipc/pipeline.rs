@@ -1064,6 +1064,7 @@ mod merge_live_speakers_tests {
             voice_profile_id: voice_profile_id.map(String::from),
             match_source: match_source.into(),
             created_at: 1,
+            updated_at: None,
         }
     }
 

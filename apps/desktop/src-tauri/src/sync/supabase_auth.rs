@@ -119,7 +119,9 @@ impl Drop for OauthLoopbackFileLock {
     }
 }
 
-fn bind_oauth_tcp_listener_with_retries() -> Result<TcpListener, std::io::Error> {
+/// Blocking helper: binds the OAuth loopback port with retries and a small `thread::sleep` between
+/// attempts. Must be called inside `spawn_blocking` so the sleep does not block the tokio executor.
+fn bind_oauth_std_listener_with_retries() -> Result<std::net::TcpListener, std::io::Error> {
     const ATTEMPTS: u32 = 8;
     const GAP_MS: u64 = 150;
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], OAUTH_CALLBACK_PORT));
@@ -139,8 +141,7 @@ fn bind_oauth_tcp_listener_with_retries() -> Result<TcpListener, std::io::Error>
         }
         socket.listen(128)?;
         let std_listener: std::net::TcpListener = socket.into();
-        std_listener.set_nonblocking(true)?;
-        return TcpListener::from_std(std_listener);
+        return Ok(std_listener);
     }
     Err(std::io::Error::new(
         ErrorKind::AddrInUse,
@@ -450,13 +451,30 @@ async fn sign_in_with_oauth_inner(provider: &str) -> Result<SupabaseAuthStatus, 
             MSG_OAUTH_COULD_NOT_START.to_string()
         })?;
 
-    let listener = bind_oauth_tcp_listener_with_retries().map_err(|e| {
-        let diag = format!(
-            "oauth tcp bind 127.0.0.1:{OAUTH_CALLBACK_PORT}: {e}; os_error={:?}; \
-             another Lumen instance or app may hold the port; Supabase must allow redirect \
-             http://127.0.0.1:{OAUTH_CALLBACK_PORT}{OAUTH_CALLBACK_PATH}",
-            e.raw_os_error()
-        );
+    let std_listener = tokio::task::spawn_blocking(bind_oauth_std_listener_with_retries)
+        .await
+        .map_err(|e| {
+            let diag = format!("oauth tcp bind task join: {e}");
+            log::error!("{diag}");
+            record_auth_diagnostic(diag);
+            MSG_OAUTH_COULD_NOT_START.to_string()
+        })?
+        .map_err(|e| {
+            let diag = format!(
+                "oauth tcp bind 127.0.0.1:{OAUTH_CALLBACK_PORT}: {e}; os_error={:?}; \
+                 another Lumen instance or app may hold the port; Supabase must allow redirect \
+                 http://127.0.0.1:{OAUTH_CALLBACK_PORT}{OAUTH_CALLBACK_PATH}",
+                e.raw_os_error()
+            );
+            log::error!("{diag}");
+            record_auth_diagnostic(diag);
+            MSG_OAUTH_COULD_NOT_START.to_string()
+        })?;
+    std_listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("oauth set_nonblocking: {e}"))?;
+    let listener = TcpListener::from_std(std_listener).map_err(|e| {
+        let diag = format!("oauth TcpListener::from_std: {e}");
         log::error!("{diag}");
         record_auth_diagnostic(diag);
         MSG_OAUTH_COULD_NOT_START.to_string()

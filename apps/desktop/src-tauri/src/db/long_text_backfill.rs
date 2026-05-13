@@ -131,10 +131,10 @@ fn backfill_summary_section_text_column(
     column: &'static str,
     fts: &mut HashSet<String>,
 ) -> Result<usize, DbError> {
-    debug_assert!(matches!(
-        column,
-        "content" | "transcript_context" | "original_content"
-    ));
+    assert!(
+        matches!(column, "content" | "transcript_context" | "original_content"),
+        "unexpected column name interpolated into SQL: {column}"
+    );
     let mut n = 0usize;
     loop {
         let sql = format!(

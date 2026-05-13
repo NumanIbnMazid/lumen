@@ -67,7 +67,6 @@ async fn pull_meetings(
     if rows.is_empty() {
         return Ok(());
     }
-    let partial = rows.len() as i64 >= PULL_BATCH_LIMIT;
     let batch_max = rows
         .iter()
         .map(meeting_pull_watermark)
@@ -80,14 +79,7 @@ async fn pull_meetings(
         for r in &rows {
             db_apply.apply_meeting_from_remote_pull(r)?;
         }
-        if !partial {
-            db_apply.sync_pull_cursor_set_pulled_through(
-                &uid,
-                &t,
-                batch_max,
-                crate::db::now_ms(),
-            )?;
-        }
+        db_apply.sync_pull_cursor_set_pulled_through(&uid, &t, batch_max, crate::db::now_ms())?;
         Ok::<(), crate::db::DbError>(())
     })
     .await
@@ -130,7 +122,6 @@ async fn pull_devices(
     if rows.is_empty() {
         return Ok(());
     }
-    let partial = rows.len() as i64 >= PULL_BATCH_LIMIT;
     let batch_max = rows
         .iter()
         .map(super::turso::device_pull_watermark)
@@ -143,14 +134,7 @@ async fn pull_devices(
         for r in &rows {
             db_apply.apply_device_from_remote_pull(r)?;
         }
-        if !partial {
-            db_apply.sync_pull_cursor_set_pulled_through(
-                &uid,
-                &t,
-                batch_max,
-                crate::db::now_ms(),
-            )?;
-        }
+        db_apply.sync_pull_cursor_set_pulled_through(&uid, &t, batch_max, crate::db::now_ms())?;
         Ok::<(), crate::db::DbError>(())
     })
     .await
@@ -176,7 +160,6 @@ async fn pull_voice_profiles(
     if rows.is_empty() {
         return Ok(());
     }
-    let partial = rows.len() as i64 >= PULL_BATCH_LIMIT;
     let batch_max = rows
         .iter()
         .map(super::turso::voice_profile_pull_watermark)
@@ -189,14 +172,7 @@ async fn pull_voice_profiles(
         for r in &rows {
             db_apply.apply_voice_profile_from_remote_pull(r)?;
         }
-        if !partial {
-            db_apply.sync_pull_cursor_set_pulled_through(
-                &uid,
-                &t,
-                batch_max,
-                crate::db::now_ms(),
-            )?;
-        }
+        db_apply.sync_pull_cursor_set_pulled_through(&uid, &t, batch_max, crate::db::now_ms())?;
         Ok::<(), crate::db::DbError>(())
     })
     .await
@@ -222,7 +198,6 @@ async fn pull_voice_embeddings(
     if rows.is_empty() {
         return Ok(());
     }
-    let partial = rows.len() as i64 >= PULL_BATCH_LIMIT;
     let batch_max = rows
         .iter()
         .map(super::turso::voice_embedding_pull_watermark)
@@ -235,14 +210,7 @@ async fn pull_voice_embeddings(
         for r in &rows {
             db_apply.apply_voice_embedding_from_remote_pull(r)?;
         }
-        if !partial {
-            db_apply.sync_pull_cursor_set_pulled_through(
-                &uid,
-                &t,
-                batch_max,
-                crate::db::now_ms(),
-            )?;
-        }
+        db_apply.sync_pull_cursor_set_pulled_through(&uid, &t, batch_max, crate::db::now_ms())?;
         Ok::<(), crate::db::DbError>(())
     })
     .await
@@ -268,7 +236,6 @@ async fn pull_voice_profile_identifiers(
     if rows.is_empty() {
         return Ok(());
     }
-    let partial = rows.len() as i64 >= PULL_BATCH_LIMIT;
     let batch_max = rows
         .iter()
         .map(super::turso::voice_profile_identifier_pull_watermark)
@@ -281,14 +248,7 @@ async fn pull_voice_profile_identifiers(
         for r in &rows {
             db_apply.apply_voice_profile_identifier_from_remote_pull(r)?;
         }
-        if !partial {
-            db_apply.sync_pull_cursor_set_pulled_through(
-                &uid,
-                &t,
-                batch_max,
-                crate::db::now_ms(),
-            )?;
-        }
+        db_apply.sync_pull_cursor_set_pulled_through(&uid, &t, batch_max, crate::db::now_ms())?;
         Ok::<(), crate::db::DbError>(())
     })
     .await
@@ -314,7 +274,6 @@ async fn pull_recordings(
     if rows.is_empty() {
         return Ok(());
     }
-    let partial = rows.len() as i64 >= PULL_BATCH_LIMIT;
     let batch_max = rows
         .iter()
         .map(super::turso::recording_pull_watermark)
@@ -327,14 +286,7 @@ async fn pull_recordings(
         for r in &rows {
             db_apply.apply_recording_from_remote_pull(r)?;
         }
-        if !partial {
-            db_apply.sync_pull_cursor_set_pulled_through(
-                &uid,
-                &t,
-                batch_max,
-                crate::db::now_ms(),
-            )?;
-        }
+        db_apply.sync_pull_cursor_set_pulled_through(&uid, &t, batch_max, crate::db::now_ms())?;
         Ok::<(), crate::db::DbError>(())
     })
     .await
@@ -360,7 +312,6 @@ async fn pull_transcript_documents(
     if rows.is_empty() {
         return Ok(());
     }
-    let partial = rows.len() as i64 >= PULL_BATCH_LIMIT;
     let batch_max = rows
         .iter()
         .map(super::turso::transcript_document_pull_watermark)
@@ -373,14 +324,7 @@ async fn pull_transcript_documents(
         for r in &rows {
             db_apply.apply_transcript_document_from_remote_pull(r)?;
         }
-        if !partial {
-            db_apply.sync_pull_cursor_set_pulled_through(
-                &uid,
-                &t,
-                batch_max,
-                crate::db::now_ms(),
-            )?;
-        }
+        db_apply.sync_pull_cursor_set_pulled_through(&uid, &t, batch_max, crate::db::now_ms())?;
         Ok::<(), crate::db::DbError>(())
     })
     .await
@@ -406,7 +350,6 @@ async fn pull_summaries(
     if rows.is_empty() {
         return Ok(());
     }
-    let partial = rows.len() as i64 >= PULL_BATCH_LIMIT;
     let batch_max = rows
         .iter()
         .map(super::turso::summary_pull_watermark)
@@ -419,14 +362,7 @@ async fn pull_summaries(
         for r in &rows {
             db_apply.apply_summary_from_remote_pull(r)?;
         }
-        if !partial {
-            db_apply.sync_pull_cursor_set_pulled_through(
-                &uid,
-                &t,
-                batch_max,
-                crate::db::now_ms(),
-            )?;
-        }
+        db_apply.sync_pull_cursor_set_pulled_through(&uid, &t, batch_max, crate::db::now_ms())?;
         Ok::<(), crate::db::DbError>(())
     })
     .await
@@ -452,7 +388,6 @@ async fn pull_summary_sections(
     if rows.is_empty() {
         return Ok(());
     }
-    let partial = rows.len() as i64 >= PULL_BATCH_LIMIT;
     let batch_max = rows
         .iter()
         .map(super::turso::summary_section_pull_watermark)
@@ -465,14 +400,7 @@ async fn pull_summary_sections(
         for r in &rows {
             db_apply.apply_summary_section_from_remote_pull(r)?;
         }
-        if !partial {
-            db_apply.sync_pull_cursor_set_pulled_through(
-                &uid,
-                &t,
-                batch_max,
-                crate::db::now_ms(),
-            )?;
-        }
+        db_apply.sync_pull_cursor_set_pulled_through(&uid, &t, batch_max, crate::db::now_ms())?;
         Ok::<(), crate::db::DbError>(())
     })
     .await
@@ -498,7 +426,6 @@ async fn pull_summary_action_items(
     if rows.is_empty() {
         return Ok(());
     }
-    let partial = rows.len() as i64 >= PULL_BATCH_LIMIT;
     let batch_max = rows
         .iter()
         .map(super::turso::summary_action_item_pull_watermark)
@@ -511,14 +438,7 @@ async fn pull_summary_action_items(
         for r in &rows {
             db_apply.apply_summary_action_item_from_remote_pull(r)?;
         }
-        if !partial {
-            db_apply.sync_pull_cursor_set_pulled_through(
-                &uid,
-                &t,
-                batch_max,
-                crate::db::now_ms(),
-            )?;
-        }
+        db_apply.sync_pull_cursor_set_pulled_through(&uid, &t, batch_max, crate::db::now_ms())?;
         Ok::<(), crate::db::DbError>(())
     })
     .await
@@ -544,7 +464,6 @@ async fn pull_summary_timestamps(
     if rows.is_empty() {
         return Ok(());
     }
-    let partial = rows.len() as i64 >= PULL_BATCH_LIMIT;
     let batch_max = rows
         .iter()
         .map(super::turso::summary_timestamp_pull_watermark)
@@ -557,14 +476,7 @@ async fn pull_summary_timestamps(
         for r in &rows {
             db_apply.apply_summary_timestamp_from_remote_pull(r)?;
         }
-        if !partial {
-            db_apply.sync_pull_cursor_set_pulled_through(
-                &uid,
-                &t,
-                batch_max,
-                crate::db::now_ms(),
-            )?;
-        }
+        db_apply.sync_pull_cursor_set_pulled_through(&uid, &t, batch_max, crate::db::now_ms())?;
         Ok::<(), crate::db::DbError>(())
     })
     .await
@@ -590,7 +502,6 @@ async fn pull_private_notes(
     if rows.is_empty() {
         return Ok(());
     }
-    let partial = rows.len() as i64 >= PULL_BATCH_LIMIT;
     let batch_max = rows
         .iter()
         .map(super::turso::private_note_pull_watermark)
@@ -603,14 +514,7 @@ async fn pull_private_notes(
         for r in &rows {
             db_apply.apply_private_note_from_remote_pull(r)?;
         }
-        if !partial {
-            db_apply.sync_pull_cursor_set_pulled_through(
-                &uid,
-                &t,
-                batch_max,
-                crate::db::now_ms(),
-            )?;
-        }
+        db_apply.sync_pull_cursor_set_pulled_through(&uid, &t, batch_max, crate::db::now_ms())?;
         Ok::<(), crate::db::DbError>(())
     })
     .await

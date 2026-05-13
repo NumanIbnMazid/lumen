@@ -80,6 +80,7 @@ impl LiveTranscriptBuffer {
                         voice_profile_id: None,
                         match_source: "unknown".to_string(),
                         created_at: now,
+                        updated_at: None,
                     };
                     map.insert(label.to_string(), s.clone());
                     s

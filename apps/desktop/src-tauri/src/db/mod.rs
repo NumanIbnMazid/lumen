@@ -857,6 +857,7 @@ pub struct SpeakerRow {
     pub voice_profile_id: Option<String>,
     pub match_source: String,
     pub created_at: i64,
+    pub updated_at: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -3962,6 +3963,7 @@ impl DbHandle {
             voice_profile_id: None,
             match_source: "unknown".to_string(),
             created_at: now,
+            updated_at: None,
         })
     }
 
@@ -3993,7 +3995,7 @@ impl DbHandle {
     pub fn get_speaker(&self, speaker_id: &str) -> Result<Option<SpeakerRow>, DbError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, meeting_id, label, name, voice_profile_id, match_source, created_at
+            "SELECT id, meeting_id, label, name, voice_profile_id, match_source, created_at, updated_at
              FROM speaker WHERE id = ?1 LIMIT 1",
         )?;
         let mut rows = stmt.query_map(params![speaker_id], |row| {
@@ -4005,6 +4007,7 @@ impl DbHandle {
                 voice_profile_id: row.get(4)?,
                 match_source: row.get(5)?,
                 created_at: row.get(6)?,
+                updated_at: row.get(7)?,
             })
         })?;
         rows.next().transpose().map_err(DbError::from)
@@ -4017,7 +4020,7 @@ impl DbHandle {
     ) -> Result<Option<SpeakerRow>, DbError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, meeting_id, label, name, voice_profile_id, match_source, created_at
+            "SELECT id, meeting_id, label, name, voice_profile_id, match_source, created_at, updated_at
              FROM speaker WHERE meeting_id = ?1 AND label = ?2
              ORDER BY created_at ASC LIMIT 1",
         )?;
@@ -4030,6 +4033,7 @@ impl DbHandle {
                 voice_profile_id: row.get(4)?,
                 match_source: row.get(5)?,
                 created_at: row.get(6)?,
+                updated_at: row.get(7)?,
             })
         })?;
         rows.next().transpose().map_err(DbError::from)
@@ -4051,7 +4055,7 @@ impl DbHandle {
         let mut out = {
             let conn = self.conn.lock().unwrap();
             let mut stmt = conn.prepare(
-                "SELECT id, meeting_id, label, name, voice_profile_id, match_source, created_at
+                "SELECT id, meeting_id, label, name, voice_profile_id, match_source, created_at, updated_at
                  FROM speaker WHERE meeting_id = ?1 ORDER BY label",
             )?;
             let rows = stmt.query_map(params![meeting_id], |row| {
@@ -4063,6 +4067,7 @@ impl DbHandle {
                     voice_profile_id: row.get(4)?,
                     match_source: row.get(5)?,
                     created_at: row.get(6)?,
+                    updated_at: row.get(7)?,
                 })
             })?;
             rows.collect::<Result<Vec<_>, _>>()?
@@ -4098,6 +4103,7 @@ impl DbHandle {
                         voice_profile_id: None,
                         match_source: "unknown".into(),
                         created_at: now,
+                        updated_at: None,
                     });
                 }
             } else {
@@ -4110,6 +4116,7 @@ impl DbHandle {
                     voice_profile_id: None,
                     match_source: "unknown".into(),
                     created_at: seg.created_at,
+                    updated_at: None,
                 });
             }
         }

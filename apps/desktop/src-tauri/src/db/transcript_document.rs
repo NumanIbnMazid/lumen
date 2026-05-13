@@ -96,7 +96,7 @@ fn build_json_from_db(
             voice_profile_id: s.voice_profile_id.clone(),
             match_source: s.match_source.clone(),
             created_at: s.created_at,
-            updated_at: s.created_at,
+            updated_at: s.updated_at.unwrap_or(s.created_at),
             embedding_b64: emb_b64,
         });
     }
@@ -129,7 +129,7 @@ fn build_json_from_db(
                     voice_profile_id: sp.voice_profile_id,
                     match_source: sp.match_source,
                     created_at: sp.created_at,
-                    updated_at: sp.created_at,
+                    updated_at: sp.updated_at.unwrap_or(sp.created_at),
                     embedding_b64: emb_b64,
                 });
             } else {
