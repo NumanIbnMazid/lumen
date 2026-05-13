@@ -1,5 +1,5 @@
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { NavLink, useLocation, useNavigate } from 'react-router-dom';
 
 import { useSettings } from '../hooks/useSettings.js';
@@ -94,12 +94,20 @@ function SidebarAccountSection({ collapsed }: { collapsed: boolean }) {
     return () => window.clearInterval(t);
   }, [load]);
 
-  const name =
-    settings?.cloudAccountProfile?.displayName?.trim() ||
-    auth?.userEmail?.trim() ||
-    (auth?.signedIn ? 'Signed in' : 'Account');
+  const name = useMemo(() => {
+    if (auth?.signedIn) {
+      return (
+        settings?.cloudAccountProfile?.displayName?.trim() || auth.userEmail?.trim() || 'Signed in'
+      );
+    }
+    return 'Account';
+  }, [auth, settings?.cloudAccountProfile?.displayName]);
 
   useEffect(() => {
+    if (!auth?.signedIn) {
+      setAvatarSrc(null);
+      return;
+    }
     let cancelled = false;
     const run = async () => {
       const fn = settings?.cloudAccountProfile?.avatarFileName?.trim();
@@ -120,7 +128,7 @@ function SidebarAccountSection({ collapsed }: { collapsed: boolean }) {
     return () => {
       cancelled = true;
     };
-  }, [settings?.cloudAccountProfile?.avatarFileName]);
+  }, [auth?.signedIn, settings?.cloudAccountProfile?.avatarFileName]);
 
   useEffect(() => {
     const onDoc = (e: MouseEvent) => {
@@ -228,9 +236,9 @@ function SidebarAccountSection({ collapsed }: { collapsed: boolean }) {
               navigate('/sign-in');
             }}
           >
-            {auth.signedIn ? 'Switch account' : 'Sign in'}
+            {auth?.signedIn ? 'Switch account' : 'Sign in'}
           </button>
-          {auth.signedIn ? (
+          {auth?.signedIn ? (
             <button
               type="button"
               role="menuitem"
