@@ -24,6 +24,8 @@ pub struct CloudSyncDiagnostics {
     pub supabase_signed_in: bool,
     /// `None` until a ping has been attempted with URL + bearer (e.g. background tick).
     pub last_remote_ping_succeeded: Option<bool>,
+    /// `None` until a ping is attempted with URL + bearer; user-safe text when ping failed or bearer missing.
+    pub last_turso_ping_diagnostic: Option<String>,
     /// True while a cloud sync tick (ping + push, pull) is running; `sync_state.in_flight` alone
     /// is often zero because claims finish quickly.
     pub sync_tick_active: bool,
@@ -97,6 +99,7 @@ pub fn get_diagnostic_info(
         supabase_url_configured,
         supabase_signed_in,
         last_remote_ping_succeeded: push_tick::last_remote_ping_succeeded(),
+        last_turso_ping_diagnostic: push_tick::last_turso_ping_diagnostic(),
         sync_tick_active: push_tick::cloud_sync_tick_active(),
         last_sync_tick_completed_at_unix_ms: push_tick::last_sync_tick_completed_at_unix_ms(),
         last_sync_tick_duration_ms: push_tick::last_sync_tick_duration_ms(),

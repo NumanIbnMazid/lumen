@@ -350,6 +350,44 @@ export function CloudSyncSettingsPanel() {
               </dd>
             </dl>
 
+            {(cloud?.lastTursoPingDiagnostic?.trim() ?? '').length > 0 ? (
+              <div
+                className="text-xs leading-relaxed rounded-xl border px-3 py-2.5"
+                style={{
+                  borderColor: 'var(--lumen-status-warn-border)',
+                  backgroundColor: 'var(--lumen-status-warn-bg)',
+                  color: 'var(--lumen-status-warn-text)',
+                }}
+              >
+                <strong className="font-medium">Turso / connectivity</strong>
+                <p className="mt-1">{cloud?.lastTursoPingDiagnostic}</p>
+              </div>
+            ) : null}
+            {(sync?.pendingPushErrorSamples?.length ?? 0) > 0 ? (
+              <div
+                className="text-xs leading-relaxed rounded-xl border px-3 py-2.5"
+                style={{
+                  borderColor: 'var(--lumen-glass-border)',
+                  backgroundColor: 'var(--lumen-input-fill)',
+                  color: 'var(--lumen-text-secondary)',
+                }}
+              >
+                <strong className="font-medium" style={{ color: 'var(--lumen-text-primary)' }}>
+                  Recent upload errors (from your queue)
+                </strong>
+                <ul className="mt-1.5 list-disc pl-4 space-y-1.5">
+                  {(sync?.pendingPushErrorSamples ?? []).map((msg, i) => (
+                    <li
+                      key={`${i}-${msg.slice(0, 48)}`}
+                      className="break-words font-mono text-[11px]"
+                    >
+                      {msg}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+
             <p
               className="text-[11px] leading-relaxed"
               style={{ color: 'var(--lumen-text-tertiary)' }}

@@ -5,6 +5,8 @@ export interface SyncQueueSnapshot {
   inFlight: number;
   pendingDelete: number;
   clean: number;
+  /** Distinct `last_error` samples from `pending_push` rows (Turso upsert failures). */
+  pendingPushErrorSamples: string[];
 }
 
 /** Mirrors Rust `sync::SyncQueuePeekRow` (camelCase). */
@@ -24,6 +26,8 @@ export interface CloudSyncDiagnostics {
   supabaseUrlConfigured: boolean;
   supabaseSignedIn: boolean;
   lastRemotePingSucceeded: boolean | null;
+  /** User-safe Turso ping failure or missing-bearer hint (no secrets). */
+  lastTursoPingDiagnostic: string | null;
   /** True while a full sync tick (remote ping, push, pull) is running. */
   syncTickActive: boolean;
   /** Wall-clock Unix ms when the last sync tick finished, if any tick has completed. */

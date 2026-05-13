@@ -143,6 +143,8 @@ pub struct SyncQueueSnapshot {
     pub in_flight: i64,
     pub pending_delete: i64,
     pub clean: i64,
+    /// Distinct `last_error` strings from `pending_push` rows (push failures), most common first.
+    pub pending_push_error_samples: Vec<String>,
 }
 
 /// Columns read from local `meeting` for `INSERT OR REPLACE` into a remote libSQL DB.

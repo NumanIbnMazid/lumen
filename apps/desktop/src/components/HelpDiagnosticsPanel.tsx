@@ -96,6 +96,7 @@ export function HelpDiagnosticsPanel() {
       `  in_flight: ${info?.syncQueue.inFlight ?? '?'}`,
       `  pending_delete: ${info?.syncQueue.pendingDelete ?? '?'}`,
       `  clean: ${info?.syncQueue.clean ?? '?'}`,
+      `  pending_push error samples: ${(info?.syncQueue.pendingPushErrorSamples ?? []).join(' | ') || 'none'}`,
       '',
       '--- Remote DB (env) ---',
       `LUMEN_CLOUD_SYNC_URL set: ${info?.cloudSync.urlConfigured ?? '?'}`,
@@ -108,6 +109,7 @@ export function HelpDiagnosticsPanel() {
       `Last sync tick duration ms: ${info?.cloudSync.lastSyncTickDurationMs ?? 'none'}`,
       `Max push batches / tick (LUMEN_CLOUD_SYNC_MAX_PUSH_ROUNDS): ${info?.cloudSync.maxPushRoundsPerTick ?? '?'}`,
       `Remote / Turso: ${info?.cloudSync ? formatCloudSyncForReport(info.cloudSync) : '?'}`,
+      `Last Turso ping diagnostic: ${info?.cloudSync.lastTursoPingDiagnostic ?? 'none'}`,
       '',
     ];
     if (peekRows && peekRows.length > 0) {

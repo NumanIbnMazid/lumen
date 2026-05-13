@@ -32,6 +32,7 @@ vi.mock('@tauri-apps/api/core', () => ({
           inFlight: 0,
           pendingDelete: 0,
           clean: 0,
+          pendingPushErrorSamples: [],
         },
         cloudSync: {
           urlConfigured: true,
@@ -40,6 +41,7 @@ vi.mock('@tauri-apps/api/core', () => ({
           supabaseUrlConfigured: true,
           supabaseSignedIn: false,
           lastRemotePingSucceeded: null,
+          lastTursoPingDiagnostic: null,
           syncTickActive: false,
           lastSyncTickCompletedAtUnixMs: null,
           lastSyncTickDurationMs: null,

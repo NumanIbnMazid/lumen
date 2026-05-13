@@ -594,11 +594,14 @@ pub fn session_user_id() -> Option<String> {
     }
 }
 
-/// JWT bearer for Turso when the in-memory access token is still valid (call [`ensure_fresh_access_token`] first).
+/// JWT bearer for Turso after [`ensure_fresh_access_token`] (or on cold paths where refresh is not
+/// yet possible). Returns the access token until **hard** expiry — not the last 120s of lifetime.
+/// Treating the final two minutes as "missing" breaks `remote_credentials` when a proactive
+/// refresh fails offline while the JWT is still valid for Turso.
 pub fn current_access_token_for_turso() -> Option<String> {
     let g = session_mtx().lock().ok()?;
     let s = g.as_ref()?;
-    if unix_now_secs() >= s.expires_at_unix - 120 {
+    if unix_now_secs() >= s.expires_at_unix {
         return None;
     }
     Some(s.access_token.clone())
@@ -753,6 +756,46 @@ pub fn test_seed_session_with_access_token(access_token: &str) {
         refresh_token: "test-refresh-token".into(),
         expires_at_unix: now + 10_000,
     });
+}
+
+/// Seeds a session whose JWT expires in `secs_left` seconds (may be negative for already-expired).
+#[cfg(test)]
+pub fn test_seed_session_expiring_in_secs(access_token: &str, secs_left: i64) {
+    let now = unix_now_secs();
+    *session_mtx().lock().expect("lock") = Some(SupabaseSession {
+        user_id: "test-user-id".into(),
+        email: Some("tester@example.com".into()),
+        access_token: access_token.into(),
+        refresh_token: "test-refresh-token".into(),
+        expires_at_unix: now + secs_left,
+    });
+}
+
+#[cfg(test)]
+mod turso_access_token_tests {
+    use super::{
+        current_access_token_for_turso, test_reset_session_and_disk,
+        test_seed_session_expiring_in_secs,
+    };
+
+    #[test]
+    fn access_token_for_turso_available_inside_last_two_minutes_of_jwt_lifetime() {
+        test_reset_session_and_disk();
+        test_seed_session_expiring_in_secs("jwt-near-expiry", 90);
+        assert_eq!(
+            current_access_token_for_turso().as_deref(),
+            Some("jwt-near-expiry")
+        );
+        test_reset_session_and_disk();
+    }
+
+    #[test]
+    fn access_token_for_turso_absent_after_hard_expiry() {
+        test_reset_session_and_disk();
+        test_seed_session_expiring_in_secs("jwt-expired", -10);
+        assert!(current_access_token_for_turso().is_none());
+        test_reset_session_and_disk();
+    }
 }
 
 #[cfg(test)]

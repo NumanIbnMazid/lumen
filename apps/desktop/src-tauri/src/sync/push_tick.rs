@@ -32,6 +32,34 @@ const PING_FAIL: u8 = 2;
 static LAST_REMOTE_PING_OUTCOME: AtomicU8 = AtomicU8::new(PING_UNKNOWN);
 static WARNED_MISSING_AUTH_TOKEN: AtomicBool = AtomicBool::new(false);
 static CLOUD_SYNC_TICK_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LAST_TURSO_PING_DIAGNOSTIC: OnceLock<StdMutex<Option<String>>> = OnceLock::new();
+
+fn last_turso_ping_diagnostic_mtx() -> &'static StdMutex<Option<String>> {
+    LAST_TURSO_PING_DIAGNOSTIC.get_or_init(|| StdMutex::new(None))
+}
+
+/// User-safe detail when the last Turso ping failed or credentials were missing (no secrets).
+pub fn last_turso_ping_diagnostic() -> Option<String> {
+    last_turso_ping_diagnostic_mtx()
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+}
+
+fn set_last_turso_ping_diagnostic(msg: Option<&str>) {
+    let val = msg.map(|s| {
+        let mut it = s.chars();
+        let head: String = it.by_ref().take(380).collect();
+        if it.next().is_none() {
+            head
+        } else {
+            format!("{head}…")
+        }
+    });
+    if let Ok(mut g) = last_turso_ping_diagnostic_mtx().lock() {
+        *g = val;
+    }
+}
 
 /// `(end_unix_ms, duration_ms)` from the last completed [`run_cloud_sync_tick`] (any outcome).
 static LAST_SYNC_TICK_SUMMARY: OnceLock<StdMutex<Option<(i64, u32)>>> = OnceLock::new();
@@ -196,14 +224,26 @@ pub async fn run_cloud_sync_tick(db: &std::sync::Arc<crate::db::DbHandle>) {
         Some((url, token)) => match super::turso::ping_remote(&url, &token).await {
             Ok(()) => {
                 record_remote_ping_outcome(true);
+                set_last_turso_ping_diagnostic(None);
                 remote_reachable = true;
             }
             Err(e) => {
                 record_remote_ping_outcome(false);
+                set_last_turso_ping_diagnostic(Some(&e));
                 log::warn!("Turso ping failed: {e}");
             }
         },
         None => {
+            if std::env::var("LUMEN_CLOUD_SYNC_URL")
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+            {
+                set_last_turso_ping_diagnostic(Some(
+                    "Missing Turso bearer: set LUMEN_CLOUD_SYNC_AUTH_TOKEN or sign in so Supabase can supply a JWT.",
+                ));
+            } else {
+                set_last_turso_ping_diagnostic(None);
+            }
             if cloud_sync_url_configured_without_token()
                 && !WARNED_MISSING_AUTH_TOKEN.swap(true, Ordering::SeqCst)
             {

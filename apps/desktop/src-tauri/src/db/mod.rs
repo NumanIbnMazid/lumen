@@ -1808,6 +1808,16 @@ impl DbHandle {
         Ok(())
     }
 
+    fn clip_sync_diag_line(s: &str, max_chars: usize) -> String {
+        let mut it = s.chars();
+        let head: String = it.by_ref().take(max_chars).collect();
+        if it.next().is_none() {
+            head
+        } else {
+            format!("{head}…")
+        }
+    }
+
     /// Counts `sync_state` rows by `state` for diagnostics and a future push worker.
     pub fn sync_queue_snapshot(&self) -> Result<crate::sync::SyncQueueSnapshot, DbError> {
         let conn = self.conn.lock().unwrap();
@@ -1830,12 +1840,26 @@ impl DbHandle {
                 _ => {}
             }
         }
+        let mut pending_push_error_samples: Vec<String> = Vec::new();
+        let mut err_stmt = conn.prepare(
+            "SELECT last_error FROM sync_state \
+             WHERE state = ?1 AND last_error IS NOT NULL AND TRIM(last_error) != '' \
+             GROUP BY last_error ORDER BY COUNT(*) DESC LIMIT 5",
+        )?;
+        let err_rows = err_stmt.query_map(params![crate::sync::STATE_PENDING_PUSH], |row| {
+            row.get::<_, String>(0)
+        })?;
+        for er in err_rows {
+            let raw = er?;
+            pending_push_error_samples.push(Self::clip_sync_diag_line(&raw, 280));
+        }
         Ok(crate::sync::SyncQueueSnapshot {
             total_rows,
             pending_push,
             in_flight,
             pending_delete,
             clean,
+            pending_push_error_samples,
         })
     }
 
@@ -6048,6 +6072,7 @@ mod overlapping_schema_migration_tests {
         let s = db.sync_queue_snapshot().unwrap();
         assert!(s.total_rows >= 1);
         assert!(s.pending_push >= 1);
+        assert!(s.pending_push_error_samples.is_empty());
         db.insert_meeting("m-snap").unwrap();
         let s2 = db.sync_queue_snapshot().unwrap();
         assert!(s2.total_rows >= s.total_rows);
