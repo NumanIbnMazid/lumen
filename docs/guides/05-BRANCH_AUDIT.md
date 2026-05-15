@@ -1,21 +1,5 @@
 # Branch Audit Prompt
 
-A reusable prompt you can feed to an AI agent (Claude Code, Cursor, etc.) to perform a deep, multi-dimensional audit of the current branch and produce actionable findings.
-
----
-
-## How to use
-
-1. Check out the branch you want audited.
-2. Open an AI coding agent in the repo root.
-3. Copy everything inside the `--- BEGIN AUDIT PROMPT ---` / `--- END AUDIT PROMPT ---` block below and paste it as your first message.
-4. (Optional) Append scope hints, e.g. "focus on the sync layer" or "skip docs-only changes".
-5. Let the agent produce the audit report. Triage the findings, then ask it to apply fixes for the ones you accept.
-
----
-
-## --- BEGIN AUDIT PROMPT ---
-
 You are a senior staff engineer performing a rigorous audit of the current git branch. Your job is **not** to fix code yet — it is to produce a precise, prioritized findings report I can act on.
 
 ### Step 1 — Establish scope
