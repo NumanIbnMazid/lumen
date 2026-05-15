@@ -14,7 +14,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "charset", "gzip", "http2", "json", "rustls-tls"] }
-tokio = { version = "1", features = ["rt", "time", "macros"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }
 tokio-tungstenite = { version = "0.21", features = ["native-tls"] }
 futures-util = "0.3"
 
@@ -34,15 +34,31 @@ uuid = { version = "1", features = ["v4"] }
 # Cross-platform user home (~/.lumen vs %USERPROFILE%\.lumen)
 dirs = "5"
 
+# Optional `.env` for local dev (see repo `.env.example`)
+dotenvy = "0.15"
+
+# OS keychain for Supabase refresh token when `secure_token_storage` feature is enabled
+keyring = { version = "3", optional = true }
+
 # SQLite — bundled so no system libsqlite3 dependency required
 rusqlite = { version = "0.32", features = ["bundled"] }
 
 # Base64 encoding for audio chunk IPC
 base64 = "0.22"
+sha2 = "0.10"
+# gzip compression for transcript_document blobs (no zlib system dependency)
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# URL-safe encoding for Turso/libsql statement parameters
+urlencoding = "2"
 tauri-plugin-log = { version = "2", features = ["colored"] }
 tauri-plugin-dialog = "2"
 log = "0.4"
 open = "5"
+libsql = { version = "0.9.30", default-features = false, features = ["core", "remote", "tls"] }
+# Low-level socket opts for sidecar / networking glue (see call sites)
+socket2 = { version = "0.5", features = ["all"] }
+# Cross-process file locks (recording / sync paths)
+fs4 = "0.12"
 
 # ScreenCaptureKit bindings for macOS system-audio loopback (macOS 12.3+).
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -54,3 +70,5 @@ wasapi = "0.23"
 
 [features]
 custom-protocol = ["tauri/custom-protocol"]
+# Persist Supabase refresh token in the OS keychain (macOS/Windows/Linux secret service).
+secure_token_storage = ["dep:keyring"]

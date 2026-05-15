@@ -9,6 +9,7 @@ import {
   formatSessionDate,
   useSessions,
 } from '../hooks/useSessions.js';
+import { sessionAudioChip } from '../lib/deviceDisplay.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import 'react-datepicker/dist/react-datepicker.css';
 import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
@@ -633,6 +634,17 @@ function SessionCard({
         </div>
 
         <div className="pointer-events-auto flex shrink-0 items-center gap-1.5">
+          {(() => {
+            const chip = sessionAudioChip(session);
+            return chip ? (
+              <span
+                className="lumen-pill lumen-pill-info max-w-[9rem] shrink-0 truncate px-2 py-0.5 text-[10px]"
+                title={chip.title}
+              >
+                {chip.short}
+              </span>
+            ) : null;
+          })()}
           {statusPill}
           <button
             type="button"

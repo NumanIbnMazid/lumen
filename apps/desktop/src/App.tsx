@@ -2,10 +2,12 @@ import { BrowserRouter, Route, Routes } from 'react-router-dom';
 import { FirstRunWizard } from './components/FirstRunWizard.js';
 import { TranscriptOverlay } from './components/TranscriptOverlay.js';
 import { SettingsProvider, useSettings } from './hooks/useSettings.js';
+import { AccountProfilePage } from './pages/AccountProfilePage.js';
 import { Home } from './pages/Home.js';
 import { SessionDetail } from './pages/SessionDetail.js';
 import { SessionsList } from './pages/SessionsList.js';
 import { SettingsPage } from './pages/Settings.js';
+import { SignInPage } from './pages/SignInPage.js';
 import { TrashList } from './pages/TrashList.js';
 import { VoicesLibraryPage } from './pages/VoicesLibrary.js';
 import { Main } from './windows/Main.js';
@@ -34,6 +36,8 @@ function GatedAppBody() {
           <Route path="sessions/:id/echo" element={<SessionDetail />} />
           <Route path="sessions/:id/margins" element={<SessionDetail />} />
           <Route path="voices-library" element={<VoicesLibraryPage />} />
+          <Route path="sign-in" element={<SignInPage />} />
+          <Route path="account" element={<AccountProfilePage />} />
           <Route path="settings" element={<SettingsPage />} />
         </Route>
       </Routes>

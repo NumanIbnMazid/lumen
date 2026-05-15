@@ -93,6 +93,7 @@ pub fn purge_expired_trash(db: &DbHandle) -> Result<usize, String> {
     let n = ids.len();
     for id in &ids {
         delete_meeting_audio_files(db, id)?;
+        crate::sync::turso::try_delete_remote_meeting_scope_best_effort(id);
     }
     db.permanently_delete_meetings_by_id(&ids)
         .map_err(|e| e.to_string())?;

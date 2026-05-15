@@ -14,8 +14,11 @@ export function HelpDiagnosticsPanel() {
   const load = useCallback(async () => {
     setLoading(true);
     const r = await invokeWithFeedback<DiagnosticInfo>('get_diagnostic_info');
-    if (r.ok) setInfo(r.data);
-    else setInfo(null);
+    if (r.ok) {
+      setInfo(r.data);
+    } else {
+      setInfo(null);
+    }
     setLoading(false);
   }, []);
 
@@ -37,9 +40,8 @@ export function HelpDiagnosticsPanel() {
       getRecentClientErrors(),
       '',
       '--- User notes ---',
-      '(Describe what you were doing when the problem occurred)',
-      '',
     ];
+    lines.push('(Describe what you were doing when the problem occurred)', '');
     return lines.join('\n');
   }, [info]);
 
@@ -110,8 +112,12 @@ export function HelpDiagnosticsPanel() {
         <button
           type="button"
           onClick={() => void copyDiagnostics()}
-          className="rounded-xl bg-gradient-to-r from-indigo-500/30 to-fuchsia-500/20 px-4 py-2.5 text-sm font-medium"
-          style={{ color: 'var(--lumen-text-primary)' }}
+          className="rounded-xl border px-4 py-2.5 text-sm font-medium transition-colors lumen-interactive-hover"
+          style={{
+            borderColor: 'var(--lumen-glass-border-strong)',
+            background: 'var(--lumen-glass-fill)',
+            color: 'var(--lumen-text-primary)',
+          }}
         >
           {copied ? 'Copied' : 'Copy diagnostic report'}
         </button>

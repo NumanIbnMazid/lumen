@@ -1,0 +1,397 @@
+//! Cloud library sync (brief 0014).
+//!
+//! Supabase password auth and refresh live in [`supabase_auth`] (brief 0014 §A). This module holds
+//! the shared vocabulary for
+//! `sync_state.state` and table names so [`crate::db::DbHandle`] can enqueue
+//! rows when local data changes.
+//!
+//! [`DbHandle::sync_claim_pending_push_batch`] is used by [`push_tick`] after a
+//! successful Turso ping; claims are ordered like the push worker (parents before children),
+//! not raw `table_name` lexicographic order. On every process start we call
+//! [`DbHandle::recover_sync_queue_stale_in_flight`] so a crash mid-push does not
+//! strand rows in `in_flight` forever.
+//!
+//! [`push_tick`] starts a background interval when `LUMEN_CLOUD_SYNC_URL` is
+//! set; Turso push/pull runs only when [`turso::remote_credentials`] succeeds: URL + bearer **and**
+//! a signed-in Supabase user (or `LUMEN_CLOUD_SYNC_HEADLESS=1` with `LUMEN_CLOUD_SYNC_AUTH_TOKEN`).
+//! The bearer is `LUMEN_CLOUD_SYNC_AUTH_TOKEN` when set, otherwise the Supabase access JWT from
+//! [`supabase_auth`] when signed in. It pings Turso via [`turso`],
+//! pushes local changes, then runs [`pull_tick::pull_once_after_ping`] to
+//! merge remote rows in dependency order using per-table cursors in
+//! `sync_pull_cursor` (migration v19 seeds the `meeting` cursor from the legacy
+//! `sync_cursor` row when present). [`cloud_sync_actor_user_id`] keys those
+//! cursors and scopes Turso pull queries. Prefer signing in (Settings) so the Supabase user id is
+//! used; on sign-in / session restore [`crate::db::DbHandle::stamp_cloud_actor_user_id_if_missing`]
+//! fills NULL or empty `user_id` on local replicated rows and re-enqueues them for push.
+//! `LUMEN_CLOUD_SYNC_USER_ID` remains a dev override when no session exists.
+//!
+//! The `pending_delete` `sync_state` state remains reserved for a queued tombstone path. Today,
+//! permanent trash delete issues matching `DELETE`s on Turso via
+//! [`turso::try_delete_remote_meeting_scope_best_effort`] when [`turso::remote_credentials`] succeed.
+
+pub mod notifier;
+pub mod pull_tick;
+pub mod push_tick;
+pub mod supabase_auth;
+pub mod turso;
+
+use serde::Serialize;
+
+/// `sync_state.state` — delete should propagate to the cloud (reserved).
+pub const STATE_PENDING_DELETE: &str = "pending_delete";
+
+/// `sync_state.state` — matches server; nothing to send (reserved).
+pub const STATE_CLEAN: &str = "clean";
+
+/// `sync_state.state` — row is dirty and should be upserted to the cloud.
+pub const STATE_PENDING_PUSH: &str = "pending_push";
+
+/// `sync_state.state` — a round-trip is in progress (worker must not clobber).
+pub const STATE_IN_FLIGHT: &str = "in_flight";
+
+/// Placeholder `sync_pull_cursor.user_id` / row `user_id` filter until Supabase auth supplies
+/// `auth.uid()` (brief 0014 §A). Non-empty [`cloud_sync_actor_user_id`] tightens Turso pull queries.
+pub const SYNC_PULL_DEFAULT_USER_ID: &str = "";
+
+/// Resolved sync partition id: active Supabase session user id, else `LUMEN_CLOUD_SYNC_USER_ID`,
+/// else [`SYNC_PULL_DEFAULT_USER_ID`].
+pub fn cloud_sync_actor_user_id() -> String {
+    if let Some(uid) = supabase_auth::session_user_id() {
+        if !uid.is_empty() {
+            return uid;
+        }
+    }
+    std::env::var("LUMEN_CLOUD_SYNC_USER_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| SYNC_PULL_DEFAULT_USER_ID.to_string())
+}
+
+/// Tables that participate in the future cloud push queue (`sync_state.table_name`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncPushTable {
+    Meeting,
+    Device,
+    UserPreferences,
+    VoiceProfile,
+    VoiceEmbedding,
+    VoiceProfileIdentifier,
+    Recording,
+    TranscriptDocument,
+    PrivateNote,
+    Summary,
+    SummarySection,
+    SummaryActionItem,
+    SummaryTimestamp,
+}
+
+impl SyncPushTable {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Meeting => "meeting",
+            Self::Device => "device",
+            Self::UserPreferences => "user_preferences",
+            Self::VoiceProfile => "voice_profile",
+            Self::VoiceEmbedding => "voice_embedding",
+            Self::VoiceProfileIdentifier => "voice_profile_identifier",
+            Self::Recording => "recording",
+            Self::TranscriptDocument => "transcript_document",
+            Self::PrivateNote => "private_note",
+            Self::Summary => "summary",
+            Self::SummarySection => "summary_section",
+            Self::SummaryActionItem => "summary_action_item",
+            Self::SummaryTimestamp => "summary_timestamp",
+        }
+    }
+}
+
+/// `ORDER BY` clause (including trailing `, row_id`) so [`crate::db::DbHandle::sync_claim_pending_push_batch`]
+/// claims rows in the same dependency order as [`crate::sync::push_tick`] upserts — **not**
+/// lexicographic `table_name` (which would pull `device` before `meeting` and break Turso FK
+/// inserts).
+pub const SYNC_STATE_CLAIM_ORDER_BY: &str = "CASE table_name \
+  WHEN 'meeting' THEN 0 \
+  WHEN 'device' THEN 1 \
+  WHEN 'user_preferences' THEN 2 \
+  WHEN 'voice_profile' THEN 3 \
+  WHEN 'voice_embedding' THEN 4 \
+  WHEN 'voice_profile_identifier' THEN 5 \
+  WHEN 'recording' THEN 6 \
+  WHEN 'transcript_document' THEN 7 \
+  WHEN 'summary' THEN 8 \
+  WHEN 'summary_section' THEN 9 \
+  WHEN 'summary_action_item' THEN 10 \
+  WHEN 'summary_timestamp' THEN 11 \
+  WHEN 'private_note' THEN 12 \
+  ELSE 99 END, row_id";
+
+/// One row from `sync_state` for debugging / a future push worker.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncQueuePeekRow {
+    pub table_name: String,
+    pub row_id: String,
+    pub state: String,
+}
+
+/// High-level cloud sync state surfaced to the UI. Maps to one short user-facing line so
+/// settings / sidebar / help all display the same vocabulary — no `pending_push` / `in_flight`
+/// internals leak to end users (those live behind a power-user disclosure).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncUserStatus {
+    /// `LUMEN_CLOUD_SYNC_URL` is not set; sync is intentionally off for this install.
+    Disabled,
+    /// Supabase env is set but no session — the user must sign in to back up.
+    SignedOut,
+    /// Auth is good but the last Turso ping failed or the OS reports no network.
+    Offline,
+    /// A sync tick is actively running (claim → push → pull). UI shows a spinner.
+    Syncing,
+    /// Local changes exist that haven't reached the cloud yet — usually transient between
+    /// `pulse_local_change` and the debounce expiring. Persists if a previous push failed.
+    Pending,
+    /// Everything local has been confirmed by the cloud at least once. Steady-state.
+    Synced,
+}
+
+impl SyncUserStatus {
+    /// Lowercase, snake_case key matching the `#[serde]` rename — handy for log lines and tests.
+    #[allow(dead_code)]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::SignedOut => "signed_out",
+            Self::Offline => "offline",
+            Self::Syncing => "syncing",
+            Self::Pending => "pending",
+            Self::Synced => "synced",
+        }
+    }
+}
+
+/// High-level sync state for the UI. Lightweight — does not touch `sync_state` so it is safe
+/// to poll every second from React without contending with the live recording write path.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncStatusSummary {
+    pub status: SyncUserStatus,
+    /// Outstanding writes still waiting to reach the cloud (pending_push + in_flight). Capped
+    /// to a small computed sample when the queue is huge; the exact number is only meaningful
+    /// in `Pending` / `Syncing`.
+    pub pending_changes: i64,
+    /// Wall-clock Unix ms of the most recent successful sync round-trip, when known.
+    pub last_synced_at_unix_ms: Option<i64>,
+    /// `true` when this install is signed in to a Supabase user (used by the UI to decide
+    /// whether to show "Sign in" or "Sign out").
+    pub signed_in: bool,
+    /// Email of the signed-in user (when available) for sidebar / settings labelling.
+    pub user_email: Option<String>,
+    /// User-safe one-line note when the last attempt failed (e.g. "Cloud database did not
+    /// respond"). Optional — UI hides this on `Synced`.
+    pub message: Option<String>,
+    /// Most recent `sync_state.last_error` from a queued row (no secrets, clipped). Surfaced
+    /// in the UI when the queue stays `Pending` so the user can see *why* and act on it
+    /// (e.g. schema mismatch, FK violation, auth issue) instead of waiting indefinitely.
+    pub recent_push_error: Option<String>,
+}
+
+/// Row counts in `sync_state` by queue phase.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncQueueSnapshot {
+    pub total_rows: i64,
+    pub pending_push: i64,
+    pub in_flight: i64,
+    pub pending_delete: i64,
+    pub clean: i64,
+    /// Distinct `last_error` strings from `pending_push` rows (push failures), most common first.
+    pub pending_push_error_samples: Vec<String>,
+}
+
+/// Columns read from local `meeting` for `INSERT OR REPLACE` into a remote libSQL DB.
+#[derive(Debug, Clone)]
+pub struct MeetingPushRow {
+    pub id: String,
+    pub title: Option<String>,
+    pub status: String,
+    pub created_at: i64,
+    pub started_at: Option<i64>,
+    pub ended_at: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub title_regen_after_stop: i64,
+    pub deleted_at: Option<i64>,
+    pub user_id: Option<String>,
+    pub updated_at: Option<i64>,
+}
+
+/// Columns read from local `recording` for `INSERT OR REPLACE` into a remote libSQL DB.
+#[derive(Debug, Clone)]
+pub struct RecordingPushRow {
+    pub id: String,
+    pub meeting_id: String,
+    pub status: String,
+    pub encrypted_path: Option<String>,
+    pub duration_ms: Option<i64>,
+    pub created_at: i64,
+    pub user_id: Option<String>,
+    pub updated_at: Option<i64>,
+    pub origin_device_id: Option<String>,
+    pub deleted_at: Option<i64>,
+}
+
+/// Columns read from local `transcript_document` for upsert into Turso / libSQL (brief 0015 phase 4).
+#[derive(Debug, Clone)]
+pub struct TranscriptDocumentPushRow {
+    pub meeting_id: String,
+    pub content: Vec<u8>,
+    pub content_size: i64,
+    pub segment_count: i64,
+    pub doc_schema: i64,
+    pub row_version: i64,
+    pub user_id: Option<String>,
+    pub updated_at: i64,
+    pub deleted_at: Option<i64>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SummaryPushRow {
+    pub id: String,
+    pub meeting_id: String,
+    pub title: String,
+    pub template: String,
+    pub output_language: Option<String>,
+    pub detail_level: Option<String>,
+    pub provider: String,
+    pub created_at: i64,
+    pub fallback_notice: Option<String>,
+    pub user_id: Option<String>,
+    pub updated_at: Option<i64>,
+    pub deleted_at: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SummarySectionPushRow {
+    pub id: String,
+    pub summary_id: String,
+    /// Parent `summary.created_at` (joined) — pull watermark floor when `updated_at` is NULL (audit F2).
+    pub summary_created_at: i64,
+    pub position: i64,
+    pub title: String,
+    pub content: String,
+    pub speakers_json: Option<String>,
+    pub anchor_time_s: Option<f64>,
+    pub transcript_context: Option<String>,
+    pub end_time_s: Option<f64>,
+    pub original_content: Option<String>,
+    pub manually_edited_at: Option<i64>,
+    pub user_id: Option<String>,
+    pub updated_at: Option<i64>,
+    pub deleted_at: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SummaryActionItemPushRow {
+    pub id: String,
+    pub summary_id: String,
+    pub summary_created_at: i64,
+    pub position: i64,
+    pub text: String,
+    pub user_id: Option<String>,
+    pub updated_at: Option<i64>,
+    pub deleted_at: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SummaryTimestampPushRow {
+    pub id: String,
+    pub summary_id: String,
+    pub summary_created_at: i64,
+    pub label: String,
+    pub time_s: f64,
+    pub user_id: Option<String>,
+    pub updated_at: Option<i64>,
+    pub deleted_at: Option<i64>,
+}
+
+/// Columns read from local `private_note` for `INSERT OR REPLACE` into a remote libSQL DB.
+#[derive(Debug, Clone)]
+pub struct PrivateNotePushRow {
+    pub id: String,
+    pub meeting_id: String,
+    pub timestamp_ms: i64,
+    pub transcript_segment_id: Option<String>,
+    pub text: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub user_id: Option<String>,
+    pub deleted_at: Option<i64>,
+}
+
+/// Columns read from local `device` for `INSERT OR REPLACE` into a remote libSQL DB.
+#[derive(Debug, Clone)]
+pub struct DevicePushRow {
+    pub id: String,
+    pub user_id: String,
+    pub label: String,
+    pub platform: String,
+    pub created_at: i64,
+    pub last_seen_at: i64,
+    pub removed_at: Option<i64>,
+}
+
+/// One row per signed-in user: JSON payload of UI / recap preferences (no API keys).
+#[derive(Debug, Clone)]
+pub struct UserPreferencesPushRow {
+    pub user_id: String,
+    pub payload_json: String,
+    pub updated_at: i64,
+    pub deleted_at: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VoiceProfilePushRow {
+    pub id: String,
+    pub name: String,
+    pub created_at: i64,
+    pub user_id: Option<String>,
+    pub updated_at: Option<i64>,
+    pub deleted_at: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VoiceEmbeddingPushRow {
+    pub id: String,
+    pub voice_profile_id: String,
+    pub embedding: Vec<u8>,
+    pub created_at: i64,
+    pub user_id: Option<String>,
+    pub updated_at: Option<i64>,
+    pub deleted_at: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VoiceProfileIdentifierPushRow {
+    pub id: String,
+    pub voice_profile_id: String,
+    pub vendor: String,
+    pub identifier: String,
+    pub created_at: i64,
+    pub user_id: Option<String>,
+    pub updated_at: Option<i64>,
+    pub deleted_at: Option<i64>,
+}
+
+#[cfg(test)]
+mod cloud_sync_actor_user_id_tests {
+    use super::supabase_auth;
+    use super::{cloud_sync_actor_user_id, SYNC_PULL_DEFAULT_USER_ID};
+
+    #[test]
+    fn matches_legacy_placeholder_when_env_unset() {
+        supabase_auth::test_reset_session_and_disk();
+        assert_eq!(cloud_sync_actor_user_id(), SYNC_PULL_DEFAULT_USER_ID);
+    }
+}

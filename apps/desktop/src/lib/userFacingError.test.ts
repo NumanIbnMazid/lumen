@@ -32,6 +32,22 @@ describe('describeUnknownError', () => {
     expect(e.code).toBe('DATABASE_ERROR');
   });
 
+  it('maps noisy OAuth loopback errors to SIGNIN_CLOUD without echoing the port', () => {
+    const e = describeUnknownError(
+      'Could not listen for OAuth on port 57483 (Address already in use (os error 48))'
+    );
+    expect(e.code).toBe('SIGNIN_CLOUD');
+    expect(e.userMessage).not.toMatch(/57483/);
+    expect(e.userMessage).not.toMatch(/address already in use/i);
+    expect(e.userMessage).toMatch(/diagnostic report/i);
+  });
+
+  it('maps invalid login messages to SIGNIN_CREDENTIALS', () => {
+    const e = describeUnknownError('auth HTTP 400: Invalid login credentials');
+    expect(e.code).toBe('SIGNIN_CREDENTIALS');
+    expect(e.userMessage).toMatch(/password/i);
+  });
+
   it('still classifies foreign key when the message includes a home path', () => {
     const e = describeUnknownError(
       'foreign key constraint failed while touching /Users/tester/secret/file.wav'

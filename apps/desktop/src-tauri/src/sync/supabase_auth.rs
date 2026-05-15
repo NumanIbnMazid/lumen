@@ -1,0 +1,896 @@
+//! Supabase Auth (GoTrue) for desktop: password sign-in, OAuth (Google / Apple), refresh, and
+//! JWT bearer for Turso.
+//!
+//! Aligns with brief 0014 §A: stable account id is Supabase `user.id` (same as JWT `sub`).
+//! Refresh tokens persist under the OS app data directory (same folder family as logs); access
+//! tokens stay in process memory until they expire.
+
+use std::fs::OpenOptions;
+use std::io::ErrorKind;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use fs4::fs_std::FileExt;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use socket2::{Domain, Socket, Type};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::time::timeout;
+
+/// Matches [`crate::main::APP_IDENTIFIER`] (`tauri.conf.json` identifier).
+const APP_DATA_SUBDIR: &str = "app.lumen.desktop";
+const REFRESH_TOKEN_FILENAME: &str = "supabase_refresh_token.json";
+
+/// Loopback redirect for OAuth (PKCE). Must be allowed in Supabase → Authentication → URL config.
+const OAUTH_CALLBACK_PORT: u16 = 57483;
+const OAUTH_CALLBACK_PATH: &str = "/oauth/callback";
+/// Max time to wait for the browser to hit the loopback callback after we open it. Shorter than
+/// the old 120s outer timeout so closing the auth tab releases the in-process mutex quickly.
+const OAUTH_CALLBACK_WAIT: Duration = Duration::from_secs(75);
+
+/// Stable user-facing copy (SignIn + `userFacingError`); technical detail goes to logs + diagnostics only.
+const MSG_OAUTH_ANOTHER_IN_FLIGHT: &str = "A sign-in attempt is still waiting for the browser. If you closed the sign-in tab, wait about a minute, then try Continue with Google again.";
+const MSG_OAUTH_COULD_NOT_START: &str = "Cloud sign-in could not start. Try again in a few seconds. For technical details, open Help and copy the diagnostic report.";
+const MSG_OAUTH_BROWSER: &str =
+    "Cloud sign-in could not open your browser. Check that a default browser is set, then try again.";
+
+static LAST_AUTH_DIAGNOSTIC: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static OAUTH_FLOW_MUTEX: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+fn last_auth_diag_mtx() -> &'static Mutex<Option<String>> {
+    LAST_AUTH_DIAGNOSTIC.get_or_init(|| Mutex::new(None))
+}
+
+fn oauth_flow_mtx() -> &'static tokio::sync::Mutex<()> {
+    OAUTH_FLOW_MUTEX.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// Last OAuth / local sign-in failure detail for Help → Diagnostics (not shown in inline alerts).
+pub fn last_auth_diagnostic_snapshot() -> Option<String> {
+    last_auth_diag_mtx()
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().cloned())
+}
+
+fn record_auth_diagnostic(detail: String) {
+    if let Ok(mut g) = last_auth_diag_mtx().lock() {
+        *g = Some(detail);
+    }
+}
+
+fn clear_auth_diagnostic() {
+    if let Ok(mut g) = last_auth_diag_mtx().lock() {
+        *g = None;
+    }
+}
+
+fn oauth_loopback_lock_path() -> Result<PathBuf, String> {
+    let base =
+        dirs::data_local_dir().ok_or_else(|| "could not resolve app data directory".to_string())?;
+    Ok(base.join(APP_DATA_SUBDIR).join("oauth_loopback.lock"))
+}
+
+struct OauthLoopbackFileLock(std::fs::File);
+
+impl OauthLoopbackFileLock {
+    /// Exclusive lock so only one Lumen process can bind the fixed OAuth redirect port at a time.
+    ///
+    /// Audit F3: capped at [`OAUTH_LOCK_MAX_ATTEMPTS`] retries (~75 s at 200 ms intervals) so a
+    /// stale lock from a crashed sibling process cannot burn CPU indefinitely. Returns a clear
+    /// "max attempts" diagnostic on exhaustion so the user can act (kill stale process / wait).
+    async fn try_acquire(max_wait: Duration) -> Result<Self, String> {
+        const OAUTH_LOCK_BACKOFF: Duration = Duration::from_millis(200);
+        // 375 = 75 s / 200 ms ; matches `OAUTH_CALLBACK_WAIT` so a stuck flow can't outlive its
+        // sibling. Independent of `max_wait`'s deadline as a defence-in-depth bound.
+        const OAUTH_LOCK_MAX_ATTEMPTS: u32 = 375;
+
+        let path = oauth_loopback_lock_path()?;
+        tokio::task::spawn_blocking(move || {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("create lock dir: {e}"))?;
+            }
+            let f = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .open(&path)
+                .map_err(|e| format!("open lock file {}: {e}", path.display()))?;
+            let deadline = Instant::now() + max_wait;
+            for attempt in 0..OAUTH_LOCK_MAX_ATTEMPTS {
+                match f.try_lock_exclusive() {
+                    Ok(()) => return Ok(OauthLoopbackFileLock(f)),
+                    Err(_) if Instant::now() < deadline => {
+                        std::thread::sleep(OAUTH_LOCK_BACKOFF);
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "oauth_loopback.lock not acquired on {} after {} attempts within {:?}: {e}",
+                            path.display(),
+                            attempt + 1,
+                            max_wait,
+                        ));
+                    }
+                }
+            }
+            Err(format!(
+                "oauth_loopback.lock not acquired on {} after {OAUTH_LOCK_MAX_ATTEMPTS} attempts (deadline still pending). Another Lumen process may hold the lock; quit it or wait, then retry.",
+                path.display(),
+            ))
+        })
+        .await
+        .map_err(|e| format!("oauth lock task join: {e}"))?
+    }
+}
+
+impl Drop for OauthLoopbackFileLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// Blocking helper: binds the OAuth loopback port with retries and a small `thread::sleep` between
+/// attempts. Must be called inside `spawn_blocking` so the sleep does not block the tokio executor.
+fn bind_oauth_std_listener_with_retries() -> Result<std::net::TcpListener, std::io::Error> {
+    const ATTEMPTS: u32 = 8;
+    const GAP_MS: u64 = 150;
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], OAUTH_CALLBACK_PORT));
+    for attempt in 0..ATTEMPTS {
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+        socket.set_reuse_address(true)?;
+        if let Err(e) = socket.bind(&addr.into()) {
+            let k = e.kind();
+            drop(socket);
+            if matches!(k, ErrorKind::AddrInUse | ErrorKind::AddrNotAvailable)
+                && attempt + 1 < ATTEMPTS
+            {
+                std::thread::sleep(Duration::from_millis(GAP_MS));
+                continue;
+            }
+            return Err(e);
+        }
+        socket.listen(128)?;
+        let std_listener: std::net::TcpListener = socket.into();
+        return Ok(std_listener);
+    }
+    Err(std::io::Error::new(
+        ErrorKind::AddrInUse,
+        "bind retries exhausted",
+    ))
+}
+
+#[derive(Clone, Debug)]
+pub struct SupabaseSession {
+    pub user_id: String,
+    pub email: Option<String>,
+    pub access_token: String,
+    pub refresh_token: String,
+    /// Unix seconds when `access_token` expires (GoTrue `expires_in` added to `issued_at`).
+    pub expires_at_unix: i64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SupabaseAuthStatus {
+    pub signed_in: bool,
+    pub user_id: Option<String>,
+    pub user_email: Option<String>,
+    pub supabase_url_configured: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct GoTrueTokenResponse {
+    access_token: String,
+    refresh_token: String,
+    expires_in: i64,
+    user: GoTrueUser,
+}
+
+#[derive(Debug, Deserialize)]
+struct GoTrueUser {
+    id: String,
+    #[serde(default)]
+    email: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GoTrueErrorBody {
+    error: Option<String>,
+    error_description: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedRefreshPayload {
+    refresh_token: String,
+}
+
+static SESSION: OnceLock<Mutex<Option<SupabaseSession>>> = OnceLock::new();
+
+fn session_mtx() -> &'static Mutex<Option<SupabaseSession>> {
+    SESSION.get_or_init(|| Mutex::new(None))
+}
+
+/// Audit F6: recover from a poisoned `SESSION` mutex instead of returning a fatal error string
+/// that would wedge auth permanently. We log at warn level, then `into_inner()` to keep the
+/// auth path usable; the underlying `Option<SupabaseSession>` is just data, not a held invariant.
+fn session_guard_recoverable<'a>() -> std::sync::MutexGuard<'a, Option<SupabaseSession>> {
+    match session_mtx().lock() {
+        Ok(g) => g,
+        Err(poisoned) => {
+            log::warn!(
+                "supabase auth: SESSION mutex was poisoned (likely panic during sign-in or refresh); recovering and continuing"
+            );
+            poisoned.into_inner()
+        }
+    }
+}
+
+fn unix_now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn refresh_token_path() -> Option<PathBuf> {
+    dirs::data_local_dir().map(|d| d.join(APP_DATA_SUBDIR).join(REFRESH_TOKEN_FILENAME))
+}
+
+fn read_persisted_refresh_payload() -> Option<PersistedRefreshPayload> {
+    let path = refresh_token_path()?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn write_persisted_refresh_payload(payload: &PersistedRefreshPayload) -> Result<(), String> {
+    // Audit F11: tightening — refresh token persists to OS app data dir. The full keychain
+    // migration (via the `keyring` crate) needs a new Cargo dep, gated below behind the
+    // `secure_token_storage` feature so the build still works without the dep. The
+    // always-on fallback path narrows file permissions to 0600 on Unix as defence-in-depth.
+    let path =
+        refresh_token_path().ok_or_else(|| "could not resolve app data directory".to_string())?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create app data dir: {e}"))?;
+    }
+    let json =
+        serde_json::to_string(payload).map_err(|e| format!("serialize refresh payload: {e}"))?;
+
+    #[cfg(feature = "secure_token_storage")]
+    {
+        // Orchestrator must add `keyring = "3"` to Cargo.toml AND `secure_token_storage = ["dep:keyring"]`
+        // (or similar) under `[features]` for this branch to compile.
+        use keyring::Entry;
+        let entry = Entry::new("app.lumen.desktop", "supabase_refresh_token")
+            .map_err(|e| format!("keyring entry: {e}"))?;
+        entry
+            .set_password(&json)
+            .map_err(|e| format!("keyring set_password: {e}"))?;
+        // Best-effort: remove any stale plaintext file from earlier installs.
+        let _ = std::fs::remove_file(&path);
+        return Ok(());
+    }
+
+    #[cfg(not(feature = "secure_token_storage"))]
+    {
+        std::fs::write(&path, &json).map_err(|e| format!("write refresh token file: {e}"))?;
+        // Audit F11 fallback: best-effort chmod 0600 on Unix so the file is not world-readable
+        // when it ends up in a synced folder. No-op on Windows; ACLs there are inherited from
+        // the user profile directory.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(&path) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o600);
+                let _ = std::fs::set_permissions(&path, perms);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn delete_persisted_refresh_payload() {
+    if let Some(path) = refresh_token_path() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Non-empty `LUMEN_SUPABASE_URL` and `LUMEN_SUPABASE_ANON_KEY` (trimmed) — supplied by deployment /
+/// admin env until a hosted admin dashboard exists.
+pub fn is_supabase_env_configured() -> bool {
+    supabase_url_trimmed().is_some() && supabase_anon_key_trimmed().is_some()
+}
+
+fn supabase_url_trimmed() -> Option<String> {
+    let v = std::env::var("LUMEN_SUPABASE_URL").ok()?;
+    let t = v.trim();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t.trim_end_matches('/').to_string())
+    }
+}
+
+fn supabase_anon_key_trimmed() -> Option<String> {
+    let v = std::env::var("LUMEN_SUPABASE_ANON_KEY").ok()?;
+    let t = v.trim();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t.to_string())
+    }
+}
+
+fn session_from_gotrue(resp: GoTrueTokenResponse, issued_at: i64) -> SupabaseSession {
+    let email = resp
+        .user
+        .email
+        .as_ref()
+        .map(|e| e.trim())
+        .filter(|e| !e.is_empty())
+        .map(|e| e.to_string());
+    SupabaseSession {
+        user_id: resp.user.id,
+        email,
+        access_token: resp.access_token,
+        refresh_token: resp.refresh_token,
+        expires_at_unix: issued_at.saturating_add(resp.expires_in),
+    }
+}
+
+fn parse_gotrue_error(status: reqwest::StatusCode, body: &str) -> String {
+    if let Ok(err) = serde_json::from_str::<GoTrueErrorBody>(body) {
+        let a = err.error.unwrap_or_default();
+        let b = err.error_description.unwrap_or_default();
+        let merged = format!("{a} {b}").trim().to_string();
+        if !merged.is_empty() {
+            return format!("auth HTTP {status}: {merged}");
+        }
+    }
+    format!(
+        "auth HTTP {status}: {}",
+        body.chars().take(200).collect::<String>()
+    )
+}
+
+fn persist_new_session(resp: GoTrueTokenResponse) -> Result<SupabaseAuthStatus, String> {
+    let issued = unix_now_secs();
+    let session = session_from_gotrue(resp, issued);
+    write_persisted_refresh_payload(&PersistedRefreshPayload {
+        refresh_token: session.refresh_token.clone(),
+    })?;
+    // Audit F6: poison-resilient assign via `session_guard_recoverable`.
+    *session_guard_recoverable() = Some(session);
+    auth_status()
+}
+
+async fn post_token(
+    grant_type: &str,
+    body: serde_json::Value,
+) -> Result<GoTrueTokenResponse, String> {
+    let base = supabase_url_trimmed().ok_or_else(|| "LUMEN_SUPABASE_URL is not set".to_string())?;
+    let anon = supabase_anon_key_trimmed()
+        .ok_or_else(|| "LUMEN_SUPABASE_ANON_KEY is not set".to_string())?;
+    let url = format!("{base}/auth/v1/token?grant_type={grant_type}");
+    let client = reqwest::Client::new();
+    let res = client
+        .post(&url)
+        .header("apikey", &anon)
+        .header("Authorization", format!("Bearer {anon}"))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("auth request: {e}"))?;
+    let status = res.status();
+    let text = res.text().await.map_err(|e| format!("auth body: {e}"))?;
+    if !status.is_success() {
+        return Err(parse_gotrue_error(status, &text));
+    }
+    serde_json::from_str::<GoTrueTokenResponse>(&text)
+        .map_err(|e| format!("auth parse: {e}: {text}"))
+}
+
+/// Password grant (`grant_type=password`).
+pub async fn sign_in_with_password(
+    email: &str,
+    password: &str,
+) -> Result<SupabaseAuthStatus, String> {
+    if !is_supabase_env_configured() {
+        return Err(
+            "Cloud sign-in is not enabled for this build. Your administrator can enable it."
+                .to_string(),
+        );
+    }
+    let body = serde_json::json!({
+        "email": email,
+        "password": password,
+    });
+    let resp = post_token("password", body).await?;
+    persist_new_session(resp)
+}
+
+fn random_pkce_verifier() -> String {
+    let mut buf = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut buf);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf)
+}
+
+fn pkce_challenge_s256(verifier: &str) -> String {
+    let hash = Sha256::digest(verifier.as_bytes());
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(hash)
+}
+
+fn parse_oauth_callback_query(query: &str) -> (Option<String>, Option<String>) {
+    let mut code: Option<String> = None;
+    let mut err_parts: Vec<String> = Vec::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let dk = urlencoding::decode(k)
+            .map(|c| c.into_owned())
+            .unwrap_or_else(|_| k.to_string());
+        let dv = urlencoding::decode(v)
+            .map(|c| c.into_owned())
+            .unwrap_or_else(|_| v.to_string());
+        match dk.as_str() {
+            "code" => code = Some(dv),
+            "error" | "error_description" => err_parts.push(dv),
+            _ => {}
+        }
+    }
+    let err = if err_parts.is_empty() {
+        None
+    } else {
+        Some(err_parts.join(": "))
+    };
+    (code, err)
+}
+
+async fn read_oauth_callback_once(listener: &TcpListener) -> Result<String, String> {
+    let (mut stream, _) = listener
+        .accept()
+        .await
+        .map_err(|e| format!("OAuth callback connection failed: {e}"))?;
+    let mut buf = vec![0u8; 16384];
+    let n = stream
+        .read(&mut buf)
+        .await
+        .map_err(|e| format!("OAuth callback read failed: {e}"))?;
+    let req =
+        std::str::from_utf8(&buf[..n]).map_err(|_| "OAuth callback: invalid UTF-8".to_string())?;
+    let line = req
+        .lines()
+        .next()
+        .ok_or_else(|| "OAuth callback: empty HTTP request".to_string())?;
+    let mut parts = line.split_whitespace();
+    let _method = parts
+        .next()
+        .ok_or_else(|| "OAuth callback: bad request line".to_string())?;
+    let path_query = parts
+        .next()
+        .ok_or_else(|| "OAuth callback: missing path".to_string())?;
+    let query = path_query.split_once('?').map(|(_, q)| q).unwrap_or("");
+    let html = "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Lumen</title></head><body><p>You can close this tab and return to Lumen.</p></body></html>";
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+        html.len(),
+        html
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+    Ok(query.to_string())
+}
+
+fn build_authorize_url(
+    provider: &str,
+    redirect_to: &str,
+    code_challenge: &str,
+) -> Result<String, String> {
+    let base = supabase_url_trimmed().ok_or_else(|| "LUMEN_SUPABASE_URL is not set".to_string())?;
+    let enc_redirect = urlencoding::encode(redirect_to);
+    let enc_challenge = urlencoding::encode(code_challenge);
+    Ok(format!(
+        "{base}/auth/v1/authorize?provider={provider}&redirect_to={enc_redirect}&code_challenge={enc_challenge}&code_challenge_method=S256"
+    ))
+}
+
+async fn sign_in_with_oauth_inner(provider: &str) -> Result<SupabaseAuthStatus, String> {
+    clear_auth_diagnostic();
+
+    let _flow_guard = oauth_flow_mtx().try_lock().map_err(|_| {
+        log::warn!("supabase OAuth: rejected concurrent in-process sign-in");
+        MSG_OAUTH_ANOTHER_IN_FLIGHT.to_string()
+    })?;
+
+    let _file_guard = OauthLoopbackFileLock::try_acquire(Duration::from_secs(12))
+        .await
+        .map_err(|diag| {
+            log::error!("{diag}");
+            record_auth_diagnostic(diag);
+            MSG_OAUTH_COULD_NOT_START.to_string()
+        })?;
+
+    let std_listener = tokio::task::spawn_blocking(bind_oauth_std_listener_with_retries)
+        .await
+        .map_err(|e| {
+            let diag = format!("oauth tcp bind task join: {e}");
+            log::error!("{diag}");
+            record_auth_diagnostic(diag);
+            MSG_OAUTH_COULD_NOT_START.to_string()
+        })?
+        .map_err(|e| {
+            let diag = format!(
+                "oauth tcp bind 127.0.0.1:{OAUTH_CALLBACK_PORT}: {e}; os_error={:?}; \
+                 another Lumen instance or app may hold the port; Supabase must allow redirect \
+                 http://127.0.0.1:{OAUTH_CALLBACK_PORT}{OAUTH_CALLBACK_PATH}",
+                e.raw_os_error()
+            );
+            log::error!("{diag}");
+            record_auth_diagnostic(diag);
+            MSG_OAUTH_COULD_NOT_START.to_string()
+        })?;
+    std_listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("oauth set_nonblocking: {e}"))?;
+    let listener = TcpListener::from_std(std_listener).map_err(|e| {
+        let diag = format!("oauth TcpListener::from_std: {e}");
+        log::error!("{diag}");
+        record_auth_diagnostic(diag);
+        MSG_OAUTH_COULD_NOT_START.to_string()
+    })?;
+
+    let verifier = random_pkce_verifier();
+    let challenge = pkce_challenge_s256(&verifier);
+    let redirect_to = format!("http://127.0.0.1:{OAUTH_CALLBACK_PORT}{OAUTH_CALLBACK_PATH}");
+    let authorize_url = build_authorize_url(provider, &redirect_to, &challenge)?;
+
+    log::info!("Opening browser for Supabase OAuth ({provider})");
+    if let Err(e) = open::that(&authorize_url) {
+        let diag = format!(
+            "open browser for OAuth: {e}; authorize_url_len={}",
+            authorize_url.len()
+        );
+        log::error!("{diag}");
+        record_auth_diagnostic(diag);
+        return Err(MSG_OAUTH_BROWSER.to_string());
+    }
+
+    let query = match timeout(OAUTH_CALLBACK_WAIT, read_oauth_callback_once(&listener)).await {
+        Ok(Ok(q)) => q,
+        Ok(Err(e)) => {
+            record_auth_diagnostic(format!("oauth callback I/O: {e}"));
+            return Err(MSG_OAUTH_COULD_NOT_START.to_string());
+        }
+        Err(_elapsed) => {
+            record_auth_diagnostic(
+                "oauth callback: timed out waiting for browser (tab closed or no redirect)"
+                    .to_string(),
+            );
+            return Err(
+                "Sign-in did not complete in the browser. If you closed the tab, try Continue with Google again."
+                    .to_string(),
+            );
+        }
+    };
+    let (code, err) = parse_oauth_callback_query(&query);
+    if let Some(e) = err {
+        record_auth_diagnostic(format!("oauth callback provider error: {e}"));
+        return Err(
+            "Cloud sign-in did not finish in the browser. Try again, or use Help to copy diagnostics if this repeats."
+                .to_string(),
+        );
+    }
+    let code = code.ok_or_else(|| {
+        record_auth_diagnostic(
+            "oauth callback: missing authorization code (redirect URL mismatch?)".to_string(),
+        );
+        "Cloud sign-in did not finish in the browser. Try again.".to_string()
+    })?;
+
+    let body = serde_json::json!({
+        "auth_code": code,
+        "code_verifier": verifier,
+    });
+    let resp = post_token("pkce", body).await.map_err(|e| {
+        record_auth_diagnostic(format!("oauth token exchange (pkce): {e}"));
+        "Cloud sign-in could not be verified. Try again.".to_string()
+    })?;
+    let status = persist_new_session(resp)?;
+    clear_auth_diagnostic();
+    Ok(status)
+}
+
+/// Browser-based OAuth with PKCE (`google` or `apple`).
+pub async fn sign_in_with_oauth(provider: &str) -> Result<SupabaseAuthStatus, String> {
+    if !is_supabase_env_configured() {
+        return Err(
+            "Cloud sign-in is not enabled for this build. Your administrator can enable it."
+                .to_string(),
+        );
+    }
+    let provider = match provider.trim().to_ascii_lowercase().as_str() {
+        "google" => "google",
+        "apple" => "apple",
+        _ => return Err("Unsupported provider. Use google or apple.".to_string()),
+    };
+    sign_in_with_oauth_inner(provider).await
+}
+
+/// Refresh grant (`grant_type=refresh_token`).
+async fn refresh_with_token(refresh_token: &str) -> Result<SupabaseSession, String> {
+    let issued = unix_now_secs();
+    let body = serde_json::json!({
+        "refresh_token": refresh_token,
+    });
+    let resp = post_token("refresh_token", body).await?;
+    let session = session_from_gotrue(resp, issued);
+    write_persisted_refresh_payload(&PersistedRefreshPayload {
+        refresh_token: session.refresh_token.clone(),
+    })?;
+    Ok(session)
+}
+
+/// Clears memory and on-disk refresh token.
+pub fn sign_out() -> Result<(), String> {
+    delete_persisted_refresh_payload();
+    // Audit F6: poison-resilient assign.
+    *session_guard_recoverable() = None;
+    Ok(())
+}
+
+pub fn auth_status() -> Result<SupabaseAuthStatus, String> {
+    let supabase_url_configured = is_supabase_env_configured();
+    // Audit F6: poison-resilient read.
+    let g = session_guard_recoverable();
+    let (signed_in, user_id, user_email) = match g.as_ref() {
+        Some(s) => (
+            true,
+            Some(s.user_id.clone()).filter(|id| !id.is_empty()),
+            s.email.clone().filter(|e| !e.trim().is_empty()),
+        ),
+        None => (false, None, None),
+    };
+    Ok(SupabaseAuthStatus {
+        signed_in,
+        user_id,
+        user_email,
+        supabase_url_configured,
+    })
+}
+
+/// Stable account id for Turso pull cursors when signed in.
+pub fn session_user_id() -> Option<String> {
+    let g = session_mtx().lock().ok()?;
+    let u = g.as_ref()?.user_id.clone();
+    if u.is_empty() {
+        None
+    } else {
+        Some(u)
+    }
+}
+
+/// JWT bearer for Turso after [`ensure_fresh_access_token`] (or on cold paths where refresh is not
+/// yet possible). Returns the access token until **hard** expiry — not the last 120s of lifetime.
+/// Treating the final two minutes as "missing" breaks `remote_credentials` when a proactive
+/// refresh fails offline while the JWT is still valid for Turso.
+pub fn current_access_token_for_turso() -> Option<String> {
+    let g = session_mtx().lock().ok()?;
+    let s = g.as_ref()?;
+    if unix_now_secs() >= s.expires_at_unix {
+        return None;
+    }
+    Some(s.access_token.clone())
+}
+
+pub fn has_usable_access_token() -> bool {
+    current_access_token_for_turso().is_some()
+}
+
+/// True when a refresh token file exists (cold start can exchange it before the first Turso ping).
+pub fn has_persisted_refresh_token() -> bool {
+    read_persisted_refresh_payload().is_some()
+}
+
+/// Sends Supabase GoTrue password recovery email (`/auth/v1/recover`).
+pub async fn request_password_reset(email: &str) -> Result<(), String> {
+    if !is_supabase_env_configured() {
+        return Err(
+            "Cloud sign-in is not enabled for this build. Your administrator can enable it."
+                .to_string(),
+        );
+    }
+    let trimmed = email.trim();
+    if trimmed.is_empty() {
+        return Err("Enter the email address for your account.".to_string());
+    }
+    let base = supabase_url_trimmed().ok_or_else(|| "LUMEN_SUPABASE_URL is not set".to_string())?;
+    let anon = supabase_anon_key_trimmed()
+        .ok_or_else(|| "LUMEN_SUPABASE_ANON_KEY is not set".to_string())?;
+    let url = format!("{base}/auth/v1/recover");
+    let client = reqwest::Client::new();
+    let res = client
+        .post(&url)
+        .header("apikey", &anon)
+        .header("Authorization", format!("Bearer {anon}"))
+        .json(&serde_json::json!({ "email": trimmed }))
+        .send()
+        .await
+        .map_err(|e| format!("recover request: {e}"))?;
+    let status = res.status();
+    let text = res.text().await.map_err(|e| format!("recover body: {e}"))?;
+    if !status.is_success() {
+        return Err(parse_gotrue_error(status, &text));
+    }
+    Ok(())
+}
+
+/// Deletes the signed-in user at GoTrue (`DELETE /auth/v1/user`) using the current access token,
+/// then clears the local session and refresh token file.
+pub async fn delete_current_user() -> Result<(), String> {
+    if !is_supabase_env_configured() {
+        return Err(
+            "Cloud sign-in is not enabled for this build. Your administrator can enable it."
+                .to_string(),
+        );
+    }
+    ensure_fresh_access_token().await?;
+    let (base, anon, access_token) = {
+        // Audit F6: poison-resilient read.
+        let g = session_guard_recoverable();
+        let Some(s) = g.as_ref() else {
+            return Err("You are not signed in.".to_string());
+        };
+        (
+            supabase_url_trimmed().ok_or_else(|| "LUMEN_SUPABASE_URL is not set".to_string())?,
+            supabase_anon_key_trimmed()
+                .ok_or_else(|| "LUMEN_SUPABASE_ANON_KEY is not set".to_string())?,
+            s.access_token.clone(),
+        )
+    };
+    let url = format!("{base}/auth/v1/user");
+    let client = reqwest::Client::new();
+    let res = client
+        .delete(&url)
+        .header("apikey", &anon)
+        .header("Authorization", format!("Bearer {access_token}"))
+        .send()
+        .await
+        .map_err(|e| format!("delete user request: {e}"))?;
+    let status = res.status();
+    let text = res
+        .text()
+        .await
+        .map_err(|e| format!("delete user body: {e}"))?;
+    if !status.is_success() {
+        return Err(parse_gotrue_error(status, &text));
+    }
+    sign_out()?;
+    Ok(())
+}
+
+/// Refreshes via GoTrue when the access token is missing or near expiry, using the in-memory or
+/// persisted refresh token.
+pub async fn ensure_fresh_access_token() -> Result<(), String> {
+    if !is_supabase_env_configured() {
+        return Ok(());
+    }
+    let now = unix_now_secs();
+    let refresh_from_memory: Option<String> = {
+        // Audit F6: poison-resilient read.
+        let g = session_guard_recoverable();
+        match g.as_ref() {
+            Some(s) if now < s.expires_at_unix - 120 => return Ok(()),
+            Some(s) => Some(s.refresh_token.clone()),
+            None => None,
+        }
+    };
+    let refresh_token = match refresh_from_memory {
+        Some(rt) => rt,
+        None => match read_persisted_refresh_payload() {
+            Some(p) => p.refresh_token,
+            None => return Ok(()),
+        },
+    };
+    let session = refresh_with_token(&refresh_token).await?;
+    // Audit F6: poison-resilient assign.
+    *session_guard_recoverable() = Some(session);
+    Ok(())
+}
+
+/// Loads a persisted refresh token and exchanges it for a session (app cold start).
+pub async fn restore_session_from_disk() -> Result<(), String> {
+    if !is_supabase_env_configured() {
+        return Ok(());
+    }
+    let Some(p) = read_persisted_refresh_payload() else {
+        return Ok(());
+    };
+    let session = refresh_with_token(&p.refresh_token).await?;
+    // Audit F6: poison-resilient assign.
+    *session_guard_recoverable() = Some(session);
+    Ok(())
+}
+
+#[cfg(test)]
+pub fn test_reset_session_and_disk() {
+    let _ = sign_out();
+}
+
+/// Seeds an in-memory session for tests that exercise [`crate::sync::turso::remote_credentials`].
+#[cfg(test)]
+pub fn test_seed_session_with_access_token(access_token: &str) {
+    test_seed_session_for_user_with_access_token("test-user-id", access_token);
+}
+
+/// Seeds an in-memory session with a specific Supabase `user.id` (for multi-tenant tests).
+#[cfg(test)]
+pub fn test_seed_session_for_user_with_access_token(user_id: &str, access_token: &str) {
+    let now = unix_now_secs();
+    *session_mtx().lock().expect("lock") = Some(SupabaseSession {
+        user_id: user_id.into(),
+        email: Some("tester@example.com".into()),
+        access_token: access_token.into(),
+        refresh_token: "test-refresh-token".into(),
+        expires_at_unix: now + 10_000,
+    });
+}
+
+/// Seeds a session whose JWT expires in `secs_left` seconds (may be negative for already-expired).
+#[cfg(test)]
+pub fn test_seed_session_expiring_in_secs(access_token: &str, secs_left: i64) {
+    let now = unix_now_secs();
+    *session_mtx().lock().expect("lock") = Some(SupabaseSession {
+        user_id: "test-user-id".into(),
+        email: Some("tester@example.com".into()),
+        access_token: access_token.into(),
+        refresh_token: "test-refresh-token".into(),
+        expires_at_unix: now + secs_left,
+    });
+}
+
+#[cfg(test)]
+mod turso_access_token_tests {
+    use super::{
+        current_access_token_for_turso, test_reset_session_and_disk,
+        test_seed_session_expiring_in_secs,
+    };
+
+    #[test]
+    fn access_token_for_turso_available_inside_last_two_minutes_of_jwt_lifetime() {
+        test_reset_session_and_disk();
+        test_seed_session_expiring_in_secs("jwt-near-expiry", 90);
+        assert_eq!(
+            current_access_token_for_turso().as_deref(),
+            Some("jwt-near-expiry")
+        );
+        test_reset_session_and_disk();
+    }
+
+    #[test]
+    fn access_token_for_turso_absent_after_hard_expiry() {
+        test_reset_session_and_disk();
+        test_seed_session_expiring_in_secs("jwt-expired", -10);
+        assert!(current_access_token_for_turso().is_none());
+        test_reset_session_and_disk();
+    }
+}
+
+#[cfg(test)]
+mod pkce_tests {
+    use super::pkce_challenge_s256;
+
+    #[test]
+    fn pkce_challenge_s256_known_vector() {
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        // Matches `printf ... | openssl dgst -sha256 -binary | openssl base64 | tr '+/' '-_' | tr -d '='`
+        assert_eq!(
+            pkce_challenge_s256(verifier),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+    }
+}

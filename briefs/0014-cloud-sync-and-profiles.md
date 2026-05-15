@@ -3,8 +3,11 @@
 > **Status:** Plan
 > **Owner:** Numan Ibn Mazid
 > **Tracks:** AUTH / DB / STORAGE / DESKTOP / INFRA
-
-## Problem
+>
+> **Supersedes (transcript path):** Per-row Turso replication of `transcript_segment` /
+> `speaker` / `speaker_embedding` is retired in favour of the document model in
+> [`briefs/0015-cloud-sync-document-model.md`](0015-cloud-sync-document-model.md)
+> (phase 4+). This brief remains the source for profiles, devices, and the rest of sync.
 
 Lumen is local-only today. Everything lives in `~/.lumen/lumen.db` (SQLite)
 plus AES-GCM encrypted WAVs on disk. A user who installs Lumen on a second
@@ -417,16 +420,42 @@ side-effect: mark the row as `pending_push` in `sync_state`. We thread this
 through the existing `insert_transcript_segment_streaming`, `insert_summary`,
 `update_summary_section`, etc. No new schema, just a one-line append.
 
-### D.5. Cadence
+### D.5. Cadence (event-driven, revised May 2026)
 
-- **Foreground push**: 5 s after the last local write, debounced. The user
-  sees "Saving…" in the status pill that already exists in the Recap editor.
-- **Foreground pull**: every 30 s while the app is visible, plus on
-  `focus` / `visibilitychange`.
-- **Background pull**: every 5 min while the app is in the background.
-- **Live recording**: push frequency drops to 60 s; transcript_segment rows
-  accumulate locally and ship as a single batch every minute (same backoff
-  shape we already use for the live-FTS deferral in brief 0012).
+The original draft of this brief proposed a multi-timer model (foreground
+push every 5 s, foreground pull every 30 s, background pull every 5 min).
+The first implementation collapsed all of that into a single 120-s polling
+worker, which stranded recordings whose author quit Lumen within two
+minutes of finishing them. The current design is **event-driven** with the
+old timers acting only as safety nets:
+
+- **Local-change pulse.** Every write that lands in `sync_state` calls
+  `sync::notifier::pulse_local_change` from inside
+  `DbHandle::sync_enqueue_row_push_conn`. The background worker awaits
+  `sync::notifier::notified` and runs one tick after a short debounce
+  (1.5 s normally, 60 s while a meeting is recording so the live transcript
+  hot path doesn't trigger a Turso round-trip every couple of seconds).
+- **Cross-device pull safety net.** When no local writes happen the worker
+  still wakes every **15 minutes** and runs a pull tick to pick up edits
+  from another signed-in device.
+- **Online safety net.** `useOnlineCloudSync` still fires
+  `trigger_cloud_sync_now` on `navigator.onLine`, so coming back from
+  airplane mode drains the queue immediately.
+- **Shutdown flush.** `main.rs` intercepts the main window's close request
+  and runs one final `push_tick::flush_with_deadline(8 s)` before
+  `app.exit(0)`. A user who finishes a meeting and quits Lumen still
+  uploads the session as long as the network responds within eight
+  seconds.
+- **Manual catch-up.** Settings → Cloud sync exposes a **Sync now** button
+  that just invokes `trigger_cloud_sync_now` — useful after a long offline
+  period or for sanity-checking during onboarding.
+
+The push round count is now defaulted to **10** (still 200 rows / round =
+up to 2 000 rows per kick) instead of the previous 40. With the
+event-driven model the queue drains continuously instead of in large
+periodic bursts, so the high cap stopped paying for itself. The env
+variable `LUMEN_CLOUD_SYNC_MAX_PUSH_ROUNDS` still overrides it for
+operators that need faster catch-up on large libraries.
 
 ### D.6. Realtime (Phase 3)
 

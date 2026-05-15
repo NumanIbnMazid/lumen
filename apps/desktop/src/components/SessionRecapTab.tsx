@@ -728,7 +728,7 @@ function SessionRecapTabInner({
           <span>Recap template</span>
           {settings ? (
             <RecapTemplatePicker
-              variant="toolbar"
+              variant="session"
               summaryCustomTemplates={settings.summaryCustomTemplates ?? []}
               value={sessionTemplate}
               onChange={(id) => void setSummaryTemplatePref(id)}

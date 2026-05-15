@@ -7,24 +7,30 @@ mod batch_transcript_persist;
 mod crypto;
 mod db;
 mod ipc;
+mod live_transcript_buffer;
 mod meeting_abort;
 mod pipeline;
 mod post_meeting;
 mod recording_cleanup;
 mod speechmatics_batch;
+mod sync;
 mod transcription;
 
 use std::{
     io::{BufRead, BufReader},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
 };
 
 use audio::RecordingHandle;
 use db::DbHandle;
+use ipc::account_profile::{import_profile_avatar, resolve_profile_avatar_path};
+use ipc::cloud_sync::{get_sync_status_summary, trigger_cloud_sync_now};
 use ipc::diagnostics::{get_diagnostic_info, open_external_url, reveal_log_folder};
+use ipc::sync_queue::peek_sync_queue;
 use ipc::{
+    devices::{get_install_device_id, list_devices, remove_device},
     margins::{add_note, delete_note, list_notes, update_note},
     meetings::{
         delete_meeting, empty_trash, get_meeting, list_meetings, list_trashed_meetings,
@@ -46,6 +52,10 @@ use ipc::{
         stop_recording,
     },
     settings::{get_settings, save_settings},
+    supabase_auth::{
+        get_supabase_auth_status, supabase_delete_my_account, supabase_request_password_reset,
+        supabase_sign_in_with_oauth, supabase_sign_in_with_password, supabase_sign_out,
+    },
     transcription::{
         close_overlay_window, get_active_transcription_backend, get_transcript_segments,
         get_transcript_segments_since, open_overlay_window, show_overlay_window,
@@ -344,12 +354,101 @@ fn launch_sidecar() -> (String, Option<u16>, Option<Child>) {
     (host, port, child)
 }
 
+/// Load optional `.env` files before anything reads process env (sidecar, cloud sync).
+///
+/// Loads, in order: repository root `.env`, `apps/desktop/.env`,
+/// `apps/desktop/src-tauri/.env`.
+///
+/// `CARGO_MANIFEST_DIR` is `apps/desktop/src-tauri`, so the workspace root is **three**
+/// `..` segments up (`../../../.env`), not two — two would resolve to `apps/.env`.
+///
+/// The **root** file uses [`dotenvy::from_path`] so a value already exported in the
+/// shell is not overwritten. **Desktop** and **src-tauri** use
+/// [`dotenvy::from_path_override`] so they can replace empty placeholders from the
+/// root file (a plain `from_path` chain would leave those keys stuck empty).
+fn load_optional_dotenv_files() {
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let chain = [
+        (crate_dir.join("../../../.env"), false),
+        (crate_dir.join("../.env"), true),
+        (crate_dir.join(".env"), true),
+    ];
+    let mut loaded_any = false;
+    for (path, override_existing) in chain {
+        if !path.is_file() {
+            continue;
+        }
+        loaded_any = true;
+        let load_result = if override_existing {
+            dotenvy::from_path_override(&path)
+        } else {
+            dotenvy::from_path(&path)
+        };
+        match load_result {
+            Ok(()) => {
+                let shown = path
+                    .canonicalize()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| path.display().to_string());
+                log_bootstrap(&format!("loaded env file {shown}"));
+            }
+            Err(e) => log_bootstrap(&format!(
+                "warning: could not parse env file {}: {e}",
+                path.display()
+            )),
+        }
+    }
+    if !loaded_any {
+        log_bootstrap(
+            "no .env file loaded (checked repo root, apps/desktop, src-tauri); use shell env or add .env",
+        );
+    }
+
+    let url = std::env::var("LUMEN_CLOUD_SYNC_URL")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let tok = std::env::var("LUMEN_CLOUD_SYNC_AUTH_TOKEN")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let supa = crate::sync::supabase_auth::is_supabase_env_configured();
+    match (url, tok) {
+        (true, true) => {
+            log_bootstrap(
+                "cloud sync: remote URL and LUMEN_CLOUD_SYNC_AUTH_TOKEN are set; uploads run after you sign in (Settings → Cloud sync), or set LUMEN_CLOUD_SYNC_HEADLESS=1 for token-only/CI sync",
+            );
+        }
+        (true, false) => {
+            let mut msg =
+                String::from("cloud sync: remote URL is set; LUMEN_CLOUD_SYNC_AUTH_TOKEN missing");
+            if supa {
+                msg.push_str(" (sign in under Settings → Cloud sync, or set a Turso token)");
+            } else {
+                msg.push_str(
+                    " (set LUMEN_SUPABASE_* for sign-in, or set LUMEN_CLOUD_SYNC_AUTH_TOKEN)",
+                );
+            }
+            log_bootstrap(&msg);
+        }
+        (false, true) => log_bootstrap(
+            "cloud sync: auth token is set without URL (set LUMEN_CLOUD_SYNC_URL in .env)",
+        ),
+        (false, false) => {}
+    }
+    if supa {
+        log_bootstrap("cloud sync: LUMEN_SUPABASE_URL + LUMEN_SUPABASE_ANON_KEY present (Supabase password sign-in)");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 
 fn main() {
     install_bootstrap_panic_hook();
+    load_optional_dotenv_files();
+    // Snapshot LUMEN_CLOUD_SYNC_URL presence into the IPC cache so the sidebar's 1–2 s status
+    // poll skips `env::var` on the hot path (see `ipc::cloud_sync::init_cloud_sync_config_cache`).
+    crate::ipc::cloud_sync::init_cloud_sync_config_cache();
     log_bootstrap(&format!(
         "Lumen {} ({}) starting",
         env!("CARGO_PKG_VERSION"),
@@ -394,6 +493,14 @@ fn main() {
                 }
             };
 
+            match db.recover_sync_queue_stale_in_flight() {
+                Ok(0) => {}
+                Ok(n) => log::info!(
+                    "reset {n} sync_state row(s) from in_flight to pending_push after restart"
+                ),
+                Err(e) => log::warn!("recover sync queue in_flight: {e}"),
+            }
+
             match db.recover_orphaned_meetings_after_unclean_shutdown() {
                 Ok(0) => {}
                 Ok(n) => log::info!(
@@ -408,7 +515,77 @@ fn main() {
                 Err(e) => log::warn!("purge expired trash: {e}"),
             }
 
-            app.manage(Arc::new(db));
+            let db = Arc::new(db);
+            crate::sync::push_tick::spawn_background_worker(db.clone());
+            app.manage(db.clone());
+            crate::ipc::settings::register_settings_sync_emitter(app.handle().clone());
+
+            // Intercept the main window's close so a user who quits right after a meeting still
+            // gets the recording uploaded. The flush is bounded so a stuck network won't trap
+            // the user — see `push_tick::flush_with_deadline`.
+            if let Some(main_win) = app.get_webview_window("main") {
+                let db_flush = db.clone();
+                let app_handle_for_exit = app.handle().clone();
+                let already_flushing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                main_win.on_window_event(move |event| {
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        if already_flushing
+                            .swap(true, std::sync::atomic::Ordering::SeqCst)
+                        {
+                            // Second close request while flush is already running: let it close.
+                            return;
+                        }
+                        api.prevent_close();
+                        let db_for_flush = db_flush.clone();
+                        let app_exit = app_handle_for_exit.clone();
+                        tauri::async_runtime::spawn(async move {
+                            crate::sync::push_tick::flush_with_deadline(
+                                db_for_flush,
+                                std::time::Duration::from_secs(8),
+                            )
+                            .await;
+                            app_exit.exit(0);
+                        });
+                    }
+                });
+            }
+
+            let db_restore = db.clone();
+            tauri::async_runtime::spawn(async move {
+                if crate::sync::supabase_auth::is_supabase_env_configured() {
+                    match crate::sync::supabase_auth::restore_session_from_disk().await {
+                        Ok(()) => {
+                            if let Some(uid) = crate::sync::supabase_auth::session_user_id() {
+                                match tokio::task::spawn_blocking({
+                                    let dbr = db_restore.clone();
+                                    let uclone = uid.clone();
+                                    move || {
+                                        dbr.stamp_cloud_actor_user_id_if_missing(&uclone)
+                                            .map_err(|e| e.to_string())?;
+                                        crate::ipc::settings::queue_user_preferences_for_cloud_sync(&dbr)
+                                    }
+                                })
+                                .await
+                                {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(e)) => {
+                                        log::warn!("stamp local user_id / queue preferences after restore: {e}")
+                                    }
+                                    Err(e) => log::warn!("stamp local user_id join after restore: {e}"),
+                                }
+                                // Wake the sync worker explicitly: cold-start race protection.
+                                // The first tick may have run before sign-in restored, leaving
+                                // any v20-backfilled queue rows stranded. Stamping above only
+                                // pulses if it actually wrote any rows; this is the
+                                // unconditional kick so the worker re-checks now that we have
+                                // a bearer token.
+                                crate::sync::notifier::pulse_local_change();
+                            }
+                        }
+                        Err(e) => log::debug!("Supabase session restore skipped: {e}"),
+                    }
+                }
+            });
             log::info!(
                 "lumen {} starting ({} / {})",
                 env!("CARGO_PKG_VERSION"),
@@ -450,6 +627,9 @@ fn main() {
             get_diagnostic_info,
             open_external_url,
             reveal_log_folder,
+            peek_sync_queue,
+            trigger_cloud_sync_now,
+            get_sync_status_summary,
             // recording
             list_audio_input_devices,
             start_recording,
@@ -483,6 +663,17 @@ fn main() {
             // settings
             get_settings,
             save_settings,
+            get_supabase_auth_status,
+            supabase_sign_in_with_password,
+            supabase_sign_in_with_oauth,
+            supabase_sign_out,
+            supabase_request_password_reset,
+            supabase_delete_my_account,
+            import_profile_avatar,
+            resolve_profile_avatar_path,
+            list_devices,
+            remove_device,
+            get_install_device_id,
             // meetings (sessions library)
             list_meetings,
             search_meetings,

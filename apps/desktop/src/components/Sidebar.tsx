@@ -1,6 +1,12 @@
-import { useEffect, useState } from 'react';
-import { NavLink, useLocation } from 'react-router-dom';
+import { invoke } from '@tauri-apps/api/core';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { NavLink, useLocation, useNavigate } from 'react-router-dom';
+
+import { usePolling } from '../hooks/usePolling.js';
+import { useProfileAvatar } from '../hooks/useProfileAvatar.js';
+import { useSettings } from '../hooks/useSettings.js';
 import { APP_NAME } from '../lib/brand.js';
+import type { SupabaseAuthStatus } from '../lib/diagnosticsTypes.js';
 import { RecordingInputControls } from './RecordingInputControls.js';
 import { SparkButton } from './SparkButton.js';
 
@@ -44,7 +50,6 @@ const NAV_ITEMS: NavItem[] = [
     label: 'Trash',
     icon: (
       <svg viewBox="0 0 20 20" fill="currentColor" className="h-4.5 w-4.5" aria-hidden="true">
-        {/* Classic bin silhouette (read clearly at 18px); centered from 16×16 artwork */}
         <g transform="translate(2 2)">
           <path d="M2.5 1a1 1 0 0 0-1 1v1a1 1 0 0 0 1 1H3v9a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2V4h.5a1 1 0 0 0 1-1V2a1 1 0 0 0-1-1H10a1 1 0 0 0-1-1H7a1 1 0 0 0-1 1H2.5zm3 4a.5.5 0 0 1 .5.5v7a.5.5 0 0 1-1 0v-7a.5.5 0 0 1 .5-.5zM8 5a.5.5 0 0 1 .5.5v7a.5.5 0 0 1-1 0v-7A.5.5 0 0 1 8 5zm3 .5v7a.5.5 0 0 1-1 0v-7a.5.5 0 0 1 1 0z" />
         </g>
@@ -67,6 +72,178 @@ const NAV_ITEMS: NavItem[] = [
 ];
 
 const COLLAPSE_KEY = 'lumen:sidebar-collapsed';
+
+function SidebarAccountSection({ collapsed }: { collapsed: boolean }) {
+  const navigate = useNavigate();
+  const location = useLocation();
+  const { settings } = useSettings();
+  const [auth, setAuth] = useState<SupabaseAuthStatus | undefined>(undefined);
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+
+  const load = useCallback(async () => {
+    try {
+      const s = await invoke<SupabaseAuthStatus>('get_supabase_auth_status');
+      setAuth(s);
+    } catch {
+      setAuth({ signedIn: false, userId: null, userEmail: null, supabaseUrlConfigured: false });
+    }
+  }, []);
+
+  // Poll the Supabase auth status. Once the initial state is loaded we drop to
+  // a slower cadence and pause while the window is hidden or offline.
+  const pollInterval = auth === undefined ? 5000 : 30000;
+  usePolling(load, true, pollInterval, { pauseWhenHidden: true, pauseWhenOffline: true });
+
+  const name = useMemo(() => {
+    if (auth?.signedIn) {
+      return (
+        settings?.cloudAccountProfile?.displayName?.trim() || auth.userEmail?.trim() || 'Signed in'
+      );
+    }
+    return 'Account';
+  }, [auth, settings?.cloudAccountProfile?.displayName]);
+
+  const avatarFileName = auth?.signedIn ? settings?.cloudAccountProfile?.avatarFileName : null;
+  const { src: avatarSrc } = useProfileAvatar(avatarFileName);
+
+  // Close the account menu on route change so navigating elsewhere doesn't
+  // leave a popover hanging open over the new page.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentionally re-run when `pathname` changes
+  useEffect(() => {
+    setOpen(false);
+  }, [location.pathname]);
+
+  useEffect(() => {
+    const onDoc = (e: MouseEvent) => {
+      if (!open) return;
+      const el = rootRef.current;
+      if (el && !el.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener('mousedown', onDoc);
+    return () => document.removeEventListener('mousedown', onDoc);
+  }, [open]);
+
+  const onSignOut = async () => {
+    setOpen(false);
+    try {
+      await invoke('supabase_sign_out');
+      await load();
+    } catch {
+      /* ignore */
+    }
+  };
+
+  if (!auth?.supabaseUrlConfigured) {
+    return null;
+  }
+
+  return (
+    <div ref={rootRef} className="relative z-20 px-2">
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        title={collapsed ? name : 'Account menu'}
+        className={[
+          'group flex w-full items-center gap-3 rounded-xl px-2.5 py-2 text-left text-sm font-medium transition-colors lumen-interactive-hover',
+          collapsed ? 'justify-center' : '',
+        ].join(' ')}
+        style={{ color: 'var(--lumen-text-secondary)' }}
+        aria-expanded={open}
+        aria-haspopup="menu"
+      >
+        <span
+          className="relative z-10 flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-lg border text-[10px] font-semibold"
+          style={{
+            borderColor: 'var(--lumen-glass-border)',
+            backgroundColor: 'var(--lumen-input-fill)',
+            color: 'var(--lumen-text-muted)',
+          }}
+        >
+          {avatarSrc ? (
+            <img
+              src={avatarSrc}
+              alt=""
+              loading="lazy"
+              decoding="async"
+              className="h-full w-full object-cover"
+            />
+          ) : (
+            <span className="uppercase tracking-tight" aria-hidden>
+              {name.slice(0, 2).toUpperCase()}
+            </span>
+          )}
+        </span>
+        {!collapsed ? (
+          <span
+            className="relative z-10 min-w-0 flex-1 truncate"
+            style={{ color: 'var(--lumen-text-primary)' }}
+          >
+            {name}
+          </span>
+        ) : null}
+        {!collapsed ? (
+          <svg
+            viewBox="0 0 20 20"
+            fill="currentColor"
+            className="relative z-10 h-4 w-4 shrink-0"
+            aria-hidden="true"
+          >
+            <path
+              fillRule="evenodd"
+              d="M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z"
+              clipRule="evenodd"
+            />
+          </svg>
+        ) : null}
+      </button>
+
+      {open ? (
+        <div
+          className="absolute bottom-full left-2 right-2 z-[120] mb-3 overflow-hidden rounded-xl border glass shadow-lg"
+          style={{ borderColor: 'var(--lumen-glass-border)' }}
+          role="menu"
+        >
+          <button
+            type="button"
+            role="menuitem"
+            className="block w-full px-3 py-2.5 text-left text-sm lumen-interactive-hover"
+            style={{ color: 'var(--lumen-text-primary)' }}
+            onClick={() => {
+              setOpen(false);
+              navigate('/account');
+            }}
+          >
+            Profile &amp; security
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="block w-full px-3 py-2.5 text-left text-sm lumen-interactive-hover"
+            style={{ color: 'var(--lumen-text-primary)' }}
+            onClick={() => {
+              setOpen(false);
+              navigate('/sign-in');
+            }}
+          >
+            {auth?.signedIn ? 'Switch account' : 'Sign in'}
+          </button>
+          {auth?.signedIn ? (
+            <button
+              type="button"
+              role="menuitem"
+              className="block w-full px-3 py-2.5 text-left text-sm lumen-danger-hover"
+              style={{ color: 'var(--lumen-text-secondary)' }}
+              onClick={() => void onSignOut()}
+            >
+              Sign out
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
 
 export function Sidebar() {
   const [collapsed, setCollapsed] = useState(() => {
@@ -101,7 +278,6 @@ export function Sidebar() {
       ].join(' ')}
       style={{ color: 'var(--lumen-text-secondary)' }}
     >
-      {/* Header — logo + collapse toggle */}
       <div className="flex h-14 items-center justify-between px-3 shrink-0">
         {!collapsed && (
           <div className="flex items-center gap-2 overflow-hidden">
@@ -159,7 +335,6 @@ export function Sidebar() {
         )}
       </div>
 
-      {/* Top action — single record control + input settings (same persisted values as Settings) */}
       <div
         className="shrink-0 border-t px-3 py-3 space-y-2"
         style={{ borderTopColor: 'var(--lumen-side-border)' }}
@@ -168,9 +343,8 @@ export function Sidebar() {
         {!collapsed && <RecordingInputControls />}
       </div>
 
-      {/* Navigation */}
       <nav
-        className="flex flex-1 flex-col gap-0.5 px-2 py-2 overflow-hidden border-t"
+        className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto px-2 py-2 border-t"
         style={{ borderTopColor: 'var(--lumen-side-border)' }}
       >
         {NAV_ITEMS.map((item) => (
@@ -184,6 +358,18 @@ export function Sidebar() {
           />
         ))}
       </nav>
+
+      <div
+        className="mt-auto shrink-0 border-t pb-3 pt-2"
+        style={{ borderTopColor: 'var(--lumen-side-border)' }}
+      >
+        <div
+          className="mx-3 mb-4 border-t border-dashed pt-1"
+          style={{ borderTopColor: 'var(--lumen-glass-border)' }}
+          aria-hidden
+        />
+        <SidebarAccountSection collapsed={collapsed} />
+      </div>
     </aside>
   );
 }
@@ -204,40 +390,28 @@ function SidebarLink({
       title={collapsed ? item.label : undefined}
       className={[
         'group relative flex items-center gap-3 rounded-xl px-2.5 py-2 text-sm font-medium transition-all',
-        'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400',
+        'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[color-mix(in_srgb,var(--lumen-accent-from)_55%,transparent)]',
         active ? '' : 'lumen-interactive-hover',
         collapsed ? 'justify-center' : '',
       ].join(' ')}
       style={
-        active ? { color: 'var(--lumen-text-primary)' } : { color: 'var(--lumen-text-secondary)' }
+        active
+          ? {
+              color: 'var(--lumen-text-primary)',
+              backgroundColor: 'var(--lumen-hover-surface)',
+              boxShadow: 'inset 0 0 0 1px var(--lumen-glass-border)',
+            }
+          : { color: 'var(--lumen-text-secondary)' }
       }
     >
-      {/* Active background */}
-      {active && (
-        <span className="absolute inset-0 rounded-xl bg-gradient-to-r from-indigo-500/20 to-fuchsia-500/10" />
-      )}
-      {/* Icon with gradient fill when active */}
       <span
-        className={[
-          'relative z-10 shrink-0',
-          active ? 'text-transparent [&>svg]:fill-[url(#sidebar-gradient)]' : 'text-current',
-        ].join(' ')}
+        className="relative z-10 shrink-0"
+        style={active ? { color: 'var(--lumen-accent-from)' } : undefined}
       >
-        {active && (
-          <svg width="0" height="0" className="absolute" aria-hidden="true">
-            <defs>
-              <linearGradient id="sidebar-gradient" x1="0" x2="1" y1="0" y2="0">
-                <stop offset="0%" stopColor="#818cf8" />
-                <stop offset="100%" stopColor="#d946ef" />
-              </linearGradient>
-            </defs>
-          </svg>
-        )}
         {item.icon}
       </span>
       {!collapsed && <span className="relative z-10 truncate">{item.label}</span>}
 
-      {/* Tooltip for collapsed state */}
       {collapsed && (
         <span
           className="pointer-events-none absolute left-full ml-2 z-50 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs font-medium opacity-0 transition-opacity group-hover:opacity-100 glass"
@@ -252,8 +426,20 @@ function SidebarLink({
 
 function LumenLogo() {
   return (
-    <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-indigo-400 to-fuchsia-500 shadow-lg shadow-indigo-500/30">
-      <svg viewBox="0 0 24 24" fill="none" className="h-3.5 w-3.5 text-white" aria-hidden="true">
+    <div
+      className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg shadow-md"
+      style={{
+        background: 'linear-gradient(135deg, var(--lumen-accent-from), var(--lumen-accent-to))',
+        boxShadow: '0 8px 20px -8px var(--lumen-accent-glow)',
+      }}
+    >
+      <svg
+        viewBox="0 0 24 24"
+        fill="none"
+        className="h-3.5 w-3.5"
+        style={{ color: 'var(--lumen-text-primary)' }}
+        aria-hidden="true"
+      >
         <path
           d="M12 3v2m0 14v2m9-9h-2M5 12H3m15.364-6.364l-1.414 1.414M6.05 17.95l-1.414 1.414m0-13.728l1.414 1.414m11.314 11.314l1.414 1.414"
           stroke="currentColor"

@@ -14,12 +14,12 @@ concurrency:
 
 jobs:
   # ------------------------------------------------------------------
-  # Build one installer per platform.
+  # Build one installer per OS + CPU (Rust target triple).
   # Each job:
   #   1. Build the PyInstaller sidecar for that OS/arch.
   #   2. Copy it into src-tauri/binaries/ with the Tauri triple suffix.
   #   3. pnpm tauri build -> .dmg / .deb / .AppImage / .msi.
-  #   4. Upload the installer as an artifact.
+  #   4. Upload installers; artifact folder name is lumen-<triple> (matches matrix.target).
   # ------------------------------------------------------------------
   build:
     strategy:
@@ -32,13 +32,13 @@ jobs:
             target: aarch64-apple-darwin
             sidecar_suffix: aarch64-apple-darwin
             upload_glob: apps/desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
-            artifact_name: lumen-macos-arm64
+            artifact_name: lumen-aarch64-apple-darwin
 
           - os: macos-14
             target: x86_64-apple-darwin
             sidecar_suffix: x86_64-apple-darwin
             upload_glob: apps/desktop/src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
-            artifact_name: lumen-macos-x64
+            artifact_name: lumen-x86_64-apple-darwin
 
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
@@ -46,7 +46,15 @@ jobs:
             upload_glob: |
               apps/desktop/src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb
               apps/desktop/src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage
-            artifact_name: lumen-linux-x64
+            artifact_name: lumen-x86_64-unknown-linux-gnu
+
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            sidecar_suffix: aarch64-unknown-linux-gnu
+            upload_glob: |
+              apps/desktop/src-tauri/target/aarch64-unknown-linux-gnu/release/bundle/deb/*.deb
+              apps/desktop/src-tauri/target/aarch64-unknown-linux-gnu/release/bundle/appimage/*.AppImage
+            artifact_name: lumen-aarch64-unknown-linux-gnu
 
           - os: windows-2022
             target: x86_64-pc-windows-msvc
@@ -54,7 +62,15 @@ jobs:
             upload_glob: |
               apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*setup*.exe
               apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
-            artifact_name: lumen-windows-x64
+            artifact_name: lumen-x86_64-pc-windows-msvc
+
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            sidecar_suffix: aarch64-pc-windows-msvc
+            upload_glob: |
+              apps/desktop/src-tauri/target/aarch64-pc-windows-msvc/release/bundle/nsis/*setup*.exe
+              apps/desktop/src-tauri/target/aarch64-pc-windows-msvc/release/bundle/msi/*.msi
+            artifact_name: lumen-aarch64-pc-windows-msvc
 
     runs-on: ${{ matrix.os }}
 
@@ -197,14 +213,16 @@ jobs:
           body: |
             ### Installers
 
-            Pick the asset for your platform:
+            Each [workflow artifact](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}) folder is named **`lumen-<rust-target-triple>`** (same triple `rustc -vV` prints as `host:` on that machine). Pick the row that matches your OS and CPU.
 
-            | Platform | Assets |
-            |----------|--------|
-            | **macOS Apple Silicon** | `lumen-macos-arm64` -> `.dmg` |
-            | **macOS Intel** | `lumen-macos-x64` -> `.dmg` |
-            | **Linux x64** | `lumen-linux-x64` -> `.deb` and `.AppImage` |
-            | **Windows x64** | `lumen-windows-x64` -> **`*-setup.exe`** (NSIS, recommended) and **`.msi`** (WiX) |
+            | OS / CPU | Rust target | Artifact folder | Bundled installers |
+            |----------|--------------|-------------------|---------------------|
+            | macOS Apple Silicon | `aarch64-apple-darwin` | `lumen-aarch64-apple-darwin` | `.dmg` |
+            | macOS Intel | `x86_64-apple-darwin` | `lumen-x86_64-apple-darwin` | `.dmg` |
+            | Linux x64 | `x86_64-unknown-linux-gnu` | `lumen-x86_64-unknown-linux-gnu` | `.deb`, `.AppImage` |
+            | Linux ARM64 | `aarch64-unknown-linux-gnu` | `lumen-aarch64-unknown-linux-gnu` | `.deb`, `.AppImage` |
+            | Windows x64 | `x86_64-pc-windows-msvc` | `lumen-x86_64-pc-windows-msvc` | **`*-setup.exe`** (NSIS), **`.msi`** (WiX) |
+            | Windows ARM64 | `aarch64-pc-windows-msvc` | `lumen-aarch64-pc-windows-msvc` | **`*-setup.exe`** (NSIS), **`.msi`** (WiX) |
 
             Version tag **${{ github.ref_name }}** is written into `package.json`, `Cargo.toml`, and `tauri.conf.json` before each build, so **Settings -> About** matches this release.
           files: dist/**/*
