@@ -12,7 +12,7 @@ use serde::Serialize;
 use tauri::Emitter;
 use thiserror::Error;
 
-use crate::{audio::AudioRingBuffer, db::DbHandle};
+use crate::{audio::AudioRingBuffer, db::DbHandle, live_transcript_buffer::LiveTranscriptBuffer};
 
 #[derive(Debug, Error)]
 pub enum TranscriptionError {
@@ -69,6 +69,7 @@ impl TranscriptionHandle {
         api_key: String,
         speechmatics_region: String,
         db: Arc<DbHandle>,
+        live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     ) -> Result<(), TranscriptionError> {
         let mut tx_guard = self.stop_tx.lock().unwrap();
         if tx_guard.is_some() {
@@ -84,11 +85,33 @@ impl TranscriptionHandle {
 
         let streamer = speechmatics::SpeechmaticsStreamer::new(api_key, speechmatics_region);
         let handle = std::thread::spawn(move || {
-            streamer.run(app, meeting_id, ring, native_rate, language, db, rx);
+            streamer.run(
+                app,
+                meeting_id,
+                ring,
+                native_rate,
+                language,
+                db,
+                live_buffer,
+                rx,
+            );
         });
 
         *self.join.lock().unwrap() = Some(handle);
         Ok(())
+    }
+
+    /// Stops the Speechmatics thread and **joins** it so the live transcript buffer is quiescent.
+    pub fn stop_and_join(&self) {
+        let tx = self.stop_tx.lock().unwrap().take();
+        if let Some(tx) = tx {
+            let _ = tx.send(());
+        }
+        let join = self.join.lock().unwrap().take();
+        if let Some(h) = join {
+            let _ = h.join();
+        }
+        *self.active_backend.lock().unwrap() = None;
     }
 
     pub fn stop(&self) {

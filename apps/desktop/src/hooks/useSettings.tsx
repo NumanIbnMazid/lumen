@@ -27,6 +27,16 @@ export interface SummaryCustomTemplate {
   instructions: string;
 }
 
+export interface CloudAccountProfile {
+  displayName: string;
+  /** ISO `YYYY-MM-DD` when set. */
+  dateOfBirth: string;
+  profession: string;
+  organization: string;
+  jobTitle: string;
+  avatarFileName: string | null;
+}
+
 export interface Settings {
   /** Monotonic revision used for optimistic settings writes */
   configRevision: number;
@@ -66,6 +76,8 @@ export interface Settings {
   speakerMatchThreshold: number;
   /** Absolute path for encrypted recordings; empty uses ~/.lumen/recordings */
   recordingsDirectory: string;
+  /** Local profile fields for the signed-in account (shown in Account). */
+  cloudAccountProfile: CloudAccountProfile;
 }
 
 interface UseSettingsReturn {
@@ -92,6 +104,36 @@ function parseSpeakerThreshold(raw: unknown): number {
   else if (typeof raw === 'string') n = Number.parseFloat(raw);
   else n = Number.NaN;
   return clampSpeakerThreshold(n);
+}
+
+function defaultCloudAccountProfile(): CloudAccountProfile {
+  return {
+    displayName: '',
+    dateOfBirth: '',
+    profession: '',
+    organization: '',
+    jobTitle: '',
+    avatarFileName: null,
+  };
+}
+
+function normalizeCloudAccountProfile(raw: unknown): CloudAccountProfile {
+  const d = defaultCloudAccountProfile();
+  if (!raw || typeof raw !== 'object') return d;
+  const o = raw as Record<string, unknown>;
+  return {
+    displayName: typeof o.displayName === 'string' ? o.displayName : d.displayName,
+    dateOfBirth: typeof o.dateOfBirth === 'string' ? o.dateOfBirth : d.dateOfBirth,
+    profession: typeof o.profession === 'string' ? o.profession : d.profession,
+    organization: typeof o.organization === 'string' ? o.organization : d.organization,
+    jobTitle: typeof o.jobTitle === 'string' ? o.jobTitle : d.jobTitle,
+    avatarFileName:
+      o.avatarFileName === null || o.avatarFileName === undefined
+        ? null
+        : typeof o.avatarFileName === 'string'
+          ? o.avatarFileName
+          : d.avatarFileName,
+  };
 }
 
 export function normalizeSettingsInbound(s: Settings): Settings {
@@ -132,7 +174,7 @@ export function normalizeSettingsInbound(s: Settings): Settings {
     assemblyAiLlmGatewayModel:
       typeof s.assemblyAiLlmGatewayModel === 'string' && s.assemblyAiLlmGatewayModel.trim()
         ? s.assemblyAiLlmGatewayModel.trim()
-        : 'gpt-5.1',
+        : 'gpt-5-nano',
     assemblyAiLlmGatewayRegion: (() => {
       const r =
         typeof s.assemblyAiLlmGatewayRegion === 'string'
@@ -152,6 +194,9 @@ export function normalizeSettingsInbound(s: Settings): Settings {
     summaryCustomTemplates: normalizedTemplates,
     summaryTemplateStoreVersion:
       s.summaryTemplateStoreVersion == null ? null : Number(s.summaryTemplateStoreVersion),
+    cloudAccountProfile: normalizeCloudAccountProfile(
+      (s as { cloudAccountProfile?: unknown }).cloudAccountProfile
+    ),
   };
 }
 

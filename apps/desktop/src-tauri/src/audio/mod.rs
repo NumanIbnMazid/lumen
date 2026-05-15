@@ -16,7 +16,7 @@ use std::{
 use hound::{SampleFormat, WavSpec, WavWriter};
 use thiserror::Error;
 
-use crate::crypto;
+use crate::{crypto, live_transcript_buffer::LiveTranscriptBuffer};
 
 pub use buffer::AudioRingBuffer;
 pub use mixer::{Mixer, SharedWriter};
@@ -45,6 +45,7 @@ pub struct StopCapture {
     pub meeting_id: String,
     pub wav_path: PathBuf,
     pub duration_ms: u64,
+    pub live_transcript: Arc<LiveTranscriptBuffer>,
 }
 
 struct ActiveRecording {
@@ -60,10 +61,13 @@ struct ActiveRecording {
     started_at: Instant,
     paused: bool,
     mic_rms: Arc<Mutex<f32>>,
+    live_transcript: Arc<LiveTranscriptBuffer>,
 }
 
 pub struct RecordingHandle {
     inner: Mutex<Option<ActiveRecording>>,
+    /// While finalize runs, keeps the live buffer addressable for transcript IPC.
+    post_stop_live: Mutex<Option<(String, Arc<LiveTranscriptBuffer>)>>,
     ring: Arc<AudioRingBuffer>,
     muted: AtomicBool,
 }
@@ -72,6 +76,7 @@ impl RecordingHandle {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(None),
+            post_stop_live: Mutex::new(None),
             ring: Arc::new(AudioRingBuffer::new()),
             muted: AtomicBool::new(false),
         }
@@ -156,6 +161,8 @@ impl RecordingHandle {
             (None, None)
         };
 
+        let live_transcript = Arc::new(LiveTranscriptBuffer::new(meeting_id.clone()));
+
         *guard = Some(ActiveRecording {
             meeting_id,
             wav_path,
@@ -167,6 +174,7 @@ impl RecordingHandle {
             started_at: Instant::now(),
             paused: false,
             mic_rms,
+            live_transcript,
         });
         Ok(())
     }
@@ -233,6 +241,10 @@ impl RecordingHandle {
         let active = guard.take().ok_or(AudioError::NotRecording)?;
         let duration_ms = active.started_at.elapsed().as_millis() as u64;
 
+        let live_transcript = Arc::clone(&active.live_transcript);
+        *self.post_stop_live.lock().unwrap() =
+            Some((active.meeting_id.clone(), Arc::clone(&live_transcript)));
+
         // 1. Stop the audio sources first so no new samples arrive at the
         //    mixer queues. SCK + cpal callbacks may still be unwinding when
         //    these calls return — that's fine, the mixer just drops late
@@ -262,6 +274,7 @@ impl RecordingHandle {
             meeting_id: active.meeting_id,
             wav_path: active.wav_path,
             duration_ms,
+            live_transcript,
         })
     }
 
@@ -337,7 +350,74 @@ impl RecordingHandle {
 
     pub fn active_meeting_id(&self) -> Option<String> {
         let guard = self.inner.lock().unwrap();
-        guard.as_ref().map(|a| a.meeting_id.clone())
+        if let Some(a) = guard.as_ref() {
+            return Some(a.meeting_id.clone());
+        }
+        drop(guard);
+        self.post_stop_live
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(id, _)| id.clone())
+    }
+
+    /// In-memory transcript for the active recording (when capture is running).
+    pub fn live_transcript_buffer(&self) -> Option<Arc<LiveTranscriptBuffer>> {
+        self.inner
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|a| Arc::clone(&a.live_transcript))
+    }
+
+    /// Live buffer while recording **or** after stop until finalize flushes it.
+    pub fn live_transcript_if_matches(
+        &self,
+        meeting_id: &str,
+    ) -> Option<Arc<LiveTranscriptBuffer>> {
+        if let Some(a) = self.inner.lock().unwrap().as_ref() {
+            if a.meeting_id == meeting_id {
+                return Some(Arc::clone(&a.live_transcript));
+            }
+        }
+        self.post_stop_live
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|(id, buf)| {
+                if id == meeting_id {
+                    Some(Arc::clone(buf))
+                } else {
+                    None
+                }
+            })
+    }
+
+    /// RAM-backed transcript buffer that owns this `speaker_id` (live or post-stop), if any.
+    pub fn live_buffer_containing_speaker(
+        &self,
+        speaker_id: &str,
+    ) -> Option<Arc<LiveTranscriptBuffer>> {
+        if let Some(a) = self.inner.lock().unwrap().as_ref() {
+            if a.live_transcript.contains_speaker_id(speaker_id) {
+                return Some(Arc::clone(&a.live_transcript));
+            }
+        }
+        self.post_stop_live
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|(_, buf)| {
+                if buf.contains_speaker_id(speaker_id) {
+                    Some(Arc::clone(buf))
+                } else {
+                    None
+                }
+            })
+    }
+
+    pub fn clear_post_stop_live(&self) {
+        *self.post_stop_live.lock().unwrap() = None;
     }
 }
 

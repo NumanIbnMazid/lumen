@@ -1,0 +1,474 @@
+//! Local `transcript_document` row — compressed JSON snapshot of a meeting transcript
+//! (brief 0015 phase 2 dual-write; phase 3 rebuilds relational tables from this document).
+
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use serde::{Deserialize, Serialize};
+use std::ops::Deref;
+
+use super::{document_codec, materialised_view, meeting_locally_purged_conn, DbError, DbHandle};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct TranscriptJson {
+    pub schema: i32,
+    pub speakers: Vec<TranscriptSpeakerJson>,
+    pub segments: Vec<TranscriptSegmentJson>,
+    pub metadata: TranscriptMetadataJson,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct TranscriptSpeakerJson {
+    pub id: String,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice_profile_id: Option<String>,
+    pub match_source: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embedding_b64: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct TranscriptSegmentJson {
+    pub id: String,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speaker_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speaker_update_reason: Option<String>,
+    /// Omitted in older on-disk blobs; materialised view falls back to `now_ms` when absent.
+    #[serde(default)]
+    pub created_at: Option<i64>,
+    #[serde(default)]
+    pub speaker_updated_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct TranscriptMetadataJson {
+    pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asr_duration_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+}
+
+fn embedding_to_b64(emb: &[f32]) -> String {
+    let mut bytes = Vec::with_capacity(emb.len() * 4);
+    for x in emb {
+        bytes.extend_from_slice(&x.to_le_bytes());
+    }
+    B64.encode(bytes)
+}
+
+fn build_json_from_db(
+    db: &DbHandle,
+    meeting_id: &str,
+    source: &str,
+) -> Result<Option<TranscriptJson>, DbError> {
+    let segments = db.get_transcript_segments(meeting_id)?;
+    let speakers = db.get_speakers(meeting_id)?;
+    if segments.is_empty() && speakers.is_empty() {
+        return Ok(None);
+    }
+
+    // F25: collect every speaker id we may need an embedding for (own-meeting speakers
+    // plus orphan speakers referenced by segments) and fetch them all in one query.
+    let mut all_speaker_ids: Vec<String> = speakers.iter().map(|s| s.id.clone()).collect();
+    for t in &segments {
+        if let Some(raw) = t
+            .speaker_id
+            .as_ref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            if !all_speaker_ids.iter().any(|id| id == raw) {
+                all_speaker_ids.push(raw.to_string());
+            }
+        }
+    }
+    let embedding_blobs = db.get_speaker_embeddings_bulk(&all_speaker_ids)?;
+    let embed_b64_for = |id: &str| -> Option<String> {
+        embedding_blobs
+            .get(id)
+            .filter(|b| !b.is_empty())
+            .map(|b| {
+                let f = super::blob_to_f32(b);
+                if f.is_empty() {
+                    None
+                } else {
+                    Some(embedding_to_b64(&f))
+                }
+            })
+            .flatten()
+    };
+
+    let mut speaker_json: Vec<TranscriptSpeakerJson> = Vec::with_capacity(speakers.len());
+    for s in &speakers {
+        speaker_json.push(TranscriptSpeakerJson {
+            id: s.id.clone(),
+            label: s.label.clone(),
+            name: s.name.clone(),
+            voice_profile_id: s.voice_profile_id.clone(),
+            match_source: s.match_source.clone(),
+            created_at: s.created_at,
+            updated_at: s.updated_at.unwrap_or(s.created_at),
+            embedding_b64: embed_b64_for(&s.id),
+        });
+    }
+
+    let mut seen_ids: std::collections::HashSet<String> =
+        speaker_json.iter().map(|s| s.id.clone()).collect();
+    for t in &segments {
+        let Some(raw) = t
+            .speaker_id
+            .as_ref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if seen_ids.contains(raw) {
+            continue;
+        }
+        seen_ids.insert(raw.to_string());
+        if let Some(sp) = db.get_speaker(raw)? {
+            if sp.meeting_id == meeting_id {
+                let emb_b64 = embed_b64_for(&sp.id);
+                speaker_json.push(TranscriptSpeakerJson {
+                    id: sp.id,
+                    label: sp.label,
+                    name: sp.name,
+                    voice_profile_id: sp.voice_profile_id,
+                    match_source: sp.match_source,
+                    created_at: sp.created_at,
+                    updated_at: sp.updated_at.unwrap_or(sp.created_at),
+                    embedding_b64: emb_b64,
+                });
+            } else {
+                speaker_json.push(TranscriptSpeakerJson {
+                    id: raw.to_string(),
+                    label: "Speaker".into(),
+                    name: None,
+                    voice_profile_id: None,
+                    match_source: "unknown".into(),
+                    created_at: t.created_at,
+                    updated_at: t.created_at,
+                    embedding_b64: None,
+                });
+            }
+        } else {
+            speaker_json.push(TranscriptSpeakerJson {
+                id: raw.to_string(),
+                label: "Speaker".into(),
+                name: None,
+                voice_profile_id: None,
+                match_source: "unknown".into(),
+                created_at: t.created_at,
+                updated_at: t.created_at,
+                embedding_b64: None,
+            });
+        }
+    }
+
+    speaker_json.sort_by(|a, b| {
+        a.label
+            .to_lowercase()
+            .cmp(&b.label.to_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let mut seg_json: Vec<TranscriptSegmentJson> = Vec::with_capacity(segments.len());
+    let mut max_end_ms: i64 = 0;
+    let mut first_lang: Option<String> = None;
+    for t in &segments {
+        max_end_ms = max_end_ms.max(t.end_ms);
+        if first_lang.is_none() {
+            first_lang = t.language.clone();
+        }
+        seg_json.push(TranscriptSegmentJson {
+            id: t.id.clone(),
+            start_ms: t.start_ms,
+            end_ms: t.end_ms,
+            text: t.text.clone(),
+            language: t.language.clone(),
+            confidence: t.confidence,
+            speaker_id: t.speaker_id.clone(),
+            speaker_update_reason: t.speaker_update_reason.clone(),
+            created_at: Some(t.created_at),
+            speaker_updated_at: t.speaker_updated_at,
+        });
+    }
+
+    Ok(Some(TranscriptJson {
+        schema: 1,
+        speakers: speaker_json,
+        segments: seg_json,
+        metadata: TranscriptMetadataJson {
+            source: source.to_string(),
+            asr_duration_ms: Some(max_end_ms),
+            language: first_lang,
+        },
+    }))
+}
+
+/// Build [`TranscriptJson`] from a live RAM buffer (recording finalize path).
+pub(crate) fn transcript_json_from_live_buffer(
+    buffer: &crate::live_transcript_buffer::LiveTranscriptBuffer,
+    metadata_source: &str,
+) -> Result<Option<TranscriptJson>, DbError> {
+    let segments = buffer.snapshot_segments();
+    let mut speakers = buffer.snapshot_speakers();
+    if speakers.is_empty() && segments.is_empty() {
+        return Ok(None);
+    }
+    speakers.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.label.cmp(&b.label))
+    });
+
+    let speaker_json: Vec<TranscriptSpeakerJson> = speakers
+        .into_iter()
+        .map(|s| TranscriptSpeakerJson {
+            id: s.id,
+            label: s.label,
+            name: s.name,
+            voice_profile_id: s.voice_profile_id,
+            match_source: s.match_source,
+            created_at: s.created_at,
+            updated_at: s.created_at,
+            embedding_b64: None,
+        })
+        .collect();
+
+    let mut seg_json: Vec<TranscriptSegmentJson> = Vec::with_capacity(segments.len());
+    let mut max_end_ms: i64 = 0;
+    let mut first_lang: Option<String> = None;
+    for t in segments {
+        max_end_ms = max_end_ms.max(t.end_ms);
+        if first_lang.is_none() {
+            first_lang = t.language.clone();
+        }
+        seg_json.push(TranscriptSegmentJson {
+            id: t.id,
+            start_ms: t.start_ms,
+            end_ms: t.end_ms,
+            text: t.text,
+            language: t.language,
+            confidence: t.confidence,
+            speaker_id: t.speaker_id,
+            speaker_update_reason: t.speaker_update_reason,
+            created_at: Some(t.created_at),
+            speaker_updated_at: t.speaker_updated_at,
+        });
+    }
+
+    Ok(Some(TranscriptJson {
+        schema: 1,
+        speakers: speaker_json,
+        segments: seg_json,
+        metadata: TranscriptMetadataJson {
+            source: metadata_source.to_string(),
+            asr_duration_ms: Some(max_end_ms),
+            language: first_lang,
+        },
+    }))
+}
+
+/// Inside a pull transaction: apply remote `transcript_document` without cloud enqueue (audit F1).
+pub(crate) fn apply_transcript_document_from_remote_pull_tx(
+    tx: &Transaction<'_>,
+    row: &crate::sync::TranscriptDocumentPushRow,
+) -> Result<(), DbError> {
+    if meeting_locally_purged_conn(tx, &row.meeting_id)? {
+        return Ok(());
+    }
+    let json = document_codec::gunzip_json_bytes(&row.content).map_err(DbError::Io)?;
+    let doc: TranscriptJson = serde_json::from_slice(&json)?;
+    materialised_view::apply_transcript_document_in_transaction(tx, &row.meeting_id, &doc)?;
+    Ok(())
+}
+
+/// Upserts the gzip JSON blob for `meeting_id` from `doc` (no relational writes).
+pub(crate) fn upsert_transcript_document_row(
+    conn: &Connection,
+    meeting_id: &str,
+    doc: &TranscriptJson,
+) -> Result<(), DbError> {
+    let json = serde_json::to_vec(doc)?;
+    let content_size = json.len() as i64;
+    let segment_count = doc.segments.len() as i64;
+    let gz = document_codec::gzip_json_bytes(&json).map_err(DbError::Io)?;
+
+    let now = super::now_ms();
+
+    let user_id = super::resolve_replicated_user_id_for_meeting_conn(conn, meeting_id)?;
+
+    let existing: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT created_at, row_version FROM transcript_document WHERE meeting_id = ?1",
+            params![meeting_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+
+    if let Some((_created_at, _rv)) = existing {
+        conn.execute(
+            "UPDATE transcript_document
+             SET content = ?1,
+                 content_size = ?2,
+                 segment_count = ?3,
+                 doc_schema = 1,
+                 row_version = row_version + 1,
+                 user_id = ?4,
+                 updated_at = ?5,
+                 deleted_at = NULL
+             WHERE meeting_id = ?6",
+            params![gz, content_size, segment_count, user_id, now, meeting_id],
+        )?;
+    } else {
+        conn.execute(
+            "INSERT INTO transcript_document (
+                meeting_id, content, content_size, segment_count,
+                doc_schema, row_version, user_id, updated_at, deleted_at, created_at
+            ) VALUES (?1, ?2, ?3, ?4, 1, 1, ?5, ?6, NULL, ?7)",
+            params![
+                meeting_id,
+                gz,
+                content_size,
+                segment_count,
+                user_id,
+                now,
+                now,
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+impl DbHandle {
+    /// Replaces `transcript_segment` / `speaker` / `speaker_embedding` for `meeting_id` from
+    /// `doc`, refreshes FTS, and upserts `transcript_document` (brief 0015 phase 3).
+    ///
+    /// When `enqueue_cloud` is true, queues `transcript_document` for Turso push (brief 0015 phase 4).
+    pub fn apply_transcript_document_with_rebuild(
+        &self,
+        meeting_id: &str,
+        doc: &TranscriptJson,
+    ) -> Result<(), DbError> {
+        self.apply_transcript_document_with_rebuild_inner(meeting_id, doc, true)
+    }
+
+    fn apply_transcript_document_with_rebuild_inner(
+        &self,
+        meeting_id: &str,
+        doc: &TranscriptJson,
+        enqueue_cloud: bool,
+    ) -> Result<(), DbError> {
+        // F22: keep the mutex held across both the transaction commit and the
+        // cloud-push enqueue. The enqueue runs *inside* the same transaction so
+        // a concurrent writer cannot squeeze a stale document between commit
+        // and enqueue.
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        materialised_view::apply_transcript_document_in_transaction(&tx, meeting_id, doc)?;
+        if enqueue_cloud {
+            DbHandle::sync_enqueue_row_push_conn(
+                tx.deref(),
+                crate::sync::SyncPushTable::TranscriptDocument,
+                meeting_id,
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Reads `transcript_document` for Turso upsert (`sync_state.row_id` is `meeting_id`).
+    pub fn transcript_document_row_for_cloud_push(
+        &self,
+        meeting_id: &str,
+    ) -> Result<Option<crate::sync::TranscriptDocumentPushRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT meeting_id, content, content_size, segment_count, doc_schema, row_version, \
+                 user_id, updated_at, deleted_at, created_at \
+                 FROM transcript_document WHERE meeting_id = ?1",
+                params![meeting_id],
+                |r| {
+                    Ok(crate::sync::TranscriptDocumentPushRow {
+                        meeting_id: r.get(0)?,
+                        content: r.get(1)?,
+                        content_size: r.get(2)?,
+                        segment_count: r.get(3)?,
+                        doc_schema: r.get(4)?,
+                        row_version: r.get(5)?,
+                        user_id: r.get(6)?,
+                        updated_at: r.get(7)?,
+                        deleted_at: r.get(8)?,
+                        created_at: r.get(9)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Snapshot relational transcript into JSON and rebuild tables + document from that snapshot.
+    pub fn sync_transcript_document_snapshot(
+        &self,
+        meeting_id: &str,
+        metadata_source: &str,
+    ) -> Result<(), DbError> {
+        let Some(doc) = build_json_from_db(self, meeting_id, metadata_source)? else {
+            // Relational transcript is empty but a stale `transcript_document` row can remain
+            // (e.g. early-returned empty applies before brief 0015 hygiene). Drop it so cloud
+            // snapshot / diagnostics never show a non-empty blob over an empty meeting.
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "DELETE FROM sync_state WHERE table_name = 'transcript_document' AND row_id = ?1",
+                params![meeting_id],
+            )?;
+            conn.execute(
+                "DELETE FROM transcript_document WHERE meeting_id = ?1",
+                params![meeting_id],
+            )?;
+            return Ok(());
+        };
+        self.apply_transcript_document_with_rebuild_inner(meeting_id, &doc, true)
+    }
+
+    /// Read + decompress + parse (for tests and future IPC); returns `None` when no row.
+    #[cfg(test)]
+    pub(crate) fn test_read_transcript_document_json(
+        &self,
+        meeting_id: &str,
+    ) -> Result<Option<TranscriptJson>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let blob: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT content FROM transcript_document WHERE meeting_id = ?1",
+                params![meeting_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(gz) = blob else {
+            return Ok(None);
+        };
+        let json = document_codec::gunzip_json_bytes(&gz).map_err(DbError::Io)?;
+        Ok(Some(serde_json::from_slice(&json)?))
+    }
+}

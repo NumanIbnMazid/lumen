@@ -429,6 +429,22 @@ Summarize intentional workflow changes (“Before: … / After: …”) in the P
 - Briefs become stale once the feature lands; that's fine. They're a
   point-in-time design conversation, not a spec.
 
+### 8.4 Third-party dashboards and AI runbooks
+- Any feature that depends on **external consoles** (Supabase, Turso,
+  Speechmatics, cloud LLM gateways, app-store portals, etc.) must ship
+  with a **step-by-step operator runbook** in `docs/guides/` — not only
+  inline code comments. Agents and humans should not rely on chat history
+  to rediscover click paths, CLI flags, or which key is safe to embed in
+  a client vs server.
+- The runbook lists: **what to open in which URL**, **exact CLI commands**
+  (with placeholders), **which value becomes which env var**, **how to
+  verify** (smoke test or in-app diagnostics), and **known vendor
+  limitations** (e.g. beta-only IdPs, JWKS empty for HS256-only projects).
+- When you add or change such an integration, **update the runbook in the
+  same PR** and link it from `.env.example` and/or `docs/07-DEVELOPMENT.md`
+  so discovery stays one hop away.
+- Example for cloud sync: [`docs/guides/03-CLOUD_SYNC_SUPABASE_AND_TURSO.md`](./03-CLOUD_SYNC_SUPABASE_AND_TURSO.md).
+
 ---
 
 ## 9. Testing & Validation Thinking

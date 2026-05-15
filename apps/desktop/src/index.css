@@ -299,6 +299,16 @@ button:disabled,
   color: var(--lumen-danger-hover-text);
 }
 
+/* Nested settings fields (e.g. recap template picker): modal-grade surface on glass pages. */
+.lumen-settings-control-surface {
+  background-color: var(--lumen-glass-fill-strong);
+  border: 1px solid var(--lumen-glass-border-strong);
+  backdrop-filter: blur(var(--lumen-glass-blur-strong)) saturate(var(--lumen-glass-saturate-strong));
+  -webkit-backdrop-filter: blur(var(--lumen-glass-blur-strong))
+    saturate(var(--lumen-glass-saturate-strong));
+  box-shadow: inset 0 1px 0 0 var(--lumen-glass-inset-strong), var(--lumen-glass-shadow-strong);
+}
+
 /* Compact dialogs — glass-strong fill + theme text (readable on daybreak, not washed-out glass). */
 .lumen-modal-panel {
   width: 100%;

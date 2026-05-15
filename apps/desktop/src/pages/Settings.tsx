@@ -12,6 +12,8 @@ import {
   useState,
 } from 'react';
 import { AboutPanel } from '../components/AboutPanel.js';
+import { CloudSyncSettingsPanel } from '../components/CloudSyncSettingsPanel.js';
+import { DevicesSettingsPanel } from '../components/DevicesSettingsPanel.js';
 import { HelpDiagnosticsPanel } from '../components/HelpDiagnosticsPanel.js';
 import { RecapTemplatePicker } from '../components/RecapTemplatePicker.js';
 import { SummaryTemplateManagerModal } from '../components/SummaryTemplateManagerModal.js';
@@ -83,10 +85,19 @@ class SettingsErrorBoundary extends Component<{ children: ReactNode }, SettingsE
   }
 }
 
-type SettingsTabId = 'general' | 'transcription' | 'recap' | 'about' | 'help';
+type SettingsTabId =
+  | 'general'
+  | 'cloudSync'
+  | 'devices'
+  | 'transcription'
+  | 'recap'
+  | 'about'
+  | 'help';
 
 const SETTINGS_TABS: { id: SettingsTabId; label: string; hint: string }[] = [
   { id: 'general', label: 'General', hint: 'Theme' },
+  { id: 'cloudSync', label: 'Cloud & sync', hint: 'Account & library sync' },
+  { id: 'devices', label: 'Devices', hint: 'Registered machines' },
   { id: 'transcription', label: 'Transcription', hint: 'Providers & API keys' },
   { id: 'recap', label: 'Recap', hint: 'AI recap engine & defaults' },
   { id: 'about', label: 'About', hint: 'Version & links' },
@@ -236,7 +247,9 @@ export function SettingsPage() {
   if (!form) {
     return (
       <div className="flex min-h-[40vh] flex-col items-center justify-center px-8 py-12">
-        <p className="text-sm text-white/60">Loading settings…</p>
+        <p className="text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
+          Loading settings…
+        </p>
       </div>
     );
   }
@@ -376,6 +389,10 @@ export function SettingsPage() {
               </>
             ) : null}
 
+            {activeTab === 'cloudSync' ? <CloudSyncSettingsPanel /> : null}
+
+            {activeTab === 'devices' ? <DevicesSettingsPanel /> : null}
+
             {activeTab === 'transcription' ? (
               <>
                 <Section
@@ -511,7 +528,7 @@ export function SettingsPage() {
                   <Field
                     label="LLM Gateway model"
                     requirement="optional"
-                    hint='AssemblyAI model slug (default "gpt-5.1"); check AssemblyAI docs for current ids'
+                    hint='AssemblyAI model slug (default "gpt-5-nano"); check AssemblyAI docs for current ids'
                   >
                     <input
                       type="text"

@@ -47,6 +47,9 @@ pub fn start_transcription(
         region = "eu1".to_string();
     }
 
+    let live_buffer = audio
+        .live_transcript_buffer()
+        .ok_or_else(|| "Start recording before live captions.".to_string())?;
     transcription
         .start_speechmatics(
             app,
@@ -57,6 +60,7 @@ pub fn start_transcription(
             key,
             region,
             Arc::clone(&db),
+            Some(live_buffer),
         )
         .map_err(|e| e.to_string())
 }
@@ -70,7 +74,11 @@ pub fn stop_transcription(transcription: State<'_, TranscriptionHandle>) {
 pub fn get_transcript_segments(
     meeting_id: String,
     db: State<'_, Arc<DbHandle>>,
+    audio: State<'_, Arc<RecordingHandle>>,
 ) -> Result<Vec<TranscriptSegmentRow>, String> {
+    if let Some(buf) = audio.live_transcript_if_matches(&meeting_id) {
+        return Ok(buf.snapshot_segments());
+    }
     db.get_transcript_segments(&meeting_id)
         .map_err(|e| e.to_string())
 }
@@ -89,7 +97,11 @@ pub fn get_transcript_segments_since(
     meeting_id: String,
     cursor_ms: i64,
     db: State<'_, Arc<DbHandle>>,
+    audio: State<'_, Arc<RecordingHandle>>,
 ) -> Result<Vec<TranscriptSegmentRow>, String> {
+    if let Some(buf) = audio.live_transcript_if_matches(&meeting_id) {
+        return Ok(buf.snapshot_segments_since(cursor_ms));
+    }
     db.get_transcript_segments_since(&meeting_id, cursor_ms)
         .map_err(|e| e.to_string())
 }

@@ -86,6 +86,7 @@ fn run_recap_and_persist(
     recap_lang: &str,
     recap_detail: &str,
     transcript_lines: &[TranscriptLineJson],
+    replace_existing_recap: bool,
     settings: &Settings,
     db: &Arc<DbHandle>,
     app: &AppHandle,
@@ -97,6 +98,11 @@ fn run_recap_and_persist(
     let is_first_summary = !db
         .meeting_has_summary(meeting_id)
         .map_err(|e| format!("meeting_has_summary: {e}"))?;
+
+    if replace_existing_recap {
+        db.soft_delete_summaries_for_meeting_regen(meeting_id)
+            .map_err(|e| format!("soft_delete_summaries_for_meeting_regen: {e}"))?;
+    }
 
     let db_recap_abort = Arc::clone(db);
     let mid_recap_abort = meeting_id.to_string();
@@ -176,6 +182,7 @@ pub fn run_post_meeting(
     recap_output_language: &str,
     recap_detail_level: &str,
     replace_live_transcript: bool,
+    replace_existing_recap: bool,
     settings: &Settings,
     db: &Arc<DbHandle>,
     app: &AppHandle,
@@ -272,8 +279,16 @@ pub fn run_post_meeting(
         recap_lang,
         recap_detail,
         &transcript_lines,
+        replace_existing_recap,
         settings,
         db,
         app,
-    )
+    )?;
+
+    if !replace_live_transcript {
+        db.sync_transcript_document_snapshot(meeting_id, "live_only")
+            .map_err(|e| format!("sync_transcript_document_snapshot: {e}"))?;
+    }
+
+    Ok(())
 }

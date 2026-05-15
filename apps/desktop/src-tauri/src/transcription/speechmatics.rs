@@ -10,7 +10,7 @@ use tokio_tungstenite::tungstenite::{
 };
 
 use super::TranscriptSegmentEvent;
-use crate::{audio::AudioRingBuffer, db::DbHandle};
+use crate::{audio::AudioRingBuffer, db::DbHandle, live_transcript_buffer::LiveTranscriptBuffer};
 
 /// Maps **batch** portal region (e.g. `eu1`, `us1`) to the **realtime** hostname.
 /// Batch uses `{region}.asr.api.speechmatics.com` but RT uses fixed hosts per Speechmatics docs
@@ -77,6 +77,7 @@ impl SpeechmaticsStreamer {
         native_rate: u32,
         language: Option<String>,
         db: Arc<DbHandle>,
+        live_buffer: Option<Arc<LiveTranscriptBuffer>>,
         stop_rx: mpsc::Receiver<()>,
     ) {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -94,6 +95,7 @@ impl SpeechmaticsStreamer {
             language,
             self.region.clone(),
             db,
+            live_buffer,
             stop_rx,
         )) {
             eprintln!("[lumen] Speechmatics: {e}");
@@ -112,6 +114,7 @@ async fn stream_loop(
     language: Option<String>,
     region_slug: String,
     db: Arc<DbHandle>,
+    live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     stop_rx: mpsc::Receiver<()>,
 ) -> Result<(), String> {
     // Use the caller-supplied language as the primary, ignoring stale "auto"
@@ -285,13 +288,19 @@ async fn stream_loop(
                         let v: Value = serde_json::from_str(&t).unwrap_or_default();
                         match v["message"].as_str() {
                             Some("AddTranscript") => {
-                                emit_segment(&v, &meeting_id, &db, &app);
+                                emit_segment(
+                                    &v,
+                                    &meeting_id,
+                                    &db,
+                                    &app,
+                                    live_buffer.as_ref(),
+                                );
                             }
                             Some("AddPartialTranscript") => {
                                 emit_partial(&v, &meeting_id, &app);
                             }
                             Some("SpeakersResult") => {
-                                persist_speakers_result(&v, &meeting_id, &db);
+                                persist_speakers_result(&v, &meeting_id, &db, live_buffer.as_ref());
                             }
                             Some("EndOfTranscript") => break,
                             Some("Error") => {
@@ -328,7 +337,20 @@ fn build_speechmatics_enrollments(db: &Arc<DbHandle>) -> Result<Vec<Enrollment>,
         .collect())
 }
 
-fn persist_speakers_result(v: &Value, meeting_id: &str, db: &Arc<DbHandle>) {
+fn persist_speakers_result(
+    v: &Value,
+    meeting_id: &str,
+    db: &Arc<DbHandle>,
+    live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
+) {
+    if let Some(buf) = live_buffer {
+        buf.queue_speakers_result(v.clone());
+        return;
+    }
+    persist_speakers_result_db(v, meeting_id, db);
+}
+
+fn persist_speakers_result_db(v: &Value, meeting_id: &str, db: &Arc<DbHandle>) {
     let Some(items) = v["speakers"].as_array() else {
         return;
     };
@@ -368,11 +390,29 @@ fn persist_speakers_result(v: &Value, meeting_id: &str, db: &Arc<DbHandle>) {
     }
 }
 
+/// After live transcript rows are persisted from RAM, applies queued
+/// `SpeakersResult` payloads now that `speaker` rows exist in SQLite.
+pub fn replay_pending_speaker_results(
+    db: &Arc<DbHandle>,
+    meeting_id: &str,
+    buffer: &LiveTranscriptBuffer,
+) {
+    for v in buffer.take_pending_speaker_results() {
+        persist_speakers_result_db(&v, meeting_id, db);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn emit_segment(v: &Value, meeting_id: &str, db: &Arc<DbHandle>, app: &tauri::AppHandle) {
+fn emit_segment(
+    v: &Value,
+    meeting_id: &str,
+    db: &Arc<DbHandle>,
+    app: &tauri::AppHandle,
+    live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
+) {
     let meta = &v["metadata"];
     let start_ms = (meta["start_time"].as_f64().unwrap_or(0.0) * 1000.0) as i64;
     let end_ms = (meta["end_time"].as_f64().unwrap_or(0.0) * 1000.0) as i64;
@@ -397,11 +437,38 @@ fn emit_segment(v: &Value, meeting_id: &str, db: &Arc<DbHandle>, app: &tauri::Ap
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
+    if let Some(buf) = live_buffer {
+        let (row, is_new_speaker) = buf.push_final_segment(
+            start_ms,
+            end_ms,
+            text.clone(),
+            Some(lang.clone()),
+            None,
+            speaker_label.as_deref(),
+        );
+        if is_new_speaker {
+            let _ = app.emit("speaker-updated", meeting_id.to_string());
+        }
+        let _ = app.emit(
+            "transcript-segment",
+            TranscriptSegmentEvent {
+                id: row.id,
+                meeting_id: meeting_id.to_string(),
+                start_ms,
+                end_ms,
+                text,
+                language: lang,
+                speaker_id: row.speaker_id,
+            },
+        );
+        return;
+    }
+
     // Use the streaming insert variants so we don't run the O(N)
     // `refresh_meeting_search_row` per segment. The stop-finalize thread
     // rebuilds the FTS row exactly once after `finish_meeting`, which is
     // when search becomes useful for this meeting anyway.
-    match db.insert_transcript_segment_streaming(
+    match db.insert_transcript_segment_streaming_no_sync(
         meeting_id,
         start_ms,
         end_ms,

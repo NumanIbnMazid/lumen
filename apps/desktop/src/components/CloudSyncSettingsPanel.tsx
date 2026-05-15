@@ -1,0 +1,370 @@
+import { invoke } from '@tauri-apps/api/core';
+import { useCallback, useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
+
+import { usePolling } from '../hooks/usePolling.js';
+import { describeSyncStatus, useSyncStatus } from '../hooks/useSyncStatus.js';
+import type {
+  DiagnosticInfo,
+  SupabaseAuthStatus,
+  SyncStatusSummary,
+} from '../lib/diagnosticsTypes.js';
+import { describeUnknownError } from '../lib/userFacingError.js';
+
+function Spinner({ className }: { className?: string }) {
+  return <span className={['lumen-spinner', className].filter(Boolean).join(' ')} aria-hidden />;
+}
+
+function statusDotColor(s: SyncStatusSummary | null): string {
+  if (!s) return 'var(--lumen-text-muted)';
+  switch (s.status) {
+    case 'synced':
+      return 'var(--lumen-status-success-text)';
+    case 'syncing':
+    case 'pending':
+      return 'var(--lumen-status-info-text)';
+    case 'offline':
+      return 'var(--lumen-status-warn-text)';
+    case 'signed_out':
+      return 'var(--lumen-status-warn-text)';
+    default:
+      return 'var(--lumen-text-muted)';
+  }
+}
+
+/**
+ * Settings tab: cloud sync status, sign-in, and a manual catch-up button. The headline is one
+ * of five plain-English states (see `describeSyncStatus`). Implementation details live in the
+ * collapsed "Show technical details" disclosure — those are only meaningful to support /
+ * developers, not end users.
+ */
+export function CloudSyncSettingsPanel() {
+  const summary = useSyncStatus();
+  const [auth, setAuth] = useState<SupabaseAuthStatus | undefined>(undefined);
+  const [techDetails, setTechDetails] = useState<DiagnosticInfo | null>(null);
+  const [techOpen, setTechOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const [lastAction, setLastAction] = useState<string | null>(null);
+
+  const refreshAuth = useCallback(async () => {
+    try {
+      const s = await invoke<SupabaseAuthStatus>('get_supabase_auth_status');
+      setAuth(s);
+    } catch {
+      setAuth({ signedIn: false, userId: null, userEmail: null, supabaseUrlConfigured: false });
+    }
+  }, []);
+
+  const loadTech = useCallback(async () => {
+    try {
+      const d = await invoke<DiagnosticInfo>('get_diagnostic_info');
+      setTechDetails(d);
+    } catch {
+      setTechDetails(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshAuth();
+  }, [refreshAuth]);
+
+  // Only refresh the technical-details panel while the disclosure is expanded;
+  // pause when the window is hidden / offline so we don't churn IPC in the
+  // background.
+  usePolling(loadTech, techOpen, 5000, { pauseWhenHidden: true, pauseWhenOffline: true });
+
+  const onSyncNow = useCallback(async () => {
+    setErr(null);
+    setLastAction(null);
+    setBusy(true);
+    try {
+      await invoke('trigger_cloud_sync_now');
+      setLastAction('Sync run complete.');
+    } catch (e) {
+      setErr(describeUnknownError(e).userMessage);
+    } finally {
+      setBusy(false);
+    }
+  }, []);
+
+  const onSignOut = useCallback(async () => {
+    setErr(null);
+    setLastAction(null);
+    setBusy(true);
+    try {
+      await invoke('supabase_sign_out');
+      await refreshAuth();
+    } catch (e) {
+      setErr(describeUnknownError(e).userMessage);
+    } finally {
+      setBusy(false);
+    }
+  }, [refreshAuth]);
+
+  if (auth === undefined) {
+    return (
+      <div className="space-y-4">
+        <h2 className="text-lg font-semibold" style={{ color: 'var(--lumen-text-primary)' }}>
+          Cloud library sync
+        </h2>
+        <p className="text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
+          Loading…
+        </p>
+      </div>
+    );
+  }
+
+  if (!auth.supabaseUrlConfigured && summary?.status === 'disabled') {
+    return (
+      <div className="space-y-4">
+        <h2 className="text-lg font-semibold" style={{ color: 'var(--lumen-text-primary)' }}>
+          Cloud library sync
+        </h2>
+        <div className="glass rounded-2xl p-5">
+          <p className="text-sm leading-relaxed" style={{ color: 'var(--lumen-text-secondary)' }}>
+            Cloud sync is not enabled for this install. Your sessions stay on this device only. Your
+            administrator can turn on cloud sync to back up your library across machines.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  const { headline, detail, tone } = describeSyncStatus(summary);
+  const isSyncing = summary?.status === 'syncing';
+  const isPending = summary?.status === 'pending';
+
+  return (
+    <div className="space-y-8">
+      <div>
+        <h2 className="text-lg font-semibold" style={{ color: 'var(--lumen-text-primary)' }}>
+          Cloud library sync
+        </h2>
+        <p
+          className="mt-1 max-w-prose text-sm leading-relaxed"
+          style={{ color: 'var(--lumen-text-secondary)' }}
+        >
+          Your sessions stay in sync across devices automatically when you’re signed in and online.
+          Audio files always stay on the device that recorded them — only transcripts, notes, and
+          recaps travel to the cloud.
+        </p>
+      </div>
+
+      {auth.supabaseUrlConfigured && !auth.signedIn ? (
+        <div
+          className="rounded-2xl border px-4 py-3 text-sm leading-relaxed"
+          style={{
+            borderColor: 'var(--lumen-status-info-border)',
+            backgroundColor: 'var(--lumen-status-info-bg)',
+            color: 'var(--lumen-status-info-text)',
+          }}
+        >
+          <strong className="font-medium">Sign in required.</strong> Cloud sync only runs while
+          you’re signed in.{' '}
+          <Link to="/sign-in" className="font-medium underline underline-offset-2">
+            Sign in
+          </Link>{' '}
+          to back up your library.
+        </div>
+      ) : null}
+
+      <div className="glass rounded-2xl p-5 space-y-5">
+        <div className="flex items-start gap-3">
+          {isSyncing || isPending ? (
+            <Spinner className="!h-4 !w-4 !border-2 mt-1" />
+          ) : (
+            <span
+              className="mt-1 inline-block h-3 w-3 shrink-0 rounded-full ring-2"
+              style={{
+                backgroundColor: statusDotColor(summary),
+                boxShadow: '0 0 0 2px var(--lumen-glass-fill-strong)',
+              }}
+              aria-hidden
+            />
+          )}
+          <div className="min-w-0 flex-1">
+            <p
+              className="text-sm font-semibold"
+              style={{
+                color:
+                  tone === 'warn' ? 'var(--lumen-status-warn-text)' : 'var(--lumen-text-primary)',
+              }}
+            >
+              {headline}
+            </p>
+            {detail ? (
+              <p className="mt-0.5 text-xs" style={{ color: 'var(--lumen-text-tertiary)' }}>
+                {detail}
+              </p>
+            ) : null}
+          </div>
+        </div>
+
+        {auth.signedIn ? (
+          <dl className="grid gap-2 text-sm sm:grid-cols-[140px_1fr]">
+            <dt style={{ color: 'var(--lumen-text-muted)' }}>Account</dt>
+            <dd style={{ color: 'var(--lumen-text-primary)' }} className="break-words">
+              {auth.userEmail ?? 'Signed in'}
+            </dd>
+          </dl>
+        ) : null}
+
+        {summary?.recentPushError ? (
+          <div
+            className="rounded-xl border px-3 py-2.5 text-xs leading-relaxed"
+            style={{
+              borderColor: 'var(--lumen-status-warn-border)',
+              backgroundColor: 'var(--lumen-status-warn-bg)',
+              color: 'var(--lumen-status-warn-text)',
+            }}
+          >
+            <strong className="font-medium">Last sync error</strong>
+            <p className="mt-1 break-words font-mono text-[11px] leading-snug">
+              {summary.recentPushError}
+            </p>
+            <p className="mt-1 leading-snug" style={{ color: 'var(--lumen-text-tertiary)' }}>
+              Lumen keeps retrying — recent errors are kept so you can see what's blocking sync. If
+              this persists, check Help → Diagnostics or your cloud config.
+            </p>
+          </div>
+        ) : null}
+
+        <div className="flex flex-wrap gap-2 pt-1">
+          <button
+            type="button"
+            disabled={busy || !auth.signedIn}
+            onClick={() => void onSyncNow()}
+            className="rounded-xl px-4 py-2.5 text-sm font-semibold text-white transition-all hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-40"
+            style={{
+              background:
+                'linear-gradient(135deg, var(--lumen-accent-from), var(--lumen-accent-via) 52%, var(--lumen-accent-to))',
+              boxShadow: '0 8px 22px -10px var(--lumen-accent-glow)',
+            }}
+            title="Force an immediate sync. Useful after a long offline period; Lumen syncs automatically as you work."
+          >
+            {busy ? 'Syncing…' : 'Sync now'}
+          </button>
+          {auth.signedIn ? (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void onSignOut()}
+              className="rounded-xl border px-4 py-2.5 text-sm font-medium transition-colors lumen-interactive-hover disabled:opacity-50"
+              style={{
+                borderColor: 'var(--lumen-glass-border)',
+                color: 'var(--lumen-text-primary)',
+              }}
+            >
+              Sign out
+            </button>
+          ) : (
+            <Link
+              to="/sign-in"
+              className="inline-flex items-center rounded-xl border px-4 py-2.5 text-sm font-medium transition-colors lumen-interactive-hover"
+              style={{
+                borderColor: 'var(--lumen-glass-border)',
+                color: 'var(--lumen-text-primary)',
+              }}
+            >
+              Sign in
+            </Link>
+          )}
+          <Link
+            to="/account"
+            className="inline-flex items-center rounded-xl border px-4 py-2.5 text-sm font-medium transition-colors lumen-interactive-hover"
+            style={{
+              borderColor: 'var(--lumen-glass-border)',
+              color: 'var(--lumen-text-primary)',
+            }}
+          >
+            Profile &amp; security
+          </Link>
+        </div>
+
+        {lastAction ? (
+          <p
+            className="text-sm leading-relaxed rounded-xl border px-3 py-2.5"
+            style={{
+              borderColor: 'var(--lumen-glass-border)',
+              backgroundColor: 'var(--lumen-input-fill)',
+              color: 'var(--lumen-text-secondary)',
+            }}
+          >
+            {lastAction}
+          </p>
+        ) : null}
+
+        {err ? (
+          <p className="text-sm" style={{ color: 'var(--lumen-status-live-text)' }}>
+            {err}
+          </p>
+        ) : null}
+      </div>
+
+      <details
+        className="rounded-2xl border px-4 py-3 text-sm"
+        style={{
+          borderColor: 'var(--lumen-glass-border)',
+          backgroundColor: 'var(--lumen-glass-fill)',
+          color: 'var(--lumen-text-secondary)',
+        }}
+        onToggle={(e) => setTechOpen((e.target as HTMLDetailsElement).open)}
+      >
+        <summary
+          className="cursor-pointer text-xs font-semibold uppercase tracking-wider"
+          style={{ color: 'var(--lumen-text-tertiary)' }}
+        >
+          Show technical details
+        </summary>
+        <div className="mt-3 space-y-2 text-xs leading-relaxed">
+          <p style={{ color: 'var(--lumen-text-muted)' }}>
+            These numbers describe the local change queue and the last cloud round-trip. They are
+            normally irrelevant to using Lumen — included here for troubleshooting and bug reports.
+          </p>
+          <dl
+            className="grid gap-2 sm:grid-cols-[180px_1fr]"
+            style={{ color: 'var(--lumen-text-secondary)' }}
+          >
+            <dt style={{ color: 'var(--lumen-text-muted)' }}>Outstanding changes</dt>
+            <dd className="tabular-nums">
+              {summary?.pendingChanges ?? '—'} (queue rows still being uploaded)
+            </dd>
+            <dt style={{ color: 'var(--lumen-text-muted)' }}>Last successful sync</dt>
+            <dd>
+              {summary?.lastSyncedAtUnixMs
+                ? new Date(summary.lastSyncedAtUnixMs).toLocaleString()
+                : 'not yet'}
+            </dd>
+            <dt style={{ color: 'var(--lumen-text-muted)' }}>Remote URL configured</dt>
+            <dd>{techDetails ? (techDetails.cloudSync.urlConfigured ? 'yes' : 'no') : '—'}</dd>
+            <dt style={{ color: 'var(--lumen-text-muted)' }}>Last ping</dt>
+            <dd>
+              {techDetails
+                ? techDetails.cloudSync.lastRemotePingSucceeded === true
+                  ? 'ok'
+                  : techDetails.cloudSync.lastRemotePingSucceeded === false
+                    ? 'failed'
+                    : 'pending'
+                : '—'}
+            </dd>
+            <dt style={{ color: 'var(--lumen-text-muted)' }}>Queue total</dt>
+            <dd className="tabular-nums">{techDetails?.syncQueue.totalRows ?? '—'}</dd>
+          </dl>
+          {techDetails?.cloudSync.lastTursoPingDiagnostic ? (
+            <p
+              className="rounded-xl border px-3 py-2 font-mono text-[11px]"
+              style={{
+                borderColor: 'var(--lumen-status-warn-border)',
+                backgroundColor: 'var(--lumen-status-warn-bg)',
+                color: 'var(--lumen-status-warn-text)',
+              }}
+            >
+              {techDetails.cloudSync.lastTursoPingDiagnostic}
+            </p>
+          ) : null}
+        </div>
+      </details>
+    </div>
+  );
+}
