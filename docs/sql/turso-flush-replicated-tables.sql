@@ -29,6 +29,7 @@ DROP TABLE IF EXISTS summary_action_item;
 DROP TABLE IF EXISTS summary_section;
 DROP TABLE IF EXISTS summary;
 DROP TABLE IF EXISTS private_note;
+DROP TABLE IF EXISTS user_preferences;
 DROP TABLE IF EXISTS speaker_embedding;
 DROP TABLE IF EXISTS transcript_segment;
 DROP TABLE IF EXISTS speaker;

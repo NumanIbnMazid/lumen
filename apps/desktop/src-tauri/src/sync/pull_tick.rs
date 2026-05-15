@@ -33,9 +33,16 @@ pub async fn pull_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> R
         .map_err(|e| format!("libsql connect: {e}"))?;
 
     let user_id = cloud_sync_actor_user_id();
+    if user_id.trim().is_empty() {
+        log::warn!(
+            "cloud sync pull skipped: empty cloud_sync_actor_user_id (sign in or set LUMEN_CLOUD_SYNC_USER_ID for headless)"
+        );
+        return Ok(());
+    }
 
     pull_meetings(&remote_conn, db, &user_id).await?;
     pull_devices(&remote_conn, db, &user_id).await?;
+    pull_user_preferences(&remote_conn, db, &user_id).await?;
     pull_voice_profiles(&remote_conn, db, &user_id).await?;
     pull_voice_embeddings(&remote_conn, db, &user_id).await?;
     pull_voice_profile_identifiers(&remote_conn, db, &user_id).await?;
@@ -140,6 +147,47 @@ async fn pull_devices(
     .await
     .map_err(|e| format!("pull device apply join: {e}"))?
     .map_err(|e| format!("pull device apply: {e}"))?;
+    Ok(())
+}
+
+async fn pull_user_preferences(
+    remote_conn: &libsql::Connection,
+    db: &std::sync::Arc<crate::db::DbHandle>,
+    user_id: &str,
+) -> Result<(), String> {
+    let table = SyncPushTable::UserPreferences.as_str();
+    let since = read_pull_cursor(db, user_id, table).await?;
+    let rows = super::turso::fetch_user_preferences_changed_since_remote(
+        remote_conn,
+        user_id,
+        since,
+        PULL_BATCH_LIMIT,
+    )
+    .await?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let batch_max = rows
+        .iter()
+        .map(super::turso::user_preferences_pull_watermark)
+        .max()
+        .unwrap_or(since);
+    let db_apply = db.clone();
+    let uid = user_id.to_string();
+    let t = table.to_string();
+    tokio::task::spawn_blocking(move || {
+        for r in &rows {
+            db_apply.apply_user_preferences_from_remote_pull(r)?;
+            if let Err(e) = crate::ipc::settings::apply_remote_user_preferences_pulled_row(r) {
+                log::warn!("merge remote user_preferences into config.json: {e}");
+            }
+        }
+        db_apply.sync_pull_cursor_set_pulled_through(&uid, &t, batch_max, crate::db::now_ms())?;
+        Ok::<(), crate::db::DbError>(())
+    })
+    .await
+    .map_err(|e| format!("pull user_preferences apply join: {e}"))?
+    .map_err(|e| format!("pull user_preferences apply: {e}"))?;
     Ok(())
 }
 

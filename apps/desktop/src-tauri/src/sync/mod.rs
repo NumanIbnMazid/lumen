@@ -73,6 +73,7 @@ pub fn cloud_sync_actor_user_id() -> String {
 pub enum SyncPushTable {
     Meeting,
     Device,
+    UserPreferences,
     VoiceProfile,
     VoiceEmbedding,
     VoiceProfileIdentifier,
@@ -90,6 +91,7 @@ impl SyncPushTable {
         match self {
             Self::Meeting => "meeting",
             Self::Device => "device",
+            Self::UserPreferences => "user_preferences",
             Self::VoiceProfile => "voice_profile",
             Self::VoiceEmbedding => "voice_embedding",
             Self::VoiceProfileIdentifier => "voice_profile_identifier",
@@ -111,16 +113,17 @@ impl SyncPushTable {
 pub const SYNC_STATE_CLAIM_ORDER_BY: &str = "CASE table_name \
   WHEN 'meeting' THEN 0 \
   WHEN 'device' THEN 1 \
-  WHEN 'voice_profile' THEN 2 \
-  WHEN 'voice_embedding' THEN 3 \
-  WHEN 'voice_profile_identifier' THEN 4 \
-  WHEN 'recording' THEN 5 \
-  WHEN 'transcript_document' THEN 6 \
-  WHEN 'summary' THEN 7 \
-  WHEN 'summary_section' THEN 8 \
-  WHEN 'summary_action_item' THEN 9 \
-  WHEN 'summary_timestamp' THEN 10 \
-  WHEN 'private_note' THEN 11 \
+  WHEN 'user_preferences' THEN 2 \
+  WHEN 'voice_profile' THEN 3 \
+  WHEN 'voice_embedding' THEN 4 \
+  WHEN 'voice_profile_identifier' THEN 5 \
+  WHEN 'recording' THEN 6 \
+  WHEN 'transcript_document' THEN 7 \
+  WHEN 'summary' THEN 8 \
+  WHEN 'summary_section' THEN 9 \
+  WHEN 'summary_action_item' THEN 10 \
+  WHEN 'summary_timestamp' THEN 11 \
+  WHEN 'private_note' THEN 12 \
   ELSE 99 END, row_id";
 
 /// One row from `sync_state` for debugging / a future push worker.
@@ -333,6 +336,15 @@ pub struct DevicePushRow {
     pub created_at: i64,
     pub last_seen_at: i64,
     pub removed_at: Option<i64>,
+}
+
+/// One row per signed-in user: JSON payload of UI / recap preferences (no API keys).
+#[derive(Debug, Clone)]
+pub struct UserPreferencesPushRow {
+    pub user_id: String,
+    pub payload_json: String,
+    pub updated_at: i64,
+    pub deleted_at: Option<i64>,
 }
 
 #[derive(Debug, Clone)]

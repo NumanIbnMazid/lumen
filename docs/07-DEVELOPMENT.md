@@ -61,6 +61,10 @@ Rotating log files, Help → diagnostics, and how UI errors reach disk are docum
 
 Optional env-driven remote libSQL and Supabase password sign-in are documented end-to-end (dashboard clicks, CLI, JWKS, troubleshooting) in [`docs/guides/03-CLOUD_SYNC_SUPABASE_AND_TURSO.md`](./guides/03-CLOUD_SYNC_SUPABASE_AND_TURSO.md).
 
+### Database migrations (SQLite + Turso)
+
+Local `user_version` migrations, file layout, and how to pair Turso DDL without wiping user data are covered in [`docs/guides/04-DATABASE_MIGRATIONS.md`](./guides/04-DATABASE_MIGRATIONS.md).
+
 ---
 
 ## 2. Repository structure recap

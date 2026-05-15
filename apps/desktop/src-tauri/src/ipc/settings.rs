@@ -1,4 +1,8 @@
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock},
+};
 
 use serde::{Deserialize, Serialize};
 use tauri::Emitter;
@@ -250,6 +254,153 @@ impl Default for CloudAccountProfile {
     }
 }
 
+/// Subset of [`Settings`] replicated to Turso as `user_preferences` (no API keys, no local paths).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncedSettingsPayload {
+    #[serde(default = "default_summary_template")]
+    pub summary_template: String,
+    #[serde(default)]
+    pub summary_custom_templates: Vec<SummaryCustomTemplate>,
+    #[serde(default)]
+    pub summary_template_store_version: Option<i64>,
+    #[serde(default = "default_summary_output_language")]
+    pub summary_output_language: String,
+    #[serde(default = "default_summary_detail_level")]
+    pub summary_detail_level: String,
+    #[serde(default)]
+    pub summary_extra_instructions: String,
+    #[serde(default = "default_transcription_language")]
+    pub transcription_language: String,
+    #[serde(default)]
+    pub first_run_complete: bool,
+    #[serde(default = "default_transcription_backend")]
+    pub transcription_backend: String,
+    #[serde(default = "default_assembly_ai_llm_gateway_model")]
+    pub assembly_ai_llm_gateway_model: String,
+    #[serde(default = "default_assembly_ai_llm_gateway_region")]
+    pub assembly_ai_llm_gateway_region: String,
+    #[serde(default = "default_speechmatics_region")]
+    pub speechmatics_region: String,
+    pub mic_device: Option<String>,
+    #[serde(default)]
+    pub capture_system_audio: bool,
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    #[serde(default = "default_speaker_match_threshold")]
+    pub speaker_match_threshold: f32,
+    #[serde(default)]
+    pub cloud_account_profile: CloudAccountProfile,
+}
+
+impl SyncedSettingsPayload {
+    pub fn from_settings(s: &Settings) -> Self {
+        Self {
+            summary_template: s.summary_template.clone(),
+            summary_custom_templates: s.summary_custom_templates.clone(),
+            summary_template_store_version: s.summary_template_store_version,
+            summary_output_language: s.summary_output_language.clone(),
+            summary_detail_level: s.summary_detail_level.clone(),
+            summary_extra_instructions: s.summary_extra_instructions.clone(),
+            transcription_language: s.transcription_language.clone(),
+            first_run_complete: s.first_run_complete,
+            transcription_backend: s.transcription_backend.clone(),
+            assembly_ai_llm_gateway_model: s.assembly_ai_llm_gateway_model.clone(),
+            assembly_ai_llm_gateway_region: s.assembly_ai_llm_gateway_region.clone(),
+            speechmatics_region: s.speechmatics_region.clone(),
+            mic_device: s.mic_device.clone(),
+            capture_system_audio: s.capture_system_audio,
+            theme: s.theme.clone(),
+            speaker_match_threshold: s.speaker_match_threshold,
+            cloud_account_profile: s.cloud_account_profile.clone(),
+        }
+    }
+
+    pub fn merge_into(&self, target: &mut Settings) {
+        target.summary_custom_templates =
+            sanitize_summary_custom_templates(self.summary_custom_templates.clone());
+        target.summary_template = crate::db::sanitize_recap_template_id(&self.summary_template);
+        target.summary_template_store_version = self.summary_template_store_version;
+        target.summary_output_language = self.summary_output_language.clone();
+        target.summary_detail_level = self.summary_detail_level.clone();
+        target.summary_extra_instructions = self.summary_extra_instructions.clone();
+        target.transcription_language = self.transcription_language.clone();
+        target.first_run_complete = self.first_run_complete;
+        target.transcription_backend = self.transcription_backend.clone();
+        target.assembly_ai_llm_gateway_model = self.assembly_ai_llm_gateway_model.clone();
+        target.assembly_ai_llm_gateway_region = self.assembly_ai_llm_gateway_region.clone();
+        target.speechmatics_region = self.speechmatics_region.clone();
+        target.mic_device = self.mic_device.clone();
+        target.capture_system_audio = self.capture_system_audio;
+        target.theme = self.theme.clone();
+        target.speaker_match_threshold = self.speaker_match_threshold;
+        target.cloud_account_profile = self.cloud_account_profile.clone();
+    }
+}
+
+static SETTINGS_SYNC_APP: OnceLock<Mutex<Option<tauri::AppHandle>>> = OnceLock::new();
+
+/// Called once from `main` so remote preference pulls can refresh the React shell.
+pub fn register_settings_sync_emitter(app: tauri::AppHandle) {
+    let cell = SETTINGS_SYNC_APP.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = cell.lock() {
+        *g = Some(app);
+    }
+}
+
+fn emit_settings_sync_event(settings: &Settings) {
+    let cell = SETTINGS_SYNC_APP.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = cell.lock() {
+        if let Some(app) = g.as_ref() {
+            let _ = app.emit("settings-changed", settings.clone());
+        }
+    }
+}
+
+/// Writes the current `config.json` into local `user_preferences` and queues Turso push.
+pub fn queue_user_preferences_for_cloud_sync(db: &crate::db::DbHandle) -> Result<(), String> {
+    let uid = crate::sync::cloud_sync_actor_user_id();
+    let uid = uid.trim();
+    if uid.is_empty() {
+        return Ok(());
+    }
+    let settings = get_settings();
+    let payload = SyncedSettingsPayload::from_settings(&settings);
+    let json = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+    let now = crate::db::now_ms();
+    db.upsert_user_preferences_for_cloud_push(uid, &json, now)
+        .map_err(|e| e.to_string())
+}
+
+/// After a Turso pull: merge remote JSON into `~/.lumen/config.json` (secrets unchanged).
+pub fn apply_remote_user_preferences_pulled_row(
+    row: &crate::sync::UserPreferencesPushRow,
+) -> Result<(), String> {
+    if row.deleted_at.is_some() {
+        return Ok(());
+    }
+    let patch: SyncedSettingsPayload = serde_json::from_str(&row.payload_json)
+        .map_err(|e| format!("remote user_preferences JSON: {e}"))?;
+    let path = settings_path();
+    let mut current = if path.exists() {
+        std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Settings>(&raw).ok())
+            .unwrap_or_default()
+    } else {
+        Settings::default()
+    };
+    patch.merge_into(&mut current);
+    current.config_revision = current.config_revision.saturating_add(1);
+    let json = serde_json::to_string_pretty(&current).map_err(|e| e.to_string())?;
+    if let Some(p) = path.parent() {
+        std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&path, json).map_err(|e| e.to_string())?;
+    emit_settings_sync_event(&current);
+    Ok(())
+}
+
 fn default_summary_template() -> String {
     "meeting".to_string()
 }
@@ -418,6 +569,7 @@ pub fn get_settings() -> Settings {
 #[tauri::command]
 pub fn save_settings(
     app_handle: tauri::AppHandle,
+    db: tauri::State<'_, Arc<crate::db::DbHandle>>,
     mut settings: Settings,
 ) -> Result<Settings, String> {
     let path = settings_path();
@@ -461,6 +613,7 @@ pub fn save_settings(
     settings.config_revision = current.config_revision + 1;
     let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
     std::fs::write(&path, json).map_err(|e| e.to_string())?;
+    let _ = queue_user_preferences_for_cloud_sync(db.inner());
     let _ = app_handle.emit("settings-changed", settings.clone());
     Ok(settings)
 }
@@ -536,5 +689,36 @@ mod sanitize_summary_templates_tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].sections.len(), 1);
         assert_eq!(out[0].sections[0].title, "Long title here");
+    }
+}
+
+#[cfg(test)]
+mod synced_settings_payload_tests {
+    use super::*;
+
+    #[test]
+    fn merge_preserves_secrets_and_recordings_directory() {
+        let mut local = Settings::default();
+        local.speechmatics_api_key = Some("secret-key".into());
+        local.assembly_ai_api_key = Some("aai-secret".into());
+        local.hf_token = Some("hf-secret".into());
+        local.recordings_directory = "/only/local".into();
+        local.theme = "midnight".into();
+
+        let mut remote_like = Settings::default();
+        remote_like.theme = "daybreak".into();
+        remote_like.summary_template = "weekly_sync".into();
+        remote_like.speaker_match_threshold = 0.5;
+
+        let p = SyncedSettingsPayload::from_settings(&remote_like);
+        p.merge_into(&mut local);
+
+        assert_eq!(local.theme, "daybreak");
+        assert_eq!(local.summary_template, "weekly_sync");
+        assert!((local.speaker_match_threshold - 0.5).abs() < 0.001);
+        assert_eq!(local.speechmatics_api_key.as_deref(), Some("secret-key"));
+        assert_eq!(local.assembly_ai_api_key.as_deref(), Some("aai-secret"));
+        assert_eq!(local.hf_token.as_deref(), Some("hf-secret"));
+        assert_eq!(local.recordings_directory, "/only/local");
     }
 }

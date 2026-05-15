@@ -19,11 +19,17 @@ pub async fn supabase_sign_in_with_password(
     let status = supabase_auth::sign_in_with_password(email.trim(), password.as_str()).await?;
     if let Some(uid) = status.user_id.clone().filter(|s| !s.is_empty()) {
         let db = db.inner().clone();
-        match tokio::task::spawn_blocking(move || db.stamp_cloud_actor_user_id_if_missing(&uid))
-            .await
+        match tokio::task::spawn_blocking(move || {
+            db.stamp_cloud_actor_user_id_if_missing(&uid)
+                .map_err(|e| e.to_string())?;
+            crate::ipc::settings::queue_user_preferences_for_cloud_sync(&db)
+        })
+        .await
         {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => log::warn!("stamp local user_id after password sign-in: {e}"),
+            Ok(Err(e)) => {
+                log::warn!("stamp local user_id / queue preferences after password sign-in: {e}")
+            }
             Err(e) => log::warn!("stamp local user_id join after password sign-in: {e}"),
         }
         // Kick the sync worker now that we have a bearer; otherwise it would sit on the long
@@ -41,11 +47,17 @@ pub async fn supabase_sign_in_with_oauth(
     let status = supabase_auth::sign_in_with_oauth(provider.trim()).await?;
     if let Some(uid) = status.user_id.clone().filter(|s| !s.is_empty()) {
         let db = db.inner().clone();
-        match tokio::task::spawn_blocking(move || db.stamp_cloud_actor_user_id_if_missing(&uid))
-            .await
+        match tokio::task::spawn_blocking(move || {
+            db.stamp_cloud_actor_user_id_if_missing(&uid)
+                .map_err(|e| e.to_string())?;
+            crate::ipc::settings::queue_user_preferences_for_cloud_sync(&db)
+        })
+        .await
         {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => log::warn!("stamp local user_id after OAuth sign-in: {e}"),
+            Ok(Err(e)) => {
+                log::warn!("stamp local user_id / queue preferences after OAuth sign-in: {e}")
+            }
             Err(e) => log::warn!("stamp local user_id join after OAuth sign-in: {e}"),
         }
         // Kick the sync worker now that we have a bearer; otherwise it would sit on the long

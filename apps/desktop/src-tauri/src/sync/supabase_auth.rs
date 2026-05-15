@@ -766,9 +766,15 @@ pub fn test_reset_session_and_disk() {
 /// Seeds an in-memory session for tests that exercise [`crate::sync::turso::remote_credentials`].
 #[cfg(test)]
 pub fn test_seed_session_with_access_token(access_token: &str) {
+    test_seed_session_for_user_with_access_token("test-user-id", access_token);
+}
+
+/// Seeds an in-memory session with a specific Supabase `user.id` (for multi-tenant tests).
+#[cfg(test)]
+pub fn test_seed_session_for_user_with_access_token(user_id: &str, access_token: &str) {
     let now = unix_now_secs();
     *session_mtx().lock().expect("lock") = Some(SupabaseSession {
-        user_id: "test-user-id".into(),
+        user_id: user_id.into(),
         email: Some("tester@example.com".into()),
         access_token: access_token.into(),
         refresh_token: "test-refresh-token".into(),

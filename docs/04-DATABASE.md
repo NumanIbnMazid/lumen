@@ -251,7 +251,7 @@ erDiagram
 
 ## 3. Schema by domain (DDL)
 
-These are the canonical CREATE statements. They live in `packages/storage/migrations/0001_initial.sql`. Triggers, FTS5 virtual tables, and vector tables follow.
+The **executable** baseline for a new database is the `SCHEMA` constant in [`apps/desktop/src-tauri/src/db/mod.rs`](../apps/desktop/src-tauri/src/db/mod.rs); upgrades apply the `MIGRATIONS` slice (from v24 onward, individual steps may live under `apps/desktop/src-tauri/src/db/migrations/sql/`). Triggers, FTS5 virtual tables, and vector tables follow the same source. The SQL below is a domain-oriented reference; if it drifts from `SCHEMA`, trust the Rust source.
 
 ```sql
 -- ============================================================
@@ -572,11 +572,14 @@ INSERT INTO template (id, user_id, name, description, system_prompt, structure_j
 
 ## 5. Migration strategy
 
-- Migrations live in `packages/storage/migrations/NNNN_name.sql` (forward-only, no `down`).
-- Applied at app boot. App refuses to start if `schema_version` > known.
-- For breaking changes: write a new file, *do not* edit existing files.
-- A `migrate dry-run` CLI exists for power users.
-- For sync to Postgres in v2, schema is translated via a small mapper (TEXT→TEXT, INTEGER→INTEGER, datetime strings preserved, BLOBs base64'd or kept binary).
+Migrations are **forward-only** (no `down` scripts). The desktop app runs them at startup against the local SQLCipher database using SQLite `PRAGMA user_version` as the version counter—each step runs once. **Never edit a migration that has shipped**; add a new step so existing installs are not asked to re-apply changed DDL.
+
+Full policy (additive-first and expand–contract patterns, Turso pairing, testing, and review checklist): **[`docs/guides/04-DATABASE_MIGRATIONS.md`](./guides/04-DATABASE_MIGRATIONS.md)**.
+
+- **Local orchestrator:** `apps/desktop/src-tauri/src/db/mod.rs` (`SCHEMA`, `MIGRATIONS`, and idempotent `ensure_*` heals for edge cases).
+- **Turso:** `docs/sql/turso-baseline-schema.sql` for empty databases plus numbered `docs/sql/turso-migration-*.sql` for remote schema changes (see the guide for flush vs incremental apply).
+
+For sync to Postgres in a future phase, schema would be translated via a small mapper (TEXT→TEXT, INTEGER→INTEGER, datetime strings preserved, BLOBs base64'd or kept binary).
 
 ---
 

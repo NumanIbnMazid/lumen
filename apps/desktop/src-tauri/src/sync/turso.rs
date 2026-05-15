@@ -146,14 +146,44 @@ pub async fn upsert_device_remote(
     Ok(())
 }
 
+/// Upserts one `user_preferences` row (per Supabase user id).
+pub async fn upsert_user_preferences_remote(
+    conn: &libsql::Connection,
+    row: &super::UserPreferencesPushRow,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO user_preferences (user_id, payload_json, updated_at, deleted_at, row_version) \
+         VALUES (?1, ?2, ?3, ?4, 1) \
+         ON CONFLICT(user_id) DO UPDATE SET \
+           payload_json = excluded.payload_json, \
+           updated_at = excluded.updated_at, \
+           deleted_at = excluded.deleted_at",
+        (
+            row.user_id.clone(),
+            row.payload_json.clone(),
+            row.updated_at,
+            row.deleted_at,
+        ),
+    )
+    .await
+    .map_err(|e| format!("libsql execute: {e}"))?;
+    Ok(())
+}
+
 /// Upserts one `voice_profile` row. The remote database must define the same columns as local SQLite.
 pub async fn upsert_voice_profile_remote(
     conn: &libsql::Connection,
     row: &super::VoiceProfilePushRow,
 ) -> Result<(), String> {
     conn.execute(
-        "INSERT OR REPLACE INTO voice_profile (id, name, created_at, user_id, updated_at, deleted_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO voice_profile (id, name, created_at, user_id, updated_at, deleted_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+         ON CONFLICT(id) DO UPDATE SET \
+           name = excluded.name, \
+           created_at = excluded.created_at, \
+           user_id = excluded.user_id, \
+           updated_at = excluded.updated_at, \
+           deleted_at = excluded.deleted_at",
         (
             row.id.clone(),
             row.name.clone(),
@@ -489,6 +519,44 @@ pub async fn fetch_devices_changed_since_remote(
             created_at: row.get(4).map_err(|e| format!("{e}"))?,
             last_seen_at: row.get(5).map_err(|e| format!("{e}"))?,
             removed_at: row.get(6).map_err(|e| format!("{e}"))?,
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn user_preferences_pull_watermark(row: &super::UserPreferencesPushRow) -> i64 {
+    row.updated_at
+}
+
+pub async fn fetch_user_preferences_changed_since_remote(
+    conn: &libsql::Connection,
+    scope_user_id: &str,
+    since_exclusive: i64,
+    limit: i64,
+) -> Result<Vec<super::UserPreferencesPushRow>, String> {
+    let mut rows = conn
+        .query(
+            "SELECT user_id, payload_json, updated_at, deleted_at \
+             FROM user_preferences \
+             WHERE updated_at > ?1 \
+               AND (?2 = '' OR user_id = ?3) \
+             ORDER BY updated_at ASC \
+             LIMIT ?4",
+            libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
+        )
+        .await
+        .map_err(|e| format!("libsql user_preferences pull: {e}"))?;
+    let mut out = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .await
+        .map_err(|e| format!("libsql user_preferences pull row: {e}"))?
+    {
+        out.push(super::UserPreferencesPushRow {
+            user_id: row.get(0).map_err(|e| format!("{e}"))?,
+            payload_json: row.get(1).map_err(|e| format!("{e}"))?,
+            updated_at: row.get(2).map_err(|e| format!("{e}"))?,
+            deleted_at: row.get(3).map_err(|e| format!("{e}"))?,
         });
     }
     Ok(out)

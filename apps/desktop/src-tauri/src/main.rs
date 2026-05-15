@@ -515,6 +515,7 @@ fn main() {
             let db = Arc::new(db);
             crate::sync::push_tick::spawn_background_worker(db.clone());
             app.manage(db.clone());
+            crate::ipc::settings::register_settings_sync_emitter(app.handle().clone());
 
             // Intercept the main window's close so a user who quits right after a meeting still
             // gets the recording uploaded. The flush is bounded so a stuck network won't trap
@@ -552,14 +553,20 @@ fn main() {
                     match crate::sync::supabase_auth::restore_session_from_disk().await {
                         Ok(()) => {
                             if let Some(uid) = crate::sync::supabase_auth::session_user_id() {
-                                match tokio::task::spawn_blocking(move || {
-                                    db_restore.stamp_cloud_actor_user_id_if_missing(&uid)
+                                match tokio::task::spawn_blocking({
+                                    let dbr = db_restore.clone();
+                                    let uclone = uid.clone();
+                                    move || {
+                                        dbr.stamp_cloud_actor_user_id_if_missing(&uclone)
+                                            .map_err(|e| e.to_string())?;
+                                        crate::ipc::settings::queue_user_preferences_for_cloud_sync(&dbr)
+                                    }
                                 })
                                 .await
                                 {
                                     Ok(Ok(())) => {}
                                     Ok(Err(e)) => {
-                                        log::warn!("stamp local user_id after session restore: {e}")
+                                        log::warn!("stamp local user_id / queue preferences after restore: {e}")
                                     }
                                     Err(e) => log::warn!("stamp local user_id join after restore: {e}"),
                                 }

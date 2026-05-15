@@ -20,6 +20,18 @@ pub use transcript_document::{
     TranscriptJson, TranscriptMetadataJson, TranscriptSegmentJson, TranscriptSpeakerJson,
 };
 
+/// Non-empty Supabase user id (or `LUMEN_CLOUD_SYNC_USER_ID`) for stamping voice-library rows at
+/// insert time so Turso push/pull filters (`user_id`) stay tenant-scoped (brief 0014).
+fn voice_library_stamp_user_id() -> Option<String> {
+    let s = crate::sync::cloud_sync_actor_user_id();
+    let t = s.trim();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t.to_string())
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum DbError {
     #[error("rusqlite: {0}")]
@@ -256,6 +268,9 @@ CREATE TABLE IF NOT EXISTS locally_purged_meeting (
     purged_at INTEGER NOT NULL
 );";
 
+/// v23 → v24 — per-user JSON preferences for Turso sync (themes, recap templates, …).
+const M24_USER_PREFERENCES: &str = include_str!("migrations/sql/0024_user_preferences.sql");
+
 /// Incremental migrations — index = (user_version - 1).
 /// Each entry is applied exactly once, then `PRAGMA user_version` is bumped.
 const MIGRATIONS: &[&str] = &[
@@ -388,6 +403,8 @@ const MIGRATIONS: &[&str] = &[
         id        TEXT PRIMARY KEY,
         purged_at INTEGER NOT NULL
      );",
+    // v23 → v24: cloud-synced per-user UI / recap preferences (Turso); excludes API keys.
+    M24_USER_PREFERENCES,
 ];
 
 /// v20 → v21 — one gzip-compressed JSON blob per meeting (`transcript_document`).
@@ -675,6 +692,11 @@ fn ensure_transcript_document_schema(conn: &Connection) -> Result<(), DbError> {
     if v < target {
         conn.execute_batch(&format!("PRAGMA user_version = {target};"))?;
     }
+    Ok(())
+}
+
+fn ensure_user_preferences_schema(conn: &Connection) -> Result<(), DbError> {
+    conn.execute_batch(M24_USER_PREFERENCES)?;
     Ok(())
 }
 
@@ -1244,6 +1266,7 @@ impl DbHandle {
         ensure_cloud_sync_schema(&conn)?;
         ensure_sync_pull_cursor_schema(&conn)?;
         ensure_transcript_document_schema(&conn)?;
+        ensure_user_preferences_schema(&conn)?;
 
         // Secondary indexes on the IPC hot paths. `IF NOT EXISTS` so this
         // is free on every subsequent open and idempotent on existing DBs.
@@ -1293,6 +1316,7 @@ impl DbHandle {
         ensure_cloud_sync_schema(&conn)?;
         ensure_sync_pull_cursor_schema(&conn)?;
         ensure_transcript_document_schema(&conn)?;
+        ensure_user_preferences_schema(&conn)?;
         conn.execute_batch(RUNTIME_INDEXES)?;
         let handle = Self {
             conn: Mutex::new(conn),
@@ -1937,6 +1961,7 @@ impl DbHandle {
         for table in [
             T::Meeting,
             T::Device,
+            T::UserPreferences,
             T::VoiceProfile,
             T::VoiceEmbedding,
             T::VoiceProfileIdentifier,
@@ -2456,6 +2481,50 @@ impl DbHandle {
         Ok(row)
     }
 
+    /// Upserts the local `user_preferences` snapshot and queues Turso push (`row_id` = `user_id`).
+    pub fn upsert_user_preferences_for_cloud_push(
+        &self,
+        user_id: &str,
+        payload_json: &str,
+        updated_at: i64,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO user_preferences (user_id, payload_json, updated_at, row_version)
+             VALUES (?1, ?2, ?3, 1)
+             ON CONFLICT(user_id) DO UPDATE SET
+               payload_json = excluded.payload_json,
+               updated_at = excluded.updated_at,
+               deleted_at = NULL",
+            params![user_id, payload_json, updated_at],
+        )?;
+        Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::UserPreferences, user_id)?;
+        Ok(())
+    }
+
+    /// Reads one `user_preferences` row for upsert into Turso / libSQL.
+    pub fn user_preferences_row_for_cloud_push(
+        &self,
+        user_id: &str,
+    ) -> Result<Option<crate::sync::UserPreferencesPushRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT user_id, payload_json, updated_at, deleted_at
+             FROM user_preferences WHERE user_id = ?1",
+        )?;
+        let row = stmt
+            .query_row(params![user_id], |r| {
+                Ok(crate::sync::UserPreferencesPushRow {
+                    user_id: r.get(0)?,
+                    payload_json: r.get(1)?,
+                    updated_at: r.get(2)?,
+                    deleted_at: r.get(3)?,
+                })
+            })
+            .optional()?;
+        Ok(row)
+    }
+
     /// Reads one `voice_profile` row for upsert into a Turso / libSQL remote that mirrors local DDL.
     pub fn voice_profile_row_for_cloud_push(
         &self,
@@ -2601,6 +2670,28 @@ impl DbHandle {
                 row.created_at,
                 row.last_seen_at,
                 row.removed_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn apply_user_preferences_from_remote_pull(
+        &self,
+        row: &crate::sync::UserPreferencesPushRow,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO user_preferences (user_id, payload_json, updated_at, deleted_at, row_version)
+             VALUES (?1, ?2, ?3, ?4, 1)
+             ON CONFLICT(user_id) DO UPDATE SET
+               payload_json = excluded.payload_json,
+               updated_at = excluded.updated_at,
+               deleted_at = excluded.deleted_at",
+            params![
+                row.user_id,
+                row.payload_json,
+                row.updated_at,
+                row.deleted_at,
             ],
         )?;
         Ok(())
@@ -4212,19 +4303,67 @@ impl DbHandle {
         if cleaned.is_empty() {
             return Ok(String::new());
         }
+        let stamp_uid = voice_library_stamp_user_id();
+        let now = now_ms();
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id FROM voice_profile WHERE lower(name) = lower(?1) ORDER BY created_at ASC LIMIT 1",
-        )?;
-        let mut rows = stmt.query_map(params![cleaned], |row| row.get::<_, String>(0))?;
-        if let Some(existing) = rows.next().transpose()? {
-            return Ok(existing);
+
+        if let Some(ref uid) = stamp_uid {
+            let mut stmt = conn.prepare(
+                "SELECT id FROM voice_profile \
+                 WHERE lower(name) = lower(?1) AND user_id = ?2 \
+                 ORDER BY created_at ASC LIMIT 1",
+            )?;
+            if let Some(existing) = stmt
+                .query_row(params![cleaned, uid], |row| row.get::<_, String>(0))
+                .optional()?
+            {
+                return Ok(existing);
+            }
+            let mut stmt = conn.prepare(
+                "SELECT id FROM voice_profile \
+                 WHERE lower(name) = lower(?1) \
+                   AND (user_id IS NULL OR TRIM(COALESCE(user_id, '')) = '') \
+                 ORDER BY created_at ASC LIMIT 1",
+            )?;
+            if let Some(orphan_id) = stmt
+                .query_row(params![cleaned], |row| row.get::<_, String>(0))
+                .optional()?
+            {
+                conn.execute(
+                    "UPDATE voice_profile SET user_id = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![uid, now, orphan_id],
+                )?;
+                Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::VoiceProfile, &orphan_id)?;
+                return Ok(orphan_id);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id FROM voice_profile \
+                 WHERE lower(name) = lower(?1) \
+                   AND (user_id IS NULL OR TRIM(COALESCE(user_id, '')) = '') \
+                 ORDER BY created_at ASC LIMIT 1",
+            )?;
+            if let Some(existing) = stmt
+                .query_row(params![cleaned], |row| row.get::<_, String>(0))
+                .optional()?
+            {
+                return Ok(existing);
+            }
         }
+
         let id = Uuid::new_v4().to_string();
-        conn.execute(
-            "INSERT INTO voice_profile (id, name, created_at) VALUES (?1, ?2, ?3)",
-            params![id, cleaned, now_ms()],
-        )?;
+        if let Some(ref uid) = stamp_uid {
+            conn.execute(
+                "INSERT INTO voice_profile (id, name, created_at, user_id, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, cleaned, now, uid, now],
+            )?;
+        } else {
+            conn.execute(
+                "INSERT INTO voice_profile (id, name, created_at) VALUES (?1, ?2, ?3)",
+                params![id, cleaned, now],
+            )?;
+        }
         Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::VoiceProfile, &id)?;
         Ok(id)
     }
@@ -4237,13 +4376,22 @@ impl DbHandle {
     ) -> Result<(), DbError> {
         let now = now_ms();
         let id = Uuid::new_v4().to_string();
+        let stamp = voice_library_stamp_user_id();
         let conn = self.conn.lock().unwrap();
-        let n = conn.execute(
-            "INSERT OR IGNORE INTO voice_profile_identifier
-             (id, voice_profile_id, vendor, identifier, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![id, voice_profile_id, vendor, identifier, now],
-        )?;
+        let n = match &stamp {
+            Some(uid) => conn.execute(
+                "INSERT OR IGNORE INTO voice_profile_identifier
+                 (id, voice_profile_id, vendor, identifier, created_at, user_id, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![id, voice_profile_id, vendor, identifier, now, uid, now],
+            )?,
+            None => conn.execute(
+                "INSERT OR IGNORE INTO voice_profile_identifier
+                 (id, voice_profile_id, vendor, identifier, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, voice_profile_id, vendor, identifier, now],
+            )?,
+        };
         if n > 0 {
             Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::VoiceProfileIdentifier, &id)?;
         }
@@ -4259,12 +4407,25 @@ impl DbHandle {
             return Ok(());
         }
         let id = Uuid::new_v4().to_string();
+        let now = now_ms();
+        let stamp = voice_library_stamp_user_id();
         let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO voice_embedding (id, voice_profile_id, embedding, created_at)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![id, voice_profile_id, f32_to_blob(embedding), now_ms()],
-        )?;
+        match &stamp {
+            Some(uid) => {
+                conn.execute(
+                    "INSERT INTO voice_embedding (id, voice_profile_id, embedding, created_at, user_id, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![id, voice_profile_id, f32_to_blob(embedding), now, uid, now],
+                )?;
+            }
+            None => {
+                conn.execute(
+                    "INSERT INTO voice_embedding (id, voice_profile_id, embedding, created_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![id, voice_profile_id, f32_to_blob(embedding), now],
+                )?;
+            }
+        }
         Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::VoiceEmbedding, &id)?;
         Ok(())
     }
@@ -4311,15 +4472,17 @@ impl DbHandle {
 
     #[allow(dead_code)]
     pub fn get_voice_profile_embeddings(&self) -> Result<Vec<VoiceProfileEmbedding>, DbError> {
+        let scope = voice_library_stamp_user_id();
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT ve.voice_profile_id, vp.name, ve.embedding
              FROM voice_embedding ve
              JOIN voice_profile vp ON vp.id = ve.voice_profile_id
+             WHERE (?1 IS NULL OR vp.user_id = ?1)
              ORDER BY ve.created_at ASC",
         )?;
         let rows = stmt
-            .query_map([], |row| {
+            .query_map(params![scope], |row| {
                 Ok(VoiceProfileEmbedding {
                     voice_profile_id: row.get(0)?,
                     profile_name: row.get(1)?,
@@ -4331,16 +4494,17 @@ impl DbHandle {
     }
 
     pub fn get_enrollments_by_vendor(&self, vendor: &str) -> Result<Vec<VoiceEnrollment>, DbError> {
+        let scope = voice_library_stamp_user_id();
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT vp.name, vpi.identifier
              FROM voice_profile_identifier vpi
              JOIN voice_profile vp ON vp.id = vpi.voice_profile_id
-             WHERE vpi.vendor = ?1
+             WHERE vpi.vendor = ?1 AND (?2 IS NULL OR vp.user_id = ?2)
              ORDER BY vp.created_at ASC, vpi.created_at ASC",
         )?;
         let rows = stmt
-            .query_map(params![vendor], |row| {
+            .query_map(params![vendor, scope], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -4407,6 +4571,7 @@ impl DbHandle {
     }
 
     pub fn list_voice_library_profiles(&self) -> Result<Vec<VoiceLibraryProfileRow>, DbError> {
+        let scope = voice_library_stamp_user_id();
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT
@@ -4421,10 +4586,11 @@ impl DbHandle {
              LEFT JOIN speaker sp ON sp.voice_profile_id = vp.id
              LEFT JOIN meeting m ON m.id = sp.meeting_id AND m.deleted_at IS NULL
              LEFT JOIN transcript_segment ts ON ts.speaker_id = sp.id
+             WHERE (?1 IS NULL OR vp.user_id = ?1)
              GROUP BY vp.id, vp.name
              ORDER BY sessions_attended DESC, total_speaking_ms DESC, vp.created_at ASC",
         )?;
-        let rows = stmt.query_map([], |row| {
+        let rows = stmt.query_map(params![scope], |row| {
             Ok(VoiceLibraryProfileRow {
                 id: row.get(0)?,
                 name: row.get(1)?,
@@ -4517,10 +4683,11 @@ impl DbHandle {
         if trimmed.is_empty() {
             return Ok(());
         }
+        let now = now_ms();
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "UPDATE voice_profile SET name = ?1 WHERE id = ?2",
-            params![trimmed, voice_profile_id],
+            "UPDATE voice_profile SET name = ?1, updated_at = ?3 WHERE id = ?2",
+            params![trimmed, voice_profile_id, now],
         )?;
         Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::VoiceProfile, voice_profile_id)?;
         Ok(())
@@ -5887,7 +6054,7 @@ mod overlapping_schema_migration_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(cursors, 12);
+        assert_eq!(cursors, 13);
     }
 
     #[test]
@@ -6378,6 +6545,8 @@ mod overlapping_schema_migration_tests {
     #[test]
     fn voice_stack_row_for_cloud_push_reads_snapshots() {
         use super::DbHandle;
+        use crate::sync::supabase_auth;
+        supabase_auth::test_reset_session_and_disk();
         let db = DbHandle::open_in_memory().unwrap();
         mark_install_device_sync_clean(&db);
         let pid = db.upsert_voice_profile_by_name("Alice").unwrap();
@@ -6424,6 +6593,60 @@ mod overlapping_schema_migration_tests {
             .voice_profile_row_for_cloud_push("nope")
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn upsert_voice_profile_by_name_scopes_per_actor_and_adopts_orphan() {
+        use super::DbHandle;
+        use crate::sync::supabase_auth;
+        supabase_auth::test_reset_session_and_disk();
+        let db = DbHandle::open_in_memory().unwrap();
+        let orphan = db.upsert_voice_profile_by_name("Jordan").unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            let uid: Option<String> = conn
+                .query_row(
+                    "SELECT user_id FROM voice_profile WHERE id = ?1",
+                    params![orphan],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap()
+                .flatten();
+            assert!(uid.is_none() || uid.as_deref() == Some(""));
+        }
+
+        supabase_auth::test_seed_session_for_user_with_access_token("user-a", "tok-a");
+        let claimed = db.upsert_voice_profile_by_name("Jordan").unwrap();
+        assert_eq!(claimed, orphan);
+        {
+            let conn = db.conn.lock().unwrap();
+            let ua: String = conn
+                .query_row(
+                    "SELECT user_id FROM voice_profile WHERE id = ?1",
+                    params![orphan],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(ua, "user-a");
+        }
+
+        supabase_auth::test_seed_session_for_user_with_access_token("user-b", "tok-b");
+        let other = db.upsert_voice_profile_by_name("Jordan").unwrap();
+        assert_ne!(other, orphan);
+        {
+            let conn = db.conn.lock().unwrap();
+            let ub: String = conn
+                .query_row(
+                    "SELECT user_id FROM voice_profile WHERE id = ?1",
+                    params![other],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(ub, "user-b");
+        }
+
+        supabase_auth::test_reset_session_and_disk();
     }
 
     #[test]
