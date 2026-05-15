@@ -265,6 +265,13 @@ pub fn run_post_meeting(
         lines_res?
     };
 
+    // If the user trashed or permanently removed the session while batch STT was running, STT may
+    // still return an empty `transcript_lines` (e.g. silence). Treat that as cooperative cancel so
+    // the UI gets `post-processing-cancelled` instead of a scary `summary-error`.
+    if should_abort_post_processing(db.as_ref(), meeting_id) {
+        return Err(POST_PROCESSING_ABORTED_MSG.into());
+    }
+
     if transcript_lines.is_empty() {
         return Err("Transcription produced no usable lines.".into());
     }
