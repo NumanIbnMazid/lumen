@@ -260,7 +260,7 @@ pnpm check-version             # fail if any manifest disagrees (runs in CI)
 node scripts/sync-app-version.mjs --set 0.2.0   # bump all manifests to 0.2.0
 ```
 
-- **Shipping:** Push an annotated tag `v*` (for example `v0.2.0`). [`.github/workflows/release.yml`](.github/workflows/release.yml) aligns manifests to the tag, builds **macOS arm64/x64**, **Linux x64** (`.deb` + `.AppImage`), and **Windows x64** (**`*-setup.exe`** via NSIS plus **`.msi`** via WiX), uploads each installer as an artifact, then creates a **published** GitHub Release with all assets attached. Tags containing `-` (for example `v1.0.0-rc.1`) are marked **prerelease**. Regenerate branded installer bitmaps after changing colors: `pnpm generate-installer-assets`.
+- **Shipping:** Push an annotated tag `v*` (for example `v0.2.0`). [`.github/workflows/release.yml`](.github/workflows/release.yml) aligns manifests to the tag, then builds **six** native targets: **macOS** (`aarch64-apple-darwin`, `x86_64-apple-darwin`), **Linux** (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`), **Windows** (`x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`). Each job uploads installers under an artifact folder named **`lumen-<rust-target-triple>`** (for example `lumen-aarch64-pc-windows-msvc`). macOS ships `.dmg`; Linux ships `.deb` and `.AppImage`; Windows ships **`*-setup.exe`** (NSIS) and **`.msi`** (WiX). A **published** GitHub Release attaches all artifacts. Tags containing `-` (for example `v1.0.0-rc.1`) are marked **prerelease**. Regenerate branded installer bitmaps after changing colors: `pnpm generate-installer-assets`.
 
 ---
 
