@@ -73,8 +73,9 @@ pub fn persist_batch_segments_replace_live(
         .get_transcript_segments(meeting_id)
         .map_err(|e| format!("snapshot transcript: {e}"))?;
 
-    db.clear_meeting_live_transcript_and_speakers(meeting_id)
-        .map_err(|e| format!("clear transcript: {e}"))?;
+    // F23: do NOT clear here — the clear + apply is run atomically below via
+    // `clear_and_apply_transcript_document_with_rebuild` so a mid-flight failure
+    // can never leave the meeting with no segments and a stale queue row.
 
     let mut label_to_id: HashMap<String, String> = HashMap::new();
     let mut reusable_speaker_ids: VecDeque<String> = VecDeque::new();
@@ -212,8 +213,8 @@ pub fn persist_batch_segments_replace_live(
         },
     };
 
-    db.apply_transcript_document_with_rebuild(meeting_id, &doc)
-        .map_err(|e| format!("apply_transcript_document_with_rebuild: {e}"))?;
+    db.clear_and_apply_transcript_document_with_rebuild(meeting_id, &doc)
+        .map_err(|e| format!("clear_and_apply_transcript_document_with_rebuild: {e}"))?;
 
     let _ = app.emit("speaker-updated", meeting_id.to_string());
     Ok(())

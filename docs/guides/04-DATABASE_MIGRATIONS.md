@@ -107,9 +107,40 @@ Turso does **not** read `user_version` from the desktop app. You ship SQL separa
 
 ### 5.1 Policy
 
+> **!!! Baseline vs incremental migrations**
+>
+> `turso-baseline-schema.sql` is for **empty Turso databases only**. It
+> accumulates the full DDL up to the current version.
+>
+> For an **existing Turso database** that was previously seeded from an older
+> baseline, apply the incremental `turso-migration-NNNN-*.sql` files in
+> numeric order instead. Mixing baseline + incremental on the same DB will
+> error (CREATE TABLE conflicts) or, worse, silently leave the DB in a
+> half-migrated state.
+>
+> The `_schema_version` table (added by this branch) tracks applied
+> versions; run `python3 scripts/turso_migrate.py --check` to inspect.
+
 - **Baseline** accumulates the full DDL for new DBs; keep it consistent with what the **latest** app expects to `INSERT` / `SELECT`.
 - **Incremental** files are for operators upgrading an old Turso URL: apply migrations **in numeric order** after reading each file’s header comment.
 - Replicated tables must stay **compatible** with the Rust `upsert_*` / `fetch_*` helpers in `sync/turso.rs`.
+
+### 5.1.1 Destructive operations (`flush` and `cleanup`)
+
+Two SQL files under `docs/sql/` perform `DROP TABLE` and need extra care:
+
+| File | Purpose | Safety |
+|------|---------|--------|
+| `turso-flush-replicated-tables.sql` | Reset a remote to empty (dev / disaster recovery). | **Destructive.** Run only against non-production DBs or after a Turso backup. |
+| `turso-cleanup-0015.sql` | Drop legacy per-row tables (`transcript_segment`, `speaker`, `speaker_embedding`) that brief 0015 replaced with `transcript_document`. | **Run only after a grace period (30 days recommended) once every device in the tenant is on a 0015-or-newer build.** Verify no recent `INSERT` traffic on those tables (Turso dashboard SQL editor) before applying. |
+
+Both files trigger the operator-confirmation prompt in `scripts/turso_migrate.py`
+(the script matches `*flush*` and `*cleanup*` filenames). Run them explicitly, for example:
+
+```bash
+python3 scripts/turso_migrate.py docs/sql/turso-cleanup-0015.sql \
+  --require-confirmation I_UNDERSTAND_DROP_LEGACY_TRANSCRIPT_TABLES
+```
 
 ### 5.2 Pairing with local `user_version`
 

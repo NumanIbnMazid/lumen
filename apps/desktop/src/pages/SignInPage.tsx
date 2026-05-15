@@ -65,6 +65,7 @@ export function SignInPage() {
   }, [email, password, load, navigate, reportAuthUiError]);
 
   const onGoogleSignIn = useCallback(async () => {
+    if (busy || googleOauthBusy) return;
     setErr(null);
     setGoogleOauthBusy(true);
     try {
@@ -77,7 +78,7 @@ export function SignInPage() {
     } finally {
       setGoogleOauthBusy(false);
     }
-  }, [load, navigate, reportAuthUiError]);
+  }, [busy, googleOauthBusy, load, navigate, reportAuthUiError]);
 
   const onSignOut = useCallback(async () => {
     setErr(null);

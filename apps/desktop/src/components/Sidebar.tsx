@@ -1,7 +1,9 @@
-import { convertFileSrc, invoke } from '@tauri-apps/api/core';
+import { invoke } from '@tauri-apps/api/core';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { NavLink, useLocation, useNavigate } from 'react-router-dom';
 
+import { usePolling } from '../hooks/usePolling.js';
+import { useProfileAvatar } from '../hooks/useProfileAvatar.js';
 import { useSettings } from '../hooks/useSettings.js';
 import { APP_NAME } from '../lib/brand.js';
 import type { SupabaseAuthStatus } from '../lib/diagnosticsTypes.js';
@@ -73,10 +75,10 @@ const COLLAPSE_KEY = 'lumen:sidebar-collapsed';
 
 function SidebarAccountSection({ collapsed }: { collapsed: boolean }) {
   const navigate = useNavigate();
+  const location = useLocation();
   const { settings } = useSettings();
   const [auth, setAuth] = useState<SupabaseAuthStatus | undefined>(undefined);
   const [open, setOpen] = useState(false);
-  const [avatarSrc, setAvatarSrc] = useState<string | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
 
   const load = useCallback(async () => {
@@ -88,11 +90,10 @@ function SidebarAccountSection({ collapsed }: { collapsed: boolean }) {
     }
   }, []);
 
-  useEffect(() => {
-    void load();
-    const t = window.setInterval(() => void load(), 5000);
-    return () => window.clearInterval(t);
-  }, [load]);
+  // Poll the Supabase auth status. Once the initial state is loaded we drop to
+  // a slower cadence and pause while the window is hidden or offline.
+  const pollInterval = auth === undefined ? 5000 : 30000;
+  usePolling(load, true, pollInterval, { pauseWhenHidden: true, pauseWhenOffline: true });
 
   const name = useMemo(() => {
     if (auth?.signedIn) {
@@ -103,32 +104,15 @@ function SidebarAccountSection({ collapsed }: { collapsed: boolean }) {
     return 'Account';
   }, [auth, settings?.cloudAccountProfile?.displayName]);
 
+  const avatarFileName = auth?.signedIn ? settings?.cloudAccountProfile?.avatarFileName : null;
+  const { src: avatarSrc } = useProfileAvatar(avatarFileName);
+
+  // Close the account menu on route change so navigating elsewhere doesn't
+  // leave a popover hanging open over the new page.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentionally re-run when `pathname` changes
   useEffect(() => {
-    if (!auth?.signedIn) {
-      setAvatarSrc(null);
-      return;
-    }
-    let cancelled = false;
-    const run = async () => {
-      const fn = settings?.cloudAccountProfile?.avatarFileName?.trim();
-      if (!fn) {
-        if (!cancelled) setAvatarSrc(null);
-        return;
-      }
-      try {
-        const p = await invoke<string | null>('resolve_profile_avatar_path', {
-          avatarFileName: fn,
-        });
-        if (!cancelled) setAvatarSrc(p ? convertFileSrc(p) : null);
-      } catch {
-        if (!cancelled) setAvatarSrc(null);
-      }
-    };
-    void run();
-    return () => {
-      cancelled = true;
-    };
-  }, [auth?.signedIn, settings?.cloudAccountProfile?.avatarFileName]);
+    setOpen(false);
+  }, [location.pathname]);
 
   useEffect(() => {
     const onDoc = (e: MouseEvent) => {
@@ -177,7 +161,13 @@ function SidebarAccountSection({ collapsed }: { collapsed: boolean }) {
           }}
         >
           {avatarSrc ? (
-            <img src={avatarSrc} alt="" className="h-full w-full object-cover" />
+            <img
+              src={avatarSrc}
+              alt=""
+              loading="lazy"
+              decoding="async"
+              className="h-full w-full object-cover"
+            />
           ) : (
             <span className="uppercase tracking-tight" aria-hidden>
               {name.slice(0, 2).toUpperCase()}

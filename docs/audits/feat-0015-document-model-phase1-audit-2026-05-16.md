@@ -31,6 +31,70 @@ By subsystem: Sync 20 · DB 21 · IPC 17 · Frontend 24 · SQL/CI/Docs 13 (after
 
 ---
 
+## Resolution status (post-audit)
+
+Progress on `feat/0015-document-model-phase1` **after** this audit was written. Severity tags in the tables below are the **original** audit labels, not a re-triage.
+
+### Addressed (finding intent met in current branch)
+
+| F-id | Notes |
+|------|--------|
+| **F1** | Pull apply + `sync_pull_cursor` advance share one SQLite transaction (`DbHandle::run_pull_apply_transaction`, `apply_*_from_remote_pull_conn`, transcript pull on `Transaction`). |
+| **F2** | Summary child rows carry parent `created_at` floor; Turso pull uses `COALESCE(updated_at, summary.created_at)`; regression test for pull watermarks. |
+| **F9** | Covered by the F2 watermark / `created_at` floor (NULL `updated_at` children no longer cap the batch at `0`). |
+| **F17** | Push error text stored on `sync_state` is redacted for PII before length clipping. |
+| **F22** | Transcript document rebuild enqueues cloud push inside the same transaction as commit (no mutex gap). |
+| **F23** | Clear + apply uses transactional `clear_and_apply_*` paths. |
+| **F24** | `speaker_embedding.server_version` preserved on materialised-view upsert (hotfix / migration path). |
+| **F25** | Bulk speaker-embedding fetch when building transcript JSON (`WHERE speaker_id IN (...)`). |
+| **F28** | `user_id` resolution for replicated meetings runs inside the document upsert transaction. |
+| **F29** | Long-text LZ1 backfill releases the DB mutex between batch rounds. |
+| **F32** | M20 sync-state backfill skips rows under meetings with `deleted_at IS NOT NULL`. |
+| **F33** | Empty decoded speaker-embedding vectors log a warning. |
+| **F41** | `get_sync_status_summary` uses a cached “URL configured?” snapshot (`ipc/cloud_sync.rs` + bootstrap init), not `env::var` on every poll. |
+| **F45** | `remove_device` verifies device ownership via `cloud_sync_actor_user_id()`. |
+| **F46** | `trigger_cloud_sync_now` errors when a tick is already active. |
+| **F57** | Sidebar steady poll uses `usePolling` with stable deps (no leaked interval per render). |
+| **F58** | Cloud sync settings tech-details poll uses the same `usePolling` pattern. |
+| **F61** | Sidebar account menu closes on route change (`useEffect` on `location.pathname`). |
+| **F62** | Sidebar poll pauses when the window is hidden or offline (`usePolling` options). |
+| **F63** | Sign-in OAuth handler guards re-entry when `busy` or `googleOauthBusy`. |
+| **F64** | Cloud sync activity indicator shows a skeleton until the first summary resolves. |
+| **F68** | `useOnlineCloudSync` debounce is cancelled on unmount and guarded after async work. |
+| **F74** | Activity indicator uses `role="status"` with the live region. |
+| **F75** | “Time ago” clamps to `Math.max(0, …)` for clock skew. |
+| **F82** | `docs/sql/turso-cleanup-0015.sql` for FK-safe drops of legacy Turso transcript tables. |
+| **F83** | Destructive Turso SQL gated behind explicit operator confirmation in `turso_migrate.py` (per migrations guide). |
+| **F84** | Turso `_schema_version` in baseline + migrate recording for drift detection. |
+| **F86** | `turso_migrate.py` dry-run prints statement-kind summary without logging secrets. |
+| **F89** | Migration guide states baseline vs incremental Turso paths are mutually exclusive contexts. |
+| **F90** | Migrate script redacts tokens / sensitive fragments in HTTP error paths. |
+
+### Partially addressed (follow-up still warranted)
+
+| F-id | Notes |
+|------|--------|
+| **F11** | `secure_token_storage` Cargo feature + optional `keyring` removes `unexpected_cfgs` and enables OS keychain when built with the feature; **default** installs may still use the on-disk JSON fallback until that policy changes. |
+| **F12** | **`user_preferences` pull:** merge failures return `DbError::PullApply` so the **pull cursor does not advance**. Broader “log + continue” paths, **`sync_state.last_error`**, and Help/diagnostics surfacing for **all** pull tables are not fully implemented. |
+| **F85** | Inline `Cargo.toml` comments added for several dependencies; full dependency audit / unused-dep removal not completed. |
+| **F95** | `briefs/0014-cloud-sync-and-profiles.md` links brief 0015 at the top; explicit **§B / §D** supersession notes called out in the audit are not fully expanded there yet. |
+
+### Open (not in the tables above)
+
+**Sync:** F3, F4, F5, F6, F7, F8, F10, F13, F14, F15, F16, F18, F19, F20, F21.
+
+**DB:** F26, F27, F30, F31, F34, F35, F36, F37, F38, F39, F40.
+
+**IPC / main:** F42, F43, F44, F47, F48, F49, F50, F51, F52, F53, F54, F55, F56.
+
+**Frontend:** F59, F60, F65, F66, F67, F69, F70, F71, F72, F73, F76, F77, F78, F79, F80.
+
+**SQL / CI / docs:** F81, F87, F88, F91, F92, F93, F94.
+
+Reconcile this section whenever the branch advances; counts here are **not** subtracted from the original severity totals in **Counts**.
+
+---
+
 ## Findings
 
 Numbered F1…F95. Within each section, sorted Critical → Nit.

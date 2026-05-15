@@ -824,7 +824,9 @@ pub async fn fetch_summaries_changed_since_remote(
 }
 
 pub(crate) fn summary_section_pull_watermark(row: &super::SummarySectionPushRow) -> i64 {
-    row.updated_at.unwrap_or(0)
+    row.updated_at
+        .unwrap_or(row.summary_created_at)
+        .max(row.summary_created_at)
 }
 
 pub async fn fetch_summary_sections_changed_since_remote(
@@ -835,12 +837,13 @@ pub async fn fetch_summary_sections_changed_since_remote(
 ) -> Result<Vec<super::SummarySectionPushRow>, String> {
     let mut rows = conn
         .query(
-            "SELECT id, summary_id, position, title, content, speakers_json, anchor_time_s, \
-             transcript_context, end_time_s, original_content, manually_edited_at, user_id, updated_at, deleted_at \
-             FROM summary_section \
-             WHERE COALESCE(updated_at, 0) > ?1 \
-               AND (?2 = '' OR user_id = ?3) \
-             ORDER BY COALESCE(updated_at, 0) ASC \
+            "SELECT ss.id, ss.summary_id, s.created_at, ss.position, ss.title, ss.content, ss.speakers_json, ss.anchor_time_s, \
+             ss.transcript_context, ss.end_time_s, ss.original_content, ss.manually_edited_at, ss.user_id, ss.updated_at, ss.deleted_at \
+             FROM summary_section ss \
+             INNER JOIN summary s ON s.id = ss.summary_id \
+             WHERE COALESCE(ss.updated_at, s.created_at) > ?1 \
+               AND (?2 = '' OR ss.user_id = ?3) \
+             ORDER BY COALESCE(ss.updated_at, s.created_at) ASC \
              LIMIT ?4",
             libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
         )
@@ -855,25 +858,28 @@ pub async fn fetch_summary_sections_changed_since_remote(
         out.push(super::SummarySectionPushRow {
             id: row.get(0).map_err(|e| format!("{e}"))?,
             summary_id: row.get(1).map_err(|e| format!("{e}"))?,
-            position: row.get(2).map_err(|e| format!("{e}"))?,
-            title: row.get(3).map_err(|e| format!("{e}"))?,
-            content: row.get(4).map_err(|e| format!("{e}"))?,
-            speakers_json: row.get(5).map_err(|e| format!("{e}"))?,
-            anchor_time_s: row.get(6).map_err(|e| format!("{e}"))?,
-            transcript_context: row.get(7).map_err(|e| format!("{e}"))?,
-            end_time_s: row.get(8).map_err(|e| format!("{e}"))?,
-            original_content: row.get(9).map_err(|e| format!("{e}"))?,
-            manually_edited_at: row.get(10).map_err(|e| format!("{e}"))?,
-            user_id: row.get(11).map_err(|e| format!("{e}"))?,
-            updated_at: row.get(12).map_err(|e| format!("{e}"))?,
-            deleted_at: row.get(13).map_err(|e| format!("{e}"))?,
+            summary_created_at: row.get(2).map_err(|e| format!("{e}"))?,
+            position: row.get(3).map_err(|e| format!("{e}"))?,
+            title: row.get(4).map_err(|e| format!("{e}"))?,
+            content: row.get(5).map_err(|e| format!("{e}"))?,
+            speakers_json: row.get(6).map_err(|e| format!("{e}"))?,
+            anchor_time_s: row.get(7).map_err(|e| format!("{e}"))?,
+            transcript_context: row.get(8).map_err(|e| format!("{e}"))?,
+            end_time_s: row.get(9).map_err(|e| format!("{e}"))?,
+            original_content: row.get(10).map_err(|e| format!("{e}"))?,
+            manually_edited_at: row.get(11).map_err(|e| format!("{e}"))?,
+            user_id: row.get(12).map_err(|e| format!("{e}"))?,
+            updated_at: row.get(13).map_err(|e| format!("{e}"))?,
+            deleted_at: row.get(14).map_err(|e| format!("{e}"))?,
         });
     }
     Ok(out)
 }
 
 pub(crate) fn summary_action_item_pull_watermark(row: &super::SummaryActionItemPushRow) -> i64 {
-    row.updated_at.unwrap_or(0)
+    row.updated_at
+        .unwrap_or(row.summary_created_at)
+        .max(row.summary_created_at)
 }
 
 pub async fn fetch_summary_action_items_changed_since_remote(
@@ -884,11 +890,12 @@ pub async fn fetch_summary_action_items_changed_since_remote(
 ) -> Result<Vec<super::SummaryActionItemPushRow>, String> {
     let mut rows = conn
         .query(
-            "SELECT id, summary_id, position, text, user_id, updated_at, deleted_at \
-             FROM summary_action_item \
-             WHERE COALESCE(updated_at, 0) > ?1 \
-               AND (?2 = '' OR user_id = ?3) \
-             ORDER BY COALESCE(updated_at, 0) ASC \
+            "SELECT sai.id, sai.summary_id, s.created_at, sai.position, sai.text, sai.user_id, sai.updated_at, sai.deleted_at \
+             FROM summary_action_item sai \
+             INNER JOIN summary s ON s.id = sai.summary_id \
+             WHERE COALESCE(sai.updated_at, s.created_at) > ?1 \
+               AND (?2 = '' OR sai.user_id = ?3) \
+             ORDER BY COALESCE(sai.updated_at, s.created_at) ASC \
              LIMIT ?4",
             libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
         )
@@ -903,18 +910,21 @@ pub async fn fetch_summary_action_items_changed_since_remote(
         out.push(super::SummaryActionItemPushRow {
             id: row.get(0).map_err(|e| format!("{e}"))?,
             summary_id: row.get(1).map_err(|e| format!("{e}"))?,
-            position: row.get(2).map_err(|e| format!("{e}"))?,
-            text: row.get(3).map_err(|e| format!("{e}"))?,
-            user_id: row.get(4).map_err(|e| format!("{e}"))?,
-            updated_at: row.get(5).map_err(|e| format!("{e}"))?,
-            deleted_at: row.get(6).map_err(|e| format!("{e}"))?,
+            summary_created_at: row.get(2).map_err(|e| format!("{e}"))?,
+            position: row.get(3).map_err(|e| format!("{e}"))?,
+            text: row.get(4).map_err(|e| format!("{e}"))?,
+            user_id: row.get(5).map_err(|e| format!("{e}"))?,
+            updated_at: row.get(6).map_err(|e| format!("{e}"))?,
+            deleted_at: row.get(7).map_err(|e| format!("{e}"))?,
         });
     }
     Ok(out)
 }
 
 pub(crate) fn summary_timestamp_pull_watermark(row: &super::SummaryTimestampPushRow) -> i64 {
-    row.updated_at.unwrap_or(0)
+    row.updated_at
+        .unwrap_or(row.summary_created_at)
+        .max(row.summary_created_at)
 }
 
 pub async fn fetch_summary_timestamps_changed_since_remote(
@@ -925,11 +935,12 @@ pub async fn fetch_summary_timestamps_changed_since_remote(
 ) -> Result<Vec<super::SummaryTimestampPushRow>, String> {
     let mut rows = conn
         .query(
-            "SELECT id, summary_id, label, time_s, user_id, updated_at, deleted_at \
-             FROM summary_timestamp \
-             WHERE COALESCE(updated_at, 0) > ?1 \
-               AND (?2 = '' OR user_id = ?3) \
-             ORDER BY COALESCE(updated_at, 0) ASC \
+            "SELECT st.id, st.summary_id, s.created_at, st.label, st.time_s, st.user_id, st.updated_at, st.deleted_at \
+             FROM summary_timestamp st \
+             INNER JOIN summary s ON s.id = st.summary_id \
+             WHERE COALESCE(st.updated_at, s.created_at) > ?1 \
+               AND (?2 = '' OR st.user_id = ?3) \
+             ORDER BY COALESCE(st.updated_at, s.created_at) ASC \
              LIMIT ?4",
             libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
         )
@@ -944,11 +955,12 @@ pub async fn fetch_summary_timestamps_changed_since_remote(
         out.push(super::SummaryTimestampPushRow {
             id: row.get(0).map_err(|e| format!("{e}"))?,
             summary_id: row.get(1).map_err(|e| format!("{e}"))?,
-            label: row.get(2).map_err(|e| format!("{e}"))?,
-            time_s: row.get(3).map_err(|e| format!("{e}"))?,
-            user_id: row.get(4).map_err(|e| format!("{e}"))?,
-            updated_at: row.get(5).map_err(|e| format!("{e}"))?,
-            deleted_at: row.get(6).map_err(|e| format!("{e}"))?,
+            summary_created_at: row.get(2).map_err(|e| format!("{e}"))?,
+            label: row.get(3).map_err(|e| format!("{e}"))?,
+            time_s: row.get(4).map_err(|e| format!("{e}"))?,
+            user_id: row.get(5).map_err(|e| format!("{e}"))?,
+            updated_at: row.get(6).map_err(|e| format!("{e}"))?,
+            deleted_at: row.get(7).map_err(|e| format!("{e}"))?,
         });
     }
     Ok(out)
@@ -1192,5 +1204,30 @@ mod remote_credentials_tests {
         assert!(!super::uses_env_token_as_turso_bearer());
         std::env::remove_var("LUMEN_CLOUD_SYNC_AUTH_TOKEN");
         assert!(!super::uses_env_token_as_turso_bearer());
+    }
+
+    #[test]
+    fn summary_pull_watermarks_use_parent_created_floor() {
+        let sec = crate::sync::SummarySectionPushRow {
+            id: "a".into(),
+            summary_id: "b".into(),
+            summary_created_at: 42,
+            position: 0,
+            title: String::new(),
+            content: String::new(),
+            speakers_json: None,
+            anchor_time_s: None,
+            transcript_context: None,
+            end_time_s: None,
+            original_content: None,
+            manually_edited_at: None,
+            user_id: None,
+            updated_at: None,
+            deleted_at: None,
+        };
+        assert_eq!(super::summary_section_pull_watermark(&sec), 42);
+        let mut sec2 = sec.clone();
+        sec2.updated_at = Some(99);
+        assert_eq!(super::summary_section_pull_watermark(&sec2), 99);
     }
 }

@@ -276,6 +276,8 @@ pub struct SummaryPushRow {
 pub struct SummarySectionPushRow {
     pub id: String,
     pub summary_id: String,
+    /// Parent `summary.created_at` (joined) — pull watermark floor when `updated_at` is NULL (audit F2).
+    pub summary_created_at: i64,
     pub position: i64,
     pub title: String,
     pub content: String,
@@ -294,6 +296,7 @@ pub struct SummarySectionPushRow {
 pub struct SummaryActionItemPushRow {
     pub id: String,
     pub summary_id: String,
+    pub summary_created_at: i64,
     pub position: i64,
     pub text: String,
     pub user_id: Option<String>,
@@ -305,6 +308,7 @@ pub struct SummaryActionItemPushRow {
 pub struct SummaryTimestampPushRow {
     pub id: String,
     pub summary_id: String,
+    pub summary_created_at: i64,
     pub label: String,
     pub time_s: f64,
     pub user_id: Option<String>,

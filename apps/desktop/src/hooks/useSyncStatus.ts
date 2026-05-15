@@ -117,7 +117,7 @@ function formatPending(n: number): string {
 
 function formatLastSynced(unixMs: number | null): string | null {
   if (unixMs == null || unixMs <= 0) return null;
-  const ago = Date.now() - unixMs;
+  const ago = Math.max(0, Date.now() - unixMs);
   if (ago < 5_000) return 'Last sync just now';
   if (ago < 60_000) return `Last sync ${Math.round(ago / 1000)}s ago`;
   if (ago < 3_600_000) return `Last sync ${Math.round(ago / 60_000)} min ago`;

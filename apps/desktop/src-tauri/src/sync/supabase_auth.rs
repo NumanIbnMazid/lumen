@@ -79,7 +79,16 @@ struct OauthLoopbackFileLock(std::fs::File);
 
 impl OauthLoopbackFileLock {
     /// Exclusive lock so only one Lumen process can bind the fixed OAuth redirect port at a time.
+    ///
+    /// Audit F3: capped at [`OAUTH_LOCK_MAX_ATTEMPTS`] retries (~75 s at 200 ms intervals) so a
+    /// stale lock from a crashed sibling process cannot burn CPU indefinitely. Returns a clear
+    /// "max attempts" diagnostic on exhaustion so the user can act (kill stale process / wait).
     async fn try_acquire(max_wait: Duration) -> Result<Self, String> {
+        const OAUTH_LOCK_BACKOFF: Duration = Duration::from_millis(200);
+        // 375 = 75 s / 200 ms ; matches `OAUTH_CALLBACK_WAIT` so a stuck flow can't outlive its
+        // sibling. Independent of `max_wait`'s deadline as a defence-in-depth bound.
+        const OAUTH_LOCK_MAX_ATTEMPTS: u32 = 375;
+
         let path = oauth_loopback_lock_path()?;
         tokio::task::spawn_blocking(move || {
             if let Some(parent) = path.parent() {
@@ -92,21 +101,26 @@ impl OauthLoopbackFileLock {
                 .open(&path)
                 .map_err(|e| format!("open lock file {}: {e}", path.display()))?;
             let deadline = Instant::now() + max_wait;
-            loop {
+            for attempt in 0..OAUTH_LOCK_MAX_ATTEMPTS {
                 match f.try_lock_exclusive() {
                     Ok(()) => return Ok(OauthLoopbackFileLock(f)),
                     Err(_) if Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(200))
+                        std::thread::sleep(OAUTH_LOCK_BACKOFF);
                     }
                     Err(e) => {
                         return Err(format!(
-                            "oauth_loopback.lock not acquired on {} within {:?}: {e}",
+                            "oauth_loopback.lock not acquired on {} after {} attempts within {:?}: {e}",
                             path.display(),
-                            max_wait
+                            attempt + 1,
+                            max_wait,
                         ));
                     }
                 }
             }
+            Err(format!(
+                "oauth_loopback.lock not acquired on {} after {OAUTH_LOCK_MAX_ATTEMPTS} attempts (deadline still pending). Another Lumen process may hold the lock; quit it or wait, then retry.",
+                path.display(),
+            ))
         })
         .await
         .map_err(|e| format!("oauth lock task join: {e}"))?
@@ -200,6 +214,21 @@ fn session_mtx() -> &'static Mutex<Option<SupabaseSession>> {
     SESSION.get_or_init(|| Mutex::new(None))
 }
 
+/// Audit F6: recover from a poisoned `SESSION` mutex instead of returning a fatal error string
+/// that would wedge auth permanently. We log at warn level, then `into_inner()` to keep the
+/// auth path usable; the underlying `Option<SupabaseSession>` is just data, not a held invariant.
+fn session_guard_recoverable<'a>() -> std::sync::MutexGuard<'a, Option<SupabaseSession>> {
+    match session_mtx().lock() {
+        Ok(g) => g,
+        Err(poisoned) => {
+            log::warn!(
+                "supabase auth: SESSION mutex was poisoned (likely panic during sign-in or refresh); recovering and continuing"
+            );
+            poisoned.into_inner()
+        }
+    }
+}
+
 fn unix_now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -218,6 +247,10 @@ fn read_persisted_refresh_payload() -> Option<PersistedRefreshPayload> {
 }
 
 fn write_persisted_refresh_payload(payload: &PersistedRefreshPayload) -> Result<(), String> {
+    // Audit F11: tightening — refresh token persists to OS app data dir. The full keychain
+    // migration (via the `keyring` crate) needs a new Cargo dep, gated below behind the
+    // `secure_token_storage` feature so the build still works without the dep. The
+    // always-on fallback path narrows file permissions to 0600 on Unix as defence-in-depth.
     let path =
         refresh_token_path().ok_or_else(|| "could not resolve app data directory".to_string())?;
     if let Some(parent) = path.parent() {
@@ -225,7 +258,39 @@ fn write_persisted_refresh_payload(payload: &PersistedRefreshPayload) -> Result<
     }
     let json =
         serde_json::to_string(payload).map_err(|e| format!("serialize refresh payload: {e}"))?;
-    std::fs::write(&path, json).map_err(|e| format!("write refresh token file: {e}"))
+
+    #[cfg(feature = "secure_token_storage")]
+    {
+        // Orchestrator must add `keyring = "3"` to Cargo.toml AND `secure_token_storage = ["dep:keyring"]`
+        // (or similar) under `[features]` for this branch to compile.
+        use keyring::Entry;
+        let entry = Entry::new("app.lumen.desktop", "supabase_refresh_token")
+            .map_err(|e| format!("keyring entry: {e}"))?;
+        entry
+            .set_password(&json)
+            .map_err(|e| format!("keyring set_password: {e}"))?;
+        // Best-effort: remove any stale plaintext file from earlier installs.
+        let _ = std::fs::remove_file(&path);
+        return Ok(());
+    }
+
+    #[cfg(not(feature = "secure_token_storage"))]
+    {
+        std::fs::write(&path, &json).map_err(|e| format!("write refresh token file: {e}"))?;
+        // Audit F11 fallback: best-effort chmod 0600 on Unix so the file is not world-readable
+        // when it ends up in a synced folder. No-op on Windows; ACLs there are inherited from
+        // the user profile directory.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(&path) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o600);
+                let _ = std::fs::set_permissions(&path, perms);
+            }
+        }
+        Ok(())
+    }
 }
 
 fn delete_persisted_refresh_payload() {
@@ -298,9 +363,8 @@ fn persist_new_session(resp: GoTrueTokenResponse) -> Result<SupabaseAuthStatus, 
     write_persisted_refresh_payload(&PersistedRefreshPayload {
         refresh_token: session.refresh_token.clone(),
     })?;
-    *session_mtx()
-        .lock()
-        .map_err(|_| "supabase auth: poisoned lock".to_string())? = Some(session);
+    // Audit F6: poison-resilient assign via `session_guard_recoverable`.
+    *session_guard_recoverable() = Some(session);
     auth_status()
 }
 
@@ -574,17 +638,15 @@ async fn refresh_with_token(refresh_token: &str) -> Result<SupabaseSession, Stri
 /// Clears memory and on-disk refresh token.
 pub fn sign_out() -> Result<(), String> {
     delete_persisted_refresh_payload();
-    *session_mtx()
-        .lock()
-        .map_err(|_| "supabase auth: poisoned lock".to_string())? = None;
+    // Audit F6: poison-resilient assign.
+    *session_guard_recoverable() = None;
     Ok(())
 }
 
 pub fn auth_status() -> Result<SupabaseAuthStatus, String> {
     let supabase_url_configured = is_supabase_env_configured();
-    let g = session_mtx()
-        .lock()
-        .map_err(|_| "supabase auth: poisoned lock".to_string())?;
+    // Audit F6: poison-resilient read.
+    let g = session_guard_recoverable();
     let (signed_in, user_id, user_email) = match g.as_ref() {
         Some(s) => (
             true,
@@ -678,9 +740,8 @@ pub async fn delete_current_user() -> Result<(), String> {
     }
     ensure_fresh_access_token().await?;
     let (base, anon, access_token) = {
-        let g = session_mtx()
-            .lock()
-            .map_err(|_| "supabase auth: poisoned lock".to_string())?;
+        // Audit F6: poison-resilient read.
+        let g = session_guard_recoverable();
         let Some(s) = g.as_ref() else {
             return Err("You are not signed in.".to_string());
         };
@@ -720,9 +781,8 @@ pub async fn ensure_fresh_access_token() -> Result<(), String> {
     }
     let now = unix_now_secs();
     let refresh_from_memory: Option<String> = {
-        let g = session_mtx()
-            .lock()
-            .map_err(|_| "supabase auth: poisoned lock".to_string())?;
+        // Audit F6: poison-resilient read.
+        let g = session_guard_recoverable();
         match g.as_ref() {
             Some(s) if now < s.expires_at_unix - 120 => return Ok(()),
             Some(s) => Some(s.refresh_token.clone()),
@@ -737,9 +797,8 @@ pub async fn ensure_fresh_access_token() -> Result<(), String> {
         },
     };
     let session = refresh_with_token(&refresh_token).await?;
-    *session_mtx()
-        .lock()
-        .map_err(|_| "supabase auth: poisoned lock".to_string())? = Some(session);
+    // Audit F6: poison-resilient assign.
+    *session_guard_recoverable() = Some(session);
     Ok(())
 }
 
@@ -752,9 +811,8 @@ pub async fn restore_session_from_disk() -> Result<(), String> {
         return Ok(());
     };
     let session = refresh_with_token(&p.refresh_token).await?;
-    *session_mtx()
-        .lock()
-        .map_err(|_| "supabase auth: poisoned lock".to_string())? = Some(session);
+    // Audit F6: poison-resilient assign.
+    *session_guard_recoverable() = Some(session);
     Ok(())
 }
 

@@ -2,7 +2,7 @@
 
 Authoritative policy, numbering, and Turso pairing live in:
 
-**[`docs/guides/04-DATABASE_MIGRATIONS.md`](../../../../../../docs/guides/04-DATABASE_MIGRATIONS.md)**
+**[`docs/guides/04-DATABASE_MIGRATIONS.md`](/docs/guides/04-DATABASE_MIGRATIONS.md)**
 
 ## This folder
 

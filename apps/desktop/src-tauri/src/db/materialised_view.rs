@@ -130,13 +130,23 @@ pub(crate) fn apply_transcript_document_in_transaction(
         }
         let emb = super::blob_to_f32(&bytes);
         if emb.is_empty() {
+            log::warn!(
+                "materialised_view: speaker {} embedding bytes decoded to empty f32 slice (audit F33)",
+                sp.id
+            );
             continue;
         }
         let blob = super::f32_to_blob(&emb);
+        // F24: preserve any existing `server_version` on the row so a local rebuild
+        // after a remote pull does not silently regress the cloud-sync version and
+        // allow stale local data to win on the next conflict resolution.
         tx.execute(
             "INSERT INTO speaker_embedding (speaker_id, embedding, created_at)
              VALUES (?1, ?2, ?3)
-             ON CONFLICT(speaker_id) DO UPDATE SET embedding = excluded.embedding, created_at = excluded.created_at",
+             ON CONFLICT(speaker_id) DO UPDATE SET
+               embedding = excluded.embedding,
+               created_at = excluded.created_at,
+               server_version = COALESCE(speaker_embedding.server_version, excluded.server_version)",
             params![sp.id, blob, now],
         )?;
     }

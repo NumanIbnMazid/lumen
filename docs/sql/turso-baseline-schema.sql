@@ -26,6 +26,15 @@
 -- Turso hosted libSQL does not allow `PRAGMA journal_mode` / similar on remote
 -- connections; omit PRAGMAs here. The desktop app still sets them locally.
 
+-- Tracks which `turso-migration-NNNN-*.sql` files have been applied to this
+-- remote. Populated by `scripts/turso_migrate.py` after each successful apply;
+-- inspect with `python3 scripts/turso_migrate.py --check`.
+CREATE TABLE IF NOT EXISTS _schema_version (
+    version INTEGER PRIMARY KEY,
+    applied_at INTEGER NOT NULL,
+    filename TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS meeting (
     id TEXT PRIMARY KEY,
     title TEXT,

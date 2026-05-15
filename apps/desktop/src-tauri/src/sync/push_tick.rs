@@ -246,7 +246,8 @@ pub fn cloud_sync_url_configured_without_token() -> bool {
 
 fn clip_push_error_message(msg: &str) -> String {
     const MAX_CHARS: usize = 400;
-    let mut it = msg.chars();
+    let redacted = crate::sync::pull_tick::redact_pii(msg);
+    let mut it = redacted.chars();
     let head: String = it.by_ref().take(MAX_CHARS).collect();
     if it.next().is_none() {
         head

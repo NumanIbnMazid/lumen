@@ -39,22 +39,52 @@ pub fn import_profile_avatar(source_path: String) -> Result<String, String> {
     Ok(dest_name)
 }
 
+/// True when `name` matches the strict pattern `profile_avatar.<ext>` where `<ext>` is 1–8
+/// ASCII alphanumeric characters. Anything else (path separators, `..`, dotfiles, unicode
+/// look-alikes) is rejected up front so a hand-crafted IPC call can't escape `~/.lumen`.
+fn is_valid_avatar_file_name(name: &str) -> bool {
+    let Some(ext) = name.strip_prefix("profile_avatar.") else {
+        return false;
+    };
+    if ext.is_empty() || ext.len() > 8 {
+        return false;
+    }
+    ext.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
 /// Resolves a stored avatar file name to an absolute path when the file exists.
+///
+/// Validates `avatar_file_name` against [`is_valid_avatar_file_name`] **and** canonicalizes
+/// the resolved path back to confirm it still sits under `lumen_home()` — defence in depth
+/// against any future filename whitelist regression.
 #[tauri::command]
 pub fn resolve_profile_avatar_path(avatar_file_name: String) -> Result<Option<String>, String> {
     let t = avatar_file_name.trim();
     if t.is_empty() {
         return Ok(None);
     }
-    if t.contains('/') || t.contains('\\') || !t.starts_with("profile_avatar.") {
+    if t.contains('/') || t.contains('\\') || !is_valid_avatar_file_name(t) {
         return Err("Invalid avatar file name.".to_string());
     }
-    let p = lumen_home().join(t);
-    if p.is_file() {
-        Ok(Some(p.to_string_lossy().into_owned()))
-    } else {
-        Ok(None)
+    let home = lumen_home();
+    let p = home.join(t);
+    if !p.is_file() {
+        return Ok(None);
     }
+    // Canonicalize so a symlink/junction inside ~/.lumen pointing outside the home dir can't
+    // tunnel an attacker-controlled path back to the frontend's <img src>.
+    let canonical_home = home.canonicalize().unwrap_or(home);
+    let canonical_target = p
+        .canonicalize()
+        .map_err(|e| format!("resolve avatar path: {e}"))?;
+    if !canonical_target.starts_with(&canonical_home) {
+        log::warn!(
+            "rejected avatar path outside lumen_home: {}",
+            canonical_target.display()
+        );
+        return Err("Invalid avatar file name.".to_string());
+    }
+    Ok(Some(canonical_target.to_string_lossy().into_owned()))
 }
 
 /// Removes `profile_avatar.*` files from `~/.lumen` (e.g. after account deletion).

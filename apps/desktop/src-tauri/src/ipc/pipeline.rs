@@ -243,14 +243,21 @@ pub fn assign_speaker_name(
     db.update_speaker_name(&speaker_id, &name)
         .map_err(|e| e.to_string())?;
 
-    let mut meeting_emit: Option<String> = db
+    // Source of truth: the DB row. The frontend always assigns names against a known
+    // `speaker_id`; after the DB update lands, the speaker's `meeting_id` is canonical.
+    let db_meeting_id: Option<String> = db
         .get_speaker(&speaker_id)
         .map_err(|e| e.to_string())?
         .map(|s| s.meeting_id);
 
-    if meeting_emit.is_none() {
+    // Live buffer fallback: only consulted if the speaker isn't in the DB yet (a fresh segment
+    // that hasn't been persisted), and only to keep the in-memory snapshot consistent. We do
+    // **not** trust the live buffer's `meeting_id` over the DB's; if it disagrees with the DB
+    // we skip the event entirely rather than refresh the wrong session tab.
+    let mut fallback_meeting_id: Option<String> = None;
+    if db_meeting_id.is_none() {
         if let Some(buf) = audio.live_buffer_containing_speaker(&speaker_id) {
-            meeting_emit = buf.apply_speaker_name_if_in_buffer(&speaker_id, &name);
+            fallback_meeting_id = buf.apply_speaker_name_if_in_buffer(&speaker_id, &name);
         }
     }
 
@@ -273,10 +280,28 @@ pub fn assign_speaker_name(
             }
         }
     }
+    // Prefer the DB meeting_id (re-read in case a profile link rotated it). If the DB has no
+    // row, fall back to the live buffer — but only when the buffer's meeting matches what we
+    // started with above; an inconsistent buffer/db mismatch means the speaker was reassigned
+    // mid-flight and emitting either id risks refreshing the wrong tab.
     if let Ok(Some(speaker)) = db.get_speaker(&speaker_id) {
+        if let Some(ref initial) = db_meeting_id {
+            if &speaker.meeting_id != initial {
+                log::warn!(
+                    "assign_speaker_name: meeting_id changed between updates ({initial} -> {}); emitting refresh for the post-update value",
+                    speaker.meeting_id
+                );
+            }
+        }
         let _ = app.emit("speaker-updated", speaker.meeting_id);
-    } else if let Some(mid) = meeting_emit {
-        let _ = app.emit("speaker-updated", mid);
+    } else if let Some(fallback) = fallback_meeting_id {
+        // No DB row yet — and the live buffer told us which meeting owns this speaker. Safe
+        // to emit because there was no other source to disagree with.
+        let _ = app.emit("speaker-updated", fallback);
+    } else {
+        log::warn!(
+            "assign_speaker_name: speaker {speaker_id} has no meeting_id in DB or live buffer; skipping speaker-updated event"
+        );
     }
     Ok(())
 }

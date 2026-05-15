@@ -9,22 +9,26 @@ const ONLINE_DEBOUNCE_MS = 400;
  */
 export function useOnlineCloudSync(): void {
   useEffect(() => {
+    let cancelled = false;
     let debounceTimer: ReturnType<typeof setTimeout> | undefined;
 
     const runSync = () => {
-      if (!navigator.onLine) return;
+      if (cancelled || !navigator.onLine) return;
       void invoke('trigger_cloud_sync_now').catch(() => {});
     };
 
     const onOnline = () => {
       clearTimeout(debounceTimer);
-      debounceTimer = setTimeout(runSync, ONLINE_DEBOUNCE_MS);
+      debounceTimer = setTimeout(() => {
+        if (!cancelled) runSync();
+      }, ONLINE_DEBOUNCE_MS);
     };
 
     window.addEventListener('online', onOnline);
     if (navigator.onLine) runSync();
 
     return () => {
+      cancelled = true;
       clearTimeout(debounceTimer);
       window.removeEventListener('online', onOnline);
     };

@@ -3,8 +3,11 @@
 > **Status:** Plan
 > **Owner:** Numan Ibn Mazid
 > **Tracks:** AUTH / DB / STORAGE / DESKTOP / INFRA
-
-## Problem
+>
+> **Supersedes (transcript path):** Per-row Turso replication of `transcript_segment` /
+> `speaker` / `speaker_embedding` is retired in favour of the document model in
+> [`briefs/0015-cloud-sync-document-model.md`](0015-cloud-sync-document-model.md)
+> (phase 4+). This brief remains the source for profiles, devices, and the rest of sync.
 
 Lumen is local-only today. Everything lives in `~/.lumen/lumen.db` (SQLite)
 plus AES-GCM encrypted WAVs on disk. A user who installs Lumen on a second

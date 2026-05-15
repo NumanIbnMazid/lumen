@@ -446,6 +446,9 @@ fn load_optional_dotenv_files() {
 fn main() {
     install_bootstrap_panic_hook();
     load_optional_dotenv_files();
+    // Snapshot LUMEN_CLOUD_SYNC_URL presence into the IPC cache so the sidebar's 1–2 s status
+    // poll skips `env::var` on the hot path (see `ipc::cloud_sync::init_cloud_sync_config_cache`).
+    crate::ipc::cloud_sync::init_cloud_sync_config_cache();
     log_bootstrap(&format!(
         "Lumen {} ({}) starting",
         env!("CARGO_PKG_VERSION"),

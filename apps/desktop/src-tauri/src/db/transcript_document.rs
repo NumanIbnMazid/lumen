@@ -2,8 +2,9 @@
 //! (brief 0015 phase 2 dual-write; phase 3 rebuilds relational tables from this document).
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
+use std::ops::Deref;
 
 use super::{document_codec, materialised_view, meeting_locally_purged_conn, DbError, DbHandle};
 
@@ -83,12 +84,39 @@ fn build_json_from_db(
         return Ok(None);
     }
 
+    // F25: collect every speaker id we may need an embedding for (own-meeting speakers
+    // plus orphan speakers referenced by segments) and fetch them all in one query.
+    let mut all_speaker_ids: Vec<String> = speakers.iter().map(|s| s.id.clone()).collect();
+    for t in &segments {
+        if let Some(raw) = t
+            .speaker_id
+            .as_ref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            if !all_speaker_ids.iter().any(|id| id == raw) {
+                all_speaker_ids.push(raw.to_string());
+            }
+        }
+    }
+    let embedding_blobs = db.get_speaker_embeddings_bulk(&all_speaker_ids)?;
+    let embed_b64_for = |id: &str| -> Option<String> {
+        embedding_blobs
+            .get(id)
+            .filter(|b| !b.is_empty())
+            .map(|b| {
+                let f = super::blob_to_f32(b);
+                if f.is_empty() {
+                    None
+                } else {
+                    Some(embedding_to_b64(&f))
+                }
+            })
+            .flatten()
+    };
+
     let mut speaker_json: Vec<TranscriptSpeakerJson> = Vec::with_capacity(speakers.len());
     for s in &speakers {
-        let emb_b64 = match db.get_speaker_embedding(&s.id)? {
-            Some(v) if !v.is_empty() => Some(embedding_to_b64(&v)),
-            _ => None,
-        };
         speaker_json.push(TranscriptSpeakerJson {
             id: s.id.clone(),
             label: s.label.clone(),
@@ -97,7 +125,7 @@ fn build_json_from_db(
             match_source: s.match_source.clone(),
             created_at: s.created_at,
             updated_at: s.updated_at.unwrap_or(s.created_at),
-            embedding_b64: emb_b64,
+            embedding_b64: embed_b64_for(&s.id),
         });
     }
 
@@ -118,10 +146,7 @@ fn build_json_from_db(
         seen_ids.insert(raw.to_string());
         if let Some(sp) = db.get_speaker(raw)? {
             if sp.meeting_id == meeting_id {
-                let emb_b64 = match db.get_speaker_embedding(&sp.id)? {
-                    Some(v) if !v.is_empty() => Some(embedding_to_b64(&v)),
-                    _ => None,
-                };
+                let emb_b64 = embed_b64_for(&sp.id);
                 speaker_json.push(TranscriptSpeakerJson {
                     id: sp.id,
                     label: sp.label,
@@ -263,6 +288,20 @@ pub(crate) fn transcript_json_from_live_buffer(
     }))
 }
 
+/// Inside a pull transaction: apply remote `transcript_document` without cloud enqueue (audit F1).
+pub(crate) fn apply_transcript_document_from_remote_pull_tx(
+    tx: &Transaction<'_>,
+    row: &crate::sync::TranscriptDocumentPushRow,
+) -> Result<(), DbError> {
+    if meeting_locally_purged_conn(tx, &row.meeting_id)? {
+        return Ok(());
+    }
+    let json = document_codec::gunzip_json_bytes(&row.content).map_err(DbError::Io)?;
+    let doc: TranscriptJson = serde_json::from_slice(&json)?;
+    materialised_view::apply_transcript_document_in_transaction(tx, &row.meeting_id, &doc)?;
+    Ok(())
+}
+
 /// Upserts the gzip JSON blob for `meeting_id` from `doc` (no relational writes).
 pub(crate) fn upsert_transcript_document_row(
     conn: &Connection,
@@ -333,40 +372,27 @@ impl DbHandle {
         self.apply_transcript_document_with_rebuild_inner(meeting_id, doc, true)
     }
 
-    /// Applies a remote `transcript_document` row locally without re-enqueueing cloud push.
-    pub(crate) fn apply_transcript_document_from_remote_pull(
-        &self,
-        row: &crate::sync::TranscriptDocumentPushRow,
-    ) -> Result<(), DbError> {
-        let conn = self.conn.lock().unwrap();
-        if meeting_locally_purged_conn(&conn, &row.meeting_id)? {
-            return Ok(());
-        }
-        drop(conn);
-        let json = document_codec::gunzip_json_bytes(&row.content).map_err(DbError::Io)?;
-        let doc: TranscriptJson = serde_json::from_slice(&json)?;
-        self.apply_transcript_document_with_rebuild_inner(&row.meeting_id, &doc, false)
-    }
-
     fn apply_transcript_document_with_rebuild_inner(
         &self,
         meeting_id: &str,
         doc: &TranscriptJson,
         enqueue_cloud: bool,
     ) -> Result<(), DbError> {
+        // F22: keep the mutex held across both the transaction commit and the
+        // cloud-push enqueue. The enqueue runs *inside* the same transaction so
+        // a concurrent writer cannot squeeze a stale document between commit
+        // and enqueue.
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         materialised_view::apply_transcript_document_in_transaction(&tx, meeting_id, doc)?;
-        tx.commit()?;
-        drop(conn);
         if enqueue_cloud {
-            let conn = self.conn.lock().unwrap();
             DbHandle::sync_enqueue_row_push_conn(
-                &conn,
+                tx.deref(),
                 crate::sync::SyncPushTable::TranscriptDocument,
                 meeting_id,
             )?;
         }
+        tx.commit()?;
         Ok(())
     }
 

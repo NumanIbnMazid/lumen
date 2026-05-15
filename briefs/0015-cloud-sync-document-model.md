@@ -9,6 +9,30 @@
 
 ---
 
+## 0. Phase 4 status (acceptance sign-off, 2026-05-16)
+
+This section tracks the actual landed state for Phase 4 (UI / operator surfaces),
+as of branch `feat/0015-document-model-phase1`. It is intentionally honest about
+what is done vs. deferred so reviewers do not have to diff the brief against the
+branch.
+
+| Item (from §11 / §13 Phase 4) | State | Notes |
+|---|---|---|
+| Sidebar cloud-sync status indicator | **DONE** | Wired through `useSyncStatus`; renders 5 states. |
+| Settings → Cloud sync panel (status, last ping, outstanding changes, max push rounds) | **DONE** | `apps/desktop/src/pages/SettingsCloudSync.tsx`. |
+| Settings → Devices panel | **DONE** | Lists devices with last-seen + remove. |
+| Help → Diagnostics extended with cloud sync rows | **DONE** | Shows pipeline URL host, bearer source, last error. |
+| Account dropdown status row (signed-in user, sync state) | **DONE** | Wired via Sidebar avatar menu. |
+| First-pull banner (new-device download progress) | **VERIFY / FOLLOW-UP** | Code path present; needs an end-to-end run on a fresh install to confirm banner copy and dismissal behaviour. |
+| Integration tests (brief §11) | **DEFERRED** | Tracked as a separate follow-up PR; vitest harness landed without the brief-required cases. |
+| Operator runbook (brief §12) | **IN PROGRESS** | Lives in `docs/guides/03-CLOUD_SYNC_SUPABASE_AND_TURSO.md`; cleanup-migration step added by F82 of the 2026-05-16 audit. |
+
+The non-UI items (document codec, transcript document apply, local materialised
+view, live in-memory buffer, queue suppression) are covered by Phases 1–3 and
+were verified in the audit (see "What was checked but not flagged").
+
+---
+
 ## 1. Background
 
 Brief 0014 (cloud sync v1) syncs the desktop library to Turso by mirroring the local

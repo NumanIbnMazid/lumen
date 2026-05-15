@@ -22,6 +22,7 @@ import os
 import re
 import ssl
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -34,6 +35,17 @@ ENV_CHAIN: list[tuple[Path, bool]] = [
     (REPO_ROOT / "apps" / "desktop" / ".env", True),
     (REPO_ROOT / "apps" / "desktop" / "src-tauri" / ".env", True),
 ]
+
+SCHEMA_VERSION_DDL = """
+CREATE TABLE IF NOT EXISTS _schema_version (
+    version INTEGER PRIMARY KEY,
+    applied_at INTEGER NOT NULL,
+    filename TEXT NOT NULL
+);
+"""
+
+CONFIRM_FLUSH = "I_UNDERSTAND_FLUSH_REPLICATED_TABLES"
+CONFIRM_CLEANUP = "I_UNDERSTAND_DROP_LEGACY_TRANSCRIPT_TABLES"
 
 
 def load_dotenv_files() -> None:
@@ -204,6 +216,8 @@ def post_pipeline(url: str, token: str, statements: list[str], dry_run: bool) ->
                 payload = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
             detail = e.read().decode("utf-8", errors="replace")
+            if token and token in detail:
+                detail = detail.replace(token, "<token>")
             raise RuntimeError(f"HTTP {e.code}: {detail}") from e
         _raise_on_pipeline_errors(payload)
 
@@ -226,6 +240,85 @@ def _raise_on_pipeline_errors(payload: dict) -> None:
                 raise RuntimeError(f"execute error: {err}")
 
 
+def destructive_confirmation_required(filename: str) -> str | None:
+    n = filename.lower()
+    if "flush" in n and n.endswith(".sql"):
+        return CONFIRM_FLUSH
+    if "cleanup" in n and n.endswith(".sql"):
+        return CONFIRM_CLEANUP
+    return None
+
+
+def resolve_sql_path(path_str: str) -> Path:
+    p = Path(path_str).expanduser()
+    if p.is_file():
+        return p.resolve()
+    q = REPO_ROOT / path_str
+    if q.is_file():
+        return q.resolve()
+    raise FileNotFoundError(path_str)
+
+
+def migration_numeric_version(filename: str) -> int | None:
+    m = re.search(r"turso-migration-(\d+)", filename, re.I)
+    if not m:
+        return None
+    return int(m.group(1))
+
+
+def summarize_statement_kinds(stmts: list[str], limit: int = 16) -> str:
+    kinds: list[str] = []
+    for s in stmts[:limit]:
+        m = re.match(r"\s*(\w+)", s)
+        kinds.append(m.group(1).upper() if m else "?")
+    tail = " …" if len(stmts) > limit else ""
+    return ", ".join(kinds) + tail
+
+
+def ensure_schema_version_table(pipeline_url: str, token: str, dry_run: bool) -> None:
+    stmts = split_sql_statements(SCHEMA_VERSION_DDL)
+    post_pipeline(pipeline_url, token, stmts, dry_run=dry_run)
+
+
+def record_applied_migration(
+    pipeline_url: str, token: str, version: int, filename: str, dry_run: bool
+) -> None:
+    now_ms = int(time.time() * 1000)
+    fn_esc = filename.replace("'", "''")
+    sql = (
+        f"INSERT INTO _schema_version (version, applied_at, filename) "
+        f"VALUES ({version}, {now_ms}, '{fn_esc}') "
+        f"ON CONFLICT(version) DO UPDATE SET applied_at = {now_ms}, filename = '{fn_esc}'"
+    )
+    post_pipeline(pipeline_url, token, [sql], dry_run=dry_run)
+
+
+def fetch_remote_schema_versions_json(pipeline_url: str, token: str) -> dict:
+    sql = "SELECT version, applied_at, filename FROM _schema_version ORDER BY version ASC"
+    body = json.dumps(
+        {"requests": [{"type": "execute", "stmt": {"sql": sql}}, {"type": "close"}]}
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        pipeline_url,
+        data=body,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=120, context=_https_context()) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", errors="replace")
+        if token and token in detail:
+            detail = detail.replace(token, "<token>")
+        raise RuntimeError(f"HTTP {e.code}: {detail}") from e
+    _raise_on_pipeline_errors(payload)
+    return payload
+
+
 def migration_files(include_baseline: bool) -> list[Path]:
     files: list[Path] = []
     if include_baseline:
@@ -240,14 +333,28 @@ def migration_files(include_baseline: bool) -> list[Path]:
     return files
 
 
-def run_file(path: Path, pipeline_url: str, token: str, dry_run: bool) -> None:
+def run_file(
+    path: Path,
+    pipeline_url: str,
+    token: str,
+    dry_run: bool,
+    *,
+    record_migration_row: bool = True,
+) -> None:
     text = path.read_text(encoding="utf-8")
     stmts = split_sql_statements(text)
     if not stmts:
         print(f"[skip] {path.name}: no executable statements after comment strip")
         return
+    if dry_run:
+        kinds = summarize_statement_kinds(stmts)
+        print(f"[dry-run] {path.name}: {len(stmts)} statement(s) — {kinds}")
+        return
     print(f"[apply] {path.name} ({len(stmts)} statement(s))")
-    post_pipeline(pipeline_url, token, stmts, dry_run=dry_run)
+    post_pipeline(pipeline_url, token, stmts, dry_run=False)
+    ver = migration_numeric_version(path.name)
+    if record_migration_row and ver is not None:
+        record_applied_migration(pipeline_url, token, ver, path.name, dry_run=False)
 
 
 def selftest() -> None:
@@ -260,11 +367,21 @@ def selftest() -> None:
     assert len(split_sql_statements(s)) == 2
     s2 = "INSERT INTO t VALUES ('a''b');"
     assert split_sql_statements(s2) == ["INSERT INTO t VALUES ('a''b')"]
+    assert destructive_confirmation_required("turso-flush-replicated-tables.sql") == CONFIRM_FLUSH
+    assert destructive_confirmation_required("turso-cleanup-0015.sql") == CONFIRM_CLEANUP
+    assert destructive_confirmation_required("turso-migration-0015-transcript-document.sql") is None
+    assert migration_numeric_version("turso-migration-0016-user-preferences.sql") == 16
     print("selftest: ok")
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Apply Turso SQL migrations using .env credentials.")
+    parser = argparse.ArgumentParser(
+        description="Apply Turso SQL migrations using .env credentials.",
+        epilog=(
+            f"Destructive files require an exact --require-confirmation flag: "
+            f"flush → {CONFIRM_FLUSH}; cleanup → {CONFIRM_CLEANUP}."
+        ),
+    )
     parser.add_argument(
         "--baseline",
         action="store_true",
@@ -276,9 +393,25 @@ def main() -> int:
         help="Load .env and print what would run; no HTTP requests",
     )
     parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Query remote _schema_version and print rows (needs the same .env as apply).",
+    )
+    parser.add_argument(
+        "--require-confirmation",
+        metavar="SECRET",
+        default=None,
+        help="Exact acknowledgement string for destructive SQL (flush / cleanup files).",
+    )
+    parser.add_argument(
         "--selftest",
         action="store_true",
         help="Run built-in assertions and exit",
+    )
+    parser.add_argument(
+        "sql_paths",
+        nargs="*",
+        help="Optional SQL file paths; if set, only these run (instead of the default migration set).",
     )
     args = parser.parse_args()
     if args.selftest:
@@ -310,18 +443,76 @@ def main() -> int:
         print(f"Invalid URL: {e}", file=sys.stderr)
         return 2
 
-    files = migration_files(include_baseline=args.baseline)
+    if args.check:
+        try:
+            payload = fetch_remote_schema_versions_json(pipeline_url, token)
+        except RuntimeError as e:
+            print(str(e), file=sys.stderr)
+            return 1
+        print("_schema_version (remote):")
+        printed = False
+        for item in payload.get("results") or []:
+            if item.get("type") != "ok":
+                continue
+            resp = item.get("response") or {}
+            if resp.get("type") != "execute":
+                continue
+            res = resp.get("result") or {}
+            rows = res.get("rows") or []
+            cols = res.get("cols") or []
+            names: list[str] = []
+            for c in cols:
+                if isinstance(c, dict) and c.get("name"):
+                    names.append(str(c["name"]))
+                elif isinstance(c, str):
+                    names.append(c)
+            if names:
+                print("  " + " | ".join(names))
+            for row in rows:
+                if isinstance(row, list):
+                    print("  " + " | ".join(str(x) for x in row))
+                    printed = True
+            break
+        if not printed:
+            print("  (no rows yet — apply migrations once)")
+        return 0
+
+    if args.sql_paths:
+        try:
+            files = [resolve_sql_path(p) for p in args.sql_paths]
+        except FileNotFoundError as e:
+            print(f"SQL file not found: {e}", file=sys.stderr)
+            return 1
+    else:
+        files = migration_files(include_baseline=args.baseline)
+
     if not files:
-        print(f"No SQL files found under {DOCS_SQL}", file=sys.stderr)
+        print(f"No SQL files to apply.", file=sys.stderr)
         return 1
+
+    required: str | None = None
+    for f in files:
+        req = destructive_confirmation_required(f.name)
+        if req:
+            required = req
+    if required and args.require_confirmation != required:
+        print(
+            f"Refusing destructive SQL without the correct acknowledgement.\n"
+            f"Re-run with:  --require-confirmation {required}",
+            file=sys.stderr,
+        )
+        return 2
+
+    if not args.dry_run:
+        ensure_schema_version_table(pipeline_url, token, dry_run=False)
 
     if args.dry_run:
         print(f"Pipeline URL: {pipeline_url}")
         print(f"Files ({len(files)}):")
         for f in files:
-            print(f"  - {f.relative_to(REPO_ROOT)}")
+            print(f"  - {f}")
         for f in files:
-            run_file(f, pipeline_url, token, dry_run=True)
+            run_file(f, pipeline_url, token, dry_run=True, record_migration_row=False)
         return 0
 
     for f in files:

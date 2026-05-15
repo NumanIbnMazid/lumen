@@ -1,14 +1,20 @@
-import { convertFileSrc, invoke } from '@tauri-apps/api/core';
+// `convertFileSrc` is used elsewhere when resolving local asset paths; the avatar
+// itself is now resolved through the shared `useProfileAvatar` hook, which both
+// the sidebar and this page subscribe to.
+import { invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
-import { useCallback, useEffect, useState } from 'react';
+import { type KeyboardEvent, useCallback, useEffect, useRef, useState } from 'react';
 import DatePicker from 'react-datepicker';
 import { createPortal } from 'react-dom';
 import { Link, useNavigate } from 'react-router-dom';
 
 import 'react-datepicker/dist/react-datepicker.css';
 
+import { useProfileAvatar } from '../hooks/useProfileAvatar.js';
 import { type CloudAccountProfile, useSettings } from '../hooks/useSettings.js';
 import type { SupabaseAuthStatus } from '../lib/diagnosticsTypes.js';
+
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 function emptyProfile(): CloudAccountProfile {
   return {
@@ -27,7 +33,6 @@ export function AccountProfilePage() {
   const [auth, setAuth] = useState<SupabaseAuthStatus | undefined>(undefined);
   const [form, setForm] = useState<CloudAccountProfile>(emptyProfile());
   const [busy, setBusy] = useState(false);
-  const [avatarSrc, setAvatarSrc] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [okMsg, setOkMsg] = useState<string | null>(null);
   const [showDelete, setShowDelete] = useState(false);
@@ -35,6 +40,52 @@ export function AccountProfilePage() {
   const [showReset, setShowReset] = useState(false);
   const [resetEmail, setResetEmail] = useState('');
   const [resetBusy, setResetBusy] = useState(false);
+
+  // Modal focus management (basic — no focus-trap dependency). Captures the
+  // previously-focused element on open and restores it on close; modal
+  // container is `tabIndex={-1}` so we can focus it programmatically.
+  const resetModalRef = useRef<HTMLDivElement>(null);
+  const deleteModalRef = useRef<HTMLDivElement>(null);
+  const previouslyFocusedRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (!showReset) return;
+    previouslyFocusedRef.current = (document.activeElement as HTMLElement | null) ?? null;
+    resetModalRef.current?.focus();
+    return () => {
+      const el = previouslyFocusedRef.current;
+      if (el && typeof el.focus === 'function') el.focus();
+    };
+  }, [showReset]);
+
+  useEffect(() => {
+    if (!showDelete) return;
+    previouslyFocusedRef.current = (document.activeElement as HTMLElement | null) ?? null;
+    deleteModalRef.current?.focus();
+    return () => {
+      const el = previouslyFocusedRef.current;
+      if (el && typeof el.focus === 'function') el.focus();
+    };
+  }, [showDelete]);
+
+  const onResetKeyDown = useCallback((e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      setShowReset(false);
+    }
+  }, []);
+
+  const onDeleteKeyDown = useCallback((e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      setShowDelete(false);
+    }
+  }, []);
+
+  // Avatar lives in its own slice (shared cache via `useProfileAvatar`). The
+  // form changes per keystroke for other fields; isolating the avatar prevents
+  // a re-fetch every time the user types in the display-name input.
+  const { src: avatarSrc, reload: reloadAvatar } = useProfileAvatar(form.avatarFileName);
 
   const loadAuth = useCallback(async () => {
     try {
@@ -53,29 +104,6 @@ export function AccountProfilePage() {
     if (!settings) return;
     setForm(settings.cloudAccountProfile ?? emptyProfile());
   }, [settings]);
-
-  useEffect(() => {
-    let cancelled = false;
-    const run = async () => {
-      const name = form.avatarFileName?.trim();
-      if (!name) {
-        if (!cancelled) setAvatarSrc(null);
-        return;
-      }
-      try {
-        const p = await invoke<string | null>('resolve_profile_avatar_path', {
-          avatarFileName: name,
-        });
-        if (!cancelled) setAvatarSrc(p ? convertFileSrc(p) : null);
-      } catch {
-        if (!cancelled) setAvatarSrc(null);
-      }
-    };
-    void run();
-    return () => {
-      cancelled = true;
-    };
-  }, [form.avatarFileName]);
 
   const persistProfile = useCallback(
     async (next: CloudAccountProfile) => {
@@ -107,16 +135,20 @@ export function AccountProfilePage() {
       const next = { ...form, avatarFileName: fileName };
       setForm(next);
       await persistProfile(next);
+      // Drop any cached entry so the sidebar's `useProfileAvatar` re-resolves
+      // (the file on disk just changed even if the name re-used an old cache key).
+      reloadAvatar();
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
     }
-  }, [form, persistProfile]);
+  }, [form, persistProfile, reloadAvatar]);
 
   const onRemoveAvatar = useCallback(async () => {
     const next = { ...form, avatarFileName: null };
     setForm(next);
     await persistProfile(next);
-  }, [form, persistProfile]);
+    reloadAvatar();
+  }, [form, persistProfile, reloadAvatar]);
 
   const dobDate = (() => {
     const t = form.dateOfBirth.trim();
@@ -130,6 +162,9 @@ export function AccountProfilePage() {
     const dt = new Date(y, mo - 1, da);
     return Number.isNaN(dt.getTime()) ? null : dt;
   })();
+  // True when the user has typed something into DOB but it does not parse to a
+  // real calendar date (e.g. Feb 30) so we can surface the failure inline.
+  const dobInvalid = dobDate === null && form.dateOfBirth.trim() !== '';
 
   if (auth === undefined || !settings) {
     return (
@@ -293,6 +328,11 @@ export function AccountProfilePage() {
               popperContainer={({ children }) => createPortal(children, document.body)}
             />
           </div>
+          {dobInvalid ? (
+            <p className="text-xs" style={{ color: 'var(--lumen-status-warn-text)' }}>
+              That date is not valid on the calendar. Pick a real day or clear the field.
+            </p>
+          ) : null}
         </div>
 
         <label className="flex flex-col gap-1.5">
@@ -393,18 +433,29 @@ export function AccountProfilePage() {
 
       {showReset ? (
         <div
-          className="lumen-modal-panel fixed inset-0 z-50 flex items-center justify-center px-4"
+          ref={resetModalRef}
+          tabIndex={-1}
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="lumen-reset-modal-title"
+          onKeyDown={onResetKeyDown}
+          className="lumen-modal-panel fixed inset-0 z-50 flex items-center justify-center px-4 outline-none"
           style={{ backgroundColor: 'var(--lumen-modal-scrim)' }}
         >
           <div
             className="glass w-full max-w-md rounded-2xl p-6 space-y-4"
             style={{ borderColor: 'var(--lumen-glass-border)' }}
           >
-            <h3 className="text-base font-semibold" style={{ color: 'var(--lumen-text-primary)' }}>
+            <h3
+              id="lumen-reset-modal-title"
+              className="text-base font-semibold"
+              style={{ color: 'var(--lumen-text-primary)' }}
+            >
               Email reset link
             </h3>
             <input
               type="email"
+              pattern="[^\s@]+@[^\s@]+\.[^\s@]+"
               className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm outline-none focus:glass-input-focus"
               style={{ color: 'var(--lumen-text-primary)' }}
               value={resetEmail}
@@ -422,19 +473,26 @@ export function AccountProfilePage() {
               </button>
               <button
                 type="button"
-                disabled={resetBusy || !resetEmail.trim()}
+                disabled={resetBusy || !resetEmail.trim() || !EMAIL_PATTERN.test(resetEmail.trim())}
                 className="rounded-xl px-4 py-2 text-sm font-medium text-white disabled:opacity-40"
                 style={{
                   background:
                     'linear-gradient(135deg, var(--lumen-accent-from), var(--lumen-accent-via) 52%, var(--lumen-accent-to))',
                 }}
                 onClick={async () => {
+                  const candidate = resetEmail.trim();
+                  if (!EMAIL_PATTERN.test(candidate)) {
+                    setErr('Enter a valid email address.');
+                    return;
+                  }
                   setResetBusy(true);
                   setErr(null);
                   try {
-                    await invoke('supabase_request_password_reset', { email: resetEmail.trim() });
+                    await invoke('supabase_request_password_reset', { email: candidate });
                     setShowReset(false);
-                    setOkMsg('If that address has an account, a reset email is on its way.');
+                    setOkMsg(
+                      'If that address has an account, a reset email is on its way — check your inbox and spam folder.'
+                    );
                   } catch (e) {
                     setErr(e instanceof Error ? e.message : String(e));
                   } finally {
@@ -472,7 +530,12 @@ export function AccountProfilePage() {
 
       {showDelete ? (
         <div
-          className="lumen-modal-panel fixed inset-0 z-50 flex items-center justify-center px-4"
+          ref={deleteModalRef}
+          tabIndex={-1}
+          role="alertdialog"
+          aria-modal="true"
+          onKeyDown={onDeleteKeyDown}
+          className="lumen-modal-panel fixed inset-0 z-50 flex items-center justify-center px-4 outline-none"
           style={{ backgroundColor: 'var(--lumen-modal-scrim)' }}
         >
           <div

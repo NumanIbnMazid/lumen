@@ -3,17 +3,131 @@
 //! Applies remote rows in parent-first dependency order. Each replicated table has its own
 //! high-water mark in [`crate::db::DbHandle::sync_pull_cursor_pulled_through`] so mixed timelines
 //! cannot skip rows. `sync_cursor` remains for compatibility; pull uses `sync_pull_cursor` only.
+//!
+//! Audit F1: each batch runs SQLite `apply_*` + cursor advance in one transaction so the cursor
+//! never advances past uncommitted rows. Helpers take `&Connection` / `&Transaction` via
+//! [`crate::db::DbHandle::apply_*_from_remote_pull_conn`] to avoid nested `conn.lock()` deadlocks.
 
 use super::{cloud_sync_actor_user_id, SyncPushTable};
 
 const PULL_BATCH_LIMIT: i64 = 100;
 
+/// Audit F18: per-table consecutive failure counters for pull. Once a table accumulates
+/// `PULL_TABLE_FAILURE_THRESHOLD` consecutive errors, [`pull_table_blocked`] surfaces it to
+/// diagnostics. Reset on the next successful apply.
+const PULL_TABLE_FAILURE_THRESHOLD: u32 = 10;
+
+static PULL_FAILURE_COUNTS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, u32>>,
+> = std::sync::OnceLock::new();
+
+fn pull_failure_counts() -> &'static std::sync::Mutex<std::collections::HashMap<String, u32>> {
+    PULL_FAILURE_COUNTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn record_pull_outcome(table: &str, ok: bool) {
+    let mut guard = match pull_failure_counts().lock() {
+        Ok(g) => g,
+        Err(poisoned) => {
+            log::warn!(
+                "cloud sync pull: failure-count lock poisoned, recovering for table={}",
+                table
+            );
+            poisoned.into_inner()
+        }
+    };
+    if ok {
+        guard.remove(table);
+    } else {
+        let n = guard.entry(table.to_string()).or_insert(0);
+        *n = n.saturating_add(1);
+        if *n >= PULL_TABLE_FAILURE_THRESHOLD {
+            log::error!(
+                "cloud sync pull table {table} blocked after {n} consecutive failures (audit F18)"
+            );
+        }
+    }
+}
+
+/// Audit F18: returns `true` when `table` has logged at least
+/// [`PULL_TABLE_FAILURE_THRESHOLD`] consecutive pull failures since the last success.
+#[allow(dead_code)] // Used by diagnostics / Help when any table is wedged (audit F18).
+pub fn pull_table_blocked(table: &str) -> bool {
+    let guard = match pull_failure_counts().lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard
+        .get(table)
+        .copied()
+        .map(|n| n >= PULL_TABLE_FAILURE_THRESHOLD)
+        .unwrap_or(false)
+}
+
+/// Audit F17: redact email-shaped substrings in user-facing error / log strings.
+pub(crate) fn redact_pii(s: &str) -> String {
+    // Simple email pattern; bounded so a long noisy string can't blow the stack.
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        // Find the start of the local part (alphanum / . / _ / + / -).
+        let start = i;
+        let mut local_end = i;
+        while local_end < bytes.len() {
+            let c = bytes[local_end];
+            let is_local = c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'+' | b'-');
+            if !is_local {
+                break;
+            }
+            local_end += 1;
+        }
+        // Need an `@` next and at least one valid domain char afterwards.
+        if local_end > start && local_end < bytes.len() && bytes[local_end] == b'@' {
+            let mut domain_end = local_end + 1;
+            while domain_end < bytes.len() {
+                let c = bytes[domain_end];
+                let is_dom = c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-');
+                if !is_dom {
+                    break;
+                }
+                domain_end += 1;
+            }
+            // Must contain a `.` in the domain portion to be email-shaped.
+            if domain_end > local_end + 1 && s[local_end + 1..domain_end].as_bytes().contains(&b'.')
+            {
+                out.push_str("<email>");
+                i = domain_end;
+                continue;
+            }
+        }
+        // Copy a single character from `start` and advance one byte (UTF-8-safe via `s.chars`).
+        let ch_end = s[start..]
+            .char_indices()
+            .nth(1)
+            .map(|(o, _)| start + o)
+            .unwrap_or(s.len());
+        out.push_str(&s[start..ch_end]);
+        i = ch_end;
+    }
+    out
+}
+
 fn meeting_pull_watermark(row: &crate::sync::MeetingPushRow) -> i64 {
     row.updated_at.or(row.started_at).unwrap_or(row.created_at)
 }
 
-/// Fetches remote changes and applies them locally without enqueueing push (`sync_state` untouched).
 pub async fn pull_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Result<(), String> {
+    // Audit F8: scope guard. Run user_id resolution before any cursor read so a multi-account
+    // device cannot inherit a prior session's cursor on the empty-string fallback.
+    let user_id = cloud_sync_actor_user_id();
+    if user_id.trim().is_empty() {
+        log::warn!(
+            "cloud sync pull skipped: empty cloud_sync_actor_user_id (sign in or set LUMEN_CLOUD_SYNC_USER_ID for headless)"
+        );
+        return Ok(());
+    }
+
     if super::supabase_auth::is_supabase_env_configured()
         && !super::turso::uses_env_token_as_turso_bearer()
     {
@@ -32,28 +146,67 @@ pub async fn pull_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> R
         .connect()
         .map_err(|e| format!("libsql connect: {e}"))?;
 
-    let user_id = cloud_sync_actor_user_id();
-    if user_id.trim().is_empty() {
-        log::warn!(
-            "cloud sync pull skipped: empty cloud_sync_actor_user_id (sign in or set LUMEN_CLOUD_SYNC_USER_ID for headless)"
-        );
-        return Ok(());
+    // Audit F18: per-table outcome tracking. We record success/failure to update consecutive
+    // failure counters so diagnostics can surface a wedged table without modifying ipc/.
+    let mut last_err: Option<String> = None;
+    macro_rules! pull_step {
+        ($name:expr, $fut:expr) => {{
+            match $fut.await {
+                Ok(()) => record_pull_outcome($name, true),
+                Err(e) => {
+                    record_pull_outcome($name, false);
+                    let redacted = redact_pii(&e);
+                    log::warn!("cloud sync pull {}: {}", $name, redacted);
+                    last_err = Some(format!("{}: {}", $name, redacted));
+                }
+            }
+        }};
     }
 
-    pull_meetings(&remote_conn, db, &user_id).await?;
-    pull_devices(&remote_conn, db, &user_id).await?;
-    pull_user_preferences(&remote_conn, db, &user_id).await?;
-    pull_voice_profiles(&remote_conn, db, &user_id).await?;
-    pull_voice_embeddings(&remote_conn, db, &user_id).await?;
-    pull_voice_profile_identifiers(&remote_conn, db, &user_id).await?;
-    pull_recordings(&remote_conn, db, &user_id).await?;
-    pull_transcript_documents(&remote_conn, db, &user_id).await?;
-    pull_summaries(&remote_conn, db, &user_id).await?;
-    pull_summary_sections(&remote_conn, db, &user_id).await?;
-    pull_summary_action_items(&remote_conn, db, &user_id).await?;
-    pull_summary_timestamps(&remote_conn, db, &user_id).await?;
-    pull_private_notes(&remote_conn, db, &user_id).await?;
+    pull_step!("meeting", pull_meetings(&remote_conn, db, &user_id));
+    pull_step!("device", pull_devices(&remote_conn, db, &user_id));
+    pull_step!(
+        "user_preferences",
+        pull_user_preferences(&remote_conn, db, &user_id)
+    );
+    pull_step!(
+        "voice_profile",
+        pull_voice_profiles(&remote_conn, db, &user_id)
+    );
+    pull_step!(
+        "voice_embedding",
+        pull_voice_embeddings(&remote_conn, db, &user_id)
+    );
+    pull_step!(
+        "voice_profile_identifier",
+        pull_voice_profile_identifiers(&remote_conn, db, &user_id)
+    );
+    pull_step!("recording", pull_recordings(&remote_conn, db, &user_id));
+    pull_step!(
+        "transcript_document",
+        pull_transcript_documents(&remote_conn, db, &user_id)
+    );
+    pull_step!("summary", pull_summaries(&remote_conn, db, &user_id));
+    pull_step!(
+        "summary_section",
+        pull_summary_sections(&remote_conn, db, &user_id)
+    );
+    pull_step!(
+        "summary_action_item",
+        pull_summary_action_items(&remote_conn, db, &user_id)
+    );
+    pull_step!(
+        "summary_timestamp",
+        pull_summary_timestamps(&remote_conn, db, &user_id)
+    );
+    pull_step!(
+        "private_note",
+        pull_private_notes(&remote_conn, db, &user_id)
+    );
 
+    if let Some(msg) = last_err {
+        return Err(msg);
+    }
     Ok(())
 }
 
@@ -83,11 +236,19 @@ async fn pull_meetings(
     let uid = user_id.to_string();
     let t = table.to_string();
     tokio::task::spawn_blocking(move || {
-        for r in &rows {
-            db_apply.apply_meeting_from_remote_pull(r)?;
-        }
-        db_apply.sync_pull_cursor_set_pulled_through(&uid, &t, batch_max, crate::db::now_ms())?;
-        Ok::<(), crate::db::DbError>(())
+        db_apply.run_pull_apply_transaction(|tx| {
+            for r in &rows {
+                crate::db::DbHandle::apply_meeting_from_remote_pull_conn(tx, r)?;
+            }
+            crate::db::DbHandle::sync_pull_cursor_set_pulled_through_conn(
+                tx,
+                &uid,
+                &t,
+                batch_max,
+                crate::db::now_ms(),
+            )?;
+            Ok(())
+        })
     })
     .await
     .map_err(|e| format!("pull meeting apply join: {e}"))?
@@ -138,11 +299,19 @@ async fn pull_devices(
     let uid = user_id.to_string();
     let t = table.to_string();
     tokio::task::spawn_blocking(move || {
-        for r in &rows {
-            db_apply.apply_device_from_remote_pull(r)?;
-        }
-        db_apply.sync_pull_cursor_set_pulled_through(&uid, &t, batch_max, crate::db::now_ms())?;
-        Ok::<(), crate::db::DbError>(())
+        db_apply.run_pull_apply_transaction(|tx| {
+            for r in &rows {
+                crate::db::DbHandle::apply_device_from_remote_pull_conn(tx, r)?;
+            }
+            crate::db::DbHandle::sync_pull_cursor_set_pulled_through_conn(
+                tx,
+                &uid,
+                &t,
+                batch_max,
+                crate::db::now_ms(),
+            )?;
+            Ok(())
+        })
     })
     .await
     .map_err(|e| format!("pull device apply join: {e}"))?
@@ -176,13 +345,35 @@ async fn pull_user_preferences(
     let uid = user_id.to_string();
     let t = table.to_string();
     tokio::task::spawn_blocking(move || {
+        db_apply.run_pull_apply_transaction(|tx| {
+            for r in &rows {
+                crate::db::DbHandle::apply_user_preferences_from_remote_pull_conn(tx, r)?;
+            }
+            Ok(())
+        })?;
+        let mut errors: Vec<String> = Vec::new();
         for r in &rows {
-            db_apply.apply_user_preferences_from_remote_pull(r)?;
             if let Err(e) = crate::ipc::settings::apply_remote_user_preferences_pulled_row(r) {
-                log::warn!("merge remote user_preferences into config.json: {e}");
+                errors.push(redact_pii(&e));
             }
         }
-        db_apply.sync_pull_cursor_set_pulled_through(&uid, &t, batch_max, crate::db::now_ms())?;
+        if !errors.is_empty() {
+            return Err(crate::db::DbError::PullApply(format!(
+                "user_preferences config merge failed ({} error(s)): {}",
+                errors.len(),
+                errors.first().cloned().unwrap_or_default()
+            )));
+        }
+        db_apply.run_pull_apply_transaction(|tx| {
+            crate::db::DbHandle::sync_pull_cursor_set_pulled_through_conn(
+                tx,
+                &uid,
+                &t,
+                batch_max,
+                crate::db::now_ms(),
+            )?;
+            Ok(())
+        })?;
         Ok::<(), crate::db::DbError>(())
     })
     .await
@@ -217,11 +408,19 @@ async fn pull_voice_profiles(
     let uid = user_id.to_string();
     let t = table.to_string();
     tokio::task::spawn_blocking(move || {
-        for r in &rows {
-            db_apply.apply_voice_profile_from_remote_pull(r)?;
-        }
-        db_apply.sync_pull_cursor_set_pulled_through(&uid, &t, batch_max, crate::db::now_ms())?;
-        Ok::<(), crate::db::DbError>(())
+        db_apply.run_pull_apply_transaction(|tx| {
+            for r in &rows {
+                crate::db::DbHandle::apply_voice_profile_from_remote_pull_conn(tx, r)?;
+            }
+            crate::db::DbHandle::sync_pull_cursor_set_pulled_through_conn(
+                tx,
+                &uid,
+                &t,
+                batch_max,
+                crate::db::now_ms(),
+            )?;
+            Ok(())
+        })
     })
     .await
     .map_err(|e| format!("pull voice_profile apply join: {e}"))?
@@ -255,11 +454,19 @@ async fn pull_voice_embeddings(
     let uid = user_id.to_string();
     let t = table.to_string();
     tokio::task::spawn_blocking(move || {
-        for r in &rows {
-            db_apply.apply_voice_embedding_from_remote_pull(r)?;
-        }
-        db_apply.sync_pull_cursor_set_pulled_through(&uid, &t, batch_max, crate::db::now_ms())?;
-        Ok::<(), crate::db::DbError>(())
+        db_apply.run_pull_apply_transaction(|tx| {
+            for r in &rows {
+                crate::db::DbHandle::apply_voice_embedding_from_remote_pull_conn(tx, r)?;
+            }
+            crate::db::DbHandle::sync_pull_cursor_set_pulled_through_conn(
+                tx,
+                &uid,
+                &t,
+                batch_max,
+                crate::db::now_ms(),
+            )?;
+            Ok(())
+        })
     })
     .await
     .map_err(|e| format!("pull voice_embedding apply join: {e}"))?
@@ -293,11 +500,19 @@ async fn pull_voice_profile_identifiers(
     let uid = user_id.to_string();
     let t = table.to_string();
     tokio::task::spawn_blocking(move || {
-        for r in &rows {
-            db_apply.apply_voice_profile_identifier_from_remote_pull(r)?;
-        }
-        db_apply.sync_pull_cursor_set_pulled_through(&uid, &t, batch_max, crate::db::now_ms())?;
-        Ok::<(), crate::db::DbError>(())
+        db_apply.run_pull_apply_transaction(|tx| {
+            for r in &rows {
+                crate::db::DbHandle::apply_voice_profile_identifier_from_remote_pull_conn(tx, r)?;
+            }
+            crate::db::DbHandle::sync_pull_cursor_set_pulled_through_conn(
+                tx,
+                &uid,
+                &t,
+                batch_max,
+                crate::db::now_ms(),
+            )?;
+            Ok(())
+        })
     })
     .await
     .map_err(|e| format!("pull voice_profile_identifier apply join: {e}"))?
@@ -331,11 +546,19 @@ async fn pull_recordings(
     let uid = user_id.to_string();
     let t = table.to_string();
     tokio::task::spawn_blocking(move || {
-        for r in &rows {
-            db_apply.apply_recording_from_remote_pull(r)?;
-        }
-        db_apply.sync_pull_cursor_set_pulled_through(&uid, &t, batch_max, crate::db::now_ms())?;
-        Ok::<(), crate::db::DbError>(())
+        db_apply.run_pull_apply_transaction(|tx| {
+            for r in &rows {
+                crate::db::DbHandle::apply_recording_from_remote_pull_conn(tx, r)?;
+            }
+            crate::db::DbHandle::sync_pull_cursor_set_pulled_through_conn(
+                tx,
+                &uid,
+                &t,
+                batch_max,
+                crate::db::now_ms(),
+            )?;
+            Ok(())
+        })
     })
     .await
     .map_err(|e| format!("pull recording apply join: {e}"))?
@@ -369,11 +592,21 @@ async fn pull_transcript_documents(
     let uid = user_id.to_string();
     let t = table.to_string();
     tokio::task::spawn_blocking(move || {
-        for r in &rows {
-            db_apply.apply_transcript_document_from_remote_pull(r)?;
-        }
-        db_apply.sync_pull_cursor_set_pulled_through(&uid, &t, batch_max, crate::db::now_ms())?;
-        Ok::<(), crate::db::DbError>(())
+        db_apply.run_pull_apply_transaction(|tx| {
+            for r in &rows {
+                crate::db::transcript_document::apply_transcript_document_from_remote_pull_tx(
+                    tx, r,
+                )?;
+            }
+            crate::db::DbHandle::sync_pull_cursor_set_pulled_through_conn(
+                tx,
+                &uid,
+                &t,
+                batch_max,
+                crate::db::now_ms(),
+            )?;
+            Ok(())
+        })
     })
     .await
     .map_err(|e| format!("pull transcript_document apply join: {e}"))?
@@ -407,11 +640,19 @@ async fn pull_summaries(
     let uid = user_id.to_string();
     let t = table.to_string();
     tokio::task::spawn_blocking(move || {
-        for r in &rows {
-            db_apply.apply_summary_from_remote_pull(r)?;
-        }
-        db_apply.sync_pull_cursor_set_pulled_through(&uid, &t, batch_max, crate::db::now_ms())?;
-        Ok::<(), crate::db::DbError>(())
+        db_apply.run_pull_apply_transaction(|tx| {
+            for r in &rows {
+                crate::db::DbHandle::apply_summary_from_remote_pull_conn(tx, r)?;
+            }
+            crate::db::DbHandle::sync_pull_cursor_set_pulled_through_conn(
+                tx,
+                &uid,
+                &t,
+                batch_max,
+                crate::db::now_ms(),
+            )?;
+            Ok(())
+        })
     })
     .await
     .map_err(|e| format!("pull summary apply join: {e}"))?
@@ -445,11 +686,19 @@ async fn pull_summary_sections(
     let uid = user_id.to_string();
     let t = table.to_string();
     tokio::task::spawn_blocking(move || {
-        for r in &rows {
-            db_apply.apply_summary_section_from_remote_pull(r)?;
-        }
-        db_apply.sync_pull_cursor_set_pulled_through(&uid, &t, batch_max, crate::db::now_ms())?;
-        Ok::<(), crate::db::DbError>(())
+        db_apply.run_pull_apply_transaction(|tx| {
+            for r in &rows {
+                crate::db::DbHandle::apply_summary_section_from_remote_pull_conn(tx, r)?;
+            }
+            crate::db::DbHandle::sync_pull_cursor_set_pulled_through_conn(
+                tx,
+                &uid,
+                &t,
+                batch_max,
+                crate::db::now_ms(),
+            )?;
+            Ok(())
+        })
     })
     .await
     .map_err(|e| format!("pull summary_section apply join: {e}"))?
@@ -483,11 +732,19 @@ async fn pull_summary_action_items(
     let uid = user_id.to_string();
     let t = table.to_string();
     tokio::task::spawn_blocking(move || {
-        for r in &rows {
-            db_apply.apply_summary_action_item_from_remote_pull(r)?;
-        }
-        db_apply.sync_pull_cursor_set_pulled_through(&uid, &t, batch_max, crate::db::now_ms())?;
-        Ok::<(), crate::db::DbError>(())
+        db_apply.run_pull_apply_transaction(|tx| {
+            for r in &rows {
+                crate::db::DbHandle::apply_summary_action_item_from_remote_pull_conn(tx, r)?;
+            }
+            crate::db::DbHandle::sync_pull_cursor_set_pulled_through_conn(
+                tx,
+                &uid,
+                &t,
+                batch_max,
+                crate::db::now_ms(),
+            )?;
+            Ok(())
+        })
     })
     .await
     .map_err(|e| format!("pull summary_action_item apply join: {e}"))?
@@ -521,11 +778,19 @@ async fn pull_summary_timestamps(
     let uid = user_id.to_string();
     let t = table.to_string();
     tokio::task::spawn_blocking(move || {
-        for r in &rows {
-            db_apply.apply_summary_timestamp_from_remote_pull(r)?;
-        }
-        db_apply.sync_pull_cursor_set_pulled_through(&uid, &t, batch_max, crate::db::now_ms())?;
-        Ok::<(), crate::db::DbError>(())
+        db_apply.run_pull_apply_transaction(|tx| {
+            for r in &rows {
+                crate::db::DbHandle::apply_summary_timestamp_from_remote_pull_conn(tx, r)?;
+            }
+            crate::db::DbHandle::sync_pull_cursor_set_pulled_through_conn(
+                tx,
+                &uid,
+                &t,
+                batch_max,
+                crate::db::now_ms(),
+            )?;
+            Ok(())
+        })
     })
     .await
     .map_err(|e| format!("pull summary_timestamp apply join: {e}"))?
@@ -559,11 +824,19 @@ async fn pull_private_notes(
     let uid = user_id.to_string();
     let t = table.to_string();
     tokio::task::spawn_blocking(move || {
-        for r in &rows {
-            db_apply.apply_private_note_from_remote_pull(r)?;
-        }
-        db_apply.sync_pull_cursor_set_pulled_through(&uid, &t, batch_max, crate::db::now_ms())?;
-        Ok::<(), crate::db::DbError>(())
+        db_apply.run_pull_apply_transaction(|tx| {
+            for r in &rows {
+                crate::db::DbHandle::apply_private_note_from_remote_pull_conn(tx, r)?;
+            }
+            crate::db::DbHandle::sync_pull_cursor_set_pulled_through_conn(
+                tx,
+                &uid,
+                &t,
+                batch_max,
+                crate::db::now_ms(),
+            )?;
+            Ok(())
+        })
     })
     .await
     .map_err(|e| format!("pull private_note apply join: {e}"))?

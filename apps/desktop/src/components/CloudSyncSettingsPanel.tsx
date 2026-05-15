@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 
+import { usePolling } from '../hooks/usePolling.js';
 import { describeSyncStatus, useSyncStatus } from '../hooks/useSyncStatus.js';
 import type {
   DiagnosticInfo,
@@ -68,12 +69,10 @@ export function CloudSyncSettingsPanel() {
     void refreshAuth();
   }, [refreshAuth]);
 
-  useEffect(() => {
-    if (!techOpen) return;
-    void loadTech();
-    const t = window.setInterval(() => void loadTech(), 5000);
-    return () => window.clearInterval(t);
-  }, [techOpen, loadTech]);
+  // Only refresh the technical-details panel while the disclosure is expanded;
+  // pause when the window is hidden / offline so we don't churn IPC in the
+  // background.
+  usePolling(loadTech, techOpen, 5000, { pauseWhenHidden: true, pauseWhenOffline: true });
 
   const onSyncNow = useCallback(async () => {
     setErr(null);

@@ -14,7 +14,7 @@ mod document_codec;
 mod long_text_backfill;
 mod long_text_codec;
 mod materialised_view;
-mod transcript_document;
+pub(crate) mod transcript_document;
 
 pub use transcript_document::{
     TranscriptJson, TranscriptMetadataJson, TranscriptSegmentJson, TranscriptSpeakerJson,
@@ -47,6 +47,9 @@ pub enum DbError {
     /// Claimed `pending_push` keys did not all update — should not happen on the single-writer path.
     #[error("sync queue claim mismatch")]
     SyncQueueClaimMismatch,
+    /// Post-commit pull side-effect failed (e.g. user_preferences merge into config.json).
+    #[error("pull apply: {0}")]
+    PullApply(String),
 }
 
 /// Per-connection runtime PRAGMAs applied on `open()` and `open_in_memory()`.
@@ -149,6 +152,13 @@ CREATE INDEX IF NOT EXISTS idx_device_active_last_seen
     ON device(last_seen_at) WHERE removed_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_sync_state_table_state
     ON sync_state(table_name, state);
+-- F26: lookup by state for the claim query (`WHERE state = 'pending_push' ORDER BY ...`).
+-- The existing (table_name, state) index only helps when the query filters by table_name
+-- first. The claim path filters by state across all tables, so it benefits from a state-led
+-- covering index. `row_id` rounds out the tuple so the planner can satisfy the order-by /
+-- tie-breaker entirely from the index.
+CREATE INDEX IF NOT EXISTS idx_sync_state_state_claim
+    ON sync_state(state, table_name, row_id);
 ";
 
 const SCHEMA: &str = "
@@ -301,6 +311,8 @@ const MIGRATIONS: &[&str] = &[
      );",
     // v3 → v4: keep latest diarization embedding per meeting speaker for
     // deferred enrollment when the user manually names that speaker.
+    // Note: `server_version` is added in the M17 cloud-sync local schema heal so
+    // F24's materialised-view upsert can preserve it across local rebuilds.
     "CREATE TABLE IF NOT EXISTS speaker_embedding (
         speaker_id TEXT PRIMARY KEY REFERENCES speaker(id),
         embedding  BLOB NOT NULL,
@@ -405,7 +417,22 @@ const MIGRATIONS: &[&str] = &[
      );",
     // v23 → v24: cloud-synced per-user UI / recap preferences (Turso); excludes API keys.
     M24_USER_PREFERENCES,
+    // v24 → v25: F26 — covering index for the claim query (state-led) so large queues do
+    // not require a full `sync_state` scan. Idempotent for fresh installs (RUNTIME_INDEXES
+    // already creates it); migration ensures existing DBs catch up.
+    // v24 → v25 also adds `speaker_embedding.server_version` so F24's local-rebuild
+    // upsert can preserve any prior server version without losing it on every apply.
+    M25_F26_F24_HOTFIX,
 ];
+
+/// v24 → v25 — covering claim index (F26) + speaker_embedding.server_version column (F24).
+const M25_F26_F24_HOTFIX: &str = "
+BEGIN;
+CREATE INDEX IF NOT EXISTS idx_sync_state_state_claim
+    ON sync_state(state, table_name, row_id);
+ALTER TABLE speaker_embedding ADD COLUMN server_version INTEGER;
+COMMIT;
+";
 
 /// v20 → v21 — one gzip-compressed JSON blob per meeting (`transcript_document`).
 const M21_TRANSCRIPT_DOCUMENT: &str = "
@@ -535,23 +562,33 @@ BEGIN;
 INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
 SELECT 'meeting', m.id, 'pending_push', NULL, NULL
 FROM meeting m
-WHERE NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'meeting' AND s.row_id = m.id);
+WHERE m.deleted_at IS NULL
+  AND NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'meeting' AND s.row_id = m.id);
 INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
 SELECT 'recording', r.id, 'pending_push', NULL, NULL
 FROM recording r
-WHERE NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'recording' AND s.row_id = r.id);
+INNER JOIN meeting m ON m.id = r.meeting_id
+WHERE m.deleted_at IS NULL
+  AND NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'recording' AND s.row_id = r.id);
 INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
 SELECT 'transcript_segment', t.id, 'pending_push', NULL, NULL
 FROM transcript_segment t
-WHERE NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'transcript_segment' AND s.row_id = t.id);
+INNER JOIN meeting m ON m.id = t.meeting_id
+WHERE m.deleted_at IS NULL
+  AND NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'transcript_segment' AND s.row_id = t.id);
 INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
 SELECT 'speaker', sp.id, 'pending_push', NULL, NULL
 FROM speaker sp
-WHERE NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'speaker' AND s.row_id = sp.id);
+INNER JOIN meeting m ON m.id = sp.meeting_id
+WHERE m.deleted_at IS NULL
+  AND NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'speaker' AND s.row_id = sp.id);
 INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
 SELECT 'speaker_embedding', e.speaker_id, 'pending_push', NULL, NULL
 FROM speaker_embedding e
-WHERE NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'speaker_embedding' AND s.row_id = e.speaker_id);
+INNER JOIN speaker sp ON sp.id = e.speaker_id
+INNER JOIN meeting m ON m.id = sp.meeting_id
+WHERE m.deleted_at IS NULL
+  AND NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'speaker_embedding' AND s.row_id = e.speaker_id);
 INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
 SELECT 'voice_profile', v.id, 'pending_push', NULL, NULL
 FROM voice_profile v
@@ -567,23 +604,36 @@ WHERE NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'voice_profile
 INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
 SELECT 'summary', su.id, 'pending_push', NULL, NULL
 FROM summary su
-WHERE NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'summary' AND s.row_id = su.id);
+INNER JOIN meeting m ON m.id = su.meeting_id
+WHERE m.deleted_at IS NULL
+  AND NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'summary' AND s.row_id = su.id);
 INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
 SELECT 'summary_section', sec.id, 'pending_push', NULL, NULL
 FROM summary_section sec
-WHERE NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'summary_section' AND s.row_id = sec.id);
+INNER JOIN summary su ON su.id = sec.summary_id
+INNER JOIN meeting m ON m.id = su.meeting_id
+WHERE m.deleted_at IS NULL
+  AND NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'summary_section' AND s.row_id = sec.id);
 INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
 SELECT 'summary_action_item', ai.id, 'pending_push', NULL, NULL
 FROM summary_action_item ai
-WHERE NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'summary_action_item' AND s.row_id = ai.id);
+INNER JOIN summary su ON su.id = ai.summary_id
+INNER JOIN meeting m ON m.id = su.meeting_id
+WHERE m.deleted_at IS NULL
+  AND NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'summary_action_item' AND s.row_id = ai.id);
 INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
 SELECT 'summary_timestamp', st.id, 'pending_push', NULL, NULL
 FROM summary_timestamp st
-WHERE NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'summary_timestamp' AND s.row_id = st.id);
+INNER JOIN summary su ON su.id = st.summary_id
+INNER JOIN meeting m ON m.id = su.meeting_id
+WHERE m.deleted_at IS NULL
+  AND NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'summary_timestamp' AND s.row_id = st.id);
 INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
 SELECT 'private_note', n.id, 'pending_push', NULL, NULL
 FROM private_note n
-WHERE NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'private_note' AND s.row_id = n.id);
+INNER JOIN meeting m ON m.id = n.meeting_id
+WHERE m.deleted_at IS NULL
+  AND NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'private_note' AND s.row_id = n.id);
 COMMIT;
 ";
 
@@ -1462,7 +1512,10 @@ impl DbHandle {
     }
 
     /// Soft-removes a device from Settings (brief 0014 §E.3). Never deletes this install's row.
-    pub fn mark_device_removed(&self, device_id: &str) -> Result<(), DbError> {
+    ///
+    /// `actor_user_id` must match the row's `user_id` (same scope as cloud sync pulls). Empty
+    /// string matches legacy rows that still have `user_id = ''`.
+    pub fn mark_device_removed(&self, device_id: &str, actor_user_id: &str) -> Result<(), DbError> {
         let trimmed = device_id.trim();
         if trimmed.is_empty() {
             return Err(DbError::NotFound);
@@ -1473,8 +1526,9 @@ impl DbHandle {
         let now = now_ms();
         let conn = self.conn.lock().unwrap();
         let n = conn.execute(
-            "UPDATE device SET removed_at = ?1 WHERE id = ?2 AND removed_at IS NULL",
-            params![now, trimmed],
+            "UPDATE device SET removed_at = ?1
+             WHERE id = ?2 AND removed_at IS NULL AND user_id = ?3",
+            params![now, trimmed, actor_user_id],
         )?;
         if n == 0 {
             return Err(DbError::NotFound);
@@ -1647,6 +1701,10 @@ impl DbHandle {
         Ok(v)
     }
 
+    /// Thin wrapper around [`Self::sync_pull_cursor_set_pulled_through_conn`]. Production pull
+    /// batches use the `_conn` API inside [`Self::run_pull_apply_transaction`]; this remains for
+    /// unit tests and ad-hoc tooling.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn sync_pull_cursor_set_pulled_through(
         &self,
         user_id: &str,
@@ -1655,11 +1713,40 @@ impl DbHandle {
         last_synced_at_ms: i64,
     ) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
+        Self::sync_pull_cursor_set_pulled_through_conn(
+            &conn,
+            user_id,
+            table_name,
+            pulled_through,
+            last_synced_at_ms,
+        )
+    }
+
+    /// [`Self::sync_pull_cursor_set_pulled_through`] on an existing connection/transaction (audit F1).
+    pub(crate) fn sync_pull_cursor_set_pulled_through_conn(
+        conn: &Connection,
+        user_id: &str,
+        table_name: &str,
+        pulled_through: i64,
+        last_synced_at_ms: i64,
+    ) -> Result<(), DbError> {
         conn.execute(
             "UPDATE sync_pull_cursor SET pulled_through = ?1, last_synced_at = ?2 \
              WHERE user_id = ?3 AND table_name = ?4",
             params![pulled_through, last_synced_at_ms, user_id, table_name],
         )?;
+        Ok(())
+    }
+
+    /// Runs `f` inside one SQLite transaction (audit F1 pull batching). Used by `sync/pull_tick`.
+    pub(crate) fn run_pull_apply_transaction(
+        &self,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), DbError>,
+    ) -> Result<(), DbError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        f(&tx)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -2346,28 +2433,31 @@ impl DbHandle {
     ) -> Result<Option<crate::sync::SummarySectionPushRow>, DbError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, summary_id, position, title, content, speakers_json, anchor_time_s,
-                    transcript_context, end_time_s, original_content, manually_edited_at,
-                    user_id, updated_at, deleted_at
-             FROM summary_section WHERE id = ?1",
+            "SELECT ss.id, ss.summary_id, s.created_at, ss.position, ss.title, ss.content, ss.speakers_json, ss.anchor_time_s,
+                    ss.transcript_context, ss.end_time_s, ss.original_content, ss.manually_edited_at,
+                    ss.user_id, ss.updated_at, ss.deleted_at
+             FROM summary_section ss
+             INNER JOIN summary s ON s.id = ss.summary_id
+             WHERE ss.id = ?1",
         )?;
         let row = stmt
             .query_row(params![section_id], |r| {
                 Ok(crate::sync::SummarySectionPushRow {
                     id: r.get(0)?,
                     summary_id: r.get(1)?,
-                    position: r.get(2)?,
-                    title: r.get(3)?,
-                    content: r.get(4)?,
-                    speakers_json: r.get(5)?,
-                    anchor_time_s: r.get(6)?,
-                    transcript_context: r.get(7)?,
-                    end_time_s: r.get(8)?,
-                    original_content: r.get(9)?,
-                    manually_edited_at: r.get(10)?,
-                    user_id: r.get(11)?,
-                    updated_at: r.get(12)?,
-                    deleted_at: r.get(13)?,
+                    summary_created_at: r.get(2)?,
+                    position: r.get(3)?,
+                    title: r.get(4)?,
+                    content: r.get(5)?,
+                    speakers_json: r.get(6)?,
+                    anchor_time_s: r.get(7)?,
+                    transcript_context: r.get(8)?,
+                    end_time_s: r.get(9)?,
+                    original_content: r.get(10)?,
+                    manually_edited_at: r.get(11)?,
+                    user_id: r.get(12)?,
+                    updated_at: r.get(13)?,
+                    deleted_at: r.get(14)?,
                 })
             })
             .optional()?;
@@ -2381,19 +2471,22 @@ impl DbHandle {
     ) -> Result<Option<crate::sync::SummaryActionItemPushRow>, DbError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, summary_id, position, text, user_id, updated_at, deleted_at
-             FROM summary_action_item WHERE id = ?1",
+            "SELECT sai.id, sai.summary_id, s.created_at, sai.position, sai.text, sai.user_id, sai.updated_at, sai.deleted_at
+             FROM summary_action_item sai
+             INNER JOIN summary s ON s.id = sai.summary_id
+             WHERE sai.id = ?1",
         )?;
         let row = stmt
             .query_row(params![item_id], |r| {
                 Ok(crate::sync::SummaryActionItemPushRow {
                     id: r.get(0)?,
                     summary_id: r.get(1)?,
-                    position: r.get(2)?,
-                    text: r.get(3)?,
-                    user_id: r.get(4)?,
-                    updated_at: r.get(5)?,
-                    deleted_at: r.get(6)?,
+                    summary_created_at: r.get(2)?,
+                    position: r.get(3)?,
+                    text: r.get(4)?,
+                    user_id: r.get(5)?,
+                    updated_at: r.get(6)?,
+                    deleted_at: r.get(7)?,
                 })
             })
             .optional()?;
@@ -2407,19 +2500,22 @@ impl DbHandle {
     ) -> Result<Option<crate::sync::SummaryTimestampPushRow>, DbError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, summary_id, label, time_s, user_id, updated_at, deleted_at
-             FROM summary_timestamp WHERE id = ?1",
+            "SELECT st.id, st.summary_id, s.created_at, st.label, st.time_s, st.user_id, st.updated_at, st.deleted_at
+             FROM summary_timestamp st
+             INNER JOIN summary s ON s.id = st.summary_id
+             WHERE st.id = ?1",
         )?;
         let row = stmt
             .query_row(params![timestamp_id], |r| {
                 Ok(crate::sync::SummaryTimestampPushRow {
                     id: r.get(0)?,
                     summary_id: r.get(1)?,
-                    label: r.get(2)?,
-                    time_s: r.get(3)?,
-                    user_id: r.get(4)?,
-                    updated_at: r.get(5)?,
-                    deleted_at: r.get(6)?,
+                    summary_created_at: r.get(2)?,
+                    label: r.get(3)?,
+                    time_s: r.get(4)?,
+                    user_id: r.get(5)?,
+                    updated_at: r.get(6)?,
+                    deleted_at: r.get(7)?,
                 })
             })
             .optional()?;
@@ -2623,12 +2719,11 @@ impl DbHandle {
 
     /// Applies a `meeting` row from Turso into the local DB without touching `sync_state`
     /// (brief 0014 D.2 pull path).
-    pub fn apply_meeting_from_remote_pull(
-        &self,
+    pub(crate) fn apply_meeting_from_remote_pull_conn(
+        conn: &Connection,
         row: &crate::sync::MeetingPushRow,
     ) -> Result<(), DbError> {
-        let conn = self.conn.lock().unwrap();
-        if meeting_locally_purged_conn(&conn, &row.id)? {
+        if meeting_locally_purged_conn(conn, &row.id)? {
             return Ok(());
         }
         conn.execute(
@@ -2650,15 +2745,25 @@ impl DbHandle {
                 row.updated_at,
             ],
         )?;
-        refresh_meeting_search_row(&conn, &row.id)?;
+        refresh_meeting_search_row(conn, &row.id)?;
         Ok(())
     }
 
-    pub fn apply_device_from_remote_pull(
+    /// Thin wrapper around [`Self::apply_meeting_from_remote_pull_conn`]. Pull ticks use the
+    /// `_conn` path inside a transaction; tests call this directly.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn apply_meeting_from_remote_pull(
         &self,
-        row: &crate::sync::DevicePushRow,
+        row: &crate::sync::MeetingPushRow,
     ) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
+        Self::apply_meeting_from_remote_pull_conn(&conn, row)
+    }
+
+    pub(crate) fn apply_device_from_remote_pull_conn(
+        conn: &Connection,
+        row: &crate::sync::DevicePushRow,
+    ) -> Result<(), DbError> {
         conn.execute(
             "INSERT OR REPLACE INTO device (id, user_id, label, platform, created_at, last_seen_at, removed_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -2675,11 +2780,19 @@ impl DbHandle {
         Ok(())
     }
 
-    pub fn apply_user_preferences_from_remote_pull(
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn apply_device_from_remote_pull(
         &self,
-        row: &crate::sync::UserPreferencesPushRow,
+        row: &crate::sync::DevicePushRow,
     ) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
+        Self::apply_device_from_remote_pull_conn(&conn, row)
+    }
+
+    pub(crate) fn apply_user_preferences_from_remote_pull_conn(
+        conn: &Connection,
+        row: &crate::sync::UserPreferencesPushRow,
+    ) -> Result<(), DbError> {
         conn.execute(
             "INSERT INTO user_preferences (user_id, payload_json, updated_at, deleted_at, row_version)
              VALUES (?1, ?2, ?3, ?4, 1)
@@ -2697,11 +2810,19 @@ impl DbHandle {
         Ok(())
     }
 
-    pub fn apply_voice_profile_from_remote_pull(
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn apply_user_preferences_from_remote_pull(
         &self,
-        row: &crate::sync::VoiceProfilePushRow,
+        row: &crate::sync::UserPreferencesPushRow,
     ) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
+        Self::apply_user_preferences_from_remote_pull_conn(&conn, row)
+    }
+
+    pub(crate) fn apply_voice_profile_from_remote_pull_conn(
+        conn: &Connection,
+        row: &crate::sync::VoiceProfilePushRow,
+    ) -> Result<(), DbError> {
         conn.execute(
             "INSERT OR REPLACE INTO voice_profile (id, name, created_at, user_id, updated_at, deleted_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -2717,11 +2838,19 @@ impl DbHandle {
         Ok(())
     }
 
-    pub fn apply_voice_embedding_from_remote_pull(
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn apply_voice_profile_from_remote_pull(
         &self,
-        row: &crate::sync::VoiceEmbeddingPushRow,
+        row: &crate::sync::VoiceProfilePushRow,
     ) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
+        Self::apply_voice_profile_from_remote_pull_conn(&conn, row)
+    }
+
+    pub(crate) fn apply_voice_embedding_from_remote_pull_conn(
+        conn: &Connection,
+        row: &crate::sync::VoiceEmbeddingPushRow,
+    ) -> Result<(), DbError> {
         conn.execute(
             "INSERT OR REPLACE INTO voice_embedding (id, voice_profile_id, embedding, created_at, user_id, updated_at, deleted_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -2738,11 +2867,19 @@ impl DbHandle {
         Ok(())
     }
 
-    pub fn apply_voice_profile_identifier_from_remote_pull(
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn apply_voice_embedding_from_remote_pull(
         &self,
-        row: &crate::sync::VoiceProfileIdentifierPushRow,
+        row: &crate::sync::VoiceEmbeddingPushRow,
     ) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
+        Self::apply_voice_embedding_from_remote_pull_conn(&conn, row)
+    }
+
+    pub(crate) fn apply_voice_profile_identifier_from_remote_pull_conn(
+        conn: &Connection,
+        row: &crate::sync::VoiceProfileIdentifierPushRow,
+    ) -> Result<(), DbError> {
         conn.execute(
             "INSERT OR REPLACE INTO voice_profile_identifier (id, voice_profile_id, vendor, identifier, created_at, user_id, updated_at, deleted_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -2760,13 +2897,21 @@ impl DbHandle {
         Ok(())
     }
 
-    /// Merges remote recording metadata without clobbering a local `encrypted_path` (brief 0014).
-    pub fn apply_recording_from_remote_pull(
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn apply_voice_profile_identifier_from_remote_pull(
         &self,
-        row: &crate::sync::RecordingPushRow,
+        row: &crate::sync::VoiceProfileIdentifierPushRow,
     ) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
-        if meeting_locally_purged_conn(&conn, &row.meeting_id)? {
+        Self::apply_voice_profile_identifier_from_remote_pull_conn(&conn, row)
+    }
+
+    /// Merges remote recording metadata without clobbering a local `encrypted_path` (brief 0014).
+    pub(crate) fn apply_recording_from_remote_pull_conn(
+        conn: &Connection,
+        row: &crate::sync::RecordingPushRow,
+    ) -> Result<(), DbError> {
+        if meeting_locally_purged_conn(conn, &row.meeting_id)? {
             return Ok(());
         }
         let keep_local_path: Option<String> = conn
@@ -2804,12 +2949,20 @@ impl DbHandle {
         Ok(())
     }
 
-    pub fn apply_summary_from_remote_pull(
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn apply_recording_from_remote_pull(
         &self,
-        row: &crate::sync::SummaryPushRow,
+        row: &crate::sync::RecordingPushRow,
     ) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
-        if meeting_locally_purged_conn(&conn, &row.meeting_id)? {
+        Self::apply_recording_from_remote_pull_conn(&conn, row)
+    }
+
+    pub(crate) fn apply_summary_from_remote_pull_conn(
+        conn: &Connection,
+        row: &crate::sync::SummaryPushRow,
+    ) -> Result<(), DbError> {
+        if meeting_locally_purged_conn(conn, &row.meeting_id)? {
             return Ok(());
         }
         conn.execute(
@@ -2831,15 +2984,23 @@ impl DbHandle {
                 row.deleted_at,
             ],
         )?;
-        refresh_meeting_search_row(&conn, &row.meeting_id)?;
+        refresh_meeting_search_row(conn, &row.meeting_id)?;
         Ok(())
     }
 
-    pub fn apply_summary_section_from_remote_pull(
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn apply_summary_from_remote_pull(
         &self,
-        row: &crate::sync::SummarySectionPushRow,
+        row: &crate::sync::SummaryPushRow,
     ) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
+        Self::apply_summary_from_remote_pull_conn(&conn, row)
+    }
+
+    pub(crate) fn apply_summary_section_from_remote_pull_conn(
+        conn: &Connection,
+        row: &crate::sync::SummarySectionPushRow,
+    ) -> Result<(), DbError> {
         let mid_pre: Option<String> = conn
             .query_row(
                 "SELECT meeting_id FROM summary WHERE id = ?1",
@@ -2848,7 +3009,7 @@ impl DbHandle {
             )
             .optional()?;
         if let Some(ref m) = mid_pre {
-            if meeting_locally_purged_conn(&conn, m)? {
+            if meeting_locally_purged_conn(conn, m)? {
                 return Ok(());
             }
         }
@@ -2878,15 +3039,23 @@ impl DbHandle {
             params![&row.summary_id],
             |r| r.get(0),
         )?;
-        refresh_meeting_search_row(&conn, &meeting_id)?;
+        refresh_meeting_search_row(conn, &meeting_id)?;
         Ok(())
     }
 
-    pub fn apply_summary_action_item_from_remote_pull(
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn apply_summary_section_from_remote_pull(
         &self,
-        row: &crate::sync::SummaryActionItemPushRow,
+        row: &crate::sync::SummarySectionPushRow,
     ) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
+        Self::apply_summary_section_from_remote_pull_conn(&conn, row)
+    }
+
+    pub(crate) fn apply_summary_action_item_from_remote_pull_conn(
+        conn: &Connection,
+        row: &crate::sync::SummaryActionItemPushRow,
+    ) -> Result<(), DbError> {
         let mid_pre: Option<String> = conn
             .query_row(
                 "SELECT meeting_id FROM summary WHERE id = ?1",
@@ -2895,7 +3064,7 @@ impl DbHandle {
             )
             .optional()?;
         if let Some(ref m) = mid_pre {
-            if meeting_locally_purged_conn(&conn, m)? {
+            if meeting_locally_purged_conn(conn, m)? {
                 return Ok(());
             }
         }
@@ -2917,15 +3086,23 @@ impl DbHandle {
             params![&row.summary_id],
             |r| r.get(0),
         )?;
-        refresh_meeting_search_row(&conn, &meeting_id)?;
+        refresh_meeting_search_row(conn, &meeting_id)?;
         Ok(())
     }
 
-    pub fn apply_summary_timestamp_from_remote_pull(
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn apply_summary_action_item_from_remote_pull(
         &self,
-        row: &crate::sync::SummaryTimestampPushRow,
+        row: &crate::sync::SummaryActionItemPushRow,
     ) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
+        Self::apply_summary_action_item_from_remote_pull_conn(&conn, row)
+    }
+
+    pub(crate) fn apply_summary_timestamp_from_remote_pull_conn(
+        conn: &Connection,
+        row: &crate::sync::SummaryTimestampPushRow,
+    ) -> Result<(), DbError> {
         let mid_pre: Option<String> = conn
             .query_row(
                 "SELECT meeting_id FROM summary WHERE id = ?1",
@@ -2934,7 +3111,7 @@ impl DbHandle {
             )
             .optional()?;
         if let Some(ref m) = mid_pre {
-            if meeting_locally_purged_conn(&conn, m)? {
+            if meeting_locally_purged_conn(conn, m)? {
                 return Ok(());
             }
         }
@@ -2954,12 +3131,20 @@ impl DbHandle {
         Ok(())
     }
 
-    pub fn apply_private_note_from_remote_pull(
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn apply_summary_timestamp_from_remote_pull(
         &self,
-        row: &crate::sync::PrivateNotePushRow,
+        row: &crate::sync::SummaryTimestampPushRow,
     ) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
-        if meeting_locally_purged_conn(&conn, &row.meeting_id)? {
+        Self::apply_summary_timestamp_from_remote_pull_conn(&conn, row)
+    }
+
+    pub(crate) fn apply_private_note_from_remote_pull_conn(
+        conn: &Connection,
+        row: &crate::sync::PrivateNotePushRow,
+    ) -> Result<(), DbError> {
+        if meeting_locally_purged_conn(conn, &row.meeting_id)? {
             return Ok(());
         }
         conn.execute(
@@ -2978,6 +3163,15 @@ impl DbHandle {
             ],
         )?;
         Ok(())
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn apply_private_note_from_remote_pull(
+        &self,
+        row: &crate::sync::PrivateNotePushRow,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        Self::apply_private_note_from_remote_pull_conn(&conn, row)
     }
 
     /// Mark a meeting as completed and store its duration.
@@ -3926,6 +4120,10 @@ impl DbHandle {
     /// in `sync_state` pointing at a deleted local row — the push worker tries to read it,
     /// hits "row missing locally", and reverts it back to `pending_push` forever. That's the
     /// "queue won't drain" failure mode users see after a batch-enhance pipeline runs.
+    ///
+    /// Production batching uses [`Self::clear_and_apply_transcript_document_with_rebuild`].
+    /// This single-step clear is kept for focused unit tests.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn clear_meeting_live_transcript_and_speakers(
         &self,
         meeting_id: &str,
@@ -3950,6 +4148,44 @@ impl DbHandle {
             params![meeting_id],
         )?;
         refresh_meeting_search_row(&tx, meeting_id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// F23: atomic "wipe live transcript + apply new document" used by the batch-persist
+    /// path. Wrapping both halves in a single transaction prevents the worst-case where
+    /// the clear succeeds but the apply fails mid-flight, leaving the meeting with an
+    /// empty `transcript_segment` table while the next batch run reads stale data.
+    pub fn clear_and_apply_transcript_document_with_rebuild(
+        &self,
+        meeting_id: &str,
+        doc: &crate::db::transcript_document::TranscriptJson,
+    ) -> Result<(), DbError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE private_note SET transcript_segment_id = NULL WHERE meeting_id = ?1",
+            params![meeting_id],
+        )?;
+        tx.execute(
+            "DELETE FROM sync_state
+             WHERE table_name = 'transcript_document' AND row_id = ?1",
+            params![meeting_id],
+        )?;
+        tx.execute(
+            "DELETE FROM transcript_segment WHERE meeting_id = ?1",
+            params![meeting_id],
+        )?;
+        refresh_meeting_search_row(&tx, meeting_id)?;
+
+        crate::db::materialised_view::apply_transcript_document_in_transaction(
+            &tx, meeting_id, doc,
+        )?;
+        DbHandle::sync_enqueue_row_push_conn(
+            std::ops::Deref::deref(&tx),
+            crate::sync::SyncPushTable::TranscriptDocument,
+            meeting_id,
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -4468,6 +4704,45 @@ impl DbHandle {
             return Ok(None);
         };
         Ok(Some(blob_to_f32(&blob)))
+    }
+
+    /// Batch fetch of `speaker_embedding.embedding` blobs keyed by `speaker_id`.
+    ///
+    /// Used by `transcript_document::build_json_from_db` to avoid the N+1 per-speaker
+    /// embedding fetch (F25). Returns raw blob bytes (caller decodes via [`blob_to_f32`])
+    /// so we can carry the bytes straight into base64 encoding without a round-trip.
+    pub fn get_speaker_embeddings_bulk(
+        &self,
+        speaker_ids: &[String],
+    ) -> Result<std::collections::HashMap<String, Vec<u8>>, DbError> {
+        let mut out: std::collections::HashMap<String, Vec<u8>> =
+            std::collections::HashMap::with_capacity(speaker_ids.len());
+        if speaker_ids.is_empty() {
+            return Ok(out);
+        }
+        let conn = self.conn.lock().unwrap();
+        // SQLite has a default `SQLITE_MAX_VARIABLE_NUMBER` (~999) — chunk to stay well under.
+        for chunk in speaker_ids.chunks(500) {
+            let placeholders = std::iter::repeat("?")
+                .take(chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT speaker_id, embedding FROM speaker_embedding WHERE speaker_id IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let params_iter: Vec<&dyn rusqlite::ToSql> =
+                chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+            let mut rows = stmt.query(params_iter.as_slice())?;
+            while let Some(row) = rows.next()? {
+                let id: String = row.get(0)?;
+                let blob: Vec<u8> = row.get(1)?;
+                if !blob.is_empty() {
+                    out.insert(id, blob);
+                }
+            }
+        }
+        Ok(out)
     }
 
     #[allow(dead_code)]
@@ -6083,8 +6358,27 @@ mod overlapping_schema_migration_tests {
         use super::DbHandle;
         let db = DbHandle::open_in_memory().unwrap();
         let id = db.install_device_id().unwrap().expect("install id");
-        let err = db.mark_device_removed(&id).unwrap_err();
+        let err = db.mark_device_removed(&id, "").unwrap_err();
         assert!(matches!(err, super::DbError::CannotRemoveOwnInstall));
+    }
+
+    #[test]
+    fn mark_device_removed_requires_matching_actor_user_id() {
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        let other_id = "00000000-0000-0000-0000-00000000bbbb";
+        let now = super::now_ms();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO device (id, user_id, label, platform, created_at, last_seen_at)
+                 VALUES (?1, 'user-a', 'Other Mac', 'macos', ?2, ?2)",
+                params![other_id, now],
+            )
+            .unwrap();
+        }
+        let err = db.mark_device_removed(other_id, "user-b").unwrap_err();
+        assert!(matches!(err, super::DbError::NotFound));
     }
 
     /// Brief 0014 §E.3 — soft-remove hides the row in Settings but playback / session chips
@@ -6108,7 +6402,7 @@ mod overlapping_schema_migration_tests {
             db.get_device_label_platform(other_id).unwrap(),
             Some(("Other Mac".to_string(), "macos".to_string()))
         );
-        db.mark_device_removed(other_id).unwrap();
+        db.mark_device_removed(other_id, "").unwrap();
         assert!(db
             .list_devices_visible()
             .unwrap()

@@ -1,3 +1,12 @@
+-- ============================================================================
+-- !!!  DESTRUCTIVE: WIPES REMOTE ROWS FROM REPLICATED TABLES
+-- ============================================================================
+-- Do NOT run against production data without a Turso backup.
+-- This is for development resets, test environment cleanup,
+-- or recovery from severe drift only.
+-- See: docs/guides/04-DATABASE_MIGRATIONS.md for safer procedures.
+-- ============================================================================
+--
 -- Lumen Turso / libSQL — drop all cloud-replicated tables (brief 0014 / 0015)
 --
 -- Use when you want an **empty** remote library while keeping the same Turso database

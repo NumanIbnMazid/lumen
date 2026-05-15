@@ -7,17 +7,65 @@
 //! **not** scan `sync_state` so the sidebar / settings panel can refresh every second without
 //! contending with the live recording write path on the global SQLite mutex.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock};
 
 use tauri::State;
 
 use crate::db::DbHandle;
 use crate::sync::{push_tick, supabase_auth, SyncStatusSummary, SyncUserStatus};
 
+/// Cached `LUMEN_CLOUD_SYNC_URL` presence. The sidebar polls `get_sync_status_summary` every
+/// 1–2 seconds; reading from `std::env` each call hits the libc env table and races with
+/// `dotenvy` mid-process reloads. We snapshot at bootstrap (`init_cloud_sync_config_cache`),
+/// expose `reload_cloud_sync_config` for explicit refreshes, and serve the cached value from
+/// every poll. The lock is `RwLock` so steady-state polls take the read fast-path.
+static CLOUD_SYNC_CONFIG: OnceLock<RwLock<bool>> = OnceLock::new();
+
+fn cloud_sync_config() -> &'static RwLock<bool> {
+    CLOUD_SYNC_CONFIG.get_or_init(|| RwLock::new(read_cloud_sync_url_from_env()))
+}
+
+fn read_cloud_sync_url_from_env() -> bool {
+    std::env::var("LUMEN_CLOUD_SYNC_URL")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+}
+
+/// Initialises the cached cloud-sync config from the current process env. Call once at bootstrap
+/// (after `load_optional_dotenv_files`); subsequent polls then skip the env syscall.
+pub fn init_cloud_sync_config_cache() {
+    let lock = cloud_sync_config();
+    if let Ok(mut g) = lock.write() {
+        *g = read_cloud_sync_url_from_env();
+    }
+}
+
+/// Re-reads `LUMEN_CLOUD_SYNC_URL` from the process env into the cache. Intended for callers that
+/// reload `.env` at runtime (none today; kept available for future preferences UI).
+#[allow(dead_code)]
+pub fn reload_cloud_sync_config() {
+    init_cloud_sync_config_cache();
+}
+
+fn cloud_sync_url_configured() -> bool {
+    cloud_sync_config()
+        .read()
+        .map(|g| *g)
+        .unwrap_or_else(|_| read_cloud_sync_url_from_env())
+}
+
 /// Runs one full sync tick immediately (Turso ping, push, pull). Safe when offline — ping fails
 /// quickly and queue state is unchanged.
+///
+/// Gated against concurrent ticks: if the background worker (or another IPC call) is already
+/// inside `run_cloud_sync_tick`, returns an error instead of queueing on the tick mutex. A
+/// queued duplicate would race with `sync_state.in_flight` claims and burn a Turso round-trip
+/// for no new work.
 #[tauri::command]
 pub async fn trigger_cloud_sync_now(db: State<'_, Arc<DbHandle>>) -> Result<(), String> {
+    if push_tick::cloud_sync_tick_active() {
+        return Err("Sync already running".to_string());
+    }
     crate::sync::push_tick::run_cloud_sync_tick(db.inner()).await;
     Ok(())
 }
@@ -26,9 +74,7 @@ pub async fn trigger_cloud_sync_now(db: State<'_, Arc<DbHandle>>) -> Result<(), 
 /// fast indexed queries on `sync_state` and the rest is in-memory state from the worker.
 #[tauri::command]
 pub fn get_sync_status_summary(db: State<'_, Arc<DbHandle>>) -> Result<SyncStatusSummary, String> {
-    let url_configured = std::env::var("LUMEN_CLOUD_SYNC_URL")
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false);
+    let url_configured = cloud_sync_url_configured();
 
     if !url_configured {
         return Ok(SyncStatusSummary {
