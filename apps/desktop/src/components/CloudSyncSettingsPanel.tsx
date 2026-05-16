@@ -26,7 +26,10 @@ function statusDotColor(s: SyncStatusSummary | null): string {
     case 'offline':
       return 'var(--lumen-status-warn-text)';
     case 'signed_out':
+    case 'conflict':
       return 'var(--lumen-status-warn-text)';
+    case 'unavailable':
+      return 'var(--lumen-text-muted)';
     default:
       return 'var(--lumen-text-muted)';
   }
@@ -43,7 +46,9 @@ export function CloudSyncSettingsPanel() {
   const [auth, setAuth] = useState<SupabaseAuthStatus | undefined>(undefined);
   const [techDetails, setTechDetails] = useState<DiagnosticInfo | null>(null);
   const [techOpen, setTechOpen] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [authBusy, setAuthBusy] = useState(false);
+  const busy = syncBusy || authBusy;
   const [err, setErr] = useState<string | null>(null);
   const [lastAction, setLastAction] = useState<string | null>(null);
 
@@ -77,28 +82,43 @@ export function CloudSyncSettingsPanel() {
   const onSyncNow = useCallback(async () => {
     setErr(null);
     setLastAction(null);
-    setBusy(true);
+    setSyncBusy(true);
+    const before = summary?.lastSyncedAtUnixMs ?? null;
     try {
       await invoke('trigger_cloud_sync_now');
-      setLastAction('Sync run complete.');
+      setLastAction(
+        summary?.lastSyncedAtUnixMs !== before
+          ? 'Sync run complete.'
+          : 'Sync requested. Will retry if it did not complete.'
+      );
     } catch (e) {
       setErr(describeUnknownError(e).userMessage);
     } finally {
-      setBusy(false);
+      setSyncBusy(false);
     }
-  }, []);
+  }, [summary?.lastSyncedAtUnixMs]);
+
+  const onTogglePause = useCallback(async () => {
+    if (!summary) return;
+    setErr(null);
+    try {
+      await invoke('set_sync_pause_state', { paused: !summary.cloudSyncPaused });
+    } catch (e) {
+      setErr(describeUnknownError(e).userMessage);
+    }
+  }, [summary]);
 
   const onSignOut = useCallback(async () => {
     setErr(null);
     setLastAction(null);
-    setBusy(true);
+    setAuthBusy(true);
     try {
       await invoke('supabase_sign_out');
       await refreshAuth();
     } catch (e) {
       setErr(describeUnknownError(e).userMessage);
     } finally {
-      setBusy(false);
+      setAuthBusy(false);
     }
   }, [refreshAuth]);
 
@@ -209,6 +229,15 @@ export function CloudSyncSettingsPanel() {
             </dd>
           </dl>
         ) : null}
+
+        <label className="flex items-center gap-2 text-sm">
+          <input
+            type="checkbox"
+            checked={summary?.cloudSyncPaused ?? false}
+            onChange={() => void onTogglePause()}
+          />
+          <span style={{ color: 'var(--lumen-text-secondary)' }}>Pause cloud sync</span>
+        </label>
 
         {summary?.recentPushError ? (
           <div

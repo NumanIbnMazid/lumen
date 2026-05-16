@@ -141,7 +141,7 @@ pub async fn pull_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> R
 
     // Audit F18: per-table outcome tracking. We record success/failure to update consecutive
     // failure counters so diagnostics can surface a wedged table without modifying ipc/.
-    let mut last_err: Option<String> = None;
+    let mut pull_errors: Vec<String> = Vec::new();
     macro_rules! pull_step {
         ($name:expr, $fut:expr) => {{
             match $fut.await {
@@ -150,7 +150,7 @@ pub async fn pull_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> R
                     record_pull_outcome($name, false);
                     let redacted = redact_pii(&e);
                     log::warn!("cloud sync pull {}: {}", $name, redacted);
-                    last_err = Some(format!("{}: {}", $name, redacted));
+                    pull_errors.push(format!("{}: {}", $name, redacted));
                 }
             }
         }};
@@ -197,8 +197,8 @@ pub async fn pull_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> R
         pull_private_notes(&url, &remote_conn, db, &user_id)
     );
 
-    if let Some(msg) = last_err {
-        return Err(msg);
+    if !pull_errors.is_empty() {
+        return Err(pull_errors.join("; "));
     }
     Ok(())
 }
@@ -209,22 +209,24 @@ async fn pull_meetings(
     user_id: &str,
 ) -> Result<(), String> {
     let table = SyncPushTable::Meeting.as_str();
-    let since = read_pull_cursor(db, user_id, table).await?;
+    let (since, since_last_id) = read_pull_cursor(db, user_id, table).await?;
     let rows = super::turso::fetch_meetings_changed_since_remote(
         remote_conn,
         user_id,
         since,
+        &since_last_id,
         PULL_BATCH_LIMIT,
     )
     .await?;
     if rows.is_empty() {
         return Ok(());
     }
-    let batch_max = rows
-        .iter()
-        .map(meeting_pull_watermark)
-        .max()
-        .unwrap_or(since);
+    let (batch_max, last_seen_id) = advance_cursor(
+        since,
+        &since_last_id,
+        rows.iter()
+            .map(|r| (meeting_pull_watermark(r), r.id.clone())),
+    );
     let db_apply = db.clone();
     let uid = user_id.to_string();
     let t = table.to_string();
@@ -238,6 +240,7 @@ async fn pull_meetings(
                 &uid,
                 &t,
                 batch_max,
+                &last_seen_id,
                 crate::db::now_ms(),
             )?;
             Ok(())
@@ -300,17 +303,33 @@ async fn read_pull_cursor(
     db: &std::sync::Arc<crate::db::DbHandle>,
     user_id: &str,
     table: &str,
-) -> Result<i64, String> {
+) -> Result<(i64, String), String> {
     let db_c = db.clone();
     let u = user_id.to_string();
     let t = table.to_string();
     tokio::task::spawn_blocking(move || {
         db_c.sync_pull_cursor_ensure_row(&u, &t)?;
-        db_c.sync_pull_cursor_pulled_through(&u, &t)
+        db_c.sync_pull_cursor_read(&u, &t)
     })
     .await
     .map_err(|e| format!("sync_pull_cursor join: {e}"))?
     .map_err(|e| format!("sync_pull_cursor: {e}"))
+}
+
+fn advance_cursor(
+    since: i64,
+    since_last_id: &str,
+    pairs: impl Iterator<Item = (i64, String)>,
+) -> (i64, String) {
+    let mut batch_max = since;
+    let mut last_id = since_last_id.to_string();
+    for (wm, id) in pairs {
+        if wm > batch_max || (wm == batch_max && id > last_id) {
+            batch_max = wm;
+            last_id = id;
+        }
+    }
+    (batch_max, last_id)
 }
 
 async fn pull_devices(
@@ -319,11 +338,12 @@ async fn pull_devices(
     user_id: &str,
 ) -> Result<(), String> {
     let table = SyncPushTable::Device.as_str();
-    let since = read_pull_cursor(db, user_id, table).await?;
+    let (since, since_last_id) = read_pull_cursor(db, user_id, table).await?;
     let rows = super::turso::fetch_devices_changed_since_remote(
         remote_conn,
         user_id,
         since,
+        &since_last_id,
         PULL_BATCH_LIMIT,
     )
     .await?;
@@ -348,6 +368,7 @@ async fn pull_devices(
                 &uid,
                 &t,
                 batch_max,
+                &since_last_id,
                 crate::db::now_ms(),
             )?;
             Ok(())
@@ -365,11 +386,12 @@ async fn pull_user_preferences(
     user_id: &str,
 ) -> Result<(), String> {
     let table = SyncPushTable::UserPreferences.as_str();
-    let since = read_pull_cursor(db, user_id, table).await?;
+    let (since, since_last_id) = read_pull_cursor(db, user_id, table).await?;
     let rows = super::turso::fetch_user_preferences_changed_since_remote(
         remote_conn,
         user_id,
         since,
+        &since_last_id,
         PULL_BATCH_LIMIT,
     )
     .await?;
@@ -410,6 +432,7 @@ async fn pull_user_preferences(
                 &uid,
                 &t,
                 batch_max,
+                &since_last_id,
                 crate::db::now_ms(),
             )?;
             Ok(())
@@ -428,11 +451,12 @@ async fn pull_voice_profiles(
     user_id: &str,
 ) -> Result<(), String> {
     let table = SyncPushTable::VoiceProfile.as_str();
-    let since = read_pull_cursor(db, user_id, table).await?;
+    let (since, since_last_id) = read_pull_cursor(db, user_id, table).await?;
     let rows = super::turso::fetch_voice_profiles_changed_since_remote(
         remote_conn,
         user_id,
         since,
+        &since_last_id,
         PULL_BATCH_LIMIT,
     )
     .await?;
@@ -457,6 +481,7 @@ async fn pull_voice_profiles(
                 &uid,
                 &t,
                 batch_max,
+                &since_last_id,
                 crate::db::now_ms(),
             )?;
             Ok(())
@@ -474,11 +499,12 @@ async fn pull_voice_embeddings(
     user_id: &str,
 ) -> Result<(), String> {
     let table = SyncPushTable::VoiceEmbedding.as_str();
-    let since = read_pull_cursor(db, user_id, table).await?;
+    let (since, since_last_id) = read_pull_cursor(db, user_id, table).await?;
     let rows = super::turso::fetch_voice_embeddings_changed_since_remote(
         remote_conn,
         user_id,
         since,
+        &since_last_id,
         PULL_BATCH_LIMIT,
     )
     .await?;
@@ -503,6 +529,7 @@ async fn pull_voice_embeddings(
                 &uid,
                 &t,
                 batch_max,
+                &since_last_id,
                 crate::db::now_ms(),
             )?;
             Ok(())
@@ -520,11 +547,12 @@ async fn pull_voice_profile_identifiers(
     user_id: &str,
 ) -> Result<(), String> {
     let table = SyncPushTable::VoiceProfileIdentifier.as_str();
-    let since = read_pull_cursor(db, user_id, table).await?;
+    let (since, since_last_id) = read_pull_cursor(db, user_id, table).await?;
     let rows = super::turso::fetch_voice_profile_identifiers_changed_since_remote(
         remote_conn,
         user_id,
         since,
+        &since_last_id,
         PULL_BATCH_LIMIT,
     )
     .await?;
@@ -549,6 +577,7 @@ async fn pull_voice_profile_identifiers(
                 &uid,
                 &t,
                 batch_max,
+                &since_last_id,
                 crate::db::now_ms(),
             )?;
             Ok(())
@@ -566,11 +595,12 @@ async fn pull_recordings(
     user_id: &str,
 ) -> Result<(), String> {
     let table = SyncPushTable::Recording.as_str();
-    let since = read_pull_cursor(db, user_id, table).await?;
+    let (since, since_last_id) = read_pull_cursor(db, user_id, table).await?;
     let rows = super::turso::fetch_recordings_changed_since_remote(
         remote_conn,
         user_id,
         since,
+        &since_last_id,
         PULL_BATCH_LIMIT,
     )
     .await?;
@@ -597,6 +627,7 @@ async fn pull_recordings(
                 &uid,
                 &t,
                 batch_max,
+                &since_last_id,
                 crate::db::now_ms(),
             )?;
             Ok(())
@@ -614,11 +645,12 @@ async fn pull_transcript_documents(
     user_id: &str,
 ) -> Result<(), String> {
     let table = SyncPushTable::TranscriptDocument.as_str();
-    let since = read_pull_cursor(db, user_id, table).await?;
+    let (since, since_last_id) = read_pull_cursor(db, user_id, table).await?;
     let rows = super::turso::fetch_transcript_documents_changed_since_remote(
         remote_conn,
         user_id,
         since,
+        &since_last_id,
         PULL_BATCH_LIMIT,
     )
     .await?;
@@ -647,6 +679,7 @@ async fn pull_transcript_documents(
                 &uid,
                 &t,
                 batch_max,
+                &since_last_id,
                 crate::db::now_ms(),
             )?;
             Ok(())
@@ -665,11 +698,12 @@ async fn pull_summaries(
     user_id: &str,
 ) -> Result<(), String> {
     let table = SyncPushTable::Summary.as_str();
-    let since = read_pull_cursor(db, user_id, table).await?;
+    let (since, since_last_id) = read_pull_cursor(db, user_id, table).await?;
     let rows = super::turso::fetch_summaries_changed_since_remote(
         remote_conn,
         user_id,
         since,
+        &since_last_id,
         PULL_BATCH_LIMIT,
     )
     .await?;
@@ -696,6 +730,7 @@ async fn pull_summaries(
                 &uid,
                 &t,
                 batch_max,
+                &since_last_id,
                 crate::db::now_ms(),
             )?;
             Ok(())
@@ -713,11 +748,12 @@ async fn pull_summary_sections(
     user_id: &str,
 ) -> Result<(), String> {
     let table = SyncPushTable::SummarySection.as_str();
-    let since = read_pull_cursor(db, user_id, table).await?;
+    let (since, since_last_id) = read_pull_cursor(db, user_id, table).await?;
     let rows = super::turso::fetch_summary_sections_changed_since_remote(
         remote_conn,
         user_id,
         since,
+        &since_last_id,
         PULL_BATCH_LIMIT,
     )
     .await?;
@@ -742,6 +778,7 @@ async fn pull_summary_sections(
                 &uid,
                 &t,
                 batch_max,
+                &since_last_id,
                 crate::db::now_ms(),
             )?;
             Ok(())
@@ -759,11 +796,12 @@ async fn pull_summary_action_items(
     user_id: &str,
 ) -> Result<(), String> {
     let table = SyncPushTable::SummaryActionItem.as_str();
-    let since = read_pull_cursor(db, user_id, table).await?;
+    let (since, since_last_id) = read_pull_cursor(db, user_id, table).await?;
     let rows = super::turso::fetch_summary_action_items_changed_since_remote(
         remote_conn,
         user_id,
         since,
+        &since_last_id,
         PULL_BATCH_LIMIT,
     )
     .await?;
@@ -788,6 +826,7 @@ async fn pull_summary_action_items(
                 &uid,
                 &t,
                 batch_max,
+                &since_last_id,
                 crate::db::now_ms(),
             )?;
             Ok(())
@@ -805,11 +844,12 @@ async fn pull_summary_timestamps(
     user_id: &str,
 ) -> Result<(), String> {
     let table = SyncPushTable::SummaryTimestamp.as_str();
-    let since = read_pull_cursor(db, user_id, table).await?;
+    let (since, since_last_id) = read_pull_cursor(db, user_id, table).await?;
     let rows = super::turso::fetch_summary_timestamps_changed_since_remote(
         remote_conn,
         user_id,
         since,
+        &since_last_id,
         PULL_BATCH_LIMIT,
     )
     .await?;
@@ -834,6 +874,7 @@ async fn pull_summary_timestamps(
                 &uid,
                 &t,
                 batch_max,
+                &since_last_id,
                 crate::db::now_ms(),
             )?;
             Ok(())
@@ -852,11 +893,12 @@ async fn pull_private_notes(
     user_id: &str,
 ) -> Result<(), String> {
     let table = SyncPushTable::PrivateNote.as_str();
-    let since = read_pull_cursor(db, user_id, table).await?;
+    let (since, since_last_id) = read_pull_cursor(db, user_id, table).await?;
     let rows = match super::turso::fetch_private_notes_changed_since_remote(
         remote_conn,
         user_id,
         since,
+        &since_last_id,
         PULL_BATCH_LIMIT,
     )
     .await
@@ -873,6 +915,7 @@ async fn pull_private_notes(
                 &fresh,
                 user_id,
                 since,
+                &since_last_id,
                 PULL_BATCH_LIMIT,
             )
             .await?;
@@ -903,6 +946,7 @@ async fn pull_private_notes(
                 &uid,
                 &t,
                 batch_max,
+                &since_last_id,
                 crate::db::now_ms(),
             )?;
             Ok(())

@@ -219,6 +219,9 @@ pub struct Settings {
     /// Optional display profile for the signed-in cloud account (stored locally in config.json).
     #[serde(default)]
     pub cloud_account_profile: CloudAccountProfile,
+    /// When true, background push/pull ticks are skipped (metered / manual pause).
+    #[serde(default)]
+    pub cloud_sync_paused: bool,
 }
 
 /// Optional profile fields shown in Account; stored locally (not the Supabase Auth user table).
@@ -459,6 +462,7 @@ impl Default for Settings {
             speaker_match_threshold: default_speaker_match_threshold(),
             recordings_directory: String::new(),
             cloud_account_profile: CloudAccountProfile::default(),
+            cloud_sync_paused: false,
         }
     }
 }

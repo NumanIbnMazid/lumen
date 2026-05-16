@@ -441,7 +441,7 @@ impl DbHandle {
                 |r| {
                     Ok(crate::sync::TranscriptDocumentPushRow {
                         meeting_id: r.get(0)?,
-                        content: r.get(1)?,
+                        content: std::sync::Arc::<[u8]>::from(r.get::<_, Vec<u8>>(1)?),
                         content_size: r.get(2)?,
                         segment_count: r.get(3)?,
                         doc_schema: r.get(4)?,

@@ -175,7 +175,8 @@ const RETRY_INTERVAL_SECS: u64 = 30;
 /// network plus a couple of hundred queued rows could exceed normal patience. Anything longer
 /// than this and we abort the tick, mark `NeedsRetry`, and pick up next interval — far better
 /// than a wedged worker silently never progressing.
-const TICK_TIMEOUT_SECS: u64 = 75;
+/// Whole-tick safety net (audit F9). Per-operation timeouts in `turso` should fire first.
+const TICK_TIMEOUT_SECS: u64 = 90;
 
 const MAX_PUSH_ROUNDS_ENV: &str = "LUMEN_CLOUD_SYNC_MAX_PUSH_ROUNDS";
 const DEFAULT_MAX_PUSH_ROUNDS: u32 = 10;
@@ -184,6 +185,11 @@ const ABS_MAX_PUSH_ROUNDS_CAP: u32 = 200;
 /// Wall-clock Unix ms of the most recent successful Turso ping + push tick (any rows or none).
 /// `0` until the first successful round-trip in this process.
 static LAST_SUCCESSFUL_SYNC_UNIX_MS: AtomicI64 = AtomicI64::new(0);
+static LAST_PULLED_AT_UNIX_MS: AtomicI64 = AtomicI64::new(0);
+
+fn cloud_sync_paused_from_settings() -> bool {
+    crate::ipc::settings::get_settings().cloud_sync_paused
+}
 
 fn record_successful_sync_now() {
     LAST_SUCCESSFUL_SYNC_UNIX_MS.store(unix_ms_wall_clock(), Ordering::SeqCst);
@@ -196,6 +202,17 @@ pub fn last_successful_sync_at_unix_ms() -> Option<i64> {
         0 => None,
         n => Some(n),
     }
+}
+
+pub fn last_pulled_at_unix_ms() -> Option<i64> {
+    match LAST_PULLED_AT_UNIX_MS.load(Ordering::SeqCst) {
+        0 => None,
+        n => Some(n),
+    }
+}
+
+fn record_pulled_now() {
+    LAST_PULLED_AT_UNIX_MS.store(unix_ms_wall_clock(), Ordering::SeqCst);
 }
 
 fn parse_max_push_rounds_env_value(s: &str) -> Option<u32> {
@@ -264,6 +281,8 @@ pub enum SyncTickOutcome {
     Clean,
     /// Ping failed, credentials missing, or push surfaced an error. Worker should retry soon.
     NeedsRetry,
+    /// User paused cloud sync in Settings (metered / manual).
+    Paused,
 }
 
 /// Runs one interval tick with the standard safety-net timeout. Used by IPC callers and the
@@ -300,6 +319,10 @@ pub async fn run_cloud_sync_tick_bounded(
 pub async fn run_cloud_sync_tick_with_outcome(
     db: &std::sync::Arc<crate::db::DbHandle>,
 ) -> SyncTickOutcome {
+    if cloud_sync_paused_from_settings() {
+        return SyncTickOutcome::Paused;
+    }
+    let tick_id = format!("{:08x}", rand::random::<u32>());
     let _tick_guard = cloud_sync_tick_mutex().lock().await;
     let tick_start = Instant::now();
     let _finished_recorder = SyncTickFinishedRecorder(tick_start);
@@ -392,21 +415,22 @@ pub async fn run_cloud_sync_tick_with_outcome(
     // because pulls and pushes used to run on the same 2-min cadence. With event-driven
     // wake-ups the next local-or-remote change will trigger another tick anyway.
     let pull_ok = match super::pull_tick::pull_once_after_ping(db).await {
-        Ok(()) => true,
+        Ok(()) => {
+            record_pulled_now();
+            true
+        }
         Err(e) => {
-            log::warn!("cloud sync pull: {e}");
+            log::warn!("cloud sync [tick={tick_id}] pull: {e}");
             false
         }
     };
-    if push_ok && pull_ok {
-        record_successful_sync_now();
-    }
     // Even when push_ok / pull_ok report no errors, individual rows can have been reverted
     // back to `pending_push` mid-batch (e.g. a FK constraint failure on Turso). Check the
     // queue count one more time so a non-empty queue triggers the short retry interval and
     // we don't appear "Synced" while rows are silently stuck.
     let pending_after = db.sync_pending_count().unwrap_or(0);
     if push_ok && pull_ok && !hit_round_cap && pending_after == 0 {
+        record_successful_sync_now();
         SyncTickOutcome::Clean
     } else {
         SyncTickOutcome::NeedsRetry
@@ -831,10 +855,55 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
         };
 
         match super::turso::upsert_transcript_document_remote(&remote_conn, &snap).await {
-            Ok(()) => succeeded.push((
+            Ok(super::UpsertOutcome::Applied) => succeeded.push((
                 transcript_document_table.to_string(),
                 snap.meeting_id.clone(),
             )),
+            Ok(super::UpsertOutcome::Conflict) => {
+                log::warn!(
+                    "cloud sync push transcript_document {}: OCC conflict (row_version={})",
+                    snap.meeting_id,
+                    snap.row_version
+                );
+                let remote = super::turso::fetch_transcript_document_by_meeting_remote(
+                    &remote_conn,
+                    &snap.meeting_id,
+                )
+                .await
+                .ok()
+                .flatten();
+                let (remote_version, remote_blob) = remote
+                    .map(|r| (r.row_version, r.content.to_vec()))
+                    .unwrap_or((snap.row_version, Vec::new()));
+                let dbf = db.clone();
+                let meeting_id = snap.meeting_id.clone();
+                let local_blob = snap.content.to_vec();
+                let local_version = snap.row_version;
+                tokio::task::spawn_blocking(move || {
+                    dbf.record_transcript_push_conflict(
+                        &meeting_id,
+                        local_version,
+                        &local_blob,
+                        remote_version,
+                        &remote_blob,
+                    )
+                })
+                .await
+                .ok();
+                let key = vec![(
+                    transcript_document_table.to_string(),
+                    snap.meeting_id.clone(),
+                )];
+                let err = clip_push_error_message(
+                    "Edit conflict: another device has a newer version. Review in session details.",
+                );
+                let dbf = db.clone();
+                tokio::task::spawn_blocking(move || {
+                    dbf.sync_revert_in_flight_to_pending_push(&key, &err)
+                })
+                .await
+                .ok();
+            }
             Err(e) => {
                 log::warn!(
                     "cloud sync push transcript_document {}: {}",
@@ -1092,6 +1161,7 @@ pub fn spawn_background_worker(db: std::sync::Arc<crate::db::DbHandle>) {
             let wait_secs = match last_outcome {
                 SyncTickOutcome::Clean => IDLE_INTERVAL_SECS,
                 SyncTickOutcome::NeedsRetry => RETRY_INTERVAL_SECS,
+                SyncTickOutcome::Paused => IDLE_INTERVAL_SECS,
             };
             let idle = tokio::time::sleep(Duration::from_secs(wait_secs));
             tokio::pin!(idle);

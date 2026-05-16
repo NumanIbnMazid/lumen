@@ -1,3 +1,5 @@
+import { Link } from 'react-router-dom';
+
 import { describeSyncStatus, useSyncStatus } from '../hooks/useSyncStatus.js';
 
 /**
@@ -24,7 +26,37 @@ export function CloudSyncActivityIndicator() {
       </output>
     );
   }
-  if (summary.status === 'disabled' || summary.status === 'signed_out') return null;
+  if (summary.status === 'unavailable') {
+    const { headline } = describeSyncStatus(summary);
+    return (
+      <Link
+        to="/settings"
+        className="absolute right-3 top-3 z-20 flex items-center gap-2 rounded-full border px-2.5 py-1 text-[11px] font-medium glass lumen-interactive-hover"
+        style={{
+          borderColor: 'var(--lumen-glass-border)',
+          color: 'var(--lumen-status-warn-text)',
+        }}
+        title={summary.message ?? headline}
+      >
+        {headline}
+      </Link>
+    );
+  }
+  if (summary.status === 'disabled') return null;
+  if (summary.status === 'signed_out') {
+    return (
+      <Link
+        to="/sign-in"
+        className="absolute right-3 top-3 z-20 rounded-full border px-2.5 py-1 text-[11px] font-medium glass lumen-interactive-hover"
+        style={{
+          borderColor: 'var(--lumen-glass-border)',
+          color: 'var(--lumen-text-muted)',
+        }}
+      >
+        Cloud paused
+      </Link>
+    );
+  }
   if (summary.status === 'synced') return null;
 
   const { headline, tone } = describeSyncStatus(summary);

@@ -351,10 +351,13 @@ fn parse_gotrue_error(status: reqwest::StatusCode, body: &str) -> String {
             return format!("auth HTTP {status}: {merged}");
         }
     }
-    format!(
-        "auth HTTP {status}: {}",
-        body.chars().take(200).collect::<String>()
-    )
+    let clipped: String = body.chars().take(80).collect();
+    let redacted = if clipped.to_ascii_lowercase().contains("\"password\"") {
+        "auth response omitted (may contain credentials)".to_string()
+    } else {
+        clipped
+    };
+    format!("auth HTTP {status}: {redacted}")
 }
 
 fn persist_new_session(resp: GoTrueTokenResponse) -> Result<SupabaseAuthStatus, String> {
