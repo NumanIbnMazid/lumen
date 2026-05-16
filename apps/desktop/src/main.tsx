@@ -3,6 +3,7 @@ import ReactDOM from 'react-dom/client';
 import App from './App';
 import { AppErrorBoundary } from './components/AppErrorBoundary.js';
 import { ThemeProvider } from './components/ThemeProvider.js';
+import { SettingsProvider } from './hooks/useSettings.js';
 import { installGlobalErrorHandlers } from './lib/globalErrorHandlers.js';
 import './index.css';
 
@@ -51,7 +52,9 @@ function bootstrap() {
     <React.StrictMode>
       <AppErrorBoundary>
         <ThemeProvider initialTheme="system">
-          <App />
+          <SettingsProvider>
+            <App />
+          </SettingsProvider>
         </ThemeProvider>
       </AppErrorBoundary>
     </React.StrictMode>

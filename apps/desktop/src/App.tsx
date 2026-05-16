@@ -1,7 +1,7 @@
 import { BrowserRouter, Route, Routes } from 'react-router-dom';
 import { FirstRunWizard } from './components/FirstRunWizard.js';
 import { TranscriptOverlay } from './components/TranscriptOverlay.js';
-import { SettingsProvider, useSettings } from './hooks/useSettings.js';
+import { useSettings } from './hooks/useSettings.js';
 import { AccountProfilePage } from './pages/AccountProfilePage.js';
 import { Home } from './pages/Home.js';
 import { SessionDetail } from './pages/SessionDetail.js';
@@ -45,25 +45,13 @@ function GatedAppBody() {
   );
 }
 
-function GatedApp() {
-  return (
-    <SettingsProvider>
-      <GatedAppBody />
-    </SettingsProvider>
-  );
-}
-
 export default function App() {
   if (isOverlay) {
     const meetingId = params.get('meeting_id');
     return <TranscriptOverlay meetingId={meetingId} />;
   }
   if (isPulse) {
-    return (
-      <SettingsProvider>
-        <Pulse />
-      </SettingsProvider>
-    );
+    return <Pulse />;
   }
-  return <GatedApp />;
+  return <GatedAppBody />;
 }
