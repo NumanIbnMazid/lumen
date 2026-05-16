@@ -98,17 +98,19 @@ pub fn start_recording(
 ) -> Result<StartResponse, String> {
     let settings = crate::ipc::settings::get_settings();
     let meeting_id = Uuid::new_v4().to_string();
+    crate::ipc::validation::validate_meeting_id(&meeting_id)?;
     db.insert_meeting(&meeting_id).map_err(|e| e.to_string())?;
     db.insert_recording(&meeting_id, &meeting_id)
         .map_err(|e| e.to_string())?;
-    handle
-        .start(
-            meeting_id.clone(),
-            crate::ipc::settings::resolved_recordings_directory(),
-            settings.mic_device,
-            settings.capture_system_audio,
-        )
-        .map_err(|e| e.to_string())?;
+    if let Err(e) = handle.start(
+        meeting_id.clone(),
+        crate::ipc::settings::resolved_recordings_directory(),
+        settings.mic_device,
+        settings.capture_system_audio,
+    ) {
+        let _ = db.permanently_delete_meeting(&meeting_id);
+        return Err(e.to_string());
+    }
 
     // Lengthen the cloud-sync debounce so the live transcript path doesn't trigger a Turso
     // round-trip every few seconds. Stop / finalize clears the flag again.
@@ -196,10 +198,9 @@ pub fn stop_recording(
     let meeting_id = capture.meeting_id.clone();
     let duration_ms = capture.duration_ms;
 
-    // Audio is halted — unblock every window before waiting on Speechmatics teardown.
+    // Audio is halted — unblock sync debounce before waiting on Speechmatics teardown.
     crate::sync::notifier::set_recording_active(false);
     crate::sync::notifier::pulse_local_change();
-    let _ = app.emit("recording-stopped", &meeting_id);
 
     // Join the Speechmatics worker off this invoke stack. On Windows, sync
     // `app.emit` from that thread while the WebView awaits this IPC handler
@@ -217,7 +218,7 @@ pub fn stop_recording(
     match done_rx.recv_timeout(Duration::from_secs(8)) {
         Ok(()) => {}
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            eprintln!(
+            log::warn!(
                 "[lumen] Speechmatics stop join timed out after 8s — continuing stop (finalize will still run)"
             );
         }
@@ -225,6 +226,8 @@ pub fn stop_recording(
             return Err("asr stop thread disconnected".to_string());
         }
     }
+
+    let _ = app.emit("recording-stopped", &meeting_id);
 
     // Phase 2: flush live transcript, encryption + DB finalize on a worker thread.
     let db_clone = Arc::clone(&db);
@@ -242,7 +245,7 @@ pub fn stop_recording(
             } = capture;
 
             if let Err(e) = db_clone.flush_live_transcript_buffer(&meeting_id, &live_transcript) {
-                eprintln!("[lumen] flush_live_transcript_buffer failed: {e}");
+                log::warn!("[lumen] flush_live_transcript_buffer failed: {e}");
             }
             crate::transcription::speechmatics::replay_pending_speaker_results(
                 &db_clone,
@@ -251,14 +254,14 @@ pub fn stop_recording(
             );
 
             if let Err(e) = db_clone.sync_transcript_document_snapshot(&meeting_id, "live_only") {
-                eprintln!("[lumen] sync_transcript_document_snapshot failed: {e}");
+                log::warn!("[lumen] sync_transcript_document_snapshot failed: {e}");
             }
 
             let encrypted_path = match crate::audio::RecordingHandle::finalize_encryption(&wav_path)
             {
                 Ok(p) => p,
                 Err(e) => {
-                    eprintln!("[lumen] stop finalize encryption failed: {e}");
+                    log::warn!("[lumen] stop finalize encryption failed: {e}");
                     let _ = app_clone.emit(
                         "recording-finalize-failed",
                         RecordingFinalizeFailedEvent {
@@ -274,13 +277,13 @@ pub fn stop_recording(
             if let Err(e) =
                 db_clone.finish_recording(&meeting_id, &encrypted_path_str, duration_ms as i64)
             {
-                eprintln!("[lumen] finish_recording failed: {e}");
+                log::warn!("[lumen] finish_recording failed: {e}");
             }
             if let Err(e) = db_clone.finish_meeting(&meeting_id, duration_ms as i64) {
-                eprintln!("[lumen] finish_meeting failed: {e}");
+                log::warn!("[lumen] finish_meeting failed: {e}");
             }
             if let Err(e) = db_clone.auto_title_meeting(&meeting_id) {
-                eprintln!("[lumen] auto_title_meeting failed: {e}");
+                log::warn!("[lumen] auto_title_meeting failed: {e}");
             }
             // Live transcript was applied via `flush_live_transcript_buffer` →
             // `apply_transcript_document_with_rebuild`, which already refreshed FTS once.

@@ -1,3 +1,5 @@
+pub mod validation;
+
 pub mod account_profile;
 pub mod cloud_sync;
 pub mod devices;

@@ -1,4 +1,10 @@
-use std::sync::{mpsc, Arc};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
+    time::Duration,
+};
 
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
@@ -37,8 +43,7 @@ fn realtime_ws_host_for_batch_region(batch_region_slug: &str) -> &'static str {
         "eu1" | "uk" => "eu.rt.speechmatics.com",
         "us1" | "us2" => "us.rt.speechmatics.com",
         "eu2" => "eu2.rt.speechmatics.com",
-        // AU batch exists; public RT table lists EU + US only — EU RT is the documented default pairing.
-        "au1" => "eu.rt.speechmatics.com",
+        "au1" => "au.rt.speechmatics.com",
         // Unknown slug: default to EU RT (same family as eu1 keys).
         _ => "eu.rt.speechmatics.com",
     }
@@ -54,6 +59,15 @@ fn realtime_ws_endpoint(region_slug: &str) -> String {
 const FRAME_MS: u64 = 20;
 // Allow bounded catch-up when network/CPU jitter causes ring-buffer backlog.
 const MAX_FRAMES_PER_TICK: usize = 5;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const RECONNECT_BASE_BACKOFF_MS: u64 = 500;
+const RECONNECT_MAX_BACKOFF_MS: u64 = 8_000;
+const RECONNECT_MAX_ATTEMPTS: u32 = 8;
+
+enum StreamExit {
+    Stopped,
+    Reconnect,
+}
 
 #[derive(Clone, serde::Serialize)]
 struct TranscriptPartialEvent {
@@ -102,7 +116,7 @@ impl SpeechmaticsStreamer {
             .build()
             .expect("speechmatics tokio rt");
 
-        if let Err(e) = rt.block_on(stream_loop(
+        if let Err(e) = rt.block_on(stream_with_reconnect(
             self.api_key,
             app.clone(),
             meeting_id,
@@ -114,14 +128,14 @@ impl SpeechmaticsStreamer {
             live_buffer,
             stop_rx,
         )) {
-            eprintln!("[lumen] Speechmatics: {e}");
+            log::error!("[speechmatics] stream failed: {}", e);
             emit_nonblocking(&app, "transcription-error", e);
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn stream_loop(
+async fn stream_with_reconnect(
     api_key: String,
     app: tauri::AppHandle,
     meeting_id: String,
@@ -133,6 +147,105 @@ async fn stream_loop(
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     stop_rx: mpsc::Receiver<()>,
 ) -> Result<(), String> {
+    let stop_thread_exit = Arc::new(AtomicBool::new(false));
+    let stop_thread_exit_clone = Arc::clone(&stop_thread_exit);
+    let (stop_tx, mut stop_signal) = tokio::sync::watch::channel(false);
+    let stop_thread = std::thread::spawn(move || {
+        while !stop_thread_exit_clone.load(Ordering::Relaxed) {
+            match stop_rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    let _ = stop_tx.send(true);
+                    break;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    });
+
+    let mut reconnect_attempt = 0u32;
+    loop {
+        if *stop_signal.borrow() {
+            break;
+        }
+
+        match stream_once(
+            api_key.clone(),
+            app.clone(),
+            meeting_id.clone(),
+            ring.clone(),
+            native_rate,
+            language.clone(),
+            region_slug.clone(),
+            db.clone(),
+            live_buffer.clone(),
+            &mut stop_signal,
+        )
+        .await
+        {
+            Ok(StreamExit::Stopped) => break,
+            Ok(StreamExit::Reconnect) => {}
+            Err(err) => {
+                if *stop_signal.borrow() {
+                    break;
+                }
+                if is_non_retryable_error(&err) {
+                    stop_thread_exit.store(true, Ordering::Relaxed);
+                    let _ = stop_thread.join();
+                    return Err(err);
+                }
+                log::warn!("[speechmatics] live stream dropped: {}", err);
+            }
+        }
+
+        if *stop_signal.borrow() {
+            break;
+        }
+        if reconnect_attempt >= RECONNECT_MAX_ATTEMPTS {
+            stop_thread_exit.store(true, Ordering::Relaxed);
+            let _ = stop_thread.join();
+            return Err(format!(
+                "Speechmatics reconnect exhausted after {} attempts",
+                RECONNECT_MAX_ATTEMPTS
+            ));
+        }
+        reconnect_attempt += 1;
+
+        let backoff = reconnect_backoff_ms(reconnect_attempt);
+        log::info!(
+            "[speechmatics] reconnect attempt={} backoff_ms={}",
+            reconnect_attempt,
+            backoff
+        );
+        let sleep = tokio::time::sleep(Duration::from_millis(backoff));
+        tokio::pin!(sleep);
+        tokio::select! {
+            _ = &mut sleep => {}
+            changed = stop_signal.changed() => {
+                if changed.is_err() || *stop_signal.borrow() {
+                    break;
+                }
+            }
+        }
+    }
+
+    stop_thread_exit.store(true, Ordering::Relaxed);
+    let _ = stop_thread.join();
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_once(
+    api_key: String,
+    app: tauri::AppHandle,
+    meeting_id: String,
+    ring: Arc<AudioRingBuffer>,
+    native_rate: u32,
+    language: Option<String>,
+    region_slug: String,
+    db: Arc<DbHandle>,
+    live_buffer: Option<Arc<LiveTranscriptBuffer>>,
+    stop_signal: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<StreamExit, String> {
     // Use the caller-supplied language as the primary, ignoring stale "auto"
     // values. Fall back to "en" when nothing is set.
     // NOTE: language_identification_config (code-switching) is a batch-API-only
@@ -166,9 +279,20 @@ async fn stream_loop(
             .map_err(|_| "Invalid Speechmatics API key format".to_string())?,
     );
 
-    let (ws, _) = tokio_tungstenite::connect_async(request)
-        .await
-        .map_err(|e| format!("Speechmatics connect: {e}"))?;
+    if *stop_signal.borrow() {
+        return Ok(StreamExit::Stopped);
+    }
+    let connect = tokio_tungstenite::connect_async(request);
+    tokio::pin!(connect);
+    let (ws, _) = tokio::select! {
+        connected = &mut connect => connected.map_err(|e| format!("Speechmatics connect: {e}"))?,
+        changed = stop_signal.changed() => {
+            if changed.is_err() || *stop_signal.borrow() {
+                return Ok(StreamExit::Stopped);
+            }
+            return Ok(StreamExit::Reconnect);
+        }
+    };
 
     let (mut ws_tx, mut ws_rx) = ws.split();
 
@@ -223,25 +347,43 @@ async fn stream_loop(
         .await
         .map_err(|e| e.to_string())?;
 
-    loop {
-        match ws_rx.next().await {
-            Some(Ok(Message::Text(t))) => {
-                let v: Value = serde_json::from_str(&t).unwrap_or_default();
-                match v["message"].as_str() {
-                    Some("RecognitionStarted") => break,
-                    Some("Error") => {
-                        return Err(format!(
-                            "Speechmatics: {}",
-                            v["reason"].as_str().unwrap_or("unknown error")
-                        ));
+    let wait_for_handshake = async {
+        loop {
+            match ws_rx.next().await {
+                Some(Ok(Message::Text(t))) => {
+                    let v: Value = serde_json::from_str(&t).unwrap_or_default();
+                    match v["message"].as_str() {
+                        Some("RecognitionStarted") => return Ok::<(), String>(()),
+                        Some("Error") => {
+                            return Err(format!(
+                                "Speechmatics: {}",
+                                v["reason"].as_str().unwrap_or("unknown error")
+                            ))
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
+                Some(Ok(_)) => {}
+                Some(Err(e)) => return Err(format!("Speechmatics handshake receive: {e}")),
+                None => return Err("Speechmatics: connection closed during handshake".into()),
             }
-            None => return Err("Speechmatics: connection closed during handshake".into()),
-            _ => {}
         }
-    }
+    };
+    tokio::pin!(wait_for_handshake);
+    tokio::select! {
+        handshake = tokio::time::timeout(HANDSHAKE_TIMEOUT, &mut wait_for_handshake) => {
+            match handshake {
+                Ok(result) => result?,
+                Err(_) => return Err(format!("Speechmatics handshake timed out after {:?}", HANDSHAKE_TIMEOUT)),
+            }
+        }
+        changed = stop_signal.changed() => {
+            if changed.is_err() || *stop_signal.borrow() {
+                return Ok(StreamExit::Stopped);
+            }
+            return Ok(StreamExit::Reconnect);
+        }
+    };
 
     // ── 2. Stream audio + receive transcripts ────────────────────────────────
 
@@ -272,10 +414,7 @@ async fn stream_loop(
                 }
 
                 // Non-blocking poll of the stop channel.
-                if matches!(
-                    stop_rx.try_recv(),
-                    Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected)
-                ) {
+                if *stop_signal.borrow() {
                     stopping = true;
 
                     // Flush any remaining audio before signalling end-of-stream.
@@ -318,7 +457,7 @@ async fn stream_loop(
                             Some("SpeakersResult") => {
                                 persist_speakers_result(&v, &meeting_id, &db, live_buffer.as_ref());
                             }
-                            Some("EndOfTranscript") => break,
+                            Some("EndOfTranscript") => return Ok(StreamExit::Stopped),
                             Some("Error") => {
                                 return Err(format!(
                                     "Speechmatics: {}",
@@ -328,15 +467,55 @@ async fn stream_loop(
                             _ => {}
                         }
                     }
-                    // Connection closed unexpectedly — treat as clean end.
-                    None | Some(Err(_)) => break,
+                    None | Some(Err(_)) => {
+                        if stopping || *stop_signal.borrow() {
+                            return Ok(StreamExit::Stopped);
+                        }
+                        return Ok(StreamExit::Reconnect);
+                    }
                     _ => {}
+                }
+            }
+            changed = stop_signal.changed(), if !stopping => {
+                if changed.is_err() || *stop_signal.borrow() {
+                    stopping = true;
+                    let tail = ring.drain_all();
+                    if !tail.is_empty() {
+                        ws_tx
+                            .send(Message::Binary(encode_frame_bytes(&tail, native_rate)))
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        seq_no += 1;
+                    }
+                    ws_tx
+                        .send(Message::Text(
+                            json!({ "message": "EndOfStream", "last_seq_no": seq_no })
+                                .to_string(),
+                        ))
+                        .await
+                        .map_err(|e| e.to_string())?;
                 }
             }
         }
     }
+}
 
-    Ok(())
+fn reconnect_backoff_ms(attempt: u32) -> u64 {
+    if attempt == 0 {
+        return 0;
+    }
+    let shift = attempt.saturating_sub(1).min(16);
+    let factor = 1u64 << shift;
+    (RECONNECT_BASE_BACKOFF_MS.saturating_mul(factor)).min(RECONNECT_MAX_BACKOFF_MS)
+}
+
+fn is_non_retryable_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+        || lower.contains("invalid speechmatics api key")
 }
 
 fn build_speechmatics_enrollments(db: &Arc<DbHandle>) -> Result<Vec<Enrollment>, String> {
@@ -529,7 +708,10 @@ fn emit_segment(
                 },
             );
         }
-        Err(e) => eprintln!("[lumen] insert_transcript_segment: {e}"),
+        Err(e) => log::warn!(
+            "[lumen] insert_transcript_segment: {}",
+            crate::observability::redact::redact_pii(&e.to_string())
+        ),
     }
 }
 
@@ -588,4 +770,38 @@ fn pcm_i16_to_bytes(samples: &[i16]) -> Vec<u8> {
         out.extend_from_slice(&s.to_le_bytes());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_au_region_to_au_realtime_host() {
+        assert_eq!(
+            realtime_ws_host_for_batch_region("au1"),
+            "au.rt.speechmatics.com"
+        );
+    }
+
+    #[test]
+    fn reconnect_backoff_is_bounded_exponential() {
+        assert_eq!(reconnect_backoff_ms(1), 500);
+        assert_eq!(reconnect_backoff_ms(2), 1_000);
+        assert_eq!(reconnect_backoff_ms(3), 2_000);
+        assert_eq!(reconnect_backoff_ms(4), 4_000);
+        assert_eq!(reconnect_backoff_ms(5), 8_000);
+        assert_eq!(reconnect_backoff_ms(8), 8_000);
+    }
+
+    #[test]
+    fn classifies_non_retryable_auth_errors() {
+        assert!(is_non_retryable_error(
+            "Speechmatics connect: HTTP status 401 Unauthorized"
+        ));
+        assert!(is_non_retryable_error("Speechmatics: forbidden"));
+        assert!(!is_non_retryable_error(
+            "Speechmatics handshake timed out after 10s"
+        ));
+    }
 }

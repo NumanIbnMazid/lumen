@@ -423,24 +423,48 @@ mod imp {
 #[cfg(target_os = "linux")]
 mod imp {
     use super::*;
+    use std::thread::JoinHandle;
+
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
     struct Handle {
-        _stream: cpal::Stream,
+        stop_tx: std::sync::mpsc::SyncSender<()>,
+        join: Option<JoinHandle<()>>,
     }
-    // SAFETY: `cpal::Stream` is not `Send` on ALSA, but the handle is only ever
-    // stored inside the recording mutex and dropped on the same flow that
-    // created it (no cross-thread moves of the inner stream).
-    unsafe impl Send for Handle {}
+
     impl super::StopImpl for Handle {}
+
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            let _ = self.stop_tx.try_send(());
+            if let Some(j) = self.join.take() {
+                j.join().ok();
+            }
+        }
+    }
 
     pub fn is_supported() -> bool {
         true
     }
 
     pub fn try_start(mixer: Arc<Mixer>) -> Result<super::SystemAudioHandle, String> {
-        let host = cpal::default_host();
+        let (stop_tx, stop_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let join = std::thread::spawn(move || {
+            if let Err(e) = pulse_monitor_loop(&mixer, &stop_rx) {
+                log::warn!("[lumen] Pulse monitor loop: {e}");
+            }
+        });
+        Ok(super::SystemAudioHandle(Box::new(Handle {
+            stop_tx,
+            join: Some(join),
+        })))
+    }
 
+    fn pulse_monitor_loop(
+        mixer: &Arc<Mixer>,
+        stop_rx: &std::sync::mpsc::Receiver<()>,
+    ) -> Result<(), String> {
+        let host = cpal::default_host();
         let device = host
             .input_devices()
             .map_err(|e| format!("cpal input_devices: {e}"))?
@@ -463,11 +487,8 @@ mod imp {
             .map_err(|e| format!("cpal default_input_config: {e}"))?;
         let native_rate = config.sample_rate().0;
         let channels = config.channels() as usize;
-
-        let mixer_f32 = Arc::clone(&mixer);
-        let mixer_i16 = Arc::clone(&mixer);
-        let resampler_f32 = Arc::new(std::sync::Mutex::new(StreamResampler::new(native_rate)));
-        let resampler_i16 = Arc::new(std::sync::Mutex::new(StreamResampler::new(native_rate)));
+        let mixer_f32 = Arc::clone(mixer);
+        let mut resampler = StreamResampler::new(native_rate);
 
         let stream = match config.sample_format() {
             cpal::SampleFormat::F32 => device
@@ -475,42 +496,46 @@ mod imp {
                     &config.into(),
                     move |data: &[f32], _| {
                         let mono = mix_to_mono(data, channels);
-                        let resampled = resampler_f32
-                            .lock()
-                            .map(|mut r| r.push_and_resample(&mono))
-                            .unwrap_or_default();
+                        let resampled = resampler.push_and_resample(&mono);
                         mixer_f32.push_system(&resampled);
                     },
-                    |e| eprintln!("[lumen] system-audio stream error: {e}"),
+                    |e| log::warn!("[lumen] system-audio stream error: {e}"),
                     None,
                 )
                 .map_err(|e| format!("cpal build_input_stream (f32): {e}"))?,
-            cpal::SampleFormat::I16 => device
-                .build_input_stream(
-                    &config.into(),
-                    move |data: &[i16], _| {
-                        let f32s: Vec<f32> =
-                            data.iter().map(|&s| s as f32 / i16::MAX as f32).collect();
-                        let mono = mix_to_mono(&f32s, channels);
-                        let resampled = resampler_i16
-                            .lock()
-                            .map(|mut r| r.push_and_resample(&mono))
-                            .unwrap_or_default();
-                        mixer_i16.push_system(&resampled);
-                    },
-                    |e| eprintln!("[lumen] system-audio stream error: {e}"),
-                    None,
-                )
-                .map_err(|e| format!("cpal build_input_stream (i16): {e}"))?,
+            cpal::SampleFormat::I16 => {
+                let mixer_i16 = Arc::clone(mixer);
+                let mut resampler_i16 = StreamResampler::new(native_rate);
+                device
+                    .build_input_stream(
+                        &config.into(),
+                        move |data: &[i16], _| {
+                            let f32s: Vec<f32> =
+                                data.iter().map(|&s| s as f32 / i16::MAX as f32).collect();
+                            let mono = mix_to_mono(&f32s, channels);
+                            let resampled = resampler_i16.push_and_resample(&mono);
+                            mixer_i16.push_system(&resampled);
+                        },
+                        |e| log::warn!("[lumen] system-audio stream error: {e}"),
+                        None,
+                    )
+                    .map_err(|e| format!("cpal build_input_stream (i16): {e}"))?
+            }
             other => return Err(format!("unsupported sample format: {other:?}")),
         };
 
         stream
             .play()
             .map_err(|e| format!("cpal stream.play: {e}"))?;
-        Ok(super::SystemAudioHandle(Box::new(Handle {
-            _stream: stream,
-        })))
+
+        loop {
+            if stop_rx.try_recv().is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        drop(stream);
+        Ok(())
     }
 
     fn mix_to_mono(interleaved: &[f32], channels: usize) -> Vec<f32> {

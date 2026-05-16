@@ -36,11 +36,10 @@ const TICK_SAMPLES: usize = (MIXED_RATE as u64 * TICK_MS / 1000) as usize; // 32
 /// one capture path runs ahead of the 20 ms mixer (bursty loopback on Win/macOS).
 const MAX_BUFFER_SAMPLES: usize = (MIXED_RATE * 4) as usize;
 
-/// Drop newest excess samples when over capacity — keeps the drain front
-/// continuous. Dropping the front causes periodic holes (rhythmic clicks).
+/// Drop oldest backlog when over capacity so the mixer drains recent audio first.
 fn enforce_queue_cap(buf: &mut VecDeque<f32>) {
     while buf.len() > MAX_BUFFER_SAMPLES {
-        buf.pop_back();
+        buf.pop_front();
     }
 }
 
@@ -69,6 +68,8 @@ struct MixerState {
     sys_gain: Mutex<f32>,
     /// Smoothed duplicate-mic suppression — avoids step gain jumps per 20 ms tick.
     deecho_gain: Mutex<f32>,
+    mic_rms_out: Mutex<f32>,
+    sys_rms_out: Mutex<f32>,
 }
 
 impl Mixer {
@@ -91,6 +92,8 @@ impl Mixer {
             mic_gain: Mutex::new(1.0),
             sys_gain: Mutex::new(1.0),
             deecho_gain: Mutex::new(1.0),
+            mic_rms_out: Mutex::new(0.0),
+            sys_rms_out: Mutex::new(0.0),
         });
         let join_state = Arc::clone(&state);
         let join = std::thread::Builder::new()
@@ -166,6 +169,24 @@ impl Mixer {
             let _ = h.join();
         }
     }
+
+    /// Stop the worker and finalize the WAV writer on this thread (no races with capture).
+    pub fn stop_and_finalize(&self) -> Result<(), hound::Error> {
+        self.stop();
+        let mut guard = self.state.writer.lock().unwrap();
+        if let Some(writer) = guard.take() {
+            writer.finalize()?;
+        }
+        Ok(())
+    }
+
+    pub fn mic_rms(&self) -> f32 {
+        *self.state.mic_rms_out.lock().unwrap()
+    }
+
+    pub fn system_rms(&self) -> f32 {
+        *self.state.sys_rms_out.lock().unwrap()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -188,6 +209,9 @@ fn mixer_loop(state: Arc<MixerState>) {
     let mut mixed: Vec<f32> = vec![0.0; TICK_SAMPLES];
     let mut i16_mixed: Vec<i16> = vec![0; TICK_SAMPLES];
 
+    let mut catch_up_ticks = 0u32;
+    const MAX_CATCH_UP_TICKS: u32 = 5;
+
     while !state.stop_flag.load(Ordering::SeqCst) {
         let now = Instant::now();
         if now < next {
@@ -195,6 +219,11 @@ fn mixer_loop(state: Arc<MixerState>) {
             continue;
         }
         next += tick;
+        catch_up_ticks = catch_up_ticks.saturating_add(1);
+        if catch_up_ticks > MAX_CATCH_UP_TICKS {
+            next = Instant::now() + tick;
+            catch_up_ticks = 0;
+        }
 
         if state.paused.load(Ordering::SeqCst) {
             continue;
@@ -273,7 +302,21 @@ fn drain_one_chunk(
         *slot = soft_clip(*slot);
     }
 
-    // RMS for the level meter — represents what's actually being captured.
+    let mic_sum_sq: f32 = mic_chunk.iter().map(|x| x * x).sum();
+    let mic_rms = if mic_chunk.is_empty() {
+        0.0
+    } else {
+        (mic_sum_sq / mic_chunk.len() as f32).sqrt()
+    };
+    let sys_sum_sq: f32 = sys_chunk.iter().map(|x| x * x).sum();
+    let sys_rms = if sys_chunk.is_empty() {
+        0.0
+    } else {
+        (sys_sum_sq / sys_chunk.len() as f32).sqrt()
+    };
+    *state.mic_rms_out.lock().unwrap() = mic_rms;
+    *state.sys_rms_out.lock().unwrap() = sys_rms;
+
     let sum_sq: f32 = mixed.iter().map(|x| x * x).sum();
     let rms = (sum_sq / mixed.len() as f32).sqrt();
     *state.rms_out.lock().unwrap() = rms;
@@ -287,7 +330,10 @@ fn drain_one_chunk(
 
     if let Some(w) = state.writer.lock().unwrap().as_mut() {
         for &s in i16_mixed.iter() {
-            let _ = w.write_sample(s);
+            if w.write_sample(s).is_err() {
+                log::warn!("[mixer] wav write_sample failed (disk full?)");
+                break;
+            }
         }
     }
 
@@ -476,11 +522,11 @@ mod queue_tests {
     use super::*;
 
     #[test]
-    fn enforce_queue_cap_drops_newest_samples() {
+    fn enforce_queue_cap_drops_oldest_samples() {
         let mut buf: VecDeque<f32> = (0..(MAX_BUFFER_SAMPLES + 50)).map(|i| i as f32).collect();
         enforce_queue_cap(&mut buf);
         assert_eq!(buf.len(), MAX_BUFFER_SAMPLES);
-        assert_eq!(buf.front().copied(), Some(0.0));
+        assert_eq!(buf.front().copied(), Some(50.0));
         assert_eq!(buf.back().copied(), Some((MAX_BUFFER_SAMPLES + 49) as f32));
     }
 }

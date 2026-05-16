@@ -83,7 +83,24 @@ impl StreamHandle {
 /// transcription ring buffer — see `audio/mixer.rs`.
 ///
 /// `device_name = None` uses the system default input device.
-pub fn start_stream(device_name: Option<String>, mixer: Arc<Mixer>) -> StreamHandle {
+pub fn start_stream(
+    device_name: Option<String>,
+    mixer: Arc<Mixer>,
+) -> Result<StreamHandle, String> {
+    let host = cpal::default_host();
+    let device = if let Some(ref name) = device_name {
+        host.input_devices()
+            .ok()
+            .and_then(|mut devs| devs.find(|d| d.name().ok().as_deref() == Some(name.as_str())))
+            .or_else(|| host.default_input_device())
+    } else {
+        host.default_input_device()
+    };
+    let device = device.ok_or_else(|| "no input device available".to_string())?;
+    device
+        .default_input_config()
+        .map_err(|e| format!("default_input_config: {e}"))?;
+
     let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
 
     let join = std::thread::Builder::new()
@@ -153,12 +170,12 @@ pub fn start_stream(device_name: Option<String>, mixer: Arc<Mixer>) -> StreamHan
                 // `stream` drops here — audio capture stops.
             }
         })
-        .expect("spawn mic thread");
+        .map_err(|e| format!("spawn mic thread: {e}"))?;
 
-    StreamHandle {
+    Ok(StreamHandle {
         stop_tx,
         join: Some(join),
-    }
+    })
 }
 
 // ── Internal helpers ──────────────────────────────────────────────────────────

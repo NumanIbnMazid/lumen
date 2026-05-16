@@ -10,6 +10,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{LazyLock, Mutex, OnceLock},
     thread,
+    time::{Duration, Instant},
 };
 
 use serde::Serialize;
@@ -17,9 +18,17 @@ use tiny_http::{Header, Method, Response, Server, StatusCode};
 
 use crate::ipc::pipeline::validated_playback_plaintext_path;
 
+const TOKEN_TTL: Duration = Duration::from_secs(2 * 60 * 60);
+const MAX_RANGE_CHUNK_BYTES: usize = 512 * 1024;
+
 static SERVER_PORT: OnceLock<u16> = OnceLock::new();
-static MEDIA_REGISTRY: LazyLock<Mutex<HashMap<String, PathBuf>>> =
+static MEDIA_REGISTRY: LazyLock<Mutex<HashMap<String, MediaEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+struct MediaEntry {
+    path: PathBuf,
+    created_at: Instant,
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -67,26 +76,54 @@ fn port() -> Result<u16, String> {
         .ok_or_else(|| "playback HTTP server is not running".to_string())
 }
 
+fn evict_expired_tokens(registry: &mut HashMap<String, MediaEntry>) {
+    let now = Instant::now();
+    registry.retain(|_, entry| now.duration_since(entry.created_at) < TOKEN_TTL);
+}
+
 /// Register a decrypted WAV and return a loopback URL plus duration for the UI clock.
 pub fn register_media(path: &str) -> Result<PlaybackMediaRegistration, String> {
     init()?;
     let file = validated_playback_plaintext_path(path)?;
-    let duration_ms = wav_duration_ms(&file)?;
+    let duration_ms = wav_duration_ms_from_header(&file)?;
     let token = uuid::Uuid::new_v4().to_string();
-    MEDIA_REGISTRY
+    let mut guard = MEDIA_REGISTRY
         .lock()
-        .map_err(|_| "playback registry lock poisoned".to_string())?
-        .insert(token.clone(), file);
+        .map_err(|_| "playback registry lock poisoned".to_string())?;
+    evict_expired_tokens(&mut guard);
+    guard.insert(
+        token.clone(),
+        MediaEntry {
+            path: file,
+            created_at: Instant::now(),
+        },
+    );
     Ok(PlaybackMediaRegistration {
         url: format!("http://127.0.0.1:{}/playback/{}", port()?, token),
         duration_ms,
     })
 }
 
-fn wav_duration_ms(path: &Path) -> Result<u64, String> {
-    let reader = hound::WavReader::open(path).map_err(|e| format!("wav open: {e}"))?;
-    let rate = reader.spec().sample_rate.max(1) as u64;
-    let frames = reader.len() as u64;
+/// Parse WAV header only (RIFF/fmt/data) — O(1) vs decoding the full file.
+fn wav_duration_ms_from_header(path: &Path) -> Result<u64, String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).map_err(|e| format!("wav open: {e}"))?;
+    let mut header = [0u8; 44];
+    file.read_exact(&mut header)
+        .map_err(|e| format!("wav header read: {e}"))?;
+    if &header[0..4] != b"RIFF" || &header[8..12] != b"WAVE" {
+        return Err("not a RIFF/WAVE file".into());
+    }
+    let sample_rate = u32::from_le_bytes(header[24..28].try_into().unwrap());
+    let bits_per_sample = u16::from_le_bytes(header[34..36].try_into().unwrap());
+    let channels = u16::from_le_bytes(header[22..24].try_into().unwrap());
+    let data_size = u32::from_le_bytes(header[40..44].try_into().unwrap()) as u64;
+    let bytes_per_frame = (channels as u64) * (bits_per_sample as u64 / 8).max(1);
+    let rate = sample_rate.max(1) as u64;
+    if bytes_per_frame == 0 {
+        return Ok(0);
+    }
+    let frames = data_size / bytes_per_frame;
     Ok(frames.saturating_mul(1000) / rate)
 }
 
@@ -105,13 +142,16 @@ fn handle_request(request: &tiny_http::Request) -> tiny_http::Response<std::io::
     }
 
     let path = {
-        let guard = match MEDIA_REGISTRY.lock() {
+        let mut guard = match MEDIA_REGISTRY.lock() {
             Ok(g) => g,
             Err(_) => return text_response(StatusCode(500), "registry unavailable"),
         };
+        evict_expired_tokens(&mut guard);
         match guard.get(token) {
-            Some(p) => p.clone(),
-            None => return text_response(StatusCode(404), "unknown token"),
+            Some(entry) if Instant::now().duration_since(entry.created_at) < TOKEN_TTL => {
+                entry.path.clone()
+            }
+            _ => return text_response(StatusCode(404), "unknown token"),
         }
     };
 
@@ -123,12 +163,13 @@ fn handle_request(request: &tiny_http::Request) -> tiny_http::Response<std::io::
         }
     };
     if total == 0 {
-        return text_response(StatusCode(404), "empty file");
+        return text_response(StatusCode(400), "empty wav");
     }
 
     let byte_range = parse_range_header(request, total);
     let (start, end_inclusive) = byte_range.unwrap_or((0, total - 1));
     let content_len = end_inclusive.saturating_sub(start).saturating_add(1);
+    let read_len = content_len.min(MAX_RANGE_CHUNK_BYTES as u64) as usize;
 
     let mut file = match std::fs::File::open(&path) {
         Ok(f) => f,
@@ -141,7 +182,7 @@ fn handle_request(request: &tiny_http::Request) -> tiny_http::Response<std::io::
         return text_response(StatusCode(500), "seek failed");
     }
 
-    let mut bytes = vec![0u8; content_len as usize];
+    let mut bytes = vec![0u8; read_len];
     if request.method() == &Method::Head {
         bytes.clear();
     } else if file.read_exact(&mut bytes).is_err() {
@@ -163,10 +204,12 @@ fn handle_request(request: &tiny_http::Request) -> tiny_http::Response<std::io::
         response = response.with_header(ac);
     }
     if let Some((s, e)) = byte_range {
-        let value = format!("bytes {s}-{e}/{total}");
+        let end = start + read_len as u64 - 1;
+        let value = format!("bytes {s}-{end}/{total}");
         if let Ok(cr) = Header::from_bytes(b"Content-Range", value.as_bytes()) {
             response = response.with_header(cr);
         }
+        let _ = e;
     }
     response
 }
@@ -245,6 +288,9 @@ mod tests {
         };
         {
             let mut writer = hound::WavWriter::create(&wav, spec).expect("create");
+            for _ in 0..1600 {
+                writer.write_sample(0i16).expect("sample");
+            }
             writer.finalize().expect("finalize");
         }
 
@@ -252,7 +298,7 @@ mod tests {
         let reg = register_media(&wav.to_string_lossy()).expect("register");
         assert!(reg.url.starts_with("http://127.0.0.1:"));
         assert!(reg.url.contains("/playback/"));
-        assert_eq!(reg.duration_ms, 0);
+        assert!(reg.duration_ms >= 90);
 
         let _ = std::fs::remove_file(&wav);
     }

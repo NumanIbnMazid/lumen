@@ -2,8 +2,8 @@
 //! Segments and speakers are flushed to SQLite once when recording finalizes.
 
 use std::{
-    collections::HashMap,
-    sync::{Mutex, RwLock},
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex, RwLock},
 };
 
 use serde_json::Value;
@@ -11,13 +11,30 @@ use uuid::Uuid;
 
 use crate::db::{now_ms, SpeakerRow, TranscriptSegmentRow};
 
+const MAX_SEGMENTS_IN_MEMORY: usize = 50_000;
+const MAX_PENDING_SPEAKERS_RESULTS: usize = 64;
+
+#[derive(Clone)]
+struct LiveTranscriptSegment {
+    id: String,
+    start_ms: i64,
+    end_ms: i64,
+    text: Arc<str>,
+    language: Option<Arc<str>>,
+    confidence: Option<f64>,
+    speaker_id: Option<String>,
+    speaker_updated_at: Option<i64>,
+    speaker_update_reason: Option<String>,
+    created_at: i64,
+}
+
 /// Live-capture transcript held in RAM until recording stop finalizes.
 pub struct LiveTranscriptBuffer {
     meeting_id: String,
     speakers_by_label: RwLock<HashMap<String, SpeakerRow>>,
-    segments: RwLock<Vec<TranscriptSegmentRow>>,
+    segments: RwLock<VecDeque<LiveTranscriptSegment>>,
     /// `SpeakersResult` payloads received before rows exist in SQLite; replayed after flush.
-    pending_speaker_results: Mutex<Vec<Value>>,
+    pending_speaker_results: Mutex<VecDeque<Value>>,
 }
 
 impl LiveTranscriptBuffer {
@@ -25,8 +42,8 @@ impl LiveTranscriptBuffer {
         Self {
             meeting_id,
             speakers_by_label: RwLock::new(HashMap::new()),
-            segments: RwLock::new(Vec::new()),
-            pending_speaker_results: Mutex::new(Vec::new()),
+            segments: RwLock::new(VecDeque::new()),
+            pending_speaker_results: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -46,13 +63,12 @@ impl LiveTranscriptBuffer {
     ) -> (TranscriptSegmentRow, bool) {
         let id = Uuid::new_v4().to_string();
         let now = now_ms();
-        let mut row = TranscriptSegmentRow {
+        let mut row = LiveTranscriptSegment {
             id,
-            meeting_id: self.meeting_id.clone(),
             start_ms,
             end_ms,
-            text,
-            language,
+            text: Arc::from(text),
+            language: language.map(Arc::from),
             confidence,
             speaker_id: None,
             speaker_updated_at: None,
@@ -91,12 +107,13 @@ impl LiveTranscriptBuffer {
             row.speaker_update_reason = Some("speechmatics_live".to_string());
         }
 
-        self.segments
-            .write()
-            .expect("segments lock poisoned")
-            .push(row.clone());
+        let mut segments = self.segments.write().expect("segments lock poisoned");
+        segments.push_back(row.clone());
+        while segments.len() > MAX_SEGMENTS_IN_MEMORY {
+            let _ = segments.pop_front();
+        }
 
-        (row, new_speaker)
+        (self.snapshot_row(&row), new_speaker)
     }
 
     pub fn queue_speakers_result(&self, v: Value) {
@@ -104,7 +121,10 @@ impl LiveTranscriptBuffer {
             .pending_speaker_results
             .lock()
             .expect("pending speaker results lock poisoned");
-        q.push(v);
+        q.push_back(v);
+        while q.len() > MAX_PENDING_SPEAKERS_RESULTS {
+            let _ = q.pop_front();
+        }
     }
 
     pub fn take_pending_speaker_results(&self) -> Vec<Value> {
@@ -112,12 +132,12 @@ impl LiveTranscriptBuffer {
             .pending_speaker_results
             .lock()
             .expect("pending speaker results lock poisoned");
-        std::mem::take(&mut *q)
+        q.drain(..).collect()
     }
 
     pub fn snapshot_segments(&self) -> Vec<TranscriptSegmentRow> {
         let g = self.segments.read().unwrap_or_else(|e| e.into_inner());
-        g.clone()
+        g.iter().map(|row| self.snapshot_row(row)).collect()
     }
 
     pub fn snapshot_segments_since(&self, cursor_ms: i64) -> Vec<TranscriptSegmentRow> {
@@ -126,7 +146,7 @@ impl LiveTranscriptBuffer {
             .filter(|r| {
                 r.created_at > cursor_ms || r.speaker_updated_at.is_some_and(|t| t > cursor_ms)
             })
-            .cloned()
+            .map(|row| self.snapshot_row(row))
             .collect()
     }
 
@@ -166,6 +186,22 @@ impl LiveTranscriptBuffer {
             }
         }
         None
+    }
+
+    fn snapshot_row(&self, row: &LiveTranscriptSegment) -> TranscriptSegmentRow {
+        TranscriptSegmentRow {
+            id: row.id.clone(),
+            meeting_id: self.meeting_id.clone(),
+            start_ms: row.start_ms,
+            end_ms: row.end_ms,
+            text: row.text.to_string(),
+            language: row.language.as_ref().map(ToString::to_string),
+            confidence: row.confidence,
+            speaker_id: row.speaker_id.clone(),
+            speaker_updated_at: row.speaker_updated_at,
+            speaker_update_reason: row.speaker_update_reason.clone(),
+            created_at: row.created_at,
+        }
     }
 }
 
@@ -224,5 +260,34 @@ mod tests {
         assert_eq!(sp.len(), 1);
         assert_eq!(sp[0].name.as_deref(), Some("Pat"));
         assert_eq!(sp[0].match_source, "manual");
+    }
+
+    #[test]
+    fn segments_are_capped() {
+        let b = LiveTranscriptBuffer::new("m-cap".into());
+        for i in 0..(MAX_SEGMENTS_IN_MEMORY + 10) {
+            let txt = format!("seg-{i}");
+            let _ =
+                b.push_final_segment(i as i64, i as i64 + 1, txt, Some("en".into()), None, None);
+        }
+        let segs = b.snapshot_segments();
+        assert_eq!(segs.len(), MAX_SEGMENTS_IN_MEMORY);
+        assert_eq!(segs.first().map(|s| s.text.as_str()), Some("seg-10"));
+        let last_expected = format!("seg-{}", MAX_SEGMENTS_IN_MEMORY + 9);
+        assert_eq!(
+            segs.last().map(|s| s.text.as_str()),
+            Some(last_expected.as_str())
+        );
+    }
+
+    #[test]
+    fn pending_speaker_results_are_capped() {
+        let b = LiveTranscriptBuffer::new("m-cap".into());
+        for i in 0..(MAX_PENDING_SPEAKERS_RESULTS + 5) {
+            b.queue_speakers_result(serde_json::json!({ "i": i }));
+        }
+        let got = b.take_pending_speaker_results();
+        assert_eq!(got.len(), MAX_PENDING_SPEAKERS_RESULTS);
+        assert_eq!(got.first().and_then(|v| v["i"].as_u64()), Some(5));
     }
 }
