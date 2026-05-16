@@ -1,7 +1,11 @@
 import { info as logInfo, error as logToFile } from '@tauri-apps/plugin-log';
 
 import { recordClientError } from './clientErrorBuffer.js';
-import { type UserFacingError, describeUnknownError } from './userFacingError.js';
+import {
+  type UserFacingError,
+  describeUnknownError,
+  formatErrorForDiagnostics,
+} from './userFacingError.js';
 
 let installed = false;
 let overlayRoot: HTMLDivElement | null = null;
@@ -159,6 +163,7 @@ function openErrorOverlay(): void {
  */
 export function presentAppError(reason: unknown): UserFacingError {
   closeErrorOverlay();
+  const technical = formatErrorForDiagnostics(reason);
   const described = describeUnknownError(reason);
   const dlg = ensureErrorOverlay();
 
@@ -179,8 +184,8 @@ export function presentAppError(reason: unknown): UserFacingError {
   dlg.dataset.copyPayload = described.copyReportText;
 
   const digest = `[${described.code}] ${described.userMessage}`;
-  recordClientError(digest);
-  void logToFile(digest).catch(() => {});
+  recordClientError(`${digest} | ${technical}`);
+  void Promise.resolve(logToFile(`${digest} | ${technical}`)).catch(() => {});
 
   openErrorOverlay();
 
@@ -209,6 +214,8 @@ export function installGlobalErrorHandlers(): void {
   });
 
   window.addEventListener('unhandledrejection', (event) => {
+    const tech = formatErrorForDiagnostics(event.reason);
+    void Promise.resolve(logToFile(`[unhandledrejection] ${tech}`)).catch(() => {});
     presentAppError(event.reason);
     event.preventDefault();
   });
