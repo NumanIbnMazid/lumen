@@ -1,5 +1,18 @@
 import type { SessionRow } from '../hooks/useSessions.js';
 
+/** Avoid generic synced labels like "This device" on remote machines. */
+export function displayDeviceLabel(
+  label: string | null | undefined,
+  platform: string | null | undefined
+): string {
+  const trimmed = label?.trim() ?? '';
+  if (trimmed.length > 0 && trimmed.toLowerCase() !== 'this device') {
+    return trimmed;
+  }
+  const plat = formatDevicePlatform(platform);
+  return plat.length > 0 ? `${plat} device` : 'Other device';
+}
+
 /** Human-readable OS name for device rows / playback copy (all themes). */
 export function formatDevicePlatform(slug: string | null | undefined): string {
   if (!slug) return '';
@@ -23,7 +36,7 @@ export function sessionAudioChip(session: SessionRow): { short: string; title: s
       title: 'Audio is stored on this device.',
     };
   }
-  const label = session.audioDeviceLabel?.trim() || 'Other device';
+  const label = displayDeviceLabel(session.audioDeviceLabel, session.audioDevicePlatform);
   const plat = formatDevicePlatform(session.audioDevicePlatform);
   const title = plat.length > 0 ? `Audio is on ${label} (${plat}).` : `Audio is on ${label}.`;
   const short = label.length > 18 ? `${label.slice(0, 16)}…` : label;

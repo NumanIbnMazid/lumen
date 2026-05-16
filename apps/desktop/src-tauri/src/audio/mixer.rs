@@ -386,22 +386,106 @@ fn soft_clip(x: f32) -> f32 {
 // Resampling helper (shared by mic + system input paths)
 // ---------------------------------------------------------------------------
 
+/// Stateful resampler that preserves phase across cpal/WASAPI callbacks.
+/// Per-chunk resampling without carry causes periodic clicks at buffer boundaries.
+pub struct StreamResampler {
+    native_rate: u32,
+    phase: f64,
+    pending: Vec<f32>,
+}
+
+impl StreamResampler {
+    pub fn new(native_rate: u32) -> Self {
+        Self {
+            native_rate,
+            phase: 0.0,
+            pending: Vec::new(),
+        }
+    }
+
+    /// Append `chunk` and return newly produced 16 kHz mono samples.
+    pub fn push_and_resample(&mut self, chunk: &[f32]) -> Vec<f32> {
+        if chunk.is_empty() {
+            return Vec::new();
+        }
+        if self.native_rate == MIXED_RATE {
+            return chunk.to_vec();
+        }
+        self.pending.extend_from_slice(chunk);
+        if self.pending.len() < 2 {
+            return Vec::new();
+        }
+
+        let step = self.native_rate as f64 / MIXED_RATE as f64;
+        let mut out = Vec::new();
+        let upper = (self.pending.len() - 1) as f64;
+        while self.phase < upper {
+            let i = self.phase as usize;
+            let frac = (self.phase - i as f64) as f32;
+            let sample = self.pending[i] + frac * (self.pending[i + 1] - self.pending[i]);
+            out.push(sample);
+            self.phase += step;
+        }
+
+        // `phase` can land slightly past `upper` after the last `+= step`; never drain
+        // more samples than we still need for the next callback (avoids panic + poisoned lock).
+        let keep_from = (self.phase.floor() as usize).min(self.pending.len().saturating_sub(1));
+        if keep_from > 0 {
+            self.pending.drain(..keep_from);
+            self.phase -= keep_from as f64;
+        }
+        out
+    }
+}
+
 /// Linear-interpolation resample from any rate to `MIXED_RATE` (16 kHz).
-/// Returns the input unchanged when already at the target rate.
+/// Stateless — used by macOS ScreenCaptureKit; live paths use [`StreamResampler`].
+#[cfg(any(test, target_os = "macos"))]
 pub fn resample_to_mixed(samples: &[f32], native_rate: u32) -> Vec<f32> {
-    if native_rate == MIXED_RATE || samples.len() < 2 {
-        return samples.to_vec();
+    let mut r = StreamResampler::new(native_rate);
+    r.push_and_resample(samples)
+}
+
+#[cfg(test)]
+mod resampler_tests {
+    use super::*;
+
+    #[test]
+    fn stream_resampler_does_not_over_drain_pending() {
+        let mut r = StreamResampler::new(48_000);
+        for _ in 0..200 {
+            let chunk: Vec<f32> = (0..480).map(|i| (i as f32 * 0.001).sin()).collect();
+            let _ = r.push_and_resample(&chunk);
+        }
     }
-    let n = samples.len();
-    let out_len = (n as f64 * MIXED_RATE as f64 / native_rate as f64).ceil() as usize;
-    let mut out = Vec::with_capacity(out_len);
-    let step = native_rate as f64 / MIXED_RATE as f64;
-    let mut pos = 0.0_f64;
-    while pos < (n - 1) as f64 {
-        let i = pos as usize;
-        let frac = (pos - i as f64) as f32;
-        out.push(samples[i] + frac * (samples[i + 1] - samples[i]));
-        pos += step;
+
+    #[test]
+    fn stream_resampler_is_continuous_across_chunks() {
+        let rate = 48_000u32;
+        let mut r = StreamResampler::new(rate);
+        let chunk_a: Vec<f32> = (0..480).map(|i| (i as f32 * 0.01).sin()).collect();
+        let chunk_b: Vec<f32> = (480..960).map(|i| (i as f32 * 0.01).sin()).collect();
+        let a = r.push_and_resample(&chunk_a);
+        let b = r.push_and_resample(&chunk_b);
+        let whole = resample_to_mixed(
+            &chunk_a
+                .iter()
+                .chain(chunk_b.iter())
+                .copied()
+                .collect::<Vec<_>>(),
+            rate,
+        );
+        assert!(!a.is_empty() && !b.is_empty());
+        let joined: Vec<f32> = a.into_iter().chain(b).collect();
+        let n = joined.len().min(whole.len());
+        let max_delta = joined[..n]
+            .iter()
+            .zip(&whole[..n])
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_delta < 0.02,
+            "chunked resample diverged from whole-file resample (max_delta={max_delta})"
+        );
     }
-    out
 }

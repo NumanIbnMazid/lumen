@@ -5,13 +5,24 @@ export interface HtmlMediaClockMs {
   durationMs: number;
 }
 
-function readClock(el: HTMLMediaElement): HtmlMediaClockMs {
+export type HtmlMediaClockOptions = {
+  /** Used when `HTMLMediaElement.duration` is NaN/Infinity (common for loopback HTTP on WebView2). */
+  durationFallbackMs?: number | null;
+};
+
+export function readHtmlMediaClockMs(
+  el: HTMLMediaElement,
+  durationFallbackMs?: number | null
+): HtmlMediaClockMs {
   const t = el.currentTime;
   const d = el.duration;
-  return {
-    positionMs: Number.isFinite(t) ? Math.round(t * 1000) : 0,
-    durationMs: Number.isFinite(d) && d > 0 ? Math.round(d * 1000) : 0,
-  };
+  let durationMs = Number.isFinite(d) && d > 0 ? Math.round(d * 1000) : 0;
+  if (durationMs === 0 && durationFallbackMs != null && durationFallbackMs > 0) {
+    durationMs = Math.round(durationFallbackMs);
+  }
+  const positionMs = Number.isFinite(t) ? Math.round(t * 1000) : 0;
+  const clampedPosition = durationMs > 0 ? Math.min(positionMs, durationMs) : positionMs;
+  return { positionMs: clampedPosition, durationMs };
 }
 
 /**
@@ -21,7 +32,11 @@ function readClock(el: HTMLMediaElement): HtmlMediaClockMs {
  * React state (`useState`) is updated only when millisecond-rounded values change, so parents can
  * drive karaoke sliders without trusting coalesced `timeupdate` in WebViews.
  */
-export function useHtmlMediaClock(element: HTMLMediaElement | null): HtmlMediaClockMs {
+export function useHtmlMediaClock(
+  element: HTMLMediaElement | null,
+  options?: HtmlMediaClockOptions
+): HtmlMediaClockMs {
+  const durationFallbackMs = options?.durationFallbackMs ?? null;
   const [clock, setClock] = useState<HtmlMediaClockMs>({ positionMs: 0, durationMs: 0 });
 
   useEffect(() => {
@@ -31,7 +46,7 @@ export function useHtmlMediaClock(element: HTMLMediaElement | null): HtmlMediaCl
     }
 
     const sync = () => {
-      const next = readClock(element);
+      const next = readHtmlMediaClockMs(element, durationFallbackMs);
       setClock((prev) =>
         prev.positionMs === next.positionMs && prev.durationMs === next.durationMs ? prev : next
       );
@@ -63,7 +78,7 @@ export function useHtmlMediaClock(element: HTMLMediaElement | null): HtmlMediaCl
       cancelAnimationFrame(frame);
       for (const e of evs) element.removeEventListener(e, sync);
     };
-  }, [element]);
+  }, [element, durationFallbackMs]);
 
   return clock;
 }

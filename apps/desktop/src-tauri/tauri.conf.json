@@ -26,11 +26,14 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' http://localhost:* ws://localhost:*; img-src 'self' data: blob: asset: http://asset.localhost https://asset.localhost; media-src 'self' blob: data: asset: http://asset.localhost https://asset.localhost",
+      "csp": "default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' http://localhost:* ws://localhost:* http://127.0.0.1:*; img-src 'self' data: blob: asset: http://asset.localhost https://asset.localhost; media-src 'self' blob: data: asset: http://asset.localhost https://asset.localhost http://127.0.0.1:*",
       "assetProtocol": {
         "enable": true,
         "scope": [
-          "$HOME/.lumen/**"
+          "$HOME/.lumen/**",
+          "$HOME/**",
+          "$APPDATA/**/.lumen/**",
+          "$LOCALDATA/**/.lumen/**"
         ]
       }
     }

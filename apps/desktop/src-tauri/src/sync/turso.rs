@@ -1,5 +1,9 @@
 //! Remote Turso / libSQL client helpers (brief 0014).
 
+/// Re-exported in every pull `WHERE` clause (see [`crate::sync::PULL_USER_SCOPE_SQL`]).
+const USER_SCOPE: &str = crate::sync::PULL_USER_SCOPE_SQL;
+const _USER_SCOPE_CHECK: &str = USER_SCOPE;
+
 /// True when local rows are allowed to sync to Turso: signed-in Supabase user (`session_user_id`),
 /// or explicit headless mode (`LUMEN_CLOUD_SYNC_HEADLESS=1` with `LUMEN_CLOUD_SYNC_AUTH_TOKEN`).
 ///
@@ -40,10 +44,40 @@ pub fn remote_credentials() -> Option<(String, String)> {
         return None;
     }
     let token = resolved_turso_auth_token()?;
+    let token = token.trim().to_string();
+    if token.is_empty() {
+        return None;
+    }
     if !cloud_sync_remote_actor_ready() {
         return None;
     }
     Some((url.to_string(), token))
+}
+
+/// True when libSQL/Hrana rejected the bearer (stale JWT, whitespace-corrupt token, etc.).
+pub(crate) fn is_turso_auth_error_message(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    m.contains("invalid token") || m.contains("unauthorized") || m.contains("status=401")
+}
+
+/// Opens a remote libSQL connection after optional Supabase refresh (new connection per call).
+pub async fn connect_remote_libsql(url: &str) -> Result<libsql::Connection, String> {
+    if crate::sync::supabase_auth::is_supabase_env_configured() && !uses_env_token_as_turso_bearer()
+    {
+        crate::sync::supabase_auth::ensure_fresh_access_token()
+            .await
+            .map_err(|e| format!("supabase session: {e}"))?;
+    }
+    let token = resolved_turso_auth_token().ok_or("remote auth token missing")?;
+    let token = token.trim().to_string();
+    if token.is_empty() {
+        return Err("remote auth token empty".to_string());
+    }
+    let db = libsql::Builder::new_remote(url.to_string(), token)
+        .build()
+        .await
+        .map_err(|e| format!("libsql build: {e}"))?;
+    db.connect().map_err(|e| format!("libsql connect: {e}"))
 }
 
 fn cloud_sync_auth_token_from_env() -> Option<String> {
@@ -279,6 +313,18 @@ pub async fn upsert_transcript_document_remote(
     conn: &libsql::Connection,
     row: &super::TranscriptDocumentPushRow,
 ) -> Result<(), String> {
+    let user_id = row
+        .user_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            let actor = crate::sync::cloud_sync_actor_user_id();
+            if actor.trim().is_empty() {
+                None
+            } else {
+                Some(actor)
+            }
+        });
     conn.execute(
         "INSERT OR REPLACE INTO transcript_document (meeting_id, content, content_size, segment_count, \
          doc_schema, row_version, user_id, updated_at, deleted_at, created_at) \
@@ -290,7 +336,7 @@ pub async fn upsert_transcript_document_remote(
             row.segment_count,
             row.doc_schema,
             row.row_version,
-            row.user_id.clone(),
+            user_id,
             row.updated_at,
             row.deleted_at,
             row.created_at,
@@ -437,22 +483,26 @@ pub async fn upsert_private_note_remote(
 }
 
 /// Fetches `meeting` rows changed after `since_exclusive` for the Turso → local pull path.
-/// When `scope_user_id` is non-empty, only rows with that `user_id` are returned (brief 0014 §A).
+/// When `scope_user_id` is non-empty, rows with that `user_id` **or** legacy empty `user_id` are
+/// returned (brief 0014 §A). See [`super::PULL_USER_SCOPE_SQL`].
 pub async fn fetch_meetings_changed_since_remote(
     conn: &libsql::Connection,
     scope_user_id: &str,
     since_exclusive: i64,
     limit: i64,
 ) -> Result<Vec<super::MeetingPushRow>, String> {
+    let sql = format!(
+        "SELECT id, title, status, created_at, started_at, ended_at, duration_ms, \
+         title_regen_after_stop, deleted_at, user_id, updated_at \
+         FROM meeting \
+         WHERE COALESCE(updated_at, started_at, created_at) > ?1 \
+           AND {USER_SCOPE} \
+         ORDER BY COALESCE(updated_at, started_at, created_at) ASC \
+         LIMIT ?4"
+    );
     let mut rows = conn
         .query(
-            "SELECT id, title, status, created_at, started_at, ended_at, duration_ms, \
-             title_regen_after_stop, deleted_at, user_id, updated_at \
-             FROM meeting \
-             WHERE COALESCE(updated_at, started_at, created_at) > ?1 \
-               AND (?2 = '' OR user_id = ?3) \
-             ORDER BY COALESCE(updated_at, started_at, created_at) ASC \
-             LIMIT ?4",
+            &sql,
             libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
         )
         .await
@@ -480,6 +530,48 @@ pub async fn fetch_meetings_changed_since_remote(
     Ok(out)
 }
 
+/// Fetches a single `meeting` row by id for pull dependency hydration (transcript/recording/summary).
+pub async fn fetch_meeting_by_id_remote(
+    conn: &libsql::Connection,
+    scope_user_id: &str,
+    meeting_id: &str,
+) -> Result<Option<super::MeetingPushRow>, String> {
+    let sql = format!(
+        "SELECT id, title, status, created_at, started_at, ended_at, duration_ms, \
+         title_regen_after_stop, deleted_at, user_id, updated_at \
+         FROM meeting \
+         WHERE id = ?1 \
+           AND ({USER_SCOPE})"
+    );
+    let mut rows = conn
+        .query(
+            &sql,
+            libsql::params![meeting_id, scope_user_id, scope_user_id],
+        )
+        .await
+        .map_err(|e| format!("libsql meeting by id pull: {e}"))?;
+    let Some(row) = rows
+        .next()
+        .await
+        .map_err(|e| format!("libsql meeting by id pull row: {e}"))?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(super::MeetingPushRow {
+        id: row.get(0).map_err(|e| format!("{e}"))?,
+        title: row.get(1).map_err(|e| format!("{e}"))?,
+        status: row.get(2).map_err(|e| format!("{e}"))?,
+        created_at: row.get(3).map_err(|e| format!("{e}"))?,
+        started_at: row.get(4).map_err(|e| format!("{e}"))?,
+        ended_at: row.get(5).map_err(|e| format!("{e}"))?,
+        duration_ms: row.get(6).map_err(|e| format!("{e}"))?,
+        title_regen_after_stop: row.get(7).map_err(|e| format!("{e}"))?,
+        deleted_at: row.get(8).map_err(|e| format!("{e}"))?,
+        user_id: row.get(9).map_err(|e| format!("{e}"))?,
+        updated_at: row.get(10).map_err(|e| format!("{e}"))?,
+    }))
+}
+
 pub(crate) fn device_pull_watermark(row: &super::DevicePushRow) -> i64 {
     row.removed_at
         .unwrap_or(row.last_seen_at)
@@ -498,7 +590,7 @@ pub async fn fetch_devices_changed_since_remote(
             "SELECT id, user_id, label, platform, created_at, last_seen_at, removed_at \
              FROM device \
              WHERE COALESCE(removed_at, last_seen_at, created_at) > ?1 \
-               AND (?2 = '' OR user_id = ?3) \
+               AND (?2 = '' OR user_id = ?3 OR TRIM(COALESCE(user_id, '')) = '') \
              ORDER BY COALESCE(removed_at, last_seen_at, created_at) ASC \
              LIMIT ?4",
             libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
@@ -539,7 +631,7 @@ pub async fn fetch_user_preferences_changed_since_remote(
             "SELECT user_id, payload_json, updated_at, deleted_at \
              FROM user_preferences \
              WHERE updated_at > ?1 \
-               AND (?2 = '' OR user_id = ?3) \
+               AND (?2 = '' OR user_id = ?3 OR TRIM(COALESCE(user_id, '')) = '') \
              ORDER BY updated_at ASC \
              LIMIT ?4",
             libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
@@ -577,7 +669,7 @@ pub async fn fetch_voice_profiles_changed_since_remote(
             "SELECT id, name, created_at, user_id, updated_at, deleted_at \
              FROM voice_profile \
              WHERE COALESCE(updated_at, created_at) > ?1 \
-               AND (?2 = '' OR user_id = ?3) \
+               AND (?2 = '' OR user_id = ?3 OR TRIM(COALESCE(user_id, '')) = '') \
              ORDER BY COALESCE(updated_at, created_at) ASC \
              LIMIT ?4",
             libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
@@ -617,7 +709,7 @@ pub async fn fetch_voice_embeddings_changed_since_remote(
             "SELECT id, voice_profile_id, embedding, created_at, user_id, updated_at, deleted_at \
              FROM voice_embedding \
              WHERE COALESCE(updated_at, created_at) > ?1 \
-               AND (?2 = '' OR user_id = ?3) \
+               AND (?2 = '' OR user_id = ?3 OR TRIM(COALESCE(user_id, '')) = '') \
              ORDER BY COALESCE(updated_at, created_at) ASC \
              LIMIT ?4",
             libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
@@ -660,7 +752,7 @@ pub async fn fetch_voice_profile_identifiers_changed_since_remote(
             "SELECT id, voice_profile_id, vendor, identifier, created_at, user_id, updated_at, deleted_at \
              FROM voice_profile_identifier \
              WHERE COALESCE(updated_at, created_at) > ?1 \
-               AND (?2 = '' OR user_id = ?3) \
+               AND (?2 = '' OR user_id = ?3 OR TRIM(COALESCE(user_id, '')) = '') \
              ORDER BY COALESCE(updated_at, created_at) ASC \
              LIMIT ?4",
             libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
@@ -702,7 +794,7 @@ pub async fn fetch_recordings_changed_since_remote(
             "SELECT id, meeting_id, status, encrypted_path, duration_ms, created_at, user_id, updated_at, origin_device_id, deleted_at \
              FROM recording \
              WHERE COALESCE(updated_at, created_at) > ?1 \
-               AND (?2 = '' OR user_id = ?3) \
+               AND (?2 = '' OR user_id = ?3 OR TRIM(COALESCE(user_id, '')) = '') \
              ORDER BY COALESCE(updated_at, created_at) ASC \
              LIMIT ?4",
             libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
@@ -747,7 +839,7 @@ pub async fn fetch_transcript_documents_changed_since_remote(
              user_id, updated_at, deleted_at, created_at \
              FROM transcript_document \
              WHERE updated_at > ?1 \
-               AND (?2 = '' OR user_id = ?3) \
+               AND (?2 = '' OR user_id = ?3 OR TRIM(COALESCE(user_id, '')) = '') \
              ORDER BY updated_at ASC \
              LIMIT ?4",
             libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
@@ -792,7 +884,7 @@ pub async fn fetch_summaries_changed_since_remote(
              fallback_notice, user_id, updated_at, deleted_at \
              FROM summary \
              WHERE COALESCE(updated_at, created_at) > ?1 \
-               AND (?2 = '' OR user_id = ?3) \
+               AND (?2 = '' OR user_id = ?3 OR TRIM(COALESCE(user_id, '')) = '') \
              ORDER BY COALESCE(updated_at, created_at) ASC \
              LIMIT ?4",
             libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
@@ -1133,12 +1225,22 @@ pub async fn fetch_private_notes_changed_since_remote(
     since_exclusive: i64,
     limit: i64,
 ) -> Result<Vec<super::PrivateNotePushRow>, String> {
+    fetch_private_notes_changed_since_remote_on_conn(conn, scope_user_id, since_exclusive, limit)
+        .await
+}
+
+async fn fetch_private_notes_changed_since_remote_on_conn(
+    conn: &libsql::Connection,
+    scope_user_id: &str,
+    since_exclusive: i64,
+    limit: i64,
+) -> Result<Vec<super::PrivateNotePushRow>, String> {
     let mut rows = conn
         .query(
             "SELECT id, meeting_id, timestamp_ms, transcript_segment_id, text, created_at, updated_at, user_id, deleted_at \
              FROM private_note \
              WHERE COALESCE(updated_at, created_at) > ?1 \
-               AND (?2 = '' OR user_id = ?3) \
+               AND (?2 = '' OR user_id = ?3 OR TRIM(COALESCE(user_id, '')) = '') \
              ORDER BY COALESCE(updated_at, created_at) ASC \
              LIMIT ?4",
             libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],

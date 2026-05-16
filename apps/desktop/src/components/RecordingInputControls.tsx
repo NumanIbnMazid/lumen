@@ -87,12 +87,6 @@ export function RecordingInputControls({ className = '' }: { className?: string 
   const liveSession = status === 'recording' || status === 'paused';
   const lockInputs = liveSession;
 
-  useEffect(() => {
-    void invokeWithFeedback<AudioDeviceRow[]>('list_audio_input_devices').then((r) => {
-      if (r.ok) setDevices(r.data);
-    });
-  }, []);
-
   const patch = async (partial: Partial<Settings>) => {
     if (!settings) return;
     const prevCapture = settings.captureSystemAudio;
@@ -109,6 +103,12 @@ export function RecordingInputControls({ className = '' }: { className?: string 
       });
     }
   };
+
+  useEffect(() => {
+    void invokeWithFeedback<AudioDeviceRow[]>('list_audio_input_devices').then((r) => {
+      if (r.ok) setDevices(r.data);
+    });
+  }, []);
 
   const labelCls = 'text-[9px] font-semibold uppercase tracking-[0.14em]';
   const selectCls =

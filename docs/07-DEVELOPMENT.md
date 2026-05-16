@@ -21,6 +21,38 @@
 | **Win:** Visual Studio Build Tools | 2022 | Rust MSVC linker |
 | **Win:** WebView2 Runtime | latest | Tauri rendering |
 
+### 1.1 Windows: Smart App Control, local builds, and signed releases
+
+**End users** install **release installers** from GitHub (`.msi` / `*-setup.exe`). They should **not** compile Rust locally. Microsoft expects third-party desktop apps to ship as **Authenticode-signed** binaries so **Smart App Control** and **SmartScreen** can trust them without turning off Defender.
+
+**Developers on Windows** may see Rust fail inside crates.io dependencies (`can't find crate for derive_more_impl`, etc.). Common causes:
+
+1. **Smart App Control** blocking **unsigned proc-macro DLLs** under `target/deps/`.
+2. **OneDrive / cloud sync** on the repo (or `target/`) corrupting or locking those DLLs — often shows up *suddenly* after enabling sync on `Projects`.
+3. **Stale artifacts** after a blocked compile (SAC quarantined `derive_more_impl-*.dll` but Cargo did not rebuild it).
+
+This is not a bug in `derive_more` source. Fix without disabling Defender:
+
+```powershell
+# From repo root (PowerShell)
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/repair-rust-build.ps1
+scripts\build.cmd
+```
+
+`pnpm build` and `scripts\build.cmd` set `CARGO_TARGET_DIR=%LOCALAPPDATA%\lumen\cargo-target` (outside the git tree) and `CARGO_BUILD_JOBS=1` (avoids Windows proc-macro races; see [cargo#15137](https://github.com/rust-lang/cargo/issues/15137)).
+
+| Goal | Command / path |
+|------|----------------|
+| Full monorepo build (docs + desktop installer via `tauri build`) | `pnpm build` from repo root |
+| Production installers for all platforms | Push tag `v*` → [`.github/workflows/release.yml`](../.github/workflows/release.yml) |
+| Windows installers users can trust | Configure CI secrets `WINDOWS_CODESIGN_PFX_BASE64` + `WINDOWS_CODESIGN_PASSWORD`; CI runs [`scripts/sign-windows-installers.ps1`](../scripts/sign-windows-installers.ps1) |
+| Desktop frontend only (no `cargo`) | `pnpm --filter @lumen/desktop build:frontend` |
+| Desktop dev (`tauri dev`) on SAC-on Windows | Prefer **macOS/Linux**, or download a **signed** release build; local `pnpm build` / `cargo` may be blocked until SAC allows your toolchain |
+
+`scripts/start.cmd` prints a warning when SAC enforcement is detected (registry `VerifiedAndReputablePolicyState = 2`).
+
+Do **not** ask users to disable Defender or add folder exclusions for `.cargo` / `target` — ship **signed installers** instead.
+
 ### One-shot setup
 
 ```bash

@@ -257,6 +257,21 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  // Drop a saved mic name that no longer exists on this machine (e.g. after hardware change).
+  useEffect(() => {
+    const saved = settings?.micDevice?.trim() ?? '';
+    if (!settings || !saved) return;
+    let cancelled = false;
+    void invoke<{ name: string }[]>('list_audio_input_devices').then((devices) => {
+      if (cancelled) return;
+      if (devices.some((d) => d.name === saved)) return;
+      void save({ ...settings, micDevice: null }).catch(console.error);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [settings, save]);
+
   const value = useMemo(
     (): UseSettingsReturn => ({
       settings,

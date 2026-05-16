@@ -61,9 +61,14 @@ pub fn restore_meeting(id: String, db: State<'_, Arc<DbHandle>>) -> Result<(), S
 #[tauri::command]
 pub fn permanently_delete_meeting(id: String, db: State<'_, Arc<DbHandle>>) -> Result<(), String> {
     crate::recording_cleanup::delete_meeting_audio_files(db.as_ref(), &id)?;
-    crate::sync::turso::try_delete_remote_meeting_scope_best_effort(&id);
     db.permanently_delete_meeting(&id)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let remote_id = id.clone();
+    std::thread::Builder::new()
+        .name("lumen-turso-meeting-delete".into())
+        .spawn(move || crate::sync::turso::try_delete_remote_meeting_scope_best_effort(&remote_id))
+        .ok();
+    Ok(())
 }
 
 #[tauri::command]
@@ -72,9 +77,18 @@ pub fn empty_trash(db: State<'_, Arc<DbHandle>>) -> Result<usize, String> {
     let n = ids.len();
     for id in &ids {
         crate::recording_cleanup::delete_meeting_audio_files(db.as_ref(), id)?;
-        crate::sync::turso::try_delete_remote_meeting_scope_best_effort(id);
     }
     db.permanently_delete_meetings_by_id(&ids)
         .map_err(|e| e.to_string())?;
+    if !ids.is_empty() {
+        std::thread::Builder::new()
+            .name("lumen-turso-empty-trash".into())
+            .spawn(move || {
+                for id in ids {
+                    crate::sync::turso::try_delete_remote_meeting_scope_best_effort(&id);
+                }
+            })
+            .ok();
+    }
     Ok(n)
 }

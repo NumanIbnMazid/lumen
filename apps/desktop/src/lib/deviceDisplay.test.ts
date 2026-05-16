@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { SessionRow } from '../hooks/useSessions.js';
-import { sessionAudioChip } from './deviceDisplay.js';
+import { displayDeviceLabel, sessionAudioChip } from './deviceDisplay.js';
 
 function session(over: Partial<SessionRow>): SessionRow {
   return {
@@ -31,6 +31,19 @@ describe('sessionAudioChip', () => {
     );
     expect(c?.short).toBe('This device');
     expect(c?.title).toContain('this device');
+  });
+
+  it('replaces generic This device label with platform name', () => {
+    expect(displayDeviceLabel('This device', 'macos')).toBe('macOS device');
+    const c = sessionAudioChip(
+      session({
+        audioOriginDeviceId: 'other',
+        audioDeviceLabel: 'This device',
+        audioDevicePlatform: 'macos',
+        audioOnThisInstall: false,
+      })
+    );
+    expect(c?.short).toBe('macOS device');
   });
 
   it('uses label and platform for other devices', () => {

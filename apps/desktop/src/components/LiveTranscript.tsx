@@ -108,6 +108,8 @@ interface Props {
    * does not flash the streaming tail before the deep link resolves.
    */
   transcriptJumpAnchorPending?: boolean;
+  /** When cloud sync completes, refetch transcript (cross-device library). */
+  cloudLastSyncedAtUnixMs?: number | null;
 }
 
 function formatTime(ms: number): string {
@@ -167,6 +169,7 @@ export function LiveTranscript({
   playbackHighlightMsOverride = null,
   playbackUrlAnchorMs = null,
   transcriptJumpAnchorPending = false,
+  cloudLastSyncedAtUnixMs = null,
 }: Props) {
   const inFilePlaybackSync = playbackClock != null;
   /** True while Echo / Pulse-style live recording is wired (`recordingElapsedMs` is the Rust heartbeat). */
@@ -187,7 +190,7 @@ export function LiveTranscript({
   const isLiveTailFollowMode =
     !inFilePlaybackSync && !hasTranscriptDeepLinkPlayhead && isFollowingLiveRecording;
 
-  const { segments } = useTranscript(meetingId, { isActive });
+  const { segments } = useTranscript(meetingId, { isActive, cloudLastSyncedAtUnixMs });
   const { speakers, speakerMap, speakerStatusMap } = useSpeakers(meetingId);
   const [atBottom, setAtBottom] = useState(isLiveTailFollowMode);
   const [editingSentenceId, setEditingSentenceId] = useState<string | null>(null);

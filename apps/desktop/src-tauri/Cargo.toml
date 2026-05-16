@@ -52,6 +52,7 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 urlencoding = "2"
 tauri-plugin-log = { version = "2", features = ["colored"] }
 tauri-plugin-dialog = "2"
+tauri-plugin-fs = "2"
 log = "0.4"
 open = "5"
 libsql = { version = "0.9.30", default-features = false, features = ["core", "remote", "tls"] }
@@ -59,6 +60,8 @@ libsql = { version = "0.9.30", default-features = false, features = ["core", "re
 socket2 = { version = "0.5", features = ["all"] }
 # Cross-process file locks (recording / sync paths)
 fs4 = "0.12"
+# Loopback HTTP for Windows WebView2 `<audio>` (asset:// is unreliable for media).
+tiny_http = "0.12"
 
 # ScreenCaptureKit bindings for macOS system-audio loopback (macOS 12.3+).
 [target.'cfg(target_os = "macos")'.dependencies]

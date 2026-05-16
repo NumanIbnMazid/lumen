@@ -15,7 +15,9 @@
 
 use std::sync::Arc;
 
-use crate::audio::mixer::{resample_to_mixed, Mixer};
+#[cfg(target_os = "macos")]
+use crate::audio::mixer::resample_to_mixed;
+use crate::audio::mixer::{Mixer, StreamResampler};
 
 // ---------------------------------------------------------------------------
 // Public handle
@@ -335,6 +337,7 @@ mod imp {
         let blockalign = mix_format.get_blockalign() as usize;
         let sample_rate = mix_format.get_samplespersec();
         let channels = mix_format.get_nchannels() as usize;
+        let mut resampler = StreamResampler::new(sample_rate);
 
         // Shared render-device loopback: initialize for capture + LOOPBACK flag (wasapi 0.23).
         // Buffer duration in 100-ns units (10_000 = 1 ms).
@@ -386,7 +389,7 @@ mod imp {
                     .collect()
             };
 
-            let resampled = resample_to_mixed(&mono, sample_rate);
+            let resampled = resampler.push_and_resample(&mono);
             mixer.push_system(&resampled);
         }
 
@@ -451,6 +454,8 @@ mod imp {
 
         let mixer_f32 = Arc::clone(&mixer);
         let mixer_i16 = Arc::clone(&mixer);
+        let resampler_f32 = Arc::new(std::sync::Mutex::new(StreamResampler::new(native_rate)));
+        let resampler_i16 = Arc::new(std::sync::Mutex::new(StreamResampler::new(native_rate)));
 
         let stream = match config.sample_format() {
             cpal::SampleFormat::F32 => device
@@ -458,7 +463,10 @@ mod imp {
                     &config.into(),
                     move |data: &[f32], _| {
                         let mono = mix_to_mono(data, channels);
-                        let resampled = resample_to_mixed(&mono, native_rate);
+                        let resampled = resampler_f32
+                            .lock()
+                            .map(|mut r| r.push_and_resample(&mono))
+                            .unwrap_or_default();
                         mixer_f32.push_system(&resampled);
                     },
                     |e| eprintln!("[lumen] system-audio stream error: {e}"),
@@ -472,7 +480,10 @@ mod imp {
                         let f32s: Vec<f32> =
                             data.iter().map(|&s| s as f32 / i16::MAX as f32).collect();
                         let mono = mix_to_mono(&f32s, channels);
-                        let resampled = resample_to_mixed(&mono, native_rate);
+                        let resampled = resampler_i16
+                            .lock()
+                            .map(|mut r| r.push_and_resample(&mono))
+                            .unwrap_or_default();
                         mixer_i16.push_system(&resampled);
                     },
                     |e| eprintln!("[lumen] system-audio stream error: {e}"),

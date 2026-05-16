@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
 
@@ -7,7 +8,30 @@ use cpal::{
 };
 use serde::Serialize;
 
-use crate::audio::mixer::{resample_to_mixed, Mixer};
+use crate::audio::mixer::{Mixer, StreamResampler};
+
+// Resampler lives on the cpal/WASAPI callback thread (not the spawn thread). `thread_local`
+// avoids `Send` issues with `Rc` and mutex poisoning if drain ever panicked.
+thread_local! {
+    static MIC_RESAMPLER: RefCell<Option<(u32, StreamResampler)>> = const { RefCell::new(None) };
+}
+
+fn resample_mic_chunk(native_rate: u32, mono: &[f32]) -> Vec<f32> {
+    MIC_RESAMPLER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let needs_init = slot
+            .as_ref()
+            .map(|(rate, _)| *rate != native_rate)
+            .unwrap_or(true);
+        if needs_init {
+            *slot = Some((native_rate, StreamResampler::new(native_rate)));
+        }
+        slot.as_mut()
+            .expect("resampler slot")
+            .1
+            .push_and_resample(mono)
+    })
+}
 
 // ── Device enumeration ────────────────────────────────────────────────────────
 
@@ -150,7 +174,7 @@ fn build_stream_f32(
         config,
         move |data: &[f32], _| {
             let mono = mix_to_mono_f32(data, channels);
-            let resampled = resample_to_mixed(&mono, native_rate);
+            let resampled = resample_mic_chunk(native_rate, &mono);
             mixer.push_mic(&resampled);
         },
         |e| eprintln!("[lumen] mic stream error: {e}"),
@@ -170,7 +194,7 @@ fn build_stream_i16(
         move |data: &[i16], _| {
             let f32_data: Vec<f32> = data.iter().map(|&s| s as f32 / i16::MAX as f32).collect();
             let mono = mix_to_mono_f32(&f32_data, channels);
-            let resampled = resample_to_mixed(&mono, native_rate);
+            let resampled = resample_mic_chunk(native_rate, &mono);
             mixer.push_mic(&resampled);
         },
         |e| eprintln!("[lumen] mic stream error: {e}"),

@@ -1,4 +1,4 @@
-import { convertFileSrc, invoke } from '@tauri-apps/api/core';
+import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
@@ -14,10 +14,21 @@ import {
   useSession,
 } from '../hooks/useSessions.js';
 import { useSpeakers } from '../hooks/useSpeakers.js';
+import { useSyncStatus } from '../hooks/useSyncStatus.js';
 import { useTranscript } from '../hooks/useTranscript.js';
-import { formatDevicePlatform } from '../lib/deviceDisplay.js';
+import { displayDeviceLabel, formatDevicePlatform } from '../lib/deviceDisplay.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
+import {
+  type MeetingPlaybackPathResponse,
+  isWindowsPlaybackPlatform,
+  mediaElementErrorMessage,
+  playHtmlAudio,
+  playbackFailureFromResponse,
+  resolvePlaybackSrc,
+  resolvePlaybackSrcBlob,
+  revokePlaybackSrc,
+} from '../lib/playbackPath.js';
 import { buildChapterMarkers } from '../lib/playbackTranscriptHighlight.js';
 import {
   type SessionDetailLocationState,
@@ -27,7 +38,8 @@ import {
 import { groupIntoSentences } from '../lib/transcript.js';
 
 type Tab = 'summary' | 'transcript' | 'notes' | 'audioPlayback' | 'videoPlayback';
-const playbackPathCache = new Map<string, string>();
+/** Decrypted WAV paths from Rust (`get_meeting_playback_path` / `playback-ready`). */
+const playbackOsPathCache = new Map<string, string>();
 
 const TAB_DEFINITIONS: ReadonlyArray<{ id: Tab; label: string }> = [
   { id: 'summary', label: 'Recap' },
@@ -95,6 +107,8 @@ export function SessionDetail() {
     sessionSeed ? { seed: sessionSeed } : undefined
   );
   const { meetingId: activeMeetingId, elapsedMs } = useRecording();
+  const syncSummary = useSyncStatus();
+  const cloudLastSyncedAtUnixMs = syncSummary?.lastSyncedAtUnixMs ?? null;
 
   const path = window.location.pathname;
   const activeTab: Tab = path.endsWith('/video-playback')
@@ -129,7 +143,7 @@ export function SessionDetail() {
     let cancelled = false;
     let unlisten: (() => void) | null = null;
     listen<string>('recording-stopped', ({ payload }) => {
-      playbackPathCache.delete(payload);
+      playbackOsPathCache.delete(payload);
     }).then((fn) => {
       if (cancelled) fn();
       else unlisten = fn;
@@ -149,7 +163,7 @@ export function SessionDetail() {
       wasLiveForSessionRef.current = isLive;
       return;
     }
-    if (wasLiveForSessionRef.current && !isLive) playbackPathCache.delete(id);
+    if (wasLiveForSessionRef.current && !isLive) playbackOsPathCache.delete(id);
     wasLiveForSessionRef.current = isLive;
   }, [id, isLive]);
   const [recapMountedForId, setRecapMountedForId] = useState<string | null>(null);
@@ -188,17 +202,20 @@ export function SessionDetail() {
   useEffect(() => {
     if (!id) return;
     if (isLive) return;
-    if (playbackPathCache.has(id)) return;
+    if (playbackOsPathCache.has(id)) return;
     let cancelled = false;
     let idleHandle: number | null = null;
     let timerHandle: ReturnType<typeof setTimeout> | null = null;
 
     const prefetch = () => {
-      if (cancelled || playbackPathCache.has(id)) return;
-      invoke<string | null>('get_meeting_playback_path', { meeting_id: id, meetingId: id })
-        .then((path) => {
+      if (cancelled || playbackOsPathCache.has(id)) return;
+      invoke<MeetingPlaybackPathResponse>('get_meeting_playback_path', {
+        meeting_id: id,
+        meetingId: id,
+      })
+        .then((result) => {
           if (cancelled) return;
-          if (path) playbackPathCache.set(id, convertFileSrc(path));
+          if (result.path) playbackOsPathCache.set(id, result.path);
         })
         .catch(() => {});
     };
@@ -465,6 +482,7 @@ export function SessionDetail() {
               meetingId={id ?? null}
               isLive={isLive}
               elapsedMs={elapsedMs}
+              cloudLastSyncedAtUnixMs={cloudLastSyncedAtUnixMs ?? null}
               onSeek={(ms) => navigate(`/sessions/${id}/playback?t=${Math.floor(ms)}`)}
             />
           </div>
@@ -476,7 +494,12 @@ export function SessionDetail() {
         )}
         {activeTab === 'audioPlayback' && (
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-            <PlaybackTab meetingId={id ?? null} isLive={isLive} elapsedMs={elapsedMs} />
+            <PlaybackTab
+              meetingId={id ?? null}
+              isLive={isLive}
+              elapsedMs={elapsedMs}
+              cloudLastSyncedAtUnixMs={cloudLastSyncedAtUnixMs ?? null}
+            />
           </div>
         )}
         {activeTab === 'videoPlayback' && (
@@ -535,11 +558,13 @@ function EchoTab({
   meetingId,
   isLive,
   elapsedMs,
+  cloudLastSyncedAtUnixMs,
   onSeek,
 }: {
   meetingId: string | null;
   isLive: boolean;
   elapsedMs: number;
+  cloudLastSyncedAtUnixMs?: number | null;
   onSeek: (ms: number) => void;
 }) {
   const [searchParams] = useSearchParams();
@@ -678,6 +703,7 @@ function EchoTab({
           enableSpeakerActions
           layout="column-fill"
           isActive={isLive}
+          cloudLastSyncedAtUnixMs={cloudLastSyncedAtUnixMs ?? null}
         />
       </section>
     </div>
@@ -696,16 +722,24 @@ function PlaybackTab({
   meetingId,
   isLive,
   elapsedMs,
+  cloudLastSyncedAtUnixMs,
 }: {
   meetingId: string | null;
   isLive: boolean;
   elapsedMs: number;
+  cloudLastSyncedAtUnixMs?: number | null;
 }) {
   const location = useLocation();
   const navigate = useNavigate();
-  const { segments } = useTranscript(meetingId, { isActive: isLive });
+  const { segments } = useTranscript(meetingId, {
+    isActive: isLive,
+    cloudLastSyncedAtUnixMs: cloudLastSyncedAtUnixMs ?? null,
+  });
   const sentences = useMemo(() => groupIntoSentences(segments), [segments]);
+  const [playbackOsPath, setPlaybackOsPath] = useState<string | null>(null);
   const [audioSrc, setAudioSrc] = useState<string | null>(null);
+  /** WAV duration from Rust when WebView2 cannot read `HTMLMediaElement.duration`. */
+  const [audioDurationFallbackMs, setAudioDurationFallbackMs] = useState(0);
   const [loading, setLoading] = useState(true);
   /** Decrypt progress for the "Preparing audio…" card. `null` while unknown. */
   const [decryptProgress, setDecryptProgress] = useState<{
@@ -783,9 +817,48 @@ function PlaybackTab({
     setTapeAudioEl(node);
   }, []);
 
-  const tapeClock = useHtmlMediaClock(tapeAudioEl);
+  const transcriptDurationFallbackMs = useMemo(() => {
+    if (sentences.length === 0) return 0;
+    const last = sentences[sentences.length - 1];
+    return last?.endMs ?? last?.startMs ?? 0;
+  }, [sentences]);
+  const playbackDurationFallbackMs =
+    audioDurationFallbackMs > 0 ? audioDurationFallbackMs : transcriptDurationFallbackMs;
+
+  const tapeClock = useHtmlMediaClock(tapeAudioEl, {
+    durationFallbackMs: playbackDurationFallbackMs,
+  });
   /** One automatic re-resolve after a decode/network error (e.g. temp path races before unique decrypt files). */
   const playbackErrorRetryRef = useRef(false);
+  /** Windows: try in-memory blob URL once when asset:// fails (size-capped in Rust). */
+  const playbackBlobFallbackRef = useRef(false);
+  const playbackOsPathRef = useRef<string | null>(null);
+  useEffect(() => {
+    playbackOsPathRef.current = playbackOsPath;
+    playbackBlobFallbackRef.current = false;
+  }, [playbackOsPath]);
+
+  const applyPlaybackPathResult = useCallback(
+    (result: MeetingPlaybackPathResponse) => {
+      if (!meetingId) return;
+      const failure = playbackFailureFromResponse(result);
+      if (failure) {
+        playbackOsPathCache.delete(meetingId);
+        setPlaybackOsPath(null);
+        setLoading(false);
+        setDecryptProgress(null);
+        setPlaybackUnavailable(failure);
+        return;
+      }
+      if (result.path) {
+        playbackOsPathCache.set(meetingId, result.path);
+        setPlaybackOsPath(result.path);
+        setDecryptProgress(null);
+        setPlaybackUnavailable(null);
+      }
+    },
+    [meetingId]
+  );
 
   // `get_meeting_playback_path` may return null on a cold open: the Rust side
   // performs the AES decrypt on a worker thread and emits `playback-ready`
@@ -804,10 +877,10 @@ function PlaybackTab({
     let unlistenFailed: (() => void) | null = null;
     listen<{ meetingId: string; path: string }>('playback-ready', ({ payload }) => {
       if (cancelled || payload.meetingId !== meetingId) return;
-      const src = payload.path ? convertFileSrc(payload.path) : null;
-      if (src) playbackPathCache.set(meetingId, src);
-      setAudioSrc(src);
-      setLoading(false);
+      if (payload.path) {
+        playbackOsPathCache.set(meetingId, payload.path);
+        setPlaybackOsPath(payload.path);
+      }
       setDecryptProgress(null);
       setPlaybackUnavailable(null);
     }).then((fn) => {
@@ -838,8 +911,8 @@ function PlaybackTab({
       devicePlatform?: string;
     }>('playback-failed', ({ payload }) => {
       if (cancelled || payload.meetingId !== meetingId) return;
-      playbackPathCache.delete(meetingId);
-      setAudioSrc(null);
+      playbackOsPathCache.delete(meetingId);
+      setPlaybackOsPath(null);
       setLoading(false);
       setDecryptProgress(null);
       setPlaybackUnavailable({
@@ -867,9 +940,59 @@ function PlaybackTab({
   }, [loading]);
 
   useEffect(() => {
+    if (!playbackOsPath || isLive) {
+      setIsPlaying(false);
+      setAudioDurationFallbackMs(0);
+      setAudioSrc((prev) => {
+        revokePlaybackSrc(prev);
+        return null;
+      });
+      return;
+    }
+
+    let cancelled = false;
+    setIsPlaying(false);
+    setLoading(true);
+    void resolvePlaybackSrc(playbackOsPath)
+      .then(({ src, durationMs }) => {
+        if (cancelled) {
+          revokePlaybackSrc(src);
+          return;
+        }
+        setAudioDurationFallbackMs(durationMs);
+        setAudioSrc((prev) => {
+          revokePlaybackSrc(prev);
+          return src;
+        });
+        setLoading(false);
+        setPlaybackUnavailable(null);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setAudioDurationFallbackMs(0);
+        setAudioSrc((prev) => {
+          revokePlaybackSrc(prev);
+          return null;
+        });
+        setLoading(false);
+        setPlaybackUnavailable({
+          code: 'media_load_failed',
+          message:
+            err instanceof Error
+              ? err.message
+              : 'Could not load audio for playback on this device.',
+        });
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [playbackOsPath, isLive]);
+
+  useEffect(() => {
     if (!meetingId) {
       playbackErrorRetryRef.current = false;
-      setAudioSrc(null);
+      setPlaybackOsPath(null);
       setIsPlaying(false);
       setLoading(false);
       setPlaybackUnavailable(null);
@@ -880,7 +1003,7 @@ function PlaybackTab({
     // re-run this effect when recording ends (`isLive` → false) or playback never loads.
     if (isLive) {
       playbackErrorRetryRef.current = false;
-      setAudioSrc(null);
+      setPlaybackOsPath(null);
       setIsPlaying(false);
       setLoading(false);
       setPlaybackUnavailable(null);
@@ -889,30 +1012,27 @@ function PlaybackTab({
 
     playbackErrorRetryRef.current = false;
     setPlaybackUnavailable(null);
-    const cached = playbackPathCache.get(meetingId);
+    const cached = playbackOsPathCache.get(meetingId);
     if (cached !== undefined) {
-      setAudioSrc(cached);
-      setLoading(false);
+      setPlaybackOsPath(cached);
       return;
     }
 
     setLoading(true);
-    setAudioSrc(null);
+    setPlaybackOsPath(null);
     // Returns the path on cache hit (server-side cache) or null when the
     // Rust side either started a background decrypt OR determined that
     // the recording is unavailable. In either null case the Tauri event
     // listeners above (`playback-ready` / `playback-failed`) take over.
-    invoke<string | null>('get_meeting_playback_path', { meeting_id: meetingId, meetingId })
-      .then((path) => {
-        if (path) {
-          const src = convertFileSrc(path);
-          playbackPathCache.set(meetingId, src);
-          setAudioSrc(src);
-          setLoading(false);
-        }
+    invoke<MeetingPlaybackPathResponse>('get_meeting_playback_path', {
+      meeting_id: meetingId,
+      meetingId,
+    })
+      .then((result) => {
+        applyPlaybackPathResult(result);
       })
       .catch((err) => {
-        setAudioSrc(null);
+        setPlaybackOsPath(null);
         setLoading(false);
         setPlaybackUnavailable({
           code: 'invoke_failed',
@@ -922,27 +1042,46 @@ function PlaybackTab({
               : ((err as Error)?.message ?? 'Could not load this recording for playback.'),
         });
       });
-  }, [meetingId, isLive]);
+  }, [meetingId, isLive, applyPlaybackPathResult]);
+
+  // If decrypt never completes (wedged worker, missed event), stop spinning forever.
+  useEffect(() => {
+    if (!loading || !meetingId || isLive) return;
+    const timer = window.setTimeout(() => {
+      setLoading((still) => {
+        if (!still) return still;
+        setPlaybackUnavailable(
+          (prev) =>
+            prev ?? {
+              code: 'playback_timeout',
+              message:
+                'Audio preparation took too long. Try closing and reopening this session, or use Sync now in Settings.',
+            }
+        );
+        return false;
+      });
+    }, 90_000);
+    return () => window.clearTimeout(timer);
+  }, [loading, meetingId, isLive]);
 
   const retryLoadPlaybackAfterError = useCallback(() => {
     if (!meetingId || isLive || playbackErrorRetryRef.current) return;
     playbackErrorRetryRef.current = true;
-    playbackPathCache.delete(meetingId);
+    playbackOsPathCache.delete(meetingId);
+    setPlaybackOsPath(null);
     setLoading(true);
-    invoke<string | null>('get_meeting_playback_path', { meeting_id: meetingId, meetingId })
-      .then((path) => {
-        if (path) {
-          const src = convertFileSrc(path);
-          playbackPathCache.set(meetingId, src);
-          setAudioSrc(src);
-          setLoading(false);
-        }
+    invoke<MeetingPlaybackPathResponse>('get_meeting_playback_path', {
+      meeting_id: meetingId,
+      meetingId,
+    })
+      .then((result) => {
+        applyPlaybackPathResult(result);
       })
       .catch(() => {
-        setAudioSrc(null);
+        setPlaybackOsPath(null);
         setLoading(false);
       });
-  }, [meetingId, isLive]);
+  }, [meetingId, isLive, applyPlaybackPathResult]);
 
   useEffect(() => {
     if (!audioSrc) return;
@@ -1019,8 +1158,12 @@ function PlaybackTab({
       queueMicrotask(() => {
         tryReleaseLatch();
       });
-      audio.play().catch(() => {});
-      setIsPlaying(true);
+      void playHtmlAudio(audio).then((result) => {
+        setIsPlaying(result.ok);
+        if (!result.ok) {
+          setPlaybackUnavailable({ code: 'play_failed', message: result.message });
+        }
+      });
       initialSeekAppliedRef.current = seekToken;
     }, 150);
 
@@ -1037,8 +1180,14 @@ function PlaybackTab({
     const target = Math.max(0, ms / 1000);
     audio.currentTime = target;
     if (shouldPlay) {
-      audio.play().catch(() => {});
-      setIsPlaying(true);
+      void playHtmlAudio(audio).then((result) => {
+        setIsPlaying(result.ok);
+        if (!result.ok) {
+          setPlaybackUnavailable({ code: 'play_failed', message: result.message });
+        }
+      });
+    } else {
+      setIsPlaying(!audio.paused);
     }
   }, []);
 
@@ -1046,12 +1195,48 @@ function PlaybackTab({
     const audio = audioRef.current;
     if (!audio) return;
     if (audio.paused) {
-      audio.play().catch(() => {});
-      setIsPlaying(true);
+      void playHtmlAudio(audio).then((result) => {
+        setIsPlaying(result.ok);
+        if (!result.ok) {
+          setPlaybackUnavailable({ code: 'play_failed', message: result.message });
+        } else {
+          setPlaybackUnavailable(null);
+        }
+      });
     } else {
       audio.pause();
       setIsPlaying(false);
     }
+  }, []);
+
+  const tryBlobPlaybackFallback = useCallback(() => {
+    const osPath = playbackOsPathRef.current;
+    if (!osPath || !isWindowsPlaybackPlatform() || playbackBlobFallbackRef.current) {
+      return false;
+    }
+    playbackBlobFallbackRef.current = true;
+    setLoading(true);
+    void resolvePlaybackSrcBlob(osPath)
+      .then(({ src, durationMs }) => {
+        setAudioDurationFallbackMs(durationMs);
+        setAudioSrc((prev) => {
+          revokePlaybackSrc(prev);
+          return src;
+        });
+        setLoading(false);
+        setPlaybackUnavailable(null);
+      })
+      .catch((err) => {
+        setLoading(false);
+        setPlaybackUnavailable({
+          code: 'media_load_failed',
+          message:
+            err instanceof Error
+              ? err.message
+              : 'Could not load audio for playback on this device.',
+        });
+      });
+    return true;
   }, []);
 
   const seekBy = useCallback(
@@ -1209,23 +1394,32 @@ function PlaybackTab({
               <audio
                 key={audioSrc}
                 ref={setTapeAudioRef}
-                preload="metadata"
+                preload="auto"
                 autoPlay={false}
                 src={audioSrc}
                 onPlay={() => setIsPlaying(true)}
                 onPause={() => setIsPlaying(false)}
                 onError={(ev) => {
                   const src = audioSrc;
-                  const err = audioRef.current?.error;
-                  const code = err?.code;
-                  const message = err?.message ?? '(no MediaError)';
-                  console.error('[lumen] audio playback failed', {
+                  const el = audioRef.current;
+                  console.error('[lumen] audio element error', {
                     src,
-                    code,
-                    message,
+                    code: el?.error?.code,
+                    message: el ? mediaElementErrorMessage(el) : '(no element)',
                     nativeEvent: ev,
                   });
-                  retryLoadPlaybackAfterError();
+                  setIsPlaying(false);
+                  if (!playbackErrorRetryRef.current) {
+                    retryLoadPlaybackAfterError();
+                    return;
+                  }
+                  if (tryBlobPlaybackFallback()) return;
+                  setPlaybackUnavailable({
+                    code: 'media_decode_failed',
+                    message: el
+                      ? mediaElementErrorMessage(el)
+                      : 'Could not load audio for playback on this device.',
+                  });
                 }}
                 onEnded={() => setIsPlaying(false)}
               />
@@ -1397,6 +1591,7 @@ function PlaybackTab({
             enableSpeakerActions
             layout="column-fill"
             isActive={isLive}
+            cloudLastSyncedAtUnixMs={cloudLastSyncedAtUnixMs ?? null}
           />
         </section>
       )}
@@ -1431,13 +1626,9 @@ function PlaybackUnavailable({
   devicePlatform?: string;
 }) {
   if (code === 'audio_on_other_device') {
+    const label = displayDeviceLabel(deviceLabel, devicePlatform);
     const plat = formatDevicePlatform(devicePlatform);
-    const whereLine =
-      deviceLabel && plat
-        ? `${deviceLabel} (${plat})`
-        : deviceLabel
-          ? deviceLabel
-          : plat || 'another device';
+    const whereLine = plat.length > 0 ? `${label} (${plat})` : label;
     return (
       <section
         className="glass flex flex-col items-center justify-center gap-3 rounded-2xl px-6 py-10 text-center lumen-mount-rise"

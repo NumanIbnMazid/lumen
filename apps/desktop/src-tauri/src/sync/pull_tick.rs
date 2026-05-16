@@ -136,15 +136,8 @@ pub async fn pull_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> R
             .map_err(|e| format!("supabase session: {e}"))?;
     }
 
-    let (url, token) = super::turso::remote_credentials().ok_or("remote credentials missing")?;
-
-    let remote_db = libsql::Builder::new_remote(url, token)
-        .build()
-        .await
-        .map_err(|e| format!("libsql build: {e}"))?;
-    let remote_conn = remote_db
-        .connect()
-        .map_err(|e| format!("libsql connect: {e}"))?;
+    let (url, _) = super::turso::remote_credentials().ok_or("remote credentials missing")?;
+    let remote_conn = super::turso::connect_remote_libsql(&url).await?;
 
     // Audit F18: per-table outcome tracking. We record success/failure to update consecutive
     // failure counters so diagnostics can surface a wedged table without modifying ipc/.
@@ -201,7 +194,7 @@ pub async fn pull_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> R
     );
     pull_step!(
         "private_note",
-        pull_private_notes(&remote_conn, db, &user_id)
+        pull_private_notes(&url, &remote_conn, db, &user_id)
     );
 
     if let Some(msg) = last_err {
@@ -253,6 +246,53 @@ async fn pull_meetings(
     .await
     .map_err(|e| format!("pull meeting apply join: {e}"))?
     .map_err(|e| format!("pull meeting apply: {e}"))?;
+    Ok(())
+}
+
+/// Ensures parent `meeting` rows exist before child tables that reference `meeting(id)`.
+async fn hydrate_meetings_for_pull(
+    remote_conn: &libsql::Connection,
+    db: &std::sync::Arc<crate::db::DbHandle>,
+    user_id: &str,
+    meeting_ids: &[String],
+) -> Result<(), String> {
+    if meeting_ids.is_empty() {
+        return Ok(());
+    }
+    let db_check = db.clone();
+    let ids = meeting_ids.to_vec();
+    let missing = tokio::task::spawn_blocking(move || db_check.meeting_ids_missing_locally(&ids))
+        .await
+        .map_err(|e| format!("meeting hydrate missing check join: {e}"))?
+        .map_err(|e| format!("meeting hydrate missing check: {e}"))?;
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let mut hydrated = Vec::new();
+    for id in &missing {
+        match super::turso::fetch_meeting_by_id_remote(remote_conn, user_id, id).await {
+            Ok(Some(row)) => hydrated.push(row),
+            Ok(None) => log::warn!(
+                "cloud sync pull: meeting {id} not found on remote; dependent rows may be skipped"
+            ),
+            Err(e) => return Err(format!("fetch meeting {id}: {e}")),
+        }
+    }
+    if hydrated.is_empty() {
+        return Ok(());
+    }
+    let db_apply = db.clone();
+    tokio::task::spawn_blocking(move || {
+        db_apply.run_pull_apply_transaction(|tx| {
+            for row in &hydrated {
+                crate::db::DbHandle::apply_meeting_from_remote_pull_conn(tx, row)?;
+            }
+            Ok(())
+        })
+    })
+    .await
+    .map_err(|e| format!("meeting hydrate apply join: {e}"))?
+    .map_err(|e| format!("meeting hydrate apply: {e}"))?;
     Ok(())
 }
 
@@ -537,6 +577,8 @@ async fn pull_recordings(
     if rows.is_empty() {
         return Ok(());
     }
+    let meeting_ids: Vec<String> = rows.iter().map(|r| r.meeting_id.clone()).collect();
+    hydrate_meetings_for_pull(remote_conn, db, user_id, &meeting_ids).await?;
     let batch_max = rows
         .iter()
         .map(super::turso::recording_pull_watermark)
@@ -583,6 +625,8 @@ async fn pull_transcript_documents(
     if rows.is_empty() {
         return Ok(());
     }
+    let meeting_ids: Vec<String> = rows.iter().map(|r| r.meeting_id.clone()).collect();
+    hydrate_meetings_for_pull(remote_conn, db, user_id, &meeting_ids).await?;
     let batch_max = rows
         .iter()
         .map(super::turso::transcript_document_pull_watermark)
@@ -611,6 +655,7 @@ async fn pull_transcript_documents(
     .await
     .map_err(|e| format!("pull transcript_document apply join: {e}"))?
     .map_err(|e| format!("pull transcript_document apply: {e}"))?;
+    super::emit_transcript_documents_updated(&meeting_ids);
     Ok(())
 }
 
@@ -631,6 +676,8 @@ async fn pull_summaries(
     if rows.is_empty() {
         return Ok(());
     }
+    let meeting_ids: Vec<String> = rows.iter().map(|r| r.meeting_id.clone()).collect();
+    hydrate_meetings_for_pull(remote_conn, db, user_id, &meeting_ids).await?;
     let batch_max = rows
         .iter()
         .map(super::turso::summary_pull_watermark)
@@ -799,19 +846,42 @@ async fn pull_summary_timestamps(
 }
 
 async fn pull_private_notes(
+    remote_url: &str,
     remote_conn: &libsql::Connection,
     db: &std::sync::Arc<crate::db::DbHandle>,
     user_id: &str,
 ) -> Result<(), String> {
     let table = SyncPushTable::PrivateNote.as_str();
     let since = read_pull_cursor(db, user_id, table).await?;
-    let rows = super::turso::fetch_private_notes_changed_since_remote(
+    let rows = match super::turso::fetch_private_notes_changed_since_remote(
         remote_conn,
         user_id,
         since,
         PULL_BATCH_LIMIT,
     )
-    .await?;
+    .await
+    {
+        Ok(rows) => {
+            let meeting_ids: Vec<String> = rows.iter().map(|r| r.meeting_id.clone()).collect();
+            hydrate_meetings_for_pull(remote_conn, db, user_id, &meeting_ids).await?;
+            rows
+        }
+        Err(e) if super::turso::is_turso_auth_error_message(&e) => {
+            log::info!("cloud sync pull private_note: reconnecting after auth error");
+            let fresh = super::turso::connect_remote_libsql(remote_url).await?;
+            let rows = super::turso::fetch_private_notes_changed_since_remote(
+                &fresh,
+                user_id,
+                since,
+                PULL_BATCH_LIMIT,
+            )
+            .await?;
+            let meeting_ids: Vec<String> = rows.iter().map(|r| r.meeting_id.clone()).collect();
+            hydrate_meetings_for_pull(&fresh, db, user_id, &meeting_ids).await?;
+            rows
+        }
+        Err(e) => return Err(e),
+    };
     if rows.is_empty() {
         return Ok(());
     }

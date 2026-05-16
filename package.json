@@ -4,7 +4,7 @@
   "private": true,
   "scripts": {
     "dev": "turbo dev",
-    "build": "turbo build",
+    "build": "node scripts/with-cargo-env.mjs pnpm exec turbo build",
     "test": "vitest run",
     "test:watch": "vitest",
     "lint": "turbo lint && biome check .",

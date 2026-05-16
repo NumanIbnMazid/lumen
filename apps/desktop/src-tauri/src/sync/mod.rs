@@ -35,7 +35,10 @@ pub mod push_tick;
 pub mod supabase_auth;
 pub mod turso;
 
+use std::sync::{Mutex, OnceLock};
+
 use serde::Serialize;
+use tauri::{AppHandle, Emitter};
 
 /// `sync_state.state` — delete should propagate to the cloud (reserved).
 pub const STATE_PENDING_DELETE: &str = "pending_delete";
@@ -52,6 +55,49 @@ pub const STATE_IN_FLIGHT: &str = "in_flight";
 /// Placeholder `sync_pull_cursor.user_id` / row `user_id` filter until Supabase auth supplies
 /// `auth.uid()` (brief 0014 §A). Non-empty [`cloud_sync_actor_user_id`] tightens Turso pull queries.
 pub const SYNC_PULL_DEFAULT_USER_ID: &str = "";
+
+/// SQL fragment for Turso pull queries: when `scope_user_id` is non-empty, return rows owned by
+/// that account **and** legacy rows with empty `user_id` (created before sign-in). Without the
+/// legacy branch, a signed-in device never pulls transcript/recording/device rows another machine
+/// pushed while still unsigned — cross-device sync appears broken.
+pub const PULL_USER_SCOPE_SQL: &str =
+    "(?2 = '' OR user_id = ?3 OR TRIM(COALESCE(user_id, '')) = '')";
+
+static CLOUD_SYNC_APP: OnceLock<Mutex<Option<AppHandle>>> = OnceLock::new();
+
+/// Called once from `main` so pull apply can notify the React shell.
+pub fn register_cloud_sync_emitter(app: AppHandle) {
+    let cell = CLOUD_SYNC_APP.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = cell.lock() {
+        *g = Some(app);
+    }
+}
+
+/// Notifies open session views that remote transcript documents were merged locally.
+pub fn emit_transcript_documents_updated(meeting_ids: &[String]) {
+    if meeting_ids.is_empty() {
+        return;
+    }
+    let cell = CLOUD_SYNC_APP.get_or_init(|| Mutex::new(None));
+    let app = match cell.lock() {
+        Ok(g) => g.clone(),
+        Err(_) => return,
+    };
+    let Some(app) = app else {
+        return;
+    };
+    #[derive(Clone, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Payload {
+        meeting_ids: Vec<String>,
+    }
+    let _ = app.emit(
+        "transcript-documents-updated",
+        Payload {
+            meeting_ids: meeting_ids.to_vec(),
+        },
+    );
+}
 
 /// Resolved sync partition id: active Supabase session user id, else `LUMEN_CLOUD_SYNC_USER_ID`,
 /// else [`SYNC_PULL_DEFAULT_USER_ID`].
@@ -382,6 +428,19 @@ pub struct VoiceProfileIdentifierPushRow {
     pub user_id: Option<String>,
     pub updated_at: Option<i64>,
     pub deleted_at: Option<i64>,
+}
+
+#[cfg(test)]
+mod pull_user_scope_tests {
+    use super::PULL_USER_SCOPE_SQL;
+
+    #[test]
+    fn pull_user_scope_includes_legacy_empty_user_id() {
+        assert!(
+            PULL_USER_SCOPE_SQL.contains("TRIM(COALESCE(user_id, '')) = ''"),
+            "signed-in pulls must include legacy rows with empty user_id"
+        );
+    }
 }
 
 #[cfg(test)]
