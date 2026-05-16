@@ -147,8 +147,9 @@ pub fn show_overlay_window(app: tauri::AppHandle) -> Result<(), String> {
 #[tauri::command]
 pub fn close_overlay_window(app: tauri::AppHandle) -> Result<(), String> {
     if let Some(w) = app.get_webview_window("overlay") {
-        w.close().map_err(|e| e.to_string())
-    } else {
-        Ok(())
+        if let Err(e) = w.close() {
+            log::warn!("close_overlay_window: {e}");
+        }
     }
+    Ok(())
 }

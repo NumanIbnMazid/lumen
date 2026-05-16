@@ -1,3 +1,4 @@
+import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useEffect } from 'react';
 import { Outlet, useNavigate } from 'react-router-dom';
@@ -6,7 +7,6 @@ import { Sidebar } from '../components/Sidebar.js';
 import { useDesktopNotificationWarmup } from '../hooks/useDesktopNotificationWarmup.js';
 import { useKeyboardShortcuts } from '../hooks/useKeyboardShortcuts.js';
 import { useOnlineCloudSync } from '../hooks/useOnlineCloudSync.js';
-import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import { writePipelineState } from '../lib/meetingSummaryPipelineStorage.js';
 
 export function Main() {
@@ -23,7 +23,8 @@ export function Main() {
       if (!meetingId) return;
       writePipelineState(meetingId, 'diarizing', Date.now());
       navigate(`/sessions/${meetingId}`, { replace: true });
-      void invokeWithFeedback<void>('focus_main_window');
+      // Windows WebView2 often rejects foreground focus steals; never surface a modal here.
+      void invoke<void>('focus_main_window').catch(() => {});
     }).then((fn) => {
       unlisten = fn;
     });
