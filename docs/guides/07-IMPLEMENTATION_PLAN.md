@@ -45,22 +45,27 @@ Don't write the plan until you can answer all eight for every cluster.
 
 Write to:
 
-`docs/audits/plans/<audit-slug>-plan-<YYYY-MM-DD>.md`
+`docs/audits/plans/<full-audit-basename>-plan-<YYYY-MM-DD>[-rN].md`
 
 (e.g. `recording-feature-audit-2026-05-17-plan-2026-05-18.md`. The folder `docs/audits/plans/` is the home for all implementation plans — create it if it does not exist.)
 
-Filename rule: take the audit's basename (without `.md`), append `-plan-<YYYY-MM-DD>`. This keeps the plan alphabetically adjacent to its audit and makes the relationship obvious.
+**Filename rule:** take the audit's basename (without `.md`), append `-plan-<YYYY-MM-DD>`. This keeps the plan alphabetically adjacent to its audit and makes the relationship obvious. The same audit may produce multiple plan revisions over time; the same scope may be re-audited and get a new plan against the new audit. **Follow the lineage rules in §13 below** — every plan starts with a lineage header, every revision sets `Supersedes:`, and the old revision is backfilled with `Superseded by:`. A new plan against the **same** audit gets `-r2` / `-r3`; a new audit always produces a new plan filename (not `-rN`). Do not silently overwrite an old plan.
 
-Use this structure:
+Use this structure (the lineage header is required — see §13):
 
 ```markdown
 # Implementation Plan: <audit name>
 
+**Scope slug:** <scope-slug>
+**Kind:** implementation plan
 **Plan date:** <YYYY-MM-DD>
+**Revision:** r1
 **Audit:** [<audit filename>](../<audit-filename>.md) @ <audit date>
 **Audit verdict:** <quote one-line verdict from the audit>
 **Plan scope:** <which findings this plan covers — e.g. "all Critical + High (34 findings)", or a named subset>
 **Plan authors:** <model/agent or human>
+**Supersedes:** [<prev-plan-filename>](./<prev-plan-filename>.md) _or_ _none_
+**Superseded by:** _none yet_  ← backfill when the next revision lands
 
 ---
 
@@ -176,11 +181,89 @@ When done, print:
 
 ---
 
+## 13. File naming, lineage & versioning
+
+Plans live next to the audits they implement, and both will be revised over time. Follow this convention so every revision sorts together, every artifact can be navigated forward and backward through its history, and no plan silently loses its lineage. **The same convention is repeated in `05-BRANCH_AUDIT.md` and `06-FEATURE_AUDIT.md` — keep all three in sync if you change it.**
+
+### 13.1 Filenames
+
+| Artifact | Path |
+|---|---|
+| Plan          | `docs/audits/plans/<full-audit-basename>-plan-<YYYY-MM-DD>[-rN].md` |
+| Feature audit | `docs/audits/<scope-slug>-feature-audit-<YYYY-MM-DD>[-rN].md` |
+| Module audit  | `docs/audits/<scope-slug>-module-audit-<YYYY-MM-DD>[-rN].md` |
+| Branch audit  | `docs/audits/<scope-slug>-branch-audit-<YYYY-MM-DD>[-rN].md` |
+
+- **`<full-audit-basename>`** — the audit's filename without `.md`. This pegs every plan to the exact audit it implements. New audit ⇒ new plan filename (not `-rN` on the old plan).
+- **`<scope-slug>`** — stable, kebab-case identifier of the surface being audited. **Reuse the same slug forever** for the same surface so files sort together (`cloud-sync`, `recording`, `voice-profiles`). Resist re-slugging when a feature is renamed; alphabetical lineage matters more than a perfectly fresh slug.
+- **`<YYYY-MM-DD>`** — ISO date the plan is finished (may differ from the audit date).
+- **`-rN`** — optional revision suffix (`-r2`, `-r3`, …). Use **only** when re-issuing a plan against the **same** audit (e.g. brief changes mid-implementation and §5 needs a redesign). Across different dates or different audits the path alone disambiguates.
+
+### 13.2 Examples (one scope over time)
+
+```
+docs/audits/cloud-sync-feature-audit-2026-05-17.md
+docs/audits/plans/cloud-sync-feature-audit-2026-05-17-plan-2026-05-17.md
+docs/audits/plans/cloud-sync-feature-audit-2026-05-17-plan-2026-05-21-r2.md   ← redesigned plan, SAME audit
+docs/audits/cloud-sync-feature-audit-2026-08-04.md                            ← re-audit
+docs/audits/plans/cloud-sync-feature-audit-2026-08-04-plan-2026-08-05.md      ← new plan, pegged to the new audit
+```
+
+A `git ls-files docs/audits | grep ^docs/audits/plans/cloud-sync-` returns the full lineage of plans for the scope in chronological order with no extra tooling.
+
+### 13.3 Lineage header (required at the top of every plan and audit)
+
+Add immediately under the top-level `# Title` (the audit equivalent lives at the top of every audit; this is the plan-side form):
+
+```markdown
+**Scope slug:** cloud-sync
+**Kind:** implementation plan
+**Plan date:** 2026-05-21
+**Revision:** r2
+**Audit:** [cloud-sync-feature-audit-2026-05-17.md](../cloud-sync-feature-audit-2026-05-17.md) @ 2026-05-17
+**Audit verdict:** "Ship with follow-ups."
+**Plan scope:** All Critical + High (8 findings)
+**Plan authors:** Cursor agent (Opus 4.7), reviewed by Numan Ibn Mazid
+**Supersedes:** [cloud-sync-feature-audit-2026-05-17-plan-2026-05-17.md](./cloud-sync-feature-audit-2026-05-17-plan-2026-05-17.md)
+**Superseded by:** _none yet_  ← backfill when the next revision lands
+```
+
+### 13.4 Rules for re-planning and re-auditing
+
+1. **Never rewrite a shipped plan body.** Plans are immutable historical artifacts once shipped — they are referenced by PRs, post-mortems, and the audits that produced them. The only allowed in-place edit is **backfilling** `Superseded by:` when a successor lands and the `## Change log` section (see §13.5) when implementation diverges from the plan in flight.
+2. **Re-planning against the same audit:** create the new plan file with `-rN` (and today's date), set `Supersedes:` on the new plan, backfill the old plan's `Superseded by:`, and append the new plan to the audit's `Related plans:` line. A new plan supersedes its predecessor in full — do not cherry-pick sections from the old one.
+3. **A re-audit always produces a new plan.** When a new audit of the same scope lands, any open plan against the old audit is implicitly stale. Either close it out (rare) or replace it with a new plan pegged to the new audit — do not silently leave an orphan plan as live work, and do not edit the old plan to "match" the new audit.
+4. **Slug stability matters more than slug freshness.** If the first audit picked `cloud-sync`, every subsequent plan against that surface keeps `cloud-sync` even if the feature folder is renamed. Refactoring the slug breaks the alphabetical sort.
+5. **Don't delete superseded plans.** They are the durable record of how the implementation was originally designed; a future debugger reading the PR series needs them.
+
+### 13.5 In-flight divergence — `## Change log` section
+
+A plan is a living document during the PR series that executes it. When implementation diverges from §5 in a way that future reviewers need to know about (an approach was abandoned, a work item was split, an estimate was wrong, a finding was reclassified mid-fix), append a `## Change log` section at the bottom of the plan and add a dated bullet. This is the **only** in-place plan edit allowed after the plan has been linked from a PR. Substantive redesigns warrant a new `-rN` plan instead.
+
+```markdown
+## Change log
+
+- **2026-05-19** — WI 3 deferred to Phase 2 after WI 2 surfaced a libsql cursor bug that needed its own audit (`turso-cursor-module-audit-2026-05-19.md`). WI 3's findings (F4, F9) move to a future plan.
+- **2026-05-21** — WI 5 broken into 5a (engine) and 5b (UX) after review. Implementation ordering in §8 updated.
+```
+
+### 13.6 Optional: `docs/audits/INDEX.md`
+
+For projects with more than ~10 audits / plans, keep a flat chronological index grouped by scope so the history is one click away. Append new entries at the top of each scope block; never reorder past entries.
+
+```markdown
+## cloud-sync
+- 2026-08-04 — [cloud-sync-feature-audit-2026-08-04.md](./cloud-sync-feature-audit-2026-08-04.md) · [plan](./plans/cloud-sync-feature-audit-2026-08-04-plan-2026-08-05.md)
+- 2026-05-17 — [cloud-sync-feature-audit-2026-05-17.md](./cloud-sync-feature-audit-2026-05-17.md) · [plan](./plans/cloud-sync-feature-audit-2026-05-17-plan-2026-05-17.md) _(superseded by 2026-05-21 plan revision r2)_
+```
+
+---
+
 ## Tips
 
-- **Plans are living documents.** When the implementation diverges from the plan (and it will), update the plan in-place rather than letting it drift. Append a `## Change log` section if the divergence is substantive.
+- **Plans are living documents — but only via `## Change log`.** When implementation diverges from §5 in flight, append a dated bullet to the `## Change log` section per §13.5 — that is the **only** in-place edit allowed after the plan has been linked from a PR. Substantive redesigns warrant a new `-rN` plan, not body rewrites.
 - **One plan, one PR series.** A plan is usually executed across multiple PRs. The plan's §8 sequencing is the source of truth for PR order; each PR description should link back to the plan and the audit, citing the specific work item (`§5.3`) it lands.
-- **A plan can supersede an earlier plan.** If a finding turns out to be wrong or a better approach emerges, write a new plan rather than mutating the old one — keep the historical record. Name it `…-plan-v2-<date>.md` and link both directions.
+- **A plan can supersede an earlier plan.** If a finding turns out to be wrong or a better approach emerges, write a new plan rather than mutating the old one — keep the historical record. Follow the `-rN` revision convention in §13 and link both directions via `Supersedes:` / `Superseded by:`.
 - **For very large audits**, write two plans: a "Phase 1" plan covering Critical + ship-blocking High, and a "Phase 2" plan covering the rest. Phase 1 lands fast; Phase 2 absorbs anything Phase 1 surfaced.
 - **The plan is also a review artifact.** Reviewers should be able to read just §§1–4 and 8–10 and understand the change. The detail in §5 is there for the implementer (and for posterity when the PR is being debugged 6 months later).
 - **A good plan halves implementation time.** A bad plan is more expensive than no plan. If you're not sure you have enough information to write the plan, say so under §11 and stop — don't pad.
