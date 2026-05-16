@@ -1,7 +1,8 @@
+use std::ops::Deref;
 use std::{path::PathBuf, sync::Mutex};
 
 use rand::Rng;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::Serialize;
 use thiserror::Error;
 use uuid::Uuid;
@@ -4666,6 +4667,52 @@ impl DbHandle {
         Ok(())
     }
 
+    /// Stable-row upsert of the latest diarization embedding for a voice profile, inside an open
+    /// transaction (materialised rebuild). Without this, `voice_profile_identifier` and
+    /// `speaker_embedding` can exist while `voice_embedding` stays empty — the library matcher
+    /// and Turso push read `voice_embedding`, which was previously only written from
+    /// [`Self::insert_voice_embedding`] on manual rename after a speaker row already had a
+    /// per-meeting embedding.
+    pub(crate) fn upsert_latest_voice_embedding_tx(
+        tx: &Transaction<'_>,
+        voice_profile_id: &str,
+        embedding: &[f32],
+    ) -> Result<(), DbError> {
+        let tid = voice_profile_id.trim();
+        if tid.is_empty() || embedding.is_empty() {
+            return Ok(());
+        }
+        let id = format!("lib-emb-{tid}");
+        let now = now_ms();
+        let blob = f32_to_blob(embedding);
+        let stamp = voice_library_stamp_user_id();
+        match &stamp {
+            Some(uid) => {
+                tx.execute(
+                    "INSERT INTO voice_embedding (id, voice_profile_id, embedding, created_at, user_id, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(id) DO UPDATE SET
+                       voice_profile_id = excluded.voice_profile_id,
+                       embedding = excluded.embedding,
+                       updated_at = excluded.updated_at",
+                    params![id, tid, blob, now, uid, now],
+                )?;
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO voice_embedding (id, voice_profile_id, embedding, created_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(id) DO UPDATE SET
+                       voice_profile_id = excluded.voice_profile_id,
+                       embedding = excluded.embedding",
+                    params![id, tid, blob, now],
+                )?;
+            }
+        }
+        Self::sync_enqueue_row_push_conn(tx.deref(), SyncPushTable::VoiceEmbedding, &id)?;
+        Ok(())
+    }
+
     /// Per-speaker embedding for recall matching. Test-only helper for embedding + document rebuild paths.
     #[cfg(test)]
     pub fn upsert_speaker_embedding(
@@ -7636,6 +7683,62 @@ mod streaming_insert_tests {
         let refreshed = fts_content(&db, &mid).unwrap_or_default();
         assert!(refreshed.to_lowercase().contains("s1"));
         assert!(refreshed.to_lowercase().contains("s2"));
+    }
+
+    #[test]
+    fn materialised_rebuild_upserts_voice_embedding_when_profile_and_blob_present() {
+        use base64::{engine::general_purpose::STANDARD as B64, Engine};
+
+        let (db, mid) = fresh_db_with_meeting();
+        let vp_id = db.upsert_voice_profile_by_name("Alice").expect("vp");
+        let speaker_id = "spk-embed-1";
+        let emb = vec![0.5_f32, -0.25_f32, 1.0_f32];
+        let b64 = B64.encode(f32_to_blob(&emb));
+
+        let doc = TranscriptJson {
+            schema: 1,
+            speakers: vec![TranscriptSpeakerJson {
+                id: speaker_id.into(),
+                label: "S1".into(),
+                name: Some("Alice".into()),
+                voice_profile_id: Some(vp_id.clone()),
+                match_source: "batch".into(),
+                created_at: 1,
+                updated_at: 1,
+                embedding_b64: Some(b64),
+            }],
+            segments: vec![TranscriptSegmentJson {
+                id: "seg-1".into(),
+                start_ms: 0,
+                end_ms: 500,
+                text: "hi".into(),
+                language: Some("en".into()),
+                confidence: None,
+                speaker_id: Some(speaker_id.into()),
+                speaker_update_reason: None,
+                created_at: Some(1),
+                speaker_updated_at: None,
+            }],
+            metadata: TranscriptMetadataJson {
+                source: "speechmatics_batch".into(),
+                asr_duration_ms: None,
+                language: None,
+            },
+        };
+        db.apply_transcript_document_with_rebuild(&mid, &doc)
+            .expect("apply");
+
+        let ve_id = format!("lib-emb-{vp_id}");
+        let blob: Vec<u8> = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT embedding FROM voice_embedding WHERE id = ?1",
+                params![ve_id],
+                |r| r.get(0),
+            )
+            .expect("voice_embedding row")
+        };
+        assert_eq!(blob_to_f32(&blob), emb);
     }
 
     #[test]

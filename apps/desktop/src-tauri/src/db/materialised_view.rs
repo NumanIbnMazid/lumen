@@ -149,6 +149,21 @@ pub(crate) fn apply_transcript_document_in_transaction(
                server_version = COALESCE(speaker_embedding.server_version, excluded.server_version)",
             params![sp.id, blob, now],
         )?;
+
+        if let Some(vp) = sp
+            .voice_profile_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Err(e) = super::DbHandle::upsert_latest_voice_embedding_tx(tx, vp, &emb) {
+                log::warn!(
+                    "materialised_view: voice_embedding upsert for profile {}: {}",
+                    vp,
+                    e
+                );
+            }
+        }
     }
 
     super::transcript_document::upsert_transcript_document_row(tx.deref(), meeting_id, doc)?;
