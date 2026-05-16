@@ -135,9 +135,34 @@ let unlistenSystemAudioLive: UnlistenFn | null = null;
 let backendPollTimer: ReturnType<typeof setInterval> | null = null;
 let heartbeatFallbackTimer: ReturnType<typeof setInterval> | null = null;
 let meetingIdPollTimer: ReturnType<typeof setInterval> | null = null;
+let stopTransitionTimer: ReturnType<typeof setTimeout> | null = null;
+let listenersGeneration = 0;
 let stoppingInFlight = false;
 
+function clearStopTransitionTimer(): void {
+  if (stopTransitionTimer) {
+    clearTimeout(stopTransitionTimer);
+    stopTransitionTimer = null;
+  }
+}
+
+function scheduleStopToIdleTransition(): void {
+  clearStopTransitionTimer();
+  stopTransitionTimer = setTimeout(() => {
+    stopTransitionTimer = null;
+    setState((s) => (s.status === 'stopped' ? { ...s, status: 'idle' } : s));
+  }, 1500);
+}
+
+function humanizeError(err: unknown): string {
+  const message = String(err ?? 'unknown_error');
+  if (!message) return 'Something went wrong.';
+  return message;
+}
+
 function startGlobalListeners(): void {
+  const generation = ++listenersGeneration;
+  clearStopTransitionTimer();
   // Snapshot the active meeting on every (re)start so that page reloads /
   // hot-reload of the JS bundle re-attach to an in-flight Rust recording.
   void invoke<boolean>('is_recording_active')
@@ -177,18 +202,30 @@ function startGlobalListeners(): void {
       audioLevel: payload.audioLevel,
     }));
   }).then((fn) => {
+    if (generation !== listenersGeneration) {
+      fn();
+      return;
+    }
     unlistenHeartbeat = fn;
   });
 
   void listen<string>('transcription-error', ({ payload }) => {
     setState((s) => ({ ...s, error: `Transcription error: ${payload}` }));
   }).then((fn) => {
+    if (generation !== listenersGeneration) {
+      fn();
+      return;
+    }
     unlistenTranscriptError = fn;
   });
 
   void listen<string>('transcription-backend-changed', ({ payload }) => {
     setState((s) => ({ ...s, transcriptionBackend: payload ?? null }));
   }).then((fn) => {
+    if (generation !== listenersGeneration) {
+      fn();
+      return;
+    }
     unlistenBackendChanged = fn;
   });
 
@@ -202,16 +239,19 @@ function startGlobalListeners(): void {
       systemAudioWarning: payload.systemAudioWarning ?? null,
     }));
   }).then((fn) => {
+    if (generation !== listenersGeneration) {
+      fn();
+      return;
+    }
     unlistenSystemAudioLive = fn;
   });
 
-  void listen<string>('recording-stopped', () => {
+  void listen<string>('recording-stopped', ({ payload }) => {
     setState((s) => {
+      if (s.meetingId && payload && s.meetingId !== payload) return s;
       if (s.status === 'stopping' || s.status === 'recording' || s.status === 'paused') {
         // Brief 'stopped' phase so `useSessions` can reload, then return to idle.
-        setTimeout(() => {
-          setState((ss) => (ss.status === 'stopped' ? { ...ss, status: 'idle' } : ss));
-        }, 1500);
+        scheduleStopToIdleTransition();
         return {
           ...s,
           status: 'stopped',
@@ -225,6 +265,10 @@ function startGlobalListeners(): void {
       return s;
     });
   }).then((fn) => {
+    if (generation !== listenersGeneration) {
+      fn();
+      return;
+    }
     unlistenRecordingStopped = fn;
   });
 
@@ -242,6 +286,10 @@ function startGlobalListeners(): void {
       });
     }
   ).then((fn) => {
+    if (generation !== listenersGeneration) {
+      fn();
+      return;
+    }
     unlistenRecordingFinalized = fn;
   });
 
@@ -254,6 +302,10 @@ function startGlobalListeners(): void {
       }));
     }
   ).then((fn) => {
+    if (generation !== listenersGeneration) {
+      fn();
+      return;
+    }
     unlistenRecordingFinalizeFailed = fn;
   });
 
@@ -324,6 +376,8 @@ function startGlobalListeners(): void {
 }
 
 function stopGlobalListeners(): void {
+  listenersGeneration++;
+  clearStopTransitionTimer();
   unlistenHeartbeat?.();
   unlistenHeartbeat = null;
   unlistenTranscriptError?.();
@@ -362,6 +416,7 @@ function subscribe(cb: () => void): () => void {
 const start = async (): Promise<void> => {
   let recordingStarted = false;
   try {
+    clearStopTransitionTimer();
     setState((s) => ({ ...s, error: null, systemAudioWarning: null }));
     const res = await invoke<{
       meetingId: string;
@@ -413,7 +468,7 @@ const start = async (): Promise<void> => {
       await invokeWithFeedback<void>('stop_recording');
     }
     presentAppError(e);
-    setState((s) => ({ ...s, status: 'idle', error: null }));
+    setState((s) => ({ ...s, status: 'idle', error: humanizeError(e) }));
   }
 };
 
@@ -429,27 +484,21 @@ const stop = async (): Promise<void> => {
     const sr = await invokeWithFeedback<{ meetingId: string; durationMs: number }>(
       'stop_recording'
     );
-    if (!sr.ok) {
-      setState((s) => ({ ...s, status: 'idle', error: null }));
-      return;
-    }
     await invokeWithFeedback<void>('close_overlay_window');
     await invokeWithFeedback<void>('hide_pulse_window');
-    setState((s) => ({
-      ...s,
-      status: 'stopped',
-      audioLevel: 0,
-      meetingId: null,
-      systemAudioActive: false,
-      systemAudioWarning: null,
-      transcriptionBackend: null,
-    }));
-    setTimeout(() => {
-      setState((s) => (s.status === 'stopped' ? { ...s, status: 'idle' } : s));
-    }, 1500);
+    if (!sr.ok) {
+      setState((s) => ({
+        ...s,
+        status: 'idle',
+        audioLevel: 0,
+        error: 'Could not stop recording. Please try again.',
+      }));
+      return;
+    }
+    // `recording-stopped` event owns stopped→idle transition.
   } catch (e) {
     presentAppError(e);
-    setState((s) => ({ ...s, status: 'idle', error: null }));
+    setState((s) => ({ ...s, status: 'idle', error: humanizeError(e) }));
   } finally {
     stoppingInFlight = false;
   }

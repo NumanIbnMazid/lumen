@@ -68,15 +68,44 @@ export function useHtmlMediaClock(
     for (const e of evs) element.addEventListener(e, sync);
 
     let frame = 0;
+    let running = false;
+    const stopLoop = () => {
+      if (!running) return;
+      running = false;
+      cancelAnimationFrame(frame);
+      frame = 0;
+    };
     const loop = () => {
+      if (!running) return;
       sync();
       frame = requestAnimationFrame(loop);
     };
-    frame = requestAnimationFrame(loop);
+    const startLoop = () => {
+      if (running) return;
+      running = true;
+      frame = requestAnimationFrame(loop);
+    };
+    if (!element.paused) startLoop();
+
+    const onPlay = () => startLoop();
+    const onPauseLike = () => stopLoop();
+    const onSeeked = () => {
+      if (element.paused) stopLoop();
+    };
+    element.addEventListener('play', onPlay);
+    element.addEventListener('playing', onPlay);
+    element.addEventListener('pause', onPauseLike);
+    element.addEventListener('ended', onPauseLike);
+    element.addEventListener('seeked', onSeeked);
 
     return () => {
-      cancelAnimationFrame(frame);
+      stopLoop();
       for (const e of evs) element.removeEventListener(e, sync);
+      element.removeEventListener('play', onPlay);
+      element.removeEventListener('playing', onPlay);
+      element.removeEventListener('pause', onPauseLike);
+      element.removeEventListener('ended', onPauseLike);
+      element.removeEventListener('seeked', onSeeked);
     };
   }, [element, durationFallbackMs]);
 

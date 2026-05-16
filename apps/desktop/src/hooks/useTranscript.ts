@@ -87,6 +87,7 @@ export function useTranscript(
     let unlisten: (() => void) | null = null;
     let unlistenPartial: (() => void) | null = null;
     let unlistenSpeakerUpdated: (() => void) | null = null;
+    let unlistenDocsUpdated: (() => void) | null = null;
     const partialId = `partial:${meetingId}`;
 
     // Reset cursor on every new meeting id.
@@ -95,9 +96,7 @@ export function useTranscript(
 
     const applySnapshot = (rows: TranscriptSegment[]) => {
       const normalized = rows.map(normalizeSegment);
-      const seen = new Set<string>();
-      for (const row of normalized) seen.add(row.id);
-      seenIdsRef.current = seen;
+      for (const row of normalized) seenIdsRef.current.add(row.id);
       cursorRef.current = highestCursorMs(normalized);
       setSegments((prev) => {
         if (prev.length !== normalized.length) return normalized;
@@ -150,7 +149,17 @@ export function useTranscript(
         })
         .catch(() => {});
     };
-    const pollTimer = setInterval(pollDelta, intervalMs);
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
+    const stopPolling = () => {
+      if (!pollTimer) return;
+      clearInterval(pollTimer);
+      pollTimer = null;
+    };
+    const startPolling = () => {
+      if (pollTimer || document.visibilityState !== 'visible') return;
+      pollTimer = setInterval(pollDelta, intervalMs);
+    };
+    startPolling();
 
     const refetchSnapshotNow = () => {
       invoke<TranscriptSegment[]>('get_transcript_segments', { meeting_id: meetingId, meetingId })
@@ -166,7 +175,12 @@ export function useTranscript(
     // was hidden for a while (delta query would still work, but the cost
     // savings don't matter on a one-shot recovery path).
     const onVisible = () => {
-      if (document.visibilityState === 'visible') refetchSnapshotNow();
+      if (document.visibilityState === 'visible') {
+        refetchSnapshotNow();
+        startPolling();
+      } else {
+        stopPolling();
+      }
     };
     const onFocus = () => refetchSnapshotNow();
     document.addEventListener('visibilitychange', onVisible);
@@ -202,6 +216,7 @@ export function useTranscript(
     // as a generic "Speaker" sentence. See `inheritSpeakerForPartial`
     // in `lib/transcriptCursor.ts` for the rationale.
     const applyPartial = (payload: TranscriptSegment) => {
+      if (payload.meeting_id !== meetingId) return;
       setSegments((prev) => applyPartialUpdate(prev, payload, partialId));
     };
     const partialCoalescer = makePartialCoalescer<TranscriptSegment>({ apply: applyPartial });
@@ -209,6 +224,7 @@ export function useTranscript(
     listen<TranscriptSegment>('transcript-partial', (event) => {
       const payload = normalizeSegment(event.payload);
       if (cancelled || payload.meeting_id !== meetingId) return;
+      if (seenIdsRef.current.has(payload.id)) return;
       partialCoalescer.enqueue(payload);
     }).then((fn) => {
       if (cancelled) {
@@ -237,21 +253,27 @@ export function useTranscript(
       if (!payload.meetingIds.includes(meetingId)) return;
       refetchSnapshotNow();
     }).then((fn) => {
-      if (cancelled) fn();
+      if (cancelled) {
+        fn();
+      } else {
+        unlistenDocsUpdated = fn;
+      }
     });
 
     return () => {
       cancelled = true;
-      clearInterval(pollTimer);
+      stopPolling();
       document.removeEventListener('visibilitychange', onVisible);
       window.removeEventListener('focus', onFocus);
       partialCoalescer.cancel();
       unlisten?.();
       unlistenPartial?.();
       unlistenSpeakerUpdated?.();
+      unlistenDocsUpdated?.();
       unlisten = null;
       unlistenPartial = null;
       unlistenSpeakerUpdated = null;
+      unlistenDocsUpdated = null;
     };
   }, [meetingId, isActive]);
 
@@ -270,9 +292,7 @@ export function useTranscript(
       .then((rows) => {
         if (cancelled) return;
         const normalized = rows.map(normalizeSegment);
-        const seen = new Set<string>();
-        for (const row of normalized) seen.add(row.id);
-        seenIdsRef.current = seen;
+        for (const row of normalized) seenIdsRef.current.add(row.id);
         cursorRef.current = highestCursorMs(normalized);
         setSegments((prev) => {
           if (prev.length !== normalized.length) return normalized;

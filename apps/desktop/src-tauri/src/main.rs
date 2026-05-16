@@ -9,12 +9,14 @@ mod db;
 mod ipc;
 mod live_transcript_buffer;
 mod meeting_abort;
+mod observability;
 mod pipeline;
 mod playback_http;
 mod post_meeting;
 mod recording_cleanup;
 mod speechmatics_batch;
 mod sync;
+mod sync_util;
 mod transcription;
 
 use std::{
@@ -41,9 +43,8 @@ use ipc::{
         assign_sentence_speaker, assign_speaker_name, confirm_speaker_match, delete_voice_profile,
         generate_summary, get_meeting_playback_path, get_speakers, get_summary,
         get_voice_profile_sessions, get_voice_profile_speakers, list_voice_library_profiles,
-        merge_voice_profiles, prepare_playback, read_playback_wav, rename_voice_profile,
-        run_meeting_followup, sync_summary_document, unlink_speaker_from_voice_profile,
-        update_summary_section,
+        merge_voice_profiles, read_playback_wav, rename_voice_profile, run_meeting_followup,
+        sync_summary_document, unlink_speaker_from_voice_profile, update_summary_section,
     },
     recording::{
         check_screen_recording_permission, focus_main_window, get_active_meeting_id,
@@ -715,7 +716,6 @@ fn main() {
             unlink_speaker_from_voice_profile,
             merge_voice_profiles,
             rename_voice_profile,
-        prepare_playback,
         get_meeting_playback_path,
         read_playback_wav,
         playback_http::register_playback_media_url,

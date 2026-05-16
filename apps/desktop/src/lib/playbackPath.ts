@@ -47,8 +47,8 @@ export async function resolvePlaybackSrcBlob(osPath: string): Promise<ResolvedPl
   if (!normalized) {
     throw new Error('Playback path is empty');
   }
-  const bytes = await invoke<number[]>('read_playback_wav', { path: normalized });
-  const blob = new Blob([new Uint8Array(bytes)], { type: 'audio/wav' });
+  const bytes = await invoke<ArrayBuffer>('read_playback_wav', { path: normalized });
+  const blob = new Blob([bytes], { type: 'audio/wav' });
   return { src: URL.createObjectURL(blob), durationMs: 0 };
 }
 

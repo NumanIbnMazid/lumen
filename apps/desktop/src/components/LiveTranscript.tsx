@@ -55,8 +55,13 @@ function useLiveTranscriptShellHeightPx(enabled: boolean): number {
     if (!enabled) return;
     const sync = () => setPx(computeLiveTranscriptShellHeightPx());
     sync();
+    const ro = new ResizeObserver(sync);
+    ro.observe(document.documentElement);
     window.addEventListener('resize', sync);
-    return () => window.removeEventListener('resize', sync);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', sync);
+    };
   }, [enabled]);
 
   return px;
@@ -66,11 +71,8 @@ interface Props {
   meetingId: string | null;
   onSeek?: (ms: number) => void;
   activeMs?: number | null;
-  /**
-   * Live recording timeline (Rust heartbeat). Gates the streaming tail glow so partial ASR leads audio less.
-   * When omitted or `null`, the transcript is treated as **read-only review** (starts at the top, no stick-to-bottom).
-   */
-  recordingElapsedMs?: number | null;
+  /** True while this transcript belongs to an actively recording meeting. */
+  isFollowingLiveRecording?: boolean;
   /**
    * Playhead from `useHtmlMediaClock(sessionAudioElement)` while the file playback transcript is open.
    * Omit on Echo / live so highlights use `activeMs` + segment timestamps.
@@ -114,8 +116,12 @@ interface Props {
 
 function formatTime(ms: number): string {
   const s = Math.floor(ms / 1000);
+  const h = Math.floor(s / 3600);
   const m = Math.floor(s / 60);
-  return `${m.toString().padStart(2, '0')}:${(s % 60).toString().padStart(2, '0')}`;
+  const mm = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  if (h > 0) return `${h}:${mm.toString().padStart(2, '0')}:${sec.toString().padStart(2, '0')}`;
+  return `${m.toString().padStart(2, '0')}:${sec.toString().padStart(2, '0')}`;
 }
 
 function displaySpeakerName(
@@ -161,7 +167,7 @@ export function LiveTranscript({
   meetingId,
   onSeek,
   activeMs = null,
-  recordingElapsedMs = undefined,
+  isFollowingLiveRecording = false,
   playbackClock = null,
   enableSpeakerActions = false,
   layout = 'viewport',
@@ -172,9 +178,6 @@ export function LiveTranscript({
   cloudLastSyncedAtUnixMs = null,
 }: Props) {
   const inFilePlaybackSync = playbackClock != null;
-  /** True while Echo / Pulse-style live recording is wired (`recordingElapsedMs` is the Rust heartbeat). */
-  const isFollowingLiveRecording =
-    recordingElapsedMs != null && Number.isFinite(recordingElapsedMs);
   const hasTranscriptDeepLinkPlayhead =
     (activeMs != null && Number.isFinite(activeMs)) ||
     (playbackHighlightMsOverride != null && Number.isFinite(playbackHighlightMsOverride)) ||
@@ -182,7 +185,7 @@ export function LiveTranscript({
     transcriptJumpAnchorPending;
   /**
    * Stick-to-bottom + live-tail highlight only while a recording is actually in
-   * progress. Archived sessions pass `recordingElapsedMs={null}` from EchoTab
+   * progress. Archived sessions pass `isFollowingLiveRecording={false}` from EchoTab
    * so the list starts at the top like Audio Playback; without this gate,
    * `activeMs === null` alone made every completed session look like a live
    * chat tail (scrolled to the end).
@@ -403,11 +406,16 @@ export function LiveTranscript({
   // perceives the scroll as glitchy or "snapping".
   const rowEstimatorRef = useRef(new RowHeightEstimator(DEFAULT_ESTIMATED_ROW_HEIGHT_PX));
   const rowHeightCacheRef = useRef<Map<string, number>>(new Map());
+  const sentencesRef = useRef<Sentence[]>(sentences);
   const [scrollTopPx, setScrollTopPx] = useState(0);
   const [viewportPx, setViewportPx] = useState(0);
   // Bumped whenever the cache is updated; included in `useMemo` deps so the
   // window recomputes against the latest measurements.
   const [heightCacheVersion, setHeightCacheVersion] = useState(0);
+
+  useLayoutEffect(() => {
+    sentencesRef.current = sentences;
+  }, [sentences]);
 
   // Reset per-row heights and the estimator when the underlying meeting
   // changes — the new meeting has different sentences and likely different
@@ -431,15 +439,12 @@ export function LiveTranscript({
     return () => ro.disconnect();
   }, []);
 
-  const getRowHeight = useCallback(
-    (index: number): number => {
-      const id = sentences[index]?.id;
-      const cached = id ? rowHeightCacheRef.current.get(id) : undefined;
-      if (cached !== undefined) return cached;
-      return rowEstimatorRef.current.current;
-    },
-    [sentences]
-  );
+  const getRowHeight = useCallback((index: number): number => {
+    const id = sentencesRef.current[index]?.id;
+    const cached = id ? rowHeightCacheRef.current.get(id) : undefined;
+    if (cached !== undefined) return cached;
+    return rowEstimatorRef.current.current;
+  }, []);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: `heightCacheVersion` is the cache-invalidation trigger; read indirectly via `getRowHeight`.
   let virtualWindow = useMemo(() => {
@@ -736,8 +741,8 @@ export function LiveTranscript({
       scrollFrameScheduledRef.current = false;
       const el = scrollRef.current;
       if (!el) return;
-      setScrollTopPx(el.scrollTop);
       if (Date.now() < suppressScrollHandlerUntilRef.current) return;
+      setScrollTopPx(el.scrollTop);
       const dist = distanceFromBottom(el);
       setAtBottom((prev) => {
         if (dist <= 8) return true;
@@ -874,6 +879,8 @@ export function LiveTranscript({
           onScroll={handleScroll}
           onWheel={handleWheel}
           className="h-full space-y-3 overflow-y-auto px-5 py-4 pb-16"
+          aria-live={isFollowingLiveRecording ? 'polite' : undefined}
+          aria-relevant={isFollowingLiveRecording ? 'additions text' : undefined}
         >
           {sentences.length === 0 ? (
             <p className="text-center text-xs italic" style={{ color: 'var(--lumen-text-muted)' }}>
@@ -905,8 +912,8 @@ export function LiveTranscript({
                   // few hundred ms ahead of the wall-clock heartbeat. By
                   // definition, the last in-progress sentence is the one
                   // being spoken **now** — no clock alignment is needed.
-                  // Dropping the gate also removes `recordingElapsedMs`
-                  // from this render path, so the rows no longer reconcile
+                  // Dropping the gate also keeps heartbeat-only values
+                  // out of this render path, so the rows no longer reconcile
                   // 10× per second during recording.
                   const isLiveTailHighlight =
                     !inFilePlaybackSync &&

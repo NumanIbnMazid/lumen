@@ -60,7 +60,6 @@ struct ActiveRecording {
     mixer: Arc<Mixer>,
     started_at: Instant,
     paused: bool,
-    mic_rms: Arc<Mutex<f32>>,
     live_transcript: Arc<LiveTranscriptBuffer>,
 }
 
@@ -105,7 +104,7 @@ impl RecordingHandle {
         mic_device: Option<String>,
         capture_system_audio: bool,
     ) -> Result<(), AudioError> {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = crate::sync_util::safe_lock(&self.inner);
         if guard.is_some() {
             return Err(AudioError::AlreadyRecording);
         }
@@ -126,7 +125,7 @@ impl RecordingHandle {
             .as_secs();
         let wav_path = meeting_dir.join(format!("{ts}.wav"));
 
-        let mic_rms = Arc::new(Mutex::new(0.0_f32));
+        let mixed_rms = Arc::new(Mutex::new(0.0_f32));
 
         // Mixer always emits 16 kHz mono i16, so the WAV spec is constant.
         let spec = WavSpec {
@@ -148,17 +147,18 @@ impl RecordingHandle {
         let mixer = Arc::new(Mixer::new(
             Arc::clone(&writer),
             Arc::clone(&self.ring),
-            Arc::clone(&mic_rms),
+            Arc::clone(&mixed_rms),
             capture_system_audio,
         ));
 
-        let streams = vec![mic::start_stream(mic_device, Arc::clone(&mixer))];
+        let streams =
+            vec![mic::start_stream(mic_device, Arc::clone(&mixer)).map_err(AudioError::Cpal)?];
 
         let (system_audio, system_audio_warning) = if capture_system_audio {
             match system::try_start(Arc::clone(&mixer)) {
                 Ok(handle) => (Some(handle), None),
                 Err(reason) => {
-                    eprintln!("[lumen] system audio capture failed: {reason}");
+                    log::warn!("[lumen] system audio capture failed: {reason}");
                     (None, Some(reason))
                 }
             }
@@ -178,7 +178,6 @@ impl RecordingHandle {
             mixer,
             started_at: Instant::now(),
             paused: false,
-            mic_rms,
             live_transcript,
         });
         Ok(())
@@ -222,7 +221,7 @@ impl RecordingHandle {
                     Ok((true, None))
                 }
                 Err(reason) => {
-                    eprintln!("[lumen] system audio capture failed (live toggle): {reason}");
+                    log::warn!("[lumen] system audio capture failed (live toggle): {reason}");
                     active.system_audio = None;
                     active.system_audio_warning = Some(reason.clone());
                     active.mixer.set_has_system(false);
@@ -242,12 +241,18 @@ impl RecordingHandle {
     /// on a background thread via [`finalize_encryption`] so the IPC caller
     /// can return immediately.
     pub fn stop_capture(&self) -> Result<StopCapture, AudioError> {
-        let mut guard = self.inner.lock().unwrap();
-        let active = guard.take().ok_or(AudioError::NotRecording)?;
+        // Hand the ActiveRecording out of the mutex immediately so other IPC
+        // calls (`is_recording_active`, `audio_level`, heartbeat thread) don't
+        // block on the long teardown below — they need to see `None` right away.
+        let active = {
+            let mut guard = crate::sync_util::safe_lock(&self.inner);
+            guard.take().ok_or(AudioError::NotRecording)?
+        };
+
         let duration_ms = active.started_at.elapsed().as_millis() as u64;
 
         let live_transcript = Arc::clone(&active.live_transcript);
-        *self.post_stop_live.lock().unwrap() =
+        *crate::sync_util::safe_lock(&self.post_stop_live) =
             Some((active.meeting_id.clone(), Arc::clone(&live_transcript)));
 
         // 1. Stop the audio sources first so no new samples arrive at the
@@ -259,21 +264,9 @@ impl RecordingHandle {
             stream.stop_and_join();
         }
 
-        // 2. Stop the mixer — this drains queued samples to the WAV writer
-        //    and joins the worker thread. After this returns no one writes
-        //    to the writer anymore.
-        active.mixer.stop();
-
-        // 3. Take the writer out of the Mutex<Option> and finalize. We do
-        //    NOT need exclusive Arc ownership: the Option pattern means
-        //    even if a clone of the Arc is still live somewhere, taking the
-        //    `Some(writer)` out leaves a `None` behind for any stragglers.
-        let mut writer_guard = active.writer.lock().unwrap();
-        let writer = writer_guard
-            .take()
-            .ok_or_else(|| AudioError::Cpal("writer already finalized".into()))?;
-        drop(writer_guard);
-        writer.finalize()?;
+        // 2. Stop the mixer worker and finalize the WAV on this thread after join.
+        active.mixer.stop_and_finalize()?;
+        drop(active.writer);
 
         Ok(StopCapture {
             meeting_id: active.meeting_id,
@@ -290,7 +283,7 @@ impl RecordingHandle {
         let enc_path = crypto::encrypt_file(wav_path)?;
         // Best-effort cleanup; the encrypted artifact is the source of truth.
         if let Err(e) = std::fs::remove_file(wav_path) {
-            eprintln!(
+            log::warn!(
                 "[lumen] failed to remove plaintext WAV after encrypt ({}): {e}",
                 wav_path.display()
             );
@@ -338,10 +331,10 @@ impl RecordingHandle {
     pub fn audio_level(&self) -> f32 {
         // Heartbeat meter should represent actual captured mix activity
         // (mic + system audio), even when mic mute is enabled.
-        let guard = self.inner.lock().unwrap();
+        let guard = crate::sync_util::safe_lock(&self.inner);
         guard
             .as_ref()
-            .map(|a| *a.mic_rms.lock().unwrap())
+            .map(|a| a.mixer.mic_rms().max(a.mixer.system_rms()))
             .unwrap_or(0.0)
     }
 
