@@ -66,7 +66,7 @@ pub fn start_transcription(
 }
 
 #[tauri::command]
-pub fn stop_transcription(transcription: State<'_, TranscriptionHandle>) {
+pub fn stop_transcription(transcription: State<'_, Arc<TranscriptionHandle>>) {
     transcription.stop();
 }
 
