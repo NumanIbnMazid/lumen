@@ -15,8 +15,6 @@
 
 use std::sync::Arc;
 
-#[cfg(target_os = "macos")]
-use crate::audio::mixer::resample_to_mixed;
 use crate::audio::mixer::{Mixer, StreamResampler};
 
 // ---------------------------------------------------------------------------
@@ -123,6 +121,9 @@ mod imp {
 
     struct AudioHandler {
         mixer: Arc<Mixer>,
+        /// Stateful 48 kHz → 16 kHz resampler. Per-callback stateless resample
+        /// resets phase at SCK buffer boundaries and causes rhythmic clicks.
+        resampler: std::sync::Mutex<StreamResampler>,
     }
 
     impl SCStreamOutputTrait for AudioHandler {
@@ -193,7 +194,11 @@ mod imp {
                     .collect()
             };
 
-            let resampled = resample_to_mixed(&mono, SCK_SAMPLE_RATE);
+            let resampled = self
+                .resampler
+                .lock()
+                .map(|mut r| r.push_and_resample(&mono))
+                .unwrap_or_default();
             self.mixer.push_system(&resampled);
         }
     }
@@ -254,7 +259,13 @@ mod imp {
             .map_err(|e| format!("SCStreamConfiguration::set_height: {e:?}"))?;
 
         let mut stream = SCStream::new(&filter, &config);
-        stream.add_output_handler(AudioHandler { mixer }, SCStreamOutputType::Audio);
+        stream.add_output_handler(
+            AudioHandler {
+                mixer: Arc::clone(&mixer),
+                resampler: std::sync::Mutex::new(StreamResampler::new(SCK_SAMPLE_RATE)),
+            },
+            SCStreamOutputType::Audio,
+        );
         stream
             .start_capture()
             .map_err(|e| format!("SCStream::start_capture failed: {e:?}"))?;
@@ -341,7 +352,8 @@ mod imp {
 
         // Shared render-device loopback: initialize for capture + LOOPBACK flag (wasapi 0.23).
         // Buffer duration in 100-ns units (10_000 = 1 ms).
-        let buffer_duration_hns: i64 = 200 * 10_000; // 200 ms
+        // Shorter buffer → smaller WASAPI bursts; the mixer aligns at 20 ms ticks.
+        let buffer_duration_hns: i64 = 50 * 10_000; // 50 ms
         let stream_mode = StreamMode::EventsShared {
             autoconvert: true,
             buffer_duration_hns,

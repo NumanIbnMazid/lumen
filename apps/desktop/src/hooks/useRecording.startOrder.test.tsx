@@ -36,6 +36,8 @@ vi.mock('@tauri-apps/api/core', () => ({
           systemAudioActive: false,
           systemAudioWarning: null,
         });
+      case 'is_recording_active':
+        return Promise.resolve(false);
       case 'get_active_meeting_id':
       case 'get_active_transcription_backend':
         return Promise.resolve(null);

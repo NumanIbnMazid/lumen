@@ -67,7 +67,7 @@ pub struct StreamHandle {
 impl StreamHandle {
     /// Signal the stream thread to stop and block until it exits.
     pub fn stop_and_join(mut self) {
-        let _ = self.stop_tx.try_send(());
+        let _ = self.stop_tx.send(());
         if let Some(j) = self.join.take() {
             j.join().ok();
         }

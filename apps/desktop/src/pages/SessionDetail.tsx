@@ -106,7 +106,7 @@ export function SessionDetail() {
     id,
     sessionSeed ? { seed: sessionSeed } : undefined
   );
-  const { meetingId: activeMeetingId, elapsedMs } = useRecording();
+  const { meetingId: activeMeetingId, elapsedMs, status: recordingStatus } = useRecording();
   const syncSummary = useSyncStatus();
   const cloudLastSyncedAtUnixMs = syncSummary?.lastSyncedAtUnixMs ?? null;
 
@@ -135,7 +135,10 @@ export function SessionDetail() {
     [id, navigate]
   );
 
-  const isLive = id === activeMeetingId;
+  const isLive =
+    !!id &&
+    activeMeetingId === id &&
+    (recordingStatus === 'recording' || recordingStatus === 'paused');
 
   // `get_meeting_playback_path` decrypts to a new temp file each call; drop cached URLs whenever
   // a recording finishes or this session transitions out of live so playback never pins stale paths.
@@ -855,7 +858,10 @@ function PlaybackTab({
         setPlaybackOsPath(result.path);
         setDecryptProgress(null);
         setPlaybackUnavailable(null);
+        return;
       }
+      // Background decrypt in flight — keep the loader until playback-ready / -failed.
+      setLoading(true);
     },
     [meetingId]
   );
@@ -1077,9 +1083,16 @@ function PlaybackTab({
       .then((result) => {
         applyPlaybackPathResult(result);
       })
-      .catch(() => {
+      .catch((err) => {
         setPlaybackOsPath(null);
         setLoading(false);
+        setPlaybackUnavailable({
+          code: 'invoke_failed',
+          message:
+            typeof err === 'string'
+              ? err
+              : ((err as Error)?.message ?? 'Could not load this recording for playback.'),
+        });
       });
   }, [meetingId, isLive, applyPlaybackPathResult]);
 
