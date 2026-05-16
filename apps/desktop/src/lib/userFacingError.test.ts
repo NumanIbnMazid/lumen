@@ -59,7 +59,6 @@ describe('describeUnknownError', () => {
     const e = describeUnknownError(null);
     expect(e.code).toBe('UNEXPECTED');
     expect(e.copyReportText).toContain('UNEXPECTED');
-    expect(e.copyReportText).toContain('Technical detail');
   });
 
   it('includes a reference line in copy text', () => {

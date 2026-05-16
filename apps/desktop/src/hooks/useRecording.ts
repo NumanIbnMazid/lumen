@@ -230,13 +230,11 @@ function startGlobalListeners(): void {
       const { meetingId, encryptedPath } = payload;
       if (!meetingId || !encryptedPath) return;
       setState((s) => (s.encryptedPath === encryptedPath ? s : { ...s, encryptedPath }));
-      void invoke<void>('run_meeting_followup', {
+      void invokeWithFeedback<void>('run_meeting_followup', {
         meeting_id: meetingId,
         meetingId,
         encrypted_path: encryptedPath,
         encryptedPath,
-      }).catch((e) => {
-        console.warn('[lumen] run_meeting_followup failed', e);
       });
     }
   ).then((fn) => {

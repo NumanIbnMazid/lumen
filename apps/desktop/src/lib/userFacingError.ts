@@ -39,12 +39,6 @@ function stringifyReason(reason: unknown): string {
   }
 }
 
-/** Redacted one-line technical detail for logs and “Copy details” (path tokens stripped). */
-export function formatErrorForDiagnostics(reason: unknown): string {
-  const raw = redactPaths(compact(stringifyReason(reason)));
-  return raw.length > 8000 ? `${raw.slice(0, 8000)}…` : raw;
-}
-
 /** User-safe copy for cloud OAuth / loopback failures (no ports, URLs, or vendor strings). */
 function userMessageForCloudSignInFailure(lower: string): string {
   if (
@@ -200,18 +194,12 @@ export function describeUnknownError(reason: unknown): UserFacingError {
     };
   }
 
-  const detail = raw.length > 4000 ? `${raw.slice(0, 4000)}…` : raw;
   return {
     title: 'Something went wrong',
     userMessage:
       'An unexpected problem occurred. Try again. If it keeps happening, use Copy details below when reporting the issue.',
     code: C_UNKNOWN,
-    copyReportText: [
-      buildCopyBlock(C_UNKNOWN, 'Unexpected error while completing the action.'),
-      '',
-      'Technical detail (sanitized, for support):',
-      detail,
-    ].join('\n'),
+    copyReportText: buildCopyBlock(C_UNKNOWN, 'Unexpected error while completing the action.'),
   };
 }
 
