@@ -152,9 +152,19 @@ export function Pulse() {
   const resizeChainRef = useRef(Promise.resolve());
 
   const minimizeAndFocusMain = useCallback(async () => {
-    const m = await invokeWithFeedback<void>('minimize_pulse_window');
-    const f = await invokeWithFeedback<void>('focus_main_window');
-    if (!m.ok || !f.ok) {
+    let mOk = true;
+    let fOk = true;
+    try {
+      await invoke<void>('minimize_pulse_window');
+    } catch {
+      mOk = false;
+    }
+    try {
+      await invoke<void>('focus_main_window');
+    } catch {
+      fOk = false;
+    }
+    if (!mOk || !fOk) {
       try {
         await getCurrentWindow().minimize();
       } catch {

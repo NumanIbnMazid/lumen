@@ -399,19 +399,21 @@ pub fn open_pulse_window(app: tauri::AppHandle, meeting_id: String) -> Result<()
 #[tauri::command]
 pub fn hide_pulse_window(app: tauri::AppHandle) -> Result<(), String> {
     if let Some(w) = app.get_webview_window("pulse") {
-        w.hide().map_err(|e| e.to_string())
-    } else {
-        Ok(())
+        if let Err(e) = w.hide() {
+            log::warn!("hide_pulse_window: {e}");
+        }
     }
+    Ok(())
 }
 
 #[tauri::command]
 pub fn minimize_pulse_window(app: tauri::AppHandle) -> Result<(), String> {
     if let Some(w) = app.get_webview_window("pulse") {
-        w.minimize().map_err(|e| e.to_string())
-    } else {
-        Ok(())
+        if let Err(e) = w.minimize() {
+            log::warn!("minimize_pulse_window: {e}");
+        }
     }
+    Ok(())
 }
 
 #[tauri::command]
@@ -430,10 +432,15 @@ pub fn is_pulse_window_hidden(app: tauri::AppHandle) -> Result<bool, String> {
 
 #[tauri::command]
 pub fn focus_main_window(app: tauri::AppHandle) -> Result<(), String> {
-    if let Some(w) = app.get_webview_window("main") {
-        w.show().map_err(|e| e.to_string())?;
-        w.set_focus().map_err(|e| e.to_string())
-    } else {
-        Err("Main window not found".to_string())
+    let Some(w) = app.get_webview_window("main") else {
+        log::warn!("focus_main_window: main webview not found");
+        return Ok(());
+    };
+    if let Err(e) = w.show() {
+        log::warn!("focus_main_window show: {e}");
     }
+    if let Err(e) = w.set_focus() {
+        log::warn!("focus_main_window set_focus: {e}");
+    }
+    Ok(())
 }
