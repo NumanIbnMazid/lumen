@@ -21,6 +21,8 @@ $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
 
+. (Join-Path $PSScriptRoot 'windows-smart-app-control.ps1')
+
 $bundle = Join-Path $Root 'apps/sidecar/dist/lumen-sidecar/lumen-sidecar.exe'
 $venvPy = Join-Path $Root 'apps/sidecar/.venv/Scripts/python.exe'
 

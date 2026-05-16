@@ -32,6 +32,9 @@ if errorlevel 1 (
   if exist "%ProgramFiles(x86)%\LLVM\bin\clang.exe" set "PATH=%ProgramFiles(x86)%\LLVM\bin;%PATH%"
 )
 
+if not defined CARGO_TARGET_DIR set "CARGO_TARGET_DIR=%LOCALAPPDATA%\lumen\cargo-target"
+if not defined CARGO_BUILD_JOBS set "CARGO_BUILD_JOBS=1"
+
 cd /d "%~dp0.."
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start.ps1" %*
 exit /b %ERRORLEVEL%

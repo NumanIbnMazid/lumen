@@ -902,6 +902,8 @@ pub struct PrivateNoteRow {
 /// Latest recording row fields needed for playback + cross-device audio UX (brief 0014 §E).
 #[derive(Debug, Clone, Default)]
 pub struct MeetingRecordingPlaybackInfo {
+    /// True when any `recording` row exists for the meeting (even if `encrypted_path` is unset).
+    pub has_recording_row: bool,
     pub encrypted_path: Option<String>,
     pub origin_device_id: Option<String>,
 }
@@ -1150,17 +1152,44 @@ fn install_device_platform_slug() -> &'static str {
 
 /// Best-effort machine name for the local `device` row (editable later in Settings).
 fn install_device_label() -> String {
-    std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .map(|s| {
-            let t = s.trim();
-            if t.is_empty() {
-                "This device".to_string()
-            } else {
-                t.to_string()
-            }
-        })
-        .unwrap_or_else(|_| "This device".to_string())
+    if let Some(name) = std::env::var("COMPUTERNAME")
+        .ok()
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return name;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(name) = macos_computer_name() {
+        return name;
+    }
+    #[cfg(unix)]
+    if let Ok(name) = std::fs::read_to_string("/etc/hostname") {
+        let t = name.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    format!("{} device", install_device_platform_slug())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_computer_name() -> Option<String> {
+    let out = std::process::Command::new("scutil")
+        .args(["--get", "ComputerName"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let name = String::from_utf8(out.stdout).ok()?;
+    let t = name.trim();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t.to_string())
+    }
 }
 
 /// True if `title` is an auto-generated session label we may replace after recording (legacy UUID-based or new datetime-based).
@@ -1279,6 +1308,20 @@ pub(super) fn meeting_locally_purged_conn(
     Ok(hit.is_some())
 }
 
+pub(super) fn meeting_row_exists_conn(
+    conn: &Connection,
+    meeting_id: &str,
+) -> Result<bool, DbError> {
+    let hit: Option<()> = conn
+        .query_row(
+            "SELECT 1 FROM meeting WHERE id = ?1 LIMIT 1",
+            params![meeting_id],
+            |_| Ok(()),
+        )
+        .optional()?;
+    Ok(hit.is_some())
+}
+
 pub struct DbHandle {
     conn: Mutex<Connection>,
 }
@@ -1344,6 +1387,18 @@ impl DbHandle {
         };
         long_text_backfill::run_if_needed(&handle)?;
         handle.ensure_install_device_registered()?;
+        if let Ok(n) = handle.sync_purge_obsolete_queue_rows() {
+            if n > 0 {
+                log::info!("cloud sync: purged {n} obsolete sync_state row(s)");
+            }
+        }
+        match handle.heal_transcript_documents_for_cloud_sync() {
+            Ok(n) if n > 0 => log::info!(
+                "cloud sync: materialised {n} transcript_document snapshot(s) for upload"
+            ),
+            Ok(_) => {}
+            Err(e) => log::warn!("cloud sync: transcript_document heal failed: {e}"),
+        }
         Ok(handle)
     }
 
@@ -2260,29 +2315,97 @@ impl DbHandle {
             .collect())
     }
 
-    /// Marks claimed rows as successfully synced (`clean`). Only rows still in
-    /// `in_flight` with matching keys are updated. `server_version`: `None`
-    /// leaves the column unchanged; `Some(n)` sets it to `n`.
+    /// Removes claimed rows after a successful Turso upsert. We do not retain `clean`
+    /// rows — they only inflated queue diagnostics and were re-enqueued on the next
+    /// local edit anyway.
     pub fn sync_mark_in_flight_as_clean(
         &self,
         rows: &[(String, String)],
-        server_version: Option<i64>,
+        _server_version: Option<i64>,
     ) -> Result<usize, DbError> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let mut total = 0;
         for (table_name, row_id) in rows {
             let n = tx.execute(
-                "UPDATE sync_state SET state = ?1, last_error = NULL,
-                     server_version = COALESCE(?2, server_version)
-                 WHERE table_name = ?3 AND row_id = ?4 AND state = ?5",
-                params![
-                    crate::sync::STATE_CLEAN,
-                    server_version,
-                    table_name,
-                    row_id,
-                    crate::sync::STATE_IN_FLIGHT,
-                ],
+                "DELETE FROM sync_state
+                 WHERE table_name = ?1 AND row_id = ?2 AND state = ?3",
+                params![table_name, row_id, crate::sync::STATE_IN_FLIGHT,],
+            )?;
+            total += n;
+        }
+        tx.commit()?;
+        Ok(total)
+    }
+
+    /// Drops legacy per-row transcript queue entries and completed `clean` rows left
+    /// from older builds. Safe on every open — idempotent.
+    pub fn sync_purge_obsolete_queue_rows(&self) -> Result<usize, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let legacy = conn.execute(
+            "DELETE FROM sync_state WHERE table_name IN ('transcript_segment', 'speaker', 'speaker_embedding')",
+            [],
+        )?;
+        let clean = conn.execute(
+            "DELETE FROM sync_state WHERE state = ?1",
+            params![crate::sync::STATE_CLEAN],
+        )?;
+        Ok(legacy + clean)
+    }
+
+    /// Meetings with relational transcript rows but no `transcript_document` snapshot
+    /// (pre–brief-0015 data) never reach Turso. Materialise and enqueue once.
+    pub fn heal_transcript_documents_for_cloud_sync(&self) -> Result<usize, DbError> {
+        let meeting_ids: Vec<String> = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT ts.meeting_id
+                 FROM transcript_segment ts
+                 WHERE NOT EXISTS (
+                   SELECT 1 FROM transcript_document td WHERE td.meeting_id = ts.meeting_id
+                 )",
+            )?;
+            let rows = stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        let mut healed = 0usize;
+        for mid in meeting_ids {
+            self.sync_transcript_document_snapshot(&mid, "cloud_sync_heal")?;
+            healed += 1;
+        }
+        Ok(healed)
+    }
+
+    /// When ciphertext is on this machine but `origin_device_id` is stale, fix metadata
+    /// so cross-device UX and session chips stay accurate (e.g. after reinstall).
+    pub fn repoint_recording_origin_to_this_install(
+        &self,
+        meeting_id: &str,
+    ) -> Result<(), DbError> {
+        let Some(origin) = self.install_device_id()? else {
+            return Ok(());
+        };
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE recording SET origin_device_id = ?1
+             WHERE meeting_id = ?2",
+            params![origin, meeting_id],
+        )?;
+        Ok(())
+    }
+
+    /// Drops `in_flight` queue rows (legacy table names, unsupported claims).
+    pub fn sync_drop_in_flight_rows(&self, rows: &[(String, String)]) -> Result<usize, DbError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut total = 0;
+        for (table_name, row_id) in rows {
+            let n = tx.execute(
+                "DELETE FROM sync_state
+                 WHERE table_name = ?1 AND row_id = ?2 AND state = ?3",
+                params![table_name, row_id, crate::sync::STATE_IN_FLIGHT,],
             )?;
             total += n;
         }
@@ -2748,6 +2871,28 @@ impl DbHandle {
         )?;
         refresh_meeting_search_row(conn, &row.id)?;
         Ok(())
+    }
+
+    /// Meeting ids in `ids` that are not present locally (excluding locally purged meetings).
+    pub fn meeting_ids_missing_locally(&self, ids: &[String]) -> Result<Vec<String>, DbError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().unwrap();
+        let mut missing = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for id in ids {
+            if !seen.insert(id.as_str()) {
+                continue;
+            }
+            if meeting_locally_purged_conn(&conn, id)? {
+                continue;
+            }
+            if !meeting_row_exists_conn(&conn, id)? {
+                missing.push(id.clone());
+            }
+        }
+        Ok(missing)
     }
 
     /// Thin wrapper around [`Self::apply_meeting_from_remote_pull_conn`]. Pull ticks use the
@@ -3519,7 +3664,7 @@ impl DbHandle {
         let conn = self.conn.lock().unwrap();
         let now = now_ms();
         conn.execute(
-            "UPDATE meeting SET deleted_at = ?1 WHERE id = ?2 AND deleted_at IS NULL",
+            "UPDATE meeting SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2 AND deleted_at IS NULL",
             params![now, meeting_id],
         )?;
         refresh_meeting_search_row(&conn, meeting_id)?;
@@ -3565,9 +3710,10 @@ impl DbHandle {
 
     pub fn restore_meeting(&self, meeting_id: &str) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
+        let now = now_ms();
         conn.execute(
-            "UPDATE meeting SET deleted_at = NULL WHERE id = ?1",
-            params![meeting_id],
+            "UPDATE meeting SET deleted_at = NULL, updated_at = ?1 WHERE id = ?2",
+            params![now, meeting_id],
         )?;
         refresh_meeting_search_row(&conn, meeting_id)?;
         Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Meeting, meeting_id)?;
@@ -3897,20 +4043,29 @@ impl DbHandle {
             "SELECT encrypted_path, origin_device_id
              FROM recording
              WHERE meeting_id = ?1
-               AND encrypted_path IS NOT NULL
-               AND TRIM(encrypted_path) != ''
              ORDER BY created_at DESC
              LIMIT 1",
         )?;
         let mut rows = stmt.query_map(params![meeting_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+            ))
         })?;
-        let Some(row) = rows.next().transpose()? else {
+        let Some((encrypted_path, origin_device_id)) = rows.next().transpose()? else {
             return Ok(MeetingRecordingPlaybackInfo::default());
         };
-        let (encrypted_path, origin_device_id) = row;
+        let encrypted_path = encrypted_path.and_then(|p| {
+            let t = p.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        });
         Ok(MeetingRecordingPlaybackInfo {
-            encrypted_path: Some(encrypted_path),
+            has_recording_row: true,
+            encrypted_path,
             origin_device_id,
         })
     }
@@ -6563,6 +6718,36 @@ mod overlapping_schema_migration_tests {
     }
 
     #[test]
+    fn meeting_ids_missing_locally_reports_absent_meetings() {
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-a").unwrap();
+        let missing = db
+            .meeting_ids_missing_locally(&["m-a".into(), "m-b".into()])
+            .unwrap();
+        assert_eq!(missing, vec!["m-b".to_string()]);
+    }
+
+    #[test]
+    fn delete_meeting_sets_deleted_at_and_updated_at() {
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-trash-sync").unwrap();
+        db.delete_meeting("m-trash-sync").unwrap();
+        let (deleted_at, updated_at): (i64, i64) = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT deleted_at, updated_at FROM meeting WHERE id = 'm-trash-sync'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert!(deleted_at > 0);
+        assert_eq!(deleted_at, updated_at);
+    }
+
+    #[test]
     fn apply_meeting_from_remote_pull_does_not_enqueue_sync_state() {
         use super::DbHandle;
         use crate::sync::{MeetingPushRow, SYNC_PULL_DEFAULT_USER_ID};
@@ -7300,7 +7485,7 @@ mod overlapping_schema_migration_tests {
     }
 
     #[test]
-    fn sync_mark_in_flight_as_clean_updates_matching_rows() {
+    fn sync_mark_in_flight_as_clean_deletes_matching_rows() {
         use super::DbHandle;
         let db = DbHandle::open_in_memory().unwrap();
         mark_install_device_sync_clean(&db);
@@ -7310,17 +7495,16 @@ mod overlapping_schema_migration_tests {
         let keys = vec![(claimed[0].table_name.clone(), claimed[0].row_id.clone())];
         let n = db.sync_mark_in_flight_as_clean(&keys, Some(42)).unwrap();
         assert_eq!(n, 1);
-        let (state, ver): (String, i64) = {
+        let count: i64 = {
             let conn = db.conn.lock().unwrap();
             conn.query_row(
-                "SELECT state, IFNULL(server_version, -1) FROM sync_state WHERE table_name = 'meeting' AND row_id = 'm-cln'",
+                "SELECT COUNT(*) FROM sync_state WHERE table_name = 'meeting' AND row_id = 'm-cln'",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.get(0),
             )
             .unwrap()
         };
-        assert_eq!(state, "clean");
-        assert_eq!(ver, 42);
+        assert_eq!(count, 0);
     }
 
     #[test]
@@ -7425,36 +7609,6 @@ mod overlapping_schema_migration_tests {
             after, 0,
             "clearing live transcript must also drop transcript_document queue entry"
         );
-    }
-
-    #[test]
-    fn sync_mark_in_flight_as_clean_preserves_server_version_when_none() {
-        use super::DbHandle;
-        let db = DbHandle::open_in_memory().unwrap();
-        mark_install_device_sync_clean(&db);
-        db.insert_meeting("m-p").unwrap();
-        let claimed = db.sync_claim_pending_push_batch(1).unwrap();
-        let keys = vec![(claimed[0].table_name.clone(), claimed[0].row_id.clone())];
-        {
-            let conn = db.conn.lock().unwrap();
-            conn.execute(
-                "UPDATE sync_state SET server_version = 99 WHERE table_name = 'meeting' AND row_id = 'm-p'",
-                [],
-            )
-            .unwrap();
-        }
-        let n = db.sync_mark_in_flight_as_clean(&keys, None).unwrap();
-        assert_eq!(n, 1);
-        let ver: i64 = {
-            let conn = db.conn.lock().unwrap();
-            conn.query_row(
-                "SELECT IFNULL(server_version, -1) FROM sync_state WHERE table_name = 'meeting' AND row_id = 'm-p'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap()
-        };
-        assert_eq!(ver, 99);
     }
 
     #[test]

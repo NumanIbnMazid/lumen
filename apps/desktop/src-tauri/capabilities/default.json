@@ -9,6 +9,18 @@
     "core:window:allow-minimize",
     "notification:default",
     "log:default",
-    "dialog:default"
+    "dialog:default",
+    "fs:default",
+    {
+      "identifier": "fs:allow-read",
+      "allow": [
+        { "path": "$HOME/**" },
+        { "path": "$HOME/.lumen/**" },
+        { "path": "$APPDATA/**" },
+        { "path": "$APPDATA/**/.lumen/**" },
+        { "path": "$LOCALDATA/**" },
+        { "path": "$LOCALDATA/**/.lumen/**" }
+      ]
+    }
   ]
 }

@@ -173,10 +173,22 @@ jobs:
 
       # Pass `--target` to the Tauri CLI (`tauri build -t`), not after `--` as runner-only args.
       # Otherwise Cargo emits `target/<triple>/release/` but the bundler resolves `target/release/` -> ENOENT.
-      # Code signing: add an `env:` block under this step when repo secrets exist.
       - name: Build Tauri app
         working-directory: apps/desktop
         run: pnpm tauri build --target ${{ matrix.target }}
+
+      # Authenticode-sign Windows installers so Smart App Control / SmartScreen trust them
+      # without Defender exclusions. Configure repo secrets WINDOWS_CODESIGN_PFX_BASE64 + PASSWORD.
+      - name: Sign Windows installers (Authenticode)
+        if: runner.os == 'Windows' && secrets.WINDOWS_CODESIGN_PFX_BASE64 != ''
+        shell: pwsh
+        env:
+          WINDOWS_CODESIGN_PFX_BASE64: ${{ secrets.WINDOWS_CODESIGN_PFX_BASE64 }}
+          WINDOWS_CODESIGN_PASSWORD: ${{ secrets.WINDOWS_CODESIGN_PASSWORD }}
+          WINDOWS_CODESIGN_TIMESTAMP_URL: ${{ secrets.WINDOWS_CODESIGN_TIMESTAMP_URL }}
+        run: |
+          pwsh -NoProfile -File scripts/sign-windows-installers.ps1 `
+            -BundleRoot "apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle"
 
       # -- Upload --
       - name: Upload installer
@@ -223,6 +235,8 @@ jobs:
             | Linux ARM64 | `aarch64-unknown-linux-gnu` | `lumen-aarch64-unknown-linux-gnu` | `.deb`, `.AppImage` |
             | Windows x64 | `x86_64-pc-windows-msvc` | `lumen-x86_64-pc-windows-msvc` | **`*-setup.exe`** (NSIS), **`.msi`** (WiX) |
             | Windows ARM64 | `aarch64-pc-windows-msvc` | `lumen-aarch64-pc-windows-msvc` | **`*-setup.exe`** (NSIS), **`.msi`** (WiX) |
+
+            **Windows trust:** When repository secrets `WINDOWS_CODESIGN_PFX_BASE64` and `WINDOWS_CODESIGN_PASSWORD` are configured, release CI Authenticode-signs `*-setup.exe` and `.msi` installers (Smart App Control / SmartScreen–friendly). Unsigned artifacts are only for testing before signing is set up.
 
             Version tag **${{ github.ref_name }}** is written into `package.json`, `Cargo.toml`, and `tauri.conf.json` before each build, so **Settings -> About** matches this release.
           files: dist/**/*

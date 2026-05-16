@@ -71,6 +71,7 @@ const NONCE_LEN: usize = 12;
 /// In Phase 3 this is replaced with OS keychain storage.
 fn load_or_create_key() -> Result<[u8; KEY_LEN], CryptoError> {
     let key_path = dev_key_path()?;
+    migrate_legacy_dev_key_if_needed(&key_path)?;
     if key_path.exists() {
         let bytes = std::fs::read(&key_path)?;
         if bytes.len() != KEY_LEN {
@@ -97,8 +98,45 @@ fn load_or_create_key() -> Result<[u8; KEY_LEN], CryptoError> {
 }
 
 fn dev_key_path() -> Result<PathBuf, CryptoError> {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    Ok(PathBuf::from(home).join(".lumen").join("dev.key"))
+    let base = dirs::home_dir().unwrap_or_else(|| {
+        std::env::var("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("."))
+    });
+    Ok(base.join(".lumen").join("dev.key"))
+}
+
+/// Legacy Windows/macOS dev builds stored the key under `$HOME/.lumen` when `HOME` was unset.
+fn legacy_dev_key_path(canonical: &std::path::Path) -> Option<PathBuf> {
+    let home = std::env::var("HOME").ok()?;
+    let legacy = PathBuf::from(home.trim()).join(".lumen").join("dev.key");
+    if legacy == canonical {
+        None
+    } else {
+        Some(legacy)
+    }
+}
+
+fn migrate_legacy_dev_key_if_needed(canonical: &Path) -> Result<(), CryptoError> {
+    if canonical.exists() {
+        return Ok(());
+    }
+    let Some(legacy) = legacy_dev_key_path(canonical) else {
+        return Ok(());
+    };
+    if !legacy.is_file() {
+        return Ok(());
+    }
+    if let Some(parent) = canonical.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::copy(&legacy, canonical).map_err(|e| {
+        CryptoError::Io(std::io::Error::new(
+            e.kind(),
+            format!("copy legacy dev.key from {}: {e}", legacy.display()),
+        ))
+    })?;
+    Ok(())
 }
 
 /// Encrypt `src` with AES-256-GCM; write ciphertext to `src.enc` and return that path.

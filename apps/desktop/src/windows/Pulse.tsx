@@ -125,6 +125,7 @@ export function Pulse() {
       // seen an active recording" latch so the stop-cleanup effect does not
       // immediately hide this window.
       hasSeenActiveRef.current = false;
+      setMuted(false);
     }).then((fn) => {
       if (cancelled) fn();
       else unlisten = fn;
@@ -134,6 +135,29 @@ export function Pulse() {
       unlisten?.();
     };
   }, []);
+
+  // Pulse is preloaded across sessions — keep mute UI aligned with the Rust recorder.
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    void listen<{ muted: boolean }>('recording-state', ({ payload }) => {
+      if (!cancelled) setMuted(payload.muted);
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (status !== 'recording' && status !== 'paused') return;
+    void invoke<boolean>('is_recording_muted')
+      .then((m) => setMuted(m))
+      .catch(() => setMuted(false));
+  }, [status]);
 
   // Always subscribe to transcript events so segments accumulate even when
   // the panel is hidden — no missed events when the user opens the panel.

@@ -46,17 +46,95 @@ struct PlaybackReadyEvent {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PlaybackFailedEvent {
-    meeting_id: String,
+pub struct PlaybackFailedEvent {
+    pub meeting_id: String,
     /// Machine-readable reason (`no_recording`, `missing_file`, `empty_file`,
     /// `decrypt_failed`, `audio_file_lost`, `audio_on_other_device`, …).
-    code: String,
-    message: String,
+    pub code: String,
+    pub message: String,
     /// Present when `code` is `audio_on_other_device` — human-readable source machine.
     #[serde(skip_serializing_if = "Option::is_none")]
-    device_label: Option<String>,
+    pub device_label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    device_platform: Option<String>,
+    pub device_platform: Option<String>,
+}
+
+/// IPC response for [`get_meeting_playback_path`]. Synchronous failures are returned inline so
+/// the WebView does not miss `playback-failed` events that fire before listeners register.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeetingPlaybackPathResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<PlaybackFailedEvent>,
+}
+
+fn emit_playback_failed(app: &AppHandle, event: &PlaybackFailedEvent) {
+    let _ = app.emit("playback-failed", event.clone());
+}
+
+/// Normalise decrypted temp paths for the WebView asset protocol (forward slashes on Windows).
+pub(crate) fn path_for_asset_protocol(path: &std::path::Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+/// Decrypted WAV paths must live under `~/.lumen/tmp` (see [`crate::crypto::decrypt_to_temp`]).
+pub(crate) fn validated_playback_plaintext_path(path: &str) -> Result<PathBuf, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("playback path is empty".into());
+    }
+    let home = dirs::home_dir().ok_or_else(|| "home directory not found".to_string())?;
+    let tmp_root = home.join(".lumen").join("tmp");
+    std::fs::create_dir_all(&tmp_root).map_err(|e| e.to_string())?;
+    let tmp_canon = tmp_root
+        .canonicalize()
+        .map_err(|e| format!("playback temp root missing: {e}"))?;
+    let file_canon = PathBuf::from(trimmed)
+        .canonicalize()
+        .map_err(|e| format!("playback file not found: {e}"))?;
+    if !file_canon.starts_with(&tmp_canon) {
+        return Err("playback path is outside ~/.lumen/tmp".into());
+    }
+    if !file_canon.is_file() {
+        return Err("playback path is not a file".into());
+    }
+    Ok(file_canon)
+}
+
+/// Max size for in-memory blob playback fallback (full-file IPC into the WebView).
+const MAX_IN_MEMORY_PLAYBACK_BYTES: u64 = 48 * 1024 * 1024;
+
+/// Read a decrypted session WAV into memory for blob-URL fallback when asset playback fails.
+#[tauri::command]
+pub fn read_playback_wav(path: String) -> Result<Vec<u8>, String> {
+    let file = validated_playback_plaintext_path(&path)?;
+    let len = std::fs::metadata(&file)
+        .map_err(|e| format!("playback metadata: {e}"))?
+        .len();
+    if len > MAX_IN_MEMORY_PLAYBACK_BYTES {
+        return Err(format!(
+            "recording is too large for in-memory playback ({len} bytes); use streaming asset URL"
+        ));
+    }
+    std::fs::read(&file).map_err(|e| format!("read playback file: {e}"))
+}
+
+fn other_device_playback_failure(
+    meeting_id: &str,
+    remote_device: Option<(String, String)>,
+) -> PlaybackFailedEvent {
+    let (label, plat) =
+        remote_device.unwrap_or_else(|| ("Another device".to_string(), "unknown".to_string()));
+    PlaybackFailedEvent {
+        meeting_id: meeting_id.to_string(),
+        code: "audio_on_other_device".to_string(),
+        message: "This session's audio was captured on another device. Open Lumen on that device to listen."
+            .to_string(),
+        device_label: Some(label),
+        device_platform: Some(plat),
+    }
 }
 
 /// Why a playback request can't be satisfied immediately. Returned by
@@ -160,6 +238,22 @@ pub(crate) fn classify_playback_origin_disk_failure(
 /// Decide whether the encrypted source for `recording_path_in_db` is in a
 /// state that can be decrypted. Pure aside from the filesystem checks, so
 /// it can be unit-tested without spinning up Tauri or a full database.
+/// Resolves a DB-stored recording path for local filesystem checks (tilde → profile home).
+pub(crate) fn playback_encrypted_path_from_db(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("~/") {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(trimmed.trim_start_matches("~/"));
+        }
+    }
+    if trimmed == "~" {
+        if let Some(home) = dirs::home_dir() {
+            return home;
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
 pub(crate) fn assess_playback_source(recording_path_in_db: Option<&str>) -> PlaybackAvailability {
     let Some(raw) = recording_path_in_db else {
         return PlaybackAvailability::NoRecording;
@@ -167,7 +261,7 @@ pub(crate) fn assess_playback_source(recording_path_in_db: Option<&str>) -> Play
     if raw.trim().is_empty() {
         return PlaybackAvailability::NoRecording;
     }
-    let path = PathBuf::from(raw);
+    let path = playback_encrypted_path_from_db(raw);
     match std::fs::metadata(&path) {
         Ok(meta) if meta.len() == 0 => PlaybackAvailability::EmptyFile(path),
         Ok(_) => PlaybackAvailability::Ready(path),
@@ -762,12 +856,38 @@ pub fn get_meeting_playback_path(
     meeting_id: String,
     db: tauri::State<'_, Arc<DbHandle>>,
     app: AppHandle,
-) -> Result<Option<String>, String> {
+) -> Result<MeetingPlaybackPathResponse, String> {
     let info = db
         .get_meeting_recording_playback_info(&meeting_id)
         .map_err(|e| e.to_string())?;
-    let recording_path = info.encrypted_path.clone();
-    let availability = assess_playback_source(recording_path.as_deref());
+    let availability = assess_playback_source(info.encrypted_path.as_deref());
+
+    let this_install = db
+        .install_device_id()
+        .map_err(|e| e.to_string())?
+        .and_then(|id| {
+            let t = id.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        });
+    let trimmed_origin = info
+        .origin_device_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let origin_is_other_device = match (trimmed_origin, this_install.as_deref()) {
+        (Some(origin), Some(this_id)) if origin != this_id => true,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    let remote_device = if origin_is_other_device {
+        trimmed_origin.and_then(|origin| db.get_device_label_platform(origin).ok().flatten())
+    } else {
+        None
+    };
 
     // Before the recording is even finalised — or after an interrupted
     // recording — there is no encrypted file to decrypt. Fanning a
@@ -775,54 +895,60 @@ pub fn get_meeting_playback_path(
     // it, the Audio Playback tab sees `Ok(None)` and assumes a background
     // decrypt is in flight, leaving the "Preparing audio…" loader on
     // screen forever.
+    //
+    // Cross-device (brief 0014 §E): when `origin_device_id` points at another
+    // install, the remote `encrypted_path` is not playable here — classify
+    // as `audio_on_other_device` even when the path column is NULL (metadata
+    // synced without a local ciphertext).
+    // Local ciphertext wins over stale `origin_device_id` (reinstall / device-row drift).
+    if matches!(availability, PlaybackAvailability::Ready(_)) && origin_is_other_device {
+        let _ = db.repoint_recording_origin_to_this_install(&meeting_id);
+    }
+
     let encrypted_path = match availability {
         PlaybackAvailability::Ready(path) => path,
         unavailable => {
-            let this_install = db.install_device_id().map_err(|e| e.to_string())?;
-            let trimmed_origin = info
-                .origin_device_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let need_remote = match trimmed_origin {
-                Some(origin) => this_install.as_deref() != Some(origin),
-                None => false,
+            let (code, message, dev_label, dev_plat) =
+                if matches!(unavailable, PlaybackAvailability::NoRecording)
+                    && info.has_recording_row
+                    && origin_is_other_device
+                {
+                    let failure = other_device_playback_failure(&meeting_id, remote_device);
+                    (
+                        failure.code.clone(),
+                        failure.message.clone(),
+                        failure.device_label.clone(),
+                        failure.device_platform.clone(),
+                    )
+                } else {
+                    classify_playback_origin_disk_failure(
+                        &unavailable,
+                        trimmed_origin,
+                        this_install.as_deref(),
+                        remote_device,
+                    )
+                };
+            let failure = PlaybackFailedEvent {
+                meeting_id: meeting_id.clone(),
+                code,
+                message,
+                device_label: dev_label,
+                device_platform: dev_plat,
             };
-            let remote_device = if need_remote {
-                trimmed_origin
-                    .and_then(|origin| db.get_device_label_platform(origin).ok().flatten())
-            } else {
-                None
-            };
-            let (code, message, dev_label, dev_plat) = classify_playback_origin_disk_failure(
-                &unavailable,
-                trimmed_origin,
-                this_install
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty()),
-                remote_device,
-            );
-            let _ = app.emit(
-                "playback-failed",
-                PlaybackFailedEvent {
-                    meeting_id: meeting_id.clone(),
-                    code,
-                    message,
-                    device_label: dev_label,
-                    device_platform: dev_plat,
-                },
-            );
-            return Ok(None);
+            emit_playback_failed(&app, &failure);
+            return Ok(MeetingPlaybackPathResponse {
+                path: None,
+                failure: Some(failure),
+            });
         }
     };
 
     // Cache hit: identical encrypted source + mtime + temp file still present.
     if let Some(cached) = cache_lookup(&meeting_id, &encrypted_path) {
-        return cached
-            .to_str()
-            .map(|s| Some(s.to_string()))
-            .ok_or_else(|| "temp path is not valid UTF-8".to_string());
+        return Ok(MeetingPlaybackPathResponse {
+            path: Some(path_for_asset_protocol(&cached)),
+            failure: None,
+        });
     }
 
     // Coalesce concurrent calls — if a decrypt is already in flight, the
@@ -832,7 +958,10 @@ pub fn get_meeting_playback_path(
             .lock()
             .map_err(|_| "lock poisoned".to_string())?;
         if in_flight.contains(&meeting_id) {
-            return Ok(None);
+            return Ok(MeetingPlaybackPathResponse {
+                path: None,
+                failure: None,
+            });
         }
         in_flight.insert(meeting_id.clone());
     }
@@ -840,6 +969,7 @@ pub fn get_meeting_playback_path(
     let app_clone = app.clone();
     let meeting_id_clone = meeting_id.clone();
     let encrypted_path_for_thread = encrypted_path.clone();
+    let meeting_id_for_in_flight = meeting_id.clone();
     std::thread::Builder::new()
         .name("lumen-playback-decrypt".into())
         .spawn(move || {
@@ -881,7 +1011,7 @@ pub fn get_meeting_playback_path(
                         encrypted_path_for_thread,
                         plaintext_path.clone(),
                     );
-                    let path_str = plaintext_path.to_string_lossy().to_string();
+                    let path_str = path_for_asset_protocol(&plaintext_path);
                     let _ = app_clone.emit(
                         "playback-ready",
                         PlaybackReadyEvent {
@@ -905,9 +1035,17 @@ pub fn get_meeting_playback_path(
                 }
             }
         })
-        .map_err(|e| format!("failed to spawn decrypt thread: {e}"))?;
+        .map_err(|e| {
+            if let Ok(mut in_flight) = PLAYBACK_DECRYPT_IN_FLIGHT.lock() {
+                in_flight.remove(&meeting_id_for_in_flight);
+            }
+            format!("failed to spawn decrypt thread: {e}")
+        })?;
 
-    Ok(None)
+    Ok(MeetingPlaybackPathResponse {
+        path: None,
+        failure: None,
+    })
 }
 
 #[cfg(test)]
@@ -917,7 +1055,8 @@ mod playback_availability_tests {
     //! without spinning up Tauri, the DB, or the crypto pipeline.
 
     use super::{
-        assess_playback_source, classify_playback_origin_disk_failure, PlaybackAvailability,
+        assess_playback_source, classify_playback_origin_disk_failure, path_for_asset_protocol,
+        playback_encrypted_path_from_db, PlaybackAvailability,
     };
     use std::io::Write;
     use std::path::PathBuf;
@@ -951,6 +1090,55 @@ mod playback_availability_tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn path_for_asset_protocol_uses_forward_slashes() {
+        let p = std::path::Path::new(r"C:\Users\me\.lumen\tmp\m.wav");
+        assert_eq!(path_for_asset_protocol(p), "C:/Users/me/.lumen/tmp/m.wav");
+    }
+
+    #[test]
+    fn validated_playback_plaintext_path_accepts_tmp_wav() {
+        let home = dirs::home_dir().expect("home");
+        let tmp = home.join(".lumen").join("tmp");
+        std::fs::create_dir_all(&tmp).expect("tmp");
+        let wav = tmp.join(format!(
+            "lumen_playback_validate_test_{}.wav",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&wav, b"RIFF").expect("wav");
+        let resolved =
+            validated_playback_plaintext_path(&path_for_asset_protocol(&wav)).expect("ok");
+        assert_eq!(resolved, wav.canonicalize().expect("canon"));
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    #[test]
+    fn validated_playback_plaintext_path_rejects_outside_tmp() {
+        let home = dirs::home_dir().expect("home");
+        let outside_dir = home.join(".lumen").join("recordings");
+        std::fs::create_dir_all(&outside_dir).expect("dir");
+        let outside = outside_dir.join(format!(
+            "lumen_playback_validate_reject_{}.wav",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&outside, b"x").expect("write");
+        let err = validated_playback_plaintext_path(&path_for_asset_protocol(&outside))
+            .expect_err("reject");
+        assert!(err.contains("outside"));
+        let _ = std::fs::remove_file(&outside);
+    }
+
+    #[test]
+    fn tilde_prefixed_path_resolves_under_profile_home() {
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        assert_eq!(
+            playback_encrypted_path_from_db("~/recordings/foo.enc"),
+            home.join("recordings").join("foo.enc")
+        );
     }
 
     #[test]

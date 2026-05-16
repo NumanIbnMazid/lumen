@@ -10,6 +10,7 @@ mod ipc;
 mod live_transcript_buffer;
 mod meeting_abort;
 mod pipeline;
+mod playback_http;
 mod post_meeting;
 mod recording_cleanup;
 mod speechmatics_batch;
@@ -40,8 +41,9 @@ use ipc::{
         assign_sentence_speaker, assign_speaker_name, confirm_speaker_match, delete_voice_profile,
         generate_summary, get_meeting_playback_path, get_speakers, get_summary,
         get_voice_profile_sessions, get_voice_profile_speakers, list_voice_library_profiles,
-        merge_voice_profiles, prepare_playback, rename_voice_profile, run_meeting_followup,
-        sync_summary_document, unlink_speaker_from_voice_profile, update_summary_section,
+        merge_voice_profiles, prepare_playback, read_playback_wav, rename_voice_profile,
+        run_meeting_followup, sync_summary_document, unlink_speaker_from_voice_profile,
+        update_summary_section,
     },
     recording::{
         check_screen_recording_permission, focus_main_window, get_active_meeting_id,
@@ -477,6 +479,7 @@ fn main() {
         )
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_fs::init())
         .manage(SidecarState {
             host: sidecar_host,
             port: Mutex::new(port),
@@ -515,10 +518,15 @@ fn main() {
                 Err(e) => log::warn!("purge expired trash: {e}"),
             }
 
+            if let Err(e) = playback_http::init() {
+                log::warn!("playback HTTP server failed to start: {e}");
+            }
+
             let db = Arc::new(db);
             crate::sync::push_tick::spawn_background_worker(db.clone());
             app.manage(db.clone());
             crate::ipc::settings::register_settings_sync_emitter(app.handle().clone());
+            crate::sync::register_cloud_sync_emitter(app.handle().clone());
 
             // Intercept the main window's close so a user who quits right after a meeting still
             // gets the recording uploaded. The flush is bounded so a stuck network won't trap
@@ -706,8 +714,10 @@ fn main() {
             unlink_speaker_from_voice_profile,
             merge_voice_profiles,
             rename_voice_profile,
-            prepare_playback,
-            get_meeting_playback_path,
+        prepare_playback,
+        get_meeting_playback_path,
+        read_playback_wav,
+        playback_http::register_playback_media_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

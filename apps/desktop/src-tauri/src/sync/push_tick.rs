@@ -418,6 +418,25 @@ pub async fn run_cloud_sync_tick_with_outcome(
 async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Result<bool, String> {
     let (url, token) = super::turso::remote_credentials().ok_or("remote credentials missing")?;
 
+    if crate::sync::supabase_auth::is_supabase_env_configured()
+        && !super::turso::uses_env_token_as_turso_bearer()
+    {
+        crate::sync::supabase_auth::ensure_fresh_access_token()
+            .await
+            .map_err(|e| format!("supabase session: {e}"))?;
+    }
+
+    if !super::turso::cloud_sync_remote_actor_ready() {
+        return Ok(false);
+    }
+
+    let db_maint = db.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = db_maint.sync_purge_obsolete_queue_rows();
+        db_maint.heal_transcript_documents_for_cloud_sync()
+    })
+    .await;
+
     let db_claim = db.clone();
     let claimed = tokio::task::spawn_blocking(move || {
         db_claim.sync_claim_pending_push_batch(PUSH_BATCH_SIZE)
@@ -481,17 +500,16 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
     }
 
     if !unsupported.is_empty() {
+        let dropped = unsupported.len();
         let dbu = db.clone();
-        let keys = unsupported.clone();
-        tokio::task::spawn_blocking(move || {
-            dbu.sync_revert_in_flight_to_pending_push(
-                &keys,
-                "push: unsupported sync_state.table_name (schema drift?)",
-            )
-        })
-        .await
-        .map_err(|e| format!("revert unsupported join: {e}"))?
-        .map_err(|e| format!("revert unsupported: {e}"))?;
+        let keys = unsupported;
+        tokio::task::spawn_blocking(move || dbu.sync_drop_in_flight_rows(&keys))
+            .await
+            .map_err(|e| format!("drop unsupported join: {e}"))?
+            .map_err(|e| format!("drop unsupported: {e}"))?;
+        log::warn!(
+            "cloud sync push: dropped {dropped} unsupported sync_state row(s) (legacy schema)"
+        );
     }
 
     let remote_db = libsql::Builder::new_remote(url, token)

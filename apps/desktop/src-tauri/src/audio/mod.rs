@@ -110,6 +110,11 @@ impl RecordingHandle {
             return Err(AudioError::AlreadyRecording);
         }
 
+        // New session always starts unmuted. `muted` outlives individual recordings
+        // (Pulse is preloaded across sessions); without this, heartbeat reports muted
+        // while a fresh mixer captures mic audio — Pulse shows "Unmute" incorrectly.
+        self.muted.store(false, Ordering::SeqCst);
+
         self.ring.clear();
 
         let meeting_dir = recordings_dir.join(&meeting_id);

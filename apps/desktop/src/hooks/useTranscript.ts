@@ -62,10 +62,14 @@ interface UseTranscriptReturn {
  */
 export function useTranscript(
   meetingId: string | null,
-  options?: { isActive?: boolean }
+  options?: {
+    isActive?: boolean /** Refetch full transcript after a cloud sync tick (cross-device). */;
+    cloudLastSyncedAtUnixMs?: number | null;
+  }
 ): UseTranscriptReturn {
   const [segments, setSegments] = useState<TranscriptSegment[]>([]);
   const isActive = options?.isActive ?? false;
+  const cloudLastSyncedAtUnixMs = options?.cloudLastSyncedAtUnixMs ?? null;
   // Cursor refs survive React StrictMode double-effect and concurrent
   // polls without resetting the high-water mark.
   const cursorRef = useRef<number>(0);
@@ -228,6 +232,14 @@ export function useTranscript(
       }
     });
 
+    listen<{ meetingIds: string[] }>('transcript-documents-updated', ({ payload }) => {
+      if (cancelled || !meetingId) return;
+      if (!payload.meetingIds.includes(meetingId)) return;
+      refetchSnapshotNow();
+    }).then((fn) => {
+      if (cancelled) fn();
+    });
+
     return () => {
       cancelled = true;
       clearInterval(pollTimer);
@@ -242,6 +254,41 @@ export function useTranscript(
       unlistenSpeakerUpdated = null;
     };
   }, [meetingId, isActive]);
+
+  // Cross-device: remote `transcript_document` pulls rebuild segments with historical
+  // `created_at` values. Delta polling (`get_transcript_segments_since`) can miss them when
+  // the local cursor already advanced — refetch the full snapshot after each successful sync.
+  const lastCloudSyncRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!meetingId || isActive) return;
+    const at = cloudLastSyncedAtUnixMs;
+    if (at == null || at <= 0) return;
+    if (lastCloudSyncRef.current === at) return;
+    lastCloudSyncRef.current = at;
+    let cancelled = false;
+    invoke<TranscriptSegment[]>('get_transcript_segments', { meeting_id: meetingId, meetingId })
+      .then((rows) => {
+        if (cancelled) return;
+        const normalized = rows.map(normalizeSegment);
+        const seen = new Set<string>();
+        for (const row of normalized) seen.add(row.id);
+        seenIdsRef.current = seen;
+        cursorRef.current = highestCursorMs(normalized);
+        setSegments((prev) => {
+          if (prev.length !== normalized.length) return normalized;
+          for (let i = 0; i < normalized.length; i++) {
+            const next = normalized[i];
+            const cur = prev[i];
+            if (!next || !cur || !segmentsEqual(cur, next)) return normalized;
+          }
+          return prev;
+        });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [meetingId, isActive, cloudLastSyncedAtUnixMs]);
 
   return {
     segments,

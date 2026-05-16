@@ -348,8 +348,21 @@ export function CloudSyncSettingsPanel() {
                     : 'pending'
                 : '—'}
             </dd>
-            <dt style={{ color: 'var(--lumen-text-muted)' }}>Queue total</dt>
-            <dd className="tabular-nums">{techDetails?.syncQueue.totalRows ?? '—'}</dd>
+            <dt style={{ color: 'var(--lumen-text-muted)' }}>Active queue rows</dt>
+            <dd className="tabular-nums">
+              {techDetails
+                ? techDetails.syncQueue.pendingPush + techDetails.syncQueue.inFlight
+                : '—'}{' '}
+              (pending + in-flight)
+            </dd>
+            {techDetails && techDetails.syncQueue.clean > 0 ? (
+              <>
+                <dt style={{ color: 'var(--lumen-text-muted)' }}>Legacy completed rows</dt>
+                <dd className="tabular-nums">
+                  {techDetails.syncQueue.clean} (cleared on the next sync or app restart)
+                </dd>
+              </>
+            ) : null}
           </dl>
           {techDetails?.cloudSync.lastTursoPingDiagnostic ? (
             <p

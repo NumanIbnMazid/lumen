@@ -6,7 +6,10 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use std::ops::Deref;
 
-use super::{document_codec, materialised_view, meeting_locally_purged_conn, DbError, DbHandle};
+use super::{
+    document_codec, materialised_view, meeting_locally_purged_conn, meeting_row_exists_conn,
+    DbError, DbHandle,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -296,9 +299,26 @@ pub(crate) fn apply_transcript_document_from_remote_pull_tx(
     if meeting_locally_purged_conn(tx, &row.meeting_id)? {
         return Ok(());
     }
+    if !meeting_row_exists_conn(tx.deref(), &row.meeting_id)? {
+        log::warn!(
+            "transcript_document pull skipped: meeting {} not present locally",
+            row.meeting_id
+        );
+        return Ok(());
+    }
     let json = document_codec::gunzip_json_bytes(&row.content).map_err(DbError::Io)?;
     let doc: TranscriptJson = serde_json::from_slice(&json)?;
     materialised_view::apply_transcript_document_in_transaction(tx, &row.meeting_id, &doc)?;
+    if let Ok(Some(uid)) =
+        super::resolve_replicated_user_id_for_meeting_conn(tx.deref(), &row.meeting_id)
+    {
+        tx.execute(
+            "UPDATE transcript_document SET user_id = ?1
+             WHERE meeting_id = ?2
+               AND (user_id IS NULL OR TRIM(COALESCE(user_id, '')) = '')",
+            params![uid, row.meeting_id],
+        )?;
+    }
     Ok(())
 }
 
@@ -386,6 +406,16 @@ impl DbHandle {
         let tx = conn.transaction()?;
         materialised_view::apply_transcript_document_in_transaction(&tx, meeting_id, doc)?;
         if enqueue_cloud {
+            let now = super::now_ms();
+            tx.execute(
+                "UPDATE meeting SET updated_at = ?1 WHERE id = ?2",
+                params![now, meeting_id],
+            )?;
+            DbHandle::sync_enqueue_row_push_conn(
+                tx.deref(),
+                crate::sync::SyncPushTable::Meeting,
+                meeting_id,
+            )?;
             DbHandle::sync_enqueue_row_push_conn(
                 tx.deref(),
                 crate::sync::SyncPushTable::TranscriptDocument,
