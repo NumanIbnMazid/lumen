@@ -6,7 +6,7 @@ import { LiveTranscript } from '../components/LiveTranscript.js';
 import { SessionRecapTab } from '../components/SessionRecapTab.js';
 import { useHtmlMediaClock } from '../hooks/useHtmlMediaClock.js';
 import { type NoteRow, useMargins } from '../hooks/useMargins.js';
-import { useRecording } from '../hooks/useRecording.js';
+import { useRecording, useRecordingStable } from '../hooks/useRecording.js';
 import {
   type SessionRow,
   formatDuration,
@@ -77,13 +77,16 @@ const SessionDetailTabs = memo(function SessionDetailTabs({
           onClick={() => onSelect(tab.id)}
           className={[
             'rounded-lg px-4 py-1.5 text-sm font-medium transition-colors',
-            activeTab === tab.id
-              ? 'bg-gradient-to-r from-indigo-500/30 to-fuchsia-500/20'
-              : 'lumen-interactive-hover',
+            activeTab === tab.id ? '' : 'lumen-interactive-hover',
           ].join(' ')}
           style={{
             color:
               activeTab === tab.id ? 'var(--lumen-text-primary)' : 'var(--lumen-text-secondary)',
+            background: activeTab === tab.id ? 'var(--lumen-hover-surface)' : 'transparent',
+            border:
+              activeTab === tab.id
+                ? '1px solid var(--lumen-glass-border-strong)'
+                : '1px solid transparent',
           }}
         >
           {tab.label}
@@ -106,11 +109,11 @@ export function SessionDetail() {
     id,
     sessionSeed ? { seed: sessionSeed } : undefined
   );
-  const { meetingId: activeMeetingId, elapsedMs, status: recordingStatus } = useRecording();
+  const { meetingId: activeMeetingId, status: recordingStatus } = useRecordingStable();
   const syncSummary = useSyncStatus();
   const cloudLastSyncedAtUnixMs = syncSummary?.lastSyncedAtUnixMs ?? null;
 
-  const path = window.location.pathname;
+  const path = location.pathname;
   const activeTab: Tab = path.endsWith('/video-playback')
     ? 'videoPlayback'
     : path.endsWith('/playback')
@@ -324,8 +327,11 @@ export function SessionDetail() {
 
         {inTrash ? (
           <div
-            className="glass flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/25 px-4 py-3"
-            style={{ background: 'rgba(245, 158, 11, 0.06)' }}
+            className="glass flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3"
+            style={{
+              borderColor: 'var(--lumen-status-warn-border)',
+              background: 'var(--lumen-status-warn-bg)',
+            }}
           >
             <p className="text-sm leading-snug" style={{ color: 'var(--lumen-text-secondary)' }}>
               This session is in Trash. Sessions are removed permanently after 30 days unless you
@@ -484,7 +490,6 @@ export function SessionDetail() {
             <EchoTab
               meetingId={id ?? null}
               isLive={isLive}
-              elapsedMs={elapsedMs}
               cloudLastSyncedAtUnixMs={cloudLastSyncedAtUnixMs ?? null}
               onSeek={(ms) => navigate(`/sessions/${id}/playback?t=${Math.floor(ms)}`)}
             />
@@ -492,7 +497,7 @@ export function SessionDetail() {
         )}
         {activeTab === 'notes' && (
           <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
-            <MarginsTab meetingId={id ?? null} isLive={isLive} elapsedMs={elapsedMs} />
+            <MarginsTab meetingId={id ?? null} isLive={isLive} />
           </div>
         )}
         {activeTab === 'audioPlayback' && (
@@ -500,7 +505,6 @@ export function SessionDetail() {
             <PlaybackTab
               meetingId={id ?? null}
               isLive={isLive}
-              elapsedMs={elapsedMs}
               cloudLastSyncedAtUnixMs={cloudLastSyncedAtUnixMs ?? null}
             />
           </div>
@@ -560,13 +564,11 @@ export function SessionDetail() {
 function EchoTab({
   meetingId,
   isLive,
-  elapsedMs,
   cloudLastSyncedAtUnixMs,
   onSeek,
 }: {
   meetingId: string | null;
   isLive: boolean;
-  elapsedMs: number;
   cloudLastSyncedAtUnixMs?: number | null;
   onSeek: (ms: number) => void;
 }) {
@@ -702,7 +704,7 @@ function EchoTab({
           onSeek={onSeek}
           activeMs={transcriptAnchorMs}
           transcriptJumpAnchorPending={transcriptJumpAnchorPending}
-          recordingElapsedMs={isLive ? elapsedMs : null}
+          isFollowingLiveRecording={isLive}
           enableSpeakerActions
           layout="column-fill"
           isActive={isLive}
@@ -724,12 +726,10 @@ const DECRYPT_STAGE_LABEL: Record<DecryptStage, string> = {
 function PlaybackTab({
   meetingId,
   isLive,
-  elapsedMs,
   cloudLastSyncedAtUnixMs,
 }: {
   meetingId: string | null;
   isLive: boolean;
-  elapsedMs: number;
   cloudLastSyncedAtUnixMs?: number | null;
 }) {
   const location = useLocation();
@@ -766,6 +766,7 @@ function PlaybackTab({
   const [showTranscript, setShowTranscript] = useState(true);
   const [isPlaying, setIsPlaying] = useState(false);
   const [playbackRate, setPlaybackRate] = useState(1);
+  const playbackHotkeyScopeRef = useRef<HTMLDivElement | null>(null);
   /** Live DOM node behind the session tape — karaoke samples this directly (`useHtmlMediaClock`). */
   const [tapeAudioEl, setTapeAudioEl] = useState<HTMLAudioElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -1292,9 +1293,20 @@ function PlaybackTab({
   }, [playbackRate]);
 
   useEffect(() => {
+    const scope = playbackHotkeyScopeRef.current;
+    if (!scope) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
+      if (!target || !scope.contains(target)) return;
+      if (
+        target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.tagName === 'SELECT' ||
+        target.isContentEditable ||
+        target.closest('button,[role="button"],[role="textbox"],[contenteditable="true"]')
+      ) {
+        return;
+      }
       if (e.key === ' ') {
         e.preventDefault();
         togglePlay();
@@ -1306,8 +1318,8 @@ function PlaybackTab({
         seekBy(5000);
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    scope.addEventListener('keydown', onKeyDown);
+    return () => scope.removeEventListener('keydown', onKeyDown);
   }, [seekBy, togglePlay]);
 
   const handleSlider = useCallback(
@@ -1319,8 +1331,10 @@ function PlaybackTab({
 
   const formatClock = (ms: number) => {
     const s = Math.floor(ms / 1000);
-    const m = Math.floor(s / 60);
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
     const sec = s % 60;
+    if (h > 0) return `${h}:${m.toString().padStart(2, '0')}:${sec.toString().padStart(2, '0')}`;
     return `${m.toString().padStart(2, '0')}:${sec.toString().padStart(2, '0')}`;
   };
 
@@ -1345,7 +1359,7 @@ function PlaybackTab({
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-hidden">
       <section className="shrink-0 space-y-4" aria-label="Session audio player">
-        <div className="glass rounded-2xl p-5 space-y-5">
+        <div ref={playbackHotkeyScopeRef} className="glass rounded-2xl p-5 space-y-5 outline-none">
           <div className="flex items-center justify-between">
             <div>
               <h2 className="text-sm font-semibold" style={{ color: 'var(--lumen-text-primary)' }}>
@@ -1391,6 +1405,10 @@ function PlaybackTab({
             <PlaybackUnavailable
               code={playbackUnavailable.code}
               message={playbackUnavailable.message}
+              {...(playbackUnavailable.code === 'playback_timeout' ||
+              playbackUnavailable.code === 'invoke_failed'
+                ? { onRetry: retryLoadPlaybackAfterError }
+                : {})}
               {...(playbackUnavailable.deviceLabel != null
                 ? { deviceLabel: playbackUnavailable.deviceLabel }
                 : {})}
@@ -1590,7 +1608,7 @@ function PlaybackTab({
             // is meaningless during recording (audio isn't decrypted yet),
             // so we suppress it to unblock live-tail mode in
             // `LiveTranscript` (which gates live-tail on
-            // `playbackClock == null && recordingElapsedMs != null`).
+            // `playbackClock == null && isFollowingLiveRecording`).
             // Post-recording: revert to file-playback sync so karaoke
             // highlighting tracks `tapeClock.positionMs`.
             playbackClock={isLive ? null : tapeClock}
@@ -1600,7 +1618,7 @@ function PlaybackTab({
             transcriptJumpAnchorPending={
               isLive && urlAnchorSig !== '' && livePlaybackTranscriptAnchorMs == null
             }
-            recordingElapsedMs={isLive ? elapsedMs : null}
+            isFollowingLiveRecording={isLive}
             enableSpeakerActions
             layout="column-fill"
             isActive={isLive}
@@ -1630,11 +1648,13 @@ function PlaybackTab({
 function PlaybackUnavailable({
   code,
   message,
+  onRetry,
   deviceLabel,
   devicePlatform,
 }: {
   code: string;
   message: string;
+  onRetry?: () => void;
   deviceLabel?: string;
   devicePlatform?: string;
 }) {
@@ -1766,6 +1786,20 @@ function PlaybackUnavailable({
         The transcript on the Transcript tab is still available if any speech was captured before
         the recording stopped.
       </p>
+      {onRetry ? (
+        <button
+          type="button"
+          onClick={onRetry}
+          className="lumen-interactive-hover rounded-lg px-3 py-1.5 text-xs font-medium"
+          style={{
+            color: 'var(--lumen-text-primary)',
+            border: '1px solid var(--lumen-glass-border-strong)',
+            background: 'var(--lumen-hover-surface)',
+          }}
+        >
+          Try again
+        </button>
+      ) : null}
     </section>
   );
 }
@@ -1867,12 +1901,11 @@ function PlaybackLoader({
 function MarginsTab({
   meetingId,
   isLive,
-  elapsedMs,
 }: {
   meetingId: string | null;
   isLive: boolean;
-  elapsedMs: number;
 }) {
+  const { elapsedMs } = useRecording();
   const { notes, loading, addNote, updateNote, deleteNote } = useMargins(meetingId);
   const [input, setInput] = useState('');
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -2073,7 +2106,7 @@ function NoteCard({
               onClick={onDelete}
               title="Delete note"
               className="lumen-interactive-hover rounded-lg p-1 transition-colors"
-              style={{ color: 'var(--lumen-error)' }}
+              style={{ color: 'var(--lumen-danger-hover-text)' }}
             >
               <svg viewBox="0 0 16 16" fill="none" className="h-3 w-3" aria-hidden="true">
                 <path

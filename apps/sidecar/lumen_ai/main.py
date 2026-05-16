@@ -4,6 +4,9 @@ The Rust host spawns this module and reads the first stdout line to discover
 the port. Per architecture §11: sidecar binds to 127.0.0.1 only.
 """
 
+from __future__ import annotations
+
+import logging
 import os
 import socket
 import sys
@@ -21,6 +24,8 @@ import uvicorn  # noqa: E402
 from fastapi import FastAPI  # noqa: E402
 
 from lumen_ai.api import router  # noqa: E402
+
+logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Lumen AI Sidecar", version="0.1.0")
 app.include_router(router)
@@ -49,9 +54,18 @@ def _watch_parent_stdin() -> None:
 
 
 if __name__ == "__main__":
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
     host = os.environ.get("SIDECAR_HOST", "127.0.0.1")
     port_env = os.environ.get("SIDECAR_PORT", "0")
     port = int(port_env) if port_env != "0" else _find_free_port()
+    logger.info(
+        "[lumen] sidecar startup cache dirs hf_home=%s hf_hub_cache=%s",
+        os.environ.get("HF_HOME"),
+        os.environ.get("HF_HUB_CACHE"),
+    )
 
     # Opt-in via env var: only the Rust launcher sets this. Manual runs (where
     # stdin is a TTY or /dev/null) wouldn't want the sidecar to die when stdin
@@ -69,4 +83,5 @@ if __name__ == "__main__":
         port=port,
         log_level="info",
         access_log=True,
+        limit_concurrency=4,
     )

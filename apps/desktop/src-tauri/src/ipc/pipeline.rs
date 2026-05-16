@@ -108,7 +108,7 @@ const MAX_IN_MEMORY_PLAYBACK_BYTES: u64 = 48 * 1024 * 1024;
 
 /// Read a decrypted session WAV into memory for blob-URL fallback when asset playback fails.
 #[tauri::command]
-pub fn read_playback_wav(path: String) -> Result<Vec<u8>, String> {
+pub fn read_playback_wav(path: String) -> Result<tauri::ipc::Response, String> {
     let file = validated_playback_plaintext_path(&path)?;
     let len = std::fs::metadata(&file)
         .map_err(|e| format!("playback metadata: {e}"))?
@@ -118,7 +118,8 @@ pub fn read_playback_wav(path: String) -> Result<Vec<u8>, String> {
             "recording is too large for in-memory playback ({len} bytes); use streaming asset URL"
         ));
     }
-    std::fs::read(&file).map_err(|e| format!("read playback file: {e}"))
+    let bytes = std::fs::read(&file).map_err(|e| format!("read playback file: {e}"))?;
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 fn other_device_playback_failure(
@@ -334,6 +335,7 @@ pub fn assign_speaker_name(
     audio: tauri::State<'_, Arc<crate::audio::RecordingHandle>>,
     app: AppHandle,
 ) -> Result<(), String> {
+    let speaker_id = crate::ipc::validation::validate_speaker_id(&speaker_id)?.to_string();
     db.update_speaker_name(&speaker_id, &name)
         .map_err(|e| e.to_string())?;
 
@@ -406,6 +408,7 @@ pub fn confirm_speaker_match(
     db: tauri::State<'_, Arc<DbHandle>>,
     app: AppHandle,
 ) -> Result<(), String> {
+    let speaker_id = crate::ipc::validation::validate_speaker_id(&speaker_id)?.to_string();
     db.set_speaker_match_source(&speaker_id, "manual")
         .map_err(|e| e.to_string())?;
     if let Ok(Some(speaker)) = db.get_speaker(&speaker_id) {
@@ -423,6 +426,10 @@ pub fn assign_sentence_speaker(
     db: tauri::State<'_, Arc<DbHandle>>,
     app: AppHandle,
 ) -> Result<(), String> {
+    crate::ipc::validation::validate_meeting_id(&meeting_id)?;
+    if let Some(ref id) = speaker_id {
+        crate::ipc::validation::validate_speaker_id(id)?;
+    }
     db.assign_speaker_for_range(
         &meeting_id,
         start_ms,
@@ -759,6 +766,8 @@ pub fn get_voice_profile_sessions(
     voice_profile_id: String,
     db: tauri::State<'_, Arc<DbHandle>>,
 ) -> Result<Vec<crate::db::VoiceLibraryProfileSessionRow>, String> {
+    let voice_profile_id =
+        crate::ipc::validation::validate_voice_profile_id(&voice_profile_id)?.to_string();
     db.get_voice_profile_sessions(&voice_profile_id)
         .map_err(|e| e.to_string())
 }
@@ -769,6 +778,8 @@ pub fn delete_voice_profile(
     db: tauri::State<'_, Arc<DbHandle>>,
     app: AppHandle,
 ) -> Result<(), String> {
+    let voice_profile_id =
+        crate::ipc::validation::validate_voice_profile_id(&voice_profile_id)?.to_string();
     let affected_meetings: Vec<String> = db
         .get_voice_profile_speakers(&voice_profile_id)
         .map_err(|e| e.to_string())?
@@ -788,6 +799,8 @@ pub fn get_voice_profile_speakers(
     voice_profile_id: String,
     db: tauri::State<'_, Arc<DbHandle>>,
 ) -> Result<Vec<crate::db::VoiceLibrarySpeakerRow>, String> {
+    let voice_profile_id =
+        crate::ipc::validation::validate_voice_profile_id(&voice_profile_id)?.to_string();
     db.get_voice_profile_speakers(&voice_profile_id)
         .map_err(|e| e.to_string())
 }
@@ -798,6 +811,7 @@ pub fn unlink_speaker_from_voice_profile(
     db: tauri::State<'_, Arc<DbHandle>>,
     app: AppHandle,
 ) -> Result<(), String> {
+    let speaker_id = crate::ipc::validation::validate_speaker_id(&speaker_id)?.to_string();
     let meeting_id = db
         .get_speaker(&speaker_id)
         .map_err(|e| e.to_string())?
@@ -817,6 +831,10 @@ pub fn merge_voice_profiles(
     db: tauri::State<'_, Arc<DbHandle>>,
     app: AppHandle,
 ) -> Result<(), String> {
+    let source_profile_id =
+        crate::ipc::validation::validate_voice_profile_id(&source_profile_id)?.to_string();
+    let target_profile_id =
+        crate::ipc::validation::validate_voice_profile_id(&target_profile_id)?.to_string();
     let affected_meetings: Vec<String> = db
         .get_voice_profile_speakers(&source_profile_id)
         .map_err(|e| e.to_string())?
@@ -837,18 +855,10 @@ pub fn rename_voice_profile(
     name: String,
     db: tauri::State<'_, Arc<DbHandle>>,
 ) -> Result<(), String> {
+    let voice_profile_id =
+        crate::ipc::validation::validate_voice_profile_id(&voice_profile_id)?.to_string();
     db.rename_voice_profile(&voice_profile_id, &name)
         .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub fn prepare_playback(meeting_id: String, encrypted_path: String) -> Result<String, String> {
-    let path = crate::crypto::decrypt_to_temp(&PathBuf::from(&encrypted_path), &meeting_id)
-        .map_err(|e| e.to_string())?;
-
-    path.to_str()
-        .map(|s| s.to_string())
-        .ok_or_else(|| "temp path is not valid UTF-8".to_string())
 }
 
 #[tauri::command]
@@ -1056,7 +1066,7 @@ mod playback_availability_tests {
 
     use super::{
         assess_playback_source, classify_playback_origin_disk_failure, path_for_asset_protocol,
-        playback_encrypted_path_from_db, PlaybackAvailability,
+        playback_encrypted_path_from_db, validated_playback_plaintext_path, PlaybackAvailability,
     };
     use std::io::Write;
     use std::path::PathBuf;
