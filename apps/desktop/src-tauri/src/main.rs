@@ -483,7 +483,7 @@ fn main() {
             _process: Mutex::new(process),
         })
         .manage(Arc::new(RecordingHandle::new()))
-        .manage(TranscriptionHandle::new())
+        .manage(Arc::new(TranscriptionHandle::new()))
         .setup(|app| {
             let db = match DbHandle::open() {
                 Ok(d) => d,

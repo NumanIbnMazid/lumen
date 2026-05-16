@@ -239,6 +239,14 @@ pub fn summarize_transcript_via_assembly_gateway(
     }
 
     let tpl = sidecar_builtin_template_id(recap_template_id);
+    let contract = format_builtin_template_contract(settings, recap_template_id);
+    let desktop_trim = recap_template_id.trim();
+    if !desktop_trim.to_ascii_lowercase().starts_with("custom:") && contract.is_none() {
+        log::warn!(
+            "recap: built-in template id {:?} missing from recap_builtin_manifest; JSON section contract skipped",
+            desktop_trim
+        );
+    }
     let tmpl_note = builtin_template_notes(tpl);
     let extras = settings.summary_extra_instructions.trim();
     let custom_hint = custom_guidance(settings, recap_template_id);
@@ -248,9 +256,9 @@ pub fn summarize_transcript_via_assembly_gateway(
             .ok_or_else(|| "Custom recap template has no usable guidance.".to_string())?,
         _ => {
             let mut s = tmpl_note.to_string();
-            if let Some(contract) = format_builtin_template_contract(settings, recap_template_id) {
+            if let Some(contract_text) = contract {
                 s.push_str("\n\n");
-                s.push_str(&contract);
+                s.push_str(&contract_text);
             }
             s
         }
@@ -275,8 +283,10 @@ pub fn summarize_transcript_via_assembly_gateway(
         detail_block(detail_level),
         language_instruction(output_language),
         format!(
-            "Meeting template slug: `{}`. Emphasis:\n{}",
-            recap_template_id, user_guidance_block
+            "Desktop recap template id: `{}`. Prompt-library slug for built-ins: `{}`. Emphasis:\n{}",
+            recap_template_id.trim(),
+            tpl,
+            user_guidance_block
         ),
     ]
     .join("\n\n");

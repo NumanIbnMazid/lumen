@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { SummaryCustomTemplate } from '../hooks/useSettings.js';
 import {
@@ -61,6 +61,13 @@ export function RecapTemplatePicker({
   const templatePickerHighlightedRef = useRef<HTMLButtonElement | null>(null);
   const [panelRect, setPanelRect] = useState<PanelRect | null>(null);
 
+  const reactListboxUid = useId().replace(/:/g, '');
+  const listboxId = `lumen-recap-template-listbox-${reactListboxUid}`;
+  const optionDomId = useCallback(
+    (optionId: string) => `${listboxId}-opt-${optionId.replace(/[^a-zA-Z0-9_-]/g, '_')}`,
+    [listboxId]
+  );
+
   const templateOptions: RecapTemplateDropdownOption[] = useMemo(
     () => buildRecapTemplateDropdownOptions(summaryCustomTemplates),
     [summaryCustomTemplates]
@@ -71,6 +78,10 @@ export function RecapTemplatePicker({
     if (!q) return templateOptions;
     return templateOptions.filter((o) => o.label.toLowerCase().includes(q));
   }, [templateSearch, templateOptions]);
+
+  const activeFilteredTemplateId = filteredTemplateOptions[templatePickerIndex]?.id;
+  const comboboxActiveDescendantId =
+    activeFilteredTemplateId !== undefined ? optionDomId(activeFilteredTemplateId) : undefined;
 
   const updatePanelPosition = useCallback(() => {
     const btn = anchorRef.current;
@@ -210,7 +221,7 @@ export function RecapTemplatePicker({
           left: panelRect.left,
           width: panelRect.width,
           maxHeight: panelRect.maxHeight,
-          zIndex: 100000,
+          zIndex: 10020,
           color: 'var(--lumen-text-primary)',
           ...(elevatedChrome
             ? {}
@@ -223,6 +234,11 @@ export function RecapTemplatePicker({
       >
         <input
           ref={templatePickerInputRef}
+          role="combobox"
+          aria-expanded={templatePickerOpen}
+          aria-controls={listboxId}
+          aria-autocomplete="list"
+          aria-activedescendant={comboboxActiveDescendantId}
           className={[
             'mx-1 mt-1 mb-1 w-[calc(100%-0.5rem)] shrink-0 rounded-lg border px-2.5 outline-none glass-input-focus',
             elevatedChrome ? 'py-2 text-sm' : 'py-2 text-xs',
@@ -276,106 +292,116 @@ export function RecapTemplatePicker({
               No templates match.
             </div>
           ) : (
-            filteredTemplateOptions.map((o, idx) => {
-              const h = highlightTemplateLabel(o.label, templateSearch);
-              const isSelected = o.id === value;
-              const isHighlighted = idx === templatePickerIndex;
-              return (
-                <button
-                  key={o.id}
-                  type="button"
-                  ref={(el) => {
-                    if (idx === templatePickerIndex) {
-                      templatePickerHighlightedRef.current = el;
-                    } else if (templatePickerHighlightedRef.current === el) {
-                      templatePickerHighlightedRef.current = null;
-                    }
-                  }}
-                  aria-current={isSelected ? 'true' : undefined}
-                  className={[
-                    'flex w-full items-center justify-between rounded-lg text-left transition-[background] duration-100',
-                    largeBody ? 'px-2.5 py-2.5 text-sm' : 'px-2 py-2 text-xs',
-                  ].join(' ')}
-                  style={{
-                    color: 'var(--lumen-text-primary)',
-                    background: isHighlighted
-                      ? 'color-mix(in srgb, var(--lumen-accent-from) 22%, transparent)'
-                      : isSelected
-                        ? 'var(--lumen-hover-surface)'
-                        : 'transparent',
-                    boxShadow: isSelected ? 'inset 3px 0 0 var(--lumen-accent-from)' : undefined,
-                  }}
-                  onMouseEnter={() => setTemplatePickerIndex(idx)}
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    chooseTemplate(o.id);
-                  }}
-                >
-                  <span className="flex min-w-0 flex-1 items-center gap-1.5">
-                    <span>{templateIconEmoji(o.icon)}</span>
-                    <span
-                      className={[
-                        'shrink-0 rounded border font-medium',
-                        largeBody ? 'px-1.5 py-0.5 text-[11px]' : 'px-1 py-0.5 text-[10px]',
-                      ].join(' ')}
-                      style={
-                        o.category === 'default'
-                          ? {
-                              background: 'var(--lumen-status-info-bg)',
-                              border: '1px solid var(--lumen-status-info-border)',
-                              color: 'var(--lumen-status-info-text)',
-                            }
-                          : {
-                              background: 'var(--lumen-status-success-bg)',
-                              border: '1px solid var(--lumen-status-success-border)',
-                              color: 'var(--lumen-status-success-text)',
-                            }
+            <div
+              role="listbox"
+              tabIndex={-1}
+              id={listboxId}
+              aria-label="Recap templates"
+              className="m-0 p-0"
+            >
+              {filteredTemplateOptions.map((o, idx) => {
+                const h = highlightTemplateLabel(o.label, templateSearch);
+                const isSelected = o.id === value;
+                const isHighlighted = idx === templatePickerIndex;
+                return (
+                  <button
+                    key={o.id}
+                    type="button"
+                    role="option"
+                    id={optionDomId(o.id)}
+                    aria-selected={isSelected}
+                    ref={(el) => {
+                      if (idx === templatePickerIndex) {
+                        templatePickerHighlightedRef.current = el;
+                      } else if (templatePickerHighlightedRef.current === el) {
+                        templatePickerHighlightedRef.current = null;
                       }
-                    >
-                      {o.category === 'default' ? 'Default' : 'Personal'}
-                    </span>
-                    <span className="min-w-0 truncate">
-                      {h.before}
-                      {h.match ? (
-                        <mark
-                          className="bg-transparent font-semibold"
-                          style={{ color: 'var(--lumen-accent-from)' }}
-                        >
-                          {h.match}
-                        </mark>
-                      ) : null}
-                      {h.after}
-                    </span>
-                  </span>
-                  <span className="ml-2 flex shrink-0 items-center gap-1">
-                    {isSelected ? (
-                      <span
-                        aria-hidden
-                        className={largeBody ? 'text-xs' : 'text-[10px]'}
-                        style={{ color: 'var(--lumen-accent-from)' }}
-                      >
-                        ✓
-                      </span>
-                    ) : null}
-                    {o.category === 'personal' && !o.valid ? (
+                    }}
+                    className={[
+                      'flex w-full cursor-pointer items-center justify-between rounded-lg text-left transition-[background] duration-100',
+                      largeBody ? 'px-2.5 py-2.5 text-sm' : 'px-2 py-2 text-xs',
+                    ].join(' ')}
+                    style={{
+                      color: 'var(--lumen-text-primary)',
+                      background: isHighlighted
+                        ? 'color-mix(in srgb, var(--lumen-accent-from) 22%, transparent)'
+                        : isSelected
+                          ? 'var(--lumen-hover-surface)'
+                          : 'transparent',
+                      boxShadow: isSelected ? 'inset 3px 0 0 var(--lumen-accent-from)' : undefined,
+                    }}
+                    onMouseEnter={() => setTemplatePickerIndex(idx)}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      chooseTemplate(o.id);
+                    }}
+                  >
+                    <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                      <span aria-hidden>{templateIconEmoji(o.icon)}</span>
                       <span
                         className={[
-                          'rounded border font-medium',
-                          largeBody ? 'px-2 py-0.5 text-[11px]' : 'px-1.5 py-0.5 text-[10px]',
+                          'shrink-0 rounded border font-medium',
+                          largeBody ? 'px-1.5 py-0.5 text-[11px]' : 'px-1 py-0.5 text-[10px]',
                         ].join(' ')}
-                        style={{
-                          background: 'var(--lumen-status-warn-bg)',
-                          color: 'var(--lumen-status-warn-text)',
-                          border: '1px solid var(--lumen-status-warn-border)',
-                        }}
+                        style={
+                          o.category === 'default'
+                            ? {
+                                background: 'var(--lumen-status-info-bg)',
+                                border: '1px solid var(--lumen-status-info-border)',
+                                color: 'var(--lumen-status-info-text)',
+                              }
+                            : {
+                                background: 'var(--lumen-status-success-bg)',
+                                border: '1px solid var(--lumen-status-success-border)',
+                                color: 'var(--lumen-status-success-text)',
+                              }
+                        }
                       >
-                        Incomplete
+                        {o.category === 'default' ? 'Default' : 'Personal'}
                       </span>
-                    ) : null}
-                  </span>
-                </button>
-              );
-            })
+                      <span className="min-w-0 truncate">
+                        {h.before}
+                        {h.match ? (
+                          <mark
+                            className="bg-transparent font-semibold"
+                            style={{ color: 'var(--lumen-accent-from)' }}
+                          >
+                            {h.match}
+                          </mark>
+                        ) : null}
+                        {h.after}
+                      </span>
+                    </span>
+                    <span className="ml-2 flex shrink-0 items-center gap-1">
+                      {isSelected ? (
+                        <span
+                          aria-hidden
+                          className={largeBody ? 'text-xs' : 'text-[10px]'}
+                          style={{ color: 'var(--lumen-accent-from)' }}
+                        >
+                          ✓
+                        </span>
+                      ) : null}
+                      {o.category === 'personal' && !o.valid ? (
+                        <span
+                          className={[
+                            'rounded border font-medium',
+                            largeBody ? 'px-2 py-0.5 text-[11px]' : 'px-1.5 py-0.5 text-[10px]',
+                          ].join(' ')}
+                          style={{
+                            background: 'var(--lumen-status-warn-bg)',
+                            color: 'var(--lumen-status-warn-text)',
+                            border: '1px solid var(--lumen-status-warn-border)',
+                          }}
+                        >
+                          Incomplete
+                        </span>
+                      ) : null}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
           )}
         </div>
         <div
@@ -433,6 +459,10 @@ export function RecapTemplatePicker({
         ].join(' ')}
         style={{ color: 'var(--lumen-text-primary)' }}
         disabled={disabled}
+        aria-label="Recap template"
+        aria-expanded={templatePickerOpen}
+        aria-haspopup="listbox"
+        aria-controls={templatePickerOpen ? listboxId : undefined}
         onClick={() => {
           if (disabled) return;
           setTemplatePickerOpen(true);

@@ -63,6 +63,7 @@ export type SummaryTemplateRecord = SummaryCustomTemplate & {
   category: TemplateCategory;
 };
 
+/** Grouped section instructions for custom templates — keep aligned with Rust `build_instructions_from_custom_template` and `apps/desktop/fixtures/recap-template-contract-fixtures.json`. */
 export function buildInstructions(
   sessionContext: string,
   sections: SummaryCustomTemplate['sections']
@@ -134,7 +135,6 @@ function mkDefault(
   };
 }
 
-/** When a `default-edit:*` row in settings is an autosave shell (no section titles), keep built-in sections. */
 /** Resolved template (built-in + optional `default-edit:` override, or personal `custom:`). */
 export function resolvedRecapTemplate(
   templateId: string,
@@ -598,7 +598,9 @@ export function normalizeRecapTemplateId(id: string | null | undefined): string 
     lower === 'speechmatics-batch' ||
     lower === 'speechmatics_batch' ||
     lower === 'unknown' ||
-    lower === 'voxtral'
+    lower === 'voxtral' ||
+    lower === 'deepgram' ||
+    lower === 'whisper'
   ) {
     return 'meeting';
   }
