@@ -10,6 +10,8 @@ export default defineConfig({
   plugins: [react(), tailwindcss()],
   resolve: {
     alias: { '@': path.resolve(__dirname, './src') },
+    // Avoid two React copies (breaks Context) if a transitive dep resolves differently.
+    dedupe: ['react', 'react-dom'],
   },
   clearScreen: false,
   server: {
