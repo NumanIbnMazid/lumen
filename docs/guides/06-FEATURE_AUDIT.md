@@ -132,6 +132,20 @@ For each dimension, walk the in-scope files (and adjacent code they touch) and s
 - Internationalization readiness (hardcoded strings, RTL).
 - Visual consistency with existing design tokens / components.
 
+**Product gaps, missing features & user-flow bugs**
+
+Treat the feature as a *user* would. The other dimensions ask "is the code wrong?" — this one asks "is the *product* wrong, incomplete, or painful?". Surface gaps even when the code is technically correct.
+
+- **Missing capabilities the feature implies.** What does a reasonable user expect this surface to do that it doesn't? Buttons that should exist, settings that should be configurable, states that should be reachable but aren't (no undo, no retry, no bulk action, no search/filter, no export, no copy-link).
+- **Must-have features held up by absence.** Table-stakes for this product category that the feature lacks — keyboard shortcuts on a power-user flow, offline mode for a "works anywhere" feature, multi-device parity, sign-out flush, conflict-aware editing, drag-to-reorder where ordering matters.
+- **Gaps in the user flow.** Dead ends ("you've signed in — now what?"), missing transitions between states, branches that fork without converging, modal flows that can be entered but not exited cleanly, async actions with no feedback, success states that don't tell the user what to do next.
+- **Current limitations actively degrading UX.** Constraints the user hits in normal use: caps that are too low, polling that's too slow, lack of progress indication, copy that confuses, repeated re-entry of the same input, two-step flows that should be one, defaults that are wrong for the common case.
+- **Reproducible behavioural bugs.** Not the static-analysis kind already covered under *Correctness* — the kind a user would file: "I clicked X and nothing happened", "the count is wrong after I do Y", "the page hangs when Z". Note repro steps and the observed-vs-expected, not just suspicion.
+- **Friction & affordance issues.** Pre-conditions the user hits late, error states they have to guess their way out of, destructive actions without confirmation, status that's stale enough to mislead, ambiguous icons, jargon-heavy copy.
+- **Brief-vs-reality gaps** (`Category: Brief-Gap`). Anything the brief/PRD describes but the code does not implement, or vice versa: shipped code that should have produced a brief but didn't.
+
+Each finding here cites *where the gap manifests* — file/line if there is code, otherwise page route, IPC command name, or a clear repro path. Frame the recommendation as the smallest concrete change that closes the gap. If a finding is purely speculative product work, mark it `Severity: Low` or `Nit` rather than inflating it.
+
 **Documentation**
 - Do `docs/`, `briefs/`, and inline comments match reality?
 - Are public IPC commands / API surface documented?
@@ -141,20 +155,28 @@ For each dimension, walk the in-scope files (and adjacent code they touch) and s
 
 Write the report to:
 
-- **Feature audit:** `docs/audits/<feature-slug>-feature-audit-<YYYY-MM-DD>.md`
-- **Module audit:** `docs/audits/<module-slug>-module-audit-<YYYY-MM-DD>.md`
+- **Feature audit:** `docs/audits/<scope-slug>-feature-audit-<YYYY-MM-DD>[-rN].md`
+- **Module audit:** `docs/audits/<scope-slug>-module-audit-<YYYY-MM-DD>[-rN].md`
 
-(e.g. `summary-template-feature-audit-2026-05-17.md`, `sync-module-audit-2026-06-01.md`)
+(e.g. `summary-template-feature-audit-2026-05-17.md`, `sync-module-audit-2026-06-01.md`.)
 
-Use this structure:
+The same scope will be audited again over time. **Reuse the same `<scope-slug>` for every audit of that surface so revisions sort together**, prepend the lineage header described in §6 below, and link `Supersedes:` / `Superseded by:` between revisions. Do not invent a new slug when re-auditing. See "File naming, lineage & versioning" at the end of this guide for the full rules.
+
+Use this structure (the lineage header is required — see §6):
 
 ```markdown
 # Audit: <feature or module name> (<feature | module> pass)
 
+**Scope slug:** <scope-slug>
+**Kind:** feature audit | module audit
 **Date:** <YYYY-MM-DD>
+**Revision:** r1
 **Base:** `<branch>` @ <sha>
 **Scope:** <feature | module> inventory on `<branch>` (not a single-PR diff)
 **Auditor:** <model/agent>
+**Supersedes:** [<prev-audit-filename>](./<prev-audit-filename>.md) _or_ _none_
+**Superseded by:** _none yet_  ← backfill when the next revision lands
+**Related plans:** [<plan-filename>](./plans/<plan-filename>.md) _or_ _none yet_
 
 ## Audit scope & intent
 
@@ -183,7 +205,7 @@ For each finding:
 ### [SEV-N] <Short title>
 
 - **Severity:** Critical | High | Medium | Low | Nit
-- **Category:** Correctness | Cross-layer | Errors | Concurrency | Perf | DB | Security | Architecture | Standards | Testing | Observability | UX | Docs
+- **Category:** Correctness | Cross-layer | Errors | Concurrency | Perf | DB | Security | Architecture | Standards | Testing | Observability | UX | Product-Gap | Brief-Gap | Docs
 - **Location:** `path/to/file.rs:123-145` (cite every relevant site, not just one)
 - **Problem:** <what's wrong, quoting or describing the code>
 - **Impact:** <what breaks, when, for whom>
@@ -201,11 +223,11 @@ For each finding:
 
 ### Step 4 — Severity rubric (use consistently)
 
-- **Critical** — data loss, security hole, crash on common path, broken core flow. Must fix now.
-- **High** — wrong behavior under realistic conditions, significant perf regression, missing error handling on a path that *will* fail.
-- **Medium** — works today but fragile, scales poorly, violates a project standard, missing tests for non-trivial logic.
-- **Low** — minor cleanup, style, naming, doc gap.
-- **Nit** — purely cosmetic, optional.
+- **Critical** — data loss, security hole, crash on common path, broken core flow, *or* a missing must-have feature without which the surface is unusable for its stated purpose. Must fix now.
+- **High** — wrong behavior under realistic conditions, significant perf regression, missing error handling on a path that *will* fail, *or* a user-flow dead end / table-stakes gap that materially degrades the feature.
+- **Medium** — works today but fragile, scales poorly, violates a project standard, missing tests for non-trivial logic, *or* a UX limitation users routinely hit but can work around.
+- **Low** — minor cleanup, style, naming, doc gap, nice-to-have product improvement.
+- **Nit** — purely cosmetic, optional, speculative product polish.
 
 ### Step 5 — Rules of engagement
 
@@ -220,6 +242,81 @@ For each finding:
 When done, print the absolute path of the report file and a one-screen summary of the verdict and counts by severity.
 
 ## --- END AUDIT PROMPT ---
+
+---
+
+## 6. File naming, lineage & versioning
+
+The same feature or module will be audited again over time, and audits drive plans which are themselves revised. Follow this convention so every revision sorts together, every artifact can be navigated forward and backward through its history, and no audit silently loses its lineage. **The same convention is repeated in `05-BRANCH_AUDIT.md` and `07-IMPLEMENTATION_PLAN.md` — keep all three in sync if you change it.**
+
+### 6.1 Filenames
+
+| Artifact | Path |
+|---|---|
+| Feature audit | `docs/audits/<scope-slug>-feature-audit-<YYYY-MM-DD>[-rN].md` |
+| Module audit  | `docs/audits/<scope-slug>-module-audit-<YYYY-MM-DD>[-rN].md` |
+| Branch audit  | `docs/audits/<scope-slug>-branch-audit-<YYYY-MM-DD>[-rN].md` |
+| Plan          | `docs/audits/plans/<full-audit-basename>-plan-<YYYY-MM-DD>[-rN].md` |
+
+- **`<scope-slug>`** — stable, kebab-case identifier of the surface being audited. **Reuse the same slug forever** for the same surface so files sort together (`cloud-sync`, `recording`, `voice-profiles`, `summary-template`). Resist re-slugging when a feature is renamed; alphabetical lineage matters more than a perfectly fresh slug.
+- **`<kind>` suffix** — exactly one of `feature-audit`, `module-audit`, `branch-audit`. The kind is part of the filename so a glob like `cloud-sync-*-audit-*.md` lists every revision of every kind for that scope at once.
+- **`<YYYY-MM-DD>`** — ISO date the artifact is produced (the day the report is finished, not the latest commit on the branch).
+- **`-rN`** — optional revision suffix (`-r2`, `-r3`, …). Use **only** when:
+  - Multiple audits of the same scope land on the same date (rare), or
+  - A plan is re-issued against the **same** audit (e.g. brief changes mid-implementation and §5 needs a redesign).
+  Across different dates the date alone disambiguates — do not append `-r2` just because an earlier audit on a different day exists.
+- **Plan filenames embed the full audit basename** (audit filename without `.md`) so the alphabetical sort pegs every plan to its audit. New audit ⇒ new plan filename, not `-rN` on the old plan.
+
+### 6.2 Examples (one scope over time)
+
+```
+docs/audits/cloud-sync-feature-audit-2026-05-17.md
+docs/audits/plans/cloud-sync-feature-audit-2026-05-17-plan-2026-05-17.md
+docs/audits/plans/cloud-sync-feature-audit-2026-05-17-plan-2026-05-21-r2.md   ← redesigned plan, SAME audit
+docs/audits/cloud-sync-feature-audit-2026-08-04.md                            ← re-audit, ~3 months later
+docs/audits/plans/cloud-sync-feature-audit-2026-08-04-plan-2026-08-05.md      ← new plan, pegged to the new audit
+docs/audits/cloud-sync-feature-audit-2026-08-04-r2.md                         ← rare: same-day focused re-pass
+```
+
+A `git ls-files docs/audits | grep ^docs/audits/cloud-sync-` returns the full lineage in chronological order with no extra tooling.
+
+### 6.3 Lineage header (required at the top of every audit and plan)
+
+Add immediately under the top-level `# Title`:
+
+```markdown
+**Scope slug:** cloud-sync
+**Kind:** feature audit
+**Date:** 2026-08-04
+**Revision:** r1
+**Supersedes:** [cloud-sync-feature-audit-2026-05-17.md](./cloud-sync-feature-audit-2026-05-17.md)
+**Superseded by:** _none yet_  ← backfill when the next revision lands
+**Related plans:** [cloud-sync-feature-audit-2026-08-04-plan-2026-08-05.md](./plans/cloud-sync-feature-audit-2026-08-04-plan-2026-08-05.md)
+```
+
+Plans use the same block with `**Kind:** implementation plan` and `**Audit:** <link to audit>` instead of (or in addition to) `**Related plans:**`.
+
+### 6.4 Rules for re-auditing and re-planning
+
+1. **Never rewrite a shipped audit or plan body.** Reports are immutable historical artifacts. The only allowed in-place edit is **backfilling** `Superseded by:` (and adding to `Related plans:`) when a successor lands. All substantive change goes in the successor.
+2. **Producing a new audit of an existing scope:** create the new file with today's date, set its `Supersedes:` to the previous audit's filename, then backfill the previous audit's `Superseded by:` field to point here.
+3. **Re-planning against the same audit:** create the new plan file with `-rN` and today's date, set `Supersedes:` on the new plan, backfill the old plan's `Superseded by:`, and append the new plan to the audit's `Related plans:` line.
+4. **Re-auditing implicitly stales any open plan against the old audit.** Either close it out (rare) or replace it with a new plan pegged to the new audit — do not silently leave an orphan plan as live work.
+5. **Don't delete superseded audits or plans.** They are the durable record of how the feature evolved; reviewers and post-mortems read them.
+6. **Slug stability beats slug freshness.** If your first audit picked `cloud-sync`, every subsequent audit of the same surface keeps `cloud-sync` even if a renamed feature folder would now suggest `library-sync`. Refactoring the slug breaks the alphabetical sort.
+
+### 6.5 Optional: `docs/audits/INDEX.md`
+
+For projects with more than ~10 audits, keep a flat chronological index grouped by scope. Append new entries at the top of each scope block; never reorder past entries.
+
+```markdown
+## cloud-sync
+- 2026-08-04 — [cloud-sync-feature-audit-2026-08-04.md](./cloud-sync-feature-audit-2026-08-04.md) · [plan](./plans/cloud-sync-feature-audit-2026-08-04-plan-2026-08-05.md)
+- 2026-05-17 — [cloud-sync-feature-audit-2026-05-17.md](./cloud-sync-feature-audit-2026-05-17.md) · [plan](./plans/cloud-sync-feature-audit-2026-05-17-plan-2026-05-17.md) _(superseded)_
+
+## recording
+- 2026-05-17 — [recording-feature-audit-2026-05-17.md](./recording-feature-audit-2026-05-17.md) · [plan](./plans/recording-feature-audit-2026-05-17-plan-2026-05-17.md)
+```
 
 ---
 
