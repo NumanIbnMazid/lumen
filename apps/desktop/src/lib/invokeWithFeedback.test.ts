@@ -1,12 +1,17 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { invokeMock, presentAppErrorMock } = vi.hoisted(() => ({
+const { invokeMock, presentAppErrorMock, logErrorMock } = vi.hoisted(() => ({
   invokeMock: vi.fn(),
   presentAppErrorMock: vi.fn(),
+  logErrorMock: vi.fn(() => Promise.resolve()),
 }));
 
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: invokeMock,
+}));
+
+vi.mock('@tauri-apps/plugin-log', () => ({
+  error: logErrorMock,
 }));
 
 vi.mock('./globalErrorHandlers.js', () => ({
@@ -19,6 +24,8 @@ describe('invokeWithFeedback', () => {
   beforeEach(() => {
     invokeMock.mockReset();
     presentAppErrorMock.mockReset();
+    logErrorMock.mockClear();
+    logErrorMock.mockImplementation(() => Promise.resolve());
   });
 
   it('returns ok + data when invoke succeeds', async () => {
@@ -35,5 +42,7 @@ describe('invokeWithFeedback', () => {
     const r = await invokeWithFeedback('other');
     expect(r).toEqual({ ok: false });
     expect(presentAppErrorMock).toHaveBeenCalledWith(err);
+    expect(logErrorMock).toHaveBeenCalledWith(expect.stringContaining('[invoke other]'));
+    expect(logErrorMock).toHaveBeenCalledWith(expect.stringContaining('ipc failed'));
   });
 });

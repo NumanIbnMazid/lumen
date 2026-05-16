@@ -289,7 +289,7 @@ export function Pulse() {
   useEffect(() => {
     if (status === 'recording' || status === 'paused') hasSeenActiveRef.current = true;
     if (hasSeenActiveRef.current && (status === 'stopped' || status === 'idle')) {
-      void invokeWithFeedback<void>('hide_pulse_window');
+      void invoke<void>('hide_pulse_window').catch(() => {});
     }
   }, [status]);
 
@@ -299,7 +299,7 @@ export function Pulse() {
   useEffect(() => {
     let unlistenFn: (() => void) | null = null;
     listen<string>('recording-stopped', () => {
-      if (!hasSeenActiveRef.current) void invokeWithFeedback<void>('hide_pulse_window');
+      if (!hasSeenActiveRef.current) void invoke<void>('hide_pulse_window').catch(() => {});
     }).then((fn) => {
       unlistenFn = fn;
     });
@@ -544,7 +544,7 @@ export function Pulse() {
 
               <CtrlButton
                 onClick={() =>
-                  void (isIdle ? invokeWithFeedback<void>('hide_pulse_window') : stop())
+                  void (isIdle ? invoke<void>('hide_pulse_window').catch(() => {}) : stop())
                 }
                 ariaLabel={isIdle ? 'Close window' : 'Stop recording'}
                 danger={!isIdle}
@@ -689,7 +689,7 @@ export function Pulse() {
 
               <CtrlButton
                 onClick={() =>
-                  void (isIdle ? invokeWithFeedback<void>('hide_pulse_window') : stop())
+                  void (isIdle ? invoke<void>('hide_pulse_window').catch(() => {}) : stop())
                 }
                 ariaLabel={isIdle ? 'Close window' : 'Stop recording'}
                 danger={!isIdle}
