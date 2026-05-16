@@ -1,0 +1,55 @@
+{
+  "sanitizeRecapTemplateId": [
+    { "input": "", "expected": "meeting" },
+    { "input": "   ", "expected": "meeting" },
+    { "input": "speechmatics", "expected": "meeting" },
+    { "input": "Speechmatics-Batch", "expected": "meeting" },
+    { "input": "speechmatics_batch", "expected": "meeting" },
+    { "input": "unknown", "expected": "meeting" },
+    { "input": "deepgram", "expected": "meeting" },
+    { "input": "DEEPGRAM", "expected": "meeting" },
+    { "input": "whisper", "expected": "meeting" },
+    { "input": "voxtral", "expected": "meeting" },
+    { "input": "weekly_sync", "expected": "weekly_sync" },
+    { "input": " My Title ", "expected": "My Title" },
+    {
+      "input": "custom:550e8400-e29b-41d4-a716-446655440000",
+      "expected": "custom:550e8400-e29b-41d4-a716-446655440000"
+    }
+  ],
+  "buildInstructionsGolden": [
+    {
+      "id": "grouped-sections",
+      "template": {
+        "id": "fixture-a",
+        "name": "Fixture",
+        "icon": "document-text",
+        "createdBy": "you",
+        "sessionContext": "Meet about Q3.",
+        "sections": [
+          { "id": "s1", "title": "Goals", "details": "", "group": "" },
+          { "id": "s2", "title": "Risks", "details": "Supply chain", "group": "Planning" },
+          { "id": "s3", "title": "Wins", "details": "", "group": "Planning" }
+        ],
+        "instructions": ""
+      },
+      "expected": "Session context:\nMeet about Q3.\nSections to include (preserve order within each group; groups are listed in order):\n\nGeneral:\n1. Goals\n\nPlanning:\n2. Risks — Supply chain\n3. Wins"
+    },
+    {
+      "id": "context-only-no-titled-sections",
+      "template": {
+        "id": "fixture-b",
+        "name": "B",
+        "icon": "document-text",
+        "createdBy": "you",
+        "sessionContext": "Solo context line.",
+        "sections": [
+          { "id": "s1", "title": "   ", "details": "ignored", "group": "X" },
+          { "id": "s2", "title": "", "details": "", "group": "" }
+        ],
+        "instructions": ""
+      },
+      "expected": "Session context:\nSolo context line."
+    }
+  ]
+}

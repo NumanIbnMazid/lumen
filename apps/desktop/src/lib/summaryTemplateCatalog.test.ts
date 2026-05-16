@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import type { SummaryCustomTemplate } from '../hooks/useSettings.js';
 import {
@@ -27,6 +30,8 @@ describe('normalizeRecapTemplateId', () => {
     expect(normalizeRecapTemplateId('SPEECHMATICS-BATCH')).toBe('meeting');
     expect(normalizeRecapTemplateId('unknown')).toBe('meeting');
     expect(normalizeRecapTemplateId('voxtral')).toBe('meeting');
+    expect(normalizeRecapTemplateId('whisper')).toBe('meeting');
+    expect(normalizeRecapTemplateId('Deepgram')).toBe('meeting');
   });
 
   it('preserves valid template ids', () => {
@@ -222,5 +227,38 @@ describe('toStoredTemplate', () => {
     const st = toStoredTemplate(rec);
     expect(st.instructions.length).toBeGreaterThan(0);
     expect((st as { category?: string }).category).toBeUndefined();
+  });
+});
+
+const CONTRACT_FIXTURE_PATH = join(
+  dirname(fileURLToPath(import.meta.url)),
+  '../../fixtures/recap-template-contract-fixtures.json'
+);
+
+type RecapContractFixtureFile = {
+  sanitizeRecapTemplateId: Array<{ input: string; expected: string }>;
+  buildInstructionsGolden: Array<{
+    id: string;
+    template: SummaryCustomTemplate;
+    expected: string;
+  }>;
+};
+
+describe('recap-template contract fixtures (TS vs Rust goldens)', () => {
+  const fixtures = JSON.parse(
+    readFileSync(CONTRACT_FIXTURE_PATH, 'utf8')
+  ) as RecapContractFixtureFile;
+
+  it('normalizeRecapTemplateId matches shared JSON rows', () => {
+    for (const row of fixtures.sanitizeRecapTemplateId) {
+      expect(normalizeRecapTemplateId(row.input)).toBe(row.expected);
+    }
+  });
+
+  it('buildInstructions matches shared JSON goldens', () => {
+    for (const row of fixtures.buildInstructionsGolden) {
+      const { sessionContext, sections } = row.template;
+      expect(buildInstructions(sessionContext, sections)).toBe(row.expected);
+    }
   });
 });

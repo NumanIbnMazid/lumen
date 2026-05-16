@@ -6022,23 +6022,27 @@ pub(crate) fn blob_to_f32(blob: &[u8]) -> Vec<f32> {
 mod sanitize_recap_template_id_tests {
     use super::sanitize_recap_template_id;
 
-    #[test]
-    fn empty_defaults_to_meeting() {
-        assert_eq!(sanitize_recap_template_id(""), "meeting");
-        assert_eq!(sanitize_recap_template_id("   "), "meeting");
-    }
+    const RAW_FIXTURE: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../fixtures/recap-template-contract-fixtures.json"
+    ));
 
     #[test]
-    fn backend_slugs_normalize_to_meeting() {
-        assert_eq!(sanitize_recap_template_id("speechmatics"), "meeting");
-        assert_eq!(sanitize_recap_template_id("Speechmatics-Batch"), "meeting");
-        assert_eq!(sanitize_recap_template_id("whisper"), "meeting");
-    }
-
-    #[test]
-    fn preserves_user_template_ids() {
-        assert_eq!(sanitize_recap_template_id("weekly_sync"), "weekly_sync");
-        assert_eq!(sanitize_recap_template_id(" My Title "), "My Title");
+    fn matches_contract_json_fixture() {
+        let root: serde_json::Value =
+            serde_json::from_str(RAW_FIXTURE).expect("parse recap-template-contract-fixtures.json");
+        let arr = root["sanitizeRecapTemplateId"]
+            .as_array()
+            .expect("sanitizeRecapTemplateId array");
+        for row in arr {
+            let input = row["input"].as_str().expect("input");
+            let expected = row["expected"].as_str().expect("expected");
+            assert_eq!(
+                sanitize_recap_template_id(input),
+                expected,
+                "input={input:?}"
+            );
+        }
     }
 }
 

@@ -15,7 +15,7 @@ pub fn start_transcription(
     meeting_id: String,
     _language: Option<String>,
     _model: Option<String>,
-    transcription: State<'_, TranscriptionHandle>,
+    transcription: State<'_, Arc<TranscriptionHandle>>,
     audio: State<'_, Arc<RecordingHandle>>,
     db: State<'_, Arc<DbHandle>>,
 ) -> Result<(), String> {
@@ -108,7 +108,7 @@ pub fn get_transcript_segments_since(
 
 #[tauri::command]
 pub fn get_active_transcription_backend(
-    transcription: State<'_, TranscriptionHandle>,
+    transcription: State<'_, Arc<TranscriptionHandle>>,
 ) -> Option<String> {
     transcription.active_backend()
 }

@@ -1085,16 +1085,43 @@ pub async fn delete_meeting_scope_on_remote(
 /// When [`remote_credentials`] is available, removes the meeting subtree on Turso before local
 /// permanent delete. Logs and swallows errors so offline / flaky networks do not block trash
 /// emptying.
+///
+/// **Never** call [`tauri::async_runtime::block_on`] here: sync Tauri commands (e.g. `empty_trash`)
+/// can run on Tokio worker threads; nesting `block_on` on the same runtime can recurse and
+/// **overflow the stack on Windows** (STATUS_STACK_OVERFLOW).
 pub fn try_delete_remote_meeting_scope_best_effort(meeting_id: &str) {
     let Some((url, tok)) = remote_credentials() else {
         return;
     };
     let mid = meeting_id.to_string();
-    match tauri::async_runtime::block_on(delete_meeting_scope_on_remote(&url, &tok, &mid)) {
-        Ok(()) => {}
+    let join = std::thread::Builder::new()
+        .name("lumen-turso-meeting-delete".to_string())
+        .spawn(move || -> Result<(), String> {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("turso delete runtime: {e}"))?;
+            rt.block_on(delete_meeting_scope_on_remote(&url, &tok, &mid))
+        });
+
+    let join = match join {
+        Ok(j) => j,
         Err(e) => {
+            log::warn!("Turso meeting delete thread spawn failed for {meeting_id}: {e}");
+            return;
+        }
+    };
+
+    match join.join() {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
             log::warn!(
                 "Turso meeting delete failed for {meeting_id} (local permanent delete still proceeds): {e}"
+            );
+        }
+        Err(_) => {
+            log::warn!(
+                "Turso meeting delete panicked for {meeting_id} (local permanent delete still proceeds)"
             );
         }
     }

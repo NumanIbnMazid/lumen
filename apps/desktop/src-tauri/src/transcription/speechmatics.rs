@@ -1,6 +1,7 @@
 use std::sync::{mpsc, Arc};
 
 use futures_util::{SinkExt, StreamExt};
+use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::Emitter;
 use tokio_tungstenite::tungstenite::{
@@ -11,6 +12,21 @@ use tokio_tungstenite::tungstenite::{
 
 use super::TranscriptSegmentEvent;
 use crate::{audio::AudioRingBuffer, db::DbHandle, live_transcript_buffer::LiveTranscriptBuffer};
+
+/// Emit from the Speechmatics worker without blocking that thread on WebView2
+/// dispatch. Synchronous `Emitter::emit` can deadlock on Windows when the
+/// WebView is waiting on `stop_recording` while this thread still runs ASR
+/// teardown that tries to emit.
+fn emit_nonblocking(
+    app: &tauri::AppHandle,
+    event: &'static str,
+    payload: impl Serialize + Clone + Send + 'static,
+) {
+    let app = app.clone();
+    let _ = tauri::async_runtime::spawn(async move {
+        let _ = app.emit(event, payload);
+    });
+}
 
 /// Maps **batch** portal region (e.g. `eu1`, `us1`) to the **realtime** hostname.
 /// Batch uses `{region}.asr.api.speechmatics.com` but RT uses fixed hosts per Speechmatics docs
@@ -99,7 +115,7 @@ impl SpeechmaticsStreamer {
             stop_rx,
         )) {
             eprintln!("[lumen] Speechmatics: {e}");
-            let _ = app.emit("transcription-error", e);
+            emit_nonblocking(&app, "transcription-error", e);
         }
     }
 }
@@ -447,9 +463,10 @@ fn emit_segment(
             speaker_label.as_deref(),
         );
         if is_new_speaker {
-            let _ = app.emit("speaker-updated", meeting_id.to_string());
+            emit_nonblocking(app, "speaker-updated", meeting_id.to_string());
         }
-        let _ = app.emit(
+        emit_nonblocking(
+            app,
             "transcript-segment",
             TranscriptSegmentEvent {
                 id: row.id,
@@ -494,11 +511,12 @@ fn emit_segment(
                     // re-rasterised the glass-wrapped transcript section
                     // and the user saw it as a periodic gray blink.
                     if is_new {
-                        let _ = app.emit("speaker-updated", meeting_id.to_string());
+                        emit_nonblocking(app, "speaker-updated", meeting_id.to_string());
                     }
                 }
             }
-            let _ = app.emit(
+            emit_nonblocking(
+                app,
                 "transcript-segment",
                 TranscriptSegmentEvent {
                     id: row.id,
@@ -530,7 +548,8 @@ fn emit_partial(v: &Value, meeting_id: &str, app: &tauri::AppHandle) {
         .and_then(|w| w["alternatives"][0]["language"].as_str())
         .unwrap_or("en")
         .to_string();
-    let _ = app.emit(
+    emit_nonblocking(
+        app,
         "transcript-partial",
         TranscriptPartialEvent {
             meeting_id: meeting_id.to_string(),

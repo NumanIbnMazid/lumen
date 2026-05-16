@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { useRecordingStable } from '../hooks/useRecording.js';
 import { type Settings, useSettings } from '../hooks/useSettings.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
+import { isTemplateValid } from '../lib/summaryTemplateCatalog.js';
 import {
   TRANSCRIPTION_LANGUAGE_AUTO_HINT,
   TRANSCRIPTION_LANGUAGE_OPTIONS,
@@ -21,6 +22,9 @@ interface AudioDeviceRow {
  * affordance and most users won't touch it during a recording.
  */
 const RECAP_PANEL_STORAGE_KEY = 'lumen.sidebar.recapDefaultsExpanded';
+
+const INCOMPLETE_CUSTOM_RECAP_TEMPLATE_MSG =
+  'That custom template is incomplete. Open “View all templates”, finish title, session context, and sections, then pick it again.';
 
 function readRecapPanelPref(): boolean {
   try {
@@ -78,6 +82,7 @@ export function RecordingInputControls({ className = '' }: { className?: string 
   // away to Settings.
   const [templateModalOpen, setTemplateModalOpen] = useState(false);
   const [templateModalCreate, setTemplateModalCreate] = useState(false);
+  const [recapTemplateError, setRecapTemplateError] = useState<string | null>(null);
 
   const liveSession = status === 'recording' || status === 'paused';
   const lockInputs = liveSession;
@@ -273,13 +278,36 @@ export function RecordingInputControls({ className = '' }: { className?: string 
                 variant="settings"
                 summaryCustomTemplates={settings?.summaryCustomTemplates ?? []}
                 value={settings?.summaryTemplate || 'meeting'}
-                onChange={(id) => void patch({ summaryTemplate: id })}
+                onChange={(id) => {
+                  if (id.startsWith('custom:')) {
+                    const tid = id.slice('custom:'.length);
+                    const selected = (settings?.summaryCustomTemplates ?? []).find(
+                      (t) => t.id === tid
+                    );
+                    if (!selected || !isTemplateValid(selected)) {
+                      setRecapTemplateError(INCOMPLETE_CUSTOM_RECAP_TEMPLATE_MSG);
+                      return;
+                    }
+                  }
+                  setRecapTemplateError(null);
+                  void patch({ summaryTemplate: id });
+                }}
                 disabled={!settings || saving}
                 onManageTemplates={(mode) => {
+                  setRecapTemplateError(null);
                   setTemplateModalCreate(mode === 'create');
                   setTemplateModalOpen(true);
                 }}
               />
+              {recapTemplateError ? (
+                <p
+                  className="text-[10px] leading-snug pt-0.5"
+                  style={{ color: 'var(--lumen-status-warn-text)' }}
+                  role="alert"
+                >
+                  {recapTemplateError}
+                </p>
+              ) : null}
             </div>
 
             <div className="space-y-1">
@@ -363,6 +391,15 @@ export function RecordingInputControls({ className = '' }: { className?: string 
           settings={settings}
           save={save}
           onApplyTemplate={(id) => {
+            if (id.startsWith('custom:')) {
+              const tid = id.slice('custom:'.length);
+              const selected = (settings.summaryCustomTemplates ?? []).find((t) => t.id === tid);
+              if (!selected || !isTemplateValid(selected)) {
+                setRecapTemplateError(INCOMPLETE_CUSTOM_RECAP_TEMPLATE_MSG);
+                return;
+              }
+            }
+            setRecapTemplateError(null);
             void patch({ summaryTemplate: id });
             setTemplateModalOpen(false);
             setTemplateModalCreate(false);

@@ -340,6 +340,11 @@ export function SummaryTemplateManagerModal({
   };
 
   const importPersonalTemplates = async (file: File) => {
+    const maxBytes = 512 * 1024;
+    if (file.size > maxBytes) {
+      setValidationMessage('Import file is too large (max 512 KiB).');
+      return;
+    }
     const raw = await file.text();
     let parsed: unknown;
     try {

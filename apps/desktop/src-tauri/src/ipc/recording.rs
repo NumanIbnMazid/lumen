@@ -173,8 +173,9 @@ pub fn set_capture_system_audio_live(
 }
 
 /// Two-phase stop. Phase 1 (this synchronous call) joins audio threads, finalizes
-/// the WAV writer, and returns immediately so the UI can flip out of "Stopping…"
-/// regardless of how long the recording is. Phase 2 (background thread) encrypts
+/// the WAV writer, waits for the Speechmatics worker on a **dedicated join thread**
+/// (avoids Windows WebView2 deadlocks with async transcript emits), then returns
+/// so the UI can flip out of "Stopping…". Phase 2 (background thread) encrypts
 /// the WAV, deletes the plaintext, writes the three `db.finish_*` rows, and
 /// emits `recording-finalized` with the encrypted path. The frontend triggers
 /// `run_meeting_followup` off that event.
@@ -183,14 +184,28 @@ pub fn stop_recording(
     app: tauri::AppHandle,
     handle: State<'_, Arc<RecordingHandle>>,
     db: State<'_, Arc<DbHandle>>,
-    transcription: State<'_, TranscriptionHandle>,
+    transcription: State<'_, Arc<TranscriptionHandle>>,
 ) -> Result<StopResponse, String> {
     let capture = handle.stop_capture().map_err(|e| e.to_string())?;
     let meeting_id = capture.meeting_id.clone();
     let duration_ms = capture.duration_ms;
 
-    // Drain live ASR before persisting the buffer so no thread races the flush.
-    transcription.stop_and_join();
+    // Join the Speechmatics worker off this invoke stack. On Windows, sync
+    // `app.emit` from that thread while the WebView awaits this IPC handler
+    // can wedge the whole process; `speechmatics` now emits via
+    // `tauri::async_runtime::spawn`, and this avoids nesting its join here.
+    let trx = Arc::clone(&transcription);
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    std::thread::Builder::new()
+        .name("lumen-asr-stop-join".into())
+        .spawn(move || {
+            trx.stop_and_join();
+            let _ = done_tx.send(());
+        })
+        .map_err(|e| format!("failed to spawn asr stop thread: {e}"))?;
+    done_rx
+        .recv()
+        .map_err(|_| "asr stop thread disconnected".to_string())?;
 
     // Recording is over — drop the long debounce. The next enqueue from the encrypt /
     // finalize thread (or the recap pipeline that follows) will push within ~1.5 s.

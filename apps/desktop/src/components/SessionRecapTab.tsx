@@ -688,9 +688,9 @@ function SessionRecapTabInner({
         <div
           className="rounded-2xl border px-4 py-3 text-sm"
           style={{
-            borderColor: 'rgb(244 63 94 / 0.35)',
-            color: 'rgb(251 113 133)',
-            background: 'rgb(244 63 94 / 0.08)',
+            borderColor: 'var(--lumen-status-warn-border)',
+            color: 'var(--lumen-status-warn-text)',
+            background: 'var(--lumen-status-warn-bg)',
           }}
         >
           {error}

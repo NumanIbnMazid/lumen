@@ -122,7 +122,9 @@ pub fn transcript_lines_from_segments(
         .collect()
 }
 
-/// Session context + grouped section list for LLM prompts (matches desktop `buildInstructions`).
+/// Session context + grouped section list for LLM prompts.
+/// Keep semantics aligned with `buildInstructions` in `apps/desktop/src/lib/summaryTemplateCatalog.ts`
+/// (Vitest + `apps/desktop/fixtures/recap-template-contract-fixtures.json` golden cases).
 #[must_use]
 pub fn build_instructions_from_custom_template(t: &SummaryCustomTemplate) -> String {
     let mut lines: Vec<String> = Vec::new();
@@ -267,5 +269,37 @@ mod sidecar_summarize_unit_tests {
         let s = transcript_lines_to_timestamped_transcript(&json);
         assert!(s.contains("[01:05]"));
         assert!(s.contains("A: Hi."));
+    }
+}
+
+#[cfg(test)]
+mod recap_template_contract_fixture_tests {
+    use super::build_instructions_from_custom_template;
+    use crate::ipc::settings::SummaryCustomTemplate;
+
+    const RAW_FIXTURE: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../fixtures/recap-template-contract-fixtures.json"
+    ));
+
+    #[test]
+    fn build_instructions_match_ts_golden_fixture() {
+        let root: serde_json::Value =
+            serde_json::from_str(RAW_FIXTURE).expect("parse recap-template-contract-fixtures.json");
+        let cases = root["buildInstructionsGolden"]
+            .as_array()
+            .expect("buildInstructionsGolden array");
+        for case in cases {
+            let tmpl: SummaryCustomTemplate =
+                serde_json::from_value(case["template"].clone()).expect("deserialize template");
+            let expected = case["expected"].as_str().expect("expected string");
+            let actual = build_instructions_from_custom_template(&tmpl);
+            assert_eq!(
+                actual,
+                expected,
+                "fixture id {:?}",
+                case["id"].as_str().unwrap_or("?")
+            );
+        }
     }
 }
