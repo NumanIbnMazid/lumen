@@ -84,6 +84,12 @@ pub fn get_active_meeting_id(handle: State<'_, Arc<RecordingHandle>>) -> Option<
     handle.active_meeting_id()
 }
 
+/// True only while mic/system capture is active (not during post-stop encrypt).
+#[tauri::command]
+pub fn is_recording_active(handle: State<'_, Arc<RecordingHandle>>) -> bool {
+    handle.is_active()
+}
+
 #[tauri::command]
 pub fn start_recording(
     app: tauri::AppHandle,
@@ -190,6 +196,11 @@ pub fn stop_recording(
     let meeting_id = capture.meeting_id.clone();
     let duration_ms = capture.duration_ms;
 
+    // Audio is halted — unblock every window before waiting on Speechmatics teardown.
+    crate::sync::notifier::set_recording_active(false);
+    crate::sync::notifier::pulse_local_change();
+    let _ = app.emit("recording-stopped", &meeting_id);
+
     // Join the Speechmatics worker off this invoke stack. On Windows, sync
     // `app.emit` from that thread while the WebView awaits this IPC handler
     // can wedge the whole process; `speechmatics` now emits via
@@ -203,18 +214,17 @@ pub fn stop_recording(
             let _ = done_tx.send(());
         })
         .map_err(|e| format!("failed to spawn asr stop thread: {e}"))?;
-    done_rx
-        .recv()
-        .map_err(|_| "asr stop thread disconnected".to_string())?;
-
-    // Recording is over — drop the long debounce. The next enqueue from the encrypt /
-    // finalize thread (or the recap pipeline that follows) will push within ~1.5 s.
-    crate::sync::notifier::set_recording_active(false);
-    crate::sync::notifier::pulse_local_change();
-
-    // Capture is halted now. Broadcast `recording-stopped` immediately so
-    // every window (main + Pulse + overlay) can clear its active state.
-    let _ = app.emit("recording-stopped", &meeting_id);
+    match done_rx.recv_timeout(Duration::from_secs(8)) {
+        Ok(()) => {}
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            eprintln!(
+                "[lumen] Speechmatics stop join timed out after 8s — continuing stop (finalize will still run)"
+            );
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            return Err("asr stop thread disconnected".to_string());
+        }
+    }
 
     // Phase 2: flush live transcript, encryption + DB finalize on a worker thread.
     let db_clone = Arc::clone(&db);

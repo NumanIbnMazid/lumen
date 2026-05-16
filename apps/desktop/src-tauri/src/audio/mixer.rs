@@ -32,9 +32,17 @@ pub const MIXED_RATE: u32 = 16_000;
 const TICK_MS: u64 = 20;
 const TICK_SAMPLES: usize = (MIXED_RATE as u64 * TICK_MS / 1000) as usize; // 320
 
-/// Per-source queue cap (~2 seconds). Hard cap exists to prevent unbounded
-/// growth if one source stalls; in practice the mixer drains at real-time.
-const MAX_BUFFER_SAMPLES: usize = (MIXED_RATE * 2) as usize;
+/// Per-source queue cap (~4 seconds). Hard cap prevents unbounded growth when
+/// one capture path runs ahead of the 20 ms mixer (bursty loopback on Win/macOS).
+const MAX_BUFFER_SAMPLES: usize = (MIXED_RATE * 4) as usize;
+
+/// Drop newest excess samples when over capacity — keeps the drain front
+/// continuous. Dropping the front causes periodic holes (rhythmic clicks).
+fn enforce_queue_cap(buf: &mut VecDeque<f32>) {
+    while buf.len() > MAX_BUFFER_SAMPLES {
+        buf.pop_back();
+    }
+}
 
 pub type SharedWriter = Arc<Mutex<Option<WavWriter<BufWriter<File>>>>>;
 
@@ -59,6 +67,8 @@ struct MixerState {
     // Smoothed AGC gain per source (in linear units, multiplied with f32 PCM).
     mic_gain: Mutex<f32>,
     sys_gain: Mutex<f32>,
+    /// Smoothed duplicate-mic suppression — avoids step gain jumps per 20 ms tick.
+    deecho_gain: Mutex<f32>,
 }
 
 impl Mixer {
@@ -80,6 +90,7 @@ impl Mixer {
             rms_out,
             mic_gain: Mutex::new(1.0),
             sys_gain: Mutex::new(1.0),
+            deecho_gain: Mutex::new(1.0),
         });
         let join_state = Arc::clone(&state);
         let join = std::thread::Builder::new()
@@ -108,9 +119,7 @@ impl Mixer {
         } else {
             buf.extend(samples);
         }
-        while buf.len() > MAX_BUFFER_SAMPLES {
-            buf.pop_front();
-        }
+        enforce_queue_cap(&mut buf);
     }
 
     pub fn set_mic_muted(&self, muted: bool) {
@@ -137,9 +146,7 @@ impl Mixer {
         }
         let mut buf = self.state.sys_buf.lock().unwrap();
         buf.extend(samples);
-        while buf.len() > MAX_BUFFER_SAMPLES {
-            buf.pop_front();
-        }
+        enforce_queue_cap(&mut buf);
     }
 
     pub fn set_paused(&self, paused: bool) {
@@ -234,9 +241,20 @@ fn drain_one_chunk(
         return false;
     }
 
-    let mic_gain = update_agc(&state.mic_gain, mic_chunk);
-    let sys_gain = update_agc(&state.sys_gain, sys_chunk);
-    let deecho_mic_factor = duplicate_mic_suppression(mic_chunk, sys_chunk);
+    // Loopback (WASAPI / SCK) often arrives in bursts smaller than one mixer tick;
+    // running AGC on partial chunks causes gain to pump (rhythmic thumps).
+    let mic_gain = if mic_chunk.len() >= TICK_SAMPLES {
+        update_agc(&state.mic_gain, mic_chunk)
+    } else {
+        *state.mic_gain.lock().unwrap()
+    };
+    let sys_gain = if sys_chunk.len() >= TICK_SAMPLES {
+        update_agc(&state.sys_gain, sys_chunk)
+    } else {
+        *state.sys_gain.lock().unwrap()
+    };
+    let deecho_target = duplicate_mic_suppression(mic_chunk, sys_chunk);
+    let deecho_mic_factor = smooth_deecho_gain(&state.deecho_gain, deecho_target);
 
     // Sum sample-by-sample. Missing samples on either side are zero-padded.
     // Iterator zips elide per-element bounds checks compared to the previous
@@ -293,12 +311,19 @@ fn duplicate_mic_suppression(mic: &[f32], sys: &[f32]) -> f32 {
         best = best.max(norm_corr(mic, sys, lag).abs());
     }
     if best >= 0.82 {
-        0.22
+        0.35
     } else if best >= 0.72 {
-        0.45
+        0.55
     } else {
         1.0
     }
+}
+
+fn smooth_deecho_gain(state: &Mutex<f32>, target: f32) -> f32 {
+    const ALPHA: f32 = 0.15;
+    let mut g = state.lock().unwrap();
+    *g += (target - *g) * ALPHA;
+    *g
 }
 
 fn norm_corr(a: &[f32], b: &[f32], lag: isize) -> f32 {
@@ -439,11 +464,25 @@ impl StreamResampler {
 }
 
 /// Linear-interpolation resample from any rate to `MIXED_RATE` (16 kHz).
-/// Stateless — used by macOS ScreenCaptureKit; live paths use [`StreamResampler`].
-#[cfg(any(test, target_os = "macos"))]
+/// Stateless reference for tests; live paths use [`StreamResampler`].
+#[cfg(test)]
 pub fn resample_to_mixed(samples: &[f32], native_rate: u32) -> Vec<f32> {
     let mut r = StreamResampler::new(native_rate);
     r.push_and_resample(samples)
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    #[test]
+    fn enforce_queue_cap_drops_newest_samples() {
+        let mut buf: VecDeque<f32> = (0..(MAX_BUFFER_SAMPLES + 50)).map(|i| i as f32).collect();
+        enforce_queue_cap(&mut buf);
+        assert_eq!(buf.len(), MAX_BUFFER_SAMPLES);
+        assert_eq!(buf.front().copied(), Some(0.0));
+        assert_eq!(buf.back().copied(), Some((MAX_BUFFER_SAMPLES + 49) as f32));
+    }
 }
 
 #[cfg(test)]

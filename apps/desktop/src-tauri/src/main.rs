@@ -48,8 +48,8 @@ use ipc::{
     recording::{
         check_screen_recording_permission, focus_main_window, get_active_meeting_id,
         get_audio_level, get_recording_duration_ms, hide_pulse_window, is_pulse_window_hidden,
-        is_recording_muted, list_audio_input_devices, minimize_pulse_window, mute_audio,
-        open_pulse_window, pause_recording, request_screen_recording_permission,
+        is_recording_active, is_recording_muted, list_audio_input_devices, minimize_pulse_window,
+        mute_audio, open_pulse_window, pause_recording, request_screen_recording_permission,
         resize_pulse_window, resume_recording, set_capture_system_audio_live, start_recording,
         stop_recording,
     },
@@ -648,6 +648,7 @@ fn main() {
             get_audio_level,
             get_recording_duration_ms,
             get_active_meeting_id,
+            is_recording_active,
             mute_audio,
             is_recording_muted,
             check_screen_recording_permission,

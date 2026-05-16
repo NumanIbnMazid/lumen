@@ -353,17 +353,14 @@ impl RecordingHandle {
             .unwrap_or(0)
     }
 
+    /// Meeting id only while capture is running. Post-stop finalize keeps the live
+    /// transcript in [`post_stop_live`] but must not report as "still recording".
     pub fn active_meeting_id(&self) -> Option<String> {
-        let guard = self.inner.lock().unwrap();
-        if let Some(a) = guard.as_ref() {
-            return Some(a.meeting_id.clone());
-        }
-        drop(guard);
-        self.post_stop_live
+        self.inner
             .lock()
             .unwrap()
             .as_ref()
-            .map(|(id, _)| id.clone())
+            .map(|a| a.meeting_id.clone())
     }
 
     /// In-memory transcript for the active recording (when capture is running).

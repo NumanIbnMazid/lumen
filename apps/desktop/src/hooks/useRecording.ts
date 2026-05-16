@@ -140,7 +140,11 @@ let stoppingInFlight = false;
 function startGlobalListeners(): void {
   // Snapshot the active meeting on every (re)start so that page reloads /
   // hot-reload of the JS bundle re-attach to an in-flight Rust recording.
-  void invoke<string | null>('get_active_meeting_id')
+  void invoke<boolean>('is_recording_active')
+    .then((active) => {
+      if (!active) return;
+      return invoke<string | null>('get_active_meeting_id');
+    })
     .then((id) => {
       if (!id) return;
       lastHeartbeatMs = Date.now();
@@ -292,7 +296,25 @@ function startGlobalListeners(): void {
   meetingIdPollTimer = setInterval(() => {
     const s = currentState;
     if (s.status !== 'recording' && s.status !== 'paused') return;
-    void invoke<string | null>('get_active_meeting_id')
+    void invoke<boolean>('is_recording_active')
+      .then((active) => {
+        if (!active) {
+          setState((cur) => {
+            if (cur.status !== 'recording' && cur.status !== 'paused') return cur;
+            return {
+              ...cur,
+              status: 'idle',
+              meetingId: null,
+              audioLevel: 0,
+              systemAudioActive: false,
+              systemAudioWarning: null,
+              transcriptionBackend: null,
+            };
+          });
+          return null;
+        }
+        return invoke<string | null>('get_active_meeting_id');
+      })
       .then((id) => {
         if (!id) return;
         setState((cur) => (cur.meetingId === id ? cur : { ...cur, meetingId: id }));
@@ -377,7 +399,10 @@ const start = async (): Promise<void> => {
   } catch (e) {
     const msg = String(e);
     if (msg.toLowerCase().includes('already recording')) {
-      const id = await invoke<string | null>('get_active_meeting_id').catch(() => null);
+      const active = await invoke<boolean>('is_recording_active').catch(() => false);
+      const id = active
+        ? await invoke<string | null>('get_active_meeting_id').catch(() => null)
+        : null;
       if (id) {
         setState((s) => ({ ...s, status: 'recording', meetingId: id, error: null }));
         await invokeWithFeedback<void>('open_pulse_window', { meeting_id: id, meetingId: id });
