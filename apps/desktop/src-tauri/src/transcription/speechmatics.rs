@@ -621,23 +621,6 @@ fn is_non_retryable_error(err: &str) -> bool {
         || lower.contains("invalid speechmatics api key")
 }
 
-/// Speechmatics returns anonymous diarized speakers as `S1`, `S2`, … and
-/// enrollment-matched speakers as the **label** the enrollment was sent with
-/// (e.g. `"Alice"`). Distinguishing the two lets the live pipeline auto-
-/// recognise a previously-named speaker on subsequent sessions instead of
-/// forcing the user to rename them every time.
-///
-/// Conservative regex: only `S` followed by one or more ASCII digits is
-/// treated as anonymous. Anything else — including unusual user labels that
-/// happen to start with `S` (e.g. `"Sara"`) — is assumed to be a real name.
-fn is_anonymous_speechmatics_label(label: &str) -> bool {
-    let bytes = label.as_bytes();
-    if bytes.len() < 2 || bytes[0] != b'S' {
-        return false;
-    }
-    bytes[1..].iter().all(|b| b.is_ascii_digit())
-}
-
 fn build_speechmatics_enrollments(db: &Arc<DbHandle>) -> Result<Vec<Enrollment>, String> {
     let enrollments = db
         .get_enrollments_by_vendor("speechmatics")
@@ -708,59 +691,15 @@ fn persist_speakers_result_db(v: &Value, meeting_id: &str, db: &Arc<DbHandle>) {
 
         // If the speaker is already named or linked, take the immediate fast path —
         // create the `voice_profile_identifier` rows now so the very next session
-        // benefits without waiting for another user action. Anonymous speakers (no
-        // name / no profile / Speechmatics label still `S<N>`) fall through with
-        // their identifiers safely stashed for `assign_speaker_name` to consume
-        // later.
-        //
-        // Cross-session auto-link: when Speechmatics has matched a prior enrollment
-        // it returns the **enrollment label** (e.g. `"Alice"`) as `speaker.label`.
-        // The speaker row created by `push_final_segment` therefore arrives here
-        // with `label = "Alice"`, but with `name = None` / `voice_profile_id = None`
-        // unless `emit_segment`'s live-path lookup already linked it. If we silently
-        // `continue` for those rows the saved enrollment never propagates onto the
-        // new speaker — meaning every future session shows the speaker as anonymous
-        // and the user has to rename them every time. Treat a non-anonymous label
-        // as a confirmed enrollment match: pull the existing `voice_profile` by
-        // name, auto-name the speaker, and link.
+        // benefits without waiting for another user action. Anonymous speakers fall
+        // through with their identifiers safely stashed for `assign_speaker_name` to
+        // consume later.
         let profile_id = if let Some(existing) = speaker.voice_profile_id.clone() {
             existing
         } else if let Some(name) = speaker.name.clone() {
             match db.upsert_voice_profile_by_name(&name) {
                 Ok(id) if !id.is_empty() => id,
                 _ => continue,
-            }
-        } else if !is_anonymous_speechmatics_label(&speaker.label) {
-            let label = speaker.label.clone();
-            match db.find_voice_profile_id_by_name_for_current_user(&label) {
-                Ok(Some(vp_id)) => {
-                    log::info!(
-                        "[speechmatics] cross-session auto-link: speaker {} (label '{}') → voice_profile {}",
-                        speaker.id,
-                        label,
-                        vp_id
-                    );
-                    // Auto-name the speaker so the UI shows the enrolled name via
-                    // `speaker.name` directly (not just via the label fallback) and
-                    // future flushes carry the name into the document/cloud sync.
-                    if let Err(e) = db.update_speaker_name(&speaker.id, &label) {
-                        log::warn!(
-                            "[speechmatics] auto-name on cross-session match failed for {}: {}",
-                            speaker.id,
-                            e
-                        );
-                    }
-                    vp_id
-                }
-                Ok(None) => continue,
-                Err(e) => {
-                    log::warn!(
-                        "[speechmatics] enrollment lookup for label '{}' failed: {}",
-                        label,
-                        e
-                    );
-                    continue;
-                }
             }
         } else {
             continue;
@@ -829,36 +768,6 @@ fn emit_segment(
         .map(str::to_string);
 
     if let Some(buf) = live_buffer {
-        // When Speechmatics returns a non-anonymous label (e.g. "Alice"),
-        // it has matched a prior enrollment. Pre-resolve the existing
-        // voice_profile so the buffer creates the speaker row already
-        // named + linked — without this the user sees "Alice" only via
-        // the UI's label fallback and the speaker row stays unlinked
-        // forever (next session repeats the same situation).
-        let enrollment_match: Option<(String, String)> = speaker_label
-            .as_deref()
-            .filter(|label| !is_anonymous_speechmatics_label(label))
-            .and_then(
-                |label| match db.find_voice_profile_id_by_name_for_current_user(label) {
-                    Ok(Some(vp_id)) => {
-                        log::info!(
-                            "[speechmatics] live enrollment match: label '{}' → voice_profile {}",
-                            label,
-                            vp_id
-                        );
-                        Some((label.to_string(), vp_id))
-                    }
-                    Ok(None) => None,
-                    Err(e) => {
-                        log::warn!(
-                            "[speechmatics] enrollment lookup for '{}' failed: {}",
-                            label,
-                            e
-                        );
-                        None
-                    }
-                },
-            );
         let (row, is_new_speaker) = buf.push_final_segment(
             start_ms,
             end_ms,
@@ -866,9 +775,6 @@ fn emit_segment(
             Some(lang.clone()),
             None,
             speaker_label.as_deref(),
-            enrollment_match
-                .as_ref()
-                .map(|(n, v)| (n.as_str(), v.as_str())),
         );
         if is_new_speaker {
             emit_nonblocking(app, "speaker-updated", meeting_id.to_string());
@@ -1131,85 +1037,6 @@ mod tests {
             speaker.voice_profile_id.is_some(),
             "named speaker must be linked to a voice_profile by the fast-path"
         );
-    }
-
-    #[test]
-    fn anonymous_label_classifier_distinguishes_speechmatics_defaults_from_names() {
-        assert!(is_anonymous_speechmatics_label("S1"));
-        assert!(is_anonymous_speechmatics_label("S2"));
-        assert!(is_anonymous_speechmatics_label("S99"));
-        assert!(!is_anonymous_speechmatics_label("Alice"));
-        assert!(!is_anonymous_speechmatics_label("Sara"));
-        assert!(!is_anonymous_speechmatics_label("Speaker 1"));
-        // Empty / single-char / non-S-prefixed
-        assert!(!is_anonymous_speechmatics_label(""));
-        assert!(!is_anonymous_speechmatics_label("S"));
-        assert!(!is_anonymous_speechmatics_label("A1"));
-    }
-
-    #[test]
-    fn persist_speakers_result_auto_links_on_cross_session_label_match() {
-        // Scenario: session 1, user named "Alice"; voice_profile + identifier persisted.
-        // Session 2, Speechmatics matched Alice's enrollment and returned the label
-        // "Alice" on the new (anonymous-on-our-side) speaker row. The post-stop replay
-        // must recognise this and auto-link the new speaker to the existing profile,
-        // *and* auto-name the speaker so the UI shows "Alice" via `speaker.name`
-        // (not just the label fallback) and so the rebuilt transcript_document
-        // carries the link onward.
-        let db = Arc::new(DbHandle::open_in_memory().unwrap());
-        let profile_id = db.upsert_voice_profile_by_name("Alice").unwrap();
-        assert!(!profile_id.is_empty());
-
-        db.insert_meeting("m-sess-2").unwrap();
-        // Speaker row created by `push_final_segment` for the new session — label
-        // "Alice" (from Speechmatics's enrollment match), but unlinked locally.
-        let spk = db.insert_speaker_streaming("m-sess-2", "Alice").unwrap();
-        assert!(spk.name.is_none());
-        assert!(spk.voice_profile_id.is_none());
-
-        let payload = serde_json::json!({
-            "speakers": [
-                { "label": "Alice", "speaker_identifiers": ["voice-print-fresh"] }
-            ]
-        });
-        persist_speakers_result_db(&payload, "m-sess-2", &db);
-
-        let healed = db
-            .get_speaker_by_label("m-sess-2", "Alice")
-            .unwrap()
-            .expect("speaker exists");
-        assert_eq!(
-            healed.voice_profile_id.as_deref(),
-            Some(profile_id.as_str())
-        );
-        assert_eq!(healed.name.as_deref(), Some("Alice"));
-    }
-
-    #[test]
-    fn persist_speakers_result_does_not_auto_link_anonymous_label() {
-        // Counter-test: an "S1" label without a matching profile must remain
-        // anonymous (identifiers stashed for a future `assign_speaker_name`).
-        let db = Arc::new(DbHandle::open_in_memory().unwrap());
-        db.insert_meeting("m-anon-2").unwrap();
-        let spk = db.insert_speaker_streaming("m-anon-2", "S1").unwrap();
-
-        let payload = serde_json::json!({
-            "speakers": [
-                { "label": "S1", "speaker_identifiers": ["abc"] }
-            ]
-        });
-        persist_speakers_result_db(&payload, "m-anon-2", &db);
-
-        let after = db
-            .get_speaker_by_label("m-anon-2", "S1")
-            .unwrap()
-            .expect("speaker exists");
-        assert!(after.name.is_none());
-        assert!(after.voice_profile_id.is_none());
-        let stash = db
-            .get_pending_speechmatics_identifiers_for_speaker(&spk.id)
-            .unwrap();
-        assert_eq!(stash, vec!["abc".to_string()]);
     }
 
     #[test]

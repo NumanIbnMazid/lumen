@@ -108,14 +108,6 @@ CREATE TABLE IF NOT EXISTS voice_embedding (
     row_version INTEGER NOT NULL DEFAULT 1
 );
 
--- `UNIQUE (voice_profile_id, vendor, identifier)` (NOT `UNIQUE (vendor, identifier)`):
--- per-profile uniqueness so two distinct profiles — typically belonging to
--- different users on cross-device sync — can each independently claim the same
--- Speechmatics opaque speaker_identifier. The previous global constraint
--- silently no-oped `INSERT OR IGNORE` whenever user A had already enrolled the
--- same voice, leaving user B's profile permanently un-enrolled. Local v31
--- migration applies the same change to existing Turso instances; see
--- apps/desktop/src-tauri/src/db/migrations/sql/0031_voice_profile_identifier_per_profile_unique.sql.
 CREATE TABLE IF NOT EXISTS voice_profile_identifier (
     id TEXT PRIMARY KEY,
     voice_profile_id TEXT NOT NULL REFERENCES voice_profile (id),
@@ -126,7 +118,7 @@ CREATE TABLE IF NOT EXISTS voice_profile_identifier (
     updated_at INTEGER,
     deleted_at INTEGER,
     row_version INTEGER NOT NULL DEFAULT 1,
-    UNIQUE (voice_profile_id, vendor, identifier)
+    UNIQUE (vendor, identifier)
 );
 
 CREATE TABLE IF NOT EXISTS summary (
