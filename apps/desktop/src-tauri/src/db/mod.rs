@@ -296,6 +296,13 @@ const M29_SUMMARY_PRIVATE_NOTES_DOCUMENTS: &str =
 /// payloads survive long enough for `assign_speaker_name` to wire them into the voice library.
 const M30_SPEAKER_PENDING_SPEECHMATICS_IDENTIFIERS: &str =
     include_str!("migrations/sql/0030_speaker_pending_speechmatics_identifiers.sql");
+/// v30 → v31 — per-profile `UNIQUE(voice_profile_id, vendor, identifier)` on
+/// `voice_profile_identifier`. The previous global `UNIQUE(vendor, identifier)`
+/// silently no-oped `INSERT OR IGNORE` whenever a Speechmatics identifier was
+/// already linked to *another* user's profile, which prevented user-isolated
+/// enrollment.
+const M31_VOICE_PROFILE_IDENTIFIER_PER_PROFILE_UNIQUE: &str =
+    include_str!("migrations/sql/0031_voice_profile_identifier_per_profile_unique.sql");
 
 /// Incremental migrations — index = (user_version - 1).
 /// Each entry is applied exactly once, then `PRAGMA user_version` is bumped.
@@ -450,6 +457,9 @@ const MIGRATIONS: &[&str] = &[
     // v29 → v30: speaker.pending_speechmatics_identifiers — survive anonymous-speaker
     // SpeakersResult payloads so post-session naming can wire enrollments.
     M30_SPEAKER_PENDING_SPEECHMATICS_IDENTIFIERS,
+    // v30 → v31: voice_profile_identifier unique-per-profile so user A's enrollment
+    // doesn't poison user B's INSERT OR IGNORE (see migration file for the failure mode).
+    M31_VOICE_PROFILE_IDENTIFIER_PER_PROFILE_UNIQUE,
 ];
 
 /// v24 → v25 — covering claim index (F26) + speaker_embedding.server_version column (F24).
@@ -5039,6 +5049,50 @@ impl DbHandle {
         Ok(serde_json::from_str(&existing_json).unwrap_or_else(|_| Vec::new()))
     }
 
+    /// Read-only lookup of an existing voice_profile by name, scoped to the
+    /// current actor (Supabase user_id, env override, or empty). Orphan
+    /// profiles (`user_id IS NULL`) are also returned so installs that named
+    /// speakers before signing in keep working post-sign-in — mirrors the
+    /// same widening as [`Self::get_enrollments_by_vendor`].
+    ///
+    /// **Crucial**: this is read-only. Unlike [`Self::upsert_voice_profile_by_name`]
+    /// it never creates a new profile, which means the live transcript
+    /// pipeline can call it safely from the recv loop without leaking new
+    /// rows when Speechmatics returns a not-yet-enrolled label.
+    pub fn find_voice_profile_id_by_name_for_current_user(
+        &self,
+        name: &str,
+    ) -> Result<Option<String>, DbError> {
+        let cleaned = name.trim();
+        if cleaned.is_empty() {
+            return Ok(None);
+        }
+        let stamp_uid = voice_library_stamp_user_id();
+        let conn = self.conn.lock().unwrap();
+        if let Some(ref uid) = stamp_uid {
+            let mut stmt = conn.prepare(
+                "SELECT id FROM voice_profile \
+                 WHERE lower(name) = lower(?1) \
+                   AND (user_id IS NULL OR user_id = ?2) \
+                 ORDER BY (user_id = ?2) DESC, created_at ASC \
+                 LIMIT 1",
+            )?;
+            return stmt
+                .query_row(params![cleaned, uid], |row| row.get::<_, String>(0))
+                .optional()
+                .map_err(DbError::from);
+        }
+        let mut stmt = conn.prepare(
+            "SELECT id FROM voice_profile \
+             WHERE lower(name) = lower(?1) \
+             ORDER BY created_at ASC \
+             LIMIT 1",
+        )?;
+        stmt.query_row(params![cleaned], |row| row.get::<_, String>(0))
+            .optional()
+            .map_err(DbError::from)
+    }
+
     pub fn upsert_voice_profile_by_name(&self, name: &str) -> Result<String, DbError> {
         let cleaned = name.trim();
         if cleaned.is_empty() {
@@ -8726,6 +8780,7 @@ mod streaming_insert_tests {
             Some("en".into()),
             None,
             Some("S1"),
+            None,
         );
         db.flush_live_transcript_buffer(&mid, &buf).expect("flush");
 
@@ -8750,6 +8805,7 @@ mod streaming_insert_tests {
             Some("en".into()),
             None,
             Some("S1"),
+            None,
         );
         db.flush_live_transcript_buffer(&mid, &buf).expect("flush");
         let n = db
@@ -8772,6 +8828,7 @@ mod streaming_insert_tests {
             Some("en".into()),
             None,
             Some("S1"),
+            None,
         );
         db.flush_live_transcript_buffer(&mid, &buf).expect("flush");
         db.sync_transcript_document_snapshot(&mid, "live_only")
@@ -8798,6 +8855,7 @@ mod streaming_insert_tests {
             Some("en".into()),
             None,
             Some("S1"),
+            None,
         );
         db.flush_live_transcript_buffer(&mid, &buf).expect("flush");
         let before = db
@@ -8839,6 +8897,7 @@ mod streaming_insert_tests {
             Some("en".into()),
             None,
             Some("S1"),
+            None,
         );
         db.flush_live_transcript_buffer(&mid, &buf).expect("flush");
         assert!(db
@@ -9144,5 +9203,144 @@ mod speaker_pending_speechmatics_identifiers_tests {
             .get_pending_speechmatics_identifiers_for_speaker(&spk_id)
             .unwrap();
         assert_eq!(restored, vec!["device-A", "device-A-2"]);
+    }
+}
+
+#[cfg(test)]
+mod voice_profile_identifier_per_profile_unique_tests {
+    //! Migration v31: `voice_profile_identifier` now uses per-profile uniqueness
+    //! so two distinct voice_profiles can each hold the same Speechmatics
+    //! `(vendor, identifier)` pair. Required for per-user enrollment isolation —
+    //! without it `INSERT OR IGNORE` silently no-ops User B's enrollment whenever
+    //! User A already enrolled the same voice on a shared device.
+    use super::*;
+
+    fn db_with_two_profiles() -> (DbHandle, String, String) {
+        let db = DbHandle::open_in_memory().expect("open in-memory DB");
+        // Two distinct profile rows. In the real world these would have
+        // different `user_id` stamps (one per Supabase account); the constraint
+        // change has to permit them regardless of how user_id is set.
+        let now = now_ms();
+        let conn = db.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO voice_profile (id, name, created_at) VALUES (?1, ?2, ?3)",
+            params!["vp-alice", "Alice", now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO voice_profile (id, name, created_at) VALUES (?1, ?2, ?3)",
+            params!["vp-bob", "Bob", now],
+        )
+        .unwrap();
+        drop(conn);
+        (db, "vp-alice".into(), "vp-bob".into())
+    }
+
+    #[test]
+    fn same_identifier_can_link_to_two_different_profiles() {
+        let (db, alice, bob) = db_with_two_profiles();
+        db.insert_voice_profile_identifier(&alice, "speechmatics", "voice-print-xyz")
+            .expect("alice insert");
+        db.insert_voice_profile_identifier(&bob, "speechmatics", "voice-print-xyz")
+            .expect("bob insert");
+
+        let conn = db.conn.lock().unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM voice_profile_identifier \
+                 WHERE vendor = ?1 AND identifier = ?2",
+                params!["speechmatics", "voice-print-xyz"],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            count, 2,
+            "post-v31, both profiles must independently hold the same Speechmatics identifier"
+        );
+    }
+
+    #[test]
+    fn duplicate_insert_into_same_profile_is_still_a_noop() {
+        // Per-profile UNIQUE must still prevent the same identifier appearing
+        // twice on the same profile — INSERT OR IGNORE quietly skips.
+        let (db, alice, _bob) = db_with_two_profiles();
+        db.insert_voice_profile_identifier(&alice, "speechmatics", "abc")
+            .unwrap();
+        db.insert_voice_profile_identifier(&alice, "speechmatics", "abc")
+            .unwrap();
+        let conn = db.conn.lock().unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM voice_profile_identifier \
+                 WHERE voice_profile_id = ?1 AND vendor = ?2 AND identifier = ?3",
+                params![&alice, "speechmatics", "abc"],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+}
+
+#[cfg(test)]
+mod voice_profile_name_lookup_tests {
+    //! `find_voice_profile_id_by_name_for_current_user` is the read-only lookup
+    //! powering live enrollment auto-recognition: when Speechmatics returns a
+    //! non-anonymous label, we map it to an existing profile *without* creating
+    //! a new one (which `upsert_voice_profile_by_name` would do).
+    use super::*;
+
+    #[test]
+    fn returns_none_for_unknown_name() {
+        let db = DbHandle::open_in_memory().unwrap();
+        assert!(db
+            .find_voice_profile_id_by_name_for_current_user("Nobody")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn returns_existing_profile_id_when_name_matches() {
+        let db = DbHandle::open_in_memory().unwrap();
+        let pid = db.upsert_voice_profile_by_name("Alice").unwrap();
+        let found = db
+            .find_voice_profile_id_by_name_for_current_user("Alice")
+            .unwrap()
+            .expect("must find Alice");
+        assert_eq!(found, pid);
+    }
+
+    #[test]
+    fn name_match_is_case_insensitive_and_trimmed() {
+        let db = DbHandle::open_in_memory().unwrap();
+        let pid = db.upsert_voice_profile_by_name("Alice").unwrap();
+        assert_eq!(
+            db.find_voice_profile_id_by_name_for_current_user("  alice  ")
+                .unwrap()
+                .as_deref(),
+            Some(pid.as_str())
+        );
+        assert_eq!(
+            db.find_voice_profile_id_by_name_for_current_user("ALICE")
+                .unwrap()
+                .as_deref(),
+            Some(pid.as_str())
+        );
+    }
+
+    #[test]
+    fn lookup_does_not_create_a_new_profile() {
+        // Critical: the live recv loop calls this on every enrollment-match attempt;
+        // it must be pure read-only or we'd leak phantom profiles for every
+        // unrecognised label.
+        let db = DbHandle::open_in_memory().unwrap();
+        assert!(db
+            .find_voice_profile_id_by_name_for_current_user("Ghost")
+            .unwrap()
+            .is_none());
+        let conn = db.conn.lock().unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM voice_profile", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
     }
 }
