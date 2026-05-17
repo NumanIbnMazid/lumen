@@ -135,7 +135,8 @@ export function describeUnknownError(reason: unknown): UserFacingError {
   if (lower.includes('not on your list anymore')) {
     return {
       title: 'Device not found',
-      userMessage: 'That device is no longer on your list. Close and reopen Settings if it still appears.',
+      userMessage:
+        'That device is no longer on your list. Close and reopen Settings if it still appears.',
       code: C_DEVICE_SETTINGS,
       copyReportText: buildCopyBlock(
         C_DEVICE_SETTINGS,
