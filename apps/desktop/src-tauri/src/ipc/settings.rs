@@ -570,10 +570,10 @@ pub fn get_settings() -> Settings {
     s
 }
 
-#[tauri::command]
-pub fn save_settings(
-    app_handle: tauri::AppHandle,
-    db: tauri::State<'_, Arc<crate::db::DbHandle>>,
+/// Persists settings to disk and queues `user_preferences` for cloud push when signed in.
+pub fn save_settings_inner(
+    app_handle: &tauri::AppHandle,
+    db: &Arc<crate::db::DbHandle>,
     mut settings: Settings,
 ) -> Result<Settings, String> {
     let path = settings_path();
@@ -617,9 +617,18 @@ pub fn save_settings(
     settings.config_revision = current.config_revision + 1;
     let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
     std::fs::write(&path, json).map_err(|e| e.to_string())?;
-    let _ = queue_user_preferences_for_cloud_sync(db.inner());
+    let _ = queue_user_preferences_for_cloud_sync(db);
     let _ = app_handle.emit("settings-changed", settings.clone());
     Ok(settings)
+}
+
+#[tauri::command]
+pub fn save_settings(
+    app_handle: tauri::AppHandle,
+    db: tauri::State<'_, Arc<crate::db::DbHandle>>,
+    settings: Settings,
+) -> Result<Settings, String> {
+    save_settings_inner(&app_handle, db.inner(), settings)
 }
 
 #[cfg(test)]

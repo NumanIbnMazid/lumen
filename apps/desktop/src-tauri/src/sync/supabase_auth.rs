@@ -7,7 +7,7 @@
 
 use std::fs::OpenOptions;
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,14 @@ use tokio::time::timeout;
 /// Matches [`crate::main::APP_IDENTIFIER`] (`tauri.conf.json` identifier).
 const APP_DATA_SUBDIR: &str = "app.lumen.desktop";
 const REFRESH_TOKEN_FILENAME: &str = "supabase_refresh_token.json";
+
+/// Service/user identifiers for the OS keychain entry that holds the Supabase refresh token
+/// payload when the `secure_token_storage` feature is enabled. Kept distinct from the file
+/// name so the keychain row is greppable in macOS Keychain Access / Windows Credential Manager.
+#[cfg(feature = "secure_token_storage")]
+const KEYCHAIN_SERVICE: &str = "app.lumen.desktop";
+#[cfg(feature = "secure_token_storage")]
+const KEYCHAIN_USER: &str = "supabase_refresh_token";
 
 /// Loopback redirect for OAuth (PKCE). Must be allowed in Supabase → Authentication → URL config.
 const OAUTH_CALLBACK_PORT: u16 = 57483;
@@ -173,7 +181,7 @@ pub struct SupabaseSession {
     pub expires_at_unix: i64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SupabaseAuthStatus {
     pub signed_in: bool,
@@ -240,62 +248,153 @@ fn refresh_token_path() -> Option<PathBuf> {
     dirs::data_local_dir().map(|d| d.join(APP_DATA_SUBDIR).join(REFRESH_TOKEN_FILENAME))
 }
 
-fn read_persisted_refresh_payload() -> Option<PersistedRefreshPayload> {
-    let path = refresh_token_path()?;
+/// File-backed persistence helper. Pure I/O on a caller-supplied path so tests can
+/// exercise the round-trip without touching the user's real `~/Library/Application
+/// Support` directory or the OS keychain.
+fn read_file_refresh_payload(path: &Path) -> Option<PersistedRefreshPayload> {
     let raw = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&raw).ok()
 }
 
-fn write_persisted_refresh_payload(payload: &PersistedRefreshPayload) -> Result<(), String> {
-    // Audit F11: tightening — refresh token persists to OS app data dir. The full keychain
-    // migration (via the `keyring` crate) needs a new Cargo dep, gated below behind the
-    // `secure_token_storage` feature so the build still works without the dep. The
-    // always-on fallback path narrows file permissions to 0600 on Unix as defence-in-depth.
-    let path =
-        refresh_token_path().ok_or_else(|| "could not resolve app data directory".to_string())?;
+fn write_file_refresh_payload(
+    path: &Path,
+    payload: &PersistedRefreshPayload,
+) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create app data dir: {e}"))?;
     }
     let json =
         serde_json::to_string(payload).map_err(|e| format!("serialize refresh payload: {e}"))?;
+    std::fs::write(path, &json).map_err(|e| format!("write refresh token file: {e}"))?;
+    // Audit F11 fallback: best-effort chmod 0600 on Unix so the file is not world-readable
+    // when it ends up in a synced folder. No-op on Windows; ACLs there are inherited from
+    // the user profile directory.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o600);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
+    Ok(())
+}
+
+/// Reads the persisted refresh payload from the canonical location. With
+/// `secure_token_storage` enabled (default), the OS keychain is the source of truth;
+/// the file is consulted as a fallback so refresh tokens written on a previous build
+/// (or via the file-fallback write path) are still recovered. Without the feature,
+/// only the file is read.
+///
+/// Returning `None` here causes [`restore_session_from_disk`] to leave the user
+/// signed out, so the keychain branch must stay symmetric with
+/// [`write_persisted_refresh_payload`] — that asymmetry was the bug where every
+/// app restart looked like an implicit sign-out.
+fn read_persisted_refresh_payload() -> Option<PersistedRefreshPayload> {
+    #[cfg(feature = "secure_token_storage")]
+    {
+        match read_keychain_refresh_payload() {
+            Ok(Some(p)) => return Some(p),
+            Ok(None) => {
+                // No keychain entry yet (fresh install, or upgrade from a pre-keychain
+                // build) — fall through to the file path below.
+            }
+            Err(e) => {
+                log::warn!(
+                    "supabase auth: keychain read failed ({e}); falling back to refresh token file so the user stays signed in"
+                );
+            }
+        }
+    }
+
+    let path = refresh_token_path()?;
+    read_file_refresh_payload(&path)
+}
+
+fn write_persisted_refresh_payload(payload: &PersistedRefreshPayload) -> Result<(), String> {
+    // Audit F11: refresh token persists to OS keychain when `secure_token_storage` is
+    // on (the default); plaintext file fallback narrows permissions to 0600 on Unix as
+    // defence-in-depth. The fallback also activates when keychain writes are rejected
+    // — for example, dev rebuilds on macOS can flip the signing identity and revoke
+    // ACL on the existing Keychain entry, which used to leave the user permanently
+    // signed out across restarts. The fallback file keeps sign-in working in that
+    // case; the next successful keychain write removes it again.
+    let path =
+        refresh_token_path().ok_or_else(|| "could not resolve app data directory".to_string())?;
 
     #[cfg(feature = "secure_token_storage")]
     {
-        // Orchestrator must add `keyring = "3"` to Cargo.toml AND `secure_token_storage = ["dep:keyring"]`
-        // (or similar) under `[features]` for this branch to compile.
-        use keyring::Entry;
-        let entry = Entry::new("app.lumen.desktop", "supabase_refresh_token")
-            .map_err(|e| format!("keyring entry: {e}"))?;
-        entry
-            .set_password(&json)
-            .map_err(|e| format!("keyring set_password: {e}"))?;
-        // Best-effort: remove any stale plaintext file from earlier installs.
-        let _ = std::fs::remove_file(&path);
-        return Ok(());
-    }
-
-    #[cfg(not(feature = "secure_token_storage"))]
-    {
-        std::fs::write(&path, &json).map_err(|e| format!("write refresh token file: {e}"))?;
-        // Audit F11 fallback: best-effort chmod 0600 on Unix so the file is not world-readable
-        // when it ends up in a synced folder. No-op on Windows; ACLs there are inherited from
-        // the user profile directory.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Ok(meta) = std::fs::metadata(&path) {
-                let mut perms = meta.permissions();
-                perms.set_mode(0o600);
-                let _ = std::fs::set_permissions(&path, perms);
+        match write_keychain_refresh_payload(payload) {
+            Ok(()) => {
+                // Best-effort: remove any stale plaintext file from earlier installs
+                // or from a previous keychain-failure fallback write.
+                let _ = std::fs::remove_file(&path);
+                return Ok(());
+            }
+            Err(e) => {
+                log::warn!(
+                    "supabase auth: keychain write failed ({e}); persisting refresh token to file at {} so sign-in survives app restart",
+                    path.display()
+                );
+                // Fall through to file write below.
             }
         }
-        Ok(())
     }
+
+    write_file_refresh_payload(&path, payload)
 }
 
 fn delete_persisted_refresh_payload() {
+    // Delete from both surfaces so the user is fully signed out regardless of which
+    // path is currently authoritative. A signed-out user who left a stale keychain
+    // entry behind would otherwise be silently re-signed-in on next restart.
+    #[cfg(feature = "secure_token_storage")]
+    {
+        if let Err(e) = delete_keychain_refresh_payload() {
+            log::warn!("supabase auth: keychain delete failed: {e}");
+        }
+    }
     if let Some(path) = refresh_token_path() {
         let _ = std::fs::remove_file(path);
+    }
+}
+
+#[cfg(feature = "secure_token_storage")]
+fn read_keychain_refresh_payload() -> Result<Option<PersistedRefreshPayload>, String> {
+    use keyring::Entry;
+    let entry =
+        Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_USER).map_err(|e| format!("keyring entry: {e}"))?;
+    match entry.get_password() {
+        Ok(json) => serde_json::from_str::<PersistedRefreshPayload>(&json)
+            .map(Some)
+            .map_err(|e| format!("parse keychain payload: {e}")),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(e) => Err(format!("keyring get_password: {e}")),
+    }
+}
+
+#[cfg(feature = "secure_token_storage")]
+fn write_keychain_refresh_payload(payload: &PersistedRefreshPayload) -> Result<(), String> {
+    use keyring::Entry;
+    let entry =
+        Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_USER).map_err(|e| format!("keyring entry: {e}"))?;
+    let json =
+        serde_json::to_string(payload).map_err(|e| format!("serialize refresh payload: {e}"))?;
+    entry
+        .set_password(&json)
+        .map_err(|e| format!("keyring set_password: {e}"))
+}
+
+#[cfg(feature = "secure_token_storage")]
+fn delete_keychain_refresh_payload() -> Result<(), String> {
+    use keyring::Entry;
+    let entry =
+        Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_USER).map_err(|e| format!("keyring entry: {e}"))?;
+    match entry.delete_credential() {
+        Ok(()) => Ok(()),
+        Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(format!("keyring delete_credential: {e}")),
     }
 }
 
@@ -895,5 +994,79 @@ mod pkce_tests {
             pkce_challenge_s256(verifier),
             "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
         );
+    }
+}
+
+/// Regression tests for the persisted refresh-token round-trip. These exercise the
+/// file fallback path directly so they never reach the real OS keychain: the bug
+/// they lock in is that a previously-written refresh payload is still readable on
+/// the next launch (which was broken when the keychain branch was added to writes
+/// without a matching read).
+#[cfg(test)]
+mod refresh_payload_persistence_tests {
+    use super::{read_file_refresh_payload, write_file_refresh_payload, PersistedRefreshPayload};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    fn tmp_path(name: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "lumen-test-refresh-{}-{}-{}.json",
+            std::process::id(),
+            n,
+            name,
+        ))
+    }
+
+    #[test]
+    fn file_round_trip_preserves_refresh_token() {
+        let path = tmp_path("round-trip");
+        let _ = std::fs::remove_file(&path);
+        let payload = PersistedRefreshPayload {
+            refresh_token: "rt_round_trip_abcdef-12345".to_string(),
+        };
+        write_file_refresh_payload(&path, &payload).expect("write");
+        let read = read_file_refresh_payload(&path).expect("read");
+        assert_eq!(read.refresh_token, payload.refresh_token);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn read_returns_none_when_file_missing() {
+        let path = tmp_path("missing");
+        let _ = std::fs::remove_file(&path);
+        assert!(read_file_refresh_payload(&path).is_none());
+    }
+
+    #[test]
+    fn read_returns_none_for_unparseable_payload() {
+        let path = tmp_path("garbage");
+        std::fs::write(&path, b"not-json").expect("seed");
+        assert!(read_file_refresh_payload(&path).is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_is_chmod_0600_after_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = tmp_path("perms");
+        let _ = std::fs::remove_file(&path);
+        write_file_refresh_payload(
+            &path,
+            &PersistedRefreshPayload {
+                refresh_token: "rt_perms".into(),
+            },
+        )
+        .expect("write");
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_file(&path);
     }
 }

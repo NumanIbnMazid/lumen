@@ -1,7 +1,9 @@
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { useSyncExternalStore } from 'react';
 
 import type { SyncStatusSummary } from '../lib/diagnosticsTypes.js';
+import { isTauriRuntime } from '../lib/tauriRuntime.js';
 
 const KNOWN_STATUSES = new Set([
   'synced',
@@ -37,6 +39,7 @@ let consecutiveFailures = 0;
 const subscribers = new Set<() => void>();
 let pollTimer: ReturnType<typeof setTimeout> | undefined;
 let subscriberCount = 0;
+let settingsListenerReady = false;
 
 function emit() {
   for (const cb of subscribers) cb();
@@ -51,6 +54,12 @@ function subscribe(cb: () => void): () => void {
   subscriberCount += 1;
   if (subscriberCount === 1) {
     void pollLoop();
+    if (!settingsListenerReady && isTauriRuntime()) {
+      settingsListenerReady = true;
+      void listen('settings-changed', () => {
+        refreshSyncStatus();
+      });
+    }
   }
   return () => {
     subscribers.delete(cb);
@@ -62,8 +71,7 @@ function subscribe(cb: () => void): () => void {
   };
 }
 
-async function pollLoop(): Promise<void> {
-  if (subscriberCount === 0) return;
+async function fetchSyncStatus(): Promise<void> {
   try {
     const s = await invoke<SyncStatusSummary>('get_sync_status_summary');
     if (!KNOWN_STATUSES.has(s.status)) {
@@ -82,6 +90,11 @@ async function pollLoop(): Promise<void> {
     }
   }
   emit();
+}
+
+async function pollLoop(): Promise<void> {
+  if (subscriberCount === 0) return;
+  await fetchSyncStatus();
   if (subscriberCount === 0) return;
   const delay =
     consecutiveFailures >= 5
@@ -89,9 +102,14 @@ async function pollLoop(): Promise<void> {
       : consecutiveFailures >= 3
         ? 30_000
         : currentSnap?.status === 'syncing'
-          ? 500
+          ? 1200
           : 2500;
   pollTimer = setTimeout(() => void pollLoop(), delay);
+}
+
+/** Immediate status refresh (e.g. after pause toggle). */
+export function refreshSyncStatus(): void {
+  void fetchSyncStatus();
 }
 
 /** Singleton sync status store — one poll loop for all consumers. */

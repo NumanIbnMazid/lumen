@@ -1761,6 +1761,9 @@ impl DbHandle {
         Ok(())
     }
 
+    /// Watermark-only view of the pull cursor (used by unit tests; production uses
+    /// [`Self::sync_pull_cursor_read`] for the composite cursor).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn sync_pull_cursor_pulled_through(
         &self,
         user_id: &str,
@@ -2220,6 +2223,13 @@ impl DbHandle {
         crate::sync::conflict::count_unresolved_conflicts(&conn)
     }
 
+    /// Drops resolved conflict rows older than 30 days (best-effort housekeeping).
+    pub fn purge_old_sync_conflicts(&self) -> Result<u64, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let cutoff = crate::db::now_ms() - 30 * 24 * 60 * 60 * 1000;
+        crate::sync::conflict::purge_resolved_older_than(&conn, cutoff)
+    }
+
     pub fn sync_recent_push_failures(
         &self,
         limit: usize,
@@ -2282,6 +2292,9 @@ impl DbHandle {
         meeting_id: &str,
     ) -> Result<Vec<crate::sync::MeetingConflictRow>, DbError> {
         let conn = self.conn.lock().unwrap();
+        if crate::sync::conflict::count_unresolved_conflicts_for_meeting(&conn, meeting_id)? == 0 {
+            return Ok(vec![]);
+        }
         let mut stmt = conn.prepare(
             "SELECT id, meeting_id, table_name, local_version, remote_version, observed_at \
              FROM sync_conflict WHERE meeting_id = ?1 AND resolved_at IS NULL \

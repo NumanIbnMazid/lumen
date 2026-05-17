@@ -1268,24 +1268,6 @@ pub async fn delete_meeting_scope_remote(
         .await
         .map_err(e)?;
 
-    conn
-        .execute(
-            "UPDATE private_note SET transcript_segment_id = NULL
-             WHERE transcript_segment_id IS NOT NULL
-               AND NOT EXISTS (
-                 SELECT 1 FROM transcript_segment ts WHERE ts.id = private_note.transcript_segment_id
-               )",
-            (),
-        )
-        .await
-        .map_err(e)?;
-    conn
-        .execute(
-            "UPDATE private_note SET transcript_segment_id = NULL WHERE transcript_segment_id IN (SELECT id FROM transcript_segment WHERE meeting_id = ?1)",
-            [mid.clone()],
-        )
-        .await
-        .map_err(e)?;
     conn.execute(
         "DELETE FROM private_note WHERE meeting_id = ?1",
         [mid.clone()],
@@ -1293,29 +1275,9 @@ pub async fn delete_meeting_scope_remote(
     .await
     .map_err(e)?;
 
-    conn
-        .execute(
-            "UPDATE transcript_segment SET speaker_id = NULL, speaker_updated_at = NULL, speaker_update_reason = NULL WHERE meeting_id = ?1",
-            [mid.clone()],
-        )
-        .await
-        .map_err(e)?;
-    conn
-        .execute(
-            "DELETE FROM speaker_embedding WHERE speaker_id IN (SELECT id FROM speaker WHERE meeting_id = ?1)",
-            [mid.clone()],
-        )
-        .await
-        .map_err(e)?;
-    conn.execute(
-        "DELETE FROM transcript_segment WHERE meeting_id = ?1",
-        [mid.clone()],
-    )
-    .await
-    .map_err(e)?;
-    conn.execute("DELETE FROM speaker WHERE meeting_id = ?1", [mid.clone()])
-        .await
-        .map_err(e)?;
+    // `transcript_segment`, `speaker_embedding`, and `speaker` were dropped from the remote
+    // in brief 0015 phase 5 (docs/sql/turso-cleanup-0015.sql). Cloud transcripts live entirely
+    // in `transcript_document`; the device materialises per-row tables locally on the fly.
     conn.execute(
         "DELETE FROM transcript_document WHERE meeting_id = ?1",
         [mid.clone()],

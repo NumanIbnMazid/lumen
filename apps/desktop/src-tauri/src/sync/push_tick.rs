@@ -1155,6 +1155,9 @@ pub fn spawn_background_worker(db: std::sync::Arc<crate::db::DbHandle>) {
         // commonly bails with "Missing Turso bearer" — then the user sees zero sync until
         // they make a fresh local write that re-pulses the notifier.
         tokio::time::sleep(Duration::from_secs(2)).await;
+        let db_purge = db.clone();
+        let _ =
+            tauri::async_runtime::spawn_blocking(move || db_purge.purge_old_sync_conflicts()).await;
         let mut last_outcome = run_cloud_sync_tick_bounded(&db).await;
 
         loop {

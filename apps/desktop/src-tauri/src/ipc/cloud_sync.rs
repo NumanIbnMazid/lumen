@@ -73,11 +73,18 @@ fn build_status_summary(db: &DbHandle, url_configured: bool) -> Result<SyncStatu
         AuthHealth::Disabled
     } else if signed_in {
         AuthHealth::SignedIn
+    } else if supabase_auth::has_persisted_refresh_token() {
+        AuthHealth::RefreshFailing
     } else {
         AuthHealth::SignedOut
     };
 
     if supabase_env && !signed_in {
+        let message = if auth_health == AuthHealth::RefreshFailing {
+            Some("Could not refresh your cloud session. Sign in again to resume sync.".to_string())
+        } else {
+            Some("Sign in to back up your sessions to the cloud.".to_string())
+        };
         return Ok(SyncStatusSummary {
             status: SyncUserStatus::SignedOut,
             auth_health,
@@ -89,7 +96,7 @@ fn build_status_summary(db: &DbHandle, url_configured: bool) -> Result<SyncStatu
             last_pulled_at_unix_ms: None,
             signed_in: false,
             user_email: None,
-            message: Some("Sign in to back up your sessions to the cloud.".to_string()),
+            message,
             recent_push_error: None,
             recent_push_failures: vec![],
             conflict_count: 0,
@@ -97,9 +104,31 @@ fn build_status_summary(db: &DbHandle, url_configured: bool) -> Result<SyncStatu
         });
     }
 
-    let pending = db
-        .sync_pending_count()
-        .map_err(|e| format!("sync pending count: {e}"))?;
+    let pending = match db.sync_pending_count() {
+        Ok(n) => n,
+        Err(e) => {
+            log::warn!("sync pending count: {e}");
+            return Ok(SyncStatusSummary {
+                status: SyncUserStatus::Unavailable,
+                auth_health,
+                remote_health: RemoteHealth::Reachable,
+                queue_health: QueueHealth::ErrorReadingQueue,
+                pending_changes: 0,
+                last_synced_at_unix_ms: None,
+                last_pushed_at_unix_ms: None,
+                last_pulled_at_unix_ms: None,
+                signed_in,
+                user_email,
+                message: Some(
+                    "Could not read the sync queue. Restart Lumen if this persists.".to_string(),
+                ),
+                recent_push_error: None,
+                recent_push_failures: vec![],
+                conflict_count: 0,
+                cloud_sync_paused,
+            });
+        }
+    };
     let recent_push_error = db
         .sync_recent_push_error()
         .map_err(|e| format!("Could not read sync diagnostics: {e}"))?;
@@ -193,8 +222,14 @@ pub async fn trigger_cloud_sync_now(db: State<'_, Arc<DbHandle>>) -> Result<(), 
 }
 
 #[tauri::command]
-pub fn get_sync_status_summary(db: State<'_, Arc<DbHandle>>) -> Result<SyncStatusSummary, String> {
-    build_status_summary(db.inner(), cloud_sync_url_configured())
+pub async fn get_sync_status_summary(
+    db: State<'_, Arc<DbHandle>>,
+) -> Result<SyncStatusSummary, String> {
+    let db = db.inner().clone();
+    let url_configured = cloud_sync_url_configured();
+    tokio::task::spawn_blocking(move || build_status_summary(&db, url_configured))
+        .await
+        .map_err(|e| format!("sync status task: {e}"))?
 }
 
 #[tauri::command]
@@ -203,14 +238,20 @@ pub fn get_sync_pause_state() -> bool {
 }
 
 #[tauri::command]
-pub fn set_sync_pause_state(
+pub async fn set_sync_pause_state(
     app_handle: tauri::AppHandle,
     db: State<'_, Arc<DbHandle>>,
     paused: bool,
 ) -> Result<crate::ipc::settings::Settings, String> {
-    let mut settings = crate::ipc::settings::get_settings();
-    settings.cloud_sync_paused = paused;
-    crate::ipc::settings::save_settings(app_handle, db, settings)
+    let db = db.inner().clone();
+    let app = app_handle.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut settings = crate::ipc::settings::get_settings();
+        settings.cloud_sync_paused = paused;
+        crate::ipc::settings::save_settings_inner(&app, &db, settings)
+    })
+    .await
+    .map_err(|e| format!("set sync pause: {e}"))?
 }
 
 #[tauri::command]

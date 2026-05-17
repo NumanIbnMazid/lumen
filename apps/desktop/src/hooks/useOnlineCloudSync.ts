@@ -2,6 +2,8 @@ import { invoke } from '@tauri-apps/api/core';
 import { useEffect } from 'react';
 
 const ONLINE_DEBOUNCE_MS = 400;
+/** Let OAuth / session restore finish before the first catch-up tick. */
+const STARTUP_SYNC_DELAY_MS = 3500;
 
 /**
  * When the app is online: run one cloud sync on mount, and again after the `online` event.
@@ -27,9 +29,12 @@ export function useOnlineCloudSync(): void {
     };
 
     window.addEventListener('online', onOnline);
-    if (navigator.onLine) runSync();
+    const startupTimer = setTimeout(() => {
+      if (!cancelled) runSync();
+    }, STARTUP_SYNC_DELAY_MS);
 
     return () => {
+      clearTimeout(startupTimer);
       cancelled = true;
       clearTimeout(debounceTimer);
       window.removeEventListener('online', onOnline);
