@@ -1565,14 +1565,19 @@ impl DbHandle {
     }
 
     pub fn list_devices_visible(&self) -> Result<Vec<DeviceRow>, DbError> {
+        let actor = crate::sync::cloud_sync_actor_user_id();
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, user_id, label, platform, created_at, last_seen_at
              FROM device
              WHERE removed_at IS NULL
+               AND (
+                 TRIM(COALESCE(user_id, '')) = TRIM(?1)
+                 OR TRIM(COALESCE(user_id, '')) = ''
+               )
              ORDER BY last_seen_at DESC",
         )?;
-        let rows = stmt.query_map([], |row| {
+        let rows = stmt.query_map(params![&actor], |row| {
             Ok(DeviceRow {
                 id: row.get(0)?,
                 user_id: row.get(1)?,
@@ -1587,8 +1592,9 @@ impl DbHandle {
 
     /// Soft-removes a device from Settings (brief 0014 §E.3). Never deletes this install's row.
     ///
-    /// `actor_user_id` must match the row's `user_id` (same scope as cloud sync pulls). Empty
-    /// string matches legacy rows that still have `user_id = ''`.
+    /// `actor_user_id` must match the row's `user_id` (same scope as cloud sync pulls). Legacy
+    /// rows with empty `user_id` are treated as belonging to the active actor (signed-in user or
+    /// headless default) so removal works after OAuth sign-in without a prior stamp pass.
     pub fn mark_device_removed(&self, device_id: &str, actor_user_id: &str) -> Result<(), DbError> {
         let trimmed = device_id.trim();
         if trimmed.is_empty() {
@@ -1597,12 +1603,23 @@ impl DbHandle {
         if self.install_device_id()?.as_deref() == Some(trimmed) {
             return Err(DbError::CannotRemoveOwnInstall);
         }
+        let actor = actor_user_id.trim();
         let now = now_ms();
         let conn = self.conn.lock().unwrap();
         let n = conn.execute(
-            "UPDATE device SET removed_at = ?1
-             WHERE id = ?2 AND removed_at IS NULL AND user_id = ?3",
-            params![now, trimmed, actor_user_id],
+            "UPDATE device SET
+               removed_at = ?1,
+               user_id = CASE
+                 WHEN TRIM(COALESCE(user_id, '')) = '' AND TRIM(?3) != '' THEN ?3
+                 ELSE user_id
+               END
+             WHERE id = ?2
+               AND removed_at IS NULL
+               AND (
+                 TRIM(COALESCE(user_id, '')) = TRIM(?3)
+                 OR TRIM(COALESCE(user_id, '')) = ''
+               )",
+            params![now, trimmed, actor],
         )?;
         if n == 0 {
             return Err(DbError::NotFound);
@@ -6752,6 +6769,45 @@ mod overlapping_schema_migration_tests {
         }
         let err = db.mark_device_removed(other_id, "user-b").unwrap_err();
         assert!(matches!(err, super::DbError::NotFound));
+    }
+
+    #[test]
+    fn mark_device_removed_allows_legacy_empty_user_id_for_signed_in_actor() {
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        let install_id = db.install_device_id().unwrap().expect("install id");
+        let other_id = "00000000-0000-0000-0000-00000000cccc";
+        let now = super::now_ms();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO device (id, user_id, label, platform, created_at, last_seen_at)
+                 VALUES (?1, '', 'Other Mac', 'macos', ?2, ?2)",
+                params![other_id, now],
+            )
+            .unwrap();
+        }
+        db.mark_device_removed(other_id, "auth-user-1").unwrap();
+        let user_id: String = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT user_id FROM device WHERE id = ?1",
+                params![other_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(user_id, "auth-user-1");
+        assert!(!db
+            .list_devices_visible()
+            .unwrap()
+            .iter()
+            .any(|r| r.id == other_id));
+        assert!(db
+            .list_devices_visible()
+            .unwrap()
+            .iter()
+            .any(|r| r.id == install_id));
     }
 
     /// Brief 0014 §E.3 — soft-remove hides the row in Settings but playback / session chips

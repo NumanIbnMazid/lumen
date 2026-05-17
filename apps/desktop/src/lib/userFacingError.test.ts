@@ -61,6 +61,14 @@ describe('describeUnknownError', () => {
     expect(e.copyReportText).toContain('UNEXPECTED');
   });
 
+  it('maps install device removal to DEVICE_SETTINGS', () => {
+    const e = describeUnknownError(
+      'This computer is running Lumen and cannot be removed from the device list.'
+    );
+    expect(e.code).toBe('DEVICE_SETTINGS');
+    expect(e.title).toBe('Cannot remove this device');
+  });
+
   it('includes a reference line in copy text', () => {
     const e = describeUnknownError('something weird');
     expect(e.copyReportText).toMatch(/Reference:/);
