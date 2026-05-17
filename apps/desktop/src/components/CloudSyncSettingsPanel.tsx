@@ -1,14 +1,11 @@
 import { invoke } from '@tauri-apps/api/core';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useState } from 'react';
 import { Link } from 'react-router-dom';
 
 import { usePolling } from '../hooks/usePolling.js';
-import { describeSyncStatus, useSyncStatus } from '../hooks/useSyncStatus.js';
-import type {
-  DiagnosticInfo,
-  SupabaseAuthStatus,
-  SyncStatusSummary,
-} from '../lib/diagnosticsTypes.js';
+import { useSupabaseAuth } from '../hooks/useSupabaseAuth.js';
+import { describeSyncStatus, refreshSyncStatus, useSyncStatus } from '../hooks/useSyncStatus.js';
+import type { DiagnosticInfo, SyncStatusSummary } from '../lib/diagnosticsTypes.js';
 import { describeUnknownError } from '../lib/userFacingError.js';
 
 function Spinner({ className }: { className?: string }) {
@@ -26,7 +23,10 @@ function statusDotColor(s: SyncStatusSummary | null): string {
     case 'offline':
       return 'var(--lumen-status-warn-text)';
     case 'signed_out':
+    case 'conflict':
       return 'var(--lumen-status-warn-text)';
+    case 'unavailable':
+      return 'var(--lumen-text-muted)';
     default:
       return 'var(--lumen-text-muted)';
   }
@@ -40,21 +40,18 @@ function statusDotColor(s: SyncStatusSummary | null): string {
  */
 export function CloudSyncSettingsPanel() {
   const summary = useSyncStatus();
-  const [auth, setAuth] = useState<SupabaseAuthStatus | undefined>(undefined);
+  const auth = useSupabaseAuth();
   const [techDetails, setTechDetails] = useState<DiagnosticInfo | null>(null);
   const [techOpen, setTechOpen] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [authBusy, setAuthBusy] = useState(false);
+  const [pauseBusy, setPauseBusy] = useState(false);
+  const [pauseOptimistic, setPauseOptimistic] = useState<boolean | null>(null);
+  const busy = syncBusy || authBusy || pauseBusy;
   const [err, setErr] = useState<string | null>(null);
   const [lastAction, setLastAction] = useState<string | null>(null);
 
-  const refreshAuth = useCallback(async () => {
-    try {
-      const s = await invoke<SupabaseAuthStatus>('get_supabase_auth_status');
-      setAuth(s);
-    } catch {
-      setAuth({ signedIn: false, userId: null, userEmail: null, supabaseUrlConfigured: false });
-    }
-  }, []);
+  const cloudSyncPaused = pauseOptimistic ?? summary?.cloudSyncPaused ?? false;
 
   const loadTech = useCallback(async () => {
     try {
@@ -65,10 +62,6 @@ export function CloudSyncSettingsPanel() {
     }
   }, []);
 
-  useEffect(() => {
-    void refreshAuth();
-  }, [refreshAuth]);
-
   // Only refresh the technical-details panel while the disclosure is expanded;
   // pause when the window is hidden / offline so we don't churn IPC in the
   // background.
@@ -77,30 +70,52 @@ export function CloudSyncSettingsPanel() {
   const onSyncNow = useCallback(async () => {
     setErr(null);
     setLastAction(null);
-    setBusy(true);
+    setSyncBusy(true);
+    const before = summary?.lastSyncedAtUnixMs ?? null;
     try {
       await invoke('trigger_cloud_sync_now');
-      setLastAction('Sync run complete.');
+      setLastAction(
+        summary?.lastSyncedAtUnixMs !== before
+          ? 'Sync run complete.'
+          : 'Sync requested. Will retry if it did not complete.'
+      );
     } catch (e) {
       setErr(describeUnknownError(e).userMessage);
     } finally {
-      setBusy(false);
+      setSyncBusy(false);
     }
-  }, []);
+  }, [summary?.lastSyncedAtUnixMs]);
+
+  const onTogglePause = useCallback(async () => {
+    if (pauseBusy) return;
+    const next = !cloudSyncPaused;
+    setErr(null);
+    setPauseOptimistic(next);
+    setPauseBusy(true);
+    try {
+      await invoke('set_sync_pause_state', { paused: next });
+      refreshSyncStatus();
+    } catch (e) {
+      setPauseOptimistic(null);
+      setErr(describeUnknownError(e).userMessage);
+    } finally {
+      setPauseBusy(false);
+      setPauseOptimistic(null);
+    }
+  }, [cloudSyncPaused, pauseBusy]);
 
   const onSignOut = useCallback(async () => {
     setErr(null);
     setLastAction(null);
-    setBusy(true);
+    setAuthBusy(true);
     try {
       await invoke('supabase_sign_out');
-      await refreshAuth();
     } catch (e) {
       setErr(describeUnknownError(e).userMessage);
     } finally {
-      setBusy(false);
+      setAuthBusy(false);
     }
-  }, [refreshAuth]);
+  }, []);
 
   if (auth === undefined) {
     return (
@@ -203,12 +218,24 @@ export function CloudSyncSettingsPanel() {
 
         {auth.signedIn ? (
           <dl className="grid gap-2 text-sm sm:grid-cols-[140px_1fr]">
-            <dt style={{ color: 'var(--lumen-text-muted)' }}>Account</dt>
+            <dt style={{ color: 'var(--lumen-text-muted)' }}>Signed in as</dt>
             <dd style={{ color: 'var(--lumen-text-primary)' }} className="break-words">
-              {auth.userEmail ?? 'Signed in'}
+              {auth.userEmail?.trim() || 'Your account'}
             </dd>
           </dl>
         ) : null}
+
+        <label className={`flex items-center gap-2 text-sm ${pauseBusy ? 'opacity-60' : ''}`}>
+          <input
+            type="checkbox"
+            checked={cloudSyncPaused}
+            disabled={pauseBusy || !auth.signedIn}
+            onChange={() => void onTogglePause()}
+          />
+          <span style={{ color: 'var(--lumen-text-secondary)' }}>
+            {pauseBusy ? 'Updating…' : 'Pause cloud sync'}
+          </span>
+        </label>
 
         {summary?.recentPushError ? (
           <div

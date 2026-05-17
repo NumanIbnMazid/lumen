@@ -282,6 +282,13 @@ CREATE TABLE IF NOT EXISTS locally_purged_meeting (
 /// v23 → v24 — per-user JSON preferences for Turso sync (themes, recap templates, …).
 const M24_USER_PREFERENCES: &str = include_str!("migrations/sql/0024_user_preferences.sql");
 
+const M26_SYNC_STATE_METADATA: &str = include_str!("migrations/sql/0026_sync_state_metadata.sql");
+const M27_SYNC_CONFLICT: &str = include_str!("migrations/sql/0027_sync_conflict.sql");
+const M28_SYNC_PULL_CURSOR_LAST_SEEN_ID: &str =
+    include_str!("migrations/sql/0028_sync_pull_cursor_last_seen_id.sql");
+const M29_SUMMARY_PRIVATE_NOTES_DOCUMENTS: &str =
+    include_str!("migrations/sql/0029_summary_private_notes_documents.sql");
+
 /// Incremental migrations — index = (user_version - 1).
 /// Each entry is applied exactly once, then `PRAGMA user_version` is bumped.
 const MIGRATIONS: &[&str] = &[
@@ -424,6 +431,14 @@ const MIGRATIONS: &[&str] = &[
     // v24 → v25 also adds `speaker_embedding.server_version` so F24's local-rebuild
     // upsert can preserve any prior server version without losing it on every apply.
     M25_F26_F24_HOTFIX,
+    // v25 → v26: sync_state queue metadata (pending_at, attempts, display_title).
+    M26_SYNC_STATE_METADATA,
+    // v26 → v27: device-local OCC conflict records.
+    M27_SYNC_CONFLICT,
+    // v27 → v28: composite pull cursor tie-breaker (audit F2).
+    M28_SYNC_PULL_CURSOR_LAST_SEEN_ID,
+    // v28 → v29: summary/private_notes document tables (Phase 4; feature-flagged push).
+    M29_SUMMARY_PRIVATE_NOTES_DOCUMENTS,
 ];
 
 /// v24 → v25 — covering claim index (F26) + speaker_embedding.server_version column (F24).
@@ -775,6 +790,9 @@ fn ensure_sync_pull_cursor_schema(conn: &Connection) -> Result<(), DbError> {
              SELECT user_id, 'meeting', pulled_through, last_synced_at FROM sync_cursor",
             [],
         )?;
+    }
+    if !table_has_column(conn, "sync_pull_cursor", "last_seen_id")? {
+        conn.execute_batch(M28_SYNC_PULL_CURSOR_LAST_SEEN_ID)?;
     }
     Ok(())
 }
@@ -1743,18 +1761,40 @@ impl DbHandle {
         Ok(())
     }
 
+    /// Watermark-only view of the pull cursor (used by unit tests; production uses
+    /// [`Self::sync_pull_cursor_read`] for the composite cursor).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn sync_pull_cursor_pulled_through(
         &self,
         user_id: &str,
         table_name: &str,
     ) -> Result<i64, DbError> {
         let conn = self.conn.lock().unwrap();
-        let v: i64 = conn.query_row(
-            "SELECT pulled_through FROM sync_pull_cursor WHERE user_id = ?1 AND table_name = ?2",
+        Self::sync_pull_cursor_read_conn(&conn, user_id, table_name).map(|(wm, _)| wm)
+    }
+
+    /// Composite pull cursor: `(watermark_ms, last_seen_row_id)`.
+    pub fn sync_pull_cursor_read(
+        &self,
+        user_id: &str,
+        table_name: &str,
+    ) -> Result<(i64, String), DbError> {
+        let conn = self.conn.lock().unwrap();
+        Self::sync_pull_cursor_read_conn(&conn, user_id, table_name)
+    }
+
+    fn sync_pull_cursor_read_conn(
+        conn: &Connection,
+        user_id: &str,
+        table_name: &str,
+    ) -> Result<(i64, String), DbError> {
+        let (wm, last_id): (i64, String) = conn.query_row(
+            "SELECT pulled_through, COALESCE(last_seen_id, '') FROM sync_pull_cursor \
+             WHERE user_id = ?1 AND table_name = ?2",
             params![user_id, table_name],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        Ok(v)
+        Ok((wm, last_id))
     }
 
     /// Thin wrapper around [`Self::sync_pull_cursor_set_pulled_through_conn`]. Production pull
@@ -1766,6 +1806,7 @@ impl DbHandle {
         user_id: &str,
         table_name: &str,
         pulled_through: i64,
+        last_seen_id: &str,
         last_synced_at_ms: i64,
     ) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
@@ -1774,6 +1815,7 @@ impl DbHandle {
             user_id,
             table_name,
             pulled_through,
+            last_seen_id,
             last_synced_at_ms,
         )
     }
@@ -1784,12 +1826,19 @@ impl DbHandle {
         user_id: &str,
         table_name: &str,
         pulled_through: i64,
+        last_seen_id: &str,
         last_synced_at_ms: i64,
     ) -> Result<(), DbError> {
         conn.execute(
-            "UPDATE sync_pull_cursor SET pulled_through = ?1, last_synced_at = ?2 \
-             WHERE user_id = ?3 AND table_name = ?4",
-            params![pulled_through, last_synced_at_ms, user_id, table_name],
+            "UPDATE sync_pull_cursor SET pulled_through = ?1, last_seen_id = ?2, last_synced_at = ?3 \
+             WHERE user_id = ?4 AND table_name = ?5",
+            params![
+                pulled_through,
+                last_seen_id,
+                last_synced_at_ms,
+                user_id,
+                table_name
+            ],
         )?;
         Ok(())
     }
@@ -2166,7 +2215,115 @@ impl DbHandle {
             ],
             |r| r.get(0),
         )?;
-        Ok(n)
+        Ok(n.min(10_000_000))
+    }
+
+    pub fn sync_unresolved_conflict_count(&self) -> Result<i64, DbError> {
+        let conn = self.conn.lock().unwrap();
+        crate::sync::conflict::count_unresolved_conflicts(&conn)
+    }
+
+    /// Drops resolved conflict rows older than 30 days (best-effort housekeeping).
+    pub fn purge_old_sync_conflicts(&self) -> Result<u64, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let cutoff = crate::db::now_ms() - 30 * 24 * 60 * 60 * 1000;
+        crate::sync::conflict::purge_resolved_older_than(&conn, cutoff)
+    }
+
+    pub fn sync_recent_push_failures(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<crate::sync::RecentPushFailure>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let lim = i64::try_from(limit).unwrap_or(10);
+        let mut stmt = conn.prepare(
+            "SELECT table_name, row_id, display_title, last_error, attempts, first_failed_at \
+             FROM sync_state \
+             WHERE state = ?1 AND last_error IS NOT NULL AND TRIM(last_error) != '' \
+             ORDER BY COALESCE(first_failed_at, 0) DESC \
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![crate::sync::STATE_PENDING_PUSH, lim], |r| {
+            Ok(crate::sync::RecentPushFailure {
+                table_name: r.get(0)?,
+                row_id: r.get(1)?,
+                display_title: r.get(2)?,
+                last_error_clipped: Self::clip_sync_diag_line(&r.get::<_, String>(3)?, 240),
+                attempts: r.get(4)?,
+                first_failed_at_unix_ms: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn record_transcript_push_conflict(
+        &self,
+        meeting_id: &str,
+        local_version: i64,
+        local_blob: &[u8],
+        remote_version: i64,
+        remote_blob: &[u8],
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        crate::sync::conflict::record_transcript_conflict(
+            &conn,
+            meeting_id,
+            local_version,
+            remote_version,
+            local_blob,
+            remote_blob,
+            crate::db::now_ms(),
+        )
+    }
+
+    pub fn retry_sync_row(&self, table_name: &str, row_id: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE sync_state SET state = ?1, last_error = NULL, attempts = attempts + 1 \
+             WHERE table_name = ?2 AND row_id = ?3",
+            params![crate::sync::STATE_PENDING_PUSH, table_name, row_id],
+        )?;
+        crate::sync::notifier::pulse_local_change();
+        Ok(())
+    }
+
+    pub fn list_meeting_conflicts(
+        &self,
+        meeting_id: &str,
+    ) -> Result<Vec<crate::sync::MeetingConflictRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        if crate::sync::conflict::count_unresolved_conflicts_for_meeting(&conn, meeting_id)? == 0 {
+            return Ok(vec![]);
+        }
+        let mut stmt = conn.prepare(
+            "SELECT id, meeting_id, table_name, local_version, remote_version, observed_at \
+             FROM sync_conflict WHERE meeting_id = ?1 AND resolved_at IS NULL \
+             ORDER BY observed_at DESC",
+        )?;
+        let rows = stmt.query_map(params![meeting_id], |r| {
+            Ok(crate::sync::MeetingConflictRow {
+                id: r.get(0)?,
+                meeting_id: r.get(1)?,
+                table_name: r.get(2)?,
+                local_version: r.get(3)?,
+                remote_version: r.get(4)?,
+                observed_at: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn resolve_meeting_conflict(
+        &self,
+        conflict_id: i64,
+        resolution: &str,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE sync_conflict SET resolved_at = ?1, resolution = ?2 WHERE id = ?3",
+            params![crate::db::now_ms(), resolution, conflict_id],
+        )?;
+        Ok(())
     }
 
     /// Counts `sync_state` rows by `state` for diagnostics and a future push worker.
@@ -4336,6 +4493,16 @@ impl DbHandle {
 
         crate::db::materialised_view::apply_transcript_document_in_transaction(
             &tx, meeting_id, doc,
+        )?;
+        let now = crate::db::now_ms();
+        tx.execute(
+            "UPDATE meeting SET updated_at = ?1 WHERE id = ?2",
+            params![now, meeting_id],
+        )?;
+        DbHandle::sync_enqueue_row_push_conn(
+            std::ops::Deref::deref(&tx),
+            crate::sync::SyncPushTable::Meeting,
+            meeting_id,
         )?;
         DbHandle::sync_enqueue_row_push_conn(
             std::ops::Deref::deref(&tx),
@@ -6708,7 +6875,7 @@ mod overlapping_schema_migration_tests {
                 .unwrap(),
             0
         );
-        db.sync_pull_cursor_set_pulled_through(SYNC_PULL_DEFAULT_USER_ID, table, 7, 1234)
+        db.sync_pull_cursor_set_pulled_through(SYNC_PULL_DEFAULT_USER_ID, table, 7, "", 1234)
             .unwrap();
         assert_eq!(
             db.sync_pull_cursor_pulled_through(SYNC_PULL_DEFAULT_USER_ID, table)

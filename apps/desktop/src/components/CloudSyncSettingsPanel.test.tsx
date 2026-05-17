@@ -19,12 +19,20 @@ vi.mock('@tauri-apps/api/core', () => ({
     if (cmd === 'get_sync_status_summary') {
       return Promise.resolve({
         status: 'signed_out',
+        authHealth: 'signed_out',
+        remoteHealth: 'reachable',
+        queueHealth: 'clean',
         pendingChanges: 0,
         lastSyncedAtUnixMs: null,
+        lastPushedAtUnixMs: null,
+        lastPulledAtUnixMs: null,
         signedIn: false,
         userEmail: null,
         message: 'Sign in to back up your sessions to the cloud.',
         recentPushError: null,
+        recentPushFailures: [],
+        conflictCount: 0,
+        cloudSyncPaused: false,
       });
     }
     if (cmd === 'get_diagnostic_info') {

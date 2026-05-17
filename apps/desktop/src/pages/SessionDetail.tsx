@@ -55,11 +55,12 @@ const TAB_DEFINITIONS: ReadonlyArray<{ id: Tab; label: string }> = [
  * `SessionDetail` re-renders at ~10 Hz during live recording (the Rust
  * heartbeat drives `useRecording().elapsedMs` and we read it on the page).
  * Without this memo, the tab buttons reconcile on every heartbeat, which
- * on Windows WebView2 produces a subtle gray flicker as the inline color
- * style + `transition-*` is re-evaluated each frame. Memoisation cuts
- * that work to "only when the tab actually changes". We also use
- * `transition-colors` instead of `transition-all` so a paint inside a
- * button doesn't bleed into a full property transition restart.
+ * on Windows WebView2 produces a subtle gray flicker as the dynamic
+ * inline `style` props are re-applied every frame. We additionally drive
+ * the visual state from a `data-active` attribute + `.lumen-tab-pill`
+ * CSS rule (see `index.css`) instead of inline `style={{ ... }}`, so
+ * WebView2 only repaints when the attribute toggles rather than on every
+ * ancestor reconcile.
  */
 const SessionDetailTabs = memo(function SessionDetailTabs({
   activeTab,
@@ -74,20 +75,11 @@ const SessionDetailTabs = memo(function SessionDetailTabs({
         <button
           key={tab.id}
           type="button"
+          role="tab"
+          aria-selected={activeTab === tab.id}
+          data-active={activeTab === tab.id ? 'true' : 'false'}
           onClick={() => onSelect(tab.id)}
-          className={[
-            'rounded-lg px-4 py-1.5 text-sm font-medium transition-colors',
-            activeTab === tab.id ? '' : 'lumen-interactive-hover',
-          ].join(' ')}
-          style={{
-            color:
-              activeTab === tab.id ? 'var(--lumen-text-primary)' : 'var(--lumen-text-secondary)',
-            background: activeTab === tab.id ? 'var(--lumen-hover-surface)' : 'transparent',
-            border:
-              activeTab === tab.id
-                ? '1px solid var(--lumen-glass-border-strong)'
-                : '1px solid transparent',
-          }}
+          className="lumen-tab-pill"
         >
           {tab.label}
         </button>

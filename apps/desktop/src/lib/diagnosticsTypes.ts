@@ -45,28 +45,42 @@ export type SyncUserStatus =
   | 'offline'
   | 'syncing'
   | 'pending'
-  | 'synced';
+  | 'synced'
+  | 'conflict'
+  | 'unavailable';
+
+export type AuthHealth = 'signed_in' | 'refresh_failing' | 'signed_out' | 'disabled';
+export type RemoteHealth = 'reachable' | 'ping_failed' | 'disabled';
+export type QueueHealth = 'clean' | 'pending' | 'conflict' | 'error_reading_queue';
+
+export interface RecentPushFailure {
+  tableName: string;
+  rowId: string;
+  displayTitle: string | null;
+  lastErrorClipped: string;
+  attempts: number;
+  firstFailedAtUnixMs: number;
+}
 
 /**
  * High-level sync state for the UI. Mirrors Rust `sync::SyncStatusSummary` (camelCase).
- *
- * This is the *only* sync payload the steady-state UI should poll. Queue internals
- * (`pending_push`, `in_flight`, error samples) live behind the power-user disclosure in the
- * Settings panel and the Help → Diagnostics bundle.
  */
 export interface SyncStatusSummary {
   status: SyncUserStatus;
-  /** Total outstanding writes (`pending_push` + `in_flight`). Only meaningful in `pending` / `syncing`. */
+  authHealth: AuthHealth;
+  remoteHealth: RemoteHealth;
+  queueHealth: QueueHealth;
   pendingChanges: number;
-  /** Wall-clock Unix ms of the last successful sync round-trip, when known. */
   lastSyncedAtUnixMs: number | null;
+  lastPushedAtUnixMs: number | null;
+  lastPulledAtUnixMs: number | null;
   signedIn: boolean;
   userEmail: string | null;
-  /** One-line user-facing note when the last sync attempt had trouble (no secrets). */
   message: string | null;
-  /** Most recent per-row push error from the local queue (e.g. schema mismatch). Surfaced so
-   *  the user can see *why* sync is stuck on `pending` instead of waiting forever. */
   recentPushError: string | null;
+  recentPushFailures: RecentPushFailure[];
+  conflictCount: number;
+  cloudSyncPaused: boolean;
 }
 
 /** Mirrors Rust `sync::supabase_auth::SupabaseAuthStatus` (camelCase). */
@@ -85,9 +99,7 @@ export interface DiagnosticInfo {
   bundleIdentifier: string;
   logDirectory: string | null;
   primaryLogFileHint: string | null;
-  /** Last OAuth loopback failure detail for support (no secrets). */
   lastAuthDiagnostic: string | null;
-  /** Future large-payload storage; `none` until wired. */
   blobStorageBackend: string;
   syncQueue: SyncQueueSnapshot;
   cloudSync: CloudSyncDiagnostics;

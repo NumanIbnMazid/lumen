@@ -1,9 +1,38 @@
 use std::sync::Arc;
 
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 
 use crate::db::DbHandle;
 use crate::sync::supabase_auth;
+
+/// Notifies all windows that Supabase sign-in state changed (email, signed_in, etc.).
+pub fn emit_supabase_auth_changed(app: &AppHandle) {
+    match supabase_auth::auth_status() {
+        Ok(status) => {
+            let _ = app.emit("supabase-auth-changed", status);
+        }
+        Err(e) => log::warn!("supabase-auth-changed emit skipped: {e}"),
+    }
+}
+
+async fn stamp_actor_and_queue_preferences_background(db: Arc<DbHandle>, uid: String) {
+    tauri::async_runtime::spawn(async move {
+        match tokio::task::spawn_blocking(move || {
+            db.stamp_cloud_actor_user_id_if_missing(&uid)
+                .map_err(|e| e.to_string())?;
+            crate::ipc::settings::queue_user_preferences_for_cloud_sync(&db)
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                log::warn!("stamp local user_id / queue preferences after sign-in: {e}")
+            }
+            Err(e) => log::warn!("stamp local user_id join after sign-in: {e}"),
+        }
+        crate::sync::notifier::pulse_local_change();
+    });
+}
 
 #[tauri::command]
 pub fn get_supabase_auth_status() -> Result<supabase_auth::SupabaseAuthStatus, String> {
@@ -43,6 +72,7 @@ fn guard_account_switch(new_user_id: &str) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn supabase_sign_in_with_password(
+    app: AppHandle,
     db: State<'_, Arc<DbHandle>>,
     email: String,
     password: String,
@@ -54,31 +84,18 @@ pub async fn supabase_sign_in_with_password(
             // signed-out; otherwise the in-memory session would survive the rejection and
             // the frontend would see a half-signed-in state.
             let _ = supabase_auth::sign_out();
+            emit_supabase_auth_changed(&app);
             return Err(e);
         }
-        let db = db.inner().clone();
-        match tokio::task::spawn_blocking(move || {
-            db.stamp_cloud_actor_user_id_if_missing(&uid)
-                .map_err(|e| e.to_string())?;
-            crate::ipc::settings::queue_user_preferences_for_cloud_sync(&db)
-        })
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                log::warn!("stamp local user_id / queue preferences after password sign-in: {e}")
-            }
-            Err(e) => log::warn!("stamp local user_id join after password sign-in: {e}"),
-        }
-        // Kick the sync worker now that we have a bearer; otherwise it would sit on the long
-        // idle interval until the user makes a fresh local write.
-        crate::sync::notifier::pulse_local_change();
+        stamp_actor_and_queue_preferences_background(db.inner().clone(), uid).await;
     }
+    emit_supabase_auth_changed(&app);
     Ok(status)
 }
 
 #[tauri::command]
 pub async fn supabase_sign_in_with_oauth(
+    app: AppHandle,
     db: State<'_, Arc<DbHandle>>,
     provider: String,
 ) -> Result<supabase_auth::SupabaseAuthStatus, String> {
@@ -86,32 +103,20 @@ pub async fn supabase_sign_in_with_oauth(
     if let Some(uid) = status.user_id.clone().filter(|s| !s.is_empty()) {
         if let Err(e) = guard_account_switch(&uid) {
             let _ = supabase_auth::sign_out();
+            emit_supabase_auth_changed(&app);
             return Err(e);
         }
-        let db = db.inner().clone();
-        match tokio::task::spawn_blocking(move || {
-            db.stamp_cloud_actor_user_id_if_missing(&uid)
-                .map_err(|e| e.to_string())?;
-            crate::ipc::settings::queue_user_preferences_for_cloud_sync(&db)
-        })
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                log::warn!("stamp local user_id / queue preferences after OAuth sign-in: {e}")
-            }
-            Err(e) => log::warn!("stamp local user_id join after OAuth sign-in: {e}"),
-        }
-        // Kick the sync worker now that we have a bearer; otherwise it would sit on the long
-        // idle interval until the user makes a fresh local write.
-        crate::sync::notifier::pulse_local_change();
+        stamp_actor_and_queue_preferences_background(db.inner().clone(), uid).await;
     }
+    emit_supabase_auth_changed(&app);
     Ok(status)
 }
 
 #[tauri::command]
-pub fn supabase_sign_out() -> Result<(), String> {
-    supabase_auth::sign_out()
+pub fn supabase_sign_out(app: AppHandle) -> Result<(), String> {
+    supabase_auth::sign_out()?;
+    emit_supabase_auth_changed(&app);
+    Ok(())
 }
 
 #[tauri::command]

@@ -6,11 +6,13 @@ import {
   Component,
   type ErrorInfo,
   type ReactNode,
+  memo,
   useCallback,
   useEffect,
   useRef,
   useState,
 } from 'react';
+import { useLocation } from 'react-router-dom';
 import { AboutPanel } from '../components/AboutPanel.js';
 import { CloudSyncSettingsPanel } from '../components/CloudSyncSettingsPanel.js';
 import { DevicesSettingsPanel } from '../components/DevicesSettingsPanel.js';
@@ -104,7 +106,51 @@ const SETTINGS_TABS: { id: SettingsTabId; label: string; hint: string }[] = [
   { id: 'help', label: 'Help', hint: 'Diagnostics & report a problem' },
 ];
 
+/**
+ * Memoised tab strip — re-renders only when `activeTab` changes.
+ *
+ * The Settings form autosaves on every keystroke (see the debounced
+ * `useEffect` that serialises `form`), which previously caused the tab
+ * row to reconcile each character the user typed. On Windows WebView2
+ * the dynamic inline `style={{ color, borderColor }}` writes for the
+ * selected tab flickered visibly at typing cadence. Memoising the strip
+ * + driving visuals from `data-active` + `.lumen-tab-underline` CSS
+ * gives the compositor a stable rule, so WebView2 only repaints on real
+ * tab changes.
+ */
+const SettingsTabStrip = memo(function SettingsTabStrip({
+  activeTab,
+  onSelect,
+}: {
+  activeTab: SettingsTabId;
+  onSelect: (tab: SettingsTabId) => void;
+}) {
+  return (
+    <nav
+      className="flex flex-wrap gap-1 border-b pb-0"
+      style={{ borderColor: 'var(--lumen-glass-border, rgba(255,255,255,0.08))' }}
+      aria-label="Settings sections"
+    >
+      {SETTINGS_TABS.map((tab) => (
+        <button
+          key={tab.id}
+          type="button"
+          role="tab"
+          aria-selected={activeTab === tab.id}
+          data-active={activeTab === tab.id ? 'true' : 'false'}
+          title={tab.hint}
+          onClick={() => onSelect(tab.id)}
+          className="lumen-tab-underline"
+        >
+          {tab.label}
+        </button>
+      ))}
+    </nav>
+  );
+});
+
 export function SettingsPage() {
+  const location = useLocation();
   const { settings, saving, save } = useSettings();
   const [form, setForm] = useState<Settings | null>(null);
   const [activeTab, setActiveTab] = useState<SettingsTabId>('general');
@@ -115,6 +161,11 @@ export function SettingsPage() {
   /** Always latest form for debounced save (avoids persisting a stale snapshot). */
   const formRef = useRef<Settings | null>(null);
   formRef.current = form;
+
+  useEffect(() => {
+    const tab = (location.state as { settingsTab?: SettingsTabId } | null)?.settingsTab;
+    if (tab) setActiveTab(tab);
+  }, [location.state]);
 
   useEffect(() => {
     let unlistenFn: (() => void) | null = null;
@@ -288,41 +339,7 @@ export function SettingsPage() {
             </p>
           </div>
 
-          <nav
-            className="flex flex-wrap gap-1 border-b pb-0"
-            style={{ borderColor: 'var(--lumen-glass-border, rgba(255,255,255,0.08))' }}
-            aria-label="Settings sections"
-          >
-            {SETTINGS_TABS.map((tab) => {
-              const selected = activeTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={selected}
-                  title={tab.hint}
-                  onClick={() => setActiveTab(tab.id)}
-                  className={[
-                    '-mb-px rounded-t-lg px-3.5 py-2 text-sm font-medium transition-colors',
-                    selected
-                      ? 'border border-b-0 bg-[var(--lumen-glass-fill,rgba(255,255,255,0.06))]'
-                      : 'border border-transparent text-[var(--lumen-text-muted)] hover:text-[var(--lumen-text-secondary)]',
-                  ].join(' ')}
-                  style={
-                    selected
-                      ? {
-                          color: 'var(--lumen-text-primary)',
-                          borderColor: 'var(--lumen-glass-border, rgba(255,255,255,0.12))',
-                        }
-                      : undefined
-                  }
-                >
-                  {tab.label}
-                </button>
-              );
-            })}
-          </nav>
+          <SettingsTabStrip activeTab={activeTab} onSelect={setActiveTab} />
 
           <div className="mt-6 space-y-8">
             {activeTab === 'general' ? (

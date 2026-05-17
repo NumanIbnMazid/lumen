@@ -1,61 +1,142 @@
+import { useEffect, useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
+
+import { useSupabaseAuth } from '../hooks/useSupabaseAuth.js';
 import { describeSyncStatus, useSyncStatus } from '../hooks/useSyncStatus.js';
 
+type IndicatorMode = 'hidden' | 'sign_in' | 'paused' | 'progress' | 'warn' | 'unavailable';
+
+function resolveMode(
+  summary: ReturnType<typeof useSyncStatus>,
+  auth: ReturnType<typeof useSupabaseAuth>
+): IndicatorMode {
+  if (summary === null) return 'progress';
+  if (summary.status === 'unavailable') return 'unavailable';
+  if (summary.status === 'disabled') return 'hidden';
+  if (!auth?.supabaseUrlConfigured) return 'hidden';
+  if (summary.status === 'signed_out' || !auth.signedIn) return 'sign_in';
+  if (summary.cloudSyncPaused) return 'paused';
+  if (summary.status === 'synced') return 'hidden';
+  if (summary.status === 'syncing' || summary.status === 'pending') return 'progress';
+  if (summary.status === 'conflict' || summary.status === 'offline') return 'warn';
+  return 'hidden';
+}
+
+function CloudIcon({ mode }: { mode: IndicatorMode }) {
+  const stroke = 'currentColor';
+  const common = {
+    width: 14,
+    height: 14,
+    viewBox: '0 0 24 24',
+    fill: 'none',
+    stroke,
+    strokeWidth: 2,
+    strokeLinecap: 'round' as const,
+    strokeLinejoin: 'round' as const,
+    'aria-hidden': true,
+  };
+  if (mode === 'paused') {
+    return (
+      <svg {...common}>
+        <title>Cloud sync paused</title>
+        <path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z" />
+        <path d="M9 12h2v5H9zM13 12h2v5h-2z" />
+      </svg>
+    );
+  }
+  if (mode === 'sign_in') {
+    return (
+      <svg {...common}>
+        <title>Sign in to cloud</title>
+        <path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z" />
+        <path d="M12 11v6M9 14h6" />
+      </svg>
+    );
+  }
+  return (
+    <svg {...common}>
+      <title>Cloud sync</title>
+      <path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z" />
+    </svg>
+  );
+}
+
+const settingsCloudTabLink = {
+  pathname: '/settings',
+  state: { settingsTab: 'cloudSync' as const },
+};
+
 /**
- * Small unobtrusive pill in the top-right of the main window when cloud sync is mid-flight or
- * has queued changes. Hidden in the steady "everything saved" state — the goal is "the user
- * shouldn't have to think about sync" not "constant status chrome".
+ * Compact cloud control in the main window header. Opens Cloud & sync settings; shows only when
+ * the user should notice sync (sign-in, pause, activity, or errors) — steady "saved" stays hidden.
  */
 export function CloudSyncActivityIndicator() {
   const summary = useSyncStatus();
-  if (summary === null) {
-    return (
-      <output
-        className="pointer-events-none absolute right-3 top-3 z-20 flex items-center gap-2 rounded-full border px-2.5 py-1 text-[11px] font-medium glass"
-        aria-live="polite"
-        aria-busy="true"
-        style={{
-          borderColor: 'var(--lumen-glass-border)',
-          color: 'var(--lumen-text-muted)',
-        }}
-        title="Loading sync status"
-      >
-        <span className="lumen-spinner !h-3 !w-3 !border-2" aria-hidden />
-        <span>…</span>
-      </output>
-    );
-  }
-  if (summary.status === 'disabled' || summary.status === 'signed_out') return null;
-  if (summary.status === 'synced') return null;
+  const auth = useSupabaseAuth();
+  const mode = useMemo(() => resolveMode(summary, auth), [summary, auth]);
+  const [visibleMode, setVisibleMode] = useState<IndicatorMode>(mode);
 
-  const { headline, tone } = describeSyncStatus(summary);
-  const isProgress = tone === 'progress';
+  // Avoid flicker when status flaps syncing ↔ saved for a fraction of a second.
+  useEffect(() => {
+    if (mode === 'hidden') {
+      const t = window.setTimeout(() => setVisibleMode('hidden'), 600);
+      return () => window.clearTimeout(t);
+    }
+    setVisibleMode(mode);
+    return undefined;
+  }, [mode]);
+
+  if (visibleMode === 'hidden') return null;
+
+  const { headline } = describeSyncStatus(summary);
+  const title =
+    visibleMode === 'sign_in'
+      ? 'Sign in to back up your library'
+      : visibleMode === 'paused'
+        ? 'Cloud sync is paused — open settings'
+        : (summary?.message ?? headline);
+
   const color =
-    tone === 'progress'
-      ? 'var(--lumen-status-info-text)'
-      : tone === 'warn'
-        ? 'var(--lumen-status-warn-text)'
-        : 'var(--lumen-text-secondary)';
+    visibleMode === 'warn' || visibleMode === 'unavailable'
+      ? 'var(--lumen-status-warn-text)'
+      : visibleMode === 'sign_in'
+        ? 'var(--lumen-text-muted)'
+        : visibleMode === 'paused'
+          ? 'var(--lumen-text-secondary)'
+          : 'var(--lumen-status-info-text)';
+
+  const label =
+    visibleMode === 'sign_in'
+      ? 'Sign in'
+      : visibleMode === 'paused'
+        ? 'Paused'
+        : visibleMode === 'progress'
+          ? headline.length > 28
+            ? 'Syncing…'
+            : headline
+          : headline;
 
   return (
-    <output
-      className="pointer-events-none absolute right-3 top-3 z-20 flex items-center gap-2 rounded-full border px-2.5 py-1 text-[11px] font-medium glass"
+    <Link
+      to={settingsCloudTabLink}
+      className="absolute right-3 top-3 z-20 flex max-w-[min(14rem,42vw)] items-center gap-2 rounded-full border px-2.5 py-1 text-[11px] font-medium glass lumen-interactive-hover"
       style={{
         borderColor: 'var(--lumen-glass-border)',
-        color: 'var(--lumen-text-secondary)',
+        color,
       }}
-      title={summary.message ?? headline}
-      aria-live="polite"
+      title={title}
+      aria-label={title}
     >
-      {isProgress ? (
-        <span className="lumen-spinner !h-3 !w-3 !border-2" aria-hidden />
+      {visibleMode === 'progress' ? (
+        <span className="lumen-spinner !h-3.5 !w-3.5 !border-2 shrink-0" aria-hidden />
       ) : (
-        <span
-          className="h-2 w-2 shrink-0 rounded-full"
-          style={{ backgroundColor: color }}
-          aria-hidden
-        />
+        <span className="shrink-0" style={{ color }}>
+          <CloudIcon mode={visibleMode} />
+        </span>
       )}
-      <span style={{ color }}>{headline}</span>
-    </output>
+      <span className="truncate" style={{ color }}>
+        {label}
+      </span>
+    </Link>
   );
 }

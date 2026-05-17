@@ -50,7 +50,10 @@ export function DevicesSettingsPanel() {
         return;
       }
       setRemovingId(id);
-      const r = await invokeWithFeedback<void>('remove_device', { device_id: id });
+      const r = await invokeWithFeedback<void>('remove_device', {
+        device_id: id,
+        deviceId: id,
+      });
       setRemovingId(null);
       if (r.ok) void reload();
     },

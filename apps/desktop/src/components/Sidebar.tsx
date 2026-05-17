@@ -1,12 +1,11 @@
 import { invoke } from '@tauri-apps/api/core';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { NavLink, useLocation, useNavigate } from 'react-router-dom';
 
-import { usePolling } from '../hooks/usePolling.js';
 import { useProfileAvatar } from '../hooks/useProfileAvatar.js';
 import { useSettings } from '../hooks/useSettings.js';
+import { useSupabaseAuth } from '../hooks/useSupabaseAuth.js';
 import { APP_NAME } from '../lib/brand.js';
-import type { SupabaseAuthStatus } from '../lib/diagnosticsTypes.js';
 import { RecordingInputControls } from './RecordingInputControls.js';
 import { SparkButton } from './SparkButton.js';
 
@@ -77,31 +76,23 @@ function SidebarAccountSection({ collapsed }: { collapsed: boolean }) {
   const navigate = useNavigate();
   const location = useLocation();
   const { settings } = useSettings();
-  const [auth, setAuth] = useState<SupabaseAuthStatus | undefined>(undefined);
+  const auth = useSupabaseAuth();
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
 
-  const load = useCallback(async () => {
-    try {
-      const s = await invoke<SupabaseAuthStatus>('get_supabase_auth_status');
-      setAuth(s);
-    } catch {
-      setAuth({ signedIn: false, userId: null, userEmail: null, supabaseUrlConfigured: false });
-    }
-  }, []);
-
-  // Poll the Supabase auth status. Once the initial state is loaded we drop to
-  // a slower cadence and pause while the window is hidden or offline.
-  const pollInterval = auth === undefined ? 5000 : 30000;
-  usePolling(load, true, pollInterval, { pauseWhenHidden: true, pauseWhenOffline: true });
-
-  const name = useMemo(() => {
+  const name = useMemo((): string => {
     if (auth?.signedIn) {
-      return (
-        settings?.cloudAccountProfile?.displayName?.trim() || auth.userEmail?.trim() || 'Signed in'
-      );
+      const display = settings?.cloudAccountProfile?.displayName?.trim();
+      const email = auth.userEmail?.trim();
+      if (display) return display;
+      if (email) {
+        const local = email.split('@')[0] ?? '';
+        return local.length > 0 ? local : email;
+      }
+      return 'Signed in';
     }
-    return 'Account';
+    if (auth === undefined) return 'Account';
+    return 'Sign in';
   }, [auth, settings?.cloudAccountProfile?.displayName]);
 
   const avatarFileName = auth?.signedIn ? settings?.cloudAccountProfile?.avatarFileName : null;
@@ -128,7 +119,6 @@ function SidebarAccountSection({ collapsed }: { collapsed: boolean }) {
     setOpen(false);
     try {
       await invoke('supabase_sign_out');
-      await load();
     } catch {
       /* ignore */
     }

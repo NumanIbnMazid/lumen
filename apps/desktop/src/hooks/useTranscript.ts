@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useSyncExternalStore } from 'react';
+import { isTauriRuntime } from '../lib/tauriRuntime.js';
 import {
   applyPartialUpdate,
   highestCursorMs,
@@ -39,283 +40,359 @@ interface UseTranscriptReturn {
 }
 
 /**
- * `useTranscript(meetingId, options)` — subscribe to a meeting's transcript.
+ * Per-meeting transcript store. Multiple consumers of `useTranscript(meetingId)`
+ * across the SessionDetail tabs (Echo, Playback, Notes…) share one snapshot and one
+ * set of event subscriptions, so:
  *
- * The hook listens for `transcript-segment`, `transcript-partial`, and
- * `speaker-updated` events. It also runs an **adaptive** safety-net poll
- * (some windows occasionally miss live Tauri events). The poll interval is
- * tied to whether this meeting is the one currently being recorded:
+ *   1. Tab swaps are instant — the new tab reads the cached snapshot synchronously;
+ *      we don't re-issue `get_transcript_segments` against SQLite under the global mutex
+ *      every time the user clicks a tab on a long session.
+ *   2. Only one safety-net delta poll runs regardless of how many tabs render the
+ *      transcript.
+ *   3. The Pulse / overlay windows still get isolated stores because they live in
+ *      separate webviews.
+ */
+interface TranscriptStore {
+  meetingId: string;
+  segments: TranscriptSegment[];
+  /** Highest `created_at` / `speaker_updated_at` cursor seen so far. */
+  cursorMs: number;
+  /** Stable ids we've observed to dedupe events vs poll. */
+  seenIds: Set<string>;
+  subscribers: Set<() => void>;
+  /** `isActive=true` (live) wins; the store keeps the fastest cadence across consumers. */
+  activeRefcount: number;
+  pollTimer: ReturnType<typeof setInterval> | null;
+  pollIntervalMs: number | null;
+  unlistens: Array<() => void>;
+  /** Latched timestamp of the last cloud sync we already reconciled against. */
+  lastCloudSyncRef: number | null;
+  /** rAF-batched partial applier. */
+  partialCoalescer: ReturnType<typeof makePartialCoalescer<TranscriptSegment>> | null;
+  /** True once the initial snapshot fetch has returned at least once. */
+  primed: boolean;
+}
+
+const stores = new Map<string, TranscriptStore>();
+
+const EMPTY_SEGMENTS: TranscriptSegment[] = [];
+
+function emit(store: TranscriptStore): void {
+  for (const cb of store.subscribers) cb();
+}
+
+function setSegments(
+  store: TranscriptStore,
+  updater: (prev: TranscriptSegment[]) => TranscriptSegment[]
+): void {
+  const next = updater(store.segments);
+  if (next === store.segments) return;
+  store.segments = next;
+  emit(store);
+}
+
+function applySnapshot(store: TranscriptStore, rows: TranscriptSegment[]): void {
+  // Empty-result protection: any non-initial refetch that lands with `rows.length === 0`
+  // is treated as a transient race (backend in mid-sync, SQLite materialiser hasn't
+  // populated yet, cloud-document not pulled, etc.) and we keep the existing snapshot.
+  // The old hook had per-consumer state so a bad refetch only blanked one component;
+  // with the shared store, a single empty refetch would wipe the cache for every tab
+  // at once and the user would see the transcript briefly flash then vanish into the
+  // empty state.
+  if (rows.length === 0 && store.primed && store.segments.length > 0) {
+    return;
+  }
+  const normalized = rows.map(normalizeSegment);
+  for (const row of normalized) store.seenIds.add(row.id);
+  store.cursorMs = Math.max(store.cursorMs, highestCursorMs(normalized));
+  setSegments(store, (prev) => {
+    if (prev.length !== normalized.length) return normalized;
+    for (let i = 0; i < normalized.length; i++) {
+      const next = normalized[i];
+      const cur = prev[i];
+      if (!next || !cur || !segmentsEqual(cur, next)) return normalized;
+    }
+    return prev;
+  });
+}
+
+function applyDelta(store: TranscriptStore, rows: TranscriptSegment[]): void {
+  if (rows.length === 0) return;
+  const normalized = rows.map(normalizeSegment);
+  let nextCursor = store.cursorMs;
+  for (const row of normalized) {
+    const c = rowCursorMs(row);
+    if (c > nextCursor) nextCursor = c;
+    store.seenIds.add(row.id);
+  }
+  store.cursorMs = nextCursor;
+  setSegments(store, (prev) => mergeTranscriptDelta(prev, normalized));
+}
+
+function fetchSnapshot(store: TranscriptStore): Promise<void> {
+  const meetingId = store.meetingId;
+  return invoke<TranscriptSegment[]>('get_transcript_segments', {
+    meeting_id: meetingId,
+    meetingId,
+  })
+    .then((rows) => {
+      if (stores.get(meetingId) !== store) return;
+      applySnapshot(store, rows);
+      store.primed = true;
+    })
+    .catch(() => {
+      // Backend errors here are non-fatal (e.g. transient mutex contention); the next
+      // poll / event will resync. `useTranscript` consumers see an empty list briefly
+      // instead of throwing.
+    });
+}
+
+function pollDelta(store: TranscriptStore): void {
+  if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+  const meetingId = store.meetingId;
+  invoke<TranscriptSegment[]>('get_transcript_segments_since', {
+    meeting_id: meetingId,
+    meetingId,
+    cursor_ms: store.cursorMs,
+    cursorMs: store.cursorMs,
+  })
+    .then((rows) => {
+      if (stores.get(meetingId) !== store) return;
+      applyDelta(store, rows);
+    })
+    .catch(() => {});
+}
+
+function applyPartial(store: TranscriptStore, payload: TranscriptSegment): void {
+  const partialId = `partial:${store.meetingId}`;
+  if (payload.meeting_id !== store.meetingId) return;
+  setSegments(store, (prev) => applyPartialUpdate(prev, payload, partialId));
+}
+
+function setPollInterval(store: TranscriptStore, ms: number | null): void {
+  if (store.pollIntervalMs === ms) return;
+  store.pollIntervalMs = ms;
+  if (store.pollTimer) {
+    clearInterval(store.pollTimer);
+    store.pollTimer = null;
+  }
+  if (ms != null && typeof document !== 'undefined' && document.visibilityState === 'visible') {
+    store.pollTimer = setInterval(() => pollDelta(store), ms);
+  }
+}
+
+function recomputePollInterval(store: TranscriptStore): void {
+  if (store.subscribers.size === 0) {
+    setPollInterval(store, null);
+    return;
+  }
+  setPollInterval(store, store.activeRefcount > 0 ? 500 : 5000);
+}
+
+function subscribeEvents(store: TranscriptStore): void {
+  if (!isTauriRuntime()) return;
+  const meetingId = store.meetingId;
+  const partialId = `partial:${meetingId}`;
+
+  store.partialCoalescer = makePartialCoalescer<TranscriptSegment>({
+    apply: (payload) => applyPartial(store, payload),
+  });
+
+  listen<TranscriptSegment>('transcript-segment', (event) => {
+    if (stores.get(meetingId) !== store) return;
+    const payload = normalizeSegment(event.payload);
+    if (payload.meeting_id !== meetingId) return;
+    if (store.seenIds.has(payload.id)) return;
+    store.seenIds.add(payload.id);
+    const cursor = rowCursorMs(payload);
+    if (cursor > store.cursorMs) store.cursorMs = cursor;
+    setSegments(store, (prev) => [...prev.filter((s) => s.id !== partialId), payload]);
+  }).then((fn) => {
+    if (stores.get(meetingId) !== store) {
+      fn();
+      return;
+    }
+    store.unlistens.push(fn);
+  });
+
+  listen<TranscriptSegment>('transcript-partial', (event) => {
+    if (stores.get(meetingId) !== store) return;
+    const payload = normalizeSegment(event.payload);
+    if (payload.meeting_id !== meetingId) return;
+    if (store.seenIds.has(payload.id)) return;
+    store.partialCoalescer?.enqueue(payload);
+  }).then((fn) => {
+    if (stores.get(meetingId) !== store) {
+      fn();
+      return;
+    }
+    store.unlistens.push(fn);
+  });
+
+  listen<string>('speaker-updated', ({ payload }) => {
+    if (stores.get(meetingId) !== store) return;
+    if (payload !== meetingId) return;
+    pollDelta(store);
+  }).then((fn) => {
+    if (stores.get(meetingId) !== store) {
+      fn();
+      return;
+    }
+    store.unlistens.push(fn);
+  });
+
+  listen<{ meetingIds: string[] }>('transcript-documents-updated', ({ payload }) => {
+    if (stores.get(meetingId) !== store) return;
+    if (!payload.meetingIds.includes(meetingId)) return;
+    void fetchSnapshot(store);
+  }).then((fn) => {
+    if (stores.get(meetingId) !== store) {
+      fn();
+      return;
+    }
+    store.unlistens.push(fn);
+  });
+}
+
+function setupDocumentListeners(store: TranscriptStore): () => void {
+  if (typeof document === 'undefined') return () => {};
+  // We don't refetch the full snapshot on every focus/visibility event — those are
+  // noisy on Windows (every tab click bumps focus) and a racing empty result would
+  // wipe the cached transcript for all consumers. Instead we just pause / resume
+  // the delta poll. Real "data changed" signals come through `transcript-segment`,
+  // `transcript-documents-updated`, and the cloud-sync stamp.
+  //
+  // Visible-with-empty-store IS a reasonable refetch trigger — that only fires
+  // once after returning from a hidden state where we somehow never primed.
+  const onVisible = () => {
+    if (document.visibilityState === 'visible') {
+      if (!store.primed) void fetchSnapshot(store);
+      recomputePollInterval(store);
+    } else {
+      setPollInterval(store, null);
+    }
+  };
+  document.addEventListener('visibilitychange', onVisible);
+  return () => {
+    document.removeEventListener('visibilitychange', onVisible);
+  };
+}
+
+function getOrCreateStore(meetingId: string): TranscriptStore {
+  const existing = stores.get(meetingId);
+  if (existing) return existing;
+  const store: TranscriptStore = {
+    meetingId,
+    segments: [],
+    cursorMs: 0,
+    seenIds: new Set(),
+    subscribers: new Set(),
+    activeRefcount: 0,
+    pollTimer: null,
+    pollIntervalMs: null,
+    unlistens: [],
+    lastCloudSyncRef: null,
+    partialCoalescer: null,
+    primed: false,
+  };
+  stores.set(meetingId, store);
+  // Kick off initial fetch + event subscriptions immediately so the first subscriber
+  // sees recent data (or at worst, an empty list that fills on the next tick).
+  void fetchSnapshot(store);
+  subscribeEvents(store);
+  const detach = setupDocumentListeners(store);
+  store.unlistens.push(detach);
+  return store;
+}
+
+function disposeIfIdle(store: TranscriptStore): void {
+  if (store.subscribers.size > 0) return;
+  setPollInterval(store, null);
+  store.partialCoalescer?.cancel();
+  store.partialCoalescer = null;
+  for (const fn of store.unlistens) {
+    try {
+      fn();
+    } catch {
+      /* listener already detached */
+    }
+  }
+  store.unlistens = [];
+  stores.delete(store.meetingId);
+}
+
+/**
+ * Subscribe to a meeting's transcript with shared cache + event listeners.
  *
- *   - `isActive: true`  → poll every 500 ms (Pulse / Echo while live).
- *   - `isActive: false` → poll every 5000 ms (post-meeting batch transcript
- *     can land minutes after recording stops; we still refetch on focus and
- *     visibility, so 5 s is just a long-tail fallback).
- *
- * **Important on long sessions**: the polling path is **incremental** —
- * after the initial snapshot we only fetch rows whose `created_at` or
- * `speaker_updated_at` is greater than the high-water-mark cursor. This
- * avoids the historical "every poll re-reads the entire transcript"
- * pattern, which on Windows starved the global SQLite mutex and froze
- * Speechmatics flushes during long recordings (briefs/0012).
- *
- * Polling is also suspended whenever the page is not visible.
+ * Multiple tabs in the SessionDetail page (Transcript, Audio Playback, …) call this
+ * hook with the same meeting id; they all share one fetch, one set of Tauri event
+ * listeners, and one delta poll. Switching tabs no longer issues a fresh
+ * `get_transcript_segments` against SQLite — the cached snapshot is returned
+ * synchronously while the live event channel keeps it warm.
  */
 export function useTranscript(
   meetingId: string | null,
   options?: {
-    isActive?: boolean /** Refetch full transcript after a cloud sync tick (cross-device). */;
+    isActive?: boolean;
+    /** Refetch full transcript after a cloud sync tick (cross-device). */
     cloudLastSyncedAtUnixMs?: number | null;
   }
 ): UseTranscriptReturn {
-  const [segments, setSegments] = useState<TranscriptSegment[]>([]);
   const isActive = options?.isActive ?? false;
   const cloudLastSyncedAtUnixMs = options?.cloudLastSyncedAtUnixMs ?? null;
-  // Cursor refs survive React StrictMode double-effect and concurrent
-  // polls without resetting the high-water mark.
-  const cursorRef = useRef<number>(0);
-  const seenIdsRef = useRef<Set<string>>(new Set());
 
-  useEffect(() => {
-    if (!meetingId) {
-      setSegments([]);
-      cursorRef.current = 0;
-      seenIdsRef.current = new Set();
-      return;
-    }
-
-    let cancelled = false;
-    let unlisten: (() => void) | null = null;
-    let unlistenPartial: (() => void) | null = null;
-    let unlistenSpeakerUpdated: (() => void) | null = null;
-    let unlistenDocsUpdated: (() => void) | null = null;
-    const partialId = `partial:${meetingId}`;
-
-    // Reset cursor on every new meeting id.
-    cursorRef.current = 0;
-    seenIdsRef.current = new Set();
-
-    const applySnapshot = (rows: TranscriptSegment[]) => {
-      const normalized = rows.map(normalizeSegment);
-      for (const row of normalized) seenIdsRef.current.add(row.id);
-      cursorRef.current = highestCursorMs(normalized);
-      setSegments((prev) => {
-        if (prev.length !== normalized.length) return normalized;
-        for (let i = 0; i < normalized.length; i++) {
-          const next = normalized[i];
-          const cur = prev[i];
-          if (!next || !cur || !segmentsEqual(cur, next)) return normalized;
+  // `subscribe` must be stable per (meetingId, isActive) so `useSyncExternalStore`
+  // does not unsubscribe/resubscribe on every parent render — which would defeat
+  // the whole shared-store optimisation and dirty the segments array constantly.
+  const subscribe = useCallback(
+    (cb: () => void): (() => void) => {
+      if (!meetingId) return () => {};
+      const store = getOrCreateStore(meetingId);
+      store.subscribers.add(cb);
+      if (isActive) store.activeRefcount += 1;
+      recomputePollInterval(store);
+      return () => {
+        store.subscribers.delete(cb);
+        if (isActive && store.activeRefcount > 0) store.activeRefcount -= 1;
+        recomputePollInterval(store);
+        if (store.subscribers.size === 0) {
+          // Keep the store warm for ~5s so rapid tab swaps still hit the cache; if no
+          // subscriber rejoins by then, dispose it. Segments are bounded per-meeting.
+          setTimeout(() => disposeIfIdle(store), 5000);
         }
-        return prev;
-      });
-    };
-
-    const applyDelta = (rows: TranscriptSegment[]) => {
-      if (rows.length === 0) return;
-      const normalized = rows.map(normalizeSegment);
-      // Advance the cursor monotonically from the rows we actually accept.
-      // We keep `seenIds` as a secondary guard in case `created_at` ever
-      // collides with a partial we already merged via the event channel.
-      let nextCursor = cursorRef.current;
-      for (const row of normalized) {
-        const c = rowCursorMs(row);
-        if (c > nextCursor) nextCursor = c;
-        seenIdsRef.current.add(row.id);
-      }
-      cursorRef.current = nextCursor;
-      setSegments((prev) => mergeTranscriptDelta(prev, normalized));
-    };
-
-    invoke<TranscriptSegment[]>('get_transcript_segments', { meeting_id: meetingId, meetingId })
-      .then((rows) => {
-        if (cancelled) return;
-        applySnapshot(rows);
-      })
-      .catch(() => {});
-
-    // Safety-net poll — events are the primary path. Delta cursor keeps
-    // each poll cheap regardless of transcript length.
-    const intervalMs = isActive ? 500 : 5000;
-    const pollDelta = () => {
-      if (cancelled || document.visibilityState !== 'visible') return;
-      invoke<TranscriptSegment[]>('get_transcript_segments_since', {
-        meeting_id: meetingId,
-        meetingId,
-        cursor_ms: cursorRef.current,
-        cursorMs: cursorRef.current,
-      })
-        .then((rows) => {
-          if (cancelled) return;
-          applyDelta(rows);
-        })
-        .catch(() => {});
-    };
-    let pollTimer: ReturnType<typeof setInterval> | null = null;
-    const stopPolling = () => {
-      if (!pollTimer) return;
-      clearInterval(pollTimer);
-      pollTimer = null;
-    };
-    const startPolling = () => {
-      if (pollTimer || document.visibilityState !== 'visible') return;
-      pollTimer = setInterval(pollDelta, intervalMs);
-    };
-    startPolling();
-
-    const refetchSnapshotNow = () => {
-      invoke<TranscriptSegment[]>('get_transcript_segments', { meeting_id: meetingId, meetingId })
-        .then((rows) => {
-          if (cancelled) return;
-          applySnapshot(rows);
-        })
-        .catch(() => {});
-    };
-
-    // Visibility / focus refetch the full snapshot — these are rare events,
-    // and the full read is the simplest way to reconcile after the page
-    // was hidden for a while (delta query would still work, but the cost
-    // savings don't matter on a one-shot recovery path).
-    const onVisible = () => {
-      if (document.visibilityState === 'visible') {
-        refetchSnapshotNow();
-        startPolling();
-      } else {
-        stopPolling();
-      }
-    };
-    const onFocus = () => refetchSnapshotNow();
-    document.addEventListener('visibilitychange', onVisible);
-    window.addEventListener('focus', onFocus);
-
-    listen<TranscriptSegment>('transcript-segment', (event) => {
-      const payload = normalizeSegment(event.payload);
-      if (cancelled || payload.meeting_id !== meetingId) return;
-      if (seenIdsRef.current.has(payload.id)) return;
-      seenIdsRef.current.add(payload.id);
-      const cursor = rowCursorMs(payload);
-      if (cursor > cursorRef.current) cursorRef.current = cursor;
-      setSegments((prev) => [...prev.filter((s) => s.id !== partialId), payload]);
-    }).then((fn) => {
-      if (cancelled) {
-        fn();
-      } else {
-        unlisten = fn;
-      }
-    });
-
-    // Speechmatics partials arrive every ~100–200 ms while a sentence is
-    // forming. Without coalescing, each one becomes its own React commit
-    // and the last line visibly flickers on Windows WebView2 as the text
-    // node is swapped many times per heartbeat. A rAF-batched latest-wins
-    // applier collapses every burst into one commit per frame (≤ 60 Hz),
-    // which is indistinguishable from "instant" to the user but eliminates
-    // the redraw storm.
-    // `applyPartialUpdate` attributes the partial to the most recent
-    // labelled segment when Speechmatics's partial channel arrives
-    // without diarization (it usually does), so the in-flight text
-    // grows under the current speaker's bubble instead of flashing up
-    // as a generic "Speaker" sentence. See `inheritSpeakerForPartial`
-    // in `lib/transcriptCursor.ts` for the rationale.
-    const applyPartial = (payload: TranscriptSegment) => {
-      if (payload.meeting_id !== meetingId) return;
-      setSegments((prev) => applyPartialUpdate(prev, payload, partialId));
-    };
-    const partialCoalescer = makePartialCoalescer<TranscriptSegment>({ apply: applyPartial });
-
-    listen<TranscriptSegment>('transcript-partial', (event) => {
-      const payload = normalizeSegment(event.payload);
-      if (cancelled || payload.meeting_id !== meetingId) return;
-      if (seenIdsRef.current.has(payload.id)) return;
-      partialCoalescer.enqueue(payload);
-    }).then((fn) => {
-      if (cancelled) {
-        fn();
-      } else {
-        unlistenPartial = fn;
-      }
-    });
-
-    listen<string>('speaker-updated', ({ payload }) => {
-      if (cancelled || payload !== meetingId) return;
-      // Speaker changes patch existing rows; a delta poll catches them
-      // because the backend includes rows whose `speaker_updated_at`
-      // advanced. No full snapshot needed.
-      pollDelta();
-    }).then((fn) => {
-      if (cancelled) {
-        fn();
-      } else {
-        unlistenSpeakerUpdated = fn;
-      }
-    });
-
-    listen<{ meetingIds: string[] }>('transcript-documents-updated', ({ payload }) => {
-      if (cancelled || !meetingId) return;
-      if (!payload.meetingIds.includes(meetingId)) return;
-      refetchSnapshotNow();
-    }).then((fn) => {
-      if (cancelled) {
-        fn();
-      } else {
-        unlistenDocsUpdated = fn;
-      }
-    });
-
-    return () => {
-      cancelled = true;
-      stopPolling();
-      document.removeEventListener('visibilitychange', onVisible);
-      window.removeEventListener('focus', onFocus);
-      partialCoalescer.cancel();
-      unlisten?.();
-      unlistenPartial?.();
-      unlistenSpeakerUpdated?.();
-      unlistenDocsUpdated?.();
-      unlisten = null;
-      unlistenPartial = null;
-      unlistenSpeakerUpdated = null;
-      unlistenDocsUpdated = null;
-    };
-  }, [meetingId, isActive]);
-
-  // Cross-device: remote `transcript_document` pulls rebuild segments with historical
-  // `created_at` values. Delta polling (`get_transcript_segments_since`) can miss them when
-  // the local cursor already advanced — refetch the full snapshot after each successful sync.
-  const lastCloudSyncRef = useRef<number | null>(null);
-  useEffect(() => {
-    if (!meetingId || isActive) return;
-    const at = cloudLastSyncedAtUnixMs;
-    if (at == null || at <= 0) return;
-    if (lastCloudSyncRef.current === at) return;
-    lastCloudSyncRef.current = at;
-    let cancelled = false;
-    invoke<TranscriptSegment[]>('get_transcript_segments', { meeting_id: meetingId, meetingId })
-      .then((rows) => {
-        if (cancelled) return;
-        const normalized = rows.map(normalizeSegment);
-        for (const row of normalized) seenIdsRef.current.add(row.id);
-        cursorRef.current = highestCursorMs(normalized);
-        setSegments((prev) => {
-          if (prev.length !== normalized.length) return normalized;
-          for (let i = 0; i < normalized.length; i++) {
-            const next = normalized[i];
-            const cur = prev[i];
-            if (!next || !cur || !segmentsEqual(cur, next)) return normalized;
-          }
-          return prev;
-        });
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [meetingId, isActive, cloudLastSyncedAtUnixMs]);
-
-  return {
-    segments,
-    clear: () => {
-      setSegments([]);
-      cursorRef.current = 0;
-      seenIdsRef.current = new Set();
+      };
     },
-  };
+    [meetingId, isActive]
+  );
+
+  const getSnapshot = useCallback((): TranscriptSegment[] => {
+    if (!meetingId) return EMPTY_SEGMENTS;
+    const snap = stores.get(meetingId)?.segments;
+    return snap ?? EMPTY_SEGMENTS;
+  }, [meetingId]);
+
+  const segments = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+
+  // Cross-device cloud sync refresh — refetch the full transcript when the
+  // background sync tick stamps a newer `cloudLastSyncedAtUnixMs`.
+  useEffect(() => {
+    if (!meetingId || !cloudLastSyncedAtUnixMs || cloudLastSyncedAtUnixMs <= 0) return;
+    const store = stores.get(meetingId);
+    if (!store) return;
+    if (store.lastCloudSyncRef === cloudLastSyncedAtUnixMs) return;
+    store.lastCloudSyncRef = cloudLastSyncedAtUnixMs;
+    void fetchSnapshot(store);
+  }, [meetingId, cloudLastSyncedAtUnixMs]);
+
+  const clear = useCallback(() => {
+    if (!meetingId) return;
+    const store = stores.get(meetingId);
+    if (!store) return;
+    store.segments = [];
+    store.cursorMs = 0;
+    store.seenIds = new Set();
+    emit(store);
+  }, [meetingId]);
+
+  return { segments, clear };
 }

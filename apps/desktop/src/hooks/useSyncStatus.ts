@@ -1,57 +1,122 @@
 import { invoke } from '@tauri-apps/api/core';
-import { useEffect, useRef, useState } from 'react';
+import { listen } from '@tauri-apps/api/event';
+import { useSyncExternalStore } from 'react';
 
 import type { SyncStatusSummary } from '../lib/diagnosticsTypes.js';
+import { isTauriRuntime } from '../lib/tauriRuntime.js';
 
-/**
- * Polls the user-facing cloud sync summary. Lightweight on the backend: a single fast
- * indexed `COUNT(*)` plus in-memory worker state — safe to refresh every couple of seconds
- * without contending with live transcription on the SQLite mutex.
- *
- * The hook bumps to a fast cadence (500 ms) while the worker is mid-tick so the UI catches
- * the moment the queue drains, and falls back to 2.5 s while idle. A single `setTimeout`
- * chain self-adjusts based on the most recent status — there is no `setInterval` driven by
- * a stale closure, so the dependency array stays empty.
- */
-export function useSyncStatus(): SyncStatusSummary | null {
-  const [snap, setSnap] = useState<SyncStatusSummary | null>(null);
-  const statusRef = useRef<string | null>(null);
+const KNOWN_STATUSES = new Set([
+  'synced',
+  'syncing',
+  'pending',
+  'offline',
+  'signed_out',
+  'disabled',
+  'conflict',
+  'unavailable',
+]);
 
-  useEffect(() => {
-    let cancelled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
+const UNAVAILABLE_SNAP: SyncStatusSummary = {
+  status: 'unavailable',
+  authHealth: 'disabled',
+  remoteHealth: 'disabled',
+  queueHealth: 'error_reading_queue',
+  pendingChanges: 0,
+  lastSyncedAtUnixMs: null,
+  lastPushedAtUnixMs: null,
+  lastPulledAtUnixMs: null,
+  signedIn: false,
+  userEmail: null,
+  message: 'Sync status unavailable — open Settings',
+  recentPushError: null,
+  recentPushFailures: [],
+  conflictCount: 0,
+  cloudSyncPaused: false,
+};
 
-    const loop = async () => {
-      if (cancelled) return;
-      try {
-        const s = await invoke<SyncStatusSummary>('get_sync_status_summary');
-        if (!cancelled) {
-          setSnap(s);
-          statusRef.current = s.status;
-        }
-      } catch {
-        if (!cancelled) {
-          setSnap(null);
-          statusRef.current = null;
-        }
-      }
-      if (cancelled) return;
-      const delay = statusRef.current === 'syncing' ? 500 : 2500;
-      timer = setTimeout(() => void loop(), delay);
-    };
+let currentSnap: SyncStatusSummary | null = null;
+let consecutiveFailures = 0;
+const subscribers = new Set<() => void>();
+let pollTimer: ReturnType<typeof setTimeout> | undefined;
+let subscriberCount = 0;
+let settingsListenerReady = false;
 
-    void loop();
-
-    return () => {
-      cancelled = true;
-      if (timer) clearTimeout(timer);
-    };
-  }, []);
-
-  return snap;
+function emit() {
+  for (const cb of subscribers) cb();
 }
 
-/** Human-readable line for a given sync state. Kept in one place so sidebar + settings agree. */
+function getSnapshot(): SyncStatusSummary | null {
+  return currentSnap;
+}
+
+function subscribe(cb: () => void): () => void {
+  subscribers.add(cb);
+  subscriberCount += 1;
+  if (subscriberCount === 1) {
+    void pollLoop();
+    if (!settingsListenerReady && isTauriRuntime()) {
+      settingsListenerReady = true;
+      void listen('settings-changed', () => {
+        refreshSyncStatus();
+      });
+    }
+  }
+  return () => {
+    subscribers.delete(cb);
+    subscriberCount = Math.max(0, subscriberCount - 1);
+    if (subscriberCount === 0 && pollTimer) {
+      clearTimeout(pollTimer);
+      pollTimer = undefined;
+    }
+  };
+}
+
+async function fetchSyncStatus(): Promise<void> {
+  try {
+    const s = await invoke<SyncStatusSummary>('get_sync_status_summary');
+    if (!KNOWN_STATUSES.has(s.status)) {
+      console.warn(`unknown sync status: ${s.status}`);
+      currentSnap = UNAVAILABLE_SNAP;
+    } else {
+      currentSnap = s;
+    }
+    consecutiveFailures = 0;
+  } catch (e) {
+    consecutiveFailures += 1;
+    // Background poll — never modal; Settings shows explicit errors for user actions.
+    console.warn('get_sync_status_summary failed', e);
+    if (consecutiveFailures >= 5) {
+      currentSnap = UNAVAILABLE_SNAP;
+    }
+  }
+  emit();
+}
+
+async function pollLoop(): Promise<void> {
+  if (subscriberCount === 0) return;
+  await fetchSyncStatus();
+  if (subscriberCount === 0) return;
+  const delay =
+    consecutiveFailures >= 5
+      ? 60_000
+      : consecutiveFailures >= 3
+        ? 30_000
+        : currentSnap?.status === 'syncing'
+          ? 1200
+          : 2500;
+  pollTimer = setTimeout(() => void pollLoop(), delay);
+}
+
+/** Immediate status refresh (e.g. after pause toggle). */
+export function refreshSyncStatus(): void {
+  void fetchSyncStatus();
+}
+
+/** Singleton sync status store — one poll loop for all consumers. */
+export function useSyncStatus(): SyncStatusSummary | null {
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
 export function describeSyncStatus(s: SyncStatusSummary | null): {
   headline: string;
   detail: string | null;
@@ -59,6 +124,13 @@ export function describeSyncStatus(s: SyncStatusSummary | null): {
 } {
   if (!s) {
     return { headline: 'Loading…', detail: null, tone: 'muted' };
+  }
+  if (s.status === 'unavailable') {
+    return {
+      headline: 'Sync status unavailable',
+      detail: s.message,
+      tone: 'warn',
+    };
   }
   if (s.status === 'disabled') {
     return {
@@ -70,6 +142,20 @@ export function describeSyncStatus(s: SyncStatusSummary | null): {
   if (s.status === 'signed_out') {
     return {
       headline: 'Sign in to back up your sessions',
+      detail: s.message,
+      tone: 'warn',
+    };
+  }
+  if (s.cloudSyncPaused) {
+    return {
+      headline: 'Cloud sync paused',
+      detail: 'Resume in Settings when you are ready.',
+      tone: 'muted',
+    };
+  }
+  if (s.status === 'conflict') {
+    return {
+      headline: 'Conflicting edits need review',
       detail: s.message,
       tone: 'warn',
     };
@@ -111,6 +197,7 @@ export function describeSyncStatus(s: SyncStatusSummary | null): {
 function formatPending(n: number): string {
   if (n <= 0) return 'a few changes';
   if (n === 1) return '1 change';
+  if (n >= 10_000_000) return '10M+ changes';
   if (n < 1000) return `${n} changes`;
   return `${Math.round(n / 100) / 10}k changes`;
 }
