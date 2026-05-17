@@ -20,6 +20,7 @@ function baseSettings(overrides: Partial<Settings> = {}): Settings {
     assemblyAiLlmGatewayRegion: 'us',
     speechmaticsApiKey: 'k',
     speechmaticsRegion: 'eu1',
+    liveCaptionMode: 'enhanced',
     micDevice: null,
     captureSystemAudio: false,
     theme: 'system',
@@ -108,5 +109,43 @@ describe('normalizeSettingsInbound', () => {
   it('defaults speechmatics region', () => {
     const n = normalizeSettingsInbound(baseSettings({ speechmaticsRegion: '' }));
     expect(n.speechmaticsRegion).toBe('eu1');
+  });
+
+  describe('liveCaptionMode', () => {
+    it('defaults to enhanced when missing, blank, or unknown', () => {
+      // Speechmatics rejects unknown `operating_point` with HTTP 400 on the
+      // StartRecognition handshake, so the frontend must clamp anything we
+      // don't explicitly recognise to one of the two valid values before it
+      // can ever round-trip back to the wire.
+      const missing = normalizeSettingsInbound(
+        baseSettings({ liveCaptionMode: undefined as unknown as Settings['liveCaptionMode'] })
+      );
+      expect(missing.liveCaptionMode).toBe('enhanced');
+
+      const unknown = normalizeSettingsInbound(
+        baseSettings({ liveCaptionMode: 'balanced' as unknown as Settings['liveCaptionMode'] })
+      );
+      expect(unknown.liveCaptionMode).toBe('enhanced');
+
+      const blank = normalizeSettingsInbound(
+        baseSettings({ liveCaptionMode: '   ' as unknown as Settings['liveCaptionMode'] })
+      );
+      expect(blank.liveCaptionMode).toBe('enhanced');
+    });
+
+    it('preserves standard regardless of case and whitespace', () => {
+      const upper = normalizeSettingsInbound(
+        baseSettings({ liveCaptionMode: 'STANDARD' as unknown as Settings['liveCaptionMode'] })
+      );
+      expect(upper.liveCaptionMode).toBe('standard');
+
+      const padded = normalizeSettingsInbound(
+        baseSettings({ liveCaptionMode: '  standard  ' as unknown as Settings['liveCaptionMode'] })
+      );
+      expect(padded.liveCaptionMode).toBe('standard');
+
+      const exact = normalizeSettingsInbound(baseSettings({ liveCaptionMode: 'standard' }));
+      expect(exact.liveCaptionMode).toBe('standard');
+    });
   });
 });

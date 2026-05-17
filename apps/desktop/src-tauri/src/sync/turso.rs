@@ -170,45 +170,115 @@ where
 pub const LEGACY_DROPPED_REMOTE_TABLES: &[&str] =
     &["transcript_segment", "speaker_embedding", "speaker"];
 
-/// Scans the remote `sqlite_master` for triggers / views / indexes whose body
-/// references `missing_table` and drops them. Returns the qualified names of
-/// the objects that were dropped so the caller can surface a diagnostic.
+/// Result of [`heal_remote_orphans_for_dropped_table`]. Splits what we *can*
+/// auto-fix (`dropped`) from what we *found referencing the missing table but
+/// could not safely auto-drop* (`stuck_references`). The caller surfaces both
+/// so the user can take action when an auto-drop isn't sufficient.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct OrphanScanResult {
+    /// Human-readable list of dropped objects, e.g. `["trigger trg_x", "view v_y"]`.
+    pub dropped: Vec<String>,
+    /// Human-readable list of objects (typically regular tables with FK constraints
+    /// to the missing table) that we found referencing it but cannot drop without
+    /// losing data. Caller should surface these by name so the user knows what to
+    /// fix manually (recreate per the baseline schema, or run the flush + baseline
+    /// recipe in `docs/sql/turso-flush-replicated-tables.sql`).
+    pub stuck_references: Vec<String>,
+}
+
+/// Scans the remote `sqlite_master` for any object referencing `missing_table`
+/// in its `CREATE …` SQL and acts on it:
 ///
-/// This auto-heals the "no such table: main.transcript_segment" failure mode
-/// some users hit on the meeting upsert: an old Lumen build created a
-/// `meeting` trigger that fanned out into `transcript_segment`, the brief
-/// 0015 cleanup dropped `transcript_segment` itself but the trigger was
-/// never removed, and every subsequent meeting upsert fires the orphan
-/// trigger and fails with `SQLITE_UNKNOWN`. The same pattern applies to the
-/// other two legacy tables.
+/// - Triggers / views / indexes / **virtual tables** that mention the missing
+///   table are dropped (their state is derived; recreating them is harmless).
+/// - **Regular tables** that mention the missing table (e.g., `private_note`
+///   created with `transcript_segment_id REFERENCES transcript_segment(id)`
+///   from a pre-0015 baseline) are *not* dropped — that would lose user
+///   data — but their name is returned in `stuck_references` so the caller
+///   can surface "your `private_note` table still has an FK to the missing
+///   `transcript_segment`; recreate per `docs/sql/turso-baseline-schema.sql`".
+///
+/// This auto-heals the historically-common failure mode where brief 0015
+/// phase 5 dropped `transcript_segment` / `speaker_embedding` / `speaker`
+/// from the remote without rebuilding tables that still carry FK
+/// constraints to those names; subsequent `meeting` upserts then fail with
+/// `SQLite error: no such table: …`.
 ///
 /// Only acts when `missing_table` is in [`LEGACY_DROPPED_REMOTE_TABLES`];
 /// other "no such table" errors mean the remote schema is broken in a way
 /// we cannot safely guess at and require manual operator attention.
+/// Pure classifier for one `sqlite_master` row matching the broad
+/// `sql LIKE '%missing_table%'` scan. Extracted from
+/// [`heal_remote_orphans_for_dropped_table`] so the dispatch table is unit
+/// testable without a libsql connection.
+///
+/// Virtual tables (FTS5/RTREE/…) are derived state — safe to drop when their
+/// underlying content table is gone. Regular tables hold user data; we never
+/// auto-drop them, we just surface them for manual remediation.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum OrphanRowPlan {
+    /// Emit `DROP <kind> IF EXISTS "name"`.
+    Drop { kind: &'static str, name: String },
+    /// Cannot auto-drop; caller will surface `label` to the user.
+    Stuck { label: String },
+}
+
+pub(crate) fn classify_sqlite_master_row(typ: &str, name: &str, sql: &str) -> OrphanRowPlan {
+    let typ_lower = typ.to_ascii_lowercase();
+    let sql_lower = sql.to_ascii_lowercase();
+    match typ_lower.as_str() {
+        "trigger" => OrphanRowPlan::Drop {
+            kind: "TRIGGER",
+            name: name.to_string(),
+        },
+        "view" => OrphanRowPlan::Drop {
+            kind: "VIEW",
+            name: name.to_string(),
+        },
+        "index" => OrphanRowPlan::Drop {
+            kind: "INDEX",
+            name: name.to_string(),
+        },
+        "table" => {
+            if sql_lower.contains("create virtual table") {
+                OrphanRowPlan::Drop {
+                    kind: "TABLE",
+                    name: name.to_string(),
+                }
+            } else {
+                OrphanRowPlan::Stuck {
+                    label: format!("table `{name}`"),
+                }
+            }
+        }
+        // Unknown / future types — surface rather than guess. `_` is a safety
+        // net; SQLite/libsql currently only emit the four types above.
+        other => OrphanRowPlan::Stuck {
+            label: format!("{other} `{name}`"),
+        },
+    }
+}
+
 pub async fn heal_remote_orphans_for_dropped_table(
     conn: &libsql::Connection,
     missing_table: &str,
-) -> Result<Vec<String>, String> {
+) -> Result<OrphanScanResult, String> {
     if !LEGACY_DROPPED_REMOTE_TABLES.contains(&missing_table) {
-        return Ok(Vec::new());
+        return Ok(OrphanScanResult::default());
     }
     let pattern = format!("%{missing_table}%");
-    // Word-boundary safer match: `sql LIKE '%transcript_segment%'` could match
-    // an unrelated column name (`other_transcript_segment_id`), so we further
-    // filter by name in code. In practice this is fine — orphan triggers from
-    // older Lumen builds reference these names directly.
+    // The `LIKE` over `sql` filters out NULL `sql` rows implicitly (NULL LIKE
+    // anything is NULL, which is falsy). No `IS NOT NULL` clause needed.
+    // We pull `sql` too so we can distinguish virtual tables from regular ones.
     let mut rows = with_remote_timeout(
         "sqlite_master introspect",
         conn.query(
-            "SELECT type, name FROM sqlite_master \
-             WHERE type IN ('trigger', 'view', 'index') \
-               AND sql IS NOT NULL \
-               AND sql LIKE ?1",
+            "SELECT type, name, sql FROM sqlite_master WHERE sql LIKE ?1",
             libsql::params![pattern],
         ),
     )
     .await?;
-    let mut to_drop: Vec<(String, String)> = Vec::new();
+    let mut plans: Vec<OrphanRowPlan> = Vec::new();
     while let Some(row) = rows
         .next()
         .await
@@ -216,32 +286,51 @@ pub async fn heal_remote_orphans_for_dropped_table(
     {
         let typ: String = row.get(0).map_err(|e| format!("{e}"))?;
         let name: String = row.get(1).map_err(|e| format!("{e}"))?;
-        to_drop.push((typ, name));
+        let sql: String = row.get(2).map_err(|e| format!("{e}"))?;
+        plans.push(classify_sqlite_master_row(&typ, &name, &sql));
     }
-    let mut dropped = Vec::with_capacity(to_drop.len());
-    for (typ, name) in to_drop {
-        // `DROP TRIGGER IF EXISTS "name"` — quoting protects identifiers that
-        // were created with reserved-word or mixed-case names by older builds.
-        let sql = format!("DROP {typ} IF EXISTS \"{name}\"");
-        match with_remote_timeout("drop orphan", conn.execute(&sql, ())).await {
-            Ok(_) => {
-                log::warn!(
-                    "[cloud-sync] auto-healed remote: dropped orphan {} '{}' that referenced missing table '{}'",
-                    typ, name, missing_table
-                );
-                dropped.push(format!("{typ} {name}"));
+    let mut result = OrphanScanResult::default();
+    for plan in plans {
+        match plan {
+            OrphanRowPlan::Drop { kind, name } => {
+                // `DROP <KIND> IF EXISTS "name"` — quoting protects identifiers that
+                // were created with reserved-word or mixed-case names by older builds.
+                let sql = format!("DROP {kind} IF EXISTS \"{name}\"");
+                match with_remote_timeout("drop orphan", conn.execute(&sql, ())).await {
+                    Ok(_) => {
+                        log::warn!(
+                            "[cloud-sync] auto-healed remote: dropped orphan {} '{}' that referenced missing table '{}'",
+                            kind, name, missing_table
+                        );
+                        result
+                            .dropped
+                            .push(format!("{} {}", kind.to_lowercase(), name));
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "[cloud-sync] auto-heal failed to drop {} '{}': {}",
+                            kind,
+                            name,
+                            e
+                        );
+                        // Drop attempt failed for an unexpected reason (permissions,
+                        // libsql quirk). Promote to a stuck reference so the user
+                        // sees it surfaced in the diagnostic rather than vanishing.
+                        result.stuck_references.push(format!(
+                            "{} `{}` (drop failed: {})",
+                            kind.to_lowercase(),
+                            name,
+                            e
+                        ));
+                    }
+                }
             }
-            Err(e) => {
-                log::warn!(
-                    "[cloud-sync] auto-heal failed to drop {} '{}': {}",
-                    typ,
-                    name,
-                    e
-                );
+            OrphanRowPlan::Stuck { label } => {
+                result.stuck_references.push(label);
             }
         }
     }
-    Ok(dropped)
+    Ok(result)
 }
 
 /// Lightweight connectivity check (Hrana over HTTPS). Bounded by [`REMOTE_OP_TIMEOUT`].
@@ -1578,5 +1667,170 @@ mod remote_credentials_tests {
         let mut sec2 = sec.clone();
         sec2.updated_at = Some(99);
         assert_eq!(super::summary_section_pull_watermark(&sec2), 99);
+    }
+}
+
+#[cfg(test)]
+mod orphan_scan_tests {
+    //! Pure dispatch-table tests for [`classify_sqlite_master_row`]. The async
+    //! `heal_remote_orphans_for_dropped_table` itself needs a live libsql
+    //! connection so isn't exercised here, but every branch of the
+    //! categorisation logic — which is the part that historically missed FK
+    //! references on regular tables — is covered.
+
+    use super::{classify_sqlite_master_row, OrphanRowPlan, OrphanScanResult};
+
+    #[test]
+    fn trigger_is_dropped() {
+        let plan = classify_sqlite_master_row(
+            "trigger",
+            "trg_propagate_to_transcript_segment",
+            "CREATE TRIGGER trg_propagate_to_transcript_segment \
+             AFTER INSERT ON meeting BEGIN \
+                 INSERT INTO transcript_segment(meeting_id) VALUES (NEW.id); \
+             END",
+        );
+        assert_eq!(
+            plan,
+            OrphanRowPlan::Drop {
+                kind: "TRIGGER",
+                name: "trg_propagate_to_transcript_segment".into()
+            }
+        );
+    }
+
+    #[test]
+    fn view_is_dropped() {
+        let plan = classify_sqlite_master_row(
+            "view",
+            "v_segment_counts",
+            "CREATE VIEW v_segment_counts AS SELECT meeting_id, COUNT(*) FROM transcript_segment GROUP BY 1",
+        );
+        assert_eq!(
+            plan,
+            OrphanRowPlan::Drop {
+                kind: "VIEW",
+                name: "v_segment_counts".into()
+            }
+        );
+    }
+
+    #[test]
+    fn index_is_dropped() {
+        let plan = classify_sqlite_master_row(
+            "index",
+            "idx_transcript_segment_meeting",
+            "CREATE INDEX idx_transcript_segment_meeting ON transcript_segment(meeting_id)",
+        );
+        assert_eq!(
+            plan,
+            OrphanRowPlan::Drop {
+                kind: "INDEX",
+                name: "idx_transcript_segment_meeting".into()
+            }
+        );
+    }
+
+    #[test]
+    fn virtual_table_is_dropped() {
+        // FTS5 contentless table tied to the dropped `transcript_segment`. Safe to
+        // auto-drop — its content table is gone, so it's already non-functional.
+        let plan = classify_sqlite_master_row(
+            "table",
+            "transcript_segment_fts",
+            "CREATE VIRTUAL TABLE transcript_segment_fts USING fts5(\
+                content='transcript_segment', text)",
+        );
+        assert_eq!(
+            plan,
+            OrphanRowPlan::Drop {
+                kind: "TABLE",
+                name: "transcript_segment_fts".into()
+            }
+        );
+    }
+
+    #[test]
+    fn virtual_table_detection_is_case_insensitive() {
+        // libsql / SQLite preserve the original casing in `sql`. Some older
+        // builds wrote `CREATE Virtual Table …` (mixed-case keywords); the
+        // detector must not miss those.
+        let plan = classify_sqlite_master_row(
+            "table",
+            "transcript_segment_fts",
+            "create Virtual TABLE transcript_segment_fts USING fts5(content='transcript_segment')",
+        );
+        assert!(matches!(plan, OrphanRowPlan::Drop { kind: "TABLE", .. }));
+    }
+
+    #[test]
+    fn regular_table_with_fk_is_stuck_not_dropped() {
+        // The historic failure case: `private_note` was created with an FK to
+        // `transcript_segment` from a pre-brief-0015 baseline. Cleanup dropped
+        // `transcript_segment` itself but the FK constraint on `private_note`
+        // tombstoned the table name, and subsequent meeting upserts fail with
+        // `no such table: transcript_segment`. Auto-drop is NOT safe — we'd lose
+        // user data. Surface as a stuck reference instead so the diagnostic
+        // names the offender precisely.
+        let plan = classify_sqlite_master_row(
+            "table",
+            "private_note",
+            "CREATE TABLE private_note (\
+                id TEXT PRIMARY KEY, \
+                meeting_id TEXT NOT NULL REFERENCES meeting(id), \
+                transcript_segment_id TEXT REFERENCES transcript_segment(id), \
+                text TEXT NOT NULL, \
+                created_at INTEGER NOT NULL\
+            )",
+        );
+        assert_eq!(
+            plan,
+            OrphanRowPlan::Stuck {
+                label: "table `private_note`".into()
+            }
+        );
+    }
+
+    #[test]
+    fn unknown_type_is_surfaced_not_dropped() {
+        // Future-proof: if libsql ever adds a new `type` (e.g., a typed pragma
+        // entry), we surface its name rather than guessing at a DROP statement
+        // that might be wrong.
+        let plan = classify_sqlite_master_row(
+            "tablespace",
+            "weird_thing",
+            "CREATE TABLESPACE weird_thing REFERENCING transcript_segment",
+        );
+        assert_eq!(
+            plan,
+            OrphanRowPlan::Stuck {
+                label: "tablespace `weird_thing`".into()
+            }
+        );
+    }
+
+    #[test]
+    fn type_string_is_case_insensitive() {
+        // SQLite reliably emits lowercase `type` ("trigger" / "view" / "index" /
+        // "table"), but a defensive title-case match protects against libsql
+        // versions that normalise the column differently.
+        assert!(matches!(
+            classify_sqlite_master_row("Trigger", "x", "CREATE TRIGGER x …"),
+            OrphanRowPlan::Drop {
+                kind: "TRIGGER",
+                ..
+            }
+        ));
+        assert!(matches!(
+            classify_sqlite_master_row("TABLE", "y", "CREATE VIRTUAL TABLE y USING fts5(…)"),
+            OrphanRowPlan::Drop { kind: "TABLE", .. }
+        ));
+    }
+
+    #[test]
+    fn orphan_scan_result_default_is_empty() {
+        let r = OrphanScanResult::default();
+        assert!(r.dropped.is_empty());
+        assert!(r.stuck_references.is_empty());
     }
 }

@@ -370,6 +370,46 @@ pub fn assign_speaker_name(
             {
                 db.link_speaker_to_voice_profile(&speaker_id, &profile_id)
                     .map_err(|e| e.to_string())?;
+
+                // Speechmatics enrollment path — drains any `speaker_identifiers`
+                // stashed during the session by `persist_speakers_result_db`. These
+                // would otherwise have been dropped on the floor (the speaker was
+                // still anonymous when `SpeakersResult` arrived), and without them
+                // there is nothing to ship in `StartRecognition`'s `speakers` array
+                // on the next session — i.e. the user would have to re-name "Alice"
+                // every time. `insert_voice_profile_identifier` is INSERT-OR-IGNORE
+                // so calling this on an already-enrolled speaker is a no-op.
+                match db.take_pending_speechmatics_identifiers_for_speaker(&speaker_id) {
+                    Ok(pending) => {
+                        for identifier in &pending {
+                            if let Err(e) = db.insert_voice_profile_identifier(
+                                &profile_id,
+                                "speechmatics",
+                                identifier,
+                            ) {
+                                log::warn!(
+                                    "assign_speaker_name: voice_profile_identifier insert for profile {} \
+                                     (speaker {}): {}",
+                                    profile_id,
+                                    speaker_id,
+                                    e
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => log::warn!(
+                        "assign_speaker_name: reading pending Speechmatics identifiers for {}: {}",
+                        speaker_id,
+                        e
+                    ),
+                }
+
+                // Pyannote/local-vector embedding path — only fires when something else
+                // in the pipeline has populated `speaker_embedding` for this speaker_id.
+                // No such writer exists in production today (HF/pyannote integration is
+                // not wired from the Rust side), so this remains a no-op until that work
+                // lands. Kept intact so re-enabling pyannote later doesn't need to
+                // re-introduce this branch.
                 if let Ok(Some(embedding)) = db.get_speaker_embedding(&speaker_id) {
                     let _ = db.insert_voice_embedding(&profile_id, &embedding);
                 }

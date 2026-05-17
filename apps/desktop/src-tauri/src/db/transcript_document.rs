@@ -34,6 +34,14 @@ pub struct TranscriptSpeakerJson {
     pub updated_at: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub embedding_b64: Option<String>,
+    /// Opaque Speechmatics `speaker_identifiers` stashed for this diarized speaker
+    /// while still anonymous. Carried across devices so naming the speaker on a
+    /// secondary device (after pulling the transcript_document) can still wire up
+    /// `voice_profile_identifier` rows for next-session enrollment. Omitted on the
+    /// wire when empty so older client builds that don't know this field are
+    /// unaffected.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_speechmatics_identifiers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,6 +128,9 @@ fn build_json_from_db(
 
     let mut speaker_json: Vec<TranscriptSpeakerJson> = Vec::with_capacity(speakers.len());
     for s in &speakers {
+        let pending_ids = db
+            .get_pending_speechmatics_identifiers_for_speaker(&s.id)
+            .unwrap_or_default();
         speaker_json.push(TranscriptSpeakerJson {
             id: s.id.clone(),
             label: s.label.clone(),
@@ -129,6 +140,7 @@ fn build_json_from_db(
             created_at: s.created_at,
             updated_at: s.updated_at.unwrap_or(s.created_at),
             embedding_b64: embed_b64_for(&s.id),
+            pending_speechmatics_identifiers: pending_ids,
         });
     }
 
@@ -150,6 +162,9 @@ fn build_json_from_db(
         if let Some(sp) = db.get_speaker(raw)? {
             if sp.meeting_id == meeting_id {
                 let emb_b64 = embed_b64_for(&sp.id);
+                let pending_ids = db
+                    .get_pending_speechmatics_identifiers_for_speaker(&sp.id)
+                    .unwrap_or_default();
                 speaker_json.push(TranscriptSpeakerJson {
                     id: sp.id,
                     label: sp.label,
@@ -159,6 +174,7 @@ fn build_json_from_db(
                     created_at: sp.created_at,
                     updated_at: sp.updated_at.unwrap_or(sp.created_at),
                     embedding_b64: emb_b64,
+                    pending_speechmatics_identifiers: pending_ids,
                 });
             } else {
                 speaker_json.push(TranscriptSpeakerJson {
@@ -170,6 +186,7 @@ fn build_json_from_db(
                     created_at: t.created_at,
                     updated_at: t.created_at,
                     embedding_b64: None,
+                    pending_speechmatics_identifiers: Vec::new(),
                 });
             }
         } else {
@@ -182,6 +199,7 @@ fn build_json_from_db(
                 created_at: t.created_at,
                 updated_at: t.created_at,
                 embedding_b64: None,
+                pending_speechmatics_identifiers: Vec::new(),
             });
         }
     }
@@ -254,6 +272,11 @@ pub(crate) fn transcript_json_from_live_buffer(
             created_at: s.created_at,
             updated_at: s.created_at,
             embedding_b64: None,
+            // Live finalize path: identifiers from the in-RAM live buffer aren't tracked
+            // here (they live on the persisted `speaker` row after flush). The next
+            // `sync_transcript_document_snapshot` rebuild via `build_json_from_db` will
+            // pick them up from the DB, which is what flows to other devices.
+            pending_speechmatics_identifiers: Vec::new(),
         })
         .collect();
 

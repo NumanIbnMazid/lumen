@@ -334,25 +334,22 @@ async fn try_auto_heal_remote_schema(
         return false;
     }
     match super::turso::heal_remote_orphans_for_dropped_table(remote_conn, &missing_table).await {
-        Ok(dropped) if !dropped.is_empty() => {
-            let summary = dropped.join(", ");
-            log::warn!(
-                "[cloud-sync] auto-healed {upsert_label}: dropped orphan remote objects ({summary}) that referenced missing legacy table '{missing_table}'"
-            );
-            set_last_turso_ping_diagnostic(Some(&format!(
-                "Auto-healed Turso schema: dropped orphan {summary} that referenced \
-                 the legacy `{missing_table}` table (removed in brief 0015 phase 5). \
-                 Sync will retry on the next tick."
-            )));
-            true
-        }
-        Ok(_) => {
-            set_last_turso_ping_diagnostic(Some(&format!(
-                "Remote rejected {upsert_label}: missing table `{missing_table}`. No \
-                 orphan triggers / views were found to drop, so the cause is elsewhere. \
-                 Apply `docs/sql/turso-baseline-schema.sql` to refresh the remote schema."
-            )));
-            false
+        Ok(result) => {
+            let outcome = summarize_auto_heal_outcome(&missing_table, upsert_label, &result);
+            if !outcome.log_dropped.is_empty() {
+                log::warn!(
+                    "[cloud-sync] auto-healed {upsert_label}: dropped orphan remote objects ({}) that referenced missing legacy table '{missing_table}'",
+                    outcome.log_dropped
+                );
+            }
+            if !outcome.log_stuck.is_empty() {
+                log::warn!(
+                    "[cloud-sync] {upsert_label}: still stuck on {} after auto-heal",
+                    outcome.log_stuck
+                );
+            }
+            set_last_turso_ping_diagnostic(Some(&outcome.diagnostic));
+            outcome.recoverable
         }
         Err(e) => {
             log::warn!("[cloud-sync] auto-heal introspection failed: {e}");
@@ -362,6 +359,98 @@ async fn try_auto_heal_remote_schema(
             )));
             false
         }
+    }
+}
+
+/// Output of [`summarize_auto_heal_outcome`]: the diagnostic to surface to the
+/// user, optional log fragments for `dropped` / `stuck` lists, and whether the
+/// caller should treat the push as recoverable (retry now) or still-stuck
+/// (leave in `pending_push` for the next tick once the operator fixes things).
+#[derive(Debug, PartialEq, Eq)]
+struct AutoHealOutcome {
+    /// The user-facing diagnostic string. `set_last_turso_ping_diagnostic` is
+    /// called with this exact text.
+    diagnostic: String,
+    /// Empty if nothing was dropped; otherwise the comma-joined dropped list
+    /// the caller logs at `warn`.
+    log_dropped: String,
+    /// Empty if nothing was stuck; otherwise the comma-joined stuck list the
+    /// caller logs at `warn`.
+    log_stuck: String,
+    /// `true` only when the heal fully resolved the missing-table reference
+    /// (we dropped objects and nothing was stuck). When `false`, the caller
+    /// keeps the row in `pending_push` so retrying with the same broken
+    /// schema doesn't burn cycles.
+    recoverable: bool,
+}
+
+/// Pure summary of the auto-heal pass — extracted so we can unit-test every
+/// branch (dropped-only, stuck-only, partial, empty) without a libsql conn.
+/// The actual side effects (logging, surfacing the diagnostic) happen in the
+/// caller.
+fn summarize_auto_heal_outcome(
+    missing_table: &str,
+    upsert_label: &str,
+    result: &super::turso::OrphanScanResult,
+) -> AutoHealOutcome {
+    let any_dropped = !result.dropped.is_empty();
+    let any_stuck = !result.stuck_references.is_empty();
+    let dropped_summary = result.dropped.join(", ");
+    let stuck_summary = result.stuck_references.join(", ");
+    match (any_dropped, any_stuck) {
+        (true, true) => AutoHealOutcome {
+            diagnostic: format!(
+                "Auto-healed part of the Turso schema: dropped {dropped_summary} that \
+                 referenced legacy `{missing_table}` (removed in brief 0015 phase 5). \
+                 Still stuck: {stuck_summary} — these cannot be auto-dropped without \
+                 losing data. Recreate them per `docs/sql/turso-baseline-schema.sql`, \
+                 or run the flush + baseline recipe in \
+                 `docs/sql/turso-flush-replicated-tables.sql` (cloud-destructive, \
+                 local-safe — next sync re-pushes from this device)."
+            ),
+            log_dropped: dropped_summary,
+            log_stuck: stuck_summary,
+            recoverable: false,
+        },
+        (true, false) => AutoHealOutcome {
+            diagnostic: format!(
+                "Auto-healed Turso schema: dropped {dropped_summary} that referenced \
+                 the legacy `{missing_table}` table (removed in brief 0015 phase 5). \
+                 Sync will retry on the next tick."
+            ),
+            log_dropped: dropped_summary,
+            log_stuck: String::new(),
+            recoverable: true,
+        },
+        (false, true) => AutoHealOutcome {
+            diagnostic: format!(
+                "Remote rejected {upsert_label}: missing table `{missing_table}` is \
+                 still referenced by {stuck_summary} — these cannot be auto-dropped \
+                 without losing data. Recreate them per \
+                 `docs/sql/turso-baseline-schema.sql`, or run the flush + baseline \
+                 recipe in `docs/sql/turso-flush-replicated-tables.sql` \
+                 (cloud-destructive, local-safe — next sync re-pushes from this device)."
+            ),
+            log_dropped: String::new(),
+            log_stuck: stuck_summary,
+            recoverable: false,
+        },
+        (false, false) => AutoHealOutcome {
+            // Nothing in sqlite_master mentions the missing table, yet the push
+            // fails with `no such table`. Most likely a libsql server-side
+            // schema cache that hasn't refreshed after an ad-hoc cleanup;
+            // secondarily, a NULL-`sql` schema row that LIKE cannot match.
+            // Direct the user at the canonical remedy rather than guessing.
+            diagnostic: format!(
+                "Remote rejected {upsert_label}: missing table `{missing_table}`, but \
+                 no remaining object in `sqlite_master` mentions it. Restart Lumen to \
+                 clear any client-side schema cache; if that doesn't help, apply \
+                 `docs/sql/turso-baseline-schema.sql` to refresh the remote schema."
+            ),
+            log_dropped: String::new(),
+            log_stuck: String::new(),
+            recoverable: false,
+        },
     }
 }
 
@@ -1610,5 +1699,143 @@ mod foreign_key_detect_tests {
     fn rejects_unrelated_errors() {
         assert!(!is_foreign_key_error("UNIQUE constraint failed"));
         assert!(!is_foreign_key_error("no such table: foo"));
+    }
+}
+
+#[cfg(test)]
+mod auto_heal_diagnostic_tests {
+    //! Verify the user-facing diagnostic surfaces the right offender names and
+    //! the right "what should I do" remedy for each combination of
+    //! `(any_dropped, any_stuck)`. This is the part most likely to regress as
+    //! we tune the message wording.
+
+    use super::summarize_auto_heal_outcome;
+    use crate::sync::turso::OrphanScanResult;
+
+    fn result(dropped: &[&str], stuck: &[&str]) -> OrphanScanResult {
+        OrphanScanResult {
+            dropped: dropped.iter().map(|s| s.to_string()).collect(),
+            stuck_references: stuck.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn dropped_only_reports_clean_heal_and_is_recoverable() {
+        let out = summarize_auto_heal_outcome(
+            "transcript_segment",
+            "meeting upsert",
+            &result(&["trigger trg_meeting_to_segment"], &[]),
+        );
+        assert!(out.recoverable, "clean heal should let caller retry");
+        assert!(out.diagnostic.contains("Auto-healed Turso schema"));
+        assert!(out.diagnostic.contains("trigger trg_meeting_to_segment"));
+        assert!(out.diagnostic.contains("Sync will retry on the next tick"));
+        assert_eq!(out.log_dropped, "trigger trg_meeting_to_segment");
+        assert!(out.log_stuck.is_empty());
+    }
+
+    #[test]
+    fn stuck_only_names_offender_and_is_not_recoverable() {
+        // The historic case: nothing droppable, but `private_note` still has
+        // an FK to `transcript_segment`. Diagnostic must surface the table
+        // name so the user knows what to recreate.
+        let out = summarize_auto_heal_outcome(
+            "transcript_segment",
+            "meeting upsert",
+            &result(&[], &["table `private_note`"]),
+        );
+        assert!(!out.recoverable);
+        assert!(out.diagnostic.contains("Remote rejected meeting upsert"));
+        assert!(out
+            .diagnostic
+            .contains("missing table `transcript_segment`"));
+        assert!(
+            out.diagnostic.contains("table `private_note`"),
+            "stuck offender name must be in the diagnostic: {}",
+            out.diagnostic
+        );
+        assert!(out
+            .diagnostic
+            .contains("docs/sql/turso-baseline-schema.sql"));
+        assert!(out
+            .diagnostic
+            .contains("docs/sql/turso-flush-replicated-tables.sql"));
+        assert!(out.log_dropped.is_empty());
+        assert_eq!(out.log_stuck, "table `private_note`");
+    }
+
+    #[test]
+    fn partial_heal_reports_both_lists_and_is_not_recoverable() {
+        // Dropped one trigger but a regular table FK still pins us. Caller
+        // must NOT retry — same error would recur. Diagnostic must show both
+        // what we fixed AND what's left.
+        let out = summarize_auto_heal_outcome(
+            "speaker",
+            "recording upsert",
+            &result(
+                &["trigger trg_speaker_propagate"],
+                &["table `voice_profile_old`"],
+            ),
+        );
+        assert!(!out.recoverable);
+        assert!(out
+            .diagnostic
+            .contains("Auto-healed part of the Turso schema"));
+        assert!(out
+            .diagnostic
+            .contains("dropped trigger trg_speaker_propagate"));
+        assert!(out
+            .diagnostic
+            .contains("Still stuck: table `voice_profile_old`"));
+    }
+
+    #[test]
+    fn empty_scan_directs_user_at_canonical_remedy() {
+        // No orphan triggers/views/indexes AND no regular table referencing
+        // the missing name — yet the upsert still fails. Most likely a
+        // libsql server-side cache. Surface the right action.
+        let out =
+            summarize_auto_heal_outcome("transcript_segment", "meeting upsert", &result(&[], &[]));
+        assert!(!out.recoverable);
+        assert!(out
+            .diagnostic
+            .contains("no remaining object in `sqlite_master` mentions it"));
+        assert!(out.diagnostic.contains("Restart Lumen"));
+        assert!(out
+            .diagnostic
+            .contains("docs/sql/turso-baseline-schema.sql"));
+    }
+
+    #[test]
+    fn dropped_summary_joins_multiple_objects() {
+        let out = summarize_auto_heal_outcome(
+            "transcript_segment",
+            "meeting upsert",
+            &result(
+                &[
+                    "trigger trg_a",
+                    "view v_b",
+                    "index idx_c",
+                    "table transcript_segment_fts",
+                ],
+                &[],
+            ),
+        );
+        assert!(out.recoverable);
+        assert!(out
+            .diagnostic
+            .contains("trigger trg_a, view v_b, index idx_c, table transcript_segment_fts"));
+    }
+
+    #[test]
+    fn stuck_summary_joins_multiple_tables() {
+        let out = summarize_auto_heal_outcome(
+            "transcript_segment",
+            "meeting upsert",
+            &result(&[], &["table `private_note`", "table `legacy_thing`"]),
+        );
+        assert!(out
+            .diagnostic
+            .contains("table `private_note`, table `legacy_thing`"));
     }
 }
