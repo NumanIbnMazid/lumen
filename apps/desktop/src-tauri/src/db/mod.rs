@@ -1653,6 +1653,22 @@ impl DbHandle {
     /// background worker can debounce-and-push instead of waiting for the next idle tick. The
     /// pulse is best-effort: a missed notification is recovered by the idle ticker or by the
     /// shutdown flush wired in `main.rs`.
+    /// Re-stamps a row's `sync_state` entry back to `pending_push` so the push
+    /// worker picks it up on the next tick. Used by the cloud-sync push to
+    /// recover from cross-batch FK ordering bugs: when a child upsert returns
+    /// "FOREIGN KEY constraint failed" we know the remote is missing the
+    /// parent, so we re-enqueue that parent for retry. Safe if the parent is
+    /// currently `in_flight` (the IIF below leaves the state alone in that
+    /// case — the in-flight handler will revert it after the batch).
+    pub fn sync_force_reenqueue_pending(
+        &self,
+        table: crate::sync::SyncPushTable,
+        row_id: &str,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        Self::sync_enqueue_row_push_conn(&conn, table, row_id)
+    }
+
     pub(crate) fn sync_enqueue_row_push_conn(
         conn: &Connection,
         table: crate::sync::SyncPushTable,
@@ -5157,11 +5173,20 @@ impl DbHandle {
     pub fn get_enrollments_by_vendor(&self, vendor: &str) -> Result<Vec<VoiceEnrollment>, DbError> {
         let scope = voice_library_stamp_user_id();
         let conn = self.conn.lock().unwrap();
+        // Include orphan profiles (`vp.user_id IS NULL`) alongside profiles owned
+        // by the current signed-in user. Without this, voice profiles created
+        // while the user was signed out — or before the cloud-sync user_id was
+        // stamped — vanish from Speechmatics enrollment lookup the moment the
+        // user signs in, and the live transcript falls back to "S1, S2, …".
+        // `upsert_voice_profile_by_name` adopts orphans by name on next save,
+        // so this widened read just keeps recognition working in the window
+        // between sign-in and the first re-save.
         let mut stmt = conn.prepare(
             "SELECT vp.name, vpi.identifier
              FROM voice_profile_identifier vpi
              JOIN voice_profile vp ON vp.id = vpi.voice_profile_id
-             WHERE vpi.vendor = ?1 AND (?2 IS NULL OR vp.user_id = ?2)
+             WHERE vpi.vendor = ?1
+               AND (?2 IS NULL OR vp.user_id IS NULL OR vp.user_id = ?2)
              ORDER BY vp.created_at ASC, vpi.created_at ASC",
         )?;
         let rows = stmt

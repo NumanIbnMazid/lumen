@@ -10,7 +10,6 @@ import {
   rowCursorMs,
   segmentsEqual,
 } from '../lib/transcriptCursor.js';
-import { makePartialCoalescer } from '../lib/transcriptPartialCoalescer.js';
 
 export interface TranscriptSegment {
   id: string;
@@ -67,8 +66,6 @@ interface TranscriptStore {
   unlistens: Array<() => void>;
   /** Latched timestamp of the last cloud sync we already reconciled against. */
   lastCloudSyncRef: number | null;
-  /** rAF-batched partial applier. */
-  partialCoalescer: ReturnType<typeof makePartialCoalescer<TranscriptSegment>> | null;
   /** True once the initial snapshot fetch has returned at least once. */
   primed: boolean;
 }
@@ -186,17 +183,20 @@ function recomputePollInterval(store: TranscriptStore): void {
     setPollInterval(store, null);
     return;
   }
-  setPollInterval(store, store.activeRefcount > 0 ? 500 : 5000);
+  // While live (`activeRefcount > 0`) the in-memory live buffer pushes every
+  // final segment via the `transcript-segment` event channel, and partials
+  // are not persisted, so the poll has nothing useful to fetch in steady
+  // state. We keep a slow safety-net poll (2 s) only to recover from a
+  // dropped event on Windows WebView2 under heavy load — previously this
+  // ran at 500 ms which produced ~2 React state attempts per second per
+  // open transcript surface for no benefit.
+  setPollInterval(store, store.activeRefcount > 0 ? 2000 : 5000);
 }
 
 function subscribeEvents(store: TranscriptStore): void {
   if (!isTauriRuntime()) return;
   const meetingId = store.meetingId;
   const partialId = `partial:${meetingId}`;
-
-  store.partialCoalescer = makePartialCoalescer<TranscriptSegment>({
-    apply: (payload) => applyPartial(store, payload),
-  });
 
   listen<TranscriptSegment>('transcript-segment', (event) => {
     if (stores.get(meetingId) !== store) return;
@@ -219,8 +219,13 @@ function subscribeEvents(store: TranscriptStore): void {
     if (stores.get(meetingId) !== store) return;
     const payload = normalizeSegment(event.payload);
     if (payload.meeting_id !== meetingId) return;
-    if (store.seenIds.has(payload.id)) return;
-    store.partialCoalescer?.enqueue(payload);
+    // Apply directly — no microtask / rAF indirection. Speechmatics partials
+    // arrive every ~150 ms and each one is its own JS task, so there is no
+    // burst to coalesce in practice. Scheduling them through rAF (the prior
+    // implementation) made the live transcript visibly lag whenever the
+    // active webview was not the one being painted, because background
+    // WebView2 throttles rAF to ~1 Hz.
+    applyPartial(store, payload);
   }).then((fn) => {
     if (stores.get(meetingId) !== store) {
       fn();
@@ -292,7 +297,6 @@ function getOrCreateStore(meetingId: string): TranscriptStore {
     pollIntervalMs: null,
     unlistens: [],
     lastCloudSyncRef: null,
-    partialCoalescer: null,
     primed: false,
   };
   stores.set(meetingId, store);
@@ -308,8 +312,6 @@ function getOrCreateStore(meetingId: string): TranscriptStore {
 function disposeIfIdle(store: TranscriptStore): void {
   if (store.subscribers.size > 0) return;
   setPollInterval(store, null);
-  store.partialCoalescer?.cancel();
-  store.partialCoalescer = null;
   for (const fn of store.unlistens) {
     try {
       fn();

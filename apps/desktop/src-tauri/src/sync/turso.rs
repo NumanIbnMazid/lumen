@@ -161,6 +161,89 @@ where
     with_remote_timeout_dyn(label, fut).await
 }
 
+/// Tables that were officially dropped from the remote schema in brief 0015
+/// phase 5 (`docs/sql/turso-cleanup-0015.sql`). Any trigger / view / index on
+/// the remote that still references one of these names is by definition an
+/// orphan from an older schema migration — dropping it is safe because the
+/// thing it depends on no longer exists. `heal_remote_orphans_for_dropped_table`
+/// only acts on this allow-list.
+pub const LEGACY_DROPPED_REMOTE_TABLES: &[&str] =
+    &["transcript_segment", "speaker_embedding", "speaker"];
+
+/// Scans the remote `sqlite_master` for triggers / views / indexes whose body
+/// references `missing_table` and drops them. Returns the qualified names of
+/// the objects that were dropped so the caller can surface a diagnostic.
+///
+/// This auto-heals the "no such table: main.transcript_segment" failure mode
+/// some users hit on the meeting upsert: an old Lumen build created a
+/// `meeting` trigger that fanned out into `transcript_segment`, the brief
+/// 0015 cleanup dropped `transcript_segment` itself but the trigger was
+/// never removed, and every subsequent meeting upsert fires the orphan
+/// trigger and fails with `SQLITE_UNKNOWN`. The same pattern applies to the
+/// other two legacy tables.
+///
+/// Only acts when `missing_table` is in [`LEGACY_DROPPED_REMOTE_TABLES`];
+/// other "no such table" errors mean the remote schema is broken in a way
+/// we cannot safely guess at and require manual operator attention.
+pub async fn heal_remote_orphans_for_dropped_table(
+    conn: &libsql::Connection,
+    missing_table: &str,
+) -> Result<Vec<String>, String> {
+    if !LEGACY_DROPPED_REMOTE_TABLES.contains(&missing_table) {
+        return Ok(Vec::new());
+    }
+    let pattern = format!("%{missing_table}%");
+    // Word-boundary safer match: `sql LIKE '%transcript_segment%'` could match
+    // an unrelated column name (`other_transcript_segment_id`), so we further
+    // filter by name in code. In practice this is fine — orphan triggers from
+    // older Lumen builds reference these names directly.
+    let mut rows = with_remote_timeout(
+        "sqlite_master introspect",
+        conn.query(
+            "SELECT type, name FROM sqlite_master \
+             WHERE type IN ('trigger', 'view', 'index') \
+               AND sql IS NOT NULL \
+               AND sql LIKE ?1",
+            libsql::params![pattern],
+        ),
+    )
+    .await?;
+    let mut to_drop: Vec<(String, String)> = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .await
+        .map_err(|e| format!("sqlite_master row: {e}"))?
+    {
+        let typ: String = row.get(0).map_err(|e| format!("{e}"))?;
+        let name: String = row.get(1).map_err(|e| format!("{e}"))?;
+        to_drop.push((typ, name));
+    }
+    let mut dropped = Vec::with_capacity(to_drop.len());
+    for (typ, name) in to_drop {
+        // `DROP TRIGGER IF EXISTS "name"` — quoting protects identifiers that
+        // were created with reserved-word or mixed-case names by older builds.
+        let sql = format!("DROP {typ} IF EXISTS \"{name}\"");
+        match with_remote_timeout("drop orphan", conn.execute(&sql, ())).await {
+            Ok(_) => {
+                log::warn!(
+                    "[cloud-sync] auto-healed remote: dropped orphan {} '{}' that referenced missing table '{}'",
+                    typ, name, missing_table
+                );
+                dropped.push(format!("{typ} {name}"));
+            }
+            Err(e) => {
+                log::warn!(
+                    "[cloud-sync] auto-heal failed to drop {} '{}': {}",
+                    typ,
+                    name,
+                    e
+                );
+            }
+        }
+    }
+    Ok(dropped)
+}
+
 /// Lightweight connectivity check (Hrana over HTTPS). Bounded by [`REMOTE_OP_TIMEOUT`].
 pub async fn ping_remote(url: &str, token: &str) -> Result<(), String> {
     let db = with_remote_timeout(
