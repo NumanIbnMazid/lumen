@@ -50,6 +50,8 @@ pub fn start_transcription(
     let live_buffer = audio
         .live_transcript_buffer()
         .ok_or_else(|| "Start recording before live captions.".to_string())?;
+    let live_caption_mode =
+        crate::ipc::settings::normalize_live_caption_mode(&settings.live_caption_mode);
     transcription
         .start_speechmatics(
             app,
@@ -59,6 +61,7 @@ pub fn start_transcription(
             configured_language,
             key,
             region,
+            live_caption_mode,
             Arc::clone(&db),
             Some(live_buffer),
         )

@@ -102,6 +102,12 @@ pub fn persist_batch_segments_replace_live(
                     created_at: s.created_at,
                     updated_at: s.created_at,
                     embedding_b64: None,
+                    // Batch path: identifiers stashed during the live session live on
+                    // the persisted `speaker` row already; the next document rebuild
+                    // (`sync_transcript_document_snapshot`) will re-include them via
+                    // `build_json_from_db`. Carrying them through this fixture isn't
+                    // necessary because batch never queries them directly.
+                    pending_speechmatics_identifiers: Vec::new(),
                 },
             );
         }
@@ -156,6 +162,7 @@ pub fn persist_batch_segments_replace_live(
                     created_at: now,
                     updated_at: now,
                     embedding_b64: None,
+                    pending_speechmatics_identifiers: Vec::new(),
                 };
                 label_to_id.insert(lab.clone(), id.clone());
                 speakers_by_id.insert(id.clone(), row);

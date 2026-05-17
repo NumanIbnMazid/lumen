@@ -59,6 +59,7 @@ impl TranscriptionHandle {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn start_speechmatics(
         &self,
         app: tauri::AppHandle,
@@ -68,6 +69,7 @@ impl TranscriptionHandle {
         language: Option<String>,
         api_key: String,
         speechmatics_region: String,
+        live_caption_mode: String,
         db: Arc<DbHandle>,
         live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     ) -> Result<(), TranscriptionError> {
@@ -83,7 +85,11 @@ impl TranscriptionHandle {
         *self.active_backend.lock().unwrap() = Some("speechmatics".to_string());
         let _ = app.emit("transcription-backend-changed", "speechmatics");
 
-        let streamer = speechmatics::SpeechmaticsStreamer::new(api_key, speechmatics_region);
+        let streamer = speechmatics::SpeechmaticsStreamer::new(
+            api_key,
+            speechmatics_region,
+            live_caption_mode,
+        );
         let handle = std::thread::spawn(move || {
             streamer.run(
                 app,

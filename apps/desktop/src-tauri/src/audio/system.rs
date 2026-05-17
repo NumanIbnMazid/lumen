@@ -352,8 +352,13 @@ mod imp {
 
         // Shared render-device loopback: initialize for capture + LOOPBACK flag (wasapi 0.23).
         // Buffer duration in 100-ns units (10_000 = 1 ms).
-        // Shorter buffer → smaller WASAPI bursts; the mixer aligns at 20 ms ticks.
-        let buffer_duration_hns: i64 = 50 * 10_000; // 50 ms
+        //
+        // 20 ms matches the mixer tick. Earlier code used 50 ms which added up to
+        // ~30 ms of unnecessary capture lag on Windows compared with macOS
+        // ScreenCaptureKit (which delivers ~10 ms bursts). 20 ms is the smallest
+        // value WASAPI accepts widely across drivers; if a driver rejects the hint
+        // the OS falls back to its preferred default with no recording failure.
+        let buffer_duration_hns: i64 = 20 * 10_000; // 20 ms
         let stream_mode = StreamMode::EventsShared {
             autoconvert: true,
             buffer_duration_hns,

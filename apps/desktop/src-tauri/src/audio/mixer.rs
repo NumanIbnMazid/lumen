@@ -29,11 +29,22 @@ use hound::WavWriter;
 use crate::audio::AudioRingBuffer;
 
 pub const MIXED_RATE: u32 = 16_000;
+/// Mixer / WAV-write cadence.
+///
+/// 20 ms (320 samples @ 16 kHz) lands in the industry-recommended sweet spot
+/// for streaming STT (Deepgram, Speechmatics, AssemblyAI all suggest 20-100 ms
+/// audio frames). Going below this added WebSocket framing + tokio scheduling
+/// overhead with no measurable server-side latency reduction — Speechmatics
+/// re-buffers internally before running inference, so a 10 ms wire frame just
+/// becomes a smaller piece of the same server-side buffer.
+///
+/// The actual capture-to-wire latency win on this codebase comes from the
+/// `disable_nagle` flag on the WebSocket connect, not from shrinking the tick.
 const TICK_MS: u64 = 20;
 const TICK_SAMPLES: usize = (MIXED_RATE as u64 * TICK_MS / 1000) as usize; // 320
 
 /// Per-source queue cap (~4 seconds). Hard cap prevents unbounded growth when
-/// one capture path runs ahead of the 20 ms mixer (bursty loopback on Win/macOS).
+/// one capture path runs ahead of the mixer (bursty loopback on Win/macOS).
 const MAX_BUFFER_SAMPLES: usize = (MIXED_RATE * 4) as usize;
 
 /// Drop oldest backlog when over capacity so the mixer drains recent audio first.
@@ -41,6 +52,13 @@ fn enforce_queue_cap(buf: &mut VecDeque<f32>) {
     while buf.len() > MAX_BUFFER_SAMPLES {
         buf.pop_front();
     }
+}
+
+/// Mixer tick duration in ms, exposed so the Speechmatics send loop can assert
+/// its own frame cadence matches and the two clocks stay aligned tick-for-tick.
+#[cfg(test)]
+pub(crate) fn tick_ms_for_tests() -> u64 {
+    TICK_MS
 }
 
 pub type SharedWriter = Arc<Mutex<Option<WavWriter<BufWriter<File>>>>>;

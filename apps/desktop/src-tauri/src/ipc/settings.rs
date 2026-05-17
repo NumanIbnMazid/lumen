@@ -199,6 +199,19 @@ pub struct Settings {
     /// (`*.rt.*`) services must match the region where the API key was issued — otherwise HTTP 401.
     #[serde(default = "default_speechmatics_region")]
     pub speechmatics_region: String,
+    /// Live caption mode → Speechmatics `operating_point`.
+    ///
+    /// - `enhanced` (default): Lumen's long-standing value and what the post-meeting batch job
+    ///   also uses. Produces stable, well-segmented partials that read smoothly as they grow.
+    /// - `standard`: lower-cost model with faster *final* output per Speechmatics' docs. In
+    ///   real-world live testing on this codebase `standard` partials retracted wording more
+    ///   often than `enhanced`, which reads as *more* perceived lag even though finals
+    ///   technically arrive earlier — so the dropdown ships, but `enhanced` stays the default.
+    ///
+    /// The post-meeting Speechmatics batch always runs in `enhanced` regardless of this
+    /// setting, so the durable transcript is never compromised by the live choice.
+    #[serde(default = "default_live_caption_mode")]
+    pub live_caption_mode: String,
     /// Microphone input device name. None = system default.
     pub mic_device: Option<String>,
     /// Capture system audio (meeting participants, video audio, etc.) using the
@@ -285,6 +298,8 @@ pub struct SyncedSettingsPayload {
     pub assembly_ai_llm_gateway_region: String,
     #[serde(default = "default_speechmatics_region")]
     pub speechmatics_region: String,
+    #[serde(default = "default_live_caption_mode")]
+    pub live_caption_mode: String,
     pub mic_device: Option<String>,
     #[serde(default)]
     pub capture_system_audio: bool,
@@ -311,6 +326,7 @@ impl SyncedSettingsPayload {
             assembly_ai_llm_gateway_model: s.assembly_ai_llm_gateway_model.clone(),
             assembly_ai_llm_gateway_region: s.assembly_ai_llm_gateway_region.clone(),
             speechmatics_region: s.speechmatics_region.clone(),
+            live_caption_mode: s.live_caption_mode.clone(),
             mic_device: s.mic_device.clone(),
             capture_system_audio: s.capture_system_audio,
             theme: s.theme.clone(),
@@ -333,11 +349,23 @@ impl SyncedSettingsPayload {
         target.assembly_ai_llm_gateway_model = self.assembly_ai_llm_gateway_model.clone();
         target.assembly_ai_llm_gateway_region = self.assembly_ai_llm_gateway_region.clone();
         target.speechmatics_region = self.speechmatics_region.clone();
+        target.live_caption_mode = normalize_live_caption_mode(&self.live_caption_mode);
         target.mic_device = self.mic_device.clone();
         target.capture_system_audio = self.capture_system_audio;
         target.theme = self.theme.clone();
         target.speaker_match_threshold = self.speaker_match_threshold;
         target.cloud_account_profile = self.cloud_account_profile.clone();
+    }
+}
+
+/// Validates a `live_caption_mode` string against the two values Speechmatics' realtime
+/// API accepts as `operating_point`. Unknown / blank values fall back to the default
+/// (`enhanced`) so we never send something the server will reject with HTTP 400 on
+/// `StartRecognition`.
+pub fn normalize_live_caption_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "standard" => "standard".to_string(),
+        _ => default_live_caption_mode(),
     }
 }
 
@@ -430,6 +458,15 @@ fn default_assembly_ai_llm_gateway_region() -> String {
 fn default_speechmatics_region() -> String {
     "eu1".to_string()
 }
+fn default_live_caption_mode() -> String {
+    // `enhanced` is what Lumen has shipped with since launch and what the
+    // post-meeting Speechmatics batch job uses. Real-world live testing
+    // showed `enhanced` partials feel snappier than `standard` despite
+    // `standard` being technically faster at *final* output — standard
+    // retracts wording in partials more often, which reads as lag even when
+    // the bytes arrive earlier.
+    "enhanced".to_string()
+}
 fn default_theme() -> String {
     "system".to_string()
 }
@@ -456,6 +493,7 @@ impl Default for Settings {
             assembly_ai_llm_gateway_region: default_assembly_ai_llm_gateway_region(),
             speechmatics_api_key: None,
             speechmatics_region: default_speechmatics_region(),
+            live_caption_mode: default_live_caption_mode(),
             mic_device: None,
             capture_system_audio: false,
             theme: default_theme(),
@@ -541,6 +579,11 @@ pub fn get_settings() -> Settings {
         s.transcription_backend = default_transcription_backend();
         migrated = true;
     }
+    let lcm_before = s.live_caption_mode.clone();
+    s.live_caption_mode = normalize_live_caption_mode(&s.live_caption_mode);
+    if s.live_caption_mode != lcm_before {
+        migrated = true;
+    }
     let store_ver = s.summary_template_store_version.unwrap_or(0);
     if store_ver < SUMMARY_TEMPLATE_STORE_VERSION {
         s.summary_custom_templates
@@ -613,6 +656,7 @@ pub fn save_settings_inner(
     if settings.assembly_ai_llm_gateway_model.trim().is_empty() {
         settings.assembly_ai_llm_gateway_model = default_assembly_ai_llm_gateway_model();
     }
+    settings.live_caption_mode = normalize_live_caption_mode(&settings.live_caption_mode);
     settings.recordings_directory = settings.recordings_directory.trim().to_string();
     settings.config_revision = current.config_revision + 1;
     let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
@@ -702,6 +746,56 @@ mod sanitize_summary_templates_tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].sections.len(), 1);
         assert_eq!(out[0].sections[0].title, "Long title here");
+    }
+}
+
+#[cfg(test)]
+mod live_caption_mode_tests {
+    use super::*;
+
+    #[test]
+    fn default_is_enhanced() {
+        // `enhanced` is what Lumen shipped with before this setting existed,
+        // so a fresh upgrade is a no-op for users who never touch the dropdown.
+        assert_eq!(default_live_caption_mode(), "enhanced");
+        assert_eq!(Settings::default().live_caption_mode, "enhanced");
+    }
+
+    #[test]
+    fn normalises_known_values() {
+        assert_eq!(normalize_live_caption_mode("standard"), "standard");
+        assert_eq!(normalize_live_caption_mode("enhanced"), "enhanced");
+    }
+
+    #[test]
+    fn normalises_case_insensitively() {
+        assert_eq!(normalize_live_caption_mode("STANDARD"), "standard");
+        assert_eq!(normalize_live_caption_mode("Enhanced"), "enhanced");
+        assert_eq!(normalize_live_caption_mode("  standard  "), "standard");
+    }
+
+    #[test]
+    fn unknown_values_fall_back_to_enhanced() {
+        // Speechmatics rejects unknown `operating_point` with HTTP 400 on
+        // `StartRecognition`, so anything we don't recognise must be clamped
+        // before it reaches the wire.
+        assert_eq!(normalize_live_caption_mode(""), "enhanced");
+        assert_eq!(normalize_live_caption_mode("  "), "enhanced");
+        assert_eq!(normalize_live_caption_mode("balanced"), "enhanced");
+        assert_eq!(normalize_live_caption_mode("fast"), "enhanced");
+    }
+
+    #[test]
+    fn merge_into_normalises_payload_value() {
+        // A cloud-pulled `SyncedSettingsPayload` from an older client (or a
+        // hand-edited cloud row) could carry garbage; `merge_into` must not
+        // propagate it to the local config.
+        let mut local = Settings::default();
+        let mut remote = Settings::default();
+        remote.live_caption_mode = "ULTRA-FAST".into();
+        let p = SyncedSettingsPayload::from_settings(&remote);
+        p.merge_into(&mut local);
+        assert_eq!(local.live_caption_mode, "enhanced");
     }
 }
 

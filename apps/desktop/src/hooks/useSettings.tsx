@@ -65,6 +65,18 @@ export interface Settings {
   speechmaticsApiKey: string | null;
   /** Portal region slug (eu2, eu1, us1, …). Must match where the API key was issued. */
   speechmaticsRegion: string;
+  /**
+   * Live caption mode → Speechmatics `operating_point`.
+   *
+   * - `enhanced` (default): Lumen's long-standing value. Produces stable, well-segmented
+   *   partials that read smoothly as they grow. Recommended.
+   * - `standard`: lower-cost model with marginally faster final output. Partials retract
+   *   wording more often, which can read as lag even when the bytes arrive earlier.
+   *
+   * Post-meeting Speechmatics batch always re-runs in `enhanced` regardless of this
+   * setting, so the durable transcript is unaffected.
+   */
+  liveCaptionMode: 'standard' | 'enhanced';
   /** Microphone input device name. null = system default. */
   micDevice: string | null;
   /** Capture system audio (meeting participants, video audio) via the
@@ -165,6 +177,10 @@ export function normalizeSettingsInbound(s: Settings): Settings {
     typeof s.speechmaticsRegion === 'string' && s.speechmaticsRegion.trim()
       ? s.speechmaticsRegion.trim().toLowerCase()
       : 'eu1';
+  const liveCaptionMode: 'standard' | 'enhanced' =
+    typeof s.liveCaptionMode === 'string' && s.liveCaptionMode.trim().toLowerCase() === 'standard'
+      ? 'standard'
+      : 'enhanced';
 
   return {
     ...s,
@@ -186,6 +202,7 @@ export function normalizeSettingsInbound(s: Settings): Settings {
     captureSystemAudio: Boolean(s.captureSystemAudio),
     summaryTemplate: normalizeRecapTemplateId(s.summaryTemplate ?? 'meeting'),
     speechmaticsRegion: region,
+    liveCaptionMode,
     recordingsDirectory:
       'recordingsDirectory' in s && typeof s.recordingsDirectory === 'string'
         ? s.recordingsDirectory

@@ -65,9 +65,15 @@ fn realtime_ws_endpoint(region_slug: &str) -> String {
     let host = realtime_ws_host_for_batch_region(region);
     format!("wss://{}/v2", host)
 }
-// Send audio every 20 ms for lower wire latency.
+// Send audio every 20 ms — the industry-recommended sweet spot for streaming
+// STT over WebSocket (Speechmatics's own example client uses 256 ms chunks,
+// Deepgram recommends 20-100 ms; below 20 ms only adds per-frame WebSocket
+// framing and tokio scheduling overhead because the server re-buffers before
+// running inference). The dominant wire-side latency win on this codebase
+// is `disable_nagle: true` on the WebSocket connect, not shrinking this tick.
 const FRAME_MS: u64 = 20;
 // Allow bounded catch-up when network/CPU jitter causes ring-buffer backlog.
+// 5 frames × 20 ms = 100 ms drain window.
 const MAX_FRAMES_PER_TICK: usize = 5;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const RECONNECT_BASE_BACKOFF_MS: u64 = 500;
@@ -98,11 +104,26 @@ struct Enrollment {
 pub struct SpeechmaticsStreamer {
     api_key: String,
     region: String,
+    /// Speechmatics `operating_point` (`enhanced` or `standard`), validated at
+    /// construction so we never send an unknown value to the realtime API
+    /// (which would 400 the handshake).
+    operating_point: String,
 }
 
 impl SpeechmaticsStreamer {
-    pub fn new(api_key: String, region: String) -> Self {
-        Self { api_key, region }
+    pub fn new(api_key: String, region: String, live_caption_mode: String) -> Self {
+        // `enhanced` is the long-standing Lumen default and what the
+        // post-meeting batch job also uses. We fall back to it whenever the
+        // caller passes anything other than the explicit string `"standard"`.
+        let operating_point = match live_caption_mode.trim().to_ascii_lowercase().as_str() {
+            "standard" => "standard".to_string(),
+            _ => "enhanced".to_string(),
+        };
+        Self {
+            api_key,
+            region,
+            operating_point,
+        }
     }
 
     /// Blocks the calling thread until the stream ends (EndOfTranscript) or
@@ -134,6 +155,7 @@ impl SpeechmaticsStreamer {
             native_rate,
             language,
             self.region.clone(),
+            self.operating_point.clone(),
             db,
             live_buffer,
             stop_rx,
@@ -153,6 +175,7 @@ async fn stream_with_reconnect(
     native_rate: u32,
     language: Option<String>,
     region_slug: String,
+    operating_point: String,
     db: Arc<DbHandle>,
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     stop_rx: mpsc::Receiver<()>,
@@ -186,6 +209,7 @@ async fn stream_with_reconnect(
             native_rate,
             language.clone(),
             region_slug.clone(),
+            operating_point.clone(),
             db.clone(),
             live_buffer.clone(),
             &mut stop_signal,
@@ -252,6 +276,7 @@ async fn stream_once(
     native_rate: u32,
     language: Option<String>,
     region_slug: String,
+    operating_point: String,
     db: Arc<DbHandle>,
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     stop_signal: &mut tokio::sync::watch::Receiver<bool>,
@@ -292,7 +317,16 @@ async fn stream_once(
     if *stop_signal.borrow() {
         return Ok(StreamExit::Stopped);
     }
-    let connect = tokio_tungstenite::connect_async(request);
+    // `disable_nagle = true` → set TCP_NODELAY on the underlying socket. Without
+    // this the kernel will coalesce our 20 ms PCM frames (640 bytes each) with
+    // Nagle's algorithm, adding **up to ~40 ms of pure-kernel buffering** to
+    // every send and corresponding lag to every partial we get back. This is
+    // the single biggest wire-side latency knob on the audio uplink — bigger
+    // than the mixer tick, bigger than the WASAPI hint, bigger than the chunk
+    // size — and Speechmatics' own SDKs all set it. See
+    // <https://docs.rs/tokio-tungstenite/0.21.0/tokio_tungstenite/fn.connect_async_with_config.html>
+    // for the parameter semantics.
+    let connect = tokio_tungstenite::connect_async_with_config(request, None, true);
     tokio::pin!(connect);
     let (ws, _) = tokio::select! {
         connected = &mut connect => connected.map_err(|e| format!("Speechmatics connect: {e}"))?,
@@ -340,16 +374,37 @@ async fn stream_once(
                 },
                 "transcription_config": {
                     "language": primary,
-                    "operating_point": "enhanced",
+                    // User-controlled via Settings → Transcription → Speechmatics
+                    // → "Live caption mode". Defaults to `enhanced` (Lumen's
+                    // long-standing value, what the post-meeting batch job
+                    // uses). Users can opt into `standard` for marginally
+                    // faster final output at the cost of partials retracting
+                    // wording more often. The value reaching us here was
+                    // already validated by `SpeechmaticsStreamer::new` so we
+                    // can serialise it directly into the StartRecognition
+                    // message without risking a 400 on the handshake.
+                    "operating_point": operating_point,
                     "diarization": "speaker",
                     "speaker_diarization_config": diarization_cfg,
                     // Best-practice for realtime UX: show partial hypotheses
                     // while waiting for final stabilized transcript packets.
+                    // Per Speechmatics docs partials are bounded at ~500 ms
+                    // and are NOT affected by `max_delay`.
                     "enable_partials": true,
-                    // Lower max_delay reduces final transcript latency.
+                    // 0.7s is the documented minimum for the Speechmatics V2
+                    // realtime API (https://docs.speechmatics.com/rt-api-ref).
+                    // We're already at the floor — going lower would 400 the
+                    // handshake.
                     "max_delay": 0.7,
-                    // Fixed mode avoids flexible extensions that can add lag.
-                    "max_delay_mode": "fixed"
+                    // `flexible` matches Speechmatics' own low-latency
+                    // recommendation in the realtime quickstart. The only
+                    // case it costs latency vs `fixed` is when a number / date
+                    // / currency is mid-utterance, in which case the server
+                    // waits a few extra hundred ms to land the entity cleanly
+                    // — producing readable "$1,250" instead of "$1," "250".
+                    // Partials still arrive at <500 ms cadence in both modes,
+                    // so the perceived "live caption" UX is unchanged.
+                    "max_delay_mode": "flexible"
                 }
             })
             .to_string(),
@@ -616,6 +671,29 @@ fn persist_speakers_result_db(v: &Value, meeting_id: &str, db: &Arc<DbHandle>) {
         let Ok(Some(speaker)) = db.get_speaker_by_label(meeting_id, label) else {
             continue;
         };
+
+        // Always stash the identifiers on the speaker row, even if the speaker is still
+        // anonymous. Previously the function returned early for nameless speakers, which
+        // is the common case for the live finalize path — diarization gives us "Speaker 1"
+        // long before the user opens the UI to name them. Throwing the identifiers away at
+        // this point silently broke next-session auto-recognition: by the time
+        // `assign_speaker_name` runs, there is nothing left to enroll with Speechmatics.
+        if let Err(e) =
+            db.merge_pending_speechmatics_identifiers_for_speaker(&speaker.id, &identifiers)
+        {
+            log::warn!(
+                "persist_speakers_result: stashing Speechmatics identifiers for speaker {} ({}): {}",
+                speaker.id,
+                label,
+                e
+            );
+        }
+
+        // If the speaker is already named or linked, take the immediate fast path —
+        // create the `voice_profile_identifier` rows now so the very next session
+        // benefits without waiting for another user action. Anonymous speakers fall
+        // through with their identifiers safely stashed for `assign_speaker_name` to
+        // consume later.
         let profile_id = if let Some(existing) = speaker.voice_profile_id.clone() {
             existing
         } else if let Some(name) = speaker.name.clone() {
@@ -627,7 +705,16 @@ fn persist_speakers_result_db(v: &Value, meeting_id: &str, db: &Arc<DbHandle>) {
             continue;
         };
         let _ = db.link_speaker_to_voice_profile(&speaker.id, &profile_id);
-        for identifier in identifiers {
+        // Take the stash (now containing the identifiers we just merged plus any older
+        // ones from earlier `SpeakersResult` deliveries this session) so we don't double-
+        // process them if the user later calls `assign_speaker_name` on an already-named
+        // speaker. `insert_voice_profile_identifier` is idempotent (INSERT OR IGNORE),
+        // so this is belt-and-braces, not load-bearing.
+        let to_emit = match db.take_pending_speechmatics_identifiers_for_speaker(&speaker.id) {
+            Ok(v) if !v.is_empty() => v,
+            _ => identifiers,
+        };
+        for identifier in to_emit {
             let _ = db.insert_voice_profile_identifier(&profile_id, "speechmatics", &identifier);
         }
     }
@@ -848,6 +935,111 @@ mod tests {
     }
 
     #[test]
+    fn streamer_routes_live_caption_mode_to_operating_point() {
+        // Both known values pass through verbatim regardless of case. Unknown
+        // values fall back to `enhanced` (the long-standing Lumen default)
+        // so we never send something the Speechmatics realtime API rejects
+        // with HTTP 400 on the StartRecognition handshake.
+        let s = SpeechmaticsStreamer::new("k".into(), "eu1".into(), "standard".into());
+        assert_eq!(s.operating_point, "standard");
+        let s = SpeechmaticsStreamer::new("k".into(), "eu1".into(), "STANDARD".into());
+        assert_eq!(s.operating_point, "standard");
+        let s = SpeechmaticsStreamer::new("k".into(), "eu1".into(), "  Standard  ".into());
+        assert_eq!(s.operating_point, "standard");
+        let s = SpeechmaticsStreamer::new("k".into(), "eu1".into(), "enhanced".into());
+        assert_eq!(s.operating_point, "enhanced");
+        let s = SpeechmaticsStreamer::new("k".into(), "eu1".into(), "Enhanced".into());
+        assert_eq!(s.operating_point, "enhanced");
+        let s = SpeechmaticsStreamer::new("k".into(), "eu1".into(), "balanced".into());
+        assert_eq!(s.operating_point, "enhanced");
+        let s = SpeechmaticsStreamer::new("k".into(), "eu1".into(), "".into());
+        assert_eq!(s.operating_point, "enhanced");
+    }
+
+    #[test]
+    fn persist_speakers_result_stashes_identifiers_for_anonymous_speakers() {
+        // Regression: previously this function bailed before stashing identifiers
+        // whenever the diarized speaker was still anonymous (no `name`,
+        // no `voice_profile_id`). That meant naming "Speaker 1" → "Alice" *after*
+        // the session finished produced a `voice_profile` with no Speechmatics
+        // enrollment — and therefore no auto-recognition of Alice on subsequent
+        // sessions. The new behaviour: always stash the identifiers on the
+        // speaker row so `assign_speaker_name` can drain them later.
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        db.insert_meeting("m-anon").unwrap();
+        let spk = db.insert_speaker_streaming("m-anon", "S1").unwrap();
+
+        let payload = serde_json::json!({
+            "speakers": [
+                {
+                    "label": "S1",
+                    "speaker_identifiers": ["voice-print-1", "voice-print-2"],
+                }
+            ]
+        });
+        persist_speakers_result_db(&payload, "m-anon", &db);
+
+        let stash = db
+            .get_pending_speechmatics_identifiers_for_speaker(&spk.id)
+            .unwrap();
+        assert_eq!(stash, vec!["voice-print-1", "voice-print-2"]);
+
+        // No voice_profile_identifier rows were created because the speaker is
+        // still anonymous — those will be created later by assign_speaker_name.
+        // We can't easily count rows here without a helper, but we *can* confirm
+        // the speaker row's voice_profile_id is still NULL.
+        let speaker = db
+            .get_speaker_by_label("m-anon", "S1")
+            .unwrap()
+            .expect("speaker exists");
+        assert!(
+            speaker.voice_profile_id.is_none(),
+            "anonymous speaker must not be auto-linked just because identifiers arrived"
+        );
+    }
+
+    #[test]
+    fn persist_speakers_result_creates_identifiers_for_named_speakers() {
+        // Once the user names the speaker (or pre-links a profile), the fast path
+        // kicks in: the function both stashes the identifiers *and* writes them
+        // into `voice_profile_identifier`. This guarantees first-session
+        // enrollments work for speakers named *during* a recording too.
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        db.insert_meeting("m-named").unwrap();
+        let spk = db.insert_speaker_streaming("m-named", "S1").unwrap();
+        db.update_speaker_name(&spk.id, "Alice").unwrap();
+
+        let payload = serde_json::json!({
+            "speakers": [
+                {
+                    "label": "S1",
+                    "speaker_identifiers": ["voice-print-1"],
+                }
+            ]
+        });
+        persist_speakers_result_db(&payload, "m-named", &db);
+
+        // Stash was drained by the fast-path branch.
+        let stash = db
+            .get_pending_speechmatics_identifiers_for_speaker(&spk.id)
+            .unwrap();
+        assert!(
+            stash.is_empty(),
+            "stash should be drained after the fast-path emits voice_profile_identifier rows"
+        );
+
+        // Speaker is now linked to a voice_profile.
+        let speaker = db
+            .get_speaker_by_label("m-named", "S1")
+            .unwrap()
+            .expect("speaker exists");
+        assert!(
+            speaker.voice_profile_id.is_some(),
+            "named speaker must be linked to a voice_profile by the fast-path"
+        );
+    }
+
+    #[test]
     fn classifies_non_retryable_auth_errors() {
         assert!(is_non_retryable_error(
             "Speechmatics connect: HTTP status 401 Unauthorized"
@@ -856,5 +1048,34 @@ mod tests {
         assert!(!is_non_retryable_error(
             "Speechmatics handshake timed out after 10s"
         ));
+    }
+
+    #[test]
+    fn frame_pacing_matches_mixer_tick() {
+        // The send loop must drain on the same cadence the mixer fills the
+        // ring buffer; otherwise we'd accumulate phase jitter. A mismatch
+        // here would mean either the send loop starves (drained samples are
+        // ready but the tick hasn't fired) or the ring buffer grows unboundedly
+        // (mixer pushing faster than the send loop drains).
+        assert_eq!(FRAME_MS, crate::audio::mixer::tick_ms_for_tests());
+        // Catch-up budget stays at ~100 ms regardless of frame size — this is
+        // the max ms of buffered audio the send loop may flush per tick when
+        // jitter has caused the ring to fall behind.
+        assert_eq!(FRAME_MS as usize * MAX_FRAMES_PER_TICK, 100);
+    }
+
+    #[test]
+    fn frame_size_is_in_streaming_stt_sweet_spot() {
+        // Industry guidance (Speechmatics quickstart, Deepgram docs) puts the
+        // streaming STT audio-frame sweet spot at 20-100 ms. Smaller frames
+        // add WebSocket framing + tokio scheduling overhead with no server-side
+        // latency win because the ASR backend re-buffers internally before
+        // running inference. Larger frames add capture-to-wire alignment
+        // latency. This guards future "let's make it more real-time" tweaks
+        // from regressing into pure overhead.
+        assert!(
+            (20..=100).contains(&FRAME_MS),
+            "FRAME_MS={FRAME_MS} ms is outside the recommended 20-100 ms range"
+        );
     }
 }

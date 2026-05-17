@@ -203,6 +203,10 @@ CREATE TABLE IF NOT EXISTS speaker (
     name             TEXT,
     voice_profile_id TEXT,
     match_source     TEXT NOT NULL DEFAULT 'unknown',
+    -- `pending_speechmatics_identifiers` is added by migration v29 → v30 and is NOT in
+    -- the baseline CREATE TABLE so the v30 `ALTER TABLE ADD COLUMN` doesn't duplicate
+    -- it on fresh installs. The heal `ensure_speaker_pending_speechmatics_identifiers_column`
+    -- restores it on legacy DBs that somehow skipped the migration.
     created_at       INTEGER NOT NULL
 );
 
@@ -288,6 +292,10 @@ const M28_SYNC_PULL_CURSOR_LAST_SEEN_ID: &str =
     include_str!("migrations/sql/0028_sync_pull_cursor_last_seen_id.sql");
 const M29_SUMMARY_PRIVATE_NOTES_DOCUMENTS: &str =
     include_str!("migrations/sql/0029_summary_private_notes_documents.sql");
+/// v29 → v30 — `speaker.pending_speechmatics_identifiers` so anonymous-speaker `SpeakersResult`
+/// payloads survive long enough for `assign_speaker_name` to wire them into the voice library.
+const M30_SPEAKER_PENDING_SPEECHMATICS_IDENTIFIERS: &str =
+    include_str!("migrations/sql/0030_speaker_pending_speechmatics_identifiers.sql");
 
 /// Incremental migrations — index = (user_version - 1).
 /// Each entry is applied exactly once, then `PRAGMA user_version` is bumped.
@@ -439,6 +447,9 @@ const MIGRATIONS: &[&str] = &[
     M28_SYNC_PULL_CURSOR_LAST_SEEN_ID,
     // v28 → v29: summary/private_notes document tables (Phase 4; feature-flagged push).
     M29_SUMMARY_PRIVATE_NOTES_DOCUMENTS,
+    // v29 → v30: speaker.pending_speechmatics_identifiers — survive anonymous-speaker
+    // SpeakersResult payloads so post-session naming can wire enrollments.
+    M30_SPEAKER_PENDING_SPEECHMATICS_IDENTIFIERS,
 ];
 
 /// v24 → v25 — covering claim index (F26) + speaker_embedding.server_version column (F24).
@@ -670,6 +681,24 @@ fn ensure_speaker_match_source_column(conn: &Connection) -> Result<(), DbError> 
     }
     conn.execute(
         "ALTER TABLE speaker ADD COLUMN match_source TEXT NOT NULL DEFAULT 'unknown';",
+        [],
+    )?;
+    Ok(())
+}
+
+/// Heal for legacy DBs whose `speaker` table predates v30 (the
+/// `pending_speechmatics_identifiers` column). Same pattern as
+/// [`ensure_speaker_match_source_column`] — defensive against `user_version`
+/// drift (restored backups, manually-edited PRAGMA, crashed mid-migration).
+fn ensure_speaker_pending_speechmatics_identifiers_column(
+    conn: &Connection,
+) -> Result<(), DbError> {
+    if table_has_column(conn, "speaker", "pending_speechmatics_identifiers")? {
+        return Ok(());
+    }
+    conn.execute(
+        "ALTER TABLE speaker
+            ADD COLUMN pending_speechmatics_identifiers TEXT NOT NULL DEFAULT '[]';",
         [],
     )?;
     Ok(())
@@ -1369,6 +1398,7 @@ impl DbHandle {
         // Columns present in `SCHEMA` for fresh installs; migrations v4→v6 / v10→v11 are no-ops
         // for them — add here only when missing (older on-disk DBs).
         ensure_speaker_match_source_column(&conn)?;
+        ensure_speaker_pending_speechmatics_identifiers_column(&conn)?;
         ensure_transcript_segment_speaker_audit_columns(&conn)?;
         ensure_summary_output_language_columns(&conn)?;
 
@@ -1433,6 +1463,7 @@ impl DbHandle {
             conn.execute_batch(migration)?;
         }
         ensure_speaker_match_source_column(&conn)?;
+        ensure_speaker_pending_speechmatics_identifiers_column(&conn)?;
         ensure_transcript_segment_speaker_audit_columns(&conn)?;
         ensure_summary_output_language_columns(&conn)?;
         ensure_summary_section_end_time_s(&conn)?;
@@ -4890,6 +4921,124 @@ impl DbHandle {
         Ok(())
     }
 
+    /// Union-merge Speechmatics `speaker_identifiers` (opaque vendor strings) into
+    /// the local `speaker.pending_speechmatics_identifiers` JSON array.
+    ///
+    /// Lumen used to discard `SpeakersResult` payloads whenever the diarized speaker
+    /// was still anonymous (no `name`, no `voice_profile_id`), which silently broke
+    /// next-session auto-recognition: by the time the user named "Speaker 1" → "Alice"
+    /// post-recording, the identifier needed to enroll Alice on subsequent
+    /// `StartRecognition` calls had already been thrown away. This helper stashes the
+    /// identifiers immediately so [`take_pending_speechmatics_identifiers_for_speaker`]
+    /// (called from `assign_speaker_name`) can later wire them into
+    /// `voice_profile_identifier`.
+    ///
+    /// **Idempotent** — repeated calls with overlapping identifiers do not duplicate
+    /// entries, and the in-row JSON is preserved verbatim across reads. Empty input is
+    /// a no-op so callers can pass through `SpeakersResult` items without a precheck.
+    pub fn merge_pending_speechmatics_identifiers_for_speaker(
+        &self,
+        speaker_id: &str,
+        new_identifiers: &[String],
+    ) -> Result<(), DbError> {
+        if new_identifiers.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.lock().unwrap();
+        let existing_json: Option<String> = conn
+            .query_row(
+                "SELECT pending_speechmatics_identifiers FROM speaker WHERE id = ?1",
+                params![speaker_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(existing_json) = existing_json else {
+            // Speaker row was deleted (rare race during finalize). Nothing to do.
+            return Ok(());
+        };
+        let mut existing: Vec<String> =
+            serde_json::from_str(&existing_json).unwrap_or_else(|_| Vec::new());
+        let mut changed = false;
+        for ident in new_identifiers {
+            let trimmed = ident.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !existing.iter().any(|e| e == trimmed) {
+                existing.push(trimmed.to_string());
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(());
+        }
+        let serialised = serde_json::to_string(&existing)?;
+        conn.execute(
+            "UPDATE speaker
+                SET pending_speechmatics_identifiers = ?1
+              WHERE id = ?2",
+            params![serialised, speaker_id],
+        )?;
+        Ok(())
+    }
+
+    /// Reads the stashed Speechmatics identifiers for `speaker_id`, returning them and
+    /// **clearing the row's column to `'[]'`** in the same transaction so subsequent
+    /// calls return nothing.
+    ///
+    /// Called from `assign_speaker_name` once a `voice_profile` has been created and
+    /// linked; the caller is responsible for turning the returned strings into
+    /// `voice_profile_identifier` rows (which `insert_voice_profile_identifier` will
+    /// deduplicate via `INSERT OR IGNORE` if the user re-names the same speaker later).
+    pub fn take_pending_speechmatics_identifiers_for_speaker(
+        &self,
+        speaker_id: &str,
+    ) -> Result<Vec<String>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let existing_json: Option<String> = conn
+            .query_row(
+                "SELECT pending_speechmatics_identifiers FROM speaker WHERE id = ?1",
+                params![speaker_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(existing_json) = existing_json else {
+            return Ok(Vec::new());
+        };
+        let identifiers: Vec<String> =
+            serde_json::from_str(&existing_json).unwrap_or_else(|_| Vec::new());
+        if !identifiers.is_empty() {
+            conn.execute(
+                "UPDATE speaker
+                    SET pending_speechmatics_identifiers = '[]'
+                  WHERE id = ?1",
+                params![speaker_id],
+            )?;
+        }
+        Ok(identifiers)
+    }
+
+    /// Read-only accessor (no clear). Used by `build_json_from_db` when serialising
+    /// the transcript_document so cross-device pulls can re-stash the identifiers
+    /// locally before the user names the speaker on the second device.
+    pub fn get_pending_speechmatics_identifiers_for_speaker(
+        &self,
+        speaker_id: &str,
+    ) -> Result<Vec<String>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let existing_json: Option<String> = conn
+            .query_row(
+                "SELECT pending_speechmatics_identifiers FROM speaker WHERE id = ?1",
+                params![speaker_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(existing_json) = existing_json else {
+            return Ok(Vec::new());
+        };
+        Ok(serde_json::from_str(&existing_json).unwrap_or_else(|_| Vec::new()))
+    }
+
     pub fn upsert_voice_profile_by_name(&self, name: &str) -> Result<String, DbError> {
         let cleaned = name.trim();
         if cleaned.is_empty() {
@@ -6523,6 +6672,7 @@ mod overlapping_schema_migration_tests {
 
     use super::{
         ensure_cloud_sync_schema, ensure_speaker_match_source_column,
+        ensure_speaker_pending_speechmatics_identifiers_column,
         ensure_summary_output_language_columns, ensure_sync_pull_cursor_schema,
         ensure_transcript_segment_speaker_audit_columns, DbHandle, M17_CLOUD_SYNC_LOCAL_SCHEMA,
         M20_SYNC_STATE_BACKFILL, MIGRATIONS, SCHEMA,
@@ -6554,6 +6704,7 @@ mod overlapping_schema_migration_tests {
                 .unwrap();
         }
         ensure_speaker_match_source_column(&conn).unwrap();
+        ensure_speaker_pending_speechmatics_identifiers_column(&conn).unwrap();
         ensure_transcript_segment_speaker_audit_columns(&conn).unwrap();
         ensure_summary_output_language_columns(&conn).unwrap();
         ensure_cloud_sync_schema(&conn).unwrap();
@@ -8108,6 +8259,7 @@ mod streaming_insert_tests {
                 created_at: 1,
                 updated_at: 1,
                 embedding_b64: Some(b64),
+                pending_speechmatics_identifiers: Vec::new(),
             }],
             segments: vec![TranscriptSegmentJson {
                 id: "seg-1".into(),
@@ -8789,5 +8941,208 @@ mod streaming_insert_tests {
             !fts.contains("aaa_unique_older_recap_body"),
             "expected older recap excluded from fts, got: {fts}"
         );
+    }
+}
+
+#[cfg(test)]
+mod speaker_pending_speechmatics_identifiers_tests {
+    //! Behaviour tests for the v30 `speaker.pending_speechmatics_identifiers` column
+    //! and its two helper methods. Regression coverage for the bug where Speechmatics
+    //! `SpeakersResult` payloads for anonymous diarized speakers were silently
+    //! discarded — leaving named voice profiles with no Speechmatics enrollment and
+    //! therefore no auto-recognition on subsequent sessions.
+
+    use super::*;
+
+    fn db_with_speaker() -> (DbHandle, String) {
+        let db = DbHandle::open_in_memory().expect("open in-memory DB");
+        db.insert_meeting("m1").expect("insert meeting");
+        let spk = db
+            .insert_speaker_streaming("m1", "S1")
+            .expect("insert speaker");
+        (db, spk.id)
+    }
+
+    #[test]
+    fn fresh_db_has_v30_column_with_empty_array_default() {
+        let (db, spk_id) = db_with_speaker();
+        let conn = db.conn.lock().unwrap();
+        let stored: String = conn
+            .query_row(
+                "SELECT pending_speechmatics_identifiers FROM speaker WHERE id = ?1",
+                params![spk_id],
+                |r| r.get(0),
+            )
+            .expect("read column");
+        assert_eq!(
+            stored, "[]",
+            "newly inserted speaker should have empty JSON array as the default"
+        );
+    }
+
+    #[test]
+    fn heal_adds_column_on_legacy_speaker_table() {
+        // Same defensive heal pattern as `ensure_speaker_match_source_column` —
+        // covers DBs where `user_version` claims to be at v30 but the column is
+        // missing (restore, hand-edited PRAGMA, crashed mid-migration).
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE speaker (
+                id TEXT PRIMARY KEY,
+                meeting_id TEXT NOT NULL,
+                label TEXT NOT NULL,
+                name TEXT,
+                voice_profile_id TEXT,
+                match_source TEXT NOT NULL DEFAULT 'unknown',
+                created_at INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+        assert!(!table_has_column(&conn, "speaker", "pending_speechmatics_identifiers").unwrap());
+        ensure_speaker_pending_speechmatics_identifiers_column(&conn).unwrap();
+        assert!(table_has_column(&conn, "speaker", "pending_speechmatics_identifiers").unwrap());
+        // Idempotent — second call must not error.
+        ensure_speaker_pending_speechmatics_identifiers_column(&conn).unwrap();
+    }
+
+    #[test]
+    fn merge_unions_and_dedupes_identifiers() {
+        let (db, spk_id) = db_with_speaker();
+        db.merge_pending_speechmatics_identifiers_for_speaker(
+            &spk_id,
+            &["abc".to_string(), "def".to_string()],
+        )
+        .unwrap();
+        // Re-emit `abc` plus a brand-new `ghi` — must not duplicate `abc` and must
+        // preserve insertion order so the JSON stays human-debuggable.
+        db.merge_pending_speechmatics_identifiers_for_speaker(
+            &spk_id,
+            &["abc".to_string(), "ghi".to_string()],
+        )
+        .unwrap();
+        let got = db
+            .get_pending_speechmatics_identifiers_for_speaker(&spk_id)
+            .unwrap();
+        assert_eq!(got, vec!["abc", "def", "ghi"]);
+    }
+
+    #[test]
+    fn merge_trims_whitespace_and_skips_blank() {
+        let (db, spk_id) = db_with_speaker();
+        db.merge_pending_speechmatics_identifiers_for_speaker(
+            &spk_id,
+            &["  abc  ".to_string(), "".to_string(), "   ".to_string()],
+        )
+        .unwrap();
+        let got = db
+            .get_pending_speechmatics_identifiers_for_speaker(&spk_id)
+            .unwrap();
+        assert_eq!(got, vec!["abc"]);
+    }
+
+    #[test]
+    fn merge_with_empty_input_is_noop() {
+        let (db, spk_id) = db_with_speaker();
+        db.merge_pending_speechmatics_identifiers_for_speaker(&spk_id, &["x".to_string()])
+            .unwrap();
+        // No-op input must not touch the stash.
+        db.merge_pending_speechmatics_identifiers_for_speaker(&spk_id, &[])
+            .unwrap();
+        let got = db
+            .get_pending_speechmatics_identifiers_for_speaker(&spk_id)
+            .unwrap();
+        assert_eq!(got, vec!["x"]);
+    }
+
+    #[test]
+    fn take_returns_identifiers_and_clears_stash() {
+        let (db, spk_id) = db_with_speaker();
+        db.merge_pending_speechmatics_identifiers_for_speaker(
+            &spk_id,
+            &["a".to_string(), "b".to_string()],
+        )
+        .unwrap();
+        let taken = db
+            .take_pending_speechmatics_identifiers_for_speaker(&spk_id)
+            .unwrap();
+        assert_eq!(taken, vec!["a", "b"]);
+        // After take the column must be back to the empty-array default so a
+        // re-name (or a stale SpeakersResult replay) doesn't double-enroll.
+        let after = db
+            .get_pending_speechmatics_identifiers_for_speaker(&spk_id)
+            .unwrap();
+        assert!(after.is_empty());
+        // Second take is a no-op.
+        let again = db
+            .take_pending_speechmatics_identifiers_for_speaker(&spk_id)
+            .unwrap();
+        assert!(again.is_empty());
+    }
+
+    #[test]
+    fn take_on_unknown_speaker_returns_empty() {
+        let db = DbHandle::open_in_memory().expect("open in-memory DB");
+        let got = db
+            .take_pending_speechmatics_identifiers_for_speaker("does-not-exist")
+            .unwrap();
+        assert!(got.is_empty());
+    }
+
+    #[test]
+    fn merge_then_get_survives_round_trip_through_document() {
+        // End-to-end shape check: the new field on TranscriptSpeakerJson must
+        // serialise alongside the stash and the materialised-view writer must put
+        // it back on the row. This is the path that carries the data across
+        // devices via transcript_document push/pull.
+        let (db, spk_id) = db_with_speaker();
+        db.merge_pending_speechmatics_identifiers_for_speaker(
+            &spk_id,
+            &["device-A".to_string(), "device-A-2".to_string()],
+        )
+        .unwrap();
+
+        // Insert one segment so build_json_from_db produces a non-empty doc, then
+        // bind it to the speaker so the rebuilt document references this id.
+        let seg = db
+            .insert_transcript_segment_streaming("m1", 0, 1_000, "hello world", Some("en"), None)
+            .unwrap();
+        db.assign_speaker_to_segment(&seg.id, &spk_id, "test")
+            .unwrap();
+
+        // Snapshot rebuilds the transcript_document from the relational rows;
+        // this is what cloud push reads.
+        db.sync_transcript_document_snapshot("m1", "test").unwrap();
+
+        let doc = db
+            .test_read_transcript_document_json("m1")
+            .unwrap()
+            .expect("doc");
+        let speaker = doc
+            .speakers
+            .iter()
+            .find(|s| s.id == spk_id)
+            .expect("speaker in doc");
+        assert_eq!(
+            speaker.pending_speechmatics_identifiers,
+            vec!["device-A", "device-A-2"],
+            "transcript_document must carry the stash for cross-device propagation"
+        );
+
+        // Simulate a remote pull on a *different* device by clearing the local stash
+        // and then re-applying the same doc. The materialised-view writer should put
+        // the identifiers back exactly as they were before the clear.
+        let _ = db
+            .take_pending_speechmatics_identifiers_for_speaker(&spk_id)
+            .unwrap();
+        let cleared = db
+            .get_pending_speechmatics_identifiers_for_speaker(&spk_id)
+            .unwrap();
+        assert!(cleared.is_empty());
+        db.apply_transcript_document_with_rebuild("m1", &doc)
+            .unwrap();
+        let restored = db
+            .get_pending_speechmatics_identifiers_for_speaker(&spk_id)
+            .unwrap();
+        assert_eq!(restored, vec!["device-A", "device-A-2"]);
     }
 }

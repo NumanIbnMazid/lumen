@@ -72,9 +72,19 @@ pub(crate) fn apply_transcript_document_in_transaction(
     let now = super::now_ms();
 
     for sp in &doc.speakers {
+        // Encode the per-speaker Speechmatics-identifier stash back onto the row so a
+        // pull on a secondary device retains the cross-session enrollment data captured
+        // by the recording device. Serialisation can only fail on programmer error
+        // (Vec<String> is trivially JSON-serialisable); we fall back to `[]` so a
+        // theoretical encode failure doesn't poison the entire document-apply tx.
+        let pending_json = serde_json::to_string(&sp.pending_speechmatics_identifiers)
+            .unwrap_or_else(|_| "[]".to_string());
         tx.execute(
-            "INSERT INTO speaker (id, meeting_id, label, name, voice_profile_id, match_source, created_at, user_id, updated_at, deleted_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, NULL)",
+            "INSERT INTO speaker (
+                id, meeting_id, label, name, voice_profile_id, match_source,
+                pending_speechmatics_identifiers, created_at, user_id, updated_at, deleted_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, NULL)",
             params![
                 sp.id,
                 meeting_id,
@@ -82,6 +92,7 @@ pub(crate) fn apply_transcript_document_in_transaction(
                 sp.name,
                 sp.voice_profile_id,
                 sp.match_source,
+                pending_json,
                 sp.created_at,
                 sp.updated_at,
             ],
