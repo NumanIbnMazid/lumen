@@ -14,6 +14,7 @@ const C_NETWORK = 'NETWORK';
 const C_UNKNOWN = 'UNEXPECTED';
 const C_SIGNIN_CLOUD = 'SIGNIN_CLOUD';
 const C_SIGNIN_CREDENTIALS = 'SIGNIN_CREDENTIALS';
+const C_DEVICE_SETTINGS = 'DEVICE_SETTINGS';
 
 function compact(s: string): string {
   return s.replace(/\s+/g, ' ').trim();
@@ -114,6 +115,31 @@ export function describeUnknownError(reason: unknown): UserFacingError {
       copyReportText: buildCopyBlock(
         C_SIGNIN_CLOUD,
         'Cloud sign-in failed locally (browser or loopback). Use Help → Diagnostics → Copy diagnostic report for technical detail.'
+      ),
+    };
+  }
+
+  if (lower.includes('cannot be removed from the device list')) {
+    return {
+      title: 'Cannot remove this device',
+      userMessage:
+        'This computer is running Lumen and stays on the device list while you use the app here.',
+      code: C_DEVICE_SETTINGS,
+      copyReportText: buildCopyBlock(
+        C_DEVICE_SETTINGS,
+        'User tried to soft-remove the install device row from Settings.'
+      ),
+    };
+  }
+
+  if (lower.includes('not on your list anymore')) {
+    return {
+      title: 'Device not found',
+      userMessage: 'That device is no longer on your list. Close and reopen Settings if it still appears.',
+      code: C_DEVICE_SETTINGS,
+      copyReportText: buildCopyBlock(
+        C_DEVICE_SETTINGS,
+        'remove_device returned not found (stale list or user_id mismatch).'
       ),
     };
   }
