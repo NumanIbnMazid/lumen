@@ -1040,6 +1040,123 @@ mod tests {
     }
 
     #[test]
+    fn post_stop_rename_drains_stashed_identifiers_into_voice_library() {
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        db.insert_meeting("m-full-cycle").unwrap();
+        let spk = db.insert_speaker_streaming("m-full-cycle", "S1").unwrap();
+        persist_speakers_result_db(
+            &serde_json::json!({
+                "speakers": [{ "label": "S1", "speaker_identifiers": ["voice-print-xyz"] }]
+            }),
+            "m-full-cycle",
+            &db,
+        );
+        db.update_speaker_name(&spk.id, "Alice").unwrap();
+        let profile_id = db.upsert_voice_profile_by_name("Alice").unwrap();
+        db.link_speaker_to_voice_profile(&spk.id, &profile_id)
+            .unwrap();
+        for identifier in db
+            .take_pending_speechmatics_identifiers_for_speaker(&spk.id)
+            .unwrap()
+        {
+            db.insert_voice_profile_identifier(&profile_id, "speechmatics", &identifier)
+                .unwrap();
+        }
+        let enrollments = db.get_enrollments_by_vendor("speechmatics").unwrap();
+        assert_eq!(enrollments.len(), 1);
+        assert_eq!(enrollments[0].profile_name, "Alice");
+        assert_eq!(enrollments[0].identifiers, vec!["voice-print-xyz"]);
+    }
+
+    #[test]
+    fn named_speaker_speakers_result_writes_voice_profile_identifiers() {
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        db.insert_meeting("m-mid-rename").unwrap();
+        let spk = db.insert_speaker_streaming("m-mid-rename", "S1").unwrap();
+        db.update_speaker_name(&spk.id, "Bob").unwrap();
+        let profile_id = db.upsert_voice_profile_by_name("Bob").unwrap();
+        db.link_speaker_to_voice_profile(&spk.id, &profile_id)
+            .unwrap();
+        persist_speakers_result_db(
+            &serde_json::json!({
+                "speakers": [{
+                    "label": "S1",
+                    "speaker_identifiers": ["bob-print-1", "bob-print-2"]
+                }]
+            }),
+            "m-mid-rename",
+            &db,
+        );
+        let enrollments = db.get_enrollments_by_vendor("speechmatics").unwrap();
+        assert_eq!(enrollments.len(), 1);
+        assert_eq!(enrollments[0].profile_name, "Bob");
+        let mut ids = enrollments[0].identifiers.clone();
+        ids.sort();
+        assert_eq!(ids, vec!["bob-print-1", "bob-print-2"]);
+        assert!(db
+            .get_pending_speechmatics_identifiers_for_speaker(&spk.id)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn speakers_result_without_identifiers_skips_enrollment() {
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        db.insert_meeting("m-no-ids").unwrap();
+        let spk = db.insert_speaker_streaming("m-no-ids", "S1").unwrap();
+        db.update_speaker_name(&spk.id, "Alice").unwrap();
+        let profile_id = db.upsert_voice_profile_by_name("Alice").unwrap();
+        db.link_speaker_to_voice_profile(&spk.id, &profile_id)
+            .unwrap();
+        persist_speakers_result_db(
+            &serde_json::json!({
+                "speakers": [{ "label": "S1", "speaker_identifiers": [] }]
+            }),
+            "m-no-ids",
+            &db,
+        );
+        assert!(db
+            .get_enrollments_by_vendor("speechmatics")
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn live_rename_then_replay_links_profile_and_enrolls() {
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        db.insert_meeting("m-mid-live-rename").unwrap();
+        let profile_id = db.upsert_voice_profile_by_name("Alice").unwrap();
+        let spk = db
+            .insert_speaker_streaming("m-mid-live-rename", "S1")
+            .unwrap();
+        db.update_speaker_name(&spk.id, "Alice").unwrap();
+        persist_speakers_result_db(
+            &serde_json::json!({
+                "speakers": [{
+                    "label": "S1",
+                    "speaker_identifiers": ["alice-print-from-live-session"]
+                }]
+            }),
+            "m-mid-live-rename",
+            &db,
+        );
+        let linked = db
+            .get_speaker_by_label("m-mid-live-rename", "S1")
+            .unwrap()
+            .expect("speaker");
+        assert_eq!(
+            linked.voice_profile_id.as_deref(),
+            Some(profile_id.as_str())
+        );
+        let enrollments = db.get_enrollments_by_vendor("speechmatics").unwrap();
+        assert_eq!(enrollments.len(), 1);
+        assert_eq!(
+            enrollments[0].identifiers,
+            vec!["alice-print-from-live-session"]
+        );
+    }
+
+    #[test]
     fn classifies_non_retryable_auth_errors() {
         assert!(is_non_retryable_error(
             "Speechmatics connect: HTTP status 401 Unauthorized"

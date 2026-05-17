@@ -180,13 +180,11 @@ pub fn set_capture_system_audio_live(
     Ok(payload)
 }
 
-/// Two-phase stop. Phase 1 (this synchronous call) joins audio threads, finalizes
-/// the WAV writer, waits for the Speechmatics worker on a **dedicated join thread**
-/// (avoids Windows WebView2 deadlocks with async transcript emits), then returns
-/// so the UI can flip out of "Stopping…". Phase 2 (background thread) encrypts
-/// the WAV, deletes the plaintext, writes the three `db.finish_*` rows, and
-/// emits `recording-finalized` with the encrypted path. The frontend triggers
-/// `run_meeting_followup` off that event.
+/// Two-phase stop. Phase 1 halts capture and emits `recording-stopped` so the
+/// UI can leave "Stopping…" immediately. Phase 2 waits for the Speechmatics
+/// worker to drain (including post-`EndOfStream` `SpeakersResult`), flushes the
+/// live transcript, replays queued speaker payloads, encrypts audio, and
+/// emits `recording-finalized`.
 #[tauri::command]
 pub fn stop_recording(
     app: tauri::AppHandle,
@@ -202,34 +200,19 @@ pub fn stop_recording(
     crate::sync::notifier::set_recording_active(false);
     crate::sync::notifier::pulse_local_change();
 
-    // Join the Speechmatics worker off this invoke stack. On Windows, sync
-    // `app.emit` from that thread while the WebView awaits this IPC handler
-    // can wedge the whole process; `speechmatics` now emits via
-    // `tauri::async_runtime::spawn`, and this avoids nesting its join here.
-    let trx = Arc::clone(&transcription);
-    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let trx_for_stop = Arc::clone(&transcription);
+    let (asr_done_tx, asr_done_rx) = std::sync::mpsc::channel::<()>();
     std::thread::Builder::new()
         .name("lumen-asr-stop-join".into())
         .spawn(move || {
-            trx.stop_and_join();
-            let _ = done_tx.send(());
+            trx_for_stop.stop_and_join();
+            let _ = asr_done_tx.send(());
         })
         .map_err(|e| format!("failed to spawn asr stop thread: {e}"))?;
-    match done_rx.recv_timeout(Duration::from_secs(8)) {
-        Ok(()) => {}
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            log::warn!(
-                "[lumen] Speechmatics stop join timed out after 8s — continuing stop (finalize will still run)"
-            );
-        }
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            return Err("asr stop thread disconnected".to_string());
-        }
-    }
 
     let _ = app.emit("recording-stopped", &meeting_id);
 
-    // Phase 2: flush live transcript, encryption + DB finalize on a worker thread.
+    // Phase 2: wait for ASR worker, then flush + replay + encrypt + finalize.
     let db_clone = Arc::clone(&db);
     let app_clone = app.clone();
     let recording = Arc::clone(&handle);
@@ -243,6 +226,14 @@ pub fn stop_recording(
                 duration_ms,
                 live_transcript,
             } = capture;
+
+            const ASR_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+            if asr_done_rx.recv_timeout(ASR_DRAIN_TIMEOUT).is_err() {
+                log::warn!(
+                    "Speechmatics stop join timed out after {:?} for meeting {meeting_id}",
+                    ASR_DRAIN_TIMEOUT
+                );
+            }
 
             if let Err(e) = db_clone.flush_live_transcript_buffer(&meeting_id, &live_transcript) {
                 log::warn!("[lumen] flush_live_transcript_buffer failed: {e}");
