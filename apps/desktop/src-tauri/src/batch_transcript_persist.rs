@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 use uuid::Uuid;
 
@@ -216,6 +217,23 @@ pub fn persist_batch_segments_replace_live(
     db.clear_and_apply_transcript_document_with_rebuild(meeting_id, &doc)
         .map_err(|e| format!("clear_and_apply_transcript_document_with_rebuild: {e}"))?;
 
+    // The rebuild replaced every live segment id with a fresh uuid. Any open
+    // `useTranscript` store still holds the old live ids in its in-memory
+    // `segments` array — the delta poll triggered by `speaker-updated` would
+    // *append* the new rows on top, producing the visible duplication. Emit
+    // `transcript-documents-updated` so the frontend refetches the full
+    // snapshot (which replaces, not merges).
+    #[derive(Clone, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct TranscriptDocumentsUpdated<'a> {
+        meeting_ids: &'a [&'a str],
+    }
+    let _ = app.emit(
+        "transcript-documents-updated",
+        TranscriptDocumentsUpdated {
+            meeting_ids: &[meeting_id],
+        },
+    );
     let _ = app.emit("speaker-updated", meeting_id.to_string());
     Ok(())
 }

@@ -18,6 +18,7 @@
 //! after a meeting still gets the recording uploaded (best-effort, bounded by the deadline).
 
 use std::{
+    collections::HashSet,
     sync::{
         atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering},
         Mutex as StdMutex, OnceLock,
@@ -271,6 +272,134 @@ fn clip_push_error_message(msg: &str) -> String {
     } else {
         format!("{head}…")
     }
+}
+
+/// `true` when the remote rejected an upsert because a referenced parent row
+/// is missing. Hrana surfaces this as
+/// `SQLite error: FOREIGN KEY constraint failed` inside the error string;
+/// matching on the substring lets the push tick re-enqueue the parent so the
+/// next tick brings the relationship into sync instead of looping on the
+/// same FK error every time.
+fn is_foreign_key_error(err: &str) -> bool {
+    err.contains("FOREIGN KEY")
+}
+
+/// Extracts the missing table name from a Hrana / SQLite "no such table" error.
+/// Format observed in the wild:
+///   `... SQLite error: no such table: main.transcript_segment ...`
+///   `... SQLite error: no such table: transcript_segment ...`
+/// Returns the bare table name (no `main.` qualifier) or `None` when the error
+/// does not match the pattern.
+fn extract_missing_table_from_error(err: &str) -> Option<String> {
+    let needle = "no such table: ";
+    let start = err.find(needle)? + needle.len();
+    let tail = &err[start..];
+    let end = tail
+        .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+        .unwrap_or(tail.len());
+    let raw = &tail[..end];
+    let name = raw.rsplit('.').next().unwrap_or(raw); // strip `main.`
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+/// Try to auto-heal a remote "no such table" error by dropping orphan
+/// triggers / views / indexes that reference the dropped table (legacy
+/// transcript_segment / speaker / speaker_embedding from brief 0015 phase 5
+/// — official cleanup in `docs/sql/turso-cleanup-0015.sql` removed the
+/// tables but some users have leftover triggers from older builds that
+/// still fire and fail).
+///
+/// Sets a sticky user-facing diagnostic via `set_last_turso_ping_diagnostic`
+/// whether or not the heal applies, so the user can see why their queue
+/// was stuck and what was fixed.
+async fn try_auto_heal_remote_schema(
+    remote_conn: &libsql::Connection,
+    err: &str,
+    upsert_label: &str,
+) -> bool {
+    let Some(missing_table) = extract_missing_table_from_error(err) else {
+        return false;
+    };
+    if !super::turso::LEGACY_DROPPED_REMOTE_TABLES.contains(&missing_table.as_str()) {
+        set_last_turso_ping_diagnostic(Some(&format!(
+            "Remote schema is missing table `{missing_table}` referenced by your Turso \
+             database (surfaced on {upsert_label}). Verify the schema in your Turso console \
+             matches docs/sql/turso-baseline-schema.sql; if you applied a custom migration, \
+             check for triggers / views referencing this name."
+        )));
+        return false;
+    }
+    match super::turso::heal_remote_orphans_for_dropped_table(remote_conn, &missing_table).await {
+        Ok(dropped) if !dropped.is_empty() => {
+            let summary = dropped.join(", ");
+            log::warn!(
+                "[cloud-sync] auto-healed {upsert_label}: dropped orphan remote objects ({summary}) that referenced missing legacy table '{missing_table}'"
+            );
+            set_last_turso_ping_diagnostic(Some(&format!(
+                "Auto-healed Turso schema: dropped orphan {summary} that referenced \
+                 the legacy `{missing_table}` table (removed in brief 0015 phase 5). \
+                 Sync will retry on the next tick."
+            )));
+            true
+        }
+        Ok(_) => {
+            set_last_turso_ping_diagnostic(Some(&format!(
+                "Remote rejected {upsert_label}: missing table `{missing_table}`. No \
+                 orphan triggers / views were found to drop, so the cause is elsewhere. \
+                 Apply `docs/sql/turso-baseline-schema.sql` to refresh the remote schema."
+            )));
+            false
+        }
+        Err(e) => {
+            log::warn!("[cloud-sync] auto-heal introspection failed: {e}");
+            set_last_turso_ping_diagnostic(Some(&format!(
+                "Could not auto-heal Turso schema for missing `{missing_table}` (\
+                 introspection error: {e})."
+            )));
+            false
+        }
+    }
+}
+
+/// Re-enqueues a parent row whose child push just failed with an FK error
+/// (or whose sibling parent failed in this batch). Idempotent: if the row is
+/// already `pending_push`, this just touches it; if it's `in_flight` (mid
+/// retry from this very batch) `sync_enqueue_row_push_conn`'s IIF leaves it
+/// alone so we don't fight the in-flight handler.
+async fn reenqueue_parent_for_retry(
+    db: &std::sync::Arc<crate::db::DbHandle>,
+    table: crate::sync::SyncPushTable,
+    row_id: String,
+) {
+    let dbc = db.clone();
+    let _ =
+        tokio::task::spawn_blocking(move || dbc.sync_force_reenqueue_pending(table, &row_id)).await;
+}
+
+/// Reverts a child row to `pending_push` with a clear "parent failed" reason
+/// so the user-visible queue diagnostic explains why this row is waiting
+/// rather than showing a generic FK error from the remote.
+async fn revert_child_blocked_by_parent(
+    db: &std::sync::Arc<crate::db::DbHandle>,
+    child_table: &'static str,
+    child_id: String,
+    parent_table: &'static str,
+    parent_id: &str,
+) -> Result<(), String> {
+    let reason = clip_push_error_message(&format!(
+        "skipped: parent {parent_table} {parent_id} failed in same batch — will retry next tick"
+    ));
+    let dbf = db.clone();
+    let key = vec![(child_table.to_string(), child_id)];
+    tokio::task::spawn_blocking(move || dbf.sync_revert_in_flight_to_pending_push(&key, &reason))
+        .await
+        .map_err(|e| format!("revert blocked-by-parent join: {e}"))?
+        .map_err(|e| format!("revert blocked-by-parent: {e}"))?;
+    Ok(())
 }
 
 /// Outcome of one [`run_cloud_sync_tick`]. The worker uses this to decide whether to wait the
@@ -545,6 +674,14 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
         .map_err(|e| format!("libsql connect: {e}"))?;
 
     let mut succeeded: Vec<(String, String)> = Vec::new();
+    // Parents that failed in this batch — children with these parent ids must
+    // skip their own upsert (their remote FK would fail anyway) and get
+    // reverted to `pending_push` with a clear "blocked by parent" reason.
+    // Self-heal for cross-batch case lives in the FK-error path of each child
+    // loop (`is_foreign_key_error` → `reenqueue_parent_for_retry`).
+    let mut failed_meeting_ids: HashSet<String> = HashSet::new();
+    let mut failed_summary_ids: HashSet<String> = HashSet::new();
+    let mut failed_voice_profile_ids: HashSet<String> = HashSet::new();
 
     for mid in meeting_ids {
         let meeting_id = mid.clone();
@@ -571,6 +708,12 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
             Ok(()) => succeeded.push((meeting_table.to_string(), snap.id.clone())),
             Err(e) => {
                 log::warn!("cloud sync push meeting {}: {}", snap.id, e);
+                failed_meeting_ids.insert(snap.id.clone());
+                // "no such table: …" almost always means an orphan trigger from
+                // an older Lumen build is wired into `meeting` and references a
+                // table that brief 0015 phase 5 already dropped. Try to fix it
+                // in place so the next tick succeeds instead of looping forever.
+                try_auto_heal_remote_schema(&remote_conn, &e, "meeting upsert").await;
                 let dbf = db.clone();
                 let key = vec![(meeting_table.to_string(), snap.id.clone())];
                 let err = clip_push_error_message(&e);
@@ -689,6 +832,7 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
             Ok(()) => succeeded.push((voice_profile_table.to_string(), snap.id.clone())),
             Err(e) => {
                 log::warn!("cloud sync push voice_profile {}: {}", snap.id, e);
+                failed_voice_profile_ids.insert(snap.id.clone());
                 let dbf = db.clone();
                 let key = vec![(voice_profile_table.to_string(), snap.id.clone())];
                 let err = clip_push_error_message(&e);
@@ -727,10 +871,30 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
             continue;
         };
 
+        if failed_voice_profile_ids.contains(&snap.voice_profile_id) {
+            revert_child_blocked_by_parent(
+                db,
+                voice_embedding_table,
+                snap.id.clone(),
+                voice_profile_table,
+                &snap.voice_profile_id,
+            )
+            .await?;
+            continue;
+        }
+
         match super::turso::upsert_voice_embedding_remote(&remote_conn, &snap).await {
             Ok(()) => succeeded.push((voice_embedding_table.to_string(), snap.id.clone())),
             Err(e) => {
                 log::warn!("cloud sync push voice_embedding {}: {}", snap.id, e);
+                if is_foreign_key_error(&e) {
+                    reenqueue_parent_for_retry(
+                        db,
+                        super::SyncPushTable::VoiceProfile,
+                        snap.voice_profile_id.clone(),
+                    )
+                    .await;
+                }
                 let dbf = db.clone();
                 let key = vec![(voice_embedding_table.to_string(), snap.id.clone())];
                 let err = clip_push_error_message(&e);
@@ -769,6 +933,18 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
             continue;
         };
 
+        if failed_voice_profile_ids.contains(&snap.voice_profile_id) {
+            revert_child_blocked_by_parent(
+                db,
+                voice_profile_identifier_table,
+                snap.id.clone(),
+                voice_profile_table,
+                &snap.voice_profile_id,
+            )
+            .await?;
+            continue;
+        }
+
         match super::turso::upsert_voice_profile_identifier_remote(&remote_conn, &snap).await {
             Ok(()) => succeeded.push((voice_profile_identifier_table.to_string(), snap.id.clone())),
             Err(e) => {
@@ -777,6 +953,14 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
                     snap.id,
                     e
                 );
+                if is_foreign_key_error(&e) {
+                    reenqueue_parent_for_retry(
+                        db,
+                        super::SyncPushTable::VoiceProfile,
+                        snap.voice_profile_id.clone(),
+                    )
+                    .await;
+                }
                 let dbf = db.clone();
                 let key = vec![(voice_profile_identifier_table.to_string(), snap.id.clone())];
                 let err = clip_push_error_message(&e);
@@ -812,10 +996,31 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
             continue;
         };
 
+        if failed_meeting_ids.contains(&snap.meeting_id) {
+            revert_child_blocked_by_parent(
+                db,
+                recording_table,
+                snap.id.clone(),
+                meeting_table,
+                &snap.meeting_id,
+            )
+            .await?;
+            continue;
+        }
+
         match super::turso::upsert_recording_remote(&remote_conn, &snap).await {
             Ok(()) => succeeded.push((recording_table.to_string(), snap.id.clone())),
             Err(e) => {
                 log::warn!("cloud sync push recording {}: {}", snap.id, e);
+                if is_foreign_key_error(&e) {
+                    reenqueue_parent_for_retry(
+                        db,
+                        super::SyncPushTable::Meeting,
+                        snap.meeting_id.clone(),
+                    )
+                    .await;
+                }
+                try_auto_heal_remote_schema(&remote_conn, &e, "recording upsert").await;
                 let dbf = db.clone();
                 let key = vec![(recording_table.to_string(), snap.id.clone())];
                 let err = clip_push_error_message(&e);
@@ -853,6 +1058,18 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
             .map_err(|e| format!("revert missing: {e}"))?;
             continue;
         };
+
+        if failed_meeting_ids.contains(&snap.meeting_id) {
+            revert_child_blocked_by_parent(
+                db,
+                transcript_document_table,
+                snap.meeting_id.clone(),
+                meeting_table,
+                &snap.meeting_id,
+            )
+            .await?;
+            continue;
+        }
 
         match super::turso::upsert_transcript_document_remote(&remote_conn, &snap).await {
             Ok(super::UpsertOutcome::Applied) => succeeded.push((
@@ -910,6 +1127,14 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
                     snap.meeting_id,
                     e
                 );
+                if is_foreign_key_error(&e) {
+                    reenqueue_parent_for_retry(
+                        db,
+                        super::SyncPushTable::Meeting,
+                        snap.meeting_id.clone(),
+                    )
+                    .await;
+                }
                 let dbf = db.clone();
                 let key = vec![(
                     transcript_document_table.to_string(),
@@ -947,10 +1172,35 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
             continue;
         };
 
+        if failed_meeting_ids.contains(&snap.meeting_id) {
+            // Mark this summary failed too so its downstream sections/items/timestamps
+            // in this same batch get the "blocked by parent" reason instead of an FK
+            // error from the remote.
+            failed_summary_ids.insert(snap.id.clone());
+            revert_child_blocked_by_parent(
+                db,
+                summary_table,
+                snap.id.clone(),
+                meeting_table,
+                &snap.meeting_id,
+            )
+            .await?;
+            continue;
+        }
+
         match super::turso::upsert_summary_remote(&remote_conn, &snap).await {
             Ok(()) => succeeded.push((summary_table.to_string(), snap.id.clone())),
             Err(e) => {
                 log::warn!("cloud sync push summary {}: {}", snap.id, e);
+                failed_summary_ids.insert(snap.id.clone());
+                if is_foreign_key_error(&e) {
+                    reenqueue_parent_for_retry(
+                        db,
+                        super::SyncPushTable::Meeting,
+                        snap.meeting_id.clone(),
+                    )
+                    .await;
+                }
                 let dbf = db.clone();
                 let key = vec![(summary_table.to_string(), snap.id.clone())];
                 let err = clip_push_error_message(&e);
@@ -989,10 +1239,30 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
             continue;
         };
 
+        if failed_summary_ids.contains(&snap.summary_id) {
+            revert_child_blocked_by_parent(
+                db,
+                summary_section_table,
+                snap.id.clone(),
+                summary_table,
+                &snap.summary_id,
+            )
+            .await?;
+            continue;
+        }
+
         match super::turso::upsert_summary_section_remote(&remote_conn, &snap).await {
             Ok(()) => succeeded.push((summary_section_table.to_string(), snap.id.clone())),
             Err(e) => {
                 log::warn!("cloud sync push summary_section {}: {}", snap.id, e);
+                if is_foreign_key_error(&e) {
+                    reenqueue_parent_for_retry(
+                        db,
+                        super::SyncPushTable::Summary,
+                        snap.summary_id.clone(),
+                    )
+                    .await;
+                }
                 let dbf = db.clone();
                 let key = vec![(summary_section_table.to_string(), snap.id.clone())];
                 let err = clip_push_error_message(&e);
@@ -1031,10 +1301,30 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
             continue;
         };
 
+        if failed_summary_ids.contains(&snap.summary_id) {
+            revert_child_blocked_by_parent(
+                db,
+                summary_action_item_table,
+                snap.id.clone(),
+                summary_table,
+                &snap.summary_id,
+            )
+            .await?;
+            continue;
+        }
+
         match super::turso::upsert_summary_action_item_remote(&remote_conn, &snap).await {
             Ok(()) => succeeded.push((summary_action_item_table.to_string(), snap.id.clone())),
             Err(e) => {
                 log::warn!("cloud sync push summary_action_item {}: {}", snap.id, e);
+                if is_foreign_key_error(&e) {
+                    reenqueue_parent_for_retry(
+                        db,
+                        super::SyncPushTable::Summary,
+                        snap.summary_id.clone(),
+                    )
+                    .await;
+                }
                 let dbf = db.clone();
                 let key = vec![(summary_action_item_table.to_string(), snap.id.clone())];
                 let err = clip_push_error_message(&e);
@@ -1072,10 +1362,30 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
             continue;
         };
 
+        if failed_summary_ids.contains(&snap.summary_id) {
+            revert_child_blocked_by_parent(
+                db,
+                summary_timestamp_table,
+                snap.id.clone(),
+                summary_table,
+                &snap.summary_id,
+            )
+            .await?;
+            continue;
+        }
+
         match super::turso::upsert_summary_timestamp_remote(&remote_conn, &snap).await {
             Ok(()) => succeeded.push((summary_timestamp_table.to_string(), snap.id.clone())),
             Err(e) => {
                 log::warn!("cloud sync push summary_timestamp {}: {}", snap.id, e);
+                if is_foreign_key_error(&e) {
+                    reenqueue_parent_for_retry(
+                        db,
+                        super::SyncPushTable::Summary,
+                        snap.summary_id.clone(),
+                    )
+                    .await;
+                }
                 let dbf = db.clone();
                 let key = vec![(summary_timestamp_table.to_string(), snap.id.clone())];
                 let err = clip_push_error_message(&e);
@@ -1110,10 +1420,30 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
             continue;
         };
 
+        if failed_meeting_ids.contains(&snap.meeting_id) {
+            revert_child_blocked_by_parent(
+                db,
+                private_note_table,
+                snap.id.clone(),
+                meeting_table,
+                &snap.meeting_id,
+            )
+            .await?;
+            continue;
+        }
+
         match super::turso::upsert_private_note_remote(&remote_conn, &snap).await {
             Ok(()) => succeeded.push((private_note_table.to_string(), snap.id.clone())),
             Err(e) => {
                 log::warn!("cloud sync push private_note {}: {}", snap.id, e);
+                if is_foreign_key_error(&e) {
+                    reenqueue_parent_for_retry(
+                        db,
+                        super::SyncPushTable::Meeting,
+                        snap.meeting_id.clone(),
+                    )
+                    .await;
+                }
                 let dbf = db.clone();
                 let key = vec![(private_note_table.to_string(), snap.id.clone())];
                 let err = clip_push_error_message(&e);
@@ -1233,5 +1563,52 @@ mod cloud_sync_tick_active_tests {
     #[test]
     fn idle_tick_not_marked_active_outside_run() {
         assert!(!cloud_sync_tick_active());
+    }
+}
+
+#[cfg(test)]
+mod missing_table_parser_tests {
+    use super::extract_missing_table_from_error;
+
+    #[test]
+    fn parses_main_qualified_table_from_hrana_error() {
+        let msg = "meeting upsert: Hrana: `stream error: `Error { message: \"SQLite error: no such table: main.transcript_segment\", code: \"SQLITE_UNKNOWN\" }`";
+        assert_eq!(
+            extract_missing_table_from_error(msg).as_deref(),
+            Some("transcript_segment")
+        );
+    }
+
+    #[test]
+    fn parses_unqualified_table_name() {
+        let msg = "SQLite error: no such table: speaker";
+        assert_eq!(
+            extract_missing_table_from_error(msg).as_deref(),
+            Some("speaker")
+        );
+    }
+
+    #[test]
+    fn returns_none_when_message_unrelated() {
+        assert!(extract_missing_table_from_error("FOREIGN KEY constraint failed").is_none());
+        assert!(extract_missing_table_from_error("").is_none());
+    }
+}
+
+#[cfg(test)]
+mod foreign_key_detect_tests {
+    use super::is_foreign_key_error;
+
+    #[test]
+    fn matches_hrana_fk_phrasing() {
+        assert!(is_foreign_key_error(
+            "recording upsert: Hrana: stream error: SQLite error: FOREIGN KEY constraint failed"
+        ));
+    }
+
+    #[test]
+    fn rejects_unrelated_errors() {
+        assert!(!is_foreign_key_error("UNIQUE constraint failed"));
+        assert!(!is_foreign_key_error("no such table: foo"));
     }
 }

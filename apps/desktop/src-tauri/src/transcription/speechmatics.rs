@@ -6,15 +6,25 @@ use std::{
     time::Duration,
 };
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{
+    stream::{SplitSink, SplitStream},
+    SinkExt, StreamExt,
+};
 use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::Emitter;
-use tokio_tungstenite::tungstenite::{
-    client::IntoClientRequest,
-    http::header::{HeaderValue, AUTHORIZATION},
-    Message,
+use tokio::net::TcpStream;
+use tokio_tungstenite::{
+    tungstenite::{
+        client::IntoClientRequest,
+        http::header::{HeaderValue, AUTHORIZATION},
+        Message,
+    },
+    MaybeTlsStream, WebSocketStream,
 };
+
+type WsSink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
+type WsSource = SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>;
 
 use super::TranscriptSegmentEvent;
 use crate::{audio::AudioRingBuffer, db::DbHandle, live_transcript_buffer::LiveTranscriptBuffer};
@@ -386,20 +396,59 @@ async fn stream_once(
     };
 
     // ── 2. Stream audio + receive transcripts ────────────────────────────────
+    //
+    // Send and receive run as separate tokio tasks. Previously both lived in
+    // one `tokio::select!` loop; when the ticker arm drained up to
+    // `MAX_FRAMES_PER_TICK` frames in sequence, every `ws_tx.send().await`
+    // yielded but the receive arm could not be polled until the ticker arm
+    // returned. Worst-case that delayed incoming partials by ~5-25 ms per
+    // tick. Split tasks let the receive loop service partials with zero
+    // wait on the send side.
+    let send_signal = stop_signal.clone();
+    let send_handle = tokio::spawn(send_audio_loop(
+        ws_tx,
+        Arc::clone(&ring),
+        native_rate,
+        send_signal,
+    ));
 
-    // How many native-rate samples fit in one FRAME_MS window.
+    let recv_result = recv_messages_loop(
+        ws_rx,
+        meeting_id.clone(),
+        Arc::clone(&db),
+        app.clone(),
+        live_buffer.clone(),
+        stop_signal,
+    )
+    .await;
+
+    // The receive loop has exited (clean Stopped, Reconnect, or error). If
+    // the send task is still mid-flight, abort it so its `ws_tx` drops and
+    // the underlying WebSocket closes promptly.
+    send_handle.abort();
+    let _ = send_handle.await;
+
+    recv_result
+}
+
+/// Drains the audio ring buffer into Speechmatics on a fixed cadence. Owns
+/// the WebSocket sink for the lifetime of this task.
+///
+/// Exits cleanly after sending `EndOfStream` when `stop_signal` flips, or
+/// returns on a send error (caller aborts on receive-side exit anyway).
+async fn send_audio_loop(
+    mut ws_tx: WsSink,
+    ring: Arc<AudioRingBuffer>,
+    native_rate: u32,
+    mut stop_signal: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), String> {
     let frame_samples = (FRAME_MS as f64 / 1000.0 * native_rate as f64) as usize;
-    let mut ticker = tokio::time::interval(tokio::time::Duration::from_millis(FRAME_MS));
+    let mut ticker = tokio::time::interval(Duration::from_millis(FRAME_MS));
     let mut seq_no = 0u64;
-    // Once true: no more audio ticks; we've sent EndOfStream and are waiting
-    // for the server to flush remaining transcripts.
-    let mut stopping = false;
 
     loop {
         tokio::select! {
-            _ = ticker.tick(), if !stopping => {
-                // Forward audio frames to Speechmatics.
-                // Drain up to MAX_FRAMES_PER_TICK per tick to reduce backlog lag.
+            _ = ticker.tick() => {
                 let backlog_frames = (ring.len() / frame_samples).max(1);
                 let frames_to_send = backlog_frames.min(MAX_FRAMES_PER_TICK);
                 for _ in 0..frames_to_send {
@@ -412,90 +461,89 @@ async fn stream_once(
                         .map_err(|e| e.to_string())?;
                     seq_no += 1;
                 }
-
-                // Non-blocking poll of the stop channel.
                 if *stop_signal.borrow() {
-                    stopping = true;
-
-                    // Flush any remaining audio before signalling end-of-stream.
-                    let tail = ring.drain_all();
-                    if !tail.is_empty() {
-                        ws_tx
-                            .send(Message::Binary(encode_frame_bytes(&tail, native_rate)))
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        seq_no += 1;
-                    }
-
-                    ws_tx
-                        .send(Message::Text(
-                            json!({ "message": "EndOfStream", "last_seq_no": seq_no })
-                                .to_string(),
-                        ))
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    flush_eos(&mut ws_tx, &ring, native_rate, &mut seq_no).await?;
+                    return Ok(());
                 }
             }
+            changed = stop_signal.changed() => {
+                if changed.is_err() || *stop_signal.borrow() {
+                    flush_eos(&mut ws_tx, &ring, native_rate, &mut seq_no).await?;
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
 
-            msg = ws_rx.next() => {
-                match msg {
-                    Some(Ok(Message::Text(t))) => {
-                        let v: Value = serde_json::from_str(&t).unwrap_or_default();
-                        match v["message"].as_str() {
-                            Some("AddTranscript") => {
-                                emit_segment(
-                                    &v,
-                                    &meeting_id,
-                                    &db,
-                                    &app,
-                                    live_buffer.as_ref(),
-                                );
-                            }
-                            Some("AddPartialTranscript") => {
-                                emit_partial(&v, &meeting_id, &app);
-                            }
-                            Some("SpeakersResult") => {
-                                persist_speakers_result(&v, &meeting_id, &db, live_buffer.as_ref());
-                            }
-                            Some("EndOfTranscript") => return Ok(StreamExit::Stopped),
-                            Some("Error") => {
-                                return Err(format!(
-                                    "Speechmatics: {}",
-                                    v["reason"].as_str().unwrap_or("unknown")
-                                ));
-                            }
-                            _ => {}
-                        }
+/// Flushes any remaining ring-buffered audio and emits the `EndOfStream`
+/// control frame so Speechmatics can drain its server-side buffer and reply
+/// with `EndOfTranscript`.
+async fn flush_eos(
+    ws_tx: &mut WsSink,
+    ring: &AudioRingBuffer,
+    native_rate: u32,
+    seq_no: &mut u64,
+) -> Result<(), String> {
+    let tail = ring.drain_all();
+    if !tail.is_empty() {
+        ws_tx
+            .send(Message::Binary(encode_frame_bytes(&tail, native_rate)))
+            .await
+            .map_err(|e| e.to_string())?;
+        *seq_no += 1;
+    }
+    ws_tx
+        .send(Message::Text(
+            json!({ "message": "EndOfStream", "last_seq_no": *seq_no }).to_string(),
+        ))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Processes incoming Speechmatics messages with no contention from the
+/// send path. Each `AddPartialTranscript` reaches the WebView in the same
+/// tick it arrives on the WebSocket.
+async fn recv_messages_loop(
+    mut ws_rx: WsSource,
+    meeting_id: String,
+    db: Arc<DbHandle>,
+    app: tauri::AppHandle,
+    live_buffer: Option<Arc<LiveTranscriptBuffer>>,
+    stop_signal: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<StreamExit, String> {
+    loop {
+        match ws_rx.next().await {
+            Some(Ok(Message::Text(t))) => {
+                let v: Value = serde_json::from_str(&t).unwrap_or_default();
+                match v["message"].as_str() {
+                    Some("AddTranscript") => {
+                        emit_segment(&v, &meeting_id, &db, &app, live_buffer.as_ref());
                     }
-                    None | Some(Err(_)) => {
-                        if stopping || *stop_signal.borrow() {
-                            return Ok(StreamExit::Stopped);
-                        }
-                        return Ok(StreamExit::Reconnect);
+                    Some("AddPartialTranscript") => {
+                        emit_partial(&v, &meeting_id, &app);
+                    }
+                    Some("SpeakersResult") => {
+                        persist_speakers_result(&v, &meeting_id, &db, live_buffer.as_ref());
+                    }
+                    Some("EndOfTranscript") => return Ok(StreamExit::Stopped),
+                    Some("Error") => {
+                        return Err(format!(
+                            "Speechmatics: {}",
+                            v["reason"].as_str().unwrap_or("unknown")
+                        ));
                     }
                     _ => {}
                 }
             }
-            changed = stop_signal.changed(), if !stopping => {
-                if changed.is_err() || *stop_signal.borrow() {
-                    stopping = true;
-                    let tail = ring.drain_all();
-                    if !tail.is_empty() {
-                        ws_tx
-                            .send(Message::Binary(encode_frame_bytes(&tail, native_rate)))
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        seq_no += 1;
-                    }
-                    ws_tx
-                        .send(Message::Text(
-                            json!({ "message": "EndOfStream", "last_seq_no": seq_no })
-                                .to_string(),
-                        ))
-                        .await
-                        .map_err(|e| e.to_string())?;
+            None | Some(Err(_)) => {
+                if *stop_signal.borrow() {
+                    return Ok(StreamExit::Stopped);
                 }
+                return Ok(StreamExit::Reconnect);
             }
+            _ => {}
         }
     }
 }
@@ -730,8 +778,13 @@ fn emit_partial(v: &Value, meeting_id: &str, app: &tauri::AppHandle) {
         .and_then(|w| w["alternatives"][0]["language"].as_str())
         .unwrap_or("en")
         .to_string();
-    emit_nonblocking(
-        app,
+    // Direct emit (no async-runtime hop). The Windows stop-time deadlock that
+    // `emit_nonblocking` guards against only happens for events fired while
+    // the speechmatics worker is being joined inside `stop_recording`. By the
+    // time the user hits Stop the server stops sending `AddPartialTranscript`
+    // (it switches to final-only after `EndOfStream`), so partials can use
+    // synchronous emit and reach the WebView with no scheduling latency.
+    let _ = app.emit(
         "transcript-partial",
         TranscriptPartialEvent {
             meeting_id: meeting_id.to_string(),
