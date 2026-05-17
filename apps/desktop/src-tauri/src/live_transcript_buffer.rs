@@ -52,15 +52,6 @@ impl LiveTranscriptBuffer {
     }
 
     /// Append a final segment (Speechmatics `AddTranscript`). Updates `speaker_id` when a label is present.
-    ///
-    /// `enrollment_match` is `Some(name, voice_profile_id)` when the caller
-    /// (typically `emit_segment` in `transcription::speechmatics`) has
-    /// pre-resolved a voice-profile match for `speaker_label` — i.e.
-    /// Speechmatics returned a non-anonymous label like `"Alice"` and the
-    /// device has a prior `voice_profile` with that name. The new speaker
-    /// row is then created already named + linked, so the live UI shows the
-    /// saved name on the very first segment instead of "S1" / a label-only
-    /// fallback, and so finalize doesn't need a second pass to fix it.
     pub fn push_final_segment(
         &self,
         start_ms: i64,
@@ -69,7 +60,6 @@ impl LiveTranscriptBuffer {
         language: Option<String>,
         confidence: Option<f64>,
         speaker_label: Option<&str>,
-        enrollment_match: Option<(&str, &str)>,
     ) -> (TranscriptSegmentRow, bool) {
         let id = Uuid::new_v4().to_string();
         let now = now_ms();
@@ -98,24 +88,13 @@ impl LiveTranscriptBuffer {
                 } else {
                     new_speaker = true;
                     let sid = Uuid::new_v4().to_string();
-                    let (name, voice_profile_id, match_source) = match enrollment_match {
-                        Some((name, vp_id)) => (
-                            Some(name.to_string()),
-                            Some(vp_id.to_string()),
-                            // Speechmatics matched a prior enrollment for this voice — the
-                            // link was driven by the user's earlier `assign_speaker_name`
-                            // call, so this is effectively a manually-confirmed mapping.
-                            "speechmatics_enrollment".to_string(),
-                        ),
-                        None => (None, None, "unknown".to_string()),
-                    };
                     let s = SpeakerRow {
                         id: sid,
                         meeting_id: self.meeting_id.clone(),
                         label: label.to_string(),
-                        name,
-                        voice_profile_id,
-                        match_source,
+                        name: None,
+                        voice_profile_id: None,
+                        match_source: "unknown".to_string(),
                         created_at: now,
                         updated_at: None,
                     };
@@ -234,7 +213,7 @@ mod tests {
     fn push_segment_without_speaker() {
         let b = LiveTranscriptBuffer::new("m1".into());
         let (row, new_spk) =
-            b.push_final_segment(0, 100, "hi".into(), Some("en".into()), None, None, None);
+            b.push_final_segment(0, 100, "hi".into(), Some("en".into()), None, None);
         assert!(!new_spk);
         assert!(row.speaker_id.is_none());
         assert_eq!(b.snapshot_segments().len(), 1);
@@ -243,24 +222,9 @@ mod tests {
     #[test]
     fn push_segment_with_label_creates_speaker_once() {
         let b = LiveTranscriptBuffer::new("m1".into());
-        let (_, n1) = b.push_final_segment(
-            0,
-            100,
-            "a".into(),
-            Some("en".into()),
-            None,
-            Some("S1"),
-            None,
-        );
-        let (_, n2) = b.push_final_segment(
-            100,
-            200,
-            "b".into(),
-            Some("en".into()),
-            None,
-            Some("S1"),
-            None,
-        );
+        let (_, n1) = b.push_final_segment(0, 100, "a".into(), Some("en".into()), None, Some("S1"));
+        let (_, n2) =
+            b.push_final_segment(100, 200, "b".into(), Some("en".into()), None, Some("S1"));
         assert!(n1);
         assert!(!n2);
         assert_eq!(b.snapshot_speakers().len(), 1);
@@ -272,33 +236,11 @@ mod tests {
     }
 
     #[test]
-    fn push_segment_with_enrollment_match_prepopulates_name_and_link() {
-        let b = LiveTranscriptBuffer::new("m1".into());
-        let (_, new_spk) = b.push_final_segment(
-            0,
-            100,
-            "hello".into(),
-            Some("en".into()),
-            None,
-            Some("Alice"),
-            Some(("Alice", "voice-profile-123")),
-        );
-        assert!(new_spk);
-        let speakers = b.snapshot_speakers();
-        assert_eq!(speakers.len(), 1);
-        let s = &speakers[0];
-        assert_eq!(s.label, "Alice");
-        assert_eq!(s.name.as_deref(), Some("Alice"));
-        assert_eq!(s.voice_profile_id.as_deref(), Some("voice-profile-123"));
-        assert_eq!(s.match_source, "speechmatics_enrollment");
-    }
-
-    #[test]
     fn snapshot_segments_since_respects_cursor() {
         let b = LiveTranscriptBuffer::new("m1".into());
-        let (r1, _) = b.push_final_segment(0, 100, "a".into(), Some("en".into()), None, None, None);
+        let (r1, _) = b.push_final_segment(0, 100, "a".into(), Some("en".into()), None, None);
         std::thread::sleep(std::time::Duration::from_millis(2));
-        let _ = b.push_final_segment(100, 200, "b".into(), Some("en".into()), None, None, None);
+        let _ = b.push_final_segment(100, 200, "b".into(), Some("en".into()), None, None);
         let since = b.snapshot_segments_since(r1.created_at);
         assert_eq!(since.len(), 1);
         assert_eq!(since[0].text, "b");
@@ -307,15 +249,8 @@ mod tests {
     #[test]
     fn apply_name_updates_buffer_speaker() {
         let b = LiveTranscriptBuffer::new("m-live".into());
-        let (row, _) = b.push_final_segment(
-            0,
-            100,
-            "a".into(),
-            Some("en".into()),
-            None,
-            Some("S1"),
-            None,
-        );
+        let (row, _) =
+            b.push_final_segment(0, 100, "a".into(), Some("en".into()), None, Some("S1"));
         let sid = row.speaker_id.expect("sid");
         assert_eq!(
             b.apply_speaker_name_if_in_buffer(&sid, "Pat"),
@@ -332,15 +267,8 @@ mod tests {
         let b = LiveTranscriptBuffer::new("m-cap".into());
         for i in 0..(MAX_SEGMENTS_IN_MEMORY + 10) {
             let txt = format!("seg-{i}");
-            let _ = b.push_final_segment(
-                i as i64,
-                i as i64 + 1,
-                txt,
-                Some("en".into()),
-                None,
-                None,
-                None,
-            );
+            let _ =
+                b.push_final_segment(i as i64, i as i64 + 1, txt, Some("en".into()), None, None);
         }
         let segs = b.snapshot_segments();
         assert_eq!(segs.len(), MAX_SEGMENTS_IN_MEMORY);
