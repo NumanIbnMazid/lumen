@@ -29,6 +29,7 @@
 //! permanent trash delete issues matching `DELETE`s on Turso via
 //! [`turso::try_delete_remote_meeting_scope_best_effort`] when [`turso::remote_credentials`] succeed.
 
+pub mod conflict;
 pub mod notifier;
 pub mod pull_tick;
 pub mod push_tick;
@@ -68,9 +69,8 @@ static CLOUD_SYNC_APP: OnceLock<Mutex<Option<AppHandle>>> = OnceLock::new();
 /// Called once from `main` so pull apply can notify the React shell.
 pub fn register_cloud_sync_emitter(app: AppHandle) {
     let cell = CLOUD_SYNC_APP.get_or_init(|| Mutex::new(None));
-    if let Ok(mut g) = cell.lock() {
-        *g = Some(app);
-    }
+    let mut g = crate::sync_util::safe_lock(cell);
+    *g = Some(app);
 }
 
 /// Notifies open session views that remote transcript documents were merged locally.
@@ -79,10 +79,7 @@ pub fn emit_transcript_documents_updated(meeting_ids: &[String]) {
         return;
     }
     let cell = CLOUD_SYNC_APP.get_or_init(|| Mutex::new(None));
-    let app = match cell.lock() {
-        Ok(g) => g.clone(),
-        Err(_) => return,
-    };
+    let app = crate::sync_util::safe_lock(cell).clone();
     let Some(app) = app else {
         return;
     };
@@ -200,6 +197,10 @@ pub enum SyncUserStatus {
     Pending,
     /// Everything local has been confirmed by the cloud at least once. Steady-state.
     Synced,
+    /// Unresolved OCC conflicts need user review (WI 1).
+    Conflict,
+    /// Status summary could not be read (IPC/DB failure).
+    Unavailable,
 }
 
 impl SyncUserStatus {
@@ -213,8 +214,65 @@ impl SyncUserStatus {
             Self::Syncing => "syncing",
             Self::Pending => "pending",
             Self::Synced => "synced",
+            Self::Conflict => "conflict",
+            Self::Unavailable => "unavailable",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthHealth {
+    SignedIn,
+    RefreshFailing,
+    SignedOut,
+    Disabled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteHealth {
+    Reachable,
+    PingFailed,
+    Disabled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueHealth {
+    Clean,
+    Pending,
+    Conflict,
+    ErrorReadingQueue,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentPushFailure {
+    pub table_name: String,
+    pub row_id: String,
+    pub display_title: Option<String>,
+    pub last_error_clipped: String,
+    pub attempts: i64,
+    pub first_failed_at_unix_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeetingConflictRow {
+    pub id: i64,
+    pub meeting_id: String,
+    pub table_name: String,
+    pub local_version: i64,
+    pub remote_version: i64,
+    pub observed_at: i64,
+}
+
+/// Outcome of a guarded transcript-document remote upsert (brief 0015 §4.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpsertOutcome {
+    Applied,
+    Conflict,
 }
 
 /// High-level sync state for the UI. Lightweight — does not touch `sync_state` so it is safe
@@ -223,12 +281,17 @@ impl SyncUserStatus {
 #[serde(rename_all = "camelCase")]
 pub struct SyncStatusSummary {
     pub status: SyncUserStatus,
+    pub auth_health: AuthHealth,
+    pub remote_health: RemoteHealth,
+    pub queue_health: QueueHealth,
     /// Outstanding writes still waiting to reach the cloud (pending_push + in_flight). Capped
     /// to a small computed sample when the queue is huge; the exact number is only meaningful
     /// in `Pending` / `Syncing`.
     pub pending_changes: i64,
     /// Wall-clock Unix ms of the most recent successful sync round-trip, when known.
     pub last_synced_at_unix_ms: Option<i64>,
+    pub last_pushed_at_unix_ms: Option<i64>,
+    pub last_pulled_at_unix_ms: Option<i64>,
     /// `true` when this install is signed in to a Supabase user (used by the UI to decide
     /// whether to show "Sign in" or "Sign out").
     pub signed_in: bool,
@@ -241,6 +304,9 @@ pub struct SyncStatusSummary {
     /// in the UI when the queue stays `Pending` so the user can see *why* and act on it
     /// (e.g. schema mismatch, FK violation, auth issue) instead of waiting indefinitely.
     pub recent_push_error: Option<String>,
+    pub recent_push_failures: Vec<RecentPushFailure>,
+    pub conflict_count: i64,
+    pub cloud_sync_paused: bool,
 }
 
 /// Row counts in `sync_state` by queue phase.
@@ -291,7 +357,7 @@ pub struct RecordingPushRow {
 #[derive(Debug, Clone)]
 pub struct TranscriptDocumentPushRow {
     pub meeting_id: String,
-    pub content: Vec<u8>,
+    pub content: std::sync::Arc<[u8]>,
     pub content_size: i64,
     pub segment_count: i64,
     pub doc_schema: i64,

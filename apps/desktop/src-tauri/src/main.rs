@@ -29,7 +29,10 @@ use std::{
 use audio::RecordingHandle;
 use db::DbHandle;
 use ipc::account_profile::{import_profile_avatar, resolve_profile_avatar_path};
-use ipc::cloud_sync::{get_sync_status_summary, trigger_cloud_sync_now};
+use ipc::cloud_sync::{
+    get_sync_pause_state, get_sync_status_summary, list_meeting_conflicts,
+    resolve_meeting_conflict, retry_sync_row, set_sync_pause_state, trigger_cloud_sync_now,
+};
 use ipc::diagnostics::{get_diagnostic_info, open_external_url, reveal_log_folder};
 use ipc::sync_queue::peek_sync_queue;
 use ipc::{
@@ -560,10 +563,12 @@ fn main() {
             }
 
             let db_restore = db.clone();
+            let app_restore = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 if crate::sync::supabase_auth::is_supabase_env_configured() {
                     match crate::sync::supabase_auth::restore_session_from_disk().await {
                         Ok(()) => {
+                            crate::ipc::supabase_auth::emit_supabase_auth_changed(&app_restore);
                             if let Some(uid) = crate::sync::supabase_auth::session_user_id() {
                                 match tokio::task::spawn_blocking({
                                     let dbr = db_restore.clone();
@@ -639,6 +644,11 @@ fn main() {
             peek_sync_queue,
             trigger_cloud_sync_now,
             get_sync_status_summary,
+            get_sync_pause_state,
+            set_sync_pause_state,
+            retry_sync_row,
+            list_meeting_conflicts,
+            resolve_meeting_conflict,
             // recording
             list_audio_input_devices,
             start_recording,

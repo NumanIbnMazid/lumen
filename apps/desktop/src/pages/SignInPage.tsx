@@ -52,9 +52,12 @@ export function SignInPage() {
     setErr(null);
     setBusy(true);
     try {
-      await invoke<SupabaseAuthStatus>('supabase_sign_in_with_password', { email, password });
+      const signedIn = await invoke<SupabaseAuthStatus>('supabase_sign_in_with_password', {
+        email,
+        password,
+      });
       setPassword('');
-      await load();
+      setStatus(signedIn);
       void invoke('trigger_cloud_sync_now').catch(() => {});
       navigate('/', { replace: true });
     } catch (e) {
@@ -62,15 +65,17 @@ export function SignInPage() {
     } finally {
       setBusy(false);
     }
-  }, [email, password, load, navigate, reportAuthUiError]);
+  }, [email, password, navigate, reportAuthUiError]);
 
   const onGoogleSignIn = useCallback(async () => {
     if (busy || googleOauthBusy) return;
     setErr(null);
     setGoogleOauthBusy(true);
     try {
-      await invoke<SupabaseAuthStatus>('supabase_sign_in_with_oauth', { provider: 'google' });
-      await load();
+      const signedIn = await invoke<SupabaseAuthStatus>('supabase_sign_in_with_oauth', {
+        provider: 'google',
+      });
+      setStatus(signedIn);
       void invoke('trigger_cloud_sync_now').catch(() => {});
       navigate('/', { replace: true });
     } catch (e) {
@@ -78,7 +83,7 @@ export function SignInPage() {
     } finally {
       setGoogleOauthBusy(false);
     }
-  }, [busy, googleOauthBusy, load, navigate, reportAuthUiError]);
+  }, [busy, googleOauthBusy, navigate, reportAuthUiError]);
 
   const onSignOut = useCallback(async () => {
     setErr(null);

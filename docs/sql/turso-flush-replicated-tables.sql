@@ -39,6 +39,8 @@ DROP TABLE IF EXISTS summary_section;
 DROP TABLE IF EXISTS summary;
 DROP TABLE IF EXISTS private_note;
 DROP TABLE IF EXISTS user_preferences;
+-- Legacy per-row transcript tables (brief 0015 phase 5). Already dropped from
+-- production by docs/sql/turso-cleanup-0015.sql; kept here so older clones still flush cleanly.
 DROP TABLE IF EXISTS speaker_embedding;
 DROP TABLE IF EXISTS transcript_segment;
 DROP TABLE IF EXISTS speaker;

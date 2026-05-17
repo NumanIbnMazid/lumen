@@ -192,6 +192,58 @@ button:disabled,
   background-color: var(--lumen-active-surface);
 }
 
+/* Tab strips (SessionDetail "pill" tabs; Settings "underline" tabs).
+ *
+ * The styling is intentionally driven by `data-active="true"` instead of inline
+ * `style={{ background, borderColor, color }}` props. On Windows WebView2,
+ * dynamic inline-style writes during ancestor re-renders cause a visible
+ * 1-2 frame flicker on the tab buttons every time the parent re-renders
+ * (which on long sessions happens at ~10 Hz from the recording heartbeat,
+ * and during Settings autosave on every keystroke). Selectors with `[data-active]`
+ * give the compositor a stable rule, so WebView2 only repaints when the
+ * attribute actually toggles.
+ */
+.lumen-tab-pill {
+  padding: 0.375rem 1rem;
+  border-radius: 0.5rem;
+  font-size: 0.875rem;
+  font-weight: 500;
+  color: var(--lumen-text-secondary);
+  background: transparent;
+  border: 1px solid transparent;
+  transition: background-color 150ms ease, color 150ms ease, border-color 150ms ease;
+}
+.lumen-tab-pill:hover:not([data-active="true"]):not(:disabled) {
+  background-color: var(--lumen-hover-surface);
+}
+.lumen-tab-pill[data-active="true"] {
+  color: var(--lumen-text-primary);
+  background-color: var(--lumen-hover-surface);
+  border-color: var(--lumen-glass-border-strong);
+}
+
+.lumen-tab-underline {
+  margin-bottom: -1px;
+  padding: 0.5rem 0.875rem;
+  border-top-left-radius: 0.5rem;
+  border-top-right-radius: 0.5rem;
+  font-size: 0.875rem;
+  font-weight: 500;
+  color: var(--lumen-text-muted);
+  background: transparent;
+  border: 1px solid transparent;
+  transition: color 150ms ease;
+}
+.lumen-tab-underline:hover:not([data-active="true"]):not(:disabled) {
+  color: var(--lumen-text-secondary);
+}
+.lumen-tab-underline[data-active="true"] {
+  color: var(--lumen-text-primary);
+  background-color: var(--lumen-glass-fill);
+  border-color: var(--lumen-glass-border);
+  border-bottom-color: transparent;
+}
+
 /* Modal destructive confirm — `--lumen-error` is tuned per theme (not Tailwind rose pastels). */
 .lumen-btn-danger {
   color: var(--lumen-error);

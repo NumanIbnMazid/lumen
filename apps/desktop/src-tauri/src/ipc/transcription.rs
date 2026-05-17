@@ -70,8 +70,12 @@ pub fn stop_transcription(transcription: State<'_, Arc<TranscriptionHandle>>) {
     transcription.stop();
 }
 
+/// Reads the full transcript for a meeting. The disk read can take hundreds of ms on long
+/// sessions; running it on `spawn_blocking` keeps the Tauri IPC worker free so tab swaps and
+/// the rest of the UI stay responsive while the (potentially mutex-contended) SQLite read
+/// finishes in the background.
 #[tauri::command]
-pub fn get_transcript_segments(
+pub async fn get_transcript_segments(
     meeting_id: String,
     db: State<'_, Arc<DbHandle>>,
     audio: State<'_, Arc<RecordingHandle>>,
@@ -79,7 +83,10 @@ pub fn get_transcript_segments(
     if let Some(buf) = audio.live_transcript_if_matches(&meeting_id) {
         return Ok(buf.snapshot_segments());
     }
-    db.get_transcript_segments(&meeting_id)
+    let db = db.inner().clone();
+    tokio::task::spawn_blocking(move || db.get_transcript_segments(&meeting_id))
+        .await
+        .map_err(|e| format!("get_transcript_segments join: {e}"))?
         .map_err(|e| e.to_string())
 }
 
@@ -93,7 +100,7 @@ pub fn get_transcript_segments(
 /// `Mutex<Connection>` for ~O(transcript length) per tick, which is what
 /// caused the Windows live-recording hangs (briefs/0012).
 #[tauri::command]
-pub fn get_transcript_segments_since(
+pub async fn get_transcript_segments_since(
     meeting_id: String,
     cursor_ms: i64,
     db: State<'_, Arc<DbHandle>>,
@@ -102,7 +109,10 @@ pub fn get_transcript_segments_since(
     if let Some(buf) = audio.live_transcript_if_matches(&meeting_id) {
         return Ok(buf.snapshot_segments_since(cursor_ms));
     }
-    db.get_transcript_segments_since(&meeting_id, cursor_ms)
+    let db = db.inner().clone();
+    tokio::task::spawn_blocking(move || db.get_transcript_segments_since(&meeting_id, cursor_ms))
+        .await
+        .map_err(|e| format!("get_transcript_segments_since join: {e}"))?
         .map_err(|e| e.to_string())
 }
 

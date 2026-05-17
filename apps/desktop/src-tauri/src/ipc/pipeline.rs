@@ -741,15 +741,22 @@ pub(crate) fn merge_live_transcript_speakers_with_disk(
 }
 
 #[tauri::command]
-pub fn get_speakers(
+pub async fn get_speakers(
     meeting_id: String,
     db: tauri::State<'_, Arc<DbHandle>>,
     audio: tauri::State<'_, Arc<crate::audio::RecordingHandle>>,
 ) -> Result<Vec<SpeakerRow>, String> {
-    let disk = db.get_speakers(&meeting_id).map_err(|e| e.to_string())?;
-    if let Some(buf) = audio.live_transcript_if_matches(&meeting_id) {
-        let live = buf.snapshot_speakers();
-        return Ok(merge_live_transcript_speakers_with_disk(live, disk));
+    // Fast path: while a recording is active, live speakers live in memory — skip the disk read.
+    let live = audio.live_transcript_if_matches(&meeting_id);
+    let db_handle = db.inner().clone();
+    let mid_for_db = meeting_id.clone();
+    let disk = tokio::task::spawn_blocking(move || db_handle.get_speakers(&mid_for_db))
+        .await
+        .map_err(|e| format!("get_speakers join: {e}"))?
+        .map_err(|e| e.to_string())?;
+    if let Some(buf) = live {
+        let live_rows = buf.snapshot_speakers();
+        return Ok(merge_live_transcript_speakers_with_disk(live_rows, disk));
     }
     Ok(disk)
 }

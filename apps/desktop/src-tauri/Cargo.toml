@@ -72,6 +72,7 @@ screencapturekit = "0.3"
 wasapi = "0.23"
 
 [features]
+default = ["secure_token_storage"]
 custom-protocol = ["tauri/custom-protocol"]
 # Persist Supabase refresh token in the OS keychain (macOS/Windows/Linux secret service).
 secure_token_storage = ["dep:keyring"]
