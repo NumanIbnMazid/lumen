@@ -497,26 +497,25 @@ export function SettingsPage() {
                     <select
                       className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm outline-none focus:glass-input-focus"
                       style={{ color: 'var(--lumen-text-primary)' }}
-                      value={form.liveCaptionMode || 'enhanced'}
+                      value={form.liveCaptionMode || 'standard'}
                       onChange={(e) =>
                         set(
                           'liveCaptionMode',
-                          e.target.value === 'standard' ? 'standard' : 'enhanced'
+                          e.target.value === 'enhanced' ? 'enhanced' : 'standard'
                         )
                       }
                     >
-                      <option value="enhanced">
-                        Enhanced — stable, readable captions (default)
-                      </option>
                       <option value="standard">
-                        Standard — marginally faster finals, partials retract more
+                        Standard — lowest latency live captions (default)
+                      </option>
+                      <option value="enhanced">
+                        Enhanced — more stable wording, slightly slower finals
                       </option>
                     </select>
                     <p className="mt-1 text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
-                      Both options share the same post-meeting transcript, which always runs in
-                      Enhanced. In practice Enhanced also feels snappier for live captions on this
-                      codebase — try Standard only if you specifically want lower final-text latency
-                      and don't mind partials being revised more often.
+                      Post-meeting transcription always uses Enhanced. Standard keeps live captions
+                      closest to real time; Enhanced revises partials less often but may feel
+                      slightly slower.
                     </p>
                   </Field>
 

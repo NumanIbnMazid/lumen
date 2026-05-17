@@ -238,14 +238,18 @@ pub fn stop_recording(
             if let Err(e) = db_clone.flush_live_transcript_buffer(&meeting_id, &live_transcript) {
                 log::warn!("[lumen] flush_live_transcript_buffer failed: {e}");
             }
-            crate::transcription::speechmatics::replay_pending_speaker_results(
-                &db_clone,
-                &meeting_id,
-                &live_transcript,
-            );
+            let speakers_changed =
+                crate::transcription::speechmatics::replay_pending_speaker_results(
+                    &db_clone,
+                    &meeting_id,
+                    &live_transcript,
+                );
 
             if let Err(e) = db_clone.sync_transcript_document_snapshot(&meeting_id, "live_only") {
                 log::warn!("[lumen] sync_transcript_document_snapshot failed: {e}");
+            }
+            if speakers_changed {
+                let _ = app_clone.emit("speaker-updated", meeting_id.clone());
             }
 
             let encrypted_path = match crate::audio::RecordingHandle::finalize_encryption(&wav_path)

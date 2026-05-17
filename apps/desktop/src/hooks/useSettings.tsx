@@ -178,9 +178,9 @@ export function normalizeSettingsInbound(s: Settings): Settings {
       ? s.speechmaticsRegion.trim().toLowerCase()
       : 'eu1';
   const liveCaptionMode: 'standard' | 'enhanced' =
-    typeof s.liveCaptionMode === 'string' && s.liveCaptionMode.trim().toLowerCase() === 'standard'
-      ? 'standard'
-      : 'enhanced';
+    typeof s.liveCaptionMode === 'string' && s.liveCaptionMode.trim().toLowerCase() === 'enhanced'
+      ? 'enhanced'
+      : 'standard';
 
   return {
     ...s,
