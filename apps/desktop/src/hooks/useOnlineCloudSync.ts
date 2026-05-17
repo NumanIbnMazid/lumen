@@ -1,8 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useEffect } from 'react';
 
-import { presentAppError } from '../lib/globalErrorHandlers.js';
-
 const ONLINE_DEBOUNCE_MS = 400;
 
 /**
@@ -16,8 +14,8 @@ export function useOnlineCloudSync(): void {
 
     const runSync = () => {
       if (cancelled || !navigator.onLine) return;
-      void invoke('trigger_cloud_sync_now').catch((e) => {
-        presentAppError(e);
+      void invoke('trigger_cloud_sync_now').catch(() => {
+        // Background catch-up — NeedsRetry/offline is normal; worker retries on its own.
       });
     };
 

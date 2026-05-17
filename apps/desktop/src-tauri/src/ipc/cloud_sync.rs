@@ -103,12 +103,8 @@ fn build_status_summary(db: &DbHandle, url_configured: bool) -> Result<SyncStatu
     let recent_push_error = db
         .sync_recent_push_error()
         .map_err(|e| format!("Could not read sync diagnostics: {e}"))?;
-    let recent_push_failures = db
-        .sync_recent_push_failures(10)
-        .map_err(|e| format!("Could not read sync failures: {e}"))?;
-    let conflict_count = db
-        .sync_unresolved_conflict_count()
-        .map_err(|e| format!("sync conflict count: {e}"))?;
+    let recent_push_failures = db.sync_recent_push_failures(10).unwrap_or_default();
+    let conflict_count = db.sync_unresolved_conflict_count().unwrap_or(0);
     let last_synced_at_unix_ms = push_tick::last_successful_sync_at_unix_ms();
     let last_pulled_at_unix_ms = push_tick::last_pulled_at_unix_ms();
     let last_pushed_at_unix_ms = last_synced_at_unix_ms;

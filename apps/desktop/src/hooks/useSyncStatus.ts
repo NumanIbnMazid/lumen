@@ -2,7 +2,6 @@ import { invoke } from '@tauri-apps/api/core';
 import { useSyncExternalStore } from 'react';
 
 import type { SyncStatusSummary } from '../lib/diagnosticsTypes.js';
-import { presentAppError } from '../lib/globalErrorHandlers.js';
 
 const KNOWN_STATUSES = new Set([
   'synced',
@@ -76,7 +75,8 @@ async function pollLoop(): Promise<void> {
     consecutiveFailures = 0;
   } catch (e) {
     consecutiveFailures += 1;
-    presentAppError(e);
+    // Background poll — never modal; Settings shows explicit errors for user actions.
+    console.warn('get_sync_status_summary failed', e);
     if (consecutiveFailures >= 5) {
       currentSnap = UNAVAILABLE_SNAP;
     }
