@@ -72,9 +72,13 @@ fn realtime_ws_endpoint(region_slug: &str) -> String {
 // running inference). The dominant wire-side latency win on this codebase
 // is `disable_nagle: true` on the WebSocket connect, not shrinking this tick.
 const FRAME_MS: u64 = 20;
-// Allow bounded catch-up when network/CPU jitter causes ring-buffer backlog.
-// 5 frames × 20 ms = 100 ms drain window.
+// Steady-state: up to 100 ms of audio per 20 ms tick.
 const MAX_FRAMES_PER_TICK: usize = 5;
+// Catch-up when the ring has fallen behind (UI jank, WebView2, heavy diarization).
+const MAX_FRAMES_PER_TICK_CATCHUP: usize = 16;
+const BACKLOG_CATCHUP_THRESHOLD_FRAMES: usize = 4;
+/// Speechmatics allows at most 50 `speaker_identifiers` across all enrolled speakers.
+const MAX_SPEECHMATICS_ENROLLMENT_IDENTIFIERS: usize = 50;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const RECONNECT_BASE_BACKOFF_MS: u64 = 500;
 const RECONNECT_MAX_BACKOFF_MS: u64 = 8_000;
@@ -362,6 +366,22 @@ async fn stream_once(
             "speakers": speakers_payload
         })
     };
+    // Cross-session speaker ID is sensitive to operating point and max_delay_mode.
+    // When we ship enrollments, stay on enhanced + flexible even if the user picked
+    // Standard for faster captions — Standard + fixed degrades diarization matching.
+    let speaker_id_active = !known_speakers.is_empty();
+    let effective_operating_point = if speaker_id_active {
+        "enhanced"
+    } else {
+        operating_point.as_str()
+    };
+    let max_delay_mode = if speaker_id_active {
+        "flexible"
+    } else if operating_point == "standard" {
+        "fixed"
+    } else {
+        "flexible"
+    };
 
     ws_tx
         .send(Message::Text(
@@ -374,37 +394,12 @@ async fn stream_once(
                 },
                 "transcription_config": {
                     "language": primary,
-                    // User-controlled via Settings → Transcription → Speechmatics
-                    // → "Live caption mode". Defaults to `enhanced` (Lumen's
-                    // long-standing value, what the post-meeting batch job
-                    // uses). Users can opt into `standard` for marginally
-                    // faster final output at the cost of partials retracting
-                    // wording more often. The value reaching us here was
-                    // already validated by `SpeechmaticsStreamer::new` so we
-                    // can serialise it directly into the StartRecognition
-                    // message without risking a 400 on the handshake.
-                    "operating_point": operating_point,
+                    "operating_point": effective_operating_point,
                     "diarization": "speaker",
                     "speaker_diarization_config": diarization_cfg,
-                    // Best-practice for realtime UX: show partial hypotheses
-                    // while waiting for final stabilized transcript packets.
-                    // Per Speechmatics docs partials are bounded at ~500 ms
-                    // and are NOT affected by `max_delay`.
                     "enable_partials": true,
-                    // 0.7s is the documented minimum for the Speechmatics V2
-                    // realtime API (https://docs.speechmatics.com/rt-api-ref).
-                    // We're already at the floor — going lower would 400 the
-                    // handshake.
                     "max_delay": 0.7,
-                    // `flexible` matches Speechmatics' own low-latency
-                    // recommendation in the realtime quickstart. The only
-                    // case it costs latency vs `fixed` is when a number / date
-                    // / currency is mid-utterance, in which case the server
-                    // waits a few extra hundred ms to land the entity cleanly
-                    // — producing readable "$1,250" instead of "$1," "250".
-                    // Partials still arrive at <500 ms cadence in both modes,
-                    // so the perceived "live caption" UX is unchanged.
-                    "max_delay_mode": "flexible"
+                    "max_delay_mode": max_delay_mode
                 }
             })
             .to_string(),
@@ -499,22 +494,32 @@ async fn send_audio_loop(
 ) -> Result<(), String> {
     let frame_samples = (FRAME_MS as f64 / 1000.0 * native_rate as f64) as usize;
     let mut ticker = tokio::time::interval(Duration::from_millis(FRAME_MS));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut seq_no = 0u64;
 
     loop {
         tokio::select! {
             _ = ticker.tick() => {
-                let backlog_frames = (ring.len() / frame_samples).max(1);
-                let frames_to_send = backlog_frames.min(MAX_FRAMES_PER_TICK);
-                for _ in 0..frames_to_send {
-                    let Some(samples) = ring.try_drain_chunk(frame_samples) else {
-                        break;
-                    };
-                    ws_tx
-                        .send(Message::Binary(encode_frame_bytes(&samples, native_rate)))
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    seq_no += 1;
+                if frame_samples > 0 {
+                    let backlog_frames = ring.len() / frame_samples;
+                    if backlog_frames > 0 {
+                        let cap = if backlog_frames >= BACKLOG_CATCHUP_THRESHOLD_FRAMES {
+                            MAX_FRAMES_PER_TICK_CATCHUP
+                        } else {
+                            MAX_FRAMES_PER_TICK
+                        };
+                        let frames_to_send = backlog_frames.min(cap);
+                        for _ in 0..frames_to_send {
+                            let Some(samples) = ring.try_drain_chunk(frame_samples) else {
+                                break;
+                            };
+                            ws_tx
+                                .send(Message::Binary(encode_frame_bytes(&samples, native_rate)))
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            seq_no += 1;
+                        }
+                    }
                 }
                 if *stop_signal.borrow() {
                     flush_eos(&mut ws_tx, &ring, native_rate, &mut seq_no).await?;
@@ -580,7 +585,13 @@ async fn recv_messages_loop(
                         emit_partial(&v, &meeting_id, &app);
                     }
                     Some("SpeakersResult") => {
-                        persist_speakers_result(&v, &meeting_id, &db, live_buffer.as_ref());
+                        persist_speakers_result(
+                            &v,
+                            &meeting_id,
+                            &db,
+                            live_buffer.as_ref(),
+                            Some(&app),
+                        );
                     }
                     Some("EndOfTranscript") => return Ok(StreamExit::Stopped),
                     Some("Error") => {
@@ -622,17 +633,67 @@ fn is_non_retryable_error(err: &str) -> bool {
 }
 
 fn build_speechmatics_enrollments(db: &Arc<DbHandle>) -> Result<Vec<Enrollment>, String> {
-    let enrollments = db
+    let raw = db
         .get_enrollments_by_vendor("speechmatics")
         .map_err(|e| e.to_string())?;
-    Ok(enrollments
-        .into_iter()
-        .filter(|e| !e.profile_name.trim().is_empty() && !e.identifiers.is_empty())
-        .map(|e| Enrollment {
-            label: e.profile_name,
-            identifiers: e.identifiers,
+    let mut out: Vec<Enrollment> = Vec::new();
+    let mut seen_identifiers: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut total_identifiers = 0usize;
+    for e in raw {
+        let label = e.profile_name.trim();
+        if label.is_empty() || !is_valid_speechmatics_enrollment_label(label) {
+            continue;
+        }
+        let mut identifiers: Vec<String> = Vec::new();
+        for id in e.identifiers {
+            let trimmed = id.trim();
+            if trimmed.is_empty() || seen_identifiers.contains(trimmed) {
+                continue;
+            }
+            if total_identifiers >= MAX_SPEECHMATICS_ENROLLMENT_IDENTIFIERS {
+                break;
+            }
+            seen_identifiers.insert(trimmed.to_string());
+            identifiers.push(trimmed.to_string());
+            total_identifiers += 1;
+        }
+        if identifiers.is_empty() {
+            continue;
+        }
+        out.push(Enrollment {
+            label: label.to_string(),
+            identifiers,
+        });
+        if total_identifiers >= MAX_SPEECHMATICS_ENROLLMENT_IDENTIFIERS {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Speechmatics rejects enrollment labels that look like internal diarization tags (S1, S2, …).
+fn is_valid_speechmatics_enrollment_label(label: &str) -> bool {
+    let t = label.trim();
+    if t.len() < 2 {
+        return true;
+    }
+    let upper = t.to_ascii_uppercase();
+    let Some(rest) = upper.strip_prefix('S') else {
+        return true;
+    };
+    !(rest.chars().all(|c| c.is_ascii_digit()) && !rest.is_empty())
+}
+
+fn speechmatics_item_identifiers(item: &Value) -> Vec<String> {
+    item["speaker_identifiers"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str())
+                .map(str::to_string)
+                .collect()
         })
-        .collect())
+        .unwrap_or_default()
 }
 
 fn persist_speakers_result(
@@ -640,31 +701,71 @@ fn persist_speakers_result(
     meeting_id: &str,
     db: &Arc<DbHandle>,
     live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
+    app: Option<&tauri::AppHandle>,
 ) {
+    let mut ui_refresh = false;
     if let Some(buf) = live_buffer {
+        ui_refresh |= apply_speakers_result_to_live_buffer(v, meeting_id, db, buf);
         buf.queue_speakers_result(v.clone());
-        return;
+    } else {
+        ui_refresh |= persist_speakers_result_db(v, meeting_id, db);
     }
-    persist_speakers_result_db(v, meeting_id, db);
+    if ui_refresh {
+        if let Some(app) = app {
+            emit_nonblocking(app, "speaker-updated", meeting_id.to_string());
+        }
+    }
 }
 
-fn persist_speakers_result_db(v: &Value, meeting_id: &str, db: &Arc<DbHandle>) {
+fn apply_speakers_result_to_live_buffer(
+    v: &Value,
+    _meeting_id: &str,
+    db: &Arc<DbHandle>,
+    buf: &LiveTranscriptBuffer,
+) -> bool {
     let Some(items) = v["speakers"].as_array() else {
-        return;
+        return false;
     };
+    let mut changed = false;
     for item in items {
         let Some(label) = item["label"].as_str() else {
             continue;
         };
-        let identifiers = item["speaker_identifiers"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|x| x.as_str())
-                    .map(str::to_string)
-                    .collect::<Vec<_>>()
+        let identifiers = speechmatics_item_identifiers(item);
+        if identifiers.is_empty() {
+            continue;
+        }
+        if buf.merge_pending_identifiers_for_label(label, &identifiers) {
+            changed = true;
+        }
+        if let Some((vp_id, vp_name)) = db
+            .lookup_voice_profile_for_speechmatics_identifiers(&identifiers)
+            .ok()
+            .flatten()
+            .or_else(|| {
+                db.lookup_voice_profile_by_name_insensitive(label)
+                    .ok()
+                    .flatten()
             })
-            .unwrap_or_default();
+        {
+            if buf.apply_voice_profile_recognition_for_label(label, &vp_id, &vp_name) {
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn persist_speakers_result_db(v: &Value, meeting_id: &str, db: &Arc<DbHandle>) -> bool {
+    let Some(items) = v["speakers"].as_array() else {
+        return false;
+    };
+    let mut changed = false;
+    for item in items {
+        let Some(label) = item["label"].as_str() else {
+            continue;
+        };
+        let identifiers = speechmatics_item_identifiers(item);
         if identifiers.is_empty() {
             continue;
         }
@@ -717,7 +818,9 @@ fn persist_speakers_result_db(v: &Value, meeting_id: &str, db: &Arc<DbHandle>) {
         for identifier in to_emit {
             let _ = db.insert_voice_profile_identifier(&profile_id, "speechmatics", &identifier);
         }
+        changed = true;
     }
+    changed
 }
 
 /// After live transcript rows are persisted from RAM, applies queued
@@ -726,10 +829,28 @@ pub fn replay_pending_speaker_results(
     db: &Arc<DbHandle>,
     meeting_id: &str,
     buffer: &LiveTranscriptBuffer,
-) {
+) -> bool {
+    let mut changed = false;
     for v in buffer.take_pending_speaker_results() {
-        persist_speakers_result_db(&v, meeting_id, db);
+        if persist_speakers_result_db(&v, meeting_id, db) {
+            changed = true;
+        }
     }
+    if db
+        .backfill_voice_identifiers_from_pending_speakers()
+        .map(|n| n > 0)
+        .unwrap_or(false)
+    {
+        changed = true;
+    }
+    if db
+        .backfill_speaker_names_from_voice_profiles()
+        .map(|n| n > 0)
+        .unwrap_or(false)
+    {
+        changed = true;
+    }
+    changed
 }
 
 // ---------------------------------------------------------------------------
@@ -1175,10 +1296,8 @@ mod tests {
         // ready but the tick hasn't fired) or the ring buffer grows unboundedly
         // (mixer pushing faster than the send loop drains).
         assert_eq!(FRAME_MS, crate::audio::mixer::tick_ms_for_tests());
-        // Catch-up budget stays at ~100 ms regardless of frame size — this is
-        // the max ms of buffered audio the send loop may flush per tick when
-        // jitter has caused the ring to fall behind.
         assert_eq!(FRAME_MS as usize * MAX_FRAMES_PER_TICK, 100);
+        assert_eq!(FRAME_MS as usize * MAX_FRAMES_PER_TICK_CATCHUP, 320);
     }
 
     #[test]

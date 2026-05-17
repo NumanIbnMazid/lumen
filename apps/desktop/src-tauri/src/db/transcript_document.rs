@@ -263,20 +263,19 @@ pub(crate) fn transcript_json_from_live_buffer(
 
     let speaker_json: Vec<TranscriptSpeakerJson> = speakers
         .into_iter()
-        .map(|s| TranscriptSpeakerJson {
-            id: s.id,
-            label: s.label,
-            name: s.name,
-            voice_profile_id: s.voice_profile_id,
-            match_source: s.match_source,
-            created_at: s.created_at,
-            updated_at: s.created_at,
-            embedding_b64: None,
-            // Live finalize path: identifiers from the in-RAM live buffer aren't tracked
-            // here (they live on the persisted `speaker` row after flush). The next
-            // `sync_transcript_document_snapshot` rebuild via `build_json_from_db` will
-            // pick them up from the DB, which is what flows to other devices.
-            pending_speechmatics_identifiers: Vec::new(),
+        .map(|s| {
+            let pending = buffer.pending_identifiers_for_label(&s.label);
+            TranscriptSpeakerJson {
+                id: s.id,
+                label: s.label,
+                name: s.name,
+                voice_profile_id: s.voice_profile_id,
+                match_source: s.match_source,
+                created_at: s.created_at,
+                updated_at: s.updated_at.unwrap_or(s.created_at),
+                embedding_b64: None,
+                pending_speechmatics_identifiers: pending,
+            }
         })
         .collect();
 

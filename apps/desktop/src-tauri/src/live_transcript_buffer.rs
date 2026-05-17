@@ -33,6 +33,8 @@ pub struct LiveTranscriptBuffer {
     meeting_id: String,
     speakers_by_label: RwLock<HashMap<String, SpeakerRow>>,
     segments: RwLock<VecDeque<LiveTranscriptSegment>>,
+    /// Speechmatics `speaker_identifiers` keyed by diarization label (S1, Host, …).
+    pending_identifiers_by_label: RwLock<HashMap<String, Vec<String>>>,
     /// `SpeakersResult` payloads received before rows exist in SQLite; replayed after flush.
     pending_speaker_results: Mutex<VecDeque<Value>>,
 }
@@ -43,6 +45,7 @@ impl LiveTranscriptBuffer {
             meeting_id,
             speakers_by_label: RwLock::new(HashMap::new()),
             segments: RwLock::new(VecDeque::new()),
+            pending_identifiers_by_label: RwLock::new(HashMap::new()),
             pending_speaker_results: Mutex::new(VecDeque::new()),
         }
     }
@@ -168,6 +171,104 @@ impl LiveTranscriptBuffer {
 
     /// When the speaker row exists only in RAM (before finalize flush), apply a display name so
     /// the Transcript tab and voice-profile linking can proceed without waiting for SQLite.
+    pub fn merge_pending_identifiers_for_label(&self, label: &str, identifiers: &[String]) -> bool {
+        if identifiers.is_empty() {
+            return false;
+        }
+        let mut map = self
+            .pending_identifiers_by_label
+            .write()
+            .expect("pending identifiers lock poisoned");
+        let entry = map.entry(label.to_string()).or_default();
+        let mut changed = false;
+        for id in identifiers {
+            let trimmed = id.trim();
+            if trimmed.is_empty() || entry.iter().any(|e| e == trimmed) {
+                continue;
+            }
+            entry.push(trimmed.to_string());
+            changed = true;
+        }
+        changed
+    }
+
+    pub fn apply_voice_profile_recognition_for_label(
+        &self,
+        label: &str,
+        voice_profile_id: &str,
+        display_name: &str,
+    ) -> bool {
+        let trimmed = display_name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let now = now_ms();
+        let mut map = self
+            .speakers_by_label
+            .write()
+            .expect("speakers lock poisoned");
+        let Some(speaker) = map.get_mut(label) else {
+            return false;
+        };
+        let mut changed = false;
+        if speaker.voice_profile_id.as_deref() != Some(voice_profile_id) {
+            speaker.voice_profile_id = Some(voice_profile_id.to_string());
+            changed = true;
+        }
+        if speaker.name.as_deref() != Some(trimmed) {
+            speaker.name = Some(trimmed.to_string());
+            changed = true;
+        }
+        if speaker.match_source != "voice_library" {
+            speaker.match_source = "voice_library".to_string();
+            changed = true;
+        }
+        if changed {
+            speaker.updated_at = Some(now);
+            let sid = speaker.id.clone();
+            drop(map);
+            self.touch_segments_for_speaker(&sid, now, "voice_library_live");
+        }
+        changed
+    }
+
+    pub fn take_pending_identifiers_for_speaker(&self, speaker_id: &str) -> Vec<String> {
+        let label = self
+            .speakers_by_label
+            .read()
+            .expect("speakers lock poisoned")
+            .values()
+            .find(|s| s.id == speaker_id)
+            .map(|s| s.label.clone());
+        let Some(label) = label else {
+            return Vec::new();
+        };
+        self.pending_identifiers_by_label
+            .write()
+            .expect("pending identifiers lock poisoned")
+            .remove(&label)
+            .unwrap_or_default()
+    }
+
+    pub fn pending_identifiers_for_label(&self, label: &str) -> Vec<String> {
+        self.pending_identifiers_by_label
+            .read()
+            .expect("pending identifiers lock poisoned")
+            .get(label)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn touch_segments_for_speaker(&self, speaker_id: &str, now: i64, reason: &str) {
+        let mut segments = self.segments.write().expect("segments lock poisoned");
+        for row in segments.iter_mut() {
+            if row.speaker_id.as_deref() == Some(speaker_id) {
+                row.speaker_updated_at = Some(now);
+                row.speaker_update_reason = Some(reason.to_string());
+            }
+        }
+    }
+
     pub fn apply_speaker_name_if_in_buffer(&self, speaker_id: &str, name: &str) -> Option<String> {
         let trimmed = name.trim();
         let mut map = self
@@ -182,6 +283,10 @@ impl LiveTranscriptBuffer {
                 } else {
                     s.name = None;
                 }
+                s.updated_at = Some(now_ms());
+                let sid = s.id.clone();
+                drop(map);
+                self.touch_segments_for_speaker(&sid, now_ms(), "manual_live");
                 return Some(self.meeting_id.clone());
             }
         }
@@ -278,6 +383,36 @@ mod tests {
             segs.last().map(|s| s.text.as_str()),
             Some(last_expected.as_str())
         );
+    }
+
+    #[test]
+    fn voice_profile_recognition_updates_live_speaker() {
+        let b = LiveTranscriptBuffer::new("m-vp".into());
+        let (row, _) =
+            b.push_final_segment(0, 100, "hello".into(), Some("en".into()), None, Some("S1"));
+        assert!(b.apply_voice_profile_recognition_for_label("S1", "vp-1", "Alice"));
+        let sp = b.snapshot_speakers();
+        assert_eq!(sp[0].name.as_deref(), Some("Alice"));
+        assert_eq!(sp[0].voice_profile_id.as_deref(), Some("vp-1"));
+        assert_eq!(sp[0].match_source, "voice_library");
+        let segs = b.snapshot_segments();
+        assert_eq!(
+            segs[0].speaker_update_reason.as_deref(),
+            Some("voice_library_live")
+        );
+        assert_eq!(segs[0].speaker_id, row.speaker_id);
+    }
+
+    #[test]
+    fn pending_identifiers_merge_and_drain_on_rename() {
+        let b = LiveTranscriptBuffer::new("m-pend".into());
+        let (row, _) =
+            b.push_final_segment(0, 100, "a".into(), Some("en".into()), None, Some("S1"));
+        assert!(b.merge_pending_identifiers_for_label("S1", &["id-a".into(), "id-a".into()]));
+        let sid = row.speaker_id.expect("sid");
+        let drained = b.take_pending_identifiers_for_speaker(&sid);
+        assert_eq!(drained, vec!["id-a".to_string()]);
+        assert!(b.pending_identifiers_for_label("S1").is_empty());
     }
 
     #[test]

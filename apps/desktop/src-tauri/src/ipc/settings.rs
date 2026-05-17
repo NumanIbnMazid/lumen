@@ -360,11 +360,11 @@ impl SyncedSettingsPayload {
 
 /// Validates a `live_caption_mode` string against the two values Speechmatics' realtime
 /// API accepts as `operating_point`. Unknown / blank values fall back to the default
-/// (`enhanced`) so we never send something the server will reject with HTTP 400 on
-/// `StartRecognition`.
+/// so we never send something the server will reject with HTTP 400 on `StartRecognition`.
 pub fn normalize_live_caption_mode(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "standard" => "standard".to_string(),
+        "enhanced" => "enhanced".to_string(),
         _ => default_live_caption_mode(),
     }
 }
@@ -459,13 +459,9 @@ fn default_speechmatics_region() -> String {
     "eu1".to_string()
 }
 fn default_live_caption_mode() -> String {
-    // `enhanced` is what Lumen has shipped with since launch and what the
-    // post-meeting Speechmatics batch job uses. Real-world live testing
-    // showed `enhanced` partials feel snappier than `standard` despite
-    // `standard` being technically faster at *final* output — standard
-    // retracts wording in partials more often, which reads as lag even when
-    // the bytes arrive earlier.
-    "enhanced".to_string()
+    // Live captions use the realtime API only; post-meeting batch stays on
+    // `enhanced`. `standard` + `fixed` max_delay_mode is the lowest-latency pair.
+    "standard".to_string()
 }
 fn default_theme() -> String {
     "system".to_string()
@@ -754,11 +750,9 @@ mod live_caption_mode_tests {
     use super::*;
 
     #[test]
-    fn default_is_enhanced() {
-        // `enhanced` is what Lumen shipped with before this setting existed,
-        // so a fresh upgrade is a no-op for users who never touch the dropdown.
-        assert_eq!(default_live_caption_mode(), "enhanced");
-        assert_eq!(Settings::default().live_caption_mode, "enhanced");
+    fn default_is_standard_for_low_latency_live() {
+        assert_eq!(default_live_caption_mode(), "standard");
+        assert_eq!(Settings::default().live_caption_mode, "standard");
     }
 
     #[test]
@@ -775,27 +769,21 @@ mod live_caption_mode_tests {
     }
 
     #[test]
-    fn unknown_values_fall_back_to_enhanced() {
-        // Speechmatics rejects unknown `operating_point` with HTTP 400 on
-        // `StartRecognition`, so anything we don't recognise must be clamped
-        // before it reaches the wire.
-        assert_eq!(normalize_live_caption_mode(""), "enhanced");
-        assert_eq!(normalize_live_caption_mode("  "), "enhanced");
-        assert_eq!(normalize_live_caption_mode("balanced"), "enhanced");
-        assert_eq!(normalize_live_caption_mode("fast"), "enhanced");
+    fn unknown_values_fall_back_to_default() {
+        assert_eq!(normalize_live_caption_mode(""), "standard");
+        assert_eq!(normalize_live_caption_mode("  "), "standard");
+        assert_eq!(normalize_live_caption_mode("balanced"), "standard");
+        assert_eq!(normalize_live_caption_mode("fast"), "standard");
     }
 
     #[test]
     fn merge_into_normalises_payload_value() {
-        // A cloud-pulled `SyncedSettingsPayload` from an older client (or a
-        // hand-edited cloud row) could carry garbage; `merge_into` must not
-        // propagate it to the local config.
         let mut local = Settings::default();
         let mut remote = Settings::default();
         remote.live_caption_mode = "ULTRA-FAST".into();
         let p = SyncedSettingsPayload::from_settings(&remote);
         p.merge_into(&mut local);
-        assert_eq!(local.live_caption_mode, "enhanced");
+        assert_eq!(local.live_caption_mode, "standard");
     }
 }
 

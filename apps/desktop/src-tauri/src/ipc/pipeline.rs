@@ -351,8 +351,9 @@ pub fn assign_speaker_name(
     // **not** trust the live buffer's `meeting_id` over the DB's; if it disagrees with the DB
     // we skip the event entirely rather than refresh the wrong session tab.
     let mut fallback_meeting_id: Option<String> = None;
+    let live_buf = audio.live_buffer_containing_speaker(&speaker_id);
     if db_meeting_id.is_none() {
-        if let Some(buf) = audio.live_buffer_containing_speaker(&speaker_id) {
+        if let Some(ref buf) = live_buf {
             fallback_meeting_id = buf.apply_speaker_name_if_in_buffer(&speaker_id, &name);
         }
     }
@@ -363,11 +364,11 @@ pub fn assign_speaker_name(
             .upsert_voice_profile_by_name(trimmed)
             .map_err(|e| e.to_string())?;
         if !profile_id.is_empty() {
-            if db
+            let in_db = db
                 .get_speaker(&speaker_id)
                 .map_err(|e| e.to_string())?
-                .is_some()
-            {
+                .is_some();
+            if in_db {
                 db.link_speaker_to_voice_profile(&speaker_id, &profile_id)
                     .map_err(|e| e.to_string())?;
 
@@ -412,6 +413,20 @@ pub fn assign_speaker_name(
                 // re-introduce this branch.
                 if let Ok(Some(embedding)) = db.get_speaker_embedding(&speaker_id) {
                     let _ = db.insert_voice_embedding(&profile_id, &embedding);
+                }
+            } else if let Some(ref buf) = live_buf {
+                for identifier in buf.take_pending_identifiers_for_speaker(&speaker_id) {
+                    if let Err(e) =
+                        db.insert_voice_profile_identifier(&profile_id, "speechmatics", &identifier)
+                    {
+                        log::warn!(
+                            "assign_speaker_name: live-buffer voice_profile_identifier insert for profile {} \
+                             (speaker {}): {}",
+                            profile_id,
+                            speaker_id,
+                            e
+                        );
+                    }
                 }
             }
         }

@@ -112,25 +112,21 @@ describe('normalizeSettingsInbound', () => {
   });
 
   describe('liveCaptionMode', () => {
-    it('defaults to enhanced when missing, blank, or unknown', () => {
-      // Speechmatics rejects unknown `operating_point` with HTTP 400 on the
-      // StartRecognition handshake, so the frontend must clamp anything we
-      // don't explicitly recognise to one of the two valid values before it
-      // can ever round-trip back to the wire.
+    it('defaults to standard when missing, blank, or unknown', () => {
       const missing = normalizeSettingsInbound(
         baseSettings({ liveCaptionMode: undefined as unknown as Settings['liveCaptionMode'] })
       );
-      expect(missing.liveCaptionMode).toBe('enhanced');
+      expect(missing.liveCaptionMode).toBe('standard');
 
       const unknown = normalizeSettingsInbound(
         baseSettings({ liveCaptionMode: 'balanced' as unknown as Settings['liveCaptionMode'] })
       );
-      expect(unknown.liveCaptionMode).toBe('enhanced');
+      expect(unknown.liveCaptionMode).toBe('standard');
 
       const blank = normalizeSettingsInbound(
         baseSettings({ liveCaptionMode: '   ' as unknown as Settings['liveCaptionMode'] })
       );
-      expect(blank.liveCaptionMode).toBe('enhanced');
+      expect(blank.liveCaptionMode).toBe('standard');
     });
 
     it('preserves standard regardless of case and whitespace', () => {

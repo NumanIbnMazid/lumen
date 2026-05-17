@@ -5139,6 +5139,136 @@ impl DbHandle {
         Ok(())
     }
 
+    /// Resolve a voice profile from any Speechmatics identifier observed this session.
+    pub fn lookup_voice_profile_for_speechmatics_identifiers(
+        &self,
+        identifiers: &[String],
+    ) -> Result<Option<(String, String)>, DbError> {
+        for id in identifiers {
+            let trimmed = id.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let conn = self.conn.lock().unwrap();
+            let row: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT vp.id, vp.name FROM voice_profile_identifier vpi \
+                     JOIN voice_profile vp ON vp.id = vpi.voice_profile_id \
+                     WHERE vpi.vendor = 'speechmatics' AND vpi.identifier = ?1 \
+                     LIMIT 1",
+                    params![trimmed],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some(pair) = row {
+                return Ok(Some(pair));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn lookup_voice_profile_by_name_insensitive(
+        &self,
+        name: &str,
+    ) -> Result<Option<(String, String)>, DbError> {
+        let cleaned = name.trim();
+        if cleaned.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.conn.lock().unwrap();
+        let stamp_uid = voice_library_stamp_user_id();
+        let row: Option<(String, String)> = if let Some(ref uid) = stamp_uid {
+            conn.query_row(
+                "SELECT id, name FROM voice_profile \
+                 WHERE lower(name) = lower(?1) AND user_id = ?2 \
+                 ORDER BY created_at ASC LIMIT 1",
+                params![cleaned, uid],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+        } else {
+            conn.query_row(
+                "SELECT id, name FROM voice_profile \
+                 WHERE lower(name) = lower(?1) \
+                   AND (user_id IS NULL OR TRIM(COALESCE(user_id, '')) = '') \
+                 ORDER BY created_at ASC LIMIT 1",
+                params![cleaned],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+        };
+        Ok(row)
+    }
+
+    /// After live flush, promote stashed identifiers on named/linked speakers into the voice library.
+    pub fn backfill_voice_identifiers_from_pending_speakers(&self) -> Result<usize, DbError> {
+        let rows: Vec<(String, Option<String>, Option<String>, String)> = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare(
+                "SELECT id, name, voice_profile_id, pending_speechmatics_identifiers \
+                 FROM speaker \
+                 WHERE pending_speechmatics_identifiers IS NOT NULL \
+                   AND pending_speechmatics_identifiers != '[]'",
+            )?;
+            let mapped = stmt.query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?;
+            mapped.filter_map(Result::ok).collect()
+        };
+        let mut promoted = 0usize;
+        for (speaker_id, name, voice_profile_id, pending_json) in rows {
+            let pending: Vec<String> =
+                serde_json::from_str(&pending_json).unwrap_or_else(|_| Vec::new());
+            if pending.is_empty() {
+                continue;
+            }
+            let profile_id = if let Some(pid) = voice_profile_id.filter(|p| !p.is_empty()) {
+                pid
+            } else if let Some(n) = name.as_deref().filter(|n| !n.trim().is_empty()) {
+                let pid = self.upsert_voice_profile_by_name(n)?;
+                if pid.is_empty() {
+                    continue;
+                }
+                let _ = self.link_speaker_to_voice_profile(&speaker_id, &pid);
+                pid
+            } else {
+                continue;
+            };
+            for identifier in &pending {
+                self.insert_voice_profile_identifier(&profile_id, "speechmatics", identifier)?;
+            }
+            let _ = self.take_pending_speechmatics_identifiers_for_speaker(&speaker_id);
+            promoted += 1;
+        }
+        Ok(promoted)
+    }
+
+    /// Copy display names from linked voice profiles onto speaker rows still showing S1/S2 labels.
+    pub fn backfill_speaker_names_from_voice_profiles(&self) -> Result<usize, DbError> {
+        let updates: Vec<(String, String)> = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare(
+                "SELECT s.id, vp.name FROM speaker s \
+                 JOIN voice_profile vp ON vp.id = s.voice_profile_id \
+                 WHERE (s.name IS NULL OR TRIM(COALESCE(s.name, '')) = '') \
+                   AND TRIM(vp.name) != ''",
+            )?;
+            let mapped = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            mapped.filter_map(Result::ok).collect()
+        };
+        let conn = self.conn.lock().unwrap();
+        let mut count = 0usize;
+        for (speaker_id, name) in updates {
+            conn.execute(
+                "UPDATE speaker SET name = ?1, match_source = 'voice_library', updated_at = ?2 \
+                 WHERE id = ?3",
+                params![name.trim(), now_ms(), speaker_id],
+            )?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
     pub fn insert_voice_embedding(
         &self,
         voice_profile_id: &str,
