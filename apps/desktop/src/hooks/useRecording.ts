@@ -477,10 +477,8 @@ const stop = async (): Promise<void> => {
   stoppingInFlight = true;
   setState((s) => ({ ...s, status: 'stopping', audioLevel: 0, error: null }));
   try {
-    await invokeWithFeedback<void>('stop_transcription');
-    // Phase 1: capture stop. Returns within a few hundred ms even for long
-    // recordings. Encryption + DB finalize + followup happen off-thread on
-    // the Rust side; the frontend listens for `recording-finalized`.
+    // `stop_recording` owns ASR teardown (including post-stop SpeakersResult).
+    // Do not call `stop_transcription` first — it races the join and drops enrollments.
     const sr = await invokeWithFeedback<{ meetingId: string; durationMs: number }>(
       'stop_recording'
     );
