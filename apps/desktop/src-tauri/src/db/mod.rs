@@ -5660,6 +5660,73 @@ impl DbHandle {
         Ok(())
     }
 
+    /// Most common `speaker_id` among persisted segments overlapping a range.
+    pub fn dominant_speaker_id_in_range(
+        &self,
+        meeting_id: &str,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Result<Option<String>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT speaker_id, COUNT(*) AS c
+             FROM transcript_segment
+             WHERE meeting_id = ?1
+               AND speaker_id IS NOT NULL
+               AND NOT (end_ms < ?2 OR start_ms > ?3)
+             GROUP BY speaker_id
+             ORDER BY c DESC
+             LIMIT 1",
+        )?;
+        let mut rows = stmt.query_map(params![meeting_id, start_ms, end_ms], |row| {
+            row.get::<_, String>(0)
+        })?;
+        Ok(rows.next().transpose()?)
+    }
+
+    /// Reassign every segment from one meeting speaker to another and drop the
+    /// orphaned diarization row (used after the user identifies who `S1` is).
+    pub fn merge_meeting_speaker_into_target(
+        &self,
+        meeting_id: &str,
+        from_speaker_id: &str,
+        to_speaker_id: &str,
+        reason: &str,
+    ) -> Result<(), DbError> {
+        if from_speaker_id == to_speaker_id {
+            return Ok(());
+        }
+        let now = now_ms();
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE transcript_segment
+                 SET speaker_id = ?1,
+                     speaker_updated_at = ?2,
+                     speaker_update_reason = ?3
+                 WHERE meeting_id = ?4 AND speaker_id = ?5",
+                params![to_speaker_id, now, reason, meeting_id, from_speaker_id],
+            )?;
+            conn.execute(
+                "DELETE FROM speaker_embedding WHERE speaker_id = ?1",
+                params![from_speaker_id],
+            )?;
+            conn.execute(
+                "DELETE FROM speaker WHERE id = ?1 AND meeting_id = ?2",
+                params![from_speaker_id, meeting_id],
+            )?;
+        }
+        if let Ok(pending) = self.take_pending_speechmatics_identifiers_for_speaker(from_speaker_id)
+        {
+            if !pending.is_empty() {
+                let _ = self
+                    .merge_pending_speechmatics_identifiers_for_speaker(to_speaker_id, &pending);
+            }
+        }
+        let _ = self.sync_transcript_document_snapshot(meeting_id, "speaker_cluster_merge")?;
+        Ok(())
+    }
+
     pub fn list_voice_library_profiles(&self) -> Result<Vec<VoiceLibraryProfileRow>, DbError> {
         let scope = voice_library_stamp_user_id();
         let conn = self.conn.lock().unwrap();
