@@ -485,24 +485,23 @@ pub fn assign_sentence_speaker(
     end_ms: i64,
     speaker_id: Option<String>,
     db: tauri::State<'_, Arc<DbHandle>>,
+    audio: tauri::State<'_, Arc<crate::audio::RecordingHandle>>,
     app: AppHandle,
 ) -> Result<(), String> {
     crate::ipc::validation::validate_meeting_id(&meeting_id)?;
     if let Some(ref id) = speaker_id {
         crate::ipc::validation::validate_speaker_id(id)?;
     }
-    db.assign_speaker_for_range(
-        &meeting_id,
-        start_ms,
-        end_ms,
-        speaker_id.as_deref(),
-        if speaker_id.is_some() {
-            "manual_sentence_assign"
-        } else {
-            "manual_sentence_reset"
-        },
-    )
-    .map_err(|e| e.to_string())?;
+    let reason = if speaker_id.is_some() {
+        "manual_sentence_assign"
+    } else {
+        "manual_sentence_reset"
+    };
+    db.assign_speaker_for_range(&meeting_id, start_ms, end_ms, speaker_id.as_deref(), reason)
+        .map_err(|e| e.to_string())?;
+    if let Some(buf) = audio.live_transcript_if_matches(&meeting_id) {
+        buf.assign_speaker_for_range(start_ms, end_ms, speaker_id.as_deref(), reason);
+    }
     if let Some(speaker_id) = speaker_id {
         db.set_speaker_match_source(&speaker_id, "manual")
             .map_err(|e| e.to_string())?;
@@ -526,6 +525,7 @@ pub fn assign_sentence_to_voice_profile(
     end_ms: i64,
     voice_profile_id: String,
     db: tauri::State<'_, Arc<DbHandle>>,
+    audio: tauri::State<'_, Arc<crate::audio::RecordingHandle>>,
     app: AppHandle,
 ) -> Result<(), String> {
     crate::ipc::validation::validate_meeting_id(&meeting_id)?;
@@ -533,14 +533,12 @@ pub fn assign_sentence_to_voice_profile(
     let speaker_id = db
         .find_or_create_speaker_for_voice_profile(&meeting_id, &voice_profile_id)
         .map_err(|e| e.to_string())?;
-    db.assign_speaker_for_range(
-        &meeting_id,
-        start_ms,
-        end_ms,
-        Some(&speaker_id),
-        "manual_sentence_assign_voice_profile",
-    )
-    .map_err(|e| e.to_string())?;
+    const REASON: &str = "manual_sentence_assign_voice_profile";
+    db.assign_speaker_for_range(&meeting_id, start_ms, end_ms, Some(&speaker_id), REASON)
+        .map_err(|e| e.to_string())?;
+    if let Some(buf) = audio.live_transcript_if_matches(&meeting_id) {
+        buf.assign_speaker_for_range(start_ms, end_ms, Some(&speaker_id), REASON);
+    }
     db.set_speaker_match_source(&speaker_id, "manual")
         .map_err(|e| e.to_string())?;
     let _ = app.emit("speaker-updated", meeting_id);
