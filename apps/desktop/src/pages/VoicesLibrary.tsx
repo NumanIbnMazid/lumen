@@ -48,8 +48,10 @@ export function VoicesLibraryPage() {
   const [deleting, setDeleting] = useState(false);
   const [merging, setMerging] = useState(false);
   const [renaming, setRenaming] = useState(false);
+  const [wiping, setWiping] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [showMergeConfirm, setShowMergeConfirm] = useState(false);
+  const [showWipeConfirm, setShowWipeConfirm] = useState(false);
   const [unlikingSpeakerId, setUnlinkingSpeakerId] = useState<string | null>(null);
   const [mergeTargetId, setMergeTargetId] = useState<string>('');
   const [mergeQuery, setMergeQuery] = useState('');
@@ -277,6 +279,38 @@ export function VoicesLibraryPage() {
     setShowMergeConfirm(false);
   };
 
+  const wipeAllVoiceData = async () => {
+    if (wiping) return;
+    setWiping(true);
+    setActionError(null);
+    setActionMessage(null);
+    const r = await invokeWithFeedback<{
+      voiceProfiles: number;
+      voiceEmbeddings: number;
+      voiceProfileIdentifiers: number;
+      affectedMeetings: string[];
+    }>('wipe_all_voice_data');
+    if (r.ok) {
+      setProfiles([]);
+      setSelectedId(null);
+      setSessions([]);
+      setSpeakers([]);
+      void reloadProfiles();
+      const parts: string[] = [];
+      if (r.data.voiceProfiles > 0) parts.push(`${r.data.voiceProfiles} profile(s)`);
+      if (r.data.voiceEmbeddings > 0) parts.push(`${r.data.voiceEmbeddings} embedding(s)`);
+      if (r.data.voiceProfileIdentifiers > 0)
+        parts.push(`${r.data.voiceProfileIdentifiers} voice identifier(s)`);
+      setActionMessage(
+        parts.length
+          ? `Wiped ${parts.join(', ')}. Cloud sync will propagate the deletion.`
+          : 'Already empty. Cloud sync was triggered to verify remote is clean.'
+      );
+    }
+    setWiping(false);
+    setShowWipeConfirm(false);
+  };
+
   const unlinkSpeaker = async (speaker: VoiceProfileSpeaker) => {
     if (unlikingSpeakerId) return;
     const ok = window.confirm(
@@ -304,12 +338,25 @@ export function VoicesLibraryPage() {
     <div className="h-full overflow-y-auto px-6 py-5">
       <div className="mx-auto max-w-6xl space-y-4">
         <div className="glass rounded-2xl p-4">
-          <h1 className="text-xl font-semibold" style={{ color: 'var(--lumen-text-primary)' }}>
-            Voices Library
-          </h1>
-          <p className="mt-1 text-sm" style={{ color: 'var(--lumen-text-secondary)' }}>
-            Global speaker memory across sessions, with merge/split tools for cleanup.
-          </p>
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="min-w-0">
+              <h1 className="text-xl font-semibold" style={{ color: 'var(--lumen-text-primary)' }}>
+                Voices Library
+              </h1>
+              <p className="mt-1 text-sm" style={{ color: 'var(--lumen-text-secondary)' }}>
+                Global speaker memory across sessions, with merge/split tools for cleanup.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowWipeConfirm(true)}
+              disabled={wiping}
+              className="lumen-btn-danger rounded-lg px-3 py-2 text-xs disabled:opacity-50"
+              title="Delete every voice profile and disconnect all speakers — local and cloud."
+            >
+              {wiping ? 'Wiping…' : 'Reset all voice data'}
+            </button>
+          </div>
           <div className="mt-3 grid grid-cols-2 gap-2 md:grid-cols-4">
             <Stat label="Profiles" value={String(overallStats.profiles)} />
             <Stat label="Sessions linked" value={String(overallStats.sessions)} />
@@ -325,6 +372,44 @@ export function VoicesLibraryPage() {
             <p className="mt-2 text-xs" style={{ color: 'rgb(251 113 133)' }}>
               {actionError}
             </p>
+          )}
+          {showWipeConfirm && (
+            <div
+              className="mt-3 rounded-xl border p-3 text-xs"
+              style={{
+                borderColor: 'rgba(251, 113, 133, 0.4)',
+                color: 'var(--lumen-text-secondary)',
+              }}
+            >
+              <p className="mb-2" style={{ color: 'var(--lumen-text-primary)' }}>
+                Reset all voice data?
+              </p>
+              <p className="mb-3">
+                This deletes every voice profile, embedding, and vendor identifier, and disconnects
+                every speaker in every session from the global library — locally
+                <em> and</em> in the cloud. Transcripts are not affected; you can re-enroll later.
+                This cannot be undone.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => void wipeAllVoiceData()}
+                  disabled={wiping}
+                  className="lumen-btn-danger rounded-lg px-3 py-2 text-xs disabled:opacity-50"
+                >
+                  {wiping ? 'Wiping…' : 'Yes, wipe everything'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowWipeConfirm(false)}
+                  disabled={wiping}
+                  className="rounded-lg px-3 py-2 text-xs lumen-interactive-hover disabled:opacity-50"
+                  style={{ color: 'var(--lumen-text-tertiary)' }}
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
           )}
         </div>
 

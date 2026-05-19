@@ -75,7 +75,11 @@ const FRAME_MS: u64 = 20;
 // Steady-state: up to 100 ms of audio per 20 ms tick.
 const MAX_FRAMES_PER_TICK: usize = 5;
 // Catch-up when the ring has fallen behind (UI jank, WebView2, heavy diarization).
-const MAX_FRAMES_PER_TICK_CATCHUP: usize = 16;
+// Capped at 8 frames (160 ms) instead of 16 (320 ms) — large catch-up bursts let
+// audio pile up before Speechmatics sees it, which directly shows up as caption
+// lag. Smaller bursts keep the uplink steady at the cost of taking ~2 ticks to
+// drain a worst-case backlog, which is invisible to users.
+const MAX_FRAMES_PER_TICK_CATCHUP: usize = 8;
 const BACKLOG_CATCHUP_THRESHOLD_FRAMES: usize = 4;
 /// Speechmatics allows at most 50 `speaker_identifiers` across all enrolled speakers.
 const MAX_SPEECHMATICS_ENROLLMENT_IDENTIFIERS: usize = 50;
@@ -366,22 +370,19 @@ async fn stream_once(
             "speakers": speakers_payload
         })
     };
-    // Cross-session speaker ID is sensitive to operating point and max_delay_mode.
-    // When we ship enrollments, stay on enhanced + flexible even if the user picked
-    // Standard for faster captions — Standard + fixed degrades diarization matching.
+    // Cross-session speaker ID still wants `enhanced` for diarization quality,
+    // but `max_delay_mode` is pinned to `"fixed"` so live captions arrive on a
+    // strict 0.7 s budget. `"flexible"` lets Speechmatics stretch the delay up
+    // to 4 s when it is "thinking", which is the dominant source of the laggy
+    // / stuttering live transcript the user sees on Echo and Pulse. Speaker
+    // labels still attach to each segment — they just ride the fast path.
     let speaker_id_active = !known_speakers.is_empty();
     let effective_operating_point = if speaker_id_active {
         "enhanced"
     } else {
         operating_point.as_str()
     };
-    let max_delay_mode = if speaker_id_active {
-        "flexible"
-    } else if operating_point == "standard" {
-        "fixed"
-    } else {
-        "flexible"
-    };
+    let max_delay_mode = "fixed";
 
     ws_tx
         .send(Message::Text(
@@ -738,15 +739,18 @@ fn apply_speakers_result_to_live_buffer(
         if buf.merge_pending_identifiers_for_label(label, &identifiers) {
             changed = true;
         }
+        // ONLY match by Speechmatics speaker identifier (a voice-print hash).
+        // A previous name-based fallback would happily attach this session's
+        // diarized speakers (e.g. "Speaker 1", "Speaker 2") to any historical
+        // voice profile that happened to share the same display string, even
+        // when the actual voice biometrics had not matched — that fallback
+        // was the dominant source of misattribution complaints. Legitimate
+        // enrollment carry-over keeps working because Speechmatics itself
+        // emits the matching identifier on its `SpeakersResult` payload.
         if let Some((vp_id, vp_name)) = db
             .lookup_voice_profile_for_speechmatics_identifiers(&identifiers)
             .ok()
             .flatten()
-            .or_else(|| {
-                db.lookup_voice_profile_by_name_insensitive(label)
-                    .ok()
-                    .flatten()
-            })
         {
             if buf.apply_voice_profile_recognition_for_label(label, &vp_id, &vp_name) {
                 changed = true;
@@ -1297,7 +1301,13 @@ mod tests {
         // (mixer pushing faster than the send loop drains).
         assert_eq!(FRAME_MS, crate::audio::mixer::tick_ms_for_tests());
         assert_eq!(FRAME_MS as usize * MAX_FRAMES_PER_TICK, 100);
-        assert_eq!(FRAME_MS as usize * MAX_FRAMES_PER_TICK_CATCHUP, 320);
+        // Catch-up cap is 160 ms — large enough to drain a moderate jank
+        // backlog in 1-2 ticks, small enough that the largest batch we ever
+        // hand to Speechmatics in one go is well under the 0.7 s server-side
+        // delay budget. Previously this was 320 ms, which let the uplink
+        // batch up to half the realtime delay budget on jank and showed up
+        // as visibly laggy captions.
+        assert_eq!(FRAME_MS as usize * MAX_FRAMES_PER_TICK_CATCHUP, 160);
     }
 
     #[test]

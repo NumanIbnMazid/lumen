@@ -48,6 +48,7 @@ use ipc::{
         get_voice_profile_sessions, get_voice_profile_speakers, list_voice_library_profiles,
         merge_voice_profiles, read_playback_wav, rename_voice_profile, run_meeting_followup,
         sync_summary_document, unlink_speaker_from_voice_profile, update_summary_section,
+        wipe_all_voice_data,
     },
     recording::{
         check_screen_recording_permission, focus_main_window, get_active_meeting_id,
@@ -722,6 +723,7 @@ fn main() {
             list_voice_library_profiles,
             get_voice_profile_sessions,
             delete_voice_profile,
+            wipe_all_voice_data,
             get_voice_profile_speakers,
             unlink_speaker_from_voice_profile,
             merge_voice_profiles,

@@ -1098,6 +1098,15 @@ pub struct VoiceLibrarySpeakerRow {
     pub segment_count: i64,
 }
 
+#[derive(Debug, Serialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WipeVoiceDataReport {
+    pub voice_profiles: usize,
+    pub voice_embeddings: usize,
+    pub voice_profile_identifiers: usize,
+    pub affected_meetings: Vec<String>,
+}
+
 // ---------------------------------------------------------------------------
 // Handle
 // ---------------------------------------------------------------------------
@@ -5167,39 +5176,6 @@ impl DbHandle {
         Ok(None)
     }
 
-    pub fn lookup_voice_profile_by_name_insensitive(
-        &self,
-        name: &str,
-    ) -> Result<Option<(String, String)>, DbError> {
-        let cleaned = name.trim();
-        if cleaned.is_empty() {
-            return Ok(None);
-        }
-        let conn = self.conn.lock().unwrap();
-        let stamp_uid = voice_library_stamp_user_id();
-        let row: Option<(String, String)> = if let Some(ref uid) = stamp_uid {
-            conn.query_row(
-                "SELECT id, name FROM voice_profile \
-                 WHERE lower(name) = lower(?1) AND user_id = ?2 \
-                 ORDER BY created_at ASC LIMIT 1",
-                params![cleaned, uid],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?
-        } else {
-            conn.query_row(
-                "SELECT id, name FROM voice_profile \
-                 WHERE lower(name) = lower(?1) \
-                   AND (user_id IS NULL OR TRIM(COALESCE(user_id, '')) = '') \
-                 ORDER BY created_at ASC LIMIT 1",
-                params![cleaned],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?
-        };
-        Ok(row)
-    }
-
     /// After live flush, promote stashed identifiers on named/linked speakers into the voice library.
     pub fn backfill_voice_identifiers_from_pending_speakers(&self) -> Result<usize, DbError> {
         let rows: Vec<(String, Option<String>, Option<String>, String)> = {
@@ -5641,6 +5617,127 @@ impl DbHandle {
             let _ = self.sync_transcript_document_snapshot(&mid, "voice_profile_delete")?;
         }
         Ok(())
+    }
+
+    /// Flush every voice/speaker artefact: voice library profiles, embeddings,
+    /// vendor identifiers, and the per-meeting `speaker` links that point at
+    /// them. Soft-deletes (deleted_at + updated_at = now) so the next cloud
+    /// sync tick propagates the wipe to Turso; the rows themselves stay on
+    /// disk as tombstones (the sync pipeline needs to see them to push the
+    /// deletion). Live transcript segments keep their speaker labels — only
+    /// the recognition / library state is reset.
+    ///
+    /// Returns `(profile_count, embedding_count, identifier_count, speaker_count)`
+    /// so the caller can surface "wiped N profiles" in the UI.
+    pub fn wipe_all_voice_data(&self) -> Result<WipeVoiceDataReport, DbError> {
+        let now = now_ms();
+        let scope = voice_library_stamp_user_id();
+
+        // Snapshot ids first so we can enqueue them for cloud push after commit.
+        let (vp_ids, ve_ids, vpi_ids, affected_meetings): (
+            Vec<String>,
+            Vec<String>,
+            Vec<String>,
+            std::collections::HashSet<String>,
+        ) = {
+            let conn = self.conn.lock().unwrap();
+            let (vp_sql, ve_sql, vpi_sql) = if scope.is_some() {
+                (
+                    "SELECT id FROM voice_profile WHERE user_id = ?1 AND deleted_at IS NULL",
+                    "SELECT id FROM voice_embedding WHERE user_id = ?1 AND deleted_at IS NULL",
+                    "SELECT id FROM voice_profile_identifier WHERE user_id = ?1 AND deleted_at IS NULL",
+                )
+            } else {
+                (
+                    "SELECT id FROM voice_profile WHERE deleted_at IS NULL",
+                    "SELECT id FROM voice_embedding WHERE deleted_at IS NULL",
+                    "SELECT id FROM voice_profile_identifier WHERE deleted_at IS NULL",
+                )
+            };
+            let collect = |sql: &str| -> Result<Vec<String>, DbError> {
+                let mut stmt = conn.prepare(sql)?;
+                let rows = if let Some(uid) = scope.as_deref() {
+                    stmt.query_map(params![uid], |r| r.get::<_, String>(0))?
+                        .collect::<Result<Vec<_>, _>>()?
+                } else {
+                    stmt.query_map([], |r| r.get::<_, String>(0))?
+                        .collect::<Result<Vec<_>, _>>()?
+                };
+                Ok(rows)
+            };
+            let vp = collect(vp_sql)?;
+            let ve = collect(ve_sql)?;
+            let vpi = collect(vpi_sql)?;
+            let mut meetings = std::collections::HashSet::<String>::new();
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT meeting_id FROM speaker WHERE voice_profile_id IS NOT NULL",
+            )?;
+            for mid in stmt.query_map([], |r| r.get::<_, String>(0))? {
+                meetings.insert(mid?);
+            }
+            (vp, ve, vpi, meetings)
+        };
+
+        {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction()?;
+            // Soft-delete the library so the wipe survives the next sync push.
+            tx.execute(
+                "UPDATE voice_profile SET deleted_at = ?1, updated_at = ?1 \
+                 WHERE deleted_at IS NULL",
+                params![now],
+            )?;
+            tx.execute(
+                "UPDATE voice_embedding SET deleted_at = ?1, updated_at = ?1 \
+                 WHERE deleted_at IS NULL",
+                params![now],
+            )?;
+            tx.execute(
+                "UPDATE voice_profile_identifier SET deleted_at = ?1, updated_at = ?1 \
+                 WHERE deleted_at IS NULL",
+                params![now],
+            )?;
+            // Drop every meeting-side link so live captions stop attributing.
+            // The transcript text itself is untouched; only the recognition state goes.
+            tx.execute(
+                "UPDATE speaker SET voice_profile_id = NULL, match_source = 'unknown' \
+                 WHERE voice_profile_id IS NOT NULL OR match_source <> 'unknown'",
+                [],
+            )?;
+            // Clear any pending Speechmatics identifier stashes — they would otherwise
+            // re-seed the library on the next `assign_speaker_name` call.
+            tx.execute(
+                "UPDATE speaker SET pending_speechmatics_identifiers = NULL \
+                 WHERE pending_speechmatics_identifiers IS NOT NULL",
+                [],
+            )?;
+            tx.commit()?;
+
+            // Push the tombstones to cloud on the next sync tick.
+            for id in &vp_ids {
+                Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::VoiceProfile, id)?;
+            }
+            for id in &ve_ids {
+                Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::VoiceEmbedding, id)?;
+            }
+            for id in &vpi_ids {
+                Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::VoiceProfileIdentifier, id)?;
+            }
+        }
+
+        // Refresh transcript-document snapshots so the dropped speaker links
+        // ride along on the next push (otherwise other devices would still see
+        // the stale recognition until they recompute locally).
+        for mid in &affected_meetings {
+            let _ = self.sync_transcript_document_snapshot(mid, "voice_data_wipe")?;
+        }
+
+        Ok(WipeVoiceDataReport {
+            voice_profiles: vp_ids.len(),
+            voice_embeddings: ve_ids.len(),
+            voice_profile_identifiers: vpi_ids.len(),
+            affected_meetings: affected_meetings.into_iter().collect(),
+        })
     }
 
     pub fn rename_voice_profile(&self, voice_profile_id: &str, name: &str) -> Result<(), DbError> {

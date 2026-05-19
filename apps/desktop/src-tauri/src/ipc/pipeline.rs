@@ -835,6 +835,31 @@ pub fn get_voice_profile_sessions(
 }
 
 #[tauri::command]
+pub async fn wipe_all_voice_data(
+    db: tauri::State<'_, Arc<DbHandle>>,
+    app: AppHandle,
+) -> Result<crate::db::WipeVoiceDataReport, String> {
+    let db_handle = db.inner().clone();
+    let report = tokio::task::spawn_blocking(move || db_handle.wipe_all_voice_data())
+        .await
+        .map_err(|e| format!("wipe_all_voice_data join: {e}"))?
+        .map_err(|e| e.to_string())?;
+
+    // Nudge every open session view so attribution chips drop immediately.
+    for meeting_id in &report.affected_meetings {
+        let _ = app.emit("speaker-updated", meeting_id.clone());
+    }
+
+    // Best-effort: push the soft-deletes to Turso right away so the wipe
+    // propagates to other devices without waiting for the next sync tick.
+    // Sync may legitimately be paused / offline / already running — none of
+    // those are errors from the user's perspective.
+    let _ = crate::sync::push_tick::run_cloud_sync_tick_bounded(db.inner()).await;
+
+    Ok(report)
+}
+
+#[tauri::command]
 pub fn delete_voice_profile(
     voice_profile_id: String,
     db: tauri::State<'_, Arc<DbHandle>>,
