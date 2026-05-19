@@ -436,21 +436,29 @@ const start = async (): Promise<void> => {
       systemAudioWarning,
     }));
 
-    // Open Pulse FIRST so its WebView2 can mount in calm conditions. On
-    // Windows, opening Pulse *after* start_transcription means the new
-    // webview races against the Speechmatics WebSocket handshake + the
-    // heartbeat thread firing events at the main UI thread, which leaves
-    // Pulse stuck on a white shell with unresponsive title-bar controls.
-    await invokeWithFeedback<void>('open_pulse_window', {
-      meeting_id,
-      meetingId: meeting_id,
-    });
-    // Transcription failure is non-fatal — audio still records fine.
-    await invokeWithFeedback<void>('start_transcription', {
-      meeting_id,
-      meetingId: meeting_id,
-      model: null,
-    });
+    // Speechmatics is kicked off on the Rust side inside `start_recording`
+    // (see `kick_off_speechmatics`), so the WS handshake overlaps with this
+    // open_pulse_window roundtrip and the user-visible UI work. We still
+    // invoke `start_transcription` as a no-op fallback: if the kick-off
+    // skipped (missing API key) the user may have configured it just before
+    // hitting Record, and this gives them a second chance. The IPC is
+    // idempotent — when Speechmatics is already running it returns Ok(())
+    // without restarting.
+    //
+    // Pulse is preloaded hidden at startup so showing it is just an
+    // `app.emit_to("pulse", "pulse-set-meeting-id", …)` + show, which no
+    // longer races with anything on the main thread.
+    await Promise.all([
+      invokeWithFeedback<void>('open_pulse_window', {
+        meeting_id,
+        meetingId: meeting_id,
+      }),
+      invokeWithFeedback<void>('start_transcription', {
+        meeting_id,
+        meetingId: meeting_id,
+        model: null,
+      }),
+    ]);
   } catch (e) {
     const msg = String(e);
     if (msg.toLowerCase().includes('already recording')) {

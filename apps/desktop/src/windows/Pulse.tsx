@@ -13,7 +13,8 @@ import {
   useState,
 } from 'react';
 import { flushSync } from 'react-dom';
-import { useRecording } from '../hooks/useRecording.js';
+import { LiveSentenceList } from '../components/TranscriptSentenceRow.js';
+import { useRecording, useRecordingStable } from '../hooks/useRecording.js';
 import { useSettings } from '../hooks/useSettings.js';
 import { useSpeakers } from '../hooks/useSpeakers.js';
 import { useTranscript } from '../hooks/useTranscript.js';
@@ -21,9 +22,11 @@ import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import {
   SMOOTH_JUMP_SUPPRESS_MS,
   distanceFromBottom,
+  followLiveTail,
+  liveTailContentFingerprint,
   scheduleInstantScrollToBottom,
 } from '../lib/liveTranscriptScroll.js';
-import { groupIntoSentences, speakerColor, speakerOrder } from '../lib/transcript.js';
+import { groupIntoSentences, mergePartialIntoSentences, speakerOrder } from '../lib/transcript.js';
 import {
   TRANSCRIPTION_LANGUAGE_AUTO_HINT,
   TRANSCRIPTION_LANGUAGE_OPTIONS,
@@ -66,18 +69,6 @@ function formatTime(ms: number): string {
   return `${m.toString().padStart(2, '0')}:${(s % 60).toString().padStart(2, '0')}`;
 }
 
-function displaySpeakerName(
-  speakerId: string | null,
-  map: Map<string, string>,
-  order: string[]
-): string {
-  if (!speakerId) return 'Speaker';
-  const mapped = map.get(speakerId)?.trim();
-  if (mapped) return mapped;
-  const idx = order.indexOf(speakerId);
-  return idx >= 0 ? `S${idx + 1}` : 'Speaker';
-}
-
 export function Pulse() {
   const {
     status,
@@ -90,6 +81,7 @@ export function Pulse() {
     dismissError,
     transcriptionBackend,
   } = useRecording();
+  const { meetingId: recordingMeetingId } = useRecordingStable();
   const { settings, save, saving } = useSettings();
   const [muted, setMuted] = useState(false);
   const [bars, setBars] = useState<number[]>(Array(WAVE_BARS).fill(0));
@@ -97,6 +89,7 @@ export function Pulse() {
   /** Full header / waveform / capture summary vs compact (transport + system-audio only). */
   const [showRecordingChrome, setShowRecordingChrome] = useState(true);
   const [atBottom, setAtBottom] = useState(true);
+  const atBottomRef = useRef(true);
   const hasSeenActiveRef = useRef(false);
   /** While `Date.now() < value`, ignore transcript `onScroll` (programmatic scroll noise). */
   const suppressScrollHandlerUntilRef = useRef(0);
@@ -112,7 +105,32 @@ export function Pulse() {
     () => new URLSearchParams(window.location.search).get('meetingId'),
     []
   );
-  const [meetingId, setMeetingId] = useState<string | null>(initialMeetingId);
+  const [eventMeetingId, setEventMeetingId] = useState<string | null>(initialMeetingId);
+  /** Prefer explicit Pulse event; fall back to the recording singleton (polls `get_active_meeting_id`). */
+  const meetingId = eventMeetingId ?? recordingMeetingId;
+
+  // Recover if `pulse-set-meeting-id` was emitted before this webview subscribed.
+  useEffect(() => {
+    let cancelled = false;
+    void invoke<boolean>('is_recording_active')
+      .then((active) => {
+        if (!active || cancelled) return null;
+        return invoke<string | null>('get_active_meeting_id');
+      })
+      .then((id) => {
+        if (cancelled || !id) return;
+        setEventMeetingId((prev) => (prev === id ? prev : id));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!recordingMeetingId) return;
+    setEventMeetingId((prev) => (prev === recordingMeetingId ? prev : recordingMeetingId));
+  }, [recordingMeetingId]);
 
   useEffect(() => {
     let cancelled = false;
@@ -120,7 +138,7 @@ export function Pulse() {
     listen<string>('pulse-set-meeting-id', ({ payload }) => {
       if (cancelled) return;
       const next = (payload ?? '').trim() || null;
-      setMeetingId((prev) => (prev === next ? prev : next));
+      setEventMeetingId((prev) => (prev === next ? prev : next));
       // A new session starting on the preloaded shell: clear the "we have
       // seen an active recording" latch so the stop-cleanup effect does not
       // immediately hide this window.
@@ -162,10 +180,19 @@ export function Pulse() {
   // Always subscribe to transcript events so segments accumulate even when
   // the panel is hidden — no missed events when the user opens the panel.
   // Pulse only opens during an active recording, so the polling can run fast.
-  const { segments } = useTranscript(meetingId, { isActive: true });
+  const { finalSegments, partialSegment } = useTranscript(meetingId, { isActive: true });
   const { speakerMap } = useSpeakers(meetingId);
-  const sentences = useMemo(() => groupIntoSentences(segments), [segments]);
-  const order = useMemo(() => speakerOrder(sentences), [sentences]);
+  // Memoise the heavy group on the stable finals reference; merge the partial
+  // via the shared `mergePartialIntoSentences` so the partial stays on the
+  // same row it will end up on once the final commits (no "ABC jumps back
+  // to previous line" flicker). See LiveTranscript for full rationale —
+  // same hot path.
+  const finalSentences = useMemo(() => groupIntoSentences(finalSegments), [finalSegments]);
+  const sentences = useMemo(
+    () => mergePartialIntoSentences(finalSentences, partialSegment),
+    [finalSentences, partialSegment]
+  );
+  const order = useMemo(() => speakerOrder(finalSentences), [finalSentences]);
 
   const expandedWindowHeight = useMemo(
     () => pulseExpandedWindowHeight(showRecordingChrome),
@@ -332,15 +359,23 @@ export function Pulse() {
     };
   }, []);
 
-  // Auto-scroll to bottom only when already at bottom
-  const liveTailKey =
-    sentences.length > 0
-      ? `${sentences[sentences.length - 1]?.id}:${sentences[sentences.length - 1]?.text.length ?? 0}`
-      : 'empty';
-  // biome-ignore lint/correctness/useExhaustiveDependencies: scroll on new sentence
   useEffect(() => {
+    atBottomRef.current = atBottom;
+  }, [atBottom]);
+
+  // Re-pin on every tail content change — new sentence OR partial growing the
+  // existing tail row. The id-only key missed partial growth and let the last
+  // 1–2 lines slip below the fold while live captions streamed.
+  const liveTailKey = liveTailContentFingerprint(sentences);
+  const tailFollowScheduledRef = useRef(false);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: scroll on tail content change
+  useLayoutEffect(() => {
     if (!atBottom || !showTranscript) return;
-    scheduleInstantScrollToBottom(transcriptScrollRef.current, suppressScrollHandlerUntilRef);
+    followLiveTail(
+      transcriptScrollRef.current,
+      suppressScrollHandlerUntilRef,
+      tailFollowScheduledRef
+    );
   }, [liveTailKey, atBottom, showTranscript]);
 
   // Window/panel height changes (resize, show controls) move the scroll viewport without user intent;
@@ -859,49 +894,19 @@ export function Pulse() {
                   Listening… first words appear after ~2s of speech.
                 </p>
               ) : (
-                sentences.map((s, idx) => {
-                  const color = speakerColor(s.speakerId, order);
-                  const isLatest = idx === sentences.length - 1;
-                  // No clock-alignment gate — see `LiveTranscript.tsx` for
-                  // the rationale. The latest in-progress sentence is the
-                  // live tail by definition; gating on the heartbeat made
-                  // the highlight strobe at ~10 Hz against Speechmatics's
-                  // forward-looking partial timestamps.
-                  const isSpeakingNow = !s.isComplete && isLatest;
-                  const speakerName = displaySpeakerName(s.speakerId, speakerMap, order);
-                  const sentenceSpanClass = `py-0.5 px-1.5 ${s.isComplete ? '' : 'opacity-90'} ${isSpeakingNow ? 'transcript-active inline' : ''}`;
-                  return (
-                    <div key={s.id} className="flex gap-3 leading-relaxed">
-                      <span
-                        className="shrink-0 pt-0.5 font-mono text-[10px] tabular-nums"
-                        style={color.labelStyle}
-                      >
-                        {formatTime(s.startMs)}
-                      </span>
-                      <p className="text-[13px]">
-                        <span
-                          className="mr-2 inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide"
-                          style={{
-                            borderColor: 'var(--lumen-glass-border-strong)',
-                            background: 'var(--lumen-glass-fill-strong)',
-                            ...color.labelStyle,
-                          }}
-                        >
-                          {speakerName}
-                        </span>
-                        <span className={sentenceSpanClass} style={color.lineStyle}>
-                          {s.text}
-                          {!s.isComplete && (
-                            <span
-                              className="ml-1 inline-block h-3 w-[2px] animate-pulse align-middle"
-                              style={{ background: 'var(--lumen-text-muted)' }}
-                            />
-                          )}
-                        </span>
-                      </p>
-                    </div>
-                  );
-                })
+                // Memo'd list — re-renders only when `sentences`, `speakerMap`, or
+                // `order` actually change. Decouples the transcript from the
+                // 10 Hz `recording-state` heartbeat that drives the waveform bars
+                // (audio level updates would otherwise force the inline `.map()`
+                // to walk every sentence — and every memo comparator — 10×/sec
+                // for no visible change).
+                <LiveSentenceList
+                  sentences={sentences}
+                  speakerMap={speakerMap}
+                  order={order}
+                  formatTime={formatTime}
+                  size="sm"
+                />
               )}
               <div ref={bottomRef} />
             </div>

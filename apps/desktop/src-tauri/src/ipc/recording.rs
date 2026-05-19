@@ -94,6 +94,7 @@ pub fn is_recording_active(handle: State<'_, Arc<RecordingHandle>>) -> bool {
 pub fn start_recording(
     app: tauri::AppHandle,
     handle: State<'_, Arc<RecordingHandle>>,
+    transcription: State<'_, Arc<crate::transcription::TranscriptionHandle>>,
     db: State<'_, Arc<DbHandle>>,
 ) -> Result<StartResponse, String> {
     let settings = crate::ipc::settings::get_settings();
@@ -110,6 +111,42 @@ pub fn start_recording(
     ) {
         let _ = db.permanently_delete_meeting(&meeting_id);
         return Err(e.to_string());
+    }
+
+    // Kick the Speechmatics WebSocket handshake off NOW, before we return
+    // control to the frontend. The handshake (~200–500 ms TLS + auth + start)
+    // then overlaps with the frontend's `open_pulse_window` show + every
+    // mount-time IPC the user-visible UI fires. Without this, the UI flipped
+    // to "Recording" and the user started speaking before we'd even opened
+    // the WS — so the first ~300–800 ms of audio piled up in the ring buffer
+    // waiting for handshake before a single frame reached Speechmatics.
+    //
+    // Pulse is preloaded hidden at startup (see `build_pulse_window` in
+    // `main.rs`), so the Windows main-thread race that originally forced
+    // the frontend's "Pulse first, transcription second" serialisation is
+    // gone.
+    //
+    // Non-fatal: a missing API key or stale `TranscriptionHandle` lock here
+    // just means the user has no live captions; audio still records and the
+    // frontend can still call `start_transcription` after configuring the
+    // key. We log at debug — anything louder would be noise on every record.
+    let trx = Arc::clone(&transcription);
+    let db_for_trx = Arc::clone(&db);
+    let audio_for_trx = Arc::clone(&handle);
+    let app_for_trx = app.clone();
+    let meeting_for_trx = meeting_id.clone();
+    match crate::ipc::transcription::kick_off_speechmatics(
+        app_for_trx,
+        meeting_for_trx,
+        &trx,
+        &audio_for_trx,
+        &db_for_trx,
+    ) {
+        Ok(Some(())) => {}
+        Ok(None) => {
+            log::debug!("[recording] start_recording: skipping Speechmatics kick-off (no API key)")
+        }
+        Err(e) => log::warn!("[recording] start_recording: Speechmatics kick-off failed: {e}"),
     }
 
     // Lengthen the cloud-sync debounce so the live transcript path doesn't trigger a Turso

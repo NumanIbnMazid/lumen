@@ -169,6 +169,22 @@ impl LiveTranscriptBuffer {
             .any(|s| s.id == speaker_id)
     }
 
+    /// Resolve a Speechmatics diarization label (e.g. `S1`, `S2`, `Host`) to the
+    /// in-memory speaker UUID created when the first final segment with that
+    /// label landed. Returns `None` for labels we haven't seen yet — typical
+    /// only at the very start of a meeting before any final segment has
+    /// committed. Read-only lock, cheap to call from the partial hot path.
+    pub fn speaker_id_by_label(&self, label: &str) -> Option<String> {
+        if label.is_empty() {
+            return None;
+        }
+        self.speakers_by_label
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(label)
+            .map(|s| s.id.clone())
+    }
+
     /// When the speaker row exists only in RAM (before finalize flush), apply a display name so
     /// the Transcript tab and voice-profile linking can proceed without waiting for SQLite.
     pub fn merge_pending_identifiers_for_label(&self, label: &str, identifiers: &[String]) -> bool {
@@ -383,6 +399,26 @@ mod tests {
             segs.last().map(|s| s.text.as_str()),
             Some(last_expected.as_str())
         );
+    }
+
+    #[test]
+    fn speaker_id_by_label_returns_uuid_after_first_final() {
+        let b = LiveTranscriptBuffer::new("m-lookup".into());
+        assert_eq!(b.speaker_id_by_label("S1"), None);
+        assert_eq!(b.speaker_id_by_label(""), None);
+        let (row, _) =
+            b.push_final_segment(0, 100, "hi".into(), Some("en".into()), None, Some("S1"));
+        let sid = row
+            .speaker_id
+            .expect("speaker assigned by push_final_segment");
+        assert_eq!(b.speaker_id_by_label("S1").as_deref(), Some(sid.as_str()));
+        assert_eq!(b.speaker_id_by_label("S2"), None);
+        let (row2, _) =
+            b.push_final_segment(100, 200, "bye".into(), Some("en".into()), None, Some("S2"));
+        let sid2 = row2.speaker_id.expect("speaker assigned");
+        assert_eq!(b.speaker_id_by_label("S1").as_deref(), Some(sid.as_str()));
+        assert_eq!(b.speaker_id_by_label("S2").as_deref(), Some(sid2.as_str()));
+        assert_ne!(sid, sid2);
     }
 
     #[test]

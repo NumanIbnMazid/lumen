@@ -121,6 +121,8 @@
   --lumen-transcript-active-bg: rgb(99 102 241 / 0.22);
   --lumen-transcript-active-bg-mid: rgb(99 102 241 / 0.32);
   --lumen-transcript-active-border: rgb(129 140 248 / 0.45);
+  /* In-flight partial / incomplete sentence text (live captions) */
+  --lumen-transcript-partial-text: var(--lumen-text-tertiary);
 
   /* Icon buttons, strips — replaces fixed white-alpha hovers (invisible on daybreak) */
   --lumen-hover-surface: rgb(255 255 255 / 0.08);
@@ -210,6 +212,7 @@
   --lumen-transcript-active-bg: rgb(99 102 241 / 0.22);
   --lumen-transcript-active-bg-mid: rgb(99 102 241 / 0.32);
   --lumen-transcript-active-border: rgb(129 140 248 / 0.45);
+  --lumen-transcript-partial-text: var(--lumen-text-tertiary);
 
   --lumen-hover-surface: rgb(255 255 255 / 0.08);
   --lumen-active-surface: rgb(255 255 255 / 0.04);
@@ -313,6 +316,7 @@
   --lumen-transcript-active-bg: rgb(79 70 229 / 0.16);
   --lumen-transcript-active-bg-mid: rgb(79 70 229 / 0.24);
   --lumen-transcript-active-border: rgb(67 56 202 / 0.55);
+  --lumen-transcript-partial-text: var(--lumen-text-muted);
 
   --lumen-hover-surface: rgb(0 0 0 / 0.06);
   --lumen-active-surface: rgb(0 0 0 / 0.03);

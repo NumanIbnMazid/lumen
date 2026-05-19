@@ -1,9 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { useCallback, useEffect, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useSyncExternalStore } from 'react';
 import { isTauriRuntime } from '../lib/tauriRuntime.js';
 import {
-  applyPartialUpdate,
   highestCursorMs,
   mergeTranscriptDelta,
   normalizeSegment,
@@ -34,7 +33,28 @@ export interface TranscriptSegment {
 }
 
 interface UseTranscriptReturn {
+  /**
+   * Combined view of finals + the latest partial (backward-compatible with
+   * the original hook shape). Most consumers should prefer `finalSegments`
+   * for any memoised derivation (sentence grouping, speaker order, span
+   * computation), because the partial-only path changes ~3 times per
+   * second on live audio and re-running an O(N) memo over the full
+   * transcript at that cadence is the dominant frontend cost on long
+   * meetings.
+   */
   segments: TranscriptSegment[];
+  /**
+   * Persisted / finalised segments only — stable reference that only
+   * changes when a `transcript-segment` event arrives, a delta poll lands,
+   * or a fresh snapshot replaces the cache. Heavy `useMemo`s should depend
+   * on this array, NOT on `segments`.
+   */
+  finalSegments: TranscriptSegment[];
+  /**
+   * The latest in-flight partial for this meeting, or `null`. Updates ~3×
+   * per second while live captions are streaming.
+   */
+  partialSegment: TranscriptSegment | null;
   clear: () => void;
 }
 
@@ -50,10 +70,44 @@ interface UseTranscriptReturn {
  *      transcript.
  *   3. The Pulse / overlay windows still get isolated stores because they live in
  *      separate webviews.
+ *
+ * Internally the store tracks finals and the partial as separate arrays so React
+ * consumers can memoise heavy derivations (sentence grouping, span calculation,
+ * etc.) on the stable `finalSegments` reference instead of recomputing them on
+ * every partial event ~3× per second. The legacy `segments` view is a cached
+ * `[...finalSegments, partialSegment]` rebuilt whenever either input changes.
  */
+/**
+ * Combined snapshot object exposed via `useSyncExternalStore`. Tracking finals
+ * and the partial together in a single referentially-stable container means
+ * one `useSyncExternalStore` subscription per consumer (down from three), so a
+ * partial event fires **one** React notification per consumer window instead
+ * of nine across the three live-transcript surfaces.
+ *
+ * The object reference flips ONLY when `finals` or `partial` actually change,
+ * which keeps React's bail-out fast path live and avoids any per-event array
+ * rebuild (the prior `segments` field allocated a fresh `[...finals, partial]`
+ * array on every partial — O(N) per ~330 ms on long meetings).
+ */
+interface TranscriptCombinedSnapshot {
+  finals: TranscriptSegment[];
+  partial: TranscriptSegment | null;
+}
+
 interface TranscriptStore {
   meetingId: string;
-  segments: TranscriptSegment[];
+  /** Stable persisted segments. Only mutates when a final lands. */
+  finalSegments: TranscriptSegment[];
+  /** The in-flight partial, or null when no partial is active. */
+  partialSegment: TranscriptSegment | null;
+  /** O(1) snapshot ref — see {@link TranscriptCombinedSnapshot}. */
+  combinedSnapshot: TranscriptCombinedSnapshot;
+  /**
+   * Speaker id of the most recent labelled final. Cached so partial events
+   * can attribute inherited speakers in O(1) without walking finalSegments
+   * backwards every ~150 ms.
+   */
+  lastLabelledSpeakerId: string | null;
   /** Highest `created_at` / `speaker_updated_at` cursor seen so far. */
   cursorMs: number;
   /** Stable ids we've observed to dedupe events vs poll. */
@@ -68,23 +122,78 @@ interface TranscriptStore {
   lastCloudSyncRef: number | null;
   /** True once the initial snapshot fetch has returned at least once. */
   primed: boolean;
+  /** Latest partial waiting for the next animation frame (coalesced). */
+  pendingPartial: TranscriptSegment | null;
+  partialRafId: number | null;
 }
 
 const stores = new Map<string, TranscriptStore>();
 
 const EMPTY_SEGMENTS: TranscriptSegment[] = [];
+const EMPTY_COMBINED: TranscriptCombinedSnapshot = { finals: EMPTY_SEGMENTS, partial: null };
 
 function emit(store: TranscriptStore): void {
   for (const cb of store.subscribers) cb();
 }
 
-function setSegments(
+/**
+ * Rebuild the O(1) combined snapshot ref. Replaces the prior
+ * `[...finalSegments, partialSegment]` allocation which was O(N) per partial.
+ */
+function bumpCombinedSnapshot(store: TranscriptStore): void {
+  store.combinedSnapshot = {
+    finals: store.finalSegments,
+    partial: store.partialSegment,
+  };
+}
+
+/**
+ * Walk finals backwards to find the most recent labelled speaker. Called
+ * lazily after `setFinals` so partials in the hot path don't pay this cost.
+ */
+function refreshLastLabelledSpeaker(store: TranscriptStore): void {
+  for (let i = store.finalSegments.length - 1; i >= 0; i--) {
+    const row = store.finalSegments[i];
+    if (!row) continue;
+    const sid = row.speaker_id ?? row.speakerId ?? null;
+    if (sid) {
+      store.lastLabelledSpeakerId = sid;
+      return;
+    }
+  }
+  store.lastLabelledSpeakerId = null;
+}
+
+function setFinals(
   store: TranscriptStore,
   updater: (prev: TranscriptSegment[]) => TranscriptSegment[]
 ): void {
-  const next = updater(store.segments);
-  if (next === store.segments) return;
-  store.segments = next;
+  const next = updater(store.finalSegments);
+  if (next === store.finalSegments) return;
+  store.finalSegments = next;
+  refreshLastLabelledSpeaker(store);
+  bumpCombinedSnapshot(store);
+  emit(store);
+}
+
+function setPartial(store: TranscriptStore, payload: TranscriptSegment | null): void {
+  if (store.partialSegment === payload) return;
+  // Cheap structural skip: identical id + text + bounds + speaker means
+  // Speechmatics re-emitted the same partial (happens on heartbeat-style
+  // duplicate frames). Avoid an emit + the re-render it would force.
+  if (
+    payload &&
+    store.partialSegment &&
+    store.partialSegment.id === payload.id &&
+    store.partialSegment.text === payload.text &&
+    store.partialSegment.start_ms === payload.start_ms &&
+    store.partialSegment.end_ms === payload.end_ms &&
+    (store.partialSegment.speaker_id ?? null) === (payload.speaker_id ?? null)
+  ) {
+    return;
+  }
+  store.partialSegment = payload;
+  bumpCombinedSnapshot(store);
   emit(store);
 }
 
@@ -96,13 +205,14 @@ function applySnapshot(store: TranscriptStore, rows: TranscriptSegment[]): void 
   // with the shared store, a single empty refetch would wipe the cache for every tab
   // at once and the user would see the transcript briefly flash then vanish into the
   // empty state.
-  if (rows.length === 0 && store.primed && store.segments.length > 0) {
+  if (rows.length === 0 && store.primed && store.finalSegments.length > 0) {
     return;
   }
   const normalized = rows.map(normalizeSegment);
   for (const row of normalized) store.seenIds.add(row.id);
   store.cursorMs = Math.max(store.cursorMs, highestCursorMs(normalized));
-  setSegments(store, (prev) => {
+  // Snapshots come from disk/cloud — they never include the live partial.
+  setFinals(store, (prev) => {
     if (prev.length !== normalized.length) return normalized;
     for (let i = 0; i < normalized.length; i++) {
       const next = normalized[i];
@@ -123,7 +233,9 @@ function applyDelta(store: TranscriptStore, rows: TranscriptSegment[]): void {
     store.seenIds.add(row.id);
   }
   store.cursorMs = nextCursor;
-  setSegments(store, (prev) => mergeTranscriptDelta(prev, normalized));
+  // Delta polls return persisted rows only — none of them are the in-flight
+  // partial, so merge directly into `finalSegments`.
+  setFinals(store, (prev) => mergeTranscriptDelta(prev, normalized));
 }
 
 function fetchSnapshot(store: TranscriptStore): Promise<void> {
@@ -160,10 +272,71 @@ function pollDelta(store: TranscriptStore): void {
     .catch(() => {});
 }
 
+function flushPendingPartial(store: TranscriptStore): void {
+  const payload = store.pendingPartial;
+  store.pendingPartial = null;
+  store.partialRafId = null;
+  if (payload) applyPartial(store, payload);
+}
+
+function schedulePartialUpdate(store: TranscriptStore, payload: TranscriptSegment): void {
+  store.pendingPartial = payload;
+  if (store.partialRafId != null) return;
+  if (typeof requestAnimationFrame !== 'function') {
+    flushPendingPartial(store);
+    return;
+  }
+  store.partialRafId = requestAnimationFrame(() => {
+    flushPendingPartial(store);
+  });
+}
+
+function cancelPendingPartial(store: TranscriptStore): void {
+  if (store.partialRafId != null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(store.partialRafId);
+  }
+  store.partialRafId = null;
+  store.pendingPartial = null;
+}
+
 function applyPartial(store: TranscriptStore, payload: TranscriptSegment): void {
-  const partialId = `partial:${store.meetingId}`;
   if (payload.meeting_id !== store.meetingId) return;
-  setSegments(store, (prev) => applyPartialUpdate(prev, payload, partialId));
+  const partialId = `partial:${store.meetingId}`;
+  // Speaker attribution for partials in priority order:
+  //   1. Explicit `speaker_id` from Rust — set when Speechmatics's word-level
+  //      diarization label was resolvable via the live buffer
+  //      (`speaker_id_by_label`). This is the **correct** answer for
+  //      mid-utterance speaker changes ("Alice finishes. Bob starts.") —
+  //      without it the partial would stay attributed to Alice until Bob's
+  //      first final commits ~700 ms later.
+  //   2. Cached `lastLabelledSpeakerId` — O(1) hot path for the common case
+  //      (continuation of the previous speaker), refreshed whenever a final
+  //      lands. Avoids walking finals on every ~150 ms partial.
+  //   3. Walk fallback — defensive: handles the (rare) case where the cache
+  //      hasn't been primed yet (e.g. a snapshot rebuild raced the first
+  //      partial) but finals already carry a speaker. Loop bails on the first
+  //      hit, so on an empty finals array this is O(1).
+  const explicit = payload.speaker_id ?? payload.speakerId ?? null;
+  let speakerId: string | null = explicit ?? store.lastLabelledSpeakerId;
+  if (!speakerId) {
+    for (let i = store.finalSegments.length - 1; i >= 0; i--) {
+      const row = store.finalSegments[i];
+      const sid = row?.speaker_id ?? row?.speakerId ?? null;
+      if (sid) {
+        speakerId = sid;
+        // Repair the cache so subsequent partials skip this walk.
+        store.lastLabelledSpeakerId = sid;
+        break;
+      }
+    }
+  }
+  const sentinel: TranscriptSegment = {
+    ...payload,
+    id: partialId,
+    speaker_id: speakerId,
+    speakerId,
+  };
+  setPartial(store, sentinel);
 }
 
 function setPollInterval(store: TranscriptStore, ms: number | null): void {
@@ -186,17 +359,17 @@ function recomputePollInterval(store: TranscriptStore): void {
   // While live (`activeRefcount > 0`) the in-memory live buffer pushes every
   // final segment via the `transcript-segment` event channel, and partials
   // are not persisted, so the poll has nothing useful to fetch in steady
-  // state. We keep a slow safety-net poll (2 s) only to recover from a
-  // dropped event on Windows WebView2 under heavy load — previously this
-  // ran at 500 ms which produced ~2 React state attempts per second per
-  // open transcript surface for no benefit.
-  setPollInterval(store, store.activeRefcount > 0 ? 2000 : 5000);
+  // state. We keep a slow safety-net poll while recording to recover from
+  // a dropped event on Windows WebView2 under heavy load. 800 ms is a
+  // middle ground: short enough that the user does not stare at a frozen
+  // transcript for two seconds when a single event drops, long enough to
+  // avoid pointless re-renders when the event channel is healthy.
+  setPollInterval(store, store.activeRefcount > 0 ? 800 : 5000);
 }
 
 function subscribeEvents(store: TranscriptStore): void {
   if (!isTauriRuntime()) return;
   const meetingId = store.meetingId;
-  const partialId = `partial:${meetingId}`;
 
   listen<TranscriptSegment>('transcript-segment', (event) => {
     if (stores.get(meetingId) !== store) return;
@@ -206,7 +379,12 @@ function subscribeEvents(store: TranscriptStore): void {
     store.seenIds.add(payload.id);
     const cursor = rowCursorMs(payload);
     if (cursor > store.cursorMs) store.cursorMs = cursor;
-    setSegments(store, (prev) => [...prev.filter((s) => s.id !== partialId), payload]);
+    // Append the new final to `finalSegments`, then clear the partial — the
+    // next partial event (typically ~330 ms later) will repopulate the
+    // in-flight tail for the next utterance.
+    setFinals(store, (prev) => [...prev, payload]);
+    cancelPendingPartial(store);
+    setPartial(store, null);
   }).then((fn) => {
     if (stores.get(meetingId) !== store) {
       fn();
@@ -219,13 +397,13 @@ function subscribeEvents(store: TranscriptStore): void {
     if (stores.get(meetingId) !== store) return;
     const payload = normalizeSegment(event.payload);
     if (payload.meeting_id !== meetingId) return;
-    // Apply directly — no microtask / rAF indirection. Speechmatics partials
-    // arrive every ~150 ms and each one is its own JS task, so there is no
-    // burst to coalesce in practice. Scheduling them through rAF (the prior
-    // implementation) made the live transcript visibly lag whenever the
-    // active webview was not the one being painted, because background
-    // WebView2 throttles rAF to ~1 Hz.
-    applyPartial(store, payload);
+    // Coalesce to one React notification per animation frame. Speechmatics can
+    // emit several partial revisions inside a single frame; applying each one
+    // synchronously forced a full LiveTranscript reconcile ~3× as often as
+    // needed. rAF keeps the visible tail within one paint while still landing
+    // every partial before the next frame (~16 ms), which is well inside the
+    // ~150 ms Speechmatics cadence.
+    schedulePartialUpdate(store, payload);
   }).then((fn) => {
     if (stores.get(meetingId) !== store) {
       fn();
@@ -288,7 +466,10 @@ function getOrCreateStore(meetingId: string): TranscriptStore {
   if (existing) return existing;
   const store: TranscriptStore = {
     meetingId,
-    segments: [],
+    finalSegments: [],
+    partialSegment: null,
+    combinedSnapshot: EMPTY_COMBINED,
+    lastLabelledSpeakerId: null,
     cursorMs: 0,
     seenIds: new Set(),
     subscribers: new Set(),
@@ -298,6 +479,8 @@ function getOrCreateStore(meetingId: string): TranscriptStore {
     unlistens: [],
     lastCloudSyncRef: null,
     primed: false,
+    pendingPartial: null,
+    partialRafId: null,
   };
   stores.set(meetingId, store);
   // Kick off initial fetch + event subscriptions immediately so the first subscriber
@@ -311,6 +494,7 @@ function getOrCreateStore(meetingId: string): TranscriptStore {
 
 function disposeIfIdle(store: TranscriptStore): void {
   if (store.subscribers.size > 0) return;
+  cancelPendingPartial(store);
   setPollInterval(store, null);
   for (const fn of store.unlistens) {
     try {
@@ -367,13 +551,26 @@ export function useTranscript(
     [meetingId, isActive]
   );
 
-  const getSnapshot = useCallback((): TranscriptSegment[] => {
-    if (!meetingId) return EMPTY_SEGMENTS;
-    const snap = stores.get(meetingId)?.segments;
-    return snap ?? EMPTY_SEGMENTS;
+  // Single combined snapshot — see `TranscriptCombinedSnapshot` rationale.
+  // Three separate `useSyncExternalStore` calls used to register three
+  // callbacks per consumer in `store.subscribers`; one emit invoked 9 cbs
+  // across the three live-transcript windows. Collapsing to one snapshot
+  // brings that to 3 cbs per emit and one snapshot read per consumer.
+  const getCombinedSnapshot = useCallback((): TranscriptCombinedSnapshot => {
+    if (!meetingId) return EMPTY_COMBINED;
+    return stores.get(meetingId)?.combinedSnapshot ?? EMPTY_COMBINED;
   }, [meetingId]);
 
-  const segments = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  const combined = useSyncExternalStore(subscribe, getCombinedSnapshot, getCombinedSnapshot);
+  const finalSegments = combined.finals;
+  const partialSegment = combined.partial;
+
+  // Lazy combined view for legacy consumers (`segments`). Only allocates when
+  // the consumer destructures it AND either input actually changed.
+  const segments = useMemo<TranscriptSegment[]>(() => {
+    if (!partialSegment) return finalSegments;
+    return [...finalSegments, partialSegment];
+  }, [finalSegments, partialSegment]);
 
   // Cross-device cloud sync refresh — refetch the full transcript when the
   // background sync tick stamps a newer `cloudLastSyncedAtUnixMs`.
@@ -390,11 +587,14 @@ export function useTranscript(
     if (!meetingId) return;
     const store = stores.get(meetingId);
     if (!store) return;
-    store.segments = [];
+    store.finalSegments = [];
+    store.partialSegment = null;
+    store.combinedSnapshot = EMPTY_COMBINED;
+    store.lastLabelledSpeakerId = null;
     store.cursorMs = 0;
     store.seenIds = new Set();
     emit(store);
   }, [meetingId]);
 
-  return { segments, clear };
+  return { segments, finalSegments, partialSegment, clear };
 }

@@ -244,6 +244,39 @@ button:disabled,
   border-bottom-color: transparent;
 }
 
+/*
+ * Live transcript row containment. Each sentence sits in its own layout +
+ * paint + style isolation box so the browser doesn't reflow / repaint the
+ * full transcript when the streaming tail row grows by a few characters
+ * (the dominant cost on long meetings: every partial event used to dirty
+ * the whole document's layout pass). `content-visibility: auto` on rows
+ * that are NOT the active streaming tail lets the browser skip rendering
+ * work for offscreen finalised sentences entirely — see
+ * https://developer.chrome.com/docs/web-platform/content-visibility
+ * for why this is safe with `contain-intrinsic-size` providing a layout
+ * hint. `transcript-tail` is applied to the last (in-flight) row so the
+ * fluttering partial is never deferred.
+ */
+.lumen-transcript-row {
+  contain: layout paint style;
+}
+.lumen-transcript-row:not(.transcript-tail) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 3rem;
+}
+/*
+ * The live tail row is the one row that mutates every Speechmatics partial
+ * (~3×/sec). Promoting it to its own compositor layer means the rest of the
+ * transcript is not invalidated when its text grows — paint cost stays bounded
+ * to the row, not the document. `transform: translateZ(0)` is the standard
+ * cross-browser trigger; `will-change: contents` documents intent for
+ * Chromium/WebView2 which is the dominant runtime on Windows.
+ */
+.lumen-transcript-row.transcript-tail {
+  will-change: contents;
+  transform: translateZ(0);
+}
+
 /* Modal destructive confirm — `--lumen-error` is tuned per theme (not Tailwind rose pastels). */
 .lumen-btn-danger {
   color: var(--lumen-error);
@@ -478,12 +511,22 @@ button:disabled,
   }
 }
 
+/* In-flight STT text — muted until the utterance finalises. */
+.transcript-inflight {
+  color: var(--lumen-transcript-partial-text);
+}
+
 .transcript-active {
   border-radius: 0.35rem;
   background-color: var(--lumen-transcript-active-bg);
   box-shadow: inset 0 0 0 1px var(--lumen-transcript-active-border);
   animation: transcript-active-pulse 2.4s ease-in-out infinite;
   will-change: background-color;
+}
+
+/* Live tail keeps highlight wash; text stays provisional until complete. */
+.transcript-active.transcript-inflight {
+  color: var(--lumen-transcript-partial-text);
 }
 
 @media (prefers-reduced-motion: reduce) {
