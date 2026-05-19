@@ -447,6 +447,14 @@ function subscribeEvents(store: TranscriptStore): void {
   listen<string>('speaker-updated', ({ payload }) => {
     if (stores.get(meetingId) !== store) return;
     if (payload !== meetingId) return;
+    // During live capture, finals stream via `transcript-segment` and the
+    // speaker strip refreshes via `useSpeakers`. Polling SQLite / the live
+    // buffer on every new diarization label (S2, S3, …) was redundant IPC
+    // that re-merged the transcript and re-rendered the whole list — the
+    // main source of caption lag/flicker after speaker events. Manual speaker
+    // assignment calls `refreshTranscriptDelta` explicitly after the IPC
+    // succeeds.
+    if (store.activeRefcount > 0) return;
     pollDelta(store);
   }).then((fn) => {
     if (stores.get(meetingId) !== store) {
@@ -631,6 +639,17 @@ export function useTranscript(
   }, [meetingId]);
 
   return { segments, finalSegments, partialSegment, clear };
+}
+
+/**
+ * Pull transcript segment deltas from the backend — used after manual speaker
+ * assignment during live recording (when the `speaker-updated` safety-net poll
+ * is intentionally suppressed).
+ */
+export function refreshTranscriptDelta(meetingId: string | null): void {
+  if (!meetingId) return;
+  const store = stores.get(meetingId);
+  if (store) pollDelta(store);
 }
 
 /** Finals-only subscription — stable while partials stream (~3 Hz). */

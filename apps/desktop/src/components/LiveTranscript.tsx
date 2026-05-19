@@ -11,7 +11,7 @@ import {
 } from 'react';
 import type { HtmlMediaClockMs } from '../hooks/useHtmlMediaClock.js';
 import { useSpeakers } from '../hooks/useSpeakers.js';
-import { useTranscript } from '../hooks/useTranscript.js';
+import { refreshTranscriptDelta, useTranscriptFinals } from '../hooks/useTranscript.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import {
   SMOOTH_JUMP_SUPPRESS_MS,
@@ -33,7 +33,6 @@ import {
   speakerColor,
   speakerOrder,
 } from '../lib/transcript.js';
-import { sentencesWithPartial } from '../lib/transcriptTailView.js';
 import {
   DEFAULT_ESTIMATED_ROW_HEIGHT_PX,
   RowHeightEstimator,
@@ -42,6 +41,8 @@ import {
   expandWindowToIncludeIndexWithHeights,
   scrollTopToCenterRowIndex,
 } from '../lib/transcriptVirtualizer.js';
+import { LiveTranscriptLiveBody } from './LiveTranscriptLiveBody.js';
+import { LiveTranscriptPartialLayer } from './LiveTranscriptPartialLayer.js';
 import { TranscriptSentenceRow, TranscriptStreamingTailRow } from './TranscriptSentenceRow.js';
 
 /** 70% of `window.innerHeight` — used for Audio Playback tab (scroll parent may grow past the window). */
@@ -198,7 +199,7 @@ export function LiveTranscript({
   const isLiveTailFollowMode =
     !inFilePlaybackSync && !hasTranscriptDeepLinkPlayhead && isFollowingLiveRecording;
 
-  const { finalSegments, partialSegment } = useTranscript(meetingId, {
+  const finalSegments = useTranscriptFinals(meetingId, {
     isActive,
     cloudLastSyncedAtUnixMs,
   });
@@ -317,6 +318,9 @@ export function LiveTranscript({
   // ran. Memoise on `finalSegments` (only changes when a final lands) and
   // append the in-flight partial as a single extra sentence on top — partial
   // updates now just re-run the cheap O(1) tail append.
+  const isLiveCaptionMode =
+    isLiveTailFollowMode && !transcriptJumpAnchorPending && !inFilePlaybackSync && activeMs == null;
+
   const finalSentences = useMemo(() => {
     const s = groupIntoSentences(finalSegments);
     if (s.length <= 1) return s;
@@ -335,10 +339,8 @@ export function LiveTranscript({
     playbackHighlightMsOverride,
     playbackUrlAnchorMs,
   ]);
-  const sentences = useMemo(
-    () => sentencesWithPartial(finalSentences, partialSegment),
-    [finalSentences, partialSegment]
-  );
+  // Playback / deep-link paths use finals only (no live partial in this pane).
+  const sentences = finalSentences;
   // `order` only depends on finals — a partial inherits the most recent labelled
   // speaker, so it never introduces a new speaker into the running order, and
   // recomputing it 3×/sec just to get the same array back was pure waste.
@@ -463,11 +465,19 @@ export function LiveTranscript({
   const tailFollowScheduledRef = useRef(false);
   // biome-ignore lint/correctness/useExhaustiveDependencies: scroll on tail content change
   useLayoutEffect(() => {
+    if (isLiveCaptionMode) return;
     if (inFilePlaybackSync || activeMs !== null) return;
     if (!isLiveTailFollowMode) return;
     if (!atBottom) return;
     followLiveTail(scrollRef.current, suppressScrollHandlerUntilRef, tailFollowScheduledRef);
-  }, [liveTailKey, atBottom, activeMs, inFilePlaybackSync, isLiveTailFollowMode]);
+  }, [
+    liveTailKey,
+    atBottom,
+    activeMs,
+    inFilePlaybackSync,
+    isLiveTailFollowMode,
+    isLiveCaptionMode,
+  ]);
 
   // Resize / fonts / split-pane layout can shift scroll metrics without the user scrolling away.
   useEffect(() => {
@@ -482,7 +492,8 @@ export function LiveTranscript({
     return () => ro.disconnect();
   }, []);
 
-  const shouldVirtualize = sentences.length > VIRTUALIZATION_THRESHOLD_ROWS;
+  const liveRowCount = isLiveCaptionMode ? finalSentences.length : sentences.length;
+  const shouldVirtualize = liveRowCount > VIRTUALIZATION_THRESHOLD_ROWS;
 
   // ── Virtualization state ─────────────────────────────────────────────────
   // Below the threshold we render the full list (no risk to active-line scroll
@@ -549,26 +560,19 @@ export function LiveTranscript({
     if (!shouldVirtualize) {
       return {
         firstIndex: 0,
-        endIndex: sentences.length,
+        endIndex: liveRowCount,
         topSpacerPx: 0,
         bottomSpacerPx: 0,
       };
     }
     return computeVirtualWindowFromHeights({
-      totalRows: sentences.length,
+      totalRows: liveRowCount,
       scrollTopPx,
       viewportPx,
       getRowHeight,
       overscanRows: 24,
     });
-  }, [
-    shouldVirtualize,
-    sentences.length,
-    scrollTopPx,
-    viewportPx,
-    getRowHeight,
-    heightCacheVersion,
-  ]);
+  }, [shouldVirtualize, liveRowCount, scrollTopPx, viewportPx, getRowHeight, heightCacheVersion]);
 
   // Keep the playback-highlighted row inside the rendered window so
   // `scrollIntoView` always lands on a real DOM node.
@@ -586,12 +590,12 @@ export function LiveTranscript({
   // the rendered window so the bottom spacer collapses to 0. Without this the
   // virtual scroll height stays an *estimate* and a smooth `scrollIntoView`
   // lands a few hundred px short of the true end on long sessions.
-  if (shouldVirtualize && (isLiveTailFollowMode || atBottom) && sentences.length > 0) {
+  if (shouldVirtualize && (isLiveTailFollowMode || atBottom) && liveRowCount > 0) {
     virtualWindow = expandWindowToIncludeIndexWithHeights(
       virtualWindow,
-      sentences.length - 1,
+      liveRowCount - 1,
       getRowHeight,
-      sentences.length
+      liveRowCount
     );
   }
 
@@ -941,6 +945,135 @@ export function LiveTranscript({
   const shellHeightCss = `${shellHeightPx}px`;
   const fillColumn = layout === 'column-fill';
 
+  const canEdit = enableSpeakerActions && !!meetingId;
+
+  const renderEditControlsForSentence = useCallback(
+    (s: Sentence) =>
+      canEdit && editingSentenceId === s.id ? (
+        <div className="ml-14 mt-1 flex items-center gap-2">
+          <select
+            value={targetSpeakerId}
+            onChange={(e) => setTargetSpeakerId(e.target.value)}
+            className="glass-input rounded px-2 py-1 text-xs"
+            style={{ color: 'var(--lumen-text-primary)' }}
+          >
+            <option value="">Unassigned</option>
+            <optgroup label="This meeting">
+              {speakers.map((sp) => (
+                <option key={sp.id} value={sp.id}>
+                  {sp.name?.trim() || sp.label}
+                </option>
+              ))}
+            </optgroup>
+            {dropdownVoiceProfiles.length > 0 && (
+              <optgroup label="Voice library">
+                {dropdownVoiceProfiles.map((vp) => (
+                  <option key={`vp:${vp.id}`} value={`vp:${vp.id}`}>
+                    {vp.name}
+                  </option>
+                ))}
+              </optgroup>
+            )}
+          </select>
+          <button
+            type="button"
+            className="rounded px-2 py-1 text-xs lumen-interactive-hover"
+            style={{ color: 'var(--lumen-text-secondary)' }}
+            onClick={() => {
+              if (!meetingId) return;
+              void (async () => {
+                let r: { ok: boolean };
+                if (targetSpeakerId.startsWith('vp:')) {
+                  const vpId = targetSpeakerId.slice(3);
+                  r = await invokeWithFeedback<void>('assign_sentence_to_voice_profile', {
+                    meeting_id: meetingId,
+                    meetingId,
+                    start_ms: s.startMs,
+                    startMs: s.startMs,
+                    end_ms: s.endMs,
+                    endMs: s.endMs,
+                    voice_profile_id: vpId,
+                    voiceProfileId: vpId,
+                  });
+                } else {
+                  r = await invokeWithFeedback<void>('assign_sentence_speaker', {
+                    meeting_id: meetingId,
+                    meetingId,
+                    start_ms: s.startMs,
+                    startMs: s.startMs,
+                    end_ms: s.endMs,
+                    endMs: s.endMs,
+                    speaker_id: targetSpeakerId || null,
+                    speakerId: targetSpeakerId || null,
+                  });
+                }
+                if (r.ok) {
+                  setEditingSentenceId(null);
+                  refreshTranscriptDelta(meetingId);
+                }
+              })();
+            }}
+          >
+            Apply
+          </button>
+          <button
+            type="button"
+            className="rounded px-2 py-1 text-xs lumen-interactive-hover"
+            style={{ color: 'var(--lumen-text-muted)' }}
+            onClick={() => setEditingSentenceId(null)}
+          >
+            Cancel
+          </button>
+        </div>
+      ) : null,
+    [canEdit, dropdownVoiceProfiles, editingSentenceId, meetingId, speakers, targetSpeakerId]
+  );
+
+  const renderLiveCaptionRow = useCallback(
+    (s: Sentence, _idx: number) => {
+      const speakerName = displaySpeakerName(s.speakerId, speakerMap, order);
+      const speakerStatus = s.speakerId
+        ? speakerStatusMap.get(s.speakerId) || 'unknown'
+        : 'unknown';
+      const speakerMetaTitle = buildSpeakerMetaTitle(
+        speakerStatus,
+        s.speakerUpdateReason,
+        s.speakerUpdatedAt,
+        enableSpeakerActions
+      );
+      return (
+        <TranscriptSentenceRow
+          key={s.id}
+          sentence={s}
+          speakerName={speakerName}
+          color={speakerColor(s.speakerId, order)}
+          displayMs={s.startMs}
+          formatTime={formatTime}
+          isLatest={false}
+          isSpeakingNow={false}
+          speakerMetaTitle={speakerMetaTitle}
+          canEditSpeaker={canEdit}
+          onEditSpeaker={() => {
+            setEditingSentenceId(s.id);
+            setTargetSpeakerId(s.speakerId ?? '');
+          }}
+          editControls={renderEditControlsForSentence(s)}
+        />
+      );
+    },
+    [
+      canEdit,
+      enableSpeakerActions,
+      order,
+      renderEditControlsForSentence,
+      speakerMap,
+      speakerStatusMap,
+    ]
+  );
+
+  const listIsEmpty = isLiveCaptionMode ? finalSentences.length === 0 : sentences.length === 0;
+  const sentenceCount = isLiveCaptionMode ? finalSentences.length : sentences.length;
+
   return (
     <div
       ref={transcriptShellRef}
@@ -982,14 +1115,14 @@ export function LiveTranscript({
           className="flex items-center gap-3 text-[10px]"
           style={{ color: 'var(--lumen-text-muted)' }}
         >
-          {onSeek && sentences.length > 0 && (
+          {onSeek && sentenceCount > 0 && (
             <span title="Click a timestamp on any line to seek the audio">
               Tap a timestamp to jump in audio
             </span>
           )}
-          {sentences.length > 0 && (
+          {sentenceCount > 0 && (
             <span className="tabular-nums">
-              {sentences.length} {sentences.length === 1 ? 'sentence' : 'sentences'}
+              {sentenceCount} {sentenceCount === 1 ? 'sentence' : 'sentences'}
             </span>
           )}
         </div>
@@ -1004,10 +1137,43 @@ export function LiveTranscript({
           aria-live={isFollowingLiveRecording ? 'polite' : undefined}
           aria-relevant={isFollowingLiveRecording ? 'additions text' : undefined}
         >
-          {sentences.length === 0 ? (
+          {listIsEmpty ? (
             <p className="text-center text-xs italic" style={{ color: 'var(--lumen-text-muted)' }}>
               Listening… first words appear after ~2 seconds of speech.
             </p>
+          ) : isLiveCaptionMode && meetingId ? (
+            <LiveTranscriptPartialLayer
+              meetingId={meetingId}
+              isActive={isActive}
+              finalSentences={finalSentences}
+              scrollRef={scrollRef}
+              atBottom={atBottom}
+              isLiveTailFollowMode={isLiveTailFollowMode}
+              suppressScrollHandlerUntilRef={suppressScrollHandlerUntilRef}
+            >
+              <LiveTranscriptLiveBody
+                finalSentences={finalSentences}
+                shouldVirtualize={shouldVirtualize}
+                virtualWindow={virtualWindow}
+                renderRow={renderLiveCaptionRow}
+                speakerName={(sid) => displaySpeakerName(sid, speakerMap, order)}
+                color={(sid) => speakerColor(sid, order)}
+                formatTime={formatTime}
+                speakerMetaTitle={(sid) => {
+                  const speakerStatus = sid ? speakerStatusMap.get(sid) || 'unknown' : 'unknown';
+                  return (
+                    buildSpeakerMetaTitle(speakerStatus, null, null, enableSpeakerActions) ?? ''
+                  );
+                }}
+                canEditSpeaker={canEdit}
+                editingSentenceId={editingSentenceId}
+                onEditSpeaker={(sentenceId, speakerId) => {
+                  setEditingSentenceId(sentenceId);
+                  setTargetSpeakerId(speakerId ?? '');
+                }}
+                renderEditControls={renderEditControlsForSentence}
+              />
+            </LiveTranscriptPartialLayer>
           ) : (
             <>
               {virtualWindow.topSpacerPx > 0 && (
@@ -1027,16 +1193,6 @@ export function LiveTranscript({
                     idx === playbackHighlightIdx &&
                     (inFilePlaybackSync || (activeMs != null && Number.isFinite(activeMs)));
                   const isLatest = idx === sentences.length - 1;
-                  // The previous "wait until the recording clock has caught
-                  // up to the sentence's startMs" gate strobed the highlight
-                  // on/off at the heartbeat frequency (~10 Hz), because
-                  // Speechmatics partials regularly report a `startMs` a
-                  // few hundred ms ahead of the wall-clock heartbeat. By
-                  // definition, the last in-progress sentence is the one
-                  // being spoken **now** — no clock alignment is needed.
-                  // Dropping the gate also keeps heartbeat-only values
-                  // out of this render path, so the rows no longer reconcile
-                  // 10× per second during recording.
                   const isLiveTailHighlight =
                     !inFilePlaybackSync &&
                     activeMs === null &&
@@ -1044,11 +1200,6 @@ export function LiveTranscript({
                     !s.isComplete &&
                     isLatest;
                   const isSpeakingNow = isPlaybackHighlight || isLiveTailHighlight;
-                  // Flash only the row we just jumped to, and only while the
-                  // one-shot timer is live. The flash sits on the same `<span>`
-                  // as `.transcript-active`, so once `showJumpFlash` flips off
-                  // we're back to the calm pulse without a re-render of the
-                  // sentence's DOM identity.
                   const isJumpFlash = isPlaybackHighlight && !inFilePlaybackSync && showJumpFlash;
                   const speakerName = displaySpeakerName(s.speakerId, speakerMap, order);
                   const speakerStatus = s.speakerId
@@ -1060,7 +1211,6 @@ export function LiveTranscript({
                     s.speakerUpdatedAt,
                     enableSpeakerActions
                   );
-                  const canEdit = enableSpeakerActions && !!meetingId;
                   const seekMs = useSyntheticTimeline
                     ? (syntheticStartMs[idx] ?? s.startMs)
                     : s.startMs;
@@ -1068,95 +1218,8 @@ export function LiveTranscript({
                     useSyntheticTimeline && s.startMs <= 0 && inFilePlaybackSync
                       ? seekMs
                       : s.startMs;
-                  // Editor JSX lives in a side prop so that non-editing rows
-                  // see `editControls === null` and the `TranscriptSentenceRow`
-                  // memo bail-out kicks in. The editor itself only mounts for
-                  // the one row whose id matches `editingSentenceId`, so the
-                  // <select>'s reconciliation cost is paid by exactly one row
-                  // — never the whole list — when speakers / library profiles
-                  // change.
                   const isThisRowEditing = canEdit && editingSentenceId === s.id;
-                  const editControls = isThisRowEditing ? (
-                    <div className="ml-14 mt-1 flex items-center gap-2">
-                      <select
-                        value={targetSpeakerId}
-                        onChange={(e) => setTargetSpeakerId(e.target.value)}
-                        className="glass-input rounded px-2 py-1 text-xs"
-                        style={{ color: 'var(--lumen-text-primary)' }}
-                      >
-                        <option value="">Unassigned</option>
-                        <optgroup label="This meeting">
-                          {speakers.map((sp) => (
-                            <option key={sp.id} value={sp.id}>
-                              {sp.name?.trim() || sp.label}
-                            </option>
-                          ))}
-                        </optgroup>
-                        {dropdownVoiceProfiles.length > 0 && (
-                          <optgroup label="Voice library">
-                            {dropdownVoiceProfiles.map((vp) => (
-                              // `vp:<uuid>` prefix disambiguates voice-profile
-                              // picks from meeting-speaker picks in the single
-                              // <select> value space; the Apply handler routes
-                              // each prefix to its respective IPC.
-                              <option key={`vp:${vp.id}`} value={`vp:${vp.id}`}>
-                                {vp.name}
-                              </option>
-                            ))}
-                          </optgroup>
-                        )}
-                      </select>
-                      <button
-                        type="button"
-                        className="rounded px-2 py-1 text-xs lumen-interactive-hover"
-                        style={{ color: 'var(--lumen-text-secondary)' }}
-                        onClick={() => {
-                          if (!meetingId) return;
-                          void (async () => {
-                            let r: { ok: boolean };
-                            if (targetSpeakerId.startsWith('vp:')) {
-                              const vpId = targetSpeakerId.slice(3);
-                              r = await invokeWithFeedback<void>(
-                                'assign_sentence_to_voice_profile',
-                                {
-                                  meeting_id: meetingId,
-                                  meetingId,
-                                  start_ms: s.startMs,
-                                  startMs: s.startMs,
-                                  end_ms: s.endMs,
-                                  endMs: s.endMs,
-                                  voice_profile_id: vpId,
-                                  voiceProfileId: vpId,
-                                }
-                              );
-                            } else {
-                              r = await invokeWithFeedback<void>('assign_sentence_speaker', {
-                                meeting_id: meetingId,
-                                meetingId,
-                                start_ms: s.startMs,
-                                startMs: s.startMs,
-                                end_ms: s.endMs,
-                                endMs: s.endMs,
-                                speaker_id: targetSpeakerId || null,
-                                speakerId: targetSpeakerId || null,
-                              });
-                            }
-                            if (r.ok) setEditingSentenceId(null);
-                          })();
-                        }}
-                      >
-                        Apply
-                      </button>
-                      <button
-                        type="button"
-                        className="rounded px-2 py-1 text-xs lumen-interactive-hover"
-                        style={{ color: 'var(--lumen-text-muted)' }}
-                        onClick={() => setEditingSentenceId(null)}
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  ) : null;
+                  const editControls = isThisRowEditing ? renderEditControlsForSentence(s) : null;
                   const rowProps = {
                     sentence: s,
                     speakerName,

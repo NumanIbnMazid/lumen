@@ -72,9 +72,16 @@ export function useSpeakers(meetingId: string | null) {
     };
 
     load();
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
     listen<string>('speaker-updated', ({ payload }) => {
       if (cancelled || payload !== meetingId) return;
-      load();
+      if (debounceTimer) clearTimeout(debounceTimer);
+      // Coalesce bursty speaker events during live diarization (S2, S3, … land
+      // within milliseconds) into one `get_speakers` round-trip.
+      debounceTimer = setTimeout(() => {
+        debounceTimer = null;
+        if (!cancelled) load();
+      }, 280);
     }).then((fn) => {
       if (cancelled) fn();
       else unlisten = fn;
@@ -82,6 +89,7 @@ export function useSpeakers(meetingId: string | null) {
 
     return () => {
       cancelled = true;
+      if (debounceTimer) clearTimeout(debounceTimer);
       unlisten?.();
       unlisten = null;
     };
