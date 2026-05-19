@@ -193,7 +193,10 @@ export function LiveTranscript({
   const isLiveTailFollowMode =
     !inFilePlaybackSync && !hasTranscriptDeepLinkPlayhead && isFollowingLiveRecording;
 
-  const { segments } = useTranscript(meetingId, { isActive, cloudLastSyncedAtUnixMs });
+  const { finalSegments, partialSegment } = useTranscript(meetingId, {
+    isActive,
+    cloudLastSyncedAtUnixMs,
+  });
   const { speakers, speakerMap, speakerStatusMap } = useSpeakers(meetingId);
   const [atBottom, setAtBottom] = useState(isLiveTailFollowMode);
   const [editingSentenceId, setEditingSentenceId] = useState<string | null>(null);
@@ -243,8 +246,15 @@ export function LiveTranscript({
     return () => window.clearTimeout(t);
   }, [activeMs, inFilePlaybackSync]);
 
-  const sentences = useMemo(() => {
-    const s = groupIntoSentences(segments);
+  // Hot path: `groupIntoSentences` is O(N) over the *full* transcript and used
+  // to run on every `transcript-partial` event (~3×/sec while recording). On a
+  // long meeting (thousands of finals) that re-derivation was the dominant cost
+  // making captions feel like they were getting slower the longer the session
+  // ran. Memoise on `finalSegments` (only changes when a final lands) and
+  // append the in-flight partial as a single extra sentence on top — partial
+  // updates now just re-run the cheap O(1) tail append.
+  const finalSentences = useMemo(() => {
+    const s = groupIntoSentences(finalSegments);
     if (s.length <= 1) return s;
     const echoDeepLink = !inFilePlaybackSync && activeMs != null && Number.isFinite(activeMs);
     const playbackDeepLink =
@@ -254,9 +264,56 @@ export function LiveTranscript({
     const forceChronological = echoDeepLink || playbackDeepLink;
     if (!forceChronological && !shouldSortByTimestamp(s)) return s;
     return [...s].sort((a, b) => a.startMs - b.startMs || a.id.localeCompare(b.id));
-  }, [segments, activeMs, inFilePlaybackSync, playbackHighlightMsOverride, playbackUrlAnchorMs]);
-  const order = useMemo(() => speakerOrder(sentences), [sentences]);
-  const transcriptTailMs = useMemo(() => maxTranscriptSpanMs(segments), [segments]);
+  }, [
+    finalSegments,
+    activeMs,
+    inFilePlaybackSync,
+    playbackHighlightMsOverride,
+    playbackUrlAnchorMs,
+  ]);
+  const sentences = useMemo(() => {
+    if (!partialSegment) return finalSentences;
+    // Build the single partial sentence directly — it's exactly one row.
+    // Inherit speaker from the last labelled final if the partial arrived
+    // without an explicit speaker_id (mirrors `inheritSpeakerForPartial`'s
+    // intent inside `applyPartialUpdate`).
+    const explicit = partialSegment.speaker_id ?? partialSegment.speakerId ?? null;
+    let inherited = explicit;
+    if (!inherited) {
+      for (let i = finalSentences.length - 1; i >= 0; i--) {
+        const sid = finalSentences[i]?.speakerId ?? null;
+        if (sid) {
+          inherited = sid;
+          break;
+        }
+      }
+    }
+    const text = partialSegment.text.trim();
+    if (!text) return finalSentences;
+    const startMs = Number(partialSegment.start_ms ?? partialSegment.startMs ?? 0);
+    const endMs = Number(partialSegment.end_ms ?? partialSegment.endMs ?? startMs);
+    return [
+      ...finalSentences,
+      {
+        id: partialSegment.id,
+        speakerId: inherited,
+        startMs: Number.isFinite(startMs) ? startMs : 0,
+        endMs: Number.isFinite(endMs) ? endMs : startMs,
+        text,
+        speakerUpdatedAt: partialSegment.speaker_updated_at ?? null,
+        speakerUpdateReason: partialSegment.speaker_update_reason ?? null,
+        isComplete: false,
+      },
+    ];
+  }, [finalSentences, partialSegment]);
+  // `order` only depends on finals — a partial inherits the most recent labelled
+  // speaker, so it never introduces a new speaker into the running order, and
+  // recomputing it 3×/sec just to get the same array back was pure waste.
+  const order = useMemo(() => speakerOrder(finalSentences), [finalSentences]);
+  // `transcriptTailMs` is used for playback timeline math. Partials extend the
+  // tail by at most a few hundred ms — well within the rounding playback uses —
+  // so we compute against finals only to avoid recomputing on every partial.
+  const transcriptTailMs = useMemo(() => maxTranscriptSpanMs(finalSegments), [finalSegments]);
 
   const useSyntheticTimeline = useMemo(
     () => inFilePlaybackSync && needsSyntheticPlaybackTimeline(sentences),

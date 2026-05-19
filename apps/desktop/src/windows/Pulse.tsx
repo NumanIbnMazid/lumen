@@ -162,10 +162,43 @@ export function Pulse() {
   // Always subscribe to transcript events so segments accumulate even when
   // the panel is hidden — no missed events when the user opens the panel.
   // Pulse only opens during an active recording, so the polling can run fast.
-  const { segments } = useTranscript(meetingId, { isActive: true });
+  const { finalSegments, partialSegment } = useTranscript(meetingId, { isActive: true });
   const { speakerMap } = useSpeakers(meetingId);
-  const sentences = useMemo(() => groupIntoSentences(segments), [segments]);
-  const order = useMemo(() => speakerOrder(sentences), [sentences]);
+  // Memoise the heavy group on the stable finals reference; partials append
+  // as a single O(1) sentence on top. See LiveTranscript for the full
+  // rationale — same hot path.
+  const finalSentences = useMemo(() => groupIntoSentences(finalSegments), [finalSegments]);
+  const sentences = useMemo(() => {
+    if (!partialSegment) return finalSentences;
+    const text = partialSegment.text.trim();
+    if (!text) return finalSentences;
+    let inherited = partialSegment.speaker_id ?? partialSegment.speakerId ?? null;
+    if (!inherited) {
+      for (let i = finalSentences.length - 1; i >= 0; i--) {
+        const sid = finalSentences[i]?.speakerId ?? null;
+        if (sid) {
+          inherited = sid;
+          break;
+        }
+      }
+    }
+    const startMs = Number(partialSegment.start_ms ?? partialSegment.startMs ?? 0);
+    const endMs = Number(partialSegment.end_ms ?? partialSegment.endMs ?? startMs);
+    return [
+      ...finalSentences,
+      {
+        id: partialSegment.id,
+        speakerId: inherited,
+        startMs: Number.isFinite(startMs) ? startMs : 0,
+        endMs: Number.isFinite(endMs) ? endMs : startMs,
+        text,
+        speakerUpdatedAt: partialSegment.speaker_updated_at ?? null,
+        speakerUpdateReason: partialSegment.speaker_update_reason ?? null,
+        isComplete: false,
+      },
+    ];
+  }, [finalSentences, partialSegment]);
+  const order = useMemo(() => speakerOrder(finalSentences), [finalSentences]);
 
   const expandedWindowHeight = useMemo(
     () => pulseExpandedWindowHeight(showRecordingChrome),

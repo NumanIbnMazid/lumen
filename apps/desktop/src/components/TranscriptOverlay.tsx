@@ -28,12 +28,46 @@ function displaySpeakerName(
 export function TranscriptOverlay({ meetingId }: Props) {
   // Overlay window only exists during an active recording, so the polling
   // safety net should run fast (500ms) to recover from any dropped events.
-  const { segments } = useTranscript(meetingId, { isActive: true });
+  const { finalSegments, partialSegment } = useTranscript(meetingId, { isActive: true });
   const { speakerMap } = useSpeakers(meetingId);
   const bottomRef = useRef<HTMLDivElement>(null);
 
-  const sentences = useMemo(() => groupIntoSentences(segments), [segments]);
-  const order = useMemo(() => speakerOrder(sentences), [sentences]);
+  // Memoise the heavy group on the stable finals reference; partial updates
+  // (~3×/sec) used to re-run `groupIntoSentences` over the full transcript
+  // and were the dominant frontend cost on long meetings. Append the partial
+  // as a single sentence on top with O(1) work.
+  const finalSentences = useMemo(() => groupIntoSentences(finalSegments), [finalSegments]);
+  const sentences = useMemo(() => {
+    if (!partialSegment) return finalSentences;
+    const text = partialSegment.text.trim();
+    if (!text) return finalSentences;
+    let inherited = partialSegment.speaker_id ?? partialSegment.speakerId ?? null;
+    if (!inherited) {
+      for (let i = finalSentences.length - 1; i >= 0; i--) {
+        const sid = finalSentences[i]?.speakerId ?? null;
+        if (sid) {
+          inherited = sid;
+          break;
+        }
+      }
+    }
+    const startMs = Number(partialSegment.start_ms ?? partialSegment.startMs ?? 0);
+    const endMs = Number(partialSegment.end_ms ?? partialSegment.endMs ?? startMs);
+    return [
+      ...finalSentences,
+      {
+        id: partialSegment.id,
+        speakerId: inherited,
+        startMs: Number.isFinite(startMs) ? startMs : 0,
+        endMs: Number.isFinite(endMs) ? endMs : startMs,
+        text,
+        speakerUpdatedAt: partialSegment.speaker_updated_at ?? null,
+        speakerUpdateReason: partialSegment.speaker_update_reason ?? null,
+        isComplete: false,
+      },
+    ];
+  }, [finalSentences, partialSegment]);
+  const order = useMemo(() => speakerOrder(finalSentences), [finalSentences]);
 
   const sentenceCount = sentences.length;
   // biome-ignore lint/correctness/useExhaustiveDependencies: scroll on new sentence
