@@ -285,6 +285,33 @@ impl LiveTranscriptBuffer {
         }
     }
 
+    /// Reassign every in-memory segment overlapping `[start_ms, end_ms]` to
+    /// `speaker_id`. Used by the Transcript tab's per-sentence speaker picker
+    /// while capture is still in RAM — SQLite rows do not exist yet, so
+    /// updating the DB alone would leave the live UI on the old diarization
+    /// label until stop/finalize.
+    pub fn assign_speaker_for_range(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        speaker_id: Option<&str>,
+        reason: &str,
+    ) -> usize {
+        let now = now_ms();
+        let mut count = 0usize;
+        let mut segments = self.segments.write().expect("segments lock poisoned");
+        for row in segments.iter_mut() {
+            if row.end_ms < start_ms || row.start_ms > end_ms {
+                continue;
+            }
+            row.speaker_id = speaker_id.map(|s| s.to_string());
+            row.speaker_updated_at = Some(now);
+            row.speaker_update_reason = Some(reason.to_string());
+            count += 1;
+        }
+        count
+    }
+
     pub fn apply_speaker_name_if_in_buffer(&self, speaker_id: &str, name: &str) -> Option<String> {
         let trimmed = name.trim();
         let mut map = self
@@ -449,6 +476,38 @@ mod tests {
         let drained = b.take_pending_identifiers_for_speaker(&sid);
         assert_eq!(drained, vec!["id-a".to_string()]);
         assert!(b.pending_identifiers_for_label("S1").is_empty());
+    }
+
+    #[test]
+    fn assign_speaker_for_range_updates_overlapping_segments() {
+        let b = LiveTranscriptBuffer::new("m-assign".into());
+        let (r1, _) = b.push_final_segment(0, 500, "a".into(), Some("en".into()), None, Some("S1"));
+        let (r2, _) =
+            b.push_final_segment(500, 1000, "b".into(), Some("en".into()), None, Some("S1"));
+        let (r3, _) =
+            b.push_final_segment(1000, 1500, "c".into(), Some("en".into()), None, Some("S2"));
+        let _ = b.push_final_segment(1500, 2000, "d".into(), Some("en".into()), None, Some("S2"));
+
+        let s1_id = r1.speaker_id.clone().expect("s1");
+        let s2_id = r3.speaker_id.clone().expect("s2");
+        assert_ne!(s1_id, s2_id);
+
+        let cursor = r2.created_at;
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let updated = b.assign_speaker_for_range(400, 1200, Some(&s2_id), "manual_sentence_assign");
+        assert_eq!(updated, 3);
+
+        let segs = b.snapshot_segments();
+        assert_eq!(segs[0].speaker_id.as_deref(), Some(s2_id.as_str()));
+        assert_eq!(segs[1].speaker_id.as_deref(), Some(s2_id.as_str()));
+        assert_eq!(segs[2].speaker_id.as_deref(), Some(s2_id.as_str()));
+        assert_eq!(segs[3].speaker_id.as_deref(), Some(s2_id.as_str()));
+
+        let delta = b.snapshot_segments_since(cursor);
+        assert_eq!(delta.len(), 3);
+        assert!(delta
+            .iter()
+            .all(|r| r.speaker_id.as_deref() == Some(s2_id.as_str())));
     }
 
     #[test]
