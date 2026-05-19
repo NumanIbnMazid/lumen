@@ -726,11 +726,16 @@ function PlaybackTab({
 }) {
   const location = useLocation();
   const navigate = useNavigate();
-  const { segments } = useTranscript(meetingId, {
+  const { finalSegments } = useTranscript(meetingId, {
     isActive: isLive,
     cloudLastSyncedAtUnixMs: cloudLastSyncedAtUnixMs ?? null,
   });
-  const sentences = useMemo(() => groupIntoSentences(segments), [segments]);
+  // SessionDetail's downstream consumers (audio playback chapters, tape-clock
+  // seek) read sentence start/end positions. The in-flight partial never has
+  // stable timestamps anyway (Speechmatics finalises them only at commit), so
+  // group finals only — the partial would just add a sub-second tail every
+  // ~330 ms and trigger the whole memo chain on every partial event.
+  const sentences = useMemo(() => groupIntoSentences(finalSegments), [finalSegments]);
   const [playbackOsPath, setPlaybackOsPath] = useState<string | null>(null);
   const [audioSrc, setAudioSrc] = useState<string | null>(null);
   /** WAV duration from Rust when WebView2 cannot read `HTMLMediaElement.duration`. */

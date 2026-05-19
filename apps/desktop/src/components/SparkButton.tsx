@@ -53,7 +53,7 @@ export function SparkButton({ collapsed = false }: Props) {
     return (
       <button
         type="button"
-        title="Recording in progress — click to open Pulse"
+        aria-label="Open Pulse"
         onClick={() =>
           void invokeWithFeedback<void>('open_pulse_window', {
             meeting_id: meetingId ?? '',
@@ -93,7 +93,7 @@ export function SparkButton({ collapsed = false }: Props) {
     return (
       <button
         type="button"
-        title="Paused — click to open Pulse"
+        aria-label="Open Pulse"
         onClick={() =>
           void invokeWithFeedback<void>('open_pulse_window', {
             meeting_id: meetingId ?? '',

@@ -23,6 +23,46 @@ export function scheduleInstantScrollToBottom(
   });
 }
 
+/**
+ * Stable fingerprint for "did the live-tail content change?" — flips when the
+ * tail sentence id changes OR when its text grows (partial extending the same
+ * sentence). Using only the id misses partial growth on the same sentence —
+ * that's the "last lines get hidden because no auto-scroll fired" bug.
+ */
+export function liveTailContentFingerprint(
+  sentences: ReadonlyArray<{ id: string; text: string; isComplete: boolean }>
+): string {
+  if (sentences.length === 0) return 'empty';
+  const tail = sentences[sentences.length - 1];
+  if (!tail) return 'empty';
+  return `${sentences.length}:${tail.id}:${tail.text.length}:${tail.isComplete ? '1' : '0'}`;
+}
+
+/**
+ * rAF-coalesced live-tail follower. Multiple partials in the same frame
+ * collapse into a single `scrollTop` write, and the write always reads the
+ * freshest `scrollHeight` after layout (double rAF). Pass the same
+ * `scheduledRef` across calls so a burst of partials never queues redundant
+ * rAFs.
+ */
+export function followLiveTail(
+  scrollEl: HTMLElement | null,
+  suppressUntilMsRef: { current: number },
+  scheduledRef: { current: boolean }
+): void {
+  if (!scrollEl) return;
+  if (scheduledRef.current) return;
+  scheduledRef.current = true;
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      scheduledRef.current = false;
+      if (!scrollEl.isConnected) return;
+      suppressUntilMsRef.current = Date.now() + LIVE_TAIL_SCROLL_SUPPRESS_MS;
+      scrollEl.scrollTop = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
+    });
+  });
+}
+
 export function distanceFromBottom(el: HTMLElement): number {
   return el.scrollHeight - el.scrollTop - el.clientHeight;
 }

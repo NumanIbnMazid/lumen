@@ -472,7 +472,7 @@ export function SettingsPage() {
                   <Field
                     label="Portal region"
                     requirement="required"
-                    hint="Must match API key issuance (wrong region → HTTP 401)"
+                    hint="Must match API key issuance (wrong region → HTTP 401). Pick the geographically closest region — live caption lag is dominated by network round-trip to Speechmatics."
                   >
                     <select
                       className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm outline-none focus:glass-input-focus"
@@ -480,19 +480,24 @@ export function SettingsPage() {
                       value={form.speechmaticsRegion || 'eu1'}
                       onChange={(e) => set('speechmaticsRegion', e.target.value)}
                     >
-                      <option value="eu1">EU (eu1)</option>
-                      <option value="eu2">EU West (eu2)</option>
-                      <option value="us1">US (us1)</option>
-                      <option value="us2">US (us2)</option>
-                      <option value="uk">UK (uk)</option>
-                      <option value="au1">Australia (au1)</option>
+                      <option value="eu1">EU (eu1) — best for Europe</option>
+                      <option value="eu2">EU West (eu2) — best for Western Europe</option>
+                      <option value="us1">US East (us1) — best for North America</option>
+                      <option value="us2">US West (us2) — best for North America</option>
+                      <option value="uk">UK (uk) — best for UK / Ireland</option>
+                      <option value="au1">Australia (au1) — best for Asia / Oceania</option>
                     </select>
+                    <p className="mt-1 text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
+                      If your live transcript feels laggy: the wrong region adds 200-400 ms of
+                      round-trip on every caption. From South / Southeast Asia or Oceania, switching
+                      to <code>au1</code> typically saves ~250 ms versus <code>eu1</code>.
+                    </p>
                   </Field>
 
                   <Field
                     label="Live caption mode"
                     requirement="optional"
-                    hint="Real-time only — the post-meeting transcript always uses Enhanced"
+                    hint="Stored preference — live captions and cross-session voice ID now always use Enhanced so speaker enrollment is consistent. The post-meeting transcript also uses Enhanced."
                   >
                     <select
                       className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm outline-none focus:glass-input-focus"
@@ -506,16 +511,15 @@ export function SettingsPage() {
                       }
                     >
                       <option value="standard">
-                        Standard — lowest latency live captions (default)
+                        Standard — historical setting (no longer reduces live latency)
                       </option>
                       <option value="enhanced">
-                        Enhanced — more stable wording, slightly slower finals
+                        Enhanced — best wording + speaker matching (default behavior)
                       </option>
                     </select>
                     <p className="mt-1 text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
-                      Post-meeting transcription always uses Enhanced. Standard keeps live captions
-                      closest to real time; Enhanced revises partials less often but may feel
-                      slightly slower.
+                      Live captions are bounded at 700 ms by Speechmatics' realtime API regardless
+                      of mode. Region (above) and network round-trip dominate perceived lag.
                     </p>
                   </Field>
 

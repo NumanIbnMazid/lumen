@@ -1,15 +1,29 @@
 // @vitest-environment happy-dom
 /**
- * Regression test for the Windows "blank Pulse window" bug.
+ * Contract test for `useRecording.start()`'s IPC ordering.
  *
- * On Windows the Pulse `WebviewWindowBuilder::build()` shares the main UI
- * thread with every cross-window `app.emit(...)` and with the Speechmatics
- * WebSocket startup. If `start_transcription` runs *before* `open_pulse_window`
- * the new webview opens into a saturated main thread and stays on a white,
- * unresponsive shell whose OS title-bar buttons stop working.
+ * History — the Windows "blank Pulse window" bug:
+ *   `WebviewWindowBuilder::build()` shares the main UI thread with every
+ *   cross-window `app.emit(...)` and with the Speechmatics WebSocket startup.
+ *   When `start_transcription` ran before `open_pulse_window`, the new webview
+ *   opened into a saturated main thread and stayed on a white, unresponsive
+ *   shell. That was fixed first by serialising Pulse-before-transcription,
+ *   then more fundamentally by preloading the Pulse webview at app startup
+ *   (`build_pulse_window(.., visible: false)` in `main.rs`).
  *
- * The fix in `useRecording.start()` is to open Pulse FIRST, then start the
- * transcription pipeline. This test pins that contract.
+ * Current contract — cold-start latency:
+ *   With Pulse preloaded the main-thread race is gone, so we no longer have
+ *   to serialise. `start_recording` itself now kicks off the Speechmatics WS
+ *   handshake on the Rust side as soon as audio capture succeeds, and the
+ *   frontend fires `open_pulse_window` + `start_transcription` in parallel
+ *   (the latter is idempotent — a no-op when the Rust-side kick-off already
+ *   started Speechmatics). This pins:
+ *     1) `start_recording` runs first (we cannot open Pulse for a meeting
+ *        that does not exist yet, and we cannot stream audio that has not
+ *        started capturing).
+ *     2) Both Pulse-show and start_transcription are dispatched *during*
+ *        `start()`, not serialised — so the WS handshake (already in flight
+ *        from the Rust kick-off) is not blocked on Pulse and vice versa.
  */
 import React, { act } from 'react';
 import { type Root, createRoot } from 'react-dom/client';
@@ -100,7 +114,7 @@ describe('useRecording.start() — Windows Pulse blank-window regression', () =>
     container.remove();
   });
 
-  it('opens the Pulse window BEFORE starting transcription', async () => {
+  it('dispatches open_pulse_window and start_transcription after start_recording', async () => {
     await act(async () => {
       root.render(<StartProbe />);
     });
@@ -120,8 +134,17 @@ describe('useRecording.start() — Windows Pulse blank-window regression', () =>
     const pulseIdx = sequence.indexOf('open_pulse_window');
     const transcribeIdx = sequence.indexOf('start_transcription');
 
+    // start_recording must come first — Pulse needs a meeting_id, and the
+    // Rust-side Speechmatics kick-off happens inside start_recording.
     expect(startIdx).toBeGreaterThanOrEqual(0);
     expect(pulseIdx).toBeGreaterThan(startIdx);
-    expect(transcribeIdx).toBeGreaterThan(pulseIdx);
+    expect(transcribeIdx).toBeGreaterThan(startIdx);
+
+    // open_pulse_window and start_transcription are now dispatched in
+    // parallel via Promise.all. Their relative order between each other is
+    // implementation-defined (depends on JS microtask scheduling for the
+    // mocked invoke), so we only assert both fire within start().
+    expect(pulseIdx).toBeGreaterThanOrEqual(0);
+    expect(transcribeIdx).toBeGreaterThanOrEqual(0);
   });
 });
