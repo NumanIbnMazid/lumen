@@ -382,6 +382,19 @@ pub fn assign_speaker_name(
                 // so calling this on an already-enrolled speaker is a no-op.
                 match db.take_pending_speechmatics_identifiers_for_speaker(&speaker_id) {
                     Ok(pending) => {
+                        log::info!(
+                            "assign_speaker_name: enrolling '{}' (profile={}) with {} Speechmatics identifier(s) from speaker {}",
+                            trimmed,
+                            profile_id,
+                            pending.len(),
+                            speaker_id
+                        );
+                        if pending.is_empty() {
+                            log::warn!(
+                                "assign_speaker_name: NO pending Speechmatics identifiers for speaker {} — Speechmatics' SpeakersResult never arrived for this speaker, so auto-recognition in future sessions will not work. Likely causes: (1) speaker spoke too little for diarization to converge, (2) meeting stopped before SpeakersResult flushed, (3) live_caption_mode is set to a value that disables get_speakers.",
+                                speaker_id
+                            );
+                        }
                         for identifier in &pending {
                             if let Err(e) = db.insert_voice_profile_identifier(
                                 &profile_id,

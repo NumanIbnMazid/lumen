@@ -352,10 +352,26 @@ async fn stream_once(
 
     let known_speakers = build_speechmatics_enrollments(&db).unwrap_or_default();
     let diarization_cfg = if known_speakers.is_empty() {
+        log::info!(
+            "[speechmatics] start: no enrolled speakers in voice library — auto-recognition off"
+        );
         json!({
             "get_speakers": true
         })
     } else {
+        let total_ids: usize = known_speakers.iter().map(|s| s.identifiers.len()).sum();
+        log::info!(
+            "[speechmatics] start: sending {} enrolled speaker(s) with {} total voice-print identifier(s) to StartRecognition",
+            known_speakers.len(),
+            total_ids
+        );
+        for s in &known_speakers {
+            log::debug!(
+                "[speechmatics] start: enrollment label='{}' identifiers={}",
+                s.label,
+                s.identifiers.len()
+            );
+        }
         let speakers_payload: Vec<Value> = known_speakers
             .iter()
             .map(|s| {
@@ -370,19 +386,32 @@ async fn stream_once(
             "speakers": speakers_payload
         })
     };
-    // Cross-session speaker ID still wants `enhanced` for diarization quality,
-    // but `max_delay_mode` is pinned to `"fixed"` so live captions arrive on a
-    // strict 0.7 s budget. `"flexible"` lets Speechmatics stretch the delay up
-    // to 4 s when it is "thinking", which is the dominant source of the laggy
-    // / stuttering live transcript the user sees on Echo and Pulse. Speaker
-    // labels still attach to each segment — they just ride the fast path.
+    // Pin to `enhanced` always. We tried respecting the user's `standard`
+    // choice for speed, but Speechmatics' standard operating point emits
+    // weaker `speaker_identifiers` on its `SpeakersResult` payloads, which
+    // silently broke cross-session voice matching: the very first meeting
+    // (where the user enrolls a name) was being recorded with standard
+    // mode, so the identifiers stashed for that voice profile were too
+    // soft for `enhanced`-trained matching in subsequent meetings to lock
+    // on. Pinning enhanced means enrollment quality is consistent across
+    // sessions. The per-frame inference cost vs standard is small relative
+    // to the 0.7 s `max_delay` floor — caption latency is dominated by
+    // that floor plus network RTT, not by operating-point inference.
+    //
+    // `max_delay_mode = "fixed"` keeps the worst-case server-side budget
+    // strictly at 0.7 s; `"flexible"` lets Speechmatics stretch toward
+    // 4 s on ambiguous speech, which is what users perceive as captions
+    // "arriving in big chunks every 1-2 seconds".
     let speaker_id_active = !known_speakers.is_empty();
-    let effective_operating_point = if speaker_id_active {
-        "enhanced"
-    } else {
-        operating_point.as_str()
-    };
+    let effective_operating_point = "enhanced";
     let max_delay_mode = "fixed";
+    log::info!(
+        "[speechmatics] start: operating_point={} max_delay_mode={} max_delay=0.7 speaker_id_active={} user_pref={}",
+        effective_operating_point,
+        max_delay_mode,
+        speaker_id_active,
+        operating_point
+    );
 
     ws_tx
         .send(Message::Text(
@@ -720,13 +749,18 @@ fn persist_speakers_result(
 
 fn apply_speakers_result_to_live_buffer(
     v: &Value,
-    _meeting_id: &str,
+    meeting_id: &str,
     db: &Arc<DbHandle>,
     buf: &LiveTranscriptBuffer,
 ) -> bool {
     let Some(items) = v["speakers"].as_array() else {
         return false;
     };
+    log::info!(
+        "[speechmatics] SpeakersResult arrived (meeting={}) with {} speaker block(s)",
+        meeting_id,
+        items.len()
+    );
     let mut changed = false;
     for item in items {
         let Some(label) = item["label"].as_str() else {
@@ -734,8 +768,17 @@ fn apply_speakers_result_to_live_buffer(
         };
         let identifiers = speechmatics_item_identifiers(item);
         if identifiers.is_empty() {
+            log::debug!(
+                "[speechmatics] SpeakersResult: label='{}' has no identifiers — skipping",
+                label
+            );
             continue;
         }
+        log::info!(
+            "[speechmatics] SpeakersResult: label='{}' carries {} identifier(s)",
+            label,
+            identifiers.len()
+        );
         if buf.merge_pending_identifiers_for_label(label, &identifiers) {
             changed = true;
         }
@@ -747,14 +790,29 @@ fn apply_speakers_result_to_live_buffer(
         // was the dominant source of misattribution complaints. Legitimate
         // enrollment carry-over keeps working because Speechmatics itself
         // emits the matching identifier on its `SpeakersResult` payload.
-        if let Some((vp_id, vp_name)) = db
-            .lookup_voice_profile_for_speechmatics_identifiers(&identifiers)
-            .ok()
-            .flatten()
-        {
-            if buf.apply_voice_profile_recognition_for_label(label, &vp_id, &vp_name) {
-                changed = true;
+        match db.lookup_voice_profile_for_speechmatics_identifiers(&identifiers) {
+            Ok(Some((vp_id, vp_name))) => {
+                log::info!(
+                    "[speechmatics] auto-recognized label='{}' as voice_profile '{}' (id={})",
+                    label,
+                    vp_name,
+                    vp_id
+                );
+                if buf.apply_voice_profile_recognition_for_label(label, &vp_id, &vp_name) {
+                    changed = true;
+                }
             }
+            Ok(None) => {
+                log::info!(
+                    "[speechmatics] no voice_profile match for label='{}' identifiers (this is a new voice — name the speaker to enroll)",
+                    label
+                );
+            }
+            Err(e) => log::warn!(
+                "[speechmatics] voice_profile lookup for label='{}' failed: {}",
+                label,
+                e
+            ),
         }
     }
     changed

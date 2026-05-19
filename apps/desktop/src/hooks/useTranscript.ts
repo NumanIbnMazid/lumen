@@ -186,11 +186,12 @@ function recomputePollInterval(store: TranscriptStore): void {
   // While live (`activeRefcount > 0`) the in-memory live buffer pushes every
   // final segment via the `transcript-segment` event channel, and partials
   // are not persisted, so the poll has nothing useful to fetch in steady
-  // state. We keep a slow safety-net poll (2 s) only to recover from a
-  // dropped event on Windows WebView2 under heavy load — previously this
-  // ran at 500 ms which produced ~2 React state attempts per second per
-  // open transcript surface for no benefit.
-  setPollInterval(store, store.activeRefcount > 0 ? 2000 : 5000);
+  // state. We keep a slow safety-net poll while recording to recover from
+  // a dropped event on Windows WebView2 under heavy load. 800 ms is a
+  // middle ground: short enough that the user does not stare at a frozen
+  // transcript for two seconds when a single event drops, long enough to
+  // avoid pointless re-renders when the event channel is healthy.
+  setPollInterval(store, store.activeRefcount > 0 ? 800 : 5000);
 }
 
 function subscribeEvents(store: TranscriptStore): void {
