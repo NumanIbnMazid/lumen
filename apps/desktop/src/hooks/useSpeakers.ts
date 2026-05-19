@@ -8,6 +8,16 @@ export interface Speaker {
   meetingId?: string;
   label: string;
   name: string | null;
+  /**
+   * UUID of the linked `voice_profile` row, or null when this diarized
+   * cluster has not been tied to a saved voice yet. Lets the per-sentence
+   * assignment dropdown deduplicate "Alice (meeting speaker)" against
+   * "Alice (voice library)" without showing two equivalent options.
+   *
+   * The Rust `SpeakerRow` struct does NOT use `#[serde(rename_all =
+   * "camelCase")]`, so the wire field is `voice_profile_id`.
+   */
+  voice_profile_id?: string | null;
   match_source: string;
   matchSource?: string;
 }
@@ -33,6 +43,7 @@ export function speakerListsEqual(a: Speaker[], b: Speaker[]): boolean {
     if (x.id !== y.id) return false;
     if (x.label !== y.label) return false;
     if ((x.name ?? null) !== (y.name ?? null)) return false;
+    if ((x.voice_profile_id ?? null) !== (y.voice_profile_id ?? null)) return false;
     const xSource = x.matchSource ?? x.match_source ?? null;
     const ySource = y.matchSource ?? y.match_source ?? null;
     if (xSource !== ySource) return false;

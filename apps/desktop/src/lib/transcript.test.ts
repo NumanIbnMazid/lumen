@@ -7,7 +7,9 @@ import {
   sentenceIndexAtRecapJump,
 } from './transcript.js';
 
-function P(payload: Partial<TranscriptSegment> & Pick<TranscriptSegment, 'id' | 'text'>): TranscriptSegment {
+function P(
+  payload: Partial<TranscriptSegment> & Pick<TranscriptSegment, 'id' | 'text'>
+): TranscriptSegment {
   return {
     meeting_id: 'm',
     start_ms: 0,
@@ -163,7 +165,13 @@ describe('mergePartialIntoSentences', () => {
     ];
     const out = mergePartialIntoSentences(
       finals,
-      P({ id: 'partial:m', text: 'next thought', speaker_id: 'spk-1', start_ms: 1100, end_ms: 1400 })
+      P({
+        id: 'partial:m',
+        text: 'next thought',
+        speaker_id: 'spk-1',
+        start_ms: 1100,
+        end_ms: 1400,
+      })
     );
     expect(out).toHaveLength(2);
     expect(out[1]?.id).toBe('partial:m');

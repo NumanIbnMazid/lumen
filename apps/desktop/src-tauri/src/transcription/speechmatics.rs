@@ -253,11 +253,6 @@ async fn stream_with_reconnect(
         reconnect_attempt += 1;
 
         let backoff = reconnect_backoff_ms(reconnect_attempt);
-        log::info!(
-            "[speechmatics] reconnect attempt={} backoff_ms={}",
-            reconnect_attempt,
-            backoff
-        );
         let sleep = tokio::time::sleep(Duration::from_millis(backoff));
         tokio::pin!(sleep);
         tokio::select! {
@@ -284,7 +279,7 @@ async fn stream_once(
     native_rate: u32,
     language: Option<String>,
     region_slug: String,
-    operating_point: String,
+    _operating_point: String,
     db: Arc<DbHandle>,
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     stop_signal: &mut tokio::sync::watch::Receiver<bool>,
@@ -352,26 +347,10 @@ async fn stream_once(
 
     let known_speakers = build_speechmatics_enrollments(&db).unwrap_or_default();
     let diarization_cfg = if known_speakers.is_empty() {
-        log::info!(
-            "[speechmatics] start: no enrolled speakers in voice library — auto-recognition off"
-        );
         json!({
             "get_speakers": true
         })
     } else {
-        let total_ids: usize = known_speakers.iter().map(|s| s.identifiers.len()).sum();
-        log::info!(
-            "[speechmatics] start: sending {} enrolled speaker(s) with {} total voice-print identifier(s) to StartRecognition",
-            known_speakers.len(),
-            total_ids
-        );
-        for s in &known_speakers {
-            log::debug!(
-                "[speechmatics] start: enrollment label='{}' identifiers={}",
-                s.label,
-                s.identifiers.len()
-            );
-        }
         let speakers_payload: Vec<Value> = known_speakers
             .iter()
             .map(|s| {
@@ -402,16 +381,8 @@ async fn stream_once(
     // strictly at 0.7 s; `"flexible"` lets Speechmatics stretch toward
     // 4 s on ambiguous speech, which is what users perceive as captions
     // "arriving in big chunks every 1-2 seconds".
-    let speaker_id_active = !known_speakers.is_empty();
     let effective_operating_point = "enhanced";
     let max_delay_mode = "fixed";
-    log::info!(
-        "[speechmatics] start: operating_point={} max_delay_mode={} max_delay=0.7 speaker_id_active={} user_pref={}",
-        effective_operating_point,
-        max_delay_mode,
-        speaker_id_active,
-        operating_point
-    );
 
     ws_tx
         .send(Message::Text(
@@ -603,36 +574,16 @@ async fn recv_messages_loop(
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     stop_signal: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<StreamExit, String> {
-    // Cadence diagnostics: count partials + finals received over a sliding
-    // 5 s window so the perceived "captions arrive in big chunks every
-    // 1-2 seconds" complaint can be ground-truthed against what Speechmatics
-    // is actually emitting on the wire (vs. the WebView2 / React render).
-    let mut window_start = tokio::time::Instant::now();
-    let mut partial_count: u32 = 0;
-    let mut final_count: u32 = 0;
     loop {
-        if window_start.elapsed() >= Duration::from_secs(5) {
-            log::info!(
-                "[speechmatics] cadence: {} partial(s) + {} final(s) in last 5s (= {:.1} partials/s)",
-                partial_count,
-                final_count,
-                partial_count as f64 / 5.0
-            );
-            window_start = tokio::time::Instant::now();
-            partial_count = 0;
-            final_count = 0;
-        }
         match ws_rx.next().await {
             Some(Ok(Message::Text(t))) => {
                 let v: Value = serde_json::from_str(&t).unwrap_or_default();
                 match v["message"].as_str() {
                     Some("AddTranscript") => {
-                        final_count += 1;
                         emit_segment(&v, &meeting_id, &db, &app, live_buffer.as_ref());
                     }
                     Some("AddPartialTranscript") => {
-                        partial_count += 1;
-                        emit_partial(&v, &meeting_id, &app);
+                        emit_partial(&v, &meeting_id, &app, live_buffer.as_ref());
                     }
                     Some("SpeakersResult") => {
                         persist_speakers_result(
@@ -769,18 +720,13 @@ fn persist_speakers_result(
 
 fn apply_speakers_result_to_live_buffer(
     v: &Value,
-    meeting_id: &str,
+    _meeting_id: &str,
     db: &Arc<DbHandle>,
     buf: &LiveTranscriptBuffer,
 ) -> bool {
     let Some(items) = v["speakers"].as_array() else {
         return false;
     };
-    log::info!(
-        "[speechmatics] SpeakersResult arrived (meeting={}) with {} speaker block(s)",
-        meeting_id,
-        items.len()
-    );
     let mut changed = false;
     for item in items {
         let Some(label) = item["label"].as_str() else {
@@ -788,17 +734,8 @@ fn apply_speakers_result_to_live_buffer(
         };
         let identifiers = speechmatics_item_identifiers(item);
         if identifiers.is_empty() {
-            log::debug!(
-                "[speechmatics] SpeakersResult: label='{}' has no identifiers — skipping",
-                label
-            );
             continue;
         }
-        log::info!(
-            "[speechmatics] SpeakersResult: label='{}' carries {} identifier(s)",
-            label,
-            identifiers.len()
-        );
         if buf.merge_pending_identifiers_for_label(label, &identifiers) {
             changed = true;
         }
@@ -820,23 +757,17 @@ fn apply_speakers_result_to_live_buffer(
         //      have a `voice_profile_identifier` row, so generic Speechmatics
         //      labels (S1/Speaker 2/etc., which `is_valid_speechmatics_enrollment_label`
         //      refuses to enroll) cannot reach a profile through this path.
-        let matched = db
+        let by_identifier = db
             .lookup_voice_profile_for_speechmatics_identifiers(&identifiers)
             .ok()
-            .flatten()
-            .or_else(|| {
-                db.lookup_enrolled_voice_profile_by_label(label)
-                    .ok()
-                    .flatten()
-            });
+            .flatten();
+        let matched = by_identifier.clone().or_else(|| {
+            db.lookup_enrolled_voice_profile_by_label(label)
+                .ok()
+                .flatten()
+        });
         match matched {
             Some((vp_id, vp_name)) => {
-                log::info!(
-                    "[speechmatics] auto-recognized label='{}' as voice_profile '{}' (id={})",
-                    label,
-                    vp_name,
-                    vp_id
-                );
                 if buf.apply_voice_profile_recognition_for_label(label, &vp_id, &vp_name) {
                     changed = true;
                 }
@@ -861,12 +792,7 @@ fn apply_speakers_result_to_live_buffer(
                     }
                 }
             }
-            None => {
-                log::info!(
-                    "[speechmatics] no voice_profile match for label='{}' identifiers (this is a new voice — name the speaker to enroll)",
-                    label
-                );
-            }
+            None => {}
         }
     }
     changed
@@ -947,23 +873,20 @@ pub fn replay_pending_speaker_results(
     buffer: &LiveTranscriptBuffer,
 ) -> bool {
     let mut changed = false;
-    for v in buffer.take_pending_speaker_results() {
+    let queued = buffer.take_pending_speaker_results();
+    for v in queued {
         if persist_speakers_result_db(&v, meeting_id, db) {
             changed = true;
         }
     }
-    if db
+    let promoted_idents = db
         .backfill_voice_identifiers_from_pending_speakers()
-        .map(|n| n > 0)
-        .unwrap_or(false)
-    {
+        .unwrap_or(0);
+    if promoted_idents > 0 {
         changed = true;
     }
-    if db
-        .backfill_speaker_names_from_voice_profiles()
-        .map(|n| n > 0)
-        .unwrap_or(false)
-    {
+    let promoted_names = db.backfill_speaker_names_from_voice_profiles().unwrap_or(0);
+    if promoted_names > 0 {
         changed = true;
     }
     changed
@@ -1014,6 +937,27 @@ fn emit_segment(
             speaker_label.as_deref(),
         );
         if is_new_speaker {
+            // Immediate label-echo recognition: when Speechmatics returns a
+            // word with `speaker = "Alice"` it's confirming that the voice
+            // biometrically matches the enrollment we shipped for "Alice" in
+            // StartRecognition. Without this lookup the buffer-side speaker
+            // sits with `name = None` until the (often end-of-stream)
+            // SpeakersResult lands — which is exactly the "S1 the whole
+            // session, then suddenly Alice after stop" UX the user reported.
+            //
+            // Safety: `lookup_enrolled_voice_profile_by_label` requires a
+            // matching profile to already have a `voice_profile_identifier`
+            // row, and `is_valid_speechmatics_enrollment_label` refuses to
+            // ever ENROLL labels that look like Speechmatics' generic
+            // diarization tags ("S1", "S2", …). So generic labels can never
+            // reach this branch through that table; only labels we deliberately
+            // shipped in our enrollment payload can match.
+            if let Some(ref label) = speaker_label {
+                if let Ok(Some((vp_id, vp_name))) = db.lookup_enrolled_voice_profile_by_label(label)
+                {
+                    buf.apply_voice_profile_recognition_for_label(label, &vp_id, &vp_name);
+                }
+            }
             emit_nonblocking(app, "speaker-updated", meeting_id.to_string());
         }
         emit_nonblocking(
@@ -1087,7 +1031,12 @@ fn emit_segment(
     }
 }
 
-fn emit_partial(v: &Value, meeting_id: &str, app: &tauri::AppHandle) {
+fn emit_partial(
+    v: &Value,
+    meeting_id: &str,
+    app: &tauri::AppHandle,
+    live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
+) {
     let meta = &v["metadata"];
     let start_ms = (meta["start_time"].as_f64().unwrap_or(0.0) * 1000.0) as i64;
     let end_ms = (meta["end_time"].as_f64().unwrap_or(0.0) * 1000.0) as i64;
@@ -1096,12 +1045,27 @@ fn emit_partial(v: &Value, meeting_id: &str, app: &tauri::AppHandle) {
         return;
     }
 
-    let lang = v["results"]
+    let first_word = v["results"]
         .as_array()
-        .and_then(|r| r.iter().find(|w| w["type"] == "word"))
+        .and_then(|r| r.iter().find(|w| w["type"] == "word"));
+    let lang = first_word
         .and_then(|w| w["alternatives"][0]["language"].as_str())
         .unwrap_or("en")
         .to_string();
+    // Resolve the diarization label Speechmatics already assigns to partial words
+    // (`alternatives[0].speaker`) to the in-memory speaker UUID created when the
+    // matching final landed. Without this the frontend has to guess and just
+    // inherits whatever speaker the previous final used, so a mid-utterance
+    // speaker change ("Alice finishes. Bob starts.") renders Bob's in-flight
+    // partial as Alice until Bob's first final commits ~700 ms later. With
+    // diarization enabled in `StartRecognition` the partial stream is already
+    // diarized — surfacing that label gives the speaker badge the right answer
+    // immediately, keeps `mergePartialIntoSentences`'s same-speaker
+    // continuation rule honest, and avoids a flicker when the final lands.
+    let speaker_id = first_word
+        .and_then(|w| w["alternatives"][0]["speaker"].as_str())
+        .filter(|s| !s.is_empty())
+        .and_then(|label| live_buffer.and_then(|buf| buf.speaker_id_by_label(label)));
     // Direct emit (no async-runtime hop). The Windows stop-time deadlock that
     // `emit_nonblocking` guards against only happens for events fired while
     // the speechmatics worker is being joined inside `stop_recording`. By the
@@ -1116,7 +1080,7 @@ fn emit_partial(v: &Value, meeting_id: &str, app: &tauri::AppHandle) {
             end_ms,
             text,
             language: lang,
-            speaker_id: None,
+            speaker_id,
         },
     );
 }

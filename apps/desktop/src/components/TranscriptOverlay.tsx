@@ -1,12 +1,14 @@
-import { useEffect, useMemo, useRef } from 'react';
+import { useLayoutEffect, useMemo, useRef } from 'react';
 import { useSpeakers } from '../hooks/useSpeakers.js';
 import { useTranscript } from '../hooks/useTranscript.js';
+import { followLiveTail, liveTailContentFingerprint } from '../lib/liveTranscriptScroll.js';
 import {
   groupIntoSentences,
   mergePartialIntoSentences,
   speakerColor,
   speakerOrder,
 } from '../lib/transcript.js';
+import { TranscriptSentenceRow } from './TranscriptSentenceRow.js';
 
 interface Props {
   meetingId: string | null;
@@ -35,7 +37,10 @@ export function TranscriptOverlay({ meetingId }: Props) {
   // safety net should run fast (500ms) to recover from any dropped events.
   const { finalSegments, partialSegment } = useTranscript(meetingId, { isActive: true });
   const { speakerMap } = useSpeakers(meetingId);
-  const bottomRef = useRef<HTMLDivElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  /** Stays true while the user is parked at the live tail; ignored by overlay (always follow). */
+  const suppressScrollHandlerUntilRef = useRef(0);
+  const tailFollowScheduledRef = useRef(false);
 
   // Memoise the heavy group on the stable finals reference; partial updates
   // (~3×/sec) used to re-run `groupIntoSentences` over the full transcript
@@ -50,11 +55,14 @@ export function TranscriptOverlay({ meetingId }: Props) {
   );
   const order = useMemo(() => speakerOrder(finalSentences), [finalSentences]);
 
-  const sentenceCount = sentences.length;
-  // biome-ignore lint/correctness/useExhaustiveDependencies: scroll on new sentence
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [sentenceCount]);
+  // Live overlay is always pinned to the tail — track new sentences AND partial
+  // text growth on the existing tail row (sentence id stays stable while text
+  // extends, so a row-count-only effect missed the last few lines).
+  const liveTailKey = liveTailContentFingerprint(sentences);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: scroll on tail content change
+  useLayoutEffect(() => {
+    followLiveTail(scrollRef.current, suppressScrollHandlerUntilRef, tailFollowScheduledRef);
+  }, [liveTailKey]);
 
   return (
     <div
@@ -100,7 +108,7 @@ export function TranscriptOverlay({ meetingId }: Props) {
       </div>
 
       {/* ── Transcript area ───────────────────────────────────────────── */}
-      <div className="flex-1 overflow-y-auto px-4 py-3 space-y-1">
+      <div ref={scrollRef} className="flex-1 overflow-y-auto px-4 py-3 space-y-1">
         {sentences.length === 0 ? (
           <div className="flex h-full items-center justify-center">
             <p className="text-xs italic" style={{ color: 'var(--lumen-text-muted)' }}>
@@ -109,53 +117,28 @@ export function TranscriptOverlay({ meetingId }: Props) {
           </div>
         ) : (
           sentences.map((s, idx) => {
-            const color = speakerColor(s.speakerId, order);
-            const speakerName = displaySpeakerName(s.speakerId, speakerMap, order);
             const isLatest = idx === sentences.length - 1;
             return (
               <div
                 key={s.id}
-                className="flex items-start gap-3 rounded-xl px-3 py-2 transition-colors"
+                className="rounded-xl px-3 py-2"
                 style={isLatest ? { backgroundColor: 'var(--lumen-hover-surface)' } : undefined}
               >
-                {/* Timestamp */}
-                <span
-                  className="shrink-0 pt-px font-mono text-[10px] tabular-nums leading-5 opacity-75"
-                  style={color.labelStyle}
-                >
-                  {formatTime(s.startMs)}
-                </span>
-
-                {/* Text */}
-                <p
-                  className={`text-[13px] leading-relaxed ${
-                    isLatest ? 'opacity-100' : 'opacity-75'
-                  }`}
-                  style={color.lineStyle}
-                >
-                  <span
-                    className="mr-2 inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide"
-                    style={{
-                      borderColor: 'var(--lumen-glass-border-strong)',
-                      background: 'var(--lumen-glass-fill-strong)',
-                      ...color.labelStyle,
-                    }}
-                  >
-                    {speakerName}
-                  </span>
-                  {s.text}
-                  {!s.isComplete && (
-                    <span
-                      className="ml-1 inline-block h-3.5 w-0.5 animate-pulse rounded-full align-middle"
-                      style={{ background: 'var(--lumen-text-muted)' }}
-                    />
-                  )}
-                </p>
+                <TranscriptSentenceRow
+                  sentence={s}
+                  speakerName={displaySpeakerName(s.speakerId, speakerMap, order)}
+                  color={speakerColor(s.speakerId, order)}
+                  displayMs={s.startMs}
+                  formatTime={formatTime}
+                  isLatest={isLatest}
+                  isSpeakingNow={!s.isComplete && isLatest}
+                  size="sm"
+                  className={isLatest ? '' : 'opacity-90'}
+                />
               </div>
             );
           })
         )}
-        <div ref={bottomRef} />
       </div>
 
       {/* ── Subtle bottom gradient fade ───────────────────────────────── */}

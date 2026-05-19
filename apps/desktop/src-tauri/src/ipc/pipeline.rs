@@ -382,13 +382,6 @@ pub fn assign_speaker_name(
                 // so calling this on an already-enrolled speaker is a no-op.
                 match db.take_pending_speechmatics_identifiers_for_speaker(&speaker_id) {
                     Ok(pending) => {
-                        log::info!(
-                            "assign_speaker_name: enrolling '{}' (profile={}) with {} Speechmatics identifier(s) from speaker {}",
-                            trimmed,
-                            profile_id,
-                            pending.len(),
-                            speaker_id
-                        );
                         if pending.is_empty() {
                             log::warn!(
                                 "assign_speaker_name: NO pending Speechmatics identifiers for speaker {} — Speechmatics' SpeakersResult never arrived for this speaker, so auto-recognition in future sessions will not work. Likely causes: (1) speaker spoke too little for diarization to converge, (2) meeting stopped before SpeakersResult flushed, (3) live_caption_mode is set to a value that disables get_speakers.",
@@ -514,6 +507,42 @@ pub fn assign_sentence_speaker(
         db.set_speaker_match_source(&speaker_id, "manual")
             .map_err(|e| e.to_string())?;
     }
+    let _ = app.emit("speaker-updated", meeting_id);
+    Ok(())
+}
+
+/// Assign a sentence range to a voice profile from the library, even when no
+/// diarized speaker in this meeting has been tagged with that profile yet.
+///
+/// Why a separate IPC and not just "rename S3 to Bob": that rename mutates
+/// EVERY sentence attributed to the S3 diarization cluster — usually wrong if
+/// only a single sentence was misattributed. This IPC creates (or reuses) a
+/// synthetic per-meeting speaker linked to the chosen voice profile and
+/// reassigns just the requested sentence range, leaving the rest of S3 intact.
+#[tauri::command]
+pub fn assign_sentence_to_voice_profile(
+    meeting_id: String,
+    start_ms: i64,
+    end_ms: i64,
+    voice_profile_id: String,
+    db: tauri::State<'_, Arc<DbHandle>>,
+    app: AppHandle,
+) -> Result<(), String> {
+    crate::ipc::validation::validate_meeting_id(&meeting_id)?;
+    crate::ipc::validation::validate_voice_profile_id(&voice_profile_id)?;
+    let speaker_id = db
+        .find_or_create_speaker_for_voice_profile(&meeting_id, &voice_profile_id)
+        .map_err(|e| e.to_string())?;
+    db.assign_speaker_for_range(
+        &meeting_id,
+        start_ms,
+        end_ms,
+        Some(&speaker_id),
+        "manual_sentence_assign_voice_profile",
+    )
+    .map_err(|e| e.to_string())?;
+    db.set_speaker_match_source(&speaker_id, "manual")
+        .map_err(|e| e.to_string())?;
     let _ = app.emit("speaker-updated", meeting_id);
     Ok(())
 }

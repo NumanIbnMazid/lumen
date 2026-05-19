@@ -313,9 +313,16 @@ export function speakerColor(speakerId: string | null, speakerOrder: string[]): 
 
 /** Distinct speaker ids in the order they first appear — drives palette index. */
 export function speakerOrder(sentences: Sentence[]): string[] {
-  const seen: string[] = [];
+  // O(N) with a Set instead of the prior O(N·K) `Array.includes` scan — on
+  // a long meeting (`N ≈ thousands`, `K ≈ unique speakers`) this used to
+  // dominate the hot-path memo whenever finals changed.
+  const seen = new Set<string>();
+  const order: string[] = [];
   for (const s of sentences) {
-    if (s.speakerId && !seen.includes(s.speakerId)) seen.push(s.speakerId);
+    const sid = s.speakerId;
+    if (!sid || seen.has(sid)) continue;
+    seen.add(sid);
+    order.push(sid);
   }
-  return seen;
+  return order;
 }

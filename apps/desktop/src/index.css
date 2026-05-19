@@ -264,6 +264,18 @@ button:disabled,
   content-visibility: auto;
   contain-intrinsic-size: auto 3rem;
 }
+/*
+ * The live tail row is the one row that mutates every Speechmatics partial
+ * (~3×/sec). Promoting it to its own compositor layer means the rest of the
+ * transcript is not invalidated when its text grows — paint cost stays bounded
+ * to the row, not the document. `transform: translateZ(0)` is the standard
+ * cross-browser trigger; `will-change: contents` documents intent for
+ * Chromium/WebView2 which is the dominant runtime on Windows.
+ */
+.lumen-transcript-row.transcript-tail {
+  will-change: contents;
+  transform: translateZ(0);
+}
 
 /* Modal destructive confirm — `--lumen-error` is tuned per theme (not Tailwind rose pastels). */
 .lumen-btn-danger {
@@ -499,12 +511,22 @@ button:disabled,
   }
 }
 
+/* In-flight STT text — muted until the utterance finalises. */
+.transcript-inflight {
+  color: var(--lumen-transcript-partial-text);
+}
+
 .transcript-active {
   border-radius: 0.35rem;
   background-color: var(--lumen-transcript-active-bg);
   box-shadow: inset 0 0 0 1px var(--lumen-transcript-active-border);
   animation: transcript-active-pulse 2.4s ease-in-out infinite;
   will-change: background-color;
+}
+
+/* Live tail keeps highlight wash; text stays provisional until complete. */
+.transcript-active.transcript-inflight {
+  color: var(--lumen-transcript-partial-text);
 }
 
 @media (prefers-reduced-motion: reduce) {

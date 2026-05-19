@@ -9,28 +9,31 @@ use crate::{
     transcription::TranscriptionHandle,
 };
 
-#[tauri::command]
-pub fn start_transcription(
+/// Spawns the Speechmatics streamer for the active recording.
+///
+/// Pulled out of the `start_transcription` IPC so `start_recording` can kick
+/// off the WebSocket handshake on the Rust side, in parallel with
+/// `open_pulse_window` on the frontend. Eliminates the ~500 ms cold-start tax
+/// where the UI flipped to "Recording" but the WS handshake had not yet
+/// started because the frontend awaited Pulse first.
+///
+/// Returns `Ok(None)` if Speechmatics is not configured (caller treats as
+/// non-fatal). Returns `Ok(Some(())) `on successful kick-off. Returns `Err`
+/// only for real failures (already running, audio not started).
+pub(crate) fn kick_off_speechmatics(
     app: tauri::AppHandle,
     meeting_id: String,
-    _language: Option<String>,
-    _model: Option<String>,
-    transcription: State<'_, Arc<TranscriptionHandle>>,
-    audio: State<'_, Arc<RecordingHandle>>,
-    db: State<'_, Arc<DbHandle>>,
-) -> Result<(), String> {
+    transcription: &Arc<TranscriptionHandle>,
+    audio: &Arc<RecordingHandle>,
+    db: &Arc<DbHandle>,
+) -> Result<Option<()>, String> {
     let settings = get_settings();
-    let key = settings
+    let Some(key) = settings
         .speechmatics_api_key
         .filter(|k| !k.trim().is_empty())
-        .ok_or_else(|| {
-            let batch_hi = settings.transcription_backend.trim().to_ascii_lowercase();
-            if batch_hi == "assemblyai" {
-                "Speechmatics API key not configured — live captions always use Speechmatics. Offline transcript after recording uses AssemblyAI as configured.".to_string()
-            } else {
-                "Speechmatics API key not configured. Add it in Settings → Speechmatics.".to_string()
-            }
-        })?;
+    else {
+        return Ok(None);
+    };
 
     let configured_language = settings.transcription_language.trim().to_string();
     let configured_language = if configured_language.is_empty() || configured_language == "auto" {
@@ -62,10 +65,48 @@ pub fn start_transcription(
             key,
             region,
             live_caption_mode,
-            Arc::clone(&db),
+            Arc::clone(db),
             Some(live_buffer),
         )
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    Ok(Some(()))
+}
+
+#[tauri::command]
+pub fn start_transcription(
+    app: tauri::AppHandle,
+    meeting_id: String,
+    _language: Option<String>,
+    _model: Option<String>,
+    transcription: State<'_, Arc<TranscriptionHandle>>,
+    audio: State<'_, Arc<RecordingHandle>>,
+    db: State<'_, Arc<DbHandle>>,
+) -> Result<(), String> {
+    // `start_recording` already kicked off Speechmatics on the Rust side as
+    // soon as audio capture succeeded. If the streamer is already running for
+    // this meeting we return `Ok(())` (idempotent — frontend can call this for
+    // backwards compatibility without erroring). Only attempt a fresh start if
+    // nothing is running yet (e.g. user toggled live captions off and back on
+    // mid-session, or pre-warmed start failed silently because settings
+    // weren't loaded yet).
+    if transcription.active_backend().is_some() {
+        return Ok(());
+    }
+    match kick_off_speechmatics(app, meeting_id, &transcription, &audio, &db)? {
+        Some(()) => Ok(()),
+        None => Err({
+            let batch_hi = get_settings()
+                .transcription_backend
+                .trim()
+                .to_ascii_lowercase();
+            if batch_hi == "assemblyai" {
+                "Speechmatics API key not configured — live captions always use Speechmatics. Offline transcript after recording uses AssemblyAI as configured.".to_string()
+            } else {
+                "Speechmatics API key not configured. Add it in Settings → Speechmatics."
+                    .to_string()
+            }
+        }),
+    }
 }
 
 #[tauri::command]
