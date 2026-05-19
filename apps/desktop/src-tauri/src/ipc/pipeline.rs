@@ -478,6 +478,65 @@ pub fn confirm_speaker_match(
     Ok(())
 }
 
+/// When the user picks who a diarized cluster (e.g. `S1`) is from the
+/// per-sentence dropdown, redirect the whole cluster — past segments, the
+/// Speakers strip, and future Speechmatics finals — not just the clicked
+/// sentence range.
+fn apply_sentence_speaker_cluster_redirect(
+    meeting_id: &str,
+    start_ms: i64,
+    end_ms: i64,
+    target_speaker_id: &str,
+    reason: &str,
+    db: &DbHandle,
+    audio: &crate::audio::RecordingHandle,
+) -> Result<(), String> {
+    let target = db
+        .get_speaker(target_speaker_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("speaker {target_speaker_id} not found"))?;
+
+    let source_id = audio
+        .live_transcript_if_matches(meeting_id)
+        .and_then(|buf| buf.dominant_speaker_id_in_range(start_ms, end_ms))
+        .or_else(|| {
+            db.dominant_speaker_id_in_range(meeting_id, start_ms, end_ms)
+                .ok()
+                .flatten()
+        });
+
+    let Some(source_id) = source_id else {
+        db.assign_speaker_for_range(
+            meeting_id,
+            start_ms,
+            end_ms,
+            Some(target_speaker_id),
+            reason,
+        )
+        .map_err(|e| e.to_string())?;
+        if let Some(buf) = audio.live_transcript_if_matches(meeting_id) {
+            buf.assign_speaker_for_range(start_ms, end_ms, Some(target_speaker_id), reason);
+        }
+        return Ok(());
+    };
+
+    if source_id == target_speaker_id {
+        return Ok(());
+    }
+
+    if let Some(buf) = audio.live_transcript_if_matches(meeting_id) {
+        if let Some(label) = buf.diarization_label_for_speaker_id(&source_id) {
+            buf.redirect_diarization_label_to_speaker(&label, target, reason);
+        } else {
+            buf.reassign_all_segments_from_speaker(&source_id, target_speaker_id, reason);
+        }
+    }
+
+    db.merge_meeting_speaker_into_target(meeting_id, &source_id, target_speaker_id, reason)
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 #[tauri::command]
 pub fn assign_sentence_speaker(
     meeting_id: String,
@@ -497,14 +556,24 @@ pub fn assign_sentence_speaker(
     } else {
         "manual_sentence_reset"
     };
-    db.assign_speaker_for_range(&meeting_id, start_ms, end_ms, speaker_id.as_deref(), reason)
-        .map_err(|e| e.to_string())?;
-    if let Some(buf) = audio.live_transcript_if_matches(&meeting_id) {
-        buf.assign_speaker_for_range(start_ms, end_ms, speaker_id.as_deref(), reason);
-    }
-    if let Some(speaker_id) = speaker_id {
-        db.set_speaker_match_source(&speaker_id, "manual")
+    if let Some(ref target_id) = speaker_id {
+        apply_sentence_speaker_cluster_redirect(
+            &meeting_id,
+            start_ms,
+            end_ms,
+            target_id,
+            reason,
+            &db,
+            &audio,
+        )?;
+        db.set_speaker_match_source(target_id, "manual")
             .map_err(|e| e.to_string())?;
+    } else {
+        db.assign_speaker_for_range(&meeting_id, start_ms, end_ms, None, reason)
+            .map_err(|e| e.to_string())?;
+        if let Some(buf) = audio.live_transcript_if_matches(&meeting_id) {
+            buf.assign_speaker_for_range(start_ms, end_ms, None, reason);
+        }
     }
     let _ = app.emit("speaker-updated", meeting_id);
     Ok(())
@@ -513,11 +582,9 @@ pub fn assign_sentence_speaker(
 /// Assign a sentence range to a voice profile from the library, even when no
 /// diarized speaker in this meeting has been tagged with that profile yet.
 ///
-/// Why a separate IPC and not just "rename S3 to Bob": that rename mutates
-/// EVERY sentence attributed to the S3 diarization cluster — usually wrong if
-/// only a single sentence was misattributed. This IPC creates (or reuses) a
-/// synthetic per-meeting speaker linked to the chosen voice profile and
-/// reassigns just the requested sentence range, leaving the rest of S3 intact.
+/// When the clicked sentence belongs to a diarization cluster (`S1`, `S2`, …)
+/// the whole cluster is redirected to the chosen voice profile so the Speakers
+/// strip drops the anonymous label and future finals keep the identified name.
 #[tauri::command]
 pub fn assign_sentence_to_voice_profile(
     meeting_id: String,
@@ -534,11 +601,15 @@ pub fn assign_sentence_to_voice_profile(
         .find_or_create_speaker_for_voice_profile(&meeting_id, &voice_profile_id)
         .map_err(|e| e.to_string())?;
     const REASON: &str = "manual_sentence_assign_voice_profile";
-    db.assign_speaker_for_range(&meeting_id, start_ms, end_ms, Some(&speaker_id), REASON)
-        .map_err(|e| e.to_string())?;
-    if let Some(buf) = audio.live_transcript_if_matches(&meeting_id) {
-        buf.assign_speaker_for_range(start_ms, end_ms, Some(&speaker_id), REASON);
-    }
+    apply_sentence_speaker_cluster_redirect(
+        &meeting_id,
+        start_ms,
+        end_ms,
+        &speaker_id,
+        REASON,
+        &db,
+        &audio,
+    )?;
     db.set_speaker_match_source(&speaker_id, "manual")
         .map_err(|e| e.to_string())?;
     let _ = app.emit("speaker-updated", meeting_id);
