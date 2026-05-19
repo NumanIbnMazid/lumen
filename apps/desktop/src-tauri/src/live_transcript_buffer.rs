@@ -158,7 +158,22 @@ impl LiveTranscriptBuffer {
             .speakers_by_label
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        g.values().cloned().collect()
+        let mut by_id: HashMap<String, SpeakerRow> = HashMap::new();
+        for row in g.values() {
+            match by_id.get(&row.id) {
+                Some(existing) => {
+                    let prefer_new = row.name.as_ref().is_some_and(|n| !n.trim().is_empty())
+                        && existing.name.as_ref().is_none_or(|n| n.trim().is_empty());
+                    if prefer_new {
+                        by_id.insert(row.id.clone(), row.clone());
+                    }
+                }
+                None => {
+                    by_id.insert(row.id.clone(), row.clone());
+                }
+            }
+        }
+        by_id.into_values().collect()
     }
 
     pub fn contains_speaker_id(&self, speaker_id: &str) -> bool {
@@ -275,6 +290,13 @@ impl LiveTranscriptBuffer {
             .unwrap_or_default()
     }
 
+    pub fn pending_identifiers_for_speaker(&self, speaker_id: &str) -> Vec<String> {
+        let Some(label) = self.diarization_label_for_speaker_id(speaker_id) else {
+            return Vec::new();
+        };
+        self.pending_identifiers_for_label(&label)
+    }
+
     fn touch_segments_for_speaker(&self, speaker_id: &str, now: i64, reason: &str) {
         let mut segments = self.segments.write().expect("segments lock poisoned");
         for row in segments.iter_mut() {
@@ -283,6 +305,133 @@ impl LiveTranscriptBuffer {
                 row.speaker_update_reason = Some(reason.to_string());
             }
         }
+    }
+
+    /// Speechmatics diarization label (map key) for a speaker UUID, if any.
+    pub fn diarization_label_for_speaker_id(&self, speaker_id: &str) -> Option<String> {
+        self.speakers_by_label
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(_, s)| s.id == speaker_id)
+            .map(|(label, _)| label.clone())
+    }
+
+    /// Most common `speaker_id` among segments overlapping `[start_ms, end_ms]`.
+    pub fn dominant_speaker_id_in_range(&self, start_ms: i64, end_ms: i64) -> Option<String> {
+        let g = self.segments.read().unwrap_or_else(|e| e.into_inner());
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for row in g.iter() {
+            if row.end_ms < start_ms || row.start_ms > end_ms {
+                continue;
+            }
+            if let Some(ref sid) = row.speaker_id {
+                *counts.entry(sid.clone()).or_default() += 1;
+            }
+        }
+        counts
+            .into_iter()
+            .max_by_key(|(_, count)| *count)
+            .map(|(sid, _)| sid)
+    }
+
+    /// Point a diarization label (e.g. `S1`) at `target`, reassign every
+    /// segment that belonged to the old cluster, and drop the orphaned speaker
+    /// row so the Speakers strip and future finals show the identified person.
+    pub fn redirect_diarization_label_to_speaker(
+        &self,
+        label: &str,
+        mut target: SpeakerRow,
+        reason: &str,
+    ) -> bool {
+        if label.is_empty() {
+            return false;
+        }
+        let now = now_ms();
+        let old_id = self
+            .speakers_by_label
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(label)
+            .map(|s| s.id.clone());
+
+        if old_id.as_deref() == Some(target.id.as_str()) {
+            let mut map = self
+                .speakers_by_label
+                .write()
+                .expect("speakers lock poisoned");
+            if let Some(s) = map.get_mut(label) {
+                if target.name.as_ref().is_some_and(|n| !n.trim().is_empty()) {
+                    s.name = target.name.clone();
+                }
+                if target.voice_profile_id.is_some() {
+                    s.voice_profile_id = target.voice_profile_id.clone();
+                }
+                s.match_source = "manual".to_string();
+                s.updated_at = Some(now);
+            }
+            drop(map);
+            self.touch_segments_for_speaker(&target.id, now, reason);
+            return true;
+        }
+
+        let display_label = target
+            .name
+            .as_deref()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or(target.label.as_str())
+            .to_string();
+        target.label = display_label;
+        target.match_source = "manual".to_string();
+        target.updated_at = Some(now);
+
+        if let Some(ref old) = old_id {
+            let mut segments = self.segments.write().expect("segments lock poisoned");
+            for row in segments.iter_mut() {
+                if row.speaker_id.as_deref() == Some(old.as_str()) {
+                    row.speaker_id = Some(target.id.clone());
+                    row.speaker_updated_at = Some(now);
+                    row.speaker_update_reason = Some(reason.to_string());
+                }
+            }
+            let mut map = self
+                .speakers_by_label
+                .write()
+                .expect("speakers lock poisoned");
+            map.retain(|k, s| k == label || s.id != *old);
+            map.insert(label.to_string(), target);
+        } else {
+            let mut map = self
+                .speakers_by_label
+                .write()
+                .expect("speakers lock poisoned");
+            map.insert(label.to_string(), target);
+        }
+        true
+    }
+
+    /// Reassign every segment from one speaker UUID to another (no label remap).
+    pub fn reassign_all_segments_from_speaker(
+        &self,
+        from_speaker_id: &str,
+        to_speaker_id: &str,
+        reason: &str,
+    ) -> usize {
+        if from_speaker_id == to_speaker_id {
+            return 0;
+        }
+        let now = now_ms();
+        let mut count = 0usize;
+        let mut segments = self.segments.write().expect("segments lock poisoned");
+        for row in segments.iter_mut() {
+            if row.speaker_id.as_deref() == Some(from_speaker_id) {
+                row.speaker_id = Some(to_speaker_id.to_string());
+                row.speaker_updated_at = Some(now);
+                row.speaker_update_reason = Some(reason.to_string());
+                count += 1;
+            }
+        }
+        count
     }
 
     /// Reassign every in-memory segment overlapping `[start_ms, end_ms]` to
@@ -476,6 +625,46 @@ mod tests {
         let drained = b.take_pending_identifiers_for_speaker(&sid);
         assert_eq!(drained, vec!["id-a".to_string()]);
         assert!(b.pending_identifiers_for_label("S1").is_empty());
+    }
+
+    #[test]
+    fn redirect_diarization_label_reassigns_all_cluster_segments_and_future_lookup() {
+        let b = LiveTranscriptBuffer::new("m-redir".into());
+        let (r1, _) = b.push_final_segment(0, 500, "a".into(), Some("en".into()), None, Some("S1"));
+        let (r2, _) =
+            b.push_final_segment(500, 1000, "b".into(), Some("en".into()), None, Some("S1"));
+        let (r3, _) =
+            b.push_final_segment(1000, 1500, "c".into(), Some("en".into()), None, Some("S2"));
+        let s1_id = r1.speaker_id.clone().expect("s1");
+        assert_eq!(r2.speaker_id, r1.speaker_id);
+
+        let target = SpeakerRow {
+            id: "alice-id".into(),
+            meeting_id: "m-redir".into(),
+            label: "Alice".into(),
+            name: Some("Alice".into()),
+            voice_profile_id: Some("vp-1".into()),
+            match_source: "manual".into(),
+            created_at: now_ms(),
+            updated_at: None,
+        };
+        assert!(b.redirect_diarization_label_to_speaker("S1", target, "manual_sentence_assign"));
+
+        let segs = b.snapshot_segments();
+        assert_eq!(segs[0].speaker_id.as_deref(), Some("alice-id"));
+        assert_eq!(segs[1].speaker_id.as_deref(), Some("alice-id"));
+        assert_eq!(segs[2].speaker_id, r3.speaker_id);
+
+        assert_eq!(b.speaker_id_by_label("S1").as_deref(), Some("alice-id"));
+        assert_eq!(b.snapshot_speakers().len(), 2);
+        assert!(b
+            .snapshot_speakers()
+            .iter()
+            .all(|s| s.id != s1_id || s.name.as_deref() == Some("Alice")));
+
+        let (r4, _) =
+            b.push_final_segment(1500, 2000, "d".into(), Some("en".into()), None, Some("S1"));
+        assert_eq!(r4.speaker_id.as_deref(), Some("alice-id"));
     }
 
     #[test]

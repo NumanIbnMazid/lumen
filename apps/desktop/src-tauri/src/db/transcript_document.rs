@@ -264,7 +264,7 @@ pub(crate) fn transcript_json_from_live_buffer(
     let speaker_json: Vec<TranscriptSpeakerJson> = speakers
         .into_iter()
         .map(|s| {
-            let pending = buffer.pending_identifiers_for_label(&s.label);
+            let pending = buffer.pending_identifiers_for_speaker(&s.id);
             TranscriptSpeakerJson {
                 id: s.id,
                 label: s.label,
