@@ -616,6 +616,114 @@ pub fn assign_sentence_to_voice_profile(
     Ok(())
 }
 
+fn apply_live_and_disk_speaker_merge(
+    meeting_id: &str,
+    from_speaker_id: &str,
+    target: &SpeakerRow,
+    db: &DbHandle,
+    audio: &crate::audio::RecordingHandle,
+    reason: &str,
+) -> Result<(), String> {
+    if from_speaker_id == target.id {
+        return Ok(());
+    }
+    if let Some(buf) = audio.live_transcript_if_matches(meeting_id) {
+        if let Some(label) = buf.diarization_label_for_speaker_id(from_speaker_id) {
+            buf.redirect_diarization_label_to_speaker(&label, target.clone(), reason);
+        } else {
+            buf.reassign_all_segments_from_speaker(from_speaker_id, &target.id, reason);
+        }
+    }
+    db.merge_meeting_speaker_into_target(meeting_id, from_speaker_id, &target.id, reason)
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Reassign every transcript line from one meeting speaker to another speaker
+/// or voice-library profile. Updates SQLite, the live RAM buffer (when
+/// recording), and migrates Speechmatics enrollment into the voice library.
+#[tauri::command]
+pub fn reassign_meeting_speaker(
+    meeting_id: String,
+    from_speaker_id: String,
+    to_speaker_id: Option<String>,
+    voice_profile_id: Option<String>,
+    db: tauri::State<'_, Arc<DbHandle>>,
+    audio: tauri::State<'_, Arc<crate::audio::RecordingHandle>>,
+    app: AppHandle,
+) -> Result<(), String> {
+    crate::ipc::validation::validate_meeting_id(&meeting_id)?;
+    let from_speaker_id =
+        crate::ipc::validation::validate_speaker_id(&from_speaker_id)?.to_string();
+    let has_to = to_speaker_id.as_ref().is_some_and(|s| !s.trim().is_empty());
+    let has_vp = voice_profile_id
+        .as_ref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if has_to == has_vp {
+        return Err(
+            "Provide exactly one of to_speaker_id or voice_profile_id for reassignment.".into(),
+        );
+    }
+
+    const REASON: &str = "manual_meeting_speaker_reassign";
+    let live_buf = audio.live_buffer_containing_speaker(&from_speaker_id);
+    let pending_db = db
+        .take_pending_speechmatics_identifiers_for_speaker(&from_speaker_id)
+        .unwrap_or_default();
+    let pending_live = live_buf
+        .as_ref()
+        .map(|buf| buf.take_pending_identifiers_for_speaker(&from_speaker_id))
+        .unwrap_or_default();
+    let embedding = db.get_speaker_embedding(&from_speaker_id).ok().flatten();
+
+    let target = if let Some(to_id) = to_speaker_id {
+        let to_id = crate::ipc::validation::validate_speaker_id(&to_id)?.to_string();
+        if to_id == from_speaker_id {
+            return Ok(());
+        }
+        db.get_speaker(&to_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("speaker {to_id} not found"))?
+    } else {
+        let vp_id =
+            crate::ipc::validation::validate_voice_profile_id(voice_profile_id.as_ref().unwrap())?
+                .to_string();
+        let sid = db
+            .find_or_create_speaker_for_voice_profile(&meeting_id, &vp_id)
+            .map_err(|e| e.to_string())?;
+        db.get_speaker(&sid)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("speaker {sid} not found"))?
+    };
+
+    apply_live_and_disk_speaker_merge(&meeting_id, &from_speaker_id, &target, &db, &audio, REASON)?;
+
+    db.set_speaker_match_source(&target.id, "manual")
+        .map_err(|e| e.to_string())?;
+
+    let profile_id = if has_vp {
+        Some(voice_profile_id.as_ref().unwrap().clone())
+    } else {
+        target.voice_profile_id.clone()
+    };
+    if let Some(ref vp_id) = profile_id {
+        db.link_speaker_to_voice_profile(&target.id, vp_id)
+            .map_err(|e| e.to_string())?;
+        for identifier in &pending_db {
+            let _ = db.insert_voice_profile_identifier(vp_id, "speechmatics", identifier);
+        }
+        for identifier in &pending_live {
+            let _ = db.insert_voice_profile_identifier(vp_id, "speechmatics", identifier);
+        }
+        if let Some(emb) = embedding {
+            let _ = db.insert_voice_embedding(vp_id, &emb);
+        }
+    }
+
+    let _ = app.emit("speaker-updated", meeting_id);
+    Ok(())
+}
+
 #[tauri::command]
 pub fn generate_summary(
     meeting_id: String,

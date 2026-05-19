@@ -24,8 +24,24 @@ describe('transcriptSentenceTextClass', () => {
 describe('patchTailTextContent', () => {
   it('appends suffix when partial text grows', () => {
     const el = document.createElement('span');
+    document.body.appendChild(el);
     el.textContent = 'Hello';
     patchTailTextContent(el, 'Hello world');
     expect(el.textContent).toBe('Hello world');
+    el.remove();
+  });
+
+  it('replaces text when partial retracts without touching sibling nodes', () => {
+    const host = document.createElement('span');
+    document.body.appendChild(host);
+    const textEl = document.createElement('span');
+    const cursor = document.createElement('span');
+    cursor.textContent = '|';
+    host.append(textEl, cursor);
+    textEl.textContent = 'Hello world';
+    patchTailTextContent(textEl, 'Hello');
+    expect(textEl.textContent).toBe('Hello');
+    expect(host.contains(cursor)).toBe(true);
+    host.remove();
   });
 });
