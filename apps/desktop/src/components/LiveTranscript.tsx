@@ -38,9 +38,9 @@ import {
   expandWindowToIncludeIndexWithHeights,
   scrollTopToCenterRowIndex,
 } from '../lib/transcriptVirtualizer.js';
-import { TranscriptSentenceRow, TranscriptStreamingTailRow } from './TranscriptSentenceRow.js';
 import { LiveTranscriptLiveBody } from './LiveTranscriptLiveBody.js';
 import { LiveTranscriptPartialLayer } from './LiveTranscriptPartialLayer.js';
+import { TranscriptSentenceRow, TranscriptStreamingTailRow } from './TranscriptSentenceRow.js';
 
 /** 70% of `window.innerHeight` — used for Audio Playback tab (scroll parent may grow past the window). */
 function computeLiveTranscriptShellHeightPx(): number {
