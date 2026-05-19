@@ -1,5 +1,22 @@
 import { describe, expect, it } from 'vitest';
-import { type Sentence, sentenceIndexAtPlayhead, sentenceIndexAtRecapJump } from './transcript.js';
+import type { TranscriptSegment } from '../hooks/useTranscript.js';
+import {
+  type Sentence,
+  mergePartialIntoSentences,
+  sentenceIndexAtPlayhead,
+  sentenceIndexAtRecapJump,
+} from './transcript.js';
+
+function P(payload: Partial<TranscriptSegment> & Pick<TranscriptSegment, 'id' | 'text'>): TranscriptSegment {
+  return {
+    meeting_id: 'm',
+    start_ms: 0,
+    end_ms: 0,
+    language: null,
+    speaker_id: null,
+    ...payload,
+  };
+}
 
 function S(
   partial: Pick<Sentence, 'id' | 'startMs' | 'endMs' | 'text'> & Partial<Sentence>
@@ -113,5 +130,141 @@ describe('sentenceIndexAtRecapJump', () => {
       S({ id: 'b', startMs: 2000, endMs: 3000, text: 'Two.', isComplete: true }),
     ];
     expect(sentenceIndexAtRecapJump(sentences, 99_000)).toBe(1);
+  });
+});
+
+describe('mergePartialIntoSentences', () => {
+  it('returns the input list when there is no partial', () => {
+    const finals: Sentence[] = [S({ id: 'a', startMs: 0, endMs: 100, text: 'Hi.' })];
+    expect(mergePartialIntoSentences(finals, null)).toBe(finals);
+  });
+
+  it('appends partial as a new row when finals is empty', () => {
+    const out = mergePartialIntoSentences(
+      [],
+      P({ id: 'partial:m', text: 'hello', speaker_id: 'spk-1', start_ms: 0, end_ms: 200 })
+    );
+    expect(out).toHaveLength(1);
+    expect(out[0]?.id).toBe('partial:m');
+    expect(out[0]?.speakerId).toBe('spk-1');
+    expect(out[0]?.text).toBe('hello');
+  });
+
+  it('appends partial as a new row when prior sentence is COMPLETE', () => {
+    const finals: Sentence[] = [
+      S({
+        id: 'seg-1',
+        startMs: 0,
+        endMs: 1000,
+        text: 'Hello world.',
+        speakerId: 'spk-1',
+        isComplete: true,
+      }),
+    ];
+    const out = mergePartialIntoSentences(
+      finals,
+      P({ id: 'partial:m', text: 'next thought', speaker_id: 'spk-1', start_ms: 1100, end_ms: 1400 })
+    );
+    expect(out).toHaveLength(2);
+    expect(out[1]?.id).toBe('partial:m');
+    expect(out[1]?.text).toBe('next thought');
+  });
+
+  it('appends partial as a new row when speaker changes', () => {
+    const finals: Sentence[] = [
+      S({
+        id: 'seg-1',
+        startMs: 0,
+        endMs: 1000,
+        text: 'Hello',
+        speakerId: 'spk-1',
+        isComplete: false,
+      }),
+    ];
+    const out = mergePartialIntoSentences(
+      finals,
+      P({ id: 'partial:m', text: 'world', speaker_id: 'spk-2', start_ms: 1000, end_ms: 1500 })
+    );
+    expect(out).toHaveLength(2);
+    expect(out[1]?.id).toBe('partial:m');
+    expect(out[1]?.speakerId).toBe('spk-2');
+  });
+
+  it('MERGES partial into prior row when speaker matches and prior is INCOMPLETE', () => {
+    // Regression: "ABC jumps to previous line, DEF appears below, then DEF
+    // also jumps" pattern. The partial must stay on the row it will live on
+    // once the matching final commits — otherwise React re-keys and the user
+    // sees the text visibly migrate.
+    const finals: Sentence[] = [
+      S({
+        id: 'seg-1',
+        startMs: 0,
+        endMs: 1000,
+        text: 'Hello',
+        speakerId: 'spk-1',
+        isComplete: false,
+      }),
+    ];
+    const out = mergePartialIntoSentences(
+      finals,
+      P({ id: 'partial:m', text: 'world', speaker_id: 'spk-1', start_ms: 1000, end_ms: 1500 })
+    );
+    expect(out).toHaveLength(1);
+    expect(out[0]?.id).toBe('seg-1'); // React key stays the same!
+    expect(out[0]?.text).toBe('Hello world');
+    expect(out[0]?.endMs).toBe(1500);
+  });
+
+  it('inherits speaker from the most recent labelled sentence when partial has no speaker_id', () => {
+    const finals: Sentence[] = [
+      S({
+        id: 'seg-1',
+        startMs: 0,
+        endMs: 1000,
+        text: 'Hello.',
+        speakerId: 'spk-1',
+        isComplete: true,
+      }),
+      S({
+        id: 'seg-2',
+        startMs: 1100,
+        endMs: 2000,
+        text: 'There.',
+        speakerId: null,
+        isComplete: true,
+      }),
+    ];
+    const out = mergePartialIntoSentences(
+      finals,
+      P({ id: 'partial:m', text: 'continuing', speaker_id: null })
+    );
+    expect(out).toHaveLength(3);
+    // Inherited from seg-1 (most recent labelled), not seg-2 which is null.
+    expect(out[2]?.speakerId).toBe('spk-1');
+  });
+
+  it('marks merged sentence complete when partial text itself ends a sentence', () => {
+    const finals: Sentence[] = [
+      S({
+        id: 'seg-1',
+        startMs: 0,
+        endMs: 1000,
+        text: 'Hello',
+        speakerId: 'spk-1',
+        isComplete: false,
+      }),
+    ];
+    const out = mergePartialIntoSentences(
+      finals,
+      P({ id: 'partial:m', text: 'world.', speaker_id: 'spk-1' })
+    );
+    expect(out).toHaveLength(1);
+    expect(out[0]?.isComplete).toBe(true);
+  });
+
+  it('ignores empty / whitespace-only partials', () => {
+    const finals: Sentence[] = [S({ id: 'a', startMs: 0, endMs: 100, text: 'Hi.' })];
+    const out = mergePartialIntoSentences(finals, P({ id: 'partial:m', text: '   ' }));
+    expect(out).toBe(finals);
   });
 });

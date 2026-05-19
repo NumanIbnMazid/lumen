@@ -25,6 +25,7 @@ import {
 import {
   type Sentence,
   groupIntoSentences,
+  mergePartialIntoSentences,
   sentenceIndexAtPlayhead,
   sentenceIndexAtRecapJump,
   speakerColor,
@@ -271,41 +272,10 @@ export function LiveTranscript({
     playbackHighlightMsOverride,
     playbackUrlAnchorMs,
   ]);
-  const sentences = useMemo(() => {
-    if (!partialSegment) return finalSentences;
-    // Build the single partial sentence directly — it's exactly one row.
-    // Inherit speaker from the last labelled final if the partial arrived
-    // without an explicit speaker_id (mirrors `inheritSpeakerForPartial`'s
-    // intent inside `applyPartialUpdate`).
-    const explicit = partialSegment.speaker_id ?? partialSegment.speakerId ?? null;
-    let inherited = explicit;
-    if (!inherited) {
-      for (let i = finalSentences.length - 1; i >= 0; i--) {
-        const sid = finalSentences[i]?.speakerId ?? null;
-        if (sid) {
-          inherited = sid;
-          break;
-        }
-      }
-    }
-    const text = partialSegment.text.trim();
-    if (!text) return finalSentences;
-    const startMs = Number(partialSegment.start_ms ?? partialSegment.startMs ?? 0);
-    const endMs = Number(partialSegment.end_ms ?? partialSegment.endMs ?? startMs);
-    return [
-      ...finalSentences,
-      {
-        id: partialSegment.id,
-        speakerId: inherited,
-        startMs: Number.isFinite(startMs) ? startMs : 0,
-        endMs: Number.isFinite(endMs) ? endMs : startMs,
-        text,
-        speakerUpdatedAt: partialSegment.speaker_updated_at ?? null,
-        speakerUpdateReason: partialSegment.speaker_update_reason ?? null,
-        isComplete: false,
-      },
-    ];
-  }, [finalSentences, partialSegment]);
+  const sentences = useMemo(
+    () => mergePartialIntoSentences(finalSentences, partialSegment),
+    [finalSentences, partialSegment]
+  );
   // `order` only depends on finals — a partial inherits the most recent labelled
   // speaker, so it never introduces a new speaker into the running order, and
   // recomputing it 3×/sec just to get the same array back was pure waste.
@@ -1011,7 +981,9 @@ export function LiveTranscript({
                   return (
                     <div
                       key={s.id}
-                      className="flex gap-3 leading-relaxed"
+                      className={`lumen-transcript-row flex gap-3 leading-relaxed${
+                        isLatest ? ' transcript-tail' : ''
+                      }`}
                       ref={isPlaybackHighlight ? activeLineRef : null}
                     >
                       {onSeek ? (

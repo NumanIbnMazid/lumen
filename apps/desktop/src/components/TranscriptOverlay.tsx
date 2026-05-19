@@ -1,7 +1,12 @@
 import { useEffect, useMemo, useRef } from 'react';
 import { useSpeakers } from '../hooks/useSpeakers.js';
 import { useTranscript } from '../hooks/useTranscript.js';
-import { groupIntoSentences, speakerColor, speakerOrder } from '../lib/transcript.js';
+import {
+  groupIntoSentences,
+  mergePartialIntoSentences,
+  speakerColor,
+  speakerOrder,
+} from '../lib/transcript.js';
 
 interface Props {
   meetingId: string | null;
@@ -34,39 +39,15 @@ export function TranscriptOverlay({ meetingId }: Props) {
 
   // Memoise the heavy group on the stable finals reference; partial updates
   // (~3×/sec) used to re-run `groupIntoSentences` over the full transcript
-  // and were the dominant frontend cost on long meetings. Append the partial
-  // as a single sentence on top with O(1) work.
+  // and were the dominant frontend cost on long meetings. `mergePartialIntoSentences`
+  // appends the partial using the *same* continuation rule as
+  // `groupIntoSentences` so the partial doesn't jump to a new row and then
+  // jump back when its final commits.
   const finalSentences = useMemo(() => groupIntoSentences(finalSegments), [finalSegments]);
-  const sentences = useMemo(() => {
-    if (!partialSegment) return finalSentences;
-    const text = partialSegment.text.trim();
-    if (!text) return finalSentences;
-    let inherited = partialSegment.speaker_id ?? partialSegment.speakerId ?? null;
-    if (!inherited) {
-      for (let i = finalSentences.length - 1; i >= 0; i--) {
-        const sid = finalSentences[i]?.speakerId ?? null;
-        if (sid) {
-          inherited = sid;
-          break;
-        }
-      }
-    }
-    const startMs = Number(partialSegment.start_ms ?? partialSegment.startMs ?? 0);
-    const endMs = Number(partialSegment.end_ms ?? partialSegment.endMs ?? startMs);
-    return [
-      ...finalSentences,
-      {
-        id: partialSegment.id,
-        speakerId: inherited,
-        startMs: Number.isFinite(startMs) ? startMs : 0,
-        endMs: Number.isFinite(endMs) ? endMs : startMs,
-        text,
-        speakerUpdatedAt: partialSegment.speaker_updated_at ?? null,
-        speakerUpdateReason: partialSegment.speaker_update_reason ?? null,
-        isComplete: false,
-      },
-    ];
-  }, [finalSentences, partialSegment]);
+  const sentences = useMemo(
+    () => mergePartialIntoSentences(finalSentences, partialSegment),
+    [finalSentences, partialSegment]
+  );
   const order = useMemo(() => speakerOrder(finalSentences), [finalSentences]);
 
   const sentenceCount = sentences.length;

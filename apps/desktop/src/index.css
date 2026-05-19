@@ -244,6 +244,27 @@ button:disabled,
   border-bottom-color: transparent;
 }
 
+/*
+ * Live transcript row containment. Each sentence sits in its own layout +
+ * paint + style isolation box so the browser doesn't reflow / repaint the
+ * full transcript when the streaming tail row grows by a few characters
+ * (the dominant cost on long meetings: every partial event used to dirty
+ * the whole document's layout pass). `content-visibility: auto` on rows
+ * that are NOT the active streaming tail lets the browser skip rendering
+ * work for offscreen finalised sentences entirely — see
+ * https://developer.chrome.com/docs/web-platform/content-visibility
+ * for why this is safe with `contain-intrinsic-size` providing a layout
+ * hint. `transcript-tail` is applied to the last (in-flight) row so the
+ * fluttering partial is never deferred.
+ */
+.lumen-transcript-row {
+  contain: layout paint style;
+}
+.lumen-transcript-row:not(.transcript-tail) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 3rem;
+}
+
 /* Modal destructive confirm — `--lumen-error` is tuned per theme (not Tailwind rose pastels). */
 .lumen-btn-danger {
   color: var(--lumen-error);
