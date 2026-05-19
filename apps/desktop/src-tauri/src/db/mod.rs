@@ -5705,10 +5705,12 @@ impl DbHandle {
                 [],
             )?;
             // Clear any pending Speechmatics identifier stashes — they would otherwise
-            // re-seed the library on the next `assign_speaker_name` call.
+            // re-seed the library on the next `assign_speaker_name` call. The column is
+            // `NOT NULL DEFAULT '[]'` (M30), so reset to the empty-array sentinel rather
+            // than NULL — setting NULL would fail with `NOT NULL constraint failed`.
             tx.execute(
-                "UPDATE speaker SET pending_speechmatics_identifiers = NULL \
-                 WHERE pending_speechmatics_identifiers IS NOT NULL",
+                "UPDATE speaker SET pending_speechmatics_identifiers = '[]' \
+                 WHERE pending_speechmatics_identifiers <> '[]'",
                 [],
             )?;
             tx.commit()?;
@@ -7749,6 +7751,108 @@ mod overlapping_schema_migration_tests {
             .voice_profile_row_for_cloud_push("nope")
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn wipe_all_voice_data_clears_library_and_speakers_without_constraint_errors() {
+        // Regression: the pending_speechmatics_identifiers column is
+        // `NOT NULL DEFAULT '[]'`, so the wipe must reset it to '[]', not NULL.
+        // Earlier impl tried `UPDATE … SET pending_speechmatics_identifiers = NULL`
+        // which failed with "NOT NULL constraint failed" and surfaced to the
+        // user as DATABASE_ERROR.
+        use super::DbHandle;
+        use crate::sync::supabase_auth;
+        supabase_auth::test_reset_session_and_disk();
+        let db = DbHandle::open_in_memory().unwrap();
+        mark_install_device_sync_clean(&db);
+
+        // Seed: one meeting, one speaker linked to a voice profile with
+        // identifiers, embeddings, and a non-default pending stash.
+        db.insert_meeting("m-wipe").unwrap();
+        let (speaker, _is_new) = db
+            .upsert_speaker_by_label_streaming("m-wipe", "Speaker 1")
+            .unwrap();
+        let pid = db.upsert_voice_profile_by_name("Alice").unwrap();
+        db.insert_voice_profile_identifier(&pid, "speechmatics", "vp-id-1")
+            .unwrap();
+        db.insert_voice_embedding(&pid, &[0.5_f32, 0.25_f32])
+            .unwrap();
+        db.link_speaker_to_voice_profile(&speaker.id, &pid).unwrap();
+        db.merge_pending_speechmatics_identifiers_for_speaker(
+            &speaker.id,
+            &["pending-sm-1".to_string()],
+        )
+        .unwrap();
+
+        // Sanity: pre-wipe state is populated.
+        {
+            let conn = db.conn.lock().unwrap();
+            let vp_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM voice_profile WHERE deleted_at IS NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(vp_count, 1);
+            let pending: String = conn
+                .query_row(
+                    "SELECT pending_speechmatics_identifiers FROM speaker WHERE id = ?1",
+                    params![speaker.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_ne!(pending, "[]");
+        }
+
+        let report = db.wipe_all_voice_data().expect("wipe must not error");
+        assert_eq!(report.voice_profiles, 1);
+        assert!(report.voice_embeddings >= 1);
+        assert!(report.voice_profile_identifiers >= 1);
+
+        // Post-wipe: library rows soft-deleted, speaker link dropped, pending stash empty.
+        let conn = db.conn.lock().unwrap();
+        let live_profiles: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM voice_profile WHERE deleted_at IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(live_profiles, 0);
+        let live_identifiers: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM voice_profile_identifier WHERE deleted_at IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(live_identifiers, 0);
+        let live_embeddings: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM voice_embedding WHERE deleted_at IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(live_embeddings, 0);
+        let (vp_id, match_source, pending): (Option<String>, String, String) = conn
+            .query_row(
+                "SELECT voice_profile_id, match_source, pending_speechmatics_identifiers \
+                 FROM speaker WHERE id = ?1",
+                params![speaker.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert!(
+            vp_id.is_none(),
+            "speaker should no longer link to a profile"
+        );
+        assert_eq!(match_source, "unknown");
+        assert_eq!(
+            pending, "[]",
+            "pending stash must be reset to '[]' (NOT NULL column)"
+        );
     }
 
     #[test]
