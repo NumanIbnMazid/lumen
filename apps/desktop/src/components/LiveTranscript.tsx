@@ -28,12 +28,12 @@ import {
 import {
   type Sentence,
   groupIntoSentences,
-  mergePartialIntoSentences,
   sentenceIndexAtPlayhead,
   sentenceIndexAtRecapJump,
   speakerColor,
   speakerOrder,
 } from '../lib/transcript.js';
+import { sentencesWithPartial } from '../lib/transcriptTailView.js';
 import {
   DEFAULT_ESTIMATED_ROW_HEIGHT_PX,
   RowHeightEstimator,
@@ -42,7 +42,7 @@ import {
   expandWindowToIncludeIndexWithHeights,
   scrollTopToCenterRowIndex,
 } from '../lib/transcriptVirtualizer.js';
-import { TranscriptSentenceRow } from './TranscriptSentenceRow.js';
+import { TranscriptSentenceRow, TranscriptStreamingTailRow } from './TranscriptSentenceRow.js';
 
 /** 70% of `window.innerHeight` — used for Audio Playback tab (scroll parent may grow past the window). */
 function computeLiveTranscriptShellHeightPx(): number {
@@ -336,13 +336,14 @@ export function LiveTranscript({
     playbackUrlAnchorMs,
   ]);
   const sentences = useMemo(
-    () => mergePartialIntoSentences(finalSentences, partialSegment),
+    () => sentencesWithPartial(finalSentences, partialSegment),
     [finalSentences, partialSegment]
   );
   // `order` only depends on finals — a partial inherits the most recent labelled
   // speaker, so it never introduces a new speaker into the running order, and
   // recomputing it 3×/sec just to get the same array back was pure waste.
   const order = useMemo(() => speakerOrder(finalSentences), [finalSentences]);
+
   // `transcriptTailMs` is used for playback timeline math. Partials extend the
   // tail by at most a few hundred ms — well within the rounding playback uses —
   // so we compute against finals only to avoid recomputing on every partial.
@@ -1156,29 +1157,30 @@ export function LiveTranscript({
                       </button>
                     </div>
                   ) : null;
-                  return (
-                    <TranscriptSentenceRow
-                      key={s.id}
-                      sentence={s}
-                      speakerName={speakerName}
-                      color={color}
-                      displayMs={displayMs}
-                      formatTime={formatTime}
-                      isLatest={isLatest}
-                      isSpeakingNow={isSpeakingNow}
-                      isPlaybackHighlight={isPlaybackHighlight}
-                      showJumpFlash={isJumpFlash}
-                      speakerMetaTitle={speakerMetaTitle}
-                      activeLineRef={isPlaybackHighlight ? activeLineRef : undefined}
-                      onSeek={onSeek ? () => onSeek(seekMs) : undefined}
-                      canEditSpeaker={canEdit}
-                      onEditSpeaker={() => {
-                        setEditingSentenceId(s.id);
-                        setTargetSpeakerId(s.speakerId ?? '');
-                      }}
-                      editControls={editControls}
-                    />
-                  );
+                  const rowProps = {
+                    sentence: s,
+                    speakerName,
+                    color,
+                    displayMs,
+                    formatTime,
+                    isLatest,
+                    isSpeakingNow,
+                    isPlaybackHighlight,
+                    showJumpFlash: isJumpFlash,
+                    speakerMetaTitle,
+                    activeLineRef: isPlaybackHighlight ? activeLineRef : undefined,
+                    onSeek: onSeek ? () => onSeek(seekMs) : undefined,
+                    canEditSpeaker: canEdit,
+                    onEditSpeaker: () => {
+                      setEditingSentenceId(s.id);
+                      setTargetSpeakerId(s.speakerId ?? '');
+                    },
+                    editControls,
+                  };
+                  if (isLiveTailHighlight && !s.isComplete) {
+                    return <TranscriptStreamingTailRow key={s.id} {...rowProps} />;
+                  }
+                  return <TranscriptSentenceRow key={s.id} {...rowProps} />;
                 })}
               {virtualWindow.bottomSpacerPx > 0 && (
                 <div

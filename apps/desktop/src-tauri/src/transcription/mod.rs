@@ -12,7 +12,10 @@ use serde::Serialize;
 use tauri::Emitter;
 use thiserror::Error;
 
-use crate::{audio::AudioRingBuffer, db::DbHandle, live_transcript_buffer::LiveTranscriptBuffer};
+use crate::{
+    audio::AudioRingBuffer, db::DbHandle, ipc::settings::LiveTranscriptUplinkSettings,
+    live_transcript_buffer::LiveTranscriptBuffer,
+};
 
 #[derive(Debug, Error)]
 pub enum TranscriptionError {
@@ -38,6 +41,8 @@ pub struct TranscriptSegmentEvent {
     pub text: String,
     pub language: String,
     pub speaker_id: Option<String>,
+    /// Wall-clock ms since Unix epoch at emit — aligned to JS on receive.
+    pub server_emitted_at_ms: i64,
 }
 
 // ---------------------------------------------------------------------------
@@ -70,6 +75,8 @@ impl TranscriptionHandle {
         api_key: String,
         speechmatics_region: String,
         live_caption_mode: String,
+        live_transcript_max_delay: f64,
+        uplink: LiveTranscriptUplinkSettings,
         db: Arc<DbHandle>,
         live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     ) -> Result<(), TranscriptionError> {
@@ -89,6 +96,8 @@ impl TranscriptionHandle {
             api_key,
             speechmatics_region,
             live_caption_mode,
+            live_transcript_max_delay,
+            uplink,
         );
         let handle = std::thread::spawn(move || {
             streamer.run(

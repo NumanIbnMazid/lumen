@@ -1,6 +1,8 @@
-import { type Ref, memo } from 'react';
+import { type Ref, memo, useLayoutEffect, useRef } from 'react';
+import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import { type Sentence, type SpeakerChrome, speakerColor } from '../lib/transcript.js';
-import { transcriptSentenceTextClass } from '../lib/transcriptRowUi.js';
+import { patchTailTextContent, transcriptSentenceTextClass } from '../lib/transcriptRowUi.js';
+import { resolveTailViewState } from '../lib/transcriptTailView.js';
 
 export interface TranscriptSentenceRowProps {
   sentence: Sentence;
@@ -21,6 +23,8 @@ export interface TranscriptSentenceRowProps {
   canEditSpeaker?: boolean;
   onEditSpeaker?: (() => void) | undefined;
   editControls?: React.ReactNode;
+  /** When set, partial text is patched imperatively (tail-only hot path). */
+  liveTextRef?: Ref<HTMLSpanElement> | undefined;
 }
 
 function TranscriptSentenceRowInner({
@@ -41,6 +45,7 @@ function TranscriptSentenceRowInner({
   canEditSpeaker = false,
   onEditSpeaker,
   editControls,
+  liveTextRef,
 }: TranscriptSentenceRowProps) {
   const textClass = transcriptSentenceTextClass({
     isComplete: sentence.isComplete,
@@ -68,8 +73,8 @@ function TranscriptSentenceRowInner({
   );
 
   const textSpan = (
-    <span className={textClass} style={color.lineStyle}>
-      {sentence.text}
+    <span ref={liveTextRef} className={textClass} style={color.lineStyle}>
+      {liveTextRef ? null : sentence.text}
       {!sentence.isComplete && (
         <span
           className="ml-1 inline-block h-3 w-[2px] animate-pulse align-middle"
@@ -101,7 +106,7 @@ function TranscriptSentenceRowInner({
 
   const rowClass = [
     'lumen-transcript-row flex gap-3 leading-relaxed',
-    isLatest ? 'transcript-tail' : '',
+    isLatest ? 'transcript-tail' : 'lumen-transcript-row-virtual',
     className,
   ]
     .filter(Boolean)
@@ -154,9 +159,122 @@ export const TranscriptSentenceRow = memo(TranscriptSentenceRowInner, (prev, nex
     prev.showJumpFlash === next.showJumpFlash &&
     prev.displayMs === next.displayMs &&
     prev.canEditSpeaker === next.canEditSpeaker &&
-    prev.editControls === next.editControls
+    prev.editControls === next.editControls &&
+    prev.liveTextRef === next.liveTextRef
   );
 });
+
+function TranscriptMergeTailRow({
+  base,
+  mergedText,
+  speakerName,
+  color,
+  formatTime,
+  size = 'md',
+}: {
+  base: Sentence;
+  mergedText: string;
+  speakerName: string;
+  color: SpeakerChrome;
+  formatTime: (ms: number) => string;
+  size?: 'sm' | 'md';
+}) {
+  return (
+    <TranscriptStreamingTailRow
+      sentence={{ ...base, text: mergedText, isComplete: false }}
+      speakerName={speakerName}
+      color={color}
+      displayMs={base.startMs}
+      formatTime={formatTime}
+      isLatest
+      isSpeakingNow
+      size={size}
+    />
+  );
+}
+
+/** Imperative tail row — skips React text reconciliation while partials stream. */
+export function TranscriptStreamingTailRow(props: Omit<TranscriptSentenceRowProps, 'liveTextRef'>) {
+  const textRef = useRef<HTMLSpanElement>(null);
+  useLayoutEffect(() => {
+    if (textRef.current) patchTailTextContent(textRef.current, props.sentence.text);
+  }, [props.sentence.text]);
+
+  return <TranscriptSentenceRow {...props} liveTextRef={textRef} />;
+}
+
+interface LiveTranscriptRowListProps {
+  finalSentences: Sentence[];
+  partialSegment: TranscriptSegment | null;
+  speakerMap: Map<string, string>;
+  order: string[];
+  formatTime: (ms: number) => string;
+  size?: 'sm' | 'md';
+  classNameForRow?: (isLatest: boolean) => string;
+}
+
+/**
+ * Renders the stable finals prefix plus an isolated tail that absorbs partial
+ * updates. Prefix rows skip React reconciliation while partials stream.
+ */
+function LiveTranscriptRowListInner({
+  finalSentences,
+  partialSegment,
+  speakerMap,
+  order,
+  formatTime,
+  size = 'md',
+  classNameForRow,
+}: LiveTranscriptRowListProps) {
+  const tail = resolveTailViewState(finalSentences, partialSegment);
+  const prefixEnd = tail.kind === 'merge' ? tail.rowIndex : finalSentences.length;
+  const prefix = finalSentences.slice(0, prefixEnd);
+
+  return (
+    <>
+      {prefix.map((s) => (
+        <TranscriptSentenceRow
+          key={s.id}
+          sentence={s}
+          speakerName={displaySpeakerName(s.speakerId, speakerMap, order)}
+          color={speakerColor(s.speakerId, order)}
+          displayMs={s.startMs}
+          formatTime={formatTime}
+          isLatest={false}
+          isSpeakingNow={false}
+          size={size}
+          className={classNameForRow?.(false) ?? ''}
+        />
+      ))}
+      {tail.kind === 'merge' ? (
+        <TranscriptMergeTailRow
+          base={tail.base}
+          mergedText={tail.mergedText}
+          speakerName={displaySpeakerName(tail.base.speakerId, speakerMap, order)}
+          color={speakerColor(tail.base.speakerId, order)}
+          formatTime={formatTime}
+          size={size}
+        />
+      ) : null}
+      {tail.kind === 'append' ? (
+        <TranscriptSentenceRow
+          key={tail.sentence.id}
+          sentence={tail.sentence}
+          speakerName={displaySpeakerName(tail.sentence.speakerId, speakerMap, order)}
+          color={speakerColor(tail.sentence.speakerId, order)}
+          displayMs={tail.sentence.startMs}
+          formatTime={formatTime}
+          isLatest
+          isSpeakingNow
+          size={size}
+          className={classNameForRow?.(true) ?? ''}
+        />
+      ) : null}
+    </>
+  );
+}
+
+export const LiveTranscriptRowList = memo(LiveTranscriptRowListInner);
 
 interface LiveSentenceListProps {
   sentences: Sentence[];

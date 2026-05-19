@@ -27,7 +27,10 @@ type WsSink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
 type WsSource = SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>;
 
 use super::TranscriptSegmentEvent;
-use crate::{audio::AudioRingBuffer, db::DbHandle, live_transcript_buffer::LiveTranscriptBuffer};
+use crate::{
+    audio::AudioRingBuffer, db::DbHandle, ipc::settings::LiveTranscriptUplinkSettings,
+    live_transcript_buffer::LiveTranscriptBuffer,
+};
 
 /// Emit from the Speechmatics worker without blocking that thread on WebView2
 /// dispatch. Synchronous `Emitter::emit` can deadlock on Windows when the
@@ -74,13 +77,11 @@ fn realtime_ws_endpoint(region_slug: &str) -> String {
 const FRAME_MS: u64 = 20;
 // Steady-state: up to 100 ms of audio per 20 ms tick.
 const MAX_FRAMES_PER_TICK: usize = 5;
-// Catch-up when the ring has fallen behind (UI jank, WebView2, heavy diarization).
-// Capped at 8 frames (160 ms) instead of 16 (320 ms) — large catch-up bursts let
-// audio pile up before Speechmatics sees it, which directly shows up as caption
-// lag. Smaller bursts keep the uplink steady at the cost of taking ~2 ticks to
-// drain a worst-case backlog, which is invisible to users.
-const MAX_FRAMES_PER_TICK_CATCHUP: usize = 8;
-const BACKLOG_CATCHUP_THRESHOLD_FRAMES: usize = 4;
+// Catch-up when the ring has fallen behind (fast speech, UI jank, WebView2).
+// Up to 16 frames (320 ms) per tick — enough to outpace real-time when the
+// uplink has a moderate backlog without batching half a second in one burst.
+const MAX_FRAMES_PER_TICK_CATCHUP: usize = 16;
+const BACKLOG_CATCHUP_THRESHOLD_FRAMES: usize = 2;
 /// Speechmatics allows at most 50 `speaker_identifiers` across all enrolled speakers.
 const MAX_SPEECHMATICS_ENROLLMENT_IDENTIFIERS: usize = 50;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -101,6 +102,14 @@ struct TranscriptPartialEvent {
     text: String,
     language: String,
     speaker_id: Option<String>,
+    server_emitted_at_ms: i64,
+}
+
+fn wall_clock_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 #[derive(Clone)]
@@ -116,10 +125,27 @@ pub struct SpeechmaticsStreamer {
     /// construction so we never send an unknown value to the realtime API
     /// (which would 400 the handshake).
     operating_point: String,
+    /// Speechmatics `max_delay` seconds (0.7 low-latency vs 2.0 smoother).
+    max_delay: f64,
+    uplink: LiveTranscriptUplinkSettings,
+}
+
+fn duration_ms_to_frames(ms: f64) -> usize {
+    ((ms / FRAME_MS as f64).ceil().max(1.0)) as usize
+}
+
+fn seconds_to_frames(seconds: f64) -> usize {
+    duration_ms_to_frames(seconds * 1000.0)
 }
 
 impl SpeechmaticsStreamer {
-    pub fn new(api_key: String, region: String, live_caption_mode: String) -> Self {
+    pub fn new(
+        api_key: String,
+        region: String,
+        live_caption_mode: String,
+        live_transcript_max_delay: f64,
+        uplink: LiveTranscriptUplinkSettings,
+    ) -> Self {
         // `enhanced` is the long-standing Lumen default and what the
         // post-meeting batch job also uses. We fall back to it whenever the
         // caller passes anything other than the explicit string `"standard"`.
@@ -131,6 +157,8 @@ impl SpeechmaticsStreamer {
             api_key,
             region,
             operating_point,
+            max_delay: live_transcript_max_delay,
+            uplink,
         }
     }
 
@@ -164,6 +192,8 @@ impl SpeechmaticsStreamer {
             language,
             self.region.clone(),
             self.operating_point.clone(),
+            self.max_delay,
+            self.uplink,
             db,
             live_buffer,
             stop_rx,
@@ -184,6 +214,8 @@ async fn stream_with_reconnect(
     language: Option<String>,
     region_slug: String,
     operating_point: String,
+    max_delay: f64,
+    uplink: LiveTranscriptUplinkSettings,
     db: Arc<DbHandle>,
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     stop_rx: mpsc::Receiver<()>,
@@ -218,6 +250,8 @@ async fn stream_with_reconnect(
             language.clone(),
             region_slug.clone(),
             operating_point.clone(),
+            max_delay,
+            uplink,
             db.clone(),
             live_buffer.clone(),
             &mut stop_signal,
@@ -280,6 +314,8 @@ async fn stream_once(
     language: Option<String>,
     region_slug: String,
     _operating_point: String,
+    max_delay: f64,
+    uplink: LiveTranscriptUplinkSettings,
     db: Arc<DbHandle>,
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     stop_signal: &mut tokio::sync::watch::Receiver<bool>,
@@ -399,7 +435,7 @@ async fn stream_once(
                     "diarization": "speaker",
                     "speaker_diarization_config": diarization_cfg,
                     "enable_partials": true,
-                    "max_delay": 0.7,
+                    "max_delay": max_delay,
                     "max_delay_mode": max_delay_mode
                 }
             })
@@ -460,6 +496,7 @@ async fn stream_once(
         ws_tx,
         Arc::clone(&ring),
         native_rate,
+        uplink,
         send_signal,
     ));
 
@@ -491,18 +528,46 @@ async fn send_audio_loop(
     mut ws_tx: WsSink,
     ring: Arc<AudioRingBuffer>,
     native_rate: u32,
+    uplink: LiveTranscriptUplinkSettings,
     mut stop_signal: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
     let frame_samples = (FRAME_MS as f64 / 1000.0 * native_rate as f64) as usize;
+    let max_ring_frames = seconds_to_frames(uplink.max_ring_seconds);
+    let skip_threshold_frames = seconds_to_frames(uplink.skip_after_seconds);
+    let skip_keep_frames = duration_ms_to_frames(uplink.skip_keep_ms as f64);
     let mut ticker = tokio::time::interval(Duration::from_millis(FRAME_MS));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut seq_no = 0u64;
+    let mut last_backlog_log = std::time::Instant::now() - Duration::from_secs(10);
 
     loop {
         tokio::select! {
             _ = ticker.tick() => {
                 if frame_samples > 0 {
-                    let backlog_frames = ring.len() / frame_samples;
+                    let max_ring_samples = frame_samples.saturating_mul(max_ring_frames);
+                    let trimmed = ring.trim_to_max_samples(max_ring_samples);
+                    if trimmed > 0 && last_backlog_log.elapsed() >= Duration::from_secs(1) {
+                        log::warn!(
+                            "[speechmatics] uplink ring capped: dropped {:.2}s stale audio",
+                            trimmed as f64 / native_rate as f64
+                        );
+                        last_backlog_log = std::time::Instant::now();
+                    }
+
+                    let mut backlog_frames = ring.len() / frame_samples;
+                    if uplink.skip_to_live_enabled && backlog_frames >= skip_threshold_frames {
+                        let keep_samples = frame_samples.saturating_mul(skip_keep_frames);
+                        let skipped = ring.skip_to_live(keep_samples);
+                        if skipped > 0 && last_backlog_log.elapsed() >= Duration::from_secs(1) {
+                            log::warn!(
+                                "[speechmatics] skip-to-live: dropped {:.2}s backlog (fast speech / uplink lag)",
+                                skipped as f64 / native_rate as f64
+                            );
+                            last_backlog_log = std::time::Instant::now();
+                        }
+                        backlog_frames = ring.len() / frame_samples;
+                    }
+
                     if backlog_frames > 0 {
                         let cap = if backlog_frames >= BACKLOG_CATCHUP_THRESHOLD_FRAMES {
                             MAX_FRAMES_PER_TICK_CATCHUP
@@ -971,6 +1036,7 @@ fn emit_segment(
                 text,
                 language: lang,
                 speaker_id: row.speaker_id,
+                server_emitted_at_ms: wall_clock_ms(),
             },
         );
         return;
@@ -1021,6 +1087,7 @@ fn emit_segment(
                     text,
                     language: lang,
                     speaker_id: row.speaker_id,
+                    server_emitted_at_ms: wall_clock_ms(),
                 },
             );
         }
@@ -1081,6 +1148,7 @@ fn emit_partial(
             text,
             language: lang,
             speaker_id,
+            server_emitted_at_ms: wall_clock_ms(),
         },
     );
 }
@@ -1135,25 +1203,66 @@ mod tests {
         assert_eq!(reconnect_backoff_ms(8), 8_000);
     }
 
+    fn default_uplink() -> LiveTranscriptUplinkSettings {
+        LiveTranscriptUplinkSettings::from_settings(&crate::ipc::settings::Settings::default())
+    }
+
     #[test]
     fn streamer_routes_live_caption_mode_to_operating_point() {
         // Both known values pass through verbatim regardless of case. Unknown
         // values fall back to `enhanced` (the long-standing Lumen default)
         // so we never send something the Speechmatics realtime API rejects
         // with HTTP 400 on the StartRecognition handshake.
-        let s = SpeechmaticsStreamer::new("k".into(), "eu1".into(), "standard".into());
+        let s = SpeechmaticsStreamer::new(
+            "k".into(),
+            "eu1".into(),
+            "standard".into(),
+            0.7,
+            default_uplink(),
+        );
         assert_eq!(s.operating_point, "standard");
-        let s = SpeechmaticsStreamer::new("k".into(), "eu1".into(), "STANDARD".into());
+        let s = SpeechmaticsStreamer::new(
+            "k".into(),
+            "eu1".into(),
+            "STANDARD".into(),
+            0.7,
+            default_uplink(),
+        );
         assert_eq!(s.operating_point, "standard");
-        let s = SpeechmaticsStreamer::new("k".into(), "eu1".into(), "  Standard  ".into());
+        let s = SpeechmaticsStreamer::new(
+            "k".into(),
+            "eu1".into(),
+            "  Standard  ".into(),
+            0.7,
+            default_uplink(),
+        );
         assert_eq!(s.operating_point, "standard");
-        let s = SpeechmaticsStreamer::new("k".into(), "eu1".into(), "enhanced".into());
+        let s = SpeechmaticsStreamer::new(
+            "k".into(),
+            "eu1".into(),
+            "enhanced".into(),
+            0.7,
+            default_uplink(),
+        );
         assert_eq!(s.operating_point, "enhanced");
-        let s = SpeechmaticsStreamer::new("k".into(), "eu1".into(), "Enhanced".into());
+        let s = SpeechmaticsStreamer::new(
+            "k".into(),
+            "eu1".into(),
+            "Enhanced".into(),
+            0.7,
+            default_uplink(),
+        );
         assert_eq!(s.operating_point, "enhanced");
-        let s = SpeechmaticsStreamer::new("k".into(), "eu1".into(), "balanced".into());
+        let s = SpeechmaticsStreamer::new(
+            "k".into(),
+            "eu1".into(),
+            "balanced".into(),
+            0.7,
+            default_uplink(),
+        );
         assert_eq!(s.operating_point, "enhanced");
-        let s = SpeechmaticsStreamer::new("k".into(), "eu1".into(), "".into());
+        let s =
+            SpeechmaticsStreamer::new("k".into(), "eu1".into(), "".into(), 0.7, default_uplink());
         assert_eq!(s.operating_point, "enhanced");
     }
 
@@ -1478,13 +1587,13 @@ mod tests {
         // (mixer pushing faster than the send loop drains).
         assert_eq!(FRAME_MS, crate::audio::mixer::tick_ms_for_tests());
         assert_eq!(FRAME_MS as usize * MAX_FRAMES_PER_TICK, 100);
-        // Catch-up cap is 160 ms — large enough to drain a moderate jank
-        // backlog in 1-2 ticks, small enough that the largest batch we ever
-        // hand to Speechmatics in one go is well under the 0.7 s server-side
-        // delay budget. Previously this was 320 ms, which let the uplink
-        // batch up to half the realtime delay budget on jank and showed up
-        // as visibly laggy captions.
-        assert_eq!(FRAME_MS as usize * MAX_FRAMES_PER_TICK_CATCHUP, 160);
+        assert_eq!(FRAME_MS as usize * MAX_FRAMES_PER_TICK_CATCHUP, 320);
+        let uplink = crate::ipc::settings::LiveTranscriptUplinkSettings::from_settings(
+            &crate::ipc::settings::Settings::default(),
+        );
+        assert!((uplink.max_ring_seconds - 2.0).abs() < f64::EPSILON);
+        assert!((uplink.skip_after_seconds - 1.0).abs() < f64::EPSILON);
+        assert_eq!(uplink.skip_keep_ms, 300);
     }
 
     #[test]

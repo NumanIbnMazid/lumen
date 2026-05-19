@@ -497,29 +497,122 @@ export function SettingsPage() {
                   <Field
                     label="Live caption mode"
                     requirement="optional"
-                    hint="Stored preference — live captions and cross-session voice ID now always use Enhanced so speaker enrollment is consistent. The post-meeting transcript also uses Enhanced."
+                    hint="Speechmatics operating point for live captions. Enhanced is recommended for wording quality and speaker matching."
                   >
                     <select
                       className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm outline-none focus:glass-input-focus"
                       style={{ color: 'var(--lumen-text-primary)' }}
-                      value={form.liveCaptionMode || 'standard'}
+                      value={form.liveCaptionMode || 'enhanced'}
                       onChange={(e) =>
                         set(
                           'liveCaptionMode',
-                          e.target.value === 'enhanced' ? 'enhanced' : 'standard'
+                          e.target.value === 'standard' ? 'standard' : 'enhanced'
                         )
                       }
                     >
-                      <option value="standard">
-                        Standard — historical setting (no longer reduces live latency)
-                      </option>
                       <option value="enhanced">
-                        Enhanced — best wording + speaker matching (default behavior)
+                        Enhanced — best wording + speaker matching (default)
+                      </option>
+                      <option value="standard">
+                        Standard — lower cost; partials may retract more often
                       </option>
                     </select>
+                  </Field>
+
+                  <Field
+                    label="Caption finalization delay"
+                    requirement="optional"
+                    hint="Speechmatics max_delay — lower shows words sooner; higher waits for fuller phrases before committing a line."
+                  >
+                    <select
+                      className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm outline-none focus:glass-input-focus"
+                      style={{ color: 'var(--lumen-text-primary)' }}
+                      value={String(form.liveTranscriptMaxDelay ?? 0.7)}
+                      onChange={(e) =>
+                        set(
+                          'liveTranscriptMaxDelay',
+                          e.target.value === '2' ? 2 : 0.7
+                        )
+                      }
+                    >
+                      <option value="0.7">Low latency (0.7 s) — default</option>
+                      <option value="2">Smoother (2.0 s) — fewer partial retractions</option>
+                    </select>
                     <p className="mt-1 text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
-                      Live captions are bounded at 700 ms by Speechmatics' realtime API regardless
-                      of mode. Region (above) and network round-trip dominate perceived lag.
+                      Takes effect on the next recording. Partials still stream at ~150 ms either way;
+                      this setting controls how long Speechmatics waits before emitting a final line.
+                    </p>
+                  </Field>
+
+                  <Field
+                    label="Fast-speech catch-up"
+                    requirement="optional"
+                    hint="When the audio uplink falls behind (fast talkers, heavy CPU load), jump captions to near-live speech instead of transcribing stale audio."
+                  >
+                    <label className="mb-3 flex cursor-pointer items-center gap-2 text-sm">
+                      <input
+                        type="checkbox"
+                        checked={form.liveTranscriptSkipToLiveEnabled !== false}
+                        onChange={(e) => set('liveTranscriptSkipToLiveEnabled', e.target.checked)}
+                      />
+                      <span style={{ color: 'var(--lumen-text-secondary)' }}>
+                        Skip to live when uplink backlog grows
+                      </span>
+                    </label>
+                    <div className="grid gap-3 sm:grid-cols-3">
+                      <label className="block text-xs" style={{ color: 'var(--lumen-text-secondary)' }}>
+                        Max uplink buffer (s)
+                        <select
+                          className="glass-input mt-1 w-full rounded-lg px-2 py-1.5 text-sm outline-none focus:glass-input-focus"
+                          style={{ color: 'var(--lumen-text-primary)' }}
+                          value={String(form.liveTranscriptUplinkMaxSeconds ?? 2)}
+                          onChange={(e) =>
+                            set('liveTranscriptUplinkMaxSeconds', Number(e.target.value))
+                          }
+                        >
+                          <option value="1">1</option>
+                          <option value="2">2</option>
+                          <option value="3">3</option>
+                          <option value="5">5</option>
+                        </select>
+                      </label>
+                      <label className="block text-xs" style={{ color: 'var(--lumen-text-secondary)' }}>
+                        Skip after backlog (s)
+                        <select
+                          className="glass-input mt-1 w-full rounded-lg px-2 py-1.5 text-sm outline-none focus:glass-input-focus"
+                          style={{ color: 'var(--lumen-text-primary)' }}
+                          value={String(form.liveTranscriptSkipToLiveAfterSeconds ?? 1)}
+                          onChange={(e) =>
+                            set('liveTranscriptSkipToLiveAfterSeconds', Number(e.target.value))
+                          }
+                          disabled={form.liveTranscriptSkipToLiveEnabled === false}
+                        >
+                          <option value="0.5">0.5</option>
+                          <option value="1">1</option>
+                          <option value="1.5">1.5</option>
+                          <option value="2">2</option>
+                        </select>
+                      </label>
+                      <label className="block text-xs" style={{ color: 'var(--lumen-text-secondary)' }}>
+                        Keep trailing audio (ms)
+                        <select
+                          className="glass-input mt-1 w-full rounded-lg px-2 py-1.5 text-sm outline-none focus:glass-input-focus"
+                          style={{ color: 'var(--lumen-text-primary)' }}
+                          value={String(form.liveTranscriptSkipToLiveKeepMs ?? 300)}
+                          onChange={(e) =>
+                            set('liveTranscriptSkipToLiveKeepMs', Number(e.target.value))
+                          }
+                          disabled={form.liveTranscriptSkipToLiveEnabled === false}
+                        >
+                          <option value="200">200</option>
+                          <option value="300">300</option>
+                          <option value="500">500</option>
+                        </select>
+                      </label>
+                    </div>
+                    <p className="mt-2 text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
+                      Defaults: 2 s buffer, skip after 1 s backlog, keep 300 ms. Takes effect on the
+                      next recording.
                     </p>
                   </Field>
 
