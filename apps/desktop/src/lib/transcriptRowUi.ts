@@ -15,3 +15,14 @@ export function transcriptSentenceTextClass(opts: {
   if (opts.isJumpFlash) parts.push('transcript-jump-flash');
   return parts.join(' ');
 }
+
+/** Imperative DOM patch for the in-flight tail — append-only when possible. */
+export function patchTailTextContent(el: HTMLSpanElement, nextText: string): void {
+  const prev = el.textContent ?? '';
+  if (prev === nextText) return;
+  if (nextText.startsWith(prev) && prev.length > 0) {
+    el.append(nextText.slice(prev.length));
+    return;
+  }
+  el.textContent = nextText;
+}

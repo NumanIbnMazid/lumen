@@ -13,7 +13,7 @@ import {
   useState,
 } from 'react';
 import { flushSync } from 'react-dom';
-import { LiveSentenceList } from '../components/TranscriptSentenceRow.js';
+import { LiveTranscriptRowList } from '../components/TranscriptSentenceRow.js';
 import { useRecording, useRecordingStable } from '../hooks/useRecording.js';
 import { useSettings } from '../hooks/useSettings.js';
 import { useSpeakers } from '../hooks/useSpeakers.js';
@@ -26,7 +26,8 @@ import {
   liveTailContentFingerprint,
   scheduleInstantScrollToBottom,
 } from '../lib/liveTranscriptScroll.js';
-import { groupIntoSentences, mergePartialIntoSentences, speakerOrder } from '../lib/transcript.js';
+import { groupIntoSentences, speakerOrder } from '../lib/transcript.js';
+import { sentencesWithPartial } from '../lib/transcriptTailView.js';
 import {
   TRANSCRIPTION_LANGUAGE_AUTO_HINT,
   TRANSCRIPTION_LANGUAGE_OPTIONS,
@@ -188,8 +189,8 @@ export function Pulse() {
   // to previous line" flicker). See LiveTranscript for full rationale —
   // same hot path.
   const finalSentences = useMemo(() => groupIntoSentences(finalSegments), [finalSegments]);
-  const sentences = useMemo(
-    () => mergePartialIntoSentences(finalSentences, partialSegment),
+  const tailSentences = useMemo(
+    () => sentencesWithPartial(finalSentences, partialSegment),
     [finalSentences, partialSegment]
   );
   const order = useMemo(() => speakerOrder(finalSentences), [finalSentences]);
@@ -366,7 +367,7 @@ export function Pulse() {
   // Re-pin on every tail content change — new sentence OR partial growing the
   // existing tail row. The id-only key missed partial growth and let the last
   // 1–2 lines slip below the fold while live captions streamed.
-  const liveTailKey = liveTailContentFingerprint(sentences);
+  const liveTailKey = liveTailContentFingerprint(tailSentences);
   const tailFollowScheduledRef = useRef(false);
   // biome-ignore lint/correctness/useExhaustiveDependencies: scroll on tail content change
   useLayoutEffect(() => {
@@ -850,12 +851,13 @@ export function Pulse() {
               Transcript
             </span>
             <span className="flex-1" />
-            {sentences.length > 0 && (
+            {tailSentences.length > 0 && (
               <span
                 className="text-[10px] tabular-nums"
                 style={{ color: 'var(--lumen-text-muted)' }}
               >
-                {sentences.length} {sentences.length === 1 ? 'sentence' : 'sentences'}
+                {tailSentences.length}{' '}
+                {tailSentences.length === 1 ? 'sentence' : 'sentences'}
               </span>
             )}
             {!showRecordingChrome && (
@@ -886,7 +888,7 @@ export function Pulse() {
               onWheel={handleTranscriptWheel}
               className="h-full overflow-y-auto px-5 py-3 space-y-2.5"
             >
-              {sentences.length === 0 ? (
+              {tailSentences.length === 0 ? (
                 <p
                   className="py-4 text-center text-xs italic"
                   style={{ color: 'var(--lumen-text-muted)' }}
@@ -894,14 +896,9 @@ export function Pulse() {
                   Listening… first words appear after ~2s of speech.
                 </p>
               ) : (
-                // Memo'd list — re-renders only when `sentences`, `speakerMap`, or
-                // `order` actually change. Decouples the transcript from the
-                // 10 Hz `recording-state` heartbeat that drives the waveform bars
-                // (audio level updates would otherwise force the inline `.map()`
-                // to walk every sentence — and every memo comparator — 10×/sec
-                // for no visible change).
-                <LiveSentenceList
-                  sentences={sentences}
+                <LiveTranscriptRowList
+                  finalSentences={finalSentences}
+                  partialSegment={partialSegment}
                   speakerMap={speakerMap}
                   order={order}
                   formatTime={formatTime}

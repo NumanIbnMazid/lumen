@@ -212,6 +212,21 @@ pub struct Settings {
     /// setting, so the durable transcript is never compromised by the live choice.
     #[serde(default = "default_live_caption_mode")]
     pub live_caption_mode: String,
+    /// Speechmatics realtime `max_delay` seconds — `0.7` (low latency) or `2.0` (smoother).
+    #[serde(default = "default_live_transcript_max_delay")]
+    pub live_transcript_max_delay: f64,
+    /// When uplink audio backlog grows, jump to near-live instead of transcribing stale audio.
+    #[serde(default = "default_live_transcript_skip_to_live_enabled")]
+    pub live_transcript_skip_to_live_enabled: bool,
+    /// Hard cap on queued uplink audio (seconds). Oldest samples drop first.
+    #[serde(default = "default_live_transcript_uplink_max_seconds")]
+    pub live_transcript_uplink_max_seconds: f64,
+    /// Start skip-to-live when backlog exceeds this many seconds.
+    #[serde(default = "default_live_transcript_skip_to_live_after_seconds")]
+    pub live_transcript_skip_to_live_after_seconds: f64,
+    /// Trailing audio to retain after skip-to-live (milliseconds).
+    #[serde(default = "default_live_transcript_skip_to_live_keep_ms")]
+    pub live_transcript_skip_to_live_keep_ms: u32,
     /// Microphone input device name. None = system default.
     pub mic_device: Option<String>,
     /// Capture system audio (meeting participants, video audio, etc.) using the
@@ -459,10 +474,82 @@ fn default_speechmatics_region() -> String {
     "eu1".to_string()
 }
 fn default_live_caption_mode() -> String {
-    // Live captions use the realtime API only; post-meeting batch stays on
-    // `enhanced`. `standard` + `fixed` max_delay_mode is the lowest-latency pair.
-    "standard".to_string()
+    "enhanced".to_string()
 }
+
+fn default_live_transcript_max_delay() -> f64 {
+    0.7
+}
+
+fn default_live_transcript_skip_to_live_enabled() -> bool {
+    true
+}
+
+fn default_live_transcript_uplink_max_seconds() -> f64 {
+    2.0
+}
+
+fn default_live_transcript_skip_to_live_after_seconds() -> f64 {
+    1.0
+}
+
+fn default_live_transcript_skip_to_live_keep_ms() -> u32 {
+    300
+}
+
+/// Normalizes Speechmatics `max_delay` to the two values we expose in Settings.
+pub fn normalize_live_transcript_max_delay(raw: f64) -> f64 {
+    if (raw - 2.0).abs() < f64::EPSILON || raw >= 1.5 {
+        2.0
+    } else {
+        0.7
+    }
+}
+
+pub fn normalize_live_transcript_uplink_max_seconds(raw: f64) -> f64 {
+    if !raw.is_finite() || raw <= 0.0 {
+        return default_live_transcript_uplink_max_seconds();
+    }
+    raw.clamp(0.5, 10.0)
+}
+
+pub fn normalize_live_transcript_skip_to_live_after_seconds(raw: f64) -> f64 {
+    if !raw.is_finite() || raw <= 0.0 {
+        return default_live_transcript_skip_to_live_after_seconds();
+    }
+    raw.clamp(0.2, 5.0)
+}
+
+pub fn normalize_live_transcript_skip_to_live_keep_ms(raw: u32) -> u32 {
+    raw.clamp(100, 2000)
+}
+
+/// Resolved uplink tuning passed to the Speechmatics send loop.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LiveTranscriptUplinkSettings {
+    pub skip_to_live_enabled: bool,
+    pub max_ring_seconds: f64,
+    pub skip_after_seconds: f64,
+    pub skip_keep_ms: u32,
+}
+
+impl LiveTranscriptUplinkSettings {
+    pub fn from_settings(s: &Settings) -> Self {
+        Self {
+            skip_to_live_enabled: s.live_transcript_skip_to_live_enabled,
+            max_ring_seconds: normalize_live_transcript_uplink_max_seconds(
+                s.live_transcript_uplink_max_seconds,
+            ),
+            skip_after_seconds: normalize_live_transcript_skip_to_live_after_seconds(
+                s.live_transcript_skip_to_live_after_seconds,
+            ),
+            skip_keep_ms: normalize_live_transcript_skip_to_live_keep_ms(
+                s.live_transcript_skip_to_live_keep_ms,
+            ),
+        }
+    }
+}
+
 fn default_theme() -> String {
     "system".to_string()
 }
@@ -490,6 +577,12 @@ impl Default for Settings {
             speechmatics_api_key: None,
             speechmatics_region: default_speechmatics_region(),
             live_caption_mode: default_live_caption_mode(),
+            live_transcript_max_delay: default_live_transcript_max_delay(),
+            live_transcript_skip_to_live_enabled: default_live_transcript_skip_to_live_enabled(),
+            live_transcript_uplink_max_seconds: default_live_transcript_uplink_max_seconds(),
+            live_transcript_skip_to_live_after_seconds:
+                default_live_transcript_skip_to_live_after_seconds(),
+            live_transcript_skip_to_live_keep_ms: default_live_transcript_skip_to_live_keep_ms(),
             mic_device: None,
             capture_system_audio: false,
             theme: default_theme(),
@@ -580,6 +673,31 @@ pub fn get_settings() -> Settings {
     if s.live_caption_mode != lcm_before {
         migrated = true;
     }
+    let delay_before = s.live_transcript_max_delay;
+    s.live_transcript_max_delay = normalize_live_transcript_max_delay(s.live_transcript_max_delay);
+    if (s.live_transcript_max_delay - delay_before).abs() > f64::EPSILON {
+        migrated = true;
+    }
+    let uplink_before = s.live_transcript_uplink_max_seconds;
+    s.live_transcript_uplink_max_seconds =
+        normalize_live_transcript_uplink_max_seconds(s.live_transcript_uplink_max_seconds);
+    if (s.live_transcript_uplink_max_seconds - uplink_before).abs() > f64::EPSILON {
+        migrated = true;
+    }
+    let skip_after_before = s.live_transcript_skip_to_live_after_seconds;
+    s.live_transcript_skip_to_live_after_seconds =
+        normalize_live_transcript_skip_to_live_after_seconds(
+            s.live_transcript_skip_to_live_after_seconds,
+        );
+    if (s.live_transcript_skip_to_live_after_seconds - skip_after_before).abs() > f64::EPSILON {
+        migrated = true;
+    }
+    let keep_before = s.live_transcript_skip_to_live_keep_ms;
+    s.live_transcript_skip_to_live_keep_ms =
+        normalize_live_transcript_skip_to_live_keep_ms(s.live_transcript_skip_to_live_keep_ms);
+    if s.live_transcript_skip_to_live_keep_ms != keep_before {
+        migrated = true;
+    }
     let store_ver = s.summary_template_store_version.unwrap_or(0);
     if store_ver < SUMMARY_TEMPLATE_STORE_VERSION {
         s.summary_custom_templates
@@ -653,6 +771,17 @@ pub fn save_settings_inner(
         settings.assembly_ai_llm_gateway_model = default_assembly_ai_llm_gateway_model();
     }
     settings.live_caption_mode = normalize_live_caption_mode(&settings.live_caption_mode);
+    settings.live_transcript_max_delay =
+        normalize_live_transcript_max_delay(settings.live_transcript_max_delay);
+    settings.live_transcript_uplink_max_seconds =
+        normalize_live_transcript_uplink_max_seconds(settings.live_transcript_uplink_max_seconds);
+    settings.live_transcript_skip_to_live_after_seconds =
+        normalize_live_transcript_skip_to_live_after_seconds(
+            settings.live_transcript_skip_to_live_after_seconds,
+        );
+    settings.live_transcript_skip_to_live_keep_ms = normalize_live_transcript_skip_to_live_keep_ms(
+        settings.live_transcript_skip_to_live_keep_ms,
+    );
     settings.recordings_directory = settings.recordings_directory.trim().to_string();
     settings.config_revision = current.config_revision + 1;
     let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
@@ -750,9 +879,23 @@ mod live_caption_mode_tests {
     use super::*;
 
     #[test]
-    fn default_is_standard_for_low_latency_live() {
-        assert_eq!(default_live_caption_mode(), "standard");
-        assert_eq!(Settings::default().live_caption_mode, "standard");
+    fn default_is_enhanced_for_live_captions() {
+        assert_eq!(default_live_caption_mode(), "enhanced");
+        assert_eq!(Settings::default().live_caption_mode, "enhanced");
+    }
+
+    #[test]
+    fn default_live_transcript_max_delay_is_low_latency() {
+        assert!((default_live_transcript_max_delay() - 0.7).abs() < f64::EPSILON);
+        assert!((Settings::default().live_transcript_max_delay - 0.7).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn normalize_live_transcript_max_delay_accepts_two_values() {
+        assert!((normalize_live_transcript_max_delay(0.7) - 0.7).abs() < f64::EPSILON);
+        assert!((normalize_live_transcript_max_delay(2.0) - 2.0).abs() < f64::EPSILON);
+        assert!((normalize_live_transcript_max_delay(1.8) - 2.0).abs() < f64::EPSILON);
+        assert!((normalize_live_transcript_max_delay(0.5) - 0.7).abs() < f64::EPSILON);
     }
 
     #[test]
@@ -770,10 +913,10 @@ mod live_caption_mode_tests {
 
     #[test]
     fn unknown_values_fall_back_to_default() {
-        assert_eq!(normalize_live_caption_mode(""), "standard");
-        assert_eq!(normalize_live_caption_mode("  "), "standard");
-        assert_eq!(normalize_live_caption_mode("balanced"), "standard");
-        assert_eq!(normalize_live_caption_mode("fast"), "standard");
+        assert_eq!(normalize_live_caption_mode(""), "enhanced");
+        assert_eq!(normalize_live_caption_mode("  "), "enhanced");
+        assert_eq!(normalize_live_caption_mode("balanced"), "enhanced");
+        assert_eq!(normalize_live_caption_mode("fast"), "enhanced");
     }
 
     #[test]
@@ -783,7 +926,7 @@ mod live_caption_mode_tests {
         remote.live_caption_mode = "ULTRA-FAST".into();
         let p = SyncedSettingsPayload::from_settings(&remote);
         p.merge_into(&mut local);
-        assert_eq!(local.live_caption_mode, "standard");
+        assert_eq!(local.live_caption_mode, "enhanced");
     }
 }
 

@@ -30,6 +30,9 @@ export interface TranscriptSegment {
   /** Server-side `now_ms()` at insert. Used as a cursor for incremental polling. */
   created_at?: number;
   createdAt?: number;
+  /** Rust-side emit timestamp for latency probes (`performance.timeOrigin` aligned). */
+  server_emitted_at_ms?: number;
+  serverEmittedAtMs?: number;
 }
 
 interface UseTranscriptReturn {
@@ -113,6 +116,10 @@ interface TranscriptStore {
   /** Stable ids we've observed to dedupe events vs poll. */
   seenIds: Set<string>;
   subscribers: Set<() => void>;
+  /** Partial-only listeners — tail row components subscribe here. */
+  partialSubscribers: Set<() => void>;
+  /** Final-only listeners — stable prefix components subscribe here. */
+  finalsSubscribers: Set<() => void>;
   /** `isActive=true` (live) wins; the store keeps the fastest cadence across consumers. */
   activeRefcount: number;
   pollTimer: ReturnType<typeof setInterval> | null;
@@ -132,8 +139,29 @@ const stores = new Map<string, TranscriptStore>();
 const EMPTY_SEGMENTS: TranscriptSegment[] = [];
 const EMPTY_COMBINED: TranscriptCombinedSnapshot = { finals: EMPTY_SEGMENTS, partial: null };
 
-function emit(store: TranscriptStore): void {
+function emitAll(store: TranscriptStore): void {
+  for (const cb of store.finalsSubscribers) cb();
+  for (const cb of store.partialSubscribers) cb();
   for (const cb of store.subscribers) cb();
+}
+
+function emitPartials(store: TranscriptStore): void {
+  for (const cb of store.partialSubscribers) cb();
+  for (const cb of store.subscribers) cb();
+}
+
+function emitFinals(store: TranscriptStore): void {
+  for (const cb of store.finalsSubscribers) cb();
+  for (const cb of store.partialSubscribers) cb();
+  for (const cb of store.subscribers) cb();
+}
+
+function storeHasSubscribers(store: TranscriptStore): boolean {
+  return (
+    store.subscribers.size > 0 ||
+    store.partialSubscribers.size > 0 ||
+    store.finalsSubscribers.size > 0
+  );
 }
 
 /**
@@ -173,7 +201,7 @@ function setFinals(
   store.finalSegments = next;
   refreshLastLabelledSpeaker(store);
   bumpCombinedSnapshot(store);
-  emit(store);
+  emitFinals(store);
 }
 
 function setPartial(store: TranscriptStore, payload: TranscriptSegment | null): void {
@@ -194,7 +222,7 @@ function setPartial(store: TranscriptStore, payload: TranscriptSegment | null): 
   }
   store.partialSegment = payload;
   bumpCombinedSnapshot(store);
-  emit(store);
+  emitPartials(store);
 }
 
 function applySnapshot(store: TranscriptStore, rows: TranscriptSegment[]): void {
@@ -281,6 +309,10 @@ function flushPendingPartial(store: TranscriptStore): void {
 
 function schedulePartialUpdate(store: TranscriptStore, payload: TranscriptSegment): void {
   store.pendingPartial = payload;
+  if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+    flushPendingPartial(store);
+    return;
+  }
   if (store.partialRafId != null) return;
   if (typeof requestAnimationFrame !== 'function') {
     flushPendingPartial(store);
@@ -352,7 +384,7 @@ function setPollInterval(store: TranscriptStore, ms: number | null): void {
 }
 
 function recomputePollInterval(store: TranscriptStore): void {
-  if (store.subscribers.size === 0) {
+  if (!storeHasSubscribers(store)) {
     setPollInterval(store, null);
     return;
   }
@@ -397,7 +429,7 @@ function subscribeEvents(store: TranscriptStore): void {
     if (stores.get(meetingId) !== store) return;
     const payload = normalizeSegment(event.payload);
     if (payload.meeting_id !== meetingId) return;
-    // Coalesce to one React notification per animation frame. Speechmatics can
+    // Coalesce to one React notification per animation frame when the webview
     // emit several partial revisions inside a single frame; applying each one
     // synchronously forced a full LiveTranscript reconcile ~3× as often as
     // needed. rAF keeps the visible tail within one paint while still landing
@@ -473,6 +505,8 @@ function getOrCreateStore(meetingId: string): TranscriptStore {
     cursorMs: 0,
     seenIds: new Set(),
     subscribers: new Set(),
+    partialSubscribers: new Set(),
+    finalsSubscribers: new Set(),
     activeRefcount: 0,
     pollTimer: null,
     pollIntervalMs: null,
@@ -493,7 +527,7 @@ function getOrCreateStore(meetingId: string): TranscriptStore {
 }
 
 function disposeIfIdle(store: TranscriptStore): void {
-  if (store.subscribers.size > 0) return;
+  if (storeHasSubscribers(store)) return;
   cancelPendingPartial(store);
   setPollInterval(store, null);
   for (const fn of store.unlistens) {
@@ -541,7 +575,7 @@ export function useTranscript(
         store.subscribers.delete(cb);
         if (isActive && store.activeRefcount > 0) store.activeRefcount -= 1;
         recomputePollInterval(store);
-        if (store.subscribers.size === 0) {
+        if (!storeHasSubscribers(store)) {
           // Keep the store warm for ~5s so rapid tab swaps still hit the cache; if no
           // subscriber rejoins by then, dispose it. Segments are bounded per-meeting.
           setTimeout(() => disposeIfIdle(store), 5000);
@@ -593,8 +627,89 @@ export function useTranscript(
     store.lastLabelledSpeakerId = null;
     store.cursorMs = 0;
     store.seenIds = new Set();
-    emit(store);
+    emitAll(store);
   }, [meetingId]);
 
   return { segments, finalSegments, partialSegment, clear };
+}
+
+/** Finals-only subscription — stable while partials stream (~3 Hz). */
+export function useTranscriptFinals(
+  meetingId: string | null,
+  options?: {
+    isActive?: boolean;
+    cloudLastSyncedAtUnixMs?: number | null;
+  }
+): TranscriptSegment[] {
+  const isActive = options?.isActive ?? false;
+  const cloudLastSyncedAtUnixMs = options?.cloudLastSyncedAtUnixMs ?? null;
+
+  const subscribe = useCallback(
+    (cb: () => void): (() => void) => {
+      if (!meetingId) return () => {};
+      const store = getOrCreateStore(meetingId);
+      store.finalsSubscribers.add(cb);
+      if (isActive) store.activeRefcount += 1;
+      recomputePollInterval(store);
+      return () => {
+        store.finalsSubscribers.delete(cb);
+        if (isActive && store.activeRefcount > 0) store.activeRefcount -= 1;
+        recomputePollInterval(store);
+        if (!storeHasSubscribers(store)) {
+          setTimeout(() => disposeIfIdle(store), 5000);
+        }
+      };
+    },
+    [meetingId, isActive]
+  );
+
+  const getSnapshot = useCallback((): TranscriptSegment[] => {
+    if (!meetingId) return EMPTY_SEGMENTS;
+    return stores.get(meetingId)?.finalSegments ?? EMPTY_SEGMENTS;
+  }, [meetingId]);
+
+  useEffect(() => {
+    if (!meetingId || !cloudLastSyncedAtUnixMs || cloudLastSyncedAtUnixMs <= 0) return;
+    const store = stores.get(meetingId);
+    if (!store) return;
+    if (store.lastCloudSyncRef === cloudLastSyncedAtUnixMs) return;
+    store.lastCloudSyncRef = cloudLastSyncedAtUnixMs;
+    void fetchSnapshot(store);
+  }, [meetingId, cloudLastSyncedAtUnixMs]);
+
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
+/** Partial-only subscription — for tail row components. */
+export function useTranscriptPartial(
+  meetingId: string | null,
+  options?: { isActive?: boolean }
+): TranscriptSegment | null {
+  const isActive = options?.isActive ?? false;
+
+  const subscribe = useCallback(
+    (cb: () => void): (() => void) => {
+      if (!meetingId) return () => {};
+      const store = getOrCreateStore(meetingId);
+      store.partialSubscribers.add(cb);
+      if (isActive) store.activeRefcount += 1;
+      recomputePollInterval(store);
+      return () => {
+        store.partialSubscribers.delete(cb);
+        if (isActive && store.activeRefcount > 0) store.activeRefcount -= 1;
+        recomputePollInterval(store);
+        if (!storeHasSubscribers(store)) {
+          setTimeout(() => disposeIfIdle(store), 5000);
+        }
+      };
+    },
+    [meetingId, isActive]
+  );
+
+  const getSnapshot = useCallback((): TranscriptSegment | null => {
+    if (!meetingId) return null;
+    return stores.get(meetingId)?.partialSegment ?? null;
+  }, [meetingId]);
+
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
