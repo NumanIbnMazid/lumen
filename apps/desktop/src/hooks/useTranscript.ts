@@ -452,7 +452,7 @@ function subscribeEvents(store: TranscriptStore): void {
     // buffer on every new diarization label (S2, S3, …) was redundant IPC
     // that re-merged the transcript and re-rendered the whole list — the
     // main source of caption lag/flicker after speaker events. Manual speaker
-    // assignment calls `refreshTranscriptDelta` explicitly after the IPC
+    // reassignment calls `refreshTranscriptDelta` explicitly after the IPC
     // succeeds.
     if (store.activeRefcount > 0) return;
     pollDelta(store);
@@ -643,7 +643,7 @@ export function useTranscript(
 
 /**
  * Pull transcript segment deltas from the backend — used after manual speaker
- * assignment during live recording (when the `speaker-updated` safety-net poll
+ * reassignment during live recording (when the `speaker-updated` safety-net poll
  * is intentionally suppressed).
  */
 export function refreshTranscriptDelta(meetingId: string | null): void {

@@ -20,9 +20,6 @@ export interface TranscriptSentenceRowProps {
   className?: string;
   activeLineRef?: Ref<HTMLDivElement> | undefined;
   onSeek?: (() => void) | undefined;
-  canEditSpeaker?: boolean;
-  onEditSpeaker?: (() => void) | undefined;
-  editControls?: React.ReactNode;
   /** When set, partial text is patched imperatively (tail-only hot path). */
   liveTextRef?: Ref<HTMLSpanElement> | undefined;
 }
@@ -42,9 +39,6 @@ function TranscriptSentenceRowInner({
   className = '',
   activeLineRef,
   onSeek,
-  canEditSpeaker = false,
-  onEditSpeaker,
-  editControls,
   liveTextRef,
 }: TranscriptSentenceRowProps) {
   const textClass = transcriptSentenceTextClass({
@@ -72,9 +66,20 @@ function TranscriptSentenceRowInner({
     </span>
   );
 
-  const textSpan = (
-    <span ref={liveTextRef} className={textClass} style={color.lineStyle}>
-      {liveTextRef ? null : sentence.text}
+  const textSpan = liveTextRef ? (
+    <span className={textClass} style={color.lineStyle}>
+      <span ref={liveTextRef} />
+      {!sentence.isComplete && (
+        <span
+          className="ml-1 inline-block h-3 w-[2px] animate-pulse align-middle"
+          style={{ background: 'var(--lumen-text-muted)' }}
+          aria-hidden="true"
+        />
+      )}
+    </span>
+  ) : (
+    <span className={textClass} style={color.lineStyle}>
+      {sentence.text}
       {!sentence.isComplete && (
         <span
           className="ml-1 inline-block h-3 w-[2px] animate-pulse align-middle"
@@ -117,30 +122,13 @@ function TranscriptSentenceRowInner({
       {timestamp}
       {onSeek ? (
         <div className={`text-left ${bodyClass}`}>
-          {canEditSpeaker ? (
-            <button
-              type="button"
-              className="lumen-interactive-hover mr-2 inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide"
-              style={speakerBadgeStyle}
-              onClick={(e) => {
-                e.stopPropagation();
-                onEditSpeaker?.();
-              }}
-              title={speakerMetaTitle}
-            >
-              {speakerName}
-            </button>
-          ) : (
-            speakerBadge
-          )}
+          {speakerBadge}
           {textSpan}
-          {editControls}
         </div>
       ) : (
         <p className={bodyClass}>
           {speakerBadge}
           {textSpan}
-          {editControls}
         </p>
       )}
     </div>
@@ -158,8 +146,6 @@ export const TranscriptSentenceRow = memo(TranscriptSentenceRowInner, (prev, nex
     prev.isPlaybackHighlight === next.isPlaybackHighlight &&
     prev.showJumpFlash === next.showJumpFlash &&
     prev.displayMs === next.displayMs &&
-    prev.canEditSpeaker === next.canEditSpeaker &&
-    prev.editControls === next.editControls &&
     prev.liveTextRef === next.liveTextRef
   );
 });
@@ -193,11 +179,13 @@ function TranscriptMergeTailRow({
   );
 }
 
-/** Imperative tail row — skips React text reconciliation while partials stream. */
+/** Imperative tail row — patches a dedicated inner span so React-owned siblings stay intact. */
 export function TranscriptStreamingTailRow(props: Omit<TranscriptSentenceRowProps, 'liveTextRef'>) {
   const textRef = useRef<HTMLSpanElement>(null);
   useLayoutEffect(() => {
-    if (textRef.current) patchTailTextContent(textRef.current, props.sentence.text);
+    const el = textRef.current;
+    if (!el?.isConnected) return;
+    patchTailTextContent(el, props.sentence.text);
   }, [props.sentence.text]);
 
   return <TranscriptSentenceRow {...props} liveTextRef={textRef} />;
