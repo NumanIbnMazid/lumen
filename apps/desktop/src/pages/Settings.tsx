@@ -485,17 +485,12 @@ export function SettingsPage() {
                       <option value="us1">US East (us1) — best for North America</option>
                       <option value="us2">US West (us2) — best for North America</option>
                       <option value="uk">UK (uk) — best for UK / Ireland</option>
-                      <option value="au1">
-                        Australia (au1) — best for Asia / Oceania
-                      </option>
+                      <option value="au1">Australia (au1) — best for Asia / Oceania</option>
                     </select>
-                    <p
-                      className="mt-1 text-[11px]"
-                      style={{ color: 'var(--lumen-text-muted)' }}
-                    >
+                    <p className="mt-1 text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
                       If your live transcript feels laggy: the wrong region adds 200-400 ms of
-                      round-trip on every caption. From South / Southeast Asia or Oceania,
-                      switching to <code>au1</code> typically saves ~250 ms versus <code>eu1</code>.
+                      round-trip on every caption. From South / Southeast Asia or Oceania, switching
+                      to <code>au1</code> typically saves ~250 ms versus <code>eu1</code>.
                     </p>
                   </Field>
 

@@ -603,15 +603,35 @@ async fn recv_messages_loop(
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     stop_signal: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<StreamExit, String> {
+    // Cadence diagnostics: count partials + finals received over a sliding
+    // 5 s window so the perceived "captions arrive in big chunks every
+    // 1-2 seconds" complaint can be ground-truthed against what Speechmatics
+    // is actually emitting on the wire (vs. the WebView2 / React render).
+    let mut window_start = tokio::time::Instant::now();
+    let mut partial_count: u32 = 0;
+    let mut final_count: u32 = 0;
     loop {
+        if window_start.elapsed() >= Duration::from_secs(5) {
+            log::info!(
+                "[speechmatics] cadence: {} partial(s) + {} final(s) in last 5s (= {:.1} partials/s)",
+                partial_count,
+                final_count,
+                partial_count as f64 / 5.0
+            );
+            window_start = tokio::time::Instant::now();
+            partial_count = 0;
+            final_count = 0;
+        }
         match ws_rx.next().await {
             Some(Ok(Message::Text(t))) => {
                 let v: Value = serde_json::from_str(&t).unwrap_or_default();
                 match v["message"].as_str() {
                     Some("AddTranscript") => {
+                        final_count += 1;
                         emit_segment(&v, &meeting_id, &db, &app, live_buffer.as_ref());
                     }
                     Some("AddPartialTranscript") => {
+                        partial_count += 1;
                         emit_partial(&v, &meeting_id, &app);
                     }
                     Some("SpeakersResult") => {
@@ -782,16 +802,35 @@ fn apply_speakers_result_to_live_buffer(
         if buf.merge_pending_identifiers_for_label(label, &identifiers) {
             changed = true;
         }
-        // ONLY match by Speechmatics speaker identifier (a voice-print hash).
-        // A previous name-based fallback would happily attach this session's
-        // diarized speakers (e.g. "Speaker 1", "Speaker 2") to any historical
-        // voice profile that happened to share the same display string, even
-        // when the actual voice biometrics had not matched — that fallback
-        // was the dominant source of misattribution complaints. Legitimate
-        // enrollment carry-over keeps working because Speechmatics itself
-        // emits the matching identifier on its `SpeakersResult` payload.
-        match db.lookup_voice_profile_for_speechmatics_identifiers(&identifiers) {
-            Ok(Some((vp_id, vp_name))) => {
+        // Two-step lookup, matching what Speechmatics' realtime API actually does:
+        //
+        //   1. `lookup_voice_profile_for_speechmatics_identifiers` — covers the
+        //      case where Speechmatics happens to re-emit one of the *original*
+        //      enrollment identifiers (rare in practice but valid).
+        //
+        //   2. `lookup_enrolled_voice_profile_by_label` — covers the dominant
+        //      cross-session match path. When `StartRecognition` shipped the
+        //      enrollment `{label: "Alice", speaker_identifiers: [...]}` and
+        //      Speechmatics decides this session's diarized speaker IS Alice,
+        //      it echoes back `label: "Alice"` with NEW per-session voice-print
+        //      identifiers (not the original enrollment IDs). The label echo
+        //      is Speechmatics' confirmed biometric match — looking up the
+        //      original IDs would (and did) miss every cross-session match.
+        //      Safety: the lookup requires the matching profile to already
+        //      have a `voice_profile_identifier` row, so generic Speechmatics
+        //      labels (S1/Speaker 2/etc., which `is_valid_speechmatics_enrollment_label`
+        //      refuses to enroll) cannot reach a profile through this path.
+        let matched = db
+            .lookup_voice_profile_for_speechmatics_identifiers(&identifiers)
+            .ok()
+            .flatten()
+            .or_else(|| {
+                db.lookup_enrolled_voice_profile_by_label(label)
+                    .ok()
+                    .flatten()
+            });
+        match matched {
+            Some((vp_id, vp_name)) => {
                 log::info!(
                     "[speechmatics] auto-recognized label='{}' as voice_profile '{}' (id={})",
                     label,
@@ -801,18 +840,33 @@ fn apply_speakers_result_to_live_buffer(
                 if buf.apply_voice_profile_recognition_for_label(label, &vp_id, &vp_name) {
                     changed = true;
                 }
+                // Strengthen the enrollment for next time: every confirmed
+                // match donates this session's voice-print identifiers to
+                // the matched profile. Speechmatics caps StartRecognition at
+                // 50 identifiers across all speakers, but `INSERT OR IGNORE`
+                // deduplicates and `build_speechmatics_enrollments` truncates
+                // at upload time, so the table can safely grow.
+                for ident in &identifiers {
+                    if let Err(e) =
+                        db.insert_voice_profile_identifier(&vp_id, "speechmatics", ident)
+                    {
+                        log::warn!(
+                            "[speechmatics] strengthen-enrollment insert for profile {} \
+                             (label '{}', ident '{}'): {}",
+                            vp_id,
+                            label,
+                            ident,
+                            e
+                        );
+                    }
+                }
             }
-            Ok(None) => {
+            None => {
                 log::info!(
                     "[speechmatics] no voice_profile match for label='{}' identifiers (this is a new voice — name the speaker to enroll)",
                     label
                 );
             }
-            Err(e) => log::warn!(
-                "[speechmatics] voice_profile lookup for label='{}' failed: {}",
-                label,
-                e
-            ),
         }
     }
     changed
@@ -1336,6 +1390,107 @@ mod tests {
         assert_eq!(
             enrollments[0].identifiers,
             vec!["alice-print-from-live-session"]
+        );
+    }
+
+    #[test]
+    fn label_echo_with_new_session_identifiers_resolves_to_existing_voice_profile() {
+        // Regression: Speechmatics' realtime API returns *new per-session*
+        // `speaker_identifiers` on every `SpeakersResult`, not the originals we
+        // shipped in `StartRecognition`. Cross-session match relies on the label
+        // echo (Speechmatics' confirmed biometric hit). The original code looked
+        // up `voice_profile_identifier` rows by the new IDs, found nothing, and
+        // logged "no voice_profile match" for every speaker on every meeting —
+        // exactly what the user reported with the "Gitlab Girl"/"Gitlab Host"
+        // labels from a real session.
+        use crate::live_transcript_buffer::LiveTranscriptBuffer;
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        db.insert_meeting("m-label-echo").unwrap();
+        // Simulate: previous session enrolled "Alice" with one Speechmatics ID.
+        let profile_id = db.upsert_voice_profile_by_name("Alice").unwrap();
+        db.insert_voice_profile_identifier(&profile_id, "speechmatics", "alice-original-id")
+            .unwrap();
+        // This session: Speechmatics echoes label "Alice" with a completely new ID.
+        let buffer = LiveTranscriptBuffer::new("m-label-echo".to_string());
+        let payload = serde_json::json!({
+            "speakers": [{
+                "label": "Alice",
+                "speaker_identifiers": ["alice-new-session-id-totally-different"]
+            }]
+        });
+        let _ = buffer.push_final_segment(
+            0,
+            1000,
+            "hello world".to_string(),
+            None,
+            None,
+            Some("Alice"),
+        );
+        let changed = apply_speakers_result_to_live_buffer(&payload, "m-label-echo", &db, &buffer);
+        assert!(
+            changed,
+            "label echo must produce a voice_profile recognition even when identifiers are new"
+        );
+        let buf_speakers = buffer.snapshot_speakers();
+        let alice = buf_speakers
+            .iter()
+            .find(|s| s.label == "Alice")
+            .expect("Alice speaker row");
+        assert_eq!(
+            alice.voice_profile_id.as_deref(),
+            Some(profile_id.as_str()),
+            "speaker should link to the enrolled Alice profile via label echo"
+        );
+        // The new per-session ID must also be appended to voice_profile_identifier
+        // so subsequent sessions have a richer enrollment to match against.
+        let enrollments = db.get_enrollments_by_vendor("speechmatics").unwrap();
+        let alice_enr = enrollments
+            .iter()
+            .find(|e| e.profile_name == "Alice")
+            .expect("Alice enrollment");
+        assert!(
+            alice_enr
+                .identifiers
+                .iter()
+                .any(|i| i == "alice-original-id"),
+            "original identifier should still be present"
+        );
+        assert!(
+            alice_enr
+                .identifiers
+                .iter()
+                .any(|i| i == "alice-new-session-id-totally-different"),
+            "new per-session identifier should be added to the enrollment"
+        );
+    }
+
+    #[test]
+    fn label_echo_for_unenrolled_profile_does_not_misattribute() {
+        // A voice_profile named "Bob" with NO Speechmatics identifiers must not
+        // match a SpeakersResult label "Bob" — that was the original misattribution
+        // bug. `lookup_enrolled_voice_profile_by_label` requires an existing
+        // identifier row, so this path is gated.
+        use crate::live_transcript_buffer::LiveTranscriptBuffer;
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        db.insert_meeting("m-no-enr").unwrap();
+        let _profile_id = db.upsert_voice_profile_by_name("Bob").unwrap();
+        let buffer = LiveTranscriptBuffer::new("m-no-enr".to_string());
+        let payload = serde_json::json!({
+            "speakers": [{
+                "label": "Bob",
+                "speaker_identifiers": ["some-new-id"]
+            }]
+        });
+        let _ = buffer.push_final_segment(0, 1000, "hi".to_string(), None, None, Some("Bob"));
+        apply_speakers_result_to_live_buffer(&payload, "m-no-enr", &db, &buffer);
+        let buf_speakers = buffer.snapshot_speakers();
+        let bob = buf_speakers
+            .iter()
+            .find(|s| s.label == "Bob")
+            .expect("Bob row");
+        assert!(
+            bob.voice_profile_id.is_none(),
+            "unenrolled name-collision profile must NOT be matched"
         );
     }
 

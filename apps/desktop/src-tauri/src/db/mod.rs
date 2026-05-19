@@ -5176,6 +5176,57 @@ impl DbHandle {
         Ok(None)
     }
 
+    /// Resolve a voice profile by display name **only when that profile has
+    /// been actively enrolled with Speechmatics** (i.e. has at least one
+    /// live `voice_profile_identifier` row). This is the proper cross-session
+    /// match path for Speechmatics: when our `StartRecognition` ships the
+    /// enrollment `{label: "Alice", speaker_identifiers: [...]}` and
+    /// Speechmatics later echoes back `label: "Alice"` on its `SpeakersResult`,
+    /// the label echo IS Speechmatics' positive voice-biometric match — the
+    /// `speaker_identifiers` it returns alongside are *new per-session
+    /// voice-prints* for that voice, not the original enrollment IDs. Looking
+    /// them up in `voice_profile_identifier` finds nothing (the original
+    /// reason "still cannot identify across meetings" surfaced even after
+    /// successful enrollment).
+    ///
+    /// Safety: this is *not* the old broken name-fallback. Generic Speechmatics
+    /// labels like "S1"/"Speaker 1" cannot reach this path because:
+    ///   1. `is_valid_speechmatics_enrollment_label` rejects them at
+    ///      `build_speechmatics_enrollments` time, so no `voice_profile`
+    ///      with such a name ever has a `voice_profile_identifier` row.
+    ///   2. The `EXISTS` clause requires at least one enrolled identifier,
+    ///      so a freshly-created-but-not-enrolled profile with a name
+    ///      collision will also be skipped.
+    pub fn lookup_enrolled_voice_profile_by_label(
+        &self,
+        label: &str,
+    ) -> Result<Option<(String, String)>, DbError> {
+        let cleaned = label.trim();
+        if cleaned.is_empty() {
+            return Ok(None);
+        }
+        let scope = voice_library_stamp_user_id();
+        let conn = self.conn.lock().unwrap();
+        let sql = "\
+            SELECT vp.id, vp.name FROM voice_profile vp \
+            WHERE lower(vp.name) = lower(?1) \
+              AND vp.deleted_at IS NULL \
+              AND (?2 IS NULL OR vp.user_id = ?2) \
+              AND EXISTS ( \
+                SELECT 1 FROM voice_profile_identifier vpi \
+                WHERE vpi.voice_profile_id = vp.id \
+                  AND vpi.vendor = 'speechmatics' \
+                  AND vpi.deleted_at IS NULL \
+              ) \
+            ORDER BY vp.created_at ASC LIMIT 1";
+        let row: Option<(String, String)> = conn
+            .query_row(sql, params![cleaned, scope], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?;
+        Ok(row)
+    }
+
     /// After live flush, promote stashed identifiers on named/linked speakers into the voice library.
     pub fn backfill_voice_identifiers_from_pending_speakers(&self) -> Result<usize, DbError> {
         let rows: Vec<(String, Option<String>, Option<String>, String)> = {
