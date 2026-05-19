@@ -77,6 +77,19 @@ export interface Settings {
    * setting, so the durable transcript is unaffected.
    */
   liveCaptionMode: 'standard' | 'enhanced';
+  /**
+   * Speechmatics realtime `max_delay` — lower = snappier captions, higher = smoother
+   * phrasing with less partial retraction.
+   */
+  liveTranscriptMaxDelay: 0.7 | 2;
+  /** When uplink backlog grows, jump captions to near-live speech. */
+  liveTranscriptSkipToLiveEnabled: boolean;
+  /** Max seconds of audio queued for Speechmatics uplink. */
+  liveTranscriptUplinkMaxSeconds: number;
+  /** Start skip-to-live when backlog exceeds this many seconds. */
+  liveTranscriptSkipToLiveAfterSeconds: number;
+  /** Trailing audio to keep after skip-to-live (ms). */
+  liveTranscriptSkipToLiveKeepMs: number;
   /** Microphone input device name. null = system default. */
   micDevice: string | null;
   /** Capture system audio (meeting participants, video audio) via the
@@ -178,9 +191,24 @@ export function normalizeSettingsInbound(s: Settings): Settings {
       ? s.speechmaticsRegion.trim().toLowerCase()
       : 'eu1';
   const liveCaptionMode: 'standard' | 'enhanced' =
-    typeof s.liveCaptionMode === 'string' && s.liveCaptionMode.trim().toLowerCase() === 'enhanced'
-      ? 'enhanced'
-      : 'standard';
+    typeof s.liveCaptionMode === 'string' && s.liveCaptionMode.trim().toLowerCase() === 'standard'
+      ? 'standard'
+      : 'enhanced';
+  const liveTranscriptMaxDelay: 0.7 | 2 =
+    Number(s.liveTranscriptMaxDelay) >= 1.5 ? 2 : 0.7;
+  const uplinkMaxRaw = Number(s.liveTranscriptUplinkMaxSeconds);
+  const liveTranscriptUplinkMaxSeconds =
+    Number.isFinite(uplinkMaxRaw) && uplinkMaxRaw > 0 ? Math.min(10, Math.max(0.5, uplinkMaxRaw)) : 2;
+  const skipAfterRaw = Number(s.liveTranscriptSkipToLiveAfterSeconds);
+  const liveTranscriptSkipToLiveAfterSeconds =
+    Number.isFinite(skipAfterRaw) && skipAfterRaw > 0
+      ? Math.min(5, Math.max(0.2, skipAfterRaw))
+      : 1;
+  const keepRaw = Number(s.liveTranscriptSkipToLiveKeepMs);
+  const liveTranscriptSkipToLiveKeepMs =
+    Number.isFinite(keepRaw) && keepRaw > 0
+      ? Math.min(2000, Math.max(100, Math.round(keepRaw)))
+      : 300;
 
   return {
     ...s,
@@ -203,6 +231,14 @@ export function normalizeSettingsInbound(s: Settings): Settings {
     summaryTemplate: normalizeRecapTemplateId(s.summaryTemplate ?? 'meeting'),
     speechmaticsRegion: region,
     liveCaptionMode,
+    liveTranscriptMaxDelay,
+    liveTranscriptSkipToLiveEnabled:
+      s.liveTranscriptSkipToLiveEnabled !== undefined
+        ? Boolean(s.liveTranscriptSkipToLiveEnabled)
+        : true,
+    liveTranscriptUplinkMaxSeconds,
+    liveTranscriptSkipToLiveAfterSeconds,
+    liveTranscriptSkipToLiveKeepMs,
     recordingsDirectory:
       'recordingsDirectory' in s && typeof s.recordingsDirectory === 'string'
         ? s.recordingsDirectory

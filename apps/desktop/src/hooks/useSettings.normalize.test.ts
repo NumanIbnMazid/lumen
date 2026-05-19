@@ -21,6 +21,11 @@ function baseSettings(overrides: Partial<Settings> = {}): Settings {
     speechmaticsApiKey: 'k',
     speechmaticsRegion: 'eu1',
     liveCaptionMode: 'enhanced',
+    liveTranscriptMaxDelay: 0.7,
+    liveTranscriptSkipToLiveEnabled: true,
+    liveTranscriptUplinkMaxSeconds: 2,
+    liveTranscriptSkipToLiveAfterSeconds: 1,
+    liveTranscriptSkipToLiveKeepMs: 300,
     micDevice: null,
     captureSystemAudio: false,
     theme: 'system',
@@ -112,36 +117,55 @@ describe('normalizeSettingsInbound', () => {
   });
 
   describe('liveCaptionMode', () => {
-    it('defaults to standard when missing, blank, or unknown', () => {
+    it('defaults to enhanced when missing, blank, or unknown', () => {
       const missing = normalizeSettingsInbound(
         baseSettings({ liveCaptionMode: undefined as unknown as Settings['liveCaptionMode'] })
       );
-      expect(missing.liveCaptionMode).toBe('standard');
+      expect(missing.liveCaptionMode).toBe('enhanced');
 
       const unknown = normalizeSettingsInbound(
         baseSettings({ liveCaptionMode: 'balanced' as unknown as Settings['liveCaptionMode'] })
       );
-      expect(unknown.liveCaptionMode).toBe('standard');
+      expect(unknown.liveCaptionMode).toBe('enhanced');
 
       const blank = normalizeSettingsInbound(
         baseSettings({ liveCaptionMode: '   ' as unknown as Settings['liveCaptionMode'] })
       );
-      expect(blank.liveCaptionMode).toBe('standard');
+      expect(blank.liveCaptionMode).toBe('enhanced');
     });
 
-    it('preserves standard regardless of case and whitespace', () => {
+    it('preserves standard and enhanced regardless of case', () => {
       const upper = normalizeSettingsInbound(
         baseSettings({ liveCaptionMode: 'STANDARD' as unknown as Settings['liveCaptionMode'] })
       );
       expect(upper.liveCaptionMode).toBe('standard');
 
-      const padded = normalizeSettingsInbound(
-        baseSettings({ liveCaptionMode: '  standard  ' as unknown as Settings['liveCaptionMode'] })
+      const enhanced = normalizeSettingsInbound(
+        baseSettings({ liveCaptionMode: 'ENHANCED' as unknown as Settings['liveCaptionMode'] })
       );
-      expect(padded.liveCaptionMode).toBe('standard');
+      expect(enhanced.liveCaptionMode).toBe('enhanced');
+    });
+  });
 
-      const exact = normalizeSettingsInbound(baseSettings({ liveCaptionMode: 'standard' }));
-      expect(exact.liveCaptionMode).toBe('standard');
+  describe('liveTranscriptMaxDelay', () => {
+    it('defaults to 0.7', () => {
+      const n = normalizeSettingsInbound(baseSettings());
+      expect(n.liveTranscriptMaxDelay).toBe(0.7);
+    });
+
+    it('normalizes to 2 when set to 2', () => {
+      const n = normalizeSettingsInbound(baseSettings({ liveTranscriptMaxDelay: 2 }));
+      expect(n.liveTranscriptMaxDelay).toBe(2);
+    });
+  });
+
+  describe('liveTranscriptUplink', () => {
+    it('defaults skip-to-live tuning', () => {
+      const n = normalizeSettingsInbound(baseSettings());
+      expect(n.liveTranscriptSkipToLiveEnabled).toBe(true);
+      expect(n.liveTranscriptUplinkMaxSeconds).toBe(2);
+      expect(n.liveTranscriptSkipToLiveAfterSeconds).toBe(1);
+      expect(n.liveTranscriptSkipToLiveKeepMs).toBe(300);
     });
   });
 });

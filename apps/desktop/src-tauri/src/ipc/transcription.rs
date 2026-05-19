@@ -28,6 +28,12 @@ pub(crate) fn kick_off_speechmatics(
     db: &Arc<DbHandle>,
 ) -> Result<Option<()>, String> {
     let settings = get_settings();
+    let uplink = crate::ipc::settings::LiveTranscriptUplinkSettings::from_settings(&settings);
+    let live_caption_mode =
+        crate::ipc::settings::normalize_live_caption_mode(&settings.live_caption_mode);
+    let live_transcript_max_delay = crate::ipc::settings::normalize_live_transcript_max_delay(
+        settings.live_transcript_max_delay,
+    );
     let Some(key) = settings
         .speechmatics_api_key
         .filter(|k| !k.trim().is_empty())
@@ -53,8 +59,6 @@ pub(crate) fn kick_off_speechmatics(
     let live_buffer = audio
         .live_transcript_buffer()
         .ok_or_else(|| "Start recording before live captions.".to_string())?;
-    let live_caption_mode =
-        crate::ipc::settings::normalize_live_caption_mode(&settings.live_caption_mode);
     transcription
         .start_speechmatics(
             app,
@@ -65,6 +69,8 @@ pub(crate) fn kick_off_speechmatics(
             key,
             region,
             live_caption_mode,
+            live_transcript_max_delay,
+            uplink,
             Arc::clone(db),
             Some(live_buffer),
         )
