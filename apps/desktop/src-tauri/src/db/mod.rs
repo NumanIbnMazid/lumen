@@ -296,6 +296,10 @@ const M29_SUMMARY_PRIVATE_NOTES_DOCUMENTS: &str =
 /// payloads survive long enough for `assign_speaker_name` to wire them into the voice library.
 const M30_SPEAKER_PENDING_SPEECHMATICS_IDENTIFIERS: &str =
     include_str!("migrations/sql/0030_speaker_pending_speechmatics_identifiers.sql");
+/// v30 → v31 — de-duplicate any pre-existing (meeting_id, label) speaker rows and add a
+/// UNIQUE index so the live transcription path can lean on `INSERT OR IGNORE` to silently
+/// collapse races into the canonical row.
+const M31_SPEAKER_UNIQUE_LABEL: &str = include_str!("migrations/sql/0031_speaker_unique_label.sql");
 
 /// Incremental migrations — index = (user_version - 1).
 /// Each entry is applied exactly once, then `PRAGMA user_version` is bumped.
@@ -450,6 +454,9 @@ const MIGRATIONS: &[&str] = &[
     // v29 → v30: speaker.pending_speechmatics_identifiers — survive anonymous-speaker
     // SpeakersResult payloads so post-session naming can wire enrollments.
     M30_SPEAKER_PENDING_SPEECHMATICS_IDENTIFIERS,
+    // v30 → v31: de-dupe existing speaker rows by (meeting_id, label) and add the
+    // UNIQUE index that prevents the live-recording path from producing more.
+    M31_SPEAKER_UNIQUE_LABEL,
 ];
 
 /// v24 → v25 — covering claim index (F26) + speaker_embedding.server_version column (F24).
@@ -4662,9 +4669,16 @@ impl DbHandle {
     ) -> Result<SpeakerRow, DbError> {
         let id = Uuid::new_v4().to_string();
         let now = now_ms();
-        {
+        // INSERT OR IGNORE collapses to a no-op if a row with the same
+        // (meeting_id, label) already exists — see UNIQUE INDEX
+        // `idx_speaker_meeting_label_unique` (migration v30 → v31). When that
+        // happens we must NOT return the just-generated UUID, because it
+        // doesn't refer to any row on disk; subsequent reads would either
+        // find nothing or — worse — see a different canonical speaker row
+        // for the same (meeting_id, label).
+        let inserted = {
             let conn = self.conn.lock().unwrap();
-            conn.execute(
+            let n = conn.execute(
                 "INSERT OR IGNORE INTO speaker
                  (id, meeting_id, label, name, voice_profile_id, match_source, created_at)
                  VALUES (?1, ?2, ?3, NULL, NULL, 'unknown', ?4)",
@@ -4673,10 +4687,22 @@ impl DbHandle {
             if enqueue_sync {
                 Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Meeting, meeting_id)?;
             }
-        }
+            n
+        };
         if enqueue_sync {
             let _ =
                 self.sync_transcript_document_snapshot(meeting_id, "legacy_streaming_speaker")?;
+        }
+        if inserted == 0 {
+            // Lost the race against another concurrent path. Read the
+            // canonical row back so the caller works with real data.
+            if let Some(existing) = self.get_speaker_by_label(meeting_id, label)? {
+                return Ok(existing);
+            }
+            // The INSERT ignored but the row also isn't there — extremely
+            // unlikely (would mean the row was deleted between the two
+            // statements). Fall through to returning the synthesised row
+            // so we don't crash; the next SELECT path will heal it.
         }
         Ok(SpeakerRow {
             id,
@@ -9155,6 +9181,37 @@ mod streaming_insert_tests {
             .upsert_speaker_by_label_streaming(&mid, "S2")
             .expect("third upsert");
         assert!(is_new_third, "S2 is a new label — must report new");
+    }
+
+    #[test]
+    fn insert_speaker_streaming_does_not_create_duplicates() {
+        // Regression: even when the live-recording path bypasses the
+        // upsert helper and goes straight to `insert_speaker_streaming`,
+        // the unique index (migration v30 → v31) must collapse repeated
+        // (meeting_id, label) inserts to a single canonical row. The
+        // returned `SpeakerRow` must point at *that* canonical row, not
+        // at the synthetic UUID the second call generated locally.
+        let (db, mid) = fresh_db_with_meeting();
+
+        let first = db
+            .insert_speaker_streaming(&mid, "S1")
+            .expect("first insert");
+
+        let second = db
+            .insert_speaker_streaming(&mid, "S1")
+            .expect("second insert should not error");
+        assert_eq!(
+            second.id, first.id,
+            "second insert must return the canonical row id, not a new UUID"
+        );
+
+        let rows = db.get_speakers(&mid).expect("get_speakers");
+        let s1_rows: Vec<_> = rows.iter().filter(|s| s.label == "S1").collect();
+        assert_eq!(
+            s1_rows.len(),
+            1,
+            "exactly one row for (meeting_id, 'S1') should exist on disk"
+        );
     }
 
     #[test]
