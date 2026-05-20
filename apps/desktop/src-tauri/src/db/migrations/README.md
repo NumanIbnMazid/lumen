@@ -1,13 +1,32 @@
-# Desktop SQLite migrations (source of truth)
+# Desktop SQLite migrations
 
-Authoritative policy, numbering, and Turso pairing live in:
+> Lumen v100+ uses a **single forward-only schema**. There are no
+> incremental migration files anymore.
 
-**[`docs/guides/04-DATABASE_MIGRATIONS.md`](/docs/guides/04-DATABASE_MIGRATIONS.md)**
+## How schema changes work now
 
-## This folder
+The cumulative schema lives in `apps/desktop/src-tauri/src/db/mod.rs`
+as the `SCHEMA` constant and is tagged by `LUMEN_SCHEMA_VERSION`. On
+launch:
 
-| Path | Role |
-|------|------|
-| `sql/NNNN_snake_case.sql` | SQL for migration **NNNN** (1-based index matching `user_version` after apply). Prefer `CREATE IF NOT EXISTS` / additive `ALTER` only. |
+1. `DbHandle::open()` reads `PRAGMA user_version` from the on-disk DB.
+2. If it doesn't match `LUMEN_SCHEMA_VERSION`, the file is copied to
+   `<path>.legacy-<unix-ts>.sqlite.bak` and removed (along with its
+   `-wal` / `-shm` / `-journal` sidecars).
+3. A new connection is opened, `SCHEMA` runs, and `user_version` is
+   stamped.
 
-Legacy migrations (v1–v23) remain inline in `db/mod.rs` for history. **New** local migrations from v24 onward should add a file here and reference it with `include_str!` from `mod.rs`.
+## When you change the schema
+
+1. Edit `SCHEMA` in `db/mod.rs` to the new desired final state.
+2. Bump `LUMEN_SCHEMA_VERSION` (every release that changes shape gets
+   a new integer).
+3. **Do not** add an `ALTER TABLE` migration file. Existing users
+   have their DB backed up and recreated on first launch.
+
+The forward-only rule is intentional: we never carry the cumulative
+maintenance burden of an `ALTER` chain, and we never silently destroy
+user data (the `.bak` copy is always there for inspection / recovery).
+
+For the cloud-side (Turso) schema, see
+`apps/desktop/src-tauri/src/sync/turso_bootstrap.rs`.

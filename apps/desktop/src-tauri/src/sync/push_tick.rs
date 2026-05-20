@@ -1574,6 +1574,15 @@ pub fn spawn_background_worker(db: std::sync::Arc<crate::db::DbHandle>) {
         // commonly bails with "Missing Turso bearer" — then the user sees zero sync until
         // they make a fresh local write that re-pulses the notifier.
         tokio::time::sleep(Duration::from_secs(2)).await;
+
+        // Ensure the remote Turso schema exists before the first push tick.
+        // Idempotent + caches after the first success; logs on failure but
+        // doesn't block — the push tick itself surfaces auth / network errors
+        // through `sync_state.last_error`.
+        if let Err(e) = super::turso_bootstrap::ensure_schema().await {
+            log::warn!("[lumen] cloud sync: Turso schema bootstrap failed: {e}");
+        }
+
         let db_purge = db.clone();
         let _ =
             tauri::async_runtime::spawn_blocking(move || db_purge.purge_old_sync_conflicts()).await;
