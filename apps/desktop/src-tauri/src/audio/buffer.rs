@@ -1,20 +1,40 @@
 use std::sync::Mutex;
 
+use tokio::sync::Notify;
+
 /// Lock-based ring buffer that accumulates i16 mono PCM samples from the mic
 /// thread and exposes chunk-drain for the transcription background thread.
 pub struct AudioRingBuffer {
     samples: Mutex<Vec<i16>>,
+    /// Fires once per `push`. The Speechmatics send loop awaits this instead
+    /// of a fixed 20 ms ticker so it fires within microseconds of the mixer
+    /// producing a new chunk — eliminating the avg ~10 ms / worst ~20 ms
+    /// alignment lag the prior tick-vs-tick design carried. Multiple
+    /// `notify_one` calls coalesce into one wake; the consumer drains
+    /// everything available in that wake.
+    notify: Notify,
 }
 
 impl AudioRingBuffer {
     pub fn new() -> Self {
         Self {
             samples: Mutex::new(Vec::new()),
+            notify: Notify::new(),
         }
     }
 
     pub fn push(&self, samples: &[i16]) {
         self.samples.lock().unwrap().extend_from_slice(samples);
+        // Wake the send loop. Safe to call from any thread (including the
+        // mixer worker, which is a plain OS thread) — `Notify` is cross-thread.
+        self.notify.notify_one();
+    }
+
+    /// Async wait until the next `push` lands. Permits collapse — if many
+    /// pushes occurred since the last `notified().await`, this returns once
+    /// and the caller drains whatever the ring now holds.
+    pub async fn wait_for_push(&self) {
+        self.notify.notified().await;
     }
 
     /// Drain exactly `chunk_samples` samples if enough have accumulated.

@@ -97,12 +97,24 @@ interface TranscriptCombinedSnapshot {
   partial: TranscriptSegment | null;
 }
 
+/** Imperative subscriber for partial text updates — bypasses React reconciliation. */
+export type PartialTextListener = (text: string, speakerId: string | null) => void;
+
 interface TranscriptStore {
   meetingId: string;
   /** Stable persisted segments. Only mutates when a final lands. */
   finalSegments: TranscriptSegment[];
   /** The in-flight partial, or null when no partial is active. */
   partialSegment: TranscriptSegment | null;
+  /**
+   * Partial reference *frozen at the last structural change* (id / speaker
+   * change, partial appearing or disappearing). Returned by
+   * `useTranscriptPartial` so React-side consumers do not re-render on every
+   * text update — they only re-render when the row's identity changes. Text
+   * updates between structural changes drive the DOM via imperative
+   * subscribers (see `partialTextListeners`).
+   */
+  partialStructureSnapshot: TranscriptSegment | null;
   /** O(1) snapshot ref — see {@link TranscriptCombinedSnapshot}. */
   combinedSnapshot: TranscriptCombinedSnapshot;
   /**
@@ -116,10 +128,23 @@ interface TranscriptStore {
   /** Stable ids we've observed to dedupe events vs poll. */
   seenIds: Set<string>;
   subscribers: Set<() => void>;
-  /** Partial-only listeners — tail row components subscribe here. */
+  /**
+   * `useTranscriptPartial` React subscribers — fired only on **structural**
+   * partial changes (id / speaker change, appear / disappear), NOT on text
+   * growth within the same in-flight utterance. Text growth flows through
+   * `partialTextListeners` directly to the DOM.
+   */
   partialSubscribers: Set<() => void>;
   /** Final-only listeners — stable prefix components subscribe here. */
   finalsSubscribers: Set<() => void>;
+  /**
+   * Imperative subscribers for partial text updates. Fired on **every**
+   * partial event (including text-only growth) with the new text and
+   * speaker. Consumers patch the DOM directly without going through React,
+   * cutting per-partial overhead from a full render cycle to a single
+   * `textContent` write.
+   */
+  partialTextListeners: Set<PartialTextListener>;
   /** `isActive=true` (live) wins; the store keeps the fastest cadence across consumers. */
   activeRefcount: number;
   pollTimer: ReturnType<typeof setInterval> | null;
@@ -134,6 +159,20 @@ interface TranscriptStore {
   partialRafId: number | null;
 }
 
+/**
+ * Identifies the *structural* identity of a partial — same value across text
+ * growth within a single in-flight utterance, different when the partial id
+ * or the diarised speaker changes (which is when the tail row needs to mount
+ * / unmount / restructure).
+ */
+function partialStructureKey(p: TranscriptSegment | null): string | null {
+  if (!p) return null;
+  const text = (p.text ?? '').trim();
+  if (!text) return null;
+  const sid = p.speaker_id ?? p.speakerId ?? '';
+  return `${p.id}|${sid}`;
+}
+
 const stores = new Map<string, TranscriptStore>();
 
 const EMPTY_SEGMENTS: TranscriptSegment[] = [];
@@ -141,11 +180,6 @@ const EMPTY_COMBINED: TranscriptCombinedSnapshot = { finals: EMPTY_SEGMENTS, par
 
 function emitAll(store: TranscriptStore): void {
   for (const cb of store.finalsSubscribers) cb();
-  for (const cb of store.partialSubscribers) cb();
-  for (const cb of store.subscribers) cb();
-}
-
-function emitPartials(store: TranscriptStore): void {
   for (const cb of store.partialSubscribers) cb();
   for (const cb of store.subscribers) cb();
 }
@@ -160,7 +194,8 @@ function storeHasSubscribers(store: TranscriptStore): boolean {
   return (
     store.subscribers.size > 0 ||
     store.partialSubscribers.size > 0 ||
-    store.finalsSubscribers.size > 0
+    store.finalsSubscribers.size > 0 ||
+    store.partialTextListeners.size > 0
   );
 }
 
@@ -206,23 +241,48 @@ function setFinals(
 
 function setPartial(store: TranscriptStore, payload: TranscriptSegment | null): void {
   if (store.partialSegment === payload) return;
+  const prev = store.partialSegment;
   // Cheap structural skip: identical id + text + bounds + speaker means
   // Speechmatics re-emitted the same partial (happens on heartbeat-style
   // duplicate frames). Avoid an emit + the re-render it would force.
   if (
     payload &&
-    store.partialSegment &&
-    store.partialSegment.id === payload.id &&
-    store.partialSegment.text === payload.text &&
-    store.partialSegment.start_ms === payload.start_ms &&
-    store.partialSegment.end_ms === payload.end_ms &&
-    (store.partialSegment.speaker_id ?? null) === (payload.speaker_id ?? null)
+    prev &&
+    prev.id === payload.id &&
+    prev.text === payload.text &&
+    prev.start_ms === payload.start_ms &&
+    prev.end_ms === payload.end_ms &&
+    (prev.speaker_id ?? null) === (payload.speaker_id ?? null)
   ) {
     return;
   }
   store.partialSegment = payload;
   bumpCombinedSnapshot(store);
-  emitPartials(store);
+
+  // Imperative text listeners get *every* text update — no React work, no
+  // reconciliation. They patch the DOM directly so the in-flight tail row
+  // updates as fast as Speechmatics streams partials.
+  const nextSpeakerId = payload?.speaker_id ?? payload?.speakerId ?? null;
+  for (const cb of store.partialTextListeners) {
+    cb(payload?.text ?? '', nextSpeakerId);
+  }
+
+  // Legacy `useTranscript` consumers (e.g. `TranscriptOverlay`) need every
+  // partial update for their inline merged rendering. Fire them always.
+  for (const cb of store.subscribers) cb();
+
+  // `useTranscriptPartial` consumers (the main caption tail) only need to
+  // re-render when the partial's *structural* identity changes. Text growth
+  // inside an in-flight utterance is handled by the imperative listeners
+  // above — re-rendering the React subtree at the partial cadence (~5-10 Hz
+  // on fast speech) was the dominant remaining frontend cost after the round-1
+  // O(N) fixes.
+  const newKey = partialStructureKey(payload);
+  const oldKey = partialStructureKey(store.partialStructureSnapshot);
+  if (newKey !== oldKey) {
+    store.partialStructureSnapshot = payload;
+    for (const cb of store.partialSubscribers) cb();
+  }
 }
 
 function applySnapshot(store: TranscriptStore, rows: TranscriptSegment[]): void {
@@ -508,6 +568,7 @@ function getOrCreateStore(meetingId: string): TranscriptStore {
     meetingId,
     finalSegments: [],
     partialSegment: null,
+    partialStructureSnapshot: null,
     combinedSnapshot: EMPTY_COMBINED,
     lastLabelledSpeakerId: null,
     cursorMs: 0,
@@ -515,6 +576,7 @@ function getOrCreateStore(meetingId: string): TranscriptStore {
     subscribers: new Set(),
     partialSubscribers: new Set(),
     finalsSubscribers: new Set(),
+    partialTextListeners: new Set(),
     activeRefcount: 0,
     pollTimer: null,
     pollIntervalMs: null,
@@ -631,10 +693,13 @@ export function useTranscript(
     if (!store) return;
     store.finalSegments = [];
     store.partialSegment = null;
+    store.partialStructureSnapshot = null;
     store.combinedSnapshot = EMPTY_COMBINED;
     store.lastLabelledSpeakerId = null;
     store.cursorMs = 0;
     store.seenIds = new Set();
+    // Imperative listeners need to clear their DOM too.
+    for (const cb of store.partialTextListeners) cb('', null);
     emitAll(store);
   }, [meetingId]);
 
@@ -699,7 +764,20 @@ export function useTranscriptFinals(
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 
-/** Partial-only subscription — for tail row components. */
+/**
+ * Partial-only subscription — for tail row components.
+ *
+ * Returns the **structural** snapshot of the partial: a frozen reference
+ * that only flips when the partial's identity changes (id, diarised
+ * speaker, appear / disappear). Text growth inside the same in-flight
+ * utterance is NOT visible through this hook — that goes through
+ * {@link subscribeToPartialText} which patches the DOM imperatively
+ * without re-rendering the React subtree.
+ *
+ * The split keeps the tail-row render cost flat regardless of how many
+ * partials per second Speechmatics streams (which is the difference between
+ * "captions feel snappy" and "captions stutter" on fast speech).
+ */
 export function useTranscriptPartial(
   meetingId: string | null,
   options?: { isActive?: boolean }
@@ -727,8 +805,36 @@ export function useTranscriptPartial(
 
   const getSnapshot = useCallback((): TranscriptSegment | null => {
     if (!meetingId) return null;
-    return stores.get(meetingId)?.partialSegment ?? null;
+    return stores.get(meetingId)?.partialStructureSnapshot ?? null;
   }, [meetingId]);
 
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
+/**
+ * Imperative subscription for the in-flight partial text. The callback is
+ * invoked for **every** Speechmatics partial — including text-only growth
+ * within the same utterance — so the consumer can patch the DOM directly
+ * without going through React reconciliation. This is the fast path that
+ * makes captions feel real-time even on fast speech and long meetings.
+ *
+ * Returns the current text + speaker synchronously when invoked (so the
+ * caller can prime its DOM at mount time without waiting for the next
+ * event), then registers `cb` for subsequent updates.
+ */
+export function subscribeToPartialText(meetingId: string, cb: PartialTextListener): () => void {
+  const store = getOrCreateStore(meetingId);
+  store.partialTextListeners.add(cb);
+  // Prime the consumer with the current value so it can paint the DOM
+  // immediately on mount — no need to wait for the next Speechmatics event.
+  const current = store.partialSegment;
+  if (current) {
+    cb(current.text ?? '', current.speaker_id ?? current.speakerId ?? null);
+  }
+  return () => {
+    store.partialTextListeners.delete(cb);
+    if (!storeHasSubscribers(store)) {
+      setTimeout(() => disposeIfIdle(store), 5000);
+    }
+  };
 }

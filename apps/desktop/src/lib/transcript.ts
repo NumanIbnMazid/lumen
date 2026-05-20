@@ -92,6 +92,76 @@ export function mergePartialIntoSentences(
 }
 
 /**
+ * Append a batch of newly-arrived final segments onto a pre-grouped sentence
+ * list without rebuilding the whole array. Used on the live-caption hot
+ * path: when `transcript-segment` lands a single new final (the common case
+ * ~1 Hz during recording) this stays O(1), versus `groupIntoSentences`'s
+ * O(N) walk over the full transcript every time.
+ *
+ * Continuation rules mirror {@link groupIntoSentences} so the result is
+ * byte-identical to a full re-group: if the last existing sentence is
+ * incomplete AND the first new segment carries the same speaker, the new
+ * segment is concatenated into it; otherwise the new segment opens a fresh
+ * sentence. Subsequent new segments follow the same rules among themselves.
+ */
+export function appendSegmentsToSentences(
+  prevSentences: Sentence[],
+  newSegments: TranscriptSegment[]
+): Sentence[] {
+  if (newSegments.length === 0) return prevSentences;
+  // Shallow-clone so the returned array has a fresh reference for React
+  // change detection. The last sentence is potentially mutated below
+  // (concatenation), so we also clone that object.
+  const out = prevSentences.slice();
+  let current: Sentence | null = out.length > 0 ? (out[out.length - 1] ?? null) : null;
+
+  for (const seg of newSegments) {
+    const text = seg.text.trim();
+    if (!text) continue;
+    const speakerId = seg.speaker_id ?? seg.speakerId ?? null;
+    const startMs = Number(seg.start_ms ?? seg.startMs ?? 0);
+    const endMs = Number(seg.end_ms ?? seg.endMs ?? startMs);
+    const startMsSafe = Number.isFinite(startMs) ? startMs : 0;
+    const endMsSafe = Number.isFinite(endMs) ? endMs : startMsSafe;
+
+    const shouldStartNew = !current || current.speakerId !== speakerId || current.isComplete;
+
+    if (shouldStartNew) {
+      current = {
+        id: seg.id,
+        speakerId,
+        startMs: startMsSafe,
+        endMs: endMsSafe,
+        text,
+        speakerUpdatedAt: seg.speaker_updated_at ?? null,
+        speakerUpdateReason: seg.speaker_update_reason ?? null,
+        isComplete: SENTENCE_END.test(text),
+      };
+      out.push(current);
+    } else {
+      // current is non-null when shouldStartNew is false. The tail object is
+      // referentially shared with `prevSentences`; clone before mutating so we
+      // do not retroactively edit the caller's previous-render snapshot.
+      const tailIdx = out.length - 1;
+      const c = { ...(current as Sentence) };
+      const sep = /[.,!?:;]$/.test(c.text) ? ' ' : ' ';
+      c.text = `${c.text}${sep}${text}`;
+      c.endMs = endMsSafe;
+      const segUpdatedAt = seg.speaker_updated_at ?? null;
+      if (segUpdatedAt && (!c.speakerUpdatedAt || segUpdatedAt >= c.speakerUpdatedAt)) {
+        c.speakerUpdatedAt = segUpdatedAt;
+        c.speakerUpdateReason = seg.speaker_update_reason ?? c.speakerUpdateReason;
+      }
+      c.isComplete = SENTENCE_END.test(text);
+      out[tailIdx] = c;
+      current = c;
+    }
+  }
+
+  return out;
+}
+
+/**
  * Group raw whisper chunks into spoken sentences.
  *
  * A new sentence starts when:
