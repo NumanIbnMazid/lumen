@@ -495,7 +495,7 @@ fn words_to_segments(
 }
 
 pub struct SpeechmaticsTranscribeOutcome {
-    pub transcript_lines: Vec<crate::ipc::sidecar_summarize::TranscriptLineJson>,
+    pub transcript_lines: Vec<crate::ipc::recap_summary::TranscriptLineJson>,
 }
 
 /// Batch Speechmatics ASR + diarization for a decrypted WAV. When `replace_live_transcript` is
@@ -556,7 +556,7 @@ pub fn transcribe_wav<F: Fn() -> bool>(
         .or(Some(fallback_iso.as_str()));
     let segments = words_to_segments(&words, default_for_segments);
     let transcript_lines =
-        crate::ipc::sidecar_summarize::transcript_lines_from_segments(segments.clone());
+        crate::ipc::recap_summary::transcript_lines_from_segments(segments.clone());
 
     if replace_live_transcript {
         if should_abort() {

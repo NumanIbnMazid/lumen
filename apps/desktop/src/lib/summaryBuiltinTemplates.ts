@@ -1,4 +1,4 @@
-/** Matches sidecar VALID_TEMPLATES / desktop default recap shapes (not `custom:*`). */
+/** Desktop default recap template ids (not `custom:*`). */
 
 export interface SummaryBuiltinTemplateOption {
   id: string;

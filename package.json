@@ -14,7 +14,6 @@
     "sync-version": "node scripts/sync-app-version.mjs",
     "check-version": "node scripts/sync-app-version.mjs --check",
     "generate-installer-assets": "node scripts/generate-nsis-bitmaps.mjs",
-    "sidecar:install": "cd apps/sidecar && uv sync --dev",
     "tauri:setup": "cd apps/desktop && pnpm tauri info",
     "gen:bindings": "cd apps/desktop && cargo test",
     "reset": "bash scripts/reset.sh",

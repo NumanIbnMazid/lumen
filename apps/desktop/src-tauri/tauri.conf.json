@@ -48,9 +48,6 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "externalBin": [
-      "binaries/lumen-sidecar"
-    ],
     "windows": {
       "webviewInstallMode": {
         "type": "embedBootstrapper",
