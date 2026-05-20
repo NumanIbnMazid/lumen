@@ -229,6 +229,15 @@ fn mixer_loop(state: Arc<MixerState>) {
 
     let mut catch_up_ticks = 0u32;
     const MAX_CATCH_UP_TICKS: u32 = 5;
+    // Per-wake drain cap. Steady state at real-time pace produces ~1 chunk
+    // per 20 ms tick (=1 here). When the input bursts — common on Windows
+    // WASAPI loopback (40–100 ms callback buffers) and on cpal recoveries —
+    // we want to drain everything that's already arrived in this wake, not
+    // dribble it out one 20 ms chunk per future tick (which adds up to the
+    // backlog size in pure latency). 50 chunks = 1 second of catch-up, well
+    // beyond any realistic device callback burst yet bounded enough that a
+    // single tick can't monopolise the WAV writer or the AGC.
+    const MAX_CHUNKS_PER_WAKE: usize = 50;
 
     while !state.stop_flag.load(Ordering::SeqCst) {
         let now = Instant::now();
@@ -247,13 +256,19 @@ fn mixer_loop(state: Arc<MixerState>) {
             continue;
         }
 
-        drain_one_chunk(
-            &state,
-            &mut mic_chunk,
-            &mut sys_chunk,
-            &mut mixed,
-            &mut i16_mixed,
-        );
+        // Drain every chunk that's already available in this wake (capped) so
+        // we never leave audio sitting in mic_buf/sys_buf for an extra tick.
+        for _ in 0..MAX_CHUNKS_PER_WAKE {
+            if !drain_one_chunk(
+                &state,
+                &mut mic_chunk,
+                &mut sys_chunk,
+                &mut mixed,
+                &mut i16_mixed,
+            ) {
+                break;
+            }
+        }
     }
 
     // Final drain so the WAV file ends with everything that was queued.
