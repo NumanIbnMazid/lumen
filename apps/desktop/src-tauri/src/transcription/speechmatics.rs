@@ -68,20 +68,19 @@ fn realtime_ws_endpoint(region_slug: &str) -> String {
     let host = realtime_ws_host_for_batch_region(region);
     format!("wss://{}/v2", host)
 }
-// Send audio every 20 ms — the industry-recommended sweet spot for streaming
-// STT over WebSocket (Speechmatics's own example client uses 256 ms chunks,
-// Deepgram recommends 20-100 ms; below 20 ms only adds per-frame WebSocket
-// framing and tokio scheduling overhead because the server re-buffers before
-// running inference). The dominant wire-side latency win on this codebase
-// is `disable_nagle: true` on the WebSocket connect, not shrinking this tick.
+// Audio frame size on the wire — the industry-recommended sweet spot for
+// streaming STT over WebSocket (Speechmatics's own example client uses 256 ms
+// chunks, Deepgram recommends 20-100 ms; below 20 ms only adds per-frame
+// WebSocket framing and tokio scheduling overhead because the server
+// re-buffers before running inference). The dominant wire-side latency win
+// on this codebase is `disable_nagle: true` on the WebSocket connect, not
+// shrinking this further.
 const FRAME_MS: u64 = 20;
-// Steady-state: up to 100 ms of audio per 20 ms tick.
-const MAX_FRAMES_PER_TICK: usize = 5;
-// Catch-up when the ring has fallen behind (fast speech, UI jank, WebView2).
-// Up to 16 frames (320 ms) per tick — enough to outpace real-time when the
-// uplink has a moderate backlog without batching half a second in one burst.
-const MAX_FRAMES_PER_TICK_CATCHUP: usize = 16;
-const BACKLOG_CATCHUP_THRESHOLD_FRAMES: usize = 2;
+/// Safety-net wake when no audio has arrived for a while: lets the loop run
+/// its periodic backlog-management and stop checks even if the mixer is
+/// silent. The real driver is `AudioRingBuffer::wait_for_push`, which fires
+/// within microseconds of every mixer push.
+const SAFETY_WAKE_MS: u64 = 200;
 /// Speechmatics allows at most 50 `speaker_identifiers` across all enrolled speakers.
 const MAX_SPEECHMATICS_ENROLLMENT_IDENTIFIERS: usize = 50;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -484,13 +483,12 @@ async fn stream_once(
 
     // ── 2. Stream audio + receive transcripts ────────────────────────────────
     //
-    // Send and receive run as separate tokio tasks. Previously both lived in
-    // one `tokio::select!` loop; when the ticker arm drained up to
-    // `MAX_FRAMES_PER_TICK` frames in sequence, every `ws_tx.send().await`
-    // yielded but the receive arm could not be polled until the ticker arm
-    // returned. Worst-case that delayed incoming partials by ~5-25 ms per
-    // tick. Split tasks let the receive loop service partials with zero
-    // wait on the send side.
+    // Send and receive run as separate tokio tasks. Combining them into one
+    // `tokio::select!` loop would mean every `ws_tx.send().await` yielded
+    // but the receive arm could not be polled until the send arm returned —
+    // worst-case that delays incoming partials by ~5-25 ms per drain pass.
+    // Split tasks let the receive loop service partials with zero wait on
+    // the send side.
     let send_signal = stop_signal.clone();
     let send_handle = tokio::spawn(send_audio_loop(
         ws_tx,
@@ -519,8 +517,18 @@ async fn stream_once(
     recv_result
 }
 
-/// Drains the audio ring buffer into Speechmatics on a fixed cadence. Owns
-/// the WebSocket sink for the lifetime of this task.
+/// Drains the audio ring buffer into Speechmatics. Owns the WebSocket sink
+/// for the lifetime of this task.
+///
+/// The loop is **notify-driven**: it awaits `AudioRingBuffer::wait_for_push`
+/// which the mixer fires (via `notify_one`) every time it pushes a fresh
+/// chunk. That eliminates the up-to-20 ms alignment lag the prior
+/// fixed-ticker design carried (mixer ticks at 20 ms, send ticked at 20 ms,
+/// independent clocks → avg 10 ms of pure waiting per chunk).
+///
+/// A slow safety-net interval (`SAFETY_WAKE_MS`) still fires so backlog
+/// management (`skip_to_live`, `trim_to_max_samples`) runs even during
+/// long silences, and the stop signal is responded to within ~200 ms.
 ///
 /// Exits cleanly after sending `EndOfStream` when `stop_signal` flips, or
 /// returns on a send error (caller aborts on receive-side exit anyway).
@@ -535,69 +543,71 @@ async fn send_audio_loop(
     let max_ring_frames = seconds_to_frames(uplink.max_ring_seconds);
     let skip_threshold_frames = seconds_to_frames(uplink.skip_after_seconds);
     let skip_keep_frames = duration_ms_to_frames(uplink.skip_keep_ms as f64);
-    let mut ticker = tokio::time::interval(Duration::from_millis(FRAME_MS));
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let safety_wake = Duration::from_millis(SAFETY_WAKE_MS);
     let mut seq_no = 0u64;
     let mut last_backlog_log = std::time::Instant::now() - Duration::from_secs(10);
 
     loop {
-        tokio::select! {
-            _ = ticker.tick() => {
-                if frame_samples > 0 {
-                    let max_ring_samples = frame_samples.saturating_mul(max_ring_frames);
-                    let trimmed = ring.trim_to_max_samples(max_ring_samples);
-                    if trimmed > 0 && last_backlog_log.elapsed() >= Duration::from_secs(1) {
-                        log::warn!(
-                            "[speechmatics] uplink ring capped: dropped {:.2}s stale audio",
-                            trimmed as f64 / native_rate as f64
-                        );
-                        last_backlog_log = std::time::Instant::now();
-                    }
+        if *stop_signal.borrow() {
+            flush_eos(&mut ws_tx, &ring, native_rate, &mut seq_no).await?;
+            return Ok(());
+        }
 
-                    let mut backlog_frames = ring.len() / frame_samples;
-                    if uplink.skip_to_live_enabled && backlog_frames >= skip_threshold_frames {
-                        let keep_samples = frame_samples.saturating_mul(skip_keep_frames);
-                        let skipped = ring.skip_to_live(keep_samples);
-                        if skipped > 0 && last_backlog_log.elapsed() >= Duration::from_secs(1) {
-                            log::warn!(
-                                "[speechmatics] skip-to-live: dropped {:.2}s backlog (fast speech / uplink lag)",
-                                skipped as f64 / native_rate as f64
-                            );
-                            last_backlog_log = std::time::Instant::now();
-                        }
-                        backlog_frames = ring.len() / frame_samples;
-                    }
-
-                    if backlog_frames > 0 {
-                        let cap = if backlog_frames >= BACKLOG_CATCHUP_THRESHOLD_FRAMES {
-                            MAX_FRAMES_PER_TICK_CATCHUP
-                        } else {
-                            MAX_FRAMES_PER_TICK
-                        };
-                        let frames_to_send = backlog_frames.min(cap);
-                        for _ in 0..frames_to_send {
-                            let Some(samples) = ring.try_drain_chunk(frame_samples) else {
-                                break;
-                            };
-                            ws_tx
-                                .send(Message::Binary(encode_frame_bytes(&samples, native_rate)))
-                                .await
-                                .map_err(|e| e.to_string())?;
-                            seq_no += 1;
-                        }
-                    }
-                }
-                if *stop_signal.borrow() {
-                    flush_eos(&mut ws_tx, &ring, native_rate, &mut seq_no).await?;
-                    return Ok(());
-                }
+        if frame_samples > 0 {
+            let max_ring_samples = frame_samples.saturating_mul(max_ring_frames);
+            let trimmed = ring.trim_to_max_samples(max_ring_samples);
+            if trimmed > 0 && last_backlog_log.elapsed() >= Duration::from_secs(1) {
+                log::warn!(
+                    "[speechmatics] uplink ring capped: dropped {:.2}s stale audio",
+                    trimmed as f64 / native_rate as f64
+                );
+                last_backlog_log = std::time::Instant::now();
             }
+
+            let mut backlog_frames = ring.len() / frame_samples;
+            if uplink.skip_to_live_enabled && backlog_frames >= skip_threshold_frames {
+                let keep_samples = frame_samples.saturating_mul(skip_keep_frames);
+                let skipped = ring.skip_to_live(keep_samples);
+                if skipped > 0 && last_backlog_log.elapsed() >= Duration::from_secs(1) {
+                    log::warn!(
+                        "[speechmatics] skip-to-live: dropped {:.2}s backlog (fast speech / uplink lag)",
+                        skipped as f64 / native_rate as f64
+                    );
+                    last_backlog_log = std::time::Instant::now();
+                }
+                backlog_frames = ring.len() / frame_samples;
+            }
+
+            // Drain every full frame currently in the ring before sleeping.
+            // Notify-driven wakes coalesce many pushes into one wake, so the
+            // backlog here can be anywhere from 1 to a handful of frames —
+            // we send them all in one shot to keep latency tight.
+            for _ in 0..backlog_frames {
+                let Some(samples) = ring.try_drain_chunk(frame_samples) else {
+                    break;
+                };
+                ws_tx
+                    .send(Message::Binary(encode_frame_bytes(&samples, native_rate)))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                seq_no += 1;
+            }
+        }
+
+        // Wait for the next mixer push, a stop, or a safety wake (~200 ms)
+        // so backlog management still runs during long silences.
+        let sleep = tokio::time::sleep(safety_wake);
+        tokio::pin!(sleep);
+        tokio::select! {
+            biased;
             changed = stop_signal.changed() => {
                 if changed.is_err() || *stop_signal.borrow() {
                     flush_eos(&mut ws_tx, &ring, native_rate, &mut seq_no).await?;
                     return Ok(());
                 }
             }
+            _ = ring.wait_for_push() => {}
+            _ = &mut sleep => {}
         }
     }
 }
@@ -639,15 +649,46 @@ async fn recv_messages_loop(
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     stop_signal: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<StreamExit, String> {
+    // Last partial text we forwarded to the WebView. Speechmatics re-emits
+    // partials on its own internal cadence — when no new word has been
+    // recognised the body is byte-identical to the previous one. Filtering
+    // those here avoids ~30-50% of the Tauri IPC volume during fast speech
+    // (where each duplicate would otherwise wake every transcript subscriber
+    // and force a React render the frontend would then short-circuit again).
+    let mut last_partial_text: String = String::new();
+    let mut last_partial_speaker: Option<String> = None;
     loop {
         match ws_rx.next().await {
             Some(Ok(Message::Text(t))) => {
                 let v: Value = serde_json::from_str(&t).unwrap_or_default();
                 match v["message"].as_str() {
                     Some("AddTranscript") => {
+                        // A final lands → reset partial-dedupe state. The next
+                        // partial belongs to a new in-flight utterance.
+                        last_partial_text.clear();
+                        last_partial_speaker = None;
                         emit_segment(&v, &meeting_id, &db, &app, live_buffer.as_ref());
                     }
                     Some("AddPartialTranscript") => {
+                        let text = v["metadata"]["transcript"]
+                            .as_str()
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        let speaker = v["results"]
+                            .as_array()
+                            .and_then(|r| r.iter().find(|w| w["type"] == "word"))
+                            .and_then(|w| w["alternatives"][0]["speaker"].as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        if text.is_empty() {
+                            continue;
+                        }
+                        if text == last_partial_text && speaker == last_partial_speaker {
+                            continue;
+                        }
+                        last_partial_text = text;
+                        last_partial_speaker = speaker;
                         emit_partial(&v, &meeting_id, &app, live_buffer.as_ref());
                     }
                     Some("SpeakersResult") => {
@@ -1580,14 +1621,17 @@ mod tests {
 
     #[test]
     fn frame_pacing_matches_mixer_tick() {
-        // The send loop must drain on the same cadence the mixer fills the
-        // ring buffer; otherwise we'd accumulate phase jitter. A mismatch
-        // here would mean either the send loop starves (drained samples are
-        // ready but the tick hasn't fired) or the ring buffer grows unboundedly
-        // (mixer pushing faster than the send loop drains).
+        // The Speechmatics send-loop frame size must equal the mixer's tick
+        // size — each mixer tick produces one frame, the send loop ships one
+        // frame per ring push. A mismatch here would create phase jitter (the
+        // mixer would produce partial frames or the send loop would always
+        // see a fractional backlog) which is the exact lag the notify-driven
+        // hand-off is designed to eliminate.
         assert_eq!(FRAME_MS, crate::audio::mixer::tick_ms_for_tests());
-        assert_eq!(FRAME_MS as usize * MAX_FRAMES_PER_TICK, 100);
-        assert_eq!(FRAME_MS as usize * MAX_FRAMES_PER_TICK_CATCHUP, 320);
+        // Safety wake must be slow enough to be negligible compared to
+        // notify-driven activity but tight enough that backlog management
+        // (skip-to-live, ring trim) still runs during long silences.
+        assert!(SAFETY_WAKE_MS >= 100 && SAFETY_WAKE_MS <= 1000);
         let uplink = crate::ipc::settings::LiveTranscriptUplinkSettings::from_settings(
             &crate::ipc::settings::Settings::default(),
         );

@@ -10,6 +10,7 @@ import {
 import type { HtmlMediaClockMs } from '../hooks/useHtmlMediaClock.js';
 import { useSpeakers } from '../hooks/useSpeakers.js';
 import { useTranscriptFinals } from '../hooks/useTranscript.js';
+import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import {
   SMOOTH_JUMP_SUPPRESS_MS,
   distanceFromBottom,
@@ -24,6 +25,7 @@ import {
 } from '../lib/playbackTranscriptHighlight.js';
 import {
   type Sentence,
+  appendSegmentsToSentences,
   groupIntoSentences,
   sentenceIndexAtPlayhead,
   sentenceIndexAtRecapJump,
@@ -248,13 +250,49 @@ export function LiveTranscript({
     return () => window.clearTimeout(t);
   }, [activeMs, inFilePlaybackSync]);
 
-  // Hot path: `groupIntoSentences` is O(N) over the *full* transcript and used
-  // to run on every `transcript-partial` event (~3×/sec while recording). On a
-  // long meeting (thousands of finals) that re-derivation was the dominant cost
-  // making captions feel like they were getting slower the longer the session
-  // ran. Memoise on `finalSegments` (only changes when a final lands).
+  // Hot path: `groupIntoSentences` is O(N) over the *full* transcript. With
+  // ~1 final/sec during recording, recomputing on every final landed cost
+  // O(N²) work over the lifetime of a long meeting and the user perceived
+  // it as captions getting slower over time.
+  //
+  // Incremental strategy:
+  //   - keep a ref to the last (`finalSegments`, sentences) pair we computed
+  //   - when `finalSegments` is a pure append onto the prior reference
+  //     (the dominant case — the `transcript-segment` listener appends in
+  //     `useTranscript`), only group the appended tail via
+  //     `appendSegmentsToSentences`, keeping the prefix sentences referentially
+  //     stable
+  //   - fall back to the full O(N) `groupIntoSentences` only when the array
+  //     is shorter than before or differs in the middle (in-place delta
+  //     patches from `mergeTranscriptDelta`, fresh snapshots, or meeting
+  //     swaps)
+  const incrementalCacheRef = useRef<{
+    segments: TranscriptSegment[];
+    sentences: Sentence[];
+  }>({ segments: [], sentences: [] });
+  const baseFinalSentences = useMemo<Sentence[]>(() => {
+    const cache = incrementalCacheRef.current;
+    if (cache.segments === finalSegments) return cache.sentences;
+    const prev = cache.segments;
+    let common = 0;
+    const minLen = Math.min(prev.length, finalSegments.length);
+    while (common < minLen && prev[common] === finalSegments[common]) common++;
+    let sentences: Sentence[];
+    if (common === prev.length && finalSegments.length >= prev.length) {
+      const newTail = finalSegments.slice(common);
+      sentences =
+        newTail.length === 0
+          ? cache.sentences
+          : appendSegmentsToSentences(cache.sentences, newTail);
+    } else {
+      sentences = groupIntoSentences(finalSegments);
+    }
+    incrementalCacheRef.current = { segments: finalSegments, sentences };
+    return sentences;
+  }, [finalSegments]);
+
   const finalSentences = useMemo(() => {
-    const s = groupIntoSentences(finalSegments);
+    const s = baseFinalSentences;
     if (s.length <= 1) return s;
     const echoDeepLink = !inFilePlaybackSync && activeMs != null && Number.isFinite(activeMs);
     const playbackDeepLink =
@@ -262,10 +300,14 @@ export function LiveTranscript({
       ((playbackHighlightMsOverride != null && Number.isFinite(playbackHighlightMsOverride)) ||
         (playbackUrlAnchorMs != null && Number.isFinite(playbackUrlAnchorMs)));
     const forceChronological = echoDeepLink || playbackDeepLink;
+    // Live recording finals stream in chronological order from Speechmatics —
+    // re-sorting them on every final landed allocated a fresh array O(N log N)
+    // for the same result. Skip when neither a deep link nor a real ingest
+    // disorder needs to be normalised.
     if (!forceChronological && !shouldSortByTimestamp(s)) return s;
     return [...s].sort((a, b) => a.startMs - b.startMs || a.id.localeCompare(b.id));
   }, [
-    finalSegments,
+    baseFinalSentences,
     activeMs,
     inFilePlaybackSync,
     playbackHighlightMsOverride,
@@ -986,6 +1028,7 @@ export function LiveTranscript({
               suppressScrollHandlerUntilRef={suppressScrollHandlerUntilRef}
             >
               <LiveTranscriptLiveBody
+                meetingId={meetingId}
                 finalSentences={finalSentences}
                 shouldVirtualize={shouldVirtualize}
                 virtualWindow={virtualWindow}

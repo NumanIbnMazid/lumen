@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import {
   type Sentence,
+  appendSegmentsToSentences,
+  groupIntoSentences,
   mergePartialIntoSentences,
   sentenceIndexAtPlayhead,
   sentenceIndexAtRecapJump,
@@ -274,5 +276,63 @@ describe('mergePartialIntoSentences', () => {
     const finals: Sentence[] = [S({ id: 'a', startMs: 0, endMs: 100, text: 'Hi.' })];
     const out = mergePartialIntoSentences(finals, P({ id: 'partial:m', text: '   ' }));
     expect(out).toBe(finals);
+  });
+});
+
+describe('appendSegmentsToSentences', () => {
+  it('returns the previous reference when no new segments arrive', () => {
+    const prev: Sentence[] = [S({ id: 'a', startMs: 0, endMs: 100, text: 'Hi.' })];
+    expect(appendSegmentsToSentences(prev, [])).toBe(prev);
+  });
+
+  it('produces the same grouping as a full re-group when applied incrementally', () => {
+    const segs: TranscriptSegment[] = [
+      P({ id: 's1', text: 'Hello there', speaker_id: 'sp1', start_ms: 0, end_ms: 500 }),
+      P({ id: 's2', text: 'how are you', speaker_id: 'sp1', start_ms: 500, end_ms: 1000 }),
+      P({ id: 's3', text: 'doing today.', speaker_id: 'sp1', start_ms: 1000, end_ms: 1500 }),
+      P({ id: 's4', text: 'I am fine.', speaker_id: 'sp2', start_ms: 1500, end_ms: 2000 }),
+      P({ id: 's5', text: 'Thanks for asking.', speaker_id: 'sp2', start_ms: 2000, end_ms: 2500 }),
+    ];
+    let acc: Sentence[] = [];
+    for (const seg of segs) acc = appendSegmentsToSentences(acc, [seg]);
+    expect(acc).toEqual(groupIntoSentences(segs));
+  });
+
+  it('starts a new sentence when speaker changes mid-utterance', () => {
+    const seed: Sentence[] = [
+      S({
+        id: 'a',
+        startMs: 0,
+        endMs: 500,
+        text: 'Lets eat',
+        speakerId: 'sp1',
+        isComplete: false,
+      }),
+    ];
+    const out = appendSegmentsToSentences(seed, [
+      P({ id: 'b', text: 'Hi I am Bob.', speaker_id: 'sp2', start_ms: 500, end_ms: 1000 }),
+    ]);
+    expect(out).toHaveLength(2);
+    expect(out[1]?.speakerId).toBe('sp2');
+    expect(out[1]?.text).toBe('Hi I am Bob.');
+  });
+
+  it('does not mutate the previous tail sentence in place', () => {
+    const tail: Sentence = S({
+      id: 'a',
+      startMs: 0,
+      endMs: 500,
+      text: 'Hello',
+      speakerId: 'sp1',
+      isComplete: false,
+    });
+    const seed: Sentence[] = [tail];
+    const next = appendSegmentsToSentences(seed, [
+      P({ id: 'b', text: 'world.', speaker_id: 'sp1', start_ms: 500, end_ms: 1000 }),
+    ]);
+    expect(tail.text).toBe('Hello');
+    expect(next).toHaveLength(1);
+    expect(next[0]?.text).toBe('Hello world.');
+    expect(next[0]?.isComplete).toBe(true);
   });
 });
