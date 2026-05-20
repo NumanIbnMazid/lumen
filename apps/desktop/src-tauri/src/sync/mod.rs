@@ -35,6 +35,7 @@ pub mod pull_tick;
 pub mod push_tick;
 pub mod supabase_auth;
 pub mod turso;
+pub mod turso_bootstrap;
 
 use std::sync::{Mutex, OnceLock};
 

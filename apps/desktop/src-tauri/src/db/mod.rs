@@ -83,33 +83,17 @@ PRAGMA busy_timeout = 5000;
 PRAGMA foreign_keys = ON;
 ";
 
+/// Schema version baked into every fresh database. On launch, any DB whose
+/// `PRAGMA user_version` is non-zero and not equal to `LUMEN_SCHEMA_VERSION`
+/// is backed up to `<path>.legacy-<unix-ts>.sqlite.bak` and recreated from
+/// scratch — see [`DbHandle::open`]. This is the forward-only migration
+/// strategy: every release ships one cumulative schema, and incompatible
+/// on-disk state is preserved as a side-by-side backup rather than mutated
+/// through a chain of incremental ALTERs.
+const LUMEN_SCHEMA_VERSION: i64 = 100;
+
 /// Indexes used by the IPC hot paths. Idempotent (`IF NOT EXISTS`) so this
-/// runs every `open()` and no-ops once present. Schema-evolution work that
-/// adds new tables/columns belongs in `MIGRATIONS`; pure secondary-index
-/// additions live here because they are free to add after the fact and we
-/// want existing on-disk databases to gain them without a version bump.
-///
-/// Coverage rationale:
-///
-/// - `transcript_segment(meeting_id, start_ms)` — every transcript fetch
-///   (`get_transcript_segments`, sentence grouping, FTS rebuild) filters by
-///   `meeting_id` and orders by `start_ms`. Composite covers both.
-/// - `transcript_segment(meeting_id, created_at)` — `get_transcript_segments_since`
-///   polls on the `created_at` cursor while the live recording is streaming.
-///   Without this the safety-net poll scans the whole transcript every 500 ms.
-/// - `transcript_segment(meeting_id, speaker_updated_at)` — same poll path
-///   detects speaker reassignments via the high-water-mark cursor.
-/// - `speaker(meeting_id)` — `get_speakers`, transcript joins.
-/// - `speaker(voice_profile_id)` — voice-library queries.
-/// - `recording(meeting_id)` — playback path lookup, hard-delete cleanup.
-/// - `summary(meeting_id, created_at)` — `get_summary` picks the newest row.
-/// - `summary_section(summary_id, position)` — `get_summary` ordered fetch.
-/// - `summary_action_item(summary_id, position)` — same.
-/// - `summary_timestamp(summary_id, time_s)` — same.
-/// - `private_note(transcript_segment_id)` — heal path on hard-delete.
-/// - `voice_embedding(voice_profile_id)` — diarization match read.
-/// - `voice_profile_identifier(voice_profile_id)` — vendor-mapped speaker memory.
-/// - Cloud sync (brief 0014 §B): `user_id` / `updated_at` / `deleted_at` hot paths + sync queue.
+/// runs every `open()` and no-ops once present.
 const RUNTIME_INDEXES: &str = "
 CREATE INDEX IF NOT EXISTS idx_ts_meeting_start
     ON transcript_segment(meeting_id, start_ms);
@@ -135,10 +119,12 @@ CREATE INDEX IF NOT EXISTS idx_summary_timestamp_summary
     ON summary_timestamp(summary_id, time_s);
 CREATE INDEX IF NOT EXISTS idx_private_note_segment
     ON private_note(transcript_segment_id);
-CREATE INDEX IF NOT EXISTS idx_voice_embedding_profile
-    ON voice_embedding(voice_profile_id);
 CREATE INDEX IF NOT EXISTS idx_voice_profile_identifier_profile
     ON voice_profile_identifier(voice_profile_id);
+-- Deprecated tables (see SCHEMA): kept as IF NOT EXISTS so legacy
+-- queries return empty result sets cleanly.
+CREATE INDEX IF NOT EXISTS idx_voice_embedding_profile
+    ON voice_embedding(voice_profile_id);
 CREATE INDEX IF NOT EXISTS idx_meeting_created
     ON meeting(created_at);
 CREATE INDEX IF NOT EXISTS idx_meeting_user_updated
@@ -153,108 +139,236 @@ CREATE INDEX IF NOT EXISTS idx_device_active_last_seen
     ON device(last_seen_at) WHERE removed_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_sync_state_table_state
     ON sync_state(table_name, state);
--- F26: lookup by state for the claim query (`WHERE state = 'pending_push' ORDER BY ...`).
--- The existing (table_name, state) index only helps when the query filters by table_name
--- first. The claim path filters by state across all tables, so it benefits from a state-led
--- covering index. `row_id` rounds out the tuple so the planner can satisfy the order-by /
--- tie-breaker entirely from the index.
 CREATE INDEX IF NOT EXISTS idx_sync_state_state_claim
     ON sync_state(state, table_name, row_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_speaker_meeting_label_unique
+    ON speaker(meeting_id, label);
+CREATE INDEX IF NOT EXISTS idx_transcript_document_user_updated
+    ON transcript_document(user_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_summary_document_user_updated
+    ON summary_document(user_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_private_notes_document_user_updated
+    ON private_notes_document(user_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_user_preferences_user_updated
+    ON user_preferences(user_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_sync_state_pending_at
+    ON sync_state(state, pending_at);
+CREATE INDEX IF NOT EXISTS idx_sync_conflict_meeting
+    ON sync_conflict(meeting_id, resolved_at);
 ";
 
+/// Forward-only consolidated schema for Lumen v100. This is the cumulative
+/// result of every previous incremental migration (v1 through v31), inlined
+/// into one definition. Tables that were vestigial — `voice_embedding` and
+/// `speaker_embedding` from the pyannote sidecar era — are gone (see
+/// brief 0017 §Phase 4). Every replicated entity carries the local-first
+/// columns the sync pipeline needs:
+///
+/// - `user_id`         — sync tenant partition (Supabase user id).
+/// - `updated_at`      — wall-clock ms; bumped on every write.
+/// - `deleted_at`      — non-NULL ms = tombstone (soft delete). Hard delete
+///                       on replicated tables is forbidden outside of the
+///                       per-device `locally_purged_meeting` opt-out path.
+/// - `origin_device_id`— stable UUID of the device that last wrote this row.
+/// - `row_version`     — monotonic; server-arbitrated for tie-breaking
+///                       concurrent writes during multi-device merge.
 const SCHEMA: &str = "
-PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS meeting (
-    id         TEXT PRIMARY KEY,
-    title      TEXT,
-    status     TEXT NOT NULL DEFAULT 'recording',
-    created_at INTEGER NOT NULL
+    id                      TEXT PRIMARY KEY,
+    title                   TEXT,
+    status                  TEXT NOT NULL DEFAULT 'recording',
+    created_at              INTEGER NOT NULL,
+    started_at              INTEGER,
+    ended_at                INTEGER,
+    duration_ms             INTEGER,
+    title_regen_after_stop  INTEGER NOT NULL DEFAULT 0,
+    deleted_at              INTEGER,
+    user_id                 TEXT,
+    updated_at              INTEGER,
+    origin_device_id        TEXT,
+    row_version             INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE TABLE IF NOT EXISTS recording (
-    id             TEXT PRIMARY KEY,
-    meeting_id     TEXT NOT NULL REFERENCES meeting(id),
-    status         TEXT NOT NULL DEFAULT 'recording',
-    encrypted_path TEXT,
-    duration_ms    INTEGER,
-    created_at     INTEGER NOT NULL
+    id                  TEXT PRIMARY KEY,
+    meeting_id          TEXT NOT NULL REFERENCES meeting(id),
+    status              TEXT NOT NULL DEFAULT 'recording',
+    encrypted_path      TEXT,
+    duration_ms         INTEGER,
+    created_at          INTEGER NOT NULL,
+    user_id             TEXT,
+    updated_at          INTEGER,
+    origin_device_id    TEXT,
+    deleted_at          INTEGER,
+    row_version         INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE TABLE IF NOT EXISTS transcript_segment (
-    id         TEXT PRIMARY KEY,
-    meeting_id TEXT NOT NULL REFERENCES meeting(id),
-    start_ms   INTEGER NOT NULL,
-    end_ms     INTEGER NOT NULL,
-    text       TEXT NOT NULL,
-    language   TEXT,
-    confidence REAL,
-    speaker_id TEXT,
-    speaker_updated_at INTEGER,
-    speaker_update_reason TEXT,
-    created_at INTEGER NOT NULL
+    id                      TEXT PRIMARY KEY,
+    meeting_id              TEXT NOT NULL REFERENCES meeting(id),
+    start_ms                INTEGER NOT NULL,
+    end_ms                  INTEGER NOT NULL,
+    text                    TEXT NOT NULL,
+    language                TEXT,
+    confidence              REAL,
+    speaker_id              TEXT,
+    speaker_updated_at      INTEGER,
+    speaker_update_reason   TEXT,
+    created_at              INTEGER NOT NULL,
+    user_id                 TEXT,
+    updated_at              INTEGER,
+    deleted_at              INTEGER,
+    origin_device_id        TEXT,
+    row_version             INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE TABLE IF NOT EXISTS speaker (
-    id               TEXT PRIMARY KEY,
-    meeting_id       TEXT NOT NULL REFERENCES meeting(id),
-    label            TEXT NOT NULL,
-    name             TEXT,
-    voice_profile_id TEXT,
-    match_source     TEXT NOT NULL DEFAULT 'unknown',
-    -- `pending_speechmatics_identifiers` is added by migration v29 → v30 and is NOT in
-    -- the baseline CREATE TABLE so the v30 `ALTER TABLE ADD COLUMN` doesn't duplicate
-    -- it on fresh installs. The heal `ensure_speaker_pending_speechmatics_identifiers_column`
-    -- restores it on legacy DBs that somehow skipped the migration.
-    created_at       INTEGER NOT NULL
+    id                                  TEXT PRIMARY KEY,
+    meeting_id                          TEXT NOT NULL REFERENCES meeting(id),
+    label                               TEXT NOT NULL,
+    name                                TEXT,
+    voice_profile_id                    TEXT,
+    match_source                        TEXT NOT NULL DEFAULT 'unknown',
+    pending_speechmatics_identifiers    TEXT NOT NULL DEFAULT '[]',
+    created_at                          INTEGER NOT NULL,
+    user_id                             TEXT,
+    updated_at                          INTEGER,
+    deleted_at                          INTEGER,
+    origin_device_id                    TEXT,
+    row_version                         INTEGER NOT NULL DEFAULT 1,
+    UNIQUE(meeting_id, label)
 );
 
 CREATE TABLE IF NOT EXISTS voice_profile (
-    id         TEXT PRIMARY KEY,
-    name       TEXT NOT NULL,
-    created_at INTEGER NOT NULL
+    id                  TEXT PRIMARY KEY,
+    name                TEXT NOT NULL,
+    created_at          INTEGER NOT NULL,
+    user_id             TEXT,
+    updated_at          INTEGER,
+    deleted_at          INTEGER,
+    origin_device_id    TEXT,
+    row_version         INTEGER NOT NULL DEFAULT 1
 );
 
+-- DEPRECATED — kept for source-level compatibility with the legacy
+-- diarization-embedding code paths that ran behind the now-removed
+-- Python sidecar. No new rows are produced by Lumen v100+; the table
+-- exists purely so the ~30 SELECT/INSERT/UPDATE/DELETE sites that
+-- still mention it can return empty result sets cleanly. True removal
+-- is tracked as Phase 4b in brief 0017 (delete the Rust call sites
+-- first, then drop the table in a future schema bump).
 CREATE TABLE IF NOT EXISTS voice_embedding (
-    id               TEXT PRIMARY KEY,
-    voice_profile_id TEXT NOT NULL REFERENCES voice_profile(id),
-    embedding        BLOB NOT NULL,
-    created_at       INTEGER NOT NULL
+    id                  TEXT PRIMARY KEY,
+    voice_profile_id    TEXT NOT NULL REFERENCES voice_profile(id),
+    embedding           BLOB NOT NULL,
+    created_at          INTEGER NOT NULL,
+    user_id             TEXT,
+    updated_at          INTEGER,
+    deleted_at          INTEGER
+);
+
+-- DEPRECATED — same rationale as `voice_embedding` above.
+CREATE TABLE IF NOT EXISTS speaker_embedding (
+    speaker_id      TEXT PRIMARY KEY REFERENCES speaker(id),
+    embedding       BLOB NOT NULL,
+    created_at      INTEGER NOT NULL,
+    server_version  INTEGER,
+    user_id         TEXT,
+    updated_at      INTEGER,
+    deleted_at      INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS voice_profile_identifier (
+    id                  TEXT PRIMARY KEY,
+    voice_profile_id    TEXT NOT NULL REFERENCES voice_profile(id),
+    vendor              TEXT NOT NULL,
+    identifier          TEXT NOT NULL,
+    created_at          INTEGER NOT NULL,
+    user_id             TEXT,
+    updated_at          INTEGER,
+    deleted_at          INTEGER,
+    origin_device_id    TEXT,
+    row_version         INTEGER NOT NULL DEFAULT 1,
+    UNIQUE(vendor, identifier)
 );
 
 CREATE TABLE IF NOT EXISTS summary (
-    id         TEXT PRIMARY KEY,
-    meeting_id TEXT NOT NULL REFERENCES meeting(id),
-    title      TEXT NOT NULL,
-    template   TEXT NOT NULL,
-    output_language TEXT,
-    detail_level    TEXT,
-    provider   TEXT NOT NULL,
-    created_at INTEGER NOT NULL
+    id                  TEXT PRIMARY KEY,
+    meeting_id          TEXT NOT NULL REFERENCES meeting(id),
+    title               TEXT NOT NULL,
+    template            TEXT NOT NULL,
+    output_language     TEXT,
+    detail_level        TEXT,
+    provider            TEXT NOT NULL,
+    fallback_notice     TEXT,
+    created_at          INTEGER NOT NULL,
+    user_id             TEXT,
+    updated_at          INTEGER,
+    deleted_at          INTEGER,
+    origin_device_id    TEXT,
+    row_version         INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE TABLE IF NOT EXISTS summary_section (
-    id         TEXT PRIMARY KEY,
-    summary_id TEXT NOT NULL REFERENCES summary(id),
-    position   INTEGER NOT NULL,
-    title      TEXT NOT NULL,
-    content    TEXT NOT NULL
+    id                  TEXT PRIMARY KEY,
+    summary_id          TEXT NOT NULL REFERENCES summary(id),
+    position            INTEGER NOT NULL,
+    title               TEXT NOT NULL,
+    content             TEXT NOT NULL,
+    speakers_json       TEXT,
+    anchor_time_s       REAL,
+    end_time_s          REAL,
+    transcript_context  TEXT,
+    original_content    TEXT,
+    manually_edited_at  INTEGER,
+    user_id             TEXT,
+    updated_at          INTEGER,
+    deleted_at          INTEGER,
+    origin_device_id    TEXT,
+    row_version         INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE TABLE IF NOT EXISTS summary_action_item (
-    id         TEXT PRIMARY KEY,
-    summary_id TEXT NOT NULL REFERENCES summary(id),
-    position   INTEGER NOT NULL,
-    text       TEXT NOT NULL
+    id                  TEXT PRIMARY KEY,
+    summary_id          TEXT NOT NULL REFERENCES summary(id),
+    position            INTEGER NOT NULL,
+    text                TEXT NOT NULL,
+    user_id             TEXT,
+    updated_at          INTEGER,
+    deleted_at          INTEGER,
+    origin_device_id    TEXT,
+    row_version         INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE TABLE IF NOT EXISTS summary_timestamp (
-    id         TEXT PRIMARY KEY,
-    summary_id TEXT NOT NULL REFERENCES summary(id),
-    label      TEXT NOT NULL,
-    time_s     REAL NOT NULL
+    id                  TEXT PRIMARY KEY,
+    summary_id          TEXT NOT NULL REFERENCES summary(id),
+    label               TEXT NOT NULL,
+    time_s              REAL NOT NULL,
+    user_id             TEXT,
+    updated_at          INTEGER,
+    deleted_at          INTEGER,
+    origin_device_id    TEXT,
+    row_version         INTEGER NOT NULL DEFAULT 1
 );
+
+CREATE TABLE IF NOT EXISTS private_note (
+    id                      TEXT PRIMARY KEY,
+    meeting_id              TEXT NOT NULL REFERENCES meeting(id) ON DELETE CASCADE,
+    timestamp_ms            INTEGER NOT NULL,
+    transcript_segment_id   TEXT REFERENCES transcript_segment(id),
+    text                    TEXT NOT NULL,
+    created_at              INTEGER NOT NULL,
+    updated_at              INTEGER NOT NULL,
+    user_id                 TEXT,
+    deleted_at              INTEGER,
+    origin_device_id        TEXT,
+    row_version             INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_private_note_meeting
+    ON private_note(meeting_id, timestamp_ms);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS meeting_search
 USING fts5(
@@ -264,475 +378,147 @@ USING fts5(
 );
 
 CREATE TABLE IF NOT EXISTS transcript_document (
-    meeting_id    TEXT PRIMARY KEY REFERENCES meeting(id) ON DELETE CASCADE,
-    content       BLOB NOT NULL,
-    content_size  INTEGER NOT NULL,
-    segment_count INTEGER NOT NULL,
-    doc_schema    INTEGER NOT NULL DEFAULT 1,
-    row_version   INTEGER NOT NULL DEFAULT 1,
-    user_id       TEXT,
-    updated_at    INTEGER NOT NULL,
-    deleted_at    INTEGER,
-    created_at    INTEGER NOT NULL
+    meeting_id          TEXT PRIMARY KEY REFERENCES meeting(id) ON DELETE CASCADE,
+    content             BLOB NOT NULL,
+    content_size        INTEGER NOT NULL,
+    segment_count       INTEGER NOT NULL,
+    doc_schema          INTEGER NOT NULL DEFAULT 1,
+    row_version         INTEGER NOT NULL DEFAULT 1,
+    user_id             TEXT,
+    updated_at          INTEGER NOT NULL,
+    deleted_at          INTEGER,
+    origin_device_id    TEXT,
+    created_at          INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_transcript_document_user_updated
-    ON transcript_document(user_id, updated_at);
+
+CREATE TABLE IF NOT EXISTS summary_document (
+    meeting_id          TEXT PRIMARY KEY REFERENCES meeting(id) ON DELETE CASCADE,
+    content             BLOB NOT NULL,
+    content_size        INTEGER NOT NULL,
+    section_count       INTEGER NOT NULL,
+    doc_schema          INTEGER NOT NULL DEFAULT 1,
+    row_version         INTEGER NOT NULL DEFAULT 1,
+    user_id             TEXT,
+    updated_at          INTEGER NOT NULL,
+    deleted_at          INTEGER,
+    origin_device_id    TEXT,
+    created_at          INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS private_notes_document (
+    meeting_id          TEXT PRIMARY KEY REFERENCES meeting(id) ON DELETE CASCADE,
+    content             BLOB NOT NULL,
+    content_size        INTEGER NOT NULL,
+    note_count          INTEGER NOT NULL,
+    doc_schema          INTEGER NOT NULL DEFAULT 1,
+    row_version         INTEGER NOT NULL DEFAULT 1,
+    user_id             TEXT,
+    updated_at          INTEGER NOT NULL,
+    deleted_at          INTEGER,
+    origin_device_id    TEXT,
+    created_at          INTEGER NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS locally_purged_meeting (
-    id        TEXT PRIMARY KEY,
-    purged_at INTEGER NOT NULL
-);";
-
-/// v23 → v24 — per-user JSON preferences for Turso sync (themes, recap templates, …).
-const M24_USER_PREFERENCES: &str = include_str!("migrations/sql/0024_user_preferences.sql");
-
-const M26_SYNC_STATE_METADATA: &str = include_str!("migrations/sql/0026_sync_state_metadata.sql");
-const M27_SYNC_CONFLICT: &str = include_str!("migrations/sql/0027_sync_conflict.sql");
-const M28_SYNC_PULL_CURSOR_LAST_SEEN_ID: &str =
-    include_str!("migrations/sql/0028_sync_pull_cursor_last_seen_id.sql");
-const M29_SUMMARY_PRIVATE_NOTES_DOCUMENTS: &str =
-    include_str!("migrations/sql/0029_summary_private_notes_documents.sql");
-/// v29 → v30 — `speaker.pending_speechmatics_identifiers` so anonymous-speaker `SpeakersResult`
-/// payloads survive long enough for `assign_speaker_name` to wire them into the voice library.
-const M30_SPEAKER_PENDING_SPEECHMATICS_IDENTIFIERS: &str =
-    include_str!("migrations/sql/0030_speaker_pending_speechmatics_identifiers.sql");
-/// v30 → v31 — de-duplicate any pre-existing (meeting_id, label) speaker rows and add a
-/// UNIQUE index so the live transcription path can lean on `INSERT OR IGNORE` to silently
-/// collapse races into the canonical row.
-const M31_SPEAKER_UNIQUE_LABEL: &str = include_str!("migrations/sql/0031_speaker_unique_label.sql");
-
-/// Incremental migrations — index = (user_version - 1).
-/// Each entry is applied exactly once, then `PRAGMA user_version` is bumped.
-const MIGRATIONS: &[&str] = &[
-    // v0 → v1: redesign timing columns on meeting
-    "ALTER TABLE meeting ADD COLUMN started_at INTEGER;
-     ALTER TABLE meeting ADD COLUMN ended_at   INTEGER;
-     ALTER TABLE meeting ADD COLUMN duration_ms INTEGER;",
-    // v1 → v2: private notes table (Phase D)
-    "CREATE TABLE IF NOT EXISTS private_note (
-        id                    TEXT PRIMARY KEY,
-        meeting_id            TEXT NOT NULL REFERENCES meeting(id) ON DELETE CASCADE,
-        timestamp_ms          INTEGER NOT NULL,
-        transcript_segment_id TEXT REFERENCES transcript_segment(id),
-        text                  TEXT NOT NULL,
-        created_at            INTEGER NOT NULL,
-        updated_at            INTEGER NOT NULL
-     );
-     CREATE INDEX IF NOT EXISTS idx_private_note_meeting
-         ON private_note(meeting_id, timestamp_ms);",
-    // v2 → v3: persistent voice identifiers for cross-meeting speaker memory
-    "CREATE TABLE IF NOT EXISTS voice_profile_identifier (
-        id               TEXT PRIMARY KEY,
-        voice_profile_id TEXT NOT NULL REFERENCES voice_profile(id),
-        vendor           TEXT NOT NULL,
-        identifier       TEXT NOT NULL,
-        created_at       INTEGER NOT NULL,
-        UNIQUE(vendor, identifier)
-     );",
-    // v3 → v4: keep latest diarization embedding per meeting speaker for
-    // deferred enrollment when the user manually names that speaker.
-    // Note: `server_version` is added in the M17 cloud-sync local schema heal so
-    // F24's materialised-view upsert can preserve it across local rebuilds.
-    "CREATE TABLE IF NOT EXISTS speaker_embedding (
-        speaker_id TEXT PRIMARY KEY REFERENCES speaker(id),
-        embedding  BLOB NOT NULL,
-        created_at INTEGER NOT NULL
-     );",
-    // v4 → v5: match_source — baseline `SCHEMA` already defines this column on new installs.
-    // Legacy DBs are healed by `ensure_speaker_match_source_column` after the migration loop.
-    "SELECT 1;",
-    // v5 → v6: transcript speaker audit columns — same overlap with `SCHEMA`; heal below.
-    "SELECT 1;",
-    // v6 → v7: summary sections carry speaker attribution + evidence for recap UI.
-    "ALTER TABLE summary_section ADD COLUMN speakers_json TEXT;
-     ALTER TABLE summary_section ADD COLUMN anchor_time_s REAL;
-     ALTER TABLE summary_section ADD COLUMN transcript_context TEXT;",
-    // v7 → v8: optional user-facing notice when cloud LLM falls back to Ollama.
-    "ALTER TABLE summary ADD COLUMN fallback_notice TEXT;",
-    // v8 → v9: app-level metadata (e.g. FTS maintenance flags).
-    "CREATE TABLE IF NOT EXISTS app_meta (
-        key   TEXT PRIMARY KEY,
-        value TEXT NOT NULL
-     );",
-    // v9 → v10: track whether title was manually set (disable auto-title for that meeting).
-    "ALTER TABLE meeting ADD COLUMN title_regen_after_stop INTEGER NOT NULL DEFAULT 0;",
-    // v10 → v11: summary output_language/detail_level — `SCHEMA` already includes these; heal below.
-    "SELECT 1;",
-    // v11 → v12: merge duplicate speakers per (meeting_id, label) and re-link references.
-    "CREATE TEMP TABLE IF NOT EXISTS _speaker_dedupe_map (
-        dup_id       TEXT PRIMARY KEY,
-        canonical_id TEXT NOT NULL
-     );
-     DELETE FROM _speaker_dedupe_map;
-     INSERT INTO _speaker_dedupe_map(dup_id, canonical_id)
-     SELECT s.id AS dup_id, c.id AS canonical_id
-     FROM speaker s
-     JOIN (
-       SELECT meeting_id, label, MIN(created_at) AS min_created_at
-       FROM speaker
-       GROUP BY meeting_id, label
-       HAVING COUNT(*) > 1
-     ) g
-       ON g.meeting_id = s.meeting_id AND g.label = s.label
-     JOIN speaker c
-       ON c.meeting_id = g.meeting_id
-      AND c.label = g.label
-      AND c.created_at = g.min_created_at
-     WHERE s.id <> c.id;
-     UPDATE transcript_segment
-        SET speaker_id = (
-          SELECT canonical_id FROM _speaker_dedupe_map m WHERE m.dup_id = transcript_segment.speaker_id
-        )
-      WHERE speaker_id IN (SELECT dup_id FROM _speaker_dedupe_map);
-     INSERT OR IGNORE INTO speaker_embedding(speaker_id, embedding, created_at)
-     SELECT m.canonical_id, se.embedding, se.created_at
-       FROM speaker_embedding se
-       JOIN _speaker_dedupe_map m ON m.dup_id = se.speaker_id;
-     DELETE FROM speaker_embedding
-      WHERE speaker_id IN (SELECT dup_id FROM _speaker_dedupe_map);
-     DELETE FROM speaker
-      WHERE id IN (SELECT dup_id FROM _speaker_dedupe_map);
-     DROP TABLE IF EXISTS _speaker_dedupe_map;",
-    // v12 → v13: section-level span end for recap topic timeline (pair with anchor_time_s).
-    "ALTER TABLE summary_section ADD COLUMN end_time_s REAL;",
-    // v13 → v14: heal mistaken `summary.template` values (provider / backend slugs).
-    "UPDATE summary SET template = 'meeting' WHERE lower(template) IN (
-        'speechmatics', 'speechmatics-batch', 'speechmatics_batch', 'unknown', 'deepgram', 'whisper'
-     );",
-    // v14 → v15: soft-delete (trash) — NULL = active; non-NULL Unix ms = moved to trash at that time.
-    "ALTER TABLE meeting ADD COLUMN deleted_at INTEGER;
-     CREATE INDEX IF NOT EXISTS idx_meeting_deleted_at ON meeting(deleted_at);",
-    // v15 → v16: persist the LLM-generated `content` per section so the recap editor can
-    // detect manual edits (line-level "edited" markers in the TipTap view), plus stamp the
-    // first divergence time. Both columns are nullable so historical recaps inserted before
-    // this migration render as "no markers" — same visual as a fresh, un-edited recap.
-    "ALTER TABLE summary_section ADD COLUMN original_content TEXT;
-     ALTER TABLE summary_section ADD COLUMN manually_edited_at INTEGER;",
-    // v16 → v17: Brief 0014 §B — cloud sync prep (`user_id`, `updated_at`, per-table `deleted_at`,
-    // `recording.origin_device_id`), device registry, `sync_state` / `sync_cursor`.
-    M17_CLOUD_SYNC_LOCAL_SCHEMA,
-    // v17 → v18: soft-remove devices from Settings without deleting meeting rows (brief 0014 §E.3).
-    "ALTER TABLE device ADD COLUMN removed_at INTEGER;",
-    // v18 → v19: per-table Turso pull cursors (brief 0014 D.2); seeds `meeting` from legacy `sync_cursor`.
-    M19_SYNC_PULL_CURSOR,
-    // v19 → v20: backfill `sync_state` for rows created before per-change enqueue (otherwise Turso
-    // only ever received `device` from `ensure_install_device_registered`).
-    M20_SYNC_STATE_BACKFILL,
-    // v20 → v21: local transcript JSON document (brief 0015 phase 2).
-    M21_TRANSCRIPT_DOCUMENT,
-    // v21 → v22: cloud sync uses `transcript_document` only for transcript (brief 0015 phase 4).
-    "DELETE FROM sync_state WHERE table_name IN ('transcript_segment', 'speaker', 'speaker_embedding');\n\
-     INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)\n\
-     SELECT 'transcript_document', meeting_id, 'pending_push', NULL, NULL\n\
-     FROM transcript_document\n\
-     WHERE NOT EXISTS (\n\
-       SELECT 1 FROM sync_state s\n\
-       WHERE s.table_name = 'transcript_document' AND s.row_id = transcript_document.meeting_id\n\
-     );",
-    // v22 → v23: remember meetings permanently removed on this device so Turso pull cannot
-    // resurrect them after `DELETE FROM meeting` (FK off during hard delete skips CASCADE).
-    "CREATE TABLE IF NOT EXISTS locally_purged_meeting (
-        id        TEXT PRIMARY KEY,
-        purged_at INTEGER NOT NULL
-     );",
-    // v23 → v24: cloud-synced per-user UI / recap preferences (Turso); excludes API keys.
-    M24_USER_PREFERENCES,
-    // v24 → v25: F26 — covering index for the claim query (state-led) so large queues do
-    // not require a full `sync_state` scan. Idempotent for fresh installs (RUNTIME_INDEXES
-    // already creates it); migration ensures existing DBs catch up.
-    // v24 → v25 also adds `speaker_embedding.server_version` so F24's local-rebuild
-    // upsert can preserve any prior server version without losing it on every apply.
-    M25_F26_F24_HOTFIX,
-    // v25 → v26: sync_state queue metadata (pending_at, attempts, display_title).
-    M26_SYNC_STATE_METADATA,
-    // v26 → v27: device-local OCC conflict records.
-    M27_SYNC_CONFLICT,
-    // v27 → v28: composite pull cursor tie-breaker (audit F2).
-    M28_SYNC_PULL_CURSOR_LAST_SEEN_ID,
-    // v28 → v29: summary/private_notes document tables (Phase 4; feature-flagged push).
-    M29_SUMMARY_PRIVATE_NOTES_DOCUMENTS,
-    // v29 → v30: speaker.pending_speechmatics_identifiers — survive anonymous-speaker
-    // SpeakersResult payloads so post-session naming can wire enrollments.
-    M30_SPEAKER_PENDING_SPEECHMATICS_IDENTIFIERS,
-    // v30 → v31: de-dupe existing speaker rows by (meeting_id, label) and add the
-    // UNIQUE index that prevents the live-recording path from producing more.
-    M31_SPEAKER_UNIQUE_LABEL,
-];
-
-/// v24 → v25 — covering claim index (F26) + speaker_embedding.server_version column (F24).
-const M25_F26_F24_HOTFIX: &str = "
-BEGIN;
-CREATE INDEX IF NOT EXISTS idx_sync_state_state_claim
-    ON sync_state(state, table_name, row_id);
-ALTER TABLE speaker_embedding ADD COLUMN server_version INTEGER;
-COMMIT;
-";
-
-/// v20 → v21 — one gzip-compressed JSON blob per meeting (`transcript_document`).
-const M21_TRANSCRIPT_DOCUMENT: &str = "
-CREATE TABLE IF NOT EXISTS transcript_document (
-    meeting_id    TEXT PRIMARY KEY REFERENCES meeting(id) ON DELETE CASCADE,
-    content       BLOB NOT NULL,
-    content_size  INTEGER NOT NULL,
-    segment_count INTEGER NOT NULL,
-    doc_schema    INTEGER NOT NULL DEFAULT 1,
-    row_version   INTEGER NOT NULL DEFAULT 1,
-    user_id       TEXT,
-    updated_at    INTEGER NOT NULL,
-    deleted_at    INTEGER,
-    created_at    INTEGER NOT NULL
+    id          TEXT PRIMARY KEY,
+    purged_at   INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_transcript_document_user_updated
-    ON transcript_document(user_id, updated_at);
-";
 
-/// v16 → v17 — local schema for user profiles + cloud sync (brief 0014 §B).
-const M17_CLOUD_SYNC_LOCAL_SCHEMA: &str = "
-BEGIN;
+CREATE TABLE IF NOT EXISTS app_meta (
+    key     TEXT PRIMARY KEY,
+    value   TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS device (
-    id TEXT PRIMARY KEY,
-    user_id TEXT NOT NULL DEFAULT '',
-    label TEXT NOT NULL,
-    platform TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
-    last_seen_at INTEGER NOT NULL
+    id              TEXT PRIMARY KEY,
+    user_id         TEXT NOT NULL DEFAULT '',
+    label           TEXT NOT NULL,
+    platform        TEXT NOT NULL,
+    created_at      INTEGER NOT NULL,
+    last_seen_at    INTEGER NOT NULL,
+    removed_at      INTEGER
 );
+
 CREATE TABLE IF NOT EXISTS sync_state (
-    table_name TEXT NOT NULL,
-    row_id TEXT NOT NULL,
-    state TEXT NOT NULL,
-    last_error TEXT,
-    server_version INTEGER,
+    table_name      TEXT NOT NULL,
+    row_id          TEXT NOT NULL,
+    state           TEXT NOT NULL,
+    last_error      TEXT,
+    server_version  INTEGER,
+    pending_at      INTEGER NOT NULL DEFAULT 0,
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    first_failed_at INTEGER,
+    display_title   TEXT,
     PRIMARY KEY (table_name, row_id)
 );
-CREATE TABLE IF NOT EXISTS sync_cursor (
-    user_id TEXT PRIMARY KEY,
-    pulled_through INTEGER NOT NULL DEFAULT 0,
-    last_synced_at INTEGER
-);
-ALTER TABLE meeting ADD COLUMN user_id TEXT;
-ALTER TABLE meeting ADD COLUMN updated_at INTEGER;
-ALTER TABLE recording ADD COLUMN user_id TEXT;
-ALTER TABLE recording ADD COLUMN updated_at INTEGER;
-ALTER TABLE recording ADD COLUMN origin_device_id TEXT;
-ALTER TABLE recording ADD COLUMN deleted_at INTEGER;
-ALTER TABLE transcript_segment ADD COLUMN user_id TEXT;
-ALTER TABLE transcript_segment ADD COLUMN updated_at INTEGER;
-ALTER TABLE transcript_segment ADD COLUMN deleted_at INTEGER;
-ALTER TABLE speaker ADD COLUMN user_id TEXT;
-ALTER TABLE speaker ADD COLUMN updated_at INTEGER;
-ALTER TABLE speaker ADD COLUMN deleted_at INTEGER;
-ALTER TABLE speaker_embedding ADD COLUMN user_id TEXT;
-ALTER TABLE speaker_embedding ADD COLUMN updated_at INTEGER;
-ALTER TABLE speaker_embedding ADD COLUMN deleted_at INTEGER;
-ALTER TABLE voice_profile ADD COLUMN user_id TEXT;
-ALTER TABLE voice_profile ADD COLUMN updated_at INTEGER;
-ALTER TABLE voice_profile ADD COLUMN deleted_at INTEGER;
-ALTER TABLE voice_embedding ADD COLUMN user_id TEXT;
-ALTER TABLE voice_embedding ADD COLUMN updated_at INTEGER;
-ALTER TABLE voice_embedding ADD COLUMN deleted_at INTEGER;
-ALTER TABLE voice_profile_identifier ADD COLUMN user_id TEXT;
-ALTER TABLE voice_profile_identifier ADD COLUMN updated_at INTEGER;
-ALTER TABLE voice_profile_identifier ADD COLUMN deleted_at INTEGER;
-ALTER TABLE summary ADD COLUMN user_id TEXT;
-ALTER TABLE summary ADD COLUMN updated_at INTEGER;
-ALTER TABLE summary ADD COLUMN deleted_at INTEGER;
-ALTER TABLE summary_section ADD COLUMN user_id TEXT;
-ALTER TABLE summary_section ADD COLUMN updated_at INTEGER;
-ALTER TABLE summary_section ADD COLUMN deleted_at INTEGER;
-ALTER TABLE summary_action_item ADD COLUMN user_id TEXT;
-ALTER TABLE summary_action_item ADD COLUMN updated_at INTEGER;
-ALTER TABLE summary_action_item ADD COLUMN deleted_at INTEGER;
-ALTER TABLE summary_timestamp ADD COLUMN user_id TEXT;
-ALTER TABLE summary_timestamp ADD COLUMN updated_at INTEGER;
-ALTER TABLE summary_timestamp ADD COLUMN deleted_at INTEGER;
-ALTER TABLE private_note ADD COLUMN user_id TEXT;
-ALTER TABLE private_note ADD COLUMN deleted_at INTEGER;
-UPDATE meeting SET updated_at = COALESCE(started_at, created_at) WHERE updated_at IS NULL;
-UPDATE recording SET updated_at = created_at WHERE updated_at IS NULL;
-UPDATE transcript_segment SET updated_at = created_at WHERE updated_at IS NULL;
-UPDATE speaker SET updated_at = created_at WHERE updated_at IS NULL;
-UPDATE speaker_embedding SET updated_at = created_at WHERE updated_at IS NULL;
-UPDATE voice_profile SET updated_at = created_at WHERE updated_at IS NULL;
-UPDATE voice_embedding SET updated_at = created_at WHERE updated_at IS NULL;
-UPDATE voice_profile_identifier SET updated_at = created_at WHERE updated_at IS NULL;
-UPDATE summary SET updated_at = created_at WHERE updated_at IS NULL;
-UPDATE summary_section
-   SET updated_at = (
-         SELECT s.created_at FROM summary s WHERE s.id = summary_section.summary_id LIMIT 1
-       )
- WHERE updated_at IS NULL;
-UPDATE summary_action_item
-   SET updated_at = (
-         SELECT s.created_at FROM summary s WHERE s.id = summary_action_item.summary_id LIMIT 1
-       )
- WHERE updated_at IS NULL;
-UPDATE summary_timestamp
-   SET updated_at = (
-         SELECT s.created_at FROM summary s WHERE s.id = summary_timestamp.summary_id LIMIT 1
-       )
- WHERE updated_at IS NULL;
-COMMIT;
-";
 
-/// v18 → v19 — per replicated table for cloud → local pull (`sync_pull_cursor`).
-const M19_SYNC_PULL_CURSOR: &str = "
-BEGIN;
+CREATE TABLE IF NOT EXISTS sync_cursor (
+    user_id         TEXT PRIMARY KEY,
+    pulled_through  INTEGER NOT NULL DEFAULT 0,
+    last_synced_at  INTEGER
+);
+
 CREATE TABLE IF NOT EXISTS sync_pull_cursor (
-    user_id TEXT NOT NULL,
-    table_name TEXT NOT NULL,
-    pulled_through INTEGER NOT NULL DEFAULT 0,
-    last_synced_at INTEGER,
+    user_id         TEXT NOT NULL,
+    table_name      TEXT NOT NULL,
+    pulled_through  INTEGER NOT NULL DEFAULT 0,
+    last_synced_at  INTEGER,
+    last_seen_id    TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (user_id, table_name)
 );
-INSERT OR IGNORE INTO sync_pull_cursor (user_id, table_name, pulled_through, last_synced_at)
-SELECT user_id, 'meeting', pulled_through, last_synced_at FROM sync_cursor;
-COMMIT;
+
+CREATE TABLE IF NOT EXISTS sync_conflict (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    meeting_id      TEXT NOT NULL REFERENCES meeting(id) ON DELETE CASCADE,
+    table_name      TEXT NOT NULL,
+    local_version   INTEGER NOT NULL,
+    remote_version  INTEGER NOT NULL,
+    local_blob      BLOB NOT NULL,
+    remote_blob     BLOB NOT NULL,
+    observed_at     INTEGER NOT NULL,
+    resolved_at     INTEGER,
+    resolution      TEXT
+);
+
+CREATE TABLE IF NOT EXISTS user_preferences (
+    user_id         TEXT PRIMARY KEY,
+    payload_json    TEXT NOT NULL,
+    updated_at      INTEGER NOT NULL,
+    deleted_at      INTEGER,
+    row_version     INTEGER NOT NULL DEFAULT 1
+);
 ";
 
-/// v19 → v20 — queue every replicated row that has no `sync_state` entry yet (legacy DBs).
-const M20_SYNC_STATE_BACKFILL: &str = "
-BEGIN;
-INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
-SELECT 'meeting', m.id, 'pending_push', NULL, NULL
-FROM meeting m
-WHERE m.deleted_at IS NULL
-  AND NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'meeting' AND s.row_id = m.id);
-INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
-SELECT 'recording', r.id, 'pending_push', NULL, NULL
-FROM recording r
-INNER JOIN meeting m ON m.id = r.meeting_id
-WHERE m.deleted_at IS NULL
-  AND NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'recording' AND s.row_id = r.id);
-INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
-SELECT 'transcript_segment', t.id, 'pending_push', NULL, NULL
-FROM transcript_segment t
-INNER JOIN meeting m ON m.id = t.meeting_id
-WHERE m.deleted_at IS NULL
-  AND NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'transcript_segment' AND s.row_id = t.id);
-INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
-SELECT 'speaker', sp.id, 'pending_push', NULL, NULL
-FROM speaker sp
-INNER JOIN meeting m ON m.id = sp.meeting_id
-WHERE m.deleted_at IS NULL
-  AND NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'speaker' AND s.row_id = sp.id);
-INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
-SELECT 'speaker_embedding', e.speaker_id, 'pending_push', NULL, NULL
-FROM speaker_embedding e
-INNER JOIN speaker sp ON sp.id = e.speaker_id
-INNER JOIN meeting m ON m.id = sp.meeting_id
-WHERE m.deleted_at IS NULL
-  AND NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'speaker_embedding' AND s.row_id = e.speaker_id);
-INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
-SELECT 'voice_profile', v.id, 'pending_push', NULL, NULL
-FROM voice_profile v
-WHERE NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'voice_profile' AND s.row_id = v.id);
-INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
-SELECT 'voice_embedding', ve.id, 'pending_push', NULL, NULL
-FROM voice_embedding ve
-WHERE NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'voice_embedding' AND s.row_id = ve.id);
-INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
-SELECT 'voice_profile_identifier', vi.id, 'pending_push', NULL, NULL
-FROM voice_profile_identifier vi
-WHERE NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'voice_profile_identifier' AND s.row_id = vi.id);
-INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
-SELECT 'summary', su.id, 'pending_push', NULL, NULL
-FROM summary su
-INNER JOIN meeting m ON m.id = su.meeting_id
-WHERE m.deleted_at IS NULL
-  AND NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'summary' AND s.row_id = su.id);
-INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
-SELECT 'summary_section', sec.id, 'pending_push', NULL, NULL
-FROM summary_section sec
-INNER JOIN summary su ON su.id = sec.summary_id
-INNER JOIN meeting m ON m.id = su.meeting_id
-WHERE m.deleted_at IS NULL
-  AND NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'summary_section' AND s.row_id = sec.id);
-INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
-SELECT 'summary_action_item', ai.id, 'pending_push', NULL, NULL
-FROM summary_action_item ai
-INNER JOIN summary su ON su.id = ai.summary_id
-INNER JOIN meeting m ON m.id = su.meeting_id
-WHERE m.deleted_at IS NULL
-  AND NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'summary_action_item' AND s.row_id = ai.id);
-INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
-SELECT 'summary_timestamp', st.id, 'pending_push', NULL, NULL
-FROM summary_timestamp st
-INNER JOIN summary su ON su.id = st.summary_id
-INNER JOIN meeting m ON m.id = su.meeting_id
-WHERE m.deleted_at IS NULL
-  AND NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'summary_timestamp' AND s.row_id = st.id);
-INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
-SELECT 'private_note', n.id, 'pending_push', NULL, NULL
-FROM private_note n
-INNER JOIN meeting m ON m.id = n.meeting_id
-WHERE m.deleted_at IS NULL
-  AND NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.table_name = 'private_note' AND s.row_id = n.id);
-COMMIT;
-";
-
-/// `SCHEMA` creates several columns that older incremental migrations also added. New DBs must
-/// not run those `ALTER TABLE ... ADD COLUMN` statements twice. Legacy DBs that predate the
-/// `SCHEMA` update still need the columns once — detect via `pragma_table_info`.
-fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, DbError> {
-    let sql = format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1 LIMIT 1");
-    let exists = conn
-        .query_row(&sql, params![column], |_| Ok(()))
-        .optional()?;
-    Ok(exists.is_some())
-}
-
-fn ensure_speaker_match_source_column(conn: &Connection) -> Result<(), DbError> {
-    if table_has_column(conn, "speaker", "match_source")? {
+/// Back up a legacy SQLite file (different `user_version` than the target)
+/// before we drop it on the floor and recreate from `SCHEMA`. We never
+/// silently destroy a user's data — the `.legacy-<ts>.sqlite.bak` copy
+/// sits beside the live DB and can be inspected with any SQLite tool.
+///
+/// Removes the original DB file and its `-wal` / `-shm` / `-journal`
+/// sidecars so the freshly-opened connection starts on truly empty state.
+fn backup_and_remove_legacy_db(path: &std::path::Path) -> Result<(), DbError> {
+    if !path.exists() {
         return Ok(());
     }
-    conn.execute(
-        "ALTER TABLE speaker ADD COLUMN match_source TEXT NOT NULL DEFAULT 'unknown';",
-        [],
-    )?;
-    Ok(())
-}
-
-/// Heal for legacy DBs whose `speaker` table predates v30 (the
-/// `pending_speechmatics_identifiers` column). Same pattern as
-/// [`ensure_speaker_match_source_column`] — defensive against `user_version`
-/// drift (restored backups, manually-edited PRAGMA, crashed mid-migration).
-fn ensure_speaker_pending_speechmatics_identifiers_column(
-    conn: &Connection,
-) -> Result<(), DbError> {
-    if table_has_column(conn, "speaker", "pending_speechmatics_identifiers")? {
-        return Ok(());
-    }
-    conn.execute(
-        "ALTER TABLE speaker
-            ADD COLUMN pending_speechmatics_identifiers TEXT NOT NULL DEFAULT '[]';",
-        [],
-    )?;
-    Ok(())
-}
-
-fn ensure_transcript_segment_speaker_audit_columns(conn: &Connection) -> Result<(), DbError> {
-    if !table_has_column(conn, "transcript_segment", "speaker_updated_at")? {
-        conn.execute(
-            "ALTER TABLE transcript_segment ADD COLUMN speaker_updated_at INTEGER;",
-            [],
-        )?;
-    }
-    if !table_has_column(conn, "transcript_segment", "speaker_update_reason")? {
-        conn.execute(
-            "ALTER TABLE transcript_segment ADD COLUMN speaker_update_reason TEXT;",
-            [],
-        )?;
-    }
-    Ok(())
-}
-
-fn ensure_summary_output_language_columns(conn: &Connection) -> Result<(), DbError> {
-    if !table_has_column(conn, "summary", "output_language")? {
-        conn.execute("ALTER TABLE summary ADD COLUMN output_language TEXT;", [])?;
-    }
-    if !table_has_column(conn, "summary", "detail_level")? {
-        conn.execute("ALTER TABLE summary ADD COLUMN detail_level TEXT;", [])?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("lumen.db");
+    let backup_name = format!("{file_name}.legacy-{ts}.sqlite.bak");
+    let backup_path = path.with_file_name(&backup_name);
+    std::fs::copy(path, &backup_path)?;
+    log::warn!(
+        "[lumen] DB schema mismatch; backed up legacy file to {} and recreating",
+        backup_path.display()
+    );
+    std::fs::remove_file(path)?;
+    for ext in &["-wal", "-shm", "-journal"] {
+        let sidecar = path.with_file_name(format!("{file_name}{ext}"));
+        let _ = std::fs::remove_file(&sidecar);
     }
     Ok(())
 }
@@ -751,127 +537,6 @@ pub fn sanitize_recap_template_id(raw: &str) -> String {
         | "whisper" | "voxtral" => "meeting".to_string(),
         _ => t.to_string(),
     }
-}
-
-/// Brief 0013: keep `summary_section.original_content` + `manually_edited_at` healed.
-///
-/// Same pattern as `ensure_summary_section_end_time_s` — defensive guard for DBs that
-/// somehow have `user_version >= 16` but are missing the columns (restore from a foreign
-/// backup, manually edited PRAGMA, crashed mid-migration, …). Both columns are nullable
-/// and have no side effects when empty, so adding them post-hoc is safe.
-fn ensure_summary_section_edit_columns(conn: &Connection) -> Result<(), DbError> {
-    if !table_has_column(conn, "summary_section", "original_content")? {
-        conn.execute(
-            "ALTER TABLE summary_section ADD COLUMN original_content TEXT;",
-            [],
-        )?;
-    }
-    if !table_has_column(conn, "summary_section", "manually_edited_at")? {
-        conn.execute(
-            "ALTER TABLE summary_section ADD COLUMN manually_edited_at INTEGER;",
-            [],
-        )?;
-    }
-    Ok(())
-}
-
-/// Per-table pull cursor (brief 0014 D.2). Idempotent for DBs that already ran migration v19.
-/// Brief 0015 — `transcript_document` for DBs that skipped migration v21.
-fn ensure_transcript_document_schema(conn: &Connection) -> Result<(), DbError> {
-    let exists = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'transcript_document' LIMIT 1",
-            [],
-            |_| Ok(()),
-        )
-        .optional()?;
-    if exists.is_some() {
-        return Ok(());
-    }
-    conn.execute_batch(M21_TRANSCRIPT_DOCUMENT)?;
-    let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    let target = MIGRATIONS.len() as i64;
-    if v < target {
-        conn.execute_batch(&format!("PRAGMA user_version = {target};"))?;
-    }
-    Ok(())
-}
-
-fn ensure_user_preferences_schema(conn: &Connection) -> Result<(), DbError> {
-    conn.execute_batch(M24_USER_PREFERENCES)?;
-    Ok(())
-}
-
-fn ensure_sync_pull_cursor_schema(conn: &Connection) -> Result<(), DbError> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS sync_pull_cursor (
-            user_id TEXT NOT NULL,
-            table_name TEXT NOT NULL,
-            pulled_through INTEGER NOT NULL DEFAULT 0,
-            last_synced_at INTEGER,
-            PRIMARY KEY (user_id, table_name)
-        );",
-    )?;
-    if conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_cursor' LIMIT 1",
-            [],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some()
-    {
-        conn.execute(
-            "INSERT OR IGNORE INTO sync_pull_cursor (user_id, table_name, pulled_through, last_synced_at)
-             SELECT user_id, 'meeting', pulled_through, last_synced_at FROM sync_cursor",
-            [],
-        )?;
-    }
-    if !table_has_column(conn, "sync_pull_cursor", "last_seen_id")? {
-        conn.execute_batch(M28_SYNC_PULL_CURSOR_LAST_SEEN_ID)?;
-    }
-    Ok(())
-}
-
-/// Brief 0014 §B — heal DBs missing the cloud-sync column set (restore / crashed migration).
-fn ensure_cloud_sync_schema(conn: &Connection) -> Result<(), DbError> {
-    if table_has_column(conn, "recording", "origin_device_id")? {
-        return Ok(());
-    }
-    conn.execute_batch(M17_CLOUD_SYNC_LOCAL_SCHEMA)?;
-    let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    let floor_after_m17 = MIGRATIONS
-        .iter()
-        .position(|&m| m == M17_CLOUD_SYNC_LOCAL_SCHEMA)
-        .expect("M17 migration present") as i64
-        + 1;
-    if v < floor_after_m17 {
-        conn.execute_batch(&format!("PRAGMA user_version = {floor_after_m17}"))?;
-    }
-    Ok(())
-}
-
-fn ensure_summary_section_end_time_s(conn: &Connection) -> Result<(), DbError> {
-    let exists = conn
-        .query_row(
-            "SELECT 1 FROM pragma_table_info('summary_section') WHERE name = 'end_time_s' LIMIT 1",
-            [],
-            |_| Ok(()),
-        )
-        .optional()?;
-    if exists.is_some() {
-        return Ok(());
-    }
-    conn.execute(
-        "ALTER TABLE summary_section ADD COLUMN end_time_s REAL;",
-        [],
-    )?;
-    let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    let target = MIGRATIONS.len() as i64;
-    if v < target {
-        conn.execute_batch(&format!("PRAGMA user_version = {target};"))?;
-    }
-    Ok(())
 }
 
 const FTS_FULL_BACKFILL_KEY: &str = "meeting_search_full_backfill_v1";
@@ -1395,39 +1060,34 @@ impl DbHandle {
         if let Some(p) = path.parent() {
             std::fs::create_dir_all(p)?;
         }
-        let conn = Connection::open(&path)?;
-        // Apply runtime PRAGMAs **before** running `SCHEMA` so the migration /
-        // initial CREATEs themselves benefit from the bigger cache and the
-        // skipped fsyncs on every statement.
-        conn.execute_batch(RUNTIME_PRAGMAS)?;
-        conn.execute_batch(SCHEMA)?;
 
-        // Run pending migrations
-        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        for (i, migration) in MIGRATIONS.iter().enumerate() {
-            if i as i64 >= version {
-                conn.execute_batch(migration)?;
-                conn.execute_batch(&format!("PRAGMA user_version = {}", i + 1))?;
+        // Forward-only bootstrap. If an existing DB has a `user_version`
+        // that doesn't match `LUMEN_SCHEMA_VERSION`, back it up and
+        // recreate from scratch — we no longer chain incremental
+        // ALTERs. Fresh installs (no file, or user_version = 0) fall
+        // through and apply `SCHEMA` cleanly.
+        if path.exists() {
+            let probe = Connection::open(&path)?;
+            let v: i64 = probe
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap_or(0);
+            drop(probe);
+            if v != 0 && v != LUMEN_SCHEMA_VERSION {
+                backup_and_remove_legacy_db(&path)?;
             }
         }
 
-        // Columns present in `SCHEMA` for fresh installs; migrations v4→v6 / v10→v11 are no-ops
-        // for them — add here only when missing (older on-disk DBs).
-        ensure_speaker_match_source_column(&conn)?;
-        ensure_speaker_pending_speechmatics_identifiers_column(&conn)?;
-        ensure_transcript_segment_speaker_audit_columns(&conn)?;
-        ensure_summary_output_language_columns(&conn)?;
+        let conn = Connection::open(&path)?;
+        conn.execute_batch(RUNTIME_PRAGMAS)?;
+        conn.execute_batch(SCHEMA)?;
 
-        // Heal DBs where `user_version` does not match actual columns (restore, crashed migration).
-        ensure_summary_section_end_time_s(&conn)?;
-        ensure_summary_section_edit_columns(&conn)?;
-        ensure_cloud_sync_schema(&conn)?;
-        ensure_sync_pull_cursor_schema(&conn)?;
-        ensure_transcript_document_schema(&conn)?;
-        ensure_user_preferences_schema(&conn)?;
+        // Set / confirm the schema version. On a fresh install this writes
+        // for the first time; on a re-open it's a no-op write of the same
+        // value.
+        conn.execute_batch(&format!("PRAGMA user_version = {LUMEN_SCHEMA_VERSION};"))?;
 
         // Secondary indexes on the IPC hot paths. `IF NOT EXISTS` so this
-        // is free on every subsequent open and idempotent on existing DBs.
+        // is free on every subsequent open.
         conn.execute_batch(RUNTIME_INDEXES)?;
 
         // Switching to per-meeting FTS refresh: one full rebuild so older DBs stay consistent.
@@ -1466,28 +1126,16 @@ impl DbHandle {
         Ok(handle)
     }
 
-    /// Test-only constructor: runs `SCHEMA` + every migration on an
-    /// in-memory SQLite, then wraps the connection in `DbHandle`. Used by
-    /// unit tests so they can exercise the same public methods as
-    /// production code without touching the user's `~/.lumen/lumen.db`.
+    /// Test-only constructor: builds the consolidated `SCHEMA` on a fresh
+    /// in-memory SQLite and wraps it in `DbHandle`. Used by unit tests so
+    /// they can exercise the same public methods as production code without
+    /// touching the user's `~/.lumen/lumen.db`.
     #[cfg(test)]
     pub(crate) fn open_in_memory() -> Result<Self, DbError> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(RUNTIME_PRAGMAS)?;
         conn.execute_batch(SCHEMA)?;
-        for migration in MIGRATIONS.iter() {
-            conn.execute_batch(migration)?;
-        }
-        ensure_speaker_match_source_column(&conn)?;
-        ensure_speaker_pending_speechmatics_identifiers_column(&conn)?;
-        ensure_transcript_segment_speaker_audit_columns(&conn)?;
-        ensure_summary_output_language_columns(&conn)?;
-        ensure_summary_section_end_time_s(&conn)?;
-        ensure_summary_section_edit_columns(&conn)?;
-        ensure_cloud_sync_schema(&conn)?;
-        ensure_sync_pull_cursor_schema(&conn)?;
-        ensure_transcript_document_schema(&conn)?;
-        ensure_user_preferences_schema(&conn)?;
+        conn.execute_batch(&format!("PRAGMA user_version = {LUMEN_SCHEMA_VERSION};"))?;
         conn.execute_batch(RUNTIME_INDEXES)?;
         let handle = Self {
             conn: Mutex::new(conn),
@@ -7158,13 +6806,7 @@ mod session_placeholder_title_tests {
 mod overlapping_schema_migration_tests {
     use rusqlite::{params, Connection, OptionalExtension};
 
-    use super::{
-        ensure_cloud_sync_schema, ensure_speaker_match_source_column,
-        ensure_speaker_pending_speechmatics_identifiers_column,
-        ensure_summary_output_language_columns, ensure_sync_pull_cursor_schema,
-        ensure_transcript_segment_speaker_audit_columns, DbHandle, M17_CLOUD_SYNC_LOCAL_SCHEMA,
-        M20_SYNC_STATE_BACKFILL, MIGRATIONS, SCHEMA,
-    };
+    use super::{DbHandle, LUMEN_SCHEMA_VERSION, SCHEMA};
 
     /// `open_in_memory` registers the install `device` row and enqueues it for cloud push; tests
     /// that assert pure `meeting`-only claim behaviour clear this first.
@@ -7177,139 +6819,85 @@ mod overlapping_schema_migration_tests {
         .unwrap();
     }
 
-    /// Mirrors `DbHandle::open` migration + heal path on an empty in-memory DB (all platforms).
+    /// Fresh `SCHEMA` apply on an empty connection materialises every
+    /// expected table + the cloud-sync column set in one shot — no
+    /// post-hoc ALTER required.
     #[test]
-    fn fresh_db_schema_plus_migrations_and_heals_succeed() {
+    fn fresh_schema_apply_creates_full_cumulative_state() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch(&format!("PRAGMA user_version = {LUMEN_SCHEMA_VERSION};"))
+            .unwrap();
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 0);
-        for (i, migration) in MIGRATIONS.iter().enumerate() {
-            conn.execute_batch(migration).unwrap();
-            conn.execute_batch(&format!("PRAGMA user_version = {}", i + 1))
+        assert_eq!(version, LUMEN_SCHEMA_VERSION);
+
+        // Local-first columns present on the replicated tables.
+        for (table, col) in &[
+            ("meeting", "user_id"),
+            ("meeting", "updated_at"),
+            ("meeting", "deleted_at"),
+            ("meeting", "row_version"),
+            ("meeting", "origin_device_id"),
+            ("recording", "origin_device_id"),
+            ("speaker", "pending_speechmatics_identifiers"),
+            ("speaker", "row_version"),
+            ("transcript_segment", "speaker_updated_at"),
+            ("summary_section", "end_time_s"),
+            ("summary_section", "original_content"),
+        ] {
+            let sql = format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1 LIMIT 1");
+            let hit: Option<i64> = conn
+                .query_row(&sql, params![col], |_| Ok(1))
+                .optional()
                 .unwrap();
+            assert!(hit.is_some(), "{table}.{col} missing from fresh SCHEMA");
         }
-        ensure_speaker_match_source_column(&conn).unwrap();
-        ensure_speaker_pending_speechmatics_identifiers_column(&conn).unwrap();
-        ensure_transcript_segment_speaker_audit_columns(&conn).unwrap();
-        ensure_summary_output_language_columns(&conn).unwrap();
-        ensure_cloud_sync_schema(&conn).unwrap();
-        ensure_sync_pull_cursor_schema(&conn).unwrap();
-        assert!(conn
-            .query_row(
-                "SELECT 1 FROM pragma_table_info('meeting') WHERE name = 'user_id' LIMIT 1",
-                [],
-                |_| Ok(()),
-            )
-            .optional()
-            .unwrap()
-            .is_some());
-        assert!(conn
-            .query_row(
-                "SELECT 1 FROM pragma_table_info('recording') WHERE name = 'origin_device_id' LIMIT 1",
-                [],
-                |_| Ok(()),
-            )
-            .optional()
-            .unwrap()
-            .is_some());
+
+        // Core sync tables.
         let sync_tables: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('device', 'sync_state', 'sync_cursor', 'sync_pull_cursor')",
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' \
+                 AND name IN ('device', 'sync_state', 'sync_cursor', 'sync_pull_cursor', 'sync_conflict')",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(sync_tables, 4);
-        assert!(conn
-            .query_row(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'transcript_document' LIMIT 1",
-                [],
-                |_| Ok(()),
-            )
-            .optional()
-            .unwrap()
-            .is_some());
-    }
+        assert_eq!(sync_tables, 5);
 
-    #[test]
-    fn cloud_sync_schema_heal_applies_v17_when_migrations_stopped_early() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(SCHEMA).unwrap();
-        let m17_i = MIGRATIONS
-            .iter()
-            .position(|&m| m == M17_CLOUD_SYNC_LOCAL_SCHEMA)
-            .expect("M17");
-        for (i, migration) in MIGRATIONS.iter().take(m17_i).enumerate() {
-            conn.execute_batch(migration).unwrap();
-            conn.execute_batch(&format!("PRAGMA user_version = {}", i + 1))
-                .unwrap();
-        }
-        let before: Option<i64> = conn
+        // Deprecated pyannote-era tables: still present in v100 schema as
+        // empty stubs (legacy call sites read from them and expect empty
+        // result sets). True drop is Phase 4b deferred work (see brief 0017).
+        let deprecated: i64 = conn
             .query_row(
-                "SELECT 1 FROM pragma_table_info('recording') WHERE name = 'origin_device_id' LIMIT 1",
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' \
+                 AND name IN ('voice_embedding', 'speaker_embedding')",
                 [],
-                |_| Ok(1i64),
+                |r| r.get(0),
             )
-            .optional()
             .unwrap();
-        assert!(before.is_none());
-        ensure_cloud_sync_schema(&conn).unwrap();
-        let after: Option<i64> = conn
-            .query_row(
-                "SELECT 1 FROM pragma_table_info('recording') WHERE name = 'origin_device_id' LIMIT 1",
-                [],
-                |_| Ok(1i64),
-            )
-            .optional()
-            .unwrap();
-        assert!(after.is_some());
-        let v: i64 = conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(v, m17_i as i64 + 1);
-        ensure_cloud_sync_schema(&conn).unwrap();
-    }
+        assert_eq!(
+            deprecated, 2,
+            "voice_embedding + speaker_embedding kept as deprecated stubs"
+        );
 
-    /// Meetings created before per-row `sync_state` enqueue never reached Turso; v20 fixes that.
-    #[test]
-    fn migration_m20_backfills_meeting_without_sync_state() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(SCHEMA).unwrap();
-        let before_m20 = MIGRATIONS.len() - 1;
-        for (i, migration) in MIGRATIONS.iter().take(before_m20).enumerate() {
-            conn.execute_batch(migration).unwrap();
-            conn.execute_batch(&format!("PRAGMA user_version = {}", i + 1))
+        // Document blobs.
+        for t in &[
+            "transcript_document",
+            "summary_document",
+            "private_notes_document",
+        ] {
+            let hit: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+                    params![t],
+                    |_| Ok(1),
+                )
+                .optional()
                 .unwrap();
+            assert!(hit.is_some(), "document table {t} missing");
         }
-        let v: i64 = conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(v, before_m20 as i64);
-        conn.execute(
-            "INSERT INTO meeting (id, title, status, created_at, started_at) VALUES ('orphan-m', 'T', 'done', 1, 1)",
-            [],
-        )
-        .unwrap();
-        let missing: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM sync_state WHERE table_name = 'meeting' AND row_id = 'orphan-m'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(missing, 0);
-        conn.execute_batch(M20_SYNC_STATE_BACKFILL).unwrap();
-        let pending: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM sync_state WHERE table_name = 'meeting' AND row_id = 'orphan-m' AND state = 'pending_push'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(pending, 1);
     }
 
     #[test]
@@ -8871,42 +8459,10 @@ mod overlapping_schema_migration_tests {
         );
     }
 
-    #[test]
-    fn heal_adds_match_source_on_legacy_speaker_table() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE speaker (
-                id TEXT PRIMARY KEY,
-                meeting_id TEXT NOT NULL,
-                label TEXT NOT NULL,
-                name TEXT,
-                voice_profile_id TEXT,
-                created_at INTEGER NOT NULL
-            );",
-        )
-        .unwrap();
-        let missing_before = conn
-            .query_row(
-                "SELECT 1 FROM pragma_table_info('speaker') WHERE name = 'match_source' LIMIT 1",
-                [],
-                |_| Ok(()),
-            )
-            .optional()
-            .unwrap()
-            .is_none();
-        assert!(missing_before);
-        ensure_speaker_match_source_column(&conn).unwrap();
-        let present_after = conn
-            .query_row(
-                "SELECT 1 FROM pragma_table_info('speaker') WHERE name = 'match_source' LIMIT 1",
-                [],
-                |_| Ok(()),
-            )
-            .optional()
-            .unwrap()
-            .is_some();
-        assert!(present_after);
-    }
+    // (heal_adds_match_source_on_legacy_speaker_table) removed: with the
+    // forward-only schema (Lumen v100+) legacy DBs are backed up and
+    // recreated; we never `ALTER TABLE` to add `match_source` after the
+    // fact, so the heal helper is gone.
 }
 
 #[cfg(test)]
@@ -9872,30 +9428,9 @@ mod speaker_pending_speechmatics_identifiers_tests {
         );
     }
 
-    #[test]
-    fn heal_adds_column_on_legacy_speaker_table() {
-        // Same defensive heal pattern as `ensure_speaker_match_source_column` —
-        // covers DBs where `user_version` claims to be at v30 but the column is
-        // missing (restore, hand-edited PRAGMA, crashed mid-migration).
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE speaker (
-                id TEXT PRIMARY KEY,
-                meeting_id TEXT NOT NULL,
-                label TEXT NOT NULL,
-                name TEXT,
-                voice_profile_id TEXT,
-                match_source TEXT NOT NULL DEFAULT 'unknown',
-                created_at INTEGER NOT NULL
-            );",
-        )
-        .unwrap();
-        assert!(!table_has_column(&conn, "speaker", "pending_speechmatics_identifiers").unwrap());
-        ensure_speaker_pending_speechmatics_identifiers_column(&conn).unwrap();
-        assert!(table_has_column(&conn, "speaker", "pending_speechmatics_identifiers").unwrap());
-        // Idempotent — second call must not error.
-        ensure_speaker_pending_speechmatics_identifiers_column(&conn).unwrap();
-    }
+    // (heal_adds_column_on_legacy_speaker_table) removed: Lumen v100+ uses
+    // the forward-only schema reset path — legacy DBs are backed up and
+    // recreated rather than being ALTERed in place.
 
     #[test]
     fn merge_unions_and_dedupes_identifiers() {
