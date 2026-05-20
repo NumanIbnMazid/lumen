@@ -136,7 +136,7 @@ describe('ThemeProvider boot hydration', () => {
   });
 
   it('falls back gracefully when get_settings rejects', async () => {
-    nextGetSettingsError = new Error('settings sidecar not ready');
+    nextGetSettingsError = new Error('settings backend not ready');
 
     act(() => {
       root?.render(

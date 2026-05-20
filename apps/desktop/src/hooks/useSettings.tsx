@@ -40,7 +40,8 @@ export interface CloudAccountProfile {
 export interface Settings {
   /** Monotonic revision used for optimistic settings writes */
   configRevision: number;
-  /** Hugging Face token for bundled-sidecar diarization (pyannote); optional. */
+  /** Legacy field from the now-removed pyannote sidecar. Kept for back-compat
+   * deserialisation of existing config.json files; not read by the app. */
   hfToken: string | null;
   /** Built-in template id for auto-generated summaries */
   summaryTemplate: string;
@@ -194,11 +195,12 @@ export function normalizeSettingsInbound(s: Settings): Settings {
     typeof s.liveCaptionMode === 'string' && s.liveCaptionMode.trim().toLowerCase() === 'standard'
       ? 'standard'
       : 'enhanced';
-  const liveTranscriptMaxDelay: 0.7 | 2 =
-    Number(s.liveTranscriptMaxDelay) >= 1.5 ? 2 : 0.7;
+  const liveTranscriptMaxDelay: 0.7 | 2 = Number(s.liveTranscriptMaxDelay) >= 1.5 ? 2 : 0.7;
   const uplinkMaxRaw = Number(s.liveTranscriptUplinkMaxSeconds);
   const liveTranscriptUplinkMaxSeconds =
-    Number.isFinite(uplinkMaxRaw) && uplinkMaxRaw > 0 ? Math.min(10, Math.max(0.5, uplinkMaxRaw)) : 2;
+    Number.isFinite(uplinkMaxRaw) && uplinkMaxRaw > 0
+      ? Math.min(10, Math.max(0.5, uplinkMaxRaw))
+      : 2;
   const skipAfterRaw = Number(s.liveTranscriptSkipToLiveAfterSeconds);
   const liveTranscriptSkipToLiveAfterSeconds =
     Number.isFinite(skipAfterRaw) && skipAfterRaw > 0

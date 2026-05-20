@@ -2,7 +2,7 @@
 
 A local-first **Tauri** desktop app that records system + microphone audio (no “meeting bot”), shows **live captions** over your work, runs **post-meeting batch transcription** and **AI recaps**, and keeps **encrypted recordings** and **SQLite** data on your machine. Cloud vendors only receive audio or text when you use their APIs.
 
-> **Stack:** Tauri 2 (Rust) · React 18 · Vite · Tailwind CSS 4 · **Speechmatics** (real-time WebSocket + batch REST) · **AssemblyAI** (LLM Gateway for recaps) · optional **Python** sidecar (FastAPI; ships bundled and supplies prompt assets compiled into the Rust host)
+> **Stack:** Tauri 2 (Rust) · React 18 · Vite · Tailwind CSS 4 · **Speechmatics** (real-time WebSocket + batch REST) · **AssemblyAI** (LLM Gateway for recaps)
 
 > **Platform:** macOS and Windows (Tauri bundle targets); Linux-friendly Rust paths exist — validate capture APIs on your distro before relying on them.
 
@@ -46,14 +46,6 @@ Standard UI terms:
 | [Rust](https://rustup.rs) | stable (≥ 1.78) | Tauri / native backend |
 | [Node.js](https://nodejs.org) | ≥ 20 | Frontend build |
 | [pnpm](https://pnpm.io) | ≥ 9 | Monorepo package manager |
-| [Python](https://python.org) | 3.11.x | Sidecar process & tooling |
-| [uv](https://github.com/astral-sh/uv) | latest | Python dependency manager |
-
-**Optional:**
-
-| Tool | Purpose |
-|------|---------|
-| [Docker](https://docker.com) | Run the sidecar container (`docker compose`) instead of a local venv |
 
 **macOS:** Xcode Command Line Tools are required for native builds (`xcode-select --install`).
 
@@ -65,12 +57,9 @@ Standard UI terms:
 git clone https://github.com/NumanIbnMazid/lumen.git && cd lumen
 
 pnpm install
-pnpm sidecar:install        # cd apps/sidecar && uv sync --dev
 ```
 
-**Windows:** from the cloned folder in **PowerShell** or **cmd**, run the same two `pnpm` lines (`pnpm sidecar:install` runs `uv sync --dev` under `apps/sidecar`).
-
-The Python workspace pulls FastAPI-sidecar dependencies used for the bundled subprocess and for sharing recap prompt files with the Rust host (prompt text is **included at compile time** from `apps/sidecar/…`).
+**Windows:** from the cloned folder in **PowerShell** or **cmd**, run the same `pnpm install` line.
 
 ---
 
@@ -78,15 +67,11 @@ The Python workspace pulls FastAPI-sidecar dependencies used for the bundled sub
 
 ### Option A — Convenience script (recommended for dev)
 
-These scripts check that a sidecar is available (PyInstaller bundle **or** `apps/sidecar/.venv`), run `pnpm install` at the repo root if `apps/desktop/node_modules` is missing, then start **`pnpm dev`** under `apps/desktop`.
-
-**macOS / Linux** — Bash (`start.sh` looks for `apps/sidecar/.venv/bin/python` or the non-`.exe` bundle):
-
 ```bash
 ./scripts/start.sh
 ```
 
-**Windows** — use `start.cmd` / `start.ps1` (they resolve `apps\sidecar\.venv\Scripts\python.exe` and `lumen-sidecar.exe`; `start.sh` alone is not enough on Windows):
+**Windows:**
 
 ```powershell
 # cmd.exe, from repo root
@@ -98,7 +83,7 @@ scripts\start.cmd
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start.ps1
 ```
 
-On Windows, if script execution is restricted, either pass `-ExecutionPolicy Bypass` as above or run once:  
+On Windows, if script execution is restricted, either pass `-ExecutionPolicy Bypass` as above or run once:
 `Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser`.
 
 ### Option B — Desktop package directly
@@ -109,30 +94,6 @@ pnpm dev          # Vite + `tauri dev` (Rust rebuilds as needed)
 ```
 
 Same from **PowerShell** on Windows: `cd apps\desktop` then `pnpm dev`.
-
-### External sidecar (Docker or manual)
-
-If something is already listening on the expected port, point the app at it so subprocess launch is skipped:
-
-```bash
-export LUMEN_SIDECAR_HOST=127.0.0.1
-export LUMEN_SIDECAR_PORT=8765
-cd apps/desktop && pnpm dev
-```
-
-**Windows (PowerShell):**
-
-```powershell
-$env:LUMEN_SIDECAR_HOST = "127.0.0.1"
-$env:LUMEN_SIDECAR_PORT = "8765"
-cd apps\desktop
-pnpm dev
-```
-
-```bash
-# Example: container from repo root
-docker compose up
-```
 
 ### Production build
 
@@ -172,23 +133,22 @@ Settings live in **`~/.lumen/config.json`** (auto-saved from the in-app **Settin
 │  ┌──────────────┐   Tauri IPC   ┌──────────────────────────┐│
 │  │ React + Vite │ ◄──────────► │ Rust: audio, crypto, DB,    ││
 │  │ + Tailwind   │               │ Speechmatics RT/batch,      ││
-│  └──────┬───────┘               │ AssemblyAI recap HTTP, IPC  ││
-│         │                       └─────────────┬────────────┘│
-└─────────┼─────────────────────────────────────┼─────────────┘
-          │                                       │
-          │ optional localhost                     │ HTTPS
-          ▼                                       ▼
-┌─────────────────────┐              ┌───────────────────────────┐
-│ Python sidecar      │              │ Speechmatics + AssemblyAI │
-│ (FastAPI, bundled)  │              │ (customer API accounts)   │
-│ health / future use │              │                           │
-└─────────────────────┘              └───────────────────────────┘
+│  └──────────────┘               │ AssemblyAI recap HTTP, IPC  ││
+│                                 └─────────────┬────────────┘│
+└─────────────────────────────────────────────────┼─────────────┘
+                                                  │
+                                                  │ HTTPS / WSS
+                                                  ▼
+                                       ┌───────────────────────────┐
+                                       │ Speechmatics + AssemblyAI │
+                                       │ (customer API accounts)   │
+                                       └───────────────────────────┘
 ```
 
 **Typical flow after you stop recording**
 
 1. Rust decrypts session audio as needed and runs **Speechmatics batch** transcription; results persist to **SQLite** (`transcript_segments`, speakers, etc.).
-2. Recap text is produced via **AssemblyAI unified LLM Gateway** (OpenAI-compatible chat completions from Rust), using recap prompts and template contracts vendored from `apps/sidecar/lumen_ai/prompt_library/` into the binary.
+2. Recap text is produced via **AssemblyAI unified LLM Gateway** (OpenAI-compatible chat completions from Rust), using recap prompts and template contracts embedded at compile time from `apps/desktop/src-tauri/prompts/`.
 3. The UI updates session views (transcript, recap, playback with timed highlights); optional **desktop notifications** fire when a recap is ready.
 
 **Local data under `~/.lumen/`** (high level):
@@ -211,9 +171,9 @@ lumen/
 │   │   ├── src/                 React UI (pages, components, hooks)
 │   │   │   ├── pages/           Home, sessions, session detail, settings, trash, voices…
 │   │   │   ├── windows/         Main shell, Pulse (in-session), overlay entrypoints
-│   │   │   └── components/    Shared UI (recap editor, transcript, diagnostics, …)
+│   │   │   └── components/      Shared UI (recap editor, transcript, diagnostics, …)
 │   │   └── src-tauri/           Rust: IPC, audio, DB, Speechmatics, AssemblyAI recap
-│   ├── sidecar/                 Python FastAPI app + prompt/recap library files
+│   │       └── prompts/         Recap prompt-library Markdown + manifest (embedded via include_str!)
 │   └── website-docs/            VitePress docs site (optional)
 ├── packages/                    Shared TypeScript workspaces (domain, UI tokens, …)
 │   ├── core/
@@ -225,7 +185,6 @@ lumen/
 │   └── config/                  Shared tsconfig / biome presets
 ├── docs/                        Deep-dive architecture & product docs
 ├── scripts/                     Dev helpers (e.g. `start.sh`)
-├── docker-compose.yml           Optional sidecar container
 └── briefs/                      Implementation briefs / phases
 ```
 
@@ -243,9 +202,6 @@ pnpm lint                    # Biome + package linters (see turbo pipeline)
 
 # Rust (from desktop crate)
 cd apps/desktop/src-tauri && cargo test
-
-# Python sidecar tests (when touching sidecar code)
-cd apps/sidecar && uv run pytest tests/ -q
 ```
 
 Full contributor setup and conventions: [`docs/07-DEVELOPMENT.md`](docs/07-DEVELOPMENT.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md).
@@ -271,5 +227,4 @@ node scripts/sync-app-version.mjs --set 0.2.0   # bump all manifests to 0.2.0
 | [`docs/03-ARCHITECTURE.md`](docs/03-ARCHITECTURE.md) | High-level architecture (includes Speechmatics-centric desktop notes) |
 | [`docs/07-DEVELOPMENT.md`](docs/07-DEVELOPMENT.md) | Toolchain, verify scripts, contribution workflow |
 | [`docs/04-DATABASE.md`](docs/04-DATABASE.md) | SQLite-oriented data model |
-
-Older stack-wide drafts (e.g. [`docs/10-TECH_STACK.md`](docs/10-TECH_STACK.md)) may still mention aspirational choices; **the desktop app’s behavior is defined by this repo and the paths above**.
+| [`briefs/`](briefs/) | Per-phase implementation briefs (numbered) |

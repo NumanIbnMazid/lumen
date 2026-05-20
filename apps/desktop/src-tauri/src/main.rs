@@ -19,12 +19,7 @@ mod sync;
 mod sync_util;
 mod transcription;
 
-use std::{
-    io::{BufRead, BufReader},
-    path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
-};
+use std::{path::Path, sync::Arc};
 
 use audio::RecordingHandle;
 use db::DbHandle;
@@ -74,82 +69,12 @@ use tauri::{Manager, WindowEvent};
 use tauri_plugin_log::{RotationStrategy, Target, TargetKind, TimezoneStrategy};
 use transcription::TranscriptionHandle;
 
-// ---------------------------------------------------------------------------
-// Sidecar state
-// ---------------------------------------------------------------------------
-
-pub struct SidecarState {
-    /// Hostname or IP of the sidecar. Set once at startup, never mutated.
-    pub host: String,
-    pub port: Mutex<Option<u16>>,
-    _process: Mutex<Option<Child>>,
-}
-
-impl SidecarState {
-    /// Returns `http://<host>:<port>` or an error if the port is not yet set.
-    pub fn base_url(&self) -> Result<String, String> {
-        let port = self
-            .port
-            .lock()
-            .expect("sidecar state poisoned")
-            .ok_or_else(|| "Sidecar not running".to_string())?;
-        Ok(format!("http://{}:{}", self.host, port))
-    }
-}
-
-#[tauri::command]
-fn get_sidecar_port(state: tauri::State<'_, SidecarState>) -> Option<u16> {
-    *state.port.lock().expect("sidecar state poisoned")
-}
-
-#[tauri::command]
-fn check_sidecar_health(
-    state: tauri::State<'_, SidecarState>,
-) -> Result<serde_json::Value, String> {
-    let url = state.base_url()?;
-    reqwest::blocking::get(format!("{url}/health"))
-        .map_err(|e| format!("HTTP request failed: {e}"))?
-        .json::<serde_json::Value>()
-        .map_err(|e| format!("Failed to parse response: {e}"))
-}
-
-// ---------------------------------------------------------------------------
-// Sidecar launch
-// ---------------------------------------------------------------------------
-
-fn sidecar_dir() -> &'static str {
-    concat!(env!("CARGO_MANIFEST_DIR"), "/../../sidecar")
-}
-
-/// Returns true only when the path is a non-empty, regular file.
-/// Tauri's `bundle.externalBin` leaves 0-byte stub files during dev builds;
-/// we must not attempt to execute those.
-fn is_real_binary(path: &std::path::Path) -> bool {
-    path.is_file() && path.metadata().map(|m| m.len()).unwrap_or(0) > 0
-}
-
-const SIDECAR_BIN_NAME: &str = if cfg!(windows) {
-    "lumen-sidecar.exe"
-} else {
-    "lumen-sidecar"
-};
-
-/// Tauri `bundle.externalBin` ships the sidecar beside the main executable with a
-/// `-${TARGET_TRIPLE}` suffix (see https://v2.tauri.app/develop/sidecar/).
-fn bundled_sidecar_filename() -> String {
-    format!(
-        "lumen-sidecar-{}{}",
-        env!("LUMEN_BUILD_TARGET"),
-        if cfg!(windows) { ".exe" } else { "" }
-    )
-}
-
 /// Same identifier as `tauri.conf.json` -> `identifier` (used for log dirs).
 const APP_IDENTIFIER: &str = "app.lumen.desktop";
 
 /// Writes one line to `%LOCALAPPDATA%/<identifier>/logs/bootstrap.log` (Windows) or the
 /// equivalent on other OSes. Runs before `tauri_plugin_log` so installs still get a trail
-/// when the sidecar or early startup fails (release builds use `windows_subsystem = "windows"`,
+/// when early startup fails (release builds use `windows_subsystem = "windows"`,
 /// so `eprintln!` is invisible).
 fn log_bootstrap(msg: &str) {
     use std::io::Write;
@@ -174,195 +99,7 @@ fn install_bootstrap_panic_hook() {
     }));
 }
 
-/// Locate the PyInstaller-bundled sidecar binary. Search order:
-/// 1. `LUMEN_SIDECAR_BIN` env var — manual override (testing).
-/// 2. Sibling to the host executable — Tauri names the file `lumen-sidecar-<target triple>.exe`
-///    (Windows) or `lumen-sidecar-<triple>` (Unix). We also accept legacy `lumen-sidecar(.exe)`.
-/// 3. `apps/sidecar/dist/lumen-sidecar/` in the source tree — PyInstaller output without triple.
-///
-/// Returns `None` if no bundle exists; callers fall back to the dev venv path.
-fn find_bundled_sidecar() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("LUMEN_SIDECAR_BIN") {
-        let p = PathBuf::from(p);
-        if p.is_file() {
-            log_bootstrap(&format!("sidecar: using LUMEN_SIDECAR_BIN={}", p.display()));
-            return Some(p);
-        }
-    }
-
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let triple_named = dir.join(bundled_sidecar_filename());
-            if is_real_binary(&triple_named) {
-                log_bootstrap(&format!(
-                    "sidecar: bundled (Tauri layout) {}",
-                    triple_named.display()
-                ));
-                return Some(triple_named);
-            }
-            let legacy = dir.join(SIDECAR_BIN_NAME);
-            if is_real_binary(&legacy) {
-                log_bootstrap(&format!(
-                    "sidecar: bundled (legacy name) {}",
-                    legacy.display()
-                ));
-                return Some(legacy);
-            }
-            log_bootstrap(&format!(
-                "sidecar: no binary next to host (looked for {} and {})",
-                triple_named.display(),
-                legacy.display()
-            ));
-        }
-    }
-
-    let dev_dist = PathBuf::from(sidecar_dir())
-        .join("dist/lumen-sidecar")
-        .join(SIDECAR_BIN_NAME);
-    if is_real_binary(&dev_dist) {
-        log_bootstrap(&format!("sidecar: dev PyInstaller {}", dev_dist.display()));
-        return Some(dev_dist);
-    }
-
-    log_bootstrap("sidecar: no bundled binary found; will try Python venv fallback");
-    None
-}
-
-fn python_executable() -> PathBuf {
-    #[cfg(windows)]
-    {
-        let venv_python = PathBuf::from(sidecar_dir()).join(".venv/Scripts/python.exe");
-        if venv_python.exists() {
-            return venv_python;
-        }
-        PathBuf::from("python")
-    }
-    #[cfg(not(windows))]
-    {
-        let venv_python = PathBuf::from(sidecar_dir()).join(".venv/bin/python3");
-        if venv_python.exists() {
-            return venv_python;
-        }
-        PathBuf::from("python3")
-    }
-}
-
-/// Spawn the sidecar process and read the `LUMEN_PORT=<n>` line it prints
-/// on stdout. The protocol is the same regardless of whether the child is
-/// the PyInstaller-bundled binary or `python -m lumen_ai.main` from a venv.
-///
-/// We pipe the child's **stdin** and intentionally never write to it: the
-/// pipe stays open as long as this process is alive. When this process
-/// exits or crashes, the OS closes the pipe; the sidecar's stdin reader
-/// thread observes EOF and exits cleanly. Without this, a crashed Tauri
-/// host leaves a 762 MB orphan PyInstaller process around.
-fn spawn_and_read_port(mut cmd: Command, label: &str) -> (Option<u16>, Option<Child>) {
-    cmd.stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .stdin(Stdio::piped())
-        .env("LUMEN_PARENT_WATCHDOG", "1");
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            let msg = format!("[lumen] failed to spawn sidecar ({label}): {e}");
-            log_bootstrap(&msg);
-            eprintln!("{msg}");
-            return (None, None);
-        }
-    };
-
-    let Some(stdout) = child.stdout.take() else {
-        return (None, Some(child));
-    };
-
-    let mut reader = BufReader::new(stdout);
-    let mut line = String::new();
-    let port = loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => {
-                let msg = "[lumen] sidecar stdout closed before sending port";
-                log_bootstrap(msg);
-                eprintln!("{msg}");
-                return (None, Some(child));
-            }
-            Ok(_) => {
-                if let Some(port_str) = line.trim().strip_prefix("LUMEN_PORT=") {
-                    if let Ok(port) = port_str.parse::<u16>() {
-                        log_bootstrap(&format!("[lumen] sidecar ({label}) ready on port {port}"));
-                        eprintln!("[lumen] sidecar ({label}) ready on port {port}");
-                        break port;
-                    }
-                }
-            }
-        }
-    };
-
-    // CRITICAL: keep draining the child's stdout in a background thread.
-    // If we drop the BufReader here, the read end of the pipe closes — which
-    // means the next time the child writes to its own stdout (e.g.
-    // huggingface_hub's tqdm warnings during model download), it gets a
-    // BrokenPipeError and dies. The drain thread keeps the pipe open and
-    // forwards lines to our stderr so they're still visible during dev.
-    std::thread::spawn(move || loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {
-                let trimmed = line.trim_end();
-                if !trimmed.is_empty() {
-                    eprintln!("[sidecar] {trimmed}");
-                }
-            }
-        }
-    });
-
-    (Some(port), Some(child))
-}
-
-fn launch_sidecar() -> (String, Option<u16>, Option<Child>) {
-    let host = std::env::var("LUMEN_SIDECAR_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
-
-    // Docker / external-sidecar mode: skip subprocess launch.
-    if let Ok(port_str) = std::env::var("LUMEN_SIDECAR_PORT") {
-        if let Ok(port) = port_str.parse::<u16>() {
-            log_bootstrap(&format!("[lumen] external sidecar at {host}:{port}"));
-            eprintln!("[lumen] external sidecar at {host}:{port}");
-            return (host, Some(port), None);
-        }
-    }
-
-    // Preferred: PyInstaller bundle (production install, or local dev once
-    // build-sidecar.sh has been run).
-    if let Some(bin) = find_bundled_sidecar() {
-        let label = bin.display().to_string();
-        let cmd = Command::new(&bin);
-        let (port, child) = spawn_and_read_port(cmd, &label);
-        if port.is_none() {
-            log_bootstrap(&format!(
-                "sidecar: process spawned but no LUMEN_PORT from {label}"
-            ));
-        }
-        return (host, port, child);
-    }
-
-    // Dev fallback: run from source via the uv-managed venv.
-    let python = python_executable();
-    log_bootstrap(&format!(
-        "sidecar: dev fallback python {}",
-        python.display()
-    ));
-    let label = format!("python={}", python.display());
-    let mut cmd = Command::new(&python);
-    cmd.args(["-m", "lumen_ai.main"]).current_dir(sidecar_dir());
-    let (port, child) = spawn_and_read_port(cmd, &label);
-    if port.is_none() {
-        log_bootstrap("sidecar: dev fallback did not produce LUMEN_PORT");
-    }
-    (host, port, child)
-}
-
-/// Load optional `.env` files before anything reads process env (sidecar, cloud sync).
+/// Load optional `.env` files before anything reads process env (cloud sync, API keys).
 ///
 /// Loads, in order: repository root `.env`, `apps/desktop/.env`,
 /// `apps/desktop/src-tauri/.env`.
@@ -463,11 +200,6 @@ fn main() {
         std::env::consts::OS
     ));
 
-    let (sidecar_host, port, process) = launch_sidecar();
-    log_bootstrap(&format!(
-        "after launch_sidecar: port={port:?} host={sidecar_host}"
-    ));
-
     tauri::Builder::default()
         .plugin(
             tauri_plugin_log::Builder::new()
@@ -486,11 +218,6 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
-        .manage(SidecarState {
-            host: sidecar_host,
-            port: Mutex::new(port),
-            _process: Mutex::new(process),
-        })
         .manage(Arc::new(RecordingHandle::new()))
         .manage(Arc::new(TranscriptionHandle::new()))
         .setup(|app| {
@@ -637,9 +364,6 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            // sidecar
-            get_sidecar_port,
-            check_sidecar_health,
             get_diagnostic_info,
             open_external_url,
             reveal_log_folder,

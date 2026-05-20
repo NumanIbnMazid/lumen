@@ -1,11 +1,12 @@
-//! Shared recap instructions for AssemblyAI LLM Gateway — sourced from the same Markdown files as the
-//! Python sidecar (`apps/sidecar/lumen_ai/prompt_library/summarize/`).
+//! Shared recap instructions for the AssemblyAI LLM Gateway. Sourced from
+//! Markdown files under `apps/desktop/src-tauri/prompts/summarize/` and
+//! embedded into the binary via `include_str!` at compile time.
 
 #[must_use]
 pub fn system_role_block() -> &'static str {
     include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../../apps/sidecar/lumen_ai/prompt_library/summarize/system_role.md"
+        "/prompts/summarize/system_role.md"
     ))
 }
 
@@ -13,7 +14,7 @@ pub fn system_role_block() -> &'static str {
 pub fn json_schema_instructions() -> &'static str {
     include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../../apps/sidecar/lumen_ai/prompt_library/summarize/json_contract.md"
+        "/prompts/summarize/json_contract.md"
     ))
 }
 
@@ -21,66 +22,66 @@ pub fn json_schema_instructions() -> &'static str {
 pub fn recap_user_turn_prefix_block() -> &'static str {
     include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../../apps/sidecar/lumen_ai/prompt_library/summarize/user_non_interactive.md"
+        "/prompts/summarize/user_non_interactive.md"
     ))
 }
 
 const DETAIL_CONCISE: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../../apps/sidecar/lumen_ai/prompt_library/summarize/detail_concise.md"
+    "/prompts/summarize/detail_concise.md"
 ));
 const DETAIL_STANDARD: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../../apps/sidecar/lumen_ai/prompt_library/summarize/detail_standard.md"
+    "/prompts/summarize/detail_standard.md"
 ));
 const DETAIL_DETAILED: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../../apps/sidecar/lumen_ai/prompt_library/summarize/detail_detailed.md"
+    "/prompts/summarize/detail_detailed.md"
 ));
 
 const TPL_MEETING: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../../apps/sidecar/lumen_ai/prompt_library/summarize/template_guidance/meeting.md"
+    "/prompts/summarize/template_guidance/meeting.md"
 ));
 const TPL_INTERVIEW: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../../apps/sidecar/lumen_ai/prompt_library/summarize/template_guidance/interview.md"
+    "/prompts/summarize/template_guidance/interview.md"
 ));
 const TPL_LECTURE: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../../apps/sidecar/lumen_ai/prompt_library/summarize/template_guidance/lecture.md"
+    "/prompts/summarize/template_guidance/lecture.md"
 ));
 const TPL_STANDUP: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../../apps/sidecar/lumen_ai/prompt_library/summarize/template_guidance/standup.md"
+    "/prompts/summarize/template_guidance/standup.md"
 ));
 const TPL_BRAINSTORM: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../../apps/sidecar/lumen_ai/prompt_library/summarize/template_guidance/brainstorm.md"
+    "/prompts/summarize/template_guidance/brainstorm.md"
 ));
 const TPL_1ON1: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../../apps/sidecar/lumen_ai/prompt_library/summarize/template_guidance/1on1.md"
+    "/prompts/summarize/template_guidance/1on1.md"
 ));
 const TPL_CLIENT: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../../apps/sidecar/lumen_ai/prompt_library/summarize/template_guidance/client.md"
+    "/prompts/summarize/template_guidance/client.md"
 ));
 const TPL_PRODUCT: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../../apps/sidecar/lumen_ai/prompt_library/summarize/template_guidance/product.md"
+    "/prompts/summarize/template_guidance/product.md"
 ));
 const TPL_SALES: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../../apps/sidecar/lumen_ai/prompt_library/summarize/template_guidance/sales.md"
+    "/prompts/summarize/template_guidance/sales.md"
 ));
 const TPL_ENGINEERING: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../../apps/sidecar/lumen_ai/prompt_library/summarize/template_guidance/engineering.md"
+    "/prompts/summarize/template_guidance/engineering.md"
 ));
 const TPL_WEEKLY_SYNC: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../../apps/sidecar/lumen_ai/prompt_library/summarize/template_guidance/weekly_sync.md"
+    "/prompts/summarize/template_guidance/weekly_sync.md"
 ));
 
 #[must_use]
