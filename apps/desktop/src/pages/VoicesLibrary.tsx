@@ -1,3 +1,4 @@
+import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { formatDuration, formatSessionDate } from '../hooks/useSessions.js';
@@ -168,6 +169,18 @@ export function VoicesLibraryPage() {
 
   useEffect(() => {
     void reloadProfiles();
+  }, [reloadProfiles]);
+
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    void listen<string>('speaker-updated', () => {
+      void reloadProfiles();
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
   }, [reloadProfiles]);
 
   useEffect(() => {

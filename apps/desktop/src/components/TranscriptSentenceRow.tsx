@@ -3,6 +3,10 @@ import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import { type Sentence, type SpeakerChrome, speakerColor } from '../lib/transcript.js';
 import { patchTailTextContent, transcriptSentenceTextClass } from '../lib/transcriptRowUi.js';
 import { resolveTailViewState } from '../lib/transcriptTailView.js';
+import {
+  TranscriptSpeakerCorrectionBadge,
+  type TranscriptSpeakerCorrectionUi,
+} from './TranscriptSpeakerAssignMenu.js';
 
 export interface TranscriptSentenceRowProps {
   sentence: Sentence;
@@ -22,6 +26,8 @@ export interface TranscriptSentenceRowProps {
   onSeek?: (() => void) | undefined;
   /** When set, partial text is patched imperatively (tail-only hot path). */
   liveTextRef?: Ref<HTMLSpanElement> | undefined;
+  /** Per-line speaker correction (session Transcript tab). */
+  speakerCorrection?: TranscriptSpeakerCorrectionUi;
 }
 
 function TranscriptSentenceRowInner({
@@ -40,6 +46,7 @@ function TranscriptSentenceRowInner({
   activeLineRef,
   onSeek,
   liveTextRef,
+  speakerCorrection,
 }: TranscriptSentenceRowProps) {
   const textClass = transcriptSentenceTextClass({
     isComplete: sentence.isComplete,
@@ -56,7 +63,14 @@ function TranscriptSentenceRowInner({
     ...color.labelStyle,
   };
 
-  const speakerBadge = (
+  const speakerBadge = speakerCorrection ? (
+    <TranscriptSpeakerCorrectionBadge
+      currentLabel={speakerName}
+      badgeStyle={speakerBadgeStyle}
+      isOpen={speakerCorrection.openSentenceId === sentence.id}
+      onOpen={(rect) => speakerCorrection.onOpen(sentence, rect)}
+    />
+  ) : (
     <span
       className="mr-2 inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide"
       style={speakerBadgeStyle}
@@ -146,7 +160,8 @@ export const TranscriptSentenceRow = memo(TranscriptSentenceRowInner, (prev, nex
     prev.isPlaybackHighlight === next.isPlaybackHighlight &&
     prev.showJumpFlash === next.showJumpFlash &&
     prev.displayMs === next.displayMs &&
-    prev.liveTextRef === next.liveTextRef
+    prev.liveTextRef === next.liveTextRef &&
+    prev.speakerCorrection === next.speakerCorrection
   );
 });
 

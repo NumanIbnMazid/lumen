@@ -352,25 +352,43 @@ pub fn assign_speaker_name(
     // we skip the event entirely rather than refresh the wrong session tab.
     let mut fallback_meeting_id: Option<String> = None;
     let live_buf = audio.live_buffer_containing_speaker(&speaker_id);
-    if db_meeting_id.is_none() {
-        if let Some(ref buf) = live_buf {
-            fallback_meeting_id = buf.apply_speaker_name_if_in_buffer(&speaker_id, &name);
+    if let Some(ref buf) = live_buf {
+        if let Some(mid) = buf.apply_speaker_name_if_in_buffer(&speaker_id, &name) {
+            if db_meeting_id.is_none() {
+                fallback_meeting_id = Some(mid);
+            }
         }
     }
 
     let trimmed = name.trim();
     if !trimmed.is_empty() {
-        let profile_id = db
-            .upsert_voice_profile_by_name(trimmed)
-            .map_err(|e| e.to_string())?;
-        if !profile_id.is_empty() {
-            let in_db = db
-                .get_speaker(&speaker_id)
+        let speaker_before = db.get_speaker(&speaker_id).map_err(|e| e.to_string())?;
+        let profile_id = if let Some(ref sp) = speaker_before {
+            if let Some(existing_vp) = sp.voice_profile_id.as_ref().filter(|id| !id.is_empty()) {
+                db.update_voice_profile_display_name(existing_vp, trimmed)
+                    .map_err(|e| e.to_string())?;
+                existing_vp.clone()
+            } else {
+                db.upsert_voice_profile_by_name(trimmed)
+                    .map_err(|e| e.to_string())?
+            }
+        } else {
+            db.upsert_voice_profile_by_name(trimmed)
                 .map_err(|e| e.to_string())?
-                .is_some();
+        };
+        if !profile_id.is_empty() {
+            let in_db = speaker_before.is_some();
             if in_db {
                 db.link_speaker_to_voice_profile(&speaker_id, &profile_id)
                     .map_err(|e| e.to_string())?;
+
+                // Propagate the linkage to the live buffer so GUARD 1 in
+                // `apply_voice_profile_recognition_for_label` can see that this
+                // cluster already owns the profile, and refuse to auto-attach the
+                // same profile to a second cluster from SpeakersResult.
+                if let Some(ref buf) = live_buf {
+                    buf.apply_voice_profile_link_in_buffer(&speaker_id, &profile_id);
+                }
 
                 // Speechmatics enrollment path — drains any `speaker_identifiers`
                 // stashed during the session by `persist_speakers_result_db`. These
@@ -475,65 +493,6 @@ pub fn confirm_speaker_match(
     Ok(())
 }
 
-/// When the user picks who a diarized cluster (e.g. `S1`) is from the
-/// per-sentence dropdown, redirect the whole cluster — past segments, the
-/// Speakers strip, and future Speechmatics finals — not just the clicked
-/// sentence range.
-fn apply_sentence_speaker_cluster_redirect(
-    meeting_id: &str,
-    start_ms: i64,
-    end_ms: i64,
-    target_speaker_id: &str,
-    reason: &str,
-    db: &DbHandle,
-    audio: &crate::audio::RecordingHandle,
-) -> Result<(), String> {
-    let target = db
-        .get_speaker(target_speaker_id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("speaker {target_speaker_id} not found"))?;
-
-    let source_id = audio
-        .live_transcript_if_matches(meeting_id)
-        .and_then(|buf| buf.dominant_speaker_id_in_range(start_ms, end_ms))
-        .or_else(|| {
-            db.dominant_speaker_id_in_range(meeting_id, start_ms, end_ms)
-                .ok()
-                .flatten()
-        });
-
-    let Some(source_id) = source_id else {
-        db.assign_speaker_for_range(
-            meeting_id,
-            start_ms,
-            end_ms,
-            Some(target_speaker_id),
-            reason,
-        )
-        .map_err(|e| e.to_string())?;
-        if let Some(buf) = audio.live_transcript_if_matches(meeting_id) {
-            buf.assign_speaker_for_range(start_ms, end_ms, Some(target_speaker_id), reason);
-        }
-        return Ok(());
-    };
-
-    if source_id == target_speaker_id {
-        return Ok(());
-    }
-
-    if let Some(buf) = audio.live_transcript_if_matches(meeting_id) {
-        if let Some(label) = buf.diarization_label_for_speaker_id(&source_id) {
-            buf.redirect_diarization_label_to_speaker(&label, target, reason);
-        } else {
-            buf.reassign_all_segments_from_speaker(&source_id, target_speaker_id, reason);
-        }
-    }
-
-    db.merge_meeting_speaker_into_target(meeting_id, &source_id, target_speaker_id, reason)
-        .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
 #[tauri::command]
 pub fn assign_sentence_speaker(
     meeting_id: String,
@@ -553,24 +512,18 @@ pub fn assign_sentence_speaker(
     } else {
         "manual_sentence_reset"
     };
-    if let Some(ref target_id) = speaker_id {
-        apply_sentence_speaker_cluster_redirect(
-            &meeting_id,
-            start_ms,
-            end_ms,
-            target_id,
-            reason,
-            &db,
-            &audio,
-        )?;
+    apply_sentence_speaker_range_only(
+        &meeting_id,
+        start_ms,
+        end_ms,
+        speaker_id.as_deref(),
+        reason,
+        &db,
+        &audio,
+    )?;
+    if let Some(target_id) = speaker_id.as_ref() {
         db.set_speaker_match_source(target_id, "manual")
             .map_err(|e| e.to_string())?;
-    } else {
-        db.assign_speaker_for_range(&meeting_id, start_ms, end_ms, None, reason)
-            .map_err(|e| e.to_string())?;
-        if let Some(buf) = audio.live_transcript_if_matches(&meeting_id) {
-            buf.assign_speaker_for_range(start_ms, end_ms, None, reason);
-        }
     }
     let _ = app.emit("speaker-updated", meeting_id);
     Ok(())
@@ -579,9 +532,9 @@ pub fn assign_sentence_speaker(
 /// Assign a sentence range to a voice profile from the library, even when no
 /// diarized speaker in this meeting has been tagged with that profile yet.
 ///
-/// When the clicked sentence belongs to a diarization cluster (`S1`, `S2`, …)
-/// the whole cluster is redirected to the chosen voice profile so the Speakers
-/// strip drops the anonymous label and future finals keep the identified name.
+/// Only the overlapping transcript lines are updated — other lines from the
+/// original diarization cluster stay unchanged. Use [`reassign_meeting_speaker`]
+/// from the Speakers strip to move a whole cluster at once.
 #[tauri::command]
 pub fn assign_sentence_to_voice_profile(
     meeting_id: String,
@@ -594,23 +547,190 @@ pub fn assign_sentence_to_voice_profile(
 ) -> Result<(), String> {
     crate::ipc::validation::validate_meeting_id(&meeting_id)?;
     crate::ipc::validation::validate_voice_profile_id(&voice_profile_id)?;
-    let speaker_id = db
-        .find_or_create_speaker_for_voice_profile(&meeting_id, &voice_profile_id)
-        .map_err(|e| e.to_string())?;
-    const REASON: &str = "manual_sentence_assign_voice_profile";
-    apply_sentence_speaker_cluster_redirect(
+    assign_sentence_to_voice_profile_impl(
         &meeting_id,
         start_ms,
         end_ms,
-        &speaker_id,
-        REASON,
+        &voice_profile_id,
         &db,
         &audio,
     )?;
-    db.set_speaker_match_source(&speaker_id, "manual")
-        .map_err(|e| e.to_string())?;
     let _ = app.emit("speaker-updated", meeting_id);
     Ok(())
+}
+
+fn assign_sentence_to_voice_profile_impl(
+    meeting_id: &str,
+    start_ms: i64,
+    end_ms: i64,
+    voice_profile_id: &str,
+    db: &DbHandle,
+    audio: &crate::audio::RecordingHandle,
+) -> Result<(), String> {
+    let profile_name = db
+        .voice_profile_display_name(voice_profile_id)
+        .map_err(|e| e.to_string())?
+        .filter(|n| !n.trim().is_empty())
+        .ok_or_else(|| "Voice profile has no display name.".to_string())?;
+    let source_speaker_id =
+        dominant_speaker_id_in_range_before_assign(meeting_id, start_ms, end_ms, db, audio);
+    let row = db
+        .find_or_reuse_speaker_for_line_correction(
+            meeting_id,
+            &profile_name,
+            Some(voice_profile_id),
+        )
+        .map_err(|e| e.to_string())?;
+    if let Some(buf) = audio.live_transcript_if_matches(meeting_id) {
+        buf.register_manual_speaker(row.clone());
+    }
+    const REASON: &str = "manual_sentence_assign_voice_profile";
+    apply_sentence_speaker_range_only(
+        meeting_id,
+        start_ms,
+        end_ms,
+        Some(&row.id),
+        REASON,
+        db,
+        audio,
+    )?;
+    promote_speechmatics_identifiers_after_line_correction(
+        meeting_id,
+        source_speaker_id.as_deref(),
+        &row.id,
+        voice_profile_id,
+        db,
+        audio,
+    );
+    Ok(())
+}
+
+/// Correct a transcript line range by display name: creates/links a voice-library
+/// profile and assigns only the overlapping lines (see [`assign_sentence_to_voice_profile`]).
+#[tauri::command]
+pub fn assign_sentence_range_to_display_name(
+    meeting_id: String,
+    start_ms: i64,
+    end_ms: i64,
+    display_name: String,
+    db: tauri::State<'_, Arc<DbHandle>>,
+    audio: tauri::State<'_, Arc<crate::audio::RecordingHandle>>,
+    app: AppHandle,
+) -> Result<(), String> {
+    crate::ipc::validation::validate_meeting_id(&meeting_id)?;
+    let trimmed = display_name.trim();
+    if trimmed.is_empty() {
+        return Err("Display name must not be empty.".into());
+    }
+    let source_speaker_id =
+        dominant_speaker_id_in_range_before_assign(&meeting_id, start_ms, end_ms, &db, &audio);
+    let row = db
+        .find_or_reuse_speaker_for_line_correction(&meeting_id, trimmed, None)
+        .map_err(|e| e.to_string())?;
+    if let Some(buf) = audio.live_transcript_if_matches(&meeting_id) {
+        buf.register_manual_speaker(row.clone());
+    }
+    apply_sentence_speaker_range_only(
+        &meeting_id,
+        start_ms,
+        end_ms,
+        Some(&row.id),
+        "manual_sentence_assign_new_name",
+        &db,
+        &audio,
+    )?;
+    let vp_id = row
+        .voice_profile_id
+        .as_deref()
+        .ok_or_else(|| "Could not create voice profile.".to_string())?;
+    promote_speechmatics_identifiers_after_line_correction(
+        &meeting_id,
+        source_speaker_id.as_deref(),
+        &row.id,
+        vp_id,
+        &db,
+        &audio,
+    );
+    let _ = app.emit("speaker-updated", meeting_id);
+    Ok(())
+}
+
+/// Updates only transcript lines overlapping `[start_ms, end_ms]` — does not
+/// redirect the whole diarization cluster. The Speakers strip uses
+/// [`reassign_meeting_speaker`] when the user intends to fix an entire cluster.
+fn apply_sentence_speaker_range_only(
+    meeting_id: &str,
+    start_ms: i64,
+    end_ms: i64,
+    speaker_id: Option<&str>,
+    reason: &str,
+    db: &DbHandle,
+    audio: &crate::audio::RecordingHandle,
+) -> Result<(), String> {
+    db.assign_speaker_for_range(meeting_id, start_ms, end_ms, speaker_id, reason)
+        .map_err(|e| e.to_string())?;
+    if let Some(buf) = audio.live_transcript_if_matches(meeting_id) {
+        buf.assign_speaker_for_range(start_ms, end_ms, speaker_id, reason);
+    }
+    Ok(())
+}
+
+/// After the user corrects a mis-tagged line, enroll any Speechmatics voice-prints
+/// that were stashed on the *source* diarization cluster into the chosen profile so
+/// future sessions can recognise that voice.
+fn dominant_speaker_id_in_range_before_assign(
+    meeting_id: &str,
+    start_ms: i64,
+    end_ms: i64,
+    db: &DbHandle,
+    audio: &crate::audio::RecordingHandle,
+) -> Option<String> {
+    audio
+        .live_transcript_if_matches(meeting_id)
+        .and_then(|buf| buf.dominant_speaker_id_in_range(start_ms, end_ms))
+        .or_else(|| {
+            db.dominant_speaker_id_in_range(meeting_id, start_ms, end_ms)
+                .ok()
+                .flatten()
+        })
+}
+
+/// Enroll voice-prints after a per-line correction. Does **not** drain a whole
+/// diarization cluster's stash when the source row is already an established
+/// person (named or voice-linked) — that stash is shared with other lines on
+/// `S1`/`S2` and must not be moved to a different profile.
+fn promote_speechmatics_identifiers_after_line_correction(
+    meeting_id: &str,
+    source_speaker_id: Option<&str>,
+    target_speaker_id: &str,
+    voice_profile_id: &str,
+    db: &DbHandle,
+    audio: &crate::audio::RecordingHandle,
+) {
+    let Some(source_id) = source_speaker_id.filter(|id| *id != target_speaker_id) else {
+        return;
+    };
+    if let Ok(Some(src)) = db.get_speaker(source_id) {
+        let source_established = src.name.as_ref().is_some_and(|n| !n.trim().is_empty())
+            || src
+                .voice_profile_id
+                .as_ref()
+                .is_some_and(|p| !p.trim().is_empty());
+        if source_established {
+            return;
+        }
+    }
+    let mut identifiers = db
+        .take_pending_speechmatics_identifiers_for_speaker(&source_id)
+        .unwrap_or_default();
+    if let Some(buf) = audio.live_transcript_if_matches(meeting_id) {
+        identifiers.extend(buf.take_pending_identifiers_for_speaker(&source_id));
+    }
+    identifiers.sort();
+    identifiers.dedup();
+    for identifier in identifiers {
+        let _ = db.insert_voice_profile_identifier(voice_profile_id, "speechmatics", &identifier);
+    }
 }
 
 fn apply_live_and_disk_speaker_merge(

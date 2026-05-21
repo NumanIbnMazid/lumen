@@ -43,6 +43,11 @@ import {
 import { LiveTranscriptLiveBody } from './LiveTranscriptLiveBody.js';
 import { LiveTranscriptPartialLayer } from './LiveTranscriptPartialLayer.js';
 import { TranscriptSentenceRow, TranscriptStreamingTailRow } from './TranscriptSentenceRow.js';
+import {
+  type SpeakerCorrectionAnchor,
+  TranscriptSpeakerCorrectionPortal,
+  useVoiceLibraryProfiles,
+} from './TranscriptSpeakerAssignMenu.js';
 
 /** 70% of `window.innerHeight` — used for Audio Playback tab (scroll parent may grow past the window). */
 function computeLiveTranscriptShellHeightPx(): number {
@@ -116,6 +121,11 @@ interface Props {
   transcriptJumpAnchorPending?: boolean;
   /** When cloud sync completes, refetch transcript (cross-device library). */
   cloudLastSyncedAtUnixMs?: number | null;
+  /**
+   * When true, each final transcript line exposes a speaker badge menu to
+   * reassign only that line (session Transcript tab). Off for Pulse / playback.
+   */
+  enableLineSpeakerCorrection?: boolean;
 }
 
 function formatTime(ms: number): string {
@@ -179,6 +189,7 @@ export function LiveTranscript({
   playbackUrlAnchorMs = null,
   transcriptJumpAnchorPending = false,
   cloudLastSyncedAtUnixMs = null,
+  enableLineSpeakerCorrection = false,
 }: Props) {
   const inFilePlaybackSync = playbackClock != null;
   const hasTranscriptDeepLinkPlayhead =
@@ -203,7 +214,35 @@ export function LiveTranscript({
     isActive,
     cloudLastSyncedAtUnixMs,
   });
-  const { speakerMap, speakerStatusMap } = useSpeakers(meetingId);
+  const { speakers, speakerMap, speakerStatusMap } = useSpeakers(meetingId);
+  const voiceLibraryProfiles = useVoiceLibraryProfiles(meetingId);
+  const [speakerCorrectionTarget, setSpeakerCorrectionTarget] =
+    useState<SpeakerCorrectionAnchor | null>(null);
+  const closeSpeakerCorrection = useCallback(() => setSpeakerCorrectionTarget(null), []);
+  const openSpeakerCorrection = useCallback((sentence: Sentence, anchorRect: DOMRect) => {
+    setSpeakerCorrectionTarget({
+      sentenceId: sentence.id,
+      startMs: sentence.startMs,
+      endMs: sentence.endMs,
+      currentSpeakerId: sentence.speakerId,
+      anchorRect,
+    });
+  }, []);
+  const speakerCorrection = useMemo(
+    () =>
+      enableLineSpeakerCorrection && meetingId
+        ? {
+            onOpen: openSpeakerCorrection,
+            openSentenceId: speakerCorrectionTarget?.sentenceId ?? null,
+          }
+        : undefined,
+    [
+      enableLineSpeakerCorrection,
+      meetingId,
+      openSpeakerCorrection,
+      speakerCorrectionTarget?.sentenceId,
+    ]
+  );
   const [atBottom, setAtBottom] = useState(isLiveTailFollowMode);
   const scrollRef = useRef<HTMLDivElement>(null);
   const transcriptShellRef = useRef<HTMLDivElement>(null);
@@ -941,10 +980,11 @@ export function LiveTranscript({
           isLatest={false}
           isSpeakingNow={false}
           speakerMetaTitle={speakerMetaTitle}
+          {...(speakerCorrection ? { speakerCorrection } : {})}
         />
       );
     },
-    [order, speakerMap, speakerStatusMap]
+    [order, speakerMap, speakerStatusMap, speakerCorrection]
   );
 
   const listIsEmpty = isLiveCaptionMode ? finalSentences.length === 0 : sentences.length === 0;
@@ -1040,6 +1080,7 @@ export function LiveTranscript({
                   const speakerStatus = sid ? speakerStatusMap.get(sid) || 'unknown' : 'unknown';
                   return buildSpeakerMetaTitle(speakerStatus, null, null);
                 }}
+                {...(speakerCorrection ? { speakerCorrection } : {})}
               />
             </LiveTranscriptPartialLayer>
           ) : (
@@ -1113,6 +1154,7 @@ export function LiveTranscript({
                     speakerMetaTitle,
                     activeLineRef: isPlaybackHighlight ? activeLineRef : undefined,
                     onSeek: onSeek ? () => onSeek(seekMs) : undefined,
+                    ...(speakerCorrection ? { speakerCorrection } : {}),
                   };
                   if (isLiveTailHighlight && !s.isComplete) {
                     return <TranscriptStreamingTailRow key={s.id} {...rowProps} />;
@@ -1130,6 +1172,15 @@ export function LiveTranscript({
           )}
           <div ref={bottomRef} data-testid="transcript-bottom-marker" />
         </div>
+        {speakerCorrectionTarget && meetingId ? (
+          <TranscriptSpeakerCorrectionPortal
+            target={speakerCorrectionTarget}
+            meetingId={meetingId}
+            speakers={speakers}
+            voiceLibraryProfiles={voiceLibraryProfiles}
+            onClose={closeSpeakerCorrection}
+          />
+        ) : null}
         {!atBottom && (
           <button
             type="button"
