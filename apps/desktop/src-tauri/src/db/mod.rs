@@ -5064,6 +5064,11 @@ impl DbHandle {
         Ok(count)
     }
 
+    /// Phase 4b (brief 0018): no production code path calls this anymore;
+    /// kept as infrastructure for the cloud-sync pull codec, which may
+    /// still receive `voice_embedding` rows from older devices that
+    /// haven't upgraded past v100.
+    #[allow(dead_code)]
     pub fn insert_voice_embedding(
         &self,
         voice_profile_id: &str,
@@ -5171,6 +5176,7 @@ impl DbHandle {
         Ok(())
     }
 
+    #[allow(dead_code)] // Phase 4b: deprecated; kept for cloud-sync codec compatibility.
     pub fn get_speaker_embedding(&self, speaker_id: &str) -> Result<Option<Vec<f32>>, DbError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt =
@@ -5182,11 +5188,12 @@ impl DbHandle {
         Ok(Some(blob_to_f32(&blob)))
     }
 
-    /// Batch fetch of `speaker_embedding.embedding` blobs keyed by `speaker_id`.
-    ///
-    /// Used by `transcript_document::build_json_from_db` to avoid the N+1 per-speaker
-    /// embedding fetch (F25). Returns raw blob bytes (caller decodes via [`blob_to_f32`])
-    /// so we can carry the bytes straight into base64 encoding without a round-trip.
+    /// Batch fetch of `speaker_embedding.embedding` blobs keyed by
+    /// `speaker_id`. Phase 4b: no longer called from any production code
+    /// path; the table is a deprecated stub. Kept compiled so external
+    /// code that links into this crate doesn't break — drop when the
+    /// deprecated tables are themselves removed in a future schema bump.
+    #[allow(dead_code)]
     pub fn get_speaker_embeddings_bulk(
         &self,
         speaker_ids: &[String],

@@ -1,7 +1,6 @@
 //! Local `transcript_document` row — compressed JSON snapshot of a meeting transcript
 //! (brief 0015 phase 2 dual-write; phase 3 rebuilds relational tables from this document).
 
-use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use std::ops::Deref;
@@ -76,13 +75,9 @@ pub struct TranscriptMetadataJson {
     pub language: Option<String>,
 }
 
-fn embedding_to_b64(emb: &[f32]) -> String {
-    let mut bytes = Vec::with_capacity(emb.len() * 4);
-    for x in emb {
-        bytes.extend_from_slice(&x.to_le_bytes());
-    }
-    B64.encode(bytes)
-}
+// `embedding_to_b64` removed (Phase 4b): speaker embeddings are no longer
+// written into the transcript JSON document since the pyannote sidecar
+// is gone.
 
 fn build_json_from_db(
     db: &DbHandle,
@@ -110,21 +105,13 @@ fn build_json_from_db(
             }
         }
     }
-    let embedding_blobs = db.get_speaker_embeddings_bulk(&all_speaker_ids)?;
-    let embed_b64_for = |id: &str| -> Option<String> {
-        embedding_blobs
-            .get(id)
-            .filter(|b| !b.is_empty())
-            .map(|b| {
-                let f = super::blob_to_f32(b);
-                if f.is_empty() {
-                    None
-                } else {
-                    Some(embedding_to_b64(&f))
-                }
-            })
-            .flatten()
-    };
+    // Phase 4b (brief 0018): speaker embeddings are gone alongside the
+    // pyannote sidecar. The encoded blob is always None now; this thunk
+    // stays as `None` to keep the document JSON shape identical for
+    // backward-compat with older snapshots that may still carry b64
+    // embedding strings (they get ignored on read).
+    let _ = all_speaker_ids;
+    let embed_b64_for = |_id: &str| -> Option<String> { None };
 
     let mut speaker_json: Vec<TranscriptSpeakerJson> = Vec::with_capacity(speakers.len());
     for s in &speakers {

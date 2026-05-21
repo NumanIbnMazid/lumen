@@ -411,15 +411,12 @@ pub fn assign_speaker_name(
                     ),
                 }
 
-                // Pyannote/local-vector embedding path — only fires when something else
-                // in the pipeline has populated `speaker_embedding` for this speaker_id.
-                // No such writer exists in production today (HF/pyannote integration is
-                // not wired from the Rust side), so this remains a no-op until that work
-                // lands. Kept intact so re-enabling pyannote later doesn't need to
-                // re-introduce this branch.
-                if let Ok(Some(embedding)) = db.get_speaker_embedding(&speaker_id) {
-                    let _ = db.insert_voice_embedding(&profile_id, &embedding);
-                }
+                // Phase 4b (brief 0018): the pyannote/local-vector embedding
+                // path is gone. With the Python sidecar removed there is no
+                // writer for `speaker_embedding`, and `voice_embedding` is a
+                // deprecated stub table. Cross-session recognition runs
+                // exclusively through `voice_profile_identifier`
+                // (Speechmatics-issued speaker_identifiers) above.
             } else if let Some(ref buf) = live_buf {
                 for identifier in buf.take_pending_identifiers_for_speaker(&speaker_id) {
                     if let Err(e) =
@@ -674,7 +671,11 @@ pub fn reassign_meeting_speaker(
         .as_ref()
         .map(|buf| buf.take_pending_identifiers_for_speaker(&from_speaker_id))
         .unwrap_or_default();
-    let embedding = db.get_speaker_embedding(&from_speaker_id).ok().flatten();
+    // Phase 4b (brief 0018): voice_embedding / speaker_embedding are
+    // deprecated stubs since the pyannote sidecar was removed. No new
+    // embedding rows are produced; the read here always returns None.
+    // Keep the variable so the surrounding control flow stays readable;
+    // remove the dead-data write below.
 
     let target = if let Some(to_id) = to_speaker_id {
         let to_id = crate::ipc::validation::validate_speaker_id(&to_id)?.to_string();
@@ -715,9 +716,10 @@ pub fn reassign_meeting_speaker(
         for identifier in &pending_live {
             let _ = db.insert_voice_profile_identifier(vp_id, "speechmatics", identifier);
         }
-        if let Some(emb) = embedding {
-            let _ = db.insert_voice_embedding(vp_id, &emb);
-        }
+        // Phase 4b: dropped the legacy `insert_voice_embedding` write path.
+        // Cross-session recognition flows entirely through
+        // `voice_profile_identifier` (Speechmatics-issued speaker_identifiers)
+        // now.
     }
 
     let _ = app.emit("speaker-updated", meeting_id);
