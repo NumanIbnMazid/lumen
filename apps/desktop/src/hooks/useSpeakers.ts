@@ -77,11 +77,12 @@ export function useSpeakers(meetingId: string | null) {
       if (cancelled || payload !== meetingId) return;
       if (debounceTimer) clearTimeout(debounceTimer);
       // Coalesce bursty speaker events during live diarization (S2, S3, … land
-      // within milliseconds) into one `get_speakers` round-trip.
+      // within milliseconds) into one `get_speakers` round-trip. Keep this
+      // short so partial tail badges refresh quickly on speaker turns.
       debounceTimer = setTimeout(() => {
         debounceTimer = null;
         if (!cancelled) load();
-      }, 280);
+      }, 80);
     }).then((fn) => {
       if (cancelled) fn();
       else unlisten = fn;

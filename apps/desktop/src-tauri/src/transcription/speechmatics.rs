@@ -738,12 +738,7 @@ async fn recv_messages_loop(
                             .unwrap_or("")
                             .trim()
                             .to_string();
-                        let speaker = v["results"]
-                            .as_array()
-                            .and_then(|r| r.iter().find(|w| w["type"] == "word"))
-                            .and_then(|w| w["alternatives"][0]["speaker"].as_str())
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
+                        let speaker = diarization_label_from_partial(&v);
                         if text.is_empty() {
                             continue;
                         }
@@ -752,7 +747,7 @@ async fn recv_messages_loop(
                         }
                         last_partial_text = text;
                         last_partial_speaker = speaker;
-                        emit_partial(&v, &meeting_id, &app, live_buffer.as_ref());
+                        emit_partial(&v, &meeting_id, &db, &app, live_buffer.as_ref());
                     }
                     Some("SpeakersResult") => {
                         persist_speakers_result(
@@ -1297,9 +1292,45 @@ fn emit_segment(
     }
 }
 
+fn diarization_label_from_partial(v: &Value) -> Option<String> {
+    // Use the **last** word's diarization tag — on speaker turn boundaries
+    // Speechmatics often keeps the outgoing speaker on early words in the
+    // partial while the newest words already carry the incoming label.
+    v["results"]
+        .as_array()?
+        .iter()
+        .filter(|w| w.get("type").and_then(|t| t.as_str()) == Some("word"))
+        .filter_map(|w| w["alternatives"][0]["speaker"].as_str())
+        .filter(|s| !s.is_empty())
+        .last()
+        .map(str::to_string)
+}
+
+/// Map a partial's diarization label to a live-buffer speaker UUID, creating
+/// the cluster row if needed and applying wire-label enrollment naming.
+fn resolve_live_partial_speaker_id(
+    db: &DbHandle,
+    buf: &LiveTranscriptBuffer,
+    raw_label: &str,
+) -> (Option<String>, bool) {
+    let mapped = buf
+        .resolve_wire_label_to_internal(raw_label)
+        .unwrap_or_else(|| raw_label.to_string());
+    let mut meta_changed = buf.ensure_speaker_row_for_label(&mapped);
+    if let Some(pid) = parse_enrollment_wire_label(raw_label) {
+        if let Ok(Some(name)) = db.voice_profile_display_name(pid) {
+            if buf.apply_voice_profile_recognition_for_label(&mapped, pid, &name) {
+                meta_changed = true;
+            }
+        }
+    }
+    (buf.speaker_id_by_label(&mapped), meta_changed)
+}
+
 fn emit_partial(
     v: &Value,
     meeting_id: &str,
+    db: &DbHandle,
     app: &tauri::AppHandle,
     live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
 ) {
@@ -1318,22 +1349,18 @@ fn emit_partial(
         .and_then(|w| w["alternatives"][0]["language"].as_str())
         .unwrap_or("en")
         .to_string();
-    // Resolve the diarization label Speechmatics already assigns to partial words
-    // (`alternatives[0].speaker`) to the in-memory speaker UUID created when the
-    // matching final landed. Wire labels (`lumen-{pid}`) are mapped through the
-    // session-local `S{n}` overlay so the partial badge shows the cross-session
-    // enrolled name even before the first final commits.
-    let speaker_id = first_word
-        .and_then(|w| w["alternatives"][0]["speaker"].as_str())
-        .filter(|s| !s.is_empty())
-        .and_then(|label| {
-            live_buffer.and_then(|buf| {
-                let resolved = buf
-                    .resolve_wire_label_to_internal(label)
-                    .unwrap_or_else(|| label.to_string());
-                buf.speaker_id_by_label(&resolved)
-            })
-        });
+    let mut speaker_meta_changed = false;
+    let speaker_id = match (diarization_label_from_partial(v), live_buffer) {
+        (Some(label), Some(buf)) => {
+            let (sid, changed) = resolve_live_partial_speaker_id(db, buf, &label);
+            speaker_meta_changed = changed;
+            sid
+        }
+        _ => None,
+    };
+    if speaker_meta_changed {
+        emit_nonblocking(app, "speaker-updated", meeting_id.to_string());
+    }
     // Direct emit (no async-runtime hop). The Windows stop-time deadlock that
     // `emit_nonblocking` guards against only happens for events fired while
     // the speechmatics worker is being joined inside `stop_recording`. By the
@@ -2102,6 +2129,50 @@ mod tests {
             "two-print overlap must strengthen the enrollment with the new print"
         );
         let _ = profile_id;
+    }
+
+    #[test]
+    fn diarization_label_from_partial_uses_last_word() {
+        let payload = serde_json::json!({
+            "results": [
+                {"type": "word", "alternatives": [{"speaker": "S1", "content": "hi"}]},
+                {"type": "word", "alternatives": [{"speaker": "S2", "content": "there"}]}
+            ]
+        });
+        assert_eq!(
+            diarization_label_from_partial(&payload).as_deref(),
+            Some("S2")
+        );
+    }
+
+    #[test]
+    fn partial_speaker_switch_resolves_incoming_cluster_immediately() {
+        use crate::live_transcript_buffer::LiveTranscriptBuffer;
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        db.insert_meeting("m-partial-turn").unwrap();
+        let alice_id = db.upsert_voice_profile_by_name("Alice").unwrap();
+        let buffer = LiveTranscriptBuffer::new("m-partial-turn".to_string());
+        let _ = buffer.push_final_segment(0, 1000, "from alice".into(), None, None, Some("S1"));
+        assert!(
+            buffer.apply_voice_profile_recognition_for_label("S1", &alice_id, "Alice"),
+            "alice linked"
+        );
+        let alice_row = buffer.speaker_id_by_label("S1").expect("alice row");
+
+        let payload = serde_json::json!({
+            "results": [
+                {"type": "word", "alternatives": [{"speaker": "S1", "content": "handoff"}]},
+                {"type": "word", "alternatives": [{"speaker": "S2", "content": "bob"}]}
+            ]
+        });
+        let label = diarization_label_from_partial(&payload).expect("label");
+        assert_eq!(label, "S2");
+        let (bob_row, _) = resolve_live_partial_speaker_id(&db, &buffer, &label);
+        let bob_row = bob_row.expect("bob row created on partial");
+        assert_ne!(
+            bob_row, alice_row,
+            "incoming speaker must not reuse Alice's row"
+        );
     }
 
     #[test]
