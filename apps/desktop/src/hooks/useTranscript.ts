@@ -410,7 +410,9 @@ function applyPartial(store: TranscriptStore, payload: TranscriptSegment): void 
   //      hit, so on an empty finals array this is O(1).
   const explicit = payload.speaker_id ?? payload.speakerId ?? null;
   let speakerId: string | null = explicit ?? store.lastLabelledSpeakerId;
-  if (!speakerId) {
+  if (explicit) {
+    store.lastLabelledSpeakerId = explicit;
+  } else if (!speakerId) {
     for (let i = store.finalSegments.length - 1; i >= 0; i--) {
       const row = store.finalSegments[i];
       const sid = row?.speaker_id ?? row?.speakerId ?? null;
