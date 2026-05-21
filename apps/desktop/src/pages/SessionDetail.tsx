@@ -5,6 +5,7 @@ import { useLocation, useNavigate, useParams, useSearchParams } from 'react-rout
 import { LiveTranscript } from '../components/LiveTranscript.js';
 import { MeetingSpeakersStrip } from '../components/MeetingSpeakersStrip.js';
 import { SessionRecapTab } from '../components/SessionRecapTab.js';
+import { SyncConflictsBanner } from '../components/SyncConflictsBanner.js';
 import { useHtmlMediaClock } from '../hooks/useHtmlMediaClock.js';
 import { type NoteRow, useMargins } from '../hooks/useMargins.js';
 import { useRecording, useRecordingStable } from '../hooks/useRecording.js';
@@ -452,6 +453,9 @@ export function SessionDetail() {
             */}
           </div>
         </div>
+
+        {/* Sync conflicts (Phase 6c) — hidden when nothing's pending. */}
+        <SyncConflictsBanner meetingId={id ?? null} />
 
         {/* Tabs */}
         <SessionDetailTabs activeTab={activeTab} onSelect={setTab} />
