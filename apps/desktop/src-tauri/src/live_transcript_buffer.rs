@@ -10,6 +10,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::db::{now_ms, SpeakerRow, TranscriptSegmentRow};
+use crate::transcription::speechmatics::parse_enrollment_wire_label;
 
 const MAX_SEGMENTS_IN_MEMORY: usize = 50_000;
 const MAX_PENDING_SPEAKERS_RESULTS: usize = 64;
@@ -18,6 +19,13 @@ pub(crate) fn speechmatics_identifiers_overlap(existing: &[String], incoming: &[
     existing
         .iter()
         .any(|left| incoming.iter().any(|right| left.trim() == right.trim()))
+}
+
+/// Result of stashing Speechmatics voice-prints on a diarization cluster.
+pub(crate) struct IdentifierMergeResult {
+    pub changed: bool,
+    /// Fresh cluster key when Speechmatics recycled the label for a new voice.
+    pub forked_to_label: Option<String>,
 }
 
 #[derive(Clone)]
@@ -41,6 +49,22 @@ pub struct LiveTranscriptBuffer {
     segments: RwLock<VecDeque<LiveTranscriptSegment>>,
     /// Speechmatics `speaker_identifiers` keyed by diarization label (S1, Host, …).
     pending_identifiers_by_label: RwLock<HashMap<String, Vec<String>>>,
+    /// Diarization-label → speaker_id overlay applied to **future** word-tags only.
+    /// Set when a per-line correction reassigns from an anonymous cluster to a
+    /// new speaker — past segments stay attributed to the original anonymous
+    /// row in `speakers_by_label`, but new words bearing the same `S{n}` are
+    /// routed to the corrected speaker so the user doesn't have to relabel
+    /// every subsequent utterance from the same physical voice.
+    future_label_redirect: RwLock<HashMap<String, String>>,
+    /// Speechmatics enrollment wire labels (`lumen-{pid}`) → session-local
+    /// `S{n}` map keys. Speechmatics echoes the enrollment label on word
+    /// streams it biometrically recognises across sessions; we never use the
+    /// wire label directly as a `speakers_by_label` key (that would let one
+    /// wire label collapse multiple voices into one row when Speechmatics
+    /// false-positives). Instead the wire label is allocated a stable `S{n}`
+    /// for this session at first sight, and that `S{n}` carries the enrolled
+    /// name + `voice_profile_id`. See [`Self::resolve_wire_label_to_internal`].
+    wire_label_to_internal: RwLock<HashMap<String, String>>,
     /// `SpeakersResult` payloads received before rows exist in SQLite; replayed after flush.
     pending_speaker_results: Mutex<VecDeque<Value>>,
 }
@@ -52,6 +76,8 @@ impl LiveTranscriptBuffer {
             speakers_by_label: RwLock::new(HashMap::new()),
             segments: RwLock::new(VecDeque::new()),
             pending_identifiers_by_label: RwLock::new(HashMap::new()),
+            future_label_redirect: RwLock::new(HashMap::new()),
+            wire_label_to_internal: RwLock::new(HashMap::new()),
             pending_speaker_results: Mutex::new(VecDeque::new()),
         }
     }
@@ -87,28 +113,61 @@ impl LiveTranscriptBuffer {
 
         let mut new_speaker = false;
         if let Some(label) = speaker_label.filter(|s| !s.is_empty()) {
-            let speaker = {
-                let mut map = self
+            // Per-line correction may have routed future words tagged with this
+            // label to a different speaker. Consult that overlay first, falling
+            // back to the natural `speakers_by_label` lookup. Past segments are
+            // not touched — they keep their original speaker_id, so the old
+            // anonymous cluster row stays addressable in `speakers_by_label`.
+            let redirect_target_id = self
+                .future_label_redirect
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(label)
+                .cloned();
+            let speaker = if let Some(target_id) = redirect_target_id {
+                let map = self
                     .speakers_by_label
-                    .write()
-                    .expect("speakers lock poisoned");
-                if let Some(existing) = map.get(label) {
-                    existing.clone()
-                } else {
-                    new_speaker = true;
-                    let sid = Uuid::new_v4().to_string();
-                    let s = SpeakerRow {
-                        id: sid,
-                        meeting_id: self.meeting_id.clone(),
-                        label: label.to_string(),
-                        name: None,
-                        voice_profile_id: None,
-                        match_source: "unknown".to_string(),
-                        created_at: now,
-                        updated_at: None,
-                    };
-                    map.insert(label.to_string(), s.clone());
-                    s
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                map.values()
+                    .find(|s| s.id == target_id)
+                    .cloned()
+                    .or_else(|| map.get(label).cloned())
+            } else {
+                self.speakers_by_label
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(label)
+                    .cloned()
+            };
+            let speaker = match speaker {
+                Some(s) => s,
+                None => {
+                    let mut map = self
+                        .speakers_by_label
+                        .write()
+                        .expect("speakers lock poisoned");
+                    // Re-check after upgrading the lock to handle the rare race
+                    // where another thread created the row between the read above
+                    // and this write.
+                    if let Some(existing) = map.get(label) {
+                        existing.clone()
+                    } else {
+                        new_speaker = true;
+                        let sid = Uuid::new_v4().to_string();
+                        let s = SpeakerRow {
+                            id: sid,
+                            meeting_id: self.meeting_id.clone(),
+                            label: label.to_string(),
+                            name: None,
+                            voice_profile_id: None,
+                            match_source: "unknown".to_string(),
+                            created_at: now,
+                            updated_at: None,
+                        };
+                        map.insert(label.to_string(), s.clone());
+                        s
+                    }
                 }
             };
             row.speaker_id = Some(speaker.id);
@@ -206,11 +265,74 @@ impl LiveTranscriptBuffer {
             .map(|s| s.id.clone())
     }
 
+    /// Next unused diarization-style label (`S{n}`) for this session. Scans
+    /// both `speakers_by_label` (live word stream + manual rows) so the
+    /// allocated label cannot collide with a Speechmatics-issued one.
+    fn next_internal_label(&self) -> String {
+        let map = self
+            .speakers_by_label
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut max_n: u32 = 0;
+        for speaker in map.values() {
+            let lab = speaker.label.trim();
+            let upper = lab.to_ascii_uppercase();
+            if let Some(rest) = upper.strip_prefix('S') {
+                if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                    if let Ok(n) = rest.parse::<u32>() {
+                        max_n = max_n.max(n);
+                    }
+                }
+            }
+        }
+        format!("S{}", max_n.saturating_add(1))
+    }
+
+    /// Map a Speechmatics enrollment wire label (`lumen-{profile_id}`) to a
+    /// stable session-internal `S{n}` cluster key. The first time a given
+    /// wire label is seen in this session a fresh `S{n}` is allocated; the
+    /// mapping is sticky for the rest of the session so all subsequent
+    /// word-stream tags resolve to the same cluster.
+    ///
+    /// Returns the existing mapping when present, the freshly-allocated one
+    /// on first sight, and `None` when the label isn't a wire label at all
+    /// (callers should fall through to using the raw label).
+    pub fn resolve_wire_label_to_internal(&self, wire_label: &str) -> Option<String> {
+        let _ = parse_enrollment_wire_label(wire_label)?;
+        if let Some(existing) = self
+            .wire_label_to_internal
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(wire_label)
+            .cloned()
+        {
+            return Some(existing);
+        }
+        let mut map = self
+            .wire_label_to_internal
+            .write()
+            .expect("wire label map lock poisoned");
+        // Re-check after upgrading the lock — another thread may have raced.
+        if let Some(existing) = map.get(wire_label).cloned() {
+            return Some(existing);
+        }
+        let next = self.next_internal_label();
+        map.insert(wire_label.to_string(), next.clone());
+        Some(next)
+    }
+
     /// When the speaker row exists only in RAM (before finalize flush), apply a display name so
     /// the Transcript tab and voice-profile linking can proceed without waiting for SQLite.
-    pub fn merge_pending_identifiers_for_label(&self, label: &str, identifiers: &[String]) -> bool {
+    pub fn merge_pending_identifiers_for_label(
+        &self,
+        label: &str,
+        identifiers: &[String],
+    ) -> IdentifierMergeResult {
         if identifiers.is_empty() {
-            return false;
+            return IdentifierMergeResult {
+                changed: false,
+                forked_to_label: None,
+            };
         }
         let mut map = self
             .pending_identifiers_by_label
@@ -223,11 +345,16 @@ impl LiveTranscriptBuffer {
         {
             log::warn!(
                 "[lumen] SpeakersResult for label '{}' carried voice-prints with zero overlap \
-                 to earlier prints for the same label — refusing to merge (Speechmatics may have \
-                 recycled the label for a different speaker).",
+                 to earlier prints for the same label — forking a fresh cluster for the new \
+                 voice (Speechmatics likely recycled the label mid-session).",
                 label,
             );
-            return false;
+            drop(map);
+            let new_label = self.fork_diarization_label_on_disjoint_identifiers(label, identifiers);
+            return IdentifierMergeResult {
+                changed: new_label.is_some(),
+                forked_to_label: new_label,
+            };
         }
         let mut changed = false;
         for id in identifiers {
@@ -238,7 +365,86 @@ impl LiveTranscriptBuffer {
             entry.push(trimmed.to_string());
             changed = true;
         }
-        changed
+        IdentifierMergeResult {
+            changed,
+            forked_to_label: None,
+        }
+    }
+
+    /// When Speechmatics reuses a diarization label for a different physical
+    /// voice, split **future** word-tags onto a fresh anonymous cluster.
+    /// Past segments keep their original attribution.
+    fn fork_diarization_label_on_disjoint_identifiers(
+        &self,
+        label: &str,
+        incoming_identifiers: &[String],
+    ) -> Option<String> {
+        if label.is_empty() || incoming_identifiers.is_empty() {
+            return None;
+        }
+        if self
+            .future_label_redirect
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(label)
+        {
+            log::debug!(
+                "[lumen] skip fork for label '{}': user correction already routes future words",
+                label
+            );
+            return None;
+        }
+
+        let new_label = self.next_internal_label();
+        let now = now_ms();
+        let new_speaker_id = Uuid::new_v4().to_string();
+        let new_speaker = SpeakerRow {
+            id: new_speaker_id.clone(),
+            meeting_id: self.meeting_id.clone(),
+            label: new_label.clone(),
+            name: None,
+            voice_profile_id: None,
+            match_source: "unknown".to_string(),
+            created_at: now,
+            updated_at: None,
+        };
+
+        {
+            let mut speakers = self
+                .speakers_by_label
+                .write()
+                .expect("speakers lock poisoned");
+            speakers.insert(new_label.clone(), new_speaker);
+        }
+
+        self.future_label_redirect
+            .write()
+            .expect("future label redirect lock poisoned")
+            .insert(label.to_string(), new_speaker_id);
+
+        {
+            let mut pending = self
+                .pending_identifiers_by_label
+                .write()
+                .expect("pending identifiers lock poisoned");
+            pending.insert(
+                new_label.clone(),
+                incoming_identifiers
+                    .iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+            );
+        }
+
+        log::info!(
+            "[lumen] forked diarization label '{}' after disjoint voice-prints; \
+             future words bearing '{}' route to the new cluster '{}'",
+            label,
+            label,
+            new_label,
+        );
+        Some(new_label)
     }
 
     /// Inserts or updates a manually created speaker row (per-line correction).
@@ -274,6 +480,36 @@ impl LiveTranscriptBuffer {
             return false;
         }
         let now = now_ms();
+
+        // GUARD 0 — user-correction overrides auto-recognition.
+        //
+        // If the user used per-line correction to redirect this cluster's
+        // future words to a specific target speaker, do NOT re-apply
+        // auto-recognition. Without this guard the next wire-label echo
+        // (`lumen-{X}`) from Speechmatics' biometric matcher would call
+        // back through here and reset the OLD anonymous cluster row's
+        // name/vp_id to X — visually the badge would flip back to X even
+        // though future words are routed to G via `future_label_redirect`.
+        //
+        // The redirect map is checked before we even touch the speakers
+        // map, so this is a fast read-lock-only short-circuit.
+        let redirected = self
+            .future_label_redirect
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(label);
+        if redirected {
+            log::debug!(
+                "[lumen] speaker recognition skipped for label '{}': user-corrected via \
+                 future_label_redirect (incoming vp_id={}, name='{}'). Per-line correction \
+                 is authoritative over Speechmatics' biometric matcher.",
+                label,
+                voice_profile_id,
+                trimmed,
+            );
+            return false;
+        }
+
         let mut map = self
             .speakers_by_label
             .write()
@@ -316,20 +552,25 @@ impl LiveTranscriptBuffer {
             return false;
         };
 
-        // GUARD 2 — mid-session flip on a SINGLE cluster. Once a speaker has
-        // been linked to a voice profile, refuse to overwrite that link with
-        // a DIFFERENT profile (e.g. Speechmatics flipping "Alice" → "Bob" on
-        // the same cluster). First match wins. Manual reassignment
-        // (`redirect_diarization_label_to_speaker`) bypasses this — it sets
-        // `match_source = "manual"`.
+        // GUARD 2 — mid-session flip on a SINGLE cluster. Once a cluster has
+        // been linked to ANY voice profile, refuse to overwrite that link
+        // with a different profile. First match wins.
+        //
+        // Earlier builds gated this on `match_source == "voice_library"`,
+        // which let a wire-label echo (`lumen-{Z}`) flip a manually-named or
+        // user-corrected cluster back to a different person — the "existing
+        // X identified as Z" bug. Whole-cluster manual reassignment
+        // (`redirect_diarization_label_to_speaker`) bypasses this guard by
+        // bypassing this function entirely.
         if let Some(existing_vp_id) = speaker.voice_profile_id.as_deref() {
-            if existing_vp_id != voice_profile_id && speaker.match_source == "voice_library" {
+            if existing_vp_id != voice_profile_id {
                 log::warn!(
                     "[lumen] speaker recognition flip suppressed for label '{}' \
-                     (current vp_id={}, incoming vp_id={}, incoming name={}); \
-                     keeping first recognition. Use manual reassignment if needed.",
+                     (current vp_id={}, source='{}', incoming vp_id={}, name='{}'); \
+                     keeping first attachment. Use manual reassignment if needed.",
                     label,
                     existing_vp_id,
+                    speaker.match_source,
                     voice_profile_id,
                     trimmed,
                 );
@@ -431,17 +672,38 @@ impl LiveTranscriptBuffer {
             .map(|(sid, _)| sid)
     }
 
-    /// Point a Speechmatics word-tag at `target` for subsequent finals without
-    /// rewriting segment rows that already landed. Currently only used by tests.
-    #[allow(dead_code)]
+    /// Point a Speechmatics diarization label (`S1`, `S2`, …) at `target` for
+    /// **subsequent** word-tags only. Already-landed segments keep their
+    /// original `speaker_id` and the original anonymous cluster row stays in
+    /// `speakers_by_label` (so the Speakers strip still shows it for the old
+    /// lines). New words bearing this label go to `target.id` via the
+    /// `future_label_redirect` overlay consulted in `push_final_segment`.
+    ///
+    /// Used by per-line correction to make the same physical voice keep
+    /// resolving to the corrected speaker after a single relabel — without
+    /// destroying the original cluster's past attribution.
     pub fn route_diarization_label_for_future_segments(&self, label: &str, target: &SpeakerRow) {
         if label.is_empty() {
             return;
         }
-        self.speakers_by_label
+        // Make sure the target row is addressable via `speakers_by_label`. The
+        // line-correction caller registers it via `register_manual_speaker`
+        // first, but we re-insert here defensively in case a future caller
+        // forgets — the redirect would otherwise fall back to the old label
+        // lookup at the next final segment.
+        {
+            let mut map = self
+                .speakers_by_label
+                .write()
+                .expect("speakers lock poisoned");
+            if !map.values().any(|s| s.id == target.id) {
+                map.insert(target.label.clone(), target.clone());
+            }
+        }
+        self.future_label_redirect
             .write()
-            .expect("speakers lock poisoned")
-            .insert(label.to_string(), target.clone());
+            .expect("future label redirect lock poisoned")
+            .insert(label.to_string(), target.id.clone());
     }
 
     /// Point a diarization label (e.g. `S1`) at `target`, reassign every
@@ -780,6 +1042,73 @@ mod tests {
     }
 
     #[test]
+    fn voice_profile_recognition_blocked_by_redirect_overlay() {
+        // GUARD 0: once per-line correction has set up a future redirect for
+        // this label, auto-recognition must NOT re-name the underlying
+        // anonymous cluster. Otherwise the user sees the OLD row flip back to
+        // the auto-recognized name every time Speechmatics echoes the wire
+        // label on a new word — exactly the "I relabel as G but it keeps as X"
+        // failure mode from the field.
+        let b = LiveTranscriptBuffer::new("m-guard0".into());
+        let (s1, _) = b.push_final_segment(0, 100, "hi".into(), None, None, Some("S1"));
+        let _s1_id = s1.speaker_id.expect("s1 id");
+        // Per-line correction sets up the redirect from S1 → G.
+        let g_target = SpeakerRow {
+            id: "sp-g".into(),
+            meeting_id: "m-guard0".into(),
+            label: "M1".into(),
+            name: Some("G".into()),
+            voice_profile_id: Some("vp-g".into()),
+            match_source: "manual".into(),
+            created_at: now_ms(),
+            updated_at: None,
+        };
+        b.register_manual_speaker(g_target.clone());
+        b.route_diarization_label_for_future_segments("S1", &g_target);
+
+        // Speechmatics wire-label echo arrives and would normally name S1 as X.
+        let recognized = b.apply_voice_profile_recognition_for_label("S1", "vp-x", "X");
+        assert!(
+            !recognized,
+            "GUARD 0 must skip recognition for redirected labels"
+        );
+        // Source row stays anonymous.
+        let snap = b.snapshot_speakers();
+        let s1_row = snap
+            .iter()
+            .find(|s| s.label == "S1")
+            .expect("S1 still in snapshot");
+        assert!(s1_row.name.is_none());
+        assert!(s1_row.voice_profile_id.is_none());
+    }
+
+    #[test]
+    fn voice_profile_recognition_blocked_when_cluster_was_manually_named() {
+        // Strengthened GUARD 2: any existing vp_id mismatch blocks the new
+        // attempt, regardless of `match_source`. Earlier builds only
+        // suppressed `voice_library → voice_library` flips, which let a
+        // wire-label echo overwrite a manually-named cluster.
+        let b = LiveTranscriptBuffer::new("m-guard2".into());
+        let (row, _) = b.push_final_segment(0, 100, "hi".into(), None, None, Some("S1"));
+        let s1_id = row.speaker_id.expect("s1 id");
+        // Manual rename path: name + match_source = "manual" via the buffer.
+        b.apply_speaker_name_if_in_buffer(&s1_id, "Alice");
+        b.apply_voice_profile_link_in_buffer(&s1_id, "vp-alice");
+
+        // Speechmatics' biometric matcher now (incorrectly) wants to flip
+        // this cluster to Bob via a wire-label echo. Must be refused.
+        let flipped = b.apply_voice_profile_recognition_for_label("S1", "vp-bob", "Bob");
+        assert!(
+            !flipped,
+            "GUARD 2 must block flips against manually-set clusters too"
+        );
+        let snap = b.snapshot_speakers();
+        let s1 = snap.iter().find(|s| s.label == "S1").expect("S1");
+        assert_eq!(s1.voice_profile_id.as_deref(), Some("vp-alice"));
+        assert_eq!(s1.name.as_deref(), Some("Alice"));
+    }
+
+    #[test]
     fn voice_profile_recognition_refuses_cross_cluster_attachment() {
         // Regression for the user's second report ("still wrong but
         // improvements"): Speechmatics's biometric matcher can attribute
@@ -928,16 +1257,34 @@ mod tests {
     }
 
     #[test]
-    fn pending_identifiers_refuse_disjoint_merge_for_same_label() {
-        let b = LiveTranscriptBuffer::new("m-disjoint".into());
-        assert!(b.merge_pending_identifiers_for_label("S1", &["id-a".into()]));
-        let second = b.merge_pending_identifiers_for_label("S1", &["id-b".into()]);
+    fn pending_identifiers_fork_on_disjoint_merge_for_same_label() {
+        let b = LiveTranscriptBuffer::new("m-fork".into());
+        let (r1, _) = b.push_final_segment(0, 100, "a".into(), Some("en".into()), None, Some("S1"));
+        let s1_id = r1.speaker_id.clone().expect("s1 id");
         assert!(
-            !second,
-            "disjoint identifier sets for the same label must not be merged"
+            b.merge_pending_identifiers_for_label("S1", &["id-a".into()])
+                .changed
         );
-        let pending = b.pending_identifiers_for_label("S1");
-        assert_eq!(pending, vec!["id-a"]);
+        let fork = b.merge_pending_identifiers_for_label("S1", &["id-b".into()]);
+        assert!(
+            fork.forked_to_label.is_some(),
+            "disjoint identifier sets must fork a fresh cluster"
+        );
+        let fork_label = fork.forked_to_label.expect("fork label");
+        assert_eq!(b.pending_identifiers_for_label("S1"), vec!["id-a"]);
+        assert_eq!(b.pending_identifiers_for_label(&fork_label), vec!["id-b"]);
+
+        let (r2, _) =
+            b.push_final_segment(100, 200, "b".into(), Some("en".into()), None, Some("S1"));
+        assert_ne!(
+            r2.speaker_id.as_deref(),
+            Some(s1_id.as_str()),
+            "future S1 words must route to the forked cluster"
+        );
+        assert_eq!(
+            b.speaker_id_by_label(&fork_label).as_deref(),
+            r2.speaker_id.as_deref()
+        );
     }
 
     #[test]
@@ -945,7 +1292,10 @@ mod tests {
         let b = LiveTranscriptBuffer::new("m-pend".into());
         let (row, _) =
             b.push_final_segment(0, 100, "a".into(), Some("en".into()), None, Some("S1"));
-        assert!(b.merge_pending_identifiers_for_label("S1", &["id-a".into(), "id-a".into()]));
+        assert!(
+            b.merge_pending_identifiers_for_label("S1", &["id-a".into(), "id-a".into()])
+                .changed
+        );
         let sid = row.speaker_id.expect("sid");
         let drained = b.take_pending_identifiers_for_speaker(&sid);
         assert_eq!(drained, vec!["id-a".to_string()]);
@@ -994,6 +1344,11 @@ mod tests {
 
     #[test]
     fn route_label_for_future_segments_does_not_rewrite_past_segments() {
+        // User-reported regression: when the user reassigns a single line from
+        // anonymous "S1" to a new speaker "Bob", future words tagged "S1"
+        // should resolve to Bob — without overwriting past segments and
+        // without erasing the old S1 row (other past lines may still belong
+        // to it).
         let b = LiveTranscriptBuffer::new("m-future".into());
         let (first, _) = b.push_final_segment(0, 500, "old".into(), None, None, Some("S1"));
         let old_id = first.speaker_id.clone().expect("S1 speaker");
@@ -1009,13 +1364,32 @@ mod tests {
         };
         b.register_manual_speaker(target.clone());
         b.route_diarization_label_for_future_segments("S1", &target);
+
+        // Past segment keeps its original speaker_id.
         assert_eq!(
             b.snapshot_segments()[0].speaker_id.as_deref(),
             Some(old_id.as_str()),
             "already-landed segments must not be rewritten"
         );
+        // Old anonymous S1 row stays in the speaker map so past segments still
+        // resolve to something the UI can render.
+        let snapshot = b.snapshot_speakers();
+        assert!(
+            snapshot.iter().any(|s| s.id == old_id),
+            "old anonymous cluster row must remain addressable so past lines render"
+        );
+        assert!(
+            snapshot.iter().any(|s| s.id == "sp-bob"),
+            "target speaker must be in the snapshot for future lines to render"
+        );
+
+        // New words tagged S1 go to Bob via the future-redirect overlay.
         let (second, _) = b.push_final_segment(600, 1000, "new".into(), None, None, Some("S1"));
         assert_eq!(second.speaker_id.as_deref(), Some("sp-bob"));
+
+        // A second future S1 word also goes to Bob (route is sticky).
+        let (third, _) = b.push_final_segment(1000, 1500, "later".into(), None, None, Some("S1"));
+        assert_eq!(third.speaker_id.as_deref(), Some("sp-bob"));
     }
 
     #[test]

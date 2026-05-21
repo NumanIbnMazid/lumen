@@ -22,7 +22,8 @@
         "devtools": false,
         "resizable": true,
         "fullscreen": false,
-        "maximized": true
+        "maximized": true,
+        "backgroundColor": "#07070b"
       }
     ],
     "security": {

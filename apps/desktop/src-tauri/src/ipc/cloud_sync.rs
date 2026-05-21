@@ -62,7 +62,7 @@ fn build_status_summary(db: &DbHandle, url_configured: bool) -> Result<SyncStatu
         });
     }
 
-    let settings = crate::ipc::settings::get_settings();
+    let settings = crate::ipc::settings::load_settings_from_disk();
     let cloud_sync_paused = settings.cloud_sync_paused;
     let supabase_env = supabase_auth::is_supabase_env_configured();
     let auth = supabase_auth::auth_status().ok();
@@ -234,7 +234,7 @@ pub async fn get_sync_status_summary(
 
 #[tauri::command]
 pub fn get_sync_pause_state() -> bool {
-    crate::ipc::settings::get_settings().cloud_sync_paused
+    crate::ipc::settings::load_settings_from_disk().cloud_sync_paused
 }
 
 #[tauri::command]
@@ -246,7 +246,7 @@ pub async fn set_sync_pause_state(
     let db = db.inner().clone();
     let app = app_handle.clone();
     tokio::task::spawn_blocking(move || {
-        let mut settings = crate::ipc::settings::get_settings();
+        let mut settings = crate::ipc::settings::get_settings_with_db(&db);
         settings.cloud_sync_paused = paused;
         crate::ipc::settings::save_settings_inner(&app, &db, settings)
     })

@@ -1,10 +1,12 @@
-//! Two-source audio mixer that runs at 16 kHz mono and produces a single
-//! time-aligned i16 PCM stream for the WAV writer and the transcription ring.
+//! Two-source audio mixer that runs at [`MIXED_RATE`] mono and produces a
+//! single time-aligned i16 PCM stream for the WAV writer and the transcription
+//! ring.
 //!
 //! Why this exists: mic + system-audio callbacks each fire on independent
-//! clocks at ~16 kHz. If both wrote into the same WAV writer / ring buffer
-//! directly, the output would receive ~32 kHz of interleaved chunks marked
-//! as 16 kHz — playback would be 2× length and audibly choppy. The mixer
+//! clocks at the device native rate (typically 48 kHz). If both wrote into
+//! the same WAV writer / ring buffer directly, the output would receive ~2×
+//! the nominal sample rate of interleaved chunks — playback would sound wrong
+//! length and audibly choppy. The mixer
 //! drains both sources at a fixed cadence, sums them sample-by-sample, and
 //! is the sole producer for downstream consumers.
 //!
@@ -28,20 +30,42 @@ use hound::WavWriter;
 
 use crate::audio::AudioRingBuffer;
 
-pub const MIXED_RATE: u32 = 16_000;
+/// Mixer / WAV-storage sample rate.
+///
+/// **48 kHz mono i16**. The mic and the WASAPI/CoreAudio loopback callbacks
+/// almost always deliver 48 kHz native on modern hardware (44.1 kHz on a
+/// minority of mics). Storing at 48 kHz lets the `StreamResampler` no-op in
+/// the common case — no per-callback resampling, no aliasing artifacts in
+/// the saved WAV, and the full audible band (up to ~24 kHz Nyquist) is
+/// preserved.
+///
+/// Previously this was `16_000` to match Speechmatics' wire format. That
+/// saved disk footprint at the cost of:
+///   1. Audible aliasing in the WAV — linear-interpolation downsampling in
+///      `StreamResampler` had no anti-alias filter, so frequencies above
+///      8 kHz folded back as a constant low-amplitude hiss. Users heard it
+///      as "system-generated noise" during playback.
+///   2. Dull / "telephone" voice quality — the 8 kHz brick-wall cut removed
+///      the upper formants and sibilance that make voices sound natural.
+///
+/// The Speechmatics path resamples on the way out
+/// (`encode_frame_bytes` → `resample_to_16k`), so the wire format the STT
+/// engine sees is unchanged.
+pub const MIXED_RATE: u32 = 48_000;
 /// Mixer / WAV-write cadence.
 ///
-/// 20 ms (320 samples @ 16 kHz) lands in the industry-recommended sweet spot
-/// for streaming STT (Deepgram, Speechmatics, AssemblyAI all suggest 20-100 ms
-/// audio frames). Going below this added WebSocket framing + tokio scheduling
-/// overhead with no measurable server-side latency reduction — Speechmatics
-/// re-buffers internally before running inference, so a 10 ms wire frame just
-/// becomes a smaller piece of the same server-side buffer.
+/// 20 ms (960 samples @ 48 kHz, 320 @ 16 kHz post-downsample) lands in the
+/// industry-recommended sweet spot for streaming STT (Deepgram, Speechmatics,
+/// AssemblyAI all suggest 20-100 ms audio frames). Going below this added
+/// WebSocket framing + tokio scheduling overhead with no measurable
+/// server-side latency reduction — Speechmatics re-buffers internally
+/// before running inference, so a 10 ms wire frame just becomes a smaller
+/// piece of the same server-side buffer.
 ///
 /// The actual capture-to-wire latency win on this codebase comes from the
 /// `disable_nagle` flag on the WebSocket connect, not from shrinking the tick.
 const TICK_MS: u64 = 20;
-const TICK_SAMPLES: usize = (MIXED_RATE as u64 * TICK_MS / 1000) as usize; // 320
+const TICK_SAMPLES: usize = (MIXED_RATE as u64 * TICK_MS / 1000) as usize; // 960 @ 48 kHz
 
 /// Per-source queue cap (~4 seconds). Hard cap prevents unbounded growth when
 /// one capture path runs ahead of the mixer (bursty loopback on Win/macOS).
@@ -227,58 +251,47 @@ fn mixer_loop(state: Arc<MixerState>) {
     let mut mixed: Vec<f32> = vec![0.0; TICK_SAMPLES];
     let mut i16_mixed: Vec<i16> = vec![0; TICK_SAMPLES];
 
-    let mut catch_up_ticks = 0u32;
-    const MAX_CATCH_UP_TICKS: u32 = 5;
-    // Per-wake drain cap. Steady state at real-time pace produces ~1 chunk
-    // per 20 ms tick (=1 here). When the input bursts — common on Windows
-    // WASAPI loopback (40–100 ms callback buffers) and on cpal recoveries —
-    // we want to drain everything that's already arrived in this wake, not
-    // dribble it out one 20 ms chunk per future tick (which adds up to the
-    // backlog size in pure latency). 50 chunks = 1 second of catch-up, well
-    // beyond any realistic device callback burst yet bounded enough that a
-    // single tick can't monopolise the WAV writer or the AGC.
-    const MAX_CHUNKS_PER_WAKE: usize = 50;
+    // When the worker stalls (CPU contention, long AGC), emit every missed 20 ms
+    // tick — capped per spin so one long pause cannot block for seconds.
+    const MAX_TICKS_PER_SPIN: u32 = 25; // 500 ms
 
     while !state.stop_flag.load(Ordering::SeqCst) {
         let now = Instant::now();
         if now < next {
-            std::thread::sleep((next - now).min(tick));
-            continue;
-        }
-        next += tick;
-        catch_up_ticks = catch_up_ticks.saturating_add(1);
-        if catch_up_ticks > MAX_CATCH_UP_TICKS {
-            next = Instant::now() + tick;
-            catch_up_ticks = 0;
-        }
-
-        if state.paused.load(Ordering::SeqCst) {
+            std::thread::sleep(next - now);
             continue;
         }
 
-        // Drain every chunk that's already available in this wake (capped) so
-        // we never leave audio sitting in mic_buf/sys_buf for an extra tick.
-        for _ in 0..MAX_CHUNKS_PER_WAKE {
-            if !drain_one_chunk(
+        let mut ticks_this_spin = 0u32;
+        while now >= next && ticks_this_spin < MAX_TICKS_PER_SPIN {
+            if state.stop_flag.load(Ordering::SeqCst) {
+                break;
+            }
+
+            if state.paused.load(Ordering::SeqCst) {
+                // Timeline must keep moving through pause so playback duration
+                // matches wall time and transcript offsets stay aligned.
+                write_silence_tick(&state, &mut i16_mixed);
+            } else if !drain_one_chunk(
                 &state,
                 &mut mic_chunk,
                 &mut sys_chunk,
                 &mut mixed,
                 &mut i16_mixed,
             ) {
-                break;
+                // Capture briefly underran (resampler warm-up, device callback gap).
+                write_silence_tick(&state, &mut i16_mixed);
             }
+
+            next += tick;
+            ticks_this_spin += 1;
         }
     }
 
-    // Final drain so the WAV file ends with everything that was queued.
-    while drain_one_chunk(
-        &state,
-        &mut mic_chunk,
-        &mut sys_chunk,
-        &mut mixed,
-        &mut i16_mixed,
-    ) {}
+    // Drop any tail still queued — do not append it without matching timeline
+    // ticks (that skews sample count vs header rate and sounds slow / crackly).
+    state.mic_buf.lock().unwrap().clear();
+    state.sys_buf.lock().unwrap().clear();
 }
 
 /// Returns true if any samples were written this call.
@@ -372,6 +385,21 @@ fn drain_one_chunk(
 
     state.output_ring.push(i16_mixed);
     true
+}
+
+/// Emit one zero-filled mixer tick so the WAV sample count tracks real time.
+fn write_silence_tick(state: &MixerState, i16_mixed: &mut Vec<i16>) {
+    i16_mixed.clear();
+    i16_mixed.resize(TICK_SAMPLES, 0);
+    if let Some(w) = state.writer.lock().unwrap().as_mut() {
+        for &s in i16_mixed.iter() {
+            if w.write_sample(s).is_err() {
+                log::warn!("[mixer] wav write_sample failed (disk full?)");
+                break;
+            }
+        }
+    }
+    state.output_ring.push(i16_mixed);
 }
 
 /// When mic and system chunks carry strongly similar content (common when
@@ -507,7 +535,7 @@ impl StreamResampler {
         }
     }
 
-    /// Append `chunk` and return newly produced 16 kHz mono samples.
+    /// Append `chunk` and return newly produced [`MIXED_RATE`] mono samples.
     pub fn push_and_resample(&mut self, chunk: &[f32]) -> Vec<f32> {
         if chunk.is_empty() {
             return Vec::new();
@@ -516,8 +544,38 @@ impl StreamResampler {
             return chunk.to_vec();
         }
         self.pending.extend_from_slice(chunk);
-        if self.pending.len() < 2 {
+        self.resample_pending()
+    }
+
+    /// Drain any samples still held in `pending` (call when a capture stream stops).
+    pub fn flush(&mut self) -> Vec<f32> {
+        if self.pending.is_empty() {
             return Vec::new();
+        }
+        if self.pending.len() == 1 {
+            let tail = self.pending[0];
+            self.pending.clear();
+            self.phase = 0.0;
+            return vec![tail];
+        }
+        let mut out = self.resample_pending();
+        if !self.pending.is_empty() {
+            let tail = *self.pending.last().unwrap();
+            out.push(tail);
+            self.pending.clear();
+            self.phase = 0.0;
+        }
+        out
+    }
+
+    fn resample_pending(&mut self) -> Vec<f32> {
+        if self.pending.is_empty() {
+            return Vec::new();
+        }
+        // Linear interpolation needs two points; hold the previous tail instead
+        // of stalling capture when a callback lands with a single fresh sample.
+        if self.pending.len() == 1 {
+            self.pending.push(self.pending[0]);
         }
 
         let step = self.native_rate as f64 / MIXED_RATE as f64;
@@ -542,7 +600,7 @@ impl StreamResampler {
     }
 }
 
-/// Linear-interpolation resample from any rate to `MIXED_RATE` (16 kHz).
+/// Linear-interpolation resample from any rate to `MIXED_RATE` (48 kHz).
 /// Stateless reference for tests; live paths use [`StreamResampler`].
 #[cfg(test)]
 pub fn resample_to_mixed(samples: &[f32], native_rate: u32) -> Vec<f32> {
@@ -578,6 +636,38 @@ mod resampler_tests {
     }
 
     #[test]
+    fn stream_resampler_emits_after_single_sample_callback() {
+        let mut r = StreamResampler::new(44_100);
+        let first = r.push_and_resample(&[0.25]);
+        assert!(
+            !first.is_empty(),
+            "first callback with one sample must not stall until a second callback"
+        );
+        let second = r.push_and_resample(&[0.5, 0.75]);
+        assert!(!second.is_empty());
+    }
+
+    #[test]
+    fn stream_resampler_48k_noop_preserves_length() {
+        let mut r = StreamResampler::new(MIXED_RATE);
+        let chunk: Vec<f32> = (0..960).map(|i| i as f32 * 0.001).collect();
+        let out = r.push_and_resample(&chunk);
+        assert_eq!(out.len(), chunk.len());
+    }
+
+    #[test]
+    fn tick_samples_match_mixed_rate_cadence() {
+        assert_eq!(MIXED_RATE, 48_000);
+        assert_eq!(TICK_SAMPLES, 960);
+        assert_eq!(TICK_MS, 20);
+        let ticks_per_second = 1000 / TICK_MS;
+        assert_eq!(
+            ticks_per_second as usize * TICK_SAMPLES,
+            MIXED_RATE as usize
+        );
+    }
+
+    #[test]
     fn stream_resampler_is_continuous_across_chunks() {
         let rate = 48_000u32;
         let mut r = StreamResampler::new(rate);
@@ -605,5 +695,103 @@ mod resampler_tests {
             max_delta < 0.02,
             "chunked resample diverged from whole-file resample (max_delta={max_delta})"
         );
+    }
+}
+
+#[cfg(test)]
+mod timeline_tests {
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use hound::{SampleFormat, WavSpec, WavWriter};
+
+    use super::*;
+    use crate::audio::AudioRingBuffer;
+
+    fn temp_wav_path(label: &str) -> PathBuf {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "lumen_mixer_{label}_{}_{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        path
+    }
+
+    #[test]
+    fn mixer_emits_silence_when_capture_underruns() {
+        let wav_path = temp_wav_path("silence");
+        let spec = WavSpec {
+            channels: 1,
+            sample_rate: MIXED_RATE,
+            bits_per_sample: 16,
+            sample_format: SampleFormat::Int,
+        };
+        let writer: SharedWriter = Arc::new(Mutex::new(Some(
+            WavWriter::create(&wav_path, spec).expect("create wav"),
+        )));
+        let ring = Arc::new(AudioRingBuffer::new());
+        let rms = Arc::new(Mutex::new(0.0_f32));
+        let mixer = Mixer::new(Arc::clone(&writer), ring, rms, false);
+
+        std::thread::sleep(Duration::from_millis(120));
+        mixer.stop_and_finalize().expect("finalize");
+
+        let reader = hound::WavReader::open(&wav_path).expect("open wav");
+        let sample_count = reader.len() as usize;
+        // ~120 ms → ~6 ticks × 960 samples; allow scheduler jitter.
+        assert!(
+            sample_count >= TICK_SAMPLES * 4 && sample_count <= TICK_SAMPLES * 8,
+            "expected ~5–6 silence ticks (~4800–5760 samples), got {sample_count}"
+        );
+        let _ = std::fs::remove_file(&wav_path);
+    }
+
+    #[test]
+    fn mixer_keeps_sample_count_aligned_with_realtime_feed() {
+        let wav_path = temp_wav_path("realtime");
+        let spec = WavSpec {
+            channels: 1,
+            sample_rate: MIXED_RATE,
+            bits_per_sample: 16,
+            sample_format: SampleFormat::Int,
+        };
+        let writer: SharedWriter = Arc::new(Mutex::new(Some(
+            WavWriter::create(&wav_path, spec).expect("create wav"),
+        )));
+        let ring = Arc::new(AudioRingBuffer::new());
+        let rms = Arc::new(Mutex::new(0.0_f32));
+        let mixer = Arc::new(Mixer::new(
+            Arc::clone(&writer),
+            Arc::clone(&ring),
+            rms,
+            false,
+        ));
+
+        let feeder = Arc::clone(&mixer);
+        let feed_ticks = 8u32;
+        let feeder_join = std::thread::spawn(move || {
+            for _ in 0..feed_ticks {
+                feeder.push_mic(&vec![0.2_f32; TICK_SAMPLES]);
+                std::thread::sleep(Duration::from_millis(TICK_MS));
+            }
+        });
+
+        feeder_join.join().expect("feeder join");
+        std::thread::sleep(Duration::from_millis(40));
+        mixer.stop_and_finalize().expect("finalize");
+
+        let reader = hound::WavReader::open(&wav_path).expect("open wav");
+        let sample_count = reader.len() as usize;
+        let expected = feed_ticks as usize * TICK_SAMPLES;
+        assert!(
+            sample_count >= expected && sample_count <= expected + TICK_SAMPLES * 3,
+            "expected ~{expected} samples for {feed_ticks} realtime ticks, got {sample_count}"
+        );
+        let _ = std::fs::remove_file(&wav_path);
     }
 }

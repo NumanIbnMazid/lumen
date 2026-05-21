@@ -118,8 +118,8 @@ pub enum SyncPushTable {
     Meeting,
     Device,
     UserPreferences,
+    SummaryCustomTemplate,
     VoiceProfile,
-    VoiceEmbedding,
     VoiceProfileIdentifier,
     Recording,
     TranscriptDocument,
@@ -136,8 +136,8 @@ impl SyncPushTable {
             Self::Meeting => "meeting",
             Self::Device => "device",
             Self::UserPreferences => "user_preferences",
+            Self::SummaryCustomTemplate => "summary_custom_template",
             Self::VoiceProfile => "voice_profile",
-            Self::VoiceEmbedding => "voice_embedding",
             Self::VoiceProfileIdentifier => "voice_profile_identifier",
             Self::Recording => "recording",
             Self::TranscriptDocument => "transcript_document",
@@ -158,8 +158,8 @@ pub const SYNC_STATE_CLAIM_ORDER_BY: &str = "CASE table_name \
   WHEN 'meeting' THEN 0 \
   WHEN 'device' THEN 1 \
   WHEN 'user_preferences' THEN 2 \
-  WHEN 'voice_profile' THEN 3 \
-  WHEN 'voice_embedding' THEN 4 \
+  WHEN 'summary_custom_template' THEN 3 \
+  WHEN 'voice_profile' THEN 4 \
   WHEN 'voice_profile_identifier' THEN 5 \
   WHEN 'recording' THEN 6 \
   WHEN 'transcript_document' THEN 7 \
@@ -460,6 +460,21 @@ pub struct DevicePushRow {
 pub struct UserPreferencesPushRow {
     pub user_id: String,
     pub payload_json: String,
+    pub updated_at: i64,
+    pub deleted_at: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SummaryCustomTemplatePushRow {
+    pub id: String,
+    pub user_id: String,
+    pub name: String,
+    pub icon: String,
+    pub created_by: String,
+    pub session_context: String,
+    pub instructions: String,
+    pub sections_json: String,
+    pub position: i64,
     pub updated_at: i64,
     pub deleted_at: Option<i64>,
 }
