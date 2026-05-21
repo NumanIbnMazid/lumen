@@ -1258,13 +1258,6 @@ impl DbHandle {
         Ok(())
     }
 
-    /// After the user resolves a transcript conflict with keep_local, the next cloud push must
-    /// bypass Turso OCC so the winning local row is published without re-opening the conflict.
-    pub fn set_transcript_force_cloud_push(&self, meeting_id: &str) -> Result<(), DbError> {
-        let conn = self.conn.lock().unwrap();
-        Self::set_transcript_force_cloud_push_conn(&conn, meeting_id)
-    }
-
     pub fn transcript_force_cloud_push_pending(&self, meeting_id: &str) -> bool {
         let conn = self.conn.lock().unwrap();
         Self::transcript_force_cloud_push_conn(&conn, meeting_id)

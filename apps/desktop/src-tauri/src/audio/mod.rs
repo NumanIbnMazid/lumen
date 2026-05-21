@@ -303,16 +303,7 @@ impl RecordingHandle {
         })
     }
 
-    /// Result of phase 1 of stopping: capture has been halted and the raw WAV
-    /// is finalized on disk. The expensive encryption step still needs to run
-    /// on a background thread via [`finalize_encryption`] so the IPC caller
-    /// can return immediately.
-    pub fn stop_capture(&self) -> Result<StopCapture, AudioError> {
-        let pending = self.stop_capture_begin()?;
-        Self::finish_capture(pending)
-    }
-
-    /// Phase 2 of stop: AES-encrypt the raw WAV produced by [`stop_capture`]
+    /// Phase 2 of stop: AES-encrypt the raw WAV produced by [`stop_capture_begin`]
     /// and remove the plaintext. This is the CPU/IO-heavy step; the IPC layer
     /// runs it on a worker thread so the UI never waits on it.
     pub fn finalize_encryption(wav_path: &std::path::Path) -> Result<PathBuf, AudioError> {
