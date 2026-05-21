@@ -133,6 +133,9 @@ fn cloud_sync_tick_mutex() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
+/// Set false after the worker's first successful remote ping so boot pulls remote state before push.
+static BOOT_PULL_BEFORE_PUSH: AtomicBool = AtomicBool::new(true);
+
 /// Latest Turso ping outcome for diagnostics (`None` if ping never ran with full credentials).
 pub fn last_remote_ping_succeeded() -> Option<bool> {
     match LAST_REMOTE_PING_OUTCOME.load(Ordering::SeqCst) {
@@ -632,6 +635,15 @@ pub async fn run_cloud_sync_tick_with_outcome(
         return SyncTickOutcome::NeedsRetry;
     }
 
+    // On cold start, pull remote rows before pushing so stale local queue entries do not
+    // create false OCC conflicts against already-synced Turso state.
+    if BOOT_PULL_BEFORE_PUSH.swap(false, Ordering::SeqCst) {
+        match super::pull_tick::pull_once_after_ping(db).await {
+            Ok(()) => record_pulled_now(),
+            Err(e) => log::warn!("cloud sync boot pull: {e}"),
+        }
+    }
+
     let max_push_rounds = max_push_rounds_per_tick();
     let mut push_ok = true;
     let mut hit_round_cap = false;
@@ -681,6 +693,72 @@ pub async fn run_cloud_sync_tick_with_outcome(
 
 /// One push batch after a successful ping. Returns `Ok(true)` if work was claimed (more batches may
 /// be needed), `Ok(false)` if there was nothing to send.
+async fn maybe_reconcile_after_empty_remote(
+    db: &std::sync::Arc<crate::db::DbHandle>,
+    url: &str,
+    token: &str,
+) -> Result<(), String> {
+    let db_check = db.clone();
+    let stats = tokio::task::spawn_blocking(move || {
+        let local_meetings = db_check.count_active_meetings()?;
+        let local_voice_profiles = db_check.count_active_voice_profiles()?;
+        let local_templates = db_check.count_active_summary_custom_templates()?;
+        let pending = db_check.sync_pending_count()?;
+        Ok::<_, crate::db::DbError>((
+            local_meetings,
+            local_voice_profiles,
+            local_templates,
+            pending,
+        ))
+    })
+    .await
+    .map_err(|e| format!("reconcile stats join: {e}"))?
+    .map_err(|e| format!("reconcile stats: {e}"))?;
+
+    let (local_meetings, local_voice_profiles, local_templates, pending) = stats;
+    if pending > 0 {
+        return Ok(());
+    }
+    if local_meetings == 0 && local_voice_profiles == 0 && local_templates == 0 {
+        return Ok(());
+    }
+
+    let remote_db = libsql::Builder::new_remote(url.to_owned(), token.to_owned())
+        .build()
+        .await
+        .map_err(|e| format!("libsql build: {e}"))?;
+    let remote_conn = remote_db
+        .connect()
+        .map_err(|e| format!("libsql connect: {e}"))?;
+
+    let user_id = super::cloud_sync_actor_user_id();
+    let remote_meetings =
+        super::turso::count_remote_active_meetings(&remote_conn, &user_id).await?;
+    let remote_voice_profiles =
+        super::turso::count_remote_active_voice_profiles(&remote_conn, &user_id).await?;
+    let remote_templates =
+        super::turso::count_remote_active_summary_custom_templates(&remote_conn, &user_id).await?;
+
+    let meetings_missing = local_meetings > 0 && remote_meetings == 0;
+    let voice_profiles_missing = local_voice_profiles > 0 && remote_voice_profiles == 0;
+    let templates_missing = local_templates > 0 && remote_templates == 0;
+    if !meetings_missing && !voice_profiles_missing && !templates_missing {
+        return Ok(());
+    }
+
+    log::info!(
+        "cloud sync: remote missing local data (meetings local={local_meetings} remote={remote_meetings}, \
+         voice_profiles local={local_voice_profiles} remote={remote_voice_profiles}, \
+         templates local={local_templates} remote={remote_templates}); re-queueing for upload"
+    );
+    let db_reconcile = db.clone();
+    tokio::task::spawn_blocking(move || db_reconcile.reconcile_local_library_cloud_push_queue())
+        .await
+        .map_err(|e| format!("reconcile join: {e}"))?
+        .map_err(|e| format!("reconcile: {e}"))?;
+    Ok(())
+}
+
 async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Result<bool, String> {
     let (url, token) = super::turso::remote_credentials().ok_or("remote credentials missing")?;
 
@@ -702,6 +780,8 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
         db_maint.heal_transcript_documents_for_cloud_sync()
     })
     .await;
+
+    maybe_reconcile_after_empty_remote(db, &url, &token).await?;
 
     let db_claim = db.clone();
     let claimed = tokio::task::spawn_blocking(move || {
@@ -1166,12 +1246,76 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
             continue;
         }
 
+        let force_push = {
+            let dbf = db.clone();
+            let mid = snap.meeting_id.clone();
+            tokio::task::spawn_blocking(move || dbf.transcript_force_cloud_push_pending(&mid))
+                .await
+                .unwrap_or(false)
+        };
+
+        if force_push {
+            match super::turso::upsert_transcript_document_remote_force(&remote_conn, &snap).await {
+                Ok(()) => {
+                    succeeded.push((
+                        transcript_document_table.to_string(),
+                        snap.meeting_id.clone(),
+                    ));
+                    let dbf = db.clone();
+                    let mid = snap.meeting_id.clone();
+                    tokio::task::spawn_blocking(move || {
+                        dbf.clear_transcript_force_cloud_push(&mid)
+                    })
+                    .await
+                    .ok();
+                }
+                Err(e) => {
+                    log::warn!(
+                        "cloud sync push transcript_document {} (force): {}",
+                        snap.meeting_id,
+                        e
+                    );
+                    try_auto_heal_remote_schema(
+                        &remote_conn,
+                        &e,
+                        "transcript_document force upsert",
+                    )
+                    .await;
+                    let dbf = db.clone();
+                    let key = vec![(
+                        transcript_document_table.to_string(),
+                        snap.meeting_id.clone(),
+                    )];
+                    let err = clip_push_error_message(&e);
+                    tokio::task::spawn_blocking(move || {
+                        dbf.sync_revert_in_flight_to_pending_push(&key, &err)
+                    })
+                    .await
+                    .map_err(|e2| format!("revert after force upsert join: {e2}"))?
+                    .map_err(|e2| format!("revert after force upsert: {e2}"))?;
+                }
+            }
+            continue;
+        }
+
         match super::turso::upsert_transcript_document_remote(&remote_conn, &snap).await {
             Ok(super::UpsertOutcome::Applied) => succeeded.push((
                 transcript_document_table.to_string(),
                 snap.meeting_id.clone(),
             )),
             Ok(super::UpsertOutcome::Conflict) => {
+                let skip_conflict = {
+                    let dbf = db.clone();
+                    let mid = snap.meeting_id.clone();
+                    tokio::task::spawn_blocking(move || {
+                        dbf.transcript_force_cloud_push_pending(&mid)
+                    })
+                    .await
+                    .unwrap_or(false)
+                };
+                if skip_conflict {
+                    continue;
+                }
                 log::warn!(
                     "cloud sync push transcript_document {}: OCC conflict (row_version={})",
                     snap.meeting_id,
@@ -1184,9 +1328,54 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
                 .await
                 .ok()
                 .flatten();
-                let (remote_version, remote_blob) = remote
-                    .map(|r| (r.row_version, r.content.to_vec()))
-                    .unwrap_or((snap.row_version, Vec::new()));
+                let key = vec![(
+                    transcript_document_table.to_string(),
+                    snap.meeting_id.clone(),
+                )];
+                let Some(remote_row) = remote else {
+                    log::warn!(
+                        "cloud sync push transcript_document {}: OCC conflict but remote fetch failed; will retry",
+                        snap.meeting_id
+                    );
+                    let err = clip_push_error_message(
+                        "Push conflict: could not read remote version; retrying.",
+                    );
+                    let dbf = db.clone();
+                    tokio::task::spawn_blocking(move || {
+                        dbf.sync_revert_in_flight_to_pending_push(&key, &err)
+                    })
+                    .await
+                    .ok();
+                    continue;
+                };
+                let remote_version = remote_row.row_version;
+                let remote_blob = remote_row.content.to_vec();
+                if crate::db::transcript_blobs_semantically_equal(
+                    snap.content.as_ref(),
+                    remote_blob.as_slice(),
+                ) {
+                    log::info!(
+                        "cloud sync push transcript_document {}: semantically equal to remote (v{remote_version}); marking clean",
+                        snap.meeting_id
+                    );
+                    let dbf = db.clone();
+                    let meeting_id = snap.meeting_id.clone();
+                    let rb = remote_blob.clone();
+                    tokio::task::spawn_blocking(move || {
+                        dbf.heal_transcript_push_semantically_synced(
+                            &meeting_id,
+                            &rb,
+                            remote_version,
+                        )
+                    })
+                    .await
+                    .ok();
+                    succeeded.push((
+                        transcript_document_table.to_string(),
+                        snap.meeting_id.clone(),
+                    ));
+                    continue;
+                }
                 let dbf = db.clone();
                 let meeting_id = snap.meeting_id.clone();
                 let local_blob = snap.content.to_vec();
@@ -1202,10 +1391,6 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
                 })
                 .await
                 .ok();
-                let key = vec![(
-                    transcript_document_table.to_string(),
-                    snap.meeting_id.clone(),
-                )];
                 let err = clip_push_error_message(
                     "Edit conflict: another device has a newer version. Review in session details.",
                 );

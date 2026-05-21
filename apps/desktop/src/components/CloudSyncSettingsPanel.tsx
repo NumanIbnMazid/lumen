@@ -7,6 +7,7 @@ import { useSupabaseAuth } from '../hooks/useSupabaseAuth.js';
 import { describeSyncStatus, refreshSyncStatus, useSyncStatus } from '../hooks/useSyncStatus.js';
 import type { DiagnosticInfo, SyncStatusSummary } from '../lib/diagnosticsTypes.js';
 import { describeUnknownError } from '../lib/userFacingError.js';
+import { CloudSyncConflictsSection } from './CloudSyncConflictsSection.js';
 
 function Spinner({ className }: { className?: string }) {
   return <span className={['lumen-spinner', className].filter(Boolean).join(' ')} aria-hidden />;
@@ -237,6 +238,8 @@ export function CloudSyncSettingsPanel() {
           </span>
         </label>
 
+        <CloudSyncConflictsSection signedIn={!!auth.signedIn} />
+
         {summary?.recentPushError ? (
           <div
             className="rounded-xl border px-3 py-2.5 text-xs leading-relaxed"
@@ -250,10 +253,24 @@ export function CloudSyncSettingsPanel() {
             <p className="mt-1 break-words font-mono text-[11px] leading-snug">
               {summary.recentPushError}
             </p>
-            <p className="mt-1 leading-snug" style={{ color: 'var(--lumen-text-tertiary)' }}>
-              Lumen keeps retrying — recent errors are kept so you can see what's blocking sync. If
-              this persists, check Help → Diagnostics or your cloud config.
-            </p>
+            {summary.recentPushError.toLowerCase().includes('edit conflict') ||
+            (summary.conflictCount ?? 0) > 0 ? (
+              <p className="mt-2 leading-snug">
+                <a
+                  href="#cloud-sync-conflicts"
+                  className="font-medium underline underline-offset-2"
+                  style={{ color: 'var(--lumen-status-warn-text)' }}
+                >
+                  Resolve conflicts above
+                </a>{' '}
+                — pick which device&apos;s transcript to keep, then sync continues automatically.
+              </p>
+            ) : (
+              <p className="mt-1 leading-snug" style={{ color: 'var(--lumen-text-tertiary)' }}>
+                Lumen keeps retrying — recent errors are kept so you can see what's blocking sync.
+                If this persists, check Help → Diagnostics or your cloud config.
+              </p>
+            )}
           </div>
         ) : null}
 

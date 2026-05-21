@@ -1,0 +1,47 @@
+{
+  "meeting": {
+    "name": "General Meeting",
+    "icon": "document-text",
+    "sessionContext": "General collaboration session. Produce a concise, high-signal recap for busy readers."
+  },
+  "technical_product_meeting": {
+    "name": "Technical Product Meeting",
+    "icon": "code",
+    "sessionContext": "Cross-functional product + engineering meeting focused on tradeoffs, delivery, and metrics."
+  },
+  "client_meeting": {
+    "name": "Client Meeting",
+    "icon": "handshake",
+    "sessionContext": "Customer/stakeholder conversation to capture needs, concerns, and commitments."
+  },
+  "product_meeting": {
+    "name": "Product Meeting",
+    "icon": "target",
+    "sessionContext": "Product strategy/planning session focused on priorities and user outcomes."
+  },
+  "interview": {
+    "name": "Interview",
+    "icon": "microphone",
+    "sessionContext": "Hiring interview summary with emphasis on evidence-backed assessment."
+  },
+  "sales_discovery": {
+    "name": "Sales Discovery",
+    "icon": "money",
+    "sessionContext": "Discovery call to uncover pain, urgency, fit, and buying process."
+  },
+  "product_demo": {
+    "name": "Product Demo",
+    "icon": "sparkles",
+    "sessionContext": "Demo call summary focused on reactions, objections, and follow-through."
+  },
+  "daily_standup": {
+    "name": "Daily Standup",
+    "icon": "calendar",
+    "sessionContext": "Short daily sync focused on progress and blockers."
+  },
+  "coaching": {
+    "name": "Coaching / 1:1",
+    "icon": "heart",
+    "sessionContext": "Manager-coaching conversation with focus on growth, commitments, and support."
+  }
+}

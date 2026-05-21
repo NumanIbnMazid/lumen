@@ -10,7 +10,9 @@ const STORED_NON_PERSONAL_TEMPLATE_PREFIXES = ['sys-', 'default-edit:'] as const
 export function isStandalonePersonalStoredTemplate(id: string): boolean {
   const t = id.trim();
   if (!t) return false;
-  return !STORED_NON_PERSONAL_TEMPLATE_PREFIXES.some((p) => t.startsWith(p));
+  if (STORED_NON_PERSONAL_TEMPLATE_PREFIXES.some((p) => t.startsWith(p))) return false;
+  if (isBuiltinRecapTemplateId(t)) return false;
+  return true;
 }
 
 export type TemplateIconOption = { id: string; emoji: string; label: string };
@@ -148,7 +150,9 @@ export function resolvedRecapTemplate(
   }
   const base = DEFAULT_SUMMARY_TEMPLATES.find((t) => t.id === id);
   if (!base) return null;
-  const ov = customs.find((x) => x.id === `default-edit:${id}`);
+  const storedBare = customs.find((x) => x.id === id);
+  const ovLegacy = customs.find((x) => x.id === `default-edit:${id}`);
+  const ov = storedBare ?? ovLegacy;
   if (!ov) return base;
   return mergeBuiltinDefaultWithStoredOverride(base, ov);
 }
@@ -504,6 +508,15 @@ export const DEFAULT_SUMMARY_TEMPLATES: SummaryTemplateRecord[] = [
     ]
   ),
 ];
+
+/** Built-in recap template ids from the desktop catalog (also stored per user in SQLite/Turso). */
+export const BUILTIN_RECAP_TEMPLATE_IDS = new Set(DEFAULT_SUMMARY_TEMPLATES.map((t) => t.id));
+
+export function isBuiltinRecapTemplateId(id: string): boolean {
+  const t = id.trim();
+  if (!t || t.startsWith('default-edit:')) return false;
+  return BUILTIN_RECAP_TEMPLATE_IDS.has(t);
+}
 
 /** Options for recap template dropdowns (session toolbar + Settings). */
 export type RecapTemplateDropdownOption = {

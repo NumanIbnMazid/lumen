@@ -178,7 +178,9 @@ export function normalizeSettingsInbound(s: Settings): Settings {
   const seenIds = new Set<string>();
   for (const t of Array.isArray(s.summaryCustomTemplates) ? s.summaryCustomTemplates : []) {
     const tid = typeof t.id === 'string' ? t.id.trim() : '';
-    if (!tid || tid.startsWith(SYS_PREFIX) || seenIds.has(tid)) continue;
+    if (!tid || tid.startsWith(SYS_PREFIX)) continue;
+    if (tid.startsWith('default-edit:')) continue;
+    if (seenIds.has(tid)) continue;
     seenIds.add(tid);
     normalizedTemplates.push({
       id: tid,

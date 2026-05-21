@@ -102,12 +102,9 @@ pub fn sanitize_summary_custom_templates(
         if id.starts_with(SUMMARY_TEMPLATE_SYS_PREFIX) {
             continue;
         }
-        if id.starts_with(DEFAULT_EDIT_TEMPLATE_PREFIX) {
-            continue;
-        }
         t.id.clone_from(&id);
 
-        if is_hollow_default_edit_shell(&id, &t) {
+        if id.starts_with(DEFAULT_EDIT_TEMPLATE_PREFIX) && is_hollow_default_edit_shell(&id, &t) {
             continue;
         }
 
@@ -468,6 +465,9 @@ fn merge_settings_from_db(db: &crate::db::DbHandle, mut s: Settings) -> Settings
     if uid != LOCAL_PREFS_USER_ID {
         let _ = db.migrate_local_summary_templates_to_user(&uid);
     }
+    let _ = db.migrate_default_edit_overrides_to_bare_ids();
+    let enqueue_seed = uid != LOCAL_PREFS_USER_ID;
+    let _ = db.seed_default_recap_templates_for_user(&uid, enqueue_seed);
     let db_authoritative = db.summary_templates_db_authority().unwrap_or(false);
     if let Ok(templates) = db.list_summary_custom_templates(Some(uid.as_str())) {
         if db_authoritative || !templates.is_empty() {
@@ -989,6 +989,28 @@ mod sanitize_summary_templates_tests {
             vec![section("T")],
         )]);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn keeps_builtin_catalog_ids_for_per_user_storage() {
+        let out = sanitize_summary_custom_templates(vec![template(
+            "meeting",
+            "General Meeting",
+            vec![section("Executive Summary")],
+        )]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].id, "meeting");
+    }
+
+    #[test]
+    fn keeps_default_edit_overrides() {
+        let out = sanitize_summary_custom_templates(vec![template(
+            "default-edit:meeting",
+            "My meeting variant",
+            vec![section("Executive Summary")],
+        )]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].id, "default-edit:meeting");
     }
 
     #[test]

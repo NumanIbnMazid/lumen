@@ -275,6 +275,14 @@ pub fn list_meeting_conflicts(
 }
 
 #[tauri::command]
+pub fn list_unresolved_sync_conflicts(
+    db: State<'_, Arc<DbHandle>>,
+) -> Result<Vec<crate::sync::UnresolvedSyncConflictRow>, String> {
+    db.list_unresolved_sync_conflicts()
+        .map_err(|e| format!("list unresolved conflicts: {e}"))
+}
+
+#[tauri::command]
 pub fn resolve_meeting_conflict(
     db: State<'_, Arc<DbHandle>>,
     conflict_id: i64,
@@ -282,4 +290,10 @@ pub fn resolve_meeting_conflict(
 ) -> Result<(), String> {
     db.resolve_meeting_conflict(conflict_id, &resolution)
         .map_err(|e| format!("resolve conflict: {e}"))
+}
+
+#[tauri::command]
+pub fn reconcile_local_library_cloud_push(db: State<'_, Arc<DbHandle>>) -> Result<usize, String> {
+    db.reconcile_local_library_cloud_push_queue()
+        .map_err(|e| format!("reconcile cloud push queue: {e}"))
 }

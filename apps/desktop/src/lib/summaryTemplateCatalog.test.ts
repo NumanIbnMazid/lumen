@@ -46,6 +46,11 @@ describe('isStandalonePersonalStoredTemplate', () => {
     expect(isStandalonePersonalStoredTemplate('default-edit:meeting')).toBe(false);
   });
 
+  it('rejects bare built-in catalog ids', () => {
+    expect(isStandalonePersonalStoredTemplate('meeting')).toBe(false);
+    expect(isStandalonePersonalStoredTemplate('daily_standup')).toBe(false);
+  });
+
   it('accepts uuid-like ids', () => {
     expect(isStandalonePersonalStoredTemplate('a1b2c3')).toBe(true);
   });
@@ -105,6 +110,32 @@ describe('resolvedRecapTemplate', () => {
 
   it('returns null for missing custom', () => {
     expect(resolvedRecapTemplate('custom:missing', [])).toBeNull();
+  });
+
+  it('prefers bare stored row over legacy default-edit override', () => {
+    const customs: SummaryCustomTemplate[] = [
+      {
+        id: 'default-edit:meeting',
+        name: 'Legacy',
+        icon: 'document-text',
+        createdBy: 'you',
+        sessionContext: 'legacy ctx',
+        sections: [{ id: 's1', title: 'Legacy section', details: '', group: '' }],
+        instructions: '',
+      },
+      {
+        id: 'meeting',
+        name: 'Stored',
+        icon: 'rocket',
+        createdBy: 'lumen',
+        sessionContext: 'stored ctx',
+        sections: [{ id: 's2', title: 'Stored section', details: '', group: '' }],
+        instructions: '',
+      },
+    ];
+    const r = resolvedRecapTemplate('meeting', customs);
+    expect(r?.name).toBe('Stored');
+    expect(r?.sections[0]?.title).toBe('Stored section');
   });
 });
 
