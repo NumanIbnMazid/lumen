@@ -238,21 +238,45 @@ impl LiveTranscriptBuffer {
             .speakers_by_label
             .write()
             .expect("speakers lock poisoned");
+
+        // GUARD 1 — cross-cluster voice-profile leakage (the "Speechmatics
+        // labelled S1 as Alice AND S2 as Alice" case). One real person speaks
+        // as one cluster in a session; if Speechmatics's biometric matcher
+        // claims the same voice profile applies to two distinct clusters,
+        // that's a false positive on the second cluster. Refuse the second
+        // attachment so two genuinely-different speakers don't visually merge
+        // under the same name. The first cluster that got the recognition
+        // wins; the others remain anonymous (S1, S2, ...) until the user
+        // confirms manually.
+        let already_assigned_elsewhere = map.iter().any(|(other_label, other_speaker)| {
+            other_label != label
+                && other_speaker.voice_profile_id.as_deref() == Some(voice_profile_id)
+                && other_speaker.match_source == "voice_library"
+        });
+        if already_assigned_elsewhere {
+            log::warn!(
+                "[lumen] speaker recognition skipped for label '{}': voice profile {} \
+                 ({}) is already attached to another cluster in this session. \
+                 Speechmatics may have biometric-matched two different speakers to \
+                 the same enrolled voice — leaving this cluster anonymous so the \
+                 two don't visually merge.",
+                label,
+                voice_profile_id,
+                trimmed,
+            );
+            return false;
+        }
+
         let Some(speaker) = map.get_mut(label) else {
             return false;
         };
 
-        // Once a speaker has been linked to a voice profile, refuse to
-        // overwrite that link with a DIFFERENT profile mid-session. This is
-        // the defensive guard against Speechmatics's biometric matcher
-        // flipping a single cluster between two enrolled identities (e.g.
-        // "Alice" first, then later misidentifying the same cluster as
-        // "Bob"). The first match was made on stronger evidence (the cluster
-        // had just been observed); subsequent overwrites with weaker evidence
-        // would have been silently destroying the user's transcript
-        // attribution. Manual reassignment via `redirect_diarization_label`
-        // bypasses this — it sets `match_source = "manual"` and is the
-        // intended escape hatch.
+        // GUARD 2 — mid-session flip on a SINGLE cluster. Once a speaker has
+        // been linked to a voice profile, refuse to overwrite that link with
+        // a DIFFERENT profile (e.g. Speechmatics flipping "Alice" → "Bob" on
+        // the same cluster). First match wins. Manual reassignment
+        // (`redirect_diarization_label_to_speaker`) bypasses this — it sets
+        // `match_source = "manual"`.
         if let Some(existing_vp_id) = speaker.voice_profile_id.as_deref() {
             if existing_vp_id != voice_profile_id && speaker.match_source == "voice_library" {
                 log::warn!(
@@ -668,6 +692,79 @@ mod tests {
         assert_eq!(sp.len(), 1);
         assert_eq!(sp[0].name.as_deref(), Some("Alice"));
         assert_eq!(sp[0].voice_profile_id.as_deref(), Some("vp-alice"));
+    }
+
+    #[test]
+    fn voice_profile_recognition_refuses_cross_cluster_attachment() {
+        // Regression for the user's second report ("still wrong but
+        // improvements"): Speechmatics's biometric matcher can attribute
+        // the SAME enrolled voice profile to TWO DIFFERENT diarisation
+        // clusters in one session (e.g. cluster S1 → Alice and cluster S2
+        // → Alice). One real person speaks as one cluster — the second
+        // attachment is a biometric false positive and must NOT auto-link
+        // or the two distinct speakers visually collapse under the same
+        // name in the UI.
+        //
+        // The first cluster to get the recognition wins; subsequent
+        // clusters with the same profile id stay anonymous (S1, S2, …)
+        // until the user manually links them.
+        let b = LiveTranscriptBuffer::new("m-leak".into());
+        let _ = b.push_final_segment(0, 100, "a".into(), Some("en".into()), None, Some("S1"));
+        let _ = b.push_final_segment(100, 200, "b".into(), Some("en".into()), None, Some("S2"));
+
+        // First cluster gets recognised as Alice — should succeed.
+        assert!(b.apply_voice_profile_recognition_for_label("S1", "vp-alice", "Alice"));
+
+        // Second cluster gets the SAME voice profile id attached — must
+        // be refused.
+        let leaked = b.apply_voice_profile_recognition_for_label("S2", "vp-alice", "Alice");
+        assert!(
+            !leaked,
+            "second cluster must NOT take the voice profile that's already attached to S1"
+        );
+
+        // S2 stays anonymous.
+        let sp = b.snapshot_speakers();
+        let s1 = sp.iter().find(|s| s.label == "S1").expect("S1 row");
+        let s2 = sp.iter().find(|s| s.label == "S2").expect("S2 row");
+        assert_eq!(s1.voice_profile_id.as_deref(), Some("vp-alice"));
+        assert_eq!(s1.name.as_deref(), Some("Alice"));
+        assert_eq!(s2.voice_profile_id, None);
+        assert_eq!(s2.name, None);
+        assert_eq!(s2.match_source, "unknown");
+    }
+
+    #[test]
+    fn voice_profile_recognition_cross_cluster_guard_only_blocks_voice_library_matches() {
+        // The cross-cluster guard only fires when the existing attachment
+        // is from `voice_library` (the biometric match path). MANUAL
+        // attachment is an explicit user action and should not be blocked
+        // by a separate cluster's matching profile id — the user could
+        // legitimately assign the same person's voice profile to a
+        // second cluster they know is the same person.
+        let b = LiveTranscriptBuffer::new("m-leak-manual".into());
+        let _ = b.push_final_segment(0, 100, "a".into(), Some("en".into()), None, Some("S1"));
+        let _ = b.push_final_segment(100, 200, "b".into(), Some("en".into()), None, Some("S2"));
+
+        // Pretend the user manually assigned Alice to S1 (match_source = "manual").
+        // The cross-cluster guard should not fire in this case because the
+        // *existing* attachment is manual, not voice_library.
+        {
+            let mut map = b.speakers_by_label.write().unwrap();
+            if let Some(s) = map.get_mut("S1") {
+                s.voice_profile_id = Some("vp-alice".into());
+                s.name = Some("Alice".into());
+                s.match_source = "manual".into();
+            }
+        }
+
+        let allowed = b.apply_voice_profile_recognition_for_label("S2", "vp-alice", "Alice");
+        // The system should accept this — manual assignments don't block
+        // subsequent voice_library matches against the same profile.
+        assert!(
+            allowed,
+            "voice_library match against a manually-set profile elsewhere should still succeed"
+        );
     }
 
     #[test]
