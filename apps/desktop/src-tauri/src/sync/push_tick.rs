@@ -183,6 +183,9 @@ const MAX_PUSH_ROUNDS_ENV: &str = "LUMEN_CLOUD_SYNC_MAX_PUSH_ROUNDS";
 const DEFAULT_MAX_PUSH_ROUNDS: u32 = 10;
 const ABS_MAX_PUSH_ROUNDS_CAP: u32 = 200;
 
+/// Persisted in local `app_meta` so "last synced" survives app restarts.
+pub(crate) const APP_META_CLOUD_SYNC_LAST_SUCCESS_MS: &str = "cloud_sync_last_success_unix_ms";
+
 /// Wall-clock Unix ms of the most recent successful Turso ping + push tick (any rows or none).
 /// `0` until the first successful round-trip in this process.
 static LAST_SUCCESSFUL_SYNC_UNIX_MS: AtomicI64 = AtomicI64::new(0);
@@ -192,8 +195,23 @@ fn cloud_sync_paused_from_settings() -> bool {
     crate::ipc::settings::load_settings_from_disk().cloud_sync_paused
 }
 
-fn record_successful_sync_now() {
-    LAST_SUCCESSFUL_SYNC_UNIX_MS.store(unix_ms_wall_clock(), Ordering::SeqCst);
+fn record_successful_sync(db: &crate::db::DbHandle) {
+    let now = unix_ms_wall_clock();
+    LAST_SUCCESSFUL_SYNC_UNIX_MS.store(now, Ordering::SeqCst);
+    if let Err(e) = db.set_app_meta_i64(APP_META_CLOUD_SYNC_LAST_SUCCESS_MS, now) {
+        log::warn!("persist cloud sync last-success timestamp: {e}");
+    }
+}
+
+/// Loads the persisted last-success timestamp from local `app_meta` into the in-memory cache.
+pub fn hydrate_last_successful_sync_from_db(db: &crate::db::DbHandle) {
+    match db.app_meta_i64(APP_META_CLOUD_SYNC_LAST_SUCCESS_MS) {
+        Ok(Some(ts)) if ts > 0 => {
+            LAST_SUCCESSFUL_SYNC_UNIX_MS.store(ts, Ordering::SeqCst);
+        }
+        Ok(_) => {}
+        Err(e) => log::warn!("read cloud sync last-success timestamp: {e}"),
+    }
 }
 
 /// Wall-clock Unix ms of the most recent successful sync round-trip (push + pull). `None` if
@@ -285,12 +303,7 @@ fn is_foreign_key_error(err: &str) -> bool {
 }
 
 /// Extracts the missing table name from a Hrana / SQLite "no such table" error.
-/// Format observed in the wild:
-///   `... SQLite error: no such table: main.transcript_segment ...`
-///   `... SQLite error: no such table: transcript_segment ...`
-/// Returns the bare table name (no `main.` qualifier) or `None` when the error
-/// does not match the pattern.
-fn extract_missing_table_from_error(err: &str) -> Option<String> {
+pub(crate) fn extract_missing_table_from_error(err: &str) -> Option<String> {
     let needle = "no such table: ";
     let start = err.find(needle)? + needle.len();
     let tail = &err[start..];
@@ -325,13 +338,24 @@ async fn try_auto_heal_remote_schema(
         return false;
     };
     if !super::turso::LEGACY_DROPPED_REMOTE_TABLES.contains(&missing_table.as_str()) {
-        set_last_turso_ping_diagnostic(Some(&format!(
-            "Remote schema is missing table `{missing_table}` referenced by your Turso \
-             database (surfaced on {upsert_label}). Verify the schema in your Turso console \
-             matches docs/sql/turso-baseline-schema.sql; if you applied a custom migration, \
-             check for triggers / views referencing this name."
-        )));
-        return false;
+        super::turso_bootstrap::invalidate_schema_cache();
+        match super::turso_bootstrap::ensure_schema().await {
+            Ok(()) => {
+                log::info!(
+                    "cloud sync: applied remote schema DDL after missing `{missing_table}` on {upsert_label}"
+                );
+                set_last_turso_ping_diagnostic(None);
+                return true;
+            }
+            Err(e) => {
+                set_last_turso_ping_diagnostic(Some(&format!(
+                    "Remote schema is missing table `{missing_table}` (surfaced on {upsert_label}) \
+                     and automatic bootstrap failed: {e}. Restart Lumen after updating, or apply \
+                     docs/sql/turso-baseline-schema.sql in the Turso console."
+                )));
+                return false;
+            }
+        }
     }
     match super::turso::heal_remote_orphans_for_dropped_table(remote_conn, &missing_table).await {
         Ok(result) => {
@@ -648,7 +672,7 @@ pub async fn run_cloud_sync_tick_with_outcome(
     // we don't appear "Synced" while rows are silently stuck.
     let pending_after = db.sync_pending_count().unwrap_or(0);
     if push_ok && pull_ok && !hit_round_cap && pending_after == 0 {
-        record_successful_sync_now();
+        record_successful_sync(db);
         SyncTickOutcome::Clean
     } else {
         SyncTickOutcome::NeedsRetry
@@ -1551,11 +1575,9 @@ pub fn spawn_background_worker(db: std::sync::Arc<crate::db::DbHandle>) {
         return;
     }
     tauri::async_runtime::spawn(async move {
-        // Brief startup grace so the spawned Supabase session restoration in `main.rs::setup`
-        // has a chance to land before the first tick runs. Without this the initial tick
-        // commonly bails with "Missing Turso bearer" — then the user sees zero sync until
-        // they make a fresh local write that re-pulses the notifier.
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        // Brief startup grace so the first tick can run after synchronous session
+        // restoration in `main.rs::setup` without racing the notifier.
+        tokio::time::sleep(Duration::from_millis(500)).await;
 
         // Ensure the remote Turso schema exists before the first push tick.
         // Idempotent + caches after the first success; logs on failure but
@@ -1828,5 +1850,23 @@ mod auto_heal_diagnostic_tests {
         assert!(out
             .diagnostic
             .contains("table `private_note`, table `legacy_thing`"));
+    }
+}
+
+#[cfg(test)]
+mod last_successful_sync_persistence_tests {
+    use super::{
+        hydrate_last_successful_sync_from_db, last_successful_sync_at_unix_ms,
+        APP_META_CLOUD_SYNC_LAST_SUCCESS_MS,
+    };
+    use crate::db::DbHandle;
+
+    #[test]
+    fn hydrates_last_successful_sync_from_app_meta() {
+        let db = DbHandle::open_in_memory().unwrap();
+        db.set_app_meta_i64(APP_META_CLOUD_SYNC_LAST_SUCCESS_MS, 1_700_000_000_000)
+            .unwrap();
+        hydrate_last_successful_sync_from_db(&db);
+        assert_eq!(last_successful_sync_at_unix_ms(), Some(1_700_000_000_000));
     }
 }

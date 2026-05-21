@@ -202,6 +202,22 @@ CREATE TABLE IF NOT EXISTS user_preferences (
     row_version     INTEGER NOT NULL DEFAULT 1
 );
 
+CREATE TABLE IF NOT EXISTS summary_custom_template (
+    id                  TEXT PRIMARY KEY,
+    user_id             TEXT NOT NULL,
+    name                TEXT NOT NULL DEFAULT '',
+    icon                TEXT NOT NULL DEFAULT 'document-text',
+    created_by          TEXT NOT NULL DEFAULT 'you',
+    session_context     TEXT NOT NULL DEFAULT '',
+    instructions        TEXT NOT NULL DEFAULT '',
+    sections_json       TEXT NOT NULL DEFAULT '[]',
+    position            INTEGER NOT NULL DEFAULT 0,
+    updated_at          INTEGER NOT NULL,
+    deleted_at          INTEGER,
+    origin_device_id    TEXT,
+    row_version         INTEGER NOT NULL DEFAULT 1
+);
+
 CREATE INDEX IF NOT EXISTS idx_recording_meeting          ON recording(meeting_id);
 CREATE INDEX IF NOT EXISTS idx_summary_meeting_created    ON summary(meeting_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_summary_section_summary    ON summary_section(summary_id, position);
@@ -216,6 +232,8 @@ CREATE INDEX IF NOT EXISTS idx_private_notes_document_user_updated
     ON private_notes_document(user_id, updated_at);
 CREATE INDEX IF NOT EXISTS idx_user_preferences_user_updated
     ON user_preferences(user_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_summary_custom_template_user
+    ON summary_custom_template(user_id, deleted_at);
 CREATE INDEX IF NOT EXISTS idx_voice_profile_identifier_profile
     ON voice_profile_identifier(voice_profile_id);
 ";
@@ -225,6 +243,16 @@ CREATE INDEX IF NOT EXISTS idx_voice_profile_identifier_profile
 /// on every push-tick wake. The bootstrap is cheap, but cheaper still to
 /// skip when we know it succeeded.
 static SCHEMA_APPLIED: AtomicBool = AtomicBool::new(false);
+
+/// Vestigial remote tables dropped from the replicated schema. Applied on every
+/// bootstrap so older Turso databases shed dead weight without manual SQL.
+const LEGACY_REMOTE_TABLE_DROPS: &[&str] = &["summary_document"];
+
+/// Clears the in-process schema cache so the next [`ensure_schema`] re-applies DDL.
+/// Used when pull/push surfaces `no such table` for a table that should exist.
+pub fn invalidate_schema_cache() {
+    SCHEMA_APPLIED.store(false, Ordering::Relaxed);
+}
 
 /// Run `TURSO_SCHEMA` against the configured remote libSQL endpoint. No-op
 /// after the first success in this process. Failures are surfaced to the
@@ -251,6 +279,12 @@ pub async fn ensure_schema() -> Result<(), String> {
         conn.execute(&sql, ())
             .await
             .map_err(|e| format!("turso ddl `{}`: {e}", first_sql_token(trimmed)))?;
+    }
+    for table in LEGACY_REMOTE_TABLE_DROPS {
+        let sql = format!("DROP TABLE IF EXISTS {table};");
+        if let Err(e) = conn.execute(&sql, ()).await {
+            log::warn!("[lumen] cloud sync: drop legacy remote table `{table}`: {e}");
+        }
     }
     SCHEMA_APPLIED.store(true, Ordering::Relaxed);
     log::info!("[lumen] cloud sync: Turso schema bootstrap complete");
@@ -294,5 +328,11 @@ mod tests {
             first_sql_token("CREATE INDEX IF NOT EXISTS idx_foo …"),
             "CREATE INDEX IF"
         );
+    }
+
+    #[test]
+    fn turso_schema_includes_summary_custom_template() {
+        assert!(TURSO_SCHEMA.contains("CREATE TABLE IF NOT EXISTS summary_custom_template"));
+        assert!(TURSO_SCHEMA.contains("idx_summary_custom_template_user"));
     }
 }

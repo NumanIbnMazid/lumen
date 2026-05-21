@@ -166,10 +166,11 @@ fn build_status_summary(db: &DbHandle, url_configured: bool) -> Result<SyncStatu
         SyncUserStatus::Offline
     } else if pending > 0 {
         SyncUserStatus::Pending
-    } else if last_synced_at_unix_ms.is_some() {
-        SyncUserStatus::Synced
     } else {
-        SyncUserStatus::Pending
+        // Local-first: an empty queue means everything is saved on-device. Cloud
+        // catch-up is best-effort and must not block the UI in a perpetual
+        // "connecting" state when the worker has not yet completed its first tick.
+        SyncUserStatus::Synced
     };
 
     let message = match status {
@@ -180,11 +181,11 @@ fn build_status_summary(db: &DbHandle, url_configured: bool) -> Result<SyncStatu
         SyncUserStatus::Conflict => Some(
             "Some sessions have conflicting edits that need your review.".to_string(),
         ),
-        SyncUserStatus::Pending if recent_push_error.is_some() => recent_push_error.clone(),
-        SyncUserStatus::Pending if last_diag.is_some() => last_diag,
-        SyncUserStatus::Pending if last_synced_at_unix_ms.is_none() => {
+        SyncUserStatus::Syncing if last_synced_at_unix_ms.is_none() => {
             Some("Connecting to the cloud…".to_string())
         }
+        SyncUserStatus::Pending if recent_push_error.is_some() => recent_push_error.clone(),
+        SyncUserStatus::Pending if pending > 0 && last_diag.is_some() => last_diag,
         _ => None,
     };
 
