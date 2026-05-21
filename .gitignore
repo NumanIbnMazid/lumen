@@ -56,3 +56,7 @@ coverage/
 # VitePress build output
 apps/website-docs/.vitepress/dist/
 apps/website-docs/.vitepress/cache/
+
+# Test reports (generated artefacts)
+reports/
+!reports/.gitkeep
