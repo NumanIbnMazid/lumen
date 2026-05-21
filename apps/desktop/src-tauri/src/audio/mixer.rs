@@ -548,6 +548,7 @@ impl StreamResampler {
     }
 
     /// Drain any samples still held in `pending` (call when a capture stream stops).
+    #[allow(dead_code)]
     pub fn flush(&mut self) -> Vec<f32> {
         if self.pending.is_empty() {
             return Vec::new();
@@ -645,6 +646,17 @@ mod resampler_tests {
         );
         let second = r.push_and_resample(&[0.5, 0.75]);
         assert!(!second.is_empty());
+    }
+
+    #[test]
+    fn stream_resampler_flush_drains_pending_tail() {
+        let mut r = StreamResampler::new(44_100);
+        let _ = r.push_and_resample(&[0.25]);
+        let tail = r.flush();
+        assert!(
+            !tail.is_empty(),
+            "flush must emit held samples when stream stops"
+        );
     }
 
     #[test]

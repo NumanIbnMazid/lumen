@@ -289,10 +289,15 @@ impl LiveTranscriptBuffer {
     }
 
     /// Map a Speechmatics enrollment wire label (`lumen-{profile_id}`) to a
-    /// stable session-internal `S{n}` cluster key. The first time a given
-    /// wire label is seen in this session a fresh `S{n}` is allocated; the
+    /// stable session-internal `L{n}` cluster key. The first time a given
+    /// wire label is seen in this session a fresh `L{n}` is allocated; the
     /// mapping is sticky for the rest of the session so all subsequent
     /// word-stream tags resolve to the same cluster.
+    ///
+    /// `L{n}` is intentionally separate from Speechmatics' native `S{n}`
+    /// diarization labels. Pre-resolving a wire label during an early
+    /// `SpeakersResult` must not steal `S1`, which would otherwise name the
+    /// wrong person when the word stream lands.
     ///
     /// Returns the existing mapping when present, the freshly-allocated one
     /// on first sight, and `None` when the label isn't a wire label at all
@@ -316,7 +321,18 @@ impl LiveTranscriptBuffer {
         if let Some(existing) = map.get(wire_label).cloned() {
             return Some(existing);
         }
-        let next = self.next_internal_label();
+        let mut max_n: u32 = 0;
+        for internal in map.values() {
+            let upper = internal.trim().to_ascii_uppercase();
+            if let Some(rest) = upper.strip_prefix('L') {
+                if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                    if let Ok(n) = rest.parse::<u32>() {
+                        max_n = max_n.max(n);
+                    }
+                }
+            }
+        }
+        let next = format!("L{}", max_n.saturating_add(1));
         map.insert(wire_label.to_string(), next.clone());
         Some(next)
     }
@@ -466,6 +482,47 @@ impl LiveTranscriptBuffer {
             }
         }
         map.insert(row.label.clone(), row);
+        true
+    }
+
+    /// Ensures a speaker row exists for `label` before the first word segment
+    /// lands — e.g. when `SpeakersResult` arrives ahead of `AddTranscript`.
+    /// Returns `true` when a new row was inserted.
+    pub fn ensure_speaker_row_for_label(&self, label: &str) -> bool {
+        let trimmed = label.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if self
+            .speakers_by_label
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(trimmed)
+        {
+            return false;
+        }
+        let mut map = self
+            .speakers_by_label
+            .write()
+            .expect("speakers lock poisoned");
+        if map.contains_key(trimmed) {
+            return false;
+        }
+        let now = now_ms();
+        let sid = Uuid::new_v4().to_string();
+        map.insert(
+            trimmed.to_string(),
+            SpeakerRow {
+                id: sid,
+                meeting_id: self.meeting_id.clone(),
+                label: trimmed.to_string(),
+                name: None,
+                voice_profile_id: None,
+                match_source: "unknown".to_string(),
+                created_at: now,
+                updated_at: None,
+            },
+        );
         true
     }
 

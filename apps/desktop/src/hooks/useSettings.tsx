@@ -282,6 +282,9 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
+    invoke<Settings>('get_settings_boot')
+      .then((boot) => setSettings(normalizeSettingsInbound(boot)))
+      .catch(console.error);
     reload().catch(console.error);
   }, [reload]);
 

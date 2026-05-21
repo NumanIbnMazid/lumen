@@ -20,15 +20,139 @@
       }
       html[data-theme='eclipse'],
       html[data-theme='eclipse'] body {
-        background-color: #000000;
+        background-color: #07070b;
         color-scheme: dark;
       }
       #root {
         min-height: 100vh;
       }
+      #boot-loader {
+        position: fixed;
+        inset: 0;
+        z-index: 9999;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        overflow: hidden;
+        background-color: #07070b;
+        color: rgba(255, 255, 255, 0.92);
+      }
+      html[data-theme='daybreak'] #boot-loader {
+        background-color: #f7f5f0;
+        color: rgba(20, 18, 15, 0.92);
+      }
+      html[data-theme='eclipse'] #boot-loader {
+        background-color: #07070b;
+      }
+      #boot-loader .boot-aura {
+        pointer-events: none;
+        position: absolute;
+        inset: 0;
+        background:
+          radial-gradient(ellipse 80% 60% at 50% -10%, rgba(99, 102, 241, 0.2), transparent 70%),
+          radial-gradient(ellipse 60% 50% at 100% 100%, rgba(168, 85, 247, 0.14), transparent 65%);
+      }
+      html[data-theme='daybreak'] #boot-loader .boot-aura {
+        background:
+          radial-gradient(ellipse 80% 60% at 50% -10%, rgba(99, 102, 241, 0.12), transparent 70%),
+          radial-gradient(ellipse 60% 50% at 100% 100%, rgba(168, 85, 247, 0.08), transparent 65%);
+      }
+      #boot-loader .boot-card {
+        position: relative;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 1.25rem;
+        padding: 2.25rem 2.5rem;
+        border-radius: 1rem;
+        background: rgba(255, 255, 255, 0.06);
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        box-shadow: 0 16px 48px -12px rgba(0, 0, 0, 0.55);
+        backdrop-filter: blur(24px);
+        -webkit-backdrop-filter: blur(24px);
+      }
+      html[data-theme='daybreak'] #boot-loader .boot-card {
+        background: rgba(255, 255, 255, 0.72);
+        border-color: rgba(20, 18, 15, 0.08);
+        box-shadow: 0 16px 48px -12px rgba(20, 18, 15, 0.12);
+      }
+      #boot-loader .boot-logo {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        width: 3.5rem;
+        height: 3.5rem;
+        border-radius: 1rem;
+        background: linear-gradient(135deg, #818cf8, #d946ef);
+        box-shadow: 0 12px 32px -8px rgba(99, 102, 241, 0.45);
+      }
+      #boot-loader .boot-logo svg {
+        width: 1.75rem;
+        height: 1.75rem;
+        color: #fff;
+      }
+      #boot-loader .boot-title {
+        margin: 0;
+        font:
+          600 1.125rem/1.3 system-ui,
+          -apple-system,
+          sans-serif;
+        letter-spacing: -0.02em;
+      }
+      #boot-loader .boot-subtitle {
+        margin: 0.25rem 0 0;
+        font:
+          400 0.875rem/1.4 system-ui,
+          -apple-system,
+          sans-serif;
+        opacity: 0.65;
+      }
+      #boot-loader .boot-spinner {
+        width: 2.25rem;
+        height: 2.25rem;
+        border-radius: 9999px;
+        border: 2px solid rgba(255, 255, 255, 0.12);
+        border-top-color: #818cf8;
+        animation: boot-spin 0.9s linear infinite;
+      }
+      html[data-theme='daybreak'] #boot-loader .boot-spinner {
+        border-color: rgba(20, 18, 15, 0.12);
+        border-top-color: #6366f1;
+      }
+      @keyframes boot-spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        #boot-loader .boot-spinner {
+          animation: none;
+        }
+      }
     </style>
   </head>
   <body>
+    <div id="boot-loader" aria-live="polite" aria-busy="true" aria-label="Loading Lumen">
+      <div class="boot-aura" aria-hidden="true"></div>
+      <div class="boot-card">
+        <div class="boot-logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path
+              d="M12 3v2m0 14v2m9-9h-2M5 12H3m15.364-6.364l-1.414 1.414M6.05 17.95l-1.414 1.414m0-13.728l1.414 1.414m11.314 11.314l1.414 1.414"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+            />
+          </svg>
+        </div>
+        <div>
+          <p class="boot-title">Lumen</p>
+          <p class="boot-subtitle">Starting your workspace…</p>
+        </div>
+        <div class="boot-spinner" role="status" aria-label="Loading"></div>
+      </div>
+    </div>
     <div id="root"></div>
     <script src="/theme-boot.js"></script>
     <script type="module" src="/src/main.tsx"></script>

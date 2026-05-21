@@ -94,7 +94,7 @@ const MAX_SPEECHMATICS_ENROLLMENT_IDENTIFIERS: usize = 50;
 /// with user-typed names and a vendor false-positive would echo "Alice" on
 /// every word it thought matched. The opaque `lumen-{profile_id}` form keeps
 /// the wire label machine-readable so we can route it through a session-local
-/// `S{n}` cluster (see `LiveTranscriptBuffer::resolve_wire_label_to_internal`).
+/// `L{n}` cluster (see `LiveTranscriptBuffer::resolve_wire_label_to_internal`).
 pub const ENROLLMENT_WIRE_LABEL_PREFIX: &str = "lumen-";
 
 pub fn enrollment_wire_label(profile_id: &str) -> String {
@@ -427,10 +427,10 @@ async fn stream_once(
     // directly off the wire label, which let Speechmatics' biometric false
     // positives collapse multiple voices into one row ("everyone is X"). The
     // current pipeline maps wire labels through
-    // `LiveTranscriptBuffer::resolve_wire_label_to_internal` to a
-    // session-local `S{n}` cluster — and the cross-cluster GUARD 1 stops a
-    // second cluster from grabbing the same voice profile when Speechmatics
-    // false-positives.
+    // `LiveTranscriptBuffer::resolve_wire_label_to_internal` to a dedicated
+    // `L{n}` cluster (separate from native `S{n}` tags) — and the
+    // cross-cluster GUARD 1 stops a second cluster from grabbing the same
+    // voice profile when Speechmatics false-positives.
     let known_speakers = match build_speechmatics_enrollments(&db) {
         Ok(v) => v,
         Err(e) => {
@@ -935,6 +935,9 @@ fn apply_speakers_result_to_live_buffer(
             changed = true;
         }
         let recognition_label = merge.forked_to_label.as_deref().unwrap_or(&stash_label);
+        if buf.ensure_speaker_row_for_label(recognition_label) {
+            changed = true;
+        }
 
         // Wire-label match (cross-session): Speechmatics biometrically
         // identified this cluster as one of our enrolled profiles. This is
@@ -1814,6 +1817,64 @@ mod tests {
             "single-print overlap must not be enough to auto-attach a voice profile"
         );
         assert_eq!(s1.name, None, "cluster must stay anonymous");
+    }
+
+    #[test]
+    fn early_wire_speakersresult_does_not_steal_native_s1() {
+        use crate::live_transcript_buffer::LiveTranscriptBuffer;
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        db.insert_meeting("m-wire-s1").unwrap();
+        let profile_id = db.upsert_voice_profile_by_name("Alice").unwrap();
+        let buffer = LiveTranscriptBuffer::new("m-wire-s1".to_string());
+        let wire = enrollment_wire_label(&profile_id);
+        let payload = serde_json::json!({
+            "speakers": [{
+                "label": wire,
+                "speaker_identifiers": ["early-print"]
+            }]
+        });
+        apply_speakers_result_to_live_buffer(&payload, "m-wire-s1", &db, &buffer);
+        let _ = buffer.push_final_segment(0, 500, "bob speaks".into(), None, None, Some("S1"));
+        let sp = buffer.snapshot_speakers();
+        let native_s1 = sp.iter().find(|s| s.label == "S1").expect("native S1");
+        assert_eq!(
+            native_s1.voice_profile_id, None,
+            "native S1 must stay anonymous when wire cluster was pre-allocated"
+        );
+        assert!(
+            sp.iter()
+                .any(|s| s.label.starts_with('L') && s.name.as_deref() == Some("Alice")),
+            "wire cluster should live under L{{n}} and carry Alice"
+        );
+    }
+
+    #[test]
+    fn wire_label_speakersresult_before_first_word_recognizes_cross_session() {
+        use crate::live_transcript_buffer::LiveTranscriptBuffer;
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        db.insert_meeting("m-cross-early").unwrap();
+        let profile_id = db.upsert_voice_profile_by_name("Alice").unwrap();
+        db.insert_voice_profile_identifier(&profile_id, "speechmatics", "old-print")
+            .unwrap();
+        let buffer = LiveTranscriptBuffer::new("m-cross-early".to_string());
+        let wire = enrollment_wire_label(&profile_id);
+        let payload = serde_json::json!({
+            "speakers": [{
+                "label": wire,
+                "speaker_identifiers": ["early-print-a"]
+            }]
+        });
+        let changed = apply_speakers_result_to_live_buffer(&payload, "m-cross-early", &db, &buffer);
+        assert!(
+            changed,
+            "SpeakersResult before first word must still recognize"
+        );
+        let sp = buffer.snapshot_speakers();
+        let alice = sp
+            .iter()
+            .find(|s| s.voice_profile_id.as_deref() == Some(profile_id.as_str()))
+            .expect("Alice linked before any AddTranscript segment");
+        assert_eq!(alice.name.as_deref(), Some("Alice"));
     }
 
     #[test]

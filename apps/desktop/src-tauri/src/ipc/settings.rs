@@ -102,6 +102,9 @@ pub fn sanitize_summary_custom_templates(
         if id.starts_with(SUMMARY_TEMPLATE_SYS_PREFIX) {
             continue;
         }
+        if id.starts_with(DEFAULT_EDIT_TEMPLATE_PREFIX) {
+            continue;
+        }
         t.id.clone_from(&id);
 
         if is_hollow_default_edit_shell(&id, &t) {
@@ -460,9 +463,14 @@ fn prefs_user_id() -> String {
 
 fn merge_settings_from_db(db: &crate::db::DbHandle, mut s: Settings) -> Settings {
     let uid = prefs_user_id();
+    let _ = db.purge_non_personal_summary_templates_once();
     let _ = db.migrate_summary_templates_from_settings_if_empty(&s);
+    if uid != LOCAL_PREFS_USER_ID {
+        let _ = db.migrate_local_summary_templates_to_user(&uid);
+    }
+    let db_authoritative = db.summary_templates_db_authority().unwrap_or(false);
     if let Ok(templates) = db.list_summary_custom_templates(Some(uid.as_str())) {
-        if !templates.is_empty() {
+        if db_authoritative || !templates.is_empty() {
             s.summary_custom_templates = templates;
         }
     }
@@ -753,6 +761,12 @@ pub fn get_settings_with_db(db: &crate::db::DbHandle) -> Settings {
     merge_settings_from_db(db, load_settings_from_disk())
 }
 
+/// Fast boot path: disk-only settings for first paint (no SQLite template merge).
+#[tauri::command]
+pub fn get_settings_boot() -> Settings {
+    load_settings_from_disk()
+}
+
 #[tauri::command]
 pub fn get_settings(db: tauri::State<'_, std::sync::Arc<crate::db::DbHandle>>) -> Settings {
     get_settings_with_db(db.inner())
@@ -898,7 +912,10 @@ pub fn save_settings_inner(
     settings.live_transcript_mode = normalize_live_transcript_mode(&settings.live_transcript_mode);
     settings.recordings_directory = settings.recordings_directory.trim().to_string();
     settings.config_revision = current.config_revision + 1;
-    let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
+    let mut disk_settings = settings.clone();
+    disk_settings.summary_custom_templates = Vec::new();
+    disk_settings.summary_template_store_version = None;
+    let json = serde_json::to_string_pretty(&disk_settings).map_err(|e| e.to_string())?;
     std::fs::write(&path, json).map_err(|e| e.to_string())?;
     let prefs_uid = prefs_user_id();
     let enqueue_cloud = prefs_uid != LOCAL_PREFS_USER_ID;

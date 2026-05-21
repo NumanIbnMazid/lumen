@@ -1,4 +1,5 @@
 import { BrowserRouter, Route, Routes } from 'react-router-dom';
+import { AppBootShell } from './components/AppBootShell.js';
 import { FirstRunWizard } from './components/FirstRunWizard.js';
 import { TranscriptOverlay } from './components/TranscriptOverlay.js';
 import { useSettings } from './hooks/useSettings.js';
@@ -16,19 +17,6 @@ import { Pulse } from './windows/Pulse.js';
 const params = new URLSearchParams(window.location.search);
 const isOverlay = params.has('overlay');
 const isPulse = params.has('pulse');
-
-function AppBootShell() {
-  return (
-    <div
-      className="flex min-h-screen items-center justify-center"
-      style={{ background: 'var(--lumen-bg-deep, #07070b)' }}
-      aria-busy="true"
-      aria-label="Loading Lumen"
-    >
-      <div className="lumen-spinner h-8 w-8" role="status" />
-    </div>
-  );
-}
 
 function GatedAppBody() {
   const { settings, save } = useSettings();

@@ -41,6 +41,10 @@ function bootstrap() {
   const rootEl = document.getElementById('root');
   if (!rootEl) throw new Error('#root element not found');
 
+  const removeBootLoader = () => {
+    document.getElementById('boot-loader')?.remove();
+  };
+
   // Mount React synchronously. `public/theme-boot.js` already seeds
   // `<html data-theme="…">` from the OS preference before this bundle even
   // runs, and `ThemeProvider` listens for `settings-changed` so any persisted
@@ -59,6 +63,7 @@ function bootstrap() {
       </AppErrorBoundary>
     </React.StrictMode>
   );
+  removeBootLoader();
 }
 
 bootstrap();
