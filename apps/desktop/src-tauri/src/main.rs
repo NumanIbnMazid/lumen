@@ -17,6 +17,7 @@ mod recording_cleanup;
 mod speechmatics_batch;
 mod sync;
 mod sync_util;
+mod theme_surface;
 mod transcription;
 
 use std::{path::Path, sync::Arc};
@@ -261,6 +262,15 @@ fn main() {
             app.manage(db.clone());
             crate::ipc::settings::register_settings_sync_emitter(app.handle().clone());
             crate::sync::register_cloud_sync_emitter(app.handle().clone());
+
+            if let Err(e) = crate::ipc::settings::persist_user_preferences_snapshot(db.as_ref()) {
+                log::warn!("persist user_preferences snapshot on startup: {e}");
+            }
+
+            if let Some(main_win) = app.get_webview_window("main") {
+                let theme = crate::ipc::settings::load_settings_from_disk().theme;
+                let _ = main_win.set_background_color(Some(theme_surface::hwnd_background(&theme)));
+            }
 
             // Intercept the main window's close so a user who quits right after a meeting still
             // gets the recording uploaded. The flush is bounded so a stuck network won't trap

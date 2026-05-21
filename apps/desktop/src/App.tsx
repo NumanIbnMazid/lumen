@@ -17,9 +17,22 @@ const params = new URLSearchParams(window.location.search);
 const isOverlay = params.has('overlay');
 const isPulse = params.has('pulse');
 
+function AppBootShell() {
+  return (
+    <div
+      className="flex min-h-screen items-center justify-center"
+      style={{ background: 'var(--lumen-bg-deep, #07070b)' }}
+      aria-busy="true"
+      aria-label="Loading Lumen"
+    >
+      <div className="lumen-spinner h-8 w-8" role="status" />
+    </div>
+  );
+}
+
 function GatedAppBody() {
   const { settings, save } = useSettings();
-  if (settings === null) return null;
+  if (settings === null) return <AppBootShell />;
   if (!settings.firstRunComplete) {
     return <FirstRunWizard initialSettings={settings} onComplete={(next) => void save(next)} />;
   }

@@ -29,12 +29,6 @@ import {
   TRANSCRIPTION_LANGUAGE_OPTIONS,
 } from '../lib/transcriptionLanguageOptions.js';
 
-function safeSpeakerThreshold(n: unknown): number {
-  const x = typeof n === 'number' ? n : Number.parseFloat(String(n ?? ''));
-  if (!Number.isFinite(x)) return 0.82;
-  return Math.min(0.95, Math.max(0.6, x));
-}
-
 type SettingsErrorBoundaryState = { error: Error | null };
 
 class SettingsErrorBoundary extends Component<{ children: ReactNode }, SettingsErrorBoundaryState> {
@@ -305,8 +299,6 @@ export function SettingsPage() {
     );
   }
 
-  const speakerSlider = safeSpeakerThreshold(form.speakerMatchThreshold);
-
   return (
     <SettingsErrorBoundary>
       <div className="flex min-h-0 w-full flex-1 flex-col overflow-y-auto px-8 py-8">
@@ -495,50 +487,34 @@ export function SettingsPage() {
                   </Field>
 
                   <Field
-                    label="Live caption mode"
+                    label="Transcript mode"
                     requirement="optional"
-                    hint="Speechmatics operating point for live captions. Enhanced is recommended for wording quality and speaker matching."
+                    hint="Trade caption latency for transcription accuracy. Takes effect on the next recording."
                   >
                     <select
                       className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm outline-none focus:glass-input-focus"
                       style={{ color: 'var(--lumen-text-primary)' }}
-                      value={form.liveCaptionMode || 'enhanced'}
-                      onChange={(e) =>
+                      value={form.liveTranscriptMode || 'accuracy'}
+                      onChange={(e) => {
+                        const v = e.target.value;
                         set(
-                          'liveCaptionMode',
-                          e.target.value === 'standard' ? 'standard' : 'enhanced'
-                        )
-                      }
+                          'liveTranscriptMode',
+                          v === 'balanced' || v === 'accuracy' ? v : 'speed'
+                        );
+                      }}
                     >
-                      <option value="enhanced">
-                        Enhanced — best wording + speaker matching (default)
+                      <option value="speed">Speed — low-latency captions (default)</option>
+                      <option value="balanced">
+                        Balanced — slightly longer finalisation for cleaner wording
                       </option>
-                      <option value="standard">
-                        Standard — lower cost; partials may retract more often
+                      <option value="accuracy">
+                        Accuracy — most accurate transcription, larger caption chunks
                       </option>
-                    </select>
-                  </Field>
-
-                  <Field
-                    label="Caption finalization delay"
-                    requirement="optional"
-                    hint="Speechmatics max_delay — lower shows words sooner; higher waits for fuller phrases before committing a line."
-                  >
-                    <select
-                      className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm outline-none focus:glass-input-focus"
-                      style={{ color: 'var(--lumen-text-primary)' }}
-                      value={String(form.liveTranscriptMaxDelay ?? 0.7)}
-                      onChange={(e) =>
-                        set('liveTranscriptMaxDelay', e.target.value === '2' ? 2 : 0.7)
-                      }
-                    >
-                      <option value="0.7">Low latency (0.7 s) — default</option>
-                      <option value="2">Smoother (2.0 s) — fewer partial retractions</option>
                     </select>
                     <p className="mt-1 text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
-                      Takes effect on the next recording. Partials still stream at ~150 ms either
-                      way; this setting controls how long Speechmatics waits before emitting a final
-                      line.
+                      Speed keeps the current ~0.7&nbsp;s finalisation. Accuracy lets Speechmatics
+                      take up to ~3–4&nbsp;s on ambiguous speech for the best wording — partials
+                      still stream at ~150&nbsp;ms regardless.
                     </p>
                   </Field>
 
@@ -550,7 +526,7 @@ export function SettingsPage() {
                     <label className="mb-3 flex cursor-pointer items-center gap-2 text-sm">
                       <input
                         type="checkbox"
-                        checked={form.liveTranscriptSkipToLiveEnabled !== false}
+                        checked={form.liveTranscriptSkipToLiveEnabled === true}
                         onChange={(e) => set('liveTranscriptSkipToLiveEnabled', e.target.checked)}
                       />
                       <span style={{ color: 'var(--lumen-text-secondary)' }}>
@@ -621,30 +597,6 @@ export function SettingsPage() {
                       Defaults: 2 s buffer, skip after 1 s backlog, keep 300 ms. Takes effect on the
                       next recording.
                     </p>
-                  </Field>
-
-                  <Field
-                    label="Speaker match sensitivity"
-                    requirement="optional"
-                    hint="Voice library auto-match (cosine similarity)"
-                  >
-                    <div className="space-y-2">
-                      <input
-                        type="range"
-                        min={0.6}
-                        max={0.95}
-                        step={0.01}
-                        value={speakerSlider}
-                        onChange={(e) => set('speakerMatchThreshold', Number(e.target.value))}
-                        className="w-full"
-                      />
-                      <div
-                        className="text-[11px] tabular-nums"
-                        style={{ color: 'var(--lumen-text-muted)' }}
-                      >
-                        Auto-match threshold: {speakerSlider.toFixed(2)}
-                      </div>
-                    </div>
                   </Field>
                 </Section>
 

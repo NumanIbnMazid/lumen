@@ -86,7 +86,7 @@ impl RecordingHandle {
         Arc::clone(&self.ring)
     }
 
-    /// The mixer always emits at 16 kHz mono regardless of source rates.
+    /// The mixer always emits at [`mixer::MIXED_RATE`] mono regardless of source rates.
     pub fn sample_rate(&self) -> u32 {
         mixer::MIXED_RATE
     }
@@ -127,7 +127,7 @@ impl RecordingHandle {
 
         let mixed_rms = Arc::new(Mutex::new(0.0_f32));
 
-        // Mixer always emits 16 kHz mono i16, so the WAV spec is constant.
+        // Mixer always emits at MIXED_RATE mono i16, so the WAV spec is constant.
         let spec = WavSpec {
             channels: 1,
             sample_rate: mixer::MIXED_RATE,
@@ -142,7 +142,7 @@ impl RecordingHandle {
         // The mixer is the single producer for the WAV writer + transcription
         // ring buffer. Mic and system-audio streams push into its per-source
         // queues; a dedicated worker thread drains both at a 20 ms cadence,
-        // sums them sample-by-sample, applies AGC, and emits a single 16 kHz
+        // sums them sample-by-sample, applies AGC, and emits a single mixed-rate
         // mono i16 stream. See audio/mixer.rs.
         let mixer = Arc::new(Mixer::new(
             Arc::clone(&writer),

@@ -22,7 +22,8 @@ function baseSettings(overrides: Partial<Settings> = {}): Settings {
     speechmaticsRegion: 'eu1',
     liveCaptionMode: 'enhanced',
     liveTranscriptMaxDelay: 0.7,
-    liveTranscriptSkipToLiveEnabled: true,
+    liveTranscriptMode: 'accuracy',
+    liveTranscriptSkipToLiveEnabled: false,
     liveTranscriptUplinkMaxSeconds: 2,
     liveTranscriptSkipToLiveAfterSeconds: 1,
     liveTranscriptSkipToLiveKeepMs: 300,
@@ -162,10 +163,17 @@ describe('normalizeSettingsInbound', () => {
   describe('liveTranscriptUplink', () => {
     it('defaults skip-to-live tuning', () => {
       const n = normalizeSettingsInbound(baseSettings());
-      expect(n.liveTranscriptSkipToLiveEnabled).toBe(true);
+      expect(n.liveTranscriptSkipToLiveEnabled).toBe(false);
       expect(n.liveTranscriptUplinkMaxSeconds).toBe(2);
       expect(n.liveTranscriptSkipToLiveAfterSeconds).toBe(1);
       expect(n.liveTranscriptSkipToLiveKeepMs).toBe(300);
+    });
+
+    it('defaults live transcript mode to accuracy', () => {
+      const n = normalizeSettingsInbound(
+        baseSettings({ liveTranscriptMode: undefined as unknown as Settings['liveTranscriptMode'] })
+      );
+      expect(n.liveTranscriptMode).toBe('accuracy');
     });
   });
 });

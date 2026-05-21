@@ -4,8 +4,8 @@ Forbidden inside every JSON **string** value (including `title`, section titles,
 
 Schema:
 {
-  "title": string — short recap document headline (plain text; the app shows it as the main # title; do not add a # prefix in the string),
-  "session_list_title": string | null — short, scannable name for the recording in the session list (≤64 characters if possible; same language as the summary). When set, the app may use it as the meeting title after the first recap. Use null only if you cannot infer a useful label,
+  "title": string — short recap document headline (plain text; the app shows it as the main # title; do not add a # prefix in the string). Describe the meeting's subject, participants, or project — never prefix with the recording app's product name ("Lumen") or meta labels like "Recap" / "Collaboration Recap" unless those exact words were the meeting's stated topic,
+  "session_list_title": string | null — short, scannable name for the recording in the session list (≤64 characters if possible; same language as the summary). When set, the app may use it as the meeting title after the first recap. Use null only if you cannot infer a useful label. Same rule: do not inject "Lumen" or software/tool names unless the transcript is explicitly about that product as the meeting subject,
   "sections": [
     {
       "title": string — plain section label (no #-prefix; the app renders it as a section heading),

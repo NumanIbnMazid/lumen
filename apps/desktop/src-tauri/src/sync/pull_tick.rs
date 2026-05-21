@@ -167,8 +167,8 @@ pub async fn pull_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> R
         pull_voice_profiles(&remote_conn, db, &user_id)
     );
     pull_step!(
-        "voice_embedding",
-        pull_voice_embeddings(&remote_conn, db, &user_id)
+        "summary_custom_template",
+        pull_summary_custom_templates(&remote_conn, db, &user_id)
     );
     pull_step!(
         "voice_profile_identifier",
@@ -493,14 +493,14 @@ async fn pull_voice_profiles(
     Ok(())
 }
 
-async fn pull_voice_embeddings(
+async fn pull_summary_custom_templates(
     remote_conn: &libsql::Connection,
     db: &std::sync::Arc<crate::db::DbHandle>,
     user_id: &str,
 ) -> Result<(), String> {
-    let table = SyncPushTable::VoiceEmbedding.as_str();
+    let table = SyncPushTable::SummaryCustomTemplate.as_str();
     let (since, since_last_id) = read_pull_cursor(db, user_id, table).await?;
-    let rows = super::turso::fetch_voice_embeddings_changed_since_remote(
+    let rows = super::turso::fetch_summary_custom_templates_changed_since_remote(
         remote_conn,
         user_id,
         since,
@@ -513,7 +513,7 @@ async fn pull_voice_embeddings(
     }
     let batch_max = rows
         .iter()
-        .map(super::turso::voice_embedding_pull_watermark)
+        .map(super::turso::summary_custom_template_pull_watermark)
         .max()
         .unwrap_or(since);
     let db_apply = db.clone();
@@ -522,7 +522,7 @@ async fn pull_voice_embeddings(
     tokio::task::spawn_blocking(move || {
         db_apply.run_pull_apply_transaction(|tx| {
             for r in &rows {
-                crate::db::DbHandle::apply_voice_embedding_from_remote_pull_conn(tx, r)?;
+                crate::db::DbHandle::apply_summary_custom_template_from_remote_pull_conn(tx, r)?;
             }
             crate::db::DbHandle::sync_pull_cursor_set_pulled_through_conn(
                 tx,
@@ -536,8 +536,8 @@ async fn pull_voice_embeddings(
         })
     })
     .await
-    .map_err(|e| format!("pull voice_embedding apply join: {e}"))?
-    .map_err(|e| format!("pull voice_embedding apply: {e}"))?;
+    .map_err(|e| format!("pull summary_custom_template apply join: {e}"))?
+    .map_err(|e| format!("pull summary_custom_template apply: {e}"))?;
     Ok(())
 }
 

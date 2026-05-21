@@ -1,7 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
 use serde::Serialize;
-use tauri::{webview::Color, Emitter, Manager, State};
+use tauri::{Emitter, Manager, State};
 use uuid::Uuid;
 
 use crate::{
@@ -10,18 +10,7 @@ use crate::{
     transcription::TranscriptionHandle,
 };
 
-/// Matches `--lumen-bg-deep` for each theme so the OS-level HWND background
-/// behind the still-loading WebView2 paints the same color the body will use
-/// once tokens apply. Used by the on-demand fallback build path so a fresh
-/// webview does not flash white on Windows while CSS arrives.
-fn pulse_hwnd_background(theme: &str) -> Color {
-    match theme {
-        "daybreak" => Color(247, 245, 240, 255), // #f7f5f0
-        "eclipse" => Color(0, 0, 0, 255),
-        // midnight and "system" both render against dark surfaces by default.
-        _ => Color(7, 7, 11, 255), // #07070b
-    }
-}
+use crate::theme_surface::hwnd_background;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -97,7 +86,7 @@ pub fn start_recording(
     transcription: State<'_, Arc<crate::transcription::TranscriptionHandle>>,
     db: State<'_, Arc<DbHandle>>,
 ) -> Result<StartResponse, String> {
-    let settings = crate::ipc::settings::get_settings();
+    let settings = crate::ipc::settings::load_settings_from_disk();
     let meeting_id = Uuid::new_v4().to_string();
     crate::ipc::validation::validate_meeting_id(&meeting_id)?;
     db.insert_meeting(&meeting_id).map_err(|e| e.to_string())?;
@@ -314,9 +303,15 @@ pub fn stop_recording(
             if let Err(e) = db_clone.finish_meeting(&meeting_id, duration_ms as i64) {
                 log::warn!("[lumen] finish_meeting failed: {e}");
             }
-            if let Err(e) = db_clone.auto_title_meeting(&meeting_id) {
-                log::warn!("[lumen] auto_title_meeting failed: {e}");
-            }
+            // Do NOT call `auto_title_meeting` here. That helper rewrites the
+            // placeholder `Session-…` title to the first transcript segment
+            // ("yeah so um…"), which is visible to the user for the seconds
+            // between stop-recording and the AI summary landing. The summary
+            // path (`apply_meeting_title_from_first_summary`) is the only
+            // renamer post-stop — keeping the placeholder until then matches
+            // the user's expectation that the title doesn't churn mid-flight.
+            // If the summary never runs (e.g. AssemblyAI not configured), the
+            // placeholder is the durable title, which is fine.
             // Live transcript was applied via `flush_live_transcript_buffer` →
             // `apply_transcript_document_with_rebuild`, which already refreshed FTS once.
             // Any prior decrypted playback temp for this meeting is now stale —
@@ -395,7 +390,7 @@ pub(crate) fn build_pulse_window(
     meeting_id: Option<&str>,
     visible: bool,
 ) -> Result<(), String> {
-    let settings = crate::ipc::settings::get_settings();
+    let settings = crate::ipc::settings::load_settings_from_disk();
     let url = match meeting_id {
         Some(id) => format!("/?pulse=true&meetingId={id}"),
         // Preloaded shell; Pulse.tsx listens for `pulse-set-meeting-id` to
@@ -408,7 +403,7 @@ pub(crate) fn build_pulse_window(
         // TS resizes after measure.
         .inner_size(440.0, 350.0)
         .min_inner_size(400.0, 180.0)
-        .background_color(pulse_hwnd_background(&settings.theme))
+        .background_color(hwnd_background(&settings.theme))
         .devtools(false)
         .resizable(true)
         .skip_taskbar(false)
