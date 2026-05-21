@@ -1,8 +1,170 @@
 //! Device-local OCC conflict records (brief 0015 §4.3; cloud-sync audit WI 1).
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::db::DbError;
+
+const RESOLUTION_LEDGER_PREFIX: &str = "sync_transcript_resolved:";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+struct TranscriptResolutionLedger {
+    resolution: String,
+    local_fp: String,
+    remote_fp: String,
+    remote_version: i64,
+    resolved_at: i64,
+}
+
+fn resolution_ledger_meta_key(meeting_id: &str) -> String {
+    format!("{RESOLUTION_LEDGER_PREFIX}{meeting_id}")
+}
+
+/// Persists the user's conflict choice so identical divergence is not re-surfaced every sync tick.
+pub(crate) fn save_transcript_resolution_ledger_conn(
+    conn: &Connection,
+    meeting_id: &str,
+    resolution: &str,
+    local_fp: &str,
+    remote_fp: &str,
+    remote_version: i64,
+    resolved_at: i64,
+) -> Result<(), DbError> {
+    let ledger = TranscriptResolutionLedger {
+        resolution: resolution.to_string(),
+        local_fp: local_fp.to_string(),
+        remote_fp: remote_fp.to_string(),
+        remote_version,
+        resolved_at,
+    };
+    let json = serde_json::to_string(&ledger)
+        .map_err(|e| DbError::PullApply(format!("resolution ledger encode: {e}")))?;
+    conn.execute(
+        "INSERT OR REPLACE INTO app_meta (key, value) VALUES (?1, ?2)",
+        params![resolution_ledger_meta_key(meeting_id), json],
+    )?;
+    Ok(())
+}
+
+fn read_transcript_resolution_ledger_conn(
+    conn: &Connection,
+    meeting_id: &str,
+) -> Result<Option<TranscriptResolutionLedger>, DbError> {
+    let row: Option<String> = conn
+        .query_row(
+            "SELECT value FROM app_meta WHERE key = ?1 LIMIT 1",
+            params![resolution_ledger_meta_key(meeting_id)],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(json) = row else {
+        return Ok(None);
+    };
+    serde_json::from_str(&json)
+        .map(Some)
+        .map_err(|e| DbError::PullApply(format!("resolution ledger decode: {e}")))
+}
+
+fn divergence_matches_ledger(
+    ledger: &TranscriptResolutionLedger,
+    local_fp: &str,
+    remote_fp: &str,
+) -> bool {
+    // Fingerprints identify the divergence the user already resolved. `remote_version` moves
+    // after a successful force push, so requiring an exact version match re-opens the same
+    // conflict on every sync tick.
+    ledger.local_fp == local_fp && ledger.remote_fp == remote_fp
+}
+
+/// Marks stale unresolved rows as handled when ledger auto-heal succeeds.
+pub(crate) fn auto_resolve_unresolved_transcript_conflicts_conn(
+    conn: &Connection,
+    meeting_id: &str,
+    resolution: &str,
+    resolved_at: i64,
+) -> Result<(), DbError> {
+    conn.execute(
+        "UPDATE sync_conflict SET resolved_at = ?1, resolution = ?2
+         WHERE meeting_id = ?3 AND table_name = 'transcript_document' AND resolved_at IS NULL",
+        params![resolved_at, resolution, meeting_id],
+    )?;
+    Ok(())
+}
+
+/// When the user already resolved this exact `(local, remote)` divergence, auto-heal instead of
+/// inserting another `sync_conflict` row (fixes conflicts reappearing on every app open).
+pub(crate) fn try_suppress_recurring_transcript_conflict_conn(
+    conn: &Connection,
+    meeting_id: &str,
+    local_version: i64,
+    local_blob: &[u8],
+    remote_version: i64,
+    remote_blob: &[u8],
+) -> Result<bool, DbError> {
+    let Some(ledger) = read_transcript_resolution_ledger_conn(conn, meeting_id)? else {
+        return Ok(false);
+    };
+    let Some(local_fp) = crate::db::transcript_content_fingerprint(local_blob) else {
+        return Ok(false);
+    };
+    let Some(remote_fp) = crate::db::transcript_content_fingerprint(remote_blob) else {
+        return Ok(false);
+    };
+    if !divergence_matches_ledger(&ledger, &local_fp, &remote_fp) {
+        return Ok(false);
+    }
+
+    let now = crate::db::now_ms();
+    match ledger.resolution.as_str() {
+        "keep_local" => {
+            log::info!(
+                "transcript_document: suppressing recurring conflict for {meeting_id} \
+                 (prior keep_local; force-publishing local v{local_version})"
+            );
+            crate::db::transcript_document::align_transcript_document_bytes_conn(
+                conn,
+                meeting_id,
+                local_blob,
+                occ_push_version_after_resolve(local_version, remote_version),
+            )?;
+            crate::db::DbHandle::set_transcript_force_cloud_push_conn(conn, meeting_id)?;
+            crate::db::DbHandle::sync_enqueue_meeting_cloud_push_scope_conn(conn, meeting_id)?;
+            auto_resolve_unresolved_transcript_conflicts_conn(conn, meeting_id, "keep_local", now)?;
+            Ok(true)
+        }
+        "keep_remote" => {
+            log::info!(
+                "transcript_document: suppressing recurring conflict for {meeting_id} \
+                 (prior keep_remote; aligning local bytes to remote v{remote_version})"
+            );
+            crate::db::transcript_document::align_transcript_document_bytes_conn(
+                conn,
+                meeting_id,
+                remote_blob,
+                remote_version,
+            )?;
+            conn.execute(
+                "DELETE FROM sync_state
+                 WHERE row_id = ?1
+                   AND table_name IN ('transcript_document', 'meeting')
+                   AND state IN (?2, ?3)",
+                params![
+                    meeting_id,
+                    crate::sync::STATE_PENDING_PUSH,
+                    crate::sync::STATE_IN_FLIGHT,
+                ],
+            )?;
+            crate::db::DbHandle::clear_transcript_force_cloud_push_conn(conn, meeting_id)?;
+            auto_resolve_unresolved_transcript_conflicts_conn(
+                conn,
+                meeting_id,
+                "keep_remote",
+                now,
+            )?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
 
 /// Records a transcript-document conflict after remote OCC rejects a push.
 pub(crate) fn record_transcript_conflict(
@@ -14,17 +176,46 @@ pub(crate) fn record_transcript_conflict(
     remote_blob: &[u8],
     observed_at: i64,
 ) -> Result<(), DbError> {
+    if crate::db::DbHandle::transcript_force_cloud_push_conn(conn, meeting_id) {
+        return Ok(());
+    }
+    if try_suppress_recurring_transcript_conflict_conn(
+        conn,
+        meeting_id,
+        local_version,
+        local_blob,
+        remote_version,
+        remote_blob,
+    )? {
+        return Ok(());
+    }
+    if crate::db::transcript_blobs_semantically_equal(local_blob, remote_blob) {
+        log::info!(
+            "transcript_document: skipping conflict for {meeting_id} — local and remote content match"
+        );
+        let now = observed_at;
+        auto_resolve_unresolved_transcript_conflicts_conn(
+            conn,
+            meeting_id,
+            "auto_semantic_match",
+            now,
+        )?;
+        return Ok(());
+    }
     const MAX_BLOB: usize = 5 * 1024 * 1024;
     if local_blob.len() > MAX_BLOB || remote_blob.len() > MAX_BLOB {
         return Err(DbError::PullApply(
             "transcript conflict blob too large to record".into(),
         ));
     }
-    conn.execute(
-        "INSERT INTO sync_conflict (
-            meeting_id, table_name, local_version, remote_version,
-            local_blob, remote_blob, observed_at
-         ) VALUES (?1, 'transcript_document', ?2, ?3, ?4, ?5, ?6)",
+    let updated = conn.execute(
+        "UPDATE sync_conflict SET
+            local_version = ?2,
+            remote_version = ?3,
+            local_blob = ?4,
+            remote_blob = ?5,
+            observed_at = ?6
+         WHERE meeting_id = ?1 AND table_name = 'transcript_document' AND resolved_at IS NULL",
         params![
             meeting_id,
             local_version,
@@ -34,7 +225,39 @@ pub(crate) fn record_transcript_conflict(
             observed_at,
         ],
     )?;
+    if updated == 0 {
+        conn.execute(
+            "INSERT INTO sync_conflict (
+                meeting_id, table_name, local_version, remote_version,
+                local_blob, remote_blob, observed_at
+             ) VALUES (?1, 'transcript_document', ?2, ?3, ?4, ?5, ?6)",
+            params![
+                meeting_id,
+                local_version,
+                remote_version,
+                local_blob,
+                remote_blob,
+                observed_at,
+            ],
+        )?;
+    }
     Ok(())
+}
+
+/// Local `row_version` that wins Turso OCC after the user picks "keep this device".
+/// Remote upsert uses `WHERE row_version < push_version - 1`, so we must push strictly
+/// above `remote_version + 1`.
+pub fn occ_winning_row_version(local_version: i64, remote_version: i64) -> i64 {
+    remote_version
+        .saturating_add(2)
+        .max(local_version.saturating_add(1))
+}
+
+/// Row version to publish after the user picks "keep this device".
+/// Uses the **current** local version (after applying the chosen document) and the
+/// remote version recorded in the conflict — never a stale pre-apply snapshot.
+pub fn occ_push_version_after_resolve(current_local_version: i64, remote_version: i64) -> i64 {
+    occ_winning_row_version(current_local_version, remote_version)
 }
 
 pub fn count_unresolved_conflicts(conn: &Connection) -> Result<i64, DbError> {
@@ -184,5 +407,19 @@ mod tests {
             classify_pull_merge(Some(3), Some(500), 3, Some(500), false),
             PullMergeDecision::Conflict
         );
+    }
+
+    #[test]
+    fn occ_winning_row_version_beats_remote_for_turso_guard() {
+        assert_eq!(occ_winning_row_version(1, 38), 40);
+        assert_eq!(occ_winning_row_version(30, 38), 40);
+        assert_eq!(occ_winning_row_version(50, 38), 51);
+    }
+
+    #[test]
+    fn occ_push_version_after_resolve_beats_remote_from_current_local() {
+        assert_eq!(occ_push_version_after_resolve(2, 187), 189);
+        assert_eq!(occ_push_version_after_resolve(188, 187), 189);
+        assert_eq!(occ_push_version_after_resolve(5, 38), 40);
     }
 }

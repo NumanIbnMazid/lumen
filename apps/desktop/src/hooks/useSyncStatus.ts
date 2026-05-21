@@ -156,7 +156,10 @@ export function describeSyncStatus(s: SyncStatusSummary | null): {
   if (s.status === 'conflict') {
     return {
       headline: 'Conflicting edits need review',
-      detail: s.message,
+      detail:
+        s.conflictCount > 0
+          ? `${s.conflictCount} session${s.conflictCount === 1 ? '' : 's'} — open Cloud sync below to choose which edit to keep.`
+          : (s.message ?? 'Open Cloud sync settings to resolve.'),
       tone: 'warn',
     };
   }

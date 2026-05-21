@@ -25,6 +25,11 @@ import type { ThemeKey } from '../hooks/useTheme.js';
 import { recordClientError } from '../lib/clientErrorBuffer.js';
 import { resolvedThemeKey } from '../lib/documentTheme.js';
 import {
+  type SettingsTabId,
+  focusCloudSyncConflictsSection,
+  settingsTabFromLocation,
+} from '../lib/settingsNavigation.js';
+import {
   TRANSCRIPTION_LANGUAGE_AUTO_HINT,
   TRANSCRIPTION_LANGUAGE_OPTIONS,
 } from '../lib/transcriptionLanguageOptions.js';
@@ -80,15 +85,6 @@ class SettingsErrorBoundary extends Component<{ children: ReactNode }, SettingsE
     return this.props.children;
   }
 }
-
-type SettingsTabId =
-  | 'general'
-  | 'cloudSync'
-  | 'devices'
-  | 'transcription'
-  | 'recap'
-  | 'about'
-  | 'help';
 
 const SETTINGS_TABS: { id: SettingsTabId; label: string; hint: string }[] = [
   { id: 'general', label: 'General', hint: 'Theme' },
@@ -157,9 +153,15 @@ export function SettingsPage() {
   formRef.current = form;
 
   useEffect(() => {
-    const tab = (location.state as { settingsTab?: SettingsTabId } | null)?.settingsTab;
+    const tab = settingsTabFromLocation(location.search, location.hash, location.state);
     if (tab) setActiveTab(tab);
-  }, [location.state]);
+  }, [location.search, location.hash, location.state]);
+
+  useEffect(() => {
+    if (activeTab !== 'cloudSync' || location.hash !== '#cloud-sync-conflicts') return;
+    const timer = window.setTimeout(() => focusCloudSyncConflictsSection(), 80);
+    return () => window.clearTimeout(timer);
+  }, [activeTab, location.hash]);
 
   useEffect(() => {
     let unlistenFn: (() => void) | null = null;

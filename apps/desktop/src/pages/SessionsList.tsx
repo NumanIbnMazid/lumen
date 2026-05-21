@@ -9,6 +9,8 @@ import {
   formatSessionDate,
   useSessions,
 } from '../hooks/useSessions.js';
+import { useSupabaseAuth } from '../hooks/useSupabaseAuth.js';
+import { useUnresolvedSyncConflicts } from '../hooks/useUnresolvedSyncConflicts.js';
 import { sessionAudioChip } from '../lib/deviceDisplay.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import 'react-datepicker/dist/react-datepicker.css';
@@ -58,6 +60,8 @@ export function SessionsList() {
     toMs: toDate ? endOfDayMs(toDate) : null,
   };
   const { sessions, loading, activeMeetingId, reload } = useSessions(filters);
+  const auth = useSupabaseAuth();
+  const { meetingIds: conflictMeetingIds } = useUnresolvedSyncConflicts(!!auth?.signedIn);
   const navigate = useNavigate();
   const [deleteTarget, setDeleteTarget] = useState<SessionRow | null>(null);
   const [bulkDeleteIds, setBulkDeleteIds] = useState<string[] | null>(null);
@@ -365,6 +369,7 @@ export function SessionsList() {
                 key={s.id}
                 session={s}
                 isActive={s.id === activeMeetingId}
+                hasSyncConflict={conflictMeetingIds.has(s.id)}
                 selected={selectedIds.includes(s.id)}
                 onToggleSelect={toggleSelect}
                 onClick={() => navigate(`/sessions/${s.id}`, { state: { session: s } })}
@@ -504,6 +509,7 @@ function LiveRow({ onClick }: { onClick: () => void }) {
 function SessionCard({
   session,
   isActive,
+  hasSyncConflict,
   selected,
   onToggleSelect,
   onClick,
@@ -512,6 +518,7 @@ function SessionCard({
 }: {
   session: SessionRow;
   isActive: boolean;
+  hasSyncConflict?: boolean;
   selected: boolean;
   onToggleSelect: (id: string) => void;
   onClick: () => void;
@@ -645,6 +652,11 @@ function SessionCard({
               </span>
             ) : null;
           })()}
+          {hasSyncConflict ? (
+            <span className="lumen-pill lumen-pill-warn px-2 py-0.5 text-[10px] shrink-0">
+              Sync conflict
+            </span>
+          ) : null}
           {statusPill}
           <button
             type="button"

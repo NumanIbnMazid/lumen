@@ -143,4 +143,28 @@ describe('useRecording stop/start race remediation', () => {
     expect(latest?.status).toBe('idle');
     expect(latest?.error).toContain('Could not stop recording');
   });
+
+  it('closes overlay/pulse when recording-stopped fires after a successful stop', async () => {
+    await act(async () => {
+      root.render(<Probe />);
+    });
+    await act(async () => {
+      await flush();
+    });
+
+    await act(async () => {
+      await latest?.start();
+    });
+    invokeWithFeedbackCalls.length = 0;
+
+    await act(async () => {
+      void latest?.stop();
+      emit('recording-stopped', 'meeting-b');
+      await flush();
+    });
+
+    expect(invokeWithFeedbackCalls).toContain('close_overlay_window');
+    expect(invokeWithFeedbackCalls).toContain('hide_pulse_window');
+    expect(latest?.status).toBe('stopped');
+  });
 });

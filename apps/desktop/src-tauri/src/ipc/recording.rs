@@ -206,7 +206,7 @@ pub fn set_capture_system_audio_live(
     Ok(payload)
 }
 
-/// Two-phase stop. Phase 1 halts capture and emits `recording-stopped` so the
+/// Two-phase stop. Phase 1 detaches capture and emits `recording-stopped` so the
 /// UI can leave "Stopping…" immediately. Phase 2 waits for the Speechmatics
 /// worker to drain (including post-`EndOfStream` `SpeakersResult`), flushes the
 /// live transcript, replays queued speaker payloads, encrypts audio, and
@@ -218,11 +218,13 @@ pub fn stop_recording(
     db: State<'_, Arc<DbHandle>>,
     transcription: State<'_, Arc<TranscriptionHandle>>,
 ) -> Result<StopResponse, String> {
-    let capture = handle.stop_capture().map_err(|e| e.to_string())?;
-    let meeting_id = capture.meeting_id.clone();
-    let duration_ms = capture.duration_ms;
+    let pending = handle.stop_capture_begin().map_err(|e| e.to_string())?;
+    let meeting_id = pending.meeting_id().to_string();
+    let duration_ms = pending.duration_ms();
+    let finalize_meeting_id = meeting_id.clone();
 
-    // Audio is halted — unblock sync debounce before waiting on Speechmatics teardown.
+    // Audio is halted from the UI's perspective — unblock sync debounce before
+    // worker threads drain Speechmatics and finalize the WAV.
     crate::sync::notifier::set_recording_active(false);
     crate::sync::notifier::pulse_local_change();
 
@@ -238,7 +240,7 @@ pub fn stop_recording(
 
     let _ = app.emit("recording-stopped", &meeting_id);
 
-    // Phase 2: wait for ASR worker, then flush + replay + encrypt + finalize.
+    // Phase 2: finish capture, wait for ASR worker, then flush + replay + encrypt + finalize.
     let db_clone = Arc::clone(&db);
     let app_clone = app.clone();
     let recording = Arc::clone(&handle);
@@ -251,7 +253,20 @@ pub fn stop_recording(
                 wav_path,
                 duration_ms,
                 live_transcript,
-            } = capture;
+            } = match RecordingHandle::finish_capture(pending) {
+                Ok(capture) => capture,
+                Err(e) => {
+                    log::warn!("[lumen] finish_capture failed: {e}");
+                    let _ = app_clone.emit(
+                        "recording-finalize-failed",
+                        RecordingFinalizeFailedEvent {
+                            meeting_id: finalize_meeting_id,
+                            message: e.to_string(),
+                        },
+                    );
+                    return;
+                }
+            };
 
             const ASR_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
             if asr_done_rx.recv_timeout(ASR_DRAIN_TIMEOUT).is_err() {

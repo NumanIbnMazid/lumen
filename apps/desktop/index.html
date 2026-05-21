@@ -64,8 +64,10 @@
         flex-direction: column;
         align-items: center;
         gap: 1.25rem;
+        width: min(100%, 20rem);
         padding: 2.25rem 2.5rem;
         border-radius: 1rem;
+        text-align: center;
         background: rgba(255, 255, 255, 0.06);
         border: 1px solid rgba(255, 255, 255, 0.1);
         box-shadow: 0 16px 48px -12px rgba(0, 0, 0, 0.55);
@@ -92,6 +94,10 @@
         height: 1.75rem;
         color: #fff;
       }
+      #boot-loader .boot-copy {
+        width: 100%;
+        text-align: center;
+      }
       #boot-loader .boot-title {
         margin: 0;
         font:
@@ -107,6 +113,36 @@
           -apple-system,
           sans-serif;
         opacity: 0.65;
+      }
+      #boot-loader .boot-progress-track {
+        width: 100%;
+        max-width: 14rem;
+        height: 0.375rem;
+        overflow: hidden;
+        border-radius: 9999px;
+        background: rgba(255, 255, 255, 0.1);
+      }
+      html[data-theme='daybreak'] #boot-loader .boot-progress-track {
+        background: rgba(20, 18, 15, 0.08);
+      }
+      #boot-loader .boot-progress-bar {
+        height: 100%;
+        border-radius: 9999px;
+        background: linear-gradient(90deg, #818cf8, #a78bfa, #d946ef);
+        animation: boot-progress-indeterminate 1.6s ease-in-out infinite;
+      }
+      @keyframes boot-progress-indeterminate {
+        0% {
+          transform: translateX(-100%);
+          width: 40%;
+        }
+        50% {
+          width: 60%;
+        }
+        100% {
+          transform: translateX(250%);
+          width: 40%;
+        }
       }
       #boot-loader .boot-spinner {
         width: 2.25rem;
@@ -129,6 +165,11 @@
         #boot-loader .boot-spinner {
           animation: none;
         }
+        #boot-loader .boot-progress-bar {
+          animation: none;
+          width: 100%;
+          transform: none;
+        }
       }
     </style>
   </head>
@@ -146,9 +187,12 @@
             />
           </svg>
         </div>
-        <div>
+        <div class="boot-copy">
           <p class="boot-title">Lumen</p>
-          <p class="boot-subtitle">Starting your workspace…</p>
+          <p class="boot-subtitle">Preparing your workspace…</p>
+        </div>
+        <div class="boot-progress-track" aria-hidden="true">
+          <div class="boot-progress-bar"></div>
         </div>
         <div class="boot-spinner" role="status" aria-label="Loading"></div>
       </div>

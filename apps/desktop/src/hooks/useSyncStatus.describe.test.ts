@@ -47,4 +47,17 @@ describe('describeSyncStatus', () => {
     expect(copy.headline).toBe('Syncing your library…');
     expect(copy.detail).toBeNull();
   });
+
+  it('explains how to resolve conflicts', () => {
+    const copy = describeSyncStatus(
+      base({
+        status: 'conflict',
+        conflictCount: 2,
+        message: 'Some sessions have conflicting edits',
+      })
+    );
+    expect(copy.headline).toBe('Conflicting edits need review');
+    expect(copy.detail).toContain('2 sessions');
+    expect(copy.detail).toContain('Cloud sync');
+  });
 });

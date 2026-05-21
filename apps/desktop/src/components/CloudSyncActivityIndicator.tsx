@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 
 import { useSupabaseAuth } from '../hooks/useSupabaseAuth.js';
 import { describeSyncStatus, useSyncStatus } from '../hooks/useSyncStatus.js';
+import { CLOUD_SYNC_CONFLICTS_SETTINGS_LINK } from '../lib/settingsNavigation.js';
 
 type IndicatorMode = 'hidden' | 'sign_in' | 'paused' | 'progress' | 'warn' | 'unavailable';
 
@@ -61,11 +62,6 @@ function CloudIcon({ mode }: { mode: IndicatorMode }) {
   );
 }
 
-const settingsCloudTabLink = {
-  pathname: '/settings',
-  state: { settingsTab: 'cloudSync' as const },
-};
-
 /**
  * Compact cloud control in the main window header. Opens Cloud & sync settings; shows only when
  * the user should notice sync (sign-in, pause, activity, or errors) — steady "saved" stays hidden.
@@ -110,15 +106,22 @@ export function CloudSyncActivityIndicator() {
       ? 'Sign in'
       : visibleMode === 'paused'
         ? 'Paused'
-        : visibleMode === 'progress'
-          ? headline.length > 28
-            ? 'Syncing…'
-            : headline
-          : headline;
+        : summary?.status === 'conflict'
+          ? 'Review conflicts'
+          : visibleMode === 'progress'
+            ? headline.length > 28
+              ? 'Syncing…'
+              : headline
+            : headline;
+
+  const settingsLink =
+    summary?.status === 'conflict'
+      ? CLOUD_SYNC_CONFLICTS_SETTINGS_LINK
+      : { pathname: '/settings', search: '?tab=cloudSync' };
 
   return (
     <Link
-      to={settingsCloudTabLink}
+      to={settingsLink}
       className="absolute right-3 top-3 z-20 flex max-w-[min(14rem,42vw)] items-center gap-2 rounded-full border px-2.5 py-1 text-[11px] font-medium glass lumen-interactive-hover"
       style={{
         borderColor: 'var(--lumen-glass-border)',

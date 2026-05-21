@@ -455,7 +455,7 @@ export function SessionDetail() {
         </div>
 
         {/* Sync conflicts (Phase 6c) — hidden when nothing's pending. */}
-        <SyncConflictsBanner meetingId={id ?? null} />
+        <SyncConflictsBanner meetingId={id ?? null} meetingTitle={displayTitle} />
 
         {/* Tabs */}
         <SessionDetailTabs activeTab={activeTab} onSelect={setTab} />

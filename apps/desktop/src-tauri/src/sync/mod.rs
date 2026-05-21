@@ -269,6 +269,18 @@ pub struct MeetingConflictRow {
     pub observed_at: i64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnresolvedSyncConflictRow {
+    pub id: i64,
+    pub meeting_id: String,
+    pub meeting_title: Option<String>,
+    pub table_name: String,
+    pub local_version: i64,
+    pub remote_version: i64,
+    pub observed_at: i64,
+}
+
 /// Outcome of a guarded transcript-document remote upsert (brief 0015 §4.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpsertOutcome {

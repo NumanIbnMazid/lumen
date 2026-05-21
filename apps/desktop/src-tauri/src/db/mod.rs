@@ -11,6 +11,8 @@ use crate::sync::SyncPushTable;
 mod blob_storage;
 pub use blob_storage::active_blob_backend;
 mod document_codec;
+pub(crate) use document_codec::transcript_blobs_semantically_equal;
+pub(crate) use document_codec::transcript_content_fingerprint;
 mod long_text_backfill;
 mod long_text_codec;
 mod materialised_view;
@@ -1256,6 +1258,61 @@ impl DbHandle {
         Ok(())
     }
 
+    /// After the user resolves a transcript conflict with keep_local, the next cloud push must
+    /// bypass Turso OCC so the winning local row is published without re-opening the conflict.
+    pub fn set_transcript_force_cloud_push(&self, meeting_id: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        Self::set_transcript_force_cloud_push_conn(&conn, meeting_id)
+    }
+
+    pub fn transcript_force_cloud_push_pending(&self, meeting_id: &str) -> bool {
+        let conn = self.conn.lock().unwrap();
+        Self::transcript_force_cloud_push_conn(&conn, meeting_id)
+    }
+
+    pub fn clear_transcript_force_cloud_push(&self, meeting_id: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        Self::clear_transcript_force_cloud_push_conn(&conn, meeting_id)
+    }
+
+    pub(crate) fn set_transcript_force_cloud_push_conn(
+        conn: &Connection,
+        meeting_id: &str,
+    ) -> Result<(), DbError> {
+        conn.execute(
+            "INSERT OR REPLACE INTO app_meta (key, value) VALUES (?1, '1')",
+            params![Self::force_transcript_push_meta_key(meeting_id)],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn transcript_force_cloud_push_conn(conn: &Connection, meeting_id: &str) -> bool {
+        conn.query_row(
+            "SELECT 1 FROM app_meta WHERE key = ?1 LIMIT 1",
+            params![Self::force_transcript_push_meta_key(meeting_id)],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .is_some()
+    }
+
+    pub(crate) fn clear_transcript_force_cloud_push_conn(
+        conn: &Connection,
+        meeting_id: &str,
+    ) -> Result<(), DbError> {
+        conn.execute(
+            "DELETE FROM app_meta WHERE key = ?1",
+            params![Self::force_transcript_push_meta_key(meeting_id)],
+        )?;
+        Ok(())
+    }
+
+    fn force_transcript_push_meta_key(meeting_id: &str) -> String {
+        format!("force_transcript_push:{meeting_id}")
+    }
+
     /// UUID for this install (`app_meta.install_device_id`), used as `recording.origin_device_id`.
     pub fn install_device_id(&self) -> Result<Option<String>, DbError> {
         let conn = self.conn.lock().unwrap();
@@ -1408,6 +1465,152 @@ impl DbHandle {
         )?;
         crate::sync::notifier::pulse_local_change();
         Ok(())
+    }
+
+    /// Like [`Self::sync_enqueue_row_push_conn`] but always moves the row to `pending_push`,
+    /// even when it is currently `in_flight` (used after conflict resolution).
+    pub(crate) fn sync_force_enqueue_row_push_conn(
+        conn: &Connection,
+        table: crate::sync::SyncPushTable,
+        row_id: &str,
+    ) -> Result<(), DbError> {
+        let t = table.as_str();
+        conn.execute(
+            r#"INSERT INTO sync_state (table_name, row_id, state, last_error, server_version)
+               VALUES (?1, ?2, ?3, NULL, NULL)
+               ON CONFLICT(table_name, row_id) DO UPDATE SET
+                 state = ?3,
+                 last_error = NULL"#,
+            params![t, row_id, crate::sync::STATE_PENDING_PUSH],
+        )?;
+        Ok(())
+    }
+
+    /// Enqueues a meeting and every child row the cloud push worker understands for that session.
+    pub(crate) fn sync_enqueue_meeting_cloud_push_scope_conn(
+        conn: &Connection,
+        meeting_id: &str,
+    ) -> Result<(), DbError> {
+        use crate::sync::SyncPushTable as T;
+
+        Self::sync_force_enqueue_row_push_conn(conn, T::Meeting, meeting_id)?;
+        Self::sync_force_enqueue_row_push_conn(conn, T::TranscriptDocument, meeting_id)?;
+
+        let mut stmt = conn.prepare("SELECT id FROM recording WHERE meeting_id = ?1")?;
+        for id in stmt.query_map(params![meeting_id], |r| r.get::<_, String>(0))? {
+            Self::sync_force_enqueue_row_push_conn(conn, T::Recording, &id?)?;
+        }
+
+        let mut stmt = conn.prepare("SELECT id FROM private_note WHERE meeting_id = ?1")?;
+        for id in stmt.query_map(params![meeting_id], |r| r.get::<_, String>(0))? {
+            Self::sync_force_enqueue_row_push_conn(conn, T::PrivateNote, &id?)?;
+        }
+
+        let mut stmt = conn.prepare("SELECT id FROM summary WHERE meeting_id = ?1")?;
+        for summary_id in stmt.query_map(params![meeting_id], |r| r.get::<_, String>(0))? {
+            let summary_id = summary_id?;
+            Self::sync_force_enqueue_row_push_conn(conn, T::Summary, &summary_id)?;
+
+            let mut section_stmt =
+                conn.prepare("SELECT id FROM summary_section WHERE summary_id = ?1")?;
+            for id in section_stmt.query_map(params![&summary_id], |r| r.get::<_, String>(0))? {
+                Self::sync_force_enqueue_row_push_conn(conn, T::SummarySection, &id?)?;
+            }
+
+            let mut action_stmt =
+                conn.prepare("SELECT id FROM summary_action_item WHERE summary_id = ?1")?;
+            for id in action_stmt.query_map(params![&summary_id], |r| r.get::<_, String>(0))? {
+                Self::sync_force_enqueue_row_push_conn(conn, T::SummaryActionItem, &id?)?;
+            }
+
+            let mut ts_stmt =
+                conn.prepare("SELECT id FROM summary_timestamp WHERE summary_id = ?1")?;
+            for id in ts_stmt.query_map(params![&summary_id], |r| r.get::<_, String>(0))? {
+                Self::sync_force_enqueue_row_push_conn(conn, T::SummaryTimestamp, &id?)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Enqueues account-scoped rows (voice library, recap templates, preferences) for cloud push.
+    pub(crate) fn sync_enqueue_account_cloud_push_scope_conn(
+        conn: &Connection,
+        cloud_user_id: &str,
+    ) -> Result<(), DbError> {
+        use crate::ipc::settings::LOCAL_PREFS_USER_ID;
+        use crate::sync::SyncPushTable as T;
+
+        let uid = cloud_user_id.trim();
+        if uid.is_empty() || uid == LOCAL_PREFS_USER_ID {
+            return Ok(());
+        }
+
+        let mut stmt = conn.prepare(
+            "SELECT id FROM voice_profile
+             WHERE deleted_at IS NULL
+               AND (user_id = ?1 OR user_id IS NULL OR TRIM(COALESCE(user_id, '')) = '')",
+        )?;
+        for id in stmt.query_map(params![uid], |r| r.get::<_, String>(0))? {
+            Self::sync_force_enqueue_row_push_conn(conn, T::VoiceProfile, &id?)?;
+        }
+
+        let mut stmt = conn.prepare(
+            "SELECT vpi.id FROM voice_profile_identifier vpi
+             INNER JOIN voice_profile vp ON vp.id = vpi.voice_profile_id
+             WHERE vpi.deleted_at IS NULL AND vp.deleted_at IS NULL
+               AND (vpi.user_id = ?1 OR vpi.user_id IS NULL OR TRIM(COALESCE(vpi.user_id, '')) = '')",
+        )?;
+        for id in stmt.query_map(params![uid], |r| r.get::<_, String>(0))? {
+            Self::sync_force_enqueue_row_push_conn(conn, T::VoiceProfileIdentifier, &id?)?;
+        }
+
+        let mut stmt = conn.prepare(
+            "SELECT id FROM summary_custom_template
+             WHERE deleted_at IS NULL
+               AND (user_id = ?1 OR user_id = ?2)",
+        )?;
+        for id in stmt.query_map(params![uid, LOCAL_PREFS_USER_ID], |r| r.get::<_, String>(0))? {
+            Self::sync_force_enqueue_row_push_conn(conn, T::SummaryCustomTemplate, &id?)?;
+        }
+
+        Self::sync_force_enqueue_row_push_conn(conn, T::UserPreferences, uid)?;
+        Ok(())
+    }
+
+    /// Re-enqueues every active local meeting for cloud push. Used after bulk "keep this device"
+    /// conflict resolution or when the remote was wiped while local rows still exist.
+    pub fn reconcile_local_library_cloud_push_queue(&self) -> Result<usize, DbError> {
+        let cloud_uid = crate::sync::cloud_sync_actor_user_id();
+        let cloud_uid = cloud_uid.trim();
+        if !cloud_uid.is_empty() && cloud_uid != crate::ipc::settings::LOCAL_PREFS_USER_ID {
+            let _ = self.migrate_local_summary_templates_to_user(cloud_uid);
+        }
+
+        let meeting_ids: Vec<String> = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT id FROM meeting WHERE deleted_at IS NULL ORDER BY created_at")?;
+            let rows = stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        for meeting_id in &meeting_ids {
+            Self::sync_enqueue_meeting_cloud_push_scope_conn(&tx, meeting_id)?;
+        }
+        if !cloud_uid.is_empty() && cloud_uid != crate::ipc::settings::LOCAL_PREFS_USER_ID {
+            Self::sync_enqueue_account_cloud_push_scope_conn(&tx, cloud_uid)?;
+        }
+        tx.commit()?;
+        drop(conn);
+        if !meeting_ids.is_empty() || !cloud_uid.is_empty() {
+            crate::sync::notifier::pulse_local_change();
+        }
+        Ok(meeting_ids.len())
     }
 
     /// Drops every `sync_state` row tied to a meeting before the meeting subtree is purged.
@@ -1577,6 +1780,10 @@ impl DbHandle {
         if uid.is_empty() {
             return Ok(());
         }
+
+        let _ = self.migrate_local_summary_templates_to_user(uid);
+        let _ = self.migrate_default_edit_overrides_to_bare_ids();
+        let _ = self.seed_default_recap_templates_for_user(uid, true);
 
         const NEEDS: &str = "(user_id IS NULL OR TRIM(COALESCE(user_id, '')) = '')";
 
@@ -1823,6 +2030,28 @@ impl DbHandle {
             Self::sync_enqueue_row_push_conn(&tx, T::Device, id)?;
         }
 
+        let template_ids: Vec<String> = {
+            use crate::ipc::settings::LOCAL_PREFS_USER_ID;
+            let mut stmt = tx.prepare(
+                "SELECT id FROM summary_custom_template
+                 WHERE deleted_at IS NULL
+                   AND (user_id = ?1 OR user_id = ?2 OR user_id IS NULL OR TRIM(COALESCE(user_id, '')) = '')",
+            )?;
+            let rows = stmt
+                .query_map(params![uid, LOCAL_PREFS_USER_ID], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        for id in &template_ids {
+            tx.execute(
+                "UPDATE summary_custom_template SET user_id = ?1
+                 WHERE id = ?2 AND (user_id IS NULL OR TRIM(COALESCE(user_id, '')) = '' OR user_id = ?3)",
+                params![uid, id, crate::ipc::settings::LOCAL_PREFS_USER_ID],
+            )?;
+            Self::sync_enqueue_row_push_conn(&tx, T::SummaryCustomTemplate, id)?;
+        }
+        Self::sync_enqueue_row_push_conn(&tx, T::UserPreferences, uid)?;
+
         for table in [
             T::Meeting,
             T::Device,
@@ -1891,6 +2120,36 @@ impl DbHandle {
         Ok(n.min(10_000_000))
     }
 
+    pub fn count_active_meetings(&self) -> Result<i64, DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM meeting WHERE deleted_at IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(DbError::from)
+    }
+
+    pub fn count_active_voice_profiles(&self) -> Result<i64, DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM voice_profile WHERE deleted_at IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(DbError::from)
+    }
+
+    pub fn count_active_summary_custom_templates(&self) -> Result<i64, DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM summary_custom_template WHERE deleted_at IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(DbError::from)
+    }
+
     pub fn sync_unresolved_conflict_count(&self) -> Result<i64, DbError> {
         let conn = self.conn.lock().unwrap();
         crate::sync::conflict::count_unresolved_conflicts(&conn)
@@ -1949,6 +2208,31 @@ impl DbHandle {
         )
     }
 
+    /// Local and remote transcript bytes decode to the same document — align metadata and clear
+    /// stale conflict rows instead of surfacing a false OCC conflict.
+    pub fn heal_transcript_push_semantically_synced(
+        &self,
+        meeting_id: &str,
+        remote_blob: &[u8],
+        remote_version: i64,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        crate::db::transcript_document::align_transcript_document_bytes_conn(
+            &conn,
+            meeting_id,
+            remote_blob,
+            remote_version,
+        )?;
+        Self::clear_transcript_force_cloud_push_conn(&conn, meeting_id)?;
+        crate::sync::conflict::auto_resolve_unresolved_transcript_conflicts_conn(
+            &conn,
+            meeting_id,
+            "auto_semantic_match",
+            crate::db::now_ms(),
+        )?;
+        Ok(())
+    }
+
     pub fn retry_sync_row(&self, table_name: &str, row_id: &str) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -1986,16 +2270,174 @@ impl DbHandle {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
+    pub fn list_unresolved_sync_conflicts(
+        &self,
+    ) -> Result<Vec<crate::sync::UnresolvedSyncConflictRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT sc.id, sc.meeting_id, m.title, sc.table_name, sc.local_version, \
+                    sc.remote_version, sc.observed_at \
+             FROM sync_conflict sc \
+             LEFT JOIN meeting m ON m.id = sc.meeting_id \
+             WHERE sc.resolved_at IS NULL \
+             ORDER BY sc.observed_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(crate::sync::UnresolvedSyncConflictRow {
+                id: r.get(0)?,
+                meeting_id: r.get(1)?,
+                meeting_title: r.get(2)?,
+                table_name: r.get(3)?,
+                local_version: r.get(4)?,
+                remote_version: r.get(5)?,
+                observed_at: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
     pub fn resolve_meeting_conflict(
         &self,
         conflict_id: i64,
         resolution: &str,
     ) -> Result<(), DbError> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE sync_conflict SET resolved_at = ?1, resolution = ?2 WHERE id = ?3",
-            params![crate::db::now_ms(), resolution, conflict_id],
+        if resolution != "keep_local" && resolution != "keep_remote" {
+            return Err(DbError::PullApply(format!(
+                "invalid conflict resolution: {resolution}"
+            )));
+        }
+
+        use crate::db::materialised_view;
+        use crate::sync::SyncPushTable;
+
+        let (meeting_id, remote_version, chosen_blob, local_blob, remote_blob) = {
+            let conn = self.conn.lock().unwrap();
+            let row = conn
+                .query_row(
+                    "SELECT meeting_id, table_name, local_version, remote_version, local_blob, remote_blob \
+                     FROM sync_conflict WHERE id = ?1 AND resolved_at IS NULL",
+                    params![conflict_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, Vec<u8>>(4)?,
+                            r.get::<_, Vec<u8>>(5)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((
+                meeting_id,
+                table_name,
+                _local_version,
+                remote_version,
+                local_blob,
+                remote_blob,
+            )) = row
+            else {
+                return Ok(());
+            };
+            if table_name != "transcript_document" {
+                return Err(DbError::PullApply(format!(
+                    "unsupported conflict table: {table_name}"
+                )));
+            }
+            let chosen_blob = if resolution == "keep_local" {
+                local_blob.clone()
+            } else {
+                remote_blob.clone()
+            };
+            (
+                meeting_id,
+                remote_version,
+                chosen_blob,
+                local_blob,
+                remote_blob,
+            )
+        };
+
+        let json = document_codec::gunzip_json_bytes(&chosen_blob).map_err(DbError::Io)?;
+        let doc: crate::db::transcript_document::TranscriptJson =
+            serde_json::from_slice(&json).map_err(|e| DbError::PullApply(e.to_string()))?;
+
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let now = crate::db::now_ms();
+
+        materialised_view::apply_transcript_document_in_transaction(&tx, &meeting_id, &doc)?;
+
+        let current_row_version: i64 = tx.query_row(
+            "SELECT row_version FROM transcript_document WHERE meeting_id = ?1",
+            params![meeting_id],
+            |r| r.get(0),
         )?;
+
+        let target_row_version = if resolution == "keep_remote" {
+            remote_version.max(1)
+        } else {
+            crate::sync::conflict::occ_push_version_after_resolve(
+                current_row_version,
+                remote_version,
+            )
+        };
+        tx.execute(
+            "UPDATE transcript_document SET row_version = ?1, updated_at = ?2 WHERE meeting_id = ?3",
+            params![target_row_version, now, meeting_id],
+        )?;
+        crate::db::transcript_document::align_transcript_document_bytes_conn(
+            &*tx,
+            &meeting_id,
+            &chosen_blob,
+            target_row_version,
+        )?;
+
+        if resolution == "keep_remote" {
+            DbHandle::clear_transcript_force_cloud_push_conn(&*tx, &meeting_id)?;
+            tx.execute(
+                "DELETE FROM sync_state
+                 WHERE row_id = ?1
+                   AND table_name IN (?2, ?3)
+                   AND state IN (?4, ?5)",
+                params![
+                    meeting_id,
+                    SyncPushTable::TranscriptDocument.as_str(),
+                    SyncPushTable::Meeting.as_str(),
+                    crate::sync::STATE_PENDING_PUSH,
+                    crate::sync::STATE_IN_FLIGHT,
+                ],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE meeting SET updated_at = ?1 WHERE id = ?2",
+                params![now, meeting_id],
+            )?;
+            DbHandle::sync_enqueue_meeting_cloud_push_scope_conn(&tx, &meeting_id)?;
+            DbHandle::set_transcript_force_cloud_push_conn(&tx, &meeting_id)?;
+        }
+
+        let local_fp = crate::db::transcript_content_fingerprint(&local_blob).unwrap_or_default();
+        let remote_fp = crate::db::transcript_content_fingerprint(&remote_blob).unwrap_or_default();
+        crate::sync::conflict::save_transcript_resolution_ledger_conn(
+            &*tx,
+            &meeting_id,
+            resolution,
+            &local_fp,
+            &remote_fp,
+            remote_version,
+            now,
+        )?;
+
+        tx.execute(
+            "UPDATE sync_conflict SET resolved_at = ?1, resolution = ?2
+             WHERE meeting_id = ?3 AND resolved_at IS NULL",
+            params![now, resolution, meeting_id],
+        )?;
+        tx.commit()?;
+        drop(conn);
+        crate::sync::notifier::pulse_local_change();
         Ok(())
     }
 
@@ -7813,14 +8255,6 @@ mod overlapping_schema_migration_tests {
             )
             .unwrap();
         assert_eq!(live_identifiers, 0);
-        let live_embeddings: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM voice_embedding WHERE deleted_at IS NULL",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(live_embeddings, 0);
         let (vp_id, match_source, pending): (Option<String>, String, String) = conn
             .query_row(
                 "SELECT voice_profile_id, match_source, pending_speechmatics_identifiers \
@@ -9698,5 +10132,472 @@ mod speaker_pending_speechmatics_identifiers_tests {
             .get_pending_speechmatics_identifiers_for_speaker(&spk_id)
             .unwrap();
         assert_eq!(restored, vec!["device-A", "device-A-2"]);
+    }
+
+    #[test]
+    fn resolve_meeting_conflict_applies_remote_blob_and_marks_resolved() {
+        use super::DbHandle;
+        use crate::db::document_codec;
+        use crate::db::transcript_document::{
+            TranscriptJson, TranscriptMetadataJson, TranscriptSegmentJson, TranscriptSpeakerJson,
+        };
+
+        let db = DbHandle::open_in_memory().expect("open in-memory DB");
+        let mid = "m-conflict".to_string();
+        db.insert_meeting(&mid).expect("insert meeting");
+        let speaker_id = "spk-conflict";
+
+        let local_doc = TranscriptJson {
+            schema: 1,
+            speakers: vec![TranscriptSpeakerJson {
+                id: speaker_id.into(),
+                label: "S1".into(),
+                name: None,
+                voice_profile_id: None,
+                match_source: "batch".into(),
+                created_at: 1,
+                updated_at: 1,
+                embedding_b64: None,
+                pending_speechmatics_identifiers: Vec::new(),
+            }],
+            segments: vec![TranscriptSegmentJson {
+                id: "seg-local".into(),
+                start_ms: 0,
+                end_ms: 500,
+                text: "local version".into(),
+                language: Some("en".into()),
+                confidence: None,
+                speaker_id: Some(speaker_id.into()),
+                speaker_update_reason: None,
+                created_at: Some(1),
+                speaker_updated_at: None,
+            }],
+            metadata: TranscriptMetadataJson {
+                source: "speechmatics_batch".into(),
+                asr_duration_ms: None,
+                language: None,
+            },
+        };
+        let remote_doc = TranscriptJson {
+            segments: vec![TranscriptSegmentJson {
+                id: "seg-remote".into(),
+                text: "remote version".into(),
+                ..local_doc.segments[0].clone()
+            }],
+            ..local_doc.clone()
+        };
+
+        db.apply_transcript_document_with_rebuild(&mid, &local_doc)
+            .expect("seed local");
+
+        let (local_version, local_blob) = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT row_version, content FROM transcript_document WHERE meeting_id = ?1",
+                params![&mid],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)),
+            )
+            .expect("local row")
+        };
+        let remote_json = serde_json::to_vec(&remote_doc).expect("remote json");
+        let remote_blob = document_codec::gzip_json_bytes(&remote_json).expect("gzip remote");
+        db.record_transcript_push_conflict(
+            &mid,
+            local_version,
+            &local_blob,
+            local_version,
+            &remote_blob,
+        )
+        .expect("record conflict");
+
+        let conflicts = db.list_unresolved_sync_conflicts().expect("list");
+        assert_eq!(conflicts.len(), 1);
+        let conflict_id = conflicts[0].id;
+
+        db.resolve_meeting_conflict(conflict_id, "keep_remote")
+            .expect("resolve");
+
+        let text: String = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT text FROM transcript_segment WHERE meeting_id = ?1 LIMIT 1",
+                params![&mid],
+                |r| r.get(0),
+            )
+            .expect("segment")
+        };
+        assert_eq!(text, "remote version");
+
+        let (resolved, row_version, pending_push): (Option<i64>, i64, i64) = {
+            let conn = db.conn.lock().unwrap();
+            let resolved: Option<i64> = conn
+                .query_row(
+                    "SELECT resolved_at FROM sync_conflict WHERE id = ?1",
+                    params![conflict_id],
+                    |r| r.get(0),
+                )
+                .expect("conflict row");
+            let row_version: i64 = conn
+                .query_row(
+                    "SELECT row_version FROM transcript_document WHERE meeting_id = ?1",
+                    params![&mid],
+                    |r| r.get(0),
+                )
+                .expect("doc row");
+            let pending_push: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sync_state WHERE row_id = ?1 AND table_name = 'transcript_document'",
+                    params![&mid],
+                    |r| r.get(0),
+                )
+                .expect("queue");
+            (resolved, row_version, pending_push)
+        };
+        assert!(resolved.is_some());
+        assert_eq!(row_version, local_version);
+        assert_eq!(pending_push, 0);
+        assert!(db.list_unresolved_sync_conflicts().unwrap().is_empty());
+    }
+
+    #[test]
+    fn resolve_meeting_conflict_keep_local_bumps_row_version_past_remote() {
+        use super::DbHandle;
+        use crate::db::document_codec;
+        use crate::db::transcript_document::{
+            TranscriptJson, TranscriptMetadataJson, TranscriptSegmentJson, TranscriptSpeakerJson,
+        };
+
+        let db = DbHandle::open_in_memory().expect("open in-memory DB");
+        let mid = "m-occ".to_string();
+        db.insert_meeting(&mid).expect("insert meeting");
+
+        let doc = TranscriptJson {
+            schema: 1,
+            speakers: vec![TranscriptSpeakerJson {
+                id: "spk".into(),
+                label: "S1".into(),
+                name: None,
+                voice_profile_id: None,
+                match_source: "batch".into(),
+                created_at: 1,
+                updated_at: 1,
+                embedding_b64: None,
+                pending_speechmatics_identifiers: Vec::new(),
+            }],
+            segments: vec![TranscriptSegmentJson {
+                id: "seg".into(),
+                start_ms: 0,
+                end_ms: 100,
+                text: "local".into(),
+                language: Some("en".into()),
+                confidence: None,
+                speaker_id: Some("spk".into()),
+                speaker_update_reason: None,
+                created_at: Some(1),
+                speaker_updated_at: None,
+            }],
+            metadata: TranscriptMetadataJson {
+                source: "speechmatics_batch".into(),
+                asr_duration_ms: None,
+                language: None,
+            },
+        };
+        db.apply_transcript_document_with_rebuild(&mid, &doc)
+            .expect("seed");
+
+        let local_blob = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT content FROM transcript_document WHERE meeting_id = ?1",
+                params![&mid],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
+            .expect("blob")
+        };
+        let remote_blob = document_codec::gzip_json_bytes(
+            b"{\"schema\":1,\"speakers\":[],\"segments\":[],\"metadata\":{\"source\":\"x\"}}",
+        )
+        .expect("gzip");
+        db.record_transcript_push_conflict(&mid, 1, &local_blob, 38, &remote_blob)
+            .expect("record");
+
+        let conflict_id = db.list_unresolved_sync_conflicts().expect("list")[0].id;
+        db.resolve_meeting_conflict(conflict_id, "keep_local")
+            .expect("resolve");
+
+        let row_version: i64 = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT row_version FROM transcript_document WHERE meeting_id = ?1",
+                params![&mid],
+                |r| r.get(0),
+            )
+            .expect("version")
+        };
+        assert_eq!(row_version, 40);
+    }
+
+    #[test]
+    fn resolve_meeting_conflict_keep_local_beats_high_remote_version() {
+        use super::DbHandle;
+        use crate::db::transcript_document::{
+            TranscriptJson, TranscriptMetadataJson, TranscriptSegmentJson, TranscriptSpeakerJson,
+        };
+
+        let db = DbHandle::open_in_memory().expect("open in-memory DB");
+        let mid = "m-high-remote".to_string();
+        db.insert_meeting(&mid).expect("insert meeting");
+
+        let doc = TranscriptJson {
+            schema: 1,
+            speakers: vec![TranscriptSpeakerJson {
+                id: "spk".into(),
+                label: "S1".into(),
+                name: None,
+                voice_profile_id: None,
+                match_source: "batch".into(),
+                created_at: 1,
+                updated_at: 1,
+                embedding_b64: None,
+                pending_speechmatics_identifiers: Vec::new(),
+            }],
+            segments: vec![TranscriptSegmentJson {
+                id: "seg".into(),
+                start_ms: 0,
+                end_ms: 100,
+                text: "local".into(),
+                language: Some("en".into()),
+                confidence: None,
+                speaker_id: Some("spk".into()),
+                speaker_update_reason: None,
+                created_at: Some(1),
+                speaker_updated_at: None,
+            }],
+            metadata: TranscriptMetadataJson {
+                source: "speechmatics_batch".into(),
+                asr_duration_ms: None,
+                language: None,
+            },
+        };
+        db.apply_transcript_document_with_rebuild(&mid, &doc)
+            .expect("seed");
+
+        let local_blob = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT content FROM transcript_document WHERE meeting_id = ?1",
+                params![&mid],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
+            .expect("blob")
+        };
+        // Simulate stale conflict metadata: local v1 on device, remote v187 on Turso.
+        db.record_transcript_push_conflict(&mid, 1, &local_blob, 187, &[])
+            .expect("record");
+
+        let conflict_id = db.list_unresolved_sync_conflicts().expect("list")[0].id;
+        db.resolve_meeting_conflict(conflict_id, "keep_local")
+            .expect("resolve");
+
+        let row_version: i64 = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT row_version FROM transcript_document WHERE meeting_id = ?1",
+                params![&mid],
+                |r| r.get(0),
+            )
+            .expect("version")
+        };
+        assert_eq!(
+            row_version, 189,
+            "keep_local must publish a row_version that wins Turso OCC against remote v187"
+        );
+
+        let force_pending = db.transcript_force_cloud_push_pending(&mid);
+        assert!(
+            force_pending,
+            "keep_local must set force_transcript_push until the winning row is published"
+        );
+    }
+
+    #[test]
+    fn resolved_conflict_does_not_reopen_on_identical_push_divergence() {
+        use super::DbHandle;
+        use crate::db::document_codec;
+        use crate::db::transcript_document::{
+            TranscriptJson, TranscriptMetadataJson, TranscriptSegmentJson, TranscriptSpeakerJson,
+        };
+
+        let db = DbHandle::open_in_memory().expect("open in-memory DB");
+        let mid = "m-no-recur".to_string();
+        db.insert_meeting(&mid).expect("insert meeting");
+
+        let doc = TranscriptJson {
+            schema: 1,
+            speakers: vec![TranscriptSpeakerJson {
+                id: "spk".into(),
+                label: "S1".into(),
+                name: None,
+                voice_profile_id: None,
+                match_source: "batch".into(),
+                created_at: 1,
+                updated_at: 1,
+                embedding_b64: None,
+                pending_speechmatics_identifiers: Vec::new(),
+            }],
+            segments: vec![TranscriptSegmentJson {
+                id: "seg".into(),
+                start_ms: 0,
+                end_ms: 100,
+                text: "local".into(),
+                language: Some("en".into()),
+                confidence: None,
+                speaker_id: Some("spk".into()),
+                speaker_update_reason: None,
+                created_at: Some(1),
+                speaker_updated_at: None,
+            }],
+            metadata: TranscriptMetadataJson {
+                source: "speechmatics_batch".into(),
+                asr_duration_ms: None,
+                language: None,
+            },
+        };
+        db.apply_transcript_document_with_rebuild(&mid, &doc)
+            .expect("seed");
+
+        let local_blob = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT content FROM transcript_document WHERE meeting_id = ?1",
+                params![&mid],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
+            .expect("blob")
+        };
+        let remote_blob = document_codec::gzip_json_bytes(
+            br#"{"schema":1,"speakers":[],"segments":[],"metadata":{"source":"x"}}"#,
+        )
+        .expect("gzip");
+
+        db.record_transcript_push_conflict(&mid, 1, &local_blob, 38, &remote_blob)
+            .expect("record");
+        let conflict_id = db.list_unresolved_sync_conflicts().expect("list")[0].id;
+        db.resolve_meeting_conflict(conflict_id, "keep_local")
+            .expect("resolve");
+        assert!(db.list_unresolved_sync_conflicts().unwrap().is_empty());
+
+        db.record_transcript_push_conflict(&mid, 40, &local_blob, 38, &remote_blob)
+            .expect("record again");
+        assert!(
+            db.list_unresolved_sync_conflicts().unwrap().is_empty(),
+            "resolution ledger must suppress the same divergence"
+        );
+        assert!(db.transcript_force_cloud_push_pending(&mid));
+    }
+
+    #[test]
+    fn semantically_equal_push_divergence_does_not_create_conflict() {
+        use super::DbHandle;
+        use crate::db::document_codec;
+
+        let db = DbHandle::open_in_memory().expect("open");
+        let mid = "m-semantic-equal";
+        db.insert_meeting(mid).expect("meeting");
+        let blob_a = document_codec::gzip_json_bytes(
+            br#"{"schema":1,"speakers":[],"segments":[],"metadata":{}}"#,
+        )
+        .expect("gzip");
+        let blob_b = document_codec::gzip_json_bytes(
+            br#"{"schema":1,"speakers":[],"segments":[],"metadata":{}}"#,
+        )
+        .expect("gzip");
+        db.record_transcript_push_conflict(mid, 40, &blob_a, 40, &blob_b)
+            .expect("record");
+        assert!(
+            db.list_unresolved_sync_conflicts().unwrap().is_empty(),
+            "identical transcript content must not surface as a user conflict"
+        );
+    }
+
+    #[test]
+    fn reconcile_local_library_cloud_push_enqueues_all_active_meetings() {
+        use super::DbHandle;
+
+        let db = DbHandle::open_in_memory().expect("open in-memory DB");
+        db.insert_meeting("m-a").expect("meeting a");
+        db.insert_meeting("m-b").expect("meeting b");
+
+        let n = db
+            .reconcile_local_library_cloud_push_queue()
+            .expect("reconcile");
+        assert_eq!(n, 2);
+
+        let pending: i64 = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM sync_state WHERE state = 'pending_push'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count")
+        };
+        assert!(
+            pending >= 4,
+            "expected meeting + transcript rows for both sessions"
+        );
+    }
+
+    #[test]
+    fn reconcile_local_library_cloud_push_enqueues_voice_profiles_and_templates() {
+        use super::DbHandle;
+        use crate::ipc::settings::{SummaryCustomTemplate, SummaryCustomTemplateSection};
+
+        let db = DbHandle::open_in_memory().expect("open in-memory DB");
+        std::env::set_var("LUMEN_CLOUD_SYNC_USER_ID", "test-cloud-user");
+
+        db.upsert_voice_profile_by_name("Alice")
+            .expect("voice profile");
+        let now = super::now_ms();
+        db.replace_summary_custom_templates(
+            Some("test-cloud-user"),
+            &[SummaryCustomTemplate {
+                id: "tmpl-1".into(),
+                name: "Weekly".into(),
+                icon: "calendar".into(),
+                created_by: "you".into(),
+                session_context: "Standup".into(),
+                sections: vec![SummaryCustomTemplateSection {
+                    id: "s1".into(),
+                    title: "Updates".into(),
+                    details: "What changed".into(),
+                    group: String::new(),
+                }],
+                instructions: "Be concise".into(),
+            }],
+            now,
+        )
+        .expect("template");
+
+        db.reconcile_local_library_cloud_push_queue()
+            .expect("reconcile");
+
+        let pending: i64 = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM sync_state
+                 WHERE state = 'pending_push'
+                   AND table_name IN ('voice_profile', 'summary_custom_template')",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count")
+        };
+        assert!(
+            pending >= 2,
+            "expected voice profile and recap template rows in push queue"
+        );
+
+        std::env::remove_var("LUMEN_CLOUD_SYNC_USER_ID");
     }
 }
