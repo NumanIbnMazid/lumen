@@ -1,0 +1,314 @@
+//! Rust-native Turso (libSQL) schema bootstrap.
+//!
+//! Replaces the deleted Python `scripts/turso_migrate.py` (brief 0017).
+//! The remote schema mirrors the local SQLite schema in `db/mod.rs` so a
+//! row pushed from one device materialises with the same shape on every
+//! other device when pulled. Every table is created with
+//! `CREATE TABLE IF NOT EXISTS`, so this is idempotent — calling it on
+//! every sign-in / push-tick wake costs one round trip with no data
+//! movement when the cloud is already at the target schema.
+//!
+//! Schema parity policy: the SQL string below MUST stay byte-aligned
+//! (modulo whitespace) with the local `SCHEMA` constant. When the local
+//! schema bumps `LUMEN_SCHEMA_VERSION`, update both in lock-step.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::turso::connect_remote_libsql;
+
+/// Forward-only Turso schema. Mirrors the local SQLite `SCHEMA` constant
+/// at the structural level — every column the push/pull codecs write or
+/// read must be present here. Pure secondary indexes are listed below the
+/// table block. Idempotent: every statement is `IF NOT EXISTS`.
+///
+/// Two notable structural differences from local:
+///
+/// - No `meeting_search` FTS5 virtual table — the cloud doesn't run full
+///   text search, that's a local-only concern.
+/// - No `locally_purged_meeting` — that's a per-device opt-out, never
+///   replicated.
+const TURSO_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS meeting (
+    id                      TEXT PRIMARY KEY,
+    title                   TEXT,
+    status                  TEXT NOT NULL DEFAULT 'recording',
+    created_at              INTEGER NOT NULL,
+    started_at              INTEGER,
+    ended_at                INTEGER,
+    duration_ms             INTEGER,
+    title_regen_after_stop  INTEGER NOT NULL DEFAULT 0,
+    deleted_at              INTEGER,
+    user_id                 TEXT,
+    updated_at              INTEGER,
+    origin_device_id        TEXT,
+    row_version             INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS recording (
+    id                  TEXT PRIMARY KEY,
+    meeting_id          TEXT NOT NULL,
+    status              TEXT NOT NULL DEFAULT 'recording',
+    encrypted_path      TEXT,
+    duration_ms         INTEGER,
+    created_at          INTEGER NOT NULL,
+    user_id             TEXT,
+    updated_at          INTEGER,
+    origin_device_id    TEXT,
+    deleted_at          INTEGER,
+    row_version         INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS transcript_document (
+    meeting_id          TEXT PRIMARY KEY,
+    content             BLOB NOT NULL,
+    content_size        INTEGER NOT NULL,
+    segment_count       INTEGER NOT NULL,
+    doc_schema          INTEGER NOT NULL DEFAULT 1,
+    row_version         INTEGER NOT NULL DEFAULT 1,
+    user_id             TEXT,
+    updated_at          INTEGER NOT NULL,
+    deleted_at          INTEGER,
+    origin_device_id    TEXT,
+    created_at          INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS summary_document (
+    meeting_id          TEXT PRIMARY KEY,
+    content             BLOB NOT NULL,
+    content_size        INTEGER NOT NULL,
+    section_count       INTEGER NOT NULL,
+    doc_schema          INTEGER NOT NULL DEFAULT 1,
+    row_version         INTEGER NOT NULL DEFAULT 1,
+    user_id             TEXT,
+    updated_at          INTEGER NOT NULL,
+    deleted_at          INTEGER,
+    origin_device_id    TEXT,
+    created_at          INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS private_notes_document (
+    meeting_id          TEXT PRIMARY KEY,
+    content             BLOB NOT NULL,
+    content_size        INTEGER NOT NULL,
+    note_count          INTEGER NOT NULL,
+    doc_schema          INTEGER NOT NULL DEFAULT 1,
+    row_version         INTEGER NOT NULL DEFAULT 1,
+    user_id             TEXT,
+    updated_at          INTEGER NOT NULL,
+    deleted_at          INTEGER,
+    origin_device_id    TEXT,
+    created_at          INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS summary (
+    id                  TEXT PRIMARY KEY,
+    meeting_id          TEXT NOT NULL,
+    title               TEXT NOT NULL,
+    template            TEXT NOT NULL,
+    output_language     TEXT,
+    detail_level        TEXT,
+    provider            TEXT NOT NULL,
+    fallback_notice     TEXT,
+    created_at          INTEGER NOT NULL,
+    user_id             TEXT,
+    updated_at          INTEGER,
+    deleted_at          INTEGER,
+    origin_device_id    TEXT,
+    row_version         INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS summary_section (
+    id                  TEXT PRIMARY KEY,
+    summary_id          TEXT NOT NULL,
+    position            INTEGER NOT NULL,
+    title               TEXT NOT NULL,
+    content             TEXT NOT NULL,
+    speakers_json       TEXT,
+    anchor_time_s       REAL,
+    end_time_s          REAL,
+    transcript_context  TEXT,
+    original_content    TEXT,
+    manually_edited_at  INTEGER,
+    user_id             TEXT,
+    updated_at          INTEGER,
+    deleted_at          INTEGER,
+    origin_device_id    TEXT,
+    row_version         INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS summary_action_item (
+    id                  TEXT PRIMARY KEY,
+    summary_id          TEXT NOT NULL,
+    position            INTEGER NOT NULL,
+    text                TEXT NOT NULL,
+    user_id             TEXT,
+    updated_at          INTEGER,
+    deleted_at          INTEGER,
+    origin_device_id    TEXT,
+    row_version         INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS summary_timestamp (
+    id                  TEXT PRIMARY KEY,
+    summary_id          TEXT NOT NULL,
+    label               TEXT NOT NULL,
+    time_s              REAL NOT NULL,
+    user_id             TEXT,
+    updated_at          INTEGER,
+    deleted_at          INTEGER,
+    origin_device_id    TEXT,
+    row_version         INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS private_note (
+    id                      TEXT PRIMARY KEY,
+    meeting_id              TEXT NOT NULL,
+    timestamp_ms            INTEGER NOT NULL,
+    transcript_segment_id   TEXT,
+    text                    TEXT NOT NULL,
+    created_at              INTEGER NOT NULL,
+    updated_at              INTEGER NOT NULL,
+    user_id                 TEXT,
+    deleted_at              INTEGER,
+    origin_device_id        TEXT,
+    row_version             INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS voice_profile (
+    id                  TEXT PRIMARY KEY,
+    name                TEXT NOT NULL,
+    created_at          INTEGER NOT NULL,
+    user_id             TEXT,
+    updated_at          INTEGER,
+    deleted_at          INTEGER,
+    origin_device_id    TEXT,
+    row_version         INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS voice_profile_identifier (
+    id                  TEXT PRIMARY KEY,
+    voice_profile_id    TEXT NOT NULL,
+    vendor              TEXT NOT NULL,
+    identifier          TEXT NOT NULL,
+    created_at          INTEGER NOT NULL,
+    user_id             TEXT,
+    updated_at          INTEGER,
+    deleted_at          INTEGER,
+    origin_device_id    TEXT,
+    row_version         INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS device (
+    id              TEXT PRIMARY KEY,
+    user_id         TEXT NOT NULL DEFAULT '',
+    label           TEXT NOT NULL,
+    platform        TEXT NOT NULL,
+    created_at      INTEGER NOT NULL,
+    last_seen_at    INTEGER NOT NULL,
+    removed_at      INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS user_preferences (
+    user_id         TEXT PRIMARY KEY,
+    payload_json    TEXT NOT NULL,
+    updated_at      INTEGER NOT NULL,
+    deleted_at      INTEGER,
+    row_version     INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE INDEX IF NOT EXISTS idx_recording_meeting          ON recording(meeting_id);
+CREATE INDEX IF NOT EXISTS idx_summary_meeting_created    ON summary(meeting_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_summary_section_summary    ON summary_section(summary_id, position);
+CREATE INDEX IF NOT EXISTS idx_summary_action_item_summary ON summary_action_item(summary_id, position);
+CREATE INDEX IF NOT EXISTS idx_summary_timestamp_summary  ON summary_timestamp(summary_id, time_s);
+CREATE INDEX IF NOT EXISTS idx_private_note_meeting       ON private_note(meeting_id, timestamp_ms);
+CREATE INDEX IF NOT EXISTS idx_meeting_user_updated       ON meeting(user_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_recording_user_updated     ON recording(user_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_transcript_document_user_updated
+    ON transcript_document(user_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_summary_document_user_updated
+    ON summary_document(user_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_private_notes_document_user_updated
+    ON private_notes_document(user_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_user_preferences_user_updated
+    ON user_preferences(user_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_voice_profile_identifier_profile
+    ON voice_profile_identifier(voice_profile_id);
+";
+
+/// Cached across a single process lifetime: once we've successfully run
+/// `TURSO_SCHEMA` against the configured remote, we don't bother retrying
+/// on every push-tick wake. The bootstrap is cheap, but cheaper still to
+/// skip when we know it succeeded.
+static SCHEMA_APPLIED: AtomicBool = AtomicBool::new(false);
+
+/// Run `TURSO_SCHEMA` against the configured remote libSQL endpoint. No-op
+/// after the first success in this process. Failures are surfaced to the
+/// caller so the cloud-sync status UI can show a clear error rather than
+/// silently failing every push.
+pub async fn ensure_schema() -> Result<(), String> {
+    if SCHEMA_APPLIED.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let url = match std::env::var("LUMEN_CLOUD_SYNC_URL") {
+        Ok(u) if !u.trim().is_empty() => u.trim().to_string(),
+        _ => return Err("LUMEN_CLOUD_SYNC_URL not set".to_string()),
+    };
+    let conn = connect_remote_libsql(&url).await?;
+    // Apply each statement individually — libsql's `execute_batch` exists
+    // but we want per-statement error messages if any fail (the error
+    // surface goes straight to the cloud-sync status UI).
+    for stmt in TURSO_SCHEMA.split(';') {
+        let trimmed = stmt.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let sql = format!("{trimmed};");
+        conn.execute(&sql, ())
+            .await
+            .map_err(|e| format!("turso ddl `{}`: {e}", first_sql_token(trimmed)))?;
+    }
+    SCHEMA_APPLIED.store(true, Ordering::Relaxed);
+    log::info!("[lumen] cloud sync: Turso schema bootstrap complete");
+    Ok(())
+}
+
+/// Best-effort sniff of the leading SQL keyword chain for nicer error
+/// messages (e.g. "CREATE TABLE meeting" vs the whole 600-byte CREATE).
+fn first_sql_token(sql: &str) -> &str {
+    let trimmed = sql.trim_start();
+    // Find end of "CREATE TABLE foo" / "CREATE INDEX foo" / etc.
+    let mut end = 0;
+    let mut tokens = 0;
+    for (i, ch) in trimmed.char_indices() {
+        if ch.is_whitespace() {
+            tokens += 1;
+            if tokens >= 3 {
+                end = i;
+                break;
+            }
+        }
+    }
+    if end == 0 {
+        trimmed
+    } else {
+        &trimmed[..end]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_sql_token_extracts_create_table_name() {
+        assert_eq!(
+            first_sql_token("CREATE TABLE meeting ( … )"),
+            "CREATE TABLE meeting"
+        );
+        assert_eq!(
+            first_sql_token("CREATE INDEX IF NOT EXISTS idx_foo …"),
+            "CREATE INDEX IF"
+        );
+    }
+}

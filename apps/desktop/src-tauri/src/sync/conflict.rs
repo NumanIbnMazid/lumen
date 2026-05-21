@@ -67,3 +67,122 @@ pub fn purge_resolved_older_than(conn: &Connection, cutoff_ms: i64) -> Result<u6
     )?;
     Ok(n as u64)
 }
+
+/// Outcome of comparing a locally-stored row against a freshly-pulled
+/// remote row during multi-device merge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PullMergeDecision {
+    /// Local doesn't exist — INSERT the remote row.
+    Insert,
+    /// Remote is newer (higher `row_version`, or equal version and a
+    /// later `updated_at`) — REPLACE the local row with remote.
+    AcceptRemote,
+    /// Local is newer — keep local; the next push tick will publish it.
+    KeepLocal,
+    /// Same `row_version` but different content. Both sides edited
+    /// concurrently and the caller should write a `sync_conflict`
+    /// row instead of silently picking a winner.
+    Conflict,
+}
+
+/// Pull-merge comparator: deterministic decision based on
+/// `(row_version, updated_at)` priority and `(content_hash)` equality
+/// tie-break. Pure function so it's straightforward to unit-test the
+/// merge rules without hitting the database.
+///
+/// - `local_*` = `None` means "no local row exists" → caller should INSERT.
+/// - `content_equal` is the caller's content-equality check. When the
+///   two rows have the same `row_version` and same content, we accept
+///   remote (no-op write that just bumps any timestamp) rather than
+///   raising a conflict.
+pub fn classify_pull_merge(
+    local_version: Option<i64>,
+    local_updated_at: Option<i64>,
+    remote_version: i64,
+    remote_updated_at: Option<i64>,
+    content_equal: bool,
+) -> PullMergeDecision {
+    let Some(local_v) = local_version else {
+        return PullMergeDecision::Insert;
+    };
+    if remote_version > local_v {
+        return PullMergeDecision::AcceptRemote;
+    }
+    if remote_version < local_v {
+        return PullMergeDecision::KeepLocal;
+    }
+    // Equal versions — fall back to updated_at, then content equality.
+    let lu = local_updated_at.unwrap_or(0);
+    let ru = remote_updated_at.unwrap_or(0);
+    if content_equal {
+        return PullMergeDecision::AcceptRemote;
+    }
+    if ru > lu {
+        return PullMergeDecision::AcceptRemote;
+    }
+    if lu > ru {
+        return PullMergeDecision::KeepLocal;
+    }
+    PullMergeDecision::Conflict
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_local_row_means_insert() {
+        assert_eq!(
+            classify_pull_merge(None, None, 1, Some(100), false),
+            PullMergeDecision::Insert
+        );
+    }
+
+    #[test]
+    fn higher_remote_version_wins() {
+        assert_eq!(
+            classify_pull_merge(Some(1), Some(500), 2, Some(100), false),
+            PullMergeDecision::AcceptRemote
+        );
+    }
+
+    #[test]
+    fn higher_local_version_wins() {
+        assert_eq!(
+            classify_pull_merge(Some(2), Some(100), 1, Some(500), false),
+            PullMergeDecision::KeepLocal
+        );
+    }
+
+    #[test]
+    fn equal_versions_equal_content_accepts_remote() {
+        assert_eq!(
+            classify_pull_merge(Some(3), Some(500), 3, Some(400), true),
+            PullMergeDecision::AcceptRemote
+        );
+    }
+
+    #[test]
+    fn equal_versions_remote_updated_at_wins() {
+        assert_eq!(
+            classify_pull_merge(Some(3), Some(400), 3, Some(500), false),
+            PullMergeDecision::AcceptRemote
+        );
+    }
+
+    #[test]
+    fn equal_versions_local_updated_at_wins() {
+        assert_eq!(
+            classify_pull_merge(Some(3), Some(500), 3, Some(400), false),
+            PullMergeDecision::KeepLocal
+        );
+    }
+
+    #[test]
+    fn equal_versions_equal_updated_at_different_content_is_conflict() {
+        assert_eq!(
+            classify_pull_merge(Some(3), Some(500), 3, Some(500), false),
+            PullMergeDecision::Conflict
+        );
+    }
+}

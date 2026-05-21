@@ -56,7 +56,7 @@ tauri-plugin-fs = "2"
 log = "0.4"
 open = "5"
 libsql = { version = "0.9.30", default-features = false, features = ["core", "remote", "tls"] }
-# Low-level socket opts for sidecar / networking glue (see call sites)
+# Low-level socket opts for cloud sync / networking glue (see call sites)
 socket2 = { version = "0.5", features = ["all"] }
 # Cross-process file locks (recording / sync paths)
 fs4 = "0.12"

@@ -856,8 +856,7 @@ export function Pulse() {
                 className="text-[10px] tabular-nums"
                 style={{ color: 'var(--lumen-text-muted)' }}
               >
-                {tailSentences.length}{' '}
-                {tailSentences.length === 1 ? 'sentence' : 'sentences'}
+                {tailSentences.length} {tailSentences.length === 1 ? 'sentence' : 'sentences'}
               </span>
             )}
             {!showRecordingChrome && (

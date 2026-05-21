@@ -144,12 +144,6 @@ pub fn persist_batch_segments_replace_live(
                 }
                 label_to_id.insert(lab.clone(), row.id.clone());
                 Some(row.id)
-            } else if let Some(existing_id) = reusable_speaker_ids.pop_front() {
-                if let Some(sp) = speakers_by_id.get_mut(&existing_id) {
-                    sp.match_source = source_tag.to_string();
-                }
-                label_to_id.insert(lab.clone(), existing_id.clone());
-                Some(existing_id)
             } else {
                 let now = now_ms();
                 let id = Uuid::new_v4().to_string();

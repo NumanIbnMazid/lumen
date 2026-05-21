@@ -4,6 +4,7 @@ import type { SpeakerChrome } from '../lib/transcript.js';
 import { patchTailTextContent } from '../lib/transcriptRowUi.js';
 import { useLiveTranscriptPartialLayer } from './LiveTranscriptPartialLayer.js';
 import { TranscriptSentenceRow } from './TranscriptSentenceRow.js';
+import type { TranscriptSpeakerCorrectionUi } from './TranscriptSpeakerAssignMenu.js';
 
 export interface LiveTranscriptPartialTailProps {
   meetingId: string;
@@ -11,6 +12,7 @@ export interface LiveTranscriptPartialTailProps {
   color: (speakerId: string | null) => SpeakerChrome;
   formatTime: (ms: number) => string;
   speakerMetaTitle: (speakerId: string | null) => string;
+  speakerCorrection?: TranscriptSpeakerCorrectionUi;
 }
 
 /**
@@ -41,6 +43,7 @@ function LiveTranscriptPartialTailInner({
   color,
   formatTime,
   speakerMetaTitle,
+  speakerCorrection,
 }: LiveTranscriptPartialTailProps) {
   const { tail } = useLiveTranscriptPartialLayer();
   const textSpanRef = useRef<HTMLSpanElement>(null);
@@ -140,6 +143,7 @@ function LiveTranscriptPartialTailInner({
       isSpeakingNow
       speakerMetaTitle={speakerMetaTitle(speakerId)}
       liveTextRef={textSpanRef}
+      {...(speakerCorrection ? { speakerCorrection } : {})}
     />
   );
 }
