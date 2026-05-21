@@ -56,7 +56,7 @@ use ipc::{
         resize_pulse_window, resume_recording, set_capture_system_audio_live, start_recording,
         stop_recording,
     },
-    settings::{get_settings, save_settings},
+    settings::{get_settings, get_settings_boot, save_settings},
     supabase_auth::{
         get_supabase_auth_status, supabase_delete_my_account, supabase_request_password_reset,
         supabase_sign_in_with_oauth, supabase_sign_in_with_password, supabase_sign_out,
@@ -263,9 +263,14 @@ fn main() {
             crate::ipc::settings::register_settings_sync_emitter(app.handle().clone());
             crate::sync::register_cloud_sync_emitter(app.handle().clone());
 
-            if let Err(e) = crate::ipc::settings::persist_user_preferences_snapshot(db.as_ref()) {
-                log::warn!("persist user_preferences snapshot on startup: {e}");
-            }
+            let db_persist = db.clone();
+            std::thread::spawn(move || {
+                if let Err(e) =
+                    crate::ipc::settings::persist_user_preferences_snapshot(db_persist.as_ref())
+                {
+                    log::warn!("persist user_preferences snapshot on startup: {e}");
+                }
+            });
 
             if let Some(main_win) = app.get_webview_window("main") {
                 let theme = crate::ipc::settings::load_settings_from_disk().theme;
@@ -419,6 +424,7 @@ fn main() {
             close_overlay_window,
             // settings
             get_settings,
+            get_settings_boot,
             save_settings,
             get_supabase_auth_status,
             supabase_sign_in_with_password,

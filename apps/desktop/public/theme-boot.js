@@ -2,7 +2,7 @@
 (() => {
   const applyBootTheme = (theme) => {
     document.documentElement.setAttribute('data-theme', theme);
-    const bg = theme === 'daybreak' ? '#f7f5f0' : theme === 'eclipse' ? '#000000' : '#07070b';
+    const bg = theme === 'daybreak' ? '#f7f5f0' : '#07070b';
     document.documentElement.style.backgroundColor = bg;
     document.documentElement.style.colorScheme = theme === 'daybreak' ? 'light' : 'dark';
     if (document.body) {

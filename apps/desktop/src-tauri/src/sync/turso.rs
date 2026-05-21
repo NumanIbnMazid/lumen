@@ -496,30 +496,6 @@ pub async fn upsert_summary_custom_template_remote(
     Ok(())
 }
 
-/// Upserts one `voice_embedding` row. The remote database must define the same columns as local SQLite.
-pub async fn upsert_voice_embedding_remote(
-    conn: &libsql::Connection,
-    row: &super::VoiceEmbeddingPushRow,
-) -> Result<(), String> {
-    remote_execute(
-        "voice_embedding upsert",
-        conn,        "INSERT OR REPLACE INTO voice_embedding (id, voice_profile_id, embedding, created_at, user_id, \
-         updated_at, deleted_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        (
-            row.id.clone(),
-            row.voice_profile_id.clone(),
-            row.embedding.clone(),
-            row.created_at,
-            row.user_id.clone(),
-            row.updated_at,
-            row.deleted_at,
-        ),
-    )
-    .await?;
-    Ok(())
-}
-
 /// Upserts one `voice_profile_identifier` row. The remote database must define the same columns as local SQLite.
 pub async fn upsert_voice_profile_identifier_remote(
     conn: &libsql::Connection,
@@ -1079,48 +1055,6 @@ pub async fn fetch_summary_custom_templates_changed_since_remote(
             position: row.get(8).map_err(|e| format!("{e}"))?,
             updated_at: row.get(9).map_err(|e| format!("{e}"))?,
             deleted_at: row.get(10).map_err(|e| format!("{e}"))?,
-        });
-    }
-    Ok(out)
-}
-
-pub(crate) fn voice_embedding_pull_watermark(row: &super::VoiceEmbeddingPushRow) -> i64 {
-    row.updated_at.unwrap_or(row.created_at)
-}
-
-pub async fn fetch_voice_embeddings_changed_since_remote(
-    conn: &libsql::Connection,
-    scope_user_id: &str,
-    since_exclusive: i64,
-    _since_last_id: &str,
-    limit: i64,
-) -> Result<Vec<super::VoiceEmbeddingPushRow>, String> {
-    let mut rows = conn
-        .query(
-            "SELECT id, voice_profile_id, embedding, created_at, user_id, updated_at, deleted_at \
-             FROM voice_embedding \
-             WHERE COALESCE(updated_at, created_at) > ?1 \
-               AND (?2 = '' OR user_id = ?3 OR TRIM(COALESCE(user_id, '')) = '') \
-             ORDER BY COALESCE(updated_at, created_at) ASC \
-             LIMIT ?4",
-            libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
-        )
-        .await
-        .map_err(|e| format!("libsql voice_embedding pull: {e}"))?;
-    let mut out = Vec::new();
-    while let Some(row) = rows
-        .next()
-        .await
-        .map_err(|e| format!("libsql voice_embedding pull row: {e}"))?
-    {
-        out.push(super::VoiceEmbeddingPushRow {
-            id: row.get(0).map_err(|e| format!("{e}"))?,
-            voice_profile_id: row.get(1).map_err(|e| format!("{e}"))?,
-            embedding: row.get(2).map_err(|e| format!("{e}"))?,
-            created_at: row.get(3).map_err(|e| format!("{e}"))?,
-            user_id: row.get(4).map_err(|e| format!("{e}"))?,
-            updated_at: row.get(5).map_err(|e| format!("{e}"))?,
-            deleted_at: row.get(6).map_err(|e| format!("{e}"))?,
         });
     }
     Ok(out)

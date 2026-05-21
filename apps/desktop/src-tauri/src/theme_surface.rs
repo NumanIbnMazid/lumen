@@ -7,7 +7,7 @@ use tauri::webview::Color;
 pub fn hwnd_background(theme: &str) -> Color {
     match theme.trim() {
         "daybreak" => Color(247, 245, 240, 255), // #f7f5f0
-        "eclipse" => Color(0, 0, 0, 255),
+        "eclipse" => Color(7, 7, 11, 255),       // #07070b — matches midnight boot shell
         // midnight and "system" both render against dark surfaces by default.
         _ => Color(7, 7, 11, 255), // #07070b
     }

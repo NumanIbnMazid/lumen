@@ -72,20 +72,6 @@ CREATE TABLE IF NOT EXISTS transcript_document (
     created_at          INTEGER NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS summary_document (
-    meeting_id          TEXT PRIMARY KEY,
-    content             BLOB NOT NULL,
-    content_size        INTEGER NOT NULL,
-    section_count       INTEGER NOT NULL,
-    doc_schema          INTEGER NOT NULL DEFAULT 1,
-    row_version         INTEGER NOT NULL DEFAULT 1,
-    user_id             TEXT,
-    updated_at          INTEGER NOT NULL,
-    deleted_at          INTEGER,
-    origin_device_id    TEXT,
-    created_at          INTEGER NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS private_notes_document (
     meeting_id          TEXT PRIMARY KEY,
     content             BLOB NOT NULL,
@@ -226,8 +212,6 @@ CREATE INDEX IF NOT EXISTS idx_meeting_user_updated       ON meeting(user_id, up
 CREATE INDEX IF NOT EXISTS idx_recording_user_updated     ON recording(user_id, updated_at);
 CREATE INDEX IF NOT EXISTS idx_transcript_document_user_updated
     ON transcript_document(user_id, updated_at);
-CREATE INDEX IF NOT EXISTS idx_summary_document_user_updated
-    ON summary_document(user_id, updated_at);
 CREATE INDEX IF NOT EXISTS idx_private_notes_document_user_updated
     ON private_notes_document(user_id, updated_at);
 CREATE INDEX IF NOT EXISTS idx_user_preferences_user_updated

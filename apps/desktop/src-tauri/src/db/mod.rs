@@ -1,8 +1,7 @@
-use std::ops::Deref;
 use std::{path::PathBuf, sync::Mutex};
 
 use rand::Rng;
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use thiserror::Error;
 use uuid::Uuid;
@@ -143,8 +142,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_speaker_meeting_label_unique
     ON speaker(meeting_id, label);
 CREATE INDEX IF NOT EXISTS idx_transcript_document_user_updated
     ON transcript_document(user_id, updated_at);
-CREATE INDEX IF NOT EXISTS idx_summary_document_user_updated
-    ON summary_document(user_id, updated_at);
 CREATE INDEX IF NOT EXISTS idx_private_notes_document_user_updated
     ON private_notes_document(user_id, updated_at);
 CREATE INDEX IF NOT EXISTS idx_user_preferences_user_updated
@@ -370,20 +367,6 @@ CREATE TABLE IF NOT EXISTS transcript_document (
     content             BLOB NOT NULL,
     content_size        INTEGER NOT NULL,
     segment_count       INTEGER NOT NULL,
-    doc_schema          INTEGER NOT NULL DEFAULT 1,
-    row_version         INTEGER NOT NULL DEFAULT 1,
-    user_id             TEXT,
-    updated_at          INTEGER NOT NULL,
-    deleted_at          INTEGER,
-    origin_device_id    TEXT,
-    created_at          INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS summary_document (
-    meeting_id          TEXT PRIMARY KEY REFERENCES meeting(id) ON DELETE CASCADE,
-    content             BLOB NOT NULL,
-    content_size        INTEGER NOT NULL,
-    section_count       INTEGER NOT NULL,
     doc_schema          INTEGER NOT NULL DEFAULT 1,
     row_version         INTEGER NOT NULL DEFAULT 1,
     user_id             TEXT,
@@ -1081,7 +1064,8 @@ impl DbHandle {
         // path writes to them since brief 0017 Phase 4b.
         conn.execute_batch(
             "DROP TABLE IF EXISTS voice_embedding;
-             DROP TABLE IF EXISTS speaker_embedding;",
+             DROP TABLE IF EXISTS speaker_embedding;
+             DROP TABLE IF EXISTS summary_document;",
         )?;
 
         // Launch-time garbage collection. Cleans state that would
@@ -2548,16 +2532,6 @@ impl DbHandle {
         Ok(())
     }
 
-    /// Upserts the local `user_preferences` snapshot and queues Turso push (`row_id` = `user_id`).
-    pub fn upsert_user_preferences_for_cloud_push(
-        &self,
-        user_id: &str,
-        payload_json: &str,
-        updated_at: i64,
-    ) -> Result<(), DbError> {
-        self.upsert_user_preferences_snapshot(user_id, payload_json, updated_at, true)
-    }
-
     /// Reads one `user_preferences` row for upsert into Turso / libSQL.
     pub fn user_preferences_row_for_cloud_push(
         &self,
@@ -2604,14 +2578,6 @@ impl DbHandle {
             })
             .optional()?;
         Ok(row)
-    }
-
-    /// Reads one `voice_embedding` row for upsert into a Turso / libSQL remote that mirrors local DDL.
-    pub fn voice_embedding_row_for_cloud_push(
-        &self,
-        _embedding_id: &str,
-    ) -> Result<Option<crate::sync::VoiceEmbeddingPushRow>, DbError> {
-        Ok(None)
     }
 
     /// Reads one `voice_profile_identifier` row for upsert into a Turso / libSQL remote that mirrors local DDL.
@@ -2809,22 +2775,6 @@ impl DbHandle {
     ) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
         Self::apply_voice_profile_from_remote_pull_conn(&conn, row)
-    }
-
-    pub(crate) fn apply_voice_embedding_from_remote_pull_conn(
-        _conn: &Connection,
-        _row: &crate::sync::VoiceEmbeddingPushRow,
-    ) -> Result<(), DbError> {
-        Ok(())
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn apply_voice_embedding_from_remote_pull(
-        &self,
-        row: &crate::sync::VoiceEmbeddingPushRow,
-    ) -> Result<(), DbError> {
-        let conn = self.conn.lock().unwrap();
-        Self::apply_voice_embedding_from_remote_pull_conn(&conn, row)
     }
 
     pub(crate) fn apply_voice_profile_identifier_from_remote_pull_conn(
@@ -4502,27 +4452,6 @@ impl DbHandle {
         Ok(())
     }
 
-    fn next_diarization_label_conn(
-        conn: &rusqlite::Connection,
-        meeting_id: &str,
-    ) -> Result<String, DbError> {
-        let mut stmt = conn.prepare("SELECT label FROM speaker WHERE meeting_id = ?1")?;
-        let labels = stmt.query_map(params![meeting_id], |row| row.get::<_, String>(0))?;
-        let mut max_n: u32 = 0;
-        for label in labels {
-            let label = label?;
-            let upper = label.trim().to_ascii_uppercase();
-            if let Some(rest) = upper.strip_prefix('S') {
-                if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
-                    if let Ok(n) = rest.parse::<u32>() {
-                        max_n = max_n.max(n);
-                    }
-                }
-            }
-        }
-        Ok(format!("S{}", max_n.saturating_add(1)))
-    }
-
     /// Next available `M{n}` label for a manually-created (line-correction or
     /// Speakers-strip-named) speaker in the given meeting. Uses a separate
     /// `M` prefix so it never collides with Speechmatics-allocated `S{n}`
@@ -5155,23 +5084,6 @@ impl DbHandle {
             count += 1;
         }
         Ok(count)
-    }
-
-    #[allow(dead_code)]
-    pub fn insert_voice_embedding(
-        &self,
-        _voice_profile_id: &str,
-        _embedding: &[f32],
-    ) -> Result<(), DbError> {
-        Ok(())
-    }
-
-    pub(crate) fn upsert_latest_voice_embedding_tx(
-        _tx: &Transaction<'_>,
-        _voice_profile_id: &str,
-        _embedding: &[f32],
-    ) -> Result<(), DbError> {
-        Ok(())
     }
 
     /// Per-speaker embedding for recall matching. Removed with pyannote-era tables.
@@ -6827,6 +6739,7 @@ fn is_leap(year: i64) -> bool {
     (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
 }
 
+#[cfg(test)]
 pub(crate) fn f32_to_blob(v: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(v.len() * 4);
     for n in v {
@@ -6835,6 +6748,7 @@ pub(crate) fn f32_to_blob(v: &[f32]) -> Vec<u8> {
     out
 }
 
+#[cfg(test)]
 pub(crate) fn blob_to_f32(blob: &[u8]) -> Vec<f32> {
     let mut out = Vec::with_capacity(blob.len() / 4);
     for chunk in blob.chunks_exact(4) {
@@ -6996,29 +6910,19 @@ mod overlapping_schema_migration_tests {
             .unwrap();
         assert_eq!(sync_tables, 4);
 
-        // Deprecated pyannote-era tables: present as empty stubs in
-        // the schema, kept for source-level compatibility with the sync
-        // codec. `DbHandle::open` `DELETE FROM`s them on every launch so
-        // they never carry rows in practice.
+        // Deprecated pyannote-era tables are dropped on `DbHandle::open`.
         let stubs: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' \
-                 AND name IN ('voice_embedding', 'speaker_embedding')",
+                 AND name IN ('voice_embedding', 'speaker_embedding', 'summary_document')",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(
-            stubs, 2,
-            "voice_embedding + speaker_embedding kept as empty stubs"
-        );
+        assert_eq!(stubs, 0, "vestigial tables must be dropped on open");
 
         // Document blobs.
-        for t in &[
-            "transcript_document",
-            "summary_document",
-            "private_notes_document",
-        ] {
+        for t in &["transcript_document", "private_notes_document"] {
             let hit: Option<i64> = conn
                 .query_row(
                     "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
@@ -7771,27 +7675,11 @@ mod overlapping_schema_migration_tests {
         assert!(!pid.is_empty());
         db.insert_voice_profile_identifier(&pid, "speechmatics", "id-1")
             .unwrap();
-        db.insert_voice_embedding(&pid, &[0.25_f32]).unwrap();
         let vp = db
             .voice_profile_row_for_cloud_push(&pid)
             .unwrap()
             .expect("vp");
         assert_eq!(vp.name, "Alice");
-        let eid: String = {
-            let conn = db.conn.lock().unwrap();
-            conn.query_row(
-                "SELECT id FROM voice_embedding WHERE voice_profile_id = ?1 LIMIT 1",
-                params![pid],
-                |r| r.get(0),
-            )
-            .unwrap()
-        };
-        let emb = db
-            .voice_embedding_row_for_cloud_push(&eid)
-            .unwrap()
-            .expect("emb");
-        assert_eq!(emb.voice_profile_id, pid);
-        assert_eq!(emb.embedding.len(), 4);
         let iid: String = {
             let conn = db.conn.lock().unwrap();
             conn.query_row(
@@ -7834,8 +7722,6 @@ mod overlapping_schema_migration_tests {
             .unwrap();
         let pid = db.upsert_voice_profile_by_name("Alice").unwrap();
         db.insert_voice_profile_identifier(&pid, "speechmatics", "vp-id-1")
-            .unwrap();
-        db.insert_voice_embedding(&pid, &[0.5_f32, 0.25_f32])
             .unwrap();
         db.link_speaker_to_voice_profile(&speaker.id, &pid).unwrap();
         db.merge_pending_speechmatics_identifiers_for_speaker(
@@ -7881,7 +7767,7 @@ mod overlapping_schema_migration_tests {
 
         let report = db.wipe_all_voice_data().expect("wipe must not error");
         assert_eq!(report.voice_profiles, 1);
-        assert!(report.voice_embeddings >= 1);
+        assert_eq!(report.voice_embeddings, 0);
         assert!(report.voice_profile_identifiers >= 1);
 
         // Post-wipe: library rows soft-deleted, speaker link dropped, pending stash empty.
@@ -8875,14 +8761,10 @@ mod streaming_insert_tests {
     }
 
     #[test]
-    fn materialised_rebuild_upserts_voice_embedding_when_profile_and_blob_present() {
-        use base64::{engine::general_purpose::STANDARD as B64, Engine};
-
+    fn materialised_rebuild_links_speaker_to_voice_profile() {
         let (db, mid) = fresh_db_with_meeting();
         let vp_id = db.upsert_voice_profile_by_name("Alice").expect("vp");
         let speaker_id = "spk-embed-1";
-        let emb = vec![0.5_f32, -0.25_f32, 1.0_f32];
-        let b64 = B64.encode(f32_to_blob(&emb));
 
         let doc = TranscriptJson {
             schema: 1,
@@ -8894,7 +8776,7 @@ mod streaming_insert_tests {
                 match_source: "batch".into(),
                 created_at: 1,
                 updated_at: 1,
-                embedding_b64: Some(b64),
+                embedding_b64: None,
                 pending_speechmatics_identifiers: Vec::new(),
             }],
             segments: vec![TranscriptSegmentJson {
@@ -8918,17 +8800,18 @@ mod streaming_insert_tests {
         db.apply_transcript_document_with_rebuild(&mid, &doc)
             .expect("apply");
 
-        let ve_id = format!("lib-emb-{vp_id}");
-        let blob: Vec<u8> = {
+        let linked: Option<String> = {
             let conn = db.conn.lock().unwrap();
             conn.query_row(
-                "SELECT embedding FROM voice_embedding WHERE id = ?1",
-                params![ve_id],
+                "SELECT voice_profile_id FROM speaker WHERE id = ?1",
+                params![speaker_id],
                 |r| r.get(0),
             )
-            .expect("voice_embedding row")
+            .optional()
+            .expect("speaker query")
+            .flatten()
         };
-        assert_eq!(blob_to_f32(&blob), emb);
+        assert_eq!(linked.as_deref(), Some(vp_id.as_str()));
     }
 
     #[test]

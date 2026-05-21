@@ -7,6 +7,9 @@ use crate::ipc::settings::{sanitize_summary_custom_templates, SummaryCustomTempl
 use super::{DbError, DbHandle};
 
 const SUMMARY_TEMPLATE_PREFS_KEY: &str = "summary_template_prefs";
+/// When set in `app_meta`, custom recap templates are read only from SQLite (even when empty).
+pub const SUMMARY_TEMPLATES_DB_AUTHORITY_KEY: &str = "summary_templates_db_authority_v1";
+const SUMMARY_TEMPLATES_PURGED_NON_PERSONAL_KEY: &str = "summary_templates_purged_non_personal_v1";
 
 #[derive(Debug, Clone, Default)]
 pub struct SummaryTemplatePrefs {
@@ -77,7 +80,111 @@ impl DbHandle {
             }
         }
         tx.commit()?;
+        Self::set_summary_templates_db_authority_conn(&conn)?;
         Ok(())
+    }
+
+    pub fn summary_templates_db_authority(&self) -> Result<bool, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let hit: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM app_meta WHERE key = ?1 LIMIT 1",
+                params![SUMMARY_TEMPLATES_DB_AUTHORITY_KEY],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(hit.is_some())
+    }
+
+    fn set_summary_templates_db_authority_conn(conn: &Connection) -> Result<(), DbError> {
+        conn.execute(
+            "INSERT INTO app_meta (key, value) VALUES (?1, '1')
+             ON CONFLICT(key) DO NOTHING",
+            params![SUMMARY_TEMPLATES_DB_AUTHORITY_KEY],
+        )?;
+        Ok(())
+    }
+
+    /// Soft-delete legacy `sys-*` and `default-edit:*` rows migrated from old config.json.
+    pub fn purge_non_personal_summary_templates_once(&self) -> Result<bool, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let done: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM app_meta WHERE key = ?1 LIMIT 1",
+                params![SUMMARY_TEMPLATES_PURGED_NON_PERSONAL_KEY],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if done.is_some() {
+            return Ok(false);
+        }
+        let now = super::now_ms();
+        conn.execute(
+            "UPDATE summary_custom_template SET deleted_at = ?1
+             WHERE deleted_at IS NULL
+               AND (id LIKE 'sys-%' OR id LIKE 'default-edit:%')",
+            params![now],
+        )?;
+        conn.execute(
+            "INSERT INTO app_meta (key, value) VALUES (?1, '1')
+             ON CONFLICT(key) DO NOTHING",
+            params![SUMMARY_TEMPLATES_PURGED_NON_PERSONAL_KEY],
+        )?;
+        Ok(true)
+    }
+
+    /// Reassign `__local__` template rows to the signed-in cloud user when they have none yet.
+    pub fn migrate_local_summary_templates_to_user(
+        &self,
+        cloud_user_id: &str,
+    ) -> Result<bool, DbError> {
+        let cloud = cloud_user_id.trim();
+        if cloud.is_empty() || cloud == crate::ipc::settings::LOCAL_PREFS_USER_ID {
+            return Ok(false);
+        }
+        let local = crate::ipc::settings::LOCAL_PREFS_USER_ID;
+        let conn = self.conn.lock().unwrap();
+        let cloud_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM summary_custom_template
+             WHERE user_id = ?1 AND deleted_at IS NULL",
+            params![cloud],
+            |r| r.get(0),
+        )?;
+        let local_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM summary_custom_template
+             WHERE user_id = ?1 AND deleted_at IS NULL",
+            params![local],
+            |r| r.get(0),
+        )?;
+        if local_count == 0 {
+            return Ok(false);
+        }
+        if cloud_count > 0 {
+            return Ok(false);
+        }
+        let now = super::now_ms();
+        conn.execute(
+            "UPDATE summary_custom_template SET user_id = ?1, updated_at = ?2
+             WHERE user_id = ?3 AND deleted_at IS NULL",
+            params![cloud, now, local],
+        )?;
+        let local_prefs_key = format!("{SUMMARY_TEMPLATE_PREFS_KEY}:{local}");
+        let cloud_prefs_key = format!("{SUMMARY_TEMPLATE_PREFS_KEY}:{cloud}");
+        if let Ok(Some(raw)) = conn
+            .query_row(
+                "SELECT value FROM app_meta WHERE key = ?1",
+                params![local_prefs_key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+        {
+            conn.execute(
+                "INSERT INTO app_meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![cloud_prefs_key, raw],
+            )?;
+        }
+        Ok(true)
     }
 
     pub fn list_summary_custom_templates(
@@ -149,17 +256,22 @@ impl DbHandle {
         &self,
         settings: &crate::ipc::settings::Settings,
     ) -> Result<bool, DbError> {
-        let existing = self.list_summary_custom_templates(None)?;
-        if !existing.is_empty() {
+        if self.summary_templates_db_authority()? {
             return Ok(false);
         }
-        if settings.summary_custom_templates.is_empty()
-            && settings.summary_template_store_version.is_none()
-        {
+        let existing = self.list_summary_custom_templates(None)?;
+        if !existing.is_empty() {
+            let conn = self.conn.lock().unwrap();
+            Self::set_summary_templates_db_authority_conn(&conn)?;
+            return Ok(false);
+        }
+        let sanitized =
+            sanitize_summary_custom_templates(settings.summary_custom_templates.clone());
+        if sanitized.is_empty() && settings.summary_template_store_version.is_none() {
             return Ok(false);
         }
         let now = super::now_ms();
-        self.replace_summary_custom_templates(None, &settings.summary_custom_templates, now)?;
+        self.replace_summary_custom_templates(None, &sanitized, now)?;
         self.upsert_summary_template_prefs(
             None,
             &SummaryTemplatePrefs {
@@ -308,5 +420,32 @@ mod tests {
         let loaded = db.list_summary_custom_templates(None).unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].name, "Weekly");
+    }
+
+    #[test]
+    fn delete_all_templates_round_trip() {
+        let db = DbHandle::open_in_memory().unwrap();
+        let now = super::super::now_ms();
+        let templates = vec![SummaryCustomTemplate {
+            id: "t1".into(),
+            name: "Weekly".into(),
+            icon: "calendar".into(),
+            created_by: "you".into(),
+            session_context: "Standup".into(),
+            sections: vec![SummaryCustomTemplateSection {
+                id: "s1".into(),
+                title: "Updates".into(),
+                details: "What changed".into(),
+                group: String::new(),
+            }],
+            instructions: "Be concise".into(),
+        }];
+        db.replace_summary_custom_templates(None, &templates, now)
+            .unwrap();
+        db.replace_summary_custom_templates(None, &[], now + 1)
+            .unwrap();
+        let loaded = db.list_summary_custom_templates(None).unwrap();
+        assert!(loaded.is_empty(), "deleted templates must not reappear");
+        assert!(db.summary_templates_db_authority().unwrap());
     }
 }

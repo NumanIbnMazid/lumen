@@ -490,17 +490,6 @@ pub struct VoiceProfilePushRow {
 }
 
 #[derive(Debug, Clone)]
-pub struct VoiceEmbeddingPushRow {
-    pub id: String,
-    pub voice_profile_id: String,
-    pub embedding: Vec<u8>,
-    pub created_at: i64,
-    pub user_id: Option<String>,
-    pub updated_at: Option<i64>,
-    pub deleted_at: Option<i64>,
-}
-
-#[derive(Debug, Clone)]
 pub struct VoiceProfileIdentifierPushRow {
     pub id: String,
     pub voice_profile_id: String,
