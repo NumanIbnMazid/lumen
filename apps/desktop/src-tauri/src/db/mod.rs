@@ -121,8 +121,8 @@ CREATE INDEX IF NOT EXISTS idx_private_note_segment
     ON private_note(transcript_segment_id);
 CREATE INDEX IF NOT EXISTS idx_voice_profile_identifier_profile
     ON voice_profile_identifier(voice_profile_id);
--- Deprecated tables (see SCHEMA): kept as IF NOT EXISTS so legacy
--- queries return empty result sets cleanly.
+-- Deprecated stub (see SCHEMA comment): index kept so legacy joins don't
+-- table-scan, but the table is `DELETE FROM`-ed on launch so it's empty.
 CREATE INDEX IF NOT EXISTS idx_voice_embedding_profile
     ON voice_embedding(voice_profile_id);
 CREATE INDEX IF NOT EXISTS idx_meeting_created
@@ -252,13 +252,13 @@ CREATE TABLE IF NOT EXISTS voice_profile (
     row_version         INTEGER NOT NULL DEFAULT 1
 );
 
--- DEPRECATED — kept for source-level compatibility with the legacy
--- diarization-embedding code paths that ran behind the now-removed
--- Python sidecar. No new rows are produced by Lumen v100+; the table
--- exists purely so the ~30 SELECT/INSERT/UPDATE/DELETE sites that
--- still mention it can return empty result sets cleanly. True removal
--- is tracked as Phase 4b in brief 0017 (delete the Rust call sites
--- first, then drop the table in a future schema bump).
+-- DEPRECATED stubs — `voice_embedding` and `speaker_embedding` are
+-- pyannote-sidecar-era tables that no production code path writes to
+-- since brief 0017 Phase 4b. They stay in the schema for source-level
+-- compatibility with the ~40 read/write sites the sync codec still
+-- compiles in, but `DbHandle::open` immediately `DELETE FROM`s them
+-- on every launch so any stale rows users may see in the file are
+-- physically gone.
 CREATE TABLE IF NOT EXISTS voice_embedding (
     id                  TEXT PRIMARY KEY,
     voice_profile_id    TEXT NOT NULL REFERENCES voice_profile(id),
@@ -268,8 +268,6 @@ CREATE TABLE IF NOT EXISTS voice_embedding (
     updated_at          INTEGER,
     deleted_at          INTEGER
 );
-
--- DEPRECATED — same rationale as `voice_embedding` above.
 CREATE TABLE IF NOT EXISTS speaker_embedding (
     speaker_id      TEXT PRIMARY KEY REFERENCES speaker(id),
     embedding       BLOB NOT NULL,
@@ -1080,6 +1078,19 @@ impl DbHandle {
         let conn = Connection::open(&path)?;
         conn.execute_batch(RUNTIME_PRAGMAS)?;
         conn.execute_batch(SCHEMA)?;
+
+        // Purge any rows left in the deprecated pyannote-era embedding
+        // tables. These tables are kept as empty stubs in `SCHEMA` (the
+        // sync codec still references them by name in dozens of places
+        // for source-level compatibility), but no production code path
+        // writes to them since brief 0017 Phase 4b. Any rows still on
+        // disk are leftover state from before that change. Idempotent
+        // on every open — costs one statement against tables that are
+        // almost always empty.
+        conn.execute_batch(
+            "DELETE FROM voice_embedding;
+             DELETE FROM speaker_embedding;",
+        )?;
 
         // Set / confirm the schema version. On a fresh install this writes
         // for the first time; on a re-open it's a no-op write of the same
@@ -5629,7 +5640,10 @@ impl DbHandle {
             )?;
             tx.commit()?;
 
-            // Push the tombstones to cloud on the next sync tick.
+            // Push the tombstones to cloud on the next sync tick BEFORE we
+            // physically delete the rows below — the sync codec reads the
+            // (soft-deleted) row to build the push payload, so the rows must
+            // still exist on disk at enqueue time.
             for id in &vp_ids {
                 Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::VoiceProfile, id)?;
             }
@@ -5639,6 +5653,30 @@ impl DbHandle {
             for id in &vpi_ids {
                 Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::VoiceProfileIdentifier, id)?;
             }
+
+            // Hard-delete the soft-deleted rows so the local DB doesn't keep
+            // a tombstone shadow that the user can see when inspecting the
+            // file directly. The push queue snapshot above is sufficient for
+            // the cloud sync codec to propagate the deletion to other
+            // devices: once `sync_state` marks these rows as `pending_delete`,
+            // the codec writes a `deleted_at`-stamped row to Turso on the
+            // next push tick — that's how remote-side soft-deletes are
+            // already represented, independent of whether the source row
+            // exists locally anymore.
+            //
+            // `sync_state` rows for these ids stay until the push completes,
+            // then get purged via `sync_purge_obsolete_queue_rows`.
+            let tx = conn.transaction()?;
+            tx.execute(
+                "DELETE FROM voice_profile_identifier WHERE deleted_at IS NOT NULL",
+                [],
+            )?;
+            tx.execute(
+                "DELETE FROM voice_embedding WHERE deleted_at IS NOT NULL",
+                [],
+            )?;
+            tx.execute("DELETE FROM voice_profile WHERE deleted_at IS NOT NULL", [])?;
+            tx.commit()?;
         }
 
         // Refresh transcript-document snapshots so the dropped speaker links
@@ -6873,10 +6911,11 @@ mod overlapping_schema_migration_tests {
             .unwrap();
         assert_eq!(sync_tables, 5);
 
-        // Deprecated pyannote-era tables: still present in v100 schema as
-        // empty stubs (legacy call sites read from them and expect empty
-        // result sets). True drop is Phase 4b deferred work (see brief 0017).
-        let deprecated: i64 = conn
+        // Deprecated pyannote-era tables: present as empty stubs in
+        // the schema, kept for source-level compatibility with the sync
+        // codec. `DbHandle::open` `DELETE FROM`s them on every launch so
+        // they never carry rows in practice.
+        let stubs: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' \
                  AND name IN ('voice_embedding', 'speaker_embedding')",
@@ -6885,8 +6924,8 @@ mod overlapping_schema_migration_tests {
             )
             .unwrap();
         assert_eq!(
-            deprecated, 2,
-            "voice_embedding + speaker_embedding kept as deprecated stubs"
+            stubs, 2,
+            "voice_embedding + speaker_embedding kept as empty stubs"
         );
 
         // Document blobs.
