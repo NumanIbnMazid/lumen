@@ -37,6 +37,15 @@ fn recap_builtin_manifest() -> &'static HashMap<String, Vec<ManifestSectionRow>>
     })
 }
 
+/// Bare built-in ids (`meeting`, `interview`, …) from the desktop catalog/manifest.
+pub fn is_builtin_recap_template_id(id: &str) -> bool {
+    let id = id.trim();
+    if id.is_empty() || id.starts_with("default-edit:") {
+        return false;
+    }
+    recap_builtin_manifest().contains_key(id)
+}
+
 fn format_manifest_contract(rows: &[ManifestSectionRow]) -> String {
     let mut lines: Vec<String> = vec![
         "CRITICAL — TEMPLATE SECTION CONTRACT (highest priority for JSON shape):".to_string(),
@@ -70,7 +79,7 @@ fn format_manifest_contract(rows: &[ManifestSectionRow]) -> String {
 }
 
 /// Exact section titles + categories for built-in desktop template ids (`meeting`, `daily_standup`, …).
-/// Respects `default-edit:<id>` overrides from Settings when present.
+/// Prefers per-user stored rows (bare id), then legacy `default-edit:<id>` overrides, then manifest.
 #[must_use]
 pub fn format_builtin_template_contract(
     settings: &Settings,
@@ -80,28 +89,44 @@ pub fn format_builtin_template_contract(
     if id.starts_with("custom:") {
         return None;
     }
+    if let Some(t) = settings
+        .summary_custom_templates
+        .iter()
+        .find(|x| x.id == id)
+    {
+        if let Some(contract) = builtin_contract_from_stored_template(t) {
+            return Some(contract);
+        }
+    }
     let override_id = format!("default-edit:{id}");
     if let Some(t) = settings
         .summary_custom_templates
         .iter()
         .find(|x| x.id == override_id)
     {
-        let ins = t.instructions.trim();
-        if !ins.is_empty() {
-            return Some(format!(
-                "CRITICAL — Follow this user-edited template guidance exactly:\n\n{ins}"
-            ));
-        }
-        let has_titled = t.sections.iter().any(|s| !s.title.trim().is_empty());
-        if has_titled || !t.session_context.trim().is_empty() {
-            return Some(format!(
-                "CRITICAL — Follow this structured template exactly (same order and section titles):\n\n{}",
-                build_instructions_from_custom_template(t)
-            ));
+        if let Some(contract) = builtin_contract_from_stored_template(t) {
+            return Some(contract);
         }
     }
     let rows = recap_builtin_manifest().get(id)?;
     Some(format_manifest_contract(rows))
+}
+
+fn builtin_contract_from_stored_template(t: &SummaryCustomTemplate) -> Option<String> {
+    let ins = t.instructions.trim();
+    if !ins.is_empty() {
+        return Some(format!(
+            "CRITICAL — Follow this user-edited template guidance exactly:\n\n{ins}"
+        ));
+    }
+    let has_titled = t.sections.iter().any(|s| !s.title.trim().is_empty());
+    if has_titled || !t.session_context.trim().is_empty() {
+        return Some(format!(
+            "CRITICAL — Follow this structured template exactly (same order and section titles):\n\n{}",
+            build_instructions_from_custom_template(t)
+        ));
+    }
+    None
 }
 
 pub fn transcript_lines_from_segments(

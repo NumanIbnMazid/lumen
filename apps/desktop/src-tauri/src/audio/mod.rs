@@ -63,6 +63,23 @@ struct ActiveRecording {
     live_transcript: Arc<LiveTranscriptBuffer>,
 }
 
+/// Active session handed off from [`RecordingHandle::stop_capture_begin`]; finish
+/// on a worker thread via [`RecordingHandle::finish_capture`].
+pub struct PendingCaptureStop {
+    active: ActiveRecording,
+    duration_ms: u64,
+}
+
+impl PendingCaptureStop {
+    pub fn meeting_id(&self) -> &str {
+        &self.active.meeting_id
+    }
+
+    pub fn duration_ms(&self) -> u64 {
+        self.duration_ms
+    }
+}
+
 pub struct RecordingHandle {
     inner: Mutex<Option<ActiveRecording>>,
     /// While finalize runs, keeps the live buffer addressable for transcript IPC.
@@ -236,14 +253,10 @@ impl RecordingHandle {
         }
     }
 
-    /// Result of phase 1 of stopping: capture has been halted and the raw WAV
-    /// is finalized on disk. The expensive encryption step still needs to run
-    /// on a background thread via [`finalize_encryption`] so the IPC caller
-    /// can return immediately.
-    pub fn stop_capture(&self) -> Result<StopCapture, AudioError> {
-        // Hand the ActiveRecording out of the mutex immediately so other IPC
-        // calls (`is_recording_active`, `audio_level`, heartbeat thread) don't
-        // block on the long teardown below — they need to see `None` right away.
+    /// Fast first step of stop: detach the active session so `is_active()`
+    /// goes false immediately. Stream joins + WAV finalize run on a worker
+    /// thread via [`Self::finish_capture`].
+    pub fn stop_capture_begin(&self) -> Result<PendingCaptureStop, AudioError> {
         let active = {
             let mut guard = crate::sync_util::safe_lock(&self.inner);
             guard.take().ok_or(AudioError::NotRecording)?
@@ -254,6 +267,19 @@ impl RecordingHandle {
         let live_transcript = Arc::clone(&active.live_transcript);
         *crate::sync_util::safe_lock(&self.post_stop_live) =
             Some((active.meeting_id.clone(), Arc::clone(&live_transcript)));
+
+        Ok(PendingCaptureStop {
+            active,
+            duration_ms,
+        })
+    }
+
+    /// Slow second step: halt capture threads and finalize the raw WAV on disk.
+    pub fn finish_capture(pending: PendingCaptureStop) -> Result<StopCapture, AudioError> {
+        let PendingCaptureStop {
+            active,
+            duration_ms,
+        } = pending;
 
         // 1. Stop the audio sources first so no new samples arrive at the
         //    mixer queues. SCK + cpal callbacks may still be unwinding when
@@ -268,12 +294,22 @@ impl RecordingHandle {
         active.mixer.stop_and_finalize()?;
         drop(active.writer);
 
+        let live_transcript = Arc::clone(&active.live_transcript);
         Ok(StopCapture {
             meeting_id: active.meeting_id,
             wav_path: active.wav_path,
             duration_ms,
             live_transcript,
         })
+    }
+
+    /// Result of phase 1 of stopping: capture has been halted and the raw WAV
+    /// is finalized on disk. The expensive encryption step still needs to run
+    /// on a background thread via [`finalize_encryption`] so the IPC caller
+    /// can return immediately.
+    pub fn stop_capture(&self) -> Result<StopCapture, AudioError> {
+        let pending = self.stop_capture_begin()?;
+        Self::finish_capture(pending)
     }
 
     /// Phase 2 of stop: AES-encrypt the raw WAV produced by [`stop_capture`]

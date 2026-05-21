@@ -98,6 +98,10 @@
 
   --lumen-modal-scrim: rgb(0 0 0 / 0.55);
 
+  --lumen-popover-fill: #14141c;
+  --lumen-popover-border: rgb(255 255 255 / 0.12);
+  --lumen-popover-shadow: 0 20px 50px -16px rgb(0 0 0 / 0.65), 0 0 0 1px rgb(255 255 255 / 0.06);
+
   /* Diarized transcript lines (LiveTranscript, Pulse, overlay) — tuned for dark surfaces */
   --lumen-speaker-line-0: rgb(199 210 254);
   --lumen-speaker-label-0: rgb(165 180 252);
@@ -196,6 +200,11 @@
 
   --lumen-modal-scrim: rgb(0 0 0 / 0.55);
 
+  /* Floating menus / dropdowns — opaque so content below does not bleed through. */
+  --lumen-popover-fill: #141414;
+  --lumen-popover-border: rgb(255 255 255 / 0.14);
+  --lumen-popover-shadow: 0 20px 50px -16px rgb(0 0 0 / 0.85), 0 0 0 1px rgb(255 255 255 / 0.08);
+
   --lumen-speaker-line-0: rgb(199 210 254);
   --lumen-speaker-label-0: rgb(165 180 252);
   --lumen-speaker-line-1: rgb(167 243 208);
@@ -291,6 +300,10 @@
   --lumen-danger-hover-text: rgb(159 18 57);
 
   --lumen-modal-scrim: rgb(15 23 42 / 0.28);
+
+  --lumen-popover-fill: #ffffff;
+  --lumen-popover-border: rgb(20 18 15 / 0.1);
+  --lumen-popover-shadow: 0 20px 50px -16px rgb(15 23 42 / 0.18), 0 0 0 1px rgb(20 18 15 / 0.06);
 
   /* Saturated diarization colors for light backgrounds (WCAG-friendly on cream/off-white) */
   --lumen-speaker-line-0: rgb(55 48 163);

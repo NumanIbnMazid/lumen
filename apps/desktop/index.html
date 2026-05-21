@@ -64,8 +64,10 @@
         flex-direction: column;
         align-items: center;
         gap: 1.25rem;
+        width: min(100%, 20rem);
         padding: 2.25rem 2.5rem;
         border-radius: 1rem;
+        text-align: center;
         background: rgba(255, 255, 255, 0.06);
         border: 1px solid rgba(255, 255, 255, 0.1);
         box-shadow: 0 16px 48px -12px rgba(0, 0, 0, 0.55);
@@ -91,6 +93,10 @@
         width: 1.75rem;
         height: 1.75rem;
         color: #fff;
+      }
+      #boot-loader .boot-copy {
+        width: 100%;
+        text-align: center;
       }
       #boot-loader .boot-title {
         margin: 0;
@@ -181,7 +187,7 @@
             />
           </svg>
         </div>
-        <div>
+        <div class="boot-copy">
           <p class="boot-title">Lumen</p>
           <p class="boot-subtitle">Preparing your workspace…</p>
         </div>

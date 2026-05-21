@@ -343,9 +343,13 @@ fn write_persisted_refresh_payload(payload: &PersistedRefreshPayload) -> Result<
     {
         match write_keychain_refresh_payload(payload) {
             Ok(()) => {
-                // Best-effort: remove any stale plaintext file from earlier installs
-                // or from a previous keychain-failure fallback write.
-                let _ = std::fs::remove_file(&path);
+                // Dual-write: keep a chmod-0600 file backup so dev rebuilds that change the
+                // macOS code-signing identity (breaking keychain ACL) still restore the session.
+                if let Err(e) = write_file_refresh_payload(&path, payload) {
+                    log::warn!(
+                        "supabase auth: keychain ok but refresh token file backup failed: {e}"
+                    );
+                }
                 return Ok(());
             }
             Err(e) => {
@@ -643,7 +647,7 @@ fn oauth_success_page_html() -> &'static str {
   <main class="card">
     <div class="mark" aria-hidden="true">✓</div>
     <h1>You’re signed in</h1>
-    <p>Return to the Lumen app — your library will finish syncing there.</p>
+    <p>Return to the Lumen app - your library will finish syncing there.</p>
     <p class="hint">You can close this browser tab now.</p>
   </main>
 </body>

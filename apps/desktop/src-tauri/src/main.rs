@@ -27,7 +27,8 @@ use db::DbHandle;
 use ipc::account_profile::{import_profile_avatar, resolve_profile_avatar_path};
 use ipc::cloud_sync::{
     get_sync_pause_state, get_sync_status_summary, list_meeting_conflicts,
-    resolve_meeting_conflict, retry_sync_row, set_sync_pause_state, trigger_cloud_sync_now,
+    list_unresolved_sync_conflicts, reconcile_local_library_cloud_push, resolve_meeting_conflict,
+    retry_sync_row, set_sync_pause_state, trigger_cloud_sync_now,
 };
 use ipc::diagnostics::{get_diagnostic_info, open_external_url, reveal_log_folder};
 use ipc::sync_queue::peek_sync_queue;
@@ -276,7 +277,7 @@ fn main() {
                             }
                         }
                     }
-                    Err(e) => log::debug!("Supabase session restore skipped: {e}"),
+                    Err(e) => log::warn!("Supabase session restore failed: {e}"),
                 }
             }
 
@@ -381,6 +382,8 @@ fn main() {
             set_sync_pause_state,
             retry_sync_row,
             list_meeting_conflicts,
+            list_unresolved_sync_conflicts,
+            reconcile_local_library_cloud_push,
             resolve_meeting_conflict,
             // recording
             list_audio_input_devices,

@@ -337,7 +337,9 @@ pub(crate) fn apply_transcript_document_from_remote_pull_tx(
     let local_updated_at = local.as_ref().map(|(_, u, _)| *u);
     let content_equal = local
         .as_ref()
-        .map(|(_, _, c)| c.as_slice() == row.content.as_ref())
+        .map(|(_, _, c)| {
+            document_codec::transcript_blobs_semantically_equal(c.as_slice(), row.content.as_ref())
+        })
         .unwrap_or(false);
     let decision = crate::sync::conflict::classify_pull_merge(
         local_version,
@@ -350,19 +352,7 @@ pub(crate) fn apply_transcript_document_from_remote_pull_tx(
     use crate::sync::conflict::PullMergeDecision;
     match decision {
         PullMergeDecision::Insert | PullMergeDecision::AcceptRemote => {
-            let json = document_codec::gunzip_json_bytes(&row.content).map_err(DbError::Io)?;
-            let doc: TranscriptJson = serde_json::from_slice(&json)?;
-            materialised_view::apply_transcript_document_in_transaction(tx, &row.meeting_id, &doc)?;
-            if let Ok(Some(uid)) =
-                super::resolve_replicated_user_id_for_meeting_conn(tx.deref(), &row.meeting_id)
-            {
-                tx.execute(
-                    "UPDATE transcript_document SET user_id = ?1
-                     WHERE meeting_id = ?2
-                       AND (user_id IS NULL OR TRIM(COALESCE(user_id, '')) = '')",
-                    params![uid, row.meeting_id],
-                )?;
-            }
+            adopt_transcript_document_from_remote_pull_tx(tx, row)?;
         }
         PullMergeDecision::KeepLocal => {
             log::info!(
@@ -374,6 +364,25 @@ pub(crate) fn apply_transcript_document_from_remote_pull_tx(
             );
         }
         PullMergeDecision::Conflict => {
+            if DbHandle::transcript_force_cloud_push_conn(tx.deref(), &row.meeting_id) {
+                log::info!(
+                    "transcript_document pull: keeping local for {} (force push pending)",
+                    row.meeting_id
+                );
+                return Ok(());
+            }
+            if let Some((local_v, _local_at, local_blob)) = local.as_ref() {
+                if crate::sync::conflict::try_suppress_recurring_transcript_conflict_conn(
+                    tx.deref(),
+                    &row.meeting_id,
+                    *local_v,
+                    local_blob,
+                    row.row_version,
+                    row.content.as_ref(),
+                )? {
+                    return Ok(());
+                }
+            }
             log::warn!(
                 "transcript_document pull: concurrent edit conflict for {} \
                  at v{} — writing to sync_conflict for user resolution",
@@ -394,6 +403,89 @@ pub(crate) fn apply_transcript_document_from_remote_pull_tx(
             }
         }
     }
+    Ok(())
+}
+
+/// Materialises relational transcript tables from remote JSON, then stores the **remote gzip
+/// bytes verbatim** so local `content` matches Turso (avoids re-gzip OCC loops at equal version).
+fn adopt_transcript_document_from_remote_pull_tx(
+    tx: &Transaction<'_>,
+    row: &crate::sync::TranscriptDocumentPushRow,
+) -> Result<(), DbError> {
+    let json = document_codec::gunzip_json_bytes(&row.content).map_err(DbError::Io)?;
+    let doc: TranscriptJson = serde_json::from_slice(&json)?;
+    materialised_view::apply_transcript_document_in_transaction(tx, &row.meeting_id, &doc)?;
+    overwrite_transcript_document_from_remote_tx(tx, row)?;
+    clear_transcript_document_push_queue_tx(tx, &row.meeting_id)?;
+    if let Ok(Some(uid)) =
+        super::resolve_replicated_user_id_for_meeting_conn(tx.deref(), &row.meeting_id)
+    {
+        tx.execute(
+            "UPDATE transcript_document SET user_id = ?1
+             WHERE meeting_id = ?2
+               AND (user_id IS NULL OR TRIM(COALESCE(user_id, '')) = '')",
+            params![uid, row.meeting_id],
+        )?;
+    }
+    Ok(())
+}
+
+fn overwrite_transcript_document_from_remote_tx(
+    tx: &Transaction<'_>,
+    row: &crate::sync::TranscriptDocumentPushRow,
+) -> Result<(), DbError> {
+    tx.execute(
+        "UPDATE transcript_document SET
+            content = ?1,
+            content_size = ?2,
+            segment_count = ?3,
+            doc_schema = ?4,
+            row_version = ?5,
+            user_id = COALESCE(?6, user_id),
+            updated_at = ?7,
+            deleted_at = ?8
+         WHERE meeting_id = ?9",
+        params![
+            row.content.as_ref(),
+            row.content_size,
+            row.segment_count,
+            row.doc_schema,
+            row.row_version,
+            row.user_id,
+            row.updated_at,
+            row.deleted_at,
+            row.meeting_id,
+        ],
+    )?;
+    Ok(())
+}
+
+fn clear_transcript_document_push_queue_tx(
+    tx: &Transaction<'_>,
+    meeting_id: &str,
+) -> Result<(), DbError> {
+    tx.execute(
+        "DELETE FROM sync_state
+         WHERE table_name = 'transcript_document' AND row_id = ?1",
+        params![meeting_id],
+    )?;
+    Ok(())
+}
+
+/// Writes transcript gzip bytes and `row_version` without re-serialising JSON (used after conflict
+/// resolution / ledger auto-heal so local bytes match what we push or keep).
+pub(crate) fn align_transcript_document_bytes_conn(
+    conn: &Connection,
+    meeting_id: &str,
+    blob: &[u8],
+    row_version: i64,
+) -> Result<(), DbError> {
+    let content_size = i64::try_from(blob.len()).unwrap_or(i64::MAX);
+    conn.execute(
+        "UPDATE transcript_document SET content = ?1, content_size = ?2, row_version = ?3
+         WHERE meeting_id = ?4",
+        params![blob, content_size, row_version, meeting_id],
+    )?;
     Ok(())
 }
 

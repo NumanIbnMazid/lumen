@@ -92,10 +92,16 @@ export function SummaryTemplateManagerModal({
   const defaultOverrideMap = useMemo(() => {
     const map = new Map<string, SummaryCustomTemplate>();
     for (const t of settings.summaryCustomTemplates) {
-      if (!t.id.startsWith(DEFAULT_OVERRIDE_PREFIX)) continue;
-      const baseId = t.id.slice(DEFAULT_OVERRIDE_PREFIX.length);
-      if (!baseId) continue;
-      map.set(baseId, t);
+      const tid = t.id.trim();
+      if (tid.startsWith(DEFAULT_OVERRIDE_PREFIX)) {
+        const baseId = tid.slice(DEFAULT_OVERRIDE_PREFIX.length);
+        if (!baseId || map.has(baseId)) continue;
+        map.set(baseId, t);
+        continue;
+      }
+      if (DEFAULT_SUMMARY_TEMPLATES.some((d) => d.id === tid)) {
+        map.set(tid, t);
+      }
     }
     return map;
   }, [settings.summaryCustomTemplates]);
@@ -200,8 +206,11 @@ export function SummaryTemplateManagerModal({
   useEffect(() => {
     if (!open || !draft) return;
     const timer = window.setTimeout(async () => {
-      const storedId = draft.category === 'default' ? defaultOverrideId(draft.id) : draft.id;
-      const others = settings.summaryCustomTemplates.filter((t) => t.id !== storedId);
+      const storedId = draft.id;
+      const legacyOverrideId = defaultOverrideId(draft.id);
+      const others = settings.summaryCustomTemplates.filter(
+        (t) => t.id !== storedId && t.id !== legacyOverrideId
+      );
       const next: SummaryCustomTemplate = {
         ...toStoredTemplate(draft),
         id: storedId,
@@ -494,7 +503,7 @@ export function SummaryTemplateManagerModal({
       return;
     }
     // Keep default template ids selected (e.g. "meeting") so UI label stays default.
-    // Edited default content is persisted under `default-edit:<id>` and resolved in Rust pipeline.
+    // Edited default content is persisted under the bare built-in id and synced per user.
     onApplyTemplate(selected.id);
     onClose();
   };

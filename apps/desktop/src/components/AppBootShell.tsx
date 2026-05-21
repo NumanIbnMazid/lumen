@@ -48,7 +48,7 @@ export function AppBootShell() {
           <LumenMark size="lg" />
         </div>
 
-        <div className="w-full space-y-2">
+        <div className="flex w-full flex-col items-center space-y-2 text-center">
           <p
             className="text-lg font-semibold tracking-tight"
             style={{ color: 'var(--lumen-text-primary)' }}

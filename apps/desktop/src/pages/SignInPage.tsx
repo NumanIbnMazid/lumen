@@ -38,7 +38,7 @@ function SignInHero() {
         </h2>
         <p className="text-sm leading-relaxed" style={{ color: 'var(--lumen-text-secondary)' }}>
           Sign in once to back up transcripts, recaps, and notes to the cloud. Audio stays on your
-          device — only text syncs when you are online.
+          device - only text syncs when you are online.
         </p>
         <ul className="space-y-2 text-sm" style={{ color: 'var(--lumen-text-secondary)' }}>
           <li className="flex gap-2">
@@ -46,12 +46,6 @@ function SignInHero() {
               ✓
             </span>
             Access your library on every device
-          </li>
-          <li className="flex gap-2">
-            <span style={{ color: 'var(--lumen-status-success-text)' }} aria-hidden>
-              ✓
-            </span>
-            Local-first — works offline too
           </li>
         </ul>
       </div>
@@ -293,7 +287,7 @@ export function SignInPage() {
             </h1>
             <p className="text-sm leading-relaxed" style={{ color: 'var(--lumen-text-secondary)' }}>
               Use your organization account to sync your library. Stuck in the wrong browser? Click
-              Google again — Lumen will start a fresh sign-in.
+              Google again - Lumen will start a fresh sign-in.
             </p>
           </div>
 

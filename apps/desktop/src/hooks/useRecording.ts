@@ -139,6 +139,15 @@ let stopTransitionTimer: ReturnType<typeof setTimeout> | null = null;
 let listenersGeneration = 0;
 let stoppingInFlight = false;
 
+function closeRecordingChrome(): void {
+  void invokeWithFeedback<void>('close_overlay_window');
+  void invokeWithFeedback<void>('hide_pulse_window');
+}
+
+function clearStoppingInFlight(): void {
+  stoppingInFlight = false;
+}
+
 function clearStopTransitionTimer(): void {
   if (stopTransitionTimer) {
     clearTimeout(stopTransitionTimer);
@@ -247,23 +256,22 @@ function startGlobalListeners(): void {
   });
 
   void listen<string>('recording-stopped', ({ payload }) => {
-    setState((s) => {
-      if (s.meetingId && payload && s.meetingId !== payload) return s;
-      if (s.status === 'stopping' || s.status === 'recording' || s.status === 'paused') {
-        // Brief 'stopped' phase so `useSessions` can reload, then return to idle.
-        scheduleStopToIdleTransition();
-        return {
-          ...s,
-          status: 'stopped',
-          audioLevel: 0,
-          meetingId: null,
-          systemAudioActive: false,
-          systemAudioWarning: null,
-          transcriptionBackend: null,
-        };
-      }
-      return s;
-    });
+    const s = currentState;
+    if (s.meetingId && payload && s.meetingId !== payload) return;
+    if (s.status !== 'stopping' && s.status !== 'recording' && s.status !== 'paused') return;
+
+    clearStoppingInFlight();
+    closeRecordingChrome();
+    scheduleStopToIdleTransition();
+    setState((cur) => ({
+      ...cur,
+      status: 'stopped',
+      audioLevel: 0,
+      meetingId: null,
+      systemAudioActive: false,
+      systemAudioWarning: null,
+      transcriptionBackend: null,
+    }));
   }).then((fn) => {
     if (generation !== listenersGeneration) {
       fn();
@@ -485,14 +493,15 @@ const stop = async (): Promise<void> => {
   stoppingInFlight = true;
   setState((s) => ({ ...s, status: 'stopping', audioLevel: 0, error: null }));
   try {
-    // `stop_recording` owns ASR teardown (including post-stop SpeakersResult).
-    // Do not call `stop_transcription` first — it races the join and drops enrollments.
+    // `stop_recording` returns as soon as capture is detached; stream joins,
+    // ASR drain, and encryption continue on Rust worker threads. UI chrome
+    // closes on the `recording-stopped` event — do not block here on that work.
     const sr = await invokeWithFeedback<{ meetingId: string; durationMs: number }>(
       'stop_recording'
     );
-    await invokeWithFeedback<void>('close_overlay_window');
-    await invokeWithFeedback<void>('hide_pulse_window');
     if (!sr.ok) {
+      clearStoppingInFlight();
+      closeRecordingChrome();
       setState((s) => ({
         ...s,
         status: 'idle',
@@ -501,12 +510,12 @@ const stop = async (): Promise<void> => {
       }));
       return;
     }
-    // `recording-stopped` event owns stopped→idle transition.
+    // `recording-stopped` event owns stopped→idle transition and chrome teardown.
   } catch (e) {
+    clearStoppingInFlight();
+    closeRecordingChrome();
     presentAppError(e);
     setState((s) => ({ ...s, status: 'idle', error: humanizeError(e) }));
-  } finally {
-    stoppingInFlight = false;
   }
 };
 

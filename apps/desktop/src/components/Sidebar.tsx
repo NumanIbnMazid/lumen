@@ -136,10 +136,18 @@ function SidebarAccountSection({ collapsed }: { collapsed: boolean }) {
         onClick={() => setOpen((o) => !o)}
         title={collapsed ? name : 'Account menu'}
         className={[
-          'group flex w-full items-center gap-3 rounded-xl px-2.5 py-2 text-left text-sm font-medium transition-colors lumen-interactive-hover',
+          'group flex w-full items-center gap-3 rounded-xl px-2.5 py-2 text-left text-sm font-medium transition-[background-color,color,box-shadow] duration-200 lumen-interactive-hover',
           collapsed ? 'justify-center' : '',
         ].join(' ')}
-        style={{ color: 'var(--lumen-text-secondary)' }}
+        style={
+          open
+            ? {
+                color: 'var(--lumen-text-primary)',
+                backgroundColor: 'var(--lumen-active-surface)',
+                boxShadow: 'inset 0 0 0 1px var(--lumen-popover-border)',
+              }
+            : { color: 'var(--lumen-text-secondary)' }
+        }
         aria-expanded={open}
         aria-haspopup="menu"
       >
@@ -177,7 +185,11 @@ function SidebarAccountSection({ collapsed }: { collapsed: boolean }) {
           <svg
             viewBox="0 0 20 20"
             fill="currentColor"
-            className="relative z-10 h-4 w-4 shrink-0"
+            className={[
+              'relative z-10 h-4 w-4 shrink-0 transition-transform duration-200',
+              open ? 'rotate-180' : '',
+            ].join(' ')}
+            style={{ color: open ? 'var(--lumen-text-primary)' : 'var(--lumen-text-muted)' }}
             aria-hidden="true"
           >
             <path
@@ -191,15 +203,14 @@ function SidebarAccountSection({ collapsed }: { collapsed: boolean }) {
 
       {open ? (
         <div
-          className="absolute bottom-full left-2 right-2 z-[120] mb-3 overflow-hidden rounded-xl border lumen-modal-panel shadow-lg"
-          style={{ borderColor: 'var(--lumen-glass-border)' }}
+          className="absolute bottom-full left-2 right-2 z-[120] mb-3 overflow-hidden rounded-xl lumen-popover-panel"
           role="menu"
         >
           {auth?.signedIn ? (
             <>
               <div
                 className="flex items-center gap-3 border-b px-3.5 py-3"
-                style={{ borderColor: 'var(--lumen-glass-border)' }}
+                style={{ borderColor: 'var(--lumen-popover-border)' }}
               >
                 <span
                   className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-lg border text-[10px] font-semibold uppercase"

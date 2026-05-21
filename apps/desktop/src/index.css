@@ -483,6 +483,15 @@ button:disabled,
   color: var(--lumen-text-secondary);
 }
 
+/* Opaque floating panels (sidebar account menu, portaled dropdowns) — no glass bleed-through. */
+.lumen-popover-panel {
+  background-color: var(--lumen-popover-fill);
+  border: 1px solid var(--lumen-popover-border);
+  box-shadow: var(--lumen-popover-shadow);
+  color: var(--lumen-text-primary);
+  isolation: isolate;
+}
+
 /* ─── Scrollbar polish ─────────────────────────────────────────────────── */
 ::-webkit-scrollbar {
   width: 10px;

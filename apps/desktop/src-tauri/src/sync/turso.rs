@@ -645,6 +645,47 @@ pub async fn upsert_transcript_document_remote(
     }
 }
 
+/// Force-publishes one `transcript_document` row after the user chose keep_local — bypasses OCC.
+pub async fn upsert_transcript_document_remote_force(
+    conn: &libsql::Connection,
+    row: &super::TranscriptDocumentPushRow,
+) -> Result<(), String> {
+    let user_id = row
+        .user_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            let actor = crate::sync::cloud_sync_actor_user_id();
+            if actor.trim().is_empty() {
+                None
+            } else {
+                Some(actor)
+            }
+        });
+    let content: Vec<u8> = row.content.to_vec();
+    remote_execute(
+        "transcript_document force upsert",
+        conn,
+        "INSERT OR REPLACE INTO transcript_document (meeting_id, content, content_size, segment_count, \
+         doc_schema, row_version, user_id, updated_at, deleted_at, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        (
+            row.meeting_id.clone(),
+            content,
+            row.content_size,
+            row.segment_count,
+            row.doc_schema,
+            row.row_version,
+            user_id,
+            row.updated_at,
+            row.deleted_at,
+            row.created_at,
+        ),
+    )
+    .await?;
+    Ok(())
+}
+
 /// Upserts one `summary` row. The remote database must define the same columns as local SQLite.
 pub async fn upsert_summary_remote(
     conn: &libsql::Connection,
@@ -782,6 +823,69 @@ pub async fn upsert_private_note_remote(
     )
     .await?;
     Ok(())
+}
+
+/// Counts non-deleted meetings in Turso for the signed-in user (post-flush detection).
+pub async fn count_remote_active_meetings(
+    conn: &libsql::Connection,
+    scope_user_id: &str,
+) -> Result<i64, String> {
+    let sql = format!(
+        "SELECT COUNT(*) FROM meeting WHERE deleted_at IS NULL AND (?1 = '' OR user_id = ?2 OR TRIM(COALESCE(user_id, '')) = '')"
+    );
+    let mut rows = with_remote_timeout(
+        "meeting count query",
+        conn.query(&sql, libsql::params![scope_user_id, scope_user_id]),
+    )
+    .await?;
+    let row = rows
+        .next()
+        .await
+        .map_err(|e| format!("libsql meeting count row: {e}"))?
+        .ok_or_else(|| "libsql meeting count: no row".to_string())?;
+    row.get(0).map_err(|e| format!("{e}"))
+}
+
+/// Counts non-deleted voice profiles in Turso for the signed-in user.
+pub async fn count_remote_active_voice_profiles(
+    conn: &libsql::Connection,
+    scope_user_id: &str,
+) -> Result<i64, String> {
+    let sql = "SELECT COUNT(*) FROM voice_profile
+         WHERE deleted_at IS NULL
+           AND (?1 = '' OR user_id = ?2 OR TRIM(COALESCE(user_id, '')) = '')";
+    let mut rows = with_remote_timeout(
+        "voice_profile count query",
+        conn.query(&sql, libsql::params![scope_user_id, scope_user_id]),
+    )
+    .await?;
+    let row = rows
+        .next()
+        .await
+        .map_err(|e| format!("libsql voice_profile count row: {e}"))?
+        .ok_or_else(|| "libsql voice_profile count: no row".to_string())?;
+    row.get(0).map_err(|e| format!("{e}"))
+}
+
+/// Counts non-deleted recap templates in Turso for the signed-in user.
+pub async fn count_remote_active_summary_custom_templates(
+    conn: &libsql::Connection,
+    scope_user_id: &str,
+) -> Result<i64, String> {
+    let sql = "SELECT COUNT(*) FROM summary_custom_template
+         WHERE deleted_at IS NULL
+           AND (?1 = '' OR user_id = ?2 OR TRIM(COALESCE(user_id, '')) = '')";
+    let mut rows = with_remote_timeout(
+        "summary_custom_template count query",
+        conn.query(&sql, libsql::params![scope_user_id, scope_user_id]),
+    )
+    .await?;
+    let row = rows
+        .next()
+        .await
+        .map_err(|e| format!("libsql summary_custom_template count row: {e}"))?
+        .ok_or_else(|| "libsql summary_custom_template count: no row".to_string())?;
+    row.get(0).map_err(|e| format!("{e}"))
 }
 
 /// Fetches `meeting` rows changed after `since_exclusive` for the Turso → local pull path.

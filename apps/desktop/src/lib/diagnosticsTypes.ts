@@ -62,6 +62,17 @@ export interface RecentPushFailure {
   firstFailedAtUnixMs: number;
 }
 
+/** Mirrors Rust `sync::UnresolvedSyncConflictRow` (camelCase). */
+export interface UnresolvedSyncConflictRow {
+  id: number;
+  meetingId: string;
+  meetingTitle: string | null;
+  tableName: string;
+  localVersion: number;
+  remoteVersion: number;
+  observedAt: number;
+}
+
 /**
  * High-level sync state for the UI. Mirrors Rust `sync::SyncStatusSummary` (camelCase).
  */
