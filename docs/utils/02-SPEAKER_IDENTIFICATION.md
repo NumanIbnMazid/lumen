@@ -53,19 +53,38 @@ Manual speaker naming is available in Session Transcript.
 
 ## Voice memory status
 
-Cross-meeting voice memory works via `SpeakersResult` identifier matching, **not** vendor enrollment:
+Cross-session voice matching uses two independent signals:
 
-- manual rename creates/links a `voice_profile` and stashes the in-flight Speechmatics
-  `speaker_identifiers` for that diarization cluster under `voice_profile_identifier`,
-- subsequent sessions read `SpeakersResult` events and call
-  `strongest_voice_profile_match_for_speechmatics_identifiers` — auto-naming only fires when
-  the cluster's prints overlap a stored profile by **at least
-  `MIN_PRINTS_FOR_AUTO_RECOGNITION` (currently 2)** distinct voice-prints. Single-print
-  matches are kept as a strengthening signal but never drive UI naming on their own,
-- Lumen no longer ships a `speakers` enrollment payload to Speechmatics. Earlier builds did,
-  but Speechmatics' biometric matcher periodically false-positive-matched two or three
-  distinct voices to the same enrollment, so the word stream tagged every false match with
-  the same label and collapsed those voices into one speaker row ("everyone is X").
+1. **Speechmatics enrollment + wire-label echo (primary cross-session path)**.
+   At `StartRecognition`, Lumen ships every voice profile that has at least one stored
+   `voice_profile_identifier` as a `speakers` entry with the opaque label
+   `lumen-{profile_id}` (built by `build_speechmatics_enrollments`). When Speechmatics
+   biometrically matches a cluster against an enrolled voice, the word stream tags that
+   cluster's words with the wire label and `SpeakersResult` echoes the label too. This
+   is the only signal that reliably crosses sessions (per-session
+   `speaker_identifiers` rarely match exactly across sessions).
+
+2. **`SpeakersResult` identifier overlap (within-session strengthening)**. Independent
+   of the wire-label echo, `strongest_voice_profile_match_for_speechmatics_identifiers`
+   tallies how many of this session's prints overlap each stored profile. Auto-naming
+   from this signal only fires when overlap ≥ `MIN_PRINTS_FOR_AUTO_RECOGNITION`
+   (currently 2) — a single accidental print collision is the failure mode that
+   plastered the wrong name on conflated clusters.
+
+The pieces that prevent the prior "everyone is X" collapse from re-emerging when
+enrollment is shipped:
+
+- The live buffer **never uses the wire label as a `speakers_by_label` key**.
+  `LiveTranscriptBuffer::resolve_wire_label_to_internal` allocates a session-local
+  `S{n}` the first time each wire label is seen and routes all subsequent
+  wire-label-tagged words to that `S{n}`. Speakers strip and per-line UI see normal
+  `S{n}` cluster IDs.
+- Cross-cluster GUARD 1 (`apply_voice_profile_recognition_for_label`) blocks a second
+  cluster from claiming a profile already held by another cluster in the same session,
+  regardless of the source of the linkage (manual rename, line correction, or earlier
+  auto-recognition).
+- `meeting_voice_profile_claimed_by_other_speaker` mirrors GUARD 1 on the disk side,
+  so post-stop replay can't link a second meeting `speaker` row to the same profile.
 
 ## Whisper/Voxtral memory path (current phase update)
 

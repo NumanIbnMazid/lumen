@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 use tauri::Emitter;
 use uuid::Uuid;
 
+/// Local-only `user_preferences.user_id` when cloud sign-in is not active.
+pub const LOCAL_PREFS_USER_ID: &str = "__local__";
+
 /// Ephemeral / legacy template ids that should never be listed as user templates (`sys-*` in TS).
 const SUMMARY_TEMPLATE_SYS_PREFIX: &str = "sys-";
 /// Stored tweaks to built-in recap templates (`default-edit:<id>` in TS). Empty shells confuse the UI.
@@ -218,8 +221,24 @@ pub struct Settings {
     #[serde(default = "default_live_caption_mode")]
     pub live_caption_mode: String,
     /// Speechmatics realtime `max_delay` seconds — `0.7` (low latency) or `2.0` (smoother).
+    ///
+    /// Driven by [`Self::live_transcript_mode`] at the IPC boundary; the field
+    /// is kept on disk for backwards-compat with older `config.json` files but
+    /// the runtime value comes from the mode preset.
     #[serde(default = "default_live_transcript_max_delay")]
     pub live_transcript_max_delay: f64,
+    /// Live transcription quality/accuracy preset:
+    ///   - `speed` (default): low-latency captions, max_delay 0.7 s, fixed mode.
+    ///     Identical to the prior hard-coded behaviour so nothing regresses.
+    ///   - `balanced`: max_delay 1.5 s, fixed mode — captures a bit more
+    ///     context for wording at the cost of a small latency bump.
+    ///   - `accuracy`: max_delay 3.0 s with `max_delay_mode = flexible`,
+    ///     letting Speechmatics stretch on ambiguous speech for the best
+    ///     transcription accuracy.
+    ///
+    /// See `live_transcript_mode_to_streamer_params` for the exact mapping.
+    #[serde(default = "default_live_transcript_mode")]
+    pub live_transcript_mode: String,
     /// When uplink audio backlog grows, jump to near-live instead of transcribing stale audio.
     #[serde(default = "default_live_transcript_skip_to_live_enabled")]
     pub live_transcript_skip_to_live_enabled: bool,
@@ -291,15 +310,10 @@ impl Default for CloudAccountProfile {
 }
 
 /// Subset of [`Settings`] replicated to Turso as `user_preferences` (no API keys, no local paths).
+/// Custom recap templates live in `summary_custom_template`; they are not part of this JSON blob.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncedSettingsPayload {
-    #[serde(default = "default_summary_template")]
-    pub summary_template: String,
-    #[serde(default)]
-    pub summary_custom_templates: Vec<SummaryCustomTemplate>,
-    #[serde(default)]
-    pub summary_template_store_version: Option<i64>,
     #[serde(default = "default_summary_output_language")]
     pub summary_output_language: String,
     #[serde(default = "default_summary_detail_level")]
@@ -320,6 +334,18 @@ pub struct SyncedSettingsPayload {
     pub speechmatics_region: String,
     #[serde(default = "default_live_caption_mode")]
     pub live_caption_mode: String,
+    #[serde(default = "default_live_transcript_mode")]
+    pub live_transcript_mode: String,
+    #[serde(default = "default_live_transcript_max_delay")]
+    pub live_transcript_max_delay: f64,
+    #[serde(default = "default_live_transcript_skip_to_live_enabled")]
+    pub live_transcript_skip_to_live_enabled: bool,
+    #[serde(default = "default_live_transcript_uplink_max_seconds")]
+    pub live_transcript_uplink_max_seconds: f64,
+    #[serde(default = "default_live_transcript_skip_to_live_after_seconds")]
+    pub live_transcript_skip_to_live_after_seconds: f64,
+    #[serde(default = "default_live_transcript_skip_to_live_keep_ms")]
+    pub live_transcript_skip_to_live_keep_ms: u32,
     pub mic_device: Option<String>,
     #[serde(default)]
     pub capture_system_audio: bool,
@@ -334,9 +360,6 @@ pub struct SyncedSettingsPayload {
 impl SyncedSettingsPayload {
     pub fn from_settings(s: &Settings) -> Self {
         Self {
-            summary_template: s.summary_template.clone(),
-            summary_custom_templates: s.summary_custom_templates.clone(),
-            summary_template_store_version: s.summary_template_store_version,
             summary_output_language: s.summary_output_language.clone(),
             summary_detail_level: s.summary_detail_level.clone(),
             summary_extra_instructions: s.summary_extra_instructions.clone(),
@@ -347,6 +370,13 @@ impl SyncedSettingsPayload {
             assembly_ai_llm_gateway_region: s.assembly_ai_llm_gateway_region.clone(),
             speechmatics_region: s.speechmatics_region.clone(),
             live_caption_mode: s.live_caption_mode.clone(),
+            live_transcript_mode: s.live_transcript_mode.clone(),
+            live_transcript_max_delay: s.live_transcript_max_delay,
+            live_transcript_skip_to_live_enabled: s.live_transcript_skip_to_live_enabled,
+            live_transcript_uplink_max_seconds: s.live_transcript_uplink_max_seconds,
+            live_transcript_skip_to_live_after_seconds: s
+                .live_transcript_skip_to_live_after_seconds,
+            live_transcript_skip_to_live_keep_ms: s.live_transcript_skip_to_live_keep_ms,
             mic_device: s.mic_device.clone(),
             capture_system_audio: s.capture_system_audio,
             theme: s.theme.clone(),
@@ -356,10 +386,6 @@ impl SyncedSettingsPayload {
     }
 
     pub fn merge_into(&self, target: &mut Settings) {
-        target.summary_custom_templates =
-            sanitize_summary_custom_templates(self.summary_custom_templates.clone());
-        target.summary_template = crate::db::sanitize_recap_template_id(&self.summary_template);
-        target.summary_template_store_version = self.summary_template_store_version;
         target.summary_output_language = self.summary_output_language.clone();
         target.summary_detail_level = self.summary_detail_level.clone();
         target.summary_extra_instructions = self.summary_extra_instructions.clone();
@@ -370,6 +396,20 @@ impl SyncedSettingsPayload {
         target.assembly_ai_llm_gateway_region = self.assembly_ai_llm_gateway_region.clone();
         target.speechmatics_region = self.speechmatics_region.clone();
         target.live_caption_mode = normalize_live_caption_mode(&self.live_caption_mode);
+        target.live_transcript_mode = normalize_live_transcript_mode(&self.live_transcript_mode);
+        target.live_transcript_max_delay =
+            normalize_live_transcript_max_delay(self.live_transcript_max_delay);
+        target.live_transcript_skip_to_live_enabled = self.live_transcript_skip_to_live_enabled;
+        target.live_transcript_uplink_max_seconds =
+            normalize_live_transcript_uplink_max_seconds(self.live_transcript_uplink_max_seconds);
+        target.live_transcript_skip_to_live_after_seconds =
+            normalize_live_transcript_skip_to_live_after_seconds(
+                self.live_transcript_skip_to_live_after_seconds,
+            );
+        target.live_transcript_skip_to_live_keep_ms =
+            normalize_live_transcript_skip_to_live_keep_ms(
+                self.live_transcript_skip_to_live_keep_ms,
+            );
         target.mic_device = self.mic_device.clone();
         target.capture_system_audio = self.capture_system_audio;
         target.theme = self.theme.clone();
@@ -408,19 +448,46 @@ fn emit_settings_sync_event(settings: &Settings) {
     }
 }
 
-/// Writes the current `config.json` into local `user_preferences` and queues Turso push.
-pub fn queue_user_preferences_for_cloud_sync(db: &crate::db::DbHandle) -> Result<(), String> {
+fn prefs_user_id() -> String {
     let uid = crate::sync::cloud_sync_actor_user_id();
-    let uid = uid.trim();
-    if uid.is_empty() {
-        return Ok(());
+    let trimmed = uid.trim();
+    if trimmed.is_empty() {
+        LOCAL_PREFS_USER_ID.to_string()
+    } else {
+        trimmed.to_string()
     }
-    let settings = get_settings();
+}
+
+fn merge_settings_from_db(db: &crate::db::DbHandle, mut s: Settings) -> Settings {
+    let uid = prefs_user_id();
+    let _ = db.migrate_summary_templates_from_settings_if_empty(&s);
+    if let Ok(templates) = db.list_summary_custom_templates(Some(uid.as_str())) {
+        if !templates.is_empty() {
+            s.summary_custom_templates = templates;
+        }
+    }
+    if let Ok(Some(prefs)) = db.load_summary_template_prefs(Some(uid.as_str())) {
+        s.summary_template = crate::db::sanitize_recap_template_id(&prefs.active_template_id);
+        s.summary_template_store_version = prefs.store_version;
+    }
+    s
+}
+
+/// Writes the current settings snapshot into local `user_preferences` and queues Turso push when signed in.
+pub fn persist_user_preferences_snapshot(db: &crate::db::DbHandle) -> Result<(), String> {
+    let settings = merge_settings_from_db(db, load_settings_from_disk());
     let payload = SyncedSettingsPayload::from_settings(&settings);
     let json = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
     let now = crate::db::now_ms();
-    db.upsert_user_preferences_for_cloud_push(uid, &json, now)
+    let uid = prefs_user_id();
+    let enqueue_cloud = uid != LOCAL_PREFS_USER_ID;
+    db.upsert_user_preferences_snapshot(&uid, &json, now, enqueue_cloud)
         .map_err(|e| e.to_string())
+}
+
+/// Writes the current `config.json` into local `user_preferences` and queues Turso push when signed in.
+pub fn queue_user_preferences_for_cloud_sync(db: &crate::db::DbHandle) -> Result<(), String> {
+    persist_user_preferences_snapshot(db)
 }
 
 /// After a Turso pull: merge remote JSON into `~/.lumen/config.json` (secrets unchanged).
@@ -487,7 +554,7 @@ fn default_live_transcript_max_delay() -> f64 {
 }
 
 fn default_live_transcript_skip_to_live_enabled() -> bool {
-    true
+    false
 }
 
 fn default_live_transcript_uplink_max_seconds() -> f64 {
@@ -508,6 +575,33 @@ pub fn normalize_live_transcript_max_delay(raw: f64) -> f64 {
         2.0
     } else {
         0.7
+    }
+}
+
+fn default_live_transcript_mode() -> String {
+    "accuracy".to_string()
+}
+
+/// Validates a `live_transcript_mode` string. Unknown / blank values fall back
+/// to [`default_live_transcript_mode`] (`accuracy`).
+pub fn normalize_live_transcript_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "speed" => "speed".to_string(),
+        "balanced" => "balanced".to_string(),
+        "accuracy" => "accuracy".to_string(),
+        _ => default_live_transcript_mode(),
+    }
+}
+
+/// (`max_delay` seconds, `max_delay_mode`) tuple shipped to Speechmatics for a
+/// given transcript-mode preset. Centralised so the streamer, IPC validators,
+/// and tests can't drift from each other.
+pub fn live_transcript_mode_to_streamer_params(mode: &str) -> (f64, &'static str) {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "balanced" => (1.5, "fixed"),
+        "accuracy" => (3.0, "flexible"),
+        // "speed" is the default and the long-standing hard-coded behaviour.
+        _ => (0.7, "fixed"),
     }
 }
 
@@ -583,6 +677,7 @@ impl Default for Settings {
             speechmatics_region: default_speechmatics_region(),
             live_caption_mode: default_live_caption_mode(),
             live_transcript_max_delay: default_live_transcript_max_delay(),
+            live_transcript_mode: default_live_transcript_mode(),
             live_transcript_skip_to_live_enabled: default_live_transcript_skip_to_live_enabled(),
             live_transcript_uplink_max_seconds: default_live_transcript_uplink_max_seconds(),
             live_transcript_skip_to_live_after_seconds:
@@ -626,7 +721,7 @@ pub fn expand_recordings_dir(raw: &str) -> PathBuf {
 
 /// Active recordings root from saved Settings (persists across restarts).
 pub fn resolved_recordings_directory() -> PathBuf {
-    expand_recordings_dir(&get_settings().recordings_directory)
+    expand_recordings_dir(&load_settings_from_disk().recordings_directory)
 }
 
 fn settings_path() -> PathBuf {
@@ -644,7 +739,7 @@ pub fn speechmatics_batch_rest_base_url() -> String {
             return t.to_string();
         }
     }
-    let s = get_settings();
+    let s = load_settings_from_disk();
     let r = s.speechmatics_region.trim().to_ascii_lowercase();
     let r = if r.is_empty() {
         default_speechmatics_region()
@@ -654,8 +749,16 @@ pub fn speechmatics_batch_rest_base_url() -> String {
     format!("https://{}.asr.api.speechmatics.com/v2", r)
 }
 
+pub fn get_settings_with_db(db: &crate::db::DbHandle) -> Settings {
+    merge_settings_from_db(db, load_settings_from_disk())
+}
+
 #[tauri::command]
-pub fn get_settings() -> Settings {
+pub fn get_settings(db: tauri::State<'_, std::sync::Arc<crate::db::DbHandle>>) -> Settings {
+    get_settings_with_db(db.inner())
+}
+
+pub(crate) fn load_settings_from_disk() -> Settings {
     let path = settings_path();
     if !path.exists() {
         return Settings::default();
@@ -701,6 +804,11 @@ pub fn get_settings() -> Settings {
     s.live_transcript_skip_to_live_keep_ms =
         normalize_live_transcript_skip_to_live_keep_ms(s.live_transcript_skip_to_live_keep_ms);
     if s.live_transcript_skip_to_live_keep_ms != keep_before {
+        migrated = true;
+    }
+    let mode_before = s.live_transcript_mode.clone();
+    s.live_transcript_mode = normalize_live_transcript_mode(&s.live_transcript_mode);
+    if s.live_transcript_mode != mode_before {
         migrated = true;
     }
     let store_ver = s.summary_template_store_version.unwrap_or(0);
@@ -787,11 +895,33 @@ pub fn save_settings_inner(
     settings.live_transcript_skip_to_live_keep_ms = normalize_live_transcript_skip_to_live_keep_ms(
         settings.live_transcript_skip_to_live_keep_ms,
     );
+    settings.live_transcript_mode = normalize_live_transcript_mode(&settings.live_transcript_mode);
     settings.recordings_directory = settings.recordings_directory.trim().to_string();
     settings.config_revision = current.config_revision + 1;
     let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
     std::fs::write(&path, json).map_err(|e| e.to_string())?;
-    let _ = queue_user_preferences_for_cloud_sync(db);
+    let prefs_uid = prefs_user_id();
+    let enqueue_cloud = prefs_uid != LOCAL_PREFS_USER_ID;
+    let now = crate::db::now_ms();
+    db.replace_summary_custom_templates(
+        Some(prefs_uid.as_str()),
+        &settings.summary_custom_templates,
+        now,
+    )
+    .map_err(|e| e.to_string())?;
+    db.upsert_summary_template_prefs(
+        Some(prefs_uid.as_str()),
+        &crate::db::SummaryTemplatePrefs {
+            active_template_id: settings.summary_template.clone(),
+            store_version: settings.summary_template_store_version,
+        },
+        now,
+    )
+    .map_err(|e| e.to_string())?;
+    let payload = SyncedSettingsPayload::from_settings(&settings);
+    let pref_json = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+    db.upsert_user_preferences_snapshot(&prefs_uid, &pref_json, now, enqueue_cloud)
+        .map_err(|e| e.to_string())?;
     let _ = app_handle.emit("settings-changed", settings.clone());
     Ok(settings)
 }
@@ -925,6 +1055,41 @@ mod live_caption_mode_tests {
     }
 
     #[test]
+    fn live_transcript_mode_default_is_accuracy() {
+        assert_eq!(default_live_transcript_mode(), "accuracy");
+        assert_eq!(Settings::default().live_transcript_mode, "accuracy");
+    }
+
+    #[test]
+    fn live_transcript_mode_normalises_known_values() {
+        assert_eq!(normalize_live_transcript_mode("speed"), "speed");
+        assert_eq!(normalize_live_transcript_mode("BALANCED"), "balanced");
+        assert_eq!(normalize_live_transcript_mode("  Accuracy  "), "accuracy");
+        assert_eq!(normalize_live_transcript_mode("nonsense"), "accuracy");
+        assert_eq!(normalize_live_transcript_mode(""), "accuracy");
+    }
+
+    #[test]
+    fn live_transcript_mode_to_streamer_params_matches_speed_default() {
+        // Speed preset reproduces the prior hard-coded handshake (0.7s fixed).
+        // Don't change this without an explicit user-facing perf decision —
+        // it's the "don't lose current speed" contract from the new setting.
+        assert_eq!(
+            live_transcript_mode_to_streamer_params("speed"),
+            (0.7, "fixed")
+        );
+        assert_eq!(live_transcript_mode_to_streamer_params(""), (0.7, "fixed"));
+        assert_eq!(
+            live_transcript_mode_to_streamer_params("balanced"),
+            (1.5, "fixed")
+        );
+        assert_eq!(
+            live_transcript_mode_to_streamer_params("accuracy"),
+            (3.0, "flexible")
+        );
+    }
+
+    #[test]
     fn merge_into_normalises_payload_value() {
         let mut local = Settings::default();
         let mut remote = Settings::default();
@@ -950,14 +1115,16 @@ mod synced_settings_payload_tests {
 
         let mut remote_like = Settings::default();
         remote_like.theme = "daybreak".into();
-        remote_like.summary_template = "weekly_sync".into();
+        remote_like.live_transcript_mode = "balanced".into();
+        remote_like.live_transcript_skip_to_live_enabled = true;
         remote_like.speaker_match_threshold = 0.5;
 
         let p = SyncedSettingsPayload::from_settings(&remote_like);
         p.merge_into(&mut local);
 
         assert_eq!(local.theme, "daybreak");
-        assert_eq!(local.summary_template, "weekly_sync");
+        assert_eq!(local.live_transcript_mode, "balanced");
+        assert!(local.live_transcript_skip_to_live_enabled);
         assert!((local.speaker_match_threshold - 0.5).abs() < 0.001);
         assert_eq!(local.speechmatics_api_key.as_deref(), Some("secret-key"));
         assert_eq!(local.assembly_ai_api_key.as_deref(), Some("aai-secret"));

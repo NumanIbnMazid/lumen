@@ -167,8 +167,12 @@ where
 /// orphan from an older schema migration — dropping it is safe because the
 /// thing it depends on no longer exists. `heal_remote_orphans_for_dropped_table`
 /// only acts on this allow-list.
-pub const LEGACY_DROPPED_REMOTE_TABLES: &[&str] =
-    &["transcript_segment", "speaker_embedding", "speaker"];
+pub const LEGACY_DROPPED_REMOTE_TABLES: &[&str] = &[
+    "transcript_segment",
+    "speaker_embedding",
+    "speaker",
+    "voice_embedding",
+];
 
 /// Result of [`heal_remote_orphans_for_dropped_table`]. Splits what we *can*
 /// auto-fix (`dropped`) from what we *found referencing the missing table but
@@ -444,6 +448,46 @@ pub async fn upsert_voice_profile_remote(
             row.name.clone(),
             row.created_at,
             row.user_id.clone(),
+            row.updated_at,
+            row.deleted_at,
+        ),
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn upsert_summary_custom_template_remote(
+    conn: &libsql::Connection,
+    row: &super::SummaryCustomTemplatePushRow,
+) -> Result<(), String> {
+    remote_execute(
+        "summary_custom_template upsert",
+        conn,
+        "INSERT INTO summary_custom_template (
+            id, user_id, name, icon, created_by, session_context, instructions,
+            sections_json, position, updated_at, deleted_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT(id) DO UPDATE SET
+           user_id = excluded.user_id,
+           name = excluded.name,
+           icon = excluded.icon,
+           created_by = excluded.created_by,
+           session_context = excluded.session_context,
+           instructions = excluded.instructions,
+           sections_json = excluded.sections_json,
+           position = excluded.position,
+           updated_at = excluded.updated_at,
+           deleted_at = excluded.deleted_at",
+        (
+            row.id.clone(),
+            row.user_id.clone(),
+            row.name.clone(),
+            row.icon.clone(),
+            row.created_by.clone(),
+            row.session_context.clone(),
+            row.instructions.clone(),
+            row.sections_json.clone(),
+            row.position,
             row.updated_at,
             row.deleted_at,
         ),
@@ -986,6 +1030,55 @@ pub async fn fetch_voice_profiles_changed_since_remote(
             user_id: row.get(3).map_err(|e| format!("{e}"))?,
             updated_at: row.get(4).map_err(|e| format!("{e}"))?,
             deleted_at: row.get(5).map_err(|e| format!("{e}"))?,
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn summary_custom_template_pull_watermark(
+    row: &super::SummaryCustomTemplatePushRow,
+) -> i64 {
+    row.updated_at
+}
+
+pub async fn fetch_summary_custom_templates_changed_since_remote(
+    conn: &libsql::Connection,
+    scope_user_id: &str,
+    since_exclusive: i64,
+    _since_last_id: &str,
+    limit: i64,
+) -> Result<Vec<super::SummaryCustomTemplatePushRow>, String> {
+    let mut rows = conn
+        .query(
+            "SELECT id, user_id, name, icon, created_by, session_context, instructions,
+                    sections_json, position, updated_at, deleted_at
+             FROM summary_custom_template
+             WHERE updated_at > ?1
+               AND (?2 = '' OR user_id = ?3 OR TRIM(COALESCE(user_id, '')) = '')
+             ORDER BY updated_at ASC
+             LIMIT ?4",
+            libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
+        )
+        .await
+        .map_err(|e| format!("libsql summary_custom_template pull: {e}"))?;
+    let mut out = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .await
+        .map_err(|e| format!("libsql summary_custom_template pull row: {e}"))?
+    {
+        out.push(super::SummaryCustomTemplatePushRow {
+            id: row.get(0).map_err(|e| format!("{e}"))?,
+            user_id: row.get(1).map_err(|e| format!("{e}"))?,
+            name: row.get(2).map_err(|e| format!("{e}"))?,
+            icon: row.get(3).map_err(|e| format!("{e}"))?,
+            created_by: row.get(4).map_err(|e| format!("{e}"))?,
+            session_context: row.get(5).map_err(|e| format!("{e}"))?,
+            instructions: row.get(6).map_err(|e| format!("{e}"))?,
+            sections_json: row.get(7).map_err(|e| format!("{e}"))?,
+            position: row.get(8).map_err(|e| format!("{e}"))?,
+            updated_at: row.get(9).map_err(|e| format!("{e}"))?,
+            deleted_at: row.get(10).map_err(|e| format!("{e}"))?,
         });
     }
     Ok(out)

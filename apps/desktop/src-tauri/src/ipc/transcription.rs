@@ -5,7 +5,7 @@ use tauri::{Manager, State};
 use crate::{
     audio::RecordingHandle,
     db::{DbHandle, TranscriptSegmentRow},
-    ipc::settings::get_settings,
+    ipc::settings::load_settings_from_disk,
     transcription::TranscriptionHandle,
 };
 
@@ -27,13 +27,17 @@ pub(crate) fn kick_off_speechmatics(
     audio: &Arc<RecordingHandle>,
     db: &Arc<DbHandle>,
 ) -> Result<Option<()>, String> {
-    let settings = get_settings();
+    let settings = load_settings_from_disk();
     let uplink = crate::ipc::settings::LiveTranscriptUplinkSettings::from_settings(&settings);
     let live_caption_mode =
         crate::ipc::settings::normalize_live_caption_mode(&settings.live_caption_mode);
-    let live_transcript_max_delay = crate::ipc::settings::normalize_live_transcript_max_delay(
-        settings.live_transcript_max_delay,
-    );
+    // The transcript-mode preset is the single source of truth for max_delay +
+    // max_delay_mode. The legacy `live_transcript_max_delay` field is kept on
+    // disk for backwards-compat but no longer drives the streamer.
+    let transcript_mode =
+        crate::ipc::settings::normalize_live_transcript_mode(&settings.live_transcript_mode);
+    let (live_transcript_max_delay, _max_delay_mode) =
+        crate::ipc::settings::live_transcript_mode_to_streamer_params(&transcript_mode);
     let Some(key) = settings
         .speechmatics_api_key
         .filter(|k| !k.trim().is_empty())
@@ -70,6 +74,7 @@ pub(crate) fn kick_off_speechmatics(
             region,
             live_caption_mode,
             live_transcript_max_delay,
+            transcript_mode,
             uplink,
             Arc::clone(db),
             Some(live_buffer),
@@ -101,7 +106,7 @@ pub fn start_transcription(
     match kick_off_speechmatics(app, meeting_id, &transcription, &audio, &db)? {
         Some(()) => Ok(()),
         None => Err({
-            let batch_hi = get_settings()
+            let batch_hi = load_settings_from_disk()
                 .transcription_backend
                 .trim()
                 .to_ascii_lowercase();

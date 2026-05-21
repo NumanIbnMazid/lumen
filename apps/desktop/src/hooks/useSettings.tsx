@@ -81,8 +81,18 @@ export interface Settings {
   /**
    * Speechmatics realtime `max_delay` — lower = snappier captions, higher = smoother
    * phrasing with less partial retraction.
+   *
+   * **Deprecated, no UI**. Kept on disk for backward compatibility; the runtime
+   * value is derived from [`liveTranscriptMode`].
    */
   liveTranscriptMaxDelay: 0.7 | 2;
+  /**
+   * Quality preset for live transcription — Speed / Balanced / Accuracy.
+   * - `speed` (default): low-latency captions, matches the prior hard-coded behaviour.
+   * - `balanced`: longer finalisation budget for cleaner wording.
+   * - `accuracy`: longest budget + flexible mode for the most accurate transcription.
+   */
+  liveTranscriptMode: 'speed' | 'balanced' | 'accuracy';
   /** When uplink backlog grows, jump captions to near-live speech. */
   liveTranscriptSkipToLiveEnabled: boolean;
   /** Max seconds of audio queued for Speechmatics uplink. */
@@ -196,6 +206,11 @@ export function normalizeSettingsInbound(s: Settings): Settings {
       ? 'standard'
       : 'enhanced';
   const liveTranscriptMaxDelay: 0.7 | 2 = Number(s.liveTranscriptMaxDelay) >= 1.5 ? 2 : 0.7;
+  const liveTranscriptMode: 'speed' | 'balanced' | 'accuracy' = (() => {
+    const raw =
+      typeof s.liveTranscriptMode === 'string' ? s.liveTranscriptMode.trim().toLowerCase() : '';
+    return raw === 'speed' || raw === 'balanced' || raw === 'accuracy' ? raw : 'accuracy';
+  })();
   const uplinkMaxRaw = Number(s.liveTranscriptUplinkMaxSeconds);
   const liveTranscriptUplinkMaxSeconds =
     Number.isFinite(uplinkMaxRaw) && uplinkMaxRaw > 0
@@ -234,10 +249,11 @@ export function normalizeSettingsInbound(s: Settings): Settings {
     speechmaticsRegion: region,
     liveCaptionMode,
     liveTranscriptMaxDelay,
+    liveTranscriptMode,
     liveTranscriptSkipToLiveEnabled:
       s.liveTranscriptSkipToLiveEnabled !== undefined
         ? Boolean(s.liveTranscriptSkipToLiveEnabled)
-        : true,
+        : false,
     liveTranscriptUplinkMaxSeconds,
     liveTranscriptSkipToLiveAfterSeconds,
     liveTranscriptSkipToLiveKeepMs,

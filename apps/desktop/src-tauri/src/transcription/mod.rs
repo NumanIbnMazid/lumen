@@ -76,6 +76,7 @@ impl TranscriptionHandle {
         speechmatics_region: String,
         live_caption_mode: String,
         live_transcript_max_delay: f64,
+        transcript_mode: String,
         uplink: LiveTranscriptUplinkSettings,
         db: Arc<DbHandle>,
         live_buffer: Option<Arc<LiveTranscriptBuffer>>,
@@ -97,6 +98,7 @@ impl TranscriptionHandle {
             speechmatics_region,
             live_caption_mode,
             live_transcript_max_delay,
+            transcript_mode,
             uplink,
         );
         let handle = std::thread::spawn(move || {

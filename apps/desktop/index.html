@@ -5,6 +5,28 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' http://localhost:* ws://localhost:* http://127.0.0.1:*; img-src 'self' data: asset: https://asset.localhost; media-src 'self' blob: data: asset: https://asset.localhost http://127.0.0.1:*" />
     <title>Lumen</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        min-height: 100vh;
+        background-color: #07070b;
+        color-scheme: dark;
+      }
+      html[data-theme='daybreak'],
+      html[data-theme='daybreak'] body {
+        background-color: #f7f5f0;
+        color-scheme: light;
+      }
+      html[data-theme='eclipse'],
+      html[data-theme='eclipse'] body {
+        background-color: #000000;
+        color-scheme: dark;
+      }
+      #root {
+        min-height: 100vh;
+      }
+    </style>
   </head>
   <body>
     <div id="root"></div>

@@ -10,12 +10,12 @@
 //!                  cpal input device list; works out of the box on modern
 //!                  distros)
 //!
-//! All platforms push f32 mono samples (resampled to 16 kHz) to the shared
-//! `Mixer` — see `audio/mixer.rs` for the time-aligned summation logic.
+//! All platforms push f32 mono samples (resampled to [`crate::audio::mixer::MIXED_RATE`])
+//! to the shared `Mixer` — see `audio/mixer.rs` for the time-aligned summation logic.
 
 use std::sync::Arc;
 
-use crate::audio::mixer::{Mixer, StreamResampler};
+use crate::audio::mixer::{Mixer, StreamResampler, MIXED_RATE};
 
 // ---------------------------------------------------------------------------
 // Public handle
@@ -113,16 +113,16 @@ mod imp {
         },
     };
 
-    // SCK delivers float32 PCM at 48 kHz stereo by default. We mix to mono and
-    // resample on the way through `push_to_mixer`.
-    const SCK_SAMPLE_RATE: u32 = 48_000;
+    // SCK delivers float32 PCM. Request MIXED_RATE stereo explicitly — without
+    // `set_sample_rate` macOS may deliver a lower default while our resampler
+    // assumes MIXED_RATE, which makes playback sound slow and crackly.
 
     // ── SCStream output handler ───────────────────────────────────────────────
 
     struct AudioHandler {
         mixer: Arc<Mixer>,
-        /// Stateful 48 kHz → 16 kHz resampler. Per-callback stateless resample
-        /// resets phase at SCK buffer boundaries and causes rhythmic clicks.
+        /// Stateful resampler (SCK delivers ~48 kHz). Per-callback stateless
+        /// resample resets phase at buffer boundaries and causes rhythmic clicks.
         resampler: std::sync::Mutex<StreamResampler>,
     }
 
@@ -251,6 +251,10 @@ mod imp {
             .map_err(|e| {
                 format!("SCStreamConfiguration::set_excludes_current_process_audio: {e:?}")
             })?
+            .set_sample_rate(MIXED_RATE)
+            .map_err(|e| format!("SCStreamConfiguration::set_sample_rate: {e:?}"))?
+            .set_channel_count(2)
+            .map_err(|e| format!("SCStreamConfiguration::set_channel_count: {e:?}"))?
             // 2x2 px display capture is the smallest legal region; SCK has been
             // observed to drop audio when no display content is being captured.
             .set_width(2)
@@ -262,7 +266,7 @@ mod imp {
         stream.add_output_handler(
             AudioHandler {
                 mixer: Arc::clone(&mixer),
-                resampler: std::sync::Mutex::new(StreamResampler::new(SCK_SAMPLE_RATE)),
+                resampler: std::sync::Mutex::new(StreamResampler::new(MIXED_RATE)),
             },
             SCStreamOutputType::Audio,
         );

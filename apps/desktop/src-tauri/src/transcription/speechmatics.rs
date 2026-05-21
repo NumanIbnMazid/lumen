@@ -28,7 +28,9 @@ type WsSource = SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>;
 
 use super::TranscriptSegmentEvent;
 use crate::{
-    audio::AudioRingBuffer, db::DbHandle, ipc::settings::LiveTranscriptUplinkSettings,
+    audio::AudioRingBuffer,
+    db::{DbHandle, SpeakerRow},
+    ipc::settings::LiveTranscriptUplinkSettings,
     live_transcript_buffer::LiveTranscriptBuffer,
 };
 
@@ -85,6 +87,31 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const RECONNECT_BASE_BACKOFF_MS: u64 = 500;
 const RECONNECT_MAX_BACKOFF_MS: u64 = 8_000;
 const RECONNECT_MAX_ATTEMPTS: u32 = 8;
+/// Speechmatics caps total `speaker_identifiers` across the enrollment payload at 50.
+const MAX_SPEECHMATICS_ENROLLMENT_IDENTIFIERS: usize = 50;
+/// Opaque wire-label prefix for Speechmatics enrollment. We deliberately do NOT
+/// ship display names ("Alice") as enrollment labels — those would conflict
+/// with user-typed names and a vendor false-positive would echo "Alice" on
+/// every word it thought matched. The opaque `lumen-{profile_id}` form keeps
+/// the wire label machine-readable so we can route it through a session-local
+/// `S{n}` cluster (see `LiveTranscriptBuffer::resolve_wire_label_to_internal`).
+pub const ENROLLMENT_WIRE_LABEL_PREFIX: &str = "lumen-";
+
+pub fn enrollment_wire_label(profile_id: &str) -> String {
+    format!("{ENROLLMENT_WIRE_LABEL_PREFIX}{profile_id}")
+}
+
+pub fn parse_enrollment_wire_label(label: &str) -> Option<&str> {
+    label
+        .strip_prefix(ENROLLMENT_WIRE_LABEL_PREFIX)
+        .filter(|s| !s.is_empty())
+}
+
+#[derive(Clone)]
+struct Enrollment {
+    label: String,
+    identifiers: Vec<String>,
+}
 
 enum StreamExit {
     Stopped,
@@ -116,8 +143,13 @@ pub struct SpeechmaticsStreamer {
     /// construction so we never send an unknown value to the realtime API
     /// (which would 400 the handshake).
     operating_point: String,
-    /// Speechmatics `max_delay` seconds (0.7 low-latency vs 2.0 smoother).
+    /// Speechmatics `max_delay` seconds — derived from the transcript-mode
+    /// preset (`speed` = 0.7, `balanced` = 1.5, `accuracy` = 3.0).
     max_delay: f64,
+    /// `max_delay_mode` Speechmatics handshake field — `"fixed"` for
+    /// speed/balanced, `"flexible"` for accuracy (allows up to ~4 s on
+    /// ambiguous speech for the best wording).
+    max_delay_mode: String,
     uplink: LiveTranscriptUplinkSettings,
 }
 
@@ -135,6 +167,7 @@ impl SpeechmaticsStreamer {
         region: String,
         live_caption_mode: String,
         live_transcript_max_delay: f64,
+        transcript_mode: String,
         uplink: LiveTranscriptUplinkSettings,
     ) -> Self {
         // `enhanced` is the long-standing Lumen default and what the
@@ -144,11 +177,18 @@ impl SpeechmaticsStreamer {
             "standard" => "standard".to_string(),
             _ => "enhanced".to_string(),
         };
+        // Derive both `max_delay` and `max_delay_mode` from the transcript-mode
+        // preset. The IPC layer also sends `live_transcript_max_delay` but it's
+        // legacy — the preset is the single source of truth.
+        let (mode_delay, mode_kind) =
+            crate::ipc::settings::live_transcript_mode_to_streamer_params(&transcript_mode);
+        let _ = live_transcript_max_delay;
         Self {
             api_key,
             region,
             operating_point,
-            max_delay: live_transcript_max_delay,
+            max_delay: mode_delay,
+            max_delay_mode: mode_kind.to_string(),
             uplink,
         }
     }
@@ -184,6 +224,7 @@ impl SpeechmaticsStreamer {
             self.region.clone(),
             self.operating_point.clone(),
             self.max_delay,
+            self.max_delay_mode.clone(),
             self.uplink,
             db,
             live_buffer,
@@ -206,6 +247,7 @@ async fn stream_with_reconnect(
     region_slug: String,
     operating_point: String,
     max_delay: f64,
+    max_delay_mode: String,
     uplink: LiveTranscriptUplinkSettings,
     db: Arc<DbHandle>,
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
@@ -242,6 +284,7 @@ async fn stream_with_reconnect(
             region_slug.clone(),
             operating_point.clone(),
             max_delay,
+            max_delay_mode.clone(),
             uplink,
             db.clone(),
             live_buffer.clone(),
@@ -306,6 +349,7 @@ async fn stream_once(
     region_slug: String,
     _operating_point: String,
     max_delay: f64,
+    max_delay_mode: String,
     uplink: LiveTranscriptUplinkSettings,
     db: Arc<DbHandle>,
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
@@ -372,14 +416,52 @@ async fn stream_once(
 
     // ── 1. Handshake ────────────────────────────────────────────────────────
 
-    // Diarization-only: we never ship `speakers` enrollment payloads. Speechmatics'
-    // biometric matcher would otherwise echo our enrollment label on every word it
-    // thought matched — and when it false-positive-matched two or three distinct
-    // voices to the same enrollment, all of their words collapsed into one
-    // speaker row. Recognition now runs exclusively from `SpeakersResult`'s
-    // `speaker_identifiers` (compared against `voice_profile_identifier` rows
-    // we accumulate after the user names a speaker once).
-    let diarization_cfg = json!({ "get_speakers": true });
+    // Cross-session voice matching: ship every enrolled voice profile as a
+    // Speechmatics `speakers` entry, keyed by the OPAQUE wire label
+    // `lumen-{profile_id}`. Speechmatics' biometric matcher will echo this
+    // label on word streams it recognises and on `SpeakersResult` items —
+    // letting us identify a voice that we only have *prior-session* prints
+    // for, where exact `speaker_identifiers` string match would fail.
+    //
+    // The previously-deleted version of this code keyed `speakers_by_label`
+    // directly off the wire label, which let Speechmatics' biometric false
+    // positives collapse multiple voices into one row ("everyone is X"). The
+    // current pipeline maps wire labels through
+    // `LiveTranscriptBuffer::resolve_wire_label_to_internal` to a
+    // session-local `S{n}` cluster — and the cross-cluster GUARD 1 stops a
+    // second cluster from grabbing the same voice profile when Speechmatics
+    // false-positives.
+    let known_speakers = match build_speechmatics_enrollments(&db) {
+        Ok(v) => v,
+        Err(e) => {
+            log::error!(
+                "[speechmatics] enrollment load failed — session runs without \
+                 cross-meeting voice hints: {e}"
+            );
+            Vec::new()
+        }
+    };
+    let diarization_cfg = if known_speakers.is_empty() {
+        json!({ "get_speakers": true })
+    } else {
+        let speakers_payload: Vec<Value> = known_speakers
+            .iter()
+            .map(|s| {
+                json!({
+                    "label": s.label,
+                    "speaker_identifiers": s.identifiers
+                })
+            })
+            .collect();
+        log::info!(
+            "[speechmatics] shipping {} enrollment(s) for cross-session voice matching",
+            speakers_payload.len()
+        );
+        json!({
+            "get_speakers": true,
+            "speakers": speakers_payload
+        })
+    };
     // Pin to `enhanced` always. We tried respecting the user's `standard`
     // choice for speed, but Speechmatics' standard operating point emits
     // weaker `speaker_identifiers` on its `SpeakersResult` payloads, which
@@ -392,12 +474,13 @@ async fn stream_once(
     // to the 0.7 s `max_delay` floor — caption latency is dominated by
     // that floor plus network RTT, not by operating-point inference.
     //
-    // `max_delay_mode = "fixed"` keeps the worst-case server-side budget
-    // strictly at 0.7 s; `"flexible"` lets Speechmatics stretch toward
-    // 4 s on ambiguous speech, which is what users perceive as captions
-    // "arriving in big chunks every 1-2 seconds".
+    // `max_delay_mode` comes from the transcript-mode preset:
+    //   - speed (default) and balanced use `"fixed"` so the worst-case
+    //     server-side budget is strictly `max_delay` seconds.
+    //   - accuracy uses `"flexible"`, which lets Speechmatics stretch toward
+    //     ~4 s on ambiguous speech for the best wording (the user opted into
+    //     "accuracy over speed" — bigger caption chunks are an acceptable cost).
     let effective_operating_point = "enhanced";
-    let max_delay_mode = "fixed";
 
     ws_tx
         .send(Message::Text(
@@ -415,7 +498,7 @@ async fn stream_once(
                     "speaker_diarization_config": diarization_cfg,
                     "enable_partials": true,
                     "max_delay": max_delay,
-                    "max_delay_mode": max_delay_mode
+                    "max_delay_mode": max_delay_mode.as_str()
                 }
             })
             .to_string(),
@@ -719,6 +802,58 @@ fn is_non_retryable_error(err: &str) -> bool {
         || lower.contains("invalid speechmatics api key")
 }
 
+/// Build the `speakers` enrollment array shipped to Speechmatics in
+/// `StartRecognition`. Each voice profile with at least one stored
+/// `voice_profile_identifier` row becomes one entry with the opaque wire
+/// label `lumen-{profile_id}` and the union of its enrolled identifiers
+/// (deduplicated across profiles, capped at
+/// `MAX_SPEECHMATICS_ENROLLMENT_IDENTIFIERS` total).
+fn build_speechmatics_enrollments(db: &Arc<DbHandle>) -> Result<Vec<Enrollment>, String> {
+    let raw = db
+        .get_voice_profiles_with_speechmatics_identifiers()
+        .map_err(|e| e.to_string())?;
+    let mut out: Vec<Enrollment> = Vec::new();
+    let mut seen_identifiers: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut total_identifiers = 0usize;
+    for (profile_id, profile_name, identifiers) in raw {
+        if profile_id.trim().is_empty() || identifiers.is_empty() {
+            continue;
+        }
+        let label = enrollment_wire_label(&profile_id);
+        let mut chosen: Vec<String> = Vec::new();
+        for id in identifiers {
+            let trimmed = id.trim();
+            if trimmed.is_empty() || seen_identifiers.contains(trimmed) {
+                continue;
+            }
+            if total_identifiers >= MAX_SPEECHMATICS_ENROLLMENT_IDENTIFIERS {
+                break;
+            }
+            seen_identifiers.insert(trimmed.to_string());
+            chosen.push(trimmed.to_string());
+            total_identifiers += 1;
+        }
+        if chosen.is_empty() {
+            continue;
+        }
+        log::debug!(
+            "[speechmatics] enrolling profile '{}' ({}) → {} ({} prints)",
+            profile_name,
+            profile_id,
+            label,
+            chosen.len()
+        );
+        out.push(Enrollment {
+            label,
+            identifiers: chosen,
+        });
+        if total_identifiers >= MAX_SPEECHMATICS_ENROLLMENT_IDENTIFIERS {
+            break;
+        }
+    }
+    Ok(out)
+}
+
 fn speechmatics_item_identifiers(item: &Value) -> Vec<String> {
     item["speaker_identifiers"]
         .as_array()
@@ -783,20 +918,60 @@ fn apply_speakers_result_to_live_buffer(
             continue;
         }
 
+        // Resolve a Speechmatics enrollment wire label (`lumen-{pid}`) to the
+        // session-local `S{n}` cluster it was first mapped to. This keeps the
+        // pending-print stash and the cross-cluster GUARD operating on the
+        // same key the word stream wrote segments under.
+        let stash_label = buf
+            .resolve_wire_label_to_internal(label)
+            .unwrap_or_else(|| label.to_string());
+
         // Stash the per-session voice-prints on this diarization cluster so a
         // later `assign_speaker_name` can promote them to the voice library.
-        // `merge_pending_identifiers_for_label` refuses disjoint merges as a
-        // belt-and-braces guard against Speechmatics ever recycling the same
-        // `S{n}` label for a different voice mid-session.
-        if buf.merge_pending_identifiers_for_label(label, &identifiers) {
+        // `merge_pending_identifiers_for_label` forks a fresh cluster when prints
+        // are disjoint, so recycled labels don't collapse two voices into one row.
+        let merge = buf.merge_pending_identifiers_for_label(&stash_label, &identifiers);
+        if merge.changed {
             changed = true;
         }
+        let recognition_label = merge.forked_to_label.as_deref().unwrap_or(&stash_label);
 
-        // Cross-session recognition: only auto-name a cluster when its current-session
-        // voice-prints overlap the stored `voice_profile_identifier` set in **at least
-        // `MIN_PRINTS_FOR_AUTO_RECOGNITION`** places. Single-print matches are kept as
-        // a strengthening signal (we still store them on the matched profile below)
-        // but they do NOT drive UI naming on their own. See the constant docstring.
+        // Wire-label match (cross-session): Speechmatics biometrically
+        // identified this cluster as one of our enrolled profiles. This is
+        // load-bearing for cross-session recognition because per-session
+        // `speaker_identifiers` rarely overlap exactly across sessions —
+        // the label echo is the only reliable cross-session signal we have.
+        //
+        // Unlike print-overlap matching below, we do NOT require
+        // MIN_PRINTS_FOR_AUTO_RECOGNITION here: the wire label itself is
+        // Speechmatics' enrollment biometric match, and gating on print count
+        // broke cross-meeting recognition when the vendor emitted a single
+        // confirming print in SpeakersResult.
+        if let Some(pid) = parse_enrollment_wire_label(label) {
+            if let Ok(Some(name)) = db.voice_profile_display_name(pid) {
+                if buf.apply_voice_profile_recognition_for_label(recognition_label, pid, &name) {
+                    changed = true;
+                }
+                for ident in &identifiers {
+                    if let Err(e) = db.insert_voice_profile_identifier(pid, "speechmatics", ident) {
+                        log::warn!(
+                            "[speechmatics] strengthen-enrollment insert for profile {} \
+                             (wire '{}', ident '{}'): {}",
+                            pid,
+                            label,
+                            ident,
+                            e
+                        );
+                    }
+                }
+                continue;
+            }
+        }
+
+        // Identifier-overlap match (within-session and rare cross-session
+        // exact-print collisions). Require ≥ MIN_PRINTS_FOR_AUTO_RECOGNITION
+        // overlapping prints — a single accidental collision is otherwise the
+        // failure mode that plasters a wrong name on a conflated cluster.
         let Some((vp_id, vp_name, overlap)) = db
             .strongest_voice_profile_match_for_speechmatics_identifiers(&identifiers)
             .ok()
@@ -819,7 +994,7 @@ fn apply_speakers_result_to_live_buffer(
             continue;
         }
 
-        if buf.apply_voice_profile_recognition_for_label(label, &vp_id, &vp_name) {
+        if buf.apply_voice_profile_recognition_for_label(recognition_label, &vp_id, &vp_name) {
             changed = true;
         }
         for ident in &identifiers {
@@ -851,8 +1026,31 @@ fn persist_speakers_result_db(v: &Value, meeting_id: &str, db: &Arc<DbHandle>) -
         if identifiers.is_empty() {
             continue;
         }
-        let Ok(Some(speaker)) = db.get_speaker_by_label(meeting_id, label) else {
-            continue;
+        // Resolve `SpeakersResult.label` to a meeting `speaker` row. For raw
+        // diarization tags (`S1`, `S2`, …) the label IS the row key. For
+        // Speechmatics enrollment wire labels (`lumen-{pid}`) the live buffer
+        // mapped them to a session-local `S{n}` at first sight; by the time
+        // this post-flush replay runs the wire→`S{n}` map is gone, so we fall
+        // back to looking up the meeting speaker by `voice_profile_id`. The
+        // mapping is unambiguous because GUARD 1 + the DB cross-cluster guard
+        // refuse to link two speakers in one meeting to the same profile.
+        let speaker_row_lookup = db.get_speaker_by_label(meeting_id, label);
+        let speaker = match speaker_row_lookup {
+            Ok(Some(row)) => row,
+            Ok(None) | Err(_) => {
+                let mut found: Option<SpeakerRow> = None;
+                if let Some(pid) = parse_enrollment_wire_label(label) {
+                    if let Ok(rows) = db.get_speakers(meeting_id) {
+                        found = rows
+                            .into_iter()
+                            .find(|r| r.voice_profile_id.as_deref() == Some(pid));
+                    }
+                }
+                match found {
+                    Some(row) => row,
+                    None => continue,
+                }
+            }
         };
 
         // Always stash the identifiers on the speaker row, even if the speaker is still
@@ -982,15 +1180,45 @@ fn emit_segment(
         .map(str::to_string);
 
     if let Some(buf) = live_buffer {
+        // Speechmatics replaces the diarization tag (`S1`, `S2`, …) with the
+        // enrollment wire label (`lumen-{pid}`) on words it biometrically
+        // matched against a shipped profile. We must NOT use that wire label
+        // as the speaker map key — that would let one wire label collapse
+        // multiple actual voices into a single row when Speechmatics
+        // false-positives. Map it through to a session-local `S{n}`.
+        let mapped_label = match speaker_label.as_deref() {
+            Some(raw) => buf
+                .resolve_wire_label_to_internal(raw)
+                .or_else(|| Some(raw.to_string())),
+            None => None,
+        };
         let (row, is_new_speaker) = buf.push_final_segment(
             start_ms,
             end_ms,
             text.clone(),
             Some(lang.clone()),
             None,
-            speaker_label.as_deref(),
+            mapped_label.as_deref(),
         );
-        if is_new_speaker {
+        // Cross-session recognition: when Speechmatics echoes an enrollment wire
+        // label on the word stream, apply the enrolled name immediately on the
+        // mapped `S{n}` cluster. GUARD 1 in
+        // `apply_voice_profile_recognition_for_label` still refuses a second
+        // cluster from claiming the same profile — fork-on-disjoint-print handles
+        // recycled native labels; wire-label echo is the vendor's own biometric
+        // match against shipped enrollment, not a stray print collision.
+        let mut speaker_meta_changed = is_new_speaker;
+        if let Some(raw) = speaker_label.as_deref() {
+            if let Some(pid) = parse_enrollment_wire_label(raw) {
+                if let Ok(Some(name)) = db.voice_profile_display_name(pid) {
+                    let target = mapped_label.as_deref().unwrap_or(raw);
+                    if buf.apply_voice_profile_recognition_for_label(target, pid, &name) {
+                        speaker_meta_changed = true;
+                    }
+                }
+            }
+        }
+        if speaker_meta_changed {
             emit_nonblocking(app, "speaker-updated", meeting_id.to_string());
         }
         emit_nonblocking(
@@ -1089,14 +1317,20 @@ fn emit_partial(
         .to_string();
     // Resolve the diarization label Speechmatics already assigns to partial words
     // (`alternatives[0].speaker`) to the in-memory speaker UUID created when the
-    // matching final landed. Without this the frontend has to guess and just
-    // inherits whatever speaker the previous final used, so a mid-utterance
-    // speaker change ("Alice finishes. Bob starts.") renders Bob's in-flight
-    // partial as Alice until Bob's first final commits ~700 ms later.
+    // matching final landed. Wire labels (`lumen-{pid}`) are mapped through the
+    // session-local `S{n}` overlay so the partial badge shows the cross-session
+    // enrolled name even before the first final commits.
     let speaker_id = first_word
         .and_then(|w| w["alternatives"][0]["speaker"].as_str())
         .filter(|s| !s.is_empty())
-        .and_then(|label| live_buffer.and_then(|buf| buf.speaker_id_by_label(label)));
+        .and_then(|label| {
+            live_buffer.and_then(|buf| {
+                let resolved = buf
+                    .resolve_wire_label_to_internal(label)
+                    .unwrap_or_else(|| label.to_string());
+                buf.speaker_id_by_label(&resolved)
+            })
+        });
     // Direct emit (no async-runtime hop). The Windows stop-time deadlock that
     // `emit_nonblocking` guards against only happens for events fired while
     // the speechmatics worker is being joined inside `stop_recording`. By the
@@ -1117,7 +1351,7 @@ fn emit_partial(
     );
 }
 
-/// Convert resampled f32 PCM (16 kHz) to little-endian i16 bytes for the wire.
+/// Convert resampled-to-16 kHz f32 PCM to little-endian i16 bytes for the wire.
 fn pcm_to_bytes(samples: &[f32]) -> Vec<u8> {
     samples
         .iter()
@@ -1128,8 +1362,13 @@ fn pcm_to_bytes(samples: &[f32]) -> Vec<u8> {
         .collect()
 }
 
-/// Encode native i16 frame to little-endian PCM bytes.
-/// Fast path: mixer already emits 16 kHz mono i16, so no conversion needed.
+/// Encode a mixer frame to 16 kHz little-endian PCM bytes for Speechmatics.
+///
+/// The mixer stores at 48 kHz for playback quality
+/// ([`crate::audio::mixer::MIXED_RATE`]); we downsample on the way out so
+/// Speechmatics still receives its expected 16 kHz wire format. The branch
+/// keeps the no-resample fast path available in case the mixer rate ever
+/// matches Speechmatics' wire rate again.
 fn encode_frame_bytes(samples: &[i16], native_rate: u32) -> Vec<u8> {
     if native_rate == 16_000 {
         return pcm_i16_to_bytes(samples);
@@ -1171,63 +1410,68 @@ mod tests {
         LiveTranscriptUplinkSettings::from_settings(&crate::ipc::settings::Settings::default())
     }
 
+    fn make_streamer(caption_mode: &str, transcript_mode: &str) -> SpeechmaticsStreamer {
+        SpeechmaticsStreamer::new(
+            "k".into(),
+            "eu1".into(),
+            caption_mode.into(),
+            0.7,
+            transcript_mode.into(),
+            default_uplink(),
+        )
+    }
+
     #[test]
     fn streamer_routes_live_caption_mode_to_operating_point() {
-        // Both known values pass through verbatim regardless of case. Unknown
-        // values fall back to `enhanced` (the long-standing Lumen default)
-        // so we never send something the Speechmatics realtime API rejects
-        // with HTTP 400 on the StartRecognition handshake.
-        let s = SpeechmaticsStreamer::new(
-            "k".into(),
-            "eu1".into(),
-            "standard".into(),
-            0.7,
-            default_uplink(),
+        // operating_point still derives from the legacy live_caption_mode field
+        // (unknown values fall back to "enhanced"). The transcript-mode preset
+        // is independent and controls max_delay / max_delay_mode instead.
+        assert_eq!(
+            make_streamer("standard", "speed").operating_point,
+            "standard"
         );
-        assert_eq!(s.operating_point, "standard");
-        let s = SpeechmaticsStreamer::new(
-            "k".into(),
-            "eu1".into(),
-            "STANDARD".into(),
-            0.7,
-            default_uplink(),
+        assert_eq!(
+            make_streamer("STANDARD", "speed").operating_point,
+            "standard"
         );
-        assert_eq!(s.operating_point, "standard");
-        let s = SpeechmaticsStreamer::new(
-            "k".into(),
-            "eu1".into(),
-            "  Standard  ".into(),
-            0.7,
-            default_uplink(),
+        assert_eq!(
+            make_streamer("  Standard  ", "speed").operating_point,
+            "standard"
         );
-        assert_eq!(s.operating_point, "standard");
-        let s = SpeechmaticsStreamer::new(
-            "k".into(),
-            "eu1".into(),
-            "enhanced".into(),
-            0.7,
-            default_uplink(),
+        assert_eq!(
+            make_streamer("enhanced", "speed").operating_point,
+            "enhanced"
         );
-        assert_eq!(s.operating_point, "enhanced");
-        let s = SpeechmaticsStreamer::new(
-            "k".into(),
-            "eu1".into(),
-            "Enhanced".into(),
-            0.7,
-            default_uplink(),
+        assert_eq!(
+            make_streamer("Enhanced", "speed").operating_point,
+            "enhanced"
         );
-        assert_eq!(s.operating_point, "enhanced");
-        let s = SpeechmaticsStreamer::new(
-            "k".into(),
-            "eu1".into(),
-            "balanced".into(),
-            0.7,
-            default_uplink(),
+        assert_eq!(
+            make_streamer("balanced", "speed").operating_point,
+            "enhanced"
         );
-        assert_eq!(s.operating_point, "enhanced");
-        let s =
-            SpeechmaticsStreamer::new("k".into(), "eu1".into(), "".into(), 0.7, default_uplink());
-        assert_eq!(s.operating_point, "enhanced");
+        assert_eq!(make_streamer("", "speed").operating_point, "enhanced");
+    }
+
+    #[test]
+    fn streamer_transcript_mode_drives_max_delay_and_max_delay_mode() {
+        // Speed preset = current behaviour (0.7s fixed). Nothing regresses for
+        // users who don't change the setting.
+        let s = make_streamer("enhanced", "speed");
+        assert!((s.max_delay - 0.7).abs() < f64::EPSILON);
+        assert_eq!(s.max_delay_mode, "fixed");
+        // Unknown / empty value also resolves to the speed preset.
+        let s = make_streamer("enhanced", "");
+        assert!((s.max_delay - 0.7).abs() < f64::EPSILON);
+        assert_eq!(s.max_delay_mode, "fixed");
+        // Balanced increases the budget without going flexible.
+        let s = make_streamer("enhanced", "balanced");
+        assert!((s.max_delay - 1.5).abs() < f64::EPSILON);
+        assert_eq!(s.max_delay_mode, "fixed");
+        // Accuracy lets Speechmatics stretch on ambiguous speech.
+        let s = make_streamer("enhanced", "accuracy");
+        assert!((s.max_delay - 3.0).abs() < f64::EPSILON);
+        assert_eq!(s.max_delay_mode, "flexible");
     }
 
     #[test]
@@ -1570,6 +1814,168 @@ mod tests {
             "single-print overlap must not be enough to auto-attach a voice profile"
         );
         assert_eq!(s1.name, None, "cluster must stay anonymous");
+    }
+
+    #[test]
+    fn wire_label_speakersresult_recognizes_cross_session() {
+        // User names a speaker in session 1 → voice profile + identifiers
+        // stored. Session 2: Speechmatics biometrically matches that voice
+        // and echoes the wire label on SpeakersResult. The per-session
+        // identifiers don't overlap (they never do across sessions), but
+        // the wire-label echo IS the cross-session recognition signal.
+        use crate::live_transcript_buffer::LiveTranscriptBuffer;
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        db.insert_meeting("m-cross-session").unwrap();
+        let profile_id = db.upsert_voice_profile_by_name("Alice").unwrap();
+        // Prior session's prints — irrelevant to this session's identifiers.
+        db.insert_voice_profile_identifier(&profile_id, "speechmatics", "old-print-1")
+            .unwrap();
+        let buffer = LiveTranscriptBuffer::new("m-cross-session".to_string());
+        // Word stream tags the matched cluster with the wire label.
+        let wire = enrollment_wire_label(&profile_id);
+        let mapped = buffer
+            .resolve_wire_label_to_internal(&wire)
+            .expect("mapped");
+        let _ = buffer.push_final_segment(0, 1000, "hi".into(), None, None, Some(&mapped));
+        // SpeakersResult echoes the wire label with fresh per-session prints.
+        let payload = serde_json::json!({
+            "speakers": [{
+                "label": wire,
+                "speaker_identifiers": ["new-session-print-a", "new-session-print-b"]
+            }]
+        });
+        let changed =
+            apply_speakers_result_to_live_buffer(&payload, "m-cross-session", &db, &buffer);
+        assert!(changed, "wire-label echo must trigger recognition");
+        let sp = buffer.snapshot_speakers();
+        let alice = sp
+            .iter()
+            .find(|s| s.voice_profile_id.as_deref() == Some(profile_id.as_str()))
+            .expect("cluster linked to Alice");
+        assert_eq!(alice.name.as_deref(), Some("Alice"));
+        // And the new prints get appended to Alice's enrollment so the next
+        // session has even more prints to match against.
+        let enrollments = db
+            .get_voice_profiles_with_speechmatics_identifiers()
+            .unwrap();
+        let alice_enr = enrollments
+            .iter()
+            .find(|(pid, _, _)| pid == &profile_id)
+            .expect("Alice enrollment");
+        assert!(alice_enr.2.iter().any(|i| i == "new-session-print-a"));
+        assert!(alice_enr.2.iter().any(|i| i == "new-session-print-b"));
+    }
+
+    #[test]
+    fn wire_label_speakersresult_recognizes_with_single_print() {
+        // Cross-session must not depend on MIN_PRINTS — the wire label is the signal.
+        use crate::live_transcript_buffer::LiveTranscriptBuffer;
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        db.insert_meeting("m-cross-single").unwrap();
+        let profile_id = db.upsert_voice_profile_by_name("Bob").unwrap();
+        db.insert_voice_profile_identifier(&profile_id, "speechmatics", "old-print")
+            .unwrap();
+        let buffer = LiveTranscriptBuffer::new("m-cross-single".to_string());
+        let wire = enrollment_wire_label(&profile_id);
+        let mapped = buffer
+            .resolve_wire_label_to_internal(&wire)
+            .expect("mapped");
+        let _ = buffer.push_final_segment(0, 500, "hello".into(), None, None, Some(&mapped));
+        let payload = serde_json::json!({
+            "speakers": [{
+                "label": wire,
+                "speaker_identifiers": ["only-one-new-print"]
+            }]
+        });
+        apply_speakers_result_to_live_buffer(&payload, "m-cross-single", &db, &buffer);
+        let sp = buffer.snapshot_speakers();
+        let bob = sp
+            .iter()
+            .find(|s| s.voice_profile_id.as_deref() == Some(profile_id.as_str()))
+            .expect("Bob linked via wire label with a single print");
+        assert_eq!(bob.name.as_deref(), Some("Bob"));
+    }
+
+    #[test]
+    fn wire_label_word_stream_applies_enrolled_name_on_mapped_cluster() {
+        use crate::live_transcript_buffer::LiveTranscriptBuffer;
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        db.insert_meeting("m-word-stream").unwrap();
+        let profile_id = db.upsert_voice_profile_by_name("Carol").unwrap();
+        let buffer = LiveTranscriptBuffer::new("m-word-stream".to_string());
+        let wire = enrollment_wire_label(&profile_id);
+        let mapped = buffer
+            .resolve_wire_label_to_internal(&wire)
+            .expect("mapped");
+        let _ = buffer.push_final_segment(0, 400, "hi".into(), None, None, Some(&mapped));
+        assert!(
+            buffer.apply_voice_profile_recognition_for_label(&mapped, &profile_id, "Carol"),
+            "word-stream wire label should name the mapped cluster"
+        );
+        let sp = buffer.snapshot_speakers();
+        let carol = sp.iter().find(|s| s.label == mapped).expect("cluster");
+        assert_eq!(carol.name.as_deref(), Some("Carol"));
+        assert_eq!(carol.voice_profile_id.as_deref(), Some(profile_id.as_str()));
+    }
+
+    #[test]
+    fn build_speechmatics_enrollments_uses_opaque_wire_labels() {
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        let alice = db.upsert_voice_profile_by_name("Alice").unwrap();
+        db.insert_voice_profile_identifier(&alice, "speechmatics", "print-a")
+            .unwrap();
+        let bob = db.upsert_voice_profile_by_name("Bob").unwrap();
+        db.insert_voice_profile_identifier(&bob, "speechmatics", "print-b")
+            .unwrap();
+        let enrollments = build_speechmatics_enrollments(&db).unwrap();
+        assert_eq!(enrollments.len(), 2);
+        let labels: Vec<&str> = enrollments.iter().map(|e| e.label.as_str()).collect();
+        assert!(labels.iter().any(|l| *l == enrollment_wire_label(&alice)));
+        assert!(labels.iter().any(|l| *l == enrollment_wire_label(&bob)));
+        // None of the labels should be the human display names — those would
+        // collide with user-typed values and re-introduce the collapse bug.
+        assert!(!labels.iter().any(|l| *l == "Alice" || *l == "Bob"));
+    }
+
+    #[test]
+    fn wire_label_recognition_is_blocked_when_another_cluster_already_claims_profile() {
+        // GUARD 1 contract under cross-session matching: if a different
+        // cluster in this session already carries Alice's voice_profile_id
+        // (manual rename, line correction, or earlier auto-recognition),
+        // a wire-label echo on a NEW cluster must NOT also attach Alice.
+        use crate::live_transcript_buffer::LiveTranscriptBuffer;
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        db.insert_meeting("m-cross-guard").unwrap();
+        let profile_id = db.upsert_voice_profile_by_name("Alice").unwrap();
+        let buffer = LiveTranscriptBuffer::new("m-cross-guard".to_string());
+        // S1 was manually claimed by Alice (e.g. user renamed it earlier).
+        let (s1_row, _) = buffer.push_final_segment(0, 100, "a".into(), None, None, Some("S1"));
+        let s1_id = s1_row.speaker_id.clone().expect("s1 speaker id");
+        buffer.apply_speaker_name_if_in_buffer(&s1_id, "Alice");
+        buffer.apply_voice_profile_link_in_buffer(&s1_id, &profile_id);
+        // Speechmatics now biometrically (mis-)matches a different cluster
+        // (S2) to Alice via a wire-label SpeakersResult.
+        let wire = enrollment_wire_label(&profile_id);
+        let mapped = buffer
+            .resolve_wire_label_to_internal(&wire)
+            .expect("mapped");
+        let _ = buffer.push_final_segment(100, 200, "b".into(), None, None, Some(&mapped));
+        let payload = serde_json::json!({
+            "speakers": [{
+                "label": wire,
+                "speaker_identifiers": ["session-print-x"]
+            }]
+        });
+        apply_speakers_result_to_live_buffer(&payload, "m-cross-guard", &db, &buffer);
+        let sp = buffer.snapshot_speakers();
+        let alice_count = sp
+            .iter()
+            .filter(|s| s.voice_profile_id.as_deref() == Some(profile_id.as_str()))
+            .count();
+        assert_eq!(
+            alice_count, 1,
+            "exactly one cluster may carry Alice's voice profile per session"
+        );
     }
 
     #[test]

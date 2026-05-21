@@ -11,7 +11,7 @@ use tauri::Emitter;
 
 use crate::{
     db::{DbHandle, SpeakerRow, SummaryRow},
-    ipc::settings::get_settings,
+    ipc::settings::load_settings_from_disk,
     meeting_abort::POST_PROCESSING_ABORTED_MSG,
 };
 
@@ -602,6 +602,12 @@ fn assign_sentence_to_voice_profile_impl(
         db,
         audio,
     );
+    route_future_cluster_to_target_after_line_correction(
+        meeting_id,
+        source_speaker_id.as_deref(),
+        &row,
+        audio,
+    );
     Ok(())
 }
 
@@ -649,6 +655,12 @@ pub fn assign_sentence_range_to_display_name(
         &row.id,
         vp_id,
         &db,
+        &audio,
+    );
+    route_future_cluster_to_target_after_line_correction(
+        &meeting_id,
+        source_speaker_id.as_deref(),
+        &row,
         &audio,
     );
     let _ = app.emit("speaker-updated", meeting_id);
@@ -731,6 +743,58 @@ fn promote_speechmatics_identifiers_after_line_correction(
     for identifier in identifiers {
         let _ = db.insert_voice_profile_identifier(voice_profile_id, "speechmatics", &identifier);
     }
+}
+
+/// After a per-line correction reassigns a line from a diarization cluster
+/// (`S1`, `S2`, …) to a user-named target speaker, route the cluster's
+/// **future** word-tags to that target. Without this, Speechmatics keeps
+/// emitting words with the same `S{n}` label and the user has to correct
+/// every subsequent utterance manually.
+///
+/// Guard: skip the redirect only when the source cluster was manually named
+/// by the user (`match_source == "manual"`). Auto-recognized clusters
+/// (`match_source == "voice_library"`) and anonymous clusters can both be
+/// redirected — per-line correction is the user telling the system the
+/// previous attribution was wrong, and that's authoritative over
+/// Speechmatics' biometric matcher. Earlier builds also bailed on
+/// auto-recognized clusters, which is exactly the "I relabel as G but it
+/// keeps showing X" bug.
+fn route_future_cluster_to_target_after_line_correction(
+    meeting_id: &str,
+    source_speaker_id: Option<&str>,
+    target: &SpeakerRow,
+    audio: &crate::audio::RecordingHandle,
+) {
+    let Some(source_id) = source_speaker_id.filter(|id| **id != *target.id) else {
+        return;
+    };
+    let Some(buf) = audio.live_transcript_if_matches(meeting_id) else {
+        return;
+    };
+    let snapshot = buf.snapshot_speakers();
+    let Some(source) = snapshot.iter().find(|s| s.id == *source_id) else {
+        return;
+    };
+    // Only refuse the redirect when the source was MANUALLY named — the user
+    // already expressed intent there and per-line correction shouldn't quietly
+    // hijack it. Auto-recognized (`voice_library`) clusters get redirected
+    // because they're exactly the case the user is correcting.
+    if source.match_source == "manual" && source.name.as_ref().is_some_and(|n| !n.trim().is_empty())
+    {
+        return;
+    }
+    let Some(label) = buf.diarization_label_for_speaker_id(source_id) else {
+        return;
+    };
+    buf.route_diarization_label_for_future_segments(&label, target);
+    log::info!(
+        "[lumen] Routed future words tagged '{}' to speaker {} ('{}') after per-line correction \
+         (source match_source = '{}').",
+        label,
+        target.id,
+        target.name.as_deref().unwrap_or(target.label.as_str()),
+        source.match_source,
+    );
 }
 
 fn apply_live_and_disk_speaker_merge(
@@ -864,7 +928,7 @@ pub fn generate_summary(
         }
         in_flight.insert(meeting_id.clone());
     }
-    let settings = get_settings();
+    let settings = load_settings_from_disk();
 
     let db_c = Arc::clone(&db);
     let app_c = app.clone();
@@ -985,7 +1049,7 @@ pub fn run_meeting_followup(
         }
         in_flight.insert(meeting_id.clone());
     }
-    let settings = get_settings();
+    let settings = load_settings_from_disk();
     let db_c = Arc::clone(&db);
     let mid = meeting_id.clone();
     let path_buf = PathBuf::from(encrypted_path);

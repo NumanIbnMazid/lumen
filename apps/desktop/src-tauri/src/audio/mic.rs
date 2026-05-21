@@ -78,9 +78,9 @@ impl StreamHandle {
 
 /// Spawn a dedicated thread owning the cpal Stream for the given device.
 ///
-/// Captured audio is resampled to 16 kHz mono f32 and pushed to the shared
-/// `Mixer`. The mixer is the single producer for the WAV writer and the
-/// transcription ring buffer — see `audio/mixer.rs`.
+/// Captured audio is resampled to [`crate::audio::mixer::MIXED_RATE`] mono f32
+/// and pushed to the shared `Mixer`. The mixer is the single producer for the
+/// WAV writer and the transcription ring buffer — see `audio/mixer.rs`.
 ///
 /// `device_name = None` uses the system default input device.
 pub fn start_stream(

@@ -189,7 +189,7 @@ static LAST_SUCCESSFUL_SYNC_UNIX_MS: AtomicI64 = AtomicI64::new(0);
 static LAST_PULLED_AT_UNIX_MS: AtomicI64 = AtomicI64::new(0);
 
 fn cloud_sync_paused_from_settings() -> bool {
-    crate::ipc::settings::get_settings().cloud_sync_paused
+    crate::ipc::settings::load_settings_from_disk().cloud_sync_paused
 }
 
 fn record_successful_sync_now() {
@@ -694,8 +694,8 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
     let meeting_table = super::SyncPushTable::Meeting.as_str();
     let device_table = super::SyncPushTable::Device.as_str();
     let user_preferences_table = super::SyncPushTable::UserPreferences.as_str();
+    let summary_custom_template_table = super::SyncPushTable::SummaryCustomTemplate.as_str();
     let voice_profile_table = super::SyncPushTable::VoiceProfile.as_str();
-    let voice_embedding_table = super::SyncPushTable::VoiceEmbedding.as_str();
     let voice_profile_identifier_table = super::SyncPushTable::VoiceProfileIdentifier.as_str();
     let recording_table = super::SyncPushTable::Recording.as_str();
     let transcript_document_table = super::SyncPushTable::TranscriptDocument.as_str();
@@ -708,8 +708,8 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
     let mut meeting_ids: Vec<String> = Vec::new();
     let mut device_ids: Vec<String> = Vec::new();
     let mut user_preferences_ids: Vec<String> = Vec::new();
+    let mut summary_custom_template_ids: Vec<String> = Vec::new();
     let mut voice_profile_ids: Vec<String> = Vec::new();
-    let mut voice_embedding_ids: Vec<String> = Vec::new();
     let mut voice_profile_identifier_ids: Vec<String> = Vec::new();
     let mut recording_ids: Vec<String> = Vec::new();
     let mut transcript_document_meeting_ids: Vec<String> = Vec::new();
@@ -723,8 +723,10 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
             t if t == meeting_table => meeting_ids.push(row.row_id.clone()),
             t if t == device_table => device_ids.push(row.row_id.clone()),
             t if t == user_preferences_table => user_preferences_ids.push(row.row_id.clone()),
+            t if t == summary_custom_template_table => {
+                summary_custom_template_ids.push(row.row_id.clone())
+            }
             t if t == voice_profile_table => voice_profile_ids.push(row.row_id.clone()),
-            t if t == voice_embedding_table => voice_embedding_ids.push(row.row_id.clone()),
             t if t == voice_profile_identifier_table => {
                 voice_profile_identifier_ids.push(row.row_id.clone())
             }
@@ -895,6 +897,48 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
         }
     }
 
+    for template_id in summary_custom_template_ids {
+        let tid = template_id.clone();
+        let db_read = db.clone();
+        let snapshot = tokio::task::spawn_blocking(move || {
+            db_read.summary_custom_template_row_for_cloud_push(&tid)
+        })
+        .await
+        .map_err(|e| format!("summary_custom_template read join: {e}"))?
+        .map_err(|e| format!("summary_custom_template read: {e}"))?;
+
+        let Some(snap) = snapshot else {
+            let dbf = db.clone();
+            let key = vec![(summary_custom_template_table.to_string(), template_id)];
+            tokio::task::spawn_blocking(move || {
+                dbf.sync_revert_in_flight_to_pending_push(
+                    &key,
+                    "summary_custom_template row missing locally",
+                )
+            })
+            .await
+            .map_err(|e| format!("revert missing join: {e}"))?
+            .map_err(|e| format!("revert missing: {e}"))?;
+            continue;
+        };
+
+        match super::turso::upsert_summary_custom_template_remote(&remote_conn, &snap).await {
+            Ok(()) => succeeded.push((summary_custom_template_table.to_string(), snap.id.clone())),
+            Err(e) => {
+                log::warn!("cloud sync push summary_custom_template {}: {}", snap.id, e);
+                let dbf = db.clone();
+                let key = vec![(summary_custom_template_table.to_string(), snap.id.clone())];
+                let err = clip_push_error_message(&e);
+                tokio::task::spawn_blocking(move || {
+                    dbf.sync_revert_in_flight_to_pending_push(&key, &err)
+                })
+                .await
+                .map_err(|e2| format!("revert after upsert join: {e2}"))?
+                .map_err(|e2| format!("revert after upsert: {e2}"))?;
+            }
+        }
+    }
+
     for vpid in voice_profile_ids {
         let profile_id = vpid.clone();
         let db_read = db.clone();
@@ -924,68 +968,6 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
                 failed_voice_profile_ids.insert(snap.id.clone());
                 let dbf = db.clone();
                 let key = vec![(voice_profile_table.to_string(), snap.id.clone())];
-                let err = clip_push_error_message(&e);
-                tokio::task::spawn_blocking(move || {
-                    dbf.sync_revert_in_flight_to_pending_push(&key, &err)
-                })
-                .await
-                .map_err(|e2| format!("revert after upsert join: {e2}"))?
-                .map_err(|e2| format!("revert after upsert: {e2}"))?;
-            }
-        }
-    }
-
-    for ve_id in voice_embedding_ids {
-        let embedding_id = ve_id.clone();
-        let db_read = db.clone();
-        let snapshot = tokio::task::spawn_blocking(move || {
-            db_read.voice_embedding_row_for_cloud_push(&embedding_id)
-        })
-        .await
-        .map_err(|e| format!("voice_embedding read join: {e}"))?
-        .map_err(|e| format!("voice_embedding read: {e}"))?;
-
-        let Some(snap) = snapshot else {
-            let dbf = db.clone();
-            let key = vec![(voice_embedding_table.to_string(), ve_id)];
-            tokio::task::spawn_blocking(move || {
-                dbf.sync_revert_in_flight_to_pending_push(
-                    &key,
-                    "voice_embedding row missing locally",
-                )
-            })
-            .await
-            .map_err(|e| format!("revert missing join: {e}"))?
-            .map_err(|e| format!("revert missing: {e}"))?;
-            continue;
-        };
-
-        if failed_voice_profile_ids.contains(&snap.voice_profile_id) {
-            revert_child_blocked_by_parent(
-                db,
-                voice_embedding_table,
-                snap.id.clone(),
-                voice_profile_table,
-                &snap.voice_profile_id,
-            )
-            .await?;
-            continue;
-        }
-
-        match super::turso::upsert_voice_embedding_remote(&remote_conn, &snap).await {
-            Ok(()) => succeeded.push((voice_embedding_table.to_string(), snap.id.clone())),
-            Err(e) => {
-                log::warn!("cloud sync push voice_embedding {}: {}", snap.id, e);
-                if is_foreign_key_error(&e) {
-                    reenqueue_parent_for_retry(
-                        db,
-                        super::SyncPushTable::VoiceProfile,
-                        snap.voice_profile_id.clone(),
-                    )
-                    .await;
-                }
-                let dbf = db.clone();
-                let key = vec![(voice_embedding_table.to_string(), snap.id.clone())];
                 let err = clip_push_error_message(&e);
                 tokio::task::spawn_blocking(move || {
                     dbf.sync_revert_in_flight_to_pending_push(&key, &err)
