@@ -614,6 +614,10 @@ function EchoTab({
           )}
         </div>
         {meetingId ? <MeetingSpeakersStrip meetingId={meetingId} speakers={speakers} /> : null}
+        <p className="text-[11px] leading-snug" style={{ color: 'var(--lumen-text-tertiary)' }}>
+          Wrong speaker on one line? Click the label on that line (▾) to fix only that line. Use the
+          Speakers strip above to move a whole cluster.
+        </p>
       </section>
       <section
         className="flex min-h-0 flex-1 flex-col overflow-hidden border-t pt-1 lumen-mount-rise"
@@ -630,6 +634,7 @@ function EchoTab({
           layout="column-fill"
           isActive={isLive}
           cloudLastSyncedAtUnixMs={cloudLastSyncedAtUnixMs ?? null}
+          enableLineSpeakerCorrection
         />
       </section>
     </div>

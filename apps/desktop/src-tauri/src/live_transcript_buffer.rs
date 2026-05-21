@@ -14,6 +14,12 @@ use crate::db::{now_ms, SpeakerRow, TranscriptSegmentRow};
 const MAX_SEGMENTS_IN_MEMORY: usize = 50_000;
 const MAX_PENDING_SPEAKERS_RESULTS: usize = 64;
 
+pub(crate) fn speechmatics_identifiers_overlap(existing: &[String], incoming: &[String]) -> bool {
+    existing
+        .iter()
+        .any(|left| incoming.iter().any(|right| left.trim() == right.trim()))
+}
+
 #[derive(Clone)]
 struct LiveTranscriptSegment {
     id: String,
@@ -211,6 +217,18 @@ impl LiveTranscriptBuffer {
             .write()
             .expect("pending identifiers lock poisoned");
         let entry = map.entry(label.to_string()).or_default();
+        if !entry.is_empty()
+            && !identifiers.is_empty()
+            && !speechmatics_identifiers_overlap(entry, identifiers)
+        {
+            log::warn!(
+                "[lumen] SpeakersResult for label '{}' carried voice-prints with zero overlap \
+                 to earlier prints for the same label — refusing to merge (Speechmatics may have \
+                 recycled the label for a different speaker).",
+                label,
+            );
+            return false;
+        }
         let mut changed = false;
         for id in identifiers {
             let trimmed = id.trim();
@@ -221,6 +239,28 @@ impl LiveTranscriptBuffer {
             changed = true;
         }
         changed
+    }
+
+    /// Inserts or updates a manually created speaker row (per-line correction).
+    /// Uses the diarization `label` (`S3`, …) as the map key so it appears in
+    /// `snapshot_speakers` alongside Speechmatics clusters.
+    pub fn register_manual_speaker(&self, row: SpeakerRow) -> bool {
+        let mut map = self
+            .speakers_by_label
+            .write()
+            .expect("speakers lock poisoned");
+        if let Some(existing) = map.get(&row.label) {
+            if existing.id != row.id {
+                log::warn!(
+                    "[lumen] register_manual_speaker: label '{}' already used by speaker {}",
+                    row.label,
+                    existing.id
+                );
+                return false;
+            }
+        }
+        map.insert(row.label.clone(), row);
+        true
     }
 
     pub fn apply_voice_profile_recognition_for_label(
@@ -239,27 +279,32 @@ impl LiveTranscriptBuffer {
             .write()
             .expect("speakers lock poisoned");
 
-        // GUARD 1 — cross-cluster voice-profile leakage (the "Speechmatics
-        // labelled S1 as Alice AND S2 as Alice" case). One real person speaks
-        // as one cluster in a session; if Speechmatics's biometric matcher
-        // claims the same voice profile applies to two distinct clusters,
-        // that's a false positive on the second cluster. Refuse the second
-        // attachment so two genuinely-different speakers don't visually merge
-        // under the same name. The first cluster that got the recognition
-        // wins; the others remain anonymous (S1, S2, ...) until the user
-        // confirms manually.
+        // GUARD 1 — cross-cluster voice-profile collision. One real person
+        // speaks as one diarization cluster in a session; if any *other*
+        // cluster is already linked to this `voice_profile_id` — whether by
+        // automatic recognition (`match_source = "voice_library"`), a manual
+        // rename (`"manual"`), per-line correction, or anything else — then
+        // Speechmatics' new biometric match for this cluster is a false
+        // positive (or contradicts user intent). Refuse the attachment so two
+        // distinct clusters never share a name in the live UI.
+        //
+        // This intentionally does NOT gate on `match_source`. Earlier builds
+        // only blocked when the other cluster had `match_source = "voice_library"`,
+        // which let a manually-named S1 (match_source = "manual") plus an
+        // auto-recognised S2 (match_source = "voice_library") plus an
+        // auto-recognised S3 all end up labelled the same person — the
+        // "three voices labelled X" bug.
         let already_assigned_elsewhere = map.iter().any(|(other_label, other_speaker)| {
             other_label != label
                 && other_speaker.voice_profile_id.as_deref() == Some(voice_profile_id)
-                && other_speaker.match_source == "voice_library"
         });
         if already_assigned_elsewhere {
             log::warn!(
                 "[lumen] speaker recognition skipped for label '{}': voice profile {} \
                  ({}) is already attached to another cluster in this session. \
                  Speechmatics may have biometric-matched two different speakers to \
-                 the same enrolled voice — leaving this cluster anonymous so the \
-                 two don't visually merge.",
+                 the same voice — leaving this cluster anonymous so the two don't \
+                 visually merge.",
                 label,
                 voice_profile_id,
                 trimmed,
@@ -384,6 +429,19 @@ impl LiveTranscriptBuffer {
             .into_iter()
             .max_by_key(|(_, count)| *count)
             .map(|(sid, _)| sid)
+    }
+
+    /// Point a Speechmatics word-tag at `target` for subsequent finals without
+    /// rewriting segment rows that already landed. Currently only used by tests.
+    #[allow(dead_code)]
+    pub fn route_diarization_label_for_future_segments(&self, label: &str, target: &SpeakerRow) {
+        if label.is_empty() {
+            return;
+        }
+        self.speakers_by_label
+            .write()
+            .expect("speakers lock poisoned")
+            .insert(label.to_string(), target.clone());
     }
 
     /// Point a diarization label (e.g. `S1`) at `target`, reassign every
@@ -534,6 +592,33 @@ impl LiveTranscriptBuffer {
             }
         }
         None
+    }
+
+    /// Mirror `assign_speaker_name`'s voice-profile linkage onto the buffer's
+    /// speaker row. Without this, GUARD 1 in
+    /// [`Self::apply_voice_profile_recognition_for_label`] can't see that a
+    /// manually-named cluster is already attached to the profile, and lets
+    /// SpeakersResult auto-attach the same profile to a second cluster.
+    pub fn apply_voice_profile_link_in_buffer(
+        &self,
+        speaker_id: &str,
+        voice_profile_id: &str,
+    ) -> bool {
+        let mut map = self
+            .speakers_by_label
+            .write()
+            .expect("speakers lock poisoned");
+        for s in map.values_mut() {
+            if s.id == speaker_id {
+                if s.voice_profile_id.as_deref() != Some(voice_profile_id) {
+                    s.voice_profile_id = Some(voice_profile_id.to_string());
+                    s.updated_at = Some(now_ms());
+                    return true;
+                }
+                return false;
+            }
+        }
+        false
     }
 
     fn snapshot_row(&self, row: &LiveTranscriptSegment) -> TranscriptSegmentRow {
@@ -735,20 +820,21 @@ mod tests {
     }
 
     #[test]
-    fn voice_profile_recognition_cross_cluster_guard_only_blocks_voice_library_matches() {
-        // The cross-cluster guard only fires when the existing attachment
-        // is from `voice_library` (the biometric match path). MANUAL
-        // attachment is an explicit user action and should not be blocked
-        // by a separate cluster's matching profile id — the user could
-        // legitimately assign the same person's voice profile to a
-        // second cluster they know is the same person.
-        let b = LiveTranscriptBuffer::new("m-leak-manual".into());
+    fn voice_profile_recognition_blocked_by_manual_attachment_on_another_cluster() {
+        // User-reported regression ("three voices labelled X"): manual rename
+        // and per-line correction both leave a cluster's match_source as
+        // "manual"/"unknown", not "voice_library". Earlier the cross-cluster
+        // guard only fired when the existing attachment was from
+        // `voice_library`, so a manually-named S1 (Alice) followed by an
+        // auto-recognised S2 (also Alice) collapsed two distinct voices
+        // under one name. The guard must block on ANY existing linkage to
+        // the same profile, regardless of match_source.
+        let b = LiveTranscriptBuffer::new("m-manual-blocks".into());
         let _ = b.push_final_segment(0, 100, "a".into(), Some("en".into()), None, Some("S1"));
         let _ = b.push_final_segment(100, 200, "b".into(), Some("en".into()), None, Some("S2"));
 
-        // Pretend the user manually assigned Alice to S1 (match_source = "manual").
-        // The cross-cluster guard should not fire in this case because the
-        // *existing* attachment is manual, not voice_library.
+        // Mimic `apply_speaker_name` + `apply_voice_profile_link_in_buffer`:
+        // S1 was manually named "Alice" and linked to vp-alice.
         {
             let mut map = b.speakers_by_label.write().unwrap();
             if let Some(s) = map.get_mut("S1") {
@@ -759,11 +845,73 @@ mod tests {
         }
 
         let allowed = b.apply_voice_profile_recognition_for_label("S2", "vp-alice", "Alice");
-        // The system should accept this — manual assignments don't block
-        // subsequent voice_library matches against the same profile.
         assert!(
-            allowed,
-            "voice_library match against a manually-set profile elsewhere should still succeed"
+            !allowed,
+            "auto-recognition must not attach the same voice profile to a second cluster, \
+             even when the first attachment was manual"
+        );
+        let sp = b.snapshot_speakers();
+        let s2 = sp.iter().find(|s| s.label == "S2").expect("S2 row");
+        assert_eq!(s2.voice_profile_id, None);
+        assert_eq!(s2.name, None);
+    }
+
+    #[test]
+    fn voice_profile_recognition_blocked_when_third_cluster_arrives() {
+        // Variant of the three-voices-labelled-X bug: one cluster gets
+        // voice_library recognition, one gets manual rename, and a third
+        // SpeakersResult must NOT attach the same profile a third time.
+        let b = LiveTranscriptBuffer::new("m-third-cluster".into());
+        let _ = b.push_final_segment(0, 100, "a".into(), Some("en".into()), None, Some("S1"));
+        let _ = b.push_final_segment(100, 200, "b".into(), Some("en".into()), None, Some("S2"));
+        let _ = b.push_final_segment(200, 300, "c".into(), Some("en".into()), None, Some("S3"));
+
+        // S1 manually linked, S2 auto-recognised, S3 must stay anonymous.
+        {
+            let mut map = b.speakers_by_label.write().unwrap();
+            if let Some(s) = map.get_mut("S1") {
+                s.voice_profile_id = Some("vp-alice".into());
+                s.name = Some("Alice".into());
+                s.match_source = "manual".into();
+            }
+        }
+        assert!(!b.apply_voice_profile_recognition_for_label("S2", "vp-alice", "Alice"));
+        assert!(!b.apply_voice_profile_recognition_for_label("S3", "vp-alice", "Alice"));
+        let sp = b.snapshot_speakers();
+        let attached: Vec<_> = sp
+            .iter()
+            .filter(|s| s.voice_profile_id.as_deref() == Some("vp-alice"))
+            .collect();
+        assert_eq!(
+            attached.len(),
+            1,
+            "exactly one cluster per session may carry a given voice profile"
+        );
+    }
+
+    #[test]
+    fn apply_voice_profile_link_in_buffer_unlocks_guard_for_manual_rename_path() {
+        // When `assign_speaker_name` links a profile in SQLite it must also
+        // call `apply_voice_profile_link_in_buffer`, otherwise GUARD 1 can't
+        // see the linkage and lets SpeakersResult auto-attach the profile to
+        // a second cluster. This test pins that contract.
+        let b = LiveTranscriptBuffer::new("m-buffer-link".into());
+        let (s1_row, _) =
+            b.push_final_segment(0, 100, "a".into(), Some("en".into()), None, Some("S1"));
+        let _ = b.push_final_segment(100, 200, "b".into(), Some("en".into()), None, Some("S2"));
+        let s1_id = s1_row.speaker_id.expect("S1 speaker id");
+
+        // Simulate `assign_speaker_name` setting name then propagating the link.
+        assert!(
+            b.apply_speaker_name_if_in_buffer(&s1_id, "Alice").is_some(),
+            "speaker should be in buffer"
+        );
+        assert!(b.apply_voice_profile_link_in_buffer(&s1_id, "vp-alice"));
+
+        let s2_attempt = b.apply_voice_profile_recognition_for_label("S2", "vp-alice", "Alice");
+        assert!(
+            !s2_attempt,
+            "GUARD 1 must block S2 once the buffer knows S1 owns vp-alice"
         );
     }
 
@@ -777,6 +925,19 @@ mod tests {
         assert!(b.apply_voice_profile_recognition_for_label("S1", "vp-alice", "Alice"));
         let second = b.apply_voice_profile_recognition_for_label("S1", "vp-alice", "Alice");
         assert!(!second, "no-op when nothing actually changes");
+    }
+
+    #[test]
+    fn pending_identifiers_refuse_disjoint_merge_for_same_label() {
+        let b = LiveTranscriptBuffer::new("m-disjoint".into());
+        assert!(b.merge_pending_identifiers_for_label("S1", &["id-a".into()]));
+        let second = b.merge_pending_identifiers_for_label("S1", &["id-b".into()]);
+        assert!(
+            !second,
+            "disjoint identifier sets for the same label must not be merged"
+        );
+        let pending = b.pending_identifiers_for_label("S1");
+        assert_eq!(pending, vec!["id-a"]);
     }
 
     #[test]
@@ -829,6 +990,52 @@ mod tests {
         let (r4, _) =
             b.push_final_segment(1500, 2000, "d".into(), Some("en".into()), None, Some("S1"));
         assert_eq!(r4.speaker_id.as_deref(), Some("alice-id"));
+    }
+
+    #[test]
+    fn route_label_for_future_segments_does_not_rewrite_past_segments() {
+        let b = LiveTranscriptBuffer::new("m-future".into());
+        let (first, _) = b.push_final_segment(0, 500, "old".into(), None, None, Some("S1"));
+        let old_id = first.speaker_id.clone().expect("S1 speaker");
+        let target = SpeakerRow {
+            id: "sp-bob".into(),
+            meeting_id: "m-future".into(),
+            label: "S2".into(),
+            name: Some("Bob".into()),
+            voice_profile_id: None,
+            match_source: "manual".into(),
+            created_at: now_ms(),
+            updated_at: None,
+        };
+        b.register_manual_speaker(target.clone());
+        b.route_diarization_label_for_future_segments("S1", &target);
+        assert_eq!(
+            b.snapshot_segments()[0].speaker_id.as_deref(),
+            Some(old_id.as_str()),
+            "already-landed segments must not be rewritten"
+        );
+        let (second, _) = b.push_final_segment(600, 1000, "new".into(), None, None, Some("S1"));
+        assert_eq!(second.speaker_id.as_deref(), Some("sp-bob"));
+    }
+
+    #[test]
+    fn register_manual_speaker_appears_in_snapshot() {
+        let b = LiveTranscriptBuffer::new("m-manual".into());
+        let row = SpeakerRow {
+            id: "sp-manual".into(),
+            meeting_id: "m-manual".into(),
+            label: "S9".into(),
+            name: Some("Jordan".into()),
+            voice_profile_id: None,
+            match_source: "manual".into(),
+            created_at: now_ms(),
+            updated_at: None,
+        };
+        assert!(b.register_manual_speaker(row));
+        let sp = b.snapshot_speakers();
+        assert!(sp
+            .iter()
+            .any(|s| s.label == "S9" && s.name.as_deref() == Some("Jordan")));
     }
 
     #[test]

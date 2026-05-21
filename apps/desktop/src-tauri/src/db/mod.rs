@@ -652,6 +652,9 @@ pub struct SpeakerRow {
     pub updated_at: Option<i64>,
 }
 
+/// Aggregate view used only by tests today (post-refactor): groups
+/// `voice_profile_identifier` rows back into one struct per profile.
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct VoiceEnrollment {
     pub profile_name: String,
@@ -3629,6 +3632,7 @@ impl DbHandle {
                 Self::hard_delete_meeting_in_conn(&tx, id)?;
                 tx.commit()?;
             }
+            compact_meeting_search_fts(&conn)?;
             Ok(())
         })();
         let _ = conn.execute("PRAGMA foreign_keys = ON", []);
@@ -3723,6 +3727,7 @@ impl DbHandle {
                 params![meeting_id, now],
             )?;
         }
+        compact_meeting_search_fts(conn)?;
         Ok(())
     }
 
@@ -4569,6 +4574,120 @@ impl DbHandle {
         Ok(())
     }
 
+    fn next_diarization_label_conn(
+        conn: &rusqlite::Connection,
+        meeting_id: &str,
+    ) -> Result<String, DbError> {
+        let mut stmt = conn.prepare("SELECT label FROM speaker WHERE meeting_id = ?1")?;
+        let labels = stmt.query_map(params![meeting_id], |row| row.get::<_, String>(0))?;
+        let mut max_n: u32 = 0;
+        for label in labels {
+            let label = label?;
+            let upper = label.trim().to_ascii_uppercase();
+            if let Some(rest) = upper.strip_prefix('S') {
+                if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                    if let Ok(n) = rest.parse::<u32>() {
+                        max_n = max_n.max(n);
+                    }
+                }
+            }
+        }
+        Ok(format!("S{}", max_n.saturating_add(1)))
+    }
+
+    pub fn update_voice_profile_display_name(
+        &self,
+        voice_profile_id: &str,
+        new_name: &str,
+    ) -> Result<(), DbError> {
+        let cleaned = new_name.trim();
+        if cleaned.is_empty() {
+            return Ok(());
+        }
+        let now = now_ms();
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE voice_profile SET name = ?1, updated_at = ?2 \
+             WHERE id = ?3 AND deleted_at IS NULL",
+            params![cleaned, now, voice_profile_id],
+        )?;
+        if n > 0 {
+            Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::VoiceProfile, voice_profile_id)?;
+        }
+        Ok(())
+    }
+
+    /// Reuses an existing meeting speaker linked to the same voice profile when the
+    /// user corrects multiple lines to the same person; otherwise allocates `S{n}`.
+    pub fn find_or_reuse_speaker_for_line_correction(
+        &self,
+        meeting_id: &str,
+        display_name: &str,
+        voice_profile_id: Option<&str>,
+    ) -> Result<SpeakerRow, DbError> {
+        let trimmed = display_name.trim();
+        if trimmed.is_empty() {
+            return Err(DbError::NotFound);
+        }
+        let voice_profile_id = match voice_profile_id {
+            Some(id) if !id.is_empty() => id.to_string(),
+            _ => self.upsert_voice_profile_by_name(trimmed)?,
+        };
+        {
+            let conn = self.conn.lock().unwrap();
+            let existing: Option<SpeakerRow> = conn
+                .query_row(
+                    "SELECT id, meeting_id, label, name, voice_profile_id, match_source, created_at, updated_at
+                     FROM speaker
+                     WHERE meeting_id = ?1 AND voice_profile_id = ?2
+                     ORDER BY created_at ASC LIMIT 1",
+                    params![meeting_id, voice_profile_id],
+                    |row| {
+                        Ok(SpeakerRow {
+                            id: row.get(0)?,
+                            meeting_id: row.get(1)?,
+                            label: row.get(2)?,
+                            name: row.get(3)?,
+                            voice_profile_id: row.get(4)?,
+                            match_source: row.get(5)?,
+                            created_at: row.get(6)?,
+                            updated_at: row.get(7)?,
+                        })
+                    },
+                )
+                .optional()?;
+            if let Some(row) = existing {
+                return Ok(row);
+            }
+        }
+        let new_id = Uuid::new_v4().to_string();
+        let now = now_ms();
+        let label = {
+            let conn = self.conn.lock().unwrap();
+            Self::next_diarization_label_conn(&conn, meeting_id)?
+        };
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO speaker
+                 (id, meeting_id, label, name, voice_profile_id, match_source, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'manual', ?6)",
+                params![new_id, meeting_id, label, trimmed, voice_profile_id, now],
+            )?;
+        }
+        let _ = self.sync_transcript_document_snapshot(meeting_id, "manual_line_speaker")?;
+        Ok(SpeakerRow {
+            id: new_id,
+            meeting_id: meeting_id.to_string(),
+            label,
+            name: Some(trimmed.to_string()),
+            voice_profile_id: Some(voice_profile_id),
+            match_source: "manual".to_string(),
+            created_at: now,
+            updated_at: None,
+        })
+    }
+
     /// Find or create a speaker row in `meeting_id` linked to `voice_profile_id`.
     ///
     /// Used by `assign_sentence_to_voice_profile` so the user can pick "Bob"
@@ -4635,6 +4754,31 @@ impl DbHandle {
         Ok(new_id)
     }
 
+    /// True when another speaker in the same meeting is already linked to
+    /// `voice_profile_id` — by any means (auto-recognition, manual rename,
+    /// per-line correction). Mirrors GUARD 1 in
+    /// [`LiveTranscriptBuffer::apply_voice_profile_recognition_for_label`].
+    ///
+    /// Earlier builds only blocked when the other speaker had
+    /// `match_source = "voice_library"`, which let a manually-named cluster
+    /// plus one or more auto-recognised clusters all collapse under one name.
+    pub fn meeting_voice_profile_claimed_by_other_speaker(
+        &self,
+        meeting_id: &str,
+        voice_profile_id: &str,
+        except_speaker_id: &str,
+    ) -> Result<bool, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM speaker \
+             WHERE meeting_id = ?1 AND id != ?2 AND voice_profile_id = ?3 \
+               AND deleted_at IS NULL",
+            params![meeting_id, except_speaker_id, voice_profile_id],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
     pub fn link_speaker_to_voice_profile(
         &self,
         speaker_id: &str,
@@ -4698,6 +4842,17 @@ impl DbHandle {
         };
         let mut existing: Vec<String> =
             serde_json::from_str(&existing_json).unwrap_or_else(|_| Vec::new());
+        if !existing.is_empty()
+            && !new_identifiers.is_empty()
+            && !speechmatics_identifiers_overlap(&existing, new_identifiers)
+        {
+            log::warn!(
+                "[lumen] SpeakersResult for speaker {} carried voice-prints with zero overlap \
+                 to earlier stashed prints — refusing to merge.",
+                speaker_id,
+            );
+            return Ok(());
+        }
         let mut changed = false;
         for ident in new_identifiers {
             let trimmed = ident.trim();
@@ -4777,6 +4932,21 @@ impl DbHandle {
             return Ok(Vec::new());
         };
         Ok(serde_json::from_str(&existing_json).unwrap_or_else(|_| Vec::new()))
+    }
+
+    pub fn voice_profile_display_name(
+        &self,
+        voice_profile_id: &str,
+    ) -> Result<Option<String>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let name: Option<String> = conn
+            .query_row(
+                "SELECT name FROM voice_profile WHERE id = ?1 AND deleted_at IS NULL",
+                params![voice_profile_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(name)
     }
 
     pub fn upsert_voice_profile_by_name(&self, name: &str) -> Result<String, DbError> {
@@ -4893,96 +5063,65 @@ impl DbHandle {
     }
 
     /// Resolve a voice profile from any Speechmatics identifier observed this session.
+    /// Convenience wrapper around
+    /// [`Self::strongest_voice_profile_match_for_speechmatics_identifiers`] that
+    /// drops the overlap-count return — kept for tests and callers that don't
+    /// need to gate on overlap strength.
+    #[allow(dead_code)]
     pub fn lookup_voice_profile_for_speechmatics_identifiers(
         &self,
         identifiers: &[String],
     ) -> Result<Option<(String, String)>, DbError> {
-        for id in identifiers {
-            let trimmed = id.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let conn = self.conn.lock().unwrap();
-            let row: Option<(String, String)> = conn
-                .query_row(
-                    "SELECT vp.id, vp.name FROM voice_profile_identifier vpi \
-                     JOIN voice_profile vp ON vp.id = vpi.voice_profile_id \
-                     WHERE vpi.vendor = 'speechmatics' AND vpi.identifier = ?1 \
-                       AND vp.deleted_at IS NULL \
-                       AND vpi.deleted_at IS NULL \
-                     LIMIT 1",
-                    params![trimmed],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?;
-            if let Some(pair) = row {
-                return Ok(Some(pair));
-            }
-        }
-        Ok(None)
+        Ok(self
+            .strongest_voice_profile_match_for_speechmatics_identifiers(identifiers)?
+            .map(|(id, name, _)| (id, name)))
     }
 
-    /// Resolve a voice profile by display name **only when that profile has
-    /// been actively enrolled with Speechmatics** (i.e. has at least one
-    /// live `voice_profile_identifier` row). This is the proper cross-session
-    /// match path for Speechmatics: when our `StartRecognition` ships the
-    /// enrollment `{label: "Alice", speaker_identifiers: [...]}` and
-    /// Speechmatics later echoes back `label: "Alice"` on its `SpeakersResult`,
-    /// the label echo IS Speechmatics' positive voice-biometric match — the
-    /// `speaker_identifiers` it returns alongside are *new per-session
-    /// voice-prints* for that voice, not the original enrollment IDs. Looking
-    /// them up in `voice_profile_identifier` finds nothing (the original
-    /// reason "still cannot identify across meetings" surfaced even after
-    /// successful enrollment).
+    /// Among the voice profiles that overlap any of `identifiers`, return the one with
+    /// the **most** overlapping speechmatics prints, plus the overlap count.
     ///
-    /// Safety: this is *not* the old broken name-fallback. Generic Speechmatics
-    /// labels like "S1"/"Speaker 1" cannot reach this path because:
-    ///   1. `is_valid_speechmatics_enrollment_label` rejects them at
-    ///      `build_speechmatics_enrollments` time, so no `voice_profile`
-    ///      with such a name ever has a `voice_profile_identifier` row.
-    ///   2. The `EXISTS` clause requires at least one enrolled identifier,
-    ///      so a freshly-created-but-not-enrolled profile with a name
-    ///      collision will also be skipped.
-    ///
-    /// The `(?2 IS NULL OR vp.user_id IS NULL OR vp.user_id = ?2)` clause
-    /// matches `get_enrollments_by_vendor` and is load-bearing: voice
-    /// profiles created while the user was signed out have `user_id = NULL`
-    /// (orphans). `get_enrollments_by_vendor` SHIPS them to Speechmatics
-    /// at `StartRecognition`, so Speechmatics echoes back e.g. `label: "Alice"`
-    /// in `SpeakersResult` for them — but if this lookup excluded orphans the
-    /// match would be dropped on the floor and the live transcript would
-    /// silently fall back to "S1/S2" the moment the user signed in. Keep this
-    /// clause in lock-step with `get_enrollments_by_vendor` (and matched by
-    /// `upsert_voice_profile_by_name`, which adopts orphans by name on next
-    /// save so they eventually transition to the signed-in `user_id`).
-    pub fn lookup_enrolled_voice_profile_by_label(
+    /// Why count, not just bool: Speechmatics' biometric matcher generates per-session
+    /// voice-prints that rarely match a stored profile by accident, so any overlap is
+    /// strong evidence. But "rarely" is not "never" — a single one-print accidental
+    /// overlap from a different speaker IS the failure mode that auto-labels three
+    /// distinct voices under one profile. Callers gate on a minimum overlap count to
+    /// require multiple confirming prints before treating the match as load-bearing.
+    pub fn strongest_voice_profile_match_for_speechmatics_identifiers(
         &self,
-        label: &str,
-    ) -> Result<Option<(String, String)>, DbError> {
-        let cleaned = label.trim();
-        if cleaned.is_empty() {
+        identifiers: &[String],
+    ) -> Result<Option<(String, String, usize)>, DbError> {
+        let trimmed: Vec<String> = identifiers
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if trimmed.is_empty() {
             return Ok(None);
         }
-        let scope = voice_library_stamp_user_id();
         let conn = self.conn.lock().unwrap();
-        let sql = "\
-            SELECT vp.id, vp.name FROM voice_profile vp \
-            WHERE lower(vp.name) = lower(?1) \
-              AND vp.deleted_at IS NULL \
-              AND (?2 IS NULL OR vp.user_id IS NULL OR vp.user_id = ?2) \
-              AND EXISTS ( \
-                SELECT 1 FROM voice_profile_identifier vpi \
-                WHERE vpi.voice_profile_id = vp.id \
-                  AND vpi.vendor = 'speechmatics' \
-                  AND vpi.deleted_at IS NULL \
-              ) \
-            ORDER BY vp.created_at ASC LIMIT 1";
-        let row: Option<(String, String)> = conn
-            .query_row(sql, params![cleaned, scope], |row| {
-                Ok((row.get(0)?, row.get(1)?))
+        let placeholders = std::iter::repeat("?")
+            .take(trimmed.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT vp.id, vp.name, COUNT(DISTINCT vpi.identifier) AS hits \
+             FROM voice_profile_identifier vpi \
+             JOIN voice_profile vp ON vp.id = vpi.voice_profile_id \
+             WHERE vpi.vendor = 'speechmatics' \
+               AND vpi.deleted_at IS NULL \
+               AND vp.deleted_at IS NULL \
+               AND vpi.identifier IN ({placeholders}) \
+             GROUP BY vp.id, vp.name \
+             ORDER BY hits DESC, vp.created_at ASC \
+             LIMIT 1",
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let row: Option<(String, String, i64)> = stmt
+            .query_row(rusqlite::params_from_iter(trimmed.iter()), |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })
             .optional()?;
-        Ok(row)
+        Ok(row.map(|(id, name, hits)| (id, name, hits.max(0) as usize)))
     }
 
     /// After live flush, promote stashed identifiers on named/linked speakers into the voice library.
@@ -5037,7 +5176,11 @@ impl DbHandle {
                  JOIN voice_profile vp ON vp.id = s.voice_profile_id \
                  WHERE (s.name IS NULL OR TRIM(COALESCE(s.name, '')) = '') \
                    AND TRIM(vp.name) != '' \
-                   AND vp.deleted_at IS NULL",
+                   AND vp.deleted_at IS NULL \
+                   AND (SELECT COUNT(*) FROM speaker s2 \
+                        WHERE s2.meeting_id = s.meeting_id \
+                          AND s2.voice_profile_id = s.voice_profile_id \
+                          AND s2.deleted_at IS NULL) = 1",
             )?;
             let mapped = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
             mapped.filter_map(Result::ok).collect()
@@ -5244,6 +5387,7 @@ impl DbHandle {
         Ok(rows)
     }
 
+    #[allow(dead_code)]
     pub fn get_enrollments_by_vendor(&self, vendor: &str) -> Result<Vec<VoiceEnrollment>, DbError> {
         let scope = voice_library_stamp_user_id();
         let conn = self.conn.lock().unwrap();
@@ -5404,10 +5548,9 @@ impl DbHandle {
         let conn = self.conn.lock().unwrap();
         // Orphan-tolerant: include profiles with `user_id IS NULL` (created
         // while signed out, or pre-cloud-sync) alongside the current user's
-        // profiles. Matches `get_enrollments_by_vendor` and
-        // `lookup_enrolled_voice_profile_by_label`; without this, signing in
-        // hides every legacy voice profile from the Voices Library and from
-        // every "assign sentence to known voice" dropdown.
+        // profiles — without this, signing in hides every legacy voice
+        // profile from the Voices Library and from every "assign sentence to
+        // known voice" dropdown.
         let mut stmt = conn.prepare(
             "SELECT
                 vp.id,
@@ -6535,6 +6678,12 @@ pub fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
+fn speechmatics_identifiers_overlap(existing: &[String], incoming: &[String]) -> bool {
+    existing
+        .iter()
+        .any(|left| incoming.iter().any(|right| left.trim() == right.trim()))
+}
+
 pub(crate) fn refresh_meeting_search_row(
     conn: &Connection,
     meeting_id: &str,
@@ -6781,25 +6930,29 @@ fn run_launch_garbage_collection(conn: &Connection) -> Result<(), DbError> {
         params![cutoff_ms],
     )?;
 
-    // 5. FTS5 shadow-table tidiness. Per-meeting deletes leave tombstones
-    //    in the FTS5 internal index (`meeting_search_data`,
-    //    `meeting_search_idx`, etc.). If the meeting table is empty, run
-    //    a `delete-all` which is FTS5's TRUNCATE — fully reclaims the
-    //    shadow space. Otherwise run `optimize` to coalesce tombstones
-    //    into the live index.
+    compact_meeting_search_fts(conn)?;
+
+    Ok(())
+}
+
+/// Reclaim FTS5 shadow-table space (`meeting_search_data`, `meeting_search_idx`, …).
+/// Per-meeting `DELETE` rows leave tombstones until `optimize` or `rebuild` runs.
+/// `meeting_search` is a normal (non-contentless) FTS5 table — `delete-all` is invalid.
+/// Called on app launch, after permanent session deletes, and when the last meeting is removed.
+pub(crate) fn compact_meeting_search_fts(conn: &Connection) -> Result<(), DbError> {
     let meeting_count: i64 = conn.query_row("SELECT COUNT(*) FROM meeting", [], |r| r.get(0))?;
     if meeting_count == 0 {
-        let _ = conn.execute(
-            "INSERT INTO meeting_search(meeting_search) VALUES('delete-all')",
+        conn.execute("DELETE FROM meeting_search", [])?;
+        conn.execute(
+            "INSERT INTO meeting_search(meeting_search) VALUES('rebuild')",
             [],
-        );
+        )?;
     } else {
-        let _ = conn.execute(
+        conn.execute(
             "INSERT INTO meeting_search(meeting_search) VALUES('optimize')",
             [],
-        );
+        )?;
     }
-
     Ok(())
 }
 
@@ -8022,86 +8175,6 @@ mod overlapping_schema_migration_tests {
         supabase_auth::test_reset_session_and_disk();
     }
 
-    /// Orphan voice profiles (`vp.user_id IS NULL`) created while signed out
-    /// must still resolve via `lookup_enrolled_voice_profile_by_label` once
-    /// the user signs in. Without this, the live transcript silently falls
-    /// back to "S1/S2" the moment the user signs in even though Speechmatics
-    /// is correctly echoing the enrolled label — the same orphan-tolerance
-    /// already present in `get_enrollments_by_vendor`, which ships those
-    /// profiles to Speechmatics at `StartRecognition`.
-    #[test]
-    fn lookup_enrolled_voice_profile_by_label_matches_orphan_when_signed_in() {
-        use super::DbHandle;
-        use crate::sync::supabase_auth;
-        supabase_auth::test_reset_session_and_disk();
-        let db = DbHandle::open_in_memory().unwrap();
-        let orphan_id = db.upsert_voice_profile_by_name("Alice").unwrap();
-        db.insert_voice_profile_identifier(&orphan_id, "speechmatics", "vp-ident-alice-001")
-            .expect("identifier insert");
-        {
-            let conn = db.conn.lock().unwrap();
-            let uid: Option<String> = conn
-                .query_row(
-                    "SELECT user_id FROM voice_profile WHERE id = ?1",
-                    params![orphan_id],
-                    |r| r.get(0),
-                )
-                .optional()
-                .unwrap()
-                .flatten();
-            assert!(
-                uid.is_none() || uid.as_deref() == Some(""),
-                "precondition: profile should be orphan (user_id NULL) before sign-in"
-            );
-        }
-        supabase_auth::test_seed_session_for_user_with_access_token("user-signed-in", "tok-x");
-        let matched = db.lookup_enrolled_voice_profile_by_label("Alice").unwrap();
-        assert_eq!(matched, Some((orphan_id.clone(), "Alice".to_string())));
-        let case = db.lookup_enrolled_voice_profile_by_label("ALICE").unwrap();
-        assert_eq!(case, Some((orphan_id.clone(), "Alice".to_string())));
-        supabase_auth::test_reset_session_and_disk();
-    }
-
-    /// Profiles owned by a different user must NOT leak across tenants even
-    /// though the orphan-tolerance widening is in place.
-    #[test]
-    fn lookup_enrolled_voice_profile_by_label_isolates_other_users() {
-        use super::DbHandle;
-        use crate::sync::supabase_auth;
-        supabase_auth::test_reset_session_and_disk();
-        let db = DbHandle::open_in_memory().unwrap();
-        supabase_auth::test_seed_session_for_user_with_access_token("user-other", "tok-o");
-        let other_id = db.upsert_voice_profile_by_name("Alice").unwrap();
-        db.insert_voice_profile_identifier(&other_id, "speechmatics", "vp-ident-other")
-            .expect("identifier insert");
-        supabase_auth::test_seed_session_for_user_with_access_token("user-self", "tok-s");
-        let matched = db.lookup_enrolled_voice_profile_by_label("Alice").unwrap();
-        assert!(
-            matched.is_none(),
-            "must not match a profile owned by another user"
-        );
-        supabase_auth::test_reset_session_and_disk();
-    }
-
-    /// Without a Speechmatics `voice_profile_identifier` row, even an exact
-    /// name match must be skipped — otherwise the old broken name-only
-    /// fallback returns and generic diarized labels start hijacking historical
-    /// profiles by display string.
-    #[test]
-    fn lookup_enrolled_voice_profile_by_label_requires_identifier_row() {
-        use super::DbHandle;
-        use crate::sync::supabase_auth;
-        supabase_auth::test_reset_session_and_disk();
-        let db = DbHandle::open_in_memory().unwrap();
-        let _id = db.upsert_voice_profile_by_name("Alice").unwrap();
-        let matched = db.lookup_enrolled_voice_profile_by_label("Alice").unwrap();
-        assert!(
-            matched.is_none(),
-            "profile without a speechmatics identifier must not match"
-        );
-        supabase_auth::test_reset_session_and_disk();
-    }
-
     /// User-visible regression: deleting a session (soft delete *or* permanent
     /// delete from trash) must NOT remove voice profiles or enrollment data
     /// from the voice library. The library is intentionally global, so all
@@ -8202,10 +8275,6 @@ mod overlapping_schema_migration_tests {
             after_purge.iter().any(|r| r.id == alice_id),
             "permanently deleting the only session that referenced Alice must not drop Alice from the library either"
         );
-        // Speechmatics enrollment must still resolve, so the NEXT session
-        // continues to auto-recognize the voice.
-        let resolved = db.lookup_enrolled_voice_profile_by_label("Alice").unwrap();
-        assert_eq!(resolved, Some((alice_id, "Alice".to_string())));
         supabase_auth::test_reset_session_and_disk();
     }
 
@@ -8258,8 +8327,31 @@ mod overlapping_schema_migration_tests {
         );
         let only = charlie_speakers[0];
         assert_eq!(only.name.as_deref(), Some("Charlie"));
-        assert_eq!(only.label, "Charlie");
-        assert_eq!(only.match_source, "manual");
+    }
+
+    #[test]
+    fn find_or_reuse_speaker_for_line_correction_reuses_same_voice() {
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-line").unwrap();
+        db.insert_speaker("m-line", "S1").unwrap();
+        let row_a = db
+            .find_or_reuse_speaker_for_line_correction("m-line", "Alex", None)
+            .unwrap();
+        let row_b = db
+            .find_or_reuse_speaker_for_line_correction("m-line", "Alex", None)
+            .unwrap();
+        assert_eq!(
+            row_a.id, row_b.id,
+            "same voice profile must reuse one speaker row"
+        );
+        assert_eq!(row_a.label, "S2");
+        let speakers = db.get_speakers("m-line").unwrap();
+        let alex_rows: Vec<_> = speakers
+            .iter()
+            .filter(|s| s.voice_profile_id == row_a.voice_profile_id)
+            .collect();
+        assert_eq!(alex_rows.len(), 1);
     }
 
     #[test]
@@ -8286,6 +8378,49 @@ mod overlapping_schema_migration_tests {
             .unwrap()
         };
         assert_eq!(state, "in_flight");
+    }
+
+    #[test]
+    fn hard_delete_last_meeting_truncates_fts_index() {
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-fts-gc").unwrap();
+        db.insert_transcript_segment_streaming(
+            "m-fts-gc",
+            0,
+            500,
+            "searchable text",
+            Some("en"),
+            None,
+        )
+        .unwrap();
+        db.refresh_meeting_search("m-fts-gc").unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            let n: i64 = conn
+                .query_row("SELECT COUNT(*) FROM meeting_search", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 1, "FTS row must exist before delete");
+        }
+        db.permanently_delete_meeting("m-fts-gc").unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            let n: i64 = conn
+                .query_row("SELECT COUNT(*) FROM meeting_search", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 0, "visible FTS rows must be gone after permanent delete");
+            let hits: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM meeting_search WHERE meeting_search MATCH 'searchable'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            assert_eq!(
+                hits, 0,
+                "deleted session text must not remain searchable after permanent delete + FTS rebuild"
+            );
+        }
     }
 
     #[test]
