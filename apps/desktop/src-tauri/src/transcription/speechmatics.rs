@@ -867,6 +867,7 @@ fn apply_speakers_result_to_live_buffer(
             .lookup_voice_profile_for_speechmatics_identifiers(&identifiers)
             .ok()
             .flatten();
+        let matched_via_identifier = by_identifier.is_some();
         let matched = by_identifier.clone().or_else(|| {
             db.lookup_enrolled_voice_profile_by_label(label)
                 .ok()
@@ -877,25 +878,54 @@ fn apply_speakers_result_to_live_buffer(
                 if buf.apply_voice_profile_recognition_for_label(label, &vp_id, &vp_name) {
                     changed = true;
                 }
-                // Strengthen the enrollment for next time: every confirmed
-                // match donates this session's voice-print identifiers to
-                // the matched profile. Speechmatics caps StartRecognition at
-                // 50 identifiers across all speakers, but `INSERT OR IGNORE`
-                // deduplicates and `build_speechmatics_enrollments` truncates
-                // at upload time, so the table can safely grow.
-                for ident in &identifiers {
-                    if let Err(e) =
-                        db.insert_voice_profile_identifier(&vp_id, "speechmatics", ident)
-                    {
-                        log::warn!(
-                            "[speechmatics] strengthen-enrollment insert for profile {} \
-                             (label '{}', ident '{}'): {}",
-                            vp_id,
-                            label,
-                            ident,
-                            e
-                        );
+                // Enrollment-strengthening pollution guard (user-reported
+                // misidentification fix).
+                //
+                // We only strengthen the matched profile's
+                // `voice_profile_identifier` rows when the match came via
+                // *biometric* identifier overlap, NOT when the match came
+                // via label-echo alone. Reason: Speechmatics's biometric
+                // matcher sometimes echoes the same enrolled name (e.g.
+                // "Alice") for two genuinely different voices in the same
+                // session. If we strengthen on every label-echo match, the
+                // wrong voice's per-session identifiers get inserted into
+                // Alice's `voice_profile_identifier` rows. Next session,
+                // Speechmatics's matcher sees the wrong voice and now
+                // matches it to Alice *via* the polluted identifiers — the
+                // bug feeds itself across sessions.
+                //
+                // Gating on `matched_via_identifier` means the voice
+                // library only grows when there's already biometric
+                // overlap evidence (or via the explicit `assign_speaker_name`
+                // path, which captures the per-session pending identifiers
+                // after the user names a cluster). Label-echo still drives
+                // the live UI attribution, but never expands the enrolled
+                // identifier set.
+                if matched_via_identifier {
+                    for ident in &identifiers {
+                        if let Err(e) =
+                            db.insert_voice_profile_identifier(&vp_id, "speechmatics", ident)
+                        {
+                            log::warn!(
+                                "[speechmatics] strengthen-enrollment insert for profile {} \
+                                 (label '{}', ident '{}'): {}",
+                                vp_id,
+                                label,
+                                ident,
+                                e
+                            );
+                        }
                     }
+                } else {
+                    log::debug!(
+                        "[speechmatics] label-echo match for '{}' → profile {} ('{}'): \
+                         applied to live UI but NOT strengthening enrollment \
+                         (no biometric identifier overlap; prevents cross-session \
+                         pollution if Speechmatics mis-echoed the label).",
+                        label,
+                        vp_id,
+                        vp_name,
+                    );
                 }
             }
             None => {}
@@ -1509,18 +1539,16 @@ mod tests {
 
     #[test]
     fn label_echo_with_new_session_identifiers_resolves_to_existing_voice_profile() {
-        // Regression: Speechmatics' realtime API returns *new per-session*
-        // `speaker_identifiers` on every `SpeakersResult`, not the originals we
-        // shipped in `StartRecognition`. Cross-session match relies on the label
-        // echo (Speechmatics' confirmed biometric hit). The original code looked
-        // up `voice_profile_identifier` rows by the new IDs, found nothing, and
-        // logged "no voice_profile match" for every speaker on every meeting —
-        // exactly what the user reported with the "Gitlab Girl"/"Gitlab Host"
-        // labels from a real session.
+        // Speechmatics's realtime API returns *new per-session* `speaker_identifiers` on
+        // every `SpeakersResult`, not the originals we shipped in `StartRecognition`.
+        // Cross-session match relies on the label echo (Speechmatics's biometric hit).
+        // Live UI must still link to the matched profile so the user sees "Alice" not
+        // "S1" — but the enrollment must NOT be strengthened with this session's
+        // identifiers (see `label_echo_does_not_pollute_enrollment_with_new_session_ids`).
         use crate::live_transcript_buffer::LiveTranscriptBuffer;
         let db = Arc::new(DbHandle::open_in_memory().unwrap());
         db.insert_meeting("m-label-echo").unwrap();
-        // Simulate: previous session enrolled "Alice" with one Speechmatics ID.
+        // Previous session enrolled "Alice" with one Speechmatics ID.
         let profile_id = db.upsert_voice_profile_by_name("Alice").unwrap();
         db.insert_voice_profile_identifier(&profile_id, "speechmatics", "alice-original-id")
             .unwrap();
@@ -1555,26 +1583,92 @@ mod tests {
             Some(profile_id.as_str()),
             "speaker should link to the enrolled Alice profile via label echo"
         );
-        // The new per-session ID must also be appended to voice_profile_identifier
-        // so subsequent sessions have a richer enrollment to match against.
+    }
+
+    #[test]
+    fn label_echo_does_not_pollute_enrollment_with_new_session_ids() {
+        // Regression for the user-reported "multiple speakers identified as same
+        // speaker" bug. Strengthening on every label-echo match was the
+        // feedback loop: Speechmatics mis-echoes Alice's name for Bob's voice,
+        // Bob's per-session identifiers get inserted into Alice's
+        // voice_profile_identifier rows, future sessions then biometric-match
+        // Bob to Alice via the polluted IDs. Lock it down: when the match
+        // came via LABEL ECHO ALONE (no biometric identifier overlap with
+        // stored), do NOT strengthen the enrollment.
+        use crate::live_transcript_buffer::LiveTranscriptBuffer;
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        db.insert_meeting("m-pollution").unwrap();
+        let profile_id = db.upsert_voice_profile_by_name("Alice").unwrap();
+        db.insert_voice_profile_identifier(&profile_id, "speechmatics", "alice-original-id")
+            .unwrap();
+        let buffer = LiveTranscriptBuffer::new("m-pollution".to_string());
+        let _ = buffer.push_final_segment(0, 1000, "hello".to_string(), None, None, Some("Alice"));
+        // Label echoes "Alice" but the identifier set has zero overlap with the
+        // enrolled identifier — pure label-echo match. New IDs must NOT enter
+        // the voice library.
+        let payload = serde_json::json!({
+            "speakers": [{
+                "label": "Alice",
+                "speaker_identifiers": ["new-id-1", "new-id-2"]
+            }]
+        });
+        apply_speakers_result_to_live_buffer(&payload, "m-pollution", &db, &buffer);
+
         let enrollments = db.get_enrollments_by_vendor("speechmatics").unwrap();
         let alice_enr = enrollments
             .iter()
             .find(|e| e.profile_name == "Alice")
-            .expect("Alice enrollment");
+            .expect("Alice enrollment row");
         assert!(
             alice_enr
                 .identifiers
                 .iter()
                 .any(|i| i == "alice-original-id"),
-            "original identifier should still be present"
+            "original identifier preserved"
         );
         assert!(
-            alice_enr
-                .identifiers
-                .iter()
-                .any(|i| i == "alice-new-session-id-totally-different"),
-            "new per-session identifier should be added to the enrollment"
+            !alice_enr.identifiers.iter().any(|i| i == "new-id-1"),
+            "label-echo match must NOT pollute enrollment with new session ids"
+        );
+        assert!(
+            !alice_enr.identifiers.iter().any(|i| i == "new-id-2"),
+            "label-echo match must NOT pollute enrollment with new session ids"
+        );
+    }
+
+    #[test]
+    fn identifier_match_strengthens_enrollment_normally() {
+        // Counterpart to the pollution guard: when the match came via a real
+        // biometric identifier overlap (one of the current session's IDs is
+        // already enrolled), strengthening IS allowed — that's how the voice
+        // library legitimately grows across sessions.
+        use crate::live_transcript_buffer::LiveTranscriptBuffer;
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        db.insert_meeting("m-strengthen").unwrap();
+        let profile_id = db.upsert_voice_profile_by_name("Alice").unwrap();
+        db.insert_voice_profile_identifier(&profile_id, "speechmatics", "alice-existing-id")
+            .unwrap();
+        let buffer = LiveTranscriptBuffer::new("m-strengthen".to_string());
+        let _ = buffer.push_final_segment(0, 1000, "hello".to_string(), None, None, Some("Alice"));
+        // Identifier-direct match: `alice-existing-id` is already enrolled,
+        // proving biometrically that this cluster IS Alice. The new IDs we
+        // observe alongside that match are then safe to add to the library.
+        let payload = serde_json::json!({
+            "speakers": [{
+                "label": "Alice",
+                "speaker_identifiers": ["alice-existing-id", "alice-new-id"]
+            }]
+        });
+        apply_speakers_result_to_live_buffer(&payload, "m-strengthen", &db, &buffer);
+
+        let enrollments = db.get_enrollments_by_vendor("speechmatics").unwrap();
+        let alice_enr = enrollments
+            .iter()
+            .find(|e| e.profile_name == "Alice")
+            .expect("Alice enrollment row");
+        assert!(
+            alice_enr.identifiers.iter().any(|i| i == "alice-new-id"),
+            "identifier-overlap match should strengthen the enrollment"
         );
     }
 
