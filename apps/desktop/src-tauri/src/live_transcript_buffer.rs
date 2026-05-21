@@ -241,6 +241,33 @@ impl LiveTranscriptBuffer {
         let Some(speaker) = map.get_mut(label) else {
             return false;
         };
+
+        // Once a speaker has been linked to a voice profile, refuse to
+        // overwrite that link with a DIFFERENT profile mid-session. This is
+        // the defensive guard against Speechmatics's biometric matcher
+        // flipping a single cluster between two enrolled identities (e.g.
+        // "Alice" first, then later misidentifying the same cluster as
+        // "Bob"). The first match was made on stronger evidence (the cluster
+        // had just been observed); subsequent overwrites with weaker evidence
+        // would have been silently destroying the user's transcript
+        // attribution. Manual reassignment via `redirect_diarization_label`
+        // bypasses this — it sets `match_source = "manual"` and is the
+        // intended escape hatch.
+        if let Some(existing_vp_id) = speaker.voice_profile_id.as_deref() {
+            if existing_vp_id != voice_profile_id && speaker.match_source == "voice_library" {
+                log::warn!(
+                    "[lumen] speaker recognition flip suppressed for label '{}' \
+                     (current vp_id={}, incoming vp_id={}, incoming name={}); \
+                     keeping first recognition. Use manual reassignment if needed.",
+                    label,
+                    existing_vp_id,
+                    voice_profile_id,
+                    trimmed,
+                );
+                return false;
+            }
+        }
+
         let mut changed = false;
         if speaker.voice_profile_id.as_deref() != Some(voice_profile_id) {
             speaker.voice_profile_id = Some(voice_profile_id.to_string());
@@ -613,6 +640,46 @@ mod tests {
             Some("voice_library_live")
         );
         assert_eq!(segs[0].speaker_id, row.speaker_id);
+    }
+
+    #[test]
+    fn voice_profile_recognition_refuses_to_flip_an_already_linked_speaker() {
+        // Regression for the user-reported "multiple people identified as
+        // same speaker" bug: when Speechmatics's biometric matcher flip-flops
+        // mid-session and tries to re-link a recognised cluster to a
+        // DIFFERENT voice profile, the live buffer must keep the first match
+        // (which was made on the strongest evidence — the cluster had just
+        // been observed). Manual reassignment is the intended escape hatch
+        // and uses match_source = "manual", which bypasses this guard.
+        let b = LiveTranscriptBuffer::new("m-flip".into());
+        let _ = b.push_final_segment(0, 100, "hi".into(), Some("en".into()), None, Some("S1"));
+        assert!(b.apply_voice_profile_recognition_for_label("S1", "vp-alice", "Alice"));
+
+        // Speechmatics now mistakenly re-emits a SpeakersResult attributing
+        // this cluster to a different enrolled voice (e.g. "Bob"). The flip
+        // must be suppressed — the speaker stays as Alice.
+        let flipped = b.apply_voice_profile_recognition_for_label("S1", "vp-bob", "Bob");
+        assert!(
+            !flipped,
+            "second recognition with a different profile must be ignored"
+        );
+
+        let sp = b.snapshot_speakers();
+        assert_eq!(sp.len(), 1);
+        assert_eq!(sp[0].name.as_deref(), Some("Alice"));
+        assert_eq!(sp[0].voice_profile_id.as_deref(), Some("vp-alice"));
+    }
+
+    #[test]
+    fn voice_profile_recognition_with_same_profile_is_idempotent() {
+        // Same vp_id arriving twice (e.g. SpeakersResult re-emitted with the
+        // same biometric match) should not be rejected — only DIFFERENT
+        // profile ids are guarded.
+        let b = LiveTranscriptBuffer::new("m-same".into());
+        let _ = b.push_final_segment(0, 100, "hi".into(), Some("en".into()), None, Some("S1"));
+        assert!(b.apply_voice_profile_recognition_for_label("S1", "vp-alice", "Alice"));
+        let second = b.apply_voice_profile_recognition_for_label("S1", "vp-alice", "Alice");
+        assert!(!second, "no-op when nothing actually changes");
     }
 
     #[test]
