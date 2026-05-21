@@ -1233,6 +1233,29 @@ impl DbHandle {
         Ok(())
     }
 
+    /// Reads an integer `app_meta` value. Returns `None` when the key is absent or not numeric.
+    pub fn app_meta_i64(&self, key: &str) -> Result<Option<i64>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM app_meta WHERE key = ?1 LIMIT 1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(raw.and_then(|s| s.trim().parse::<i64>().ok()))
+    }
+
+    /// Persists an integer `app_meta` value (insert or replace).
+    pub fn set_app_meta_i64(&self, key: &str, value: i64) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO app_meta (key, value) VALUES (?1, ?2)",
+            params![key, value.to_string()],
+        )?;
+        Ok(())
+    }
+
     /// UUID for this install (`app_meta.install_device_id`), used as `recording.origin_device_id`.
     pub fn install_device_id(&self) -> Result<Option<String>, DbError> {
         let conn = self.conn.lock().unwrap();
@@ -2150,7 +2173,8 @@ impl DbHandle {
     pub fn sync_purge_obsolete_queue_rows(&self) -> Result<usize, DbError> {
         let conn = self.conn.lock().unwrap();
         let legacy = conn.execute(
-            "DELETE FROM sync_state WHERE table_name IN ('transcript_segment', 'speaker', 'speaker_embedding')",
+            "DELETE FROM sync_state WHERE table_name IN \
+             ('transcript_segment', 'speaker', 'speaker_embedding', 'voice_embedding', 'summary_document')",
             [],
         )?;
         let clean = conn.execute(
@@ -6650,7 +6674,8 @@ fn run_launch_garbage_collection(conn: &Connection) -> Result<(), DbError> {
         [],
     )?;
     conn.execute(
-        "DELETE FROM sync_state WHERE table_name IN ('voice_embedding', 'speaker_embedding')",
+        "DELETE FROM sync_state WHERE table_name IN \
+         ('voice_embedding', 'speaker_embedding', 'summary_document')",
         [],
     )?;
 

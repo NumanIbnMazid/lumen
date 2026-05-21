@@ -182,14 +182,18 @@ export function describeSyncStatus(s: SyncStatusSummary | null): {
       headline:
         s.pendingChanges > 0
           ? `${formatPending(s.pendingChanges)} waiting to sync`
-          : 'Saving the latest changes…',
+          : 'Preparing cloud backup…',
       detail: s.message ?? null,
       tone: 'progress',
     };
   }
   return {
-    headline: 'All changes saved to the cloud',
-    detail: formatLastSynced(s.lastSyncedAtUnixMs),
+    headline: s.lastSyncedAtUnixMs
+      ? 'All changes saved to the cloud'
+      : 'All changes saved on this device',
+    detail:
+      formatLastSynced(s.lastSyncedAtUnixMs) ??
+      (s.signedIn ? 'Cloud backup runs automatically when online' : null),
     tone: 'ok',
   };
 }

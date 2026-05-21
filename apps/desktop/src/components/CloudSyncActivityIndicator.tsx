@@ -10,7 +10,7 @@ function resolveMode(
   summary: ReturnType<typeof useSyncStatus>,
   auth: ReturnType<typeof useSupabaseAuth>
 ): IndicatorMode {
-  if (summary === null) return 'progress';
+  if (summary === null || auth === undefined) return 'progress';
   if (summary.status === 'unavailable') return 'unavailable';
   if (summary.status === 'disabled') return 'hidden';
   if (!auth?.supabaseUrlConfigured) return 'hidden';

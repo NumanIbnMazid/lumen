@@ -2,7 +2,22 @@
 
 ## Database
 
-### Regenerate remote schema (same DB name / URL)
+### Reset local SQLite (fresh library on this device)
+
+Quit Lumen first.
+
+./scripts/reset-local-db.sh              # backup + delete ~/.lumen/lumen.db
+./scripts/reset-local-db.sh --full       # entire ~/.lumen (recordings too)
+
+### Reset Turso cloud (flush + rebuild schema)
+
+Uses `LUMEN_CLOUD_SYNC_URL` + `LUMEN_CLOUD_SYNC_AUTH_TOKEN` from `.env` (HTTP pipeline — no `turso auth login`):
+
+./scripts/reset-cloud-db.sh --yes
+
+Optional `LUMEN_TURSO_DB` only for `turso db shell` fallback when platform login is available.
+
+### Regenerate remote schema manually (same DB name / URL)
 
 cd /Users/numanibnmazid/Workspace/Personal/Projects/lumen
 
