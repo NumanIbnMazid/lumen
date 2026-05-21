@@ -450,11 +450,11 @@ CREATE TABLE IF NOT EXISTS sync_state (
     PRIMARY KEY (table_name, row_id)
 );
 
-CREATE TABLE IF NOT EXISTS sync_cursor (
-    user_id         TEXT PRIMARY KEY,
-    pulled_through  INTEGER NOT NULL DEFAULT 0,
-    last_synced_at  INTEGER
-);
+-- `sync_cursor` is dropped (was a single-cursor predecessor to
+-- `sync_pull_cursor`; superseded since the per-table-cursor migration
+-- and only referenced by a single round-trip test). The table is
+-- explicitly dropped on launch via `DbHandle::open` to clean existing
+-- DBs without forcing a full schema reset.
 
 CREATE TABLE IF NOT EXISTS sync_pull_cursor (
     user_id         TEXT NOT NULL,
@@ -1079,6 +1079,11 @@ impl DbHandle {
         conn.execute_batch(RUNTIME_PRAGMAS)?;
         conn.execute_batch(SCHEMA)?;
 
+        // Drop tables that were removed from the schema. `sync_cursor` was a
+        // single-cursor predecessor to `sync_pull_cursor`. Existing DBs get
+        // them removed here without forcing a full schema reset.
+        conn.execute_batch("DROP TABLE IF EXISTS sync_cursor;")?;
+
         // Purge any rows left in the deprecated pyannote-era embedding
         // tables. These tables are kept as empty stubs in `SCHEMA` (the
         // sync codec still references them by name in dozens of places
@@ -1091,6 +1096,19 @@ impl DbHandle {
             "DELETE FROM voice_embedding;
              DELETE FROM speaker_embedding;",
         )?;
+
+        // Launch-time garbage collection. Cleans state that would
+        // otherwise accumulate forever when cloud sync is not configured
+        // or when entities have been removed:
+        //   - sync_state rows whose underlying entity no longer exists
+        //     (orphan queue rows that would never resolve)
+        //   - `clean` sync_state rows (already pushed; no longer needed)
+        //   - legacy table-name sync_state rows from pre-Phase-4 schema
+        //   - locally_purged_meeting rows older than TRASH_RETENTION_MS
+        //     (cloud sync had ample time to acknowledge the tombstone)
+        //   - FTS5 shadow-table tombstones via `optimize` (or full
+        //     truncate via `delete-all` when the meeting table is empty)
+        run_launch_garbage_collection(&conn)?;
 
         // Set / confirm the schema version. On a fresh install this writes
         // for the first time; on a re-open it's a no-op write of the same
@@ -1446,44 +1464,6 @@ impl DbHandle {
     // -------------------------------------------------------------------------
     // Cloud pull cursor (brief 0014 D.2). `user_id` becomes Supabase `auth.uid()` when wired.
     // -------------------------------------------------------------------------
-
-    /// Ensures a `sync_cursor` row exists for `user_id`.
-    #[cfg(test)]
-    pub fn sync_cursor_ensure_row(&self, user_id: &str) -> Result<(), DbError> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT OR IGNORE INTO sync_cursor (user_id, pulled_through, last_synced_at) VALUES (?1, 0, NULL)",
-            params![user_id],
-        )?;
-        Ok(())
-    }
-
-    /// Returns `sync_cursor.pulled_through` for `user_id` (row must exist — call [`Self::sync_cursor_ensure_row`] first).
-    #[cfg(test)]
-    pub fn sync_cursor_pulled_through(&self, user_id: &str) -> Result<i64, DbError> {
-        let conn = self.conn.lock().unwrap();
-        let v: i64 = conn.query_row(
-            "SELECT pulled_through FROM sync_cursor WHERE user_id = ?1",
-            params![user_id],
-            |r| r.get(0),
-        )?;
-        Ok(v)
-    }
-
-    #[cfg(test)]
-    pub fn sync_cursor_set_pulled_through(
-        &self,
-        user_id: &str,
-        pulled_through: i64,
-        last_synced_at_ms: i64,
-    ) -> Result<(), DbError> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE sync_cursor SET pulled_through = ?1, last_synced_at = ?2 WHERE user_id = ?3",
-            params![pulled_through, last_synced_at_ms, user_id],
-        )?;
-        Ok(())
-    }
 
     /// Ensures one `sync_pull_cursor` row per `(user_id, table_name)` (brief 0014 D.2).
     pub fn sync_pull_cursor_ensure_row(
@@ -6697,6 +6677,132 @@ pub(crate) fn refresh_meeting_search_row(
     Ok(())
 }
 
+/// Launch-time GC. Idempotent — costs a single PASS through small tables
+/// on every open. Cleans state that would otherwise accumulate when cloud
+/// sync isn't configured (so push tick never runs) or when entities have
+/// been hard-deleted but their queue / tombstone rows linger.
+///
+/// The end-to-end deletion contract should leave **zero** rows in the
+/// DB for any entity the user has removed via the UI; this function is
+/// the safety net that enforces that across release cycles.
+fn run_launch_garbage_collection(conn: &Connection) -> Result<(), DbError> {
+    // 1. Drop sync_state rows for tables that no longer exist in the
+    //    schema (legacy table names from pre-Phase-4 migrations).
+    conn.execute(
+        "DELETE FROM sync_state
+         WHERE table_name IN (
+             'transcript_segment', 'speaker', 'speaker_embedding'
+         )",
+        [],
+    )?;
+
+    // 2. Drop sync_state rows in `clean` state — those rows have been
+    //    pushed successfully and the queue marker is no longer useful.
+    conn.execute(
+        "DELETE FROM sync_state WHERE state = ?1",
+        params![crate::sync::STATE_CLEAN],
+    )?;
+
+    // 3. Drop sync_state rows whose underlying row no longer exists in
+    //    its source table. These accumulate when an entity is hard-
+    //    deleted between the sync_enqueue and the next push tick — the
+    //    queue marker survives the delete but has nothing to push.
+    //
+    //    The WHERE clauses join sync_state.row_id against the
+    //    corresponding source table; if the join finds nothing the queue
+    //    row is orphan and gets dropped. NOT EXISTS keeps each table's
+    //    cost to O(N orphan rows × 1 indexed lookup).
+    conn.execute(
+        "DELETE FROM sync_state WHERE table_name = 'meeting' \
+         AND NOT EXISTS (SELECT 1 FROM meeting m WHERE m.id = sync_state.row_id)",
+        [],
+    )?;
+    conn.execute(
+        "DELETE FROM sync_state WHERE table_name = 'recording' \
+         AND NOT EXISTS (SELECT 1 FROM recording r WHERE r.id = sync_state.row_id)",
+        [],
+    )?;
+    conn.execute(
+        "DELETE FROM sync_state WHERE table_name = 'transcript_document' \
+         AND NOT EXISTS (SELECT 1 FROM transcript_document td WHERE td.meeting_id = sync_state.row_id)",
+        [],
+    )?;
+    conn.execute(
+        "DELETE FROM sync_state WHERE table_name = 'summary' \
+         AND NOT EXISTS (SELECT 1 FROM summary s WHERE s.id = sync_state.row_id)",
+        [],
+    )?;
+    conn.execute(
+        "DELETE FROM sync_state WHERE table_name = 'summary_section' \
+         AND NOT EXISTS (SELECT 1 FROM summary_section ss WHERE ss.id = sync_state.row_id)",
+        [],
+    )?;
+    conn.execute(
+        "DELETE FROM sync_state WHERE table_name = 'summary_action_item' \
+         AND NOT EXISTS (SELECT 1 FROM summary_action_item sai WHERE sai.id = sync_state.row_id)",
+        [],
+    )?;
+    conn.execute(
+        "DELETE FROM sync_state WHERE table_name = 'summary_timestamp' \
+         AND NOT EXISTS (SELECT 1 FROM summary_timestamp st WHERE st.id = sync_state.row_id)",
+        [],
+    )?;
+    conn.execute(
+        "DELETE FROM sync_state WHERE table_name = 'private_note' \
+         AND NOT EXISTS (SELECT 1 FROM private_note pn WHERE pn.id = sync_state.row_id)",
+        [],
+    )?;
+    conn.execute(
+        "DELETE FROM sync_state WHERE table_name = 'voice_profile' \
+         AND NOT EXISTS (SELECT 1 FROM voice_profile vp WHERE vp.id = sync_state.row_id)",
+        [],
+    )?;
+    conn.execute(
+        "DELETE FROM sync_state WHERE table_name = 'voice_profile_identifier' \
+         AND NOT EXISTS (SELECT 1 FROM voice_profile_identifier vpi WHERE vpi.id = sync_state.row_id)",
+        [],
+    )?;
+    conn.execute(
+        "DELETE FROM sync_state WHERE table_name = 'voice_embedding' \
+         AND NOT EXISTS (SELECT 1 FROM voice_embedding ve WHERE ve.id = sync_state.row_id)",
+        [],
+    )?;
+
+    // 4. Age out locally_purged_meeting markers. They prevent a remote
+    //    pull from resurrecting a meeting the user has permanently
+    //    deleted. After TRASH_RETENTION_MS (30 days) cloud sync has had
+    //    ample opportunity to propagate the deletion to every device,
+    //    and the marker has done its job — anything that hasn't synced
+    //    by then probably never will, and keeping the row forever just
+    //    grows the table.
+    let cutoff_ms = now_ms().saturating_sub(TRASH_RETENTION_MS);
+    conn.execute(
+        "DELETE FROM locally_purged_meeting WHERE purged_at < ?1",
+        params![cutoff_ms],
+    )?;
+
+    // 5. FTS5 shadow-table tidiness. Per-meeting deletes leave tombstones
+    //    in the FTS5 internal index (`meeting_search_data`,
+    //    `meeting_search_idx`, etc.). If the meeting table is empty, run
+    //    a `delete-all` which is FTS5's TRUNCATE — fully reclaims the
+    //    shadow space. Otherwise run `optimize` to coalesce tombstones
+    //    into the live index.
+    let meeting_count: i64 = conn.query_row("SELECT COUNT(*) FROM meeting", [], |r| r.get(0))?;
+    if meeting_count == 0 {
+        let _ = conn.execute(
+            "INSERT INTO meeting_search(meeting_search) VALUES('delete-all')",
+            [],
+        );
+    } else {
+        let _ = conn.execute(
+            "INSERT INTO meeting_search(meeting_search) VALUES('optimize')",
+            [],
+        );
+    }
+
+    Ok(())
+}
+
 fn rebuild_meeting_search_index(conn: &Connection) -> Result<(), DbError> {
     conn.execute("DELETE FROM meeting_search", [])?;
     let mut stmt = conn.prepare("SELECT id FROM meeting WHERE deleted_at IS NULL")?;
@@ -6900,16 +7006,17 @@ mod overlapping_schema_migration_tests {
             assert!(hit.is_some(), "{table}.{col} missing from fresh SCHEMA");
         }
 
-        // Core sync tables.
+        // Core sync tables. (`sync_cursor` was dropped — superseded by
+        // `sync_pull_cursor` and no longer in the schema.)
         let sync_tables: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' \
-                 AND name IN ('device', 'sync_state', 'sync_cursor', 'sync_pull_cursor', 'sync_conflict')",
+                 AND name IN ('device', 'sync_state', 'sync_pull_cursor', 'sync_conflict')",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(sync_tables, 5);
+        assert_eq!(sync_tables, 4);
 
         // Deprecated pyannote-era tables: present as empty stubs in
         // the schema, kept for source-level compatibility with the sync
@@ -7184,36 +7291,9 @@ mod overlapping_schema_migration_tests {
         assert!(db.meeting_row_for_cloud_push("no-such").unwrap().is_none());
     }
 
-    #[test]
-    fn sync_cursor_round_trip() {
-        use super::DbHandle;
-        use crate::sync::SYNC_PULL_DEFAULT_USER_ID;
-        let db = DbHandle::open_in_memory().unwrap();
-        db.sync_cursor_ensure_row(SYNC_PULL_DEFAULT_USER_ID)
-            .unwrap();
-        assert_eq!(
-            db.sync_cursor_pulled_through(SYNC_PULL_DEFAULT_USER_ID)
-                .unwrap(),
-            0
-        );
-        db.sync_cursor_set_pulled_through(SYNC_PULL_DEFAULT_USER_ID, 42, 9_001)
-            .unwrap();
-        assert_eq!(
-            db.sync_cursor_pulled_through(SYNC_PULL_DEFAULT_USER_ID)
-                .unwrap(),
-            42
-        );
-        let last_ms: Option<i64> = {
-            let conn = db.conn.lock().unwrap();
-            conn.query_row(
-                "SELECT last_synced_at FROM sync_cursor WHERE user_id = ?1",
-                params![SYNC_PULL_DEFAULT_USER_ID],
-                |r| r.get(0),
-            )
-            .unwrap()
-        };
-        assert_eq!(last_ms, Some(9_001));
-    }
+    // `sync_cursor_round_trip` removed — the `sync_cursor` table is gone
+    // (superseded by `sync_pull_cursor`, which has its own round-trip
+    // test below).
 
     #[test]
     fn sync_pull_cursor_round_trip() {
@@ -7235,6 +7315,115 @@ mod overlapping_schema_migration_tests {
             db.sync_pull_cursor_pulled_through(SYNC_PULL_DEFAULT_USER_ID, table)
                 .unwrap(),
             7
+        );
+    }
+
+    #[test]
+    fn launch_gc_drops_orphan_sync_state_rows() {
+        // After permanent-delete the user expects sync_state to NOT
+        // hold zombie rows for entities that no longer exist. The
+        // launch GC sweeps these up.
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        // Insert + immediately purge a sync_state row pointing at a
+        // meeting that never existed.
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO sync_state (table_name, row_id, state, pending_at) \
+                 VALUES ('meeting', 'ghost-1', 'pending_push', 0)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sync_state (table_name, row_id, state, pending_at) \
+                 VALUES ('voice_profile', 'ghost-vp', 'pending_push', 0)",
+                [],
+            )
+            .unwrap();
+        }
+        // Run GC manually (open_in_memory does too, but we inserted
+        // after open, so we drive it explicitly here).
+        {
+            let conn = db.conn.lock().unwrap();
+            super::run_launch_garbage_collection(&conn).unwrap();
+        }
+        let remaining_meeting: i64 = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM sync_state \
+                 WHERE table_name = 'meeting' AND row_id = 'ghost-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let remaining_vp: i64 = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM sync_state \
+                 WHERE table_name = 'voice_profile' AND row_id = 'ghost-vp'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            remaining_meeting, 0,
+            "orphan sync_state row for non-existent meeting must be purged"
+        );
+        assert_eq!(
+            remaining_vp, 0,
+            "orphan sync_state row for non-existent voice_profile must be purged"
+        );
+    }
+
+    #[test]
+    fn launch_gc_ages_out_locally_purged_meeting() {
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        // Two purge markers — one old, one fresh.
+        {
+            let conn = db.conn.lock().unwrap();
+            let stale_ms = super::now_ms().saturating_sub(super::TRASH_RETENTION_MS + 1000);
+            let fresh_ms = super::now_ms();
+            conn.execute(
+                "INSERT INTO locally_purged_meeting (id, purged_at) VALUES ('m-stale', ?1)",
+                params![stale_ms],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO locally_purged_meeting (id, purged_at) VALUES ('m-fresh', ?1)",
+                params![fresh_ms],
+            )
+            .unwrap();
+        }
+        {
+            let conn = db.conn.lock().unwrap();
+            super::run_launch_garbage_collection(&conn).unwrap();
+        }
+        let stale_remaining: i64 = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM locally_purged_meeting WHERE id = 'm-stale'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let fresh_remaining: i64 = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM locally_purged_meeting WHERE id = 'm-fresh'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(stale_remaining, 0, "stale purge marker must be aged out");
+        assert_eq!(
+            fresh_remaining, 1,
+            "fresh purge marker stays — cloud may not have acked yet"
         );
     }
 
