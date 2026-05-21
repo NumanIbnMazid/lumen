@@ -11,12 +11,11 @@ use crate::ipc::{
         builtin_template_notes, detail_block, json_schema_instructions, language_instruction,
         recap_user_turn_prefix_block, system_role_block,
     },
-    settings::{Settings, SummaryCustomTemplate},
-    sidecar_summarize::{
+    recap_summary::{
         build_instructions_from_custom_template, format_builtin_template_contract,
-        sidecar_builtin_template_id, transcript_lines_to_timestamped_transcript,
-        TranscriptLineJson,
+        recap_builtin_template_id, transcript_lines_to_timestamped_transcript, TranscriptLineJson,
     },
+    settings::{Settings, SummaryCustomTemplate},
 };
 use crate::{db::SummarySectionDraft, meeting_abort::POST_PROCESSING_ABORTED_MSG};
 
@@ -238,7 +237,7 @@ pub fn summarize_transcript_via_assembly_gateway(
         return Err(POST_PROCESSING_ABORTED_MSG.to_string());
     }
 
-    let tpl = sidecar_builtin_template_id(recap_template_id);
+    let tpl = recap_builtin_template_id(recap_template_id);
     let contract = format_builtin_template_contract(settings, recap_template_id);
     let desktop_trim = recap_template_id.trim();
     if !desktop_trim.to_ascii_lowercase().starts_with("custom:") && contract.is_none() {

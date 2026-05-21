@@ -155,7 +155,12 @@ pub struct Settings {
     /// Monotonic optimistic-concurrency revision for config writes.
     #[serde(default)]
     pub config_revision: i64,
-    /// Hugging Face token for pyannote models (`POST /diarize` on the bundled sidecar). Not used for recap.
+    /// Legacy Hugging Face token slot from the days of a bundled pyannote
+    /// diarization sidecar. The sidecar is gone; this field is kept only so
+    /// existing `config.json` files on disk continue to deserialise. It is
+    /// not read anywhere else in the codebase. Safe to drop on the next
+    /// major-version config migration.
+    #[serde(default)]
     pub hf_token: Option<String>,
     /// Built-in template id for auto summary after a meeting.
     #[serde(default = "default_summary_template")]

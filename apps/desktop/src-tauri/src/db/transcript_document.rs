@@ -1,7 +1,6 @@
 //! Local `transcript_document` row — compressed JSON snapshot of a meeting transcript
 //! (brief 0015 phase 2 dual-write; phase 3 rebuilds relational tables from this document).
 
-use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use std::ops::Deref;
@@ -76,13 +75,9 @@ pub struct TranscriptMetadataJson {
     pub language: Option<String>,
 }
 
-fn embedding_to_b64(emb: &[f32]) -> String {
-    let mut bytes = Vec::with_capacity(emb.len() * 4);
-    for x in emb {
-        bytes.extend_from_slice(&x.to_le_bytes());
-    }
-    B64.encode(bytes)
-}
+// `embedding_to_b64` removed (Phase 4b): speaker embeddings are no longer
+// written into the transcript JSON document since the pyannote sidecar
+// is gone.
 
 fn build_json_from_db(
     db: &DbHandle,
@@ -110,21 +105,13 @@ fn build_json_from_db(
             }
         }
     }
-    let embedding_blobs = db.get_speaker_embeddings_bulk(&all_speaker_ids)?;
-    let embed_b64_for = |id: &str| -> Option<String> {
-        embedding_blobs
-            .get(id)
-            .filter(|b| !b.is_empty())
-            .map(|b| {
-                let f = super::blob_to_f32(b);
-                if f.is_empty() {
-                    None
-                } else {
-                    Some(embedding_to_b64(&f))
-                }
-            })
-            .flatten()
-    };
+    // Phase 4b (brief 0018): speaker embeddings are gone alongside the
+    // pyannote sidecar. The encoded blob is always None now; this thunk
+    // stays as `None` to keep the document JSON shape identical for
+    // backward-compat with older snapshots that may still carry b64
+    // embedding strings (they get ignored on read).
+    let _ = all_speaker_ids;
+    let embed_b64_for = |_id: &str| -> Option<String> { None };
 
     let mut speaker_json: Vec<TranscriptSpeakerJson> = Vec::with_capacity(speakers.len());
     for s in &speakers {
@@ -313,7 +300,15 @@ pub(crate) fn transcript_json_from_live_buffer(
     }))
 }
 
-/// Inside a pull transaction: apply remote `transcript_document` without cloud enqueue (audit F1).
+/// Inside a pull transaction: apply remote `transcript_document` without
+/// cloud enqueue (audit F1).
+///
+/// Uses [`crate::sync::conflict::classify_pull_merge`] to decide whether to
+/// adopt the remote document, keep local, or escalate to `sync_conflict`.
+/// The classifier reads the current local `(row_version, updated_at,
+/// content_size)` so simultaneous edits on two devices don't silently
+/// lose work — the loser is preserved as a `sync_conflict` row for the
+/// resolution UI (Phase 6c).
 pub(crate) fn apply_transcript_document_from_remote_pull_tx(
     tx: &Transaction<'_>,
     row: &crate::sync::TranscriptDocumentPushRow,
@@ -328,18 +323,76 @@ pub(crate) fn apply_transcript_document_from_remote_pull_tx(
         );
         return Ok(());
     }
-    let json = document_codec::gunzip_json_bytes(&row.content).map_err(DbError::Io)?;
-    let doc: TranscriptJson = serde_json::from_slice(&json)?;
-    materialised_view::apply_transcript_document_in_transaction(tx, &row.meeting_id, &doc)?;
-    if let Ok(Some(uid)) =
-        super::resolve_replicated_user_id_for_meeting_conn(tx.deref(), &row.meeting_id)
-    {
-        tx.execute(
-            "UPDATE transcript_document SET user_id = ?1
-             WHERE meeting_id = ?2
-               AND (user_id IS NULL OR TRIM(COALESCE(user_id, '')) = '')",
-            params![uid, row.meeting_id],
-        )?;
+
+    // Read local (row_version, updated_at, content) for the comparator.
+    let local: Option<(i64, i64, Vec<u8>)> = tx
+        .query_row(
+            "SELECT row_version, updated_at, content
+             FROM transcript_document WHERE meeting_id = ?1",
+            params![row.meeting_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let local_version = local.as_ref().map(|(v, _, _)| *v);
+    let local_updated_at = local.as_ref().map(|(_, u, _)| *u);
+    let content_equal = local
+        .as_ref()
+        .map(|(_, _, c)| c.as_slice() == row.content.as_ref())
+        .unwrap_or(false);
+    let decision = crate::sync::conflict::classify_pull_merge(
+        local_version,
+        local_updated_at,
+        row.row_version,
+        Some(row.updated_at),
+        content_equal,
+    );
+
+    use crate::sync::conflict::PullMergeDecision;
+    match decision {
+        PullMergeDecision::Insert | PullMergeDecision::AcceptRemote => {
+            let json = document_codec::gunzip_json_bytes(&row.content).map_err(DbError::Io)?;
+            let doc: TranscriptJson = serde_json::from_slice(&json)?;
+            materialised_view::apply_transcript_document_in_transaction(tx, &row.meeting_id, &doc)?;
+            if let Ok(Some(uid)) =
+                super::resolve_replicated_user_id_for_meeting_conn(tx.deref(), &row.meeting_id)
+            {
+                tx.execute(
+                    "UPDATE transcript_document SET user_id = ?1
+                     WHERE meeting_id = ?2
+                       AND (user_id IS NULL OR TRIM(COALESCE(user_id, '')) = '')",
+                    params![uid, row.meeting_id],
+                )?;
+            }
+        }
+        PullMergeDecision::KeepLocal => {
+            log::info!(
+                "transcript_document pull: keeping local for {} \
+                 (local v{} > remote v{})",
+                row.meeting_id,
+                local_version.unwrap_or(0),
+                row.row_version
+            );
+        }
+        PullMergeDecision::Conflict => {
+            log::warn!(
+                "transcript_document pull: concurrent edit conflict for {} \
+                 at v{} — writing to sync_conflict for user resolution",
+                row.meeting_id,
+                row.row_version
+            );
+            if let Some((local_v, _local_at, local_blob)) = local {
+                let now = super::now_ms();
+                let _ = crate::sync::conflict::record_transcript_conflict(
+                    tx.deref(),
+                    &row.meeting_id,
+                    local_v,
+                    row.row_version,
+                    &local_blob,
+                    &row.content,
+                    now,
+                );
+            }
+        }
     }
     Ok(())
 }

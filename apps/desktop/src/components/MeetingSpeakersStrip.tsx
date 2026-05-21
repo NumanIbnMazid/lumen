@@ -19,6 +19,7 @@ interface MeetingSpeakersStripProps {
 /**
  * Speakers strip for the Transcript tab — rename via the name control and
  * reassign the whole diarization cluster via the dropdown beside each name.
+ * For one line only, use the speaker badge menu on that transcript line.
  */
 export function MeetingSpeakersStrip({
   meetingId,

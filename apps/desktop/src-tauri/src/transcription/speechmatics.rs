@@ -81,8 +81,6 @@ const FRAME_MS: u64 = 20;
 /// silent. The real driver is `AudioRingBuffer::wait_for_push`, which fires
 /// within microseconds of every mixer push.
 const SAFETY_WAKE_MS: u64 = 200;
-/// Speechmatics allows at most 50 `speaker_identifiers` across all enrolled speakers.
-const MAX_SPEECHMATICS_ENROLLMENT_IDENTIFIERS: usize = 50;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const RECONNECT_BASE_BACKOFF_MS: u64 = 500;
 const RECONNECT_MAX_BACKOFF_MS: u64 = 8_000;
@@ -109,12 +107,6 @@ fn wall_clock_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
-}
-
-#[derive(Clone)]
-struct Enrollment {
-    label: String,
-    identifiers: Vec<String>,
 }
 
 pub struct SpeechmaticsStreamer {
@@ -380,26 +372,14 @@ async fn stream_once(
 
     // ── 1. Handshake ────────────────────────────────────────────────────────
 
-    let known_speakers = build_speechmatics_enrollments(&db).unwrap_or_default();
-    let diarization_cfg = if known_speakers.is_empty() {
-        json!({
-            "get_speakers": true
-        })
-    } else {
-        let speakers_payload: Vec<Value> = known_speakers
-            .iter()
-            .map(|s| {
-                json!({
-                    "label": s.label,
-                    "speaker_identifiers": s.identifiers
-                })
-            })
-            .collect();
-        json!({
-            "get_speakers": true,
-            "speakers": speakers_payload
-        })
-    };
+    // Diarization-only: we never ship `speakers` enrollment payloads. Speechmatics'
+    // biometric matcher would otherwise echo our enrollment label on every word it
+    // thought matched — and when it false-positive-matched two or three distinct
+    // voices to the same enrollment, all of their words collapsed into one
+    // speaker row. Recognition now runs exclusively from `SpeakersResult`'s
+    // `speaker_identifiers` (compared against `voice_profile_identifier` rows
+    // we accumulate after the user names a speaker once).
+    let diarization_cfg = json!({ "get_speakers": true });
     // Pin to `enhanced` always. We tried respecting the user's `standard`
     // choice for speed, but Speechmatics' standard operating point emits
     // weaker `speaker_identifiers` on its `SpeakersResult` payloads, which
@@ -739,58 +719,6 @@ fn is_non_retryable_error(err: &str) -> bool {
         || lower.contains("invalid speechmatics api key")
 }
 
-fn build_speechmatics_enrollments(db: &Arc<DbHandle>) -> Result<Vec<Enrollment>, String> {
-    let raw = db
-        .get_enrollments_by_vendor("speechmatics")
-        .map_err(|e| e.to_string())?;
-    let mut out: Vec<Enrollment> = Vec::new();
-    let mut seen_identifiers: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut total_identifiers = 0usize;
-    for e in raw {
-        let label = e.profile_name.trim();
-        if label.is_empty() || !is_valid_speechmatics_enrollment_label(label) {
-            continue;
-        }
-        let mut identifiers: Vec<String> = Vec::new();
-        for id in e.identifiers {
-            let trimmed = id.trim();
-            if trimmed.is_empty() || seen_identifiers.contains(trimmed) {
-                continue;
-            }
-            if total_identifiers >= MAX_SPEECHMATICS_ENROLLMENT_IDENTIFIERS {
-                break;
-            }
-            seen_identifiers.insert(trimmed.to_string());
-            identifiers.push(trimmed.to_string());
-            total_identifiers += 1;
-        }
-        if identifiers.is_empty() {
-            continue;
-        }
-        out.push(Enrollment {
-            label: label.to_string(),
-            identifiers,
-        });
-        if total_identifiers >= MAX_SPEECHMATICS_ENROLLMENT_IDENTIFIERS {
-            break;
-        }
-    }
-    Ok(out)
-}
-
-/// Speechmatics rejects enrollment labels that look like internal diarization tags (S1, S2, …).
-fn is_valid_speechmatics_enrollment_label(label: &str) -> bool {
-    let t = label.trim();
-    if t.len() < 2 {
-        return true;
-    }
-    let upper = t.to_ascii_uppercase();
-    let Some(rest) = upper.strip_prefix('S') else {
-        return true;
-    };
-    !(rest.chars().all(|c| c.is_ascii_digit()) && !rest.is_empty())
-}
-
 fn speechmatics_item_identifiers(item: &Value) -> Vec<String> {
     item["speaker_identifiers"]
         .as_array()
@@ -824,6 +752,18 @@ fn persist_speakers_result(
     }
 }
 
+/// Minimum number of incoming Speechmatics speaker_identifiers that must overlap a
+/// stored `voice_profile_identifier` set before we automatically attach the profile
+/// to a diarization cluster.
+///
+/// Single-print overlap is too weak: Speechmatics' biometric matcher does emit a
+/// stray print collision now and then, and on a meeting where vendor diarization
+/// has already collapsed several distinct voices into one cluster, a single
+/// accidental overlap then plasters the wrong name on every voice in that cluster.
+/// Two confirming prints turn that single-collision noise floor into a near-zero
+/// false-positive rate.
+const MIN_PRINTS_FOR_AUTO_RECOGNITION: usize = 2;
+
 fn apply_speakers_result_to_live_buffer(
     v: &Value,
     _meeting_id: &str,
@@ -842,63 +782,57 @@ fn apply_speakers_result_to_live_buffer(
         if identifiers.is_empty() {
             continue;
         }
+
+        // Stash the per-session voice-prints on this diarization cluster so a
+        // later `assign_speaker_name` can promote them to the voice library.
+        // `merge_pending_identifiers_for_label` refuses disjoint merges as a
+        // belt-and-braces guard against Speechmatics ever recycling the same
+        // `S{n}` label for a different voice mid-session.
         if buf.merge_pending_identifiers_for_label(label, &identifiers) {
             changed = true;
         }
-        // Two-step lookup, matching what Speechmatics' realtime API actually does:
-        //
-        //   1. `lookup_voice_profile_for_speechmatics_identifiers` — covers the
-        //      case where Speechmatics happens to re-emit one of the *original*
-        //      enrollment identifiers (rare in practice but valid).
-        //
-        //   2. `lookup_enrolled_voice_profile_by_label` — covers the dominant
-        //      cross-session match path. When `StartRecognition` shipped the
-        //      enrollment `{label: "Alice", speaker_identifiers: [...]}` and
-        //      Speechmatics decides this session's diarized speaker IS Alice,
-        //      it echoes back `label: "Alice"` with NEW per-session voice-print
-        //      identifiers (not the original enrollment IDs). The label echo
-        //      is Speechmatics' confirmed biometric match — looking up the
-        //      original IDs would (and did) miss every cross-session match.
-        //      Safety: the lookup requires the matching profile to already
-        //      have a `voice_profile_identifier` row, so generic Speechmatics
-        //      labels (S1/Speaker 2/etc., which `is_valid_speechmatics_enrollment_label`
-        //      refuses to enroll) cannot reach a profile through this path.
-        let by_identifier = db
-            .lookup_voice_profile_for_speechmatics_identifiers(&identifiers)
+
+        // Cross-session recognition: only auto-name a cluster when its current-session
+        // voice-prints overlap the stored `voice_profile_identifier` set in **at least
+        // `MIN_PRINTS_FOR_AUTO_RECOGNITION`** places. Single-print matches are kept as
+        // a strengthening signal (we still store them on the matched profile below)
+        // but they do NOT drive UI naming on their own. See the constant docstring.
+        let Some((vp_id, vp_name, overlap)) = db
+            .strongest_voice_profile_match_for_speechmatics_identifiers(&identifiers)
             .ok()
-            .flatten();
-        let matched = by_identifier.clone().or_else(|| {
-            db.lookup_enrolled_voice_profile_by_label(label)
-                .ok()
-                .flatten()
-        });
-        match matched {
-            Some((vp_id, vp_name)) => {
-                if buf.apply_voice_profile_recognition_for_label(label, &vp_id, &vp_name) {
-                    changed = true;
-                }
-                // Strengthen the enrollment for next time: every confirmed
-                // match donates this session's voice-print identifiers to
-                // the matched profile. Speechmatics caps StartRecognition at
-                // 50 identifiers across all speakers, but `INSERT OR IGNORE`
-                // deduplicates and `build_speechmatics_enrollments` truncates
-                // at upload time, so the table can safely grow.
-                for ident in &identifiers {
-                    if let Err(e) =
-                        db.insert_voice_profile_identifier(&vp_id, "speechmatics", ident)
-                    {
-                        log::warn!(
-                            "[speechmatics] strengthen-enrollment insert for profile {} \
-                             (label '{}', ident '{}'): {}",
-                            vp_id,
-                            label,
-                            ident,
-                            e
-                        );
-                    }
-                }
+            .flatten()
+        else {
+            continue;
+        };
+
+        if overlap < MIN_PRINTS_FOR_AUTO_RECOGNITION {
+            log::debug!(
+                "[speechmatics] SpeakersResult '{}' overlaps voice profile {} ('{}') with \
+                 only {} print(s) — below MIN_PRINTS_FOR_AUTO_RECOGNITION ({}); leaving \
+                 cluster anonymous to avoid plastering the wrong name on conflated voices.",
+                label,
+                vp_id,
+                vp_name,
+                overlap,
+                MIN_PRINTS_FOR_AUTO_RECOGNITION,
+            );
+            continue;
+        }
+
+        if buf.apply_voice_profile_recognition_for_label(label, &vp_id, &vp_name) {
+            changed = true;
+        }
+        for ident in &identifiers {
+            if let Err(e) = db.insert_voice_profile_identifier(&vp_id, "speechmatics", ident) {
+                log::warn!(
+                    "[speechmatics] strengthen-enrollment insert for profile {} \
+                     (label '{}', ident '{}'): {}",
+                    vp_id,
+                    label,
+                    ident,
+                    e
+                );
             }
-            None => {}
         }
     }
     changed
@@ -953,6 +887,20 @@ fn persist_speakers_result_db(v: &Value, meeting_id: &str, db: &Arc<DbHandle>) -
         } else {
             continue;
         };
+        if db
+            .meeting_voice_profile_claimed_by_other_speaker(meeting_id, &profile_id, &speaker.id)
+            .unwrap_or(false)
+        {
+            log::warn!(
+                "[speechmatics] persist_speakers_result: skipped linking speaker {} (label '{}') \
+                 to voice profile {} — another cluster in this meeting already holds that profile \
+                 via voice_library (prevents distinct speakers collapsing under one name).",
+                speaker.id,
+                label,
+                profile_id,
+            );
+            continue;
+        }
         let _ = db.link_speaker_to_voice_profile(&speaker.id, &profile_id);
         // Take the stash (now containing the identifiers we just merged plus any older
         // ones from earlier `SpeakersResult` deliveries this session) so we don't double-
@@ -1043,27 +991,6 @@ fn emit_segment(
             speaker_label.as_deref(),
         );
         if is_new_speaker {
-            // Immediate label-echo recognition: when Speechmatics returns a
-            // word with `speaker = "Alice"` it's confirming that the voice
-            // biometrically matches the enrollment we shipped for "Alice" in
-            // StartRecognition. Without this lookup the buffer-side speaker
-            // sits with `name = None` until the (often end-of-stream)
-            // SpeakersResult lands — which is exactly the "S1 the whole
-            // session, then suddenly Alice after stop" UX the user reported.
-            //
-            // Safety: `lookup_enrolled_voice_profile_by_label` requires a
-            // matching profile to already have a `voice_profile_identifier`
-            // row, and `is_valid_speechmatics_enrollment_label` refuses to
-            // ever ENROLL labels that look like Speechmatics' generic
-            // diarization tags ("S1", "S2", …). So generic labels can never
-            // reach this branch through that table; only labels we deliberately
-            // shipped in our enrollment payload can match.
-            if let Some(ref label) = speaker_label {
-                if let Ok(Some((vp_id, vp_name))) = db.lookup_enrolled_voice_profile_by_label(label)
-                {
-                    buf.apply_voice_profile_recognition_for_label(label, &vp_id, &vp_name);
-                }
-            }
             emit_nonblocking(app, "speaker-updated", meeting_id.to_string());
         }
         emit_nonblocking(
@@ -1165,11 +1092,7 @@ fn emit_partial(
     // matching final landed. Without this the frontend has to guess and just
     // inherits whatever speaker the previous final used, so a mid-utterance
     // speaker change ("Alice finishes. Bob starts.") renders Bob's in-flight
-    // partial as Alice until Bob's first final commits ~700 ms later. With
-    // diarization enabled in `StartRecognition` the partial stream is already
-    // diarized — surfacing that label gives the speaker badge the right answer
-    // immediately, keeps `mergePartialIntoSentences`'s same-speaker
-    // continuation rule honest, and avoids a flicker when the final lands.
+    // partial as Alice until Bob's first final commits ~700 ms later.
     let speaker_id = first_word
         .and_then(|w| w["alternatives"][0]["speaker"].as_str())
         .filter(|s| !s.is_empty())
@@ -1350,6 +1273,79 @@ mod tests {
     }
 
     #[test]
+    fn persist_speakers_result_db_refuses_cross_cluster_profile_link() {
+        // S1 is claimed by Alice via voice_library, S2 has Alice's display name
+        // (so the persist path tries to link it). The guard must refuse.
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        db.insert_meeting("m-cross").unwrap();
+        let s1 = db.insert_speaker_streaming("m-cross", "S1").unwrap();
+        let s2 = db.insert_speaker_streaming("m-cross", "S2").unwrap();
+        let vp = db.upsert_voice_profile_by_name("Alice").unwrap();
+        db.insert_voice_profile_identifier(&vp, "speechmatics", "alice-enrolled")
+            .unwrap();
+        db.link_speaker_to_voice_profile(&s1.id, &vp).unwrap();
+        db.set_speaker_match_source(&s1.id, "voice_library")
+            .unwrap();
+        db.update_speaker_name(&s1.id, "Alice").unwrap();
+        db.update_speaker_name(&s2.id, "Alice").unwrap();
+
+        let payload = serde_json::json!({
+            "speakers": [{
+                "label": "S2",
+                "speaker_identifiers": ["alice-enrolled", "s2-new-print"]
+            }]
+        });
+        persist_speakers_result_db(&payload, "m-cross", &db);
+
+        let s2_row = db.get_speaker(&s2.id).unwrap().expect("S2 row");
+        assert!(
+            s2_row.voice_profile_id.is_none(),
+            "second diarization cluster must not auto-link to a profile already claimed by S1"
+        );
+    }
+
+    #[test]
+    fn persist_speakers_result_db_refuses_link_when_other_cluster_is_manual() {
+        // Three-voices-labelled-X regression for the disk path: S1 was named
+        // manually (match_source = "manual" or unchanged after rename, NOT
+        // voice_library). The DB guard must still block S2 from claiming the
+        // same profile via SpeakersResult — the previous filter on
+        // match_source = "voice_library" let manual + auto collide.
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        db.insert_meeting("m-manual-blocks-disk").unwrap();
+        let s1 = db
+            .insert_speaker_streaming("m-manual-blocks-disk", "S1")
+            .unwrap();
+        let s2 = db
+            .insert_speaker_streaming("m-manual-blocks-disk", "S2")
+            .unwrap();
+        let vp = db.upsert_voice_profile_by_name("Alice").unwrap();
+        db.insert_voice_profile_identifier(&vp, "speechmatics", "alice-enrolled")
+            .unwrap();
+        // S1 was manually renamed → linked but match_source stays "manual".
+        db.link_speaker_to_voice_profile(&s1.id, &vp).unwrap();
+        db.update_speaker_name(&s1.id, "Alice").unwrap();
+        db.set_speaker_match_source(&s1.id, "manual").unwrap();
+        // S2 has a name set (e.g. user typed "Alice" again, or persist found
+        // it via the live buffer path) but no link yet.
+        db.update_speaker_name(&s2.id, "Alice").unwrap();
+
+        let payload = serde_json::json!({
+            "speakers": [{
+                "label": "S2",
+                "speaker_identifiers": ["alice-enrolled", "s2-new-print"]
+            }]
+        });
+        persist_speakers_result_db(&payload, "m-manual-blocks-disk", &db);
+
+        let s2_row = db.get_speaker(&s2.id).unwrap().expect("S2 row");
+        assert!(
+            s2_row.voice_profile_id.is_none(),
+            "guard must block linking S2 to Alice even when S1's match_source is 'manual'"
+        );
+    }
+
+    #[test]
     fn persist_speakers_result_creates_identifiers_for_named_speakers() {
         // Once the user names the speaker (or pre-links a profile), the fast path
         // kicks in: the function both stashes the identifiers *and* writes them
@@ -1508,104 +1504,137 @@ mod tests {
     }
 
     #[test]
-    fn label_echo_with_new_session_identifiers_resolves_to_existing_voice_profile() {
-        // Regression: Speechmatics' realtime API returns *new per-session*
-        // `speaker_identifiers` on every `SpeakersResult`, not the originals we
-        // shipped in `StartRecognition`. Cross-session match relies on the label
-        // echo (Speechmatics' confirmed biometric hit). The original code looked
-        // up `voice_profile_identifier` rows by the new IDs, found nothing, and
-        // logged "no voice_profile match" for every speaker on every meeting —
-        // exactly what the user reported with the "Gitlab Girl"/"Gitlab Host"
-        // labels from a real session.
+    fn speakers_result_names_one_cluster_not_all_overlapping_s() {
+        // SpeakersResult with one item must not rename every S{n} cluster — only
+        // the cluster matching this item's label. Uses two-print overlap so the
+        // auto-recognition threshold is met for the matched cluster.
         use crate::live_transcript_buffer::LiveTranscriptBuffer;
         let db = Arc::new(DbHandle::open_in_memory().unwrap());
-        db.insert_meeting("m-label-echo").unwrap();
-        // Simulate: previous session enrolled "Alice" with one Speechmatics ID.
-        let profile_id = db.upsert_voice_profile_by_name("Alice").unwrap();
-        db.insert_voice_profile_identifier(&profile_id, "speechmatics", "alice-original-id")
+        db.insert_meeting("m-one").unwrap();
+        let vp = db.upsert_voice_profile_by_name("X").unwrap();
+        db.insert_voice_profile_identifier(&vp, "speechmatics", "x-print-1")
             .unwrap();
-        // This session: Speechmatics echoes label "Alice" with a completely new ID.
-        let buffer = LiveTranscriptBuffer::new("m-label-echo".to_string());
+        db.insert_voice_profile_identifier(&vp, "speechmatics", "x-print-2")
+            .unwrap();
+        let buffer = LiveTranscriptBuffer::new("m-one".to_string());
+        for lab in ["S1", "S2", "S3"] {
+            let _ = buffer.push_final_segment(0, 1000, "hi".to_string(), None, None, Some(lab));
+        }
         let payload = serde_json::json!({
             "speakers": [{
-                "label": "Alice",
-                "speaker_identifiers": ["alice-new-session-id-totally-different"]
+                "label": "S2",
+                "speaker_identifiers": ["x-print-1", "x-print-2", "s2-new"]
             }]
         });
-        let _ = buffer.push_final_segment(
-            0,
-            1000,
-            "hello world".to_string(),
-            None,
-            None,
-            Some("Alice"),
-        );
-        let changed = apply_speakers_result_to_live_buffer(&payload, "m-label-echo", &db, &buffer);
-        assert!(
-            changed,
-            "label echo must produce a voice_profile recognition even when identifiers are new"
-        );
-        let buf_speakers = buffer.snapshot_speakers();
-        let alice = buf_speakers
+        apply_speakers_result_to_live_buffer(&payload, "m-one", &db, &buffer);
+        let sp = buffer.snapshot_speakers();
+        let named: Vec<_> = sp
             .iter()
-            .find(|s| s.label == "Alice")
-            .expect("Alice speaker row");
+            .filter(|s| s.name.as_deref() == Some("X"))
+            .collect();
         assert_eq!(
-            alice.voice_profile_id.as_deref(),
-            Some(profile_id.as_str()),
-            "speaker should link to the enrolled Alice profile via label echo"
+            named.len(),
+            1,
+            "SpeakersResult must not rename every overlapping S cluster as X"
         );
-        // The new per-session ID must also be appended to voice_profile_identifier
-        // so subsequent sessions have a richer enrollment to match against.
-        let enrollments = db.get_enrollments_by_vendor("speechmatics").unwrap();
-        let alice_enr = enrollments
-            .iter()
-            .find(|e| e.profile_name == "Alice")
-            .expect("Alice enrollment");
-        assert!(
-            alice_enr
-                .identifiers
-                .iter()
-                .any(|i| i == "alice-original-id"),
-            "original identifier should still be present"
-        );
-        assert!(
-            alice_enr
-                .identifiers
-                .iter()
-                .any(|i| i == "alice-new-session-id-totally-different"),
-            "new per-session identifier should be added to the enrollment"
-        );
+        assert_eq!(named[0].label, "S2");
     }
 
     #[test]
-    fn label_echo_for_unenrolled_profile_does_not_misattribute() {
-        // A voice_profile named "Bob" with NO Speechmatics identifiers must not
-        // match a SpeakersResult label "Bob" — that was the original misattribution
-        // bug. `lookup_enrolled_voice_profile_by_label` requires an existing
-        // identifier row, so this path is gated.
+    fn single_print_overlap_does_not_auto_recognize() {
+        // User-reported regression: one stray Speechmatics print collision was
+        // enough to slap a name on a cluster — and on meetings where vendor
+        // diarization had already merged several distinct voices into one
+        // cluster, that single accidental overlap labelled every voice in the
+        // cluster as the same person. Multi-print gating fixes this:
+        // single-overlap stays anonymous.
         use crate::live_transcript_buffer::LiveTranscriptBuffer;
         let db = Arc::new(DbHandle::open_in_memory().unwrap());
-        db.insert_meeting("m-no-enr").unwrap();
-        let _profile_id = db.upsert_voice_profile_by_name("Bob").unwrap();
-        let buffer = LiveTranscriptBuffer::new("m-no-enr".to_string());
+        db.insert_meeting("m-single").unwrap();
+        let profile_id = db.upsert_voice_profile_by_name("Alice").unwrap();
+        db.insert_voice_profile_identifier(&profile_id, "speechmatics", "alice-enrolled")
+            .unwrap();
+        let buffer = LiveTranscriptBuffer::new("m-single".to_string());
+        let _ = buffer.push_final_segment(0, 1000, "hi".to_string(), None, None, Some("S1"));
         let payload = serde_json::json!({
             "speakers": [{
-                "label": "Bob",
-                "speaker_identifiers": ["some-new-id"]
+                "label": "S1",
+                "speaker_identifiers": ["alice-enrolled", "totally-different-1", "totally-different-2"]
             }]
         });
-        let _ = buffer.push_final_segment(0, 1000, "hi".to_string(), None, None, Some("Bob"));
-        apply_speakers_result_to_live_buffer(&payload, "m-no-enr", &db, &buffer);
-        let buf_speakers = buffer.snapshot_speakers();
-        let bob = buf_speakers
-            .iter()
-            .find(|s| s.label == "Bob")
-            .expect("Bob row");
-        assert!(
-            bob.voice_profile_id.is_none(),
-            "unenrolled name-collision profile must NOT be matched"
+        apply_speakers_result_to_live_buffer(&payload, "m-single", &db, &buffer);
+        let sp = buffer.snapshot_speakers();
+        let s1 = sp.iter().find(|s| s.label == "S1").expect("S1");
+        assert_eq!(
+            s1.voice_profile_id, None,
+            "single-print overlap must not be enough to auto-attach a voice profile"
         );
+        assert_eq!(s1.name, None, "cluster must stay anonymous");
+    }
+
+    #[test]
+    fn multi_print_overlap_enables_auto_recognition_on_cluster() {
+        // With two or more confirming prints, auto-recognition is allowed —
+        // that's a strong-enough match that Speechmatics' biometric matcher
+        // would have to be wrong about multiple independent voice-prints for
+        // it to be a false positive.
+        use crate::live_transcript_buffer::LiveTranscriptBuffer;
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        db.insert_meeting("m-overlap").unwrap();
+        let profile_id = db.upsert_voice_profile_by_name("Alice").unwrap();
+        db.insert_voice_profile_identifier(&profile_id, "speechmatics", "alice-print-1")
+            .unwrap();
+        db.insert_voice_profile_identifier(&profile_id, "speechmatics", "alice-print-2")
+            .unwrap();
+        let buffer = LiveTranscriptBuffer::new("m-overlap".to_string());
+        let _ = buffer.push_final_segment(0, 1000, "hi".to_string(), None, None, Some("S1"));
+        let payload = serde_json::json!({
+            "speakers": [{
+                "label": "S1",
+                "speaker_identifiers": ["alice-print-1", "alice-print-2", "alice-new-print"]
+            }]
+        });
+        let changed = apply_speakers_result_to_live_buffer(&payload, "m-overlap", &db, &buffer);
+        assert!(changed, "multi-print overlap must allow auto-recognition");
+        let sp = buffer.snapshot_speakers();
+        let s1 = sp.iter().find(|s| s.label == "S1").expect("S1");
+        assert_eq!(s1.voice_profile_id.as_deref(), Some(profile_id.as_str()));
+        assert_eq!(s1.name.as_deref(), Some("Alice"));
+    }
+
+    #[test]
+    fn identifier_overlap_strengthens_enrollment() {
+        // Beyond the auto-recognition threshold, the matched profile's
+        // enrollment also grows with any new prints from this session so the
+        // next session has a higher chance of clearing the threshold.
+        use crate::live_transcript_buffer::LiveTranscriptBuffer;
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        db.insert_meeting("m-strengthen").unwrap();
+        let profile_id = db.upsert_voice_profile_by_name("Alice").unwrap();
+        db.insert_voice_profile_identifier(&profile_id, "speechmatics", "alice-existing-1")
+            .unwrap();
+        db.insert_voice_profile_identifier(&profile_id, "speechmatics", "alice-existing-2")
+            .unwrap();
+        let buffer = LiveTranscriptBuffer::new("m-strengthen".to_string());
+        let _ = buffer.push_final_segment(0, 1000, "hello".to_string(), None, None, Some("S1"));
+        let payload = serde_json::json!({
+            "speakers": [{
+                "label": "S1",
+                "speaker_identifiers": ["alice-existing-1", "alice-existing-2", "alice-new-id"]
+            }]
+        });
+        apply_speakers_result_to_live_buffer(&payload, "m-strengthen", &db, &buffer);
+
+        let enrollments = db.get_enrollments_by_vendor("speechmatics").unwrap();
+        let alice = enrollments
+            .iter()
+            .find(|e| e.profile_name == "Alice")
+            .expect("Alice enrollment row");
+        assert!(
+            alice.identifiers.iter().any(|i| i == "alice-new-id"),
+            "two-print overlap must strengthen the enrollment with the new print"
+        );
+        let _ = profile_id;
     }
 
     #[test]

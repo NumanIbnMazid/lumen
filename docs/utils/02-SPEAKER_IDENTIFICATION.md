@@ -53,14 +53,19 @@ Manual speaker naming is available in Session Transcript.
 
 ## Voice memory status
 
-Current implementation now includes an initial cross-meeting memory path for Speechmatics:
+Cross-meeting voice memory works via `SpeakersResult` identifier matching, **not** vendor enrollment:
 
-- manual rename creates/links a `voice_profile`,
-- Speechmatics `SpeakersResult` identifiers are persisted under that profile,
-- future Speechmatics sessions preload enrolled identifiers so known voices are auto-labeled.
-
-Cross-meeting automatic voice re-identification (true voice memory) requires additional enrollment and
-embedding matching infrastructure for non-Speechmatics paths and is tracked as next phase work.
+- manual rename creates/links a `voice_profile` and stashes the in-flight Speechmatics
+  `speaker_identifiers` for that diarization cluster under `voice_profile_identifier`,
+- subsequent sessions read `SpeakersResult` events and call
+  `strongest_voice_profile_match_for_speechmatics_identifiers` — auto-naming only fires when
+  the cluster's prints overlap a stored profile by **at least
+  `MIN_PRINTS_FOR_AUTO_RECOGNITION` (currently 2)** distinct voice-prints. Single-print
+  matches are kept as a strengthening signal but never drive UI naming on their own,
+- Lumen no longer ships a `speakers` enrollment payload to Speechmatics. Earlier builds did,
+  but Speechmatics' biometric matcher periodically false-positive-matched two or three
+  distinct voices to the same enrollment, so the word stream tagged every false match with
+  the same label and collapsed those voices into one speaker row ("everyone is X").
 
 ## Whisper/Voxtral memory path (current phase update)
 
@@ -72,6 +77,49 @@ For non-Speechmatics paths, Lumen now captures diarization-time speaker embeddin
 
 When the user manually names that speaker, Lumen links/creates a `voice_profile` and promotes the cached
 speaker embedding into `voice_embedding` so future sessions can auto-label that voice.
+
+## Avoiding "everyone is X" collapse
+
+With enrollment removed, the word stream returns only `S1`, `S2`, … — Speechmatics never
+replaces those with an enrollment label. The remaining guards layer on top:
+
+- **Multi-print confirmation** — auto-recognition needs ≥2 confirming Speechmatics
+  voice-prints (`MIN_PRINTS_FOR_AUTO_RECOGNITION`). A single accidental print collision is
+  the noise-floor failure mode; two or more is strong evidence.
+- **Cross-cluster guard (GUARD 1)** — `LiveTranscriptBuffer::apply_voice_profile_recognition_for_label`
+  refuses to attach a `voice_profile_id` to a cluster when *any* other cluster in the
+  session is already linked to it (whether by automatic recognition, manual rename, or
+  per-line correction). The first cluster wins; the others stay anonymous until the user
+  confirms.
+- **Disjoint-merge refusal** — `merge_pending_identifiers_for_label` refuses to merge
+  identifier sets that share zero prints with the existing stash for the same label. This
+  guards against Speechmatics ever recycling an `S{n}` label for a different voice mid-session.
+- **DB-side mirror** — `meeting_voice_profile_claimed_by_other_speaker` mirrors GUARD 1 in
+  `persist_speakers_result_db` so the same constraint holds after the live buffer has
+  flushed to SQLite, even when the first cluster's `match_source` is anything other than
+  `voice_library`.
+- **Manual-rename buffer propagation** — `assign_speaker_name` calls
+  `apply_voice_profile_link_in_buffer` so the in-memory speaker row carries the same
+  `voice_profile_id` as the SQLite row. Without this, GUARD 1 couldn't see manual
+  attachments and a second cluster could still be auto-attributed to the same profile.
+
+## What no client-side fix can repair
+
+Speechmatics performs diarization clustering **server-side**. When the vendor groups
+multiple physically distinct voices into one `S{n}` cluster, every word in that cluster
+arrives tagged with the same label and we have no signal to split them. The symptom is
+**one speaker badge covering speech from multiple people** — and unlike the auto-naming
+collisions above, no amount of client-side gating can split a cluster the vendor already
+merged.
+
+When this happens, the recovery path is the user-driven UI:
+
+- **Per-line correction** (transcript line badge ▾ menu) reassigns a single line to a
+  different speaker or voice library profile.
+- **Speakers strip reassign** moves a whole diarization cluster.
+
+If the issue is severe (large meetings, many similar voices), the structural fix is on
+the vendor side — better diarization, longer warm-up, or a different ASR backend.
 
 ## Engineering rules for future changes
 

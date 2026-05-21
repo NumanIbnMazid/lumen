@@ -529,18 +529,16 @@ export function SettingsPage() {
                       style={{ color: 'var(--lumen-text-primary)' }}
                       value={String(form.liveTranscriptMaxDelay ?? 0.7)}
                       onChange={(e) =>
-                        set(
-                          'liveTranscriptMaxDelay',
-                          e.target.value === '2' ? 2 : 0.7
-                        )
+                        set('liveTranscriptMaxDelay', e.target.value === '2' ? 2 : 0.7)
                       }
                     >
                       <option value="0.7">Low latency (0.7 s) — default</option>
                       <option value="2">Smoother (2.0 s) — fewer partial retractions</option>
                     </select>
                     <p className="mt-1 text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
-                      Takes effect on the next recording. Partials still stream at ~150 ms either way;
-                      this setting controls how long Speechmatics waits before emitting a final line.
+                      Takes effect on the next recording. Partials still stream at ~150 ms either
+                      way; this setting controls how long Speechmatics waits before emitting a final
+                      line.
                     </p>
                   </Field>
 
@@ -560,7 +558,10 @@ export function SettingsPage() {
                       </span>
                     </label>
                     <div className="grid gap-3 sm:grid-cols-3">
-                      <label className="block text-xs" style={{ color: 'var(--lumen-text-secondary)' }}>
+                      <label
+                        className="block text-xs"
+                        style={{ color: 'var(--lumen-text-secondary)' }}
+                      >
                         Max uplink buffer (s)
                         <select
                           className="glass-input mt-1 w-full rounded-lg px-2 py-1.5 text-sm outline-none focus:glass-input-focus"
@@ -576,7 +577,10 @@ export function SettingsPage() {
                           <option value="5">5</option>
                         </select>
                       </label>
-                      <label className="block text-xs" style={{ color: 'var(--lumen-text-secondary)' }}>
+                      <label
+                        className="block text-xs"
+                        style={{ color: 'var(--lumen-text-secondary)' }}
+                      >
                         Skip after backlog (s)
                         <select
                           className="glass-input mt-1 w-full rounded-lg px-2 py-1.5 text-sm outline-none focus:glass-input-focus"
@@ -593,7 +597,10 @@ export function SettingsPage() {
                           <option value="2">2</option>
                         </select>
                       </label>
-                      <label className="block text-xs" style={{ color: 'var(--lumen-text-secondary)' }}>
+                      <label
+                        className="block text-xs"
+                        style={{ color: 'var(--lumen-text-secondary)' }}
+                      >
                         Keep trailing audio (ms)
                         <select
                           className="glass-input mt-1 w-full rounded-lg px-2 py-1.5 text-sm outline-none focus:glass-input-focus"

@@ -5,6 +5,7 @@ import { useLocation, useNavigate, useParams, useSearchParams } from 'react-rout
 import { LiveTranscript } from '../components/LiveTranscript.js';
 import { MeetingSpeakersStrip } from '../components/MeetingSpeakersStrip.js';
 import { SessionRecapTab } from '../components/SessionRecapTab.js';
+import { SyncConflictsBanner } from '../components/SyncConflictsBanner.js';
 import { useHtmlMediaClock } from '../hooks/useHtmlMediaClock.js';
 import { type NoteRow, useMargins } from '../hooks/useMargins.js';
 import { useRecording, useRecordingStable } from '../hooks/useRecording.js';
@@ -453,6 +454,9 @@ export function SessionDetail() {
           </div>
         </div>
 
+        {/* Sync conflicts (Phase 6c) — hidden when nothing's pending. */}
+        <SyncConflictsBanner meetingId={id ?? null} />
+
         {/* Tabs */}
         <SessionDetailTabs activeTab={activeTab} onSelect={setTab} />
       </div>
@@ -610,6 +614,10 @@ function EchoTab({
           )}
         </div>
         {meetingId ? <MeetingSpeakersStrip meetingId={meetingId} speakers={speakers} /> : null}
+        <p className="text-[11px] leading-snug" style={{ color: 'var(--lumen-text-tertiary)' }}>
+          Wrong speaker on one line? Click the label on that line (▾) to fix only that line. Use the
+          Speakers strip above to move a whole cluster.
+        </p>
       </section>
       <section
         className="flex min-h-0 flex-1 flex-col overflow-hidden border-t pt-1 lumen-mount-rise"
@@ -626,6 +634,7 @@ function EchoTab({
           layout="column-fill"
           isActive={isLive}
           cloudLastSyncedAtUnixMs={cloudLastSyncedAtUnixMs ?? null}
+          enableLineSpeakerCorrection
         />
       </section>
     </div>

@@ -1,5 +1,6 @@
-//! Transcript line helpers for recap — shared by Speechmatics batch output and AssemblyAI LLM Gateway.
-//! Built-in template contract text is loaded from the sidecar prompt library for parity with the JSON schema.
+//! Transcript line helpers for recap — shared by Speechmatics batch output
+//! and the AssemblyAI LLM Gateway. Built-in template contract text is
+//! embedded from `apps/desktop/src-tauri/prompts/recap_builtin_manifest.json`.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -30,7 +31,7 @@ fn recap_builtin_manifest() -> &'static HashMap<String, Vec<ManifestSectionRow>>
     RECAP_BUILTIN_MANIFEST.get_or_init(|| {
         const RAW: &str = include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../../apps/sidecar/lumen_ai/prompt_library/recap_builtin_manifest.json"
+            "/prompts/recap_builtin_manifest.json"
         ));
         serde_json::from_str(RAW).expect("parse recap_builtin_manifest.json")
     })
@@ -201,8 +202,8 @@ pub fn transcript_lines_to_timestamped_transcript(lines: &[TranscriptLineJson]) 
         .join("\n")
 }
 
-/// Maps persisted recap template ids to prompt-library template slugs (legacy sidecar naming).
-pub fn sidecar_builtin_template_id(recap_template_id: &str) -> &'static str {
+/// Maps persisted recap template ids to prompt-library template slugs.
+pub fn recap_builtin_template_id(recap_template_id: &str) -> &'static str {
     if recap_template_id.trim().starts_with("custom:") {
         return "custom";
     }
@@ -223,17 +224,17 @@ pub fn sidecar_builtin_template_id(recap_template_id: &str) -> &'static str {
 }
 
 #[cfg(test)]
-mod sidecar_summarize_unit_tests {
+mod recap_summary_unit_tests {
     use super::{
-        sidecar_builtin_template_id, transcript_lines_from_segments,
+        recap_builtin_template_id, transcript_lines_from_segments,
         transcript_lines_to_timestamped_transcript, TranscriptLineJson,
     };
 
     #[test]
-    fn sidecar_builtin_maps_daily_standup_and_custom() {
-        assert_eq!(sidecar_builtin_template_id("daily_standup"), "standup");
-        assert_eq!(sidecar_builtin_template_id("custom:x"), "custom");
-        assert_eq!(sidecar_builtin_template_id("sales_discovery"), "sales");
+    fn recap_builtin_maps_daily_standup_and_custom() {
+        assert_eq!(recap_builtin_template_id("daily_standup"), "standup");
+        assert_eq!(recap_builtin_template_id("custom:x"), "custom");
+        assert_eq!(recap_builtin_template_id("sales_discovery"), "sales");
     }
 
     #[test]
