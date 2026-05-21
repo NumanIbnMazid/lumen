@@ -41,13 +41,29 @@ const OAUTH_CALLBACK_PATH: &str = "/oauth/callback";
 const OAUTH_CALLBACK_WAIT: Duration = Duration::from_secs(75);
 
 /// Stable user-facing copy (SignIn + `userFacingError`); technical detail goes to logs + diagnostics only.
-const MSG_OAUTH_ANOTHER_IN_FLIGHT: &str = "A sign-in attempt is still waiting for the browser. If you closed the sign-in tab, wait about a minute, then try Continue with Google again.";
 const MSG_OAUTH_COULD_NOT_START: &str = "Cloud sign-in could not start. Try again in a few seconds. For technical details, open Help and copy the diagnostic report.";
 const MSG_OAUTH_BROWSER: &str =
     "Cloud sign-in could not open your browser. Check that a default browser is set, then try again.";
 
 static LAST_AUTH_DIAGNOSTIC: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static OAUTH_FLOW_MUTEX: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+static OAUTH_ABORT_TX: OnceLock<Mutex<Option<tokio::sync::oneshot::Sender<()>>>> = OnceLock::new();
+
+/// Returned when a newer OAuth attempt replaced this one — UI should ignore.
+pub(crate) const OAUTH_FLOW_SUPERSEDED: &str = "oauth_flow_superseded";
+
+fn oauth_abort_mtx() -> &'static Mutex<Option<tokio::sync::oneshot::Sender<()>>> {
+    OAUTH_ABORT_TX.get_or_init(|| Mutex::new(None))
+}
+
+/// Aborts an in-flight loopback OAuth wait so the user can retry in another browser profile.
+pub fn abort_pending_oauth_sign_in() {
+    if let Ok(mut guard) = oauth_abort_mtx().lock() {
+        if let Some(tx) = guard.take() {
+            let _ = tx.send(());
+        }
+    }
+}
 
 fn last_auth_diag_mtx() -> &'static Mutex<Option<String>> {
     LAST_AUTH_DIAGNOSTIC.get_or_init(|| Mutex::new(None))
@@ -554,6 +570,86 @@ fn parse_oauth_callback_query(query: &str) -> (Option<String>, Option<String>) {
     (code, err)
 }
 
+fn oauth_success_page_html() -> &'static str {
+    r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Signed in — Lumen</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      color: #14120f;
+      background:
+        radial-gradient(ellipse 80% 60% at 50% -10%, rgba(99,102,241,0.18), transparent 70%),
+        radial-gradient(ellipse 60% 50% at 100% 100%, rgba(168,85,247,0.12), transparent 65%),
+        #f7f5f0;
+    }
+    .card {
+      width: min(420px, 100%);
+      padding: 32px 28px;
+      border-radius: 20px;
+      text-align: center;
+      background: rgba(255,255,255,0.82);
+      border: 1px solid rgba(20,18,15,0.08);
+      box-shadow: 0 24px 60px -32px rgba(20,18,15,0.25);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+    }
+    .mark {
+      width: 56px;
+      height: 56px;
+      margin: 0 auto 20px;
+      border-radius: 16px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: linear-gradient(135deg, #818cf8, #d946ef);
+      box-shadow: 0 12px 32px -10px rgba(99,102,241,0.45);
+      color: #fff;
+      font-size: 28px;
+      line-height: 1;
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 1.35rem;
+      font-weight: 650;
+      letter-spacing: -0.02em;
+    }
+    p {
+      margin: 0;
+      font-size: 0.95rem;
+      line-height: 1.55;
+      color: rgba(20,18,15,0.72);
+    }
+    .hint {
+      margin-top: 18px;
+      padding-top: 18px;
+      border-top: 1px solid rgba(20,18,15,0.08);
+      font-size: 0.85rem;
+      color: rgba(20,18,15,0.55);
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="mark" aria-hidden="true">✓</div>
+    <h1>You’re signed in</h1>
+    <p>Return to the Lumen app — your library will finish syncing there.</p>
+    <p class="hint">You can close this browser tab now.</p>
+  </main>
+</body>
+</html>"#
+}
+
 async fn read_oauth_callback_once(listener: &TcpListener) -> Result<String, String> {
     let (mut stream, _) = listener
         .accept()
@@ -578,7 +674,7 @@ async fn read_oauth_callback_once(listener: &TcpListener) -> Result<String, Stri
         .next()
         .ok_or_else(|| "OAuth callback: missing path".to_string())?;
     let query = path_query.split_once('?').map(|(_, q)| q).unwrap_or("");
-    let html = "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Lumen</title></head><body><p>You can close this tab and return to Lumen.</p></body></html>";
+    let html = oauth_success_page_html();
     let response = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
         html.len(),
@@ -603,11 +699,13 @@ fn build_authorize_url(
 
 async fn sign_in_with_oauth_inner(provider: &str) -> Result<SupabaseAuthStatus, String> {
     clear_auth_diagnostic();
+    abort_pending_oauth_sign_in();
+    let _flow_guard = oauth_flow_mtx().lock().await;
 
-    let _flow_guard = oauth_flow_mtx().try_lock().map_err(|_| {
-        log::warn!("supabase OAuth: rejected concurrent in-process sign-in");
-        MSG_OAUTH_ANOTHER_IN_FLIGHT.to_string()
-    })?;
+    let (abort_tx, abort_rx) = tokio::sync::oneshot::channel();
+    if let Ok(mut guard) = oauth_abort_mtx().lock() {
+        *guard = Some(abort_tx);
+    }
 
     let _file_guard = OauthLoopbackFileLock::try_acquire(Duration::from_secs(12))
         .await
@@ -662,8 +760,17 @@ async fn sign_in_with_oauth_inner(provider: &str) -> Result<SupabaseAuthStatus, 
         return Err(MSG_OAUTH_BROWSER.to_string());
     }
 
-    let query = match timeout(OAUTH_CALLBACK_WAIT, read_oauth_callback_once(&listener)).await {
+    let query = match timeout(OAUTH_CALLBACK_WAIT, async {
+        tokio::select! {
+            biased;
+            _ = abort_rx => Err(OAUTH_FLOW_SUPERSEDED.to_string()),
+            q = read_oauth_callback_once(&listener) => q,
+        }
+    })
+    .await
+    {
         Ok(Ok(q)) => q,
+        Ok(Err(e)) if e == OAUTH_FLOW_SUPERSEDED => return Err(e),
         Ok(Err(e)) => {
             record_auth_diagnostic(format!("oauth callback I/O: {e}"));
             return Err(MSG_OAUTH_COULD_NOT_START.to_string());
@@ -709,6 +816,7 @@ async fn sign_in_with_oauth_inner(provider: &str) -> Result<SupabaseAuthStatus, 
 
 /// Browser-based OAuth with PKCE (`google` or `apple`).
 pub async fn sign_in_with_oauth(provider: &str) -> Result<SupabaseAuthStatus, String> {
+    abort_pending_oauth_sign_in();
     if !is_supabase_env_configured() {
         return Err(
             "Cloud sign-in is not enabled for this build. Your administrator can enable it."
@@ -979,6 +1087,19 @@ mod turso_access_token_tests {
         test_seed_session_expiring_in_secs("jwt-expired", -10);
         assert!(current_access_token_for_turso().is_none());
         test_reset_session_and_disk();
+    }
+}
+
+#[cfg(test)]
+mod oauth_success_page_tests {
+    use super::oauth_success_page_html;
+
+    #[test]
+    fn success_page_includes_branded_copy_and_close_hint() {
+        let html = oauth_success_page_html();
+        assert!(html.contains("Signed in"));
+        assert!(html.contains("Return to the Lumen app"));
+        assert!(html.contains("close this browser tab"));
     }
 }
 

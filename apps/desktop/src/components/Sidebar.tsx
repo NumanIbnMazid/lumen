@@ -6,6 +6,7 @@ import { useProfileAvatar } from '../hooks/useProfileAvatar.js';
 import { useSettings } from '../hooks/useSettings.js';
 import { useSupabaseAuth } from '../hooks/useSupabaseAuth.js';
 import { APP_NAME } from '../lib/brand.js';
+import { LumenMark } from './LumenMark.js';
 import { RecordingInputControls } from './RecordingInputControls.js';
 import { SparkButton } from './SparkButton.js';
 
@@ -190,45 +191,103 @@ function SidebarAccountSection({ collapsed }: { collapsed: boolean }) {
 
       {open ? (
         <div
-          className="absolute bottom-full left-2 right-2 z-[120] mb-3 overflow-hidden rounded-xl border glass shadow-lg"
+          className="absolute bottom-full left-2 right-2 z-[120] mb-3 overflow-hidden rounded-xl border lumen-modal-panel shadow-lg"
           style={{ borderColor: 'var(--lumen-glass-border)' }}
           role="menu"
         >
-          <button
-            type="button"
-            role="menuitem"
-            className="block w-full px-3 py-2.5 text-left text-sm lumen-interactive-hover"
-            style={{ color: 'var(--lumen-text-primary)' }}
-            onClick={() => {
-              setOpen(false);
-              navigate('/account');
-            }}
-          >
-            Profile &amp; security
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="block w-full px-3 py-2.5 text-left text-sm lumen-interactive-hover"
-            style={{ color: 'var(--lumen-text-primary)' }}
-            onClick={() => {
-              setOpen(false);
-              navigate('/sign-in');
-            }}
-          >
-            {auth?.signedIn ? 'Switch account' : 'Sign in'}
-          </button>
           {auth?.signedIn ? (
-            <button
-              type="button"
-              role="menuitem"
-              className="block w-full px-3 py-2.5 text-left text-sm lumen-danger-hover"
-              style={{ color: 'var(--lumen-text-secondary)' }}
-              onClick={() => void onSignOut()}
-            >
-              Sign out
-            </button>
-          ) : null}
+            <>
+              <div
+                className="flex items-center gap-3 border-b px-3.5 py-3"
+                style={{ borderColor: 'var(--lumen-glass-border)' }}
+              >
+                <span
+                  className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-lg border text-[10px] font-semibold uppercase"
+                  style={{
+                    borderColor: 'var(--lumen-glass-border)',
+                    backgroundColor: 'var(--lumen-input-fill)',
+                    color: 'var(--lumen-text-muted)',
+                  }}
+                >
+                  {avatarSrc ? (
+                    <img
+                      src={avatarSrc}
+                      alt=""
+                      className="h-full w-full object-cover"
+                      loading="lazy"
+                      decoding="async"
+                    />
+                  ) : (
+                    name.slice(0, 2)
+                  )}
+                </span>
+                <div className="min-w-0 flex-1">
+                  <p
+                    className="truncate text-sm font-medium"
+                    style={{ color: 'var(--lumen-text-primary)' }}
+                  >
+                    {name}
+                  </p>
+                  {auth.userEmail ? (
+                    <p className="truncate text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
+                      {auth.userEmail}
+                    </p>
+                  ) : null}
+                </div>
+              </div>
+              <button
+                type="button"
+                role="menuitem"
+                className="flex w-full items-center gap-2 px-3.5 py-2.5 text-left text-sm lumen-interactive-hover"
+                style={{ color: 'var(--lumen-text-primary)' }}
+                onClick={() => {
+                  setOpen(false);
+                  navigate('/account');
+                }}
+              >
+                Profile &amp; security
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="flex w-full items-center gap-2 px-3.5 py-2.5 text-left text-sm lumen-danger-hover"
+                style={{ color: 'var(--lumen-text-secondary)' }}
+                onClick={() => void onSignOut()}
+              >
+                Sign out
+              </button>
+            </>
+          ) : (
+            <>
+              <div className="px-3.5 py-3">
+                <p className="text-sm font-medium" style={{ color: 'var(--lumen-text-primary)' }}>
+                  Cloud backup
+                </p>
+                <p
+                  className="mt-1 text-xs leading-relaxed"
+                  style={{ color: 'var(--lumen-text-secondary)' }}
+                >
+                  Sign in to sync transcripts and recaps across your devices.
+                </p>
+              </div>
+              <button
+                type="button"
+                role="menuitem"
+                className="mx-2 mb-2 flex w-[calc(100%-1rem)] items-center justify-center rounded-lg px-3 py-2.5 text-sm font-semibold text-white"
+                style={{
+                  background:
+                    'linear-gradient(135deg, var(--lumen-accent-from), var(--lumen-accent-via) 52%, var(--lumen-accent-to))',
+                  boxShadow: '0 8px 20px -10px var(--lumen-accent-glow)',
+                }}
+                onClick={() => {
+                  setOpen(false);
+                  navigate('/sign-in');
+                }}
+              >
+                Sign in
+              </button>
+            </>
+          )}
         </div>
       ) : null}
     </div>
@@ -271,7 +330,7 @@ export function Sidebar() {
       <div className="flex h-14 items-center justify-between px-3 shrink-0">
         {!collapsed && (
           <div className="flex items-center gap-2 overflow-hidden">
-            <LumenLogo />
+            <LumenMark size="sm" />
             <span
               className="text-sm font-semibold tracking-tight truncate"
               style={{ color: 'var(--lumen-text-primary)' }}
@@ -282,7 +341,7 @@ export function Sidebar() {
         )}
         {collapsed && (
           <div className="mx-auto">
-            <LumenLogo />
+            <LumenMark size="sm" />
           </div>
         )}
         {!collapsed && (
@@ -411,32 +470,5 @@ function SidebarLink({
         </span>
       )}
     </NavLink>
-  );
-}
-
-function LumenLogo() {
-  return (
-    <div
-      className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg shadow-md"
-      style={{
-        background: 'linear-gradient(135deg, var(--lumen-accent-from), var(--lumen-accent-to))',
-        boxShadow: '0 8px 20px -8px var(--lumen-accent-glow)',
-      }}
-    >
-      <svg
-        viewBox="0 0 24 24"
-        fill="none"
-        className="h-3.5 w-3.5"
-        style={{ color: 'var(--lumen-text-primary)' }}
-        aria-hidden="true"
-      >
-        <path
-          d="M12 3v2m0 14v2m9-9h-2M5 12H3m15.364-6.364l-1.414 1.414M6.05 17.95l-1.414 1.414m0-13.728l1.414 1.414m11.314 11.314l1.414 1.414"
-          stroke="currentColor"
-          strokeWidth="2"
-          strokeLinecap="round"
-        />
-      </svg>
-    </div>
   );
 }

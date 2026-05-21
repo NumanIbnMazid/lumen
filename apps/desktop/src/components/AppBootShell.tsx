@@ -1,7 +1,21 @@
+import { useEffect, useState } from 'react';
+
+import { LumenMark } from './LumenMark.js';
+
+const STEPS = ['Loading your preferences…', 'Preparing your workspace…', 'Almost ready…'] as const;
+
 /** Full-screen startup shell — shown while settings hydrate or before React replaces `#boot-loader`. */
 export function AppBootShell() {
   const theme = document.documentElement.dataset.theme;
   const isLight = theme === 'daybreak';
+  const [step, setStep] = useState(0);
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setStep((s) => (s + 1) % STEPS.length);
+    }, 2200);
+    return () => window.clearInterval(id);
+  }, []);
 
   return (
     <div
@@ -24,41 +38,17 @@ export function AppBootShell() {
       />
 
       <div
-        className="relative flex flex-col items-center gap-6 rounded-2xl px-10 py-9 text-center"
+        className="relative flex w-full max-w-sm flex-col items-center gap-7 rounded-2xl px-10 py-9 text-center glass"
         style={{
-          background: 'var(--lumen-glass-fill-strong, rgba(255,255,255,0.06))',
-          border: '1px solid var(--lumen-glass-border-strong, rgba(255,255,255,0.1))',
-          boxShadow: 'var(--lumen-glass-shadow-strong, 0 16px 48px -12px rgba(0,0,0,0.6))',
-          backdropFilter: 'blur(24px)',
-          WebkitBackdropFilter: 'blur(24px)',
+          borderColor: 'var(--lumen-glass-border-strong)',
+          boxShadow: 'var(--lumen-glass-shadow-strong)',
         }}
       >
-        <div
-          className="flex h-14 w-14 items-center justify-center rounded-2xl shadow-lg"
-          style={{
-            background:
-              'linear-gradient(135deg, var(--lumen-accent-from, #818cf8), var(--lumen-accent-to, #d946ef))',
-            boxShadow: '0 12px 32px -8px var(--lumen-accent-glow, rgba(99,102,241,0.4))',
-          }}
-        >
-          <svg
-            viewBox="0 0 24 24"
-            fill="none"
-            className="h-7 w-7"
-            style={{ color: 'var(--lumen-text-primary, #fff)' }}
-            role="img"
-            aria-label="Lumen"
-          >
-            <path
-              d="M12 3v2m0 14v2m9-9h-2M5 12H3m15.364-6.364l-1.414 1.414M6.05 17.95l-1.414 1.414m0-13.728l1.414 1.414m11.314 11.314l1.414 1.414"
-              stroke="currentColor"
-              strokeWidth="2"
-              strokeLinecap="round"
-            />
-          </svg>
+        <div className="boot-logo-pulse">
+          <LumenMark size="lg" />
         </div>
 
-        <div className="space-y-1.5">
+        <div className="w-full space-y-2">
           <p
             className="text-lg font-semibold tracking-tight"
             style={{ color: 'var(--lumen-text-primary)' }}
@@ -66,14 +56,33 @@ export function AppBootShell() {
             Lumen
           </p>
           <p
-            className="text-sm"
-            style={{ color: 'var(--lumen-text-secondary, rgba(255,255,255,0.6))' }}
+            key={step}
+            className="boot-step-fade text-sm"
+            style={{ color: 'var(--lumen-text-secondary)' }}
+            aria-live="polite"
           >
-            Starting your workspace…
+            {STEPS[step]}
           </p>
         </div>
 
-        <div className="lumen-spinner h-9 w-9 border-2" role="status" aria-label="Loading" />
+        <div className="w-full space-y-3">
+          <div
+            className="h-1.5 w-full overflow-hidden rounded-full"
+            style={{ background: 'var(--lumen-input-fill)' }}
+          >
+            <div className="boot-progress-bar h-full rounded-full" />
+          </div>
+          <div className="flex items-center justify-center gap-2">
+            <span
+              className="lumen-spinner !h-4 !w-4 !border-2"
+              role="status"
+              aria-label="Loading"
+            />
+            <span className="text-xs font-medium" style={{ color: 'var(--lumen-text-muted)' }}>
+              Starting app
+            </span>
+          </div>
+        </div>
       </div>
     </div>
   );

@@ -131,7 +131,7 @@ describe('SignInPage', () => {
 
     expect(container?.textContent).toContain('Welcome back');
     expect(container?.textContent).toContain('Continue with Google');
-    expect(container?.textContent).toContain('or use email');
+    expect(container?.textContent).toContain('or email');
   });
 
   it('shows account summary when already signed in', async () => {
@@ -153,7 +153,7 @@ describe('SignInPage', () => {
     await flushMicrotasks();
 
     expect(container?.textContent).toContain('signed in');
-    expect(container?.textContent).toContain('uuid-test-user');
+    expect(container?.textContent).toContain('you@example.com');
     expect(container?.textContent).toContain('Sign out');
   });
 
@@ -205,7 +205,7 @@ describe('SignInPage', () => {
     });
 
     const signInBtn = [...(container?.querySelectorAll('button') ?? [])].find(
-      (b) => b.textContent === 'Sign in'
+      (b) => b.textContent === 'Sign in with email'
     );
     expect(signInBtn).toBeTruthy();
     expect(signInBtn?.hasAttribute('disabled')).toBe(false);

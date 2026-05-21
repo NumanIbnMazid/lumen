@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { describeUnknownError } from './userFacingError.js';
+import { describeUnknownError, isOAuthFlowSupersededError } from './userFacingError.js';
 
 describe('describeUnknownError', () => {
   it('maps foreign key constraint to DATA_CONSTRAINT', () => {
@@ -72,5 +72,13 @@ describe('describeUnknownError', () => {
   it('includes a reference line in copy text', () => {
     const e = describeUnknownError('something weird');
     expect(e.copyReportText).toMatch(/Reference:/);
+  });
+});
+
+describe('isOAuthFlowSupersededError', () => {
+  it('detects superseded OAuth flow marker', () => {
+    expect(isOAuthFlowSupersededError('oauth_flow_superseded')).toBe(true);
+    expect(isOAuthFlowSupersededError(new Error('oauth_flow_superseded'))).toBe(true);
+    expect(isOAuthFlowSupersededError('another login session is active')).toBe(false);
   });
 });

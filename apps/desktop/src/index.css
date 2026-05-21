@@ -369,6 +369,70 @@ button:disabled,
   }
 }
 
+@keyframes boot-progress-indeterminate {
+  0% {
+    transform: translateX(-100%);
+    width: 40%;
+  }
+  50% {
+    width: 60%;
+  }
+  100% {
+    transform: translateX(250%);
+    width: 40%;
+  }
+}
+.boot-progress-bar {
+  background: linear-gradient(
+    90deg,
+    var(--lumen-accent-from),
+    var(--lumen-accent-via),
+    var(--lumen-accent-to)
+  );
+  animation: boot-progress-indeterminate 1.6s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .boot-progress-bar {
+    animation: none;
+    width: 100% !important;
+    transform: none !important;
+  }
+}
+
+@keyframes boot-logo-pulse {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+  50% {
+    transform: scale(1.04);
+    opacity: 0.92;
+  }
+}
+.boot-logo-pulse {
+  animation: boot-logo-pulse 2.4s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .boot-logo-pulse {
+    animation: none;
+  }
+}
+
+@keyframes boot-step-fade {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.boot-step-fade {
+  animation: boot-step-fade 0.35s ease-out;
+}
+
 /*
  * Destructive hover affordance — "Move to Trash", "Delete forever",
  * Pulse stop button, etc. Reads correctly on both light and dark

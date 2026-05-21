@@ -40,6 +40,11 @@ function stringifyReason(reason: unknown): string {
   }
 }
 
+/** True when a newer Google OAuth attempt replaced this one — not a user-facing error. */
+export function isOAuthFlowSupersededError(reason: unknown): boolean {
+  return stringifyReason(reason).toLowerCase().includes('oauth_flow_superseded');
+}
+
 /** User-safe copy for cloud OAuth / loopback failures (no ports, URLs, or vendor strings). */
 function userMessageForCloudSignInFailure(lower: string): string {
   if (
