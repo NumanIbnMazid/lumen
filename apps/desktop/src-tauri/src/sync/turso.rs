@@ -172,6 +172,7 @@ pub const LEGACY_DROPPED_REMOTE_TABLES: &[&str] = &[
     "speaker_embedding",
     "speaker",
     "voice_embedding",
+    "summary_document",
 ];
 
 /// Result of [`heal_remote_orphans_for_dropped_table`]. Splits what we *can*
@@ -1694,6 +1695,16 @@ mod remote_credentials_tests {
         let mut sec2 = sec.clone();
         sec2.updated_at = Some(99);
         assert_eq!(super::summary_section_pull_watermark(&sec2), 99);
+    }
+}
+
+#[cfg(test)]
+mod legacy_dropped_tables_tests {
+    use super::LEGACY_DROPPED_REMOTE_TABLES;
+
+    #[test]
+    fn includes_summary_document_blob_table() {
+        assert!(LEGACY_DROPPED_REMOTE_TABLES.contains(&"summary_document"));
     }
 }
 

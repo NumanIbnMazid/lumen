@@ -258,10 +258,39 @@ fn main() {
             }
 
             let db = Arc::new(db);
+            crate::sync::push_tick::hydrate_last_successful_sync_from_db(db.as_ref());
+
+            if crate::sync::supabase_auth::is_supabase_env_configured() {
+                match tauri::async_runtime::block_on(
+                    crate::sync::supabase_auth::restore_session_from_disk(),
+                ) {
+                    Ok(()) => {
+                        if let Some(uid) = crate::sync::supabase_auth::session_user_id() {
+                            if let Err(e) = db.stamp_cloud_actor_user_id_if_missing(&uid) {
+                                log::warn!("stamp local user_id after session restore: {e}");
+                            }
+                            if let Err(e) =
+                                crate::ipc::settings::queue_user_preferences_for_cloud_sync(&db)
+                            {
+                                log::warn!("queue preferences after session restore: {e}");
+                            }
+                        }
+                    }
+                    Err(e) => log::debug!("Supabase session restore skipped: {e}"),
+                }
+            }
+
             crate::sync::push_tick::spawn_background_worker(db.clone());
             app.manage(db.clone());
             crate::ipc::settings::register_settings_sync_emitter(app.handle().clone());
             crate::sync::register_cloud_sync_emitter(app.handle().clone());
+
+            if crate::sync::supabase_auth::is_supabase_env_configured() {
+                crate::ipc::supabase_auth::emit_supabase_auth_changed(app.handle());
+                if crate::sync::supabase_auth::session_user_id().is_some() {
+                    crate::sync::notifier::pulse_local_change();
+                }
+            }
 
             let db_persist = db.clone();
             std::thread::spawn(move || {
@@ -307,44 +336,6 @@ fn main() {
                 });
             }
 
-            let db_restore = db.clone();
-            let app_restore = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                if crate::sync::supabase_auth::is_supabase_env_configured() {
-                    match crate::sync::supabase_auth::restore_session_from_disk().await {
-                        Ok(()) => {
-                            crate::ipc::supabase_auth::emit_supabase_auth_changed(&app_restore);
-                            if let Some(uid) = crate::sync::supabase_auth::session_user_id() {
-                                match tokio::task::spawn_blocking({
-                                    let dbr = db_restore.clone();
-                                    let uclone = uid.clone();
-                                    move || {
-                                        dbr.stamp_cloud_actor_user_id_if_missing(&uclone)
-                                            .map_err(|e| e.to_string())?;
-                                        crate::ipc::settings::queue_user_preferences_for_cloud_sync(&dbr)
-                                    }
-                                })
-                                .await
-                                {
-                                    Ok(Ok(())) => {}
-                                    Ok(Err(e)) => {
-                                        log::warn!("stamp local user_id / queue preferences after restore: {e}")
-                                    }
-                                    Err(e) => log::warn!("stamp local user_id join after restore: {e}"),
-                                }
-                                // Wake the sync worker explicitly: cold-start race protection.
-                                // The first tick may have run before sign-in restored, leaving
-                                // any v20-backfilled queue rows stranded. Stamping above only
-                                // pulses if it actually wrote any rows; this is the
-                                // unconditional kick so the worker re-checks now that we have
-                                // a bearer token.
-                                crate::sync::notifier::pulse_local_change();
-                            }
-                        }
-                        Err(e) => log::debug!("Supabase session restore skipped: {e}"),
-                    }
-                }
-            });
             log::info!(
                 "lumen {} starting ({} / {})",
                 env!("CARGO_PKG_VERSION"),

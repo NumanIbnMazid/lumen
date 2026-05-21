@@ -12,6 +12,42 @@ use super::{cloud_sync_actor_user_id, SyncPushTable};
 
 const PULL_BATCH_LIMIT: i64 = 100;
 
+static REBOOTSTRAP_ATTEMPTED: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::OnceLock::new();
+
+fn rebootstrap_attempted() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    REBOOTSTRAP_ATTEMPTED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// When pull hits `no such table` for a non-legacy table, re-run remote DDL once per
+/// table per process (schema may have been bootstrapped before a new table landed).
+async fn maybe_rebootstrap_missing_remote_table(err: &str) {
+    let Some(table) = super::push_tick::extract_missing_table_from_error(err) else {
+        return;
+    };
+    if super::turso::LEGACY_DROPPED_REMOTE_TABLES.contains(&table.as_str()) {
+        return;
+    }
+    let first_attempt = {
+        let mut guard = match rebootstrap_attempted().lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.insert(table.clone())
+    };
+    if !first_attempt {
+        return;
+    }
+    super::turso_bootstrap::invalidate_schema_cache();
+    match super::turso_bootstrap::ensure_schema().await {
+        Ok(()) => {
+            log::info!("cloud sync: re-applied remote schema DDL after missing table `{table}`")
+        }
+        Err(e) => log::warn!("cloud sync: schema re-bootstrap after missing `{table}`: {e}"),
+    }
+}
+
 /// Audit F18: per-table consecutive failure counters for pull. Once a table accumulates
 /// `PULL_TABLE_FAILURE_THRESHOLD` consecutive errors, [`pull_table_blocked`] surfaces it to
 /// diagnostics. Reset on the next successful apply.
@@ -147,6 +183,7 @@ pub async fn pull_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> R
             match $fut.await {
                 Ok(()) => record_pull_outcome($name, true),
                 Err(e) => {
+                    maybe_rebootstrap_missing_remote_table(&e).await;
                     record_pull_outcome($name, false);
                     let redacted = redact_pii(&e);
                     log::warn!("cloud sync pull {}: {}", $name, redacted);
