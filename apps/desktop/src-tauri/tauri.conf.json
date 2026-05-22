@@ -50,9 +50,7 @@
       "icons/icon.ico"
     ],
     "macOS": {
-      "infoPlist": {
-        "NSMicrophoneUsageDescription": "Lumen records meeting audio through your microphone."
-      }
+      "infoPlist": "Info.plist"
     },
     "windows": {
       "webviewInstallMode": {
