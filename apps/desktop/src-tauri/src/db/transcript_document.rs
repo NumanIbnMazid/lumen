@@ -443,8 +443,9 @@ fn overwrite_transcript_document_from_remote_tx(
             row_version = ?5,
             user_id = COALESCE(?6, user_id),
             updated_at = ?7,
-            deleted_at = ?8
-         WHERE meeting_id = ?9",
+            deleted_at = ?8,
+            model = COALESCE(?9, model)
+         WHERE meeting_id = ?10",
         params![
             row.content.as_ref(),
             row.content_size,
@@ -454,6 +455,7 @@ fn overwrite_transcript_document_from_remote_tx(
             row.user_id,
             row.updated_at,
             row.deleted_at,
+            row.model,
             row.meeting_id,
         ],
     )?;
@@ -512,6 +514,7 @@ pub(crate) fn upsert_transcript_document_row(
         )
         .optional()?;
 
+    let model = Some(doc.metadata.source.as_str());
     if let Some((_created_at, _rv)) = existing {
         conn.execute(
             "UPDATE transcript_document
@@ -522,16 +525,25 @@ pub(crate) fn upsert_transcript_document_row(
                  row_version = row_version + 1,
                  user_id = ?4,
                  updated_at = ?5,
-                 deleted_at = NULL
-             WHERE meeting_id = ?6",
-            params![gz, content_size, segment_count, user_id, now, meeting_id],
+                 deleted_at = NULL,
+                 model = ?6
+             WHERE meeting_id = ?7",
+            params![
+                gz,
+                content_size,
+                segment_count,
+                user_id,
+                now,
+                model,
+                meeting_id
+            ],
         )?;
     } else {
         conn.execute(
             "INSERT INTO transcript_document (
                 meeting_id, content, content_size, segment_count,
-                doc_schema, row_version, user_id, updated_at, deleted_at, created_at
-            ) VALUES (?1, ?2, ?3, ?4, 1, 1, ?5, ?6, NULL, ?7)",
+                doc_schema, row_version, user_id, updated_at, deleted_at, created_at, model
+            ) VALUES (?1, ?2, ?3, ?4, 1, 1, ?5, ?6, NULL, ?7, ?8)",
             params![
                 meeting_id,
                 gz,
@@ -540,6 +552,7 @@ pub(crate) fn upsert_transcript_document_row(
                 user_id,
                 now,
                 now,
+                model,
             ],
         )?;
     }
@@ -602,7 +615,7 @@ impl DbHandle {
         let row = conn
             .query_row(
                 "SELECT meeting_id, content, content_size, segment_count, doc_schema, row_version, \
-                 user_id, updated_at, deleted_at, created_at \
+                 user_id, updated_at, deleted_at, created_at, model \
                  FROM transcript_document WHERE meeting_id = ?1",
                 params![meeting_id],
                 |r| {
@@ -617,6 +630,7 @@ impl DbHandle {
                         updated_at: r.get(7)?,
                         deleted_at: r.get(8)?,
                         created_at: r.get(9)?,
+                        model: r.get(10)?,
                     })
                 },
             )

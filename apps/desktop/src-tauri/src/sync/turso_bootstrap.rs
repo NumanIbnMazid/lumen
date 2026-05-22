@@ -69,7 +69,8 @@ CREATE TABLE IF NOT EXISTS transcript_document (
     updated_at          INTEGER NOT NULL,
     deleted_at          INTEGER,
     origin_device_id    TEXT,
-    created_at          INTEGER NOT NULL
+    created_at          INTEGER NOT NULL,
+    model               TEXT
 );
 
 CREATE TABLE IF NOT EXISTS private_notes_document (
@@ -94,6 +95,7 @@ CREATE TABLE IF NOT EXISTS summary (
     output_language     TEXT,
     detail_level        TEXT,
     provider            TEXT NOT NULL,
+    model               TEXT,
     fallback_notice     TEXT,
     created_at          INTEGER NOT NULL,
     user_id             TEXT,
