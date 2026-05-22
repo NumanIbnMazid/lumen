@@ -233,6 +233,10 @@ pub async fn pull_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> R
         "private_note",
         pull_private_notes(&url, &remote_conn, db, &user_id)
     );
+    pull_step!(
+        "session_chat_message",
+        pull_session_chat_messages(&url, &remote_conn, db, &user_id)
+    );
 
     if !pull_errors.is_empty() {
         return Err(pull_errors.join("; "));
@@ -992,5 +996,77 @@ async fn pull_private_notes(
     .await
     .map_err(|e| format!("pull private_note apply join: {e}"))?
     .map_err(|e| format!("pull private_note apply: {e}"))?;
+    Ok(())
+}
+
+async fn pull_session_chat_messages(
+    remote_url: &str,
+    remote_conn: &libsql::Connection,
+    db: &std::sync::Arc<crate::db::DbHandle>,
+    user_id: &str,
+) -> Result<(), String> {
+    let table = SyncPushTable::SessionChatMessage.as_str();
+    let (since, since_last_id) = read_pull_cursor(db, user_id, table).await?;
+    let rows = match super::turso::fetch_session_chat_messages_changed_since_remote(
+        remote_conn,
+        user_id,
+        since,
+        &since_last_id,
+        PULL_BATCH_LIMIT,
+    )
+    .await
+    {
+        Ok(rows) => {
+            let meeting_ids: Vec<String> = rows.iter().map(|r| r.meeting_id.clone()).collect();
+            hydrate_meetings_for_pull(remote_conn, db, user_id, &meeting_ids).await?;
+            rows
+        }
+        Err(e) if super::turso::is_turso_auth_error_message(&e) => {
+            log::info!("cloud sync pull session_chat_message: reconnecting after auth error");
+            let fresh = super::turso::connect_remote_libsql(remote_url).await?;
+            let rows = super::turso::fetch_session_chat_messages_changed_since_remote(
+                &fresh,
+                user_id,
+                since,
+                &since_last_id,
+                PULL_BATCH_LIMIT,
+            )
+            .await?;
+            let meeting_ids: Vec<String> = rows.iter().map(|r| r.meeting_id.clone()).collect();
+            hydrate_meetings_for_pull(&fresh, db, user_id, &meeting_ids).await?;
+            rows
+        }
+        Err(e) => return Err(e),
+    };
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let batch_max = rows
+        .iter()
+        .map(super::turso::session_chat_message_pull_watermark)
+        .max()
+        .unwrap_or(since);
+    let db_apply = db.clone();
+    let uid = user_id.to_string();
+    let t = table.to_string();
+    tokio::task::spawn_blocking(move || {
+        db_apply.run_pull_apply_transaction(|tx| {
+            for r in &rows {
+                crate::db::DbHandle::apply_session_chat_message_from_remote_pull_conn(tx, r)?;
+            }
+            crate::db::DbHandle::sync_pull_cursor_set_pulled_through_conn(
+                tx,
+                &uid,
+                &t,
+                batch_max,
+                &since_last_id,
+                crate::db::now_ms(),
+            )?;
+            Ok(())
+        })
+    })
+    .await
+    .map_err(|e| format!("pull session_chat_message apply join: {e}"))?
+    .map_err(|e| format!("pull session_chat_message apply: {e}"))?;
     Ok(())
 }

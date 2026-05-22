@@ -825,6 +825,95 @@ pub async fn upsert_private_note_remote(
     Ok(())
 }
 
+/// Upserts one `session_chat_message` row to the Turso remote.
+pub async fn upsert_session_chat_message_remote(
+    conn: &libsql::Connection,
+    row: &super::SessionChatMessagePushRow,
+) -> Result<(), String> {
+    remote_execute(
+        "session_chat_message upsert",
+        conn,
+        "INSERT OR REPLACE INTO session_chat_message \
+         (id, meeting_id, role, content, model, created_at, updated_at, user_id, deleted_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        libsql::params![
+            row.id.clone(),
+            row.meeting_id.clone(),
+            row.role.clone(),
+            row.content.clone(),
+            row.model.clone(),
+            row.created_at,
+            row.updated_at,
+            row.user_id.clone(),
+            row.deleted_at,
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+pub(crate) fn session_chat_message_pull_watermark(row: &super::SessionChatMessagePushRow) -> i64 {
+    row.updated_at.max(row.created_at)
+}
+
+pub async fn fetch_session_chat_messages_changed_since_remote(
+    conn: &libsql::Connection,
+    scope_user_id: &str,
+    since_exclusive: i64,
+    _since_last_id: &str,
+    limit: i64,
+) -> Result<Vec<super::SessionChatMessagePushRow>, String> {
+    fetch_session_chat_messages_changed_since_remote_on_conn(
+        conn,
+        scope_user_id,
+        since_exclusive,
+        limit,
+    )
+    .await
+}
+
+async fn fetch_session_chat_messages_changed_since_remote_on_conn(
+    conn: &libsql::Connection,
+    scope_user_id: &str,
+    since_exclusive: i64,
+    limit: i64,
+) -> Result<Vec<super::SessionChatMessagePushRow>, String> {
+    let scope = super::PULL_USER_SCOPE_SQL;
+    let sql = format!(
+        "SELECT id, meeting_id, role, content, model, created_at, updated_at, user_id, deleted_at \
+         FROM session_chat_message \
+         WHERE COALESCE(updated_at, created_at) > ?1 AND {scope} \
+         ORDER BY COALESCE(updated_at, created_at) ASC \
+         LIMIT ?4"
+    );
+    let mut rows = conn
+        .query(
+            &sql,
+            libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
+        )
+        .await
+        .map_err(|e| format!("libsql session_chat_message pull: {e}"))?;
+    let mut out = Vec::new();
+    while let Some(r) = rows
+        .next()
+        .await
+        .map_err(|e| format!("libsql session_chat_message pull row: {e}"))?
+    {
+        out.push(super::SessionChatMessagePushRow {
+            id: r.get(0).map_err(|e| format!("{e}"))?,
+            meeting_id: r.get(1).map_err(|e| format!("{e}"))?,
+            role: r.get(2).map_err(|e| format!("{e}"))?,
+            content: r.get(3).map_err(|e| format!("{e}"))?,
+            model: r.get(4).map_err(|e| format!("{e}"))?,
+            created_at: r.get(5).map_err(|e| format!("{e}"))?,
+            updated_at: r.get(6).map_err(|e| format!("{e}"))?,
+            user_id: r.get(7).map_err(|e| format!("{e}"))?,
+            deleted_at: r.get(8).map_err(|e| format!("{e}"))?,
+        });
+    }
+    Ok(out)
+}
+
 /// Counts non-deleted meetings in Turso for the signed-in user (post-flush detection).
 pub async fn count_remote_active_meetings(
     conn: &libsql::Connection,

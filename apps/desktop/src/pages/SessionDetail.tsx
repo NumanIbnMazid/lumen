@@ -488,7 +488,7 @@ export function SessionDetail() {
           <SessionDetailTabs activeTab={activeTab} onSelect={setTab} />
           <div className="flex items-center gap-2 flex-shrink-0">
             {id && !inTrash && <ExportMenu meetingId={id} sessionTitle={displayTitle} />}
-            {id && !inTrash && isLive && (
+            {id && !inTrash && (
               <button
                 type="button"
                 title="Open AI Assistant"

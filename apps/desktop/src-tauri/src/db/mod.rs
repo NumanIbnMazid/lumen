@@ -93,7 +93,7 @@ PRAGMA foreign_keys = ON;
 /// strategy: every release ships one cumulative schema, and incompatible
 /// on-disk state is preserved as a side-by-side backup rather than mutated
 /// through a chain of incremental ALTERs.
-const LUMEN_SCHEMA_VERSION: i64 = 100;
+const LUMEN_SCHEMA_VERSION: i64 = 101;
 
 /// Indexes used by the IPC hot paths. Idempotent (`IF NOT EXISTS`) so this
 /// runs every `open()` and no-ops once present.
@@ -461,17 +461,24 @@ CREATE TABLE IF NOT EXISTS user_preferences (
     row_version     INTEGER NOT NULL DEFAULT 1
 );
 
--- Session-scoped AI assistant chat history (local-only, not synced to Turso).
+-- Session-scoped AI assistant chat history. Synced to Turso like private_note.
 CREATE TABLE IF NOT EXISTS session_chat_message (
-    id          TEXT PRIMARY KEY,
-    meeting_id  TEXT NOT NULL,
-    role        TEXT NOT NULL CHECK(role IN ('user','assistant')),
-    content     TEXT NOT NULL,
-    model       TEXT,
-    created_at  INTEGER NOT NULL
+    id               TEXT PRIMARY KEY,
+    meeting_id       TEXT NOT NULL,
+    role             TEXT NOT NULL CHECK(role IN ('user','assistant')),
+    content          TEXT NOT NULL,
+    model            TEXT,
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL DEFAULT 0,
+    user_id          TEXT,
+    deleted_at       INTEGER,
+    origin_device_id TEXT,
+    row_version      INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_chat_meeting
     ON session_chat_message(meeting_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_chat_user_updated
+    ON session_chat_message(user_id, updated_at);
 
 -- Export log: one row per file exported from a session.
 CREATE TABLE IF NOT EXISTS export_log (
@@ -2041,6 +2048,24 @@ impl DbHandle {
             Self::sync_enqueue_row_push_conn(&tx, T::Meeting, &mid)?;
         }
 
+        let chat_rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT id, meeting_id FROM session_chat_message WHERE {NEEDS}"
+            ))?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        for (id, mid) in chat_rows {
+            tx.execute(
+                "UPDATE session_chat_message SET user_id = ?1 WHERE id = ?2",
+                params![uid, &id],
+            )?;
+            Self::sync_enqueue_row_push_conn(&tx, T::SessionChatMessage, &id)?;
+            Self::sync_enqueue_row_push_conn(&tx, T::Meeting, &mid)?;
+        }
+
         let device_ids: Vec<String> = {
             let mut stmt = tx.prepare(
                 "SELECT id FROM device WHERE (user_id IS NULL OR TRIM(COALESCE(user_id, '')) = '')",
@@ -2094,6 +2119,7 @@ impl DbHandle {
             T::SummarySection,
             T::SummaryActionItem,
             T::SummaryTimestamp,
+            T::SessionChatMessage,
         ] {
             tx.execute(
                 "INSERT OR IGNORE INTO sync_pull_cursor (user_id, table_name, pulled_through, last_synced_at) \
@@ -2976,6 +3002,35 @@ impl DbHandle {
         Ok(row)
     }
 
+    /// Reads one `session_chat_message` row for upsert into a Turso / libSQL remote.
+    pub fn session_chat_message_row_for_cloud_push(
+        &self,
+        msg_id: &str,
+    ) -> Result<Option<crate::sync::SessionChatMessagePushRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, meeting_id, role, content, model, \
+                    created_at, updated_at, user_id, deleted_at \
+             FROM session_chat_message WHERE id = ?1",
+        )?;
+        let row = stmt
+            .query_row(params![msg_id], |r| {
+                Ok(crate::sync::SessionChatMessagePushRow {
+                    id: r.get(0)?,
+                    meeting_id: r.get(1)?,
+                    role: r.get(2)?,
+                    content: r.get(3)?,
+                    model: r.get(4)?,
+                    created_at: r.get(5)?,
+                    updated_at: r.get(6)?,
+                    user_id: r.get(7)?,
+                    deleted_at: r.get(8)?,
+                })
+            })
+            .optional()?;
+        Ok(row)
+    }
+
     /// Reads one `device` row for upsert into a Turso / libSQL remote that mirrors local DDL.
     pub fn device_row_for_cloud_push(
         &self,
@@ -3479,6 +3534,40 @@ impl DbHandle {
                 row.timestamp_ms,
                 row.transcript_segment_id,
                 row.text,
+                row.created_at,
+                row.updated_at,
+                row.user_id,
+                row.deleted_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn apply_session_chat_message_from_remote_pull_conn(
+        conn: &Connection,
+        row: &crate::sync::SessionChatMessagePushRow,
+    ) -> Result<(), DbError> {
+        if meeting_locally_purged_conn(conn, &row.meeting_id)? {
+            return Ok(());
+        }
+        if row.deleted_at.is_some() {
+            conn.execute(
+                "UPDATE session_chat_message \
+                 SET deleted_at = ?1, updated_at = ?2 WHERE id = ?3",
+                params![row.deleted_at, row.updated_at, row.id],
+            )?;
+            return Ok(());
+        }
+        conn.execute(
+            "INSERT OR REPLACE INTO session_chat_message \
+             (id, meeting_id, role, content, model, created_at, updated_at, user_id, deleted_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                row.id,
+                row.meeting_id,
+                row.role,
+                row.content,
+                row.model,
                 row.created_at,
                 row.updated_at,
                 row.user_id,
@@ -4162,12 +4251,15 @@ impl DbHandle {
         content: &str,
         model: Option<&str>,
     ) -> Result<(), DbError> {
+        let now = now_ms();
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO session_chat_message (id, meeting_id, role, content, model, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![id, meeting_id, role, content, model, now_ms()],
+            "INSERT INTO session_chat_message \
+             (id, meeting_id, role, content, model, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+            params![id, meeting_id, role, content, model, now],
         )?;
+        Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::SessionChatMessage, id)?;
         Ok(())
     }
 
@@ -4179,7 +4271,7 @@ impl DbHandle {
         let mut stmt = conn.prepare(
             "SELECT id, meeting_id, role, content, model, created_at
              FROM session_chat_message
-             WHERE meeting_id = ?1
+             WHERE meeting_id = ?1 AND deleted_at IS NULL
              ORDER BY created_at ASC",
         )?;
         let rows = stmt
@@ -4198,11 +4290,29 @@ impl DbHandle {
     }
 
     pub fn delete_chat_messages_for_meeting(&self, meeting_id: &str) -> Result<(), DbError> {
+        let now = now_ms();
         let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "DELETE FROM session_chat_message WHERE meeting_id = ?1",
-            params![meeting_id],
-        )?;
+        let ids: Vec<String> = {
+            let mut stmt = conn.prepare(
+                "SELECT id FROM session_chat_message \
+                 WHERE meeting_id = ?1 AND deleted_at IS NULL",
+            )?;
+            let rows = stmt
+                .query_map(params![meeting_id], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        if !ids.is_empty() {
+            conn.execute(
+                "UPDATE session_chat_message \
+                 SET deleted_at = ?1, updated_at = ?1 \
+                 WHERE meeting_id = ?2 AND deleted_at IS NULL",
+                params![now, meeting_id],
+            )?;
+            for id in &ids {
+                Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::SessionChatMessage, id)?;
+            }
+        }
         Ok(())
     }
 
