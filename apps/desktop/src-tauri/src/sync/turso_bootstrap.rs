@@ -268,6 +268,19 @@ static SCHEMA_APPLIED: AtomicBool = AtomicBool::new(false);
 /// bootstrap so older Turso databases shed dead weight without manual SQL.
 const LEGACY_REMOTE_TABLE_DROPS: &[&str] = &["summary_document"];
 
+/// ADD COLUMN migrations for columns added after a table was first deployed.
+/// Errors are silently ignored — libSQL returns an error when the column
+/// already exists, which is the normal case after the first successful run.
+const REMOTE_COLUMN_MIGRATIONS: &[&str] = &[
+    "ALTER TABLE summary ADD COLUMN model TEXT",
+    "ALTER TABLE transcript_document ADD COLUMN model TEXT",
+    "ALTER TABLE session_chat_message ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE session_chat_message ADD COLUMN user_id TEXT",
+    "ALTER TABLE session_chat_message ADD COLUMN deleted_at INTEGER",
+    "ALTER TABLE session_chat_message ADD COLUMN origin_device_id TEXT",
+    "ALTER TABLE session_chat_message ADD COLUMN row_version INTEGER NOT NULL DEFAULT 1",
+];
+
 /// Clears the in-process schema cache so the next [`ensure_schema`] re-applies DDL.
 /// Used when pull/push surfaces `no such table` for a table that should exist.
 pub fn invalidate_schema_cache() {
@@ -305,6 +318,11 @@ pub async fn ensure_schema() -> Result<(), String> {
         if let Err(e) = conn.execute(&sql, ()).await {
             log::warn!("[lumen] cloud sync: drop legacy remote table `{table}`: {e}");
         }
+    }
+    for stmt in REMOTE_COLUMN_MIGRATIONS {
+        // Ignore errors: libSQL returns an error when the column already exists,
+        // which is the expected state after the first successful migration.
+        let _ = conn.execute(stmt, ()).await;
     }
     SCHEMA_APPLIED.store(true, Ordering::Relaxed);
     log::info!("[lumen] cloud sync: Turso schema bootstrap complete");
