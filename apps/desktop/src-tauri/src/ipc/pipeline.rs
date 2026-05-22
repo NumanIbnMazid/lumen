@@ -236,11 +236,16 @@ pub(crate) fn classify_playback_origin_disk_failure(
     }
 }
 
-/// Decide whether the encrypted source for `recording_path_in_db` is in a
-/// state that can be decrypted. Pure aside from the filesystem checks, so
-/// it can be unit-tested without spinning up Tauri or a full database.
-/// Resolves a DB-stored recording path for local filesystem checks (tilde → profile home).
-pub(crate) fn playback_encrypted_path_from_db(raw: &str) -> PathBuf {
+/// Resolves a DB-stored recording path for local filesystem checks.
+///
+/// Handles three storage formats:
+/// - Absolute path (`/Users/…/foo.enc`) — stored by the local recorder on first write.
+/// - Tilde-prefixed (`~/…`) — same, but with home-dir shorthand.
+/// - Bare filename (`foo.enc`) — written by cloud pull: `recording_encrypted_path_for_cloud`
+///   strips the directory before pushing so the path isn't device-specific in Turso. After a
+///   DB recreation + cloud pull, the local DB ends up with the bare filename. When `meeting_id`
+///   is provided we reconstruct the full path as `<recordings_dir>/<meeting_id>/<filename>`.
+pub(crate) fn playback_encrypted_path_from_db(raw: &str, meeting_id: Option<&str>) -> PathBuf {
     let trimmed = raw.trim();
     if trimmed.starts_with("~/") {
         if let Some(home) = dirs::home_dir() {
@@ -252,17 +257,34 @@ pub(crate) fn playback_encrypted_path_from_db(raw: &str) -> PathBuf {
             return home;
         }
     }
-    PathBuf::from(trimmed)
+    let pb = PathBuf::from(trimmed);
+    // Bare filename (no directory component) — reconstruct from recordings dir.
+    if !pb.is_absolute()
+        && pb
+            .parent()
+            .map(|p| p.as_os_str().is_empty())
+            .unwrap_or(true)
+    {
+        if let Some(mid) = meeting_id {
+            return crate::ipc::settings::resolved_recordings_directory()
+                .join(mid)
+                .join(&pb);
+        }
+    }
+    pb
 }
 
-pub(crate) fn assess_playback_source(recording_path_in_db: Option<&str>) -> PlaybackAvailability {
+pub(crate) fn assess_playback_source(
+    recording_path_in_db: Option<&str>,
+    meeting_id: Option<&str>,
+) -> PlaybackAvailability {
     let Some(raw) = recording_path_in_db else {
         return PlaybackAvailability::NoRecording;
     };
     if raw.trim().is_empty() {
         return PlaybackAvailability::NoRecording;
     }
-    let path = playback_encrypted_path_from_db(raw);
+    let path = playback_encrypted_path_from_db(raw, meeting_id);
     match std::fs::metadata(&path) {
         Ok(meta) if meta.len() == 0 => PlaybackAvailability::EmptyFile(path),
         Ok(_) => PlaybackAvailability::Ready(path),
@@ -949,7 +971,7 @@ pub fn generate_summary(
         };
 
         let enc = match db_c.get_meeting_recording_path(&meeting_id) {
-            Ok(Some(p)) => PathBuf::from(p),
+            Ok(Some(p)) => playback_encrypted_path_from_db(&p, Some(&meeting_id)),
             Ok(None) => {
                 let _ = app_c.emit(
                     "summary-error",
@@ -1362,7 +1384,7 @@ pub fn get_meeting_playback_path(
     let info = db
         .get_meeting_recording_playback_info(&meeting_id)
         .map_err(|e| e.to_string())?;
-    let availability = assess_playback_source(info.encrypted_path.as_deref());
+    let availability = assess_playback_source(info.encrypted_path.as_deref(), Some(&meeting_id));
 
     let this_install = db
         .install_device_id()
@@ -1638,7 +1660,7 @@ mod playback_availability_tests {
             return;
         };
         assert_eq!(
-            playback_encrypted_path_from_db("~/recordings/foo.enc"),
+            playback_encrypted_path_from_db("~/recordings/foo.enc", None),
             home.join("recordings").join("foo.enc")
         );
     }
@@ -1646,7 +1668,7 @@ mod playback_availability_tests {
     #[test]
     fn none_input_reports_no_recording() {
         assert_eq!(
-            assess_playback_source(None),
+            assess_playback_source(None, None),
             PlaybackAvailability::NoRecording
         );
     }
@@ -1656,11 +1678,11 @@ mod playback_availability_tests {
         // The DB column is nullable but some legacy rows hold an empty
         // string instead of NULL. Treat both as "interrupted recording".
         assert_eq!(
-            assess_playback_source(Some("")),
+            assess_playback_source(Some(""), None),
             PlaybackAvailability::NoRecording
         );
         assert_eq!(
-            assess_playback_source(Some("   ")),
+            assess_playback_source(Some("   "), None),
             PlaybackAvailability::NoRecording
         );
     }
@@ -1670,7 +1692,7 @@ mod playback_availability_tests {
         let dir = TestDir::new();
         let phantom = dir.path().join("never-existed.lumen");
         let phantom_str = phantom.to_string_lossy().to_string();
-        match assess_playback_source(Some(&phantom_str)) {
+        match assess_playback_source(Some(&phantom_str), None) {
             PlaybackAvailability::MissingFile(p) => assert_eq!(p, phantom),
             other => panic!("expected MissingFile, got {other:?}"),
         }
@@ -1682,7 +1704,7 @@ mod playback_availability_tests {
         let path = dir.path().join("empty.lumen");
         std::fs::File::create(&path).expect("create");
         let path_str = path.to_string_lossy().to_string();
-        match assess_playback_source(Some(&path_str)) {
+        match assess_playback_source(Some(&path_str), None) {
             PlaybackAvailability::EmptyFile(p) => assert_eq!(p, path),
             other => panic!("expected EmptyFile, got {other:?}"),
         }
@@ -1695,10 +1717,36 @@ mod playback_availability_tests {
         let mut f = std::fs::File::create(&path).expect("create");
         f.write_all(b"non-empty").expect("write");
         let path_str = path.to_string_lossy().to_string();
-        match assess_playback_source(Some(&path_str)) {
+        match assess_playback_source(Some(&path_str), None) {
             PlaybackAvailability::Ready(p) => assert_eq!(p, path),
             other => panic!("expected Ready, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn bare_filename_resolves_against_recordings_dir() {
+        // After DB recreation + cloud pull, recording.encrypted_path holds only the
+        // filename (recording_encrypted_path_for_cloud strips the directory before push).
+        // The resolver must reconstruct the full path when meeting_id is provided.
+        let meeting_id = "test-meeting-abc";
+
+        // Without meeting_id, bare filename is left relative (no dir info available).
+        let no_mid = playback_encrypted_path_from_db("1234567890.wav.enc", None);
+        assert!(
+            !no_mid.is_absolute(),
+            "without meeting_id, path stays relative: {no_mid:?}"
+        );
+
+        // With meeting_id, it resolves to an absolute path ending with meeting_id/filename.
+        let resolved = playback_encrypted_path_from_db("1234567890.wav.enc", Some(meeting_id));
+        assert!(
+            resolved.is_absolute(),
+            "with meeting_id, path must be absolute: {resolved:?}"
+        );
+        assert!(
+            resolved.ends_with(std::path::Path::new(meeting_id).join("1234567890.wav.enc")),
+            "resolved={resolved:?}"
+        );
     }
 
     #[test]
