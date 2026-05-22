@@ -67,6 +67,23 @@ function buildRecordingMockScript(
   const MEETING_ID = ${JSON.stringify(meetingId)};
   const DATA = ${JSON.stringify(data)};
 
+  /* ── SDK event system (plugin:event|listen / unlisten) ──────────────── */
+  // @tauri-apps/api/event calls invoke('plugin:event|listen', { event, handler })
+  // rather than __TAURI_INTERNALS__.listen directly. We need to store these
+  // handlers and route emit() calls to them, and also expose
+  // __TAURI_EVENT_PLUGIN_INTERNALS__ so that the _unlisten cleanup path
+  // (called during React 18 StrictMode double-invoke) does not throw.
+  let nextEventId = 1;
+  const sdkHandlers = {}; // { [event]: { [id]: fn } }
+
+  window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+    unregisterListener: function(event, id) {
+      if (event && id != null && sdkHandlers[event]) {
+        delete sdkHandlers[event][id];
+      }
+    },
+  };
+
   window.__LUMEN_MOCK__ = {
     recordingState: ${JSON.stringify(initialState)},  // 'idle' | 'recording' | 'stopping'
     activeMeetingId: ${initialState === 'recording' ? JSON.stringify(meetingId) : 'null'},
@@ -75,9 +92,15 @@ function buildRecordingMockScript(
     _elapsedTimer: null,
 
     emit(event, payload) {
+      // Legacy internal listeners (kept for backward compat with emitTranscriptSegment)
       const handlers = this._listeners[event] || [];
       for (const h of handlers) {
         try { h({ event, payload }); } catch {}
+      }
+      // SDK listeners registered via plugin:event|listen (used by @tauri-apps/api/event)
+      const sdkEvt = sdkHandlers[event] || {};
+      for (const fn of Object.values(sdkEvt)) {
+        try { if (typeof fn === 'function') fn({ event, payload }); } catch {}
       }
     },
 
@@ -108,13 +131,35 @@ function buildRecordingMockScript(
   async function handleInvoke(cmd, args) {
     const mock = window.__LUMEN_MOCK__;
     switch (cmd) {
+      /* Tauri event plugin — must return numeric IDs so _unlisten works safely */
+      case 'plugin:event|listen': {
+        const id = nextEventId++;
+        const evName = args && args.event;
+        const handler = args && args.handler;
+        if (evName && typeof handler === 'function') {
+          sdkHandlers[evName] = sdkHandlers[evName] || {};
+          sdkHandlers[evName][id] = handler;
+        }
+        return id;
+      }
+      case 'plugin:event|unlisten': {
+        const id = args && args.eventId;
+        const evName = args && args.event;
+        if (evName && id != null && sdkHandlers[evName]) delete sdkHandlers[evName][id];
+        return null;
+      }
+
       /* Settings */
       case 'get_settings':
       case 'get_settings_boot':
         return DATA.settings;
-      case 'save_settings':
-        Object.assign(DATA.settings, args || {});
-        return null;
+      case 'save_settings': {
+        // Must return the full settings object — normalizeSettingsInbound(null) throws.
+        const payload = (args && args.settings) ? args.settings : (args || {});
+        Object.assign(DATA.settings, payload);
+        DATA.settings.configRevision = (DATA.settings.configRevision || 0) + 1;
+        return Object.assign({}, DATA.settings);
+      }
 
       /* Recording state */
       case 'is_recording_active':
@@ -222,7 +267,13 @@ function buildRecordingMockScript(
 
       /* Sync / auth */
       case 'get_sync_status_summary':
-        return { state: 'idle', lastSyncedAtUnixMs: Date.now() - 300_000, pendingItems: 0 };
+        return {
+          status: 'disabled', authHealth: 'disabled', remoteHealth: 'disabled',
+          queueHealth: 'ok', pendingChanges: 0, lastSyncedAtUnixMs: null,
+          lastPushedAtUnixMs: null, lastPulledAtUnixMs: null,
+          signedIn: false, userEmail: null, message: null,
+          recentPushError: null, recentPushFailures: [], conflictCount: 0, cloudSyncPaused: false,
+        };
       case 'get_supabase_auth_status':
         return { signedIn: false, supabaseUrlConfigured: false };
       case 'list_unresolved_sync_conflicts':
@@ -303,7 +354,7 @@ export async function emitTranscriptSegment(
   segment: MockTranscriptSegment
 ): Promise<void> {
   await page.evaluate((seg) => {
-    window.__LUMEN_MOCK__?.emit('transcript-segment-added', seg);
+    window.__LUMEN_MOCK__?.emit('transcript-segment', seg);
   }, segment);
 }
 

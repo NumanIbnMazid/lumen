@@ -317,7 +317,7 @@ export function TranscriptSpeakerCorrectionBadge({
         onOpen(e.currentTarget.getBoundingClientRect());
       }}
       className={[
-        'mr-2 inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide lumen-interactive-hover',
+        'lumen-speaker-badge mr-2 inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide lumen-interactive-hover',
         isOpen ? 'ring-1 ring-[color-mix(in_srgb,var(--lumen-accent-from)_45%,transparent)]' : '',
       ].join(' ')}
       style={badgeStyle}
