@@ -1088,14 +1088,30 @@ impl DbHandle {
         // recreate from scratch — we no longer chain incremental
         // ALTERs. Fresh installs (no file, or user_version = 0) fall
         // through and apply `SCHEMA` cleanly.
+        //
+        // We preserve `install_device_id` across the recreation so that
+        // recordings stamped with the old device ID continue to match
+        // `audio_on_this_install` on the rebuilt DB.
+        let mut preserved_device_id: Option<String> = None;
         if path.exists() {
             let probe = Connection::open(&path)?;
             let v: i64 = probe
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap_or(0);
-            drop(probe);
             if v != LUMEN_SCHEMA_VERSION {
+                preserved_device_id = probe
+                    .query_row(
+                        "SELECT value FROM app_meta WHERE key = ?1 LIMIT 1",
+                        params![INSTALL_DEVICE_ID_META_KEY],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .unwrap_or(None)
+                    .filter(|s| !s.trim().is_empty());
+                drop(probe);
                 backup_and_remove_legacy_db(&path)?;
+            } else {
+                drop(probe);
             }
         }
 
@@ -1120,6 +1136,16 @@ impl DbHandle {
         }
 
         conn.execute_batch(SCHEMA)?;
+
+        // Restore install_device_id if we just recreated the DB from a backup, so
+        // existing recordings (which reference the old origin_device_id) still match
+        // audio_on_this_install on the new DB.
+        if let Some(ref old_id) = preserved_device_id {
+            let _ = conn.execute(
+                "INSERT OR IGNORE INTO app_meta (key, value) VALUES (?1, ?2)",
+                params![INSTALL_DEVICE_ID_META_KEY, old_id],
+            );
+        }
 
         // Drop tables that were removed from the schema. `sync_cursor` was a
         // single-cursor predecessor to `sync_pull_cursor`. Existing DBs get
@@ -1267,7 +1293,23 @@ impl DbHandle {
         let id = match id_opt {
             Some(id) if !id.trim().is_empty() => id.trim().to_string(),
             _ => {
-                let new_id = Uuid::new_v4().to_string();
+                // No stored ID — fresh install or DB was recreated and lost app_meta.
+                // Before minting a new UUID, check if a device row already exists that
+                // matches this machine (same label + platform) AND has recordings
+                // referencing it. This recovers from the DB-recreation case where the
+                // old device ID was lost but cloud-synced device/recording rows are
+                // already present in the new DB.
+                let existing_match: Option<String> = tx
+                    .query_row(
+                        "SELECT d.id FROM device d \
+                         WHERE d.label = ?1 AND d.platform = ?2 \
+                         AND EXISTS (SELECT 1 FROM recording r WHERE r.origin_device_id = d.id LIMIT 1) \
+                         ORDER BY d.last_seen_at DESC LIMIT 1",
+                        params![&label, &platform],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let new_id = existing_match.unwrap_or_else(|| Uuid::new_v4().to_string());
                 tx.execute(
                     "INSERT OR REPLACE INTO app_meta (key, value) VALUES (?1, ?2)",
                     params![INSTALL_DEVICE_ID_META_KEY, &new_id],
@@ -7619,7 +7661,7 @@ mod overlapping_schema_migration_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(cursors, 13);
+        assert_eq!(cursors, 14); // 13 original tables + session_chat_message added in brief 0020
     }
 
     #[test]
