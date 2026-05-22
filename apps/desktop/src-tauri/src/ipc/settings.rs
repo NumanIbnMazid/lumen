@@ -274,6 +274,10 @@ pub struct Settings {
     /// When true, background push/pull ticks are skipped (metered / manual pause).
     #[serde(default)]
     pub cloud_sync_paused: bool,
+    /// Model slug sent to the AssemblyAI LLM Gateway for AI Assistant chat.
+    /// Defaults to `gemini-2.5-flash-lite` (fast, low-cost, 1M context).
+    #[serde(default = "default_chat_model")]
+    pub chat_model: String,
 }
 
 /// Optional profile fields shown in Account; stored locally (not the Supabase Auth user table).
@@ -547,6 +551,10 @@ fn default_assembly_ai_llm_gateway_model() -> String {
     "gpt-5-nano".to_string()
 }
 
+fn default_chat_model() -> String {
+    "gemini-2.5-flash-lite".to_string()
+}
+
 fn default_assembly_ai_llm_gateway_region() -> String {
     "us".to_string()
 }
@@ -698,6 +706,7 @@ impl Default for Settings {
             recordings_directory: String::new(),
             cloud_account_profile: CloudAccountProfile::default(),
             cloud_sync_paused: false,
+            chat_model: default_chat_model(),
         }
     }
 }
@@ -896,6 +905,9 @@ pub fn save_settings_inner(
     settings.assembly_ai_llm_gateway_region = if rg == "eu" { "eu".into() } else { "us".into() };
     if settings.assembly_ai_llm_gateway_model.trim().is_empty() {
         settings.assembly_ai_llm_gateway_model = default_assembly_ai_llm_gateway_model();
+    }
+    if settings.chat_model.trim().is_empty() {
+        settings.chat_model = default_chat_model();
     }
     settings.live_caption_mode = normalize_live_caption_mode(&settings.live_caption_mode);
     settings.live_transcript_max_delay =

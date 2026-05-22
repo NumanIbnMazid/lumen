@@ -48,6 +48,7 @@ erDiagram
     MEETING_TAG }o--|| TAG : references
 
     EXPORT_LOG }o--|| MEETING : derives_from
+    SESSION_CHAT_MESSAGE }o--|| MEETING : scoped_to
 
     USER {
         TEXT id PK
@@ -240,10 +241,19 @@ erDiagram
     EXPORT_LOG {
         TEXT id PK
         TEXT meeting_id FK
-        TEXT format "pdf|docx|pptx|md|srt"
-        TEXT template_id FK
+        TEXT kind "transcript|summary"
+        TEXT format "txt|srt|md|json"
         TEXT output_path
-        DATETIME created_at
+        INTEGER created_at
+    }
+
+    SESSION_CHAT_MESSAGE {
+        TEXT id PK
+        TEXT meeting_id FK
+        TEXT role "user|assistant"
+        TEXT content
+        TEXT model
+        INTEGER created_at
     }
 ```
 
@@ -520,13 +530,27 @@ CREATE TABLE meeting_tag (
 -- Audit / exports
 -- ============================================================
 CREATE TABLE export_log (
-  id           TEXT PRIMARY KEY,
-  meeting_id   TEXT NOT NULL REFERENCES meeting(id) ON DELETE CASCADE,
-  format       TEXT NOT NULL CHECK (format IN ('pdf','docx','pptx','md','txt','srt')),
-  template_id  TEXT REFERENCES template(id),
-  output_path  TEXT NOT NULL,
-  created_at   TEXT NOT NULL DEFAULT (datetime('now'))
+  id          TEXT PRIMARY KEY,
+  meeting_id  TEXT NOT NULL,
+  kind        TEXT NOT NULL CHECK (kind IN ('transcript','summary')),
+  format      TEXT NOT NULL CHECK (format IN ('txt','srt','md','json')),
+  output_path TEXT NOT NULL,
+  created_at  INTEGER NOT NULL
 );
+CREATE INDEX idx_export_log_meeting ON export_log(meeting_id, created_at DESC);
+
+-- ============================================================
+-- AI session chat (local-only, not synced to cloud)
+-- ============================================================
+CREATE TABLE session_chat_message (
+  id          TEXT PRIMARY KEY,
+  meeting_id  TEXT NOT NULL,
+  role        TEXT NOT NULL CHECK (role IN ('user','assistant')),
+  content     TEXT NOT NULL,
+  model       TEXT,           -- model slug used for the assistant turn, null for user rows
+  created_at  INTEGER NOT NULL
+);
+CREATE INDEX idx_chat_meeting ON session_chat_message(meeting_id, created_at);
 
 -- Schema version table (single row)
 CREATE TABLE schema_version (

@@ -55,7 +55,7 @@ class SettingsErrorBoundary extends Component<{ children: ReactNode }, SettingsE
       return (
         <div className="flex min-h-[50vh] flex-col gap-4 px-8 py-10">
           <p className="text-base font-medium" style={{ color: 'var(--lumen-status-live-text)' }}>
-            Settings couldn’t load
+            Settings couldn't load
           </p>
           <pre
             className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-xl p-4 text-xs"
@@ -445,7 +445,7 @@ export function SettingsPage() {
                   <Field
                     label="API key"
                     requirement="required"
-                    hint="WebSocket captions + Speechmatics batch when it’s the batch provider"
+                    hint="WebSocket captions + Speechmatics batch when it's the batch provider"
                   >
                     <input
                       type="password"
@@ -604,7 +604,7 @@ export function SettingsPage() {
 
                 <Section
                   title="AssemblyAI"
-                  description="Recap text is generated through AssemblyAI’s LLM Gateway (not on Speechmatics servers)."
+                  description="Recap text is generated through AssemblyAI's LLM Gateway (not on Speechmatics servers)."
                 >
                   <Field
                     label="API key"
@@ -657,8 +657,27 @@ export function SettingsPage() {
                 </Section>
 
                 <Section
+                  title="AI Assistant"
+                  description="Chat with the AI inside any session to ask questions about the transcript. Uses the same AssemblyAI LLM Gateway as recaps."
+                >
+                  <Field
+                    label="Chat model"
+                    requirement="optional"
+                    hint="AssemblyAI model slug for chat (default: gemini-2.5-flash-lite)"
+                  >
+                    <input
+                      type="text"
+                      className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-sm outline-none focus:glass-input-focus"
+                      style={{ color: 'var(--lumen-text-primary)' }}
+                      value={form.chatModel}
+                      onChange={(e) => set('chatModel', e.target.value)}
+                    />
+                  </Field>
+                </Section>
+
+                <Section
                   title="First recap defaults"
-                  description="Used only for the first automatic recap after you stop recording until you trigger Regenerate — then the Recap tab’s template, language, and detail controls apply."
+                  description="Used only for the first automatic recap after you stop recording until you trigger Regenerate — then the Recap tab's template, language, and detail controls apply."
                 >
                   <Field
                     label="Recap template"

@@ -2,8 +2,10 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { ExportMenu } from '../components/ExportMenu.js';
 import { LiveTranscript } from '../components/LiveTranscript.js';
 import { MeetingSpeakersStrip } from '../components/MeetingSpeakersStrip.js';
+import { SessionAssistant } from '../components/SessionAssistant.js';
 import { SessionRecapTab } from '../components/SessionRecapTab.js';
 import { SyncConflictsBanner } from '../components/SyncConflictsBanner.js';
 import { useHtmlMediaClock } from '../hooks/useHtmlMediaClock.js';
@@ -171,6 +173,7 @@ export function SessionDetail() {
   const [isDeleting, setIsDeleting] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [renameValue, setRenameValue] = useState('');
+  const [showAssistant, setShowAssistant] = useState(false);
   const displayTitle = session?.title ?? fallbackMeetingTitle(session?.id ?? id ?? 'unknown');
   const inTrash = Boolean(session?.deletedAt);
 
@@ -457,58 +460,118 @@ export function SessionDetail() {
         {/* Sync conflicts (Phase 6c) — hidden when nothing's pending. */}
         <SyncConflictsBanner meetingId={id ?? null} meetingTitle={displayTitle} />
 
-        {/* Tabs */}
-        <SessionDetailTabs activeTab={activeTab} onSelect={setTab} />
-      </div>
-
-      <div className="mt-6 flex min-h-0 flex-1 flex-col overflow-hidden">
-        {/* Tab content — recap stays mounted (hidden off-tab) so summary pipeline UI survives tab switches */}
-        {id && (
-          <div
-            className={
-              activeTab === 'summary' ? 'flex min-h-0 flex-1 flex-col overflow-y-auto' : 'hidden'
-            }
-            aria-hidden={activeTab !== 'summary'}
-          >
-            {recapMountedForId === id ? (
-              <SessionRecapTab key={id} meetingId={id} isLive={isLive} onReloadSession={reload} />
-            ) : (
-              <div
-                className="glass rounded-2xl p-4 text-sm"
-                style={{ color: 'var(--lumen-text-muted)' }}
+        {/* Tabs + toolbar */}
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <SessionDetailTabs activeTab={activeTab} onSelect={setTab} />
+          <div className="flex items-center gap-2 flex-shrink-0">
+            {id && !inTrash && <ExportMenu meetingId={id} sessionTitle={displayTitle} />}
+            {id && !inTrash && (
+              <button
+                type="button"
+                title="Open AI Assistant"
+                aria-pressed={showAssistant}
+                onClick={() => setShowAssistant((v) => !v)}
+                className="lumen-interactive-hover inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition-colors"
+                style={{
+                  color: showAssistant ? 'var(--lumen-accent-from)' : 'var(--lumen-text-secondary)',
+                  border: showAssistant
+                    ? '1px solid var(--lumen-accent-from)'
+                    : '1px solid var(--lumen-glass-border)',
+                  backgroundColor: showAssistant ? 'var(--lumen-status-info-bg)' : 'transparent',
+                }}
               >
-                Preparing recap…
-              </div>
+                <svg
+                  width="13"
+                  height="13"
+                  viewBox="0 0 13 13"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.6"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M2 9.5C2 10.3 2.7 11 3.5 11H10L12 13V3.5C12 2.7 11.3 2 10.5 2h-7C2.7 2 2 2.7 2 3.5V9.5z" />
+                  <circle cx="5.5" cy="6.5" r="0.6" fill="currentColor" stroke="none" />
+                  <circle cx="7.5" cy="6.5" r="0.6" fill="currentColor" stroke="none" />
+                  <circle cx="9.5" cy="6.5" r="0.6" fill="currentColor" stroke="none" />
+                </svg>
+                AI Assistant
+              </button>
             )}
           </div>
-        )}
-        {activeTab === 'transcript' && (
-          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-            <EchoTab
-              meetingId={id ?? null}
+        </div>
+      </div>
+
+      <div className="mt-6 flex min-h-0 flex-1 gap-0 overflow-hidden">
+        {/* Main tab content */}
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          {/* Tab content — recap stays mounted (hidden off-tab) so summary pipeline UI survives tab switches */}
+          {id && (
+            <div
+              className={
+                activeTab === 'summary' ? 'flex min-h-0 flex-1 flex-col overflow-y-auto' : 'hidden'
+              }
+              aria-hidden={activeTab !== 'summary'}
+            >
+              {recapMountedForId === id ? (
+                <SessionRecapTab key={id} meetingId={id} isLive={isLive} onReloadSession={reload} />
+              ) : (
+                <div
+                  className="glass rounded-2xl p-4 text-sm"
+                  style={{ color: 'var(--lumen-text-muted)' }}
+                >
+                  Preparing recap…
+                </div>
+              )}
+            </div>
+          )}
+          {activeTab === 'transcript' && (
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+              <EchoTab
+                meetingId={id ?? null}
+                isLive={isLive}
+                cloudLastSyncedAtUnixMs={cloudLastSyncedAtUnixMs ?? null}
+                onSeek={(ms) => navigate(`/sessions/${id}/playback?t=${Math.floor(ms)}`)}
+              />
+            </div>
+          )}
+          {activeTab === 'notes' && (
+            <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+              <MarginsTab meetingId={id ?? null} isLive={isLive} />
+            </div>
+          )}
+          {activeTab === 'audioPlayback' && (
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+              <PlaybackTab
+                meetingId={id ?? null}
+                isLive={isLive}
+                cloudLastSyncedAtUnixMs={cloudLastSyncedAtUnixMs ?? null}
+              />
+            </div>
+          )}
+          {activeTab === 'videoPlayback' && (
+            <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+              <VideoPlaybackTab />
+            </div>
+          )}
+        </div>
+        {/* end main tab content */}
+
+        {/* AI Assistant sliding panel */}
+        {showAssistant && id && (
+          <div
+            className="flex flex-col flex-shrink-0 overflow-hidden"
+            style={{
+              width: '340px',
+              borderLeft: '1px solid var(--lumen-glass-border)',
+            }}
+          >
+            <SessionAssistant
+              meetingId={id}
               isLive={isLive}
-              cloudLastSyncedAtUnixMs={cloudLastSyncedAtUnixMs ?? null}
-              onSeek={(ms) => navigate(`/sessions/${id}/playback?t=${Math.floor(ms)}`)}
+              onClose={() => setShowAssistant(false)}
             />
-          </div>
-        )}
-        {activeTab === 'notes' && (
-          <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
-            <MarginsTab meetingId={id ?? null} isLive={isLive} />
-          </div>
-        )}
-        {activeTab === 'audioPlayback' && (
-          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-            <PlaybackTab
-              meetingId={id ?? null}
-              isLive={isLive}
-              cloudLastSyncedAtUnixMs={cloudLastSyncedAtUnixMs ?? null}
-            />
-          </div>
-        )}
-        {activeTab === 'videoPlayback' && (
-          <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
-            <VideoPlaybackTab />
           </div>
         )}
       </div>

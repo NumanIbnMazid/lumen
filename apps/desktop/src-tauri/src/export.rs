@@ -1,0 +1,365 @@
+//! Export transcript and summary to various file formats (brief 0021).
+//!
+//! The React layer opens the native save dialog (via `@tauri-apps/plugin-dialog`)
+//! and passes the chosen path here. Rust handles all text formatting and
+//! file writing to keep business logic out of the UI layer.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use serde::Serialize;
+use tauri::State;
+use uuid::Uuid;
+
+use crate::db::{DbHandle, SummaryRow, TranscriptSegmentRow};
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
+/// Write transcript to `output_path` in the requested format.
+///
+/// `format` is one of: `"txt"`, `"srt"`, `"md"`, `"json"`.
+#[tauri::command]
+pub fn export_transcript(
+    meeting_id: String,
+    format: String,
+    output_path: String,
+    db: State<'_, Arc<DbHandle>>,
+) -> Result<(), String> {
+    let path = PathBuf::from(&output_path);
+    let segments = db
+        .get_transcript_segments(&meeting_id)
+        .map_err(|e| e.to_string())?;
+
+    let speaker_map = build_speaker_map(&db, &segments);
+
+    let content = match format.as_str() {
+        "txt" => format_transcript_txt(&segments, &speaker_map),
+        "srt" => format_transcript_srt(&segments, &speaker_map),
+        "md" => format_transcript_md(&segments, &speaker_map, &db, &meeting_id),
+        "json" => format_transcript_json(&segments, &speaker_map, &db, &meeting_id)?,
+        other => return Err(format!("Unsupported transcript format: {other}")),
+    };
+
+    std::fs::write(&path, content.as_bytes())
+        .map_err(|e| format!("Failed to write export file: {e}"))?;
+
+    let log_id = Uuid::new_v4().to_string();
+    db.insert_export_log(&log_id, &meeting_id, "transcript", &format, &output_path)
+        .map_err(|e| e.to_string())?;
+
+    Ok(())
+}
+
+/// Write AI summary to `output_path` in the requested format.
+///
+/// `format` is one of: `"txt"`, `"md"`.
+#[tauri::command]
+pub fn export_summary(
+    meeting_id: String,
+    format: String,
+    output_path: String,
+    db: State<'_, Arc<DbHandle>>,
+) -> Result<(), String> {
+    let path = PathBuf::from(&output_path);
+
+    let summary = db
+        .get_summary(&meeting_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "No summary found for this session.".to_string())?;
+
+    let meeting_title = db
+        .get_meeting(&meeting_id)
+        .ok()
+        .flatten()
+        .and_then(|m| m.title)
+        .unwrap_or_else(|| "Meeting".to_string());
+
+    let content = match format.as_str() {
+        "md" => format_summary_md(&summary, &meeting_title),
+        "txt" => format_summary_txt(&summary, &meeting_title),
+        other => return Err(format!("Unsupported summary format: {other}")),
+    };
+
+    std::fs::write(&path, content.as_bytes())
+        .map_err(|e| format!("Failed to write export file: {e}"))?;
+
+    let log_id = Uuid::new_v4().to_string();
+    db.insert_export_log(&log_id, &meeting_id, "summary", &format, &output_path)
+        .map_err(|e| e.to_string())?;
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Transcript formatters
+// ---------------------------------------------------------------------------
+
+fn format_transcript_txt(
+    segments: &[TranscriptSegmentRow],
+    speaker_map: &HashMap<String, String>,
+) -> String {
+    let mut out = String::new();
+    let mut last_speaker = String::new();
+    for seg in segments {
+        if seg.text.trim().is_empty() {
+            continue;
+        }
+        let speaker = speaker_label(&seg.speaker_id, speaker_map);
+        if speaker != last_speaker {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&speaker);
+            out.push_str(":\n");
+            last_speaker = speaker;
+        }
+        out.push_str(seg.text.trim());
+        out.push('\n');
+    }
+    out
+}
+
+fn format_transcript_srt(
+    segments: &[TranscriptSegmentRow],
+    speaker_map: &HashMap<String, String>,
+) -> String {
+    let mut out = String::new();
+    let mut index = 1u32;
+    for seg in segments {
+        if seg.text.trim().is_empty() {
+            continue;
+        }
+        let start = ms_to_srt_timestamp(seg.start_ms);
+        let end = ms_to_srt_timestamp(seg.end_ms);
+        let speaker = speaker_label(&seg.speaker_id, speaker_map);
+        out.push_str(&index.to_string());
+        out.push('\n');
+        out.push_str(&format!("{start} --> {end}\n"));
+        out.push_str(&format!("{speaker}: {}\n\n", seg.text.trim()));
+        index += 1;
+    }
+    out
+}
+
+fn format_transcript_md(
+    segments: &[TranscriptSegmentRow],
+    speaker_map: &HashMap<String, String>,
+    db: &DbHandle,
+    meeting_id: &str,
+) -> String {
+    let title = db
+        .get_meeting(meeting_id)
+        .ok()
+        .flatten()
+        .and_then(|m| m.title)
+        .unwrap_or_else(|| "Meeting Transcript".to_string());
+
+    let mut out = format!("# {title}\n\n");
+    let mut last_speaker = String::new();
+
+    for seg in segments {
+        if seg.text.trim().is_empty() {
+            continue;
+        }
+        let speaker = speaker_label(&seg.speaker_id, speaker_map);
+        let start_s = seg.start_ms / 1000;
+        let mm = start_s / 60;
+        let ss = start_s % 60;
+
+        if speaker != last_speaker {
+            out.push_str(&format!("\n**{speaker}** `[{mm:02}:{ss:02}]`\n\n"));
+            last_speaker = speaker;
+        }
+        out.push_str(seg.text.trim());
+        out.push('\n');
+    }
+    out
+}
+
+fn format_transcript_json(
+    segments: &[TranscriptSegmentRow],
+    speaker_map: &HashMap<String, String>,
+    db: &DbHandle,
+    meeting_id: &str,
+) -> Result<String, String> {
+    #[derive(Serialize)]
+    struct SegmentJson<'a> {
+        speaker: String,
+        start_ms: i64,
+        end_ms: i64,
+        text: &'a str,
+        confidence: Option<f64>,
+    }
+
+    #[derive(Serialize)]
+    struct TranscriptJson<'a> {
+        meeting_id: &'a str,
+        title: String,
+        exported_at: String,
+        segments: Vec<SegmentJson<'a>>,
+    }
+
+    let title = db
+        .get_meeting(meeting_id)
+        .ok()
+        .flatten()
+        .and_then(|m| m.title)
+        .unwrap_or_else(|| "Meeting".to_string());
+
+    let exported_at = {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        // ISO 8601 seconds-precision UTC
+        let h = (secs / 3600) % 24;
+        let m = (secs / 60) % 60;
+        let s = secs % 60;
+        // Simple date derivation (days since epoch)
+        let days = secs / 86400;
+        let (year, month, day) = days_to_ymd(days);
+        format!("{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}Z")
+    };
+
+    let seg_list: Vec<SegmentJson<'_>> = segments
+        .iter()
+        .filter(|s| !s.text.trim().is_empty())
+        .map(|s| SegmentJson {
+            speaker: speaker_label(&s.speaker_id, speaker_map),
+            start_ms: s.start_ms,
+            end_ms: s.end_ms,
+            text: s.text.trim(),
+            confidence: s.confidence,
+        })
+        .collect();
+
+    let doc = TranscriptJson {
+        meeting_id,
+        title,
+        exported_at,
+        segments: seg_list,
+    };
+
+    serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Summary formatters
+// ---------------------------------------------------------------------------
+
+fn format_summary_md(summary: &SummaryRow, title: &str) -> String {
+    let mut out = format!("# {title}\n\n");
+    for section in &summary.sections {
+        let heading = section.title.trim();
+        if !heading.is_empty() {
+            out.push_str(&format!("## {heading}\n\n"));
+        }
+        out.push_str(section.content.trim());
+        out.push_str("\n\n");
+    }
+    if !summary.action_items.is_empty() {
+        out.push_str("## Action Items\n\n");
+        for item in &summary.action_items {
+            out.push_str(&format!("- {item}\n"));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn format_summary_txt(summary: &SummaryRow, title: &str) -> String {
+    let bar = "=".repeat(title.len().min(72));
+    let mut out = format!("{title}\n{bar}\n\n");
+    for section in &summary.sections {
+        let heading = section.title.trim();
+        if !heading.is_empty() {
+            out.push_str(heading);
+            out.push('\n');
+            out.push_str(&"-".repeat(heading.len().min(40)));
+            out.push('\n');
+        }
+        // Strip markdown from content for plain-text output.
+        for line in section.content.lines() {
+            let stripped = line
+                .trim_start_matches('#')
+                .trim_start_matches('*')
+                .trim_start_matches('-')
+                .trim_start_matches('>')
+                .trim();
+            out.push_str(stripped);
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+    if !summary.action_items.is_empty() {
+        out.push_str("Action Items\n");
+        out.push_str("------------\n");
+        for item in &summary.action_items {
+            out.push_str(&format!("- {item}\n"));
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn build_speaker_map(db: &DbHandle, segments: &[TranscriptSegmentRow]) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for seg in segments {
+        if let Some(ref sid) = seg.speaker_id {
+            map.entry(sid.clone()).or_insert_with(|| {
+                db.get_speaker(sid)
+                    .ok()
+                    .flatten()
+                    .map(|sp| {
+                        sp.name
+                            .as_ref()
+                            .map(|n| n.trim())
+                            .filter(|n| !n.is_empty())
+                            .map(|n| n.to_string())
+                            .unwrap_or(sp.label)
+                    })
+                    .unwrap_or_else(|| "Speaker".to_string())
+            });
+        }
+    }
+    map
+}
+
+fn speaker_label(speaker_id: &Option<String>, map: &HashMap<String, String>) -> String {
+    speaker_id
+        .as_ref()
+        .and_then(|id| map.get(id))
+        .cloned()
+        .unwrap_or_else(|| "Speaker".to_string())
+}
+
+fn ms_to_srt_timestamp(ms: i64) -> String {
+    let total_s = ms / 1000;
+    let millis = ms % 1000;
+    let h = total_s / 3600;
+    let m = (total_s % 3600) / 60;
+    let s = total_s % 60;
+    format!("{h:02}:{m:02}:{s:02},{millis:03}")
+}
+
+/// Proleptic Gregorian calendar conversion from days-since-epoch.
+fn days_to_ymd(mut days: u64) -> (u64, u64, u64) {
+    days += 719468; // shift to civil epoch
+    let era = days / 146097;
+    let doe = days % 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m, d)
+}

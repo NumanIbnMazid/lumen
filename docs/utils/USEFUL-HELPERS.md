@@ -36,6 +36,17 @@ turso db tokens create lumen-sync-dev --expiration 90d   # optional: new LUMEN_C
 
 turso db shell lumen-sync-dev < docs/sql/turso-baseline-schema.sql
 
+## Pricing Notes
+
+### Assembly AI
+
+#### LLM Gateway
+Model -> Input -> Output -> Model Code
+GPT-5.2 -> $1.75 / 1M -> $14.00 / 1M -> gpt-5.2
+GPT-5.1 -> $1.25 / 1M -> $10.00 / 1M -> gpt-5.1
+GPT-5 Nano -> $0.05 / 1M -> $0.40 / 1M -> gpt-5-nano
+Gemini 2.5 Flash Lite -> $0.10 / 1M -> $0.40 / 1M -> gemini-2.5-flash-lite
+
 ## Others
 
 ### Windows ARM Dependencies
