@@ -14,11 +14,18 @@ import { APP_NAME } from '../lib/brand.js';
 
 marked.use({ breaks: true });
 
-const QUICK_QUESTIONS = [
+const QUICK_QUESTIONS_LIVE = [
+  'Summarise what I missed',
+  "What's been decided so far?",
+  'What are the open questions?',
+  'Catch me up in 3 bullet points',
+];
+
+const QUICK_QUESTIONS_ENDED = [
   'What are the key takeaways?',
   'What action items were discussed?',
-  'Summarise what I missed',
   'Draft a follow-up email',
+  'What decisions were made?',
 ];
 
 interface Props {
@@ -365,7 +372,7 @@ export function SessionAssistant({ meetingId, isLive, onClose }: Props) {
               <p className="text-xs font-medium" style={{ color: 'var(--lumen-text-muted)' }}>
                 Try asking:
               </p>
-              {QUICK_QUESTIONS.map((q) => (
+              {(isLive ? QUICK_QUESTIONS_LIVE : QUICK_QUESTIONS_ENDED).map((q) => (
                 <button
                   key={q}
                   type="button"
