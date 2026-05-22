@@ -174,8 +174,31 @@ export function SessionDetail() {
   const [renaming, setRenaming] = useState(false);
   const [renameValue, setRenameValue] = useState('');
   const [showAssistant, setShowAssistant] = useState(false);
+  const [assistantAnimOut, setAssistantAnimOut] = useState(false);
+  const assistantTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const displayTitle = session?.title ?? fallbackMeetingTitle(session?.id ?? id ?? 'unknown');
   const inTrash = Boolean(session?.deletedAt);
+
+  const closeAssistant = useCallback(() => {
+    if (assistantTimerRef.current) clearTimeout(assistantTimerRef.current);
+    setAssistantAnimOut(true);
+    assistantTimerRef.current = setTimeout(() => {
+      setShowAssistant(false);
+      setAssistantAnimOut(false);
+    }, 200);
+  }, []);
+
+  const openAssistant = useCallback(() => {
+    if (assistantTimerRef.current) clearTimeout(assistantTimerRef.current);
+    setAssistantAnimOut(false);
+    setShowAssistant(true);
+  }, []);
+
+  // Auto-close assistant when the recording ends.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: only run when isLive changes
+  useEffect(() => {
+    if (!isLive && showAssistant) closeAssistant();
+  }, [isLive]);
 
   const handleRestoreSession = useCallback(async () => {
     if (!id || isLive) return;
@@ -465,12 +488,12 @@ export function SessionDetail() {
           <SessionDetailTabs activeTab={activeTab} onSelect={setTab} />
           <div className="flex items-center gap-2 flex-shrink-0">
             {id && !inTrash && <ExportMenu meetingId={id} sessionTitle={displayTitle} />}
-            {id && !inTrash && (
+            {id && !inTrash && isLive && (
               <button
                 type="button"
                 title="Open AI Assistant"
                 aria-pressed={showAssistant}
-                onClick={() => setShowAssistant((v) => !v)}
+                onClick={() => (showAssistant ? closeAssistant() : openAssistant())}
                 className="lumen-interactive-hover inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition-colors"
                 style={{
                   color: showAssistant ? 'var(--lumen-accent-from)' : 'var(--lumen-text-secondary)',
@@ -559,19 +582,15 @@ export function SessionDetail() {
         {/* end main tab content */}
 
         {/* AI Assistant sliding panel */}
-        {showAssistant && id && (
+        {(showAssistant || assistantAnimOut) && id && (
           <div
-            className="flex flex-col flex-shrink-0 overflow-hidden"
+            className={`flex flex-col flex-shrink-0 overflow-hidden ${assistantAnimOut ? 'lumen-assistant-exit' : 'lumen-assistant-enter'}`}
             style={{
               width: '340px',
               borderLeft: '1px solid var(--lumen-glass-border)',
             }}
           >
-            <SessionAssistant
-              meetingId={id}
-              isLive={isLive}
-              onClose={() => setShowAssistant(false)}
-            />
+            <SessionAssistant meetingId={id} isLive={isLive} onClose={closeAssistant} />
           </div>
         )}
       </div>

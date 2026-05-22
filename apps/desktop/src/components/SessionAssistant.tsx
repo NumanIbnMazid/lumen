@@ -4,10 +4,15 @@
  * Displays a conversational interface grounded exclusively in the session
  * transcript. Shows a live badge when the session is recording, and a
  * scope notice reminding users that only this session's transcript is in context.
+ *
+ * Assistant replies are rendered as Markdown using `marked`.
  */
-import { memo, useCallback, useEffect, useRef, useState } from 'react';
+import { marked } from 'marked';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { type ChatMessage, useSessionChat } from '../hooks/useSessionChat.js';
 import { APP_NAME } from '../lib/brand.js';
+
+marked.use({ breaks: true });
 
 const QUICK_QUESTIONS = [
   'What are the key takeaways?',
@@ -32,6 +37,24 @@ function TypingDots() {
   );
 }
 
+const MarkdownContent = memo(function MarkdownContent({ content }: { content: string }) {
+  const html = useMemo(() => {
+    try {
+      const result = marked.parse(content);
+      return typeof result === 'string' ? result : content;
+    } catch {
+      return content;
+    }
+  }, [content]);
+  return (
+    <div
+      className="lumen-md"
+      // biome-ignore lint/security/noDangerouslySetInnerHtml: AI output rendered locally in desktop app
+      dangerouslySetInnerHTML={{ __html: html }}
+    />
+  );
+});
+
 const MessageBubble = memo(function MessageBubble({ msg }: { msg: ChatMessage }) {
   const isUser = msg.role === 'user';
 
@@ -39,7 +62,7 @@ const MessageBubble = memo(function MessageBubble({ msg }: { msg: ChatMessage })
     return (
       <div className="flex justify-start">
         <div
-          className="max-w-[85%] rounded-2xl rounded-tl-sm px-4 py-2.5 text-sm"
+          className="max-w-[88%] rounded-2xl rounded-tl-md px-4 py-3 text-sm"
           style={{
             backgroundColor: 'var(--lumen-glass-fill)',
             border: '1px solid var(--lumen-glass-border)',
@@ -56,7 +79,7 @@ const MessageBubble = memo(function MessageBubble({ msg }: { msg: ChatMessage })
     return (
       <div className="flex justify-start">
         <div
-          className="max-w-[85%] rounded-2xl rounded-tl-sm px-4 py-2.5 text-sm"
+          className="max-w-[88%] rounded-2xl rounded-tl-md px-4 py-3 text-sm"
           style={{
             backgroundColor: 'var(--lumen-status-warn-bg)',
             border: '1px solid var(--lumen-status-warn-border)',
@@ -72,8 +95,8 @@ const MessageBubble = memo(function MessageBubble({ msg }: { msg: ChatMessage })
   return (
     <div className={`flex ${isUser ? 'justify-end' : 'justify-start'}`}>
       <div
-        className={`max-w-[85%] rounded-2xl px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap ${
-          isUser ? 'rounded-tr-sm' : 'rounded-tl-sm'
+        className={`max-w-[88%] rounded-2xl px-4 py-3 text-sm leading-relaxed ${
+          isUser ? 'rounded-tr-md' : 'rounded-tl-md'
         }`}
         style={
           isUser
@@ -89,7 +112,11 @@ const MessageBubble = memo(function MessageBubble({ msg }: { msg: ChatMessage })
               }
         }
       >
-        {msg.content}
+        {isUser ? (
+          <span className="whitespace-pre-wrap">{msg.content}</span>
+        ) : (
+          <MarkdownContent content={msg.content} />
+        )}
       </div>
     </div>
   );
@@ -112,6 +139,8 @@ export function SessionAssistant({ meetingId, isLive, onClose }: Props) {
     const text = inputValue.trim();
     if (!text || sending) return;
     setInputValue('');
+    // Reset textarea height
+    if (inputRef.current) inputRef.current.style.height = 'auto';
     await send(text);
   }, [inputValue, sending, send]);
 
@@ -139,27 +168,59 @@ export function SessionAssistant({ meetingId, isLive, onClose }: Props) {
     <div
       className="flex flex-col h-full"
       style={{
-        backgroundColor: 'var(--lumen-glass-fill)',
-        borderLeft: '1px solid var(--lumen-glass-border)',
+        backgroundColor: 'var(--lumen-sidebar-fill)',
       }}
     >
       {/* Header */}
       <div
-        className="flex items-center justify-between px-4 py-3 flex-shrink-0"
-        style={{ borderBottom: '1px solid var(--lumen-glass-border)' }}
+        className="flex items-center justify-between px-4 py-3.5 flex-shrink-0"
+        style={{
+          borderBottom: '1px solid var(--lumen-glass-border)',
+          background: 'var(--lumen-glass-fill)',
+        }}
       >
-        <div className="flex items-center gap-2.5">
+        <div className="flex items-center gap-2">
+          {/* Bot icon */}
+          <div
+            className="flex h-7 w-7 flex-shrink-0 items-center justify-center rounded-xl"
+            style={{
+              background:
+                'linear-gradient(135deg, var(--lumen-accent-from), var(--lumen-accent-via))',
+            }}
+          >
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 14 14"
+              fill="none"
+              stroke="white"
+              strokeWidth="1.6"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M2 10C2 11 2.8 11.8 3.8 11.8H11L13 14V4C13 3 12.2 2.2 11.2 2.2h-7.4C2.8 2.2 2 3 2 4V10z" />
+              <circle cx="5.5" cy="7" r="0.7" fill="white" stroke="none" />
+              <circle cx="7.5" cy="7" r="0.7" fill="white" stroke="none" />
+              <circle cx="9.5" cy="7" r="0.7" fill="white" stroke="none" />
+            </svg>
+          </div>
           <div className="flex flex-col">
-            <span className="text-sm font-semibold" style={{ color: 'var(--lumen-text-primary)' }}>
-              AI Assistant
-            </span>
+            <div className="flex items-center gap-1.5">
+              <span
+                className="text-sm font-semibold"
+                style={{ color: 'var(--lumen-text-primary)' }}
+              >
+                AI Assistant
+              </span>
+              {isLive && (
+                <span className="lumen-pill-live text-[10px] px-1.5 py-0.5 rounded-full">Live</span>
+              )}
+            </div>
             <span className="text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
-              Scoped to this session only
+              Scoped to this session
             </span>
           </div>
-          {isLive && (
-            <span className="lumen-pill-live text-xs px-2 py-0.5 rounded-full ml-1">Live</span>
-          )}
         </div>
         <div className="flex items-center gap-1">
           {messages.length > 0 && (
@@ -200,7 +261,7 @@ export function SessionAssistant({ meetingId, isLive, onClose }: Props) {
       {/* Clear confirm */}
       {showClearConfirm && (
         <div
-          className="mx-4 my-2 rounded-xl px-3 py-2.5 flex items-center justify-between gap-3 text-sm flex-shrink-0"
+          className="mx-3 my-2 rounded-2xl px-3 py-2.5 flex items-center justify-between gap-3 text-sm flex-shrink-0"
           style={{
             backgroundColor: 'var(--lumen-status-warn-bg)',
             border: '1px solid var(--lumen-status-warn-border)',
@@ -231,12 +292,12 @@ export function SessionAssistant({ meetingId, isLive, onClose }: Props) {
       )}
 
       {/* Messages */}
-      <div className="flex-1 overflow-y-auto px-4 py-3 flex flex-col gap-3 min-h-0">
+      <div className="flex-1 overflow-y-auto px-4 py-4 flex flex-col gap-3 min-h-0">
         {isEmpty ? (
           /* Welcome state */
-          <div className="flex flex-col gap-3 pt-2">
+          <div className="flex flex-col gap-3 pt-1">
             <div
-              className="rounded-2xl rounded-tl-sm px-4 py-3 text-sm leading-relaxed"
+              className="rounded-2xl rounded-tl-md px-4 py-3.5 text-sm leading-relaxed"
               style={{
                 backgroundColor: 'var(--lumen-glass-fill)',
                 border: '1px solid var(--lumen-glass-border)',
@@ -273,7 +334,7 @@ export function SessionAssistant({ meetingId, isLive, onClose }: Props) {
 
             {/* Scope notice */}
             <div
-              className="flex items-start gap-2 rounded-xl px-3 py-2 text-xs"
+              className="flex items-start gap-2 rounded-xl px-3 py-2.5 text-xs"
               style={{
                 backgroundColor: 'var(--lumen-status-info-bg)',
                 border: '1px solid var(--lumen-status-info-border)',
@@ -300,7 +361,7 @@ export function SessionAssistant({ meetingId, isLive, onClose }: Props) {
             </div>
 
             {/* Quick questions */}
-            <div className="flex flex-col gap-1.5">
+            <div className="flex flex-col gap-1.5 mt-1">
               <p className="text-xs font-medium" style={{ color: 'var(--lumen-text-muted)' }}>
                 Try asking:
               </p>
@@ -308,10 +369,11 @@ export function SessionAssistant({ meetingId, isLive, onClose }: Props) {
                 <button
                   key={q}
                   type="button"
-                  className="lumen-interactive-hover text-left rounded-xl px-3 py-2 text-sm"
+                  className="lumen-interactive-hover text-left rounded-xl px-3 py-2.5 text-sm transition-colors"
                   style={{
                     color: 'var(--lumen-text-secondary)',
                     border: '1px solid var(--lumen-glass-border)',
+                    backgroundColor: 'var(--lumen-glass-fill)',
                   }}
                   onClick={() => handleQuickQuestion(q)}
                 >
@@ -329,11 +391,11 @@ export function SessionAssistant({ meetingId, isLive, onClose }: Props) {
 
       {/* Input */}
       <div
-        className="px-4 py-3 flex-shrink-0"
+        className="px-3 py-3 flex-shrink-0"
         style={{ borderTop: '1px solid var(--lumen-glass-border)' }}
       >
         <div
-          className="flex items-end gap-2 rounded-xl px-3 py-2"
+          className="flex items-end gap-2 rounded-2xl px-3 py-2.5"
           style={{
             backgroundColor: 'var(--lumen-input-fill)',
             border: '1px solid var(--lumen-input-border)',
@@ -352,7 +414,6 @@ export function SessionAssistant({ meetingId, isLive, onClose }: Props) {
             disabled={sending}
             onChange={(e) => {
               setInputValue(e.target.value);
-              // Auto-resize.
               e.target.style.height = 'auto';
               e.target.style.height = `${e.target.scrollHeight}px`;
             }}
@@ -362,14 +423,14 @@ export function SessionAssistant({ meetingId, isLive, onClose }: Props) {
             type="button"
             disabled={!inputValue.trim() || sending}
             onClick={() => void handleSend()}
-            className="flex-shrink-0 rounded-lg p-1.5 transition-opacity"
+            className="flex-shrink-0 rounded-xl p-1.5 transition-all"
             style={{
               background:
                 !inputValue.trim() || sending
                   ? 'var(--lumen-hover-surface)'
                   : 'linear-gradient(135deg, var(--lumen-accent-from), var(--lumen-accent-via))',
               color: !inputValue.trim() || sending ? 'var(--lumen-text-muted)' : '#fff',
-              opacity: !inputValue.trim() || sending ? 0.5 : 1,
+              opacity: !inputValue.trim() || sending ? 0.4 : 1,
             }}
             aria-label="Send message"
           >
@@ -389,7 +450,7 @@ export function SessionAssistant({ meetingId, isLive, onClose }: Props) {
           </button>
         </div>
         <p className="mt-1.5 text-center text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
-          ↵ to send · Shift+↵ new line
+          ↵ send &nbsp;·&nbsp; ⇧↵ new line
         </p>
       </div>
     </div>
