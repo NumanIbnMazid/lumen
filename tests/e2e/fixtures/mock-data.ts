@@ -178,24 +178,9 @@ export const MOCK_SUMMARY = {
     },
   ],
   actionItems: [
-    {
-      id: 'ai-001',
-      summaryId: 'sum-001',
-      position: 0,
-      text: 'Alex: Write design doc for two-pass diarization refinement algorithm',
-    },
-    {
-      id: 'ai-002',
-      summaryId: 'sum-001',
-      position: 1,
-      text: 'Sam: Benchmark latency on Windows WebView2 for parity check',
-    },
-    {
-      id: 'ai-003',
-      summaryId: 'sum-001',
-      position: 2,
-      text: 'Jordan: Test conflict resolution UX with the mobile team before release',
-    },
+    'Alex: Write design doc for two-pass diarization refinement algorithm',
+    'Sam: Benchmark latency on Windows WebView2 for parity check',
+    'Jordan: Test conflict resolution UX with the mobile team before release',
   ],
   timestamps: [
     { id: 'ts-001', summaryId: 'sum-001', label: 'Transcription pipeline walkthrough', timeS: 23 },
@@ -227,6 +212,9 @@ export const MOCK_NOTES = [
 // ── Settings (full) ───────────────────────────────────────────────────────────
 
 export const MOCK_SETTINGS = {
+  // configRevision is required — save_settings returns it incremented; without it
+  // normalizeSettingsInbound throws on the response.
+  configRevision: 1,
   theme: 'midnight',
   locale: 'en',
   firstRunComplete: true,
@@ -236,23 +224,49 @@ export const MOCK_SETTINGS = {
   summaryTemplate: 'meeting',
   summaryOutputLanguage: 'en',
   summaryDetailLevel: 'standard',
+  summaryExtraInstructions: '',
   summaryAutoGenerate: false,
   speechmaticsApiKey: 'test-api-key-xxxx',
+  speechmaticsRegion: 'eu1',
+  liveCaptionMode: 'enhanced',
+  liveTranscriptMode: 'accuracy',
+  liveTranscriptMaxDelay: 0.7,
+  liveTranscriptSkipToLiveEnabled: false,
+  liveTranscriptUplinkMaxSeconds: 2,
+  liveTranscriptSkipToLiveAfterSeconds: 1,
+  liveTranscriptSkipToLiveKeepMs: 300,
+  transcriptionBackend: 'speechmatics',
+  assemblyAiApiKey: null,
+  assemblyAiLlmGatewayModel: 'gpt-5-nano',
+  assemblyAiLlmGatewayRegion: 'us',
+  hfToken: null,
+  speakerMatchThreshold: 0.82,
+  recordingsDirectory: '',
   cloudSyncEnabled: false,
   cloudAccountProfile: null,
+  summaryTemplateStoreVersion: null,
   summaryCustomTemplates: [
     {
       id: 'custom-001',
       name: 'Engineering Review',
+      icon: 'document-text',
+      createdBy: 'you',
       sessionContext: 'Technical engineering review with architecture decisions and action items',
+      instructions: '',
       sections: [
         {
           id: 'cs-001',
           title: 'Architecture Decisions',
-          description: 'Key technical decisions made',
+          details: 'Key technical decisions made',
+          group: '',
         },
-        { id: 'cs-002', title: 'Action Items', description: 'Follow-up tasks with owners' },
-        { id: 'cs-003', title: 'Open Questions', description: 'Unresolved technical questions' },
+        { id: 'cs-002', title: 'Action Items', details: 'Follow-up tasks with owners', group: '' },
+        {
+          id: 'cs-003',
+          title: 'Open Questions',
+          details: 'Unresolved technical questions',
+          group: '',
+        },
       ],
       createdAt: NOW_MS - 86_400_000,
     },

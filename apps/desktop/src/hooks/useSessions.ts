@@ -52,7 +52,7 @@ export function useSessions(filter: SessionsFilter = {}): UseSessionsReturn {
         to_ms: toMs,
         toMs,
       });
-      setSessions(rows);
+      setSessions(rows ?? []);
     } catch {
       // ignore
     } finally {
