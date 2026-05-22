@@ -232,7 +232,7 @@ function VoicesLibraryOverviewCard() {
     void (async () => {
       const r = await invokeWithFeedback<VoiceLibraryProfile[]>('list_voice_library_profiles');
       if (cancelled) return;
-      if (r.ok) setProfiles(r.data);
+      if (r.ok) setProfiles(r.data ?? []);
       else setProfiles([]);
       setLoading(false);
     })();
