@@ -1090,7 +1090,7 @@ impl DbHandle {
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap_or(0);
             drop(probe);
-            if v != 0 && v != LUMEN_SCHEMA_VERSION {
+            if v != LUMEN_SCHEMA_VERSION {
                 backup_and_remove_legacy_db(&path)?;
             }
         }
