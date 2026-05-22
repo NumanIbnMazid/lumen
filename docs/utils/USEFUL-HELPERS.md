@@ -35,3 +35,16 @@ turso db show lumen-sync-dev --url   # put this in LUMEN_CLOUD_SYNC_URL
 turso db tokens create lumen-sync-dev --expiration 90d   # optional: new LUMEN_CLOUD_SYNC_AUTH_TOKEN
 
 turso db shell lumen-sync-dev < docs/sql/turso-baseline-schema.sql
+
+## Others
+
+### Windows ARM Dependencies
+
+- Visual Studio Build Tools
+- MSBuild Support for LLVM (clang-cl) toolset
+- C++ Clang Compiler for Windows (20.1.8)
+- MSVC Build Tools for ARM/ARM64EC (Latest)
+
+### Github Workflow
+
+- Run Github Workflow: gh workflow run release.yml --ref v0.1.0
