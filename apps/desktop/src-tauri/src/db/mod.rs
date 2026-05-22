@@ -1277,46 +1277,107 @@ impl DbHandle {
     }
 
     /// Persists `install_device_id` in `app_meta` and ensures a matching `device` row (brief 0014 §B).
+    ///
+    /// Handles two recovery cases that arise from DB recreation (schema version mismatch):
+    ///
+    /// 1. `app_meta` is empty → before minting a new UUID, adopt any device row that matches
+    ///    this machine (same label + platform) and already has recordings referencing it.
+    ///
+    /// 2. `app_meta` has a UUID but that device has no recordings while another device with
+    ///    the same machine attributes does → the stored UUID is the post-recreation duplicate;
+    ///    adopt the device that has recordings, tombstone the duplicate (set `removed_at`) so
+    ///    it disappears from the Settings UI and gets a tombstone pushed to Turso.
     pub fn ensure_install_device_registered(&self) -> Result<(), DbError> {
         let now = now_ms();
         let label = install_device_label();
         let platform = install_device_platform_slug().to_string();
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
-        let id_opt: Option<String> = tx
+
+        let stored: Option<String> = tx
             .query_row(
                 "SELECT value FROM app_meta WHERE key = ?1 LIMIT 1",
                 params![INSTALL_DEVICE_ID_META_KEY],
                 |r| r.get(0),
             )
-            .optional()?;
-        let id = match id_opt {
-            Some(id) if !id.trim().is_empty() => id.trim().to_string(),
-            _ => {
-                // No stored ID — fresh install or DB was recreated and lost app_meta.
-                // Before minting a new UUID, check if a device row already exists that
-                // matches this machine (same label + platform) AND has recordings
-                // referencing it. This recovers from the DB-recreation case where the
-                // old device ID was lost but cloud-synced device/recording rows are
-                // already present in the new DB.
-                let existing_match: Option<String> = tx
+            .optional()?
+            .map(|s: String| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        // Helper: find a device matching this machine that owns recordings.
+        // Excludes `exclude_id` so we can skip the currently-stored ID when
+        // checking for a better alternative.
+        let find_recording_owner = |exclude_id: Option<&str>| -> rusqlite::Result<Option<String>> {
+            let exclude = exclude_id.unwrap_or("");
+            tx.query_row(
+                "SELECT d.id FROM device d \
+                 WHERE (?1 = '' OR d.id != ?1) \
+                   AND d.label = ?2 AND d.platform = ?3 AND d.removed_at IS NULL \
+                   AND EXISTS (SELECT 1 FROM recording r \
+                               WHERE r.origin_device_id = d.id \
+                                 AND r.deleted_at IS NULL LIMIT 1) \
+                 ORDER BY d.last_seen_at DESC LIMIT 1",
+                params![exclude, &label, &platform],
+                |r| r.get(0),
+            )
+            .optional()
+        };
+
+        let id: String = match stored {
+            Some(ref sid) => {
+                // We have a stored ID. Check whether it actually owns any recordings.
+                // If not, look for another device (same machine) that does — that's the
+                // pre-recreation ID we should be using instead.
+                let stored_has_recordings: bool = tx
                     .query_row(
-                        "SELECT d.id FROM device d \
-                         WHERE d.label = ?1 AND d.platform = ?2 \
-                         AND EXISTS (SELECT 1 FROM recording r WHERE r.origin_device_id = d.id LIMIT 1) \
-                         ORDER BY d.last_seen_at DESC LIMIT 1",
-                        params![&label, &platform],
-                        |r| r.get(0),
+                        "SELECT 1 FROM recording WHERE origin_device_id = ?1 \
+                         AND deleted_at IS NULL LIMIT 1",
+                        params![sid],
+                        |_| Ok(true),
                     )
-                    .optional()?;
-                let new_id = existing_match.unwrap_or_else(|| Uuid::new_v4().to_string());
+                    .optional()?
+                    .unwrap_or(false);
+
+                if !stored_has_recordings {
+                    if let Some(better_id) = find_recording_owner(Some(sid))? {
+                        // Adopt the device that owns the recordings.
+                        tx.execute(
+                            "INSERT OR REPLACE INTO app_meta (key, value) VALUES (?1, ?2)",
+                            params![INSTALL_DEVICE_ID_META_KEY, &better_id],
+                        )?;
+                        // Tombstone the orphaned duplicate so it vanishes from the
+                        // Settings device list and a removed_at tombstone is pushed to Turso.
+                        tx.execute(
+                            "UPDATE device SET removed_at = ?1 \
+                             WHERE id = ?2 AND removed_at IS NULL",
+                            params![now, sid],
+                        )?;
+                        Self::sync_enqueue_row_push_conn(&*tx, SyncPushTable::Device, sid)?;
+                        log::info!(
+                            "[lumen] device: adopted {} (has recordings); tombstoned orphan {}",
+                            &better_id,
+                            sid
+                        );
+                        better_id
+                    } else {
+                        sid.clone()
+                    }
+                } else {
+                    sid.clone()
+                }
+            }
+            None => {
+                // No stored ID — fresh install or app_meta wiped by DB recreation.
+                // Adopt any existing device with recordings before minting a new UUID.
+                let id = find_recording_owner(None)?.unwrap_or_else(|| Uuid::new_v4().to_string());
                 tx.execute(
                     "INSERT OR REPLACE INTO app_meta (key, value) VALUES (?1, ?2)",
-                    params![INSTALL_DEVICE_ID_META_KEY, &new_id],
+                    params![INSTALL_DEVICE_ID_META_KEY, &id],
                 )?;
-                new_id
+                id
             }
         };
+
         let exists: Option<i64> = tx
             .query_row(
                 "SELECT 1 FROM device WHERE id = ?1 LIMIT 1",
@@ -1332,7 +1393,8 @@ impl DbHandle {
             )?;
         } else {
             tx.execute(
-                "UPDATE device SET label = ?1, last_seen_at = ?2 WHERE id = ?3",
+                "UPDATE device SET label = ?1, last_seen_at = ?2, removed_at = NULL \
+                 WHERE id = ?3",
                 params![&label, now, &id],
             )?;
         }
@@ -7674,6 +7736,69 @@ mod overlapping_schema_migration_tests {
         db.insert_recording("m-dev", "m-dev").unwrap();
         let origin = db.recording_row_origin_device_id("m-dev").unwrap();
         assert_eq!(origin.as_deref(), Some(did.as_str()));
+    }
+
+    #[test]
+    fn ensure_install_adopts_device_with_recordings_over_orphan() {
+        // Simulates a DB recreation: app_meta has a new UUID (orphan, no recordings)
+        // but a cloud-pulled device with the same machine label/platform has recordings.
+        // ensure_install_device_registered must adopt the one with recordings and
+        // tombstone the orphan.
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+
+        // Grab the UUID that open_in_memory assigned (this is the "orphan" created
+        // after a hypothetical DB recreation).
+        let orphan_id = db.install_device_id().unwrap().expect("orphan id");
+
+        // Simulate cloud-sync pulling an older device row for the same machine that
+        // has a recording referencing it (origin_device_id = old_id).
+        let old_id = uuid::Uuid::new_v4().to_string();
+        let now = super::now_ms();
+        let label = super::install_device_label();
+        let platform = super::install_device_platform_slug().to_string();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO device (id, user_id, label, platform, created_at, last_seen_at) \
+                 VALUES (?1, '', ?2, ?3, ?4, ?5)",
+                rusqlite::params![&old_id, &label, &platform, now - 1000, now - 1000],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO meeting (id, status, created_at) VALUES ('m-old', 'ended', ?1)",
+                rusqlite::params![now - 2000],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO recording (id, meeting_id, status, created_at, origin_device_id) \
+                 VALUES ('r-old', 'm-old', 'ended', ?1, ?2)",
+                rusqlite::params![now - 2000, &old_id],
+            )
+            .unwrap();
+        }
+
+        // Re-run registration — should detect orphan has no recordings, adopt old_id.
+        db.ensure_install_device_registered().unwrap();
+
+        let adopted = db.install_device_id().unwrap().expect("adopted id");
+        assert_eq!(adopted, old_id, "should adopt device that owns recordings");
+
+        // Orphan must be tombstoned.
+        let orphan_removed: Option<i64> = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT removed_at FROM device WHERE id = ?1",
+                rusqlite::params![&orphan_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap()
+        };
+        assert!(
+            orphan_removed.is_some(),
+            "orphan device must have removed_at set"
+        );
     }
 
     #[test]
