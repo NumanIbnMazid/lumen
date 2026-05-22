@@ -460,6 +460,30 @@ CREATE TABLE IF NOT EXISTS user_preferences (
     deleted_at      INTEGER,
     row_version     INTEGER NOT NULL DEFAULT 1
 );
+
+-- Session-scoped AI assistant chat history (local-only, not synced to Turso).
+CREATE TABLE IF NOT EXISTS session_chat_message (
+    id          TEXT PRIMARY KEY,
+    meeting_id  TEXT NOT NULL,
+    role        TEXT NOT NULL CHECK(role IN ('user','assistant')),
+    content     TEXT NOT NULL,
+    model       TEXT,
+    created_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chat_meeting
+    ON session_chat_message(meeting_id, created_at);
+
+-- Export log: one row per file exported from a session.
+CREATE TABLE IF NOT EXISTS export_log (
+    id          TEXT PRIMARY KEY,
+    meeting_id  TEXT NOT NULL,
+    kind        TEXT NOT NULL CHECK(kind IN ('transcript','summary')),
+    format      TEXT NOT NULL CHECK(format IN ('txt','srt','md','json')),
+    output_path TEXT NOT NULL,
+    created_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_export_log_meeting
+    ON export_log(meeting_id, created_at DESC);
 ";
 
 /// Back up a legacy SQLite file (different `user_version` than the target)
@@ -753,6 +777,17 @@ pub struct WipeVoiceDataReport {
     pub voice_embeddings: usize,
     pub voice_profile_identifiers: usize,
     pub affected_meetings: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMessageRow {
+    pub id: String,
+    pub meeting_id: String,
+    pub role: String,
+    pub content: String,
+    pub model: Option<String>,
+    pub created_at: i64,
 }
 
 // ---------------------------------------------------------------------------
@@ -4112,6 +4147,83 @@ impl DbHandle {
         if let Some(ref mid) = meeting_id {
             Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Meeting, mid)?;
         }
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Session AI chat messages
+    // -------------------------------------------------------------------------
+
+    pub fn insert_chat_message(
+        &self,
+        id: &str,
+        meeting_id: &str,
+        role: &str,
+        content: &str,
+        model: Option<&str>,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO session_chat_message (id, meeting_id, role, content, model, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, meeting_id, role, content, model, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_chat_messages_for_meeting(
+        &self,
+        meeting_id: &str,
+    ) -> Result<Vec<ChatMessageRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, meeting_id, role, content, model, created_at
+             FROM session_chat_message
+             WHERE meeting_id = ?1
+             ORDER BY created_at ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![meeting_id], |r| {
+                Ok(ChatMessageRow {
+                    id: r.get(0)?,
+                    meeting_id: r.get(1)?,
+                    role: r.get(2)?,
+                    content: r.get(3)?,
+                    model: r.get(4)?,
+                    created_at: r.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn delete_chat_messages_for_meeting(&self, meeting_id: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM session_chat_message WHERE meeting_id = ?1",
+            params![meeting_id],
+        )?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Export log
+    // -------------------------------------------------------------------------
+
+    pub fn insert_export_log(
+        &self,
+        id: &str,
+        meeting_id: &str,
+        kind: &str,
+        format: &str,
+        output_path: &str,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO export_log (id, meeting_id, kind, format, output_path, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, meeting_id, kind, format, output_path, now_ms()],
+        )?;
         Ok(())
     }
 

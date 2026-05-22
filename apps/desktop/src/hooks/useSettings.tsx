@@ -114,6 +114,8 @@ export interface Settings {
   recordingsDirectory: string;
   /** Local profile fields for the signed-in account (shown in Account). */
   cloudAccountProfile: CloudAccountProfile;
+  /** AI Assistant chat model slug for the AssemblyAI LLM Gateway. Default: gemini-2.5-flash-lite */
+  chatModel: string;
 }
 
 interface UseSettingsReturn {
@@ -270,6 +272,11 @@ export function normalizeSettingsInbound(s: Settings): Settings {
     cloudAccountProfile: normalizeCloudAccountProfile(
       (s as { cloudAccountProfile?: unknown }).cloudAccountProfile
     ),
+    chatModel:
+      typeof (s as { chatModel?: unknown }).chatModel === 'string' &&
+      (s as { chatModel?: unknown }).chatModel
+        ? ((s as { chatModel?: unknown }).chatModel as string).trim()
+        : 'gemini-2.5-flash-lite',
   };
 }
 

@@ -40,6 +40,7 @@ function baseSettings(overrides: Partial<Settings> = {}): Settings {
       jobTitle: '',
       avatarFileName: null,
     },
+    chatModel: 'gemini-2.5-flash-lite',
     ...overrides,
   };
 }
