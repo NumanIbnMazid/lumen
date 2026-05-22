@@ -16,7 +16,6 @@ import {
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useSettings } from '../hooks/useSettings.js';
 import { presentAppError } from '../lib/globalErrorHandlers.js';
-import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import {
   clearPipelineState,
   readPipelineState,
@@ -430,7 +429,12 @@ function SessionRecapTabInner({
           clearPipelineState(meetingId);
           setPhase('error');
           generationBaselineCreatedAtRef.current = null;
-          presentAppError(payload.message ?? 'Recap generation failed');
+          setRegenBusy(false);
+          const msg =
+            typeof payload.message === 'string' && payload.message
+              ? payload.message
+              : 'Recap generation failed. Try again.';
+          setError(msg);
         },
       ],
       [
@@ -518,19 +522,23 @@ function SessionRecapTabInner({
     const t = Date.now();
     writePipelineState(meetingId, 'summarizing', t);
     setPhase('summarizing');
-    const gen = await invokeWithFeedback<void>('generate_summary', {
-      meeting_id: meetingId,
-      meetingId,
-      template: sessionTemplate,
-      output_language: sessionLanguage,
-      outputLanguage: sessionLanguage,
-      detail_level: sessionDetailLevel,
-      detailLevel: sessionDetailLevel,
-    });
-    if (!gen.ok) {
+    try {
+      await invoke<void>('generate_summary', {
+        meeting_id: meetingId,
+        meetingId,
+        template: sessionTemplate,
+        output_language: sessionLanguage,
+        outputLanguage: sessionLanguage,
+        detail_level: sessionDetailLevel,
+        detailLevel: sessionDetailLevel,
+      });
+    } catch (e) {
       clearPipelineState(meetingId);
       setPhase('error');
       generationBaselineCreatedAtRef.current = null;
+      setError(typeof e === 'string' && e ? e : 'Could not start recap generation. Try again.');
+      setRegenBusy(false);
+      return;
     }
     setRegenBusy(false);
   };
