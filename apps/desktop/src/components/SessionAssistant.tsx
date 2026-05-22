@@ -184,6 +184,7 @@ export function SessionAssistant({ meetingId, isLive, onClose }: Props) {
         style={{
           borderBottom: '1px solid var(--lumen-glass-border)',
           background: 'var(--lumen-glass-fill)',
+          borderRadius: '16px 16px 0 0',
         }}
       >
         <div className="flex items-center gap-2">
