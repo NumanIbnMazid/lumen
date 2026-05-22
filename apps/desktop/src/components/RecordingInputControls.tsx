@@ -106,7 +106,7 @@ export function RecordingInputControls({ className = '' }: { className?: string 
 
   useEffect(() => {
     void invokeWithFeedback<AudioDeviceRow[]>('list_audio_input_devices').then((r) => {
-      if (r.ok) setDevices(r.data);
+      if (r.ok) setDevices(r.data ?? []);
     });
   }, []);
 

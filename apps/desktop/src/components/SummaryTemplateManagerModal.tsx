@@ -509,8 +509,9 @@ export function SummaryTemplateManagerModal({
   };
 
   return createPortal(
-    <div
-      className="fixed inset-0 z-[2147483000] flex items-center justify-center p-3 sm:p-5"
+    <dialog
+      aria-modal="true"
+      className="fixed inset-0 z-[2147483000] flex items-center justify-center border-0 bg-transparent p-3 sm:p-5"
       style={{ background: 'var(--lumen-modal-scrim, rgb(0 0 0 / 0.5))' }}
       aria-label="Summary template manager"
       onMouseDown={(e) => {
@@ -1094,7 +1095,7 @@ export function SummaryTemplateManagerModal({
           ) : null}
         </div>
       )}
-    </div>,
+    </dialog>,
     portalTarget
   );
 }

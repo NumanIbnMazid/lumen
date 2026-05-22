@@ -171,11 +171,92 @@ jobs:
             librsvg2-dev \
             libasound2-dev
 
+      # Windows ARM64 build requirements:
+      #   • MSVC ARM64 toolchain (link.exe for aarch64-pc-windows-msvc)
+      #   • LLVM/clang-cl (clang-cl toolset required by whisper-rs / whisper.cpp CMake build)
+      #   • ARM64EC support (for newer Windows SDK interop)
+      #
+      # The windows-11-arm runner is a native ARM64 host, so Rust compiles natively.
+      # VS Build Tools are pre-installed but the ARM64 MSVC + LLVM components may be
+      # absent; we add them here.  The resulting installer is fully self-contained —
+      # end users do NOT need Visual Studio or LLVM to run the installed app.
+      - name: Install Windows ARM64 build tools (MSVC ARM64 + LLVM/clang-cl)
+        if: matrix.target == 'aarch64-pc-windows-msvc'
+        shell: pwsh
+        run: |
+          # ── 1. LLVM / clang-cl ──────────────────────────────────────────────
+          # Prefer a native WoA64 build; fall back to x64 (runs under emulation).
+          $llvmVer = "20.1.8"
+          $urls = @(
+            "https://github.com/llvm/llvm-project/releases/download/llvmorg-$llvmVer/LLVM-$llvmVer-woa64.exe",
+            "https://github.com/llvm/llvm-project/releases/download/llvmorg-$llvmVer/LLVM-$llvmVer-win64.exe"
+          )
+          $llvmInstalled = $false
+          foreach ($url in $urls) {
+            try {
+              Write-Host "Trying LLVM from $url"
+              Invoke-WebRequest -Uri $url -OutFile "LLVM-installer.exe" -UseBasicParsing -TimeoutSec 120
+              Start-Process -FilePath ".\LLVM-installer.exe" -ArgumentList "/S" -Wait -NoNewWindow
+              $llvmInstalled = $true
+              Write-Host "LLVM $llvmVer installed"
+              break
+            } catch { Write-Host "Download failed: $_" }
+          }
+          if (-not $llvmInstalled) { Write-Warning "LLVM could not be installed; clang-cl may be unavailable" }
+          # Add LLVM to PATH for subsequent steps
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          if (Test-Path $llvmBin) {
+            "$llvmBin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+
+          # ── 2. MSVC ARM64 + ARM64EC + LLVM toolset via VS installer ─────────
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsInstaller = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vs_installer.exe"
+          if (Test-Path $vsInstaller) {
+            $vsPath = & $vswhere -latest -products * -property installationPath 2>$null
+            if ($vsPath) {
+              Write-Host "Modifying VS installation at $vsPath"
+              $args = @(
+                "modify",
+                "--installPath", $vsPath,
+                "--add", "Microsoft.VisualStudio.Component.VC.Tools.ARM64",
+                "--add", "Microsoft.VisualStudio.Component.VC.Tools.ARM64EC",
+                "--add", "Microsoft.VisualStudio.Component.VC.Llvm.Clang",
+                "--add", "Microsoft.VisualStudio.Component.VC.Llvm.ClangToolset",
+                "--quiet", "--norestart", "--wait"
+              )
+              Start-Process -FilePath $vsInstaller -ArgumentList $args -Wait -NoNewWindow
+              Write-Host "VS ARM64 + LLVM components installed"
+            } else {
+              Write-Warning "vswhere found no VS installation to modify"
+            }
+          } else {
+            # Headless install of VS Build Tools with required components
+            Write-Host "VS installer not found — downloading VS Build Tools"
+            $btUrl = "https://aka.ms/vs/17/release/vs_buildtools.exe"
+            Invoke-WebRequest -Uri $btUrl -OutFile "vs_buildtools.exe" -UseBasicParsing
+            $args = @(
+              "--quiet", "--norestart", "--wait",
+              "--add", "Microsoft.VisualStudio.Workload.VCTools",
+              "--add", "Microsoft.VisualStudio.Component.VC.Tools.ARM64",
+              "--add", "Microsoft.VisualStudio.Component.VC.Tools.ARM64EC",
+              "--add", "Microsoft.VisualStudio.Component.VC.Llvm.Clang",
+              "--add", "Microsoft.VisualStudio.Component.VC.Llvm.ClangToolset"
+            )
+            Start-Process -FilePath ".\vs_buildtools.exe" -ArgumentList $args -Wait -NoNewWindow
+            Write-Host "VS Build Tools installed"
+          }
+
       # Pass `--target` to the Tauri CLI (`tauri build -t`), not after `--` as runner-only args.
       # Otherwise Cargo emits `target/<triple>/release/` but the bundler resolves `target/release/` -> ENOENT.
       - name: Build Tauri app
         working-directory: apps/desktop
         run: pnpm tauri build --target ${{ matrix.target }}
+        env:
+          # Let clang-cl find the ARM64 MSVC headers / libs when building C extensions.
+          # whisper.cpp's CMakeLists picks up CC/CXX only when the generator is Ninja or Makefiles;
+          # the MSVC generator uses whatever cl.exe / clang-cl is on PATH.
+          LIBCLANG_PATH: ${{ matrix.target == 'aarch64-pc-windows-msvc' && 'C:\Program Files\LLVM\bin' || '' }}
 
       # Authenticode-sign Windows installers so Smart App Control / SmartScreen trust them
       # without Defender exclusions. Configure repo secrets WINDOWS_CODESIGN_PFX_BASE64 + PASSWORD.

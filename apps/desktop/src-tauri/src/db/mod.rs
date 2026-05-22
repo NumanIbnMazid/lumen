@@ -3169,15 +3169,6 @@ impl DbHandle {
         Ok(())
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn apply_device_from_remote_pull(
-        &self,
-        row: &crate::sync::DevicePushRow,
-    ) -> Result<(), DbError> {
-        let conn = self.conn.lock().unwrap();
-        Self::apply_device_from_remote_pull_conn(&conn, row)
-    }
-
     pub(crate) fn apply_user_preferences_from_remote_pull_conn(
         conn: &Connection,
         row: &crate::sync::UserPreferencesPushRow,
@@ -3199,15 +3190,6 @@ impl DbHandle {
         Ok(())
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn apply_user_preferences_from_remote_pull(
-        &self,
-        row: &crate::sync::UserPreferencesPushRow,
-    ) -> Result<(), DbError> {
-        let conn = self.conn.lock().unwrap();
-        Self::apply_user_preferences_from_remote_pull_conn(&conn, row)
-    }
-
     pub(crate) fn apply_voice_profile_from_remote_pull_conn(
         conn: &Connection,
         row: &crate::sync::VoiceProfilePushRow,
@@ -3225,15 +3207,6 @@ impl DbHandle {
             ],
         )?;
         Ok(())
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn apply_voice_profile_from_remote_pull(
-        &self,
-        row: &crate::sync::VoiceProfilePushRow,
-    ) -> Result<(), DbError> {
-        let conn = self.conn.lock().unwrap();
-        Self::apply_voice_profile_from_remote_pull_conn(&conn, row)
     }
 
     pub(crate) fn apply_voice_profile_identifier_from_remote_pull_conn(
@@ -3255,15 +3228,6 @@ impl DbHandle {
             ],
         )?;
         Ok(())
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn apply_voice_profile_identifier_from_remote_pull(
-        &self,
-        row: &crate::sync::VoiceProfileIdentifierPushRow,
-    ) -> Result<(), DbError> {
-        let conn = self.conn.lock().unwrap();
-        Self::apply_voice_profile_identifier_from_remote_pull_conn(&conn, row)
     }
 
     /// Merges remote recording metadata without clobbering a local `encrypted_path` (brief 0014).
@@ -3348,15 +3312,6 @@ impl DbHandle {
         Ok(())
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn apply_summary_from_remote_pull(
-        &self,
-        row: &crate::sync::SummaryPushRow,
-    ) -> Result<(), DbError> {
-        let conn = self.conn.lock().unwrap();
-        Self::apply_summary_from_remote_pull_conn(&conn, row)
-    }
-
     pub(crate) fn apply_summary_section_from_remote_pull_conn(
         conn: &Connection,
         row: &crate::sync::SummarySectionPushRow,
@@ -3403,15 +3358,6 @@ impl DbHandle {
         Ok(())
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn apply_summary_section_from_remote_pull(
-        &self,
-        row: &crate::sync::SummarySectionPushRow,
-    ) -> Result<(), DbError> {
-        let conn = self.conn.lock().unwrap();
-        Self::apply_summary_section_from_remote_pull_conn(&conn, row)
-    }
-
     pub(crate) fn apply_summary_action_item_from_remote_pull_conn(
         conn: &Connection,
         row: &crate::sync::SummaryActionItemPushRow,
@@ -3450,15 +3396,6 @@ impl DbHandle {
         Ok(())
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn apply_summary_action_item_from_remote_pull(
-        &self,
-        row: &crate::sync::SummaryActionItemPushRow,
-    ) -> Result<(), DbError> {
-        let conn = self.conn.lock().unwrap();
-        Self::apply_summary_action_item_from_remote_pull_conn(&conn, row)
-    }
-
     pub(crate) fn apply_summary_timestamp_from_remote_pull_conn(
         conn: &Connection,
         row: &crate::sync::SummaryTimestampPushRow,
@@ -3491,15 +3428,6 @@ impl DbHandle {
         Ok(())
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn apply_summary_timestamp_from_remote_pull(
-        &self,
-        row: &crate::sync::SummaryTimestampPushRow,
-    ) -> Result<(), DbError> {
-        let conn = self.conn.lock().unwrap();
-        Self::apply_summary_timestamp_from_remote_pull_conn(&conn, row)
-    }
-
     pub(crate) fn apply_private_note_from_remote_pull_conn(
         conn: &Connection,
         row: &crate::sync::PrivateNotePushRow,
@@ -3523,15 +3451,6 @@ impl DbHandle {
             ],
         )?;
         Ok(())
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn apply_private_note_from_remote_pull(
-        &self,
-        row: &crate::sync::PrivateNotePushRow,
-    ) -> Result<(), DbError> {
-        let conn = self.conn.lock().unwrap();
-        Self::apply_private_note_from_remote_pull_conn(&conn, row)
     }
 
     /// Mark a meeting as completed and store its duration.
@@ -7197,24 +7116,6 @@ fn unix_ms_to_date_label(ms: i64) -> String {
 
 fn is_leap(year: i64) -> bool {
     (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
-}
-
-#[cfg(test)]
-pub(crate) fn f32_to_blob(v: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(v.len() * 4);
-    for n in v {
-        out.extend_from_slice(&n.to_le_bytes());
-    }
-    out
-}
-
-#[cfg(test)]
-pub(crate) fn blob_to_f32(blob: &[u8]) -> Vec<f32> {
-    let mut out = Vec::with_capacity(blob.len() / 4);
-    for chunk in blob.chunks_exact(4) {
-        out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-    }
-    out
 }
 
 #[cfg(test)]

@@ -148,8 +148,8 @@ export function VoicesLibraryPage() {
       setSpeakers([]);
       return;
     }
-    setSessions(sessionsR.data);
-    setSpeakers(speakersR.data);
+    setSessions(sessionsR.data ?? []);
+    setSpeakers(speakersR.data ?? []);
   }, []);
 
   const reloadProfiles = useCallback(async () => {
