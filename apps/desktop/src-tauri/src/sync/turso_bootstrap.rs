@@ -160,6 +160,20 @@ CREATE TABLE IF NOT EXISTS private_note (
     row_version             INTEGER NOT NULL DEFAULT 1
 );
 
+CREATE TABLE IF NOT EXISTS session_chat_message (
+    id               TEXT PRIMARY KEY,
+    meeting_id       TEXT NOT NULL,
+    role             TEXT NOT NULL,
+    content          TEXT NOT NULL,
+    model            TEXT,
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL DEFAULT 0,
+    user_id          TEXT,
+    deleted_at       INTEGER,
+    origin_device_id TEXT,
+    row_version      INTEGER NOT NULL DEFAULT 1
+);
+
 CREATE TABLE IF NOT EXISTS voice_profile (
     id                  TEXT PRIMARY KEY,
     name                TEXT NOT NULL,
@@ -224,6 +238,10 @@ CREATE INDEX IF NOT EXISTS idx_summary_section_summary    ON summary_section(sum
 CREATE INDEX IF NOT EXISTS idx_summary_action_item_summary ON summary_action_item(summary_id, position);
 CREATE INDEX IF NOT EXISTS idx_summary_timestamp_summary  ON summary_timestamp(summary_id, time_s);
 CREATE INDEX IF NOT EXISTS idx_private_note_meeting       ON private_note(meeting_id, timestamp_ms);
+CREATE INDEX IF NOT EXISTS idx_session_chat_meeting
+    ON session_chat_message(meeting_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_session_chat_user_updated
+    ON session_chat_message(user_id, updated_at);
 CREATE INDEX IF NOT EXISTS idx_meeting_user_updated       ON meeting(user_id, updated_at);
 CREATE INDEX IF NOT EXISTS idx_recording_user_updated     ON recording(user_id, updated_at);
 CREATE INDEX IF NOT EXISTS idx_transcript_document_user_updated
