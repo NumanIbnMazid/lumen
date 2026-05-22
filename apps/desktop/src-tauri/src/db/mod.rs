@@ -1097,6 +1097,22 @@ impl DbHandle {
 
         let conn = Connection::open(&path)?;
         conn.execute_batch(RUNTIME_PRAGMAS)?;
+
+        // Defensive column migration: session_chat_message was shipped in an early
+        // v101 build without the sync columns. If the table already exists from that
+        // build, add the missing columns before SCHEMA runs its IF-NOT-EXISTS index
+        // on (user_id, updated_at). Errors for "no such table" (fresh DB) and
+        // "duplicate column name" (already migrated) are intentionally ignored.
+        for stmt in &[
+            "ALTER TABLE session_chat_message ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE session_chat_message ADD COLUMN user_id TEXT",
+            "ALTER TABLE session_chat_message ADD COLUMN deleted_at INTEGER",
+            "ALTER TABLE session_chat_message ADD COLUMN origin_device_id TEXT",
+            "ALTER TABLE session_chat_message ADD COLUMN row_version INTEGER NOT NULL DEFAULT 1",
+        ] {
+            let _ = conn.execute(stmt, []);
+        }
+
         conn.execute_batch(SCHEMA)?;
 
         // Drop tables that were removed from the schema. `sync_cursor` was a
