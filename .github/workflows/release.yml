@@ -261,7 +261,7 @@ jobs:
       # Authenticode-sign Windows installers so Smart App Control / SmartScreen trust them
       # without Defender exclusions. Configure repo secrets WINDOWS_CODESIGN_PFX_BASE64 + PASSWORD.
       - name: Sign Windows installers (Authenticode)
-        if: runner.os == 'Windows' && secrets.WINDOWS_CODESIGN_PFX_BASE64 != ''
+        if: runner.os == 'Windows'
         shell: pwsh
         env:
           WINDOWS_CODESIGN_PFX_BASE64: ${{ secrets.WINDOWS_CODESIGN_PFX_BASE64 }}
