@@ -289,6 +289,7 @@ CREATE TABLE IF NOT EXISTS summary (
     output_language     TEXT,
     detail_level        TEXT,
     provider            TEXT NOT NULL,
+    model               TEXT,
     fallback_notice     TEXT,
     created_at          INTEGER NOT NULL,
     user_id             TEXT,
@@ -375,7 +376,8 @@ CREATE TABLE IF NOT EXISTS transcript_document (
     updated_at          INTEGER NOT NULL,
     deleted_at          INTEGER,
     origin_device_id    TEXT,
-    created_at          INTEGER NOT NULL
+    created_at          INTEGER NOT NULL,
+    model               TEXT
 );
 
 CREATE TABLE IF NOT EXISTS private_notes_document (
@@ -687,6 +689,8 @@ pub struct SummaryRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail_level: Option<String>,
     pub provider: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback_notice: Option<String>,
     pub sections: Vec<SummarySectionRow>,
@@ -1098,17 +1102,19 @@ impl DbHandle {
         let conn = Connection::open(&path)?;
         conn.execute_batch(RUNTIME_PRAGMAS)?;
 
-        // Defensive column migration: session_chat_message was shipped in an early
-        // v101 build without the sync columns. If the table already exists from that
-        // build, add the missing columns before SCHEMA runs its IF-NOT-EXISTS index
-        // on (user_id, updated_at). Errors for "no such table" (fresh DB) and
-        // "duplicate column name" (already migrated) are intentionally ignored.
+        // Defensive column migration: add columns that were introduced after a schema
+        // was already stamped at the current version. Errors for "no such table" (fresh
+        // DB) and "duplicate column name" (already migrated) are intentionally ignored.
         for stmt in &[
+            // session_chat_message shipped in an early v101 build without sync columns.
             "ALTER TABLE session_chat_message ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE session_chat_message ADD COLUMN user_id TEXT",
             "ALTER TABLE session_chat_message ADD COLUMN deleted_at INTEGER",
             "ALTER TABLE session_chat_message ADD COLUMN origin_device_id TEXT",
             "ALTER TABLE session_chat_message ADD COLUMN row_version INTEGER NOT NULL DEFAULT 1",
+            // model column added to summary and transcript_document (brief 0022).
+            "ALTER TABLE summary ADD COLUMN model TEXT",
+            "ALTER TABLE transcript_document ADD COLUMN model TEXT",
         ] {
             let _ = conn.execute(stmt, []);
         }
@@ -2868,7 +2874,7 @@ impl DbHandle {
     ) -> Result<Option<crate::sync::SummaryPushRow>, DbError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, meeting_id, title, template, output_language, detail_level, provider,
+            "SELECT id, meeting_id, title, template, output_language, detail_level, provider, model,
                     created_at, fallback_notice, user_id, updated_at, deleted_at
              FROM summary WHERE id = ?1",
         )?;
@@ -2882,11 +2888,12 @@ impl DbHandle {
                     output_language: r.get(4)?,
                     detail_level: r.get(5)?,
                     provider: r.get(6)?,
-                    created_at: r.get(7)?,
-                    fallback_notice: r.get(8)?,
-                    user_id: r.get(9)?,
-                    updated_at: r.get(10)?,
-                    deleted_at: r.get(11)?,
+                    model: r.get(7)?,
+                    created_at: r.get(8)?,
+                    fallback_notice: r.get(9)?,
+                    user_id: r.get(10)?,
+                    updated_at: r.get(11)?,
+                    deleted_at: r.get(12)?,
                 })
             })
             .optional()?;
@@ -3396,9 +3403,9 @@ impl DbHandle {
             return Ok(());
         }
         conn.execute(
-            "INSERT OR REPLACE INTO summary (id, meeting_id, title, template, output_language, detail_level, provider, \
+            "INSERT OR REPLACE INTO summary (id, meeting_id, title, template, output_language, detail_level, provider, model, \
              created_at, fallback_notice, user_id, updated_at, deleted_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 row.id,
                 row.meeting_id,
@@ -3407,6 +3414,7 @@ impl DbHandle {
                 row.output_language,
                 row.detail_level,
                 row.provider,
+                row.model,
                 row.created_at,
                 row.fallback_notice,
                 row.user_id,
@@ -6502,6 +6510,7 @@ impl DbHandle {
         output_language: Option<&str>,
         detail_level: Option<&str>,
         provider: &str,
+        model: Option<&str>,
         fallback_notice: Option<&str>,
         sections: &[SummarySectionDraft],
         action_items: &[String],
@@ -6525,8 +6534,8 @@ impl DbHandle {
                 }
             }
             tx.execute(
-                "INSERT INTO summary (id, meeting_id, title, template, output_language, detail_level, provider, fallback_notice, created_at, user_id, updated_at, deleted_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL)",
+                "INSERT INTO summary (id, meeting_id, title, template, output_language, detail_level, provider, model, fallback_notice, created_at, user_id, updated_at, deleted_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL)",
                 params![
                     summary_id,
                     meeting_id,
@@ -6535,6 +6544,7 @@ impl DbHandle {
                     output_language,
                     detail_level,
                     provider,
+                    model,
                     fallback_notice,
                     now,
                     row_uid.clone(),
@@ -6630,6 +6640,7 @@ impl DbHandle {
             output_language: output_language.map(std::string::ToString::to_string),
             detail_level: detail_level.map(std::string::ToString::to_string),
             provider: provider.to_string(),
+            model: model.map(std::string::ToString::to_string),
             fallback_notice: fallback_notice.map(std::string::ToString::to_string),
             sections: sections_out,
             action_items: action_items.to_vec(),
@@ -6907,7 +6918,7 @@ impl DbHandle {
         let conn = self.conn.lock().unwrap();
         let summary_opt = {
             let mut stmt = conn.prepare(
-                "SELECT id, meeting_id, title, template, output_language, detail_level, provider, fallback_notice, created_at
+                "SELECT id, meeting_id, title, template, output_language, detail_level, provider, model, fallback_notice, created_at
                  FROM summary WHERE meeting_id = ?1 AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1",
             )?;
             let mut rows = stmt.query_map(params![meeting_id], |row| {
@@ -6920,7 +6931,8 @@ impl DbHandle {
                     row.get::<_, Option<String>>(5)?,
                     row.get::<_, String>(6)?,
                     row.get::<_, Option<String>>(7)?,
-                    row.get::<_, i64>(8)?,
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, i64>(9)?,
                 ))
             })?;
             rows.next().transpose()?
@@ -6934,6 +6946,7 @@ impl DbHandle {
             output_language,
             detail_level,
             provider,
+            model,
             fallback_notice,
             created_at,
         )) = summary_opt
@@ -6989,6 +7002,7 @@ impl DbHandle {
             output_language,
             detail_level,
             provider,
+            model,
             fallback_notice,
             sections,
             action_items,
@@ -8101,6 +8115,7 @@ mod overlapping_schema_migration_tests {
                 None,
                 None,
                 "openai",
+                None,
                 None,
                 &[draft],
                 &["Do it".into()],
@@ -9553,6 +9568,7 @@ mod streaming_insert_tests {
                 Some("standard"),
                 "assemblyai_llm_gateway",
                 None,
+                None,
                 &drafts,
                 &[],
                 &[],
@@ -9584,6 +9600,7 @@ mod streaming_insert_tests {
                 None,
                 None,
                 "assemblyai_llm_gateway",
+                None,
                 None,
                 &[SummarySectionDraft {
                     title: "A".into(),
@@ -9655,6 +9672,7 @@ mod streaming_insert_tests {
                 None,
                 None,
                 "assemblyai_llm_gateway",
+                None,
                 None,
                 &drafts,
                 &[],
@@ -9749,6 +9767,7 @@ mod streaming_insert_tests {
                 None,
                 "assemblyai_llm_gateway",
                 None,
+                None,
                 &drafts,
                 &[],
                 &[],
@@ -9804,6 +9823,7 @@ mod streaming_insert_tests {
                 None,
                 None,
                 "assemblyai_llm_gateway",
+                None,
                 None,
                 &drafts,
                 &[],
@@ -10054,6 +10074,7 @@ mod streaming_insert_tests {
             None,
             "assemblyai_llm_gateway",
             None,
+            None,
             &[d("aaa_unique_older_recap_body")],
             &[],
             &[],
@@ -10066,6 +10087,7 @@ mod streaming_insert_tests {
             None,
             None,
             "assemblyai_llm_gateway",
+            None,
             None,
             &[d("bbb_unique_newer_recap_body")],
             &[],

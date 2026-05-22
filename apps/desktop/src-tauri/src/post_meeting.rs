@@ -132,6 +132,14 @@ fn run_recap_and_persist(
         out.sections
     };
     let provider = "assemblyai_llm_gateway".to_string();
+    let model = {
+        let m = settings.assembly_ai_llm_gateway_model.trim().to_string();
+        if m.is_empty() {
+            None
+        } else {
+            Some(m)
+        }
+    };
     let fallback = None::<String>;
     let action_rows = out.action_items;
     let time_rows = out.key_timestamps;
@@ -148,6 +156,7 @@ fn run_recap_and_persist(
             Some(recap_lang),
             Some(recap_detail),
             provider.as_str(),
+            model.as_deref(),
             fallback.as_deref(),
             &sections,
             &action_rows,

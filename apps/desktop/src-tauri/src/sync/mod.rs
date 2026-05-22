@@ -382,6 +382,7 @@ pub struct TranscriptDocumentPushRow {
     pub updated_at: i64,
     pub deleted_at: Option<i64>,
     pub created_at: i64,
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -393,6 +394,7 @@ pub struct SummaryPushRow {
     pub output_language: Option<String>,
     pub detail_level: Option<String>,
     pub provider: String,
+    pub model: Option<String>,
     pub created_at: i64,
     pub fallback_notice: Option<String>,
     pub user_id: Option<String>,
