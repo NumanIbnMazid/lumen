@@ -104,19 +104,25 @@ fn install_bootstrap_panic_hook() {
 
 /// Load optional `.env` files before anything reads process env (cloud sync, API keys).
 ///
-/// Loads, in order: repository root `.env`, `apps/desktop/.env`,
-/// `apps/desktop/src-tauri/.env`.
+/// Loads, in priority order (later entries override earlier ones):
+///   1. `~/.lumen/.env`  — installed-app path; works for all users after installing from DMG/MSI
+///   2. repository root `.env`      ┐
+///   3. `apps/desktop/.env`         ├ dev-only: CARGO_MANIFEST_DIR paths don't exist after install
+///   4. `apps/desktop/src-tauri/.env` ┘
 ///
 /// `CARGO_MANIFEST_DIR` is `apps/desktop/src-tauri`, so the workspace root is **three**
 /// `..` segments up (`../../../.env`), not two — two would resolve to `apps/.env`.
 ///
-/// The **root** file uses [`dotenvy::from_path`] so a value already exported in the
-/// shell is not overwritten. **Desktop** and **src-tauri** use
-/// [`dotenvy::from_path_override`] so they can replace empty placeholders from the
-/// root file (a plain `from_path` chain would leave those keys stuck empty).
+/// The **user data** file and the **root** file use [`dotenvy::from_path`] so values
+/// already exported in the shell are not overwritten. **Desktop** and **src-tauri** use
+/// [`dotenvy::from_path_override`] so they can replace empty placeholders from earlier files.
 fn load_optional_dotenv_files() {
+    let user_env = dirs::home_dir().map(|h| h.join(".lumen").join(".env"));
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let chain = [
+    let chain: &[(std::path::PathBuf, bool)] = &[
+        // installed-app path — the only one that works after installing from DMG/MSI/deb
+        (user_env.unwrap_or_default(), false),
+        // dev-only source-tree paths (CARGO_MANIFEST_DIR is baked in at compile time)
         (crate_dir.join("../../../.env"), false),
         (crate_dir.join("../.env"), true),
         (crate_dir.join(".env"), true),
@@ -127,10 +133,10 @@ fn load_optional_dotenv_files() {
             continue;
         }
         loaded_any = true;
-        let load_result = if override_existing {
-            dotenvy::from_path_override(&path)
+        let load_result = if *override_existing {
+            dotenvy::from_path_override(path)
         } else {
-            dotenvy::from_path(&path)
+            dotenvy::from_path(path)
         };
         match load_result {
             Ok(()) => {
@@ -148,7 +154,7 @@ fn load_optional_dotenv_files() {
     }
     if !loaded_any {
         log_bootstrap(
-            "no .env file loaded (checked repo root, apps/desktop, src-tauri); use shell env or add .env",
+            "no .env file loaded (checked ~/.lumen/.env, repo root, apps/desktop, src-tauri); use shell env or add ~/.lumen/.env",
         );
     }
 
