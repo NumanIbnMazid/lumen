@@ -458,7 +458,7 @@ fn prefs_user_id() -> String {
     }
 }
 
-fn merge_settings_from_db(db: &crate::db::DbHandle, mut s: Settings) -> Settings {
+pub(crate) fn merge_settings_from_db(db: &crate::db::DbHandle, mut s: Settings) -> Settings {
     let uid = prefs_user_id();
     let _ = db.purge_non_personal_summary_templates_once();
     let _ = db.migrate_summary_templates_from_settings_if_empty(&s);

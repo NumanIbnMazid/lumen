@@ -11,7 +11,7 @@ use tauri::Emitter;
 
 use crate::{
     db::{DbHandle, SpeakerRow, SummaryRow},
-    ipc::settings::load_settings_from_disk,
+    ipc::settings::{load_settings_from_disk, merge_settings_from_db},
     meeting_abort::POST_PROCESSING_ABORTED_MSG,
 };
 
@@ -928,7 +928,7 @@ pub fn generate_summary(
         }
         in_flight.insert(meeting_id.clone());
     }
-    let settings = load_settings_from_disk();
+    let settings = merge_settings_from_db(&db, load_settings_from_disk());
 
     let db_c = Arc::clone(&db);
     let app_c = app.clone();
