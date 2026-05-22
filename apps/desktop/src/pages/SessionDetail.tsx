@@ -588,6 +588,11 @@ export function SessionDetail() {
             style={{
               width: '340px',
               borderLeft: '1px solid var(--lumen-glass-border)',
+              borderRadius: '16px',
+              marginTop: '8px',
+              marginRight: '8px',
+              marginBottom: '8px',
+              border: '1px solid var(--lumen-glass-border)',
             }}
           >
             <SessionAssistant meetingId={id} isLive={isLive} onClose={closeAssistant} />
