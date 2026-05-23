@@ -262,11 +262,28 @@ pub fn occ_push_version_after_resolve(current_local_version: i64, remote_version
 
 pub fn count_unresolved_conflicts(conn: &Connection) -> Result<i64, DbError> {
     let n: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM sync_conflict WHERE resolved_at IS NULL",
+        "SELECT COUNT(*) FROM sync_conflict sc \
+         JOIN meeting m ON m.id = sc.meeting_id \
+         WHERE sc.resolved_at IS NULL AND m.deleted_at IS NULL",
         [],
         |r| r.get(0),
     )?;
     Ok(n)
+}
+
+/// Marks all unresolved conflicts whose meeting has been deleted (soft or hard) as
+/// auto-resolved so they stop appearing in the conflict badge and list.
+pub fn auto_resolve_conflicts_for_deleted_meetings(
+    conn: &Connection,
+    now: i64,
+) -> Result<u64, crate::db::DbError> {
+    let n = conn.execute(
+        "UPDATE sync_conflict SET resolved_at = ?1, resolution = 'auto_meeting_deleted' \
+         WHERE resolved_at IS NULL \
+           AND meeting_id NOT IN (SELECT id FROM meeting WHERE deleted_at IS NULL)",
+        params![now],
+    )?;
+    Ok(n as u64)
 }
 
 pub fn count_unresolved_conflicts_for_meeting(

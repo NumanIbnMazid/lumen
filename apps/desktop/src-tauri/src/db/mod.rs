@@ -1399,6 +1399,34 @@ impl DbHandle {
             )?;
         }
         Self::sync_enqueue_row_push_conn(&*tx, SyncPushTable::Device, &id)?;
+
+        // Tombstone any other active devices that share this machine's label+platform — they
+        // are duplicates from DB recreation or re-installs and should not appear in device lists.
+        let dup_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM device WHERE id != ?1 AND label = ?2 AND platform = ?3 AND removed_at IS NULL",
+            )?;
+            let collected: Vec<String> = stmt
+                .query_map(params![&id, &label, &platform], |r| r.get(0))?
+                .filter_map(|r| r.ok())
+                .collect();
+            collected
+        };
+        if !dup_ids.is_empty() {
+            tx.execute(
+                "UPDATE device SET removed_at = ?1 \
+                 WHERE id != ?2 AND label = ?3 AND platform = ?4 AND removed_at IS NULL",
+                params![now, &id, &label, &platform],
+            )?;
+            for dup_id in &dup_ids {
+                Self::sync_enqueue_row_push_conn(&*tx, SyncPushTable::Device, dup_id)?;
+                log::info!(
+                    "[lumen] device: tombstoned duplicate {} (same label/platform as active device {})",
+                    dup_id, &id
+                );
+            }
+        }
+
         tx.commit()?;
         Ok(())
     }
@@ -1783,6 +1811,7 @@ impl DbHandle {
               OR (table_name = '{}' AND row_id IN (SELECT id FROM recording WHERE meeting_id = ?1))
               OR (table_name = '{}' AND row_id = ?1)
               OR (table_name = '{}' AND row_id IN (SELECT id FROM private_note WHERE meeting_id = ?1))
+              OR (table_name = '{}' AND row_id IN (SELECT id FROM session_chat_message WHERE meeting_id = ?1))
               OR (table_name = '{}' AND row_id IN (SELECT id FROM summary WHERE meeting_id = ?1))
               OR (table_name = '{}' AND row_id IN (SELECT ss.id FROM summary_section ss INNER JOIN summary s ON ss.summary_id = s.id WHERE s.meeting_id = ?1))
               OR (table_name = '{}' AND row_id IN (SELECT sai.id FROM summary_action_item sai INNER JOIN summary s ON sai.summary_id = s.id WHERE s.meeting_id = ?1))
@@ -1791,6 +1820,7 @@ impl DbHandle {
             T::Recording.as_str(),
             T::TranscriptDocument.as_str(),
             T::PrivateNote.as_str(),
+            T::SessionChatMessage.as_str(),
             T::Summary.as_str(),
             T::SummarySection.as_str(),
             T::SummaryActionItem.as_str(),
@@ -2342,6 +2372,11 @@ impl DbHandle {
         crate::sync::conflict::purge_resolved_older_than(&conn, cutoff)
     }
 
+    pub fn auto_resolve_conflicts_for_deleted_meetings(&self) -> Result<u64, DbError> {
+        let conn = self.conn.lock().unwrap();
+        crate::sync::conflict::auto_resolve_conflicts_for_deleted_meetings(&conn, now_ms())
+    }
+
     pub fn sync_recent_push_failures(
         &self,
         limit: usize,
@@ -2413,6 +2448,34 @@ impl DbHandle {
         Ok(())
     }
 
+    /// Remote is newer than what this device tried to push — stale-device case (e.g.
+    /// `row_version=1` created by `heal_transcript_documents_for_cloud_sync` while remote
+    /// already has a higher version). Rebuilds local relational tables from the remote document,
+    /// stores the remote bytes/version verbatim, clears the push queue, and auto-resolves any
+    /// open conflict rows. No user-facing conflict is surfaced.
+    pub fn heal_transcript_push_stale_local(
+        &self,
+        row: &crate::sync::TranscriptDocumentPushRow,
+    ) -> Result<(), DbError> {
+        let now = now_ms();
+        let json = document_codec::gunzip_json_bytes(&row.content).map_err(DbError::Io)?;
+        let doc: transcript_document::TranscriptJson = serde_json::from_slice(&json)?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        materialised_view::apply_transcript_document_in_transaction(&tx, &row.meeting_id, &doc)?;
+        transcript_document::overwrite_transcript_document_from_remote_tx(&tx, row)?;
+        transcript_document::clear_transcript_document_push_queue_tx(&tx, &row.meeting_id)?;
+        Self::clear_transcript_force_cloud_push_conn(&tx, &row.meeting_id)?;
+        crate::sync::conflict::auto_resolve_unresolved_transcript_conflicts_conn(
+            &tx,
+            &row.meeting_id,
+            "auto_stale_local",
+            now,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn retry_sync_row(&self, table_name: &str, row_id: &str) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -2458,8 +2521,8 @@ impl DbHandle {
             "SELECT sc.id, sc.meeting_id, m.title, sc.table_name, sc.local_version, \
                     sc.remote_version, sc.observed_at \
              FROM sync_conflict sc \
-             LEFT JOIN meeting m ON m.id = sc.meeting_id \
-             WHERE sc.resolved_at IS NULL \
+             JOIN meeting m ON m.id = sc.meeting_id \
+             WHERE sc.resolved_at IS NULL AND m.deleted_at IS NULL \
              ORDER BY sc.observed_at DESC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -3355,6 +3418,31 @@ impl DbHandle {
         Ok(missing)
     }
 
+    pub fn summary_ids_missing_locally(&self, ids: &[String]) -> Result<Vec<String>, DbError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().unwrap();
+        let mut missing = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for id in ids {
+            if !seen.insert(id.as_str()) {
+                continue;
+            }
+            let hit: Option<()> = conn
+                .query_row(
+                    "SELECT 1 FROM summary WHERE id = ?1 LIMIT 1",
+                    params![id],
+                    |_| Ok(()),
+                )
+                .optional()?;
+            if hit.is_none() {
+                missing.push(id.clone());
+            }
+        }
+        Ok(missing)
+    }
+
     /// Thin wrapper around [`Self::apply_meeting_from_remote_pull_conn`]. Pull ticks use the
     /// `_conn` path inside a transaction; tests call this directly.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -3541,10 +3629,12 @@ impl DbHandle {
                 |r| r.get(0),
             )
             .optional()?;
-        if let Some(ref m) = mid_pre {
-            if meeting_locally_purged_conn(conn, m)? {
-                return Ok(());
-            }
+        let Some(ref meeting_id) = mid_pre else {
+            // Parent summary absent locally (meeting was purged; hydration silently skipped it).
+            return Ok(());
+        };
+        if meeting_locally_purged_conn(conn, meeting_id)? {
+            return Ok(());
         }
         conn.execute(
             "INSERT OR REPLACE INTO summary_section (id, summary_id, position, title, content, speakers_json, \
@@ -3567,12 +3657,7 @@ impl DbHandle {
                 row.deleted_at,
             ],
         )?;
-        let meeting_id: String = conn.query_row(
-            "SELECT meeting_id FROM summary WHERE id = ?1",
-            params![&row.summary_id],
-            |r| r.get(0),
-        )?;
-        refresh_meeting_search_row(conn, &meeting_id)?;
+        refresh_meeting_search_row(conn, meeting_id)?;
         Ok(())
     }
 
@@ -3587,10 +3672,11 @@ impl DbHandle {
                 |r| r.get(0),
             )
             .optional()?;
-        if let Some(ref m) = mid_pre {
-            if meeting_locally_purged_conn(conn, m)? {
-                return Ok(());
-            }
+        let Some(ref meeting_id) = mid_pre else {
+            return Ok(());
+        };
+        if meeting_locally_purged_conn(conn, meeting_id)? {
+            return Ok(());
         }
         conn.execute(
             "INSERT OR REPLACE INTO summary_action_item (id, summary_id, position, text, user_id, updated_at, deleted_at) \
@@ -3605,12 +3691,7 @@ impl DbHandle {
                 row.deleted_at,
             ],
         )?;
-        let meeting_id: String = conn.query_row(
-            "SELECT meeting_id FROM summary WHERE id = ?1",
-            params![&row.summary_id],
-            |r| r.get(0),
-        )?;
-        refresh_meeting_search_row(conn, &meeting_id)?;
+        refresh_meeting_search_row(conn, meeting_id)?;
         Ok(())
     }
 
@@ -3625,10 +3706,11 @@ impl DbHandle {
                 |r| r.get(0),
             )
             .optional()?;
-        if let Some(ref m) = mid_pre {
-            if meeting_locally_purged_conn(conn, m)? {
-                return Ok(());
-            }
+        let Some(ref meeting_id) = mid_pre else {
+            return Ok(());
+        };
+        if meeting_locally_purged_conn(conn, meeting_id)? {
+            return Ok(());
         }
         conn.execute(
             "INSERT OR REPLACE INTO summary_timestamp (id, summary_id, label, time_s, user_id, updated_at, deleted_at) \
@@ -4202,6 +4284,14 @@ impl DbHandle {
         )?;
         conn.execute(
             "DELETE FROM private_note WHERE meeting_id = ?1",
+            params![meeting_id],
+        )?;
+        conn.execute(
+            "DELETE FROM session_chat_message WHERE meeting_id = ?1",
+            params![meeting_id],
+        )?;
+        conn.execute(
+            "DELETE FROM sync_conflict WHERE meeting_id = ?1",
             params![meeting_id],
         )?;
 
@@ -5864,7 +5954,7 @@ impl DbHandle {
                AND vp.deleted_at IS NULL
                AND vpi.deleted_at IS NULL
                AND (?1 IS NULL OR vp.user_id IS NULL OR vp.user_id = ?1)
-             ORDER BY vp.created_at ASC, vpi.created_at ASC",
+             ORDER BY vp.created_at ASC, vpi.created_at DESC",
         )?;
         let rows = stmt
             .query_map(params![scope], |row| {
