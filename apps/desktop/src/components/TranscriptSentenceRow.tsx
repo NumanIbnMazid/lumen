@@ -2,7 +2,7 @@ import { type Ref, memo, useLayoutEffect, useRef } from 'react';
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import { type Sentence, type SpeakerChrome, speakerColor } from '../lib/transcript.js';
 import { patchTailTextContent, transcriptSentenceTextClass } from '../lib/transcriptRowUi.js';
-import { resolveTailViewState } from '../lib/transcriptTailView.js';
+import { type TailViewState, resolveTailViewState } from '../lib/transcriptTailView.js';
 import {
   TranscriptSpeakerCorrectionBadge,
   type TranscriptSpeakerCorrectionUi,
@@ -28,6 +28,12 @@ export interface TranscriptSentenceRowProps {
   liveTextRef?: Ref<HTMLSpanElement> | undefined;
   /** Per-line speaker correction (session Transcript tab). */
   speakerCorrection?: TranscriptSpeakerCorrectionUi;
+  /**
+   * When true, the row was added after the transcript was already mounted
+   * (i.e. a new final arrived during a live session). Triggers the entrance
+   * animation so new sentences slide in smoothly instead of popping in.
+   */
+  isNewRow?: boolean;
 }
 
 function TranscriptSentenceRowInner({
@@ -47,6 +53,7 @@ function TranscriptSentenceRowInner({
   onSeek,
   liveTextRef,
   speakerCorrection,
+  isNewRow = false,
 }: TranscriptSentenceRowProps) {
   const textClass = transcriptSentenceTextClass({
     isComplete: sentence.isComplete,
@@ -84,22 +91,14 @@ function TranscriptSentenceRowInner({
     <span className={textClass} style={color.lineStyle}>
       <span ref={liveTextRef} />
       {!sentence.isComplete && (
-        <span
-          className="ml-1 inline-block h-3 w-[2px] animate-pulse align-middle"
-          style={{ background: 'var(--lumen-text-muted)' }}
-          aria-hidden="true"
-        />
+        <span className="transcript-cursor ml-1 inline-block align-middle" aria-hidden="true" />
       )}
     </span>
   ) : (
     <span className={textClass} style={color.lineStyle}>
       {sentence.text}
       {!sentence.isComplete && (
-        <span
-          className="ml-1 inline-block h-3 w-[2px] animate-pulse align-middle"
-          style={{ background: 'var(--lumen-text-muted)' }}
-          aria-hidden="true"
-        />
+        <span className="transcript-cursor ml-1 inline-block align-middle" aria-hidden="true" />
       )}
     </span>
   );
@@ -126,6 +125,8 @@ function TranscriptSentenceRowInner({
   const rowClass = [
     'lumen-transcript-row flex gap-3 leading-relaxed',
     isLatest ? 'transcript-tail' : 'lumen-transcript-row-virtual',
+    isSpeakingNow ? 'lumen-transcript-row-speaking' : '',
+    isNewRow && !isLatest ? 'transcript-row-enter' : '',
     className,
   ]
     .filter(Boolean)
@@ -161,7 +162,8 @@ export const TranscriptSentenceRow = memo(TranscriptSentenceRowInner, (prev, nex
     prev.showJumpFlash === next.showJumpFlash &&
     prev.displayMs === next.displayMs &&
     prev.liveTextRef === next.liveTextRef &&
-    prev.speakerCorrection === next.speakerCorrection
+    prev.speakerCorrection === next.speakerCorrection &&
+    prev.isNewRow === next.isNewRow
   );
 });
 
@@ -219,6 +221,13 @@ interface LiveTranscriptRowListProps {
 /**
  * Renders the stable finals prefix plus an isolated tail that absorbs partial
  * updates. Prefix rows skip React reconciliation while partials stream.
+ *
+ * Hold-last-visible: when `tail.kind === 'none'` (the brief gap between a
+ * final landing and the next partial arriving), we keep the previous tail
+ * mounted at `opacity: 0` instead of unmounting it. This eliminates the flash
+ * where partial text disappears then reappears. `prefixEnd` is always derived
+ * from the live `tail` (not the ghost), so the just-committed sentence appears
+ * in the prefix at full opacity while the ghost row fades out invisibly.
  */
 function LiveTranscriptRowListInner({
   finalSentences,
@@ -230,6 +239,15 @@ function LiveTranscriptRowListInner({
   classNameForRow,
 }: LiveTranscriptRowListProps) {
   const tail = resolveTailViewState(finalSentences, partialSegment);
+
+  // Keep the last non-none tail so we can fade it out instead of unmounting.
+  const lastTailRef = useRef<TailViewState>({ kind: 'none' });
+  const isVisible = tail.kind !== 'none';
+  if (isVisible) lastTailRef.current = tail;
+  const displayTail = isVisible ? tail : lastTailRef.current;
+
+  // prefixEnd is always based on the live tail so the committed sentence
+  // is immediately visible in the prefix rather than hiding behind the ghost.
   const prefixEnd = tail.kind === 'merge' ? tail.rowIndex : finalSentences.length;
   const prefix = finalSentences.slice(0, prefixEnd);
 
@@ -249,30 +267,39 @@ function LiveTranscriptRowListInner({
           className={classNameForRow?.(false) ?? ''}
         />
       ))}
-      {tail.kind === 'merge' ? (
-        <TranscriptMergeTailRow
-          base={tail.base}
-          mergedText={tail.mergedText}
-          speakerName={displaySpeakerName(tail.base.speakerId, speakerMap, order)}
-          color={speakerColor(tail.base.speakerId, order)}
-          formatTime={formatTime}
-          size={size}
-        />
-      ) : null}
-      {tail.kind === 'append' ? (
-        <TranscriptSentenceRow
-          key={tail.sentence.id}
-          sentence={tail.sentence}
-          speakerName={displaySpeakerName(tail.sentence.speakerId, speakerMap, order)}
-          color={speakerColor(tail.sentence.speakerId, order)}
-          displayMs={tail.sentence.startMs}
-          formatTime={formatTime}
-          isLatest
-          isSpeakingNow
-          size={size}
-          className={classNameForRow?.(true) ?? ''}
-        />
-      ) : null}
+      {displayTail.kind !== 'none' && (
+        <div
+          style={{
+            opacity: isVisible ? 1 : 0,
+            transition: 'opacity 120ms ease',
+            pointerEvents: isVisible ? undefined : 'none',
+          }}
+        >
+          {displayTail.kind === 'merge' ? (
+            <TranscriptMergeTailRow
+              base={displayTail.base}
+              mergedText={displayTail.mergedText}
+              speakerName={displaySpeakerName(displayTail.base.speakerId, speakerMap, order)}
+              color={speakerColor(displayTail.base.speakerId, order)}
+              formatTime={formatTime}
+              size={size}
+            />
+          ) : (
+            <TranscriptSentenceRow
+              key={displayTail.sentence.id}
+              sentence={displayTail.sentence}
+              speakerName={displaySpeakerName(displayTail.sentence.speakerId, speakerMap, order)}
+              color={speakerColor(displayTail.sentence.speakerId, order)}
+              displayMs={displayTail.sentence.startMs}
+              formatTime={formatTime}
+              isLatest
+              isSpeakingNow
+              size={size}
+              className={classNameForRow?.(true) ?? ''}
+            />
+          )}
+        </div>
+      )}
     </>
   );
 }

@@ -1360,7 +1360,14 @@ fn resolve_live_partial_speaker_id(
             }
         }
     }
-    (buf.speaker_id_by_label(&mapped), meta_changed)
+    // Honour per-line corrections: if `future_label_redirect` routes this
+    // label to a different speaker, report that UUID so in-flight partials
+    // immediately show the corrected speaker rather than waiting for the
+    // next final to land (mirrors the redirect check in `push_final_segment`).
+    let speaker_id = buf
+        .redirected_speaker_id_for_label(&mapped)
+        .or_else(|| buf.speaker_id_by_label(&mapped));
+    (speaker_id, meta_changed)
 }
 
 fn emit_partial(

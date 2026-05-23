@@ -277,6 +277,56 @@ button:disabled,
   transform: translateZ(0);
 }
 
+/*
+ * New final row entrance animation. Only applied to sentences that arrive
+ * after the transcript component mounted (gate is set in `LiveTranscript.tsx`
+ * via `isNewRow`). Keeps history load instant while live-captured sentences
+ * slide in smoothly — a short fade-up that reads as "speech flowing in" and
+ * is barely perceptible at normal reading speed.
+ *
+ * `animation-fill-mode: both` keeps the row at opacity 0 before the first
+ * frame fires, avoiding a 1-frame flash of fully-visible content before the
+ * animation starts. Duration is intentionally short (180 ms) so it does not
+ * feel sluggish when sentences arrive quickly.
+ */
+@keyframes transcript-row-enter {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.transcript-row-enter {
+  animation: transcript-row-enter 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .transcript-row-enter {
+    animation: none;
+  }
+}
+
+/*
+ * Scroll-shadow fade at the top of the transcript scroll area.
+ * Gives visual depth and cues the user that content exists above the fold.
+ * Uses a gradient from the glass fill colour to transparent so it blends
+ * with whatever theme is active.
+ */
+.transcript-scroll-shadow-top {
+  background: linear-gradient(to bottom, var(--lumen-glass-fill) 0%, transparent 100%);
+  opacity: 0;
+  transition: opacity 200ms ease;
+}
+
+/* Show the shadow only when the list is actually scrolled down */
+.transcript-scrolled .transcript-scroll-shadow-top {
+  opacity: 1;
+}
+
 /* Modal destructive confirm — `--lumen-error` is tuned per theme (not Tailwind rose pastels). */
 .lumen-btn-danger {
   color: var(--lumen-error);
@@ -623,6 +673,8 @@ button:disabled,
   box-shadow: inset 0 0 0 1px var(--lumen-transcript-active-border);
   animation: transcript-active-pulse 2.4s ease-in-out infinite;
   will-change: background-color;
+  /* Prevent the highlight bg from jumping when the opacity wrapper fades */
+  transition: none;
 }
 
 /* Live tail keeps highlight wash; text stays provisional until complete. */
@@ -633,6 +685,72 @@ button:disabled,
 @media (prefers-reduced-motion: reduce) {
   .transcript-active {
     animation: none;
+  }
+}
+
+/*
+ * Partial tail wrapper — owns the fade-in/out transition when the tail
+ * transitions through the brief `none` gap between a final landing and the
+ * next partial arriving. The inner TranscriptSentenceRow is not unmounted;
+ * only opacity changes so there is no layout shift.
+ */
+.transcript-partial-tail-wrapper {
+  /* Ensure this layer doesn't create stacking issues with fixed/absolute
+     children (e.g. speaker-correction portals). */
+  position: relative;
+}
+
+/*
+ * Speaking-now accent: a thin inset left border that gives the active row a
+ * clear spatial anchor.
+ *
+ * Uses `box-shadow: inset` (not a `::before` pseudo, not `border-left`) so:
+ *   - It stays within the element's paint bounds — safe with `contain: paint`
+ *     on `.lumen-transcript-row`.
+ *   - It never causes a layout reflow (box-shadow is paint-only).
+ *
+ * `inset 3px 0 0 0` = 3px wide shadow on the LEFT inside edge (the positive
+ * x-offset pushes the light-source right, so the inset shadow falls on the
+ * left). No spread (`0`), no blur (`0`), so it stays crisp.
+ */
+.lumen-transcript-row-speaking {
+  box-shadow: inset 3px 0 0 0 var(--lumen-transcript-active-border);
+  border-radius: 0.25rem;
+}
+
+/*
+ * In-flight cursor indicator — replaces the plain `w-[2px] animate-pulse` bar.
+ * A slightly rounded rectangle that breathes gently; themed so it reads on
+ * both dark (midnight/eclipse) and light (daybreak) surfaces.
+ *
+ * Uses a CSS animation separate from `animate-pulse` so it does not share a
+ * repaint layer with the Tailwind `animate-pulse` utility (which animates
+ * opacity on the whole element, whereas here we want only the fill to breathe).
+ */
+@keyframes transcript-cursor-blink {
+  0%,
+  100% {
+    opacity: 0.65;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.transcript-cursor {
+  display: inline-block;
+  width: 2px;
+  height: 13px;
+  border-radius: 1px;
+  background: var(--lumen-transcript-active-border);
+  animation: transcript-cursor-blink 1s ease-in-out infinite;
+  vertical-align: middle;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .transcript-cursor {
+    animation: none;
+    opacity: 0.7;
   }
 }
 
@@ -778,8 +896,12 @@ button:disabled,
 }
 
 @keyframes lumen-playback-ring-spin {
-  from { transform: rotate(-90deg); }
-  to   { transform: rotate(270deg); }
+  from {
+    transform: rotate(-90deg);
+  }
+  to {
+    transform: rotate(270deg);
+  }
 }
 
 /* Applied to the ring when Rust is in the `decrypting` stage — no progress
