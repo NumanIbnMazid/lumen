@@ -594,7 +594,12 @@ pub async fn upsert_transcript_document_remote(
         return Ok(super::UpsertOutcome::Applied);
     }
 
-    let threshold = row.row_version.saturating_sub(1);
+    // Guard: update remote only if its version is strictly less than ours (last-write-wins).
+    // Using `row_version` directly (not `row_version - 1`) so normal sequential single-device
+    // edits succeed: remote is always at local - 1 after a successful push, so
+    // `remote < local` is true. Concurrent edits (both sides at same version) are
+    // correctly detected as Conflict via INSERT OR IGNORE falling through to 0 rows.
+    let threshold = row.row_version;
     let updated = remote_execute(
         "transcript_document OCC update",
         conn,
