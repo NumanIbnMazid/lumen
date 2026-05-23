@@ -1243,10 +1243,19 @@ pub async fn get_speakers(
     let live = audio.live_transcript_if_matches(&meeting_id);
     let db_handle = db.inner().clone();
     let mid_for_db = meeting_id.clone();
-    let disk = tokio::task::spawn_blocking(move || db_handle.get_speakers(&mid_for_db))
-        .await
-        .map_err(|e| format!("get_speakers join: {e}"))?
-        .map_err(|e| e.to_string())?;
+    let disk = tokio::task::spawn_blocking(move || {
+        let mut speakers = db_handle.get_speakers(&mid_for_db)?;
+        // Filter out ghost speakers: voice-library profiles that were enrolled for recognition
+        // but never actually spoke in this session (i.e. have no transcript segments).
+        let active_ids = db_handle.get_segment_speaker_id_set(&mid_for_db)?;
+        if !active_ids.is_empty() {
+            speakers.retain(|s| active_ids.contains(&s.id));
+        }
+        Ok(speakers)
+    })
+    .await
+    .map_err(|e| format!("get_speakers join: {e}"))?
+    .map_err(|e: crate::db::DbError| e.to_string())?;
     if let Some(buf) = live {
         let live_rows = buf.snapshot_speakers();
         return Ok(merge_live_transcript_speakers_with_disk(live_rows, disk));
