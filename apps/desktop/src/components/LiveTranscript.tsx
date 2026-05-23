@@ -505,6 +505,14 @@ export function LiveTranscript({
     return () => ro.disconnect();
   }, []);
 
+  // Track how many sentences were present when this component first mounted so
+  // we can gate the entrance animation — only rows added AFTER mount should
+  // animate in. Loading a full transcript history should render instantly.
+  const mountSentenceCountRef = useRef<number | null>(null);
+  if (mountSentenceCountRef.current === null) {
+    mountSentenceCountRef.current = isLiveCaptionMode ? finalSentences.length : sentences.length;
+  }
+
   const liveRowCount = isLiveCaptionMode ? finalSentences.length : sentences.length;
   const shouldVirtualize = liveRowCount > VIRTUALIZATION_THRESHOLD_ROWS;
 
@@ -959,7 +967,7 @@ export function LiveTranscript({
   const fillColumn = layout === 'column-fill';
 
   const renderLiveCaptionRow = useCallback(
-    (s: Sentence, _idx: number) => {
+    (s: Sentence, idx: number) => {
       const speakerName = displaySpeakerName(s.speakerId, speakerMap, order);
       const speakerStatus = s.speakerId
         ? speakerStatusMap.get(s.speakerId) || 'unknown'
@@ -969,6 +977,7 @@ export function LiveTranscript({
         s.speakerUpdateReason,
         s.speakerUpdatedAt
       );
+      const isNewRow = idx >= (mountSentenceCountRef.current ?? 0);
       return (
         <TranscriptSentenceRow
           key={s.id}
@@ -980,6 +989,7 @@ export function LiveTranscript({
           isLatest={false}
           isSpeakingNow={false}
           speakerMetaTitle={speakerMetaTitle}
+          isNewRow={isNewRow}
           {...(speakerCorrection ? { speakerCorrection } : {})}
         />
       );
@@ -1015,16 +1025,23 @@ export function LiveTranscript({
           className="flex items-center gap-2 text-[10px] font-medium uppercase tracking-[0.2em]"
           style={{ color: 'var(--lumen-text-tertiary)' }}
         >
-          <span className="relative flex h-1.5 w-1.5">
+          {isFollowingLiveRecording ? (
+            <span className="relative flex h-1.5 w-1.5">
+              <span
+                className="absolute inset-0 animate-ping rounded-full opacity-75"
+                style={{ backgroundColor: 'var(--lumen-status-success-text)' }}
+              />
+              <span
+                className="relative h-1.5 w-1.5 rounded-full"
+                style={{ backgroundColor: 'var(--lumen-status-success-text)' }}
+              />
+            </span>
+          ) : (
             <span
-              className="absolute inset-0 animate-ping rounded-full opacity-75"
-              style={{ backgroundColor: 'var(--lumen-status-success-text)' }}
+              className="h-1.5 w-1.5 rounded-full"
+              style={{ backgroundColor: 'var(--lumen-text-muted)' }}
             />
-            <span
-              className="relative h-1.5 w-1.5 rounded-full"
-              style={{ backgroundColor: 'var(--lumen-status-success-text)' }}
-            />
-          </span>
+          )}
           Transcript
         </div>
         <div
@@ -1044,19 +1061,48 @@ export function LiveTranscript({
         </div>
       </div>
 
-      <div className="relative flex-1 overflow-hidden">
+      <div
+        className={['relative flex-1 overflow-hidden', scrollTopPx > 8 ? 'transcript-scrolled' : '']
+          .filter(Boolean)
+          .join(' ')}
+      >
+        {/* Top scroll-shadow: shows depth when content is scrolled down */}
+        <div
+          className="transcript-scroll-shadow-top pointer-events-none absolute inset-x-0 top-0 z-10 h-8"
+          aria-hidden="true"
+        />
         <div
           ref={scrollRef}
           onScroll={handleScroll}
           onWheel={handleWheel}
-          className="h-full space-y-3 overflow-y-auto px-5 py-4 pb-16"
+          className="h-full space-y-2.5 overflow-y-auto px-5 py-4 pb-16"
           aria-live={isFollowingLiveRecording ? 'polite' : undefined}
           aria-relevant={isFollowingLiveRecording ? 'additions text' : undefined}
         >
           {listIsEmpty ? (
-            <p className="text-center text-xs italic" style={{ color: 'var(--lumen-text-muted)' }}>
-              Listening… first words appear after ~2 seconds of speech.
-            </p>
+            <div className="flex flex-col items-center justify-center gap-2 py-8 text-center">
+              <div
+                className="mb-1 flex h-7 w-7 items-center justify-center rounded-full"
+                style={{ background: 'var(--lumen-hover-surface)' }}
+              >
+                <svg
+                  viewBox="0 0 20 20"
+                  fill="currentColor"
+                  className="h-3.5 w-3.5"
+                  style={{ color: 'var(--lumen-text-muted)' }}
+                  aria-hidden="true"
+                >
+                  <path d="M7 4a3 3 0 0 1 6 0v6a3 3 0 1 1-6 0V4Z" />
+                  <path d="M5.5 9.643a.75.75 0 0 0-1.5 0V10c0 3.06 2.29 5.585 5.25 5.954V17.5h-1.5a.75.75 0 0 0 0 1.5h4.5a.75.75 0 0 0 0-1.5h-1.5v-1.546A6.001 6.001 0 0 0 16 10v-.357a.75.75 0 0 0-1.5 0V10a4.5 4.5 0 0 1-9 0v-.357Z" />
+                </svg>
+              </div>
+              <p className="text-xs font-medium" style={{ color: 'var(--lumen-text-secondary)' }}>
+                Listening…
+              </p>
+              <p className="text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
+                First words appear after ~2 s of speech.
+              </p>
+            </div>
           ) : isLiveCaptionMode && meetingId ? (
             <LiveTranscriptPartialLayer
               meetingId={meetingId}
@@ -1141,6 +1187,9 @@ export function LiveTranscript({
                     useSyntheticTimeline && s.startMs <= 0 && inFilePlaybackSync
                       ? seekMs
                       : s.startMs;
+                  const isNewRow =
+                    isFollowingLiveRecording &&
+                    idx >= (mountSentenceCountRef.current ?? sentences.length);
                   const rowProps = {
                     sentence: s,
                     speakerName,
@@ -1154,6 +1203,7 @@ export function LiveTranscript({
                     speakerMetaTitle,
                     activeLineRef: isPlaybackHighlight ? activeLineRef : undefined,
                     onSeek: onSeek ? () => onSeek(seekMs) : undefined,
+                    isNewRow,
                     ...(speakerCorrection ? { speakerCorrection } : {}),
                   };
                   if (isLiveTailHighlight && !s.isComplete) {

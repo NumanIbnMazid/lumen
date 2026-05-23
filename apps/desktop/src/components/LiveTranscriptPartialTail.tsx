@@ -37,6 +37,23 @@ export interface LiveTranscriptPartialTailProps {
  * `finalSentences`) can patch the DOM with the truly-latest text rather
  * than the stale value frozen in `partialStructureSnapshot`.
  */
+/**
+ * Frozen render state for the tail row. We hold the last non-`none` state
+ * so the DOM node is never unmounted during the brief gap between a final
+ * landing and the next partial arriving — that gap previously caused a
+ * visible flash (words disappear, then reappear). Instead we smoothly fade
+ * the opacity to 0 while `kind === 'none'`, then restore it when the next
+ * structural state arrives.
+ */
+interface TailRenderState {
+  sentenceKey: string;
+  baseText: string;
+  speakerId: string | null;
+  displayMs: number;
+  initialPartialText: string;
+  sentence: import('../lib/transcript.js').Sentence;
+}
+
 function LiveTranscriptPartialTailInner({
   meetingId,
   speakerName,
@@ -50,13 +67,7 @@ function LiveTranscriptPartialTailInner({
   const latestPartialTextRef = useRef<string>('');
 
   // ── Layout key derivation ───────────────────────────────────────────────
-  // These only change on structural transitions (merge ↔ append, new
-  // sentence id, speaker swap). The component re-renders solely when one of
-  // them flips — never on text-only updates.
   const kind = tail.kind;
-  // `baseText` is the prefix that always sits in front of the in-flight
-  // partial text in the merge case (the last final's accumulated text). In
-  // append mode there is no prefix — the partial text stands alone.
   const baseText = kind === 'merge' ? tail.base.text : '';
   const speakerId =
     kind === 'merge' ? tail.base.speakerId : kind === 'append' ? tail.sentence.speakerId : null;
@@ -71,10 +82,31 @@ function LiveTranscriptPartialTailInner({
   const initialDisplayMs =
     kind === 'merge' ? tail.base.startMs : kind === 'append' ? tail.sentence.startMs : 0;
 
+  // ── Hold-last-visible: prevents DOM unmount/remount flash ────────────────
+  // When `kind === 'none'` (the gap between a final landing and the next
+  // partial arriving), we keep the previous render state and fade the row
+  // to opacity 0 rather than unmounting it. This eliminates the "words
+  // disappear then reappear" flash that occurred during that transition.
+  const lastRenderStateRef = useRef<TailRenderState | null>(null);
+
+  const isVisible = kind !== 'none' && sentenceKey !== null;
+
+  if (isVisible && sentenceKey) {
+    const sentence =
+      kind === 'merge'
+        ? { ...tail.base, text: '', isComplete: false }
+        : { ...tail.sentence, isComplete: false };
+    lastRenderStateRef.current = {
+      sentenceKey,
+      baseText,
+      speakerId,
+      displayMs: initialDisplayMs,
+      initialPartialText,
+      sentence,
+    };
+  }
+
   // ── Imperative text subscription ─────────────────────────────────────────
-  // Fires on every partial (including text-only growth). Updates the ref and
-  // patches the DOM directly so the visible caption stays in lock-step with
-  // Speechmatics without paying React's reconciliation cost.
   useEffect(() => {
     if (!sentenceKey) return;
     return subscribeToPartialText(meetingId, (text) => {
@@ -87,13 +119,6 @@ function LiveTranscriptPartialTailInner({
   }, [meetingId, baseText, sentenceKey]);
 
   // ── Structural reset ─────────────────────────────────────────────────────
-  // Only when the row's structural identity flips (new sentence id / merge
-  // ↔ append / speaker swap) do we adopt the snapshot-derived initial text.
-  // Crucially this does NOT depend on `initialPartialText` itself — that
-  // value is frozen against `partialStructureSnapshot` and can lag the
-  // truly-latest text by tens of ms when a final lands between partials.
-  // Subsequent text growth flows through the imperative subscription which
-  // also lives in this ref.
   // biome-ignore lint/correctness/useExhaustiveDependencies: structural identity is the only valid reset trigger
   useLayoutEffect(() => {
     if (!sentenceKey) {
@@ -104,11 +129,6 @@ function LiveTranscriptPartialTailInner({
   }, [sentenceKey]);
 
   // ── DOM sync on every React render ───────────────────────────────────────
-  // Catches the case where the React tree re-rendered for non-text reasons
-  // (a new final landed → `baseText` changed) but no partial event has
-  // arrived since to drive the imperative subscriber. Reads from the ref
-  // (truly-latest text) rather than props (potentially-stale snapshot text)
-  // so we never regress the DOM to text Speechmatics has already updated.
   useLayoutEffect(() => {
     if (!sentenceKey) return;
     const el = textSpanRef.current;
@@ -120,31 +140,34 @@ function LiveTranscriptPartialTailInner({
     patchTailTextContent(el, merged);
   });
 
-  if (kind === 'none' || !sentenceKey) return null;
+  // Never rendered yet — don't show a placeholder row before the first partial.
+  if (!lastRenderStateRef.current) return null;
 
-  // The TranscriptSentenceRow's `liveTextRef` mode renders an empty <span>
-  // for the text — we own it imperatively from here. `sentence.text` only
-  // matters for the `memo` comparator's identity tracking; the DOM is
-  // patched in the effects above.
-  const sentence =
-    kind === 'merge'
-      ? { ...tail.base, text: '', isComplete: false }
-      : { ...tail.sentence, isComplete: false };
+  const rs = lastRenderStateRef.current;
 
   return (
-    <TranscriptSentenceRow
-      key={sentenceKey}
-      sentence={sentence}
-      speakerName={speakerName(speakerId)}
-      color={color(speakerId)}
-      displayMs={initialDisplayMs}
-      formatTime={formatTime}
-      isLatest
-      isSpeakingNow
-      speakerMetaTitle={speakerMetaTitle(speakerId)}
-      liveTextRef={textSpanRef}
-      {...(speakerCorrection ? { speakerCorrection } : {})}
-    />
+    <div
+      className="transcript-partial-tail-wrapper"
+      style={{
+        opacity: isVisible ? 1 : 0,
+        transition: 'opacity 120ms ease',
+        pointerEvents: isVisible ? undefined : 'none',
+      }}
+    >
+      <TranscriptSentenceRow
+        key={rs.sentenceKey}
+        sentence={rs.sentence}
+        speakerName={speakerName(rs.speakerId)}
+        color={color(rs.speakerId)}
+        displayMs={rs.displayMs}
+        formatTime={formatTime}
+        isLatest
+        isSpeakingNow
+        speakerMetaTitle={speakerMetaTitle(rs.speakerId)}
+        liveTextRef={textSpanRef}
+        {...(speakerCorrection ? { speakerCorrection } : {})}
+      />
+    </div>
   );
 }
 

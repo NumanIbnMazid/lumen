@@ -28,6 +28,12 @@ export interface TranscriptSentenceRowProps {
   liveTextRef?: Ref<HTMLSpanElement> | undefined;
   /** Per-line speaker correction (session Transcript tab). */
   speakerCorrection?: TranscriptSpeakerCorrectionUi;
+  /**
+   * When true, the row was added after the transcript was already mounted
+   * (i.e. a new final arrived during a live session). Triggers the entrance
+   * animation so new sentences slide in smoothly instead of popping in.
+   */
+  isNewRow?: boolean;
 }
 
 function TranscriptSentenceRowInner({
@@ -47,6 +53,7 @@ function TranscriptSentenceRowInner({
   onSeek,
   liveTextRef,
   speakerCorrection,
+  isNewRow = false,
 }: TranscriptSentenceRowProps) {
   const textClass = transcriptSentenceTextClass({
     isComplete: sentence.isComplete,
@@ -84,22 +91,14 @@ function TranscriptSentenceRowInner({
     <span className={textClass} style={color.lineStyle}>
       <span ref={liveTextRef} />
       {!sentence.isComplete && (
-        <span
-          className="ml-1 inline-block h-3 w-[2px] animate-pulse align-middle"
-          style={{ background: 'var(--lumen-text-muted)' }}
-          aria-hidden="true"
-        />
+        <span className="transcript-cursor ml-1 inline-block align-middle" aria-hidden="true" />
       )}
     </span>
   ) : (
     <span className={textClass} style={color.lineStyle}>
       {sentence.text}
       {!sentence.isComplete && (
-        <span
-          className="ml-1 inline-block h-3 w-[2px] animate-pulse align-middle"
-          style={{ background: 'var(--lumen-text-muted)' }}
-          aria-hidden="true"
-        />
+        <span className="transcript-cursor ml-1 inline-block align-middle" aria-hidden="true" />
       )}
     </span>
   );
@@ -126,6 +125,8 @@ function TranscriptSentenceRowInner({
   const rowClass = [
     'lumen-transcript-row flex gap-3 leading-relaxed',
     isLatest ? 'transcript-tail' : 'lumen-transcript-row-virtual',
+    isSpeakingNow ? 'lumen-transcript-row-speaking' : '',
+    isNewRow && !isLatest ? 'transcript-row-enter' : '',
     className,
   ]
     .filter(Boolean)
@@ -161,7 +162,8 @@ export const TranscriptSentenceRow = memo(TranscriptSentenceRowInner, (prev, nex
     prev.showJumpFlash === next.showJumpFlash &&
     prev.displayMs === next.displayMs &&
     prev.liveTextRef === next.liveTextRef &&
-    prev.speakerCorrection === next.speakerCorrection
+    prev.speakerCorrection === next.speakerCorrection &&
+    prev.isNewRow === next.isNewRow
   );
 });
 
