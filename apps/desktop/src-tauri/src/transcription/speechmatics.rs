@@ -966,6 +966,34 @@ fn apply_speakers_result_to_live_buffer(
             }
         }
 
+        // Manual-name-before-SpeakersResult path: if the speaker was named (or
+        // voice-profile-linked) before this SpeakersResult arrived, the
+        // wire-label path above won't fire (S1/S2 are native labels, not
+        // `lumen-{pid}`). Write the incoming prints straight to
+        // `voice_profile_identifier` now so the next session's
+        // `build_speechmatics_enrollments` can ship them. This is the primary
+        // fix for the "speaker renamed during session but not recognised in
+        // next session" failure mode.
+        if let Some(existing_vp_id) = buf.voice_profile_id_for_label(recognition_label) {
+            for ident in &identifiers {
+                if let Err(e) =
+                    db.insert_voice_profile_identifier(&existing_vp_id, "speechmatics", ident)
+                {
+                    log::warn!(
+                        "[speechmatics] early-enrollment insert for profile {} \
+                         (label '{}' already named, ident '{}'): {}",
+                        existing_vp_id,
+                        label,
+                        ident,
+                        e
+                    );
+                }
+            }
+            // No `continue` here — fall through to the overlap check so that
+            // the overlap path can still strengthen the profile name or
+            // recognise sibling clusters in case of a false-positive guard.
+        }
+
         // Identifier-overlap match (within-session and rare cross-session
         // exact-print collisions). Require ≥ MIN_PRINTS_FOR_AUTO_RECOGNITION
         // overlapping prints — a single accidental collision is otherwise the
