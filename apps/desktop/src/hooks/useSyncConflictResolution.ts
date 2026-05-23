@@ -16,7 +16,6 @@ export function useSyncConflictResolution(onResolved?: () => void | Promise<void
       try {
         await invoke('resolve_meeting_conflict', {
           conflict_id: conflictId,
-          conflictId,
           resolution,
         });
         await invoke('trigger_cloud_sync_now').catch(() => {});
@@ -40,7 +39,6 @@ export function useSyncConflictResolution(onResolved?: () => void | Promise<void
         for (const row of rows) {
           await invoke('resolve_meeting_conflict', {
             conflict_id: row.id,
-            conflictId: row.id,
             resolution,
           });
         }
