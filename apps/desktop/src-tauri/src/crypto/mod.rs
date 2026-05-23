@@ -4,7 +4,7 @@ use std::{
 };
 
 use aes_gcm::{
-    aead::{Aead, KeyInit, OsRng},
+    aead::{AeadInPlace, KeyInit, OsRng},
     Aes256Gcm, Nonce,
 };
 use rand::RngCore;
@@ -141,7 +141,11 @@ fn migrate_legacy_dev_key_if_needed(canonical: &Path) -> Result<(), CryptoError>
 
 /// Encrypt `src` with AES-256-GCM; write ciphertext to `src.enc` and return that path.
 /// Format: [12-byte nonce][ciphertext+16-byte tag]
+///
+/// Uses `encrypt_in_place_append_tag` so the plaintext buffer is reused as the
+/// ciphertext output — avoids allocating a second full-file Vec.
 pub fn encrypt_file(src: &Path) -> Result<PathBuf, CryptoError> {
+    use aes_gcm::aead::AeadInPlace as _;
     let key_bytes = load_or_create_key()?;
     let cipher = Aes256Gcm::new(key_bytes.as_slice().into());
 
@@ -149,15 +153,18 @@ pub fn encrypt_file(src: &Path) -> Result<PathBuf, CryptoError> {
     OsRng.fill_bytes(&mut nonce_bytes);
     let nonce = Nonce::from_slice(&nonce_bytes);
 
-    let plaintext = std::fs::read(src)?;
-    let ciphertext = cipher
-        .encrypt(nonce, plaintext.as_slice())
+    // Read plaintext, then encrypt in place (appends 16-byte tag).
+    // Avoids the second full-file allocation that `Aead::encrypt` would create.
+    let mut buf = std::fs::read(src)?;
+    cipher
+        .encrypt_in_place(nonce, b"", &mut buf)
         .map_err(|_| CryptoError::Encrypt)?;
 
+    // Write [nonce || ciphertext+tag] in one pass.
     let enc_path = src.with_extension("wav.enc");
-    let mut out = Vec::with_capacity(NONCE_LEN + ciphertext.len());
+    let mut out = Vec::with_capacity(NONCE_LEN + buf.len());
     out.extend_from_slice(&nonce_bytes);
-    out.extend_from_slice(&ciphertext);
+    out.extend_from_slice(&buf);
     std::fs::write(&enc_path, &out)?;
 
     Ok(enc_path)
@@ -224,6 +231,19 @@ pub fn decrypt_file(src: &Path, dst: &Path) -> Result<(), CryptoError> {
 /// (single AES-GCM block — emits at the end of the phase only), and `Writing`
 /// (chunked plaintext → temp file). The reported percent is monotonically
 /// non-decreasing in `0..=100`.
+///
+/// ## Memory layout
+///
+/// The old path allocated two full-file buffers: one for the raw ciphertext
+/// (`data`) and one for the decrypted plaintext (`plaintext` returned by
+/// `Aead::decrypt`). For a 30-min recording (~173 MB) that meant ~350 MB peak
+/// plus an extra full memcpy of the ciphertext.
+///
+/// The optimised path reads the nonce (12 bytes) first, then reads the
+/// ciphertext+tag directly into a single `payload` Vec with pre-set capacity.
+/// `AeadInPlace::decrypt_in_place` authenticates and decrypts that Vec in
+/// place, shrinking it by the 16-byte GCM tag. Peak memory is ~1× file size
+/// and the ciphertext is never duplicated.
 pub fn decrypt_file_with_progress(
     src: &Path,
     dst: &Path,
@@ -238,42 +258,54 @@ pub fn decrypt_file_with_progress(
         }
     };
 
-    // ── Stage 1: Reading (0% .. READ_BUDGET_PCT) ─────────────────────────
+    // ── Stage 1: Reading (0 % .. READ_BUDGET_PCT) ────────────────────────
+    // Read the 12-byte nonce first so the rest of the file can be read
+    // directly into the to-be-decrypted buffer — no intermediate copy.
     emit(0, DecryptStage::Reading);
     let total = std::fs::metadata(src)?.len() as usize;
-    if total < NONCE_LEN {
+    const AES_GCM_TAG_LEN: usize = 16;
+    if total < NONCE_LEN + AES_GCM_TAG_LEN {
         return Err(CryptoError::KeyLength);
     }
-    let mut data = Vec::with_capacity(total);
+    let payload_len = total - NONCE_LEN; // ciphertext + 16-byte tag
+    let nonce;
+    let mut payload;
     {
-        let file = std::fs::File::open(src)?;
-        let mut reader = std::io::BufReader::with_capacity(DECRYPT_CHUNK_BYTES, file);
+        use std::io::Read as _;
+        let mut file = std::fs::File::open(src)?;
+
+        // Nonce is tiny — read into a stack array, no heap touch.
+        let mut nonce_bytes = [0u8; NONCE_LEN];
+        file.read_exact(&mut nonce_bytes)?;
+        nonce = *Nonce::from_slice(&nonce_bytes);
+
+        // Pre-size the Vec so read_to_end never reallocates.
+        payload = Vec::with_capacity(payload_len);
         let mut buf = vec![0u8; DECRYPT_CHUNK_BYTES];
         let mut last_pct: u8 = 0;
         loop {
-            let n = reader.read(&mut buf)?;
+            let n = file.read(&mut buf)?;
             if n == 0 {
                 break;
             }
-            data.extend_from_slice(&buf[..n]);
-            if total > 0 {
-                let progress = (data.len() as u64 * READ_BUDGET_PCT as u64) / total as u64;
-                let pct = progress.min(READ_BUDGET_PCT as u64) as u8;
-                if pct > last_pct {
-                    last_pct = pct;
-                    emit(pct, DecryptStage::Reading);
-                }
+            payload.extend_from_slice(&buf[..n]);
+            let pct = ((payload.len() as u64 * READ_BUDGET_PCT as u64) / payload_len as u64)
+                .min(READ_BUDGET_PCT as u64) as u8;
+            if pct > last_pct {
+                last_pct = pct;
+                emit(pct, DecryptStage::Reading);
             }
         }
-    }
+    } // file handle dropped here — OS can release its buffer cache pin
     emit(READ_BUDGET_PCT as u8, DecryptStage::Reading);
 
-    // ── Stage 2: Decrypting (READ_BUDGET .. READ+DECRYPT) ────────────────
+    // ── Stage 2: Decrypting in-place (READ_BUDGET .. READ+DECRYPT) ───────
+    // decrypt_in_place verifies the GCM tag and decrypts the payload buffer
+    // in place, then truncates it by 16 bytes (removing the tag). Zero extra
+    // allocation; the same Vec backing store becomes the plaintext output.
     emit(READ_BUDGET_PCT as u8, DecryptStage::Decrypting);
-    let (nonce_bytes, ciphertext) = data.split_at(NONCE_LEN);
-    let nonce = Nonce::from_slice(nonce_bytes);
-    let plaintext = cipher
-        .decrypt(nonce, ciphertext)
+    cipher
+        .decrypt_in_place(&nonce, b"", &mut payload)
         .map_err(|_| CryptoError::Decrypt)?;
     let after_decrypt = (READ_BUDGET_PCT + DECRYPT_BUDGET_PCT) as u8;
     emit(after_decrypt, DecryptStage::Decrypting);
@@ -282,11 +314,11 @@ pub fn decrypt_file_with_progress(
     {
         let file = std::fs::File::create(dst)?;
         let mut writer = std::io::BufWriter::with_capacity(DECRYPT_CHUNK_BYTES, file);
-        let total_plain = plaintext.len();
+        let total_plain = payload.len();
         let write_budget = 100u32 - READ_BUDGET_PCT - DECRYPT_BUDGET_PCT;
         let mut written: usize = 0;
         let mut last_pct: u8 = after_decrypt;
-        for chunk in plaintext.chunks(DECRYPT_CHUNK_BYTES) {
+        for chunk in payload.chunks(DECRYPT_CHUNK_BYTES) {
             writer.write_all(chunk)?;
             written += chunk.len();
             if total_plain > 0 {
@@ -371,6 +403,33 @@ mod decrypt_progress_tests {
             last = *pct;
         }
         assert_eq!(last, 100, "final progress should be 100%");
+
+        let _ = std::fs::remove_file(&enc);
+        let _ = std::fs::remove_file(&dst);
+    }
+
+    /// Correctness check for a realistic-sized payload (4 MB ≈ ~20 s of 48 kHz mono i16).
+    /// Exercises the pre-allocated read path and in-place decrypt without O(n²) allocation.
+    #[test]
+    fn round_trip_large_payload() {
+        let src = tmp_path("large.wav");
+        let plaintext: Vec<u8> = (0..4_000_000u32)
+            .map(|i| {
+                i.wrapping_mul(1_664_525u32)
+                    .wrapping_add(1_013_904_223u32)
+                    .wrapping_shr(24) as u8
+            })
+            .collect();
+        std::fs::write(&src, &plaintext).expect("write");
+
+        let enc = encrypt_file(&src).expect("encrypt");
+        let _ = std::fs::remove_file(&src);
+
+        let dst = tmp_path("large_out.wav");
+        decrypt_file_with_progress(&enc, &dst, None).expect("decrypt");
+
+        let recovered = std::fs::read(&dst).expect("read");
+        assert_eq!(recovered, plaintext, "byte-for-byte round trip");
 
         let _ = std::fs::remove_file(&enc);
         let _ = std::fs::remove_file(&dst);
