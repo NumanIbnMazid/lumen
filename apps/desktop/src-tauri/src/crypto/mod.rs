@@ -1,5 +1,5 @@
 use std::{
-    io::{Read, Write},
+    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -45,11 +45,18 @@ const DECRYPT_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
 /// Stage budgets — each phase contributes a fraction of the total progress
 /// bar. Read + write are chunked and can report real percentages within their
-/// budgets; the decrypt phase is one-shot and just snaps to `READ_BUDGET +
-/// DECRYPT_BUDGET` once complete.
-const READ_BUDGET_PCT: u32 = 35;
-const DECRYPT_BUDGET_PCT: u32 = 35;
-// Implicit: WRITE_BUDGET_PCT = 100 - READ_BUDGET_PCT - DECRYPT_BUDGET_PCT.
+/// budgets; the decrypt phase is one-shot (AES-GCM tag covers whole file, no
+/// streaming) and snaps to `READ_BUDGET + DECRYPT_BUDGET` once complete.
+///
+/// Rationale for the split:
+/// - Read gets 60 %: the largest visible phase; user sees real per-chunk motion.
+/// - Decrypt gets 5 %: one-shot, but the frontend spins an indeterminate ring
+///   so the exact budget here just sets the "landing" point after it finishes.
+/// - Write gets 35 % implicitly: writes to OS page-cache and completes in <100 ms,
+///   but the 600 ms CSS dashoffset transition makes the final fill look smooth.
+const READ_BUDGET_PCT: u32 = 60;
+const DECRYPT_BUDGET_PCT: u32 = 5;
+// Implicit: WRITE_BUDGET_PCT = 100 - READ_BUDGET_PCT - DECRYPT_BUDGET_PCT = 35.
 
 #[derive(Debug, Error)]
 pub enum CryptoError {

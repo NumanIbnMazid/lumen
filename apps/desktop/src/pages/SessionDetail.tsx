@@ -1860,13 +1860,20 @@ function PlaybackLoader({
   const CIRC = 2 * Math.PI * RADIUS;
   const dashOffset = CIRC * (1 - percent / 100);
 
+  // `decrypt_in_place` is a single blocking call — no intermediate callbacks
+  // are possible. Instead of freezing the ring, rotate it continuously so the
+  // UI stays visually alive. We keep `strokeDasharray` constant so that when
+  // the spinner stops the ring is already at the correct filled position and
+  // the CSS dashoffset transition can sweep smoothly to the write-phase %.
+  const isDecrypting = stage === 'decrypting';
+
   const stageLabel = stage ? DECRYPT_STAGE_LABEL[stage] : 'Preparing audio…';
 
   return (
     <output
       className="flex flex-col items-center justify-center gap-4 py-2 lumen-mount-rise"
       aria-live="polite"
-      aria-label={`${stageLabel} ${percent}%`}
+      aria-label={isDecrypting ? stageLabel : `${stageLabel} ${percent}%`}
     >
       <div
         className="relative flex items-center justify-center"
@@ -1886,7 +1893,7 @@ function PlaybackLoader({
             r={RADIUS}
           />
           <circle
-            className="lumen-playback-loader-ring-fg"
+            className={`lumen-playback-loader-ring-fg${isDecrypting ? ' lumen-playback-loader-ring-fg--indeterminate' : ''}`}
             cx={SIZE / 2}
             cy={SIZE / 2}
             r={RADIUS}
@@ -1905,7 +1912,7 @@ function PlaybackLoader({
           className="text-sm font-medium tabular-nums"
           style={{ color: 'var(--lumen-text-primary)' }}
         >
-          {percent}%
+          {isDecrypting ? '…' : `${percent}%`}
         </p>
         <p className="text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
           {stageLabel}
