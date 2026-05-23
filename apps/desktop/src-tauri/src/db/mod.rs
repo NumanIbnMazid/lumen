@@ -5337,6 +5337,24 @@ impl DbHandle {
         Ok(out)
     }
 
+    /// Returns the set of speaker IDs that have at least one transcript segment in this meeting.
+    /// Used by the IPC layer to filter out ghost speakers (voice-library profiles that were
+    /// enrolled but never actually spoke in the session).
+    pub(crate) fn get_segment_speaker_id_set(
+        &self,
+        meeting_id: &str,
+    ) -> Result<std::collections::HashSet<String>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT speaker_id FROM transcript_segment \
+             WHERE meeting_id = ?1 AND speaker_id IS NOT NULL",
+        )?;
+        let ids = stmt
+            .query_map(params![meeting_id], |r| r.get::<_, String>(0))?
+            .collect::<Result<std::collections::HashSet<_>, _>>()?;
+        Ok(ids)
+    }
+
     pub fn update_speaker_name(&self, speaker_id: &str, name: &str) -> Result<(), DbError> {
         let maybe_meeting = {
             let conn = self.conn.lock().unwrap();
