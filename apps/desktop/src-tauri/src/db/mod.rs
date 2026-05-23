@@ -3373,11 +3373,36 @@ impl DbHandle {
         if meeting_locally_purged_conn(conn, &row.id)? {
             return Ok(());
         }
+        // Insert new rows unconditionally; update existing rows only when the remote
+        // version is at least as recent as what we have locally (last-write-wins).
+        // This prevents a stale pull from clobbering local changes that haven't been
+        // pushed yet (Phase 6b last-write-wins for non-document tables).
         conn.execute(
-            "INSERT OR REPLACE INTO meeting (
+            "INSERT OR IGNORE INTO meeting (
                  id, title, status, created_at, started_at, ended_at, duration_ms,
                  title_regen_after_stop, deleted_at, user_id, updated_at
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                row.id,
+                row.title,
+                row.status,
+                row.created_at,
+                row.started_at,
+                row.ended_at,
+                row.duration_ms,
+                row.title_regen_after_stop,
+                row.deleted_at,
+                row.user_id,
+                row.updated_at,
+            ],
+        )?;
+        conn.execute(
+            "UPDATE meeting SET
+                 title = ?2, status = ?3, started_at = ?5, ended_at = ?6,
+                 duration_ms = ?7, title_regen_after_stop = ?8, deleted_at = ?9,
+                 user_id = COALESCE(?10, user_id), updated_at = ?11
+             WHERE id = ?1
+               AND COALESCE(updated_at, 0) <= COALESCE(?11, 0)",
             params![
                 row.id,
                 row.title,
@@ -3595,9 +3620,31 @@ impl DbHandle {
             return Ok(());
         }
         conn.execute(
-            "INSERT OR REPLACE INTO summary (id, meeting_id, title, template, output_language, detail_level, provider, model, \
+            "INSERT OR IGNORE INTO summary (id, meeting_id, title, template, output_language, detail_level, provider, model, \
              created_at, fallback_notice, user_id, updated_at, deleted_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                row.id,
+                row.meeting_id,
+                row.title,
+                row.template,
+                row.output_language,
+                row.detail_level,
+                row.provider,
+                row.model,
+                row.created_at,
+                row.fallback_notice,
+                row.user_id,
+                row.updated_at,
+                row.deleted_at,
+            ],
+        )?;
+        conn.execute(
+            "UPDATE summary SET title = ?3, template = ?4, output_language = ?5, detail_level = ?6,
+                 provider = ?7, model = COALESCE(?8, model), fallback_notice = ?10,
+                 user_id = COALESCE(?11, user_id), updated_at = ?12, deleted_at = ?13
+             WHERE id = ?1
+               AND COALESCE(updated_at, 0) <= COALESCE(?12, 0)",
             params![
                 row.id,
                 row.meeting_id,
@@ -3637,9 +3684,33 @@ impl DbHandle {
             return Ok(());
         }
         conn.execute(
-            "INSERT OR REPLACE INTO summary_section (id, summary_id, position, title, content, speakers_json, \
+            "INSERT OR IGNORE INTO summary_section (id, summary_id, position, title, content, speakers_json, \
              anchor_time_s, transcript_context, end_time_s, original_content, manually_edited_at, user_id, updated_at, deleted_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                row.id,
+                row.summary_id,
+                row.position,
+                row.title,
+                row.content,
+                row.speakers_json,
+                row.anchor_time_s,
+                row.transcript_context,
+                row.end_time_s,
+                row.original_content,
+                row.manually_edited_at,
+                row.user_id,
+                row.updated_at,
+                row.deleted_at,
+            ],
+        )?;
+        conn.execute(
+            "UPDATE summary_section SET position = ?3, title = ?4, content = ?5, speakers_json = ?6,
+                 anchor_time_s = ?7, transcript_context = ?8, end_time_s = ?9,
+                 original_content = ?10, manually_edited_at = ?11,
+                 user_id = COALESCE(?12, user_id), updated_at = ?13, deleted_at = ?14
+             WHERE id = ?1
+               AND COALESCE(updated_at, 0) <= COALESCE(?13, 0)",
             params![
                 row.id,
                 row.summary_id,
@@ -3679,8 +3750,23 @@ impl DbHandle {
             return Ok(());
         }
         conn.execute(
-            "INSERT OR REPLACE INTO summary_action_item (id, summary_id, position, text, user_id, updated_at, deleted_at) \
+            "INSERT OR IGNORE INTO summary_action_item (id, summary_id, position, text, user_id, updated_at, deleted_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                row.id,
+                row.summary_id,
+                row.position,
+                row.text,
+                row.user_id,
+                row.updated_at,
+                row.deleted_at,
+            ],
+        )?;
+        conn.execute(
+            "UPDATE summary_action_item SET position = ?3, text = ?4,
+                 user_id = COALESCE(?5, user_id), updated_at = ?6, deleted_at = ?7
+             WHERE id = ?1
+               AND COALESCE(updated_at, 0) <= COALESCE(?6, 0)",
             params![
                 row.id,
                 row.summary_id,
@@ -3713,8 +3799,23 @@ impl DbHandle {
             return Ok(());
         }
         conn.execute(
-            "INSERT OR REPLACE INTO summary_timestamp (id, summary_id, label, time_s, user_id, updated_at, deleted_at) \
+            "INSERT OR IGNORE INTO summary_timestamp (id, summary_id, label, time_s, user_id, updated_at, deleted_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                row.id,
+                row.summary_id,
+                row.label,
+                row.time_s,
+                row.user_id,
+                row.updated_at,
+                row.deleted_at,
+            ],
+        )?;
+        conn.execute(
+            "UPDATE summary_timestamp SET label = ?3, time_s = ?4,
+                 user_id = COALESCE(?5, user_id), updated_at = ?6, deleted_at = ?7
+             WHERE id = ?1
+               AND COALESCE(updated_at, 0) <= COALESCE(?6, 0)",
             params![
                 row.id,
                 row.summary_id,
@@ -3736,8 +3837,25 @@ impl DbHandle {
             return Ok(());
         }
         conn.execute(
-            "INSERT OR REPLACE INTO private_note (id, meeting_id, timestamp_ms, transcript_segment_id, text, created_at, updated_at, user_id, deleted_at) \
+            "INSERT OR IGNORE INTO private_note (id, meeting_id, timestamp_ms, transcript_segment_id, text, created_at, updated_at, user_id, deleted_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                row.id,
+                row.meeting_id,
+                row.timestamp_ms,
+                row.transcript_segment_id,
+                row.text,
+                row.created_at,
+                row.updated_at,
+                row.user_id,
+                row.deleted_at,
+            ],
+        )?;
+        conn.execute(
+            "UPDATE private_note SET timestamp_ms = ?3, transcript_segment_id = ?4, text = ?5,
+                 updated_at = ?7, user_id = COALESCE(?8, user_id), deleted_at = ?9
+             WHERE id = ?1
+               AND updated_at <= ?7",
             params![
                 row.id,
                 row.meeting_id,
