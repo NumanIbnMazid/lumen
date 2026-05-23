@@ -430,7 +430,7 @@ fn adopt_transcript_document_from_remote_pull_tx(
     Ok(())
 }
 
-fn overwrite_transcript_document_from_remote_tx(
+pub(crate) fn overwrite_transcript_document_from_remote_tx(
     tx: &Transaction<'_>,
     row: &crate::sync::TranscriptDocumentPushRow,
 ) -> Result<(), DbError> {
@@ -462,7 +462,7 @@ fn overwrite_transcript_document_from_remote_tx(
     Ok(())
 }
 
-fn clear_transcript_document_push_queue_tx(
+pub(crate) fn clear_transcript_document_push_queue_tx(
     tx: &Transaction<'_>,
     meeting_id: &str,
 ) -> Result<(), DbError> {

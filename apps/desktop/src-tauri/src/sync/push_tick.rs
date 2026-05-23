@@ -1381,6 +1381,29 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
                     ));
                     continue;
                 }
+                // Local version is behind remote — stale device (e.g. row_version=1 created by
+                // heal_transcript_documents_for_cloud_sync while remote already has a higher
+                // version). Adopt remote silently; no user-facing conflict.
+                if snap.row_version < remote_version {
+                    log::info!(
+                        "cloud sync push transcript_document {}: local v{} is stale (remote v{}); adopting remote",
+                        snap.meeting_id,
+                        snap.row_version,
+                        remote_version,
+                    );
+                    let dbf = db.clone();
+                    let remote_row_for_heal = remote_row;
+                    tokio::task::spawn_blocking(move || {
+                        dbf.heal_transcript_push_stale_local(&remote_row_for_heal)
+                    })
+                    .await
+                    .ok();
+                    succeeded.push((
+                        transcript_document_table.to_string(),
+                        snap.meeting_id.clone(),
+                    ));
+                    continue;
+                }
                 let dbf = db.clone();
                 let meeting_id = snap.meeting_id.clone();
                 let local_blob = snap.content.to_vec();
@@ -1824,8 +1847,11 @@ pub fn spawn_background_worker(db: std::sync::Arc<crate::db::DbHandle>) {
         }
 
         let db_purge = db.clone();
-        let _ =
-            tauri::async_runtime::spawn_blocking(move || db_purge.purge_old_sync_conflicts()).await;
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            db_purge.purge_old_sync_conflicts()?;
+            db_purge.auto_resolve_conflicts_for_deleted_meetings()
+        })
+        .await;
         let mut last_outcome = run_cloud_sync_tick_bounded(&db).await;
 
         loop {
