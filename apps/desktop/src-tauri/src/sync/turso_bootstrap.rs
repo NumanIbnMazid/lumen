@@ -69,7 +69,8 @@ CREATE TABLE IF NOT EXISTS transcript_document (
     updated_at          INTEGER NOT NULL,
     deleted_at          INTEGER,
     origin_device_id    TEXT,
-    created_at          INTEGER NOT NULL
+    created_at          INTEGER NOT NULL,
+    model               TEXT
 );
 
 CREATE TABLE IF NOT EXISTS private_notes_document (
@@ -94,6 +95,7 @@ CREATE TABLE IF NOT EXISTS summary (
     output_language     TEXT,
     detail_level        TEXT,
     provider            TEXT NOT NULL,
+    model               TEXT,
     fallback_notice     TEXT,
     created_at          INTEGER NOT NULL,
     user_id             TEXT,
@@ -160,6 +162,20 @@ CREATE TABLE IF NOT EXISTS private_note (
     row_version             INTEGER NOT NULL DEFAULT 1
 );
 
+CREATE TABLE IF NOT EXISTS session_chat_message (
+    id               TEXT PRIMARY KEY,
+    meeting_id       TEXT NOT NULL,
+    role             TEXT NOT NULL,
+    content          TEXT NOT NULL,
+    model            TEXT,
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL DEFAULT 0,
+    user_id          TEXT,
+    deleted_at       INTEGER,
+    origin_device_id TEXT,
+    row_version      INTEGER NOT NULL DEFAULT 1
+);
+
 CREATE TABLE IF NOT EXISTS voice_profile (
     id                  TEXT PRIMARY KEY,
     name                TEXT NOT NULL,
@@ -224,6 +240,10 @@ CREATE INDEX IF NOT EXISTS idx_summary_section_summary    ON summary_section(sum
 CREATE INDEX IF NOT EXISTS idx_summary_action_item_summary ON summary_action_item(summary_id, position);
 CREATE INDEX IF NOT EXISTS idx_summary_timestamp_summary  ON summary_timestamp(summary_id, time_s);
 CREATE INDEX IF NOT EXISTS idx_private_note_meeting       ON private_note(meeting_id, timestamp_ms);
+CREATE INDEX IF NOT EXISTS idx_session_chat_meeting
+    ON session_chat_message(meeting_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_session_chat_user_updated
+    ON session_chat_message(user_id, updated_at);
 CREATE INDEX IF NOT EXISTS idx_meeting_user_updated       ON meeting(user_id, updated_at);
 CREATE INDEX IF NOT EXISTS idx_recording_user_updated     ON recording(user_id, updated_at);
 CREATE INDEX IF NOT EXISTS idx_transcript_document_user_updated
@@ -247,6 +267,19 @@ static SCHEMA_APPLIED: AtomicBool = AtomicBool::new(false);
 /// Vestigial remote tables dropped from the replicated schema. Applied on every
 /// bootstrap so older Turso databases shed dead weight without manual SQL.
 const LEGACY_REMOTE_TABLE_DROPS: &[&str] = &["summary_document"];
+
+/// ADD COLUMN migrations for columns added after a table was first deployed.
+/// Errors are silently ignored — libSQL returns an error when the column
+/// already exists, which is the normal case after the first successful run.
+const REMOTE_COLUMN_MIGRATIONS: &[&str] = &[
+    "ALTER TABLE summary ADD COLUMN model TEXT",
+    "ALTER TABLE transcript_document ADD COLUMN model TEXT",
+    "ALTER TABLE session_chat_message ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE session_chat_message ADD COLUMN user_id TEXT",
+    "ALTER TABLE session_chat_message ADD COLUMN deleted_at INTEGER",
+    "ALTER TABLE session_chat_message ADD COLUMN origin_device_id TEXT",
+    "ALTER TABLE session_chat_message ADD COLUMN row_version INTEGER NOT NULL DEFAULT 1",
+];
 
 /// Clears the in-process schema cache so the next [`ensure_schema`] re-applies DDL.
 /// Used when pull/push surfaces `no such table` for a table that should exist.
@@ -285,6 +318,11 @@ pub async fn ensure_schema() -> Result<(), String> {
         if let Err(e) = conn.execute(&sql, ()).await {
             log::warn!("[lumen] cloud sync: drop legacy remote table `{table}`: {e}");
         }
+    }
+    for stmt in REMOTE_COLUMN_MIGRATIONS {
+        // Ignore errors: libSQL returns an error when the column already exists,
+        // which is the expected state after the first successful migration.
+        let _ = conn.execute(stmt, ()).await;
     }
     SCHEMA_APPLIED.store(true, Ordering::Relaxed);
     log::info!("[lumen] cloud sync: Turso schema bootstrap complete");

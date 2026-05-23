@@ -808,6 +808,7 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
     let summary_action_item_table = super::SyncPushTable::SummaryActionItem.as_str();
     let summary_timestamp_table = super::SyncPushTable::SummaryTimestamp.as_str();
     let private_note_table = super::SyncPushTable::PrivateNote.as_str();
+    let session_chat_message_table = super::SyncPushTable::SessionChatMessage.as_str();
     let mut unsupported: Vec<(String, String)> = Vec::new();
     let mut meeting_ids: Vec<String> = Vec::new();
     let mut device_ids: Vec<String> = Vec::new();
@@ -822,6 +823,7 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
     let mut summary_action_item_ids: Vec<String> = Vec::new();
     let mut summary_timestamp_ids: Vec<String> = Vec::new();
     let mut private_note_ids: Vec<String> = Vec::new();
+    let mut session_chat_message_ids: Vec<String> = Vec::new();
     for row in &claimed {
         match row.table_name.as_str() {
             t if t == meeting_table => meeting_ids.push(row.row_id.clone()),
@@ -843,6 +845,9 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
             t if t == summary_action_item_table => summary_action_item_ids.push(row.row_id.clone()),
             t if t == summary_timestamp_table => summary_timestamp_ids.push(row.row_id.clone()),
             t if t == private_note_table => private_note_ids.push(row.row_id.clone()),
+            t if t == session_chat_message_table => {
+                session_chat_message_ids.push(row.row_id.clone())
+            }
             _ => unsupported.push((row.table_name.clone(), row.row_id.clone())),
         }
     }
@@ -1726,6 +1731,52 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
                 }
                 let dbf = db.clone();
                 let key = vec![(private_note_table.to_string(), snap.id.clone())];
+                let err = clip_push_error_message(&e);
+                tokio::task::spawn_blocking(move || {
+                    dbf.sync_revert_in_flight_to_pending_push(&key, &err)
+                })
+                .await
+                .map_err(|e2| format!("revert after upsert join: {e2}"))?
+                .map_err(|e2| format!("revert after upsert: {e2}"))?;
+            }
+        }
+    }
+
+    // --- session_chat_message push ---
+    for msg_id_str in session_chat_message_ids {
+        let msg_id = msg_id_str.clone();
+        let snap = match tokio::task::spawn_blocking({
+            let db_read = db.clone();
+            move || db_read.session_chat_message_row_for_cloud_push(&msg_id)
+        })
+        .await
+        .map_err(|e| format!("session_chat_message read join: {e}"))?
+        .map_err(|e| format!("session_chat_message read: {e}"))?
+        {
+            Some(r) => r,
+            None => {
+                let dbf = db.clone();
+                let key = vec![(session_chat_message_table.to_string(), msg_id_str)];
+                tokio::task::spawn_blocking(move || {
+                    dbf.sync_revert_in_flight_to_pending_push(
+                        &key,
+                        "session_chat_message row missing locally",
+                    )
+                })
+                .await
+                .map_err(|e| format!("revert missing join: {e}"))?
+                .map_err(|e| format!("revert missing: {e}"))?;
+                continue;
+            }
+        };
+
+        let snap_id = snap.id.clone();
+        match super::turso::upsert_session_chat_message_remote(&remote_conn, &snap).await {
+            Ok(()) => succeeded.push((session_chat_message_table.to_string(), snap_id)),
+            Err(e) => {
+                log::warn!("cloud sync push session_chat_message {}: {}", snap_id, e);
+                let dbf = db.clone();
+                let key = vec![(session_chat_message_table.to_string(), snap_id)];
                 let err = clip_push_error_message(&e);
                 tokio::task::spawn_blocking(move || {
                     dbf.sync_revert_in_flight_to_pending_push(&key, &err)

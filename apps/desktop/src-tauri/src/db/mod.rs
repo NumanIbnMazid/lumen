@@ -93,7 +93,7 @@ PRAGMA foreign_keys = ON;
 /// strategy: every release ships one cumulative schema, and incompatible
 /// on-disk state is preserved as a side-by-side backup rather than mutated
 /// through a chain of incremental ALTERs.
-const LUMEN_SCHEMA_VERSION: i64 = 100;
+const LUMEN_SCHEMA_VERSION: i64 = 101;
 
 /// Indexes used by the IPC hot paths. Idempotent (`IF NOT EXISTS`) so this
 /// runs every `open()` and no-ops once present.
@@ -289,6 +289,7 @@ CREATE TABLE IF NOT EXISTS summary (
     output_language     TEXT,
     detail_level        TEXT,
     provider            TEXT NOT NULL,
+    model               TEXT,
     fallback_notice     TEXT,
     created_at          INTEGER NOT NULL,
     user_id             TEXT,
@@ -375,7 +376,8 @@ CREATE TABLE IF NOT EXISTS transcript_document (
     updated_at          INTEGER NOT NULL,
     deleted_at          INTEGER,
     origin_device_id    TEXT,
-    created_at          INTEGER NOT NULL
+    created_at          INTEGER NOT NULL,
+    model               TEXT
 );
 
 CREATE TABLE IF NOT EXISTS private_notes_document (
@@ -460,6 +462,37 @@ CREATE TABLE IF NOT EXISTS user_preferences (
     deleted_at      INTEGER,
     row_version     INTEGER NOT NULL DEFAULT 1
 );
+
+-- Session-scoped AI assistant chat history. Synced to Turso like private_note.
+CREATE TABLE IF NOT EXISTS session_chat_message (
+    id               TEXT PRIMARY KEY,
+    meeting_id       TEXT NOT NULL,
+    role             TEXT NOT NULL CHECK(role IN ('user','assistant')),
+    content          TEXT NOT NULL,
+    model            TEXT,
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL DEFAULT 0,
+    user_id          TEXT,
+    deleted_at       INTEGER,
+    origin_device_id TEXT,
+    row_version      INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_chat_meeting
+    ON session_chat_message(meeting_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_chat_user_updated
+    ON session_chat_message(user_id, updated_at);
+
+-- Export log: one row per file exported from a session.
+CREATE TABLE IF NOT EXISTS export_log (
+    id          TEXT PRIMARY KEY,
+    meeting_id  TEXT NOT NULL,
+    kind        TEXT NOT NULL CHECK(kind IN ('transcript','summary')),
+    format      TEXT NOT NULL CHECK(format IN ('txt','srt','md','json')),
+    output_path TEXT NOT NULL,
+    created_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_export_log_meeting
+    ON export_log(meeting_id, created_at DESC);
 ";
 
 /// Back up a legacy SQLite file (different `user_version` than the target)
@@ -657,6 +690,8 @@ pub struct SummaryRow {
     pub detail_level: Option<String>,
     pub provider: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback_notice: Option<String>,
     pub sections: Vec<SummarySectionRow>,
     pub action_items: Vec<String>,
@@ -753,6 +788,17 @@ pub struct WipeVoiceDataReport {
     pub voice_embeddings: usize,
     pub voice_profile_identifiers: usize,
     pub affected_meetings: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMessageRow {
+    pub id: String,
+    pub meeting_id: String,
+    pub role: String,
+    pub content: String,
+    pub model: Option<String>,
+    pub created_at: i64,
 }
 
 // ---------------------------------------------------------------------------
@@ -1042,20 +1088,64 @@ impl DbHandle {
         // recreate from scratch — we no longer chain incremental
         // ALTERs. Fresh installs (no file, or user_version = 0) fall
         // through and apply `SCHEMA` cleanly.
+        //
+        // We preserve `install_device_id` across the recreation so that
+        // recordings stamped with the old device ID continue to match
+        // `audio_on_this_install` on the rebuilt DB.
+        let mut preserved_device_id: Option<String> = None;
         if path.exists() {
             let probe = Connection::open(&path)?;
             let v: i64 = probe
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap_or(0);
-            drop(probe);
-            if v != 0 && v != LUMEN_SCHEMA_VERSION {
+            if v != LUMEN_SCHEMA_VERSION {
+                preserved_device_id = probe
+                    .query_row(
+                        "SELECT value FROM app_meta WHERE key = ?1 LIMIT 1",
+                        params![INSTALL_DEVICE_ID_META_KEY],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .unwrap_or(None)
+                    .filter(|s| !s.trim().is_empty());
+                drop(probe);
                 backup_and_remove_legacy_db(&path)?;
+            } else {
+                drop(probe);
             }
         }
 
         let conn = Connection::open(&path)?;
         conn.execute_batch(RUNTIME_PRAGMAS)?;
+
+        // Defensive column migration: add columns that were introduced after a schema
+        // was already stamped at the current version. Errors for "no such table" (fresh
+        // DB) and "duplicate column name" (already migrated) are intentionally ignored.
+        for stmt in &[
+            // session_chat_message shipped in an early v101 build without sync columns.
+            "ALTER TABLE session_chat_message ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE session_chat_message ADD COLUMN user_id TEXT",
+            "ALTER TABLE session_chat_message ADD COLUMN deleted_at INTEGER",
+            "ALTER TABLE session_chat_message ADD COLUMN origin_device_id TEXT",
+            "ALTER TABLE session_chat_message ADD COLUMN row_version INTEGER NOT NULL DEFAULT 1",
+            // model column added to summary and transcript_document (brief 0022).
+            "ALTER TABLE summary ADD COLUMN model TEXT",
+            "ALTER TABLE transcript_document ADD COLUMN model TEXT",
+        ] {
+            let _ = conn.execute(stmt, []);
+        }
+
         conn.execute_batch(SCHEMA)?;
+
+        // Restore install_device_id if we just recreated the DB from a backup, so
+        // existing recordings (which reference the old origin_device_id) still match
+        // audio_on_this_install on the new DB.
+        if let Some(ref old_id) = preserved_device_id {
+            let _ = conn.execute(
+                "INSERT OR IGNORE INTO app_meta (key, value) VALUES (?1, ?2)",
+                params![INSTALL_DEVICE_ID_META_KEY, old_id],
+            );
+        }
 
         // Drop tables that were removed from the schema. `sync_cursor` was a
         // single-cursor predecessor to `sync_pull_cursor`. Existing DBs get
@@ -1187,30 +1277,107 @@ impl DbHandle {
     }
 
     /// Persists `install_device_id` in `app_meta` and ensures a matching `device` row (brief 0014 §B).
+    ///
+    /// Handles two recovery cases that arise from DB recreation (schema version mismatch):
+    ///
+    /// 1. `app_meta` is empty → before minting a new UUID, adopt any device row that matches
+    ///    this machine (same label + platform) and already has recordings referencing it.
+    ///
+    /// 2. `app_meta` has a UUID but that device has no recordings while another device with
+    ///    the same machine attributes does → the stored UUID is the post-recreation duplicate;
+    ///    adopt the device that has recordings, tombstone the duplicate (set `removed_at`) so
+    ///    it disappears from the Settings UI and gets a tombstone pushed to Turso.
     pub fn ensure_install_device_registered(&self) -> Result<(), DbError> {
         let now = now_ms();
         let label = install_device_label();
         let platform = install_device_platform_slug().to_string();
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
-        let id_opt: Option<String> = tx
+
+        let stored: Option<String> = tx
             .query_row(
                 "SELECT value FROM app_meta WHERE key = ?1 LIMIT 1",
                 params![INSTALL_DEVICE_ID_META_KEY],
                 |r| r.get(0),
             )
-            .optional()?;
-        let id = match id_opt {
-            Some(id) if !id.trim().is_empty() => id.trim().to_string(),
-            _ => {
-                let new_id = Uuid::new_v4().to_string();
+            .optional()?
+            .map(|s: String| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        // Helper: find a device matching this machine that owns recordings.
+        // Excludes `exclude_id` so we can skip the currently-stored ID when
+        // checking for a better alternative.
+        let find_recording_owner = |exclude_id: Option<&str>| -> rusqlite::Result<Option<String>> {
+            let exclude = exclude_id.unwrap_or("");
+            tx.query_row(
+                "SELECT d.id FROM device d \
+                 WHERE (?1 = '' OR d.id != ?1) \
+                   AND d.label = ?2 AND d.platform = ?3 AND d.removed_at IS NULL \
+                   AND EXISTS (SELECT 1 FROM recording r \
+                               WHERE r.origin_device_id = d.id \
+                                 AND r.deleted_at IS NULL LIMIT 1) \
+                 ORDER BY d.last_seen_at DESC LIMIT 1",
+                params![exclude, &label, &platform],
+                |r| r.get(0),
+            )
+            .optional()
+        };
+
+        let id: String = match stored {
+            Some(ref sid) => {
+                // We have a stored ID. Check whether it actually owns any recordings.
+                // If not, look for another device (same machine) that does — that's the
+                // pre-recreation ID we should be using instead.
+                let stored_has_recordings: bool = tx
+                    .query_row(
+                        "SELECT 1 FROM recording WHERE origin_device_id = ?1 \
+                         AND deleted_at IS NULL LIMIT 1",
+                        params![sid],
+                        |_| Ok(true),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
+
+                if !stored_has_recordings {
+                    if let Some(better_id) = find_recording_owner(Some(sid))? {
+                        // Adopt the device that owns the recordings.
+                        tx.execute(
+                            "INSERT OR REPLACE INTO app_meta (key, value) VALUES (?1, ?2)",
+                            params![INSTALL_DEVICE_ID_META_KEY, &better_id],
+                        )?;
+                        // Tombstone the orphaned duplicate so it vanishes from the
+                        // Settings device list and a removed_at tombstone is pushed to Turso.
+                        tx.execute(
+                            "UPDATE device SET removed_at = ?1 \
+                             WHERE id = ?2 AND removed_at IS NULL",
+                            params![now, sid],
+                        )?;
+                        Self::sync_enqueue_row_push_conn(&*tx, SyncPushTable::Device, sid)?;
+                        log::info!(
+                            "[lumen] device: adopted {} (has recordings); tombstoned orphan {}",
+                            &better_id,
+                            sid
+                        );
+                        better_id
+                    } else {
+                        sid.clone()
+                    }
+                } else {
+                    sid.clone()
+                }
+            }
+            None => {
+                // No stored ID — fresh install or app_meta wiped by DB recreation.
+                // Adopt any existing device with recordings before minting a new UUID.
+                let id = find_recording_owner(None)?.unwrap_or_else(|| Uuid::new_v4().to_string());
                 tx.execute(
                     "INSERT OR REPLACE INTO app_meta (key, value) VALUES (?1, ?2)",
-                    params![INSTALL_DEVICE_ID_META_KEY, &new_id],
+                    params![INSTALL_DEVICE_ID_META_KEY, &id],
                 )?;
-                new_id
+                id
             }
         };
+
         let exists: Option<i64> = tx
             .query_row(
                 "SELECT 1 FROM device WHERE id = ?1 LIMIT 1",
@@ -1226,7 +1393,8 @@ impl DbHandle {
             )?;
         } else {
             tx.execute(
-                "UPDATE device SET label = ?1, last_seen_at = ?2 WHERE id = ?3",
+                "UPDATE device SET label = ?1, last_seen_at = ?2, removed_at = NULL \
+                 WHERE id = ?3",
                 params![&label, now, &id],
             )?;
         }
@@ -2006,6 +2174,24 @@ impl DbHandle {
             Self::sync_enqueue_row_push_conn(&tx, T::Meeting, &mid)?;
         }
 
+        let chat_rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT id, meeting_id FROM session_chat_message WHERE {NEEDS}"
+            ))?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        for (id, mid) in chat_rows {
+            tx.execute(
+                "UPDATE session_chat_message SET user_id = ?1 WHERE id = ?2",
+                params![uid, &id],
+            )?;
+            Self::sync_enqueue_row_push_conn(&tx, T::SessionChatMessage, &id)?;
+            Self::sync_enqueue_row_push_conn(&tx, T::Meeting, &mid)?;
+        }
+
         let device_ids: Vec<String> = {
             let mut stmt = tx.prepare(
                 "SELECT id FROM device WHERE (user_id IS NULL OR TRIM(COALESCE(user_id, '')) = '')",
@@ -2059,6 +2245,7 @@ impl DbHandle {
             T::SummarySection,
             T::SummaryActionItem,
             T::SummaryTimestamp,
+            T::SessionChatMessage,
         ] {
             tx.execute(
                 "INSERT OR IGNORE INTO sync_pull_cursor (user_id, table_name, pulled_through, last_synced_at) \
@@ -2791,7 +2978,7 @@ impl DbHandle {
     ) -> Result<Option<crate::sync::SummaryPushRow>, DbError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, meeting_id, title, template, output_language, detail_level, provider,
+            "SELECT id, meeting_id, title, template, output_language, detail_level, provider, model,
                     created_at, fallback_notice, user_id, updated_at, deleted_at
              FROM summary WHERE id = ?1",
         )?;
@@ -2805,11 +2992,12 @@ impl DbHandle {
                     output_language: r.get(4)?,
                     detail_level: r.get(5)?,
                     provider: r.get(6)?,
-                    created_at: r.get(7)?,
-                    fallback_notice: r.get(8)?,
-                    user_id: r.get(9)?,
-                    updated_at: r.get(10)?,
-                    deleted_at: r.get(11)?,
+                    model: r.get(7)?,
+                    created_at: r.get(8)?,
+                    fallback_notice: r.get(9)?,
+                    user_id: r.get(10)?,
+                    updated_at: r.get(11)?,
+                    deleted_at: r.get(12)?,
                 })
             })
             .optional()?;
@@ -2931,6 +3119,35 @@ impl DbHandle {
                     timestamp_ms: r.get(2)?,
                     transcript_segment_id: r.get(3)?,
                     text: r.get(4)?,
+                    created_at: r.get(5)?,
+                    updated_at: r.get(6)?,
+                    user_id: r.get(7)?,
+                    deleted_at: r.get(8)?,
+                })
+            })
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Reads one `session_chat_message` row for upsert into a Turso / libSQL remote.
+    pub fn session_chat_message_row_for_cloud_push(
+        &self,
+        msg_id: &str,
+    ) -> Result<Option<crate::sync::SessionChatMessagePushRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, meeting_id, role, content, model, \
+                    created_at, updated_at, user_id, deleted_at \
+             FROM session_chat_message WHERE id = ?1",
+        )?;
+        let row = stmt
+            .query_row(params![msg_id], |r| {
+                Ok(crate::sync::SessionChatMessagePushRow {
+                    id: r.get(0)?,
+                    meeting_id: r.get(1)?,
+                    role: r.get(2)?,
+                    content: r.get(3)?,
+                    model: r.get(4)?,
                     created_at: r.get(5)?,
                     updated_at: r.get(6)?,
                     user_id: r.get(7)?,
@@ -3290,9 +3507,9 @@ impl DbHandle {
             return Ok(());
         }
         conn.execute(
-            "INSERT OR REPLACE INTO summary (id, meeting_id, title, template, output_language, detail_level, provider, \
+            "INSERT OR REPLACE INTO summary (id, meeting_id, title, template, output_language, detail_level, provider, model, \
              created_at, fallback_notice, user_id, updated_at, deleted_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 row.id,
                 row.meeting_id,
@@ -3301,6 +3518,7 @@ impl DbHandle {
                 row.output_language,
                 row.detail_level,
                 row.provider,
+                row.model,
                 row.created_at,
                 row.fallback_notice,
                 row.user_id,
@@ -3444,6 +3662,40 @@ impl DbHandle {
                 row.timestamp_ms,
                 row.transcript_segment_id,
                 row.text,
+                row.created_at,
+                row.updated_at,
+                row.user_id,
+                row.deleted_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn apply_session_chat_message_from_remote_pull_conn(
+        conn: &Connection,
+        row: &crate::sync::SessionChatMessagePushRow,
+    ) -> Result<(), DbError> {
+        if meeting_locally_purged_conn(conn, &row.meeting_id)? {
+            return Ok(());
+        }
+        if row.deleted_at.is_some() {
+            conn.execute(
+                "UPDATE session_chat_message \
+                 SET deleted_at = ?1, updated_at = ?2 WHERE id = ?3",
+                params![row.deleted_at, row.updated_at, row.id],
+            )?;
+            return Ok(());
+        }
+        conn.execute(
+            "INSERT OR REPLACE INTO session_chat_message \
+             (id, meeting_id, role, content, model, created_at, updated_at, user_id, deleted_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                row.id,
+                row.meeting_id,
+                row.role,
+                row.content,
+                row.model,
                 row.created_at,
                 row.updated_at,
                 row.user_id,
@@ -4112,6 +4364,104 @@ impl DbHandle {
         if let Some(ref mid) = meeting_id {
             Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::Meeting, mid)?;
         }
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Session AI chat messages
+    // -------------------------------------------------------------------------
+
+    pub fn insert_chat_message(
+        &self,
+        id: &str,
+        meeting_id: &str,
+        role: &str,
+        content: &str,
+        model: Option<&str>,
+    ) -> Result<(), DbError> {
+        let now = now_ms();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO session_chat_message \
+             (id, meeting_id, role, content, model, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+            params![id, meeting_id, role, content, model, now],
+        )?;
+        Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::SessionChatMessage, id)?;
+        Ok(())
+    }
+
+    pub fn list_chat_messages_for_meeting(
+        &self,
+        meeting_id: &str,
+    ) -> Result<Vec<ChatMessageRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, meeting_id, role, content, model, created_at
+             FROM session_chat_message
+             WHERE meeting_id = ?1 AND deleted_at IS NULL
+             ORDER BY created_at ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![meeting_id], |r| {
+                Ok(ChatMessageRow {
+                    id: r.get(0)?,
+                    meeting_id: r.get(1)?,
+                    role: r.get(2)?,
+                    content: r.get(3)?,
+                    model: r.get(4)?,
+                    created_at: r.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn delete_chat_messages_for_meeting(&self, meeting_id: &str) -> Result<(), DbError> {
+        let now = now_ms();
+        let conn = self.conn.lock().unwrap();
+        let ids: Vec<String> = {
+            let mut stmt = conn.prepare(
+                "SELECT id FROM session_chat_message \
+                 WHERE meeting_id = ?1 AND deleted_at IS NULL",
+            )?;
+            let rows = stmt
+                .query_map(params![meeting_id], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        if !ids.is_empty() {
+            conn.execute(
+                "UPDATE session_chat_message \
+                 SET deleted_at = ?1, updated_at = ?1 \
+                 WHERE meeting_id = ?2 AND deleted_at IS NULL",
+                params![now, meeting_id],
+            )?;
+            for id in &ids {
+                Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::SessionChatMessage, id)?;
+            }
+        }
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Export log
+    // -------------------------------------------------------------------------
+
+    pub fn insert_export_log(
+        &self,
+        id: &str,
+        meeting_id: &str,
+        kind: &str,
+        format: &str,
+        output_path: &str,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO export_log (id, meeting_id, kind, format, output_path, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, meeting_id, kind, format, output_path, now_ms()],
+        )?;
         Ok(())
     }
 
@@ -6264,6 +6614,7 @@ impl DbHandle {
         output_language: Option<&str>,
         detail_level: Option<&str>,
         provider: &str,
+        model: Option<&str>,
         fallback_notice: Option<&str>,
         sections: &[SummarySectionDraft],
         action_items: &[String],
@@ -6287,8 +6638,8 @@ impl DbHandle {
                 }
             }
             tx.execute(
-                "INSERT INTO summary (id, meeting_id, title, template, output_language, detail_level, provider, fallback_notice, created_at, user_id, updated_at, deleted_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL)",
+                "INSERT INTO summary (id, meeting_id, title, template, output_language, detail_level, provider, model, fallback_notice, created_at, user_id, updated_at, deleted_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL)",
                 params![
                     summary_id,
                     meeting_id,
@@ -6297,6 +6648,7 @@ impl DbHandle {
                     output_language,
                     detail_level,
                     provider,
+                    model,
                     fallback_notice,
                     now,
                     row_uid.clone(),
@@ -6392,6 +6744,7 @@ impl DbHandle {
             output_language: output_language.map(std::string::ToString::to_string),
             detail_level: detail_level.map(std::string::ToString::to_string),
             provider: provider.to_string(),
+            model: model.map(std::string::ToString::to_string),
             fallback_notice: fallback_notice.map(std::string::ToString::to_string),
             sections: sections_out,
             action_items: action_items.to_vec(),
@@ -6669,7 +7022,7 @@ impl DbHandle {
         let conn = self.conn.lock().unwrap();
         let summary_opt = {
             let mut stmt = conn.prepare(
-                "SELECT id, meeting_id, title, template, output_language, detail_level, provider, fallback_notice, created_at
+                "SELECT id, meeting_id, title, template, output_language, detail_level, provider, model, fallback_notice, created_at
                  FROM summary WHERE meeting_id = ?1 AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1",
             )?;
             let mut rows = stmt.query_map(params![meeting_id], |row| {
@@ -6682,7 +7035,8 @@ impl DbHandle {
                     row.get::<_, Option<String>>(5)?,
                     row.get::<_, String>(6)?,
                     row.get::<_, Option<String>>(7)?,
-                    row.get::<_, i64>(8)?,
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, i64>(9)?,
                 ))
             })?;
             rows.next().transpose()?
@@ -6696,6 +7050,7 @@ impl DbHandle {
             output_language,
             detail_level,
             provider,
+            model,
             fallback_notice,
             created_at,
         )) = summary_opt
@@ -6751,6 +7106,7 @@ impl DbHandle {
             output_language,
             detail_level,
             provider,
+            model,
             fallback_notice,
             sections,
             action_items,
@@ -7367,7 +7723,7 @@ mod overlapping_schema_migration_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(cursors, 13);
+        assert_eq!(cursors, 14); // 13 original tables + session_chat_message added in brief 0020
     }
 
     #[test]
@@ -7380,6 +7736,69 @@ mod overlapping_schema_migration_tests {
         db.insert_recording("m-dev", "m-dev").unwrap();
         let origin = db.recording_row_origin_device_id("m-dev").unwrap();
         assert_eq!(origin.as_deref(), Some(did.as_str()));
+    }
+
+    #[test]
+    fn ensure_install_adopts_device_with_recordings_over_orphan() {
+        // Simulates a DB recreation: app_meta has a new UUID (orphan, no recordings)
+        // but a cloud-pulled device with the same machine label/platform has recordings.
+        // ensure_install_device_registered must adopt the one with recordings and
+        // tombstone the orphan.
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+
+        // Grab the UUID that open_in_memory assigned (this is the "orphan" created
+        // after a hypothetical DB recreation).
+        let orphan_id = db.install_device_id().unwrap().expect("orphan id");
+
+        // Simulate cloud-sync pulling an older device row for the same machine that
+        // has a recording referencing it (origin_device_id = old_id).
+        let old_id = uuid::Uuid::new_v4().to_string();
+        let now = super::now_ms();
+        let label = super::install_device_label();
+        let platform = super::install_device_platform_slug().to_string();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO device (id, user_id, label, platform, created_at, last_seen_at) \
+                 VALUES (?1, '', ?2, ?3, ?4, ?5)",
+                rusqlite::params![&old_id, &label, &platform, now - 1000, now - 1000],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO meeting (id, status, created_at) VALUES ('m-old', 'ended', ?1)",
+                rusqlite::params![now - 2000],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO recording (id, meeting_id, status, created_at, origin_device_id) \
+                 VALUES ('r-old', 'm-old', 'ended', ?1, ?2)",
+                rusqlite::params![now - 2000, &old_id],
+            )
+            .unwrap();
+        }
+
+        // Re-run registration — should detect orphan has no recordings, adopt old_id.
+        db.ensure_install_device_registered().unwrap();
+
+        let adopted = db.install_device_id().unwrap().expect("adopted id");
+        assert_eq!(adopted, old_id, "should adopt device that owns recordings");
+
+        // Orphan must be tombstoned.
+        let orphan_removed: Option<i64> = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT removed_at FROM device WHERE id = ?1",
+                rusqlite::params![&orphan_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap()
+        };
+        assert!(
+            orphan_removed.is_some(),
+            "orphan device must have removed_at set"
+        );
     }
 
     #[test]
@@ -7863,6 +8282,7 @@ mod overlapping_schema_migration_tests {
                 None,
                 None,
                 "openai",
+                None,
                 None,
                 &[draft],
                 &["Do it".into()],
@@ -9315,6 +9735,7 @@ mod streaming_insert_tests {
                 Some("standard"),
                 "assemblyai_llm_gateway",
                 None,
+                None,
                 &drafts,
                 &[],
                 &[],
@@ -9346,6 +9767,7 @@ mod streaming_insert_tests {
                 None,
                 None,
                 "assemblyai_llm_gateway",
+                None,
                 None,
                 &[SummarySectionDraft {
                     title: "A".into(),
@@ -9417,6 +9839,7 @@ mod streaming_insert_tests {
                 None,
                 None,
                 "assemblyai_llm_gateway",
+                None,
                 None,
                 &drafts,
                 &[],
@@ -9511,6 +9934,7 @@ mod streaming_insert_tests {
                 None,
                 "assemblyai_llm_gateway",
                 None,
+                None,
                 &drafts,
                 &[],
                 &[],
@@ -9566,6 +9990,7 @@ mod streaming_insert_tests {
                 None,
                 None,
                 "assemblyai_llm_gateway",
+                None,
                 None,
                 &drafts,
                 &[],
@@ -9816,6 +10241,7 @@ mod streaming_insert_tests {
             None,
             "assemblyai_llm_gateway",
             None,
+            None,
             &[d("aaa_unique_older_recap_body")],
             &[],
             &[],
@@ -9828,6 +10254,7 @@ mod streaming_insert_tests {
             None,
             None,
             "assemblyai_llm_gateway",
+            None,
             None,
             &[d("bbb_unique_newer_recap_body")],
             &[],

@@ -6,6 +6,7 @@ mod audio;
 mod batch_transcript_persist;
 mod crypto;
 mod db;
+mod export;
 mod ipc;
 mod live_transcript_buffer;
 mod meeting_abort;
@@ -14,16 +15,22 @@ mod pipeline;
 mod playback_http;
 mod post_meeting;
 mod recording_cleanup;
+mod session_chat_ai;
 mod speechmatics_batch;
 mod sync;
 mod sync_util;
 mod theme_surface;
 mod transcription;
 
+/// App display name — kept as a single constant so it can be referenced from
+/// the AI assistant system prompt without hardcoding "Lumen" in multiple places.
+pub const APP_NAME: &str = "Lumen";
+
 use std::{path::Path, sync::Arc};
 
 use audio::RecordingHandle;
 use db::DbHandle;
+use export::{export_summary, export_transcript};
 use ipc::account_profile::{import_profile_avatar, resolve_profile_avatar_path};
 use ipc::cloud_sync::{
     get_sync_pause_state, get_sync_status_summary, list_meeting_conflicts,
@@ -31,6 +38,7 @@ use ipc::cloud_sync::{
     retry_sync_row, set_sync_pause_state, trigger_cloud_sync_now,
 };
 use ipc::diagnostics::{get_diagnostic_info, open_external_url, reveal_log_folder};
+use ipc::session_chat::{clear_chat_messages, list_chat_messages, send_chat_message};
 use ipc::sync_queue::peek_sync_queue;
 use ipc::{
     devices::{get_install_device_id, list_devices, remove_device},
@@ -452,6 +460,13 @@ fn main() {
             list_notes,
             update_note,
             delete_note,
+            // AI assistant chat (brief 0020)
+            list_chat_messages,
+            send_chat_message,
+            clear_chat_messages,
+            // export (brief 0021)
+            export_transcript,
+            export_summary,
             // pipeline
             assign_speaker_name,
             confirm_speaker_match,

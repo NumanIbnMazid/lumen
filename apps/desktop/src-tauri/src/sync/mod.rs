@@ -128,6 +128,7 @@ pub enum SyncPushTable {
     SummarySection,
     SummaryActionItem,
     SummaryTimestamp,
+    SessionChatMessage,
 }
 
 impl SyncPushTable {
@@ -146,6 +147,7 @@ impl SyncPushTable {
             Self::SummarySection => "summary_section",
             Self::SummaryActionItem => "summary_action_item",
             Self::SummaryTimestamp => "summary_timestamp",
+            Self::SessionChatMessage => "session_chat_message",
         }
     }
 }
@@ -168,6 +170,7 @@ pub const SYNC_STATE_CLAIM_ORDER_BY: &str = "CASE table_name \
   WHEN 'summary_action_item' THEN 10 \
   WHEN 'summary_timestamp' THEN 11 \
   WHEN 'private_note' THEN 12 \
+  WHEN 'session_chat_message' THEN 13 \
   ELSE 99 END, row_id";
 
 /// One row from `sync_state` for debugging / a future push worker.
@@ -379,6 +382,7 @@ pub struct TranscriptDocumentPushRow {
     pub updated_at: i64,
     pub deleted_at: Option<i64>,
     pub created_at: i64,
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -390,6 +394,7 @@ pub struct SummaryPushRow {
     pub output_language: Option<String>,
     pub detail_level: Option<String>,
     pub provider: String,
+    pub model: Option<String>,
     pub created_at: i64,
     pub fallback_notice: Option<String>,
     pub user_id: Option<String>,
@@ -449,6 +454,20 @@ pub struct PrivateNotePushRow {
     pub timestamp_ms: i64,
     pub transcript_segment_id: Option<String>,
     pub text: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub user_id: Option<String>,
+    pub deleted_at: Option<i64>,
+}
+
+/// Columns read from local `session_chat_message` for upsert into a Turso / libSQL remote.
+#[derive(Debug, Clone)]
+pub struct SessionChatMessagePushRow {
+    pub id: String,
+    pub meeting_id: String,
+    pub role: String,
+    pub content: String,
+    pub model: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
     pub user_id: Option<String>,

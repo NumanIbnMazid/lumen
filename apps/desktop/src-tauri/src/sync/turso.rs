@@ -574,8 +574,8 @@ pub async fn upsert_transcript_document_remote(
             "transcript_document upsert",
             conn,
             "INSERT OR REPLACE INTO transcript_document (meeting_id, content, content_size, segment_count, \
-             doc_schema, row_version, user_id, updated_at, deleted_at, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+             doc_schema, row_version, user_id, updated_at, deleted_at, created_at, model) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             (
                 row.meeting_id.clone(),
                 content,
@@ -587,6 +587,7 @@ pub async fn upsert_transcript_document_remote(
                 row.updated_at,
                 row.deleted_at,
                 row.created_at,
+                row.model.clone(),
             ),
         )
         .await?;
@@ -598,8 +599,8 @@ pub async fn upsert_transcript_document_remote(
         "transcript_document OCC update",
         conn,
         "UPDATE transcript_document SET content = ?1, content_size = ?2, segment_count = ?3, \
-         doc_schema = ?4, row_version = ?5, user_id = ?6, updated_at = ?7, deleted_at = ?8 \
-         WHERE meeting_id = ?9 AND row_version < ?10",
+         doc_schema = ?4, row_version = ?5, user_id = ?6, updated_at = ?7, deleted_at = ?8, model = ?9 \
+         WHERE meeting_id = ?10 AND row_version < ?11",
         (
             content.clone(),
             row.content_size,
@@ -609,6 +610,7 @@ pub async fn upsert_transcript_document_remote(
             user_id.clone(),
             row.updated_at,
             row.deleted_at,
+            row.model.clone(),
             row.meeting_id.clone(),
             threshold,
         ),
@@ -622,8 +624,8 @@ pub async fn upsert_transcript_document_remote(
         "transcript_document OCC insert",
         conn,
         "INSERT OR IGNORE INTO transcript_document (meeting_id, content, content_size, segment_count, \
-         doc_schema, row_version, user_id, updated_at, deleted_at, created_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+         doc_schema, row_version, user_id, updated_at, deleted_at, created_at, model) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         (
             row.meeting_id.clone(),
             content,
@@ -635,6 +637,7 @@ pub async fn upsert_transcript_document_remote(
             row.updated_at,
             row.deleted_at,
             row.created_at,
+            row.model.clone(),
         ),
     )
     .await?;
@@ -667,8 +670,8 @@ pub async fn upsert_transcript_document_remote_force(
         "transcript_document force upsert",
         conn,
         "INSERT OR REPLACE INTO transcript_document (meeting_id, content, content_size, segment_count, \
-         doc_schema, row_version, user_id, updated_at, deleted_at, created_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+         doc_schema, row_version, user_id, updated_at, deleted_at, created_at, model) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         (
             row.meeting_id.clone(),
             content,
@@ -680,6 +683,7 @@ pub async fn upsert_transcript_document_remote_force(
             row.updated_at,
             row.deleted_at,
             row.created_at,
+            row.model.clone(),
         ),
     )
     .await?;
@@ -695,8 +699,8 @@ pub async fn upsert_summary_remote(
         "summary upsert",
         conn,
         "INSERT OR REPLACE INTO summary (id, meeting_id, title, template, output_language, \
-         detail_level, provider, created_at, fallback_notice, user_id, updated_at, deleted_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+         detail_level, provider, model, created_at, fallback_notice, user_id, updated_at, deleted_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         (
             row.id.clone(),
             row.meeting_id.clone(),
@@ -705,6 +709,7 @@ pub async fn upsert_summary_remote(
             row.output_language.clone(),
             row.detail_level.clone(),
             row.provider.clone(),
+            row.model.clone(),
             row.created_at,
             row.fallback_notice.clone(),
             row.user_id.clone(),
@@ -823,6 +828,95 @@ pub async fn upsert_private_note_remote(
     )
     .await?;
     Ok(())
+}
+
+/// Upserts one `session_chat_message` row to the Turso remote.
+pub async fn upsert_session_chat_message_remote(
+    conn: &libsql::Connection,
+    row: &super::SessionChatMessagePushRow,
+) -> Result<(), String> {
+    remote_execute(
+        "session_chat_message upsert",
+        conn,
+        "INSERT OR REPLACE INTO session_chat_message \
+         (id, meeting_id, role, content, model, created_at, updated_at, user_id, deleted_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        libsql::params![
+            row.id.clone(),
+            row.meeting_id.clone(),
+            row.role.clone(),
+            row.content.clone(),
+            row.model.clone(),
+            row.created_at,
+            row.updated_at,
+            row.user_id.clone(),
+            row.deleted_at,
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+pub(crate) fn session_chat_message_pull_watermark(row: &super::SessionChatMessagePushRow) -> i64 {
+    row.updated_at.max(row.created_at)
+}
+
+pub async fn fetch_session_chat_messages_changed_since_remote(
+    conn: &libsql::Connection,
+    scope_user_id: &str,
+    since_exclusive: i64,
+    _since_last_id: &str,
+    limit: i64,
+) -> Result<Vec<super::SessionChatMessagePushRow>, String> {
+    fetch_session_chat_messages_changed_since_remote_on_conn(
+        conn,
+        scope_user_id,
+        since_exclusive,
+        limit,
+    )
+    .await
+}
+
+async fn fetch_session_chat_messages_changed_since_remote_on_conn(
+    conn: &libsql::Connection,
+    scope_user_id: &str,
+    since_exclusive: i64,
+    limit: i64,
+) -> Result<Vec<super::SessionChatMessagePushRow>, String> {
+    let scope = super::PULL_USER_SCOPE_SQL;
+    let sql = format!(
+        "SELECT id, meeting_id, role, content, model, created_at, updated_at, user_id, deleted_at \
+         FROM session_chat_message \
+         WHERE COALESCE(updated_at, created_at) > ?1 AND {scope} \
+         ORDER BY COALESCE(updated_at, created_at) ASC \
+         LIMIT ?4"
+    );
+    let mut rows = conn
+        .query(
+            &sql,
+            libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
+        )
+        .await
+        .map_err(|e| format!("libsql session_chat_message pull: {e}"))?;
+    let mut out = Vec::new();
+    while let Some(r) = rows
+        .next()
+        .await
+        .map_err(|e| format!("libsql session_chat_message pull row: {e}"))?
+    {
+        out.push(super::SessionChatMessagePushRow {
+            id: r.get(0).map_err(|e| format!("{e}"))?,
+            meeting_id: r.get(1).map_err(|e| format!("{e}"))?,
+            role: r.get(2).map_err(|e| format!("{e}"))?,
+            content: r.get(3).map_err(|e| format!("{e}"))?,
+            model: r.get(4).map_err(|e| format!("{e}"))?,
+            created_at: r.get(5).map_err(|e| format!("{e}"))?,
+            updated_at: r.get(6).map_err(|e| format!("{e}"))?,
+            user_id: r.get(7).map_err(|e| format!("{e}"))?,
+            deleted_at: r.get(8).map_err(|e| format!("{e}"))?,
+        });
+    }
+    Ok(out)
 }
 
 /// Counts non-deleted meetings in Turso for the signed-in user (post-flush detection).
@@ -1267,7 +1361,7 @@ pub async fn fetch_transcript_document_by_meeting_remote(
         "transcript_document by meeting",
         conn.query(
             "SELECT meeting_id, content, content_size, segment_count, doc_schema, row_version, \
-             user_id, updated_at, deleted_at, created_at \
+             user_id, updated_at, deleted_at, created_at, model \
              FROM transcript_document WHERE meeting_id = ?1 LIMIT 1",
             libsql::params![meeting_id],
         ),
@@ -1294,6 +1388,7 @@ pub async fn fetch_transcript_document_by_meeting_remote(
         updated_at: row.get(7).map_err(|e| format!("{e}"))?,
         deleted_at: row.get(8).map_err(|e| format!("{e}"))?,
         created_at: row.get(9).map_err(|e| format!("{e}"))?,
+        model: row.get(10).map_err(|e| format!("{e}"))?,
     }))
 }
 
@@ -1307,7 +1402,7 @@ pub async fn fetch_transcript_documents_changed_since_remote(
     let mut rows = conn
         .query(
             "SELECT meeting_id, content, content_size, segment_count, doc_schema, row_version, \
-             user_id, updated_at, deleted_at, created_at \
+             user_id, updated_at, deleted_at, created_at, model \
              FROM transcript_document \
              WHERE updated_at > ?1 \
                AND (?2 = '' OR user_id = ?3 OR TRIM(COALESCE(user_id, '')) = '') \
@@ -1337,6 +1432,7 @@ pub async fn fetch_transcript_documents_changed_since_remote(
             updated_at: row.get(7).map_err(|e| format!("{e}"))?,
             deleted_at: row.get(8).map_err(|e| format!("{e}"))?,
             created_at: row.get(9).map_err(|e| format!("{e}"))?,
+            model: row.get(10).map_err(|e| format!("{e}"))?,
         });
     }
     Ok(out)
@@ -1355,7 +1451,7 @@ pub async fn fetch_summaries_changed_since_remote(
 ) -> Result<Vec<super::SummaryPushRow>, String> {
     let mut rows = conn
         .query(
-            "SELECT id, meeting_id, title, template, output_language, detail_level, provider, created_at, \
+            "SELECT id, meeting_id, title, template, output_language, detail_level, provider, model, created_at, \
              fallback_notice, user_id, updated_at, deleted_at \
              FROM summary \
              WHERE COALESCE(updated_at, created_at) > ?1 \
@@ -1380,11 +1476,12 @@ pub async fn fetch_summaries_changed_since_remote(
             output_language: row.get(4).map_err(|e| format!("{e}"))?,
             detail_level: row.get(5).map_err(|e| format!("{e}"))?,
             provider: row.get(6).map_err(|e| format!("{e}"))?,
-            created_at: row.get(7).map_err(|e| format!("{e}"))?,
-            fallback_notice: row.get(8).map_err(|e| format!("{e}"))?,
-            user_id: row.get(9).map_err(|e| format!("{e}"))?,
-            updated_at: row.get(10).map_err(|e| format!("{e}"))?,
-            deleted_at: row.get(11).map_err(|e| format!("{e}"))?,
+            model: row.get(7).map_err(|e| format!("{e}"))?,
+            created_at: row.get(8).map_err(|e| format!("{e}"))?,
+            fallback_notice: row.get(9).map_err(|e| format!("{e}"))?,
+            user_id: row.get(10).map_err(|e| format!("{e}"))?,
+            updated_at: row.get(11).map_err(|e| format!("{e}"))?,
+            deleted_at: row.get(12).map_err(|e| format!("{e}"))?,
         });
     }
     Ok(out)
