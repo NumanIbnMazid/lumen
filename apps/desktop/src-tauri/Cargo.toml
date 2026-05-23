@@ -24,8 +24,12 @@ cpal = "0.15"
 # WAV writing
 hound = "3"
 
-# Encryption
-aes-gcm = "0.10"
+# Encryption — ring ships pre-compiled hand-optimised assembly (AES-NI/PMULL)
+# giving consistent speed in both debug and release Rust builds, and ~2-5×
+# faster throughput than the pure-Rust aes-gcm crate even in release.
+# Wire format (AES-256-GCM: 12-byte nonce, 16-byte tag) is identical so all
+# existing encrypted recordings remain decryptable.
+ring = "0.17"
 rand = "0.8"
 
 # IDs
