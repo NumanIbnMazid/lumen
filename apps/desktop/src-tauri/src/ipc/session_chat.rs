@@ -40,6 +40,7 @@ pub fn send_chat_message(
     content: String,
     app: AppHandle,
     db: State<'_, Arc<DbHandle>>,
+    audio: State<'_, Arc<crate::audio::RecordingHandle>>,
 ) -> Result<String, String> {
     let content = content.trim().to_string();
     if content.is_empty() {
@@ -48,6 +49,21 @@ pub fn send_chat_message(
 
     let settings =
         super::settings::merge_settings_from_db(&db, super::settings::load_settings_from_disk());
+
+    // Snapshot the live transcript buffer at the exact moment the user hits Send.
+    // This gives the AI a point-in-time view: all speech captured up to now,
+    // nothing that arrives later. For ended sessions the buffer is None and
+    // the AI falls back to reading completed segments from SQLite.
+    let live_snapshot = audio.live_transcript_if_matches(&meeting_id).map(|buf| {
+        let segments = buf.snapshot_segments();
+        let speakers = buf.snapshot_speakers();
+        let elapsed_ms = segments.iter().map(|s| s.end_ms as u64).max().unwrap_or(0);
+        crate::session_chat_ai::LiveSnapshot {
+            segments,
+            speakers,
+            elapsed_ms,
+        }
+    });
 
     // Persist the user message immediately.
     let user_msg_id = Uuid::new_v4().to_string();
@@ -86,6 +102,7 @@ pub fn send_chat_message(
                 crate::APP_NAME,
                 &history,
                 &content,
+                live_snapshot,
             );
 
             match result {
