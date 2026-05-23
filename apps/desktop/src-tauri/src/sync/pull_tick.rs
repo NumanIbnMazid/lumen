@@ -340,6 +340,56 @@ async fn hydrate_meetings_for_pull(
     Ok(())
 }
 
+/// Ensures parent `summary` rows exist before child tables that reference `summary(id)`.
+async fn hydrate_summaries_for_pull(
+    remote_conn: &libsql::Connection,
+    db: &std::sync::Arc<crate::db::DbHandle>,
+    user_id: &str,
+    summary_ids: &[String],
+) -> Result<(), String> {
+    if summary_ids.is_empty() {
+        return Ok(());
+    }
+    let db_check = db.clone();
+    let ids = summary_ids.to_vec();
+    let missing = tokio::task::spawn_blocking(move || db_check.summary_ids_missing_locally(&ids))
+        .await
+        .map_err(|e| format!("summary hydrate missing check join: {e}"))?
+        .map_err(|e| format!("summary hydrate missing check: {e}"))?;
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let mut hydrated = Vec::new();
+    for id in &missing {
+        match super::turso::fetch_summary_by_id_remote(remote_conn, user_id, id).await {
+            Ok(Some(row)) => hydrated.push(row),
+            Ok(None) => log::warn!(
+                "cloud sync pull: summary {id} not found on remote; dependent rows may be skipped"
+            ),
+            Err(e) => return Err(format!("fetch summary {id}: {e}")),
+        }
+    }
+    if hydrated.is_empty() {
+        return Ok(());
+    }
+    // Ensure the parent meetings exist before inserting the summaries.
+    let meeting_ids: Vec<String> = hydrated.iter().map(|r| r.meeting_id.clone()).collect();
+    hydrate_meetings_for_pull(remote_conn, db, user_id, &meeting_ids).await?;
+    let db_apply = db.clone();
+    tokio::task::spawn_blocking(move || {
+        db_apply.run_pull_apply_transaction(|tx| {
+            for row in &hydrated {
+                crate::db::DbHandle::apply_summary_from_remote_pull_conn(tx, row)?;
+            }
+            Ok(())
+        })
+    })
+    .await
+    .map_err(|e| format!("summary hydrate apply join: {e}"))?
+    .map_err(|e| format!("summary hydrate apply: {e}"))?;
+    Ok(())
+}
+
 async fn read_pull_cursor(
     db: &std::sync::Arc<crate::db::DbHandle>,
     user_id: &str,
@@ -801,6 +851,8 @@ async fn pull_summary_sections(
     if rows.is_empty() {
         return Ok(());
     }
+    let summary_ids: Vec<String> = rows.iter().map(|r| r.summary_id.clone()).collect();
+    hydrate_summaries_for_pull(remote_conn, db, user_id, &summary_ids).await?;
     let batch_max = rows
         .iter()
         .map(super::turso::summary_section_pull_watermark)
@@ -849,6 +901,8 @@ async fn pull_summary_action_items(
     if rows.is_empty() {
         return Ok(());
     }
+    let summary_ids: Vec<String> = rows.iter().map(|r| r.summary_id.clone()).collect();
+    hydrate_summaries_for_pull(remote_conn, db, user_id, &summary_ids).await?;
     let batch_max = rows
         .iter()
         .map(super::turso::summary_action_item_pull_watermark)
@@ -897,6 +951,8 @@ async fn pull_summary_timestamps(
     if rows.is_empty() {
         return Ok(());
     }
+    let summary_ids: Vec<String> = rows.iter().map(|r| r.summary_id.clone()).collect();
+    hydrate_summaries_for_pull(remote_conn, db, user_id, &summary_ids).await?;
     let batch_max = rows
         .iter()
         .map(super::turso::summary_timestamp_pull_watermark)

@@ -1085,6 +1085,49 @@ pub async fn fetch_meeting_by_id_remote(
     }))
 }
 
+pub async fn fetch_summary_by_id_remote(
+    conn: &libsql::Connection,
+    scope_user_id: &str,
+    summary_id: &str,
+) -> Result<Option<super::SummaryPushRow>, String> {
+    let sql = format!(
+        "SELECT id, meeting_id, title, template, output_language, detail_level, provider, model, created_at, \
+         fallback_notice, user_id, updated_at, deleted_at \
+         FROM summary \
+         WHERE id = ?1 \
+           AND ({USER_SCOPE})"
+    );
+    let mut rows = conn
+        .query(
+            &sql,
+            libsql::params![summary_id, scope_user_id, scope_user_id],
+        )
+        .await
+        .map_err(|e| format!("libsql summary by id pull: {e}"))?;
+    let Some(row) = rows
+        .next()
+        .await
+        .map_err(|e| format!("libsql summary by id pull row: {e}"))?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(super::SummaryPushRow {
+        id: row.get(0).map_err(|e| format!("{e}"))?,
+        meeting_id: row.get(1).map_err(|e| format!("{e}"))?,
+        title: row.get(2).map_err(|e| format!("{e}"))?,
+        template: row.get(3).map_err(|e| format!("{e}"))?,
+        output_language: row.get(4).map_err(|e| format!("{e}"))?,
+        detail_level: row.get(5).map_err(|e| format!("{e}"))?,
+        provider: row.get(6).map_err(|e| format!("{e}"))?,
+        model: row.get(7).map_err(|e| format!("{e}"))?,
+        created_at: row.get(8).map_err(|e| format!("{e}"))?,
+        fallback_notice: row.get(9).map_err(|e| format!("{e}"))?,
+        user_id: row.get(10).map_err(|e| format!("{e}"))?,
+        updated_at: row.get(11).map_err(|e| format!("{e}"))?,
+        deleted_at: row.get(12).map_err(|e| format!("{e}"))?,
+    }))
+}
+
 pub(crate) fn device_pull_watermark(row: &super::DevicePushRow) -> i64 {
     row.removed_at
         .unwrap_or(row.last_seen_at)

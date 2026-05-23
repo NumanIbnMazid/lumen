@@ -89,6 +89,11 @@ const RECONNECT_MAX_BACKOFF_MS: u64 = 8_000;
 const RECONNECT_MAX_ATTEMPTS: u32 = 8;
 /// Speechmatics caps total `speaker_identifiers` across the enrollment payload at 50.
 const MAX_SPEECHMATICS_ENROLLMENT_IDENTIFIERS: usize = 50;
+
+/// Maximum identifiers contributed by a single voice profile. Without this cap
+/// a single speaker who has been in many sessions can accumulate enough prints
+/// to consume the entire global budget and leave all other speakers unenrolled.
+const MAX_PER_PROFILE_ENROLLMENT_IDENTIFIERS: usize = 8;
 /// Opaque wire-label prefix for Speechmatics enrollment. We deliberately do NOT
 /// ship display names ("Alice") as enrollment labels — those would conflict
 /// with user-typed names and a vendor false-positive would echo "Alice" on
@@ -820,6 +825,9 @@ fn build_speechmatics_enrollments(db: &Arc<DbHandle>) -> Result<Vec<Enrollment>,
             let trimmed = id.trim();
             if trimmed.is_empty() || seen_identifiers.contains(trimmed) {
                 continue;
+            }
+            if chosen.len() >= MAX_PER_PROFILE_ENROLLMENT_IDENTIFIERS {
+                break;
             }
             if total_identifiers >= MAX_SPEECHMATICS_ENROLLMENT_IDENTIFIERS {
                 break;
