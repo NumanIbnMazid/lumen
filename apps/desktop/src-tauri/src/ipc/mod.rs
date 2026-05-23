@@ -10,6 +10,7 @@ pub mod pipeline;
 pub mod recap_prompt;
 pub mod recap_summary;
 pub mod recording;
+pub mod session_chat;
 pub mod settings;
 pub mod supabase_auth;
 pub mod sync_queue;

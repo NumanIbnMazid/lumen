@@ -13,3 +13,13 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Compile the crypto stack at full optimisation even in dev builds. The ring
+# crate's inner AES/GHASH loops are pre-compiled assembly so they're already
+# fast, but its Rust-side glue, plus flate2's compression used for transcript
+# blobs, benefit noticeably from this. Application code stays unoptimised so
+# incremental builds and debug symbols are unaffected.
+[profile.dev.package.ring]
+opt-level = 3
+[profile.dev.package.flate2]
+opt-level = 3
