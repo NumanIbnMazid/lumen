@@ -691,6 +691,18 @@ impl LiveTranscriptBuffer {
         self.pending_identifiers_for_label(&label)
     }
 
+    /// Returns the `voice_profile_id` for the speaker whose diarization cluster
+    /// is keyed under `label` in the live buffer, if that speaker already has
+    /// one. Used to immediately enroll voice-prints when SpeakersResult arrives
+    /// for a speaker who was manually named before Speechmatics' response landed.
+    pub fn voice_profile_id_for_label(&self, label: &str) -> Option<String> {
+        self.speakers_by_label
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(label)
+            .and_then(|s| s.voice_profile_id.clone())
+    }
+
     fn touch_segments_for_speaker(&self, speaker_id: &str, now: i64, reason: &str) {
         let mut segments = self.segments.write().expect("segments lock poisoned");
         for row in segments.iter_mut() {
