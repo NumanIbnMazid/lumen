@@ -797,12 +797,23 @@ fn route_future_cluster_to_target_after_line_correction(
     let Some(source) = snapshot.iter().find(|s| s.id == *source_id) else {
         return;
     };
-    // Only refuse the redirect when the source was MANUALLY named — the user
-    // already expressed intent there and per-line correction shouldn't quietly
-    // hijack it. Auto-recognized (`voice_library`) clusters get redirected
-    // because they're exactly the case the user is correcting.
-    if source.match_source == "manual" && source.name.as_ref().is_some_and(|n| !n.trim().is_empty())
-    {
+    // Refuse the redirect when the source cluster has an established identity
+    // (a name or a linked voice profile). A per-line correction on a known
+    // speaker's cluster is almost always a transient Speechmatics mis-tag —
+    // one line from a different speaker slipped under the wrong diarization
+    // label — rather than evidence that the whole cluster is the wrong person.
+    // Permanently redirecting it would misattribute every subsequent utterance
+    // from that established voice. Whole-cluster reassignment belongs in the
+    // Speakers strip (which calls `reassign_meeting_speaker`), not here.
+    // Anonymous clusters (no name, no voice profile) are still redirected so
+    // the first per-line correction acts as a convenient implicit "name this
+    // whole cluster" for the common case.
+    let source_established = source.name.as_ref().is_some_and(|n| !n.trim().is_empty())
+        || source
+            .voice_profile_id
+            .as_ref()
+            .is_some_and(|p| !p.trim().is_empty());
+    if source_established {
         return;
     }
     let Some(label) = buf.diarization_label_for_speaker_id(source_id) else {

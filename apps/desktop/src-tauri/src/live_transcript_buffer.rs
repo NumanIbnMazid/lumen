@@ -265,6 +265,22 @@ impl LiveTranscriptBuffer {
             .map(|s| s.id.clone())
     }
 
+    /// Returns the speaker UUID that a per-line correction has routed `label`
+    /// to via `future_label_redirect`, or `None` when no redirect exists.
+    /// Callers on the partial hot path should prefer this over
+    /// `speaker_id_by_label` so in-flight words reflect the correction
+    /// immediately rather than waiting for the next final to land.
+    pub fn redirected_speaker_id_for_label(&self, label: &str) -> Option<String> {
+        if label.is_empty() {
+            return None;
+        }
+        self.future_label_redirect
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(label)
+            .cloned()
+    }
+
     /// Next unused diarization-style label (`S{n}`) for this session. Scans
     /// both `speakers_by_label` (live word stream + manual rows) so the
     /// allocated label cannot collide with a Speechmatics-issued one.
