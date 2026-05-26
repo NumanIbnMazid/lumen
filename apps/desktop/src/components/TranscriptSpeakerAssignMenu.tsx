@@ -40,7 +40,10 @@ export function useVoiceLibraryProfiles(meetingId: string | null): VoiceLibraryP
       return;
     }
     let cancelled = false;
-    void invoke<VoiceLibraryProfileOption[]>('list_voice_library_profiles')
+    // Only show voice library profiles that have been detected in this meeting
+    void invoke<VoiceLibraryProfileOption[]>('list_voice_library_profiles_for_meeting', {
+      meetingId,
+    })
       .then((list) => {
         if (!cancelled) setRows(list ?? []);
       })

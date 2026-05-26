@@ -374,7 +374,7 @@ export function speakerColor(speakerId: string | null, speakerOrder: string[]): 
     idxFromOrder >= 0
       ? idxFromOrder
       : Array.from(speakerId).reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
-  const i = idx % 6;
+  const i = idx % 30;
   return {
     lineStyle: { color: `var(--lumen-speaker-line-${i})` },
     labelStyle: { color: `var(--lumen-speaker-label-${i})` },

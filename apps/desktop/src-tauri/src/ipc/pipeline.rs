@@ -1271,6 +1271,16 @@ pub fn list_voice_library_profiles(
 }
 
 #[tauri::command]
+pub fn list_voice_library_profiles_for_meeting(
+    meeting_id: String,
+    db: tauri::State<'_, Arc<DbHandle>>,
+) -> Result<Vec<crate::db::VoiceLibraryProfileRow>, String> {
+    let meeting_id = crate::ipc::validation::validate_meeting_id(&meeting_id)?.to_string();
+    db.list_voice_library_profiles_for_meeting(&meeting_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub fn get_voice_profile_sessions(
     voice_profile_id: String,
     db: tauri::State<'_, Arc<DbHandle>>,

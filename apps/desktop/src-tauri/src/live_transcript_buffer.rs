@@ -15,10 +15,44 @@ use crate::transcription::speechmatics::parse_enrollment_wire_label;
 const MAX_SEGMENTS_IN_MEMORY: usize = 50_000;
 const MAX_PENDING_SPEAKERS_RESULTS: usize = 64;
 
+/// Minimum Jaccard similarity threshold to consider two identifier sets as
+/// belonging to the same physical voice. Below this threshold with sufficient
+/// identifier count, we assume Speechmatics has merged distinct voices into
+/// one cluster and fork a new speaker.
+///
+/// Jaccard = |intersection| / |union|. A value of 0.3 means ~30% overlap,
+/// which is low enough to catch vendor diarization mistakes while high
+/// enough to tolerate normal per-session print variation.
+const MIN_JACCARD_SIMILARITY_FOR_SAME_VOICE: f64 = 0.3;
+
+/// Minimum total identifiers required before applying Jaccard similarity.
+/// With very few identifiers, the similarity metric is too noisy to be reliable.
+const MIN_IDENTIFIERS_FOR_JACCARD_CHECK: usize = 3;
+
 pub(crate) fn speechmatics_identifiers_overlap(existing: &[String], incoming: &[String]) -> bool {
     existing
         .iter()
         .any(|left| incoming.iter().any(|right| left.trim() == right.trim()))
+}
+
+/// Compute Jaccard similarity between two identifier sets.
+/// Returns a value between 0.0 (no overlap) and 1.0 (identical).
+fn jaccard_similarity(set_a: &[String], set_b: &[String]) -> f64 {
+    if set_a.is_empty() && set_b.is_empty() {
+        return 1.0;
+    }
+
+    let set_a: std::collections::HashSet<&str> = set_a.iter().map(|s| s.trim()).collect();
+    let set_b: std::collections::HashSet<&str> = set_b.iter().map(|s| s.trim()).collect();
+
+    let intersection = set_a.intersection(&set_b).count();
+    let union = set_a.union(&set_b).count();
+
+    if union == 0 {
+        0.0
+    } else {
+        intersection as f64 / union as f64
+    }
 }
 
 /// Result of stashing Speechmatics voice-prints on a diarization cluster.
@@ -371,6 +405,8 @@ impl LiveTranscriptBuffer {
             .write()
             .expect("pending identifiers lock poisoned");
         let entry = map.entry(label.to_string()).or_default();
+
+        // Check for zero overlap (label recycling) — existing fork logic.
         if !entry.is_empty()
             && !identifiers.is_empty()
             && !speechmatics_identifiers_overlap(entry, identifiers)
@@ -388,6 +424,32 @@ impl LiveTranscriptBuffer {
                 forked_to_label: new_label,
             };
         }
+
+        // NEW: Detect when Speechmatics has merged distinct voices into one cluster.
+        // If we have enough identifiers and the Jaccard similarity is low, it suggests
+        // two different physical voices are being tagged with the same label.
+        if entry.len() >= MIN_IDENTIFIERS_FOR_JACCARD_CHECK
+            && identifiers.len() >= MIN_IDENTIFIERS_FOR_JACCARD_CHECK
+        {
+            let similarity = jaccard_similarity(entry, identifiers);
+            if similarity < MIN_JACCARD_SIMILARITY_FOR_SAME_VOICE {
+                log::warn!(
+                    "[lumen] SpeakersResult for label '{}' has low Jaccard similarity ({:.2}) \
+                     to accumulated prints — likely Speechmatics merged distinct voices into \
+                     one cluster. Forking a new speaker for the incoming voice.",
+                    label,
+                    similarity,
+                );
+                drop(map);
+                let new_label =
+                    self.fork_diarization_label_on_disjoint_identifiers(label, identifiers);
+                return IdentifierMergeResult {
+                    changed: new_label.is_some(),
+                    forked_to_label: new_label,
+                };
+            }
+        }
+
         let mut changed = false;
         for id in identifiers {
             let trimmed = id.trim();
@@ -1538,5 +1600,75 @@ mod tests {
         let got = b.take_pending_speaker_results();
         assert_eq!(got.len(), MAX_PENDING_SPEAKERS_RESULTS);
         assert_eq!(got.first().and_then(|v| v["i"].as_u64()), Some(5));
+    }
+
+    #[test]
+    fn jaccard_similarity_identical_sets() {
+        let a = vec!["print-1".into(), "print-2".into(), "print-3".into()];
+        let b = vec!["print-1".into(), "print-2".into(), "print-3".into()];
+        assert!((jaccard_similarity(&a, &b) - 1.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn jaccard_similarity_no_overlap() {
+        let a = vec!["print-1".into(), "print-2".into()];
+        let b = vec!["print-3".into(), "print-4".into()];
+        assert!((jaccard_similarity(&a, &b) - 0.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn jaccard_similarity_partial_overlap() {
+        let a = vec!["print-1".into(), "print-2".into(), "print-3".into()];
+        let b = vec!["print-1".into(), "print-4".into(), "print-5".into()];
+        // intersection = {print-1}, union = {print-1, print-2, print-3, print-4, print-5}
+        // similarity = 1/5 = 0.2
+        assert!((jaccard_similarity(&a, &b) - 0.2).abs() < 0.01);
+    }
+
+    #[test]
+    fn merge_identifiers_forks_on_low_jaccard_similarity() {
+        let b = LiveTranscriptBuffer::new("m-jaccard".into());
+        let _ = b.push_final_segment(0, 100, "a".into(), Some("en".into()), None, Some("S1"));
+
+        // First SpeakersResult: accumulate 5 identifiers
+        let first_prints: Vec<String> = (1..=5).map(|i| format!("print-{}", i)).collect();
+        let result1 = b.merge_pending_identifiers_for_label("S1", &first_prints);
+        assert!(result1.changed);
+        assert!(result1.forked_to_label.is_none());
+
+        // Second SpeakersResult: 5 completely different identifiers (Jaccard = 0.0)
+        let second_prints: Vec<String> = (6..=10).map(|i| format!("print-{}", i)).collect();
+        let result2 = b.merge_pending_identifiers_for_label("S1", &second_prints);
+        assert!(
+            result2.forked_to_label.is_some(),
+            "should fork due to zero similarity"
+        );
+
+        // The forked label should be S2
+        assert_eq!(result2.forked_to_label, Some("S2".to_string()));
+    }
+
+    #[test]
+    fn merge_identifiers_allows_high_jaccard_similarity() {
+        let b = LiveTranscriptBuffer::new("m-jaccard-ok".into());
+        let _ = b.push_final_segment(0, 100, "a".into(), Some("en".into()), None, Some("S1"));
+
+        // First SpeakersResult: accumulate identifiers
+        let first_prints: Vec<String> = (1..=5).map(|i| format!("print-{}", i)).collect();
+        let result1 = b.merge_pending_identifiers_for_label("S1", &first_prints);
+        assert!(result1.changed);
+
+        // Second SpeakersResult: high overlap (4 out of 5 same, 1 new)
+        // Jaccard = 4/6 = 0.667 (above 0.3 threshold)
+        let second_prints: Vec<String> = (1..=4)
+            .map(|i| format!("print-{}", i))
+            .chain(vec!["print-6".into()])
+            .collect();
+        let result2 = b.merge_pending_identifiers_for_label("S1", &second_prints);
+        assert!(result2.changed);
+        assert!(
+            result2.forked_to_label.is_none(),
+            "should not fork due to high similarity"
+        );
     }
 }
