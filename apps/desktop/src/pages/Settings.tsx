@@ -582,13 +582,15 @@ export function SettingsPage() {
                       </span>
                     </label>
                     <div className="grid gap-3 sm:grid-cols-3">
-                      <label
-                        className="block text-xs"
-                        style={{ color: 'var(--lumen-text-secondary)' }}
-                      >
-                        Max uplink buffer (s)
+                      <div>
+                        <span
+                          className="mb-1 block text-xs"
+                          style={{ color: 'var(--lumen-text-secondary)' }}
+                        >
+                          Max uplink buffer (s)
+                        </span>
                         <select
-                          className="glass-input mt-1 w-full rounded-lg px-2 py-1.5 text-sm outline-none focus:glass-input-focus"
+                          className="glass-input w-full rounded-lg px-2 py-1.5 text-sm outline-none focus:glass-input-focus"
                           style={{ color: 'var(--lumen-text-primary)' }}
                           value={String(form.liveTranscriptUplinkMaxSeconds ?? 2)}
                           onChange={(e) =>
@@ -600,14 +602,16 @@ export function SettingsPage() {
                           <option value="3">3</option>
                           <option value="5">5</option>
                         </select>
-                      </label>
-                      <label
-                        className="block text-xs"
-                        style={{ color: 'var(--lumen-text-secondary)' }}
-                      >
-                        Skip after backlog (s)
+                      </div>
+                      <div>
+                        <span
+                          className="mb-1 block text-xs"
+                          style={{ color: 'var(--lumen-text-secondary)' }}
+                        >
+                          Skip after backlog (s)
+                        </span>
                         <select
-                          className="glass-input mt-1 w-full rounded-lg px-2 py-1.5 text-sm outline-none focus:glass-input-focus"
+                          className="glass-input w-full rounded-lg px-2 py-1.5 text-sm outline-none focus:glass-input-focus"
                           style={{ color: 'var(--lumen-text-primary)' }}
                           value={String(form.liveTranscriptSkipToLiveAfterSeconds ?? 1)}
                           onChange={(e) =>
@@ -620,14 +624,16 @@ export function SettingsPage() {
                           <option value="1.5">1.5</option>
                           <option value="2">2</option>
                         </select>
-                      </label>
-                      <label
-                        className="block text-xs"
-                        style={{ color: 'var(--lumen-text-secondary)' }}
-                      >
-                        Keep trailing audio (ms)
+                      </div>
+                      <div>
+                        <span
+                          className="mb-1 block text-xs"
+                          style={{ color: 'var(--lumen-text-secondary)' }}
+                        >
+                          Keep trailing audio (ms)
+                        </span>
                         <select
-                          className="glass-input mt-1 w-full rounded-lg px-2 py-1.5 text-sm outline-none focus:glass-input-focus"
+                          className="glass-input w-full rounded-lg px-2 py-1.5 text-sm outline-none focus:glass-input-focus"
                           style={{ color: 'var(--lumen-text-primary)' }}
                           value={String(form.liveTranscriptSkipToLiveKeepMs ?? 300)}
                           onChange={(e) =>
@@ -639,7 +645,7 @@ export function SettingsPage() {
                           <option value="300">300</option>
                           <option value="500">500</option>
                         </select>
-                      </label>
+                      </div>
                     </div>
                     <p className="mt-2 text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
                       Defaults: 2 s buffer, skip after 1 s backlog, keep 300 ms. Takes effect on the
