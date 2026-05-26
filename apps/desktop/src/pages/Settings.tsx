@@ -606,13 +606,29 @@ export function SettingsPage() {
                       <div>
                         <span
                           className="mb-1 block text-xs"
-                          style={{ color: 'var(--lumen-text-secondary)' }}
+                          style={{
+                            color:
+                              form.liveTranscriptSkipToLiveEnabled === false
+                                ? 'var(--lumen-text-muted)'
+                                : 'var(--lumen-text-secondary)',
+                          }}
                         >
                           Skip after backlog (s)
                         </span>
                         <select
                           className="glass-input w-full rounded-lg px-2 py-1.5 text-sm outline-none focus:glass-input-focus"
-                          style={{ color: 'var(--lumen-text-primary)' }}
+                          style={{
+                            color:
+                              form.liveTranscriptSkipToLiveEnabled === false
+                                ? 'var(--lumen-text-muted)'
+                                : 'var(--lumen-text-primary)',
+                            opacity:
+                              form.liveTranscriptSkipToLiveEnabled === false ? 0.5 : 1,
+                            cursor:
+                              form.liveTranscriptSkipToLiveEnabled === false
+                                ? 'not-allowed'
+                                : 'default',
+                          }}
                           value={String(form.liveTranscriptSkipToLiveAfterSeconds ?? 1)}
                           onChange={(e) =>
                             set('liveTranscriptSkipToLiveAfterSeconds', Number(e.target.value))
@@ -628,13 +644,29 @@ export function SettingsPage() {
                       <div>
                         <span
                           className="mb-1 block text-xs"
-                          style={{ color: 'var(--lumen-text-secondary)' }}
+                          style={{
+                            color:
+                              form.liveTranscriptSkipToLiveEnabled === false
+                                ? 'var(--lumen-text-muted)'
+                                : 'var(--lumen-text-secondary)',
+                          }}
                         >
                           Keep trailing audio (ms)
                         </span>
                         <select
                           className="glass-input w-full rounded-lg px-2 py-1.5 text-sm outline-none focus:glass-input-focus"
-                          style={{ color: 'var(--lumen-text-primary)' }}
+                          style={{
+                            color:
+                              form.liveTranscriptSkipToLiveEnabled === false
+                                ? 'var(--lumen-text-muted)'
+                                : 'var(--lumen-text-primary)',
+                            opacity:
+                              form.liveTranscriptSkipToLiveEnabled === false ? 0.5 : 1,
+                            cursor:
+                              form.liveTranscriptSkipToLiveEnabled === false
+                                ? 'not-allowed'
+                                : 'default',
+                          }}
                           value={String(form.liveTranscriptSkipToLiveKeepMs ?? 300)}
                           onChange={(e) =>
                             set('liveTranscriptSkipToLiveKeepMs', Number(e.target.value))
