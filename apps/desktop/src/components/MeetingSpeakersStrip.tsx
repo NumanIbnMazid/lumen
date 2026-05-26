@@ -36,7 +36,8 @@ export function MeetingSpeakersStrip({
     let cancelled = false;
     let unlisten: (() => void) | null = null;
     const load = () => {
-      void invoke<VoiceLibraryProfile[]>('list_voice_library_profiles')
+      // Only show voice library profiles that have been detected in this meeting
+      void invoke<VoiceLibraryProfile[]>('list_voice_library_profiles_for_meeting', { meetingId })
         .then((rows) => {
           if (!cancelled) setVoiceLibraryProfiles(rows ?? []);
         })

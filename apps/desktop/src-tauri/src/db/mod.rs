@@ -6309,6 +6309,47 @@ impl DbHandle {
         rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
     }
 
+    /// Returns voice library profiles that have been detected (linked to a speaker)
+    /// in the specified meeting. This is used to filter the voice library dropdown
+    /// to only show profiles actually present in the current session.
+    pub fn list_voice_library_profiles_for_meeting(
+        &self,
+        meeting_id: &str,
+    ) -> Result<Vec<VoiceLibraryProfileRow>, DbError> {
+        let scope = voice_library_stamp_user_id();
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT
+                vp.id,
+                vp.name,
+                COUNT(DISTINCT sp.meeting_id) AS sessions_attended,
+                COUNT(ts.id) AS total_segments,
+                COALESCE(SUM(CASE WHEN ts.end_ms > ts.start_ms THEN ts.end_ms - ts.start_ms ELSE 0 END), 0) AS total_speaking_ms,
+                MIN(m.created_at) AS first_seen_at,
+                MAX(m.created_at) AS last_seen_at
+             FROM voice_profile vp
+             INNER JOIN speaker sp ON sp.voice_profile_id = vp.id AND sp.meeting_id = ?2
+             LEFT JOIN meeting m ON m.id = sp.meeting_id AND m.deleted_at IS NULL
+             LEFT JOIN transcript_segment ts ON ts.speaker_id = sp.id
+             WHERE vp.deleted_at IS NULL
+               AND (?1 IS NULL OR vp.user_id IS NULL OR vp.user_id = ?1)
+             GROUP BY vp.id, vp.name
+             ORDER BY total_speaking_ms DESC, vp.created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![scope, meeting_id], |row| {
+            Ok(VoiceLibraryProfileRow {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                sessions_attended: row.get(2)?,
+                total_segments: row.get(3)?,
+                total_speaking_ms: row.get(4)?,
+                first_seen_at: row.get(5)?,
+                last_seen_at: row.get(6)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+    }
+
     pub fn get_voice_profile_sessions(
         &self,
         voice_profile_id: &str,

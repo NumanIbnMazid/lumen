@@ -23,6 +23,10 @@ fn transcript_lines_from_db(
     if segs.is_empty() {
         return Ok(Vec::new());
     }
+
+    // Build a speaker-id → display name map.
+    // Priority: speaker.name (user-assigned) > speaker.label (S1, S2, …)
+    // This ensures the LLM sees human names when the user has assigned them.
     let mut speaker_label_cache: HashMap<String, String> = HashMap::new();
     let mut out = Vec::with_capacity(segs.len());
     for s in segs {
@@ -39,7 +43,10 @@ fn transcript_lines_from_db(
                                 .map(|n| n.trim())
                                 .filter(|n| !n.is_empty())
                                 .map(|n| n.to_string())
-                                .unwrap_or(sp.label)
+                                .unwrap_or_else(|| {
+                                    // No name assigned — use the raw label (S1, S2, …)
+                                    sp.label.clone()
+                                })
                         })
                         .unwrap_or_else(|| "Speaker".to_string())
                 })
@@ -58,6 +65,46 @@ fn transcript_lines_from_db(
         });
     }
     Ok(out)
+}
+
+/// Resolve raw Speechmatics speaker labels (S1, S2, …) to user-assigned names
+/// for recap generation. Batch transcription returns raw labels, but if the
+/// user has named speakers, the LLM should see those names.
+fn resolve_speaker_names_for_recap(
+    db: &DbHandle,
+    meeting_id: &str,
+    lines: &[TranscriptLineJson],
+) -> Vec<TranscriptLineJson> {
+    // Build a label → display name map from the meeting's speaker rows.
+    let speakers = match db.get_speakers(meeting_id) {
+        Ok(s) => s,
+        Err(_) => return lines.to_vec(),
+    };
+
+    let mut label_to_name: HashMap<String, String> = HashMap::new();
+    for sp in &speakers {
+        let display_name = sp
+            .name
+            .as_ref()
+            .map(|n| n.trim())
+            .filter(|n| !n.is_empty())
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| sp.label.clone());
+        label_to_name.insert(sp.label.clone(), display_name);
+    }
+
+    lines
+        .iter()
+        .map(|ln| TranscriptLineJson {
+            speaker_label: label_to_name
+                .get(&ln.speaker_label)
+                .cloned()
+                .unwrap_or_else(|| ln.speaker_label.clone()),
+            text: ln.text.clone(),
+            start_s: ln.start_s,
+            end_s: ln.end_s,
+        })
+        .collect()
 }
 
 fn primary_recap_section_title(template_id: &str) -> String {
@@ -284,6 +331,11 @@ pub fn run_post_meeting(
     if transcript_lines.is_empty() {
         return Err("Transcription produced no usable lines.".into());
     }
+
+    // Resolve speaker labels to user-assigned names before generating the recap.
+    // Batch transcription returns raw Speechmatics labels (S1, S2, …), but if the
+    // user has assigned names to speakers, the LLM should see those names instead.
+    let transcript_lines = resolve_speaker_names_for_recap(db, meeting_id, &transcript_lines);
 
     if should_abort_post_processing(db.as_ref(), meeting_id) {
         return Err(POST_PROCESSING_ABORTED_MSG.into());
