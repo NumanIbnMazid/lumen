@@ -610,6 +610,26 @@ function getOrCreateStore(meetingId: string): TranscriptStore {
 
 function disposeIfIdle(store: TranscriptStore): void {
   if (storeHasSubscribers(store)) return;
+  // Keep primed stores with substantial data in memory — disposing them
+  // forces a fresh snapshot fetch on the next subscribe, which can return
+  // empty/partial data during backend races and cause the transcript to
+  // randomly vanish. The memory cost is bounded (segments are per-meeting)
+  // and far preferable to losing the user's transcript.
+  if (store.primed && store.finalSegments.length > 3) {
+    cancelPendingPartial(store);
+    setPollInterval(store, null);
+    for (const fn of store.unlistens) {
+      try {
+        fn();
+      } catch {
+        /* listener already detached */
+      }
+    }
+    store.unlistens = [];
+    // Keep the data but detach listeners — the store will re-subscribe
+    // when a new consumer arrives and refetch if needed.
+    return;
+  }
   cancelPendingPartial(store);
   setPollInterval(store, null);
   for (const fn of store.unlistens) {
