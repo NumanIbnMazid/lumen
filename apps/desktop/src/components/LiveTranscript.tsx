@@ -1080,29 +1080,37 @@ export function LiveTranscript({
           aria-relevant={isFollowingLiveRecording ? 'additions text' : undefined}
         >
           {listIsEmpty ? (
-            <div className="flex flex-col items-center justify-center gap-2 py-8 text-center">
-              <div
-                className="mb-1 flex h-7 w-7 items-center justify-center rounded-full"
-                style={{ background: 'var(--lumen-hover-surface)' }}
-              >
-                <svg
-                  viewBox="0 0 20 20"
-                  fill="currentColor"
-                  className="h-3.5 w-3.5"
-                  style={{ color: 'var(--lumen-text-muted)' }}
-                  aria-hidden="true"
+            isFollowingLiveRecording ? (
+              <div className="flex flex-col items-center justify-center gap-2 py-8 text-center">
+                <div
+                  className="mb-1 flex h-7 w-7 items-center justify-center rounded-full"
+                  style={{ background: 'var(--lumen-hover-surface)' }}
                 >
-                  <path d="M7 4a3 3 0 0 1 6 0v6a3 3 0 1 1-6 0V4Z" />
-                  <path d="M5.5 9.643a.75.75 0 0 0-1.5 0V10c0 3.06 2.29 5.585 5.25 5.954V17.5h-1.5a.75.75 0 0 0 0 1.5h4.5a.75.75 0 0 0 0-1.5h-1.5v-1.546A6.001 6.001 0 0 0 16 10v-.357a.75.75 0 0 0-1.5 0V10a4.5 4.5 0 0 1-9 0v-.357Z" />
-                </svg>
+                  <svg
+                    viewBox="0 0 20 20"
+                    fill="currentColor"
+                    className="h-3.5 w-3.5"
+                    style={{ color: 'var(--lumen-text-muted)' }}
+                    aria-hidden="true"
+                  >
+                    <path d="M7 4a3 3 0 0 1 6 0v6a3 3 0 1 1-6 0V4Z" />
+                    <path d="M5.5 9.643a.75.75 0 0 0-1.5 0V10c0 3.06 2.29 5.585 5.25 5.954V17.5h-1.5a.75.75 0 0 0 0 1.5h4.5a.75.75 0 0 0 0-1.5h-1.5v-1.546A6.001 6.001 0 0 0 16 10v-.357a.75.75 0 0 0-1.5 0V10a4.5 4.5 0 0 1-9 0v-.357Z" />
+                  </svg>
+                </div>
+                <p className="text-xs font-medium" style={{ color: 'var(--lumen-text-secondary)' }}>
+                  Listening…
+                </p>
+                <p className="text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
+                  First words appear after ~2 s of speech.
+                </p>
               </div>
-              <p className="text-xs font-medium" style={{ color: 'var(--lumen-text-secondary)' }}>
-                Listening…
-              </p>
-              <p className="text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
-                First words appear after ~2 s of speech.
-              </p>
-            </div>
+            ) : (
+              <div className="flex flex-col items-center justify-center gap-2 py-8 text-center">
+                <p className="text-xs font-medium" style={{ color: 'var(--lumen-text-secondary)' }}>
+                  No transcript available
+                </p>
+              </div>
+            )
           ) : isLiveCaptionMode && meetingId ? (
             <LiveTranscriptPartialLayer
               meetingId={meetingId}
