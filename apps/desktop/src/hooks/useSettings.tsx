@@ -73,11 +73,15 @@ export interface Settings {
    *   partials that read smoothly as they grow. Recommended.
    * - `standard`: lower-cost model with marginally faster final output. Partials retract
    *   wording more often, which can read as lag even when the bytes arrive earlier.
-   *
-   * Post-meeting Speechmatics batch always re-runs in `enhanced` regardless of this
-   * setting, so the durable transcript is unaffected.
    */
   liveCaptionMode: 'standard' | 'enhanced';
+  /**
+   * Batch transcription mode → Speechmatics `operating_point` for post-meeting refinement.
+   *
+   * - `enhanced` (default): higher-quality transcription, better speaker diarization.
+   * - `standard`: faster batch processing with slightly lower quality.
+   */
+  batchTranscriptionMode: 'standard' | 'enhanced';
   /**
    * Speechmatics realtime `max_delay` — lower = snappier captions, higher = smoother
    * phrasing with less partial retraction.
@@ -209,6 +213,11 @@ export function normalizeSettingsInbound(s: Settings): Settings {
     typeof s.liveCaptionMode === 'string' && s.liveCaptionMode.trim().toLowerCase() === 'standard'
       ? 'standard'
       : 'enhanced';
+  const batchTranscriptionMode: 'standard' | 'enhanced' =
+    typeof s.batchTranscriptionMode === 'string' &&
+    s.batchTranscriptionMode.trim().toLowerCase() === 'standard'
+      ? 'standard'
+      : 'enhanced';
   const liveTranscriptMaxDelay: 0.7 | 2 = Number(s.liveTranscriptMaxDelay) >= 1.5 ? 2 : 0.7;
   const liveTranscriptMode: 'speed' | 'balanced' | 'accuracy' = (() => {
     const raw =
@@ -252,6 +261,7 @@ export function normalizeSettingsInbound(s: Settings): Settings {
     summaryTemplate: normalizeRecapTemplateId(s.summaryTemplate ?? 'meeting'),
     speechmaticsRegion: region,
     liveCaptionMode,
+    batchTranscriptionMode,
     liveTranscriptMaxDelay,
     liveTranscriptMode,
     liveTranscriptSkipToLiveEnabled:

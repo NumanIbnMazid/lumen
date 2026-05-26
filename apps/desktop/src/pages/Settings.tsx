@@ -521,6 +521,52 @@ export function SettingsPage() {
                   </Field>
 
                   <Field
+                    label="Live caption quality"
+                    requirement="optional"
+                    hint="Speechmatics operating point for live captions. Takes effect on the next recording."
+                  >
+                    <select
+                      className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm outline-none focus:glass-input-focus"
+                      style={{ color: 'var(--lumen-text-primary)' }}
+                      value={form.liveCaptionMode || 'enhanced'}
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        set('liveCaptionMode', v === 'standard' ? 'standard' : 'enhanced');
+                      }}
+                    >
+                      <option value="enhanced">Enhanced — stable, well-segmented captions (recommended)</option>
+                      <option value="standard">Standard — faster final output, more partial rewrites</option>
+                    </select>
+                    <p className="mt-1 text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
+                      Enhanced produces smoother live captions with fewer wording retractions.
+                      Standard may feel faster but partials often change wording before finalising.
+                    </p>
+                  </Field>
+
+                  <Field
+                    label="Batch transcription quality"
+                    requirement="optional"
+                    hint="Speechmatics operating point for post-meeting batch refinement. Takes effect on the next recording."
+                  >
+                    <select
+                      className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm outline-none focus:glass-input-focus"
+                      style={{ color: 'var(--lumen-text-primary)' }}
+                      value={form.batchTranscriptionMode || 'enhanced'}
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        set('batchTranscriptionMode', v === 'standard' ? 'standard' : 'enhanced');
+                      }}
+                    >
+                      <option value="enhanced">Enhanced — higher quality, better diarization (recommended)</option>
+                      <option value="standard">Standard — faster processing, slightly lower accuracy</option>
+                    </select>
+                    <p className="mt-1 text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
+                      Enhanced delivers the best transcription quality for your durable transcript.
+                      Standard processes faster but may miss subtle wording or speaker distinctions.
+                    </p>
+                  </Field>
+
+                  <Field
                     label="Fast-speech catch-up"
                     requirement="optional"
                     hint="When the audio uplink falls behind (fast talkers, heavy CPU load), jump captions to near-live speech instead of transcribing stale audio."

@@ -215,11 +215,16 @@ pub struct Settings {
     ///   real-world live testing on this codebase `standard` partials retracted wording more
     ///   often than `enhanced`, which reads as *more* perceived lag even though finals
     ///   technically arrive earlier — so the dropdown ships, but `enhanced` stays the default.
-    ///
-    /// The post-meeting Speechmatics batch always runs in `enhanced` regardless of this
-    /// setting, so the durable transcript is never compromised by the live choice.
     #[serde(default = "default_live_caption_mode")]
     pub live_caption_mode: String,
+    /// Batch transcription mode → Speechmatics `operating_point` for post-meeting refinement.
+    ///
+    /// - `enhanced` (default): higher-quality transcription, better speaker diarization,
+    ///   more accurate wording. Recommended for the durable transcript.
+    /// - `standard`: faster batch processing with slightly lower quality. Useful when
+    ///   speed matters more than perfect accuracy.
+    #[serde(default = "default_batch_transcription_mode")]
+    pub batch_transcription_mode: String,
     /// Speechmatics realtime `max_delay` seconds — `0.7` (low latency) or `2.0` (smoother).
     ///
     /// Driven by [`Self::live_transcript_mode`] at the IPC boundary; the field
@@ -338,6 +343,8 @@ pub struct SyncedSettingsPayload {
     pub speechmatics_region: String,
     #[serde(default = "default_live_caption_mode")]
     pub live_caption_mode: String,
+    #[serde(default = "default_batch_transcription_mode")]
+    pub batch_transcription_mode: String,
     #[serde(default = "default_live_transcript_mode")]
     pub live_transcript_mode: String,
     #[serde(default = "default_live_transcript_max_delay")]
@@ -374,6 +381,7 @@ impl SyncedSettingsPayload {
             assembly_ai_llm_gateway_region: s.assembly_ai_llm_gateway_region.clone(),
             speechmatics_region: s.speechmatics_region.clone(),
             live_caption_mode: s.live_caption_mode.clone(),
+            batch_transcription_mode: s.batch_transcription_mode.clone(),
             live_transcript_mode: s.live_transcript_mode.clone(),
             live_transcript_max_delay: s.live_transcript_max_delay,
             live_transcript_skip_to_live_enabled: s.live_transcript_skip_to_live_enabled,
@@ -400,6 +408,8 @@ impl SyncedSettingsPayload {
         target.assembly_ai_llm_gateway_region = self.assembly_ai_llm_gateway_region.clone();
         target.speechmatics_region = self.speechmatics_region.clone();
         target.live_caption_mode = normalize_live_caption_mode(&self.live_caption_mode);
+        target.batch_transcription_mode =
+            normalize_batch_transcription_mode(&self.batch_transcription_mode);
         target.live_transcript_mode = normalize_live_transcript_mode(&self.live_transcript_mode);
         target.live_transcript_max_delay =
             normalize_live_transcript_max_delay(self.live_transcript_max_delay);
@@ -430,6 +440,16 @@ pub fn normalize_live_caption_mode(raw: &str) -> String {
         "standard" => "standard".to_string(),
         "enhanced" => "enhanced".to_string(),
         _ => default_live_caption_mode(),
+    }
+}
+
+/// Validates a `batch_transcription_mode` string against the two values Speechmatics'
+/// batch API accepts as `operating_point`. Unknown / blank values fall back to `enhanced`.
+pub fn normalize_batch_transcription_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "standard" => "standard".to_string(),
+        "enhanced" => "enhanced".to_string(),
+        _ => default_batch_transcription_mode(),
     }
 }
 
@@ -565,6 +585,10 @@ fn default_live_caption_mode() -> String {
     "enhanced".to_string()
 }
 
+fn default_batch_transcription_mode() -> String {
+    "enhanced".to_string()
+}
+
 fn default_live_transcript_max_delay() -> f64 {
     0.7
 }
@@ -692,6 +716,7 @@ impl Default for Settings {
             speechmatics_api_key: None,
             speechmatics_region: default_speechmatics_region(),
             live_caption_mode: default_live_caption_mode(),
+            batch_transcription_mode: default_batch_transcription_mode(),
             live_transcript_max_delay: default_live_transcript_max_delay(),
             live_transcript_mode: default_live_transcript_mode(),
             live_transcript_skip_to_live_enabled: default_live_transcript_skip_to_live_enabled(),

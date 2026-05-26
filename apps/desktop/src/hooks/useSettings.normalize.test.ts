@@ -21,6 +21,7 @@ function baseSettings(overrides: Partial<Settings> = {}): Settings {
     speechmaticsApiKey: 'k',
     speechmaticsRegion: 'eu1',
     liveCaptionMode: 'enhanced',
+    batchTranscriptionMode: 'enhanced',
     liveTranscriptMaxDelay: 0.7,
     liveTranscriptMode: 'accuracy',
     liveTranscriptSkipToLiveEnabled: false,

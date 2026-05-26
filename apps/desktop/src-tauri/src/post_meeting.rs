@@ -303,12 +303,16 @@ pub fn run_post_meeting(
             } else {
                 sm_fallback
             };
+            let batch_mode = crate::ipc::settings::normalize_batch_transcription_mode(
+                &settings.batch_transcription_mode,
+            );
             let outcome = speechmatics_batch::transcribe_wav(
                 meeting_id,
                 key,
                 &tmp_wav,
                 settings.transcription_language.as_str(),
                 sm_fallback,
+                &batch_mode,
                 replace_live_transcript,
                 db.as_ref(),
                 app,
