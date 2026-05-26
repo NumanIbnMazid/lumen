@@ -2,7 +2,8 @@
 //!
 //! Recap stays in-app (AssemblyAI LLM Gateway). See [`crate::post_meeting`].
 //!
-//! Batch jobs use **`enhanced`** [`operating_point`](https://docs.speechmatics.com/speech-to-text/languages) for higher transcription quality.
+//! Batch jobs use configurable [`operating_point`](https://docs.speechmatics.com/speech-to-text/languages)
+//! (`enhanced` or `standard`) based on user settings. Default is `enhanced` for higher quality.
 //!
 //! [Language identification](https://docs.speechmatics.com/speech-to-text/batch/language-identification): set `transcription_config.language` to `"auto"` and supply `language_identification_config` when the user chooses automatic language detection.
 
@@ -89,19 +90,26 @@ fn normalize_language_tag(s: &str) -> String {
 }
 
 /// Builds batch job JSON: fixed language, or `language: "auto"` plus identification settings per Speechmatics docs.
+/// The `operating_point` parameter controls quality vs speed (`enhanced` or `standard`).
 fn build_transcription_job_config(
     transcription_language: &str,
     identification_fallback: &str,
+    operating_point: &str,
 ) -> Value {
     let fallback = normalize_language_tag(identification_fallback);
     let raw = transcription_language.trim();
     let auto = raw.is_empty() || raw.eq_ignore_ascii_case("auto");
+    // Validate operating_point — fall back to enhanced if invalid
+    let op = match operating_point.trim().to_ascii_lowercase().as_str() {
+        "standard" => "standard",
+        _ => "enhanced",
+    };
     if auto {
         json!({
             "type": "transcription",
             "transcription_config": {
                 "language": "auto",
-                "operating_point": "enhanced",
+                "operating_point": op,
                 "diarization": "speaker"
             },
             "language_identification_config": {
@@ -114,7 +122,7 @@ fn build_transcription_job_config(
             "type": "transcription",
             "transcription_config": {
                 "language": raw,
-                "operating_point": "enhanced",
+                "operating_point": op,
                 "diarization": "speaker"
             }
         })
@@ -504,12 +512,16 @@ pub struct SpeechmaticsTranscribeOutcome {
 /// `language_identification_fallback` sets `language_identification_config.default_language` when
 /// `transcription_language` is empty or `auto`, and is used as the ASR language stored in the DB
 /// when per-token language is missing.
+///
+/// `operating_point` controls batch transcription quality: `enhanced` (default, higher quality)
+/// or `standard` (faster processing).
 pub fn transcribe_wav<F: Fn() -> bool>(
     meeting_id: &str,
     api_key: &str,
     wav_path: &Path,
     transcription_language: &str,
     language_identification_fallback: &str,
+    operating_point: &str,
     replace_live_transcript: bool,
     db: &crate::db::DbHandle,
     app: &AppHandle,
@@ -530,7 +542,7 @@ pub fn transcribe_wav<F: Fn() -> bool>(
     }
 
     let cfg =
-        build_transcription_job_config(transcription_language, language_identification_fallback);
+        build_transcription_job_config(transcription_language, language_identification_fallback, operating_point);
     let job_id = submit_job(api_key, wav_path, &cfg)?;
     let _ = app.emit(
         "post-processing-started",
