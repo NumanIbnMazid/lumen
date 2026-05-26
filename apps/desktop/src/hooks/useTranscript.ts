@@ -296,6 +296,16 @@ function applySnapshot(store: TranscriptStore, rows: TranscriptSegment[]): void 
   if (rows.length === 0 && store.primed && store.finalSegments.length > 0) {
     return;
   }
+  // Significant-drop protection: if the store already has a substantial transcript
+  // and the incoming snapshot has far fewer rows (< 50%), treat it as a transient
+  // backend race (e.g. `transcript-documents-updated` fired mid-rebuild, cloud sync
+  // partial, etc.) and keep the richer snapshot. This prevents the "No transcript
+  // available" flicker that users see when the backend briefly returns a partial
+  // result during batch transcript persistence.
+  const existingCount = store.finalSegments.length;
+  if (store.primed && existingCount > 5 && rows.length < existingCount * 0.5) {
+    return;
+  }
   const normalized = rows.map(normalizeSegment);
   for (const row of normalized) store.seenIds.add(row.id);
   store.cursorMs = Math.max(store.cursorMs, highestCursorMs(normalized));
