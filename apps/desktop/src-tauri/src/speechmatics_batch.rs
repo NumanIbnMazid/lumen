@@ -541,8 +541,11 @@ pub fn transcribe_wav<F: Fn() -> bool>(
         return Err(POST_PROCESSING_ABORTED_MSG.into());
     }
 
-    let cfg =
-        build_transcription_job_config(transcription_language, language_identification_fallback, operating_point);
+    let cfg = build_transcription_job_config(
+        transcription_language,
+        language_identification_fallback,
+        operating_point,
+    );
     let job_id = submit_job(api_key, wav_path, &cfg)?;
     let _ = app.emit(
         "post-processing-started",

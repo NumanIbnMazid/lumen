@@ -264,17 +264,8 @@ pub fn summarize_transcript_via_assembly_gateway(
     };
 
     let transcript_txt = transcript_lines_to_timestamped_transcript(transcript);
-    // Fast path: truncate very long payloads for latency (characters).
-    let max_chars = 115_000_usize;
-    let transcript_eff = if transcript_txt.len() <= max_chars {
-        transcript_txt
-    } else {
-        format!(
-            "{}\n\n[… transcript truncated for latency; prioritize decisions and endings …]\n\n{}",
-            &transcript_txt[..max_chars / 2],
-            &transcript_txt[transcript_txt.len().saturating_sub(max_chars / 2)..]
-        )
-    };
+    // Fast path: truncate very long payloads for latency (Unicode scalars).
+    let transcript_eff = truncate_transcript_for_latency(&transcript_txt, 115_000);
 
     let sys = vec![
         system_role_block().trim().to_string(),
@@ -477,4 +468,51 @@ fn finish_chat(
         action_items,
         key_timestamps: key_timestamps_mapped,
     })
+}
+
+/// Keep the first and last `max_chars / 2` Unicode scalars when the transcript exceeds `max_chars`.
+fn truncate_transcript_for_latency(transcript: &str, max_chars: usize) -> String {
+    let char_count = transcript.chars().count();
+    if char_count <= max_chars {
+        return transcript.to_string();
+    }
+    let half = max_chars / 2;
+    let head: String = transcript.chars().take(half).collect();
+    let tail: String = transcript
+        .chars()
+        .skip(char_count.saturating_sub(half))
+        .collect();
+    format!(
+        "{head}\n\n[… transcript truncated for latency; prioritize decisions and endings …]\n\n{tail}"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::truncate_transcript_for_latency;
+
+    #[test]
+    fn truncate_transcript_for_latency_splits_on_char_boundaries() {
+        let bengali_line = "[00:23] S2: আচ্ছা , আমরা মনে হয় মোটামুটি সবাই চলে আসছি । নজরুল ভাই প্রভাবশালী । আজকে জয়েন করবেন না । ডিক";
+        let mut transcript = String::new();
+        while transcript.chars().count() < 120_000 {
+            transcript.push_str(bengali_line);
+            transcript.push('\n');
+        }
+        let truncated = truncate_transcript_for_latency(&transcript, 115_000);
+        assert!(truncated
+            .contains("[… transcript truncated for latency; prioritize decisions and endings …]"));
+        assert!(truncated.is_char_boundary(truncated.len()));
+        assert!(truncated.starts_with("[00:23] S2: আচ্ছা"));
+        assert!(truncated.ends_with("ডিক\n"));
+    }
+
+    #[test]
+    fn truncate_transcript_for_latency_leaves_short_text_unchanged() {
+        let short = "Hello, short transcript.";
+        assert_eq!(
+            truncate_transcript_for_latency(short, 115_000),
+            short.to_string()
+        );
+    }
 }
