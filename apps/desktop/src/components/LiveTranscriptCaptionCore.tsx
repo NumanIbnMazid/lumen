@@ -1,0 +1,161 @@
+import { type ReactNode, type RefObject, memo, useCallback, useMemo } from 'react';
+import { useIncrementalGroupedSentences } from '../hooks/useIncrementalGroupedSentences.js';
+import { useSpeakers } from '../hooks/useSpeakers.js';
+import { useTranscriptFinals, useTranscriptPartial } from '../hooks/useTranscript.js';
+import { speakerCaptionName, stableSpeakerOrder } from '../lib/speakerDisplay.js';
+import {
+  speakerLabelsFingerprint,
+  useStableSpeakerChromeResolvers,
+} from '../lib/stableSpeakerChrome.js';
+import { speakerColor, speakerOrder } from '../lib/transcript.js';
+import type { Sentence } from '../lib/transcript.js';
+import { LiveTranscriptPartialLayer } from './LiveTranscriptPartialLayer.js';
+import { TranscriptSentenceRow } from './TranscriptSentenceRow.js';
+import type { TranscriptSpeakerCorrectionUi } from './TranscriptSpeakerAssignMenu.js';
+
+const EMPTY_VIRTUAL_WINDOW = {
+  firstIndex: 0,
+  endIndex: 0,
+  topSpacerPx: 0,
+  bottomSpacerPx: 0,
+};
+
+export interface LiveTranscriptCaptionCoreProps {
+  meetingId: string;
+  isActive: boolean;
+  scrollRef: RefObject<HTMLDivElement | null>;
+  atBottomRef: RefObject<boolean>;
+  isLiveTailFollowMode: boolean;
+  suppressScrollHandlerUntilRef: RefObject<number>;
+  formatTime: (ms: number) => string;
+  renderRow?: (sentence: Sentence, globalIndex: number) => ReactNode;
+  rowSize?: 'sm' | 'md';
+  speakerCorrection?: TranscriptSpeakerCorrectionUi;
+  /**
+   * Pulse: skip live `get_speakers` polling — derive Speaker N from transcript
+   * order only so the prefix does not reconcile on every diarization event.
+   */
+  stableSpeakerChrome?: boolean;
+  /**
+   * Pulse: skip per-word `scrollTop` during partial streaming (overflow-anchor
+   * handles in-flight growth). Structural stick-to-bottom still runs when
+   * {@link isLiveTailFollowMode} is true.
+   */
+  anchorOnlyScroll?: boolean;
+  /** Skip empty check — caller already gated (Pulse captions mount). */
+  assumeHasContent?: boolean;
+}
+
+/**
+ * Memoised live-caption list — isolates transcript/finals subscriptions from
+ * scroll chrome and parent shell state so partial word growth never reconciles
+ * the full page.
+ */
+export const LiveTranscriptCaptionCore = memo(function LiveTranscriptCaptionCore({
+  meetingId,
+  isActive,
+  scrollRef,
+  atBottomRef,
+  isLiveTailFollowMode,
+  suppressScrollHandlerUntilRef,
+  formatTime,
+  renderRow: renderRowProp,
+  rowSize = 'md',
+  speakerCorrection,
+  stableSpeakerChrome = false,
+  anchorOnlyScroll = false,
+  assumeHasContent = false,
+}: LiveTranscriptCaptionCoreProps) {
+  const finalSegments = useTranscriptFinals(meetingId, { isActive });
+  const partialStructure = useTranscriptPartial(
+    assumeHasContent ? null : meetingId,
+    assumeHasContent ? undefined : { isActive }
+  );
+  const finalSentences = useIncrementalGroupedSentences(finalSegments);
+  const liveSpeakers = useSpeakers(meetingId);
+  const listIsEmpty = !assumeHasContent && finalSegments.length === 0 && partialStructure == null;
+
+  const order = useMemo(() => {
+    return liveSpeakers.speakers.length > 0
+      ? stableSpeakerOrder(liveSpeakers.speakers)
+      : speakerOrder(finalSentences);
+  }, [finalSentences, liveSpeakers.speakers]);
+
+  const speakerLabelsRevision = useMemo(
+    () => speakerLabelsFingerprint(liveSpeakers.speakers),
+    [liveSpeakers.speakers]
+  );
+
+  const stableChrome = useStableSpeakerChromeResolvers(
+    order,
+    liveSpeakers.speakerMap,
+    liveSpeakers.speakerStatusMap
+  );
+
+  const liveSpeakerName = useCallback(
+    (sid: string | null) => speakerCaptionName(sid, liveSpeakers.speakerMap, order),
+    [liveSpeakers.speakerMap, order]
+  );
+  const liveColor = useCallback((sid: string | null) => speakerColor(sid, order), [order]);
+  const liveSpeakerMetaTitle = useCallback(
+    (sid: string | null) => {
+      const speakerStatus = sid ? liveSpeakers.speakerStatusMap.get(sid) || 'unknown' : 'unknown';
+      if (speakerStatus === 'auto') return 'Recognised voice';
+      if (speakerStatus === 'manual') return 'Confirmed speaker';
+      return 'Unidentified speaker';
+    },
+    [liveSpeakers.speakerStatusMap]
+  );
+
+  const speakerName = stableSpeakerChrome ? stableChrome.speakerName : liveSpeakerName;
+  const color = stableSpeakerChrome ? stableChrome.color : liveColor;
+  const speakerMetaTitle = stableSpeakerChrome
+    ? stableChrome.speakerMetaTitle
+    : liveSpeakerMetaTitle;
+
+  const defaultRenderRow = useCallback(
+    (s: Sentence) => (
+      <TranscriptSentenceRow
+        key={s.id}
+        sentence={s}
+        speakerName={speakerName(s.speakerId)}
+        color={color(s.speakerId)}
+        displayMs={s.startMs}
+        formatTime={formatTime}
+        isLatest={false}
+        isSpeakingNow={false}
+        size={rowSize}
+        {...(stableSpeakerChrome ? { speakerLabelRevision: speakerLabelsRevision } : {})}
+        {...(speakerCorrection ? { speakerCorrection } : {})}
+      />
+    ),
+    [formatTime, rowSize, speakerCorrection, speakerName, color, stableSpeakerChrome, speakerLabelsRevision]
+  );
+  const renderRow = renderRowProp ?? defaultRenderRow;
+
+  if (listIsEmpty) {
+    return null;
+  }
+
+  return (
+    <LiveTranscriptPartialLayer
+      meetingId={meetingId}
+      isActive={isActive}
+      finalSentences={finalSentences}
+      scrollRef={scrollRef}
+      atBottomRef={atBottomRef}
+      isLiveTailFollowMode={isLiveTailFollowMode}
+      anchorOnlyScroll={anchorOnlyScroll}
+      tailSpeakerRevision={stableSpeakerChrome ? speakerLabelsRevision : undefined}
+      suppressScrollHandlerUntilRef={suppressScrollHandlerUntilRef}
+      shouldVirtualize={false}
+      virtualWindow={EMPTY_VIRTUAL_WINDOW}
+      renderRow={renderRow}
+      speakerName={speakerName}
+      color={color}
+      formatTime={formatTime}
+      speakerMetaTitle={speakerMetaTitle}
+      {...(speakerCorrection ? { speakerCorrection } : {})}
+    />
+  );
+});

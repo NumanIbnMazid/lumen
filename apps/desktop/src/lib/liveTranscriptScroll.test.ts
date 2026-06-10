@@ -122,4 +122,37 @@ describe('followLiveTail', () => {
     vi.unstubAllGlobals();
     el.remove();
   });
+
+  it('skips scrollTop write when already pinned to the bottom', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_700_000_000_000);
+    const el = document.createElement('div');
+    document.body.appendChild(el);
+    Object.defineProperties(el, {
+      scrollHeight: { value: 800, configurable: true },
+      clientHeight: { value: 200, configurable: true },
+      scrollTop: { value: 600, writable: true, configurable: true },
+      isConnected: { value: true, configurable: true },
+    });
+    const suppress = { current: 0 };
+    const scheduled = { current: false };
+    const rafQueue: FrameRequestCallback[] = [];
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+
+    followLiveTail(el, suppress, scheduled);
+    while (rafQueue.length > 0) {
+      const cb = rafQueue.shift();
+      cb?.(0);
+    }
+
+    expect(el.scrollTop).toBe(600);
+    expect(suppress.current).toBe(0);
+
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+    el.remove();
+  });
 });

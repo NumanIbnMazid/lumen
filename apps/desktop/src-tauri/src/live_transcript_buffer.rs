@@ -20,14 +20,14 @@ const MAX_PENDING_SPEAKERS_RESULTS: usize = 64;
 /// identifier count, we assume Speechmatics has merged distinct voices into
 /// one cluster and fork a new speaker.
 ///
-/// Jaccard = |intersection| / |union|. A value of 0.3 means ~30% overlap,
-/// which is low enough to catch vendor diarization mistakes while high
-/// enough to tolerate normal per-session print variation.
-const MIN_JACCARD_SIMILARITY_FOR_SAME_VOICE: f64 = 0.3;
+/// Jaccard = |intersection| / |union|. Below this threshold on accumulated
+/// prints we fork a new cluster — similar-but-different voices often sit
+/// around 0.2–0.4, so 0.5 errs on the side of splitting rather than merging.
+const MIN_JACCARD_SIMILARITY_FOR_SAME_VOICE: f64 = 0.5;
 
 /// Minimum total identifiers required before applying Jaccard similarity.
 /// With very few identifiers, the similarity metric is too noisy to be reliable.
-const MIN_IDENTIFIERS_FOR_JACCARD_CHECK: usize = 3;
+const MIN_IDENTIFIERS_FOR_JACCARD_CHECK: usize = 2;
 
 pub(crate) fn speechmatics_identifiers_overlap(existing: &[String], incoming: &[String]) -> bool {
     existing
@@ -37,7 +37,7 @@ pub(crate) fn speechmatics_identifiers_overlap(existing: &[String], incoming: &[
 
 /// Compute Jaccard similarity between two identifier sets.
 /// Returns a value between 0.0 (no overlap) and 1.0 (identical).
-fn jaccard_similarity(set_a: &[String], set_b: &[String]) -> f64 {
+pub(crate) fn jaccard_similarity(set_a: &[String], set_b: &[String]) -> f64 {
     if set_a.is_empty() && set_b.is_empty() {
         return 1.0;
     }
@@ -53,6 +53,17 @@ fn jaccard_similarity(set_a: &[String], set_b: &[String]) -> f64 {
     } else {
         intersection as f64 / union as f64
     }
+}
+
+/// How a voice-profile match reached a diarization cluster — drives whether a
+/// cross-cluster collision should redirect (same person, new label) or stay
+/// blocked (likely false-positive overlap).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceProfileRecognitionSource {
+    /// Speechmatics echoed an enrollment wire label (`lumen-{pid}`).
+    WireLabel,
+    /// Within-session print overlap on a native diarization tag (`S1`, …).
+    PrintOverlap,
 }
 
 /// Result of stashing Speechmatics voice-prints on a diarization cluster.
@@ -272,7 +283,9 @@ impl LiveTranscriptBuffer {
                 }
             }
         }
-        by_id.into_values().collect()
+        let mut out: Vec<SpeakerRow> = by_id.into_values().collect();
+        crate::db::DbHandle::sort_speakers_by_first_seen(&mut out);
+        out
     }
 
     pub fn contains_speaker_id(&self, speaker_id: &str) -> bool {
@@ -353,7 +366,7 @@ impl LiveTranscriptBuffer {
     /// on first sight, and `None` when the label isn't a wire label at all
     /// (callers should fall through to using the raw label).
     pub fn resolve_wire_label_to_internal(&self, wire_label: &str) -> Option<String> {
-        let _ = parse_enrollment_wire_label(wire_label)?;
+        let profile_id = parse_enrollment_wire_label(wire_label)?;
         if let Some(existing) = self
             .wire_label_to_internal
             .read()
@@ -362,6 +375,16 @@ impl LiveTranscriptBuffer {
             .cloned()
         {
             return Some(existing);
+        }
+        // Same enrolled voice already mapped in this session — reuse that
+        // cluster instead of allocating a fresh `L{n}`.
+        if let Some(canonical_label) = self.diarization_label_for_voice_profile(&profile_id) {
+            let mut map = self
+                .wire_label_to_internal
+                .write()
+                .expect("wire label map lock poisoned");
+            map.insert(wire_label.to_string(), canonical_label.clone());
+            return Some(canonical_label);
         }
         let mut map = self
             .wire_label_to_internal
@@ -604,11 +627,87 @@ impl LiveTranscriptBuffer {
         true
     }
 
+    /// Diarization map key (`S1`, `L2`, …) for the cluster already linked to
+    /// `voice_profile_id` in this session, if any.
+    pub fn diarization_label_for_voice_profile(&self, profile_id: &str) -> Option<String> {
+        self.speakers_by_label
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(_, s)| s.voice_profile_id.as_deref() == Some(profile_id))
+            .map(|(label, _)| label.clone())
+    }
+
+    fn identifiers_suggest_same_voice(&self, label_a: &str, label_b: &str) -> bool {
+        let a = self.pending_identifiers_for_label(label_a);
+        let b = self.pending_identifiers_for_label(label_b);
+        if a.len() < MIN_IDENTIFIERS_FOR_JACCARD_CHECK
+            || b.len() < MIN_IDENTIFIERS_FOR_JACCARD_CHECK
+        {
+            return speechmatics_identifiers_overlap(&a, &b);
+        }
+        jaccard_similarity(&a, &b) >= MIN_JACCARD_SIMILARITY_FOR_SAME_VOICE
+    }
+
+    /// Route a duplicate cluster onto the canonical speaker row for this
+    /// meeting and drop the orphan from the live speaker strip.
+    pub fn merge_cluster_into_canonical_speaker(
+        &self,
+        duplicate_label: &str,
+        canonical_label: &str,
+        reason: &str,
+    ) -> bool {
+        if duplicate_label.is_empty() || canonical_label.is_empty() {
+            return false;
+        }
+        if duplicate_label == canonical_label {
+            return false;
+        }
+        let (canonical, orphan_id) = {
+            let map = self
+                .speakers_by_label
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(canonical) = map.get(canonical_label).cloned() else {
+                return false;
+            };
+            let Some(orphan_id) = map.get(duplicate_label).map(|s| s.id.clone()) else {
+                return false;
+            };
+            if orphan_id == canonical.id {
+                return false;
+            }
+            (canonical, orphan_id)
+        };
+
+        let _reassigned =
+            self.reassign_all_segments_from_speaker(&orphan_id, &canonical.id, reason);
+        self.route_diarization_label_for_future_segments(duplicate_label, &canonical);
+
+        let mut map = self
+            .speakers_by_label
+            .write()
+            .expect("speakers lock poisoned");
+        map.retain(|_, s| s.id != orphan_id);
+        if !map.contains_key(canonical_label) {
+            map.insert(canonical_label.to_string(), canonical);
+        }
+
+        log::info!(
+            "[lumen] merged duplicate cluster '{}' into canonical '{}' ({})",
+            duplicate_label,
+            canonical_label,
+            reason
+        );
+        true
+    }
+
     pub fn apply_voice_profile_recognition_for_label(
         &self,
         label: &str,
         voice_profile_id: &str,
         display_name: &str,
+        source: VoiceProfileRecognitionSource,
     ) -> bool {
         let trimmed = display_name.trim();
         if trimmed.is_empty() {
@@ -670,6 +769,35 @@ impl LiveTranscriptBuffer {
                 && other_speaker.voice_profile_id.as_deref() == Some(voice_profile_id)
         });
         if already_assigned_elsewhere {
+            let canonical_label = map
+                .iter()
+                .find(|(other_label, other_speaker)| {
+                    *other_label != label
+                        && other_speaker.voice_profile_id.as_deref() == Some(voice_profile_id)
+                })
+                .map(|(other_label, _)| other_label.clone());
+            drop(map);
+            if let Some(canonical_label) = canonical_label {
+                let should_merge = match source {
+                    VoiceProfileRecognitionSource::WireLabel => true,
+                    VoiceProfileRecognitionSource::PrintOverlap => {
+                        self.identifiers_suggest_same_voice(label, &canonical_label)
+                    }
+                };
+                if should_merge {
+                    let reason = match source {
+                        VoiceProfileRecognitionSource::WireLabel => "voice_library_wire_redirect",
+                        VoiceProfileRecognitionSource::PrintOverlap => {
+                            "voice_library_overlap_redirect"
+                        }
+                    };
+                    return self.merge_cluster_into_canonical_speaker(
+                        label,
+                        &canonical_label,
+                        reason,
+                    );
+                }
+            }
             log::warn!(
                 "[lumen] speaker recognition skipped for label '{}': voice profile {} \
                  ({}) is already attached to another cluster in this session. \
@@ -1147,7 +1275,12 @@ mod tests {
         let b = LiveTranscriptBuffer::new("m-vp".into());
         let (row, _) =
             b.push_final_segment(0, 100, "hello".into(), Some("en".into()), None, Some("S1"));
-        assert!(b.apply_voice_profile_recognition_for_label("S1", "vp-1", "Alice"));
+        assert!(b.apply_voice_profile_recognition_for_label(
+            "S1",
+            "vp-1",
+            "Alice",
+            VoiceProfileRecognitionSource::PrintOverlap,
+        ));
         let sp = b.snapshot_speakers();
         assert_eq!(sp[0].name.as_deref(), Some("Alice"));
         assert_eq!(sp[0].voice_profile_id.as_deref(), Some("vp-1"));
@@ -1171,12 +1304,22 @@ mod tests {
         // and uses match_source = "manual", which bypasses this guard.
         let b = LiveTranscriptBuffer::new("m-flip".into());
         let _ = b.push_final_segment(0, 100, "hi".into(), Some("en".into()), None, Some("S1"));
-        assert!(b.apply_voice_profile_recognition_for_label("S1", "vp-alice", "Alice"));
+        assert!(b.apply_voice_profile_recognition_for_label(
+            "S1",
+            "vp-alice",
+            "Alice",
+            VoiceProfileRecognitionSource::PrintOverlap,
+        ));
 
         // Speechmatics now mistakenly re-emits a SpeakersResult attributing
         // this cluster to a different enrolled voice (e.g. "Bob"). The flip
         // must be suppressed — the speaker stays as Alice.
-        let flipped = b.apply_voice_profile_recognition_for_label("S1", "vp-bob", "Bob");
+        let flipped = b.apply_voice_profile_recognition_for_label(
+            "S1",
+            "vp-bob",
+            "Bob",
+            VoiceProfileRecognitionSource::PrintOverlap,
+        );
         assert!(
             !flipped,
             "second recognition with a different profile must be ignored"
@@ -1214,7 +1357,12 @@ mod tests {
         b.route_diarization_label_for_future_segments("S1", &g_target);
 
         // Speechmatics wire-label echo arrives and would normally name S1 as X.
-        let recognized = b.apply_voice_profile_recognition_for_label("S1", "vp-x", "X");
+        let recognized = b.apply_voice_profile_recognition_for_label(
+            "S1",
+            "vp-x",
+            "X",
+            VoiceProfileRecognitionSource::PrintOverlap,
+        );
         assert!(
             !recognized,
             "GUARD 0 must skip recognition for redirected labels"
@@ -1244,7 +1392,12 @@ mod tests {
 
         // Speechmatics' biometric matcher now (incorrectly) wants to flip
         // this cluster to Bob via a wire-label echo. Must be refused.
-        let flipped = b.apply_voice_profile_recognition_for_label("S1", "vp-bob", "Bob");
+        let flipped = b.apply_voice_profile_recognition_for_label(
+            "S1",
+            "vp-bob",
+            "Bob",
+            VoiceProfileRecognitionSource::PrintOverlap,
+        );
         assert!(
             !flipped,
             "GUARD 2 must block flips against manually-set clusters too"
@@ -1253,6 +1406,55 @@ mod tests {
         let s1 = snap.iter().find(|s| s.label == "S1").expect("S1");
         assert_eq!(s1.voice_profile_id.as_deref(), Some("vp-alice"));
         assert_eq!(s1.name.as_deref(), Some("Alice"));
+    }
+
+    #[test]
+    fn wire_label_recognition_redirects_duplicate_cluster_to_canonical() {
+        // When Speechmatics assigns a new native cluster to a voice already
+        // recognised in this session, wire-label recognition should merge the
+        // duplicate into the canonical row instead of leaving "Speaker N" in
+        // the strip until a manual rename.
+        let b = LiveTranscriptBuffer::new("m-wire-redirect".into());
+        let _ = b.push_final_segment(0, 100, "a".into(), Some("en".into()), None, Some("S1"));
+        assert!(b.apply_voice_profile_recognition_for_label(
+            "S1",
+            "vp-alice",
+            "Alice",
+            VoiceProfileRecognitionSource::WireLabel,
+        ));
+        let _ = b.push_final_segment(100, 200, "b".into(), Some("en".into()), None, Some("S4"));
+        let merged = b.apply_voice_profile_recognition_for_label(
+            "S4",
+            "vp-alice",
+            "Alice",
+            VoiceProfileRecognitionSource::WireLabel,
+        );
+        assert!(
+            merged,
+            "wire-label collision must redirect to canonical cluster"
+        );
+        let sp = b.snapshot_speakers();
+        assert_eq!(sp.len(), 1, "orphan cluster row must be dropped from strip");
+        assert_eq!(sp[0].label, "S1");
+        assert_eq!(sp[0].name.as_deref(), Some("Alice"));
+        assert_eq!(b.speaker_id_by_label("S4"), None);
+    }
+
+    #[test]
+    fn resolve_wire_label_reuses_existing_cluster_for_same_profile() {
+        let b = LiveTranscriptBuffer::new("m-wire-reuse".into());
+        let _ = b.push_final_segment(0, 100, "a".into(), None, None, Some("S1"));
+        assert!(b.apply_voice_profile_recognition_for_label(
+            "S1",
+            "vp-alice",
+            "Alice",
+            VoiceProfileRecognitionSource::WireLabel,
+        ));
+        let wire = "lumen-vp-alice";
+        let mapped = b
+            .resolve_wire_label_to_internal(wire)
+            .expect("wire maps to existing cluster");
+        assert_eq!(mapped, "S1");
     }
 
     #[test]
@@ -1274,11 +1476,21 @@ mod tests {
         let _ = b.push_final_segment(100, 200, "b".into(), Some("en".into()), None, Some("S2"));
 
         // First cluster gets recognised as Alice — should succeed.
-        assert!(b.apply_voice_profile_recognition_for_label("S1", "vp-alice", "Alice"));
+        assert!(b.apply_voice_profile_recognition_for_label(
+            "S1",
+            "vp-alice",
+            "Alice",
+            VoiceProfileRecognitionSource::PrintOverlap,
+        ));
 
         // Second cluster gets the SAME voice profile id attached — must
         // be refused.
-        let leaked = b.apply_voice_profile_recognition_for_label("S2", "vp-alice", "Alice");
+        let leaked = b.apply_voice_profile_recognition_for_label(
+            "S2",
+            "vp-alice",
+            "Alice",
+            VoiceProfileRecognitionSource::PrintOverlap,
+        );
         assert!(
             !leaked,
             "second cluster must NOT take the voice profile that's already attached to S1"
@@ -1320,7 +1532,12 @@ mod tests {
             }
         }
 
-        let allowed = b.apply_voice_profile_recognition_for_label("S2", "vp-alice", "Alice");
+        let allowed = b.apply_voice_profile_recognition_for_label(
+            "S2",
+            "vp-alice",
+            "Alice",
+            VoiceProfileRecognitionSource::PrintOverlap,
+        );
         assert!(
             !allowed,
             "auto-recognition must not attach the same voice profile to a second cluster, \
@@ -1351,8 +1568,18 @@ mod tests {
                 s.match_source = "manual".into();
             }
         }
-        assert!(!b.apply_voice_profile_recognition_for_label("S2", "vp-alice", "Alice"));
-        assert!(!b.apply_voice_profile_recognition_for_label("S3", "vp-alice", "Alice"));
+        assert!(!b.apply_voice_profile_recognition_for_label(
+            "S2",
+            "vp-alice",
+            "Alice",
+            VoiceProfileRecognitionSource::PrintOverlap,
+        ));
+        assert!(!b.apply_voice_profile_recognition_for_label(
+            "S3",
+            "vp-alice",
+            "Alice",
+            VoiceProfileRecognitionSource::PrintOverlap,
+        ));
         let sp = b.snapshot_speakers();
         let attached: Vec<_> = sp
             .iter()
@@ -1384,7 +1611,12 @@ mod tests {
         );
         assert!(b.apply_voice_profile_link_in_buffer(&s1_id, "vp-alice"));
 
-        let s2_attempt = b.apply_voice_profile_recognition_for_label("S2", "vp-alice", "Alice");
+        let s2_attempt = b.apply_voice_profile_recognition_for_label(
+            "S2",
+            "vp-alice",
+            "Alice",
+            VoiceProfileRecognitionSource::PrintOverlap,
+        );
         assert!(
             !s2_attempt,
             "GUARD 1 must block S2 once the buffer knows S1 owns vp-alice"
@@ -1398,8 +1630,18 @@ mod tests {
         // profile ids are guarded.
         let b = LiveTranscriptBuffer::new("m-same".into());
         let _ = b.push_final_segment(0, 100, "hi".into(), Some("en".into()), None, Some("S1"));
-        assert!(b.apply_voice_profile_recognition_for_label("S1", "vp-alice", "Alice"));
-        let second = b.apply_voice_profile_recognition_for_label("S1", "vp-alice", "Alice");
+        assert!(b.apply_voice_profile_recognition_for_label(
+            "S1",
+            "vp-alice",
+            "Alice",
+            VoiceProfileRecognitionSource::PrintOverlap,
+        ));
+        let second = b.apply_voice_profile_recognition_for_label(
+            "S1",
+            "vp-alice",
+            "Alice",
+            VoiceProfileRecognitionSource::PrintOverlap,
+        );
         assert!(!second, "no-op when nothing actually changes");
     }
 

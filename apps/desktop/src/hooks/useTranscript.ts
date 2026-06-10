@@ -186,8 +186,42 @@ function emitAll(store: TranscriptStore): void {
 
 function emitFinals(store: TranscriptStore): void {
   for (const cb of store.finalsSubscribers) cb();
+  // Partial subscribers only care about structural partial identity — not finals.
+  for (const cb of store.subscribers) cb();
+}
+
+/** One React wave when a live final lands and the in-flight partial is cleared. */
+function emitLiveFinalCommit(store: TranscriptStore): void {
+  for (const cb of store.finalsSubscribers) cb();
   for (const cb of store.partialSubscribers) cb();
   for (const cb of store.subscribers) cb();
+}
+
+/**
+ * Append a persisted final from `transcript-segment` and clear the partial in
+ * one store mutation. Separate `setFinals` + `setPartial(null)` calls used to
+ * notify subscribers twice — prefix grew on pass 1, tail vanished on pass 2,
+ * which flashed the Pulse caption pane on WebView2.
+ */
+function appendLiveFinalSegment(store: TranscriptStore, payload: TranscriptSegment): void {
+  if (store.seenIds.has(payload.id)) return;
+  store.seenIds.add(payload.id);
+  const cursor = rowCursorMs(payload);
+  if (cursor > store.cursorMs) store.cursorMs = cursor;
+
+  store.finalSegments = [...store.finalSegments, payload];
+  refreshLastLabelledSpeaker(store);
+  cancelPendingPartial(store);
+
+  const hadPartial = store.partialSegment != null;
+  store.partialSegment = null;
+  store.partialStructureSnapshot = null;
+  bumpCombinedSnapshot(store);
+
+  if (hadPartial) {
+    for (const cb of store.partialTextListeners) cb('', null);
+  }
+  emitLiveFinalCommit(store);
 }
 
 function storeHasSubscribers(store: TranscriptStore): boolean {
@@ -419,9 +453,13 @@ function applyPartial(store: TranscriptStore, payload: TranscriptSegment): void 
   //      partial) but finals already carry a speaker. Loop bails on the first
   //      hit, so on an empty finals array this is O(1).
   const explicit = payload.speaker_id ?? payload.speakerId ?? null;
-  let speakerId: string | null = explicit ?? store.lastLabelledSpeakerId;
+  const lastFinal = store.finalSegments[store.finalSegments.length - 1];
+  const lastFinalSpeaker =
+    lastFinal?.speaker_id ?? lastFinal?.speakerId ?? store.lastLabelledSpeakerId ?? null;
+  let speakerId: string | null = explicit ?? lastFinalSpeaker ?? store.lastLabelledSpeakerId;
   if (explicit) {
     store.lastLabelledSpeakerId = explicit;
+    speakerId = explicit;
   } else if (!speakerId) {
     for (let i = store.finalSegments.length - 1; i >= 0; i--) {
       const row = store.finalSegments[i];
@@ -468,7 +506,7 @@ function recomputePollInterval(store: TranscriptStore): void {
   // middle ground: short enough that the user does not stare at a frozen
   // transcript for two seconds when a single event drops, long enough to
   // avoid pointless re-renders when the event channel is healthy.
-  setPollInterval(store, store.activeRefcount > 0 ? 800 : 5000);
+  setPollInterval(store, store.activeRefcount > 0 ? 400 : 5000);
 }
 
 function subscribeEvents(store: TranscriptStore): void {
@@ -479,16 +517,7 @@ function subscribeEvents(store: TranscriptStore): void {
     if (stores.get(meetingId) !== store) return;
     const payload = normalizeSegment(event.payload);
     if (payload.meeting_id !== meetingId) return;
-    if (store.seenIds.has(payload.id)) return;
-    store.seenIds.add(payload.id);
-    const cursor = rowCursorMs(payload);
-    if (cursor > store.cursorMs) store.cursorMs = cursor;
-    // Append the new final to `finalSegments`, then clear the partial — the
-    // next partial event (typically ~330 ms later) will repopulate the
-    // in-flight tail for the next utterance.
-    setFinals(store, (prev) => [...prev, payload]);
-    cancelPendingPartial(store);
-    setPartial(store, null);
+    appendLiveFinalSegment(store, payload);
   }).then((fn) => {
     if (stores.get(meetingId) !== store) {
       fn();

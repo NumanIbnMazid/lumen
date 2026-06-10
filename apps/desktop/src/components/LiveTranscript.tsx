@@ -9,7 +9,7 @@ import {
 } from 'react';
 import type { HtmlMediaClockMs } from '../hooks/useHtmlMediaClock.js';
 import { useSpeakers } from '../hooks/useSpeakers.js';
-import { useTranscriptFinals } from '../hooks/useTranscript.js';
+import { useTranscriptFinals, useTranscriptPartial } from '../hooks/useTranscript.js';
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import {
   SMOOTH_JUMP_SUPPRESS_MS,
@@ -23,6 +23,7 @@ import {
   maxTranscriptSpanMs,
   needsSyntheticPlaybackTimeline,
 } from '../lib/playbackTranscriptHighlight.js';
+import { speakerCaptionName, stableSpeakerOrder } from '../lib/speakerDisplay.js';
 import {
   type Sentence,
   appendSegmentsToSentences,
@@ -40,13 +41,11 @@ import {
   expandWindowToIncludeIndexWithHeights,
   scrollTopToCenterRowIndex,
 } from '../lib/transcriptVirtualizer.js';
-import { LiveTranscriptLiveBody } from './LiveTranscriptLiveBody.js';
 import { LiveTranscriptPartialLayer } from './LiveTranscriptPartialLayer.js';
 import { TranscriptSentenceRow, TranscriptStreamingTailRow } from './TranscriptSentenceRow.js';
 import {
   type SpeakerCorrectionAnchor,
   TranscriptSpeakerCorrectionPortal,
-  useVoiceLibraryProfiles,
 } from './TranscriptSpeakerAssignMenu.js';
 
 /** 70% of `window.innerHeight` — used for Audio Playback tab (scroll parent may grow past the window). */
@@ -126,6 +125,8 @@ interface Props {
    * reassign only that line (session Transcript tab). Off for Pulse / playback.
    */
   enableLineSpeakerCorrection?: boolean;
+  /** Hides the inner "Transcript" title when the parent page already shows one. */
+  compactChrome?: boolean;
 }
 
 function formatTime(ms: number): string {
@@ -136,18 +137,6 @@ function formatTime(ms: number): string {
   const sec = s % 60;
   if (h > 0) return `${h}:${mm.toString().padStart(2, '0')}:${sec.toString().padStart(2, '0')}`;
   return `${m.toString().padStart(2, '0')}:${sec.toString().padStart(2, '0')}`;
-}
-
-function displaySpeakerName(
-  speakerId: string | null,
-  map: Map<string, string>,
-  order: string[]
-): string {
-  if (!speakerId) return 'Speaker';
-  const mapped = map.get(speakerId)?.trim();
-  if (mapped) return mapped;
-  const idx = order.indexOf(speakerId);
-  return idx >= 0 ? `S${idx + 1}` : 'Speaker';
 }
 
 function indexByNormalizedTimeline(
@@ -190,6 +179,7 @@ export function LiveTranscript({
   transcriptJumpAnchorPending = false,
   cloudLastSyncedAtUnixMs = null,
   enableLineSpeakerCorrection = false,
+  compactChrome = false,
 }: Props) {
   const inFilePlaybackSync = playbackClock != null;
   const hasTranscriptDeepLinkPlayhead =
@@ -207,15 +197,21 @@ export function LiveTranscript({
   const isLiveTailFollowMode =
     !inFilePlaybackSync && !hasTranscriptDeepLinkPlayhead && isFollowingLiveRecording;
 
-  const isLiveCaptionMode =
-    isLiveTailFollowMode && !transcriptJumpAnchorPending && !inFilePlaybackSync && activeMs == null;
+  // Live captions must render whenever a session is actively recording — not only
+  // when deep-link playhead / scroll-follow gates are clear. The partial tail
+  // path is the only surface that shows in-flight partials before finals land.
+  const isLiveCaptionMode = isFollowingLiveRecording && !inFilePlaybackSync;
 
   const finalSegments = useTranscriptFinals(meetingId, {
     isActive,
     cloudLastSyncedAtUnixMs,
   });
+  // Live-caption empty state must not hide the partial tail: until the first
+  // final lands, captions stream only through `transcript-partial` events.
+  const livePartialSegment = useTranscriptPartial(meetingId, {
+    isActive: Boolean(isActive && isLiveCaptionMode),
+  });
   const { speakers, speakerMap, speakerStatusMap } = useSpeakers(meetingId);
-  const voiceLibraryProfiles = useVoiceLibraryProfiles(meetingId);
   const [speakerCorrectionTarget, setSpeakerCorrectionTarget] =
     useState<SpeakerCorrectionAnchor | null>(null);
   const closeSpeakerCorrection = useCallback(() => setSpeakerCorrectionTarget(null), []);
@@ -339,10 +335,10 @@ export function LiveTranscript({
       ((playbackHighlightMsOverride != null && Number.isFinite(playbackHighlightMsOverride)) ||
         (playbackUrlAnchorMs != null && Number.isFinite(playbackUrlAnchorMs)));
     const forceChronological = echoDeepLink || playbackDeepLink;
-    // Live recording finals stream in chronological order from Speechmatics —
-    // re-sorting them on every final landed allocated a fresh array O(N log N)
-    // for the same result. Skip when neither a deep link nor a real ingest
-    // disorder needs to be normalised.
+    // Live recording finals stream in ingest order from Speechmatics — re-sorting
+    // on every final landed reordered rows (jumpy captions) and fought the
+    // partial tail pinned at the bottom. Only sort for deep-link / playback paths.
+    if (isFollowingLiveRecording && !forceChronological) return s;
     if (!forceChronological && !shouldSortByTimestamp(s)) return s;
     return [...s].sort((a, b) => a.startMs - b.startMs || a.id.localeCompare(b.id));
   }, [
@@ -351,13 +347,17 @@ export function LiveTranscript({
     inFilePlaybackSync,
     playbackHighlightMsOverride,
     playbackUrlAnchorMs,
+    isFollowingLiveRecording,
   ]);
   // Playback / deep-link paths use finals only (no live partial in this pane).
   const sentences = finalSentences;
-  // `order` only depends on finals — a partial inherits the most recent labelled
-  // speaker, so it never introduces a new speaker into the running order, and
-  // recomputing it 3×/sec just to get the same array back was pure waste.
-  const order = useMemo(() => speakerOrder(finalSentences), [finalSentences]);
+  // Match the speaker strip: backend speaker list order drives "Speaker N" labels
+  // and palette indices. Fall back to first-seen order in the transcript when
+  // diarization rows have not landed yet.
+  const order = useMemo(
+    () => (speakers.length > 0 ? stableSpeakerOrder(speakers) : speakerOrder(finalSentences)),
+    [speakers, finalSentences]
+  );
 
   // `transcriptTailMs` is used for playback timeline math. Partials extend the
   // tail by at most a few hundred ms — well within the rounding playback uses —
@@ -966,9 +966,22 @@ export function LiveTranscript({
   const shellHeightCss = `${shellHeightPx}px`;
   const fillColumn = layout === 'column-fill';
 
+  const liveCaptionSpeakerName = useCallback(
+    (sid: string | null) => speakerCaptionName(sid, speakerMap, order),
+    [speakerMap, order]
+  );
+  const liveCaptionColor = useCallback((sid: string | null) => speakerColor(sid, order), [order]);
+  const liveCaptionSpeakerMetaTitle = useCallback(
+    (sid: string | null) => {
+      const speakerStatus = sid ? speakerStatusMap.get(sid) || 'unknown' : 'unknown';
+      return buildSpeakerMetaTitle(speakerStatus, null, null);
+    },
+    [speakerStatusMap]
+  );
+
   const renderLiveCaptionRow = useCallback(
-    (s: Sentence, idx: number) => {
-      const speakerName = displaySpeakerName(s.speakerId, speakerMap, order);
+    (s: Sentence, _idx: number) => {
+      const speakerName = speakerCaptionName(s.speakerId, speakerMap, order);
       const speakerStatus = s.speakerId
         ? speakerStatusMap.get(s.speakerId) || 'unknown'
         : 'unknown';
@@ -977,7 +990,6 @@ export function LiveTranscript({
         s.speakerUpdateReason,
         s.speakerUpdatedAt
       );
-      const isNewRow = idx >= (mountSentenceCountRef.current ?? 0);
       return (
         <TranscriptSentenceRow
           key={s.id}
@@ -989,7 +1001,7 @@ export function LiveTranscript({
           isLatest={false}
           isSpeakingNow={false}
           speakerMetaTitle={speakerMetaTitle}
-          isNewRow={isNewRow}
+          isNewRow={false}
           {...(speakerCorrection ? { speakerCorrection } : {})}
         />
       );
@@ -997,15 +1009,17 @@ export function LiveTranscript({
     [order, speakerMap, speakerStatusMap, speakerCorrection]
   );
 
-  const listIsEmpty = isLiveCaptionMode ? finalSentences.length === 0 : sentences.length === 0;
+  const listIsEmpty = isLiveCaptionMode
+    ? finalSentences.length === 0 && livePartialSegment == null
+    : sentences.length === 0;
   const sentenceCount = isLiveCaptionMode ? finalSentences.length : sentences.length;
 
   return (
     <div
       ref={transcriptShellRef}
       className={[
-        'glass flex flex-col overflow-hidden rounded-3xl',
-        fillColumn ? 'min-h-0 h-full flex-1' : 'shrink-0',
+        'flex flex-col overflow-hidden',
+        fillColumn ? 'min-h-0 h-full flex-1' : 'glass shrink-0 rounded-3xl',
       ].join(' ')}
       style={
         fillColumn
@@ -1017,49 +1031,31 @@ export function LiveTranscript({
             }
       }
     >
-      <div
-        className="flex items-center justify-between border-b px-5 py-3"
-        style={{ borderColor: 'var(--lumen-glass-border)' }}
-      >
+      {!compactChrome || isFollowingLiveRecording || sentenceCount > 0 ? (
         <div
-          className="flex items-center gap-2 text-[10px] font-medium uppercase tracking-[0.2em]"
-          style={{ color: 'var(--lumen-text-tertiary)' }}
+          className="flex items-center justify-between border-b px-4 py-2"
+          style={{ borderColor: 'var(--lumen-glass-border)' }}
         >
-          {isFollowingLiveRecording ? (
-            <span className="relative flex h-1.5 w-1.5">
+          <div className="flex min-w-0 items-center gap-2">
+            {isFollowingLiveRecording ? (
+              <span className="lumen-pill lumen-pill-live text-[9px]">Live</span>
+            ) : null}
+            {!compactChrome ? (
               <span
-                className="absolute inset-0 animate-ping rounded-full opacity-75"
-                style={{ backgroundColor: 'var(--lumen-status-success-text)' }}
-              />
-              <span
-                className="relative h-1.5 w-1.5 rounded-full"
-                style={{ backgroundColor: 'var(--lumen-status-success-text)' }}
-              />
+                className="text-xs font-medium"
+                style={{ color: 'var(--lumen-text-secondary)' }}
+              >
+                Transcript
+              </span>
+            ) : null}
+          </div>
+          {sentenceCount > 0 ? (
+            <span className="text-[10px] tabular-nums" style={{ color: 'var(--lumen-text-muted)' }}>
+              {sentenceCount} {sentenceCount === 1 ? 'line' : 'lines'}
             </span>
-          ) : (
-            <span
-              className="h-1.5 w-1.5 rounded-full"
-              style={{ backgroundColor: 'var(--lumen-text-muted)' }}
-            />
-          )}
-          Transcript
+          ) : null}
         </div>
-        <div
-          className="flex items-center gap-3 text-[10px]"
-          style={{ color: 'var(--lumen-text-muted)' }}
-        >
-          {onSeek && sentenceCount > 0 && (
-            <span title="Click a timestamp on any line to seek the audio">
-              Tap a timestamp to jump in audio
-            </span>
-          )}
-          {sentenceCount > 0 && (
-            <span className="tabular-nums">
-              {sentenceCount} {sentenceCount === 1 ? 'sentence' : 'sentences'}
-            </span>
-          )}
-        </div>
-      </div>
+      ) : null}
 
       <div
         className={['relative flex-1 overflow-hidden', scrollTopPx > 8 ? 'transcript-scrolled' : '']
@@ -1075,9 +1071,12 @@ export function LiveTranscript({
           ref={scrollRef}
           onScroll={handleScroll}
           onWheel={handleWheel}
-          className="h-full space-y-2.5 overflow-y-auto px-5 py-4 pb-16"
-          aria-live={isFollowingLiveRecording ? 'polite' : undefined}
-          aria-relevant={isFollowingLiveRecording ? 'additions text' : undefined}
+          className={[
+            'h-full space-y-0.5 overflow-y-auto px-4 py-3 pb-16',
+            isLiveCaptionMode ? 'lumen-live-transcript-scroll' : '',
+          ]
+            .filter(Boolean)
+            .join(' ')}
         >
           {listIsEmpty ? (
             isFollowingLiveRecording ? (
@@ -1117,26 +1116,18 @@ export function LiveTranscript({
               isActive={isActive}
               finalSentences={finalSentences}
               scrollRef={scrollRef}
-              atBottom={atBottom}
+              atBottomRef={atBottomRef}
               isLiveTailFollowMode={isLiveTailFollowMode}
               suppressScrollHandlerUntilRef={suppressScrollHandlerUntilRef}
-            >
-              <LiveTranscriptLiveBody
-                meetingId={meetingId}
-                finalSentences={finalSentences}
-                shouldVirtualize={shouldVirtualize}
-                virtualWindow={virtualWindow}
-                renderRow={renderLiveCaptionRow}
-                speakerName={(sid) => displaySpeakerName(sid, speakerMap, order)}
-                color={(sid) => speakerColor(sid, order)}
-                formatTime={formatTime}
-                speakerMetaTitle={(sid) => {
-                  const speakerStatus = sid ? speakerStatusMap.get(sid) || 'unknown' : 'unknown';
-                  return buildSpeakerMetaTitle(speakerStatus, null, null);
-                }}
-                {...(speakerCorrection ? { speakerCorrection } : {})}
-              />
-            </LiveTranscriptPartialLayer>
+              shouldVirtualize={shouldVirtualize}
+              virtualWindow={virtualWindow}
+              renderRow={renderLiveCaptionRow}
+              speakerName={liveCaptionSpeakerName}
+              color={liveCaptionColor}
+              formatTime={formatTime}
+              speakerMetaTitle={liveCaptionSpeakerMetaTitle}
+              {...(speakerCorrection ? { speakerCorrection } : {})}
+            />
           ) : (
             <>
               {virtualWindow.topSpacerPx > 0 && (
@@ -1179,7 +1170,7 @@ export function LiveTranscript({
                   // we're back to the calm pulse without a re-render of the
                   // sentence's DOM identity.
                   const isJumpFlash = isPlaybackHighlight && !inFilePlaybackSync && showJumpFlash;
-                  const speakerName = displaySpeakerName(s.speakerId, speakerMap, order);
+                  const speakerName = speakerCaptionName(s.speakerId, speakerMap, order);
                   const speakerStatus = s.speakerId
                     ? speakerStatusMap.get(s.speakerId) || 'unknown'
                     : 'unknown';
@@ -1228,14 +1219,18 @@ export function LiveTranscript({
               )}
             </>
           )}
-          <div ref={bottomRef} data-testid="transcript-bottom-marker" />
+          <div
+            ref={bottomRef}
+            className={isLiveCaptionMode ? 'lumen-live-transcript-anchor' : ''}
+            data-testid="transcript-bottom-marker"
+            aria-hidden={isLiveCaptionMode ? true : undefined}
+          />
         </div>
         {speakerCorrectionTarget && meetingId ? (
           <TranscriptSpeakerCorrectionPortal
             target={speakerCorrectionTarget}
             meetingId={meetingId}
             speakers={speakers}
-            voiceLibraryProfiles={voiceLibraryProfiles}
             onClose={closeSpeakerCorrection}
           />
         ) : null}
@@ -1259,7 +1254,7 @@ export function LiveTranscript({
                 clipRule="evenodd"
               />
             </svg>
-            Jump to bottom
+            {isLiveCaptionMode ? 'New captions below' : 'Jump to bottom'}
           </button>
         )}
       </div>

@@ -3,35 +3,17 @@ import { invoke } from '@tauri-apps/api/core';
 import { LogicalSize } from '@tauri-apps/api/dpi';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import {
-  type WheelEvent,
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-} from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
-import { LiveTranscriptRowList } from '../components/TranscriptSentenceRow.js';
 import { useRecording, useRecordingStable } from '../hooks/useRecording.js';
 import { useSettings } from '../hooks/useSettings.js';
-import { useSpeakers } from '../hooks/useSpeakers.js';
-import { useTranscript } from '../hooks/useTranscript.js';
+import { useTranscriptFinals } from '../hooks/useTranscript.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
-import {
-  SMOOTH_JUMP_SUPPRESS_MS,
-  distanceFromBottom,
-  followLiveTail,
-  liveTailContentFingerprint,
-  scheduleInstantScrollToBottom,
-} from '../lib/liveTranscriptScroll.js';
-import { groupIntoSentences, speakerOrder } from '../lib/transcript.js';
-import { sentencesWithPartial } from '../lib/transcriptTailView.js';
 import {
   TRANSCRIPTION_LANGUAGE_AUTO_HINT,
   TRANSCRIPTION_LANGUAGE_OPTIONS,
 } from '../lib/transcriptionLanguageOptions.js';
+import { PulseTranscriptPanel } from './PulseTranscriptPanel.js';
 
 const WAVE_BARS = 40;
 /** Full chrome + expanded transcript panel (fixed — panel uses flex-1). */
@@ -64,12 +46,6 @@ function pulseExpandedWindowHeight(fullRecordingChrome: boolean): number {
   return fullRecordingChrome ? BOTH_VISIBLE_H : COMPACT_WITH_TRANSCRIPT_H;
 }
 
-function formatTime(ms: number): string {
-  const s = Math.floor(ms / 1000);
-  const m = Math.floor(s / 60);
-  return `${m.toString().padStart(2, '0')}:${(s % 60).toString().padStart(2, '0')}`;
-}
-
 export function Pulse() {
   const {
     status,
@@ -89,13 +65,7 @@ export function Pulse() {
   const [showTranscript, setShowTranscript] = useState(false);
   /** Full header / waveform / capture summary vs compact (transport + system-audio only). */
   const [showRecordingChrome, setShowRecordingChrome] = useState(true);
-  const [atBottom, setAtBottom] = useState(true);
-  const atBottomRef = useRef(true);
   const hasSeenActiveRef = useRef(false);
-  /** While `Date.now() < value`, ignore transcript `onScroll` (programmatic scroll noise). */
-  const suppressScrollHandlerUntilRef = useRef(0);
-  const transcriptScrollRef = useRef<HTMLDivElement>(null);
-  const bottomRef = useRef<HTMLDivElement>(null);
   const shellRef = useRef<HTMLDivElement>(null);
 
   // Pulse is preloaded hidden at app startup with no meetingId, then the main
@@ -109,6 +79,10 @@ export function Pulse() {
   const [eventMeetingId, setEventMeetingId] = useState<string | null>(initialMeetingId);
   /** Prefer explicit Pulse event; fall back to the recording singleton (polls `get_active_meeting_id`). */
   const meetingId = eventMeetingId ?? recordingMeetingId;
+
+  // Keep the shared transcript store subscribed while the panel is collapsed so
+  // finals accumulate and event listeners stay attached (finals-only — no partial re-renders).
+  useTranscriptFinals(meetingId, { isActive: Boolean(meetingId) });
 
   // Recover if `pulse-set-meeting-id` was emitted before this webview subscribed.
   useEffect(() => {
@@ -177,23 +151,6 @@ export function Pulse() {
       .then((m) => setMuted(m))
       .catch(() => setMuted(false));
   }, [status]);
-
-  // Always subscribe to transcript events so segments accumulate even when
-  // the panel is hidden — no missed events when the user opens the panel.
-  // Pulse only opens during an active recording, so the polling can run fast.
-  const { finalSegments, partialSegment } = useTranscript(meetingId, { isActive: true });
-  const { speakerMap } = useSpeakers(meetingId);
-  // Memoise the heavy group on the stable finals reference; merge the partial
-  // via the shared `mergePartialIntoSentences` so the partial stays on the
-  // same row it will end up on once the final commits (no "ABC jumps back
-  // to previous line" flicker). See LiveTranscript for full rationale —
-  // same hot path.
-  const finalSentences = useMemo(() => groupIntoSentences(finalSegments), [finalSegments]);
-  const tailSentences = useMemo(
-    () => sentencesWithPartial(finalSentences, partialSegment),
-    [finalSentences, partialSegment]
-  );
-  const order = useMemo(() => speakerOrder(finalSentences), [finalSentences]);
 
   const expandedWindowHeight = useMemo(
     () => pulseExpandedWindowHeight(showRecordingChrome),
@@ -358,60 +315,6 @@ export function Pulse() {
     return () => {
       unlistenFn?.();
     };
-  }, []);
-
-  useEffect(() => {
-    atBottomRef.current = atBottom;
-  }, [atBottom]);
-
-  // Re-pin on every tail content change — new sentence OR partial growing the
-  // existing tail row. The id-only key missed partial growth and let the last
-  // 1–2 lines slip below the fold while live captions streamed.
-  const liveTailKey = liveTailContentFingerprint(tailSentences);
-  const tailFollowScheduledRef = useRef(false);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: scroll on tail content change
-  useLayoutEffect(() => {
-    if (!atBottom || !showTranscript) return;
-    followLiveTail(
-      transcriptScrollRef.current,
-      suppressScrollHandlerUntilRef,
-      tailFollowScheduledRef
-    );
-  }, [liveTailKey, atBottom, showTranscript]);
-
-  // Window/panel height changes (resize, show controls) move the scroll viewport without user intent;
-  // re-pin when we were following the live tail.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: only re-pin on layout height changes
-  useEffect(() => {
-    if (!atBottom || !showTranscript) return;
-    scheduleInstantScrollToBottom(transcriptScrollRef.current, suppressScrollHandlerUntilRef);
-  }, [expandedWindowHeight, atBottom, showTranscript]);
-
-  const handleScroll = useCallback(() => {
-    const el = transcriptScrollRef.current;
-    if (!el) return;
-    if (Date.now() < suppressScrollHandlerUntilRef.current) return;
-    const dist = distanceFromBottom(el);
-    setAtBottom((prev) => {
-      if (dist <= 8) return true;
-      if (dist >= 96) return false;
-      return prev;
-    });
-  }, []);
-
-  const scrollToBottom = useCallback(() => {
-    suppressScrollHandlerUntilRef.current = Date.now() + SMOOTH_JUMP_SUPPRESS_MS;
-    setAtBottom(true);
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, []);
-
-  const handleTranscriptWheel = useCallback((e: WheelEvent<HTMLDivElement>) => {
-    if (Date.now() < suppressScrollHandlerUntilRef.current) return;
-    if (Math.abs(e.deltaY) < Math.abs(e.deltaX)) return;
-    if (e.deltaY >= 0) return;
-    const el = transcriptScrollRef.current;
-    if (!el) return;
-    if (distanceFromBottom(el) > 24) setAtBottom(false);
   }, []);
 
   const mins = Math.floor(elapsedMs / 60000)
@@ -809,7 +712,6 @@ export function Pulse() {
               } else {
                 void resizeThen({ showRecordingChrome, showTranscript: true }, () => {
                   setShowTranscript(true);
-                  setAtBottom(true);
                 });
               }
             }}
@@ -826,114 +728,14 @@ export function Pulse() {
         </div>
       </>
 
-      {/* ── Live transcript panel ── */}
-      {showTranscript && (
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          {/* panel header */}
-          <div
-            className="flex shrink-0 items-center gap-2 px-5 py-2.5 border-b"
-            style={{ borderColor: 'var(--lumen-glass-border)' }}
-          >
-            <span className="relative flex h-1.5 w-1.5 shrink-0">
-              <span
-                className="absolute inset-0 animate-ping rounded-full opacity-75"
-                style={{ backgroundColor: 'var(--lumen-status-success-text)' }}
-              />
-              <span
-                className="relative h-1.5 w-1.5 rounded-full"
-                style={{ backgroundColor: 'var(--lumen-status-success-text)' }}
-              />
-            </span>
-            <span
-              className="text-[10px] font-semibold uppercase tracking-[0.2em]"
-              style={{ color: 'var(--lumen-text-tertiary)' }}
-            >
-              Transcript
-            </span>
-            <span className="flex-1" />
-            {tailSentences.length > 0 && (
-              <span
-                className="text-[10px] tabular-nums"
-                style={{ color: 'var(--lumen-text-muted)' }}
-              >
-                {tailSentences.length} {tailSentences.length === 1 ? 'sentence' : 'sentences'}
-              </span>
-            )}
-            {!showRecordingChrome && (
-              <button
-                type="button"
-                onClick={() => void minimizeAndFocusMain()}
-                aria-label="Minimize"
-                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition-opacity hover:opacity-80 active:opacity-70"
-                style={{ color: 'var(--lumen-text-muted)' }}
-              >
-                <svg
-                  viewBox="0 0 16 16"
-                  fill="currentColor"
-                  className="h-3.5 w-3.5"
-                  aria-hidden="true"
-                >
-                  <path d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06z" />
-                </svg>
-              </button>
-            )}
-          </div>
-
-          {/* scrollable body */}
-          <div className="relative flex-1 overflow-hidden">
-            <div
-              ref={transcriptScrollRef}
-              onScroll={handleScroll}
-              onWheel={handleTranscriptWheel}
-              className="h-full overflow-y-auto px-5 py-3 space-y-2.5"
-            >
-              {tailSentences.length === 0 ? (
-                <p
-                  className="py-4 text-center text-xs italic"
-                  style={{ color: 'var(--lumen-text-muted)' }}
-                >
-                  Listening… first words appear after ~2s of speech.
-                </p>
-              ) : (
-                <LiveTranscriptRowList
-                  finalSentences={finalSentences}
-                  partialSegment={partialSegment}
-                  speakerMap={speakerMap}
-                  order={order}
-                  formatTime={formatTime}
-                  size="sm"
-                />
-              )}
-              <div ref={bottomRef} />
-            </div>
-
-            {/* jump-to-bottom pill */}
-            {!atBottom && (
-              <button
-                type="button"
-                onClick={scrollToBottom}
-                className="absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-1.5 rounded-full px-3 py-1.5 text-[11px] font-medium shadow-lg transition-all hover:scale-105 active:scale-95"
-                style={{
-                  background: 'var(--lumen-glass-fill-strong)',
-                  border: '1px solid var(--lumen-glass-border-strong)',
-                  color: 'var(--lumen-text-secondary)',
-                  backdropFilter: 'blur(12px)',
-                  WebkitBackdropFilter: 'blur(12px)',
-                }}
-              >
-                <svg className="h-3 w-3" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
-                  <path
-                    fillRule="evenodd"
-                    d="M10 3a.75.75 0 0 1 .75.75v10.638l3.96-4.158a.75.75 0 1 1 1.08 1.04l-5.25 5.5a.75.75 0 0 1-1.08 0l-5.25-5.5a.75.75 0 1 1 1.08-1.04l3.96 4.158V3.75A.75.75 0 0 1 10 3Z"
-                    clipRule="evenodd"
-                  />
-                </svg>
-                Jump to bottom
-              </button>
-            )}
-          </div>
-        </div>
-      )}
+      {showTranscript && meetingId ? (
+        <PulseTranscriptPanel
+          meetingId={meetingId}
+          showRecordingChrome={showRecordingChrome}
+          expandedWindowHeight={expandedWindowHeight}
+          {...(!showRecordingChrome ? { onMinimize: minimizeAndFocusMain } : {})}
+        />
+      ) : null}
     </div>
   );
 }

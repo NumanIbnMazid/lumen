@@ -1,5 +1,6 @@
 import type { CSSProperties } from 'react';
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
+import { resolveTailViewState, tailPrefixCount } from './transcriptTailView.js';
 
 export interface Sentence {
   /** First segment's id — stable React key. */
@@ -17,78 +18,19 @@ export interface Sentence {
 const SENTENCE_END = /[.!?](?:["'”’])?\s*$/;
 
 /**
- * Merge an in-flight transcript partial into a pre-grouped sentence list
- * using exactly the same continuation rules as {@link groupIntoSentences},
- * so the partial **stays on the line it will end up on** once the matching
- * final commits.
- *
- * Without this, the partial would render as its own row (last appended
- * "sentence") and then visibly jump up into the prior incomplete sentence
- * the moment the final landed — that's the "ABC jumps back, DEF appears
- * below, then DEF also jumps" pattern the user sees.
- *
- * Continuation rule (mirrors {@link groupIntoSentences}):
- *   - if the last existing sentence has the same speaker AND is incomplete
- *     (no terminal `. ! ?`), append the partial text into it (same id, same
- *     React key, no remount);
- *   - otherwise, render the partial as a new tail row keyed by the partial
- *     segment's stable id.
- *
- * Speaker inheritance also matches the live partial code path: an explicit
- * `speaker_id` wins; otherwise we walk back from the last labelled sentence.
+ * Build a display sentence list with the in-flight partial on the bottom row.
+ * Completed finals are never rewritten; an incomplete trailing final is omitted
+ * while its partial streams (see {@link resolveTailViewState}).
  */
 export function mergePartialIntoSentences(
   finalSentences: Sentence[],
   partial: TranscriptSegment | null
 ): Sentence[] {
   if (!partial) return finalSentences;
-  const text = partial.text.trim();
-  if (!text) return finalSentences;
-
-  let speakerId = partial.speaker_id ?? partial.speakerId ?? null;
-  if (!speakerId) {
-    for (let i = finalSentences.length - 1; i >= 0; i--) {
-      const sid = finalSentences[i]?.speakerId ?? null;
-      if (sid) {
-        speakerId = sid;
-        break;
-      }
-    }
-  }
-
-  const startMsRaw = Number(partial.start_ms ?? partial.startMs ?? 0);
-  const endMsRaw = Number(partial.end_ms ?? partial.endMs ?? startMsRaw);
-  const startMs = Number.isFinite(startMsRaw) ? startMsRaw : 0;
-  const endMs = Number.isFinite(endMsRaw) ? endMsRaw : startMs;
-
-  const last = finalSentences[finalSentences.length - 1];
-  if (last && last.speakerId === speakerId && !last.isComplete) {
-    return [
-      ...finalSentences.slice(0, -1),
-      {
-        ...last,
-        text: `${last.text} ${text}`,
-        endMs: endMs > last.endMs ? endMs : last.endMs,
-        // The partial can land on a complete or incomplete clause — propagate
-        // that so the next partial/final follows the same merge rule.
-        isComplete: SENTENCE_END.test(text),
-      },
-    ];
-  }
-
-  return [
-    ...finalSentences,
-    {
-      id: partial.id,
-      speakerId,
-      startMs,
-      endMs,
-      text,
-      speakerUpdatedAt: partial.speaker_updated_at ?? null,
-      speakerUpdateReason: partial.speaker_update_reason ?? null,
-      isComplete: SENTENCE_END.test(text),
-    },
-  ];
+  const tail = resolveTailViewState(finalSentences, partial);
+  if (tail.kind === 'none') return finalSentences;
+  const prefix = finalSentences.slice(0, tailPrefixCount(finalSentences, tail));
+  return [...prefix, tail.sentence];
 }
 
 /**
@@ -355,8 +297,19 @@ export function sentenceIndexAtRecapJump(sentences: Sentence[], tMs: number): nu
 
 /**
  * Theme-aware diarization colors (`themes.css`: `--lumen-speaker-line-*` / `--lumen-speaker-label-*`).
- * Replaces Tailwind pastels that were only legible on dark backgrounds.
+ * Palette slots are evenly spaced on the hue wheel; stride is coprime with size so the first
+ * speakers in a meeting land on maximally different hues instead of adjacent pastels.
  */
+export const SPEAKER_PALETTE_SIZE = 30;
+/** Coprime with {@link SPEAKER_PALETTE_SIZE} — each new speaker jumps ~132° on the wheel. */
+export const SPEAKER_PALETTE_STRIDE = 11;
+
+export function speakerPaletteSlot(meetingSpeakerIndex: number): number {
+  const idx =
+    ((meetingSpeakerIndex % SPEAKER_PALETTE_SIZE) + SPEAKER_PALETTE_SIZE) % SPEAKER_PALETTE_SIZE;
+  return (idx * SPEAKER_PALETTE_STRIDE) % SPEAKER_PALETTE_SIZE;
+}
+
 export interface SpeakerChrome {
   lineStyle: CSSProperties;
   labelStyle: CSSProperties;
@@ -374,7 +327,7 @@ export function speakerColor(speakerId: string | null, speakerOrder: string[]): 
     idxFromOrder >= 0
       ? idxFromOrder
       : Array.from(speakerId).reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
-  const i = idx % 30;
+  const i = speakerPaletteSlot(idx);
   return {
     lineStyle: { color: `var(--lumen-speaker-line-${i})` },
     labelStyle: { color: `var(--lumen-speaker-label-${i})` },

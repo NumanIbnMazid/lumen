@@ -1,8 +1,13 @@
 import { type Ref, memo, useLayoutEffect, useRef } from 'react';
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
+import { speakerCaptionName } from '../lib/speakerDisplay.js';
 import { type Sentence, type SpeakerChrome, speakerColor } from '../lib/transcript.js';
 import { patchTailTextContent, transcriptSentenceTextClass } from '../lib/transcriptRowUi.js';
-import { type TailViewState, resolveTailViewState } from '../lib/transcriptTailView.js';
+import {
+  type TailViewState,
+  resolveTailViewState,
+  tailPrefixCount,
+} from '../lib/transcriptTailView.js';
 import {
   TranscriptSpeakerCorrectionBadge,
   type TranscriptSpeakerCorrectionUi,
@@ -19,21 +24,15 @@ export interface TranscriptSentenceRowProps {
   isPlaybackHighlight?: boolean;
   showJumpFlash?: boolean;
   speakerMetaTitle?: string;
-  /** Pulse uses slightly smaller body text. */
   size?: 'sm' | 'md';
   className?: string;
   activeLineRef?: Ref<HTMLDivElement> | undefined;
   onSeek?: (() => void) | undefined;
-  /** When set, partial text is patched imperatively (tail-only hot path). */
   liveTextRef?: Ref<HTMLSpanElement> | undefined;
-  /** Per-line speaker correction (session Transcript tab). */
   speakerCorrection?: TranscriptSpeakerCorrectionUi;
-  /**
-   * When true, the row was added after the transcript was already mounted
-   * (i.e. a new final arrived during a live session). Triggers the entrance
-   * animation so new sentences slide in smoothly instead of popping in.
-   */
   isNewRow?: boolean;
+  /** Invalidates memo when stable speaker callbacks refresh assigned names. */
+  speakerLabelRevision?: string;
 }
 
 function TranscriptSentenceRowInner({
@@ -54,6 +53,7 @@ function TranscriptSentenceRowInner({
   liveTextRef,
   speakerCorrection,
   isNewRow = false,
+  speakerLabelRevision: _speakerLabelRevision,
 }: TranscriptSentenceRowProps) {
   const textClass = transcriptSentenceTextClass({
     isComplete: sentence.isComplete,
@@ -61,71 +61,62 @@ function TranscriptSentenceRowInner({
     isPlaybackHighlight,
     isJumpFlash: showJumpFlash,
   });
-  const bodyClass = size === 'sm' ? 'text-[13px]' : 'text-sm';
-  const timePad = size === 'sm' ? 'pt-0.5' : 'pt-1';
+  const bodyClass = size === 'sm' ? 'text-[13px] leading-[1.55]' : 'text-[15px] leading-[1.55]';
+  const accentColor =
+    typeof color.labelStyle.color === 'string'
+      ? color.labelStyle.color
+      : 'var(--lumen-text-secondary)';
 
-  const speakerBadgeStyle = {
-    borderColor: 'var(--lumen-glass-border-strong)',
-    background: 'var(--lumen-glass-fill-strong)',
-    ...color.labelStyle,
-  };
-
-  const speakerBadge = speakerCorrection ? (
+  const speakerControl = speakerCorrection ? (
     <TranscriptSpeakerCorrectionBadge
       currentLabel={speakerName}
-      badgeStyle={speakerBadgeStyle}
+      labelStyle={color.labelStyle}
       isOpen={speakerCorrection.openSentenceId === sentence.id}
       onOpen={(rect) => speakerCorrection.onOpen(sentence, rect)}
     />
   ) : (
     <span
-      className="lumen-speaker-badge mr-2 inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide"
-      style={speakerBadgeStyle}
+      className="lumen-transcript-speaker-name pointer-events-none"
+      style={{ color: accentColor }}
       title={speakerMetaTitle}
     >
       {speakerName}
     </span>
   );
 
-  const textSpan = liveTextRef ? (
-    <span className={textClass} style={color.lineStyle}>
+  const textContent = liveTextRef ? (
+    <>
       <span ref={liveTextRef} />
       {!sentence.isComplete && (
-        <span className="transcript-cursor ml-1 inline-block align-middle" aria-hidden="true" />
+        <span className="transcript-cursor ml-0.5 inline-block align-middle" aria-hidden="true" />
       )}
-    </span>
+    </>
   ) : (
-    <span className={textClass} style={color.lineStyle}>
+    <>
       {sentence.text}
       {!sentence.isComplete && (
-        <span className="transcript-cursor ml-1 inline-block align-middle" aria-hidden="true" />
+        <span className="transcript-cursor ml-0.5 inline-block align-middle" aria-hidden="true" />
       )}
-    </span>
+    </>
   );
 
-  const timestamp = onSeek ? (
+  const timeEl = onSeek ? (
     <button
       type="button"
       onClick={() => onSeek()}
-      className={`shrink-0 font-mono text-[10px] tabular-nums hover:underline ${timePad}`}
-      style={color.labelStyle}
-      title="Seek playback to this time"
+      className="lumen-transcript-time lumen-transcript-time--clickable"
+      title="Jump to this moment"
     >
       {formatTime(displayMs)}
     </button>
   ) : (
-    <span
-      className={`shrink-0 font-mono text-[10px] tabular-nums ${timePad}`}
-      style={color.labelStyle}
-    >
-      {formatTime(displayMs)}
-    </span>
+    <span className="lumen-transcript-time">{formatTime(displayMs)}</span>
   );
 
   const rowClass = [
-    'lumen-transcript-row flex gap-3 leading-relaxed',
+    'lumen-transcript-row lumen-transcript-turn',
     isLatest ? 'transcript-tail' : 'lumen-transcript-row-virtual',
-    isSpeakingNow ? 'lumen-transcript-row-speaking' : '',
+    isSpeakingNow ? 'lumen-transcript-turn--live' : '',
     isNewRow && !isLatest ? 'transcript-row-enter' : '',
     className,
   ]
@@ -133,20 +124,26 @@ function TranscriptSentenceRowInner({
     .join(' ');
 
   return (
-    <div ref={activeLineRef} className={rowClass}>
-      {timestamp}
-      {onSeek ? (
-        <div className={`text-left ${bodyClass}`}>
-          {speakerBadge}
-          {textSpan}
-        </div>
-      ) : (
-        <p className={bodyClass}>
-          {speakerBadge}
-          {textSpan}
-        </p>
-      )}
-    </div>
+    <article ref={activeLineRef} className={rowClass}>
+      <header className="lumen-transcript-turn-meta">
+        {timeEl}
+        <span
+          className="lumen-transcript-turn-dot"
+          style={{ background: accentColor }}
+          aria-hidden
+        />
+        {speakerControl}
+        <span className="lumen-transcript-turn-colon" style={{ color: accentColor }}>
+          :
+        </span>
+        {isSpeakingNow ? (
+          <span className="lumen-pill lumen-pill-live ml-auto text-[9px]">Live</span>
+        ) : null}
+      </header>
+      <p className={`lumen-transcript-turn-text ${bodyClass} ${textClass}`} style={color.lineStyle}>
+        {textContent}
+      </p>
+    </article>
   );
 }
 
@@ -163,40 +160,11 @@ export const TranscriptSentenceRow = memo(TranscriptSentenceRowInner, (prev, nex
     prev.displayMs === next.displayMs &&
     prev.liveTextRef === next.liveTextRef &&
     prev.speakerCorrection === next.speakerCorrection &&
-    prev.isNewRow === next.isNewRow
+    prev.isNewRow === next.isNewRow &&
+    prev.speakerLabelRevision === next.speakerLabelRevision
   );
 });
 
-function TranscriptMergeTailRow({
-  base,
-  mergedText,
-  speakerName,
-  color,
-  formatTime,
-  size = 'md',
-}: {
-  base: Sentence;
-  mergedText: string;
-  speakerName: string;
-  color: SpeakerChrome;
-  formatTime: (ms: number) => string;
-  size?: 'sm' | 'md';
-}) {
-  return (
-    <TranscriptStreamingTailRow
-      sentence={{ ...base, text: mergedText, isComplete: false }}
-      speakerName={speakerName}
-      color={color}
-      displayMs={base.startMs}
-      formatTime={formatTime}
-      isLatest
-      isSpeakingNow
-      size={size}
-    />
-  );
-}
-
-/** Imperative tail row — patches a dedicated inner span so React-owned siblings stay intact. */
 export function TranscriptStreamingTailRow(props: Omit<TranscriptSentenceRowProps, 'liveTextRef'>) {
   const textRef = useRef<HTMLSpanElement>(null);
   useLayoutEffect(() => {
@@ -212,162 +180,75 @@ interface LiveTranscriptRowListProps {
   finalSentences: Sentence[];
   partialSegment: TranscriptSegment | null;
   speakerMap: Map<string, string>;
-  order: string[];
+  order?: string[];
   formatTime: (ms: number) => string;
+  speakerMetaTitle?: (speakerId: string | null) => string;
+  speakerCorrection?: TranscriptSpeakerCorrectionUi;
   size?: 'sm' | 'md';
   classNameForRow?: (isLatest: boolean) => string;
 }
 
-/**
- * Renders the stable finals prefix plus an isolated tail that absorbs partial
- * updates. Prefix rows skip React reconciliation while partials stream.
- *
- * Hold-last-visible: when `tail.kind === 'none'` (the brief gap between a
- * final landing and the next partial arriving), we keep the previous tail
- * mounted at `opacity: 0` instead of unmounting it. This eliminates the flash
- * where partial text disappears then reappears. `prefixEnd` is always derived
- * from the live `tail` (not the ghost), so the just-committed sentence appears
- * in the prefix at full opacity while the ghost row fades out invisibly.
- */
-function LiveTranscriptRowListInner({
+export function LiveTranscriptRowList({
   finalSentences,
   partialSegment,
   speakerMap,
-  order,
+  order: orderProp,
   formatTime,
+  speakerMetaTitle,
+  speakerCorrection,
   size = 'md',
   classNameForRow,
 }: LiveTranscriptRowListProps) {
+  const order = orderProp ?? speakerOrder(finalSentences);
   const tail = resolveTailViewState(finalSentences, partialSegment);
-
-  // Keep the last non-none tail so we can fade it out instead of unmounting.
-  const lastTailRef = useRef<TailViewState>({ kind: 'none' });
-  const isVisible = tail.kind !== 'none';
-  if (isVisible) lastTailRef.current = tail;
-  const displayTail = isVisible ? tail : lastTailRef.current;
-
-  // prefixEnd is always based on the live tail so the committed sentence
-  // is immediately visible in the prefix rather than hiding behind the ghost.
-  const prefixEnd = tail.kind === 'merge' ? tail.rowIndex : finalSentences.length;
-  const prefix = finalSentences.slice(0, prefixEnd);
+  const prefixSentences = finalSentences.slice(0, tailPrefixCount(finalSentences, tail));
 
   return (
     <>
-      {prefix.map((s) => (
+      {prefixSentences.map((s) => (
         <TranscriptSentenceRow
           key={s.id}
           sentence={s}
-          speakerName={displaySpeakerName(s.speakerId, speakerMap, order)}
+          speakerName={speakerCaptionName(s.speakerId, speakerMap, order)}
           color={speakerColor(s.speakerId, order)}
           displayMs={s.startMs}
           formatTime={formatTime}
           isLatest={false}
           isSpeakingNow={false}
+          {...(speakerMetaTitle ? { speakerMetaTitle: speakerMetaTitle(s.speakerId) } : {})}
           size={size}
           className={classNameForRow?.(false) ?? ''}
+          {...(speakerCorrection ? { speakerCorrection } : {})}
         />
       ))}
-      {displayTail.kind !== 'none' && (
-        <div
-          style={{
-            opacity: isVisible ? 1 : 0,
-            transition: 'opacity 120ms ease',
-            pointerEvents: isVisible ? undefined : 'none',
-          }}
-        >
-          {displayTail.kind === 'merge' ? (
-            <TranscriptMergeTailRow
-              base={displayTail.base}
-              mergedText={displayTail.mergedText}
-              speakerName={displaySpeakerName(displayTail.base.speakerId, speakerMap, order)}
-              color={speakerColor(displayTail.base.speakerId, order)}
-              formatTime={formatTime}
-              size={size}
-            />
-          ) : (
-            <TranscriptSentenceRow
-              key={displayTail.sentence.id}
-              sentence={displayTail.sentence}
-              speakerName={displaySpeakerName(displayTail.sentence.speakerId, speakerMap, order)}
-              color={speakerColor(displayTail.sentence.speakerId, order)}
-              displayMs={displayTail.sentence.startMs}
-              formatTime={formatTime}
-              isLatest
-              isSpeakingNow
-              size={size}
-              className={classNameForRow?.(true) ?? ''}
-            />
-          )}
-        </div>
-      )}
+      {tail.kind === 'append' ? (
+        <TranscriptStreamingTailRow
+          sentence={tail.sentence}
+          speakerName={speakerCaptionName(tail.sentence.speakerId, speakerMap, order)}
+          color={speakerColor(tail.sentence.speakerId, order)}
+          displayMs={tail.sentence.startMs}
+          formatTime={formatTime}
+          isLatest
+          isSpeakingNow
+          size={size}
+          className={classNameForRow?.(true) ?? ''}
+          {...(speakerCorrection ? { speakerCorrection } : {})}
+        />
+      ) : null}
     </>
   );
 }
 
-export const LiveTranscriptRowList = memo(LiveTranscriptRowListInner);
-
-interface LiveSentenceListProps {
-  sentences: Sentence[];
-  speakerMap: Map<string, string>;
-  order: string[];
-  formatTime: (ms: number) => string;
-  size?: 'sm' | 'md';
+function speakerOrder(sentences: Sentence[]): string[] {
+  const seen = new Set<string>();
+  const order: string[] = [];
+  for (const s of sentences) {
+    const sid = s.speakerId;
+    if (!sid || seen.has(sid)) continue;
+    seen.add(sid);
+    order.push(sid);
+  }
+  return order;
 }
 
-function displaySpeakerName(
-  speakerId: string | null,
-  map: Map<string, string>,
-  order: string[]
-): string {
-  if (!speakerId) return 'Speaker';
-  const mapped = map.get(speakerId)?.trim();
-  if (mapped) return mapped;
-  const idx = order.indexOf(speakerId);
-  return idx >= 0 ? `S${idx + 1}` : 'Speaker';
-}
-
-/**
- * Memoised live transcript list — only re-renders when its three transcript
- * inputs actually change. Crucially this is **decoupled from `audioLevel`**:
- * the `Pulse` window receives a `recording-state` heartbeat every 100 ms,
- * which causes a full Pulse re-render. With the `sentences.map()` rendered
- * inline in `Pulse` that re-iterated the whole list 10×/sec — every iteration
- * allocating fresh JSX and forcing React to walk all children's `memo`
- * comparators — for **no** visible change. By moving the list into a memo'd
- * child we keep the per-heartbeat cost flat regardless of transcript length.
- *
- * The individual {@link TranscriptSentenceRow}s remain memo'd as before, so
- * within a real transcript-driven re-render only the in-flight tail row
- * (whose `sentence.text` changed) does any work.
- */
-function LiveSentenceListInner({
-  sentences,
-  speakerMap,
-  order,
-  formatTime,
-  size = 'md',
-}: LiveSentenceListProps) {
-  return (
-    <>
-      {sentences.map((s, idx) => {
-        const isLatest = idx === sentences.length - 1;
-        const isSpeakingNow = !s.isComplete && isLatest;
-        return (
-          <TranscriptSentenceRow
-            key={s.id}
-            sentence={s}
-            speakerName={displaySpeakerName(s.speakerId, speakerMap, order)}
-            color={speakerColor(s.speakerId, order)}
-            displayMs={s.startMs}
-            formatTime={formatTime}
-            isLatest={isLatest}
-            isSpeakingNow={isSpeakingNow}
-            size={size}
-          />
-        );
-      })}
-    </>
-  );
-}
-
-export const LiveSentenceList = memo(LiveSentenceListInner);
+export type { TailViewState };

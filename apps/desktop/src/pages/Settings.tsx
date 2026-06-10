@@ -534,12 +534,48 @@ export function SettingsPage() {
                         set('liveCaptionMode', v === 'standard' ? 'standard' : 'enhanced');
                       }}
                     >
-                      <option value="enhanced">Enhanced — stable, well-segmented captions (recommended)</option>
-                      <option value="standard">Standard — faster final output, more partial rewrites</option>
+                      <option value="enhanced">
+                        Enhanced — stable, well-segmented captions (recommended)
+                      </option>
+                      <option value="standard">
+                        Standard — faster final output, more partial rewrites
+                      </option>
                     </select>
                     <p className="mt-1 text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
                       Enhanced produces smoother live captions with fewer wording retractions.
                       Standard may feel faster but partials often change wording before finalising.
+                    </p>
+                  </Field>
+
+                  <Field
+                    label="Speaker match strictness"
+                    requirement="optional"
+                    hint="How eagerly Speechmatics matches live speech to enrolled voices. Higher = stricter (fewer false matches when voices sound similar). Takes effect on the next recording."
+                  >
+                    <div className="flex items-center gap-3">
+                      <input
+                        type="range"
+                        min={60}
+                        max={95}
+                        step={1}
+                        value={Math.round((form.speakerMatchThreshold ?? 0.82) * 100)}
+                        onChange={(e) => set('speakerMatchThreshold', Number(e.target.value) / 100)}
+                        className="min-w-0 flex-1 cursor-pointer"
+                        aria-valuemin={0.6}
+                        aria-valuemax={0.95}
+                        aria-valuenow={form.speakerMatchThreshold ?? 0.82}
+                      />
+                      <span
+                        className="w-12 shrink-0 text-right font-mono text-sm tabular-nums"
+                        style={{ color: 'var(--lumen-text-secondary)' }}
+                      >
+                        {(form.speakerMatchThreshold ?? 0.82).toFixed(2)}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
+                      Default 0.82. Raise toward 0.90–0.95 if different speakers are still being
+                      labelled as the same person. Lower only if confirmed voices are not recognised
+                      across meetings.
                     </p>
                   </Field>
 
@@ -557,8 +593,12 @@ export function SettingsPage() {
                         set('batchTranscriptionMode', v === 'standard' ? 'standard' : 'enhanced');
                       }}
                     >
-                      <option value="enhanced">Enhanced — higher quality, better diarization (recommended)</option>
-                      <option value="standard">Standard — faster processing, slightly lower accuracy</option>
+                      <option value="enhanced">
+                        Enhanced — higher quality, better diarization (recommended)
+                      </option>
+                      <option value="standard">
+                        Standard — faster processing, slightly lower accuracy
+                      </option>
                     </select>
                     <p className="mt-1 text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
                       Enhanced delivers the best transcription quality for your durable transcript.
@@ -622,8 +662,7 @@ export function SettingsPage() {
                               form.liveTranscriptSkipToLiveEnabled === false
                                 ? 'var(--lumen-text-muted)'
                                 : 'var(--lumen-text-primary)',
-                            opacity:
-                              form.liveTranscriptSkipToLiveEnabled === false ? 0.5 : 1,
+                            opacity: form.liveTranscriptSkipToLiveEnabled === false ? 0.5 : 1,
                             cursor:
                               form.liveTranscriptSkipToLiveEnabled === false
                                 ? 'not-allowed'
@@ -660,8 +699,7 @@ export function SettingsPage() {
                               form.liveTranscriptSkipToLiveEnabled === false
                                 ? 'var(--lumen-text-muted)'
                                 : 'var(--lumen-text-primary)',
-                            opacity:
-                              form.liveTranscriptSkipToLiveEnabled === false ? 0.5 : 1,
+                            opacity: form.liveTranscriptSkipToLiveEnabled === false ? 0.5 : 1,
                             cursor:
                               form.liveTranscriptSkipToLiveEnabled === false
                                 ? 'not-allowed'

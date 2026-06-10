@@ -4,9 +4,9 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { ExportMenu } from '../components/ExportMenu.js';
 import { LiveTranscript } from '../components/LiveTranscript.js';
-import { MeetingSpeakersStrip } from '../components/MeetingSpeakersStrip.js';
 import { SessionAssistant } from '../components/SessionAssistant.js';
 import { SessionRecapTab } from '../components/SessionRecapTab.js';
+import { SpeakerManagementPanel } from '../components/SpeakerManagementPanel.js';
 import { SyncConflictsBanner } from '../components/SyncConflictsBanner.js';
 import { useHtmlMediaClock } from '../hooks/useHtmlMediaClock.js';
 import { type NoteRow, useMargins } from '../hooks/useMargins.js';
@@ -685,27 +685,12 @@ function EchoTab({
   const { speakers } = useSpeakers(meetingId);
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-hidden">
-      <section className="shrink-0 space-y-3" aria-label="Transcript header">
-        <div className="flex items-center gap-2">
-          <h2
-            className="text-xs font-semibold uppercase tracking-wider"
-            style={{ color: 'var(--lumen-text-tertiary)' }}
-          >
-            Transcript
-          </h2>
-          {isLive && (
-            <span className="text-[10px]" style={{ color: 'var(--lumen-text-muted)' }}>
-              · streaming live
-            </span>
-          )}
-        </div>
-        {meetingId ? <MeetingSpeakersStrip meetingId={meetingId} speakers={speakers} /> : null}
-        <p className="text-[11px] leading-snug" style={{ color: 'var(--lumen-text-tertiary)' }}>
-          Wrong speaker on one line? Click the label on that line (▾) to fix only that line. Use the
-          Speakers strip above to move a whole cluster.
-        </p>
-      </section>
+    <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden">
+      {meetingId && speakers.length > 0 ? (
+        <section className="shrink-0" aria-label="Transcript header">
+          <SpeakerManagementPanel meetingId={meetingId} speakers={speakers} />
+        </section>
+      ) : null}
       <section
         className="flex min-h-0 flex-1 flex-col overflow-hidden border-t pt-1 lumen-mount-rise"
         style={{ borderColor: 'var(--lumen-glass-border)' }}
@@ -722,6 +707,7 @@ function EchoTab({
           isActive={isLive}
           cloudLastSyncedAtUnixMs={cloudLastSyncedAtUnixMs ?? null}
           enableLineSpeakerCorrection
+          compactChrome
         />
       </section>
     </div>

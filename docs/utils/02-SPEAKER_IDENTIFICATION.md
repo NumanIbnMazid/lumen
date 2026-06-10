@@ -65,24 +65,32 @@ Cross-session voice matching uses two independent signals:
    `speaker_identifiers` rarely match exactly across sessions).
 
 2. **`SpeakersResult` identifier overlap (within-session strengthening)**. Independent
-   of the wire-label echo, `strongest_voice_profile_match_for_speechmatics_identifiers`
-   tallies how many of this session's prints overlap each stored profile. Auto-naming
-   from this signal only fires when overlap ≥ `MIN_PRINTS_FOR_AUTO_RECOGNITION`
-   (currently 2) — a single accidental print collision is the failure mode that
-   plastered the wrong name on conflated clusters.
+   of the wire-label echo, `evaluate_print_overlap_match` tallies how many of this
+   session's prints overlap each stored profile. Auto-naming only fires when overlap ≥
+   **3** prints on a new cluster, overlap ratio ≥ 45%, the best profile beats the
+   runner-up by ≥ 2 prints, and Jaccard similarity with stored enrollment ≥ 0.35.
+   Wire-label echo on **user-established** profiles (renamed or named in a prior
+   session) is trusted when ≥ 1 print was shipped on enrollment — cross-session
+   prints never overlap, so overlap gates do not apply. Auto-established profiles
+   with ≥ 3 stored prints trust the wire echo on the word stream; the
+   `SpeakersResult` path still needs ≥ 2 session prints unless user-established.
 
 The pieces that prevent the prior "everyone is X" collapse from re-emerging when
 enrollment is shipped:
 
 - The live buffer **never uses the wire label as a `speakers_by_label` key**.
-  `LiveTranscriptBuffer::resolve_wire_label_to_internal` allocates a session-local
-  `S{n}` the first time each wire label is seen and routes all subsequent
-  wire-label-tagged words to that `S{n}`. Speakers strip and per-line UI see normal
-  `S{n}` cluster IDs.
-- Cross-cluster GUARD 1 (`apply_voice_profile_recognition_for_label`) blocks a second
-  cluster from claiming a profile already held by another cluster in the same session,
-  regardless of the source of the linkage (manual rename, line correction, or earlier
-  auto-recognition).
+  `LiveTranscriptBuffer::resolve_wire_label_to_internal` maps each wire label to a
+  session-local diarization key (`L{n}` by default). If that enrolled voice is already
+  linked to another cluster in this session, the wire label reuses that canonical
+  cluster instead of allocating a fresh `L{n}` — preventing transient "Speaker N" rows
+  when a known voice re-enters mid-meeting.
+- Cross-cluster GUARD 1 (`apply_voice_profile_recognition_for_label`) still blocks
+  attaching the same `voice_profile_id` to two *different* speakers when the match is
+  likely a false positive. **Wire-label recognition** (`lumen-{pid}` echoes) redirects
+  the duplicate cluster onto the canonical row via `merge_cluster_into_canonical_speaker`.
+  **Print-overlap recognition** redirects only when pending identifier sets overlap
+  strongly (Jaccard ≥ 0.5 or any shared print); otherwise the new cluster stays
+  anonymous until the user confirms.
 - `meeting_voice_profile_claimed_by_other_speaker` mirrors GUARD 1 on the disk side,
   so post-stop replay can't link a second meeting `speaker` row to the same profile.
 
@@ -102,14 +110,21 @@ speaker embedding into `voice_embedding` so future sessions can auto-label that 
 With enrollment removed, the word stream returns only `S1`, `S2`, … — Speechmatics never
 replaces those with an enrollment label. The remaining guards layer on top:
 
-- **Multi-print confirmation** — auto-recognition needs ≥2 confirming Speechmatics
-  voice-prints (`MIN_PRINTS_FOR_AUTO_RECOGNITION`). A single accidental print collision is
-  the noise-floor failure mode; two or more is strong evidence.
+- **Multi-print + ratio + margin confirmation** — auto-recognition needs ≥3 confirming
+  overlapping prints on new clusters, a clear winner over the runner-up, and sufficient
+  Jaccard similarity with stored enrollment. Similar-sounding speakers often share 1–2
+  stray prints; three independent confirmations is the precision floor.
+- **`speaker_sensitivity`** — mapped from **Settings → Transcription → Speaker match
+  strictness** (default 0.82). Higher values make Speechmatics less eager to match enrolled
+  voices.
+- **Enrollment shipping** — user-established profiles ship with ≥ 1 print; auto-only
+  profiles need ≥ 3 prints. User-established voices are prioritised when the
+  50-print global cap is tight (~12 voices at 4 prints each).
 - **Cross-cluster guard (GUARD 1)** — `LiveTranscriptBuffer::apply_voice_profile_recognition_for_label`
-  refuses to attach a `voice_profile_id` to a cluster when *any* other cluster in the
-  session is already linked to it (whether by automatic recognition, manual rename, or
-  per-line correction). The first cluster wins; the others stay anonymous until the user
-  confirms.
+  handles profile collisions by source: wire-label matches merge into the canonical
+  cluster; print-overlap matches merge only when identifier sets suggest the same voice;
+  otherwise the new cluster stays anonymous so two distinct people never collapse under
+  one name.
 - **Disjoint-merge refusal** — `merge_pending_identifiers_for_label` refuses to merge
   identifier sets that share zero prints with the existing stash for the same label. This
   guards against Speechmatics ever recycling an `S{n}` label for a different voice mid-session.

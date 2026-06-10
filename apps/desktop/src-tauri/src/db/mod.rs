@@ -5328,13 +5328,17 @@ impl DbHandle {
             }
         }
 
-        out.sort_by(|a, b| {
-            a.label
-                .to_lowercase()
-                .cmp(&b.label.to_lowercase())
+        Self::sort_speakers_by_first_seen(&mut out);
+        Ok(out)
+    }
+
+    /// Stable UI order: first time each diarization row was seen in the meeting.
+    pub(crate) fn sort_speakers_by_first_seen(speakers: &mut [SpeakerRow]) {
+        speakers.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
                 .then_with(|| a.id.cmp(&b.id))
         });
-        Ok(out)
     }
 
     /// Returns the set of speaker IDs that have at least one transcript segment in this meeting.
@@ -5619,6 +5623,49 @@ impl DbHandle {
             |r| r.get(0),
         )?;
         Ok(n > 0)
+    }
+
+    /// Upsert a speaker row during live capture so rename + enrollment survives
+    /// before the post-stop flush. Merges `extra_pending` into any existing stash.
+    pub fn upsert_speaker_row_for_enrollment(
+        &self,
+        row: &SpeakerRow,
+        extra_pending: &[String],
+    ) -> Result<(), DbError> {
+        let mut pending = self
+            .get_pending_speechmatics_identifiers_for_speaker(&row.id)
+            .unwrap_or_default();
+        pending.extend(extra_pending.iter().cloned());
+        pending.sort();
+        pending.dedup();
+        let pending_json = serde_json::to_string(&pending).unwrap_or_else(|_| "[]".to_string());
+        let now = now_ms();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO speaker (
+                id, meeting_id, label, name, voice_profile_id, match_source,
+                pending_speechmatics_identifiers, created_at, updated_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                voice_profile_id = excluded.voice_profile_id,
+                match_source = excluded.match_source,
+                pending_speechmatics_identifiers = excluded.pending_speechmatics_identifiers,
+                updated_at = excluded.updated_at",
+            params![
+                row.id,
+                row.meeting_id,
+                row.label,
+                row.name,
+                row.voice_profile_id,
+                row.match_source,
+                pending_json,
+                row.created_at,
+                now,
+            ],
+        )?;
+        Ok(())
     }
 
     pub fn link_speaker_to_voice_profile(
@@ -5928,10 +5975,66 @@ impl DbHandle {
     /// overlap from a different speaker IS the failure mode that auto-labels three
     /// distinct voices under one profile. Callers gate on a minimum overlap count to
     /// require multiple confirming prints before treating the match as load-bearing.
-    pub fn strongest_voice_profile_match_for_speechmatics_identifiers(
+    pub fn count_speechmatics_identifiers_for_profile(
+        &self,
+        voice_profile_id: &str,
+    ) -> Result<usize, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM voice_profile_identifier \
+             WHERE voice_profile_id = ?1 AND vendor = 'speechmatics' AND deleted_at IS NULL",
+            params![voice_profile_id],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+
+    /// Returns identifiers enrolled for a voice profile (speechmatics vendor).
+    pub fn speechmatics_identifiers_for_profile(
+        &self,
+        voice_profile_id: &str,
+    ) -> Result<Vec<String>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT identifier FROM voice_profile_identifier \
+             WHERE voice_profile_id = ?1 AND vendor = 'speechmatics' AND deleted_at IS NULL",
+        )?;
+        let rows = stmt.query_map(params![voice_profile_id], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// True when the user has established this profile in a prior session — renamed
+    /// a linked speaker, or assigned a display name to a diarization cluster.
+    pub fn voice_profile_has_user_confirmation(
+        &self,
+        voice_profile_id: &str,
+    ) -> Result<bool, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let exists: i64 = conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM speaker
+                WHERE voice_profile_id = ?1
+                  AND deleted_at IS NULL
+                  AND (
+                    match_source = 'manual'
+                    OR (name IS NOT NULL AND TRIM(name) != '')
+                  )
+             )",
+            params![voice_profile_id],
+            |row| row.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
+    /// Top two profile matches by overlapping print count — used to reject ambiguous ties.
+    pub fn strongest_voice_profile_match_top_two(
         &self,
         identifiers: &[String],
-    ) -> Result<Option<(String, String, usize)>, DbError> {
+    ) -> Result<Option<(String, String, usize, usize)>, DbError> {
         let trimmed: Vec<String> = identifiers
             .iter()
             .map(|s| s.trim().to_string())
@@ -5955,15 +6058,31 @@ impl DbHandle {
                AND vpi.identifier IN ({placeholders}) \
              GROUP BY vp.id, vp.name \
              ORDER BY hits DESC, vp.created_at ASC \
-             LIMIT 1",
+             LIMIT 2",
         );
         let mut stmt = conn.prepare(&sql)?;
-        let row: Option<(String, String, i64)> = stmt
-            .query_row(rusqlite::params_from_iter(trimmed.iter()), |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })
-            .optional()?;
-        Ok(row.map(|(id, name, hits)| (id, name, hits.max(0) as usize)))
+        let mut rows = stmt.query(rusqlite::params_from_iter(trimmed.iter()))?;
+        let mut ranked: Vec<(String, String, usize)> = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let name: String = row.get(1)?;
+            let hits: i64 = row.get(2)?;
+            ranked.push((id, name, hits.max(0) as usize));
+        }
+        let Some((best_id, best_name, best_hits)) = ranked.first().cloned() else {
+            return Ok(None);
+        };
+        let second_hits = ranked.get(1).map(|(_, _, h)| *h).unwrap_or(0);
+        Ok(Some((best_id, best_name, best_hits, second_hits)))
+    }
+
+    pub fn strongest_voice_profile_match_for_speechmatics_identifiers(
+        &self,
+        identifiers: &[String],
+    ) -> Result<Option<(String, String, usize)>, DbError> {
+        Ok(self
+            .strongest_voice_profile_match_top_two(identifiers)?
+            .map(|(id, name, hits, _)| (id, name, hits)))
     }
 
     /// After live flush, promote stashed identifiers on named/linked speakers into the voice library.
@@ -6003,10 +6122,44 @@ impl DbHandle {
             for identifier in &pending {
                 self.insert_voice_profile_identifier(&profile_id, "speechmatics", identifier)?;
             }
+            if name.as_deref().is_some_and(|n| !n.trim().is_empty()) {
+                let _ = self.set_speaker_match_source(&speaker_id, "manual");
+            }
             let _ = self.take_pending_speechmatics_identifiers_for_speaker(&speaker_id);
             promoted += 1;
         }
         Ok(promoted)
+    }
+
+    /// Fill empty `speaker.name` values from linked `voice_profile` rows (read-only).
+    /// Used by `get_speakers` so the UI shows enrolled names even when the row was
+    /// linked before the display name was copied onto disk.
+    pub fn enrich_speaker_names_from_voice_profiles(
+        &self,
+        speakers: &mut [SpeakerRow],
+    ) -> Result<(), DbError> {
+        for speaker in speakers.iter_mut() {
+            if speaker.name.as_ref().is_some_and(|n| !n.trim().is_empty()) {
+                continue;
+            }
+            let Some(vp_id) = speaker
+                .voice_profile_id
+                .as_ref()
+                .filter(|p| !p.trim().is_empty())
+            else {
+                continue;
+            };
+            if let Ok(Some(name)) = self.voice_profile_display_name(vp_id) {
+                let trimmed = name.trim();
+                if !trimmed.is_empty() {
+                    speaker.name = Some(trimmed.to_string());
+                    if speaker.match_source == "unknown" {
+                        speaker.match_source = "voice_library".to_string();
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Copy display names from linked voice profiles onto speaker rows still showing S1/S2 labels.
@@ -6111,6 +6264,13 @@ impl DbHandle {
             });
             entry.1.push(identifier);
         }
+        // Ship the most-established profiles first so enrollment caps favour voices
+        // the user has actually named and heard across sessions.
+        order.sort_by(|a, b| {
+            let count_a = grouped.get(a).map(|(_, ids)| ids.len()).unwrap_or(0);
+            let count_b = grouped.get(b).map(|(_, ids)| ids.len()).unwrap_or(0);
+            count_b.cmp(&count_a).then_with(|| a.cmp(b))
+        });
         Ok(order
             .into_iter()
             .filter_map(|pid| grouped.remove(&pid).map(|(name, ids)| (pid, name, ids)))
@@ -9980,6 +10140,47 @@ mod streaming_insert_tests {
         assert_eq!(spk[0].id, orphan_id);
         assert_eq!(spk[0].label, "Speaker");
         assert_eq!(spk[0].match_source, "unknown");
+    }
+
+    #[test]
+    fn upsert_speaker_row_for_enrollment_persists_live_capture_row() {
+        let (db, mid) = fresh_db_with_meeting();
+        let row = SpeakerRow {
+            id: "live-spk-1".into(),
+            meeting_id: mid.clone(),
+            label: "S1".into(),
+            name: Some("Alice".into()),
+            voice_profile_id: Some("vp-1".into()),
+            match_source: "manual".into(),
+            created_at: 1,
+            updated_at: None,
+        };
+        db.upsert_speaker_row_for_enrollment(&row, &["print-a".into()])
+            .expect("upsert");
+        let loaded = db.get_speaker("live-spk-1").expect("get").expect("row");
+        assert_eq!(loaded.name.as_deref(), Some("Alice"));
+        assert_eq!(loaded.voice_profile_id.as_deref(), Some("vp-1"));
+        let pending = db
+            .get_pending_speechmatics_identifiers_for_speaker("live-spk-1")
+            .expect("pending");
+        assert_eq!(pending, vec!["print-a"]);
+    }
+
+    fn enrich_speaker_names_from_voice_profiles_fills_display_name() {
+        let (db, mid) = fresh_db_with_meeting();
+        let vp_id = db.upsert_voice_profile_by_name("Alice").expect("profile");
+        let speaker = db.insert_speaker(&mid, "S1").expect("insert speaker");
+        db.link_speaker_to_voice_profile(&speaker.id, &vp_id)
+            .expect("link");
+
+        let mut speakers = db.get_speakers(&mid).expect("get");
+        assert_eq!(speakers.len(), 1);
+        assert!(speakers[0].name.is_none());
+
+        db.enrich_speaker_names_from_voice_profiles(&mut speakers)
+            .expect("enrich");
+        assert_eq!(speakers[0].name.as_deref(), Some("Alice"));
+        assert_eq!(speakers[0].match_source, "voice_library");
     }
 
     #[test]

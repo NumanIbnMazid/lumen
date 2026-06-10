@@ -328,12 +328,11 @@ test.describe('Recording Journey', () => {
         300
       );
 
-      // Speaker badges should be visible (lumen-speaker-badge class added to badge elements)
-      const speakerBadges = page.locator(
-        '.lumen-speaker-badge, [class*="speaker"], [class*="Speaker"]'
-      );
-      const count = await speakerBadges.count();
-      expect(count).toBeGreaterThan(0);
+      const transcriptRows = page.locator('.lumen-transcript-row');
+      expect(await transcriptRows.count()).toBeGreaterThan(1);
+      await expect(page.getByText(/Alex Johnson|Sam Rivera|Speaker/i).first()).toBeVisible({
+        timeout: 5_000,
+      });
     });
 
     test('partial (non-final) segment renders with italic/muted style', async ({ page }) => {
@@ -377,45 +376,44 @@ test.describe('Recording Journey', () => {
   // 5. SPEAKER MATCHING
   // ════════════════════════════════════════════════════════════════════════════
   test.describe('5. Speaker matching', () => {
-    test('speakers strip shows detected speaker labels', async ({ page }) => {
-      // MeetingSpeakersStrip is rendered in the Transcript tab (echo route).
+    test('speakers strip shows detected speaker names', async ({ page }) => {
       await page.goto(`/sessions/${MEETING_ID}/echo`);
       await page.waitForLoadState('networkidle');
 
-      // The speakers strip renders both the label (e.g. "L1") and the name button;
-      // check the label span directly to avoid a strict-mode violation from .or()
-      // resolving to 2 elements when both are present.
+      await expect(page.getByLabel('Speakers')).toBeVisible({ timeout: 8_000 });
       for (const spk of MOCK_SPEAKERS) {
-        await expect(page.getByText(spk.label, { exact: true }).first()).toBeVisible({
+        await expect(page.getByRole('button', { name: new RegExp(spk.name) }).first()).toBeVisible({
           timeout: 8_000,
         });
       }
     });
 
-    test('clicking a speaker label opens the reassign menu', async ({ page }) => {
-      await page.goto(`/sessions/${MEETING_ID}`);
+    test('reassign menu opens from speaker overflow control', async ({ page }) => {
+      await page.goto(`/sessions/${MEETING_ID}/echo`);
       await page.waitForLoadState('networkidle');
 
-      const reassignBtn = page.getByRole('button', { name: /Reassign/i }).first();
-
-      if ((await reassignBtn.count()) > 0) {
-        await reassignBtn.click();
-        // The speaker assign menu should be visible
+      const reassign = page
+        .getByRole('button', { name: /Change speaker for all their lines/i })
+        .first();
+      if ((await reassign.count()) > 0) {
+        await reassign.click();
         await expect(page.getByRole('menu')).toBeVisible({ timeout: 5_000 });
+        await expect(page.getByText(/Change speaker for all their lines/i)).toBeVisible();
       }
     });
 
     test('speaker assign menu lists voice-library candidates', async ({ page }) => {
-      await page.goto(`/sessions/${MEETING_ID}`);
+      await page.goto(`/sessions/${MEETING_ID}/echo`);
       await page.waitForLoadState('networkidle');
 
-      const reassignBtn = page.getByRole('button', { name: /Reassign/i }).first();
-      if ((await reassignBtn.count()) === 0) return;
+      const reassign = page
+        .getByRole('button', { name: /Change speaker for all their lines/i })
+        .first();
+      if ((await reassign.count()) === 0) return;
 
-      await reassignBtn.click();
+      await reassign.click();
       await expect(page.getByRole('menu')).toBeVisible({ timeout: 5_000 });
 
-      // Voice profiles from MOCK_VOICE_PROFILES should be listed as menu items
       const alexItem = page.getByRole('menuitem', { name: /Alex Johnson/i });
       const samItem = page.getByRole('menuitem', { name: /Sam Rivera/i });
       const anyProfileVisible = (await alexItem.count()) > 0 || (await samItem.count()) > 0;
@@ -423,16 +421,18 @@ test.describe('Recording Journey', () => {
     });
 
     test('speaker assign menu can be dismissed', async ({ page }) => {
-      await page.goto(`/sessions/${MEETING_ID}`);
+      await page.goto(`/sessions/${MEETING_ID}/echo`);
       await page.waitForLoadState('networkidle');
 
-      const reassignBtn = page.getByRole('button', { name: /Reassign/i }).first();
-      if ((await reassignBtn.count()) === 0) return;
+      const reassign = page
+        .getByRole('button', { name: /Change speaker for all their lines/i })
+        .first();
+      if ((await reassign.count()) === 0) return;
 
-      await reassignBtn.click();
+      await reassign.click();
       await expect(page.getByRole('menu')).toBeVisible({ timeout: 5_000 });
 
-      const closeBtn = page.getByRole('button', { name: /Close speaker menu/i });
+      const closeBtn = page.getByRole('button', { name: /^Close$/i });
       if ((await closeBtn.count()) > 0) {
         await closeBtn.click();
         await expect(page.getByRole('menu')).not.toBeVisible({ timeout: 3_000 });
@@ -613,19 +613,22 @@ test.describe('Recording Journey', () => {
     });
 
     test('each sentence has a visible speaker label', async ({ page }) => {
-      // Speaker labels (L1, L2, L3 or resolved names) appear as badges
       await expect(page.getByText(/Good morning everyone/i)).toBeVisible({ timeout: 10_000 });
-      const speakerBadge = page.locator('[class*="speaker"], .lumen-speaker-badge').first();
-      await expect(speakerBadge).toBeVisible({ timeout: 5_000 });
+      await expect(
+        page.getByRole('button', { name: /Tap to change who spoke this line/i }).first()
+      ).toBeVisible({ timeout: 5_000 });
+      await expect(page.locator('.lumen-transcript-turn').first()).toBeVisible();
     });
 
-    test('clicking a speaker badge opens the speaker correction menu', async ({ page }) => {
-      await page.waitForTimeout(500); // allow transcript to fully render
-      const firstBadge = page.locator('[class*="speaker"], .lumen-speaker-badge').first();
-      if ((await firstBadge.count()) === 0) return;
-      await firstBadge.click();
-      // The assign menu should appear
+    test('clicking a speaker label opens the speaker correction menu', async ({ page }) => {
+      await page.waitForTimeout(500);
+      const firstLabel = page
+        .getByRole('button', { name: /Tap to change who spoke this line/i })
+        .first();
+      if ((await firstLabel.count()) === 0) return;
+      await firstLabel.click();
       await expect(page.getByRole('menu').first()).toBeVisible({ timeout: 5_000 });
+      await expect(page.getByText(/Who spoke this line/i)).toBeVisible();
     });
 
     test('transcript scrolls to top when top spacer is present', async ({ page }) => {
