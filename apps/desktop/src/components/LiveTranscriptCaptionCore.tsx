@@ -129,7 +129,15 @@ export const LiveTranscriptCaptionCore = memo(function LiveTranscriptCaptionCore
         {...(speakerCorrection ? { speakerCorrection } : {})}
       />
     ),
-    [formatTime, rowSize, speakerCorrection, speakerName, color, stableSpeakerChrome, speakerLabelsRevision]
+    [
+      formatTime,
+      rowSize,
+      speakerCorrection,
+      speakerName,
+      color,
+      stableSpeakerChrome,
+      speakerLabelsRevision,
+    ]
   );
   const renderRow = renderRowProp ?? defaultRenderRow;
 
