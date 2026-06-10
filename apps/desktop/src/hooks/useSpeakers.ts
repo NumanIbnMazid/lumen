@@ -20,6 +20,9 @@ export interface Speaker {
   voice_profile_id?: string | null;
   match_source: string;
   matchSource?: string;
+  /** Milliseconds when this diarization row was first seen — drives stable "Speaker N" labels. */
+  created_at?: number;
+  createdAt?: number;
 }
 
 /**
@@ -99,7 +102,10 @@ export function useSpeakers(meetingId: string | null) {
   const speakerMap = useMemo(() => {
     const map = new Map<string, string>();
     for (const s of speakers) {
-      map.set(s.id, s.name?.trim() || s.label);
+      const name = s.name?.trim();
+      // Only assigned names — raw diarization labels (S1, S2) belong in
+      // `speaker.label` and are rendered as "Speaker N" via speakerCaptionName.
+      if (name) map.set(s.id, name);
     }
     return map;
   }, [speakers]);

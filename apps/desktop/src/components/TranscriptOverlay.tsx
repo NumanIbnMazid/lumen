@@ -1,10 +1,8 @@
-import { useLayoutEffect, useMemo, useRef } from 'react';
-import { useSpeakers } from '../hooks/useSpeakers.js';
-import { useTranscript } from '../hooks/useTranscript.js';
-import { followLiveTail, liveTailContentFingerprint } from '../lib/liveTranscriptScroll.js';
-import { groupIntoSentences, speakerOrder } from '../lib/transcript.js';
+import { useMemo, useRef } from 'react';
+import { useTranscriptFinals, useTranscriptPartial } from '../hooks/useTranscript.js';
+import { groupIntoSentences } from '../lib/transcript.js';
 import { sentencesWithPartial } from '../lib/transcriptTailView.js';
-import { LiveTranscriptRowList } from './TranscriptSentenceRow.js';
+import { LiveTranscriptCaptionCore } from './LiveTranscriptCaptionCore.js';
 
 interface Props {
   meetingId: string | null;
@@ -17,24 +15,18 @@ function formatTime(ms: number): string {
 }
 
 export function TranscriptOverlay({ meetingId }: Props) {
-  const { finalSegments, partialSegment } = useTranscript(meetingId, { isActive: true });
-  const { speakerMap } = useSpeakers(meetingId);
+  const finalSegments = useTranscriptFinals(meetingId, { isActive: true });
+  const partialStructure = useTranscriptPartial(meetingId, { isActive: true });
   const scrollRef = useRef<HTMLDivElement>(null);
+  const atBottomRef = useRef(true);
   const suppressScrollHandlerUntilRef = useRef(0);
-  const tailFollowScheduledRef = useRef(false);
 
   const finalSentences = useMemo(() => groupIntoSentences(finalSegments), [finalSegments]);
-  const tailSentences = useMemo(
-    () => sentencesWithPartial(finalSentences, partialSegment),
-    [finalSentences, partialSegment]
+  const displayLineCount = useMemo(
+    () => sentencesWithPartial(finalSentences, partialStructure).length,
+    [finalSentences, partialStructure]
   );
-  const order = useMemo(() => speakerOrder(finalSentences), [finalSentences]);
-
-  const liveTailKey = liveTailContentFingerprint(tailSentences);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: scroll on tail content change
-  useLayoutEffect(() => {
-    followLiveTail(scrollRef.current, suppressScrollHandlerUntilRef, tailFollowScheduledRef);
-  }, [liveTailKey]);
+  const listIsEmpty = !meetingId || (finalSegments.length === 0 && partialStructure == null);
 
   return (
     <div
@@ -63,38 +55,59 @@ export function TranscriptOverlay({ meetingId }: Props) {
               style={{ backgroundColor: 'var(--lumen-status-live-text)' }}
             />
           </span>
-          <span
-            className="text-[11px] font-semibold uppercase tracking-[0.18em]"
-            style={{ color: 'var(--lumen-text-tertiary)' }}
-          >
-            Live Captions
+          <span className="text-xs font-semibold" style={{ color: 'var(--lumen-text-secondary)' }}>
+            Live captions
           </span>
+          <span className="lumen-pill lumen-pill-live text-[9px]">Live</span>
         </div>
         <span className="text-[10px] tabular-nums" style={{ color: 'var(--lumen-text-muted)' }}>
-          {tailSentences.length > 0
-            ? `${tailSentences.length} ${tailSentences.length === 1 ? 'line' : 'lines'}`
+          {displayLineCount > 0
+            ? `${displayLineCount} ${displayLineCount === 1 ? 'line' : 'lines'}`
             : 'Waiting…'}
         </span>
       </div>
 
-      <div ref={scrollRef} className="flex-1 overflow-y-auto px-4 py-3 space-y-1">
-        {tailSentences.length === 0 ? (
-          <div className="flex h-full items-center justify-center">
-            <p className="text-xs italic" style={{ color: 'var(--lumen-text-muted)' }}>
-              Listening for speech…
+      <div
+        ref={scrollRef}
+        className="lumen-live-transcript-scroll flex-1 space-y-0.5 overflow-y-auto px-3 py-2"
+      >
+        {listIsEmpty ? (
+          <div className="flex h-full flex-col items-center justify-center gap-2 py-10 text-center">
+            <div
+              className="flex h-8 w-8 items-center justify-center rounded-full"
+              style={{ background: 'var(--lumen-hover-surface)' }}
+            >
+              <svg
+                viewBox="0 0 20 20"
+                fill="currentColor"
+                className="h-4 w-4"
+                style={{ color: 'var(--lumen-text-muted)' }}
+                aria-hidden="true"
+              >
+                <path d="M7 4a3 3 0 0 1 6 0v6a3 3 0 1 1-6 0V4Z" />
+                <path d="M5.5 9.643a.75.75 0 0 0-1.5 0V10c0 3.06 2.29 5.585 5.25 5.954V17.5h-1.5a.75.75 0 0 0 0 1.5h4.5a.75.75 0 0 0 0-1.5h-1.5v-1.546A6.001 6.001 0 0 0 16 10v-.357a.75.75 0 0 0-1.5 0V10a4.5 4.5 0 0 1-9 0v-.357Z" />
+              </svg>
+            </div>
+            <p className="text-xs font-medium" style={{ color: 'var(--lumen-text-secondary)' }}>
+              Listening…
+            </p>
+            <p className="text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
+              Captions appear after a few seconds of speech.
             </p>
           </div>
-        ) : (
-          <LiveTranscriptRowList
-            finalSentences={finalSentences}
-            partialSegment={partialSegment}
-            speakerMap={speakerMap}
-            order={order}
+        ) : meetingId ? (
+          <LiveTranscriptCaptionCore
+            meetingId={meetingId}
+            isActive
+            scrollRef={scrollRef}
+            atBottomRef={atBottomRef}
+            isLiveTailFollowMode
+            suppressScrollHandlerUntilRef={suppressScrollHandlerUntilRef}
             formatTime={formatTime}
-            size="sm"
-            classNameForRow={(isLatest) => (isLatest ? '' : 'opacity-90')}
+            rowSize="sm"
           />
-        )}
+        ) : null}
+        <div className="lumen-live-transcript-anchor" aria-hidden="true" />
       </div>
 
       <div

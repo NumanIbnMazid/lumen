@@ -349,6 +349,54 @@ fn cache_store(meeting_id: &str, encrypted_path: PathBuf, plaintext_path: PathBu
     }
 }
 
+/// Promote every stashed Speechmatics print for `speaker_id` into the voice library
+/// so the next session's `StartRecognition` enrollment can recognise this voice.
+fn enroll_speaker_voice_prints(
+    db: &DbHandle,
+    speaker_id: &str,
+    profile_id: &str,
+    live_buf: Option<&crate::live_transcript_buffer::LiveTranscriptBuffer>,
+) {
+    let mut identifiers = db
+        .get_pending_speechmatics_identifiers_for_speaker(speaker_id)
+        .unwrap_or_default();
+    if let Some(buf) = live_buf {
+        identifiers.extend(buf.pending_identifiers_for_speaker(speaker_id));
+    }
+    identifiers.sort();
+    identifiers.dedup();
+
+    if identifiers.is_empty() {
+        log::warn!(
+            "assign_speaker_name: NO pending Speechmatics identifiers for speaker {speaker_id} — \
+             cross-session auto-recognition needs at least one voice print from SpeakersResult. \
+             Likely causes: speaker spoke too little, recording stopped before SpeakersResult, \
+             or diarization was disabled."
+        );
+        return;
+    }
+
+    let mut promoted = 0usize;
+    for identifier in &identifiers {
+        if db
+            .insert_voice_profile_identifier(profile_id, "speechmatics", identifier)
+            .is_ok()
+        {
+            promoted += 1;
+        }
+    }
+    let _ = db.take_pending_speechmatics_identifiers_for_speaker(speaker_id);
+    if let Some(buf) = live_buf {
+        let _ = buf.take_pending_identifiers_for_speaker(speaker_id);
+    }
+    log::info!(
+        "assign_speaker_name: enrolled {} Speechmatics print(s) for profile {} (speaker {})",
+        promoted,
+        profile_id,
+        speaker_id
+    );
+}
+
 #[tauri::command]
 pub fn assign_speaker_name(
     speaker_id: String,
@@ -399,79 +447,39 @@ pub fn assign_speaker_name(
                 .map_err(|e| e.to_string())?
         };
         if !profile_id.is_empty() {
-            let in_db = speaker_before.is_some();
-            if in_db {
+            // Always mirror the profile link into the live buffer so SpeakersResult's
+            // early-enrollment path (`voice_profile_id_for_label`) and GUARD 1 see it.
+            if let Some(ref buf) = live_buf {
+                buf.apply_voice_profile_link_in_buffer(&speaker_id, &profile_id);
+            }
+
+            if speaker_before.is_some() {
                 db.link_speaker_to_voice_profile(&speaker_id, &profile_id)
                     .map_err(|e| e.to_string())?;
-
-                // Propagate the linkage to the live buffer so GUARD 1 in
-                // `apply_voice_profile_recognition_for_label` can see that this
-                // cluster already owns the profile, and refuse to auto-attach the
-                // same profile to a second cluster from SpeakersResult.
-                if let Some(ref buf) = live_buf {
-                    buf.apply_voice_profile_link_in_buffer(&speaker_id, &profile_id);
-                }
-
-                // Speechmatics enrollment path — drains any `speaker_identifiers`
-                // stashed during the session by `persist_speakers_result_db`. These
-                // would otherwise have been dropped on the floor (the speaker was
-                // still anonymous when `SpeakersResult` arrived), and without them
-                // there is nothing to ship in `StartRecognition`'s `speakers` array
-                // on the next session — i.e. the user would have to re-name "Alice"
-                // every time. `insert_voice_profile_identifier` is INSERT-OR-IGNORE
-                // so calling this on an already-enrolled speaker is a no-op.
-                match db.take_pending_speechmatics_identifiers_for_speaker(&speaker_id) {
-                    Ok(pending) => {
-                        if pending.is_empty() {
-                            log::warn!(
-                                "assign_speaker_name: NO pending Speechmatics identifiers for speaker {} — Speechmatics' SpeakersResult never arrived for this speaker, so auto-recognition in future sessions will not work. Likely causes: (1) speaker spoke too little for diarization to converge, (2) meeting stopped before SpeakersResult flushed, (3) live_caption_mode is set to a value that disables get_speakers.",
-                                speaker_id
-                            );
-                        }
-                        for identifier in &pending {
-                            if let Err(e) = db.insert_voice_profile_identifier(
-                                &profile_id,
-                                "speechmatics",
-                                identifier,
-                            ) {
-                                log::warn!(
-                                    "assign_speaker_name: voice_profile_identifier insert for profile {} \
-                                     (speaker {}): {}",
-                                    profile_id,
-                                    speaker_id,
-                                    e
-                                );
-                            }
-                        }
-                    }
-                    Err(e) => log::warn!(
-                        "assign_speaker_name: reading pending Speechmatics identifiers for {}: {}",
-                        speaker_id,
-                        e
-                    ),
-                }
-
-                // Phase 4b (brief 0018): the pyannote/local-vector embedding
-                // path is gone. With the Python sidecar removed there is no
-                // writer for `speaker_embedding`, and `voice_embedding` is a
-                // deprecated stub table. Cross-session recognition runs
-                // exclusively through `voice_profile_identifier`
-                // (Speechmatics-issued speaker_identifiers) above.
+                // Belt-and-braces: cross-session gates read `match_source = 'manual'`
+                // on a linked speaker row. `update_speaker_name` sets this when the
+                // row exists, but an explicit stamp here covers rename-via-profile
+                // paths that only link without touching the name column.
+                db.set_speaker_match_source(&speaker_id, "manual")
+                    .map_err(|e| e.to_string())?;
             } else if let Some(ref buf) = live_buf {
-                for identifier in buf.take_pending_identifiers_for_speaker(&speaker_id) {
-                    if let Err(e) =
-                        db.insert_voice_profile_identifier(&profile_id, "speechmatics", &identifier)
-                    {
-                        log::warn!(
-                            "assign_speaker_name: live-buffer voice_profile_identifier insert for profile {} \
-                             (speaker {}): {}",
-                            profile_id,
-                            speaker_id,
-                            e
-                        );
-                    }
+                // During live capture the speaker often exists only in RAM. Persist a
+                // durable row now so pending prints and the profile link survive until flush.
+                if let Some(mut snap) = buf
+                    .snapshot_speakers()
+                    .into_iter()
+                    .find(|s| s.id == speaker_id)
+                {
+                    snap.name = Some(trimmed.to_string());
+                    snap.voice_profile_id = Some(profile_id.clone());
+                    snap.match_source = "manual".to_string();
+                    let buffer_pending = buf.pending_identifiers_for_speaker(&speaker_id);
+                    db.upsert_speaker_row_for_enrollment(&snap, &buffer_pending)
+                        .map_err(|e| e.to_string())?;
                 }
             }
+
+            enroll_speaker_voice_prints(&db, &speaker_id, &profile_id, live_buf.as_deref());
         }
     }
     // Prefer the DB meeting_id (re-read in case a profile link rotated it). If the DB has no
@@ -1224,12 +1232,7 @@ pub(crate) fn merge_live_transcript_speakers_with_disk(
         }
     }
     let mut out: Vec<_> = map.into_values().collect();
-    out.sort_by(|a, b| {
-        a.label
-            .to_lowercase()
-            .cmp(&b.label.to_lowercase())
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    crate::db::DbHandle::sort_speakers_by_first_seen(&mut out);
     out
 }
 
@@ -1244,7 +1247,10 @@ pub async fn get_speakers(
     let db_handle = db.inner().clone();
     let mid_for_db = meeting_id.clone();
     let disk = tokio::task::spawn_blocking(move || {
+        // Persist any speaker rows linked to a voice profile but still showing S1/S2.
+        let _ = db_handle.backfill_speaker_names_from_voice_profiles();
         let mut speakers = db_handle.get_speakers(&mid_for_db)?;
+        db_handle.enrich_speaker_names_from_voice_profiles(&mut speakers)?;
         // Filter out ghost speakers: voice-library profiles that were enrolled for recognition
         // but never actually spoke in this session (i.e. have no transcript segments).
         let active_ids = db_handle.get_segment_speaker_id_set(&mid_for_db)?;
@@ -1257,8 +1263,13 @@ pub async fn get_speakers(
     .map_err(|e| format!("get_speakers join: {e}"))?
     .map_err(|e: crate::db::DbError| e.to_string())?;
     if let Some(buf) = live {
-        let live_rows = buf.snapshot_speakers();
-        return Ok(merge_live_transcript_speakers_with_disk(live_rows, disk));
+        let mut live_rows = buf.snapshot_speakers();
+        db.enrich_speaker_names_from_voice_profiles(&mut live_rows)
+            .map_err(|e| e.to_string())?;
+        let mut merged = merge_live_transcript_speakers_with_disk(live_rows, disk);
+        db.enrich_speaker_names_from_voice_profiles(&mut merged)
+            .map_err(|e| e.to_string())?;
+        return Ok(merged);
     }
     Ok(disk)
 }

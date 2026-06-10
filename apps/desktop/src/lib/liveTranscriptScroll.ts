@@ -57,8 +57,10 @@ export function followLiveTail(
     requestAnimationFrame(() => {
       scheduledRef.current = false;
       if (!scrollEl.isConnected) return;
+      const target = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
+      if (Math.abs(scrollEl.scrollTop - target) < 1) return;
       suppressUntilMsRef.current = Date.now() + LIVE_TAIL_SCROLL_SUPPRESS_MS;
-      scrollEl.scrollTop = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
+      scrollEl.scrollTop = target;
     });
   });
 }

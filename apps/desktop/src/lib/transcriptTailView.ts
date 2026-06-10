@@ -1,37 +1,74 @@
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
-import { type Sentence, mergePartialIntoSentences } from './transcript.js';
+import type { Sentence } from './transcript.js';
 
 export type TailViewState =
   | { kind: 'none' }
   | {
       kind: 'append';
       sentence: Sentence;
-    }
-  | {
-      kind: 'merge';
-      rowIndex: number;
-      base: Sentence;
-      mergedText: string;
+      /**
+       * When the partial continues the last *incomplete* final, hide that final
+       * from the prefix and show the live text only on the bottom tail row.
+       * Completed lines above are never modified in place.
+       */
+      hideTrailingFinal?: boolean;
+      /** Text of the hidden trailing final — used to merge suffix-only partials. */
+      trailingFinalText?: string;
     };
 
 const SENTENCE_END = /[.!?](?:["'”’])?\s*$/;
+
+function partialExplicitSpeaker(partial: TranscriptSegment): string | null {
+  const sid = partial.speaker_id ?? partial.speakerId ?? null;
+  return sid?.trim() ? sid : null;
+}
+
+/**
+ * True when a *different* speaker has finalized at least one sentence after
+ * `speakerId`'s last sentence in this list. Used to drop stale partial echoes
+ * (common when Speechmatics keeps streaming speaker A with `start_ms: 0` while
+ * speaker B's finals have already landed).
+ */
+function finalsAdvancedPastSpeaker(finalSentences: Sentence[], speakerId: string): boolean {
+  let lastIdx = -1;
+  for (let i = finalSentences.length - 1; i >= 0; i--) {
+    if (finalSentences[i]?.speakerId === speakerId) {
+      lastIdx = i;
+      break;
+    }
+  }
+  if (lastIdx < 0) return false;
+  for (let i = lastIdx + 1; i < finalSentences.length; i++) {
+    const row = finalSentences[i];
+    if (!row?.speakerId || row.speakerId === speakerId) continue;
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Speechmatics partials are usually a full in-flight utterance snapshot; sometimes
+ * only the newest suffix arrives. Never concatenate blindly — avoid "hello hello".
+ */
+export function livePartialDisplayText(
+  trailingFinalText: string | null,
+  partialText: string
+): string {
+  const next = partialText.trim();
+  if (!trailingFinalText) return next;
+  const prev = trailingFinalText.trim();
+  if (!prev) return next;
+  if (next.startsWith(prev)) return next;
+  return `${prev} ${next}`;
+}
 
 /**
  * Derive how the in-flight partial should render **without** rebuilding the
  * full merged sentence array on every partial tick.
  *
- * Previously this called `mergePartialIntoSentences`, which spreads the full
- * `finalSentences` array. At ~3-10 partials per second on a long meeting
- * (thousands of finals) that O(N) copy dominated the caption-rendering hot
- * path and was the single biggest source of "captions feel slower the longer
- * the meeting runs". The merge/append decision and the merged tail text can
- * both be computed in O(1) directly from the last final sentence + the
- * partial — there is no need to touch the prefix at all.
- *
- * Speaker inheritance still walks back through finals when the partial has no
- * explicit `speaker_id`, but that loop bails on the first labelled row and is
- * O(1) in steady state (live partials almost always inherit from the
- * just-landed final).
+ * Live captions always use `append`: the tail row stays at the bottom and
+ * never rewrites completed finals. An incomplete trailing final is hidden
+ * from the prefix while its partial streams on the tail row.
  */
 export function resolveTailViewState(
   finalSentences: Sentence[],
@@ -41,7 +78,9 @@ export function resolveTailViewState(
   const text = partial.text.trim();
   if (!text) return { kind: 'none' };
 
-  let speakerId = partial.speaker_id ?? partial.speakerId ?? null;
+  const explicitSpeaker = partialExplicitSpeaker(partial);
+  let speakerId = explicitSpeaker;
+
   if (!speakerId) {
     for (let i = finalSentences.length - 1; i >= 0; i--) {
       const sid = finalSentences[i]?.speakerId ?? null;
@@ -58,28 +97,75 @@ export function resolveTailViewState(
   const endMs = Number.isFinite(endMsRaw) ? endMsRaw : startMs;
 
   const last = finalSentences[finalSentences.length - 1];
-  if (last && last.speakerId === speakerId && !last.isComplete) {
-    return {
-      kind: 'merge',
-      rowIndex: finalSentences.length - 1,
-      base: last,
-      mergedText: `${last.text} ${text}`,
-    };
+
+  if (last?.speakerId && explicitSpeaker && explicitSpeaker !== last.speakerId) {
+    if (!last.isComplete) {
+      // Speaker B started while speaker A's in-flight final is still open in the
+      // prefix — hide A's abandoned incomplete row so B's tail is the true bottom.
+      return {
+        kind: 'append',
+        hideTrailingFinal: true,
+        sentence: {
+          id: partial.id,
+          speakerId: explicitSpeaker,
+          startMs,
+          endMs,
+          text,
+          speakerUpdatedAt: partial.speaker_updated_at ?? null,
+          speakerUpdateReason: partial.speaker_update_reason ?? null,
+          isComplete: SENTENCE_END.test(text),
+        },
+      };
+    }
+
+    const partialStart = startMs;
+    const lastEnd = last.endMs;
+    // Partial overlaps the current speaker's last final window — stale echo.
+    if (partialStart > 0 && lastEnd > 0 && partialStart < lastEnd) {
+      return { kind: 'none' };
+    }
+    // Partial starts after the latest final — speaker returning mid-meeting.
+    if (partialStart > 0 && lastEnd > 0 && partialStart >= lastEnd) {
+      speakerId = explicitSpeaker;
+    } else if (finalsAdvancedPastSpeaker(finalSentences, explicitSpeaker)) {
+      // `start_ms: 0` partial for speaker A while B (or others) already have
+      // newer finals — keeps A's old line glued to the bottom forever.
+      return { kind: 'none' };
+    } else {
+      // New speaker turn (e.g. B's first words with vendor `start_ms: 0`).
+      speakerId = explicitSpeaker;
+    }
   }
+
+  const continuesLastUtterance =
+    !!last && !last.isComplete && !!speakerId && last.speakerId === speakerId;
+
+  const trailingFinalText = continuesLastUtterance ? last.text : undefined;
+  const displayText = livePartialDisplayText(trailingFinalText ?? null, text);
 
   return {
     kind: 'append',
+    hideTrailingFinal: continuesLastUtterance,
+    ...(trailingFinalText !== undefined ? { trailingFinalText } : {}),
     sentence: {
       id: partial.id,
       speakerId,
-      startMs,
-      endMs,
-      text,
+      startMs: continuesLastUtterance ? last.startMs : startMs,
+      endMs: continuesLastUtterance ? Math.max(last.endMs, endMs) : endMs,
+      text: displayText,
       speakerUpdatedAt: partial.speaker_updated_at ?? null,
       speakerUpdateReason: partial.speaker_update_reason ?? null,
-      isComplete: SENTENCE_END.test(text),
+      isComplete: SENTENCE_END.test(displayText),
     },
   };
+}
+
+/** Prefix row count for live-caption rendering (stable finals above the tail). */
+export function tailPrefixCount(finalSentences: Sentence[], tail: TailViewState): number {
+  if (tail.kind === 'append' && tail.hideTrailingFinal) {
+    return Math.max(0, finalSentences.length - 1);
+  }
+  return finalSentences.length;
 }
 
 /** Full merged list for scroll metrics / playback — cheap when partial is null. */
@@ -88,5 +174,8 @@ export function sentencesWithPartial(
   partial: TranscriptSegment | null
 ): Sentence[] {
   if (!partial) return finalSentences;
-  return mergePartialIntoSentences(finalSentences, partial);
+  const tail = resolveTailViewState(finalSentences, partial);
+  if (tail.kind === 'none') return finalSentences;
+  const prefix = finalSentences.slice(0, tailPrefixCount(finalSentences, tail));
+  return [...prefix, tail.sentence];
 }

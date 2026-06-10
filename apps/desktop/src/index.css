@@ -262,7 +262,7 @@ button:disabled,
 }
 .lumen-transcript-row:not(.transcript-tail) {
   content-visibility: auto;
-  contain-intrinsic-size: auto 3rem;
+  contain-intrinsic-size: auto 4rem;
 }
 /*
  * The live tail row is the one row that mutates every Speechmatics partial
@@ -273,8 +273,77 @@ button:disabled,
  * Chromium/WebView2 which is the dominant runtime on Windows.
  */
 .lumen-transcript-row.transcript-tail {
-  will-change: contents;
-  transform: translateZ(0);
+  /* Avoid compositor promotion — `will-change: contents` + `translateZ(0)`
+     repainted the whole scrollport on every partial word in WebView2. */
+  contain: layout paint style;
+}
+
+/* Live-caption scrollport: browser scroll-anchoring pins the tail without
+   per-word `scrollTop` writes (major flicker source in Pulse / session detail). */
+.lumen-live-transcript-scroll {
+  overflow-anchor: auto;
+}
+
+.lumen-live-transcript-anchor {
+  overflow-anchor: auto;
+  height: 1px;
+}
+
+/* During live capture, keep all rows painted — `content-visibility: auto` on
+   prefix rows flashed when the tail grew and scroll metrics shifted. */
+.lumen-live-transcript-scroll .lumen-transcript-row:not(.transcript-tail) {
+  content-visibility: visible;
+}
+
+/* In-flight live text: static wash — the pulsing animation read as flicker
+   when words streamed in several times per second. */
+.transcript-active.transcript-inflight {
+  animation: none;
+  background-color: var(--lumen-transcript-active-bg);
+}
+
+.lumen-live-transcript-scroll .transcript-cursor {
+  animation: none;
+  opacity: 0.7;
+}
+
+/* Pulse / live scroll: kill highlight pulse — background animation repaints the
+   scrollport on WebView2 while partial text streams in. */
+.lumen-live-transcript-scroll .transcript-active {
+  animation: none;
+  will-change: auto;
+}
+
+.lumen-live-transcript-scroll .lumen-transcript-row-speaking {
+  transition: none;
+}
+
+/* Pulse caption scrollport — overflow-anchor pins the tail; no paint containment. */
+.pulse-live-captions {
+  contain: style;
+  overflow-anchor: auto;
+}
+
+.pulse-live-captions .lumen-transcript-turn--live .lumen-pill-live {
+  display: none;
+}
+
+.pulse-live-captions .lumen-transcript-row,
+.pulse-live-captions .transcript-partial-tail-wrapper {
+  animation: none !important;
+  transition: none !important;
+}
+
+/* Pulse: static tail text — highlight washes repaint the WebView2 scrollport every partial. */
+.pulse-live-captions .transcript-active,
+.pulse-live-captions .transcript-inflight {
+  animation: none !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+
+.pulse-live-captions .lumen-transcript-turn-text {
+  background: transparent !important;
 }
 
 /*
@@ -325,6 +394,221 @@ button:disabled,
 /* Show the shadow only when the list is actually scrolled down */
 .transcript-scrolled .transcript-scroll-shadow-top {
   opacity: 1;
+}
+
+/* ── Speaker inline naming & quick picker ─────────────────────────────────── */
+
+.lumen-speaker-inline-chip {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 9999px;
+  border: 1px solid var(--lumen-glass-border);
+  background: var(--lumen-glass-fill-strong);
+}
+
+.lumen-speaker-inline-chip--unnamed {
+  border-style: dashed;
+  border-color: var(--lumen-input-border);
+  background: var(--lumen-input-fill);
+}
+
+.lumen-speaker-inline-chip-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  max-width: 10rem;
+  padding: 0.25rem 0.5rem 0.25rem 0.375rem;
+  border-radius: 9999px 0 0 9999px;
+  text-align: left;
+}
+
+.lumen-speaker-inline-chip--unnamed .lumen-speaker-inline-chip-main {
+  max-width: none;
+  padding: 0.15rem 0.4rem 0.15rem 0.3rem;
+  font-size: 0.8125rem;
+}
+
+.lumen-speaker-inline-more {
+  padding: 0.25rem 0.45rem;
+  border-radius: 0 9999px 9999px 0;
+  font-size: 0.875rem;
+  line-height: 1;
+  color: var(--lumen-text-muted);
+  border-left: 1px solid var(--lumen-glass-border);
+}
+
+.lumen-speaker-inline-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  min-width: 5.5rem;
+  max-width: 11rem;
+  padding: 0.2rem 0.45rem;
+  border-radius: 9999px;
+  border: 1px solid var(--lumen-input-border-focus);
+  background: var(--lumen-input-fill);
+}
+
+.lumen-speaker-inline-field--unnamed {
+  min-width: 4.5rem;
+  max-width: 9rem;
+}
+
+.lumen-speaker-inline-dot {
+  height: 0.5rem;
+  width: 0.5rem;
+  flex-shrink: 0;
+  border-radius: 9999px;
+}
+
+.lumen-speaker-quick-picker {
+  max-height: min(20rem, 55vh);
+  display: flex;
+  flex-direction: column;
+}
+
+.lumen-speaker-quick-picker-label {
+  flex-shrink: 0;
+  padding: 0.625rem 0.75rem 0.25rem;
+  font-size: 0.6875rem;
+  line-height: 1.35;
+  color: var(--lumen-text-secondary);
+}
+
+.lumen-speaker-quick-options {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  border-top: 1px solid var(--lumen-popover-border);
+  scrollbar-width: thin;
+}
+
+.lumen-speaker-quick-section + .lumen-speaker-quick-section {
+  border-top: 1px solid var(--lumen-popover-border);
+}
+
+.lumen-speaker-quick-section-label {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 0.35rem 0.75rem;
+  font-size: 0.625rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--lumen-text-tertiary);
+  background: var(--lumen-popover-fill);
+}
+
+.lumen-speaker-quick-option {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.45rem 0.75rem;
+  text-align: left;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--lumen-text-primary);
+  background: transparent;
+  border: none;
+}
+
+.lumen-speaker-quick-option--muted {
+  flex-shrink: 0;
+  border-top: 1px solid var(--lumen-popover-border);
+  font-size: 0.75rem;
+  font-weight: 400;
+  color: var(--lumen-text-muted);
+}
+
+.lumen-speaker-quick-option-dot {
+  height: 0.45rem;
+  width: 0.45rem;
+  flex-shrink: 0;
+  border-radius: 9999px;
+}
+
+/* ── Conversation-style transcript turns ──────────────────────────────────── */
+
+.lumen-transcript-turn {
+  padding: 0.35rem 0;
+}
+
+.lumen-transcript-turn-meta {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-height: 1.25rem;
+}
+
+.lumen-transcript-turn-dot {
+  height: 0.45rem;
+  width: 0.45rem;
+  flex-shrink: 0;
+  border-radius: 9999px;
+}
+
+.lumen-transcript-turn-colon {
+  font-size: 0.8125rem;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.lumen-transcript-speaker-name {
+  max-width: 12rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border-radius: 0.25rem;
+  padding: 0 0.125rem;
+  font-size: 0.8125rem;
+  font-weight: 700;
+  line-height: 1.2;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+}
+
+.lumen-transcript-speaker-name--open {
+  background: var(--lumen-hover-surface);
+}
+
+.lumen-transcript-turn-text {
+  margin: 0.2rem 0 0 2.65rem;
+  color: var(--lumen-text-primary);
+}
+
+.lumen-transcript-turn--live .lumen-transcript-turn-text {
+  border-radius: 0.5rem;
+  padding: 0.15rem 0.35rem;
+  margin-left: calc(2.65rem - 0.35rem);
+}
+
+.lumen-transcript-time {
+  flex-shrink: 0;
+  min-width: 2.4rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.625rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--lumen-text-muted);
+  background: transparent;
+  border: none;
+  padding: 0;
+  cursor: default;
+}
+
+button.lumen-transcript-time--clickable {
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-color: transparent;
+  text-underline-offset: 2px;
+  transition: color 150ms ease, text-decoration-color 150ms ease;
+}
+
+button.lumen-transcript-time--clickable:hover {
+  color: var(--lumen-text-secondary);
+  text-decoration-color: var(--lumen-text-tertiary);
 }
 
 /* Modal destructive confirm — `--lumen-error` is tuned per theme (not Tailwind rose pastels). */

@@ -1,12 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import {
+  SPEAKER_PALETTE_SIZE,
   type Sentence,
   appendSegmentsToSentences,
   groupIntoSentences,
   mergePartialIntoSentences,
   sentenceIndexAtPlayhead,
   sentenceIndexAtRecapJump,
+  speakerColor,
+  speakerPaletteSlot,
 } from './transcript.js';
 
 function P(
@@ -180,7 +183,7 @@ describe('mergePartialIntoSentences', () => {
     expect(out[1]?.text).toBe('next thought');
   });
 
-  it('appends partial as a new row when speaker changes', () => {
+  it('hides abandoned incomplete final when partial speaker changes', () => {
     const finals: Sentence[] = [
       S({
         id: 'seg-1',
@@ -195,16 +198,13 @@ describe('mergePartialIntoSentences', () => {
       finals,
       P({ id: 'partial:m', text: 'world', speaker_id: 'spk-2', start_ms: 1000, end_ms: 1500 })
     );
-    expect(out).toHaveLength(2);
-    expect(out[1]?.id).toBe('partial:m');
-    expect(out[1]?.speakerId).toBe('spk-2');
+    expect(out).toHaveLength(1);
+    expect(out[0]?.id).toBe('partial:m');
+    expect(out[0]?.speakerId).toBe('spk-2');
+    expect(out[0]?.text).toBe('world');
   });
 
-  it('MERGES partial into prior row when speaker matches and prior is INCOMPLETE', () => {
-    // Regression: "ABC jumps to previous line, DEF appears below, then DEF
-    // also jumps" pattern. The partial must stay on the row it will live on
-    // once the matching final commits — otherwise React re-keys and the user
-    // sees the text visibly migrate.
+  it('streams continuation on the bottom row without rewriting the hidden incomplete final', () => {
     const finals: Sentence[] = [
       S({
         id: 'seg-1',
@@ -220,7 +220,7 @@ describe('mergePartialIntoSentences', () => {
       P({ id: 'partial:m', text: 'world', speaker_id: 'spk-1', start_ms: 1000, end_ms: 1500 })
     );
     expect(out).toHaveLength(1);
-    expect(out[0]?.id).toBe('seg-1'); // React key stays the same!
+    expect(out[0]?.id).toBe('partial:m');
     expect(out[0]?.text).toBe('Hello world');
     expect(out[0]?.endMs).toBe(1500);
   });
@@ -253,7 +253,7 @@ describe('mergePartialIntoSentences', () => {
     expect(out[2]?.speakerId).toBe('spk-1');
   });
 
-  it('marks merged sentence complete when partial text itself ends a sentence', () => {
+  it('marks tail sentence complete when partial text ends a sentence', () => {
     const finals: Sentence[] = [
       S({
         id: 'seg-1',
@@ -334,5 +334,32 @@ describe('appendSegmentsToSentences', () => {
     expect(next).toHaveLength(1);
     expect(next[0]?.text).toBe('Hello world.');
     expect(next[0]?.isComplete).toBe(true);
+  });
+});
+
+describe('speakerPaletteSlot', () => {
+  it('spreads the first meeting speakers across distant hue slots', () => {
+    const firstEight = [0, 1, 2, 3, 4, 5, 6, 7].map(speakerPaletteSlot);
+    expect(firstEight).toEqual([0, 11, 22, 3, 14, 25, 6, 17]);
+    expect(new Set(firstEight).size).toBe(8);
+  });
+
+  it('visits every palette slot once before repeating', () => {
+    const slots = Array.from({ length: SPEAKER_PALETTE_SIZE }, (_, i) => speakerPaletteSlot(i));
+    expect(new Set(slots).size).toBe(SPEAKER_PALETTE_SIZE);
+  });
+});
+
+describe('speakerColor', () => {
+  it('maps adjacent speakers in order to distinct CSS palette vars', () => {
+    const order = ['sp-a', 'sp-b', 'sp-c', 'sp-d'];
+    const lineColors = order.map((id) => speakerColor(id, order).lineStyle.color);
+    expect(lineColors).toEqual([
+      'var(--lumen-speaker-line-0)',
+      'var(--lumen-speaker-line-11)',
+      'var(--lumen-speaker-line-22)',
+      'var(--lumen-speaker-line-3)',
+    ]);
+    expect(new Set(lineColors).size).toBe(4);
   });
 });

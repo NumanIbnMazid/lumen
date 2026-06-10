@@ -1,25 +1,32 @@
 import {
-  type ReactNode,
   type RefObject,
   createContext,
+  memo,
   useContext,
-  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
 } from 'react';
-import { subscribeToPartialText, useTranscriptPartial } from '../hooks/useTranscript.js';
+import { useTranscriptPartial } from '../hooks/useTranscript.js';
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import { followLiveTail } from '../lib/liveTranscriptScroll.js';
-import type { Sentence } from '../lib/transcript.js';
-import { type TailViewState, resolveTailViewState } from '../lib/transcriptTailView.js';
+import {
+  type TailViewState,
+  resolveTailViewState,
+  tailPrefixCount,
+} from '../lib/transcriptTailView.js';
+import {
+  LiveTranscriptFinalsBlock,
+  type LiveTranscriptLiveBodyProps,
+} from './LiveTranscriptLiveBody.js';
+import { LiveTranscriptPartialTail } from './LiveTranscriptPartialTail.js';
 
 const EMPTY_TAIL: TailViewState = { kind: 'none' };
 
 interface LiveTranscriptPartialLayerContextValue {
   partialSegment: TranscriptSegment | null;
   tail: TailViewState;
-  /** Finals rows rendered in the stable prefix (excludes merge target). */
+  /** Finals rows rendered in the stable prefix (excludes hidden trailing incomplete). */
   prefixCount: number;
 }
 
@@ -36,15 +43,21 @@ export function useLiveTranscriptPartialLayer(): LiveTranscriptPartialLayerConte
   );
 }
 
-interface LiveTranscriptPartialLayerProps {
+export interface LiveTranscriptPartialLayerProps extends LiveTranscriptLiveBodyProps {
   meetingId: string;
   isActive: boolean;
-  finalSentences: Sentence[];
   scrollRef: RefObject<HTMLDivElement | null>;
-  atBottom: boolean;
+  /** Read through a ref so caption cores stay memoised without scroll-state churn. */
+  atBottomRef: RefObject<boolean>;
   isLiveTailFollowMode: boolean;
+  /**
+   * When true, per-word partial growth uses overflow-anchor only (Pulse).
+   * Structural stick-to-bottom still runs when {@link isLiveTailFollowMode}.
+   */
+  anchorOnlyScroll?: boolean;
+  /** Bumps tail speaker chrome when assigned names change (stable-speaker Pulse path). */
+  tailSpeakerRevision?: string | undefined;
   suppressScrollHandlerUntilRef: RefObject<number>;
-  children: ReactNode;
 }
 
 /**
@@ -52,15 +65,24 @@ interface LiveTranscriptPartialLayerProps {
  * `LiveTranscript`. Only this subtree re-renders on ~3 Hz partial events, so
  * the session shell, speaker strip, and virtualized finals prefix stay stable.
  */
-export function LiveTranscriptPartialLayer({
+export const LiveTranscriptPartialLayer = memo(function LiveTranscriptPartialLayer({
   meetingId,
   isActive,
   finalSentences,
   scrollRef,
-  atBottom,
+  atBottomRef,
   isLiveTailFollowMode,
+  anchorOnlyScroll = false,
+  tailSpeakerRevision,
   suppressScrollHandlerUntilRef,
-  children,
+  shouldVirtualize,
+  virtualWindow,
+  renderRow,
+  speakerName,
+  color,
+  formatTime,
+  speakerMetaTitle,
+  speakerCorrection,
 }: LiveTranscriptPartialLayerProps) {
   const partialSegment = useTranscriptPartial(meetingId, { isActive });
   const tail = useMemo(
@@ -72,8 +94,11 @@ export function LiveTranscriptPartialLayer({
   // here for the sole purpose of inspecting `merged.length` — on a long
   // meeting with thousands of finals that copy ran at the partial cadence
   // (3-10 Hz) and dominated the caption-rendering hot path.
-  const prefixCount =
-    tail.kind === 'merge' ? Math.max(0, finalSentences.length - 1) : finalSentences.length;
+  const prefixCount = tailPrefixCount(finalSentences, tail);
+  const prefixSentences = useMemo(
+    () => finalSentences.slice(0, prefixCount),
+    [finalSentences, prefixCount]
+  );
 
   const tailFollowScheduledRef = useRef(false);
   // Structural-change scroll follow: fires when tail kind/identity changes
@@ -81,43 +106,37 @@ export function LiveTranscriptPartialLayer({
   // growth inside the same in-flight sentence we subscribe imperatively
   // below — the React tree intentionally does *not* re-render at that
   // cadence, so a deps-driven layout effect would miss those updates.
-  const tailFingerprint =
-    tail.kind === 'merge'
-      ? `merge:${tail.rowIndex}`
-      : tail.kind === 'append'
-        ? `append:${tail.sentence.id}`
-        : `none:${finalSentences.length}`;
+  // Scroll follow on structural changes only — not per-word partial growth (CSS
+  // overflow-anchor handles that). Omit last-final text length so an in-flight
+  // final growing in the prefix does not queue redundant scrollTop writes.
+  const scrollFollowKey = useMemo(() => {
+    const tailKey =
+      tail.kind === 'append'
+        ? `append:${tail.sentence.id}|${tail.sentence.speakerId ?? ''}|${tail.hideTrailingFinal ? 'hide' : 'full'}`
+        : 'none';
+    return `${prefixCount}|${finalSentences.length}|${tailKey}`;
+  }, [finalSentences.length, prefixCount, tail]);
 
+  const isLiveTailFollowModeRef = useRef(isLiveTailFollowMode);
+  isLiveTailFollowModeRef.current = isLiveTailFollowMode;
+
+  // Structural tail changes only — in-flight word growth uses overflow-anchor
+  // (and optional coalesced partial pin when anchorOnlyScroll is set).
   // biome-ignore lint/correctness/useExhaustiveDependencies: scroll when tail structure changes
   useLayoutEffect(() => {
-    if (!isLiveTailFollowMode || !atBottom) return;
+    if (!isLiveTailFollowModeRef.current || !atBottomRef.current) return;
     followLiveTail(
       scrollRef.current,
       suppressScrollHandlerUntilRef as { current: number },
       tailFollowScheduledRef
     );
-  }, [tailFingerprint, atBottom, isLiveTailFollowMode, scrollRef, suppressScrollHandlerUntilRef]);
-
-  // Live-tail follow on every text-only partial update. Subscribes once per
-  // meetingId; the latest `isLiveTailFollowMode` / `atBottom` values are
-  // read through refs so we never tear down the subscription when the user
-  // scrolls (a common cause of "captions fell off the bottom and stopped
-  // auto-scrolling" on long meetings). `followLiveTail` is rAF-coalesced —
-  // a burst of partials in the same frame collapses to one scrollTop write.
-  const isLiveTailFollowModeRef = useRef(isLiveTailFollowMode);
-  isLiveTailFollowModeRef.current = isLiveTailFollowMode;
-  const atBottomRef = useRef(atBottom);
-  atBottomRef.current = atBottom;
-  useEffect(() => {
-    return subscribeToPartialText(meetingId, () => {
-      if (!isLiveTailFollowModeRef.current || !atBottomRef.current) return;
-      followLiveTail(
-        scrollRef.current,
-        suppressScrollHandlerUntilRef as { current: number },
-        tailFollowScheduledRef
-      );
-    });
-  }, [meetingId, scrollRef, suppressScrollHandlerUntilRef]);
+  }, [
+    scrollFollowKey,
+    isLiveTailFollowMode,
+    scrollRef,
+    suppressScrollHandlerUntilRef,
+    atBottomRef,
+  ]);
 
   const value = useMemo(
     () => ({ partialSegment, tail, prefixCount }),
@@ -126,7 +145,25 @@ export function LiveTranscriptPartialLayer({
 
   return (
     <LiveTranscriptPartialLayerContext.Provider value={value}>
-      {children}
+      <LiveTranscriptFinalsBlock
+        prefixSentences={prefixSentences}
+        shouldVirtualize={shouldVirtualize}
+        virtualWindow={virtualWindow}
+        renderRow={renderRow}
+      />
+      <LiveTranscriptPartialTail
+        meetingId={meetingId}
+        scrollRef={scrollRef}
+        atBottomRef={atBottomRef}
+        suppressScrollHandlerUntilRef={suppressScrollHandlerUntilRef}
+        pinPartialGrowth={anchorOnlyScroll}
+        speakerName={speakerName}
+        color={color}
+        formatTime={formatTime}
+        speakerMetaTitle={speakerMetaTitle}
+        {...(tailSpeakerRevision ? { speakerLabelsRevision: tailSpeakerRevision } : {})}
+        {...(speakerCorrection ? { speakerCorrection } : {})}
+      />
     </LiveTranscriptPartialLayerContext.Provider>
   );
-}
+});
