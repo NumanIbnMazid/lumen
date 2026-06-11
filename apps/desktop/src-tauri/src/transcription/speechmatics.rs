@@ -1518,6 +1518,20 @@ fn try_apply_wire_label_name_on_final(
     let Some(profile_id) = parse_enrollment_wire_label(raw) else {
         return false;
     };
+    // Steady-state fast paths — partials arrive several times per second and
+    // must not pay 2-3 DB queries once the outcome is already decided:
+    // the cluster is already linked to this profile and no other cluster
+    // contends for it (recognition would no-op; a contending cluster must
+    // still fall through so GUARD 1 can merge the duplicate), or the label is
+    // user/merge-redirected (GUARD 0 would skip it anyway).
+    if buf.voice_profile_id_for_label(mapped).as_deref() == Some(profile_id)
+        && !buf.voice_profile_linked_to_other_cluster(mapped, profile_id)
+    {
+        return false;
+    }
+    if buf.redirected_speaker_id_for_label(mapped).is_some() {
+        return false;
+    }
     let Ok(Some(name)) = db.voice_profile_display_name(profile_id) else {
         return false;
     };
@@ -2450,6 +2464,71 @@ mod tests {
             alice_count, 1,
             "exactly one cluster may carry Alice's voice profile per session"
         );
+    }
+
+    #[test]
+    fn wire_label_merge_does_not_resurrect_ghost_on_partials() {
+        // Field regression "5 participants → ~20 speakers": once GUARD 1 has
+        // merged the wire-label cluster into the canonical row, subsequent
+        // partials bearing the same wire label must resolve to the canonical
+        // speaker and must NOT recreate an anonymous ghost cluster (which
+        // GUARD 0 would then keep permanently unnamed in the strip).
+        use crate::live_transcript_buffer::LiveTranscriptBuffer;
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        db.insert_meeting("m-no-ghost").unwrap();
+        let profile_id = db.upsert_voice_profile_by_name("Alice").unwrap();
+        mark_profile_manually_confirmed(&db, &profile_id);
+        db.insert_voice_profile_identifier(&profile_id, "speechmatics", "stored-print")
+            .unwrap();
+
+        let buffer = LiveTranscriptBuffer::new("m-no-ghost".to_string());
+        // Alice's warm-up words land on a native anonymous cluster S1.
+        let (s1_row, _) = buffer.push_final_segment(0, 100, "a".into(), None, None, Some("S1"));
+        let s1_id = s1_row.speaker_id.expect("s1 id");
+
+        // Biometric lock: the wire label allocates a fresh L1 cluster and the
+        // word-stream recognition names it Alice.
+        let wire = enrollment_wire_label(&profile_id);
+        let (l1_sid, changed) = resolve_live_partial_speaker_id(&db, &buffer, &wire);
+        assert!(
+            changed,
+            "first wire sighting creates + names the L1 cluster"
+        );
+        let l1_sid = l1_sid.expect("l1 speaker id");
+        assert_ne!(l1_sid, s1_id);
+
+        // User manually renames the warm-up cluster S1 to Alice as well —
+        // the same physical person now claims two clusters.
+        buffer.apply_speaker_name_if_in_buffer(&s1_id, "Alice");
+        assert!(buffer.apply_voice_profile_link_in_buffer(&s1_id, &profile_id));
+
+        // Next wire partial: GUARD 1 merges the duplicate L1 into S1.
+        let (sid_after_merge, merged) = resolve_live_partial_speaker_id(&db, &buffer, &wire);
+        assert!(merged, "wire collision must merge the duplicate cluster");
+        assert_eq!(sid_after_merge.as_deref(), Some(s1_id.as_str()));
+        assert_eq!(buffer.snapshot_speakers().len(), 1);
+
+        // Every subsequent wire partial resolves to the canonical speaker
+        // without recreating a ghost row or reporting metadata churn.
+        for _ in 0..3 {
+            let (sid, changed) = resolve_live_partial_speaker_id(&db, &buffer, &wire);
+            assert_eq!(sid.as_deref(), Some(s1_id.as_str()));
+            assert!(!changed, "steady-state partials must not mutate speakers");
+            assert_eq!(
+                buffer.snapshot_speakers().len(),
+                1,
+                "merged cluster must not resurrect as a ghost row"
+            );
+        }
+        // Finals on the wire label also land on the canonical speaker.
+        let (final_row, new_speaker) =
+            buffer.push_final_segment(200, 300, "b".into(), None, None, {
+                let mapped = buffer.resolve_wire_label_to_internal(&wire);
+                assert_eq!(mapped.as_deref(), Some("S1"), "wire remapped to canonical");
+                Some("S1")
+            });
+        assert!(!new_speaker);
+        assert_eq!(final_row.speaker_id.as_deref(), Some(s1_id.as_str()));
     }
 
     #[test]

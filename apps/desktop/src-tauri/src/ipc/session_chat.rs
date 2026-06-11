@@ -56,7 +56,7 @@ pub fn send_chat_message(
     // the AI falls back to reading completed segments from SQLite.
     let live_snapshot = audio.live_transcript_if_matches(&meeting_id).map(|buf| {
         let segments = buf.snapshot_segments();
-        let speakers = buf.snapshot_speakers();
+        let speakers = buf.snapshot_speakers_for_ui();
         let elapsed_ms = segments.iter().map(|s| s.end_ms as u64).max().unwrap_or(0);
         crate::session_chat_ai::LiveSnapshot {
             segments,

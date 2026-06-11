@@ -238,7 +238,10 @@ pub(crate) fn transcript_json_from_live_buffer(
     metadata_source: &str,
 ) -> Result<Option<TranscriptJson>, DbError> {
     let segments = buffer.snapshot_segments();
-    let mut speakers = buffer.snapshot_speakers();
+    // Filtered snapshot: anonymous zero-segment ghost rows (proactive
+    // partial/SpeakersResult creations, abandoned forks) must not be
+    // persisted into SQLite or the synced transcript document.
+    let mut speakers = buffer.snapshot_speakers_for_ui();
     if speakers.is_empty() && segments.is_empty() {
         return Ok(None);
     }
