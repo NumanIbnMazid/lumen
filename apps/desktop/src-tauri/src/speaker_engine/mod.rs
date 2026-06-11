@@ -216,10 +216,6 @@ impl SpeakerEngine {
         }
     }
 
-    pub fn meeting_id(&self) -> &str {
-        &self.meeting_id
-    }
-
     fn read(&self) -> std::sync::RwLockReadGuard<'_, EngineState> {
         self.state.read().unwrap_or_else(|e| e.into_inner())
     }
@@ -353,10 +349,6 @@ impl SpeakerEngine {
         let resolved = self.resolve_label(label)?;
         self.write().active_partial = None;
         Some(resolved)
-    }
-
-    pub fn clear_active_partial(&self) {
-        self.write().active_partial = None;
     }
 
     pub fn active_partial_cluster_id(&self) -> Option<String> {
@@ -991,15 +983,6 @@ impl SpeakerEngine {
             .clusters
             .get(cluster_id)
             .map(|c| c.label.clone())
-    }
-
-    /// Cluster currently carrying `profile_id`, if any.
-    pub fn cluster_id_for_profile(&self, profile_id: &str) -> Option<String> {
-        self.read()
-            .clusters
-            .values()
-            .find(|c| c.identity.profile_id() == Some(profile_id))
-            .map(|c| c.id.clone())
     }
 
     /// Profile linked to the cluster behind `label`, if any.

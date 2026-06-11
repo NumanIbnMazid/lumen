@@ -10251,6 +10251,7 @@ mod streaming_insert_tests {
         assert_eq!(pending, vec!["print-a"]);
     }
 
+    #[test]
     fn enrich_speaker_names_from_voice_profiles_fills_display_name() {
         let (db, mid) = fresh_db_with_meeting();
         let vp_id = db.upsert_voice_profile_by_name("Alice").expect("profile");

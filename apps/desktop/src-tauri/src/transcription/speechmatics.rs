@@ -31,7 +31,8 @@ use crate::{
     audio::AudioRingBuffer,
     db::{DbHandle, SpeakerRow},
     ipc::settings::LiveTranscriptUplinkSettings,
-    live_transcript_buffer::{LiveTranscriptBuffer, VoiceProfileRecognitionSource},
+    live_transcript_buffer::LiveTranscriptBuffer,
+    speaker_engine::{gates, RecognitionSource},
 };
 
 /// Emit from the Speechmatics worker without blocking that thread on WebView2
@@ -97,18 +98,12 @@ const MAX_PER_PROFILE_ENROLLMENT_IDENTIFIERS: usize = 4;
 /// ship display names ("Alice") as enrollment labels — those would conflict
 /// with user-typed names and a vendor false-positive would echo "Alice" on
 /// every word it thought matched. The opaque `lumen-{profile_id}` form keeps
-/// the wire label machine-readable so we can route it through a session-local
-/// `L{n}` cluster (see `LiveTranscriptBuffer::resolve_wire_label_to_internal`).
-pub const ENROLLMENT_WIRE_LABEL_PREFIX: &str = "lumen-";
+/// the wire label machine-readable so the speaker engine can route it through
+/// a session-local `L{n}` cluster.
+pub use crate::speaker_engine::{parse_enrollment_wire_label, ENROLLMENT_WIRE_LABEL_PREFIX};
 
 pub fn enrollment_wire_label(profile_id: &str) -> String {
     format!("{ENROLLMENT_WIRE_LABEL_PREFIX}{profile_id}")
-}
-
-pub fn parse_enrollment_wire_label(label: &str) -> Option<&str> {
-    label
-        .strip_prefix(ENROLLMENT_WIRE_LABEL_PREFIX)
-        .filter(|s| !s.is_empty())
 }
 
 #[derive(Clone)]
@@ -874,14 +869,14 @@ fn build_speechmatics_enrollments(db: &Arc<DbHandle>) -> Result<Vec<Enrollment>,
         let user_confirmed = db
             .voice_profile_has_user_confirmation(&profile_id)
             .unwrap_or(false);
-        if !user_confirmed && identifiers.len() < MIN_STORED_PRINTS_FOR_WIRE_ONLY {
+        if !user_confirmed && identifiers.len() < gates::MIN_STORED_PRINTS_FOR_WIRE_ONLY {
             log::debug!(
                 "[speechmatics] skip enrollment for profile '{}' ({}) — not user-confirmed \
                  and only {} print(s) (need {} or a prior rename)",
                 profile_name,
                 profile_id,
                 identifiers.len(),
-                MIN_STORED_PRINTS_FOR_WIRE_ONLY
+                gates::MIN_STORED_PRINTS_FOR_WIRE_ONLY
             );
             continue;
         }
@@ -956,27 +951,6 @@ fn persist_speakers_result(
     }
 }
 
-/// Minimum overlapping prints before auto-attaching a profile to a **new** cluster.
-const MIN_PRINTS_FOR_AUTO_RECOGNITION: usize = 3;
-
-/// Minimum incoming prints in a SpeakersResult batch before we evaluate a match.
-const MIN_INCOMING_IDENTIFIERS: usize = 2;
-
-/// Overlap hits must cover at least this fraction of the incoming identifier set.
-const MIN_OVERLAP_RATIO: f64 = 0.45;
-
-/// Best profile must beat the runner-up by at least this many overlapping prints.
-const MIN_RUNNER_UP_MARGIN: usize = 2;
-
-/// Minimum Jaccard similarity between session prints and stored enrollment.
-const MIN_PROFILE_JACCARD: f64 = 0.35;
-
-/// Minimum session prints before a wire-label echo may be considered.
-const MIN_WIRE_SESSION_PRINTS: usize = 2;
-
-/// Stored prints required to ship / trust auto-established profiles (no manual rename).
-const MIN_STORED_PRINTS_FOR_WIRE_ONLY: usize = 3;
-
 fn trimmed_identifiers(identifiers: &[String]) -> Vec<String> {
     identifiers
         .iter()
@@ -986,55 +960,40 @@ fn trimmed_identifiers(identifiers: &[String]) -> Vec<String> {
 }
 
 /// Precision-first print-overlap gate — rejects ambiguous and weak matches.
+/// DB-coupled wrapper: fetches the strongest stored candidate and feeds the
+/// pure gate in [`gates::evaluate_print_overlap_candidate`].
 fn evaluate_print_overlap_match(
     db: &DbHandle,
     identifiers: &[String],
     min_hits: usize,
 ) -> Option<(String, String)> {
     let trimmed = trimmed_identifiers(identifiers);
-    if trimmed.len() < MIN_INCOMING_IDENTIFIERS {
+    if trimmed.len() < gates::MIN_INCOMING_IDENTIFIERS {
         return None;
     }
     let (best_id, best_name, best_hits, second_hits) =
         db.strongest_voice_profile_match_top_two(&trimmed).ok()??;
-    if best_hits < min_hits {
-        return None;
-    }
-    let ratio = best_hits as f64 / trimmed.len() as f64;
-    if ratio < MIN_OVERLAP_RATIO {
-        log::debug!(
-            "[speechmatics] overlap ratio {:.2} below {:.2} for profile '{}'",
-            ratio,
-            MIN_OVERLAP_RATIO,
-            best_name
-        );
-        return None;
-    }
-    if second_hits > 0 && best_hits.saturating_sub(second_hits) < MIN_RUNNER_UP_MARGIN {
-        log::debug!(
-            "[speechmatics] ambiguous profile match for '{}': best={} second={}",
-            best_name,
-            best_hits,
-            second_hits
-        );
-        return None;
-    }
-    if let Ok(stored) = db.speechmatics_identifiers_for_profile(&best_id) {
-        if !stored.is_empty() {
-            let j = crate::live_transcript_buffer::jaccard_similarity(&stored, &trimmed);
-            if j < MIN_PROFILE_JACCARD {
-                log::debug!(
-                    "[speechmatics] Jaccard {:.2} below {:.2} for profile '{}' — \
-                     likely similar-but-different voice",
-                    j,
-                    MIN_PROFILE_JACCARD,
-                    best_name
-                );
-                return None;
-            }
+    let stored = db
+        .speechmatics_identifiers_for_profile(&best_id)
+        .unwrap_or_default();
+    match gates::evaluate_print_overlap_candidate(
+        &trimmed,
+        best_hits,
+        second_hits,
+        &stored,
+        min_hits,
+    ) {
+        gates::OverlapVerdict::Match => Some((best_id, best_name)),
+        gates::OverlapVerdict::Reject => {
+            log::debug!(
+                "[speechmatics] print-overlap gate rejected profile '{}' \
+                 (best={best_hits}, second={second_hits}, incoming={})",
+                best_name,
+                trimmed.len()
+            );
+            None
         }
     }
-    Some((best_id, best_name))
 }
 
 /// When may we trust a Speechmatics enrollment wire-label echo (`lumen-{pid}`)?
@@ -1055,20 +1014,20 @@ fn wire_label_recognition_allowed(db: &DbHandle, profile_id: &str, identifiers: 
     let stored = db
         .count_speechmatics_identifiers_for_profile(profile_id)
         .unwrap_or(0);
-    if user_confirmed && stored >= 1 {
-        return true;
-    }
-    if stored >= MIN_STORED_PRINTS_FOR_WIRE_ONLY {
+    if gates::wire_echo_trusted(user_confirmed, stored) {
+        if user_confirmed && stored >= 1 {
+            return true;
+        }
         if identifiers.is_empty() {
             return true;
         }
-        return identifiers.len() >= MIN_WIRE_SESSION_PRINTS;
+        return identifiers.len() >= gates::MIN_WIRE_SESSION_PRINTS;
     }
-    if identifiers.len() < MIN_WIRE_SESSION_PRINTS {
+    if identifiers.len() < gates::MIN_WIRE_SESSION_PRINTS {
         return false;
     }
     if let Some((matched_id, _)) =
-        evaluate_print_overlap_match(db, identifiers, MIN_PRINTS_FOR_AUTO_RECOGNITION)
+        evaluate_print_overlap_match(db, identifiers, gates::MIN_PRINTS_FOR_AUTO_RECOGNITION)
     {
         return matched_id == profile_id;
     }
@@ -1094,35 +1053,25 @@ fn apply_speakers_result_to_live_buffer(
             continue;
         }
 
-        // Resolve a Speechmatics enrollment wire label (`lumen-{pid}`) to the
-        // session-local `S{n}` cluster it was first mapped to. This keeps the
-        // pending-print stash and the cross-cluster GUARD operating on the
-        // same key the word stream wrote segments under.
-        let stash_label = buf
-            .resolve_wire_label_to_internal(label)
-            .unwrap_or_else(|| label.to_string());
-
-        // Stash the per-session voice-prints on this diarization cluster so a
+        // Stash the per-session voice-prints on this label's cluster so a
         // later `assign_speaker_name` can promote them to the voice library.
-        // `merge_pending_identifiers_for_label` forks a fresh cluster when prints
-        // are disjoint, so recycled labels don't collapse two voices into one row.
-        let merge = buf.merge_pending_identifiers_for_label(&stash_label, &identifiers);
-        if merge.changed {
-            changed = true;
-        }
-        let recognition_label = merge.forked_to_label.as_deref().unwrap_or(&stash_label);
-        if buf.ensure_speaker_row_for_label(recognition_label) {
-            changed = true;
-        }
+        // The engine resolves enrollment wire labels (`lumen-{pid}`) through
+        // its alias index and forks a fresh cluster when the prints say the
+        // vendor recycled the label — recognition below then operates on
+        // whatever cluster the label NOW resolves to.
+        let Some(outcome) = buf.observe_prints_for_label(label, &identifiers) else {
+            continue;
+        };
+        changed |= outcome.changed;
 
         if let Some(pid) = parse_enrollment_wire_label(label) {
             if let Ok(Some(name)) = db.voice_profile_display_name(pid) {
                 if wire_label_recognition_allowed(db, pid, &identifiers)
                     && buf.apply_voice_profile_recognition_for_label(
-                        recognition_label,
+                        label,
                         pid,
                         &name,
-                        VoiceProfileRecognitionSource::WireLabel,
+                        RecognitionSource::WireEcho,
                     )
                 {
                     changed = true;
@@ -1160,7 +1109,7 @@ fn apply_speakers_result_to_live_buffer(
         // `build_speechmatics_enrollments` can ship them. This is the primary
         // fix for the "speaker renamed during session but not recognised in
         // next session" failure mode.
-        if let Some(existing_vp_id) = buf.voice_profile_id_for_label(recognition_label) {
+        if let Some(existing_vp_id) = buf.voice_profile_id_for_label(label) {
             for ident in &identifiers {
                 if let Err(e) =
                     db.insert_voice_profile_identifier(&existing_vp_id, "speechmatics", ident)
@@ -1180,11 +1129,11 @@ fn apply_speakers_result_to_live_buffer(
             // recognise sibling clusters in case of a false-positive guard.
         }
 
-        let cluster_already_linked = buf.voice_profile_id_for_label(recognition_label).is_some();
+        let cluster_already_linked = buf.voice_profile_id_for_label(label).is_some();
         let min_required = if cluster_already_linked {
-            2
+            gates::MIN_PRINTS_FOR_RECONFIRMATION
         } else {
-            MIN_PRINTS_FOR_AUTO_RECOGNITION
+            gates::MIN_PRINTS_FOR_AUTO_RECOGNITION
         };
         let Some((vp_id, vp_name)) = evaluate_print_overlap_match(db, &identifiers, min_required)
         else {
@@ -1192,10 +1141,10 @@ fn apply_speakers_result_to_live_buffer(
         };
 
         if buf.apply_voice_profile_recognition_for_label(
-            recognition_label,
+            label,
             &vp_id,
             &vp_name,
-            VoiceProfileRecognitionSource::PrintOverlap,
+            RecognitionSource::PrintOverlap,
         ) {
             changed = true;
         }
@@ -1216,8 +1165,8 @@ fn apply_speakers_result_to_live_buffer(
     // prints say they are the same physical voice (vendor label churn /
     // warm-up clusters before a biometric lock). This is the main defence
     // against "5 people in the meeting, 9 speakers identified" — identity
-    // guards inside ensure two distinct named people never collapse.
-    if buf.consolidate_clusters_by_print_overlap() {
+    // guards inside the engine ensure two distinct people never collapse.
+    if buf.consolidate_speaker_clusters() {
         changed = true;
     }
     changed
@@ -1385,41 +1334,25 @@ fn emit_segment(
     let speaker_label = diarization_label_from_partial(v);
 
     if let Some(buf) = live_buffer {
-        // Speechmatics replaces the diarization tag (`S1`, `S2`, …) with the
-        // enrollment wire label (`lumen-{pid}`) on words it biometrically
-        // matched against a shipped profile. We must NOT use that wire label
-        // as the speaker map key — that would let one wire label collapse
-        // multiple actual voices into a single row when Speechmatics
-        // false-positives. Map it through to a session-local `S{n}`.
-        let mapped_label = match speaker_label.as_deref() {
-            Some(raw) => buf
-                .resolve_wire_label_to_internal(raw)
-                .or_else(|| Some(raw.to_string())),
-            None => None,
-        };
+        // The engine resolves the diarization tag — native `S{n}` or the
+        // enrollment wire label (`lumen-{pid}`) Speechmatics substitutes on
+        // biometrically matched words — through its alias index, so one wire
+        // label can never collapse multiple voices into a single row. It also
+        // clears the active-partial marker: the in-flight utterance just
+        // closed into a committed segment.
         let (row, is_new_speaker) = buf.push_final_segment(
             start_ms,
             end_ms,
             text.clone(),
             Some(lang.clone()),
             None,
-            mapped_label.as_deref(),
-        );
-        // The in-flight utterance just closed into a committed segment — that
-        // speaker is now visible via segment activity, so drop the partial
-        // marker to avoid an empty row lingering through end-of-session silence.
-        buf.set_active_partial_label(None);
-        // Cross-session recognition: when Speechmatics echoes an enrollment wire
-        // label on the word stream, apply the enrolled name on the mapped cluster.
-        // GUARD 1 in `apply_voice_profile_recognition_for_label` still refuses a
-        // second cluster from claiming the same profile.
-        let mut speaker_meta_changed = is_new_speaker;
-        if try_apply_wire_label_name_on_final(
-            db,
-            buf,
             speaker_label.as_deref(),
-            mapped_label.as_deref(),
-        ) {
+        );
+        // Cross-session recognition: when Speechmatics echoes an enrollment
+        // wire label on the word stream, apply the enrolled name. The engine
+        // still refuses a second cluster claiming the same profile.
+        let mut speaker_meta_changed = is_new_speaker;
+        if try_apply_wire_label_name_on_final(db, buf, speaker_label.as_deref()) {
             speaker_meta_changed = true;
         }
         if speaker_meta_changed {
@@ -1513,57 +1446,55 @@ fn diarization_label_from_partial(v: &Value) -> Option<String> {
 }
 
 /// Map a partial's diarization label to a live-buffer speaker UUID, creating
-/// the cluster row if needed and applying wire-label enrollment naming.
+/// the cluster if needed and applying wire-label enrollment naming. Marks the
+/// cluster as the active talker so the speaker row shows it immediately,
+/// before its first final commits.
 fn resolve_live_partial_speaker_id(
     db: &DbHandle,
     buf: &LiveTranscriptBuffer,
     raw_label: &str,
 ) -> (Option<String>, bool) {
-    let mapped = buf
-        .resolve_wire_label_to_internal(raw_label)
-        .unwrap_or_else(|| raw_label.to_string());
-    let mut meta_changed = buf.ensure_speaker_row_for_label(&mapped);
-    // This cluster is talking right now (in-flight partial). Mark it active so
-    // the speaker row shows immediately, before its first final commits.
-    buf.set_active_partial_label(Some(&mapped));
-    if try_apply_wire_label_name_on_final(db, buf, Some(raw_label), Some(&mapped)) {
+    let Some(resolved) = buf.observe_partial_label(raw_label) else {
+        return (None, false);
+    };
+    let mut meta_changed = resolved.created;
+    if try_apply_wire_label_name_on_final(db, buf, Some(raw_label)) {
         meta_changed = true;
     }
-    // Honour per-line corrections: if `future_label_redirect` routes this
-    // label to a different speaker, report that UUID so in-flight partials
-    // immediately show the corrected speaker rather than waiting for the
-    // next final to land (mirrors the redirect check in `push_final_segment`).
+    // Re-resolve after recognition: a collision merge may have folded this
+    // cluster into the canonical one, and per-line corrections re-point the
+    // alias — either way the alias index is authoritative.
     let speaker_id = buf
-        .redirected_speaker_id_for_label(&mapped)
-        .or_else(|| buf.speaker_id_by_label(&mapped));
+        .speaker_id_by_label(raw_label)
+        .or(Some(resolved.cluster_id));
     (speaker_id, meta_changed)
 }
 
-/// Apply an enrollment wire label to the mapped live cluster when recognition gates pass.
+/// Apply an enrollment wire label to the live cluster when recognition gates pass.
 fn try_apply_wire_label_name_on_final(
     db: &DbHandle,
     buf: &LiveTranscriptBuffer,
     raw_speaker_label: Option<&str>,
-    mapped_label: Option<&str>,
 ) -> bool {
-    let (Some(raw), Some(mapped)) = (raw_speaker_label, mapped_label) else {
+    let Some(raw) = raw_speaker_label else {
         return false;
     };
     let Some(profile_id) = parse_enrollment_wire_label(raw) else {
         return false;
     };
     // Steady-state fast paths — partials arrive several times per second and
-    // must not pay 2-3 DB queries once the outcome is already decided:
-    // the cluster is already linked to this profile and no other cluster
-    // contends for it (recognition would no-op; a contending cluster must
-    // still fall through so GUARD 1 can merge the duplicate), or the label is
-    // user/merge-redirected (GUARD 0 would skip it anyway).
-    if buf.voice_profile_id_for_label(mapped).as_deref() == Some(profile_id)
-        && !buf.voice_profile_linked_to_other_cluster(mapped, profile_id)
+    // must not pay 2-3 DB queries once the outcome is already decided: the
+    // cluster is already linked to this profile with no contender (the
+    // recognition would no-op; a contending cluster must still fall through
+    // so the collision merge can fold the duplicate), or the label resolves
+    // to a user-touched cluster (manual is terminal — the engine would
+    // refuse anyway).
+    if buf.voice_profile_id_for_label(raw).as_deref() == Some(profile_id)
+        && !buf.voice_profile_linked_to_other_cluster(raw, profile_id)
     {
         return false;
     }
-    if buf.redirected_speaker_id_for_label(mapped).is_some() {
+    if buf.label_resolves_to_manual(raw) {
         return false;
     }
     let Ok(Some(name)) = db.voice_profile_display_name(profile_id) else {
@@ -1573,10 +1504,10 @@ fn try_apply_wire_label_name_on_final(
         return false;
     }
     buf.apply_voice_profile_recognition_for_label(
-        mapped,
+        raw,
         profile_id,
         &name,
-        VoiceProfileRecognitionSource::WireLabel,
+        RecognitionSource::WireEcho,
     )
 }
 
@@ -2030,7 +1961,7 @@ mod tests {
         let (row, _) =
             buf.push_final_segment(0, 100, "hi".into(), Some("en".into()), None, Some("S1"));
         let sid = row.speaker_id.clone().expect("speaker id");
-        buf.merge_pending_identifiers_for_label("S1", &["print-at-rename".into()]);
+        let _ = buf.observe_prints_for_label("S1", &["print-at-rename".into()]);
         buf.apply_speaker_name_if_in_buffer(&sid, "Alice");
         buf.apply_voice_profile_link_in_buffer(&sid, &profile_id);
         for id in buf.pending_identifiers_for_speaker(&sid) {
@@ -2238,7 +2169,7 @@ mod tests {
         db.insert_meeting("m-wire-s1").unwrap();
         let profile_id = db.upsert_voice_profile_by_name("Alice").unwrap();
         mark_profile_manually_confirmed(&db, &profile_id);
-        seed_profile_prints(&db, &profile_id, MIN_STORED_PRINTS_FOR_WIRE_ONLY);
+        seed_profile_prints(&db, &profile_id, gates::MIN_STORED_PRINTS_FOR_WIRE_ONLY);
         let buffer = LiveTranscriptBuffer::new("m-wire-s1".to_string());
         let wire = enrollment_wire_label(&profile_id);
         let payload = serde_json::json!({
@@ -2269,7 +2200,7 @@ mod tests {
         db.insert_meeting("m-cross-early").unwrap();
         let profile_id = db.upsert_voice_profile_by_name("Alice").unwrap();
         mark_profile_manually_confirmed(&db, &profile_id);
-        seed_profile_prints(&db, &profile_id, MIN_STORED_PRINTS_FOR_WIRE_ONLY);
+        seed_profile_prints(&db, &profile_id, gates::MIN_STORED_PRINTS_FOR_WIRE_ONLY);
         let buffer = LiveTranscriptBuffer::new("m-cross-early".to_string());
         let wire = enrollment_wire_label(&profile_id);
         let payload = serde_json::json!({
@@ -2303,14 +2234,12 @@ mod tests {
         db.insert_meeting("m-cross-session").unwrap();
         let profile_id = db.upsert_voice_profile_by_name("Alice").unwrap();
         mark_profile_manually_confirmed(&db, &profile_id);
-        seed_profile_prints(&db, &profile_id, MIN_STORED_PRINTS_FOR_WIRE_ONLY);
+        seed_profile_prints(&db, &profile_id, gates::MIN_STORED_PRINTS_FOR_WIRE_ONLY);
         let buffer = LiveTranscriptBuffer::new("m-cross-session".to_string());
-        // Word stream tags the matched cluster with the wire label.
+        // Word stream tags the matched cluster with the wire label; the
+        // engine routes it through a session-local L{n} cluster.
         let wire = enrollment_wire_label(&profile_id);
-        let mapped = buffer
-            .resolve_wire_label_to_internal(&wire)
-            .expect("mapped");
-        let _ = buffer.push_final_segment(0, 1000, "hi".into(), None, None, Some(&mapped));
+        let _ = buffer.push_final_segment(0, 1000, "hi".into(), None, None, Some(&wire));
         // SpeakersResult echoes the wire label with fresh per-session prints.
         let payload = serde_json::json!({
             "speakers": [{
@@ -2346,13 +2275,10 @@ mod tests {
         let db = Arc::new(DbHandle::open_in_memory().unwrap());
         db.insert_meeting("m-cross-single").unwrap();
         let profile_id = db.upsert_voice_profile_by_name("Bob").unwrap();
-        seed_profile_prints(&db, &profile_id, MIN_STORED_PRINTS_FOR_WIRE_ONLY);
+        seed_profile_prints(&db, &profile_id, gates::MIN_STORED_PRINTS_FOR_WIRE_ONLY);
         let buffer = LiveTranscriptBuffer::new("m-cross-single".to_string());
         let wire = enrollment_wire_label(&profile_id);
-        let mapped = buffer
-            .resolve_wire_label_to_internal(&wire)
-            .expect("mapped");
-        let _ = buffer.push_final_segment(0, 500, "hello".into(), None, None, Some(&mapped));
+        let _ = buffer.push_final_segment(0, 500, "hello".into(), None, None, Some(&wire));
         let payload = serde_json::json!({
             "speakers": [{
                 "label": wire,
@@ -2379,10 +2305,7 @@ mod tests {
             .unwrap();
         let buffer = LiveTranscriptBuffer::new("m-min-enroll".to_string());
         let wire = enrollment_wire_label(&profile_id);
-        let mapped = buffer
-            .resolve_wire_label_to_internal(&wire)
-            .expect("mapped");
-        let _ = buffer.push_final_segment(0, 500, "hello".into(), None, None, Some(&mapped));
+        let _ = buffer.push_final_segment(0, 500, "hello".into(), None, None, Some(&wire));
         let payload = serde_json::json!({
             "speakers": [{
                 "label": wire,
@@ -2413,16 +2336,13 @@ mod tests {
             .unwrap();
         let buffer = LiveTranscriptBuffer::new("m-word-stream".to_string());
         let wire = enrollment_wire_label(&profile_id);
-        let mapped = buffer
-            .resolve_wire_label_to_internal(&wire)
-            .expect("mapped");
-        let _ = buffer.push_final_segment(0, 400, "hi".into(), None, None, Some(&mapped));
+        let _ = buffer.push_final_segment(0, 400, "hi".into(), None, None, Some(&wire));
         assert!(
-            try_apply_wire_label_name_on_final(&db, &buffer, Some(&wire), Some(&mapped)),
+            try_apply_wire_label_name_on_final(&db, &buffer, Some(&wire)),
             "confirmed enrollment should name on first final"
         );
         let sp = buffer.snapshot_speakers();
-        let carol = sp.iter().find(|s| s.label == mapped).expect("cluster");
+        let carol = sp.iter().find(|s| s.label == "L1").expect("cluster");
         assert_eq!(carol.name.as_deref(), Some("Carol"));
         assert_eq!(carol.voice_profile_id.as_deref(), Some(profile_id.as_str()));
     }
@@ -2433,19 +2353,16 @@ mod tests {
         let db = Arc::new(DbHandle::open_in_memory().unwrap());
         db.insert_meeting("m-word-auto").unwrap();
         let profile_id = db.upsert_voice_profile_by_name("Carol").unwrap();
-        seed_profile_prints(&db, &profile_id, MIN_STORED_PRINTS_FOR_WIRE_ONLY);
+        seed_profile_prints(&db, &profile_id, gates::MIN_STORED_PRINTS_FOR_WIRE_ONLY);
         let buffer = LiveTranscriptBuffer::new("m-word-auto".to_string());
         let wire = enrollment_wire_label(&profile_id);
-        let mapped = buffer
-            .resolve_wire_label_to_internal(&wire)
-            .expect("mapped");
-        let _ = buffer.push_final_segment(0, 400, "hi".into(), None, None, Some(&mapped));
+        let _ = buffer.push_final_segment(0, 400, "hi".into(), None, None, Some(&wire));
         assert!(
-            try_apply_wire_label_name_on_final(&db, &buffer, Some(&wire), Some(&mapped)),
+            try_apply_wire_label_name_on_final(&db, &buffer, Some(&wire)),
             "enrolled profile must name on wire-label word stream"
         );
         let sp = buffer.snapshot_speakers();
-        let carol = sp.iter().find(|s| s.label == mapped).expect("cluster");
+        let carol = sp.iter().find(|s| s.label == "L1").expect("cluster");
         assert_eq!(carol.name.as_deref(), Some("Carol"));
     }
 
@@ -2514,10 +2431,7 @@ mod tests {
         // Speechmatics now biometrically (mis-)matches a different cluster
         // (S2) to Alice via a wire-label SpeakersResult.
         let wire = enrollment_wire_label(&profile_id);
-        let mapped = buffer
-            .resolve_wire_label_to_internal(&wire)
-            .expect("mapped");
-        let _ = buffer.push_final_segment(100, 200, "b".into(), None, None, Some(&mapped));
+        let _ = buffer.push_final_segment(100, 200, "b".into(), None, None, Some(&wire));
         let payload = serde_json::json!({
             "speakers": [{
                 "label": wire,
@@ -2590,13 +2504,15 @@ mod tests {
                 "merged cluster must not resurrect as a ghost row"
             );
         }
-        // Finals on the wire label also land on the canonical speaker.
+        // The wire alias now resolves to the canonical cluster, and finals on
+        // the wire label land on the canonical speaker.
+        assert_eq!(
+            buffer.speaker_id_by_label(&wire).as_deref(),
+            Some(s1_id.as_str()),
+            "wire alias re-pointed to canonical"
+        );
         let (final_row, new_speaker) =
-            buffer.push_final_segment(200, 300, "b".into(), None, None, {
-                let mapped = buffer.resolve_wire_label_to_internal(&wire);
-                assert_eq!(mapped.as_deref(), Some("S1"), "wire remapped to canonical");
-                Some("S1")
-            });
+            buffer.push_final_segment(200, 300, "b".into(), None, None, Some(&wire));
         assert!(!new_speaker);
         assert_eq!(final_row.speaker_id.as_deref(), Some(s1_id.as_str()));
     }
@@ -2692,7 +2608,7 @@ mod tests {
 
     #[test]
     fn partial_speaker_switch_resolves_incoming_cluster_immediately() {
-        use crate::live_transcript_buffer::{LiveTranscriptBuffer, VoiceProfileRecognitionSource};
+        use crate::live_transcript_buffer::LiveTranscriptBuffer;
         let db = Arc::new(DbHandle::open_in_memory().unwrap());
         db.insert_meeting("m-partial-turn").unwrap();
         let alice_id = db.upsert_voice_profile_by_name("Alice").unwrap();
@@ -2703,7 +2619,7 @@ mod tests {
                 "S1",
                 &alice_id,
                 "Alice",
-                VoiceProfileRecognitionSource::PrintOverlap,
+                RecognitionSource::PrintOverlap,
             ),
             "alice linked"
         );
