@@ -83,6 +83,15 @@ const FRAME_MS: u64 = 20;
 /// silent. The real driver is `AudioRingBuffer::wait_for_push`, which fires
 /// within microseconds of every mixer push.
 const SAFETY_WAKE_MS: u64 = 200;
+/// Cadence for mid-session `GetSpeakers(final: false)` polls. Each poll
+/// returns the per-cluster `speaker_identifiers` accumulated so far, which
+/// feeds (a) print-overlap auto-recognition, (b) same-voice cluster
+/// consolidation, and (c) early enrollment of manually named speakers —
+/// DURING the meeting rather than only at stop. The first poll fires one
+/// interval in (Speechmatics asks that polls follow at least one
+/// `AddTranscript`; 30 s in that is effectively guaranteed, and an early
+/// empty result is harmless).
+const GET_SPEAKERS_POLL_MS: u64 = 30_000;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const RECONNECT_BASE_BACKOFF_MS: u64 = 500;
 const RECONNECT_MAX_BACKOFF_MS: u64 = 8_000;
@@ -627,11 +636,25 @@ async fn send_audio_loop(
     let safety_wake = Duration::from_millis(SAFETY_WAKE_MS);
     let mut seq_no = 0u64;
     let mut last_backlog_log = std::time::Instant::now() - Duration::from_secs(10);
+    let mut last_speakers_poll = std::time::Instant::now();
 
     loop {
         if *stop_signal.borrow() {
             flush_eos(&mut ws_tx, &ring, native_rate, &mut seq_no).await?;
             return Ok(());
+        }
+
+        // Mid-session speaker-identifier poll: lets recognition, cluster
+        // consolidation, and enrollment run during the meeting instead of
+        // only on the final SpeakersResult at stop.
+        if last_speakers_poll.elapsed() >= Duration::from_millis(GET_SPEAKERS_POLL_MS) {
+            last_speakers_poll = std::time::Instant::now();
+            ws_tx
+                .send(Message::Text(
+                    json!({ "message": "GetSpeakers", "final": false }).to_string(),
+                ))
+                .await
+                .map_err(|e| e.to_string())?;
         }
 
         if frame_samples > 0 {
@@ -1192,6 +1215,14 @@ fn apply_speakers_result_to_live_buffer(
                 );
             }
         }
+    }
+    // With all of this result's prints stashed, fold together clusters whose
+    // prints say they are the same physical voice (vendor label churn /
+    // warm-up clusters before a biometric lock). This is the main defence
+    // against "5 people in the meeting, 9 speakers identified" — identity
+    // guards inside ensure two distinct named people never collapse.
+    if buf.consolidate_clusters_by_print_overlap() {
+        changed = true;
     }
     changed
 }
@@ -2097,6 +2128,42 @@ mod tests {
             "SpeakersResult must not rename every overlapping S cluster as X"
         );
         assert_eq!(named[0].label, "S2");
+    }
+
+    #[test]
+    fn periodic_speakers_results_consolidate_relabelled_cluster() {
+        // Mid-session GetSpeakers polls + vendor label churn: poll #1 reports
+        // the voice under S1, the engine then re-labels the cluster S7, and
+        // poll #2 reports the cumulative print set under the new label. The
+        // consolidation pass must fold S7 back into S1 instead of presenting
+        // two speakers for one person.
+        use crate::live_transcript_buffer::LiveTranscriptBuffer;
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        db.insert_meeting("m-poll").unwrap();
+        let buffer = LiveTranscriptBuffer::new("m-poll".to_string());
+        let (r1, _) = buffer.push_final_segment(0, 100, "hello".into(), None, None, Some("S1"));
+        let s1_id = r1.speaker_id.expect("s1 id");
+
+        let poll1 = serde_json::json!({
+            "speakers": [{ "label": "S1", "speaker_identifiers": ["p1", "p2"] }]
+        });
+        apply_speakers_result_to_live_buffer(&poll1, "m-poll", &db, &buffer);
+
+        let _ = buffer.push_final_segment(100, 200, "again".into(), None, None, Some("S7"));
+        let poll2 = serde_json::json!({
+            "speakers": [{ "label": "S7", "speaker_identifiers": ["p1", "p2", "p3"] }]
+        });
+        let changed = apply_speakers_result_to_live_buffer(&poll2, "m-poll", &db, &buffer);
+        assert!(changed, "consolidation must report a change");
+
+        assert_eq!(
+            buffer.snapshot_speakers().len(),
+            1,
+            "one physical voice must surface as one speaker"
+        );
+        // Future words under the churned label keep following the merge.
+        let (r3, _) = buffer.push_final_segment(200, 300, "more".into(), None, None, Some("S7"));
+        assert_eq!(r3.speaker_id.as_deref(), Some(s1_id.as_str()));
     }
 
     #[test]
