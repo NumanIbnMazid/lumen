@@ -379,7 +379,7 @@ impl LiveTranscriptBuffer {
         }
     }
 
-    /// Mirror `assign_speaker_name`'s voice-profile linkage onto the engine
+    /// Mirror `speaker_rename`'s voice-profile linkage onto the engine
     /// so collision handling sees the manually-linked profile.
     pub fn apply_voice_profile_link_in_buffer(
         &self,

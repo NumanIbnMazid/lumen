@@ -66,7 +66,7 @@ export function useSpeakers(meetingId: string | null) {
     let unlisten: (() => void) | null = null;
 
     const load = () => {
-      invoke<Speaker[]>('get_speakers', { meeting_id: meetingId, meetingId })
+      invoke<Speaker[]>('speakers_list', { meeting_id: meetingId, meetingId })
         .then((rows) => {
           if (cancelled) return;
           setSpeakers((prev) => (speakerListsEqual(prev, rows) ? prev : rows));
@@ -80,7 +80,7 @@ export function useSpeakers(meetingId: string | null) {
       if (cancelled || payload !== meetingId) return;
       if (debounceTimer) clearTimeout(debounceTimer);
       // Coalesce bursty speaker events during live diarization (S2, S3, … land
-      // within milliseconds) into one `get_speakers` round-trip. Keep this
+      // within milliseconds) into one `speakers_list` round-trip. Keep this
       // short so partial tail badges refresh quickly on speaker turns.
       debounceTimer = setTimeout(() => {
         debounceTimer = null;

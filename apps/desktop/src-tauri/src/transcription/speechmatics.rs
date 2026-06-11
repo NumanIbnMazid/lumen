@@ -1056,7 +1056,7 @@ fn apply_speakers_result_to_live_buffer(
         }
 
         // Stash the per-session voice-prints on this label's cluster so a
-        // later `assign_speaker_name` can promote them to the voice library.
+        // later `speaker_rename` can promote them to the voice library.
         // The engine resolves enrollment wire labels (`lumen-{pid}`) through
         // its alias index and forks a fresh cluster when the prints say the
         // vendor recycled the label — recognition below then operates on
@@ -1219,7 +1219,7 @@ fn persist_speakers_result_db(v: &Value, meeting_id: &str, db: &Arc<DbHandle>) -
         // is the common case for the live finalize path — diarization gives us "Speaker 1"
         // long before the user opens the UI to name them. Throwing the identifiers away at
         // this point silently broke next-session auto-recognition: by the time
-        // `assign_speaker_name` runs, there is nothing left to enroll with Speechmatics.
+        // `speaker_rename` runs, there is nothing left to enroll with Speechmatics.
         if let Err(e) =
             db.merge_pending_speechmatics_identifiers_for_speaker(&speaker.id, &identifiers)
         {
@@ -1234,7 +1234,7 @@ fn persist_speakers_result_db(v: &Value, meeting_id: &str, db: &Arc<DbHandle>) -
         // If the speaker is already named or linked, take the immediate fast path —
         // create the `voice_profile_identifier` rows now so the very next session
         // benefits without waiting for another user action. Anonymous speakers fall
-        // through with their identifiers safely stashed for `assign_speaker_name` to
+        // through with their identifiers safely stashed for `speaker_rename` to
         // consume later.
         let profile_id = if let Some(existing) = speaker.voice_profile_id.clone() {
             existing
@@ -1263,7 +1263,7 @@ fn persist_speakers_result_db(v: &Value, meeting_id: &str, db: &Arc<DbHandle>) -
         let _ = db.link_speaker_to_voice_profile(&speaker.id, &profile_id);
         // Take the stash (now containing the identifiers we just merged plus any older
         // ones from earlier `SpeakersResult` deliveries this session) so we don't double-
-        // process them if the user later calls `assign_speaker_name` on an already-named
+        // process them if the user later calls `speaker_rename` on an already-named
         // speaker. `insert_voice_profile_identifier` is idempotent (INSERT OR IGNORE),
         // so this is belt-and-braces, not load-bearing.
         let to_emit = match db.take_pending_speechmatics_identifiers_for_speaker(&speaker.id) {
@@ -1720,7 +1720,7 @@ mod tests {
         // the session finished produced a `voice_profile` with no Speechmatics
         // enrollment — and therefore no auto-recognition of Alice on subsequent
         // sessions. The new behaviour: always stash the identifiers on the
-        // speaker row so `assign_speaker_name` can drain them later.
+        // speaker row so `speaker_rename` can drain them later.
         let db = Arc::new(DbHandle::open_in_memory().unwrap());
         db.insert_meeting("m-anon").unwrap();
         let spk = db.insert_speaker_streaming("m-anon", "S1").unwrap();
@@ -1741,7 +1741,7 @@ mod tests {
         assert_eq!(stash, vec!["voice-print-1", "voice-print-2"]);
 
         // No voice_profile_identifier rows were created because the speaker is
-        // still anonymous — those will be created later by assign_speaker_name.
+        // still anonymous — those will be created later by speaker_rename.
         // We can't easily count rows here without a helper, but we *can* confirm
         // the speaker row's voice_profile_id is still NULL.
         let speaker = db

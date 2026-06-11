@@ -32,7 +32,7 @@ export interface LiveTranscriptCaptionCoreProps {
   rowSize?: 'sm' | 'md';
   speakerCorrection?: TranscriptSpeakerCorrectionUi;
   /**
-   * Pulse: skip live `get_speakers` polling — derive Speaker N from transcript
+   * Pulse: skip live `speakers_list` polling — derive Speaker N from transcript
    * order only so the prefix does not reconcile on every diarization event.
    */
   stableSpeakerChrome?: boolean;

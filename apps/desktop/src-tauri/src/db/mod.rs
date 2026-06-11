@@ -5540,7 +5540,7 @@ impl DbHandle {
 
     /// Find or create a speaker row in `meeting_id` linked to `voice_profile_id`.
     ///
-    /// Used by `assign_sentence_to_voice_profile` so the user can pick "Bob"
+    /// Used by `speaker_correct_lines` so the user can pick "Bob"
     /// (a voice profile saved from another meeting) from the per-sentence
     /// assignment dropdown, even when no diarized speaker in *this* meeting
     /// has been tagged as Bob yet. Without this helper the only way to
@@ -5707,7 +5707,7 @@ impl DbHandle {
     /// post-recording, the identifier needed to enroll Alice on subsequent
     /// `StartRecognition` calls had already been thrown away. This helper stashes the
     /// identifiers immediately so [`take_pending_speechmatics_identifiers_for_speaker`]
-    /// (called from `assign_speaker_name`) can later wire them into
+    /// (called from `speaker_rename`) can later wire them into
     /// `voice_profile_identifier`.
     ///
     /// **Idempotent** — repeated calls with overlapping identifiers do not duplicate
@@ -5798,7 +5798,7 @@ impl DbHandle {
     /// **clearing the row's column to `'[]'`** in the same transaction so subsequent
     /// calls return nothing.
     ///
-    /// Called from `assign_speaker_name` once a `voice_profile` has been created and
+    /// Called from `speaker_rename` once a `voice_profile` has been created and
     /// linked; the caller is responsible for turning the returned strings into
     /// `voice_profile_identifier` rows (which `insert_voice_profile_identifier` will
     /// deduplicate via `INSERT OR IGNORE` if the user re-names the same speaker later).
@@ -6739,7 +6739,7 @@ impl DbHandle {
                 [],
             )?;
             // Clear any pending Speechmatics identifier stashes — they would otherwise
-            // re-seed the library on the next `assign_speaker_name` call. The column is
+            // re-seed the library on the next `speaker_rename` call. The column is
             // `NOT NULL DEFAULT '[]'` (M30), so reset to the empty-array sentinel rather
             // than NULL — setting NULL would fail with `NOT NULL constraint failed`.
             tx.execute(

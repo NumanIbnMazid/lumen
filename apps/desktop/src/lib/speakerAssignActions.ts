@@ -7,6 +7,27 @@ export type SpeakerAssignTarget =
   | { kind: 'new_name'; displayName: string }
   | { kind: 'reset' };
 
+/** Wire shape of the Rust `LineCorrectionTarget` enum (`speaker_correct_lines`). */
+export type LineCorrectionTargetWire =
+  | { kind: 'speaker'; speaker_id: string }
+  | { kind: 'voice_profile'; voice_profile_id: string }
+  | { kind: 'new_name'; display_name: string }
+  | { kind: 'reset' };
+
+/** Exported for tests — must stay in lockstep with the Rust serde enum. */
+export function toLineCorrectionWire(target: SpeakerAssignTarget): LineCorrectionTargetWire {
+  switch (target.kind) {
+    case 'meeting_speaker':
+      return { kind: 'speaker', speaker_id: target.speakerId };
+    case 'voice_profile':
+      return { kind: 'voice_profile', voice_profile_id: target.voiceProfileId };
+    case 'new_name':
+      return { kind: 'new_name', display_name: target.displayName };
+    case 'reset':
+      return { kind: 'reset' };
+  }
+}
+
 export async function saveSpeakerDisplayName(
   speakerId: string,
   name: string,
@@ -14,7 +35,7 @@ export async function saveSpeakerDisplayName(
 ): Promise<boolean> {
   const trimmed = name.trim();
   if (!trimmed) return false;
-  const r = await invokeWithFeedback<void>('assign_speaker_name', {
+  const r = await invokeWithFeedback<void>('speaker_rename', {
     speaker_id: speakerId,
     speakerId,
     name: trimmed,
@@ -30,7 +51,7 @@ export async function applyClusterAssignTarget(
 ): Promise<boolean> {
   let r: { ok: boolean };
   if (target.kind === 'meeting_speaker') {
-    r = await invokeWithFeedback<void>('reassign_meeting_speaker', {
+    r = await invokeWithFeedback<void>('speaker_merge', {
       meeting_id: meetingId,
       meetingId,
       from_speaker_id: fromSpeakerId,
@@ -39,7 +60,7 @@ export async function applyClusterAssignTarget(
       toSpeakerId: target.speakerId,
     });
   } else if (target.kind === 'voice_profile') {
-    r = await invokeWithFeedback<void>('reassign_meeting_speaker', {
+    r = await invokeWithFeedback<void>('speaker_assign_voice', {
       meeting_id: meetingId,
       meetingId,
       from_speaker_id: fromSpeakerId,
@@ -60,54 +81,16 @@ export async function applyLineAssignTarget(
   endMs: number,
   target: SpeakerAssignTarget
 ): Promise<boolean> {
-  let r: { ok: boolean };
-  if (target.kind === 'meeting_speaker') {
-    r = await invokeWithFeedback<void>('assign_sentence_speaker', {
-      meeting_id: meetingId,
-      meetingId,
-      start_ms: startMs,
-      startMs,
-      end_ms: endMs,
-      endMs,
-      speaker_id: target.speakerId,
-      speakerId: target.speakerId,
-    });
-  } else if (target.kind === 'voice_profile') {
-    r = await invokeWithFeedback<void>('assign_sentence_to_voice_profile', {
-      meeting_id: meetingId,
-      meetingId,
-      start_ms: startMs,
-      startMs,
-      end_ms: endMs,
-      endMs,
-      voice_profile_id: target.voiceProfileId,
-      voiceProfileId: target.voiceProfileId,
-    });
-  } else if (target.kind === 'new_name') {
-    r = await invokeWithFeedback<void>('assign_sentence_range_to_display_name', {
-      meeting_id: meetingId,
-      meetingId,
-      start_ms: startMs,
-      startMs,
-      end_ms: endMs,
-      endMs,
-      display_name: target.displayName,
-      displayName: target.displayName,
-    });
-  } else if (target.kind === 'reset') {
-    r = await invokeWithFeedback<void>('assign_sentence_speaker', {
-      meeting_id: meetingId,
-      meetingId,
-      start_ms: startMs,
-      startMs,
-      end_ms: endMs,
-      endMs,
-      speaker_id: null,
-      speakerId: null,
-    });
-  } else {
-    return false;
-  }
+  const wire = toLineCorrectionWire(target);
+  const r = await invokeWithFeedback<void>('speaker_correct_lines', {
+    meeting_id: meetingId,
+    meetingId,
+    start_ms: startMs,
+    startMs,
+    end_ms: endMs,
+    endMs,
+    target: wire,
+  });
   if (r.ok) refreshTranscriptDelta(meetingId);
   return r.ok;
 }
