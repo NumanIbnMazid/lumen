@@ -1,163 +1,217 @@
-# 03 — Speaker Identification Guide
+# 02 — Speaker Identification
 
 ## Purpose
 
-This guide explains how speaker identification works in Lumen, including vendor-specific behavior,
-global data flow, UI behavior, and current limits.
+How speaker identification works in Lumen after the speaker engine rewrite
+(brief 0024): the vendor configuration, the `SpeakerEngine` that owns live
+identity, persistence, the IPC v2 surface, and the manual validation
+checklist. This replaces the pre-rewrite description of label maps, GUARD
+patches, and the raw-`SpeakersResult` replay queue — none of that code exists
+anymore.
 
 ## Capability matrix
 
-- `Speechmatics` (realtime): native speaker diarization labels in stream (`S1`, `S2`, ...).
-- `Whisper` (local): no native speaker identity in live decode; requires separate diarization/embedding.
-- `Voxtral` (current realtime path): no reliable live speaker identity currently consumed by Lumen.
+- `Speechmatics` (realtime): native diarization labels in-stream (`S1`, `S2`,
+  …), biometric speaker identification via enrollment, voice prints via
+  `GetSpeakers` / `SpeakersResult`.
+- `Whisper` (local): no native live speaker identity.
+- `Voxtral`: no reliable live speaker identity currently consumed by Lumen.
 
-Conclusion: capture is vendor-specific, but Lumen unifies the result into a common speaker model.
+Capture is vendor-specific; everything downstream of the engine is
+backend-agnostic (`speaker_id` is the shared key).
 
-## Global model
+## Vendor configuration (Speechmatics `StartRecognition`)
 
-Lumen stores speaker identity in two levels:
+Set in `transcription/speechmatics.rs`:
 
-1. `speaker` rows per meeting (`id`, `meeting_id`, `label`, `name`).
-2. `transcript_segment.speaker_id` linking each segment to a speaker row.
+- `speaker_sensitivity` — the **Speaker match strictness** slider
+  (0.60–0.95, default 0.82) is remapped linearly onto **0.30–0.70** so the
+  default lands at ~0.55, straddling the vendor operating point of 0.5.
+  Higher = the vendor splits voices into new speakers more readily. The
+  pre-rewrite build shipped the slider value raw (0.82), which biased the
+  vendor toward over-detection — the literal cause of "5 present →
+  9–20 detected".
+- `max_speakers` — the **Maximum speakers** setting (2–20, default 10).
+  Caps generic (non-enrolled) cluster fan-out; enrolled voices don't count
+  against it.
+- `prefer_current_speaker: true` — suppresses false speaker switches between
+  similar voices, the main source of spurious mid-session clusters.
+- `speakers` — enrollment payload: every voice profile with at least one
+  stored `voice_profile_identifier` ships as `lumen-{profile_id}` (the
+  *wire label*), built by `build_speechmatics_enrollments`. User-confirmed
+  voices are prioritised under the vendor's 50-identifier session cap.
 
-Every transcript surface renders from the same normalized shape (`speaker_id` in transcript payloads),
-so UI behavior is consistent regardless of backend source.
+## The SpeakerEngine (single source of truth)
 
-## Live path (Speechmatics)
+`src-tauri/src/speaker_engine/` owns **all** live speaker identity. The
+`LiveTranscriptBuffer` keeps transcript segments only and delegates every
+speaker decision; `speechmatics.rs` feeds raw vendor labels straight in.
 
-1. Speechmatics stream runs with `diarization: "speaker"`.
-2. For each final transcript packet:
-   - read speaker label from word alternatives,
-   - upsert `speaker` row by `(meeting_id, label)`,
-   - assign `speaker_id` to inserted transcript segment.
-3. Emit `transcript-segment` with `speaker_id`.
-4. Emit `speaker-updated` for UI caches.
+Two structures:
 
-## Manual naming
+- **`clusters`**: `ClusterId → Cluster { label, identity, prints,
+  created_at }` — one entry per distinct voice this session. The cluster id
+  doubles as the public `speaker_id`.
+- **`alias_index`**: `label → ClusterId` — every label (native `S{n}`,
+  enrollment wire `lumen-{pid}`, engine-allocated `L{n}` fork labels, manual
+  `M{n}`) resolves through this one map. Merge, per-line correction, and
+  fork are alias re-pointing, so a label can never resolve to a merged-away
+  cluster — ghost resurrection is impossible by construction, not by guard.
 
-Manual speaker naming is available in Session Transcript.
+**Identity lattice**: `Anonymous → AutoRecognized → Manual`. Identity only
+moves up. `Manual` is terminal — the recognizer can never rename, re-profile,
+or merge away a cluster the user has touched; only another explicit manual
+operation can.
 
-- Users rename a speaker label (`S1`) to a friendly name (for example, `Alice`).
-- Lumen updates the `speaker.name` field via `assign_speaker_name`.
-- `speaker-updated` event refreshes all open transcript views.
+Invariants enforced by construction:
 
-## UI behavior
+1. One label → exactly one cluster.
+2. One `voice_profile_id` → at most one cluster per session.
+3. Manual identity is terminal.
+4. Prints always travel with merges (union, never dropped, never refused for
+   manual operations).
+5. UI projection = clusters with evidence: a committed segment, the in-flight
+   partial (so the active talker appears immediately), a display name, or a
+   profile link. Zero-evidence clusters (proactive `SpeakersResult` arrivals,
+   abandoned forks) stay internal.
 
-- Speaker labels are visible in:
-  - Pulse live transcript,
-  - Session transcript,
-  - Audio Playback transcript,
-  - Overlay transcript.
-- Speaker color is deterministic and tied to speaker identity.
-- Named speakers display as the configured name; otherwise the vendor/system label is shown.
+## Recognition gates (`speaker_engine::gates`)
 
-## Voice memory status
+All thresholds live in one pure module:
 
-Cross-session voice matching uses two independent signals:
+| Gate | Threshold |
+|------|-----------|
+| Print-overlap auto-recognition | ≥ 3 overlapping prints (≥ 2 to re-confirm an already-linked cluster), overlap ratio ≥ 0.45 of the incoming set, runner-up margin ≥ 2 (or profile Jaccard ≥ 0.35 when contested) |
+| Wire-echo trust | user-confirmed profile with ≥ 1 stored print, or auto-established profile with ≥ 3 stored prints |
+| Recycled-label fork | ≥ 2 prints on both sides AND (fully disjoint OR Jaccard < 0.5) |
+| Consolidation (same voice, two clusters) | smaller print set fully contained in the larger (the label-churn shape), or ≥ 2 shared prints with overlap coefficient ≥ 0.5 |
 
-1. **Speechmatics enrollment + wire-label echo (primary cross-session path)**.
-   At `StartRecognition`, Lumen ships every voice profile that has at least one stored
-   `voice_profile_identifier` as a `speakers` entry with the opaque label
-   `lumen-{profile_id}` (built by `build_speechmatics_enrollments`). When Speechmatics
-   biometrically matches a cluster against an enrolled voice, the word stream tags that
-   cluster's words with the wire label and `SpeakersResult` echoes the label too. This
-   is the only signal that reliably crosses sessions (per-session
-   `speaker_identifiers` rarely match exactly across sessions).
+Rationale: `GetSpeakers` snapshots accumulate, so two snapshots of the same
+voice overlap heavily (often by containment after label churn), while
+different voices share zero prints. One stray shared print is never enough on
+its own.
 
-2. **`SpeakersResult` identifier overlap (within-session strengthening)**. Independent
-   of the wire-label echo, `evaluate_print_overlap_match` tallies how many of this
-   session's prints overlap each stored profile. Auto-naming only fires when overlap ≥
-   **3** prints on a new cluster, overlap ratio ≥ 45%, the best profile beats the
-   runner-up by ≥ 2 prints, and Jaccard similarity with stored enrollment ≥ 0.35.
-   Wire-label echo on **user-established** profiles (renamed or named in a prior
-   session) is trusted when ≥ 1 print was shipped on enrollment — cross-session
-   prints never overlap, so overlap gates do not apply. Auto-established profiles
-   with ≥ 3 stored prints trust the wire echo on the word stream; the
-   `SpeakersResult` path still needs ≥ 2 session prints unless user-established.
+## Live flow
 
-The pieces that prevent the prior "everyone is X" collapse from re-emerging when
-enrollment is shipped:
+1. **Partial** → `observe_partial` resolves the label (creating a cluster on
+   first sight) and marks it the active partial — visible in the UI at once.
+2. **Final** → `observe_final` resolves the label, clears the active partial;
+   the buffer stores the segment with the cluster id as `speaker_id`.
+3. **`SpeakersResult`** → per label, `observe_prints`:
+   - prints union into the cluster's stash;
+   - the fork gate may split a *recycled* label into a fresh `L{n}` cluster
+     and route the label's future words there;
+   - the print-overlap gate may auto-recognize a stored profile;
+   - finally, consolidation folds clusters whose prints say "same physical
+     voice" (label churn, warm-up clusters before a biometric lock) — the
+     main defence against "5 people → 9 speakers". Identity rules ensure two
+     established speakers never collapse.
+4. **Wire-label echo** (`lumen-{pid}` in the word stream) → `recognize`
+   attaches the enrolled identity, subject to the wire-echo trust gate. If
+   that profile already lives on another cluster, the engine merges the
+   duplicate into the canonical cluster — or refuses, if the evidence says
+   they're different people.
+5. Operations that change segment attribution return a `MergeEffect`
+   (orphan → canonical) which the buffer applies to its segment store, so RAM
+   segments can never disagree with engine identity.
 
-- The live buffer **never uses the wire label as a `speakers_by_label` key**.
-  `LiveTranscriptBuffer::resolve_wire_label_to_internal` maps each wire label to a
-  session-local diarization key (`L{n}` by default). If that enrolled voice is already
-  linked to another cluster in this session, the wire label reuses that canonical
-  cluster instead of allocating a fresh `L{n}` — preventing transient "Speaker N" rows
-  when a known voice re-enters mid-meeting.
-- Cross-cluster GUARD 1 (`apply_voice_profile_recognition_for_label`) still blocks
-  attaching the same `voice_profile_id` to two *different* speakers when the match is
-  likely a false positive. **Wire-label recognition** (`lumen-{pid}` echoes) redirects
-  the duplicate cluster onto the canonical row via `merge_cluster_into_canonical_speaker`.
-  **Print-overlap recognition** redirects only when pending identifier sets overlap
-  strongly (Jaccard ≥ 0.5 or any shared print); otherwise the new cluster stays
-  anonymous until the user confirms.
-- `meeting_voice_profile_claimed_by_other_speaker` mirrors GUARD 1 on the disk side,
-  so post-stop replay can't link a second meeting `speaker` row to the same profile.
+## Manual operations (always win)
 
-## Whisper/Voxtral memory path (current phase update)
+- **Rename** (`speaker_rename`) — marks the cluster `Manual`, creates/updates
+  the voice-library profile, links it, enrolls stashed prints.
+- **Merge** (`speaker_merge`) — folds one cluster into another; aliases
+  re-point, prints union, segments reassign.
+- **Assign voice** (`speaker_assign_voice`) — attaches a whole cluster to a
+  voice-library profile.
+- **Per-line correction** (`speaker_correct_lines`) — moves only the
+  overlapping lines. The source cluster is *detached*: it keeps its other
+  segments, consolidation will not fold it into the correction target, and
+  the corrected label is never forked. Anonymous source clusters get their
+  future words routed to the target (the first correction acts as "name this
+  cluster"); established source clusters do not (one stray line on a known
+  voice is a transient vendor mis-tag).
 
-For non-Speechmatics paths, Lumen now captures diarization-time speaker embeddings from sidecar
-(`POST /diarize`) and performs Rust-side cosine matching against stored voice-profile embeddings:
+Each manual operation feeds the learning loop: stashed prints are promoted to
+`voice_profile_identifier` rows so the next session recognizes the corrected
+voice biometrically.
 
-- if similarity is above threshold, segment speakers are auto-linked to the matched profile,
-- otherwise speaker remains anonymous and the embedding is stored for later enrollment when user renames.
+## Persistence
 
-When the user manually names that speaker, Lumen links/creates a `voice_profile` and promotes the cached
-speaker embedding into `voice_embedding` so future sessions can auto-label that voice.
+- **During live capture** everything lives in RAM (engine + segment buffer).
+- **Stop-flush** builds transcript document v2 from the engine snapshot —
+  each speaker carries `name`, `voice_profile_id`, `match_source`,
+  `pending_speechmatics_identifiers` (the print stash), and `aliases` (every
+  label that resolved to the cluster) — and destructively replaces the
+  relational `speaker` / `transcript_segment` rows from it.
+- **Document v1 compatibility**: documents from older devices parse through
+  serde defaults (`aliases` empty); readers accept any schema ≥ 1.
+- **Enrollment finalize** (`finalize_speaker_enrollment_after_flush`)
+  promotes stashed prints into `voice_profile_identifier` for named/linked
+  speakers and backfills names from linked profiles. A cross-cluster guard
+  refuses to link two speakers in one meeting to the same profile. There is
+  no raw-`SpeakersResult` replay queue anymore — the engine snapshot is the
+  consolidated truth.
+- `speaker` is a **local materialized view** (reshapeable);
+  `voice_profile` / `voice_profile_identifier` are **cloud-synced** (brief
+  0014) and unchanged.
 
-## Avoiding "everyone is X" collapse
+## IPC v2 surface
 
-With enrollment removed, the word stream returns only `S1`, `S2`, … — Speechmatics never
-replaces those with an enrollment label. The remaining guards layer on top:
+| Command | Purpose |
+|---------|---------|
+| `speakers_list` | Speakers for a meeting (live engine snapshot merged over disk rows while recording) |
+| `speaker_rename` | Manual rename (terminal identity) |
+| `speaker_merge` | Fold one meeting speaker into another |
+| `speaker_assign_voice` | Attach a cluster to a voice-library profile |
+| `speaker_correct_lines` | Per-line correction with a tagged target union: `speaker` / `voice_profile` / `new_name` / `reset` |
 
-- **Multi-print + ratio + margin confirmation** — auto-recognition needs ≥3 confirming
-  overlapping prints on new clusters, a clear winner over the runner-up, and sufficient
-  Jaccard similarity with stored enrollment. Similar-sounding speakers often share 1–2
-  stray prints; three independent confirmations is the precision floor.
-- **`speaker_sensitivity`** — mapped from **Settings → Transcription → Speaker match
-  strictness** (default 0.82). Higher values make Speechmatics less eager to match enrolled
-  voices.
-- **Enrollment shipping** — user-established profiles ship with ≥ 1 print; auto-only
-  profiles need ≥ 3 prints. User-established voices are prioritised when the
-  50-print global cap is tight (~12 voices at 4 prints each).
-- **Cross-cluster guard (GUARD 1)** — `LiveTranscriptBuffer::apply_voice_profile_recognition_for_label`
-  handles profile collisions by source: wire-label matches merge into the canonical
-  cluster; print-overlap matches merge only when identifier sets suggest the same voice;
-  otherwise the new cluster stays anonymous so two distinct people never collapse under
-  one name.
-- **Disjoint-merge refusal** — `merge_pending_identifiers_for_label` refuses to merge
-  identifier sets that share zero prints with the existing stash for the same label. This
-  guards against Speechmatics ever recycling an `S{n}` label for a different voice mid-session.
-- **DB-side mirror** — `meeting_voice_profile_claimed_by_other_speaker` mirrors GUARD 1 in
-  `persist_speakers_result_db` so the same constraint holds after the live buffer has
-  flushed to SQLite, even when the first cluster's `match_source` is anything other than
-  `voice_library`.
-- **Manual-rename buffer propagation** — `assign_speaker_name` calls
-  `apply_voice_profile_link_in_buffer` so the in-memory speaker row carries the same
-  `voice_profile_id` as the SQLite row. Without this, GUARD 1 couldn't see manual
-  attachments and a second cluster could still be auto-attributed to the same profile.
+Frontend: `lib/speakerAssignActions.ts` (actions), `hooks/useSpeakers.ts`
+(list + `speaker-updated` subscription). The wire contract for
+`speaker_correct_lines` is locked by twin tests (Rust serde +
+`toLineCorrectionWire` in vitest). Every speaker metadata change emits
+`speaker-updated`.
 
 ## What no client-side fix can repair
 
-Speechmatics performs diarization clustering **server-side**. When the vendor groups
-multiple physically distinct voices into one `S{n}` cluster, every word in that cluster
-arrives tagged with the same label and we have no signal to split them. The symptom is
-**one speaker badge covering speech from multiple people** — and unlike the auto-naming
-collisions above, no amount of client-side gating can split a cluster the vendor already
-merged.
+Speechmatics clusters **server-side**. When the vendor groups multiple
+physically distinct voices into one `S{n}` cluster, every word arrives under
+one label and there is no signal to split them. The recovery path is the
+user-driven UI: per-line correction for single lines, Speakers-strip
+merge/assign for whole clusters. If this is frequent (large meetings, many
+similar voices), the structural fix is vendor-side.
 
-When this happens, the recovery path is the user-driven UI:
+## Manual live-meeting checklist
 
-- **Per-line correction** (transcript line badge ▾ menu) reassigns a single line to a
-  different speaker or voice library profile.
-- **Speakers strip reassign** moves a whole diarization cluster.
+Run after any change to the engine, the Speechmatics adapter, or the speaker
+UI. Verify on a dark theme **and** daybreak.
 
-If the issue is severe (large meetings, many similar voices), the structural fix is on
-the vendor side — better diarization, longer warm-up, or a different ASR backend.
+1. **Single talker** — record solo for ~2 minutes. Exactly one speaker row;
+   the row appears with the first partial, not the first final.
+2. **Five-person churn** — a 5-voice meeting (or recorded fixture) with
+   frequent turn-taking. Speaker count stays at 5 through the session; no
+   "Speaker 6+" rows from label churn; stop and confirm SQLite has 5 rows.
+3. **Enrolled voice rejoin** — name a speaker, stop, start a new session with
+   the same voice. The voice is recognized (name appears without manual
+   action), and no duplicate anonymous cluster lingers once recognition
+   lands.
+4. **Mid-session rename** — rename a speaker while recording. The name
+   sticks across subsequent `SpeakersResult` deliveries and after stop-flush;
+   it is never overwritten by auto-recognition.
+5. **Mid-session merge** — merge two clusters while recording. The merged
+   cluster's lines move immediately, the source row disappears, and the
+   vendor label keeps routing to the merge target for the rest of the
+   session (no resurrection).
+6. **Per-line correction** — reassign one line from an established speaker
+   to someone else. Only that line moves; the source cluster keeps its other
+   lines and its future words.
 
-## Engineering rules for future changes
+## Engineering rules
 
-- Keep vendor extraction logic in backend-specific adapters.
-- Keep persistence and UI contracts backend-agnostic (`speaker_id` is the shared key).
-- Never let UI infer speaker identity from raw text order.
-- Emit events for every speaker metadata change (`speaker-updated`) to avoid stale windows.
+- Vendor extraction stays in backend-specific adapters; identity decisions
+  stay in `speaker_engine` (pure gates in `gates.rs` — new thresholds go
+  there, with tests).
+- Persistence and UI contracts are backend-agnostic (`speaker_id`).
+- Never let the UI infer identity from text order; render from
+  `speakers_list` + `speaker-updated`.
+- The engine performs no I/O and owns no segments — keep it that way; it is
+  what makes the invariants testable.
