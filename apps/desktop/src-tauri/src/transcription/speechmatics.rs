@@ -83,15 +83,6 @@ const FRAME_MS: u64 = 20;
 /// silent. The real driver is `AudioRingBuffer::wait_for_push`, which fires
 /// within microseconds of every mixer push.
 const SAFETY_WAKE_MS: u64 = 200;
-/// Cadence for mid-session `GetSpeakers(final: false)` polls. Each poll
-/// returns the per-cluster `speaker_identifiers` accumulated so far, which
-/// feeds (a) print-overlap auto-recognition, (b) same-voice cluster
-/// consolidation, and (c) early enrollment of manually named speakers —
-/// DURING the meeting rather than only at stop. The first poll fires one
-/// interval in (Speechmatics asks that polls follow at least one
-/// `AddTranscript`; 30 s in that is effectively guaranteed, and an early
-/// empty result is harmless).
-const GET_SPEAKERS_POLL_MS: u64 = 30_000;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const RECONNECT_BASE_BACKOFF_MS: u64 = 500;
 const RECONNECT_MAX_BACKOFF_MS: u64 = 8_000;
@@ -636,7 +627,6 @@ async fn send_audio_loop(
     let safety_wake = Duration::from_millis(SAFETY_WAKE_MS);
     let mut seq_no = 0u64;
     let mut last_backlog_log = std::time::Instant::now() - Duration::from_secs(10);
-    let mut last_speakers_poll = std::time::Instant::now();
 
     loop {
         if *stop_signal.borrow() {
@@ -644,18 +634,14 @@ async fn send_audio_loop(
             return Ok(());
         }
 
-        // Mid-session speaker-identifier poll: lets recognition, cluster
-        // consolidation, and enrollment run during the meeting instead of
-        // only on the final SpeakersResult at stop.
-        if last_speakers_poll.elapsed() >= Duration::from_millis(GET_SPEAKERS_POLL_MS) {
-            last_speakers_poll = std::time::Instant::now();
-            ws_tx
-                .send(Message::Text(
-                    json!({ "message": "GetSpeakers", "final": false }).to_string(),
-                ))
-                .await
-                .map_err(|e| e.to_string())?;
-        }
+        // NOTE: we deliberately do NOT send explicit `GetSpeakers` polls
+        // mid-session. An explicit `GetSpeakers` request returns Speechmatics'
+        // ENTIRE speaker roster — including every `lumen-{profile_id}`
+        // enrollment we shipped at handshake, even voices that never spoke —
+        // which the SpeakersResult handler would then materialize and name as
+        // speaker rows (one talker → the whole voice library appears). We rely
+        // solely on the automatic SpeakersResult stream, which only carries
+        // voices actually detected in the audio.
 
         if frame_samples > 0 {
             let max_ring_samples = frame_samples.saturating_mul(max_ring_frames);
@@ -2132,11 +2118,11 @@ mod tests {
 
     #[test]
     fn periodic_speakers_results_consolidate_relabelled_cluster() {
-        // Mid-session GetSpeakers polls + vendor label churn: poll #1 reports
-        // the voice under S1, the engine then re-labels the cluster S7, and
-        // poll #2 reports the cumulative print set under the new label. The
-        // consolidation pass must fold S7 back into S1 instead of presenting
-        // two speakers for one person.
+        // Vendor label churn across two automatic SpeakersResults: result #1
+        // reports the voice under S1, the engine then re-labels the cluster
+        // S7, and result #2 reports the cumulative print set under the new
+        // label. The consolidation pass must fold S7 back into S1 instead of
+        // presenting two speakers for one person.
         use crate::live_transcript_buffer::LiveTranscriptBuffer;
         let db = Arc::new(DbHandle::open_in_memory().unwrap());
         db.insert_meeting("m-poll").unwrap();
