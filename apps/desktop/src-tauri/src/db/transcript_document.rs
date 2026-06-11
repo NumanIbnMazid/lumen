@@ -1,5 +1,10 @@
 //! Local `transcript_document` row — compressed JSON snapshot of a meeting transcript
 //! (brief 0015 phase 2 dual-write; phase 3 rebuilds relational tables from this document).
+//!
+//! Document schema v2 (brief 0024): speakers carry `aliases` — every vendor /
+//! engine label that resolved to the cluster during the session. v1 documents
+//! (older devices, pre-rewrite snapshots) parse through the same structs via
+//! serde defaults; `aliases` is simply empty for them.
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
@@ -41,7 +46,16 @@ pub struct TranscriptSpeakerJson {
     /// unaffected.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_speechmatics_identifiers: Vec<String>,
+    /// Schema v2: every label (`S{n}`, `lumen-{pid}`, `L{n}`, `M{n}`) that
+    /// resolved to this speaker's cluster during the session. Forensic record
+    /// of the engine's alias index; absent in v1 documents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
 }
+
+/// Current transcript document schema written by this build. Readers accept
+/// any version ≥ 1 (fields degrade through serde defaults).
+pub const TRANSCRIPT_DOC_SCHEMA: i32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -118,6 +132,7 @@ fn build_json_from_db(
         let pending_ids = db
             .get_pending_speechmatics_identifiers_for_speaker(&s.id)
             .unwrap_or_default();
+        let aliases = db.get_speaker_aliases(&s.id).unwrap_or_default();
         speaker_json.push(TranscriptSpeakerJson {
             id: s.id.clone(),
             label: s.label.clone(),
@@ -128,6 +143,7 @@ fn build_json_from_db(
             updated_at: s.updated_at.unwrap_or(s.created_at),
             embedding_b64: embed_b64_for(&s.id),
             pending_speechmatics_identifiers: pending_ids,
+            aliases,
         });
     }
 
@@ -152,6 +168,7 @@ fn build_json_from_db(
                 let pending_ids = db
                     .get_pending_speechmatics_identifiers_for_speaker(&sp.id)
                     .unwrap_or_default();
+                let aliases = db.get_speaker_aliases(&sp.id).unwrap_or_default();
                 speaker_json.push(TranscriptSpeakerJson {
                     id: sp.id,
                     label: sp.label,
@@ -162,6 +179,7 @@ fn build_json_from_db(
                     updated_at: sp.updated_at.unwrap_or(sp.created_at),
                     embedding_b64: emb_b64,
                     pending_speechmatics_identifiers: pending_ids,
+                    aliases,
                 });
             } else {
                 speaker_json.push(TranscriptSpeakerJson {
@@ -174,6 +192,7 @@ fn build_json_from_db(
                     updated_at: t.created_at,
                     embedding_b64: None,
                     pending_speechmatics_identifiers: Vec::new(),
+                    aliases: Vec::new(),
                 });
             }
         } else {
@@ -187,6 +206,7 @@ fn build_json_from_db(
                 updated_at: t.created_at,
                 embedding_b64: None,
                 pending_speechmatics_identifiers: Vec::new(),
+                aliases: Vec::new(),
             });
         }
     }
@@ -221,7 +241,7 @@ fn build_json_from_db(
     }
 
     Ok(Some(TranscriptJson {
-        schema: 1,
+        schema: TRANSCRIPT_DOC_SCHEMA,
         speakers: speaker_json,
         segments: seg_json,
         metadata: TranscriptMetadataJson {
@@ -255,6 +275,7 @@ pub(crate) fn transcript_json_from_live_buffer(
         .into_iter()
         .map(|s| {
             let pending = buffer.pending_identifiers_for_speaker(&s.id);
+            let aliases = buffer.aliases_for_speaker(&s.id);
             TranscriptSpeakerJson {
                 id: s.id,
                 label: s.label,
@@ -265,6 +286,7 @@ pub(crate) fn transcript_json_from_live_buffer(
                 updated_at: s.updated_at.unwrap_or(s.created_at),
                 embedding_b64: None,
                 pending_speechmatics_identifiers: pending,
+                aliases,
             }
         })
         .collect();
@@ -292,7 +314,7 @@ pub(crate) fn transcript_json_from_live_buffer(
     }
 
     Ok(Some(TranscriptJson {
-        schema: 1,
+        schema: TRANSCRIPT_DOC_SCHEMA,
         speakers: speaker_json,
         segments: seg_json,
         metadata: TranscriptMetadataJson {
@@ -524,17 +546,18 @@ pub(crate) fn upsert_transcript_document_row(
              SET content = ?1,
                  content_size = ?2,
                  segment_count = ?3,
-                 doc_schema = 1,
+                 doc_schema = ?4,
                  row_version = row_version + 1,
-                 user_id = ?4,
-                 updated_at = ?5,
+                 user_id = ?5,
+                 updated_at = ?6,
                  deleted_at = NULL,
-                 model = ?6
-             WHERE meeting_id = ?7",
+                 model = ?7
+             WHERE meeting_id = ?8",
             params![
                 gz,
                 content_size,
                 segment_count,
+                doc.schema,
                 user_id,
                 now,
                 model,
@@ -546,12 +569,13 @@ pub(crate) fn upsert_transcript_document_row(
             "INSERT INTO transcript_document (
                 meeting_id, content, content_size, segment_count,
                 doc_schema, row_version, user_id, updated_at, deleted_at, created_at, model
-            ) VALUES (?1, ?2, ?3, ?4, 1, 1, ?5, ?6, NULL, ?7, ?8)",
+            ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, NULL, ?8, ?9)",
             params![
                 meeting_id,
                 gz,
                 content_size,
                 segment_count,
+                doc.schema,
                 user_id,
                 now,
                 now,

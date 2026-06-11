@@ -63,12 +63,14 @@ pub(crate) fn apply_transcript_document_in_transaction(
     for sp in &doc.speakers {
         let pending_json = serde_json::to_string(&sp.pending_speechmatics_identifiers)
             .unwrap_or_else(|_| "[]".to_string());
+        let aliases_json = serde_json::to_string(&sp.aliases).unwrap_or_else(|_| "[]".to_string());
         tx.execute(
             "INSERT INTO speaker (
                 id, meeting_id, label, name, voice_profile_id, match_source,
-                pending_speechmatics_identifiers, created_at, user_id, updated_at, deleted_at
+                pending_speechmatics_identifiers, aliases, created_at, user_id,
+                updated_at, deleted_at
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, NULL)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, NULL)",
             params![
                 sp.id,
                 meeting_id,
@@ -77,6 +79,7 @@ pub(crate) fn apply_transcript_document_in_transaction(
                 sp.voice_profile_id,
                 sp.match_source,
                 pending_json,
+                aliases_json,
                 sp.created_at,
                 sp.updated_at,
             ],
