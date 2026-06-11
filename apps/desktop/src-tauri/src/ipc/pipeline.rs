@@ -368,7 +368,7 @@ fn enroll_speaker_voice_prints(
 
     if identifiers.is_empty() {
         log::warn!(
-            "assign_speaker_name: NO pending Speechmatics identifiers for speaker {speaker_id} — \
+            "speaker_rename: NO pending Speechmatics identifiers for speaker {speaker_id} — \
              cross-session auto-recognition needs at least one voice print from SpeakersResult. \
              Likely causes: speaker spoke too little, recording stopped before SpeakersResult, \
              or diarization was disabled."
@@ -390,15 +390,19 @@ fn enroll_speaker_voice_prints(
         let _ = buf.take_pending_identifiers_for_speaker(speaker_id);
     }
     log::info!(
-        "assign_speaker_name: enrolled {} Speechmatics print(s) for profile {} (speaker {})",
+        "speaker_rename: enrolled {} Speechmatics print(s) for profile {} (speaker {})",
         promoted,
         profile_id,
         speaker_id
     );
 }
 
+/// IPC v2 (brief 0024): manual rename of a meeting speaker. Marks the
+/// cluster `Manual` in the live engine (terminal identity — auto-recognition
+/// can never reclaim it), creates/updates the voice-library profile for the
+/// name, links it, and enrolls any stashed voice prints.
 #[tauri::command]
-pub fn assign_speaker_name(
+pub fn speaker_rename(
     speaker_id: String,
     name: String,
     db: tauri::State<'_, Arc<DbHandle>>,
@@ -490,7 +494,7 @@ pub fn assign_speaker_name(
         if let Some(ref initial) = db_meeting_id {
             if &speaker.meeting_id != initial {
                 log::warn!(
-                    "assign_speaker_name: meeting_id changed between updates ({initial} -> {}); emitting refresh for the post-update value",
+                    "speaker_rename: meeting_id changed between updates ({initial} -> {}); emitting refresh for the post-update value",
                     speaker.meeting_id
                 );
             }
@@ -502,94 +506,98 @@ pub fn assign_speaker_name(
         let _ = app.emit("speaker-updated", fallback);
     } else {
         log::warn!(
-            "assign_speaker_name: speaker {speaker_id} has no meeting_id in DB or live buffer; skipping speaker-updated event"
+            "speaker_rename: speaker {speaker_id} has no meeting_id in DB or live buffer; skipping speaker-updated event"
         );
     }
     Ok(())
 }
 
-#[tauri::command]
-pub fn confirm_speaker_match(
-    speaker_id: String,
-    db: tauri::State<'_, Arc<DbHandle>>,
-    app: AppHandle,
-) -> Result<(), String> {
-    let speaker_id = crate::ipc::validation::validate_speaker_id(&speaker_id)?.to_string();
-    db.set_speaker_match_source(&speaker_id, "manual")
-        .map_err(|e| e.to_string())?;
-    if let Ok(Some(speaker)) = db.get_speaker(&speaker_id) {
-        let _ = app.emit("speaker-updated", speaker.meeting_id);
-    }
-    Ok(())
+/// Target of a per-line correction (IPC v2 `speaker_correct_lines`).
+/// Mirrors the frontend `SpeakerAssignTarget` union.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LineCorrectionTarget {
+    /// Move the lines to an existing meeting speaker.
+    Speaker { speaker_id: String },
+    /// Move the lines to a voice-library profile (creating/reusing the
+    /// meeting speaker row that represents it).
+    VoiceProfile { voice_profile_id: String },
+    /// Move the lines to a brand-new display name (creates the profile).
+    NewName { display_name: String },
+    /// Clear the speaker attribution for the lines.
+    Reset,
 }
 
+/// IPC v2 (brief 0024): correct the speaker of transcript lines overlapping
+/// `[start_ms, end_ms]`. Only the overlapping lines move — the rest of the
+/// source cluster stays put (use [`speaker_merge`] to move a whole cluster).
+/// In the live engine the correction is manual authority: the detached
+/// cluster is protected from consolidation and the corrected label is never
+/// forked.
 #[tauri::command]
-pub fn assign_sentence_speaker(
+pub fn speaker_correct_lines(
     meeting_id: String,
     start_ms: i64,
     end_ms: i64,
-    speaker_id: Option<String>,
+    target: LineCorrectionTarget,
     db: tauri::State<'_, Arc<DbHandle>>,
     audio: tauri::State<'_, Arc<crate::audio::RecordingHandle>>,
     app: AppHandle,
 ) -> Result<(), String> {
     crate::ipc::validation::validate_meeting_id(&meeting_id)?;
-    if let Some(ref id) = speaker_id {
-        crate::ipc::validation::validate_speaker_id(id)?;
-    }
-    let reason = if speaker_id.is_some() {
-        "manual_sentence_assign"
-    } else {
-        "manual_sentence_reset"
-    };
-    apply_sentence_speaker_range_only(
-        &meeting_id,
-        start_ms,
-        end_ms,
-        speaker_id.as_deref(),
-        reason,
-        &db,
-        &audio,
-    )?;
-    if let Some(target_id) = speaker_id.as_ref() {
-        db.set_speaker_match_source(target_id, "manual")
-            .map_err(|e| e.to_string())?;
+    match target {
+        LineCorrectionTarget::Speaker { speaker_id } => {
+            crate::ipc::validation::validate_speaker_id(&speaker_id)?;
+            apply_sentence_speaker_range_only(
+                &meeting_id,
+                start_ms,
+                end_ms,
+                Some(&speaker_id),
+                "manual_sentence_assign",
+                &db,
+                &audio,
+            )?;
+            db.set_speaker_match_source(&speaker_id, "manual")
+                .map_err(|e| e.to_string())?;
+        }
+        LineCorrectionTarget::VoiceProfile { voice_profile_id } => {
+            crate::ipc::validation::validate_voice_profile_id(&voice_profile_id)?;
+            correct_lines_to_voice_profile_impl(
+                &meeting_id,
+                start_ms,
+                end_ms,
+                &voice_profile_id,
+                &db,
+                &audio,
+            )?;
+        }
+        LineCorrectionTarget::NewName { display_name } => {
+            correct_lines_to_display_name_impl(
+                &meeting_id,
+                start_ms,
+                end_ms,
+                &display_name,
+                &db,
+                &audio,
+            )?;
+        }
+        LineCorrectionTarget::Reset => {
+            apply_sentence_speaker_range_only(
+                &meeting_id,
+                start_ms,
+                end_ms,
+                None,
+                "manual_sentence_reset",
+                &db,
+                &audio,
+            )?;
+        }
     }
     let _ = app.emit("speaker-updated", meeting_id);
     Ok(())
 }
 
-/// Assign a sentence range to a voice profile from the library, even when no
-/// diarized speaker in this meeting has been tagged with that profile yet.
-///
-/// Only the overlapping transcript lines are updated — other lines from the
-/// original diarization cluster stay unchanged. Use [`reassign_meeting_speaker`]
-/// from the Speakers strip to move a whole cluster at once.
-#[tauri::command]
-pub fn assign_sentence_to_voice_profile(
-    meeting_id: String,
-    start_ms: i64,
-    end_ms: i64,
-    voice_profile_id: String,
-    db: tauri::State<'_, Arc<DbHandle>>,
-    audio: tauri::State<'_, Arc<crate::audio::RecordingHandle>>,
-    app: AppHandle,
-) -> Result<(), String> {
-    crate::ipc::validation::validate_meeting_id(&meeting_id)?;
-    crate::ipc::validation::validate_voice_profile_id(&voice_profile_id)?;
-    assign_sentence_to_voice_profile_impl(
-        &meeting_id,
-        start_ms,
-        end_ms,
-        &voice_profile_id,
-        &db,
-        &audio,
-    )?;
-    let _ = app.emit("speaker-updated", meeting_id);
-    Ok(())
-}
-
-fn assign_sentence_to_voice_profile_impl(
+fn correct_lines_to_voice_profile_impl(
     meeting_id: &str,
     start_ms: i64,
     end_ms: i64,
@@ -641,65 +649,62 @@ fn assign_sentence_to_voice_profile_impl(
     Ok(())
 }
 
-/// Correct a transcript line range by display name: creates/links a voice-library
-/// profile and assigns only the overlapping lines (see [`assign_sentence_to_voice_profile`]).
-#[tauri::command]
-pub fn assign_sentence_range_to_display_name(
-    meeting_id: String,
+/// Correct a transcript line range by display name: creates/links a
+/// voice-library profile and assigns only the overlapping lines (see
+/// [`correct_lines_to_voice_profile_impl`]).
+fn correct_lines_to_display_name_impl(
+    meeting_id: &str,
     start_ms: i64,
     end_ms: i64,
-    display_name: String,
-    db: tauri::State<'_, Arc<DbHandle>>,
-    audio: tauri::State<'_, Arc<crate::audio::RecordingHandle>>,
-    app: AppHandle,
+    display_name: &str,
+    db: &DbHandle,
+    audio: &crate::audio::RecordingHandle,
 ) -> Result<(), String> {
-    crate::ipc::validation::validate_meeting_id(&meeting_id)?;
     let trimmed = display_name.trim();
     if trimmed.is_empty() {
         return Err("Display name must not be empty.".into());
     }
     let source_speaker_id =
-        dominant_speaker_id_in_range_before_assign(&meeting_id, start_ms, end_ms, &db, &audio);
+        dominant_speaker_id_in_range_before_assign(meeting_id, start_ms, end_ms, db, audio);
     let row = db
-        .find_or_reuse_speaker_for_line_correction(&meeting_id, trimmed, None)
+        .find_or_reuse_speaker_for_line_correction(meeting_id, trimmed, None)
         .map_err(|e| e.to_string())?;
-    if let Some(buf) = audio.live_transcript_if_matches(&meeting_id) {
+    if let Some(buf) = audio.live_transcript_if_matches(meeting_id) {
         buf.register_manual_speaker(row.clone());
     }
     apply_sentence_speaker_range_only(
-        &meeting_id,
+        meeting_id,
         start_ms,
         end_ms,
         Some(&row.id),
         "manual_sentence_assign_new_name",
-        &db,
-        &audio,
+        db,
+        audio,
     )?;
     let vp_id = row
         .voice_profile_id
         .as_deref()
         .ok_or_else(|| "Could not create voice profile.".to_string())?;
     promote_speechmatics_identifiers_after_line_correction(
-        &meeting_id,
+        meeting_id,
         source_speaker_id.as_deref(),
         &row.id,
         vp_id,
-        &db,
-        &audio,
+        db,
+        audio,
     );
     route_future_cluster_to_target_after_line_correction(
-        &meeting_id,
+        meeting_id,
         source_speaker_id.as_deref(),
         &row,
-        &audio,
+        audio,
     );
-    let _ = app.emit("speaker-updated", meeting_id);
     Ok(())
 }
 
 /// Updates only transcript lines overlapping `[start_ms, end_ms]` — does not
 /// redirect the whole diarization cluster. The Speakers strip uses
-/// [`reassign_meeting_speaker`] when the user intends to fix an entire cluster.
+/// [`speaker_merge`] when the user intends to fix an entire cluster.
 fn apply_sentence_speaker_range_only(
     meeting_id: &str,
     start_ms: i64,
@@ -812,7 +817,7 @@ fn route_future_cluster_to_target_after_line_correction(
     // label — rather than evidence that the whole cluster is the wrong person.
     // Permanently redirecting it would misattribute every subsequent utterance
     // from that established voice. Whole-cluster reassignment belongs in the
-    // Speakers strip (which calls `reassign_meeting_speaker`), not here.
+    // Speakers strip (which calls `speaker_merge`), not here.
     // Anonymous clusters (no name, no voice profile) are still redirected so
     // the first per-line correction acts as a convenient implicit "name this
     // whole cluster" for the common case.
@@ -861,31 +866,75 @@ fn apply_live_and_disk_speaker_merge(
     Ok(())
 }
 
-/// Reassign every transcript line from one meeting speaker to another speaker
-/// or voice-library profile. Updates SQLite, the live RAM buffer (when
-/// recording), and migrates Speechmatics enrollment into the voice library.
+/// Whole-cluster reassignment target (shared by [`speaker_merge`] and
+/// [`speaker_assign_voice`]).
+enum ClusterReassignTarget {
+    /// Fold the source cluster into an existing meeting speaker.
+    Speaker(String),
+    /// Attach the source cluster to a voice-library profile (creating or
+    /// reusing the meeting speaker row that represents it).
+    VoiceProfile(String),
+}
+
+/// IPC v2 (brief 0024): merge one meeting speaker into another — every
+/// transcript line moves and the source cluster ceases to exist. Updates
+/// SQLite, the live engine (alias re-pointing, prints travel with the
+/// merge), and migrates Speechmatics enrollment into the voice library.
 #[tauri::command]
-pub fn reassign_meeting_speaker(
+pub fn speaker_merge(
     meeting_id: String,
     from_speaker_id: String,
-    to_speaker_id: Option<String>,
-    voice_profile_id: Option<String>,
+    to_speaker_id: String,
     db: tauri::State<'_, Arc<DbHandle>>,
     audio: tauri::State<'_, Arc<crate::audio::RecordingHandle>>,
     app: AppHandle,
 ) -> Result<(), String> {
     crate::ipc::validation::validate_meeting_id(&meeting_id)?;
-    let from_speaker_id =
-        crate::ipc::validation::validate_speaker_id(&from_speaker_id)?.to_string();
-    let has_to = to_speaker_id.as_ref().is_some_and(|s| !s.trim().is_empty());
-    let has_vp = voice_profile_id
-        .as_ref()
-        .is_some_and(|s| !s.trim().is_empty());
-    if has_to == has_vp {
-        return Err(
-            "Provide exactly one of to_speaker_id or voice_profile_id for reassignment.".into(),
-        );
-    }
+    let to_speaker_id = crate::ipc::validation::validate_speaker_id(&to_speaker_id)?.to_string();
+    reassign_meeting_speaker_impl(
+        &meeting_id,
+        &from_speaker_id,
+        ClusterReassignTarget::Speaker(to_speaker_id),
+        &db,
+        &audio,
+        &app,
+    )
+}
+
+/// IPC v2 (brief 0024): assign a whole meeting speaker to a voice-library
+/// profile. The cluster takes the profile's identity (manual authority) and
+/// its stashed prints enroll under that profile for next-session recognition.
+#[tauri::command]
+pub fn speaker_assign_voice(
+    meeting_id: String,
+    from_speaker_id: String,
+    voice_profile_id: String,
+    db: tauri::State<'_, Arc<DbHandle>>,
+    audio: tauri::State<'_, Arc<crate::audio::RecordingHandle>>,
+    app: AppHandle,
+) -> Result<(), String> {
+    crate::ipc::validation::validate_meeting_id(&meeting_id)?;
+    let voice_profile_id =
+        crate::ipc::validation::validate_voice_profile_id(&voice_profile_id)?.to_string();
+    reassign_meeting_speaker_impl(
+        &meeting_id,
+        &from_speaker_id,
+        ClusterReassignTarget::VoiceProfile(voice_profile_id),
+        &db,
+        &audio,
+        &app,
+    )
+}
+
+fn reassign_meeting_speaker_impl(
+    meeting_id: &str,
+    from_speaker_id: &str,
+    target_spec: ClusterReassignTarget,
+    db: &DbHandle,
+    audio: &crate::audio::RecordingHandle,
+    app: &AppHandle,
+) -> Result<(), String> {
+    let from_speaker_id = crate::ipc::validation::validate_speaker_id(from_speaker_id)?.to_string();
 
     const REASON: &str = "manual_meeting_speaker_reassign";
     let live_buf = audio.live_buffer_containing_speaker(&from_speaker_id);
@@ -896,64 +945,58 @@ pub fn reassign_meeting_speaker(
         .as_ref()
         .map(|buf| buf.take_pending_identifiers_for_speaker(&from_speaker_id))
         .unwrap_or_default();
-    // Phase 4b (brief 0018): voice_embedding / speaker_embedding are
-    // deprecated stubs since the pyannote sidecar was removed. No new
-    // embedding rows are produced; the read here always returns None.
-    // Keep the variable so the surrounding control flow stays readable;
-    // remove the dead-data write below.
 
-    let target = if let Some(to_id) = to_speaker_id {
-        let to_id = crate::ipc::validation::validate_speaker_id(&to_id)?.to_string();
-        if to_id == from_speaker_id {
-            return Ok(());
-        }
-        match db.get_speaker(&to_id).map_err(|e| e.to_string())? {
-            Some(t) => t,
-            None => {
-                // During live capture speaker rows usually exist only in RAM —
-                // they reach SQLite at stop-flush. Resolve the target from the
-                // live buffer and persist a durable row now so the DB-side
-                // merge, match_source stamp, and profile link below have a row
-                // to act on. Without this, merging cluster A into cluster B
-                // mid-recording failed with "speaker not found".
-                let snap = audio
-                    .live_buffer_containing_speaker(&to_id)
-                    .and_then(|buf| buf.snapshot_speakers().into_iter().find(|s| s.id == to_id))
-                    .ok_or_else(|| format!("speaker {to_id} not found"))?;
-                db.upsert_speaker_row_for_enrollment(&snap, &[])
-                    .map_err(|e| e.to_string())?;
-                snap
+    let assigned_profile_id = match &target_spec {
+        ClusterReassignTarget::VoiceProfile(vp_id) => Some(vp_id.clone()),
+        ClusterReassignTarget::Speaker(_) => None,
+    };
+    let target = match target_spec {
+        ClusterReassignTarget::Speaker(to_id) => {
+            if to_id == from_speaker_id {
+                return Ok(());
+            }
+            match db.get_speaker(&to_id).map_err(|e| e.to_string())? {
+                Some(t) => t,
+                None => {
+                    // During live capture speaker rows usually exist only in RAM —
+                    // they reach SQLite at stop-flush. Resolve the target from the
+                    // live buffer and persist a durable row now so the DB-side
+                    // merge, match_source stamp, and profile link below have a row
+                    // to act on. Without this, merging cluster A into cluster B
+                    // mid-recording failed with "speaker not found".
+                    let snap = audio
+                        .live_buffer_containing_speaker(&to_id)
+                        .and_then(|buf| buf.snapshot_speakers().into_iter().find(|s| s.id == to_id))
+                        .ok_or_else(|| format!("speaker {to_id} not found"))?;
+                    db.upsert_speaker_row_for_enrollment(&snap, &[])
+                        .map_err(|e| e.to_string())?;
+                    snap
+                }
             }
         }
-    } else {
-        let vp_id =
-            crate::ipc::validation::validate_voice_profile_id(voice_profile_id.as_ref().unwrap())?
-                .to_string();
-        let sid = db
-            .find_or_create_speaker_for_voice_profile(&meeting_id, &vp_id)
-            .map_err(|e| e.to_string())?;
-        db.get_speaker(&sid)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("speaker {sid} not found"))?
+        ClusterReassignTarget::VoiceProfile(vp_id) => {
+            let sid = db
+                .find_or_create_speaker_for_voice_profile(meeting_id, &vp_id)
+                .map_err(|e| e.to_string())?;
+            db.get_speaker(&sid)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("speaker {sid} not found"))?
+        }
     };
 
-    apply_live_and_disk_speaker_merge(&meeting_id, &from_speaker_id, &target, &db, &audio, REASON)?;
+    apply_live_and_disk_speaker_merge(meeting_id, &from_speaker_id, &target, db, audio, REASON)?;
 
     db.set_speaker_match_source(&target.id, "manual")
         .map_err(|e| e.to_string())?;
 
-    let profile_id = if has_vp {
-        Some(voice_profile_id.as_ref().unwrap().clone())
-    } else {
-        target.voice_profile_id.clone()
-    };
+    let profile_id = assigned_profile_id.or_else(|| target.voice_profile_id.clone());
     if let Some(ref vp_id) = profile_id {
         db.link_speaker_to_voice_profile(&target.id, vp_id)
             .map_err(|e| e.to_string())?;
-        // Mirror the link into the live buffer so GUARD 1 immediately blocks
-        // (or merges) any later auto-recognition that tries to attach this
-        // profile to a different cluster mid-session.
-        if let Some(buf) = audio.live_transcript_if_matches(&meeting_id) {
+        // Mirror the link into the live engine so any later auto-recognition
+        // that tries to attach this profile to a different cluster
+        // mid-session is blocked (or merged) immediately.
+        if let Some(buf) = audio.live_transcript_if_matches(meeting_id) {
             buf.apply_voice_profile_link_in_buffer(&target.id, vp_id);
         }
         for identifier in &pending_db {
@@ -962,10 +1005,6 @@ pub fn reassign_meeting_speaker(
         for identifier in &pending_live {
             let _ = db.insert_voice_profile_identifier(vp_id, "speechmatics", identifier);
         }
-        // Phase 4b: dropped the legacy `insert_voice_embedding` write path.
-        // Cross-session recognition flows entirely through
-        // `voice_profile_identifier` (Speechmatics-issued speaker_identifiers)
-        // now.
     } else {
         // Target has no voice profile yet (e.g. merging two anonymous
         // clusters, or into a named-but-unlinked speaker). The drained prints
@@ -979,13 +1018,13 @@ pub fn reassign_meeting_speaker(
         carried.dedup();
         if !carried.is_empty() {
             let _ = db.union_pending_speechmatics_identifiers_for_speaker(&target.id, &carried);
-            if let Some(buf) = audio.live_transcript_if_matches(&meeting_id) {
+            if let Some(buf) = audio.live_transcript_if_matches(meeting_id) {
                 buf.union_pending_identifiers_for_speaker(&target.id, &carried);
             }
         }
     }
 
-    let _ = app.emit("speaker-updated", meeting_id);
+    let _ = app.emit("speaker-updated", meeting_id.to_string());
     Ok(())
 }
 
@@ -1274,8 +1313,10 @@ pub(crate) fn merge_live_transcript_speakers_with_disk(
     out
 }
 
+/// IPC v2 (brief 0024): speakers for a meeting — live engine snapshot merged
+/// over disk rows while recording, plain disk rows otherwise.
 #[tauri::command]
-pub async fn get_speakers(
+pub async fn speakers_list(
     meeting_id: String,
     db: tauri::State<'_, Arc<DbHandle>>,
     audio: tauri::State<'_, Arc<crate::audio::RecordingHandle>>,
@@ -1298,7 +1339,7 @@ pub async fn get_speakers(
         Ok(speakers)
     })
     .await
-    .map_err(|e| format!("get_speakers join: {e}"))?
+    .map_err(|e| format!("speakers_list join: {e}"))?
     .map_err(|e: crate::db::DbError| e.to_string())?;
     if let Some(buf) = live {
         // UI snapshot: mirrors the disk-path ghost filter above — clusters
@@ -1886,6 +1927,55 @@ mod playback_availability_tests {
         let (code, _, _, _) =
             classify_playback_origin_disk_failure(&miss, None, Some("local"), None);
         assert_eq!(code, "missing_file");
+    }
+}
+
+#[cfg(test)]
+mod line_correction_target_tests {
+    //! Wire-contract tests for `speaker_correct_lines`'s `target` argument —
+    //! must stay in lockstep with `toLineCorrectionWire` in
+    //! `apps/desktop/src/lib/speakerAssignActions.ts`.
+
+    use super::LineCorrectionTarget;
+
+    #[test]
+    fn deserializes_every_frontend_wire_shape() {
+        let speaker: LineCorrectionTarget =
+            serde_json::from_value(serde_json::json!({ "kind": "speaker", "speaker_id": "spk-1" }))
+                .expect("speaker");
+        assert!(matches!(
+            speaker,
+            LineCorrectionTarget::Speaker { ref speaker_id } if speaker_id == "spk-1"
+        ));
+
+        let profile: LineCorrectionTarget = serde_json::from_value(
+            serde_json::json!({ "kind": "voice_profile", "voice_profile_id": "vp-1" }),
+        )
+        .expect("voice_profile");
+        assert!(matches!(
+            profile,
+            LineCorrectionTarget::VoiceProfile { ref voice_profile_id } if voice_profile_id == "vp-1"
+        ));
+
+        let new_name: LineCorrectionTarget = serde_json::from_value(
+            serde_json::json!({ "kind": "new_name", "display_name": "Alice" }),
+        )
+        .expect("new_name");
+        assert!(matches!(
+            new_name,
+            LineCorrectionTarget::NewName { ref display_name } if display_name == "Alice"
+        ));
+
+        let reset: LineCorrectionTarget =
+            serde_json::from_value(serde_json::json!({ "kind": "reset" })).expect("reset");
+        assert!(matches!(reset, LineCorrectionTarget::Reset));
+    }
+
+    #[test]
+    fn rejects_unknown_kind() {
+        let result: Result<LineCorrectionTarget, _> =
+            serde_json::from_value(serde_json::json!({ "kind": "everyone" }));
+        assert!(result.is_err());
     }
 }
 
