@@ -32,6 +32,7 @@ function baseSettings(overrides: Partial<Settings> = {}): Settings {
     captureSystemAudio: false,
     theme: 'system',
     speakerMatchThreshold: 0.82,
+    maxSpeakers: 10,
     recordingsDirectory: '',
     cloudAccountProfile: {
       displayName: '',
@@ -112,6 +113,19 @@ describe('normalizeSettingsInbound', () => {
       baseSettings({ speakerMatchThreshold: '0.99' as unknown as number })
     );
     expect(n.speakerMatchThreshold).toBe(0.95);
+  });
+
+  it('clamps and rounds maxSpeakers', () => {
+    expect(normalizeSettingsInbound(baseSettings({ maxSpeakers: 50 })).maxSpeakers).toBe(20);
+    expect(normalizeSettingsInbound(baseSettings({ maxSpeakers: 1 })).maxSpeakers).toBe(2);
+    expect(
+      normalizeSettingsInbound(baseSettings({ maxSpeakers: '7.6' as unknown as number }))
+        .maxSpeakers
+    ).toBe(7);
+    expect(
+      normalizeSettingsInbound(baseSettings({ maxSpeakers: undefined as unknown as number }))
+        .maxSpeakers
+    ).toBe(10);
   });
 
   it('defaults speechmatics region', () => {

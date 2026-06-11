@@ -580,6 +580,37 @@ export function SettingsPage() {
                   </Field>
 
                   <Field
+                    label="Maximum speakers"
+                    requirement="optional"
+                    hint="Upper bound on distinct new speakers diarization may detect in one session. Voices recognised from your library don't count against it. Takes effect on the next recording."
+                  >
+                    <div className="flex items-center gap-3">
+                      <input
+                        type="range"
+                        min={2}
+                        max={20}
+                        step={1}
+                        value={form.maxSpeakers ?? 10}
+                        onChange={(e) => set('maxSpeakers', Number(e.target.value))}
+                        className="min-w-0 flex-1 cursor-pointer"
+                        aria-valuemin={2}
+                        aria-valuemax={20}
+                        aria-valuenow={form.maxSpeakers ?? 10}
+                      />
+                      <span
+                        className="w-12 shrink-0 text-right font-mono text-sm tabular-nums"
+                        style={{ color: 'var(--lumen-text-secondary)' }}
+                      >
+                        {form.maxSpeakers ?? 10}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
+                      Default 10. Set close to your typical meeting size — a tighter cap directly
+                      prevents one person fanning out into several "Speaker N" entries.
+                    </p>
+                  </Field>
+
+                  <Field
                     label="Batch transcription quality"
                     requirement="optional"
                     hint="Speechmatics operating point for post-meeting batch refinement. Takes effect on the next recording."
