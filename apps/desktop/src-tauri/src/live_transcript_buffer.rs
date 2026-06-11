@@ -112,6 +112,14 @@ pub struct LiveTranscriptBuffer {
     wire_label_to_internal: RwLock<HashMap<String, String>>,
     /// `SpeakersResult` payloads received before rows exist in SQLite; replayed after flush.
     pending_speaker_results: Mutex<VecDeque<Value>>,
+    /// Map-key (`S{n}` / `L{n}`) of the speaker whose utterance is currently
+    /// in-flight as a partial — i.e. talking *right now*, before their first
+    /// final segment lands. The UI snapshot treats this cluster as active so a
+    /// brand-new speaker shows in the speaker row the instant they start
+    /// speaking, instead of one speaker behind (only appearing once the next
+    /// person takes over and their final finally commits). Cleared on each
+    /// final so it never lingers as an empty row through end-of-session silence.
+    active_partial_label: RwLock<Option<String>>,
 }
 
 impl LiveTranscriptBuffer {
@@ -124,7 +132,33 @@ impl LiveTranscriptBuffer {
             future_label_redirect: RwLock::new(HashMap::new()),
             wire_label_to_internal: RwLock::new(HashMap::new()),
             pending_speaker_results: Mutex::new(VecDeque::new()),
+            active_partial_label: RwLock::new(None),
         }
+    }
+
+    /// Record that `label` is the cluster currently speaking as an in-flight
+    /// partial (or clear it with `None` once the utterance finalizes). Lets
+    /// [`Self::snapshot_speakers_for_ui`] surface the live speaker before any
+    /// final segment exists for them.
+    pub fn set_active_partial_label(&self, label: Option<&str>) {
+        let mut slot = self
+            .active_partial_label
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *slot = label
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string);
+    }
+
+    fn active_partial_speaker_id(&self) -> Option<String> {
+        let label = self
+            .active_partial_label
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        self.redirected_speaker_id_for_label(&label)
+            .or_else(|| self.speaker_id_by_label(&label))
     }
 
     pub fn meeting_id(&self) -> &str {
@@ -296,10 +330,16 @@ impl LiveTranscriptBuffer {
     /// inexplicable extra "Speaker N" chips and consume numbering slots.
     /// Mirrors the disk-path ghost filter in `get_speakers`.
     pub fn snapshot_speakers_for_ui(&self) -> Vec<SpeakerRow> {
-        let active_ids: std::collections::HashSet<String> = {
+        let mut active_ids: std::collections::HashSet<String> = {
             let g = self.segments.read().unwrap_or_else(|e| e.into_inner());
             g.iter().filter_map(|r| r.speaker_id.clone()).collect()
         };
+        // The speaker talking right now exists only as an in-flight partial
+        // (no committed final yet) — include them so a fresh speaker appears
+        // the instant they start, not one turn late.
+        if let Some(live) = self.active_partial_speaker_id() {
+            active_ids.insert(live);
+        }
         self.snapshot_speakers()
             .into_iter()
             .filter(|s| {
@@ -2147,6 +2187,30 @@ mod tests {
             vec!["id-a", "id-a2", "id-b", "id-b2"]
         );
         assert_eq!(b.snapshot_speakers().len(), 1, "no fork on manual union");
+    }
+
+    #[test]
+    fn snapshot_speakers_for_ui_shows_active_partial_before_first_final() {
+        // Regression: a brand-new speaker talking right now exists only as an
+        // in-flight partial (a row with no committed segment). The UI snapshot
+        // must surface them immediately instead of one turn late.
+        let b = LiveTranscriptBuffer::new("m-partial-active".into());
+        assert!(b.ensure_speaker_row_for_label("S1"));
+        // No final yet → hidden without the active-partial marker.
+        assert!(b.snapshot_speakers_for_ui().is_empty());
+
+        b.set_active_partial_label(Some("S1"));
+        let live = b.snapshot_speakers_for_ui();
+        assert_eq!(live.len(), 1, "active partial speaker must be visible");
+        assert_eq!(live[0].label, "S1");
+
+        // Once their utterance finalizes the marker clears, and they stay
+        // visible through segment activity.
+        let _ = b.push_final_segment(0, 100, "hi".into(), None, None, Some("S1"));
+        b.set_active_partial_label(None);
+        let after = b.snapshot_speakers_for_ui();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].label, "S1");
     }
 
     #[test]

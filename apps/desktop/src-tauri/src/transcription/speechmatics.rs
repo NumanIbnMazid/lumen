@@ -1395,6 +1395,10 @@ fn emit_segment(
             None,
             mapped_label.as_deref(),
         );
+        // The in-flight utterance just closed into a committed segment — that
+        // speaker is now visible via segment activity, so drop the partial
+        // marker to avoid an empty row lingering through end-of-session silence.
+        buf.set_active_partial_label(None);
         // Cross-session recognition: when Speechmatics echoes an enrollment wire
         // label on the word stream, apply the enrolled name on the mapped cluster.
         // GUARD 1 in `apply_voice_profile_recognition_for_label` still refuses a
@@ -1509,6 +1513,9 @@ fn resolve_live_partial_speaker_id(
         .resolve_wire_label_to_internal(raw_label)
         .unwrap_or_else(|| raw_label.to_string());
     let mut meta_changed = buf.ensure_speaker_row_for_label(&mapped);
+    // This cluster is talking right now (in-flight partial). Mark it active so
+    // the speaker row shows immediately, before its first final commits.
+    buf.set_active_partial_label(Some(&mapped));
     if try_apply_wire_label_name_on_final(db, buf, Some(raw_label), Some(&mapped)) {
         meta_changed = true;
     }
