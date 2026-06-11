@@ -270,6 +270,13 @@ pub struct Settings {
     /// known voice profile. Lower = more aggressive matching.
     #[serde(default = "default_speaker_match_threshold")]
     pub speaker_match_threshold: f32,
+    /// Upper bound on distinct (non-enrolled) speakers Speechmatics may
+    /// detect per session (`speaker_diarization_config.max_speakers`).
+    /// Caps diarization over-detection: with 5 people in a meeting the
+    /// engine can't fan out to 9+ generic clusters. Enrolled voice-library
+    /// speakers don't count against this cap (vendor semantics).
+    #[serde(default = "default_max_speakers")]
+    pub max_speakers: u32,
     /// Absolute path for encrypted recordings (`<dir>/<meeting_id>/…wav.enc`). Empty uses `~/.lumen/recordings`.
     #[serde(default)]
     pub recordings_directory: String,
@@ -364,6 +371,8 @@ pub struct SyncedSettingsPayload {
     pub theme: String,
     #[serde(default = "default_speaker_match_threshold")]
     pub speaker_match_threshold: f32,
+    #[serde(default = "default_max_speakers")]
+    pub max_speakers: u32,
     #[serde(default)]
     pub cloud_account_profile: CloudAccountProfile,
 }
@@ -393,6 +402,7 @@ impl SyncedSettingsPayload {
             capture_system_audio: s.capture_system_audio,
             theme: s.theme.clone(),
             speaker_match_threshold: s.speaker_match_threshold,
+            max_speakers: s.max_speakers,
             cloud_account_profile: s.cloud_account_profile.clone(),
         }
     }
@@ -428,8 +438,16 @@ impl SyncedSettingsPayload {
         target.capture_system_audio = self.capture_system_audio;
         target.theme = self.theme.clone();
         target.speaker_match_threshold = self.speaker_match_threshold;
+        target.max_speakers = normalize_max_speakers(self.max_speakers);
         target.cloud_account_profile = self.cloud_account_profile.clone();
     }
+}
+
+/// Clamp the diarization speaker cap to Speechmatics-sane bounds. 2 is the
+/// vendor floor for speaker diarization; 20 covers any realistic meeting
+/// while still bounding cluster fan-out.
+pub fn normalize_max_speakers(v: u32) -> u32 {
+    v.clamp(2, 20)
 }
 
 /// Validates a `live_caption_mode` string against the two values Speechmatics' realtime
@@ -695,6 +713,9 @@ fn default_theme() -> String {
 fn default_speaker_match_threshold() -> f32 {
     0.82
 }
+fn default_max_speakers() -> u32 {
+    10
+}
 
 impl Default for Settings {
     fn default() -> Self {
@@ -728,6 +749,7 @@ impl Default for Settings {
             capture_system_audio: false,
             theme: default_theme(),
             speaker_match_threshold: default_speaker_match_threshold(),
+            max_speakers: default_max_speakers(),
             recordings_directory: String::new(),
             cloud_account_profile: CloudAccountProfile::default(),
             cloud_sync_paused: false,

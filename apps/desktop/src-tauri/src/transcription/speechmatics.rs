@@ -448,17 +448,32 @@ async fn stream_once(
     let settings = crate::ipc::settings::load_settings_from_disk();
     // Speechmatics' realtime API field is `speaker_sensitivity` (not
     // `speakers_sensitivity` — that typo made StartRecognition return
-    // `invalid_config` and live captions never started). Higher values make
-    // diarization more willing to split similar voices; map the user's
-    // `speaker_match_threshold` (default 0.82) directly.
-    let speaker_sensitivity = settings.speaker_match_threshold.clamp(0.6, 0.95);
+    // `invalid_config` and live captions never started).
+    //
+    // Vendor semantics: 0..1 with engine default 0.5; HIGHER values make
+    // diarization more eager to declare a NEW speaker (more splits). The
+    // user's "speaker match strictness" slider (0.60..0.95, default 0.82)
+    // used to ship raw — pinning every session far above the vendor default
+    // and biasing diarization toward over-detection (5 people → 9 clusters).
+    // Remap the slider linearly onto 0.30..0.70 so the default lands at
+    // ~0.55, straddling the vendor operating point while preserving the
+    // slider's direction (raise = split more readily).
+    let strictness = settings.speaker_match_threshold.clamp(0.6, 0.95);
+    let speaker_sensitivity = 0.30 + (strictness - 0.60) * (0.40 / 0.35);
+    let max_speakers = crate::ipc::settings::normalize_max_speakers(settings.max_speakers);
 
-    let diarization_cfg = if known_speakers.is_empty() {
-        json!({
-            "get_speakers": true,
-            "speaker_sensitivity": speaker_sensitivity
-        })
-    } else {
+    // `max_speakers` caps GENERIC (non-enrolled) cluster fan-out only —
+    // enrolled voice-library speakers don't count against it, so it is safe
+    // to send alongside enrollments. `prefer_current_speaker` reduces false
+    // speaker switches between similar voices, the main source of spurious
+    // mid-session clusters.
+    let mut diarization_cfg = json!({
+        "get_speakers": true,
+        "speaker_sensitivity": speaker_sensitivity,
+        "prefer_current_speaker": true,
+        "max_speakers": max_speakers,
+    });
+    if !known_speakers.is_empty() {
         let speakers_payload: Vec<Value> = known_speakers
             .iter()
             .map(|s| {
@@ -470,16 +485,11 @@ async fn stream_once(
             .collect();
         log::info!(
             "[speechmatics] shipping {} enrollment(s) for cross-session voice matching \
-             (speaker_sensitivity={})",
+             (speaker_sensitivity={speaker_sensitivity:.2}, max_speakers={max_speakers})",
             speakers_payload.len(),
-            speaker_sensitivity
         );
-        json!({
-            "get_speakers": true,
-            "speakers": speakers_payload,
-            "speaker_sensitivity": speaker_sensitivity
-        })
-    };
+        diarization_cfg["speakers"] = Value::Array(speakers_payload);
+    }
     // Pin to `enhanced` always. We tried respecting the user's `standard`
     // choice for speed, but Speechmatics' standard operating point emits
     // weaker `speaker_identifiers` on its `SpeakersResult` payloads, which

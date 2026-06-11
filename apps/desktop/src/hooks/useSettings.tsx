@@ -114,6 +114,8 @@ export interface Settings {
   theme: string;
   /** Minimum similarity (0..1) for automatic speaker profile matching. */
   speakerMatchThreshold: number;
+  /** Cap on distinct non-enrolled speakers diarization may detect per session (2..20). */
+  maxSpeakers: number;
   /** Absolute path for encrypted recordings; empty uses ~/.lumen/recordings */
   recordingsDirectory: string;
   /** Local profile fields for the signed-in account (shown in Account). */
@@ -146,6 +148,15 @@ function parseSpeakerThreshold(raw: unknown): number {
   else if (typeof raw === 'string') n = Number.parseFloat(raw);
   else n = Number.NaN;
   return clampSpeakerThreshold(n);
+}
+
+function parseMaxSpeakers(raw: unknown): number {
+  let n: number;
+  if (typeof raw === 'number') n = raw;
+  else if (typeof raw === 'string') n = Number.parseInt(raw, 10);
+  else n = Number.NaN;
+  if (!Number.isFinite(n)) return 10;
+  return Math.min(20, Math.max(2, Math.round(n)));
 }
 
 function defaultCloudAccountProfile(): CloudAccountProfile {
@@ -257,6 +268,7 @@ export function normalizeSettingsInbound(s: Settings): Settings {
       return r === 'eu' ? 'eu' : 'us';
     })(),
     speakerMatchThreshold: parseSpeakerThreshold(s.speakerMatchThreshold),
+    maxSpeakers: parseMaxSpeakers(s.maxSpeakers),
     captureSystemAudio: Boolean(s.captureSystemAudio),
     summaryTemplate: normalizeRecapTemplateId(s.summaryTemplate ?? 'meeting'),
     speechmaticsRegion: region,
