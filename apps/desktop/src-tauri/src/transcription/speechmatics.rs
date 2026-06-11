@@ -2597,6 +2597,114 @@ mod tests {
     }
 
     #[test]
+    fn scenario_full_session_churn_rename_merge_flush() {
+        // Phase 5 capstone (brief 0024): a full live session through the real
+        // pipeline surface — five voices, vendor label churn, a mid-session
+        // rename, a manual merge — then stop-flush and enrollment finalize.
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        db.insert_meeting("m-e2e").unwrap();
+        let buffer = LiveTranscriptBuffer::new("m-e2e".into());
+
+        // Five people speak.
+        for (i, label) in ["S1", "S2", "S3", "S4", "S5"].iter().enumerate() {
+            let t = i as i64 * 1000;
+            buffer.push_final_segment(
+                t,
+                t + 800,
+                format!("hello from {label}"),
+                None,
+                None,
+                Some(label),
+            );
+        }
+        // SpeakersResult delivers three prints per voice.
+        let payload = serde_json::json!({
+            "speakers": [
+                { "label": "S1", "speaker_identifiers": ["v1-a", "v1-b", "v1-c"] },
+                { "label": "S2", "speaker_identifiers": ["v2-a", "v2-b", "v2-c"] },
+                { "label": "S3", "speaker_identifiers": ["v3-a", "v3-b", "v3-c"] },
+                { "label": "S4", "speaker_identifiers": ["v4-a", "v4-b", "v4-c"] },
+                { "label": "S5", "speaker_identifiers": ["v5-a", "v5-b", "v5-c"] }
+            ]
+        });
+        apply_speakers_result_to_live_buffer(&payload, "m-e2e", &db, &buffer);
+        assert_eq!(buffer.snapshot_speakers_for_ui().len(), 5);
+
+        // Vendor recycles voice one under a fresh label (S7) — the next
+        // SpeakersResult shows identical prints and consolidation folds the
+        // churn cluster back instead of inventing a sixth speaker.
+        buffer.push_final_segment(
+            6000,
+            6800,
+            "more from voice one".into(),
+            None,
+            None,
+            Some("S7"),
+        );
+        let churn = serde_json::json!({
+            "speakers": [
+                { "label": "S7", "speaker_identifiers": ["v1-a", "v1-b", "v1-c"] }
+            ]
+        });
+        apply_speakers_result_to_live_buffer(&churn, "m-e2e", &db, &buffer);
+        assert_eq!(
+            buffer.snapshot_speakers_for_ui().len(),
+            5,
+            "label churn must not inflate the speaker count"
+        );
+
+        // User renames voice one mid-session (manual = terminal identity).
+        let s1_id = buffer.speaker_id_by_label("S1").expect("S1 cluster");
+        assert!(buffer
+            .apply_speaker_name_if_in_buffer(&s1_id, "Alice")
+            .is_some());
+
+        // User merges S5 into S4 from the Speakers strip.
+        let s4 = buffer
+            .snapshot_speakers()
+            .into_iter()
+            .find(|s| s.label == "S4")
+            .expect("S4 row");
+        buffer.redirect_diarization_label_to_speaker(
+            "S5",
+            s4.clone(),
+            "manual_meeting_speaker_reassign",
+        );
+        assert_eq!(buffer.snapshot_speakers_for_ui().len(), 4);
+
+        // Stop: flush RAM to SQLite, then promote enrollment material.
+        db.flush_live_transcript_buffer("m-e2e", &buffer).unwrap();
+        assert!(finalize_speaker_enrollment_after_flush(&db));
+
+        let speakers = db.get_speakers("m-e2e").unwrap();
+        assert_eq!(speakers.len(), 4, "5 voices - 1 manual merge = 4 rows");
+        let alice = speakers
+            .iter()
+            .find(|s| s.name.as_deref() == Some("Alice"))
+            .expect("Alice persisted");
+        // The churned label travelled with the consolidation merge.
+        let aliases = db.get_speaker_aliases(&alice.id).unwrap();
+        assert!(aliases.contains(&"S1".to_string()));
+        assert!(aliases.contains(&"S7".to_string()));
+        // Alice's prints (original + churn batch) enrolled for next session.
+        let enrollments = db.get_enrollments_by_vendor("speechmatics").unwrap();
+        let alice_enr = enrollments
+            .iter()
+            .find(|e| e.profile_name == "Alice")
+            .expect("Alice enrollment");
+        assert!(alice_enr.identifiers.iter().any(|i| i == "v1-a"));
+        // Every line is attributed; S5's line now sits on S4's cluster.
+        let segs = db.get_transcript_segments("m-e2e").unwrap();
+        assert_eq!(segs.len(), 6);
+        assert!(segs.iter().all(|t| t.speaker_id.is_some()));
+        let s5_line = segs
+            .iter()
+            .find(|t| t.text == "hello from S5")
+            .expect("S5 line");
+        assert_eq!(s5_line.speaker_id.as_deref(), Some(s4.id.as_str()));
+    }
+
+    #[test]
     fn flush_then_finalize_enrolls_named_cluster_prints() {
         // Brief 0024 phase 3: replaces the raw SpeakersResult replay queue.
         // A cluster named mid-session with stashed prints must end up with
