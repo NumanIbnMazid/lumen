@@ -288,6 +288,30 @@ impl LiveTranscriptBuffer {
         out
     }
 
+    /// Speakers with actual evidence in this session: at least one final
+    /// segment, a display name, or a voice-profile link. Rows created
+    /// proactively (partials / `SpeakersResult` arriving ahead of finals,
+    /// forks that never received a word) are internal bookkeeping and must not
+    /// reach the speaker strip or the flush document — they show up as
+    /// inexplicable extra "Speaker N" chips and consume numbering slots.
+    /// Mirrors the disk-path ghost filter in `get_speakers`.
+    pub fn snapshot_speakers_for_ui(&self) -> Vec<SpeakerRow> {
+        let active_ids: std::collections::HashSet<String> = {
+            let g = self.segments.read().unwrap_or_else(|e| e.into_inner());
+            g.iter().filter_map(|r| r.speaker_id.clone()).collect()
+        };
+        self.snapshot_speakers()
+            .into_iter()
+            .filter(|s| {
+                active_ids.contains(&s.id)
+                    || s.name.as_ref().is_some_and(|n| !n.trim().is_empty())
+                    || s.voice_profile_id
+                        .as_ref()
+                        .is_some_and(|p| !p.trim().is_empty())
+            })
+            .collect()
+    }
+
     pub fn contains_speaker_id(&self, speaker_id: &str) -> bool {
         self.speakers_by_label
             .read()
@@ -429,9 +453,15 @@ impl LiveTranscriptBuffer {
             .expect("pending identifiers lock poisoned");
         let entry = map.entry(label.to_string()).or_default();
 
-        // Check for zero overlap (label recycling) — existing fork logic.
-        if !entry.is_empty()
-            && !identifiers.is_empty()
+        // Check for zero overlap (label recycling) — fork logic. Require a
+        // minimum amount of evidence on BOTH sides before concluding that
+        // Speechmatics recycled the label for a different voice: `GetSpeakers`
+        // print snapshots are not guaranteed stable, and a 1-print stash vs a
+        // 1-print incoming set forking a whole new speaker row was a major
+        // source of phantom "Speaker N" proliferation. Below the threshold the
+        // prints are unioned into the stash like any normal merge.
+        if entry.len() >= MIN_IDENTIFIERS_FOR_JACCARD_CHECK
+            && identifiers.len() >= MIN_IDENTIFIERS_FOR_JACCARD_CHECK
             && !speechmatics_identifiers_overlap(entry, identifiers)
         {
             log::warn!(
@@ -589,9 +619,23 @@ impl LiveTranscriptBuffer {
     /// Ensures a speaker row exists for `label` before the first word segment
     /// lands — e.g. when `SpeakersResult` arrives ahead of `AddTranscript`.
     /// Returns `true` when a new row was inserted.
+    ///
+    /// Labels routed by `future_label_redirect` are a deliberate no-op: after
+    /// `merge_cluster_into_canonical_speaker` (or a per-line correction) the
+    /// label's words belong to the redirect target, and recreating a row here
+    /// would resurrect the merged-away cluster as a permanent anonymous
+    /// "Speaker N" ghost (GUARD 0 blocks it from ever being named again).
     pub fn ensure_speaker_row_for_label(&self, label: &str) -> bool {
         let trimmed = label.trim();
         if trimmed.is_empty() {
+            return false;
+        }
+        if self
+            .future_label_redirect
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(trimmed)
+        {
             return false;
         }
         if self
@@ -684,13 +728,52 @@ impl LiveTranscriptBuffer {
             self.reassign_all_segments_from_speaker(&orphan_id, &canonical.id, reason);
         self.route_diarization_label_for_future_segments(duplicate_label, &canonical);
 
-        let mut map = self
-            .speakers_by_label
-            .write()
-            .expect("speakers lock poisoned");
-        map.retain(|_, s| s.id != orphan_id);
-        if !map.contains_key(canonical_label) {
-            map.insert(canonical_label.to_string(), canonical);
+        {
+            let mut map = self
+                .speakers_by_label
+                .write()
+                .expect("speakers lock poisoned");
+            map.retain(|_, s| s.id != orphan_id);
+            if !map.contains_key(canonical_label) {
+                map.insert(canonical_label.to_string(), canonical);
+            }
+        }
+
+        // Re-point any enrollment wire label that resolved to the duplicate
+        // cluster at the canonical one. Without this, the sticky
+        // `wire_label_to_internal` entry keeps resolving to the merged-away
+        // label: every later partial/`SpeakersResult` re-creates a ghost row
+        // under it (which GUARD 0 then prevents from ever being named) and
+        // voice-prints get stashed where enrollment promotion can't find them.
+        {
+            let mut wire = self
+                .wire_label_to_internal
+                .write()
+                .expect("wire label map lock poisoned");
+            for internal in wire.values_mut() {
+                if internal == duplicate_label {
+                    *internal = canonical_label.to_string();
+                }
+            }
+        }
+
+        // The merge asserts both labels are the same physical voice, so fold
+        // the duplicate's pending voice-prints into the canonical stash.
+        {
+            let mut pending = self
+                .pending_identifiers_by_label
+                .write()
+                .expect("pending identifiers lock poisoned");
+            if let Some(orphan_prints) = pending.remove(duplicate_label) {
+                let entry = pending.entry(canonical_label.to_string()).or_default();
+                for print in orphan_prints {
+                    let trimmed = print.trim();
+                    if trimmed.is_empty() || entry.iter().any(|e| e == trimmed) {
+                        continue;
+                    }
+                    entry.push(trimmed.to_string());
+                }
+            }
         }
 
         log::info!(
@@ -907,6 +990,23 @@ impl LiveTranscriptBuffer {
             .unwrap_or_else(|e| e.into_inner())
             .get(label)
             .and_then(|s| s.voice_profile_id.clone())
+    }
+
+    /// True when a cluster OTHER than the one keyed under `label` carries
+    /// `voice_profile_id`. Compares by speaker UUID (not map key) because the
+    /// same row can be addressable under multiple label keys after merges and
+    /// manual registrations. Lets hot-path callers detect a pending GUARD 1
+    /// collision cheaply before paying for DB lookups.
+    pub fn voice_profile_linked_to_other_cluster(&self, label: &str, profile_id: &str) -> bool {
+        let map = self
+            .speakers_by_label
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let own_id = map.get(label).map(|s| s.id.clone());
+        map.values().any(|s| {
+            s.voice_profile_id.as_deref() == Some(profile_id)
+                && own_id.as_deref() != Some(s.id.as_str())
+        })
     }
 
     fn touch_segments_for_speaker(&self, speaker_id: &str, now: i64, reason: &str) {
@@ -1651,17 +1751,20 @@ mod tests {
         let (r1, _) = b.push_final_segment(0, 100, "a".into(), Some("en".into()), None, Some("S1"));
         let s1_id = r1.speaker_id.clone().expect("s1 id");
         assert!(
-            b.merge_pending_identifiers_for_label("S1", &["id-a".into()])
+            b.merge_pending_identifiers_for_label("S1", &["id-a".into(), "id-a2".into()])
                 .changed
         );
-        let fork = b.merge_pending_identifiers_for_label("S1", &["id-b".into()]);
+        let fork = b.merge_pending_identifiers_for_label("S1", &["id-b".into(), "id-b2".into()]);
         assert!(
             fork.forked_to_label.is_some(),
             "disjoint identifier sets must fork a fresh cluster"
         );
         let fork_label = fork.forked_to_label.expect("fork label");
-        assert_eq!(b.pending_identifiers_for_label("S1"), vec!["id-a"]);
-        assert_eq!(b.pending_identifiers_for_label(&fork_label), vec!["id-b"]);
+        assert_eq!(b.pending_identifiers_for_label("S1"), vec!["id-a", "id-a2"]);
+        assert_eq!(
+            b.pending_identifiers_for_label(&fork_label),
+            vec!["id-b", "id-b2"]
+        );
 
         let (r2, _) =
             b.push_final_segment(100, 200, "b".into(), Some("en".into()), None, Some("S1"));
@@ -1674,6 +1777,129 @@ mod tests {
             b.speaker_id_by_label(&fork_label).as_deref(),
             r2.speaker_id.as_deref()
         );
+    }
+
+    #[test]
+    fn single_print_disjoint_does_not_fork() {
+        // Engine print snapshots are not guaranteed stable; one stale print vs
+        // one fresh print is not enough evidence of label recycling to spawn a
+        // whole new speaker row. Below the evidence threshold the incoming
+        // prints are unioned into the stash instead.
+        let b = LiveTranscriptBuffer::new("m-no-fork".into());
+        let _ = b.push_final_segment(0, 100, "a".into(), Some("en".into()), None, Some("S1"));
+        assert!(
+            b.merge_pending_identifiers_for_label("S1", &["id-a".into()])
+                .changed
+        );
+        let merge = b.merge_pending_identifiers_for_label("S1", &["id-b".into()]);
+        assert!(
+            merge.forked_to_label.is_none(),
+            "1-print disjoint sets must not fork a new cluster"
+        );
+        assert!(merge.changed);
+        assert_eq!(b.pending_identifiers_for_label("S1"), vec!["id-a", "id-b"]);
+        assert_eq!(b.snapshot_speakers().len(), 1);
+    }
+
+    #[test]
+    fn ensure_speaker_row_skips_redirected_labels() {
+        // After a merge (or per-line correction) routes a label's future words
+        // to another speaker, the proactive row-creation path must not
+        // resurrect the merged-away cluster as an anonymous ghost.
+        let b = LiveTranscriptBuffer::new("m-no-resurrect".into());
+        let (r1, _) = b.push_final_segment(0, 100, "a".into(), None, None, Some("S1"));
+        let target = {
+            let snap = b.snapshot_speakers();
+            snap.iter()
+                .find(|s| s.id == r1.speaker_id.clone().expect("sid"))
+                .cloned()
+                .expect("S1 row")
+        };
+        b.route_diarization_label_for_future_segments("S9", &target);
+        assert!(
+            !b.ensure_speaker_row_for_label("S9"),
+            "redirected label must not get a fresh speaker row"
+        );
+        assert_eq!(b.snapshot_speakers().len(), 1);
+        // Non-redirected labels still create rows as before.
+        assert!(b.ensure_speaker_row_for_label("S2"));
+    }
+
+    #[test]
+    fn merge_remaps_wire_label_to_canonical() {
+        // Field scenario behind "a new Speaker N appears then renames itself
+        // to a known person": the wire label allocates a fresh L1 cluster,
+        // the user (or a prior recognition) has the same profile on S1, and
+        // GUARD 1 merges L1 into S1. After the merge the sticky
+        // `wire_label_to_internal` entry must resolve to the canonical label
+        // (otherwise every later partial resurrects a ghost row under L1) and
+        // L1's pending prints must fold into S1's stash.
+        let b = LiveTranscriptBuffer::new("m-wire-remap".into());
+        let (r1, _) = b.push_final_segment(0, 100, "a".into(), None, None, Some("S1"));
+        let s1_id = r1.speaker_id.expect("s1 id");
+
+        // Wire label first seen while no cluster is linked → fresh L1 cluster.
+        let wire = "lumen-vp-alice";
+        let mapped = b.resolve_wire_label_to_internal(wire).expect("mapped");
+        assert_eq!(mapped, "L1", "fresh wire label allocates L1");
+        let _ = b.push_final_segment(100, 200, "b".into(), None, None, Some(&mapped));
+        b.merge_pending_identifiers_for_label(&mapped, &["print-l1".into()]);
+
+        // User manually names + links S1 as Alice (same physical person).
+        b.apply_speaker_name_if_in_buffer(&s1_id, "Alice");
+        assert!(b.apply_voice_profile_link_in_buffer(&s1_id, "vp-alice"));
+
+        // Next wire echo: GUARD 1 sees S1 already holds vp-alice and merges
+        // the duplicate L1 cluster into the canonical S1 row.
+        assert!(b.apply_voice_profile_recognition_for_label(
+            &mapped,
+            "vp-alice",
+            "Alice",
+            VoiceProfileRecognitionSource::WireLabel,
+        ));
+
+        // Sticky wire mapping now resolves to the canonical label.
+        assert_eq!(
+            b.resolve_wire_label_to_internal(wire).as_deref(),
+            Some("S1"),
+            "wire label must remap to the canonical label after merge"
+        );
+        // Duplicate's prints folded into the canonical stash.
+        let prints = b.pending_identifiers_for_label("S1");
+        assert!(
+            prints.iter().any(|p| p == "print-l1"),
+            "canonical stash must contain the merged cluster's prints, got {prints:?}"
+        );
+        // No ghost row resurrects via the proactive creation path.
+        assert!(!b.ensure_speaker_row_for_label(&mapped));
+        assert_eq!(b.snapshot_speakers().len(), 1);
+        assert_eq!(b.snapshot_speakers()[0].name.as_deref(), Some("Alice"));
+    }
+
+    #[test]
+    fn snapshot_speakers_for_ui_hides_anonymous_zero_segment_rows() {
+        let b = LiveTranscriptBuffer::new("m-ui-filter".into());
+        // Real cluster with a final segment — visible.
+        let _ = b.push_final_segment(0, 100, "a".into(), None, None, Some("S1"));
+        // Proactively created cluster with no segment, no name, no profile —
+        // internal bookkeeping, hidden from the UI and the flush document.
+        assert!(b.ensure_speaker_row_for_label("S2"));
+        // Zero-segment but recognised cluster — visible (real identity).
+        assert!(b.ensure_speaker_row_for_label("S3"));
+        assert!(b.apply_voice_profile_recognition_for_label(
+            "S3",
+            "vp-bob",
+            "Bob",
+            VoiceProfileRecognitionSource::WireLabel,
+        ));
+
+        let all = b.snapshot_speakers();
+        assert_eq!(all.len(), 3, "raw snapshot keeps every row");
+        let ui = b.snapshot_speakers_for_ui();
+        assert_eq!(ui.len(), 2, "UI snapshot drops the anonymous ghost");
+        assert!(ui.iter().any(|s| s.label == "S1"));
+        assert!(ui.iter().any(|s| s.label == "S3"));
+        assert!(!ui.iter().any(|s| s.label == "S2"));
     }
 
     #[test]

@@ -1263,7 +1263,9 @@ pub async fn get_speakers(
     .map_err(|e| format!("get_speakers join: {e}"))?
     .map_err(|e: crate::db::DbError| e.to_string())?;
     if let Some(buf) = live {
-        let mut live_rows = buf.snapshot_speakers();
+        // UI snapshot: mirrors the disk-path ghost filter above — clusters
+        // with no segment, no name, and no profile link stay internal.
+        let mut live_rows = buf.snapshot_speakers_for_ui();
         db.enrich_speaker_names_from_voice_profiles(&mut live_rows)
             .map_err(|e| e.to_string())?;
         let mut merged = merge_live_transcript_speakers_with_disk(live_rows, disk);
