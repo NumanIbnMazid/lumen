@@ -518,6 +518,29 @@ impl LiveTranscriptBuffer {
         }
     }
 
+    /// Unconditionally union `identifiers` into the pending stash for
+    /// `label` — no fork / disjoint-refusal heuristics. Reserved for paths
+    /// where a human (or an established merge) has already asserted the
+    /// prints belong to this cluster's voice, e.g. manual speaker
+    /// reassignment carrying the merged cluster's prints over.
+    pub fn union_pending_identifiers_for_label(&self, label: &str, identifiers: &[String]) {
+        if label.is_empty() || identifiers.is_empty() {
+            return;
+        }
+        let mut map = self
+            .pending_identifiers_by_label
+            .write()
+            .expect("pending identifiers lock poisoned");
+        let entry = map.entry(label.to_string()).or_default();
+        for id in identifiers {
+            let trimmed = id.trim();
+            if trimmed.is_empty() || entry.iter().any(|e| e == trimmed) {
+                continue;
+            }
+            entry.push(trimmed.to_string());
+        }
+    }
+
     /// When Speechmatics reuses a diarization label for a different physical
     /// voice, split **future** word-tags onto a fresh anonymous cluster.
     /// Past segments keep their original attribution.
@@ -680,6 +703,35 @@ impl LiveTranscriptBuffer {
             .iter()
             .find(|(_, s)| s.voice_profile_id.as_deref() == Some(profile_id))
             .map(|(label, _)| label.clone())
+    }
+
+    /// Same-cluster test for consolidation. Speechmatics `speaker_identifiers`
+    /// are fingerprints of one voice, and `GetSpeakers` snapshots accumulate —
+    /// when a cluster gets re-labelled mid-session (label churn, biometric
+    /// lock switching `S3` → `lumen-{pid}`), the old label's frozen stash is a
+    /// subset of the new label's growing one. Jaccard punishes exactly that
+    /// containment shape, so gate on either:
+    /// the smaller set fully contained in the larger (the churn shape), or at
+    /// least two shared prints with overlap coefficient ≥ 0.5. Genuinely
+    /// distinct voices share zero prints; one stray shared print (stash
+    /// pollution from a bad earlier union) is never enough on its own.
+    fn prints_suggest_same_cluster(&self, label_a: &str, label_b: &str) -> bool {
+        let a = self.pending_identifiers_for_label(label_a);
+        let b = self.pending_identifiers_for_label(label_b);
+        if a.is_empty() || b.is_empty() {
+            return false;
+        }
+        let set_a: std::collections::HashSet<&str> = a.iter().map(|s| s.trim()).collect();
+        let set_b: std::collections::HashSet<&str> = b.iter().map(|s| s.trim()).collect();
+        let intersection = set_a.intersection(&set_b).count();
+        if intersection == 0 {
+            return false;
+        }
+        let min_len = set_a.len().min(set_b.len());
+        if intersection == min_len {
+            return true;
+        }
+        intersection >= 2 && intersection as f64 / min_len as f64 >= 0.5
     }
 
     fn identifiers_suggest_same_voice(&self, label_a: &str, label_b: &str) -> bool {
@@ -944,6 +996,125 @@ impl LiveTranscriptBuffer {
             self.touch_segments_for_speaker(&sid, now, "voice_library_live");
         }
         changed
+    }
+
+    /// Merge diarization clusters whose accumulated voice-prints say they are
+    /// the same physical voice. Speechmatics' `speaker_identifiers` are
+    /// fingerprints of one voice — when two clusters share prints (vendor
+    /// label churn split one person across `S3` and `S7`, or a warm-up
+    /// cluster preceded a biometric lock), they belong to one speaker.
+    ///
+    /// Identity guards — a consolidation must never *unidentify* or collapse
+    /// two real people:
+    /// - never merges two clusters carrying different names or different
+    ///   voice profiles;
+    /// - never merges two user-established (`match_source == "manual"`)
+    ///   clusters — user intent wins even when prints overlap;
+    /// - skips labels routed by `future_label_redirect` (already corrected);
+    /// - an established cluster (name or profile) is always the canonical
+    ///   side; two anonymous clusters merge into the earlier one.
+    ///
+    /// Returns `true` when at least one merge happened.
+    pub fn consolidate_clusters_by_print_overlap(&self) -> bool {
+        let mut merged_any = false;
+        // Each merge unions stashes and drops a row, so re-derive candidates
+        // after every merge. Bounded by the number of clusters.
+        loop {
+            let candidate = self.find_print_overlap_merge_candidate();
+            let Some((dup_label, canonical_label)) = candidate else {
+                break;
+            };
+            if !self.merge_cluster_into_canonical_speaker(
+                &dup_label,
+                &canonical_label,
+                "print_overlap_consolidation",
+            ) {
+                // Defensive: a failed merge means the map changed under us —
+                // bail rather than risk a livelock on the same pair.
+                break;
+            }
+            merged_any = true;
+        }
+        merged_any
+    }
+
+    fn find_print_overlap_merge_candidate(&self) -> Option<(String, String)> {
+        let redirected: Vec<String> = self
+            .future_label_redirect
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        let mut rows: Vec<(String, SpeakerRow)> = self
+            .speakers_by_label
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(label, _)| !redirected.iter().any(|r| r == *label))
+            .map(|(label, row)| (label.clone(), row.clone()))
+            .collect();
+        rows.sort_by(|(la, ra), (lb, rb)| {
+            ra.created_at.cmp(&rb.created_at).then_with(|| la.cmp(lb))
+        });
+
+        let established = |row: &SpeakerRow| {
+            row.name.as_ref().is_some_and(|n| !n.trim().is_empty())
+                || row
+                    .voice_profile_id
+                    .as_ref()
+                    .is_some_and(|p| !p.trim().is_empty())
+        };
+
+        for i in 0..rows.len() {
+            for j in (i + 1)..rows.len() {
+                let (label_a, row_a) = &rows[i];
+                let (label_b, row_b) = &rows[j];
+                if row_a.id == row_b.id {
+                    continue;
+                }
+                // Two distinct identified people must never collapse.
+                let name_a = row_a
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty());
+                let name_b = row_b
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty());
+                if let (Some(a), Some(b)) = (name_a, name_b) {
+                    if !a.eq_ignore_ascii_case(b) {
+                        continue;
+                    }
+                }
+                if let (Some(a), Some(b)) = (
+                    row_a.voice_profile_id.as_deref(),
+                    row_b.voice_profile_id.as_deref(),
+                ) {
+                    if a != b {
+                        continue;
+                    }
+                }
+                // Don't second-guess two explicit user actions.
+                if row_a.match_source == "manual" && row_b.match_source == "manual" {
+                    continue;
+                }
+                if !self.prints_suggest_same_cluster(label_a, label_b) {
+                    continue;
+                }
+                // Canonical side: established beats anonymous; ties go to the
+                // earlier cluster (rows are sorted by first appearance).
+                let (dup, canonical) = if established(row_b) && !established(row_a) {
+                    (label_a.clone(), label_b.clone())
+                } else {
+                    (label_b.clone(), label_a.clone())
+                };
+                return Some((dup, canonical));
+            }
+        }
+        None
     }
 
     pub fn take_pending_identifiers_for_speaker(&self, speaker_id: &str) -> Vec<String> {
@@ -1874,6 +2045,108 @@ mod tests {
         assert!(!b.ensure_speaker_row_for_label(&mapped));
         assert_eq!(b.snapshot_speakers().len(), 1);
         assert_eq!(b.snapshot_speakers()[0].name.as_deref(), Some("Alice"));
+    }
+
+    #[test]
+    fn consolidate_merges_relabelled_cluster_into_named() {
+        // Vendor label churn: Alice's cluster was S1 early on, then the
+        // engine re-labelled it S7. The cumulative GetSpeakers snapshot for
+        // S7 contains S1's prints — consolidation must fold S7 back into the
+        // named Alice row instead of leaving a second "Speaker 2".
+        let b = LiveTranscriptBuffer::new("m-consolidate-named".into());
+        let (r1, _) = b.push_final_segment(0, 100, "a".into(), None, None, Some("S1"));
+        let s1_id = r1.speaker_id.expect("s1 id");
+        b.apply_speaker_name_if_in_buffer(&s1_id, "Alice");
+        b.merge_pending_identifiers_for_label("S1", &["p1".into(), "p2".into()]);
+
+        let (r2, _) = b.push_final_segment(100, 200, "b".into(), None, None, Some("S7"));
+        let s7_id = r2.speaker_id.expect("s7 id");
+        assert_ne!(s1_id, s7_id);
+        b.merge_pending_identifiers_for_label("S7", &["p1".into(), "p2".into(), "p3".into()]);
+
+        assert!(b.consolidate_clusters_by_print_overlap());
+        let rows = b.snapshot_speakers();
+        assert_eq!(rows.len(), 1, "S7 must fold into Alice, got {rows:?}");
+        assert_eq!(rows[0].name.as_deref(), Some("Alice"));
+        assert_eq!(rows[0].id, s1_id);
+
+        // Future S7 words follow the merge.
+        let (r3, _) = b.push_final_segment(200, 300, "c".into(), None, None, Some("S7"));
+        assert_eq!(r3.speaker_id.as_deref(), Some(s1_id.as_str()));
+        // The duplicate's new print joined the canonical stash.
+        assert!(b
+            .pending_identifiers_for_label("S1")
+            .iter()
+            .any(|p| p == "p3"));
+    }
+
+    #[test]
+    fn consolidate_merges_two_anonymous_clusters_into_earlier() {
+        let b = LiveTranscriptBuffer::new("m-consolidate-anon".into());
+        let (r1, _) = b.push_final_segment(0, 100, "a".into(), None, None, Some("S1"));
+        let s1_id = r1.speaker_id.expect("s1 id");
+        let _ = b.push_final_segment(100, 200, "b".into(), None, None, Some("S2"));
+        b.merge_pending_identifiers_for_label("S1", &["p1".into(), "p2".into()]);
+        b.merge_pending_identifiers_for_label("S2", &["p1".into(), "p2".into(), "p3".into()]);
+
+        assert!(b.consolidate_clusters_by_print_overlap());
+        let rows = b.snapshot_speakers();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, s1_id, "earlier cluster is canonical");
+    }
+
+    #[test]
+    fn consolidate_never_collapses_two_named_speakers() {
+        // Even if stashes got polluted with a shared print, two identified
+        // people must never merge — "no speaker gets unidentified".
+        let b = LiveTranscriptBuffer::new("m-consolidate-guard".into());
+        let (r1, _) = b.push_final_segment(0, 100, "a".into(), None, None, Some("S1"));
+        let (r2, _) = b.push_final_segment(100, 200, "b".into(), None, None, Some("S2"));
+        b.apply_speaker_name_if_in_buffer(&r1.speaker_id.expect("s1"), "Alice");
+        b.apply_speaker_name_if_in_buffer(&r2.speaker_id.expect("s2"), "Bob");
+        b.merge_pending_identifiers_for_label("S1", &["p1".into(), "p2".into()]);
+        b.merge_pending_identifiers_for_label("S2", &["p1".into(), "p2".into()]);
+
+        assert!(!b.consolidate_clusters_by_print_overlap());
+        assert_eq!(b.snapshot_speakers().len(), 2);
+    }
+
+    #[test]
+    fn consolidate_ignores_disjoint_or_weakly_overlapping_prints() {
+        let b = LiveTranscriptBuffer::new("m-consolidate-disjoint".into());
+        let _ = b.push_final_segment(0, 100, "a".into(), None, None, Some("S1"));
+        let _ = b.push_final_segment(100, 200, "b".into(), None, None, Some("S2"));
+        // Disjoint sets: clearly two voices.
+        b.merge_pending_identifiers_for_label("S1", &["p1".into(), "p2".into()]);
+        b.merge_pending_identifiers_for_label("S2", &["q1".into(), "q2".into()]);
+        assert!(!b.consolidate_clusters_by_print_overlap());
+        assert_eq!(b.snapshot_speakers().len(), 2);
+
+        // One stray shared print in larger stashes (overlap coefficient
+        // 1/3 < 0.5) must not merge either.
+        let (r3, _) = b.push_final_segment(200, 300, "c".into(), None, None, Some("S3"));
+        let _ = r3;
+        b.union_pending_identifiers_for_label("S3", &["p1".into(), "x1".into(), "x2".into()]);
+        assert!(!b.consolidate_clusters_by_print_overlap());
+        assert_eq!(b.snapshot_speakers().len(), 3);
+    }
+
+    #[test]
+    fn union_pending_identifiers_for_label_is_unconditional() {
+        // Manual-authority union: disjoint prints must neither fork a new
+        // cluster nor be refused.
+        let b = LiveTranscriptBuffer::new("m-union".into());
+        let _ = b.push_final_segment(0, 100, "a".into(), None, None, Some("S1"));
+        assert!(
+            b.merge_pending_identifiers_for_label("S1", &["id-a".into(), "id-a2".into()])
+                .changed
+        );
+        b.union_pending_identifiers_for_label("S1", &["id-b".into(), "id-b2".into()]);
+        assert_eq!(
+            b.pending_identifiers_for_label("S1"),
+            vec!["id-a", "id-a2", "id-b", "id-b2"]
+        );
+        assert_eq!(b.snapshot_speakers().len(), 1, "no fork on manual union");
     }
 
     #[test]

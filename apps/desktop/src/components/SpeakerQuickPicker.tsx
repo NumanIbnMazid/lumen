@@ -286,7 +286,10 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
             aria-label="Suggested speakers"
           >
             <OptionSection
-              title="In this meeting"
+              // Cluster scope reassigns every line and folds the two speakers
+              // together (voice prints included) — say "merge" so the
+              // consequence is clear before the click.
+              title={scope === 'cluster' ? 'Merge into' : 'In this meeting'}
               options={meetingOptions}
               busy={busy}
               onPick={(t) => void applyTarget(t)}

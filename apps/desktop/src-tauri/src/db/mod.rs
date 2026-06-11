@@ -5714,6 +5714,29 @@ impl DbHandle {
         speaker_id: &str,
         new_identifiers: &[String],
     ) -> Result<(), DbError> {
+        self.merge_pending_speechmatics_identifiers_inner(speaker_id, new_identifiers, false)
+    }
+
+    /// Unconditional stash union — skips the zero-overlap refusal below.
+    /// For manual authority paths (user merged/reassigned a cluster): the
+    /// merged voice's prints never overlap the target's own prints, yet they
+    /// belong to the same person by the user's explicit assertion. Dropping
+    /// them here silently weakened next-session recognition for exactly the
+    /// voices the user corrected.
+    pub fn union_pending_speechmatics_identifiers_for_speaker(
+        &self,
+        speaker_id: &str,
+        new_identifiers: &[String],
+    ) -> Result<(), DbError> {
+        self.merge_pending_speechmatics_identifiers_inner(speaker_id, new_identifiers, true)
+    }
+
+    fn merge_pending_speechmatics_identifiers_inner(
+        &self,
+        speaker_id: &str,
+        new_identifiers: &[String],
+        allow_disjoint: bool,
+    ) -> Result<(), DbError> {
         if new_identifiers.is_empty() {
             return Ok(());
         }
@@ -5731,7 +5754,8 @@ impl DbHandle {
         };
         let mut existing: Vec<String> =
             serde_json::from_str(&existing_json).unwrap_or_else(|_| Vec::new());
-        if !existing.is_empty()
+        if !allow_disjoint
+            && !existing.is_empty()
             && !new_identifiers.is_empty()
             && !speechmatics_identifiers_overlap(&existing, new_identifiers)
         {
@@ -6402,6 +6426,12 @@ impl DbHandle {
         if from_speaker_id == to_speaker_id {
             return Ok(());
         }
+        // Drain the orphan's pending prints BEFORE deleting its row — the
+        // previous order read them after the DELETE, which always returned
+        // empty and silently lost the merged voice's enrollment material.
+        let pending = self
+            .take_pending_speechmatics_identifiers_for_speaker(from_speaker_id)
+            .unwrap_or_default();
         let now = now_ms();
         {
             let conn = self.conn.lock().unwrap();
@@ -6418,12 +6448,13 @@ impl DbHandle {
                 params![from_speaker_id, meeting_id],
             )?;
         }
-        if let Ok(pending) = self.take_pending_speechmatics_identifiers_for_speaker(from_speaker_id)
-        {
-            if !pending.is_empty() {
-                let _ = self
-                    .merge_pending_speechmatics_identifiers_for_speaker(to_speaker_id, &pending);
-            }
+        if !pending.is_empty() {
+            // Manual merge is authoritative: the two clusters' prints are
+            // disjoint by nature (different diarization clusters), but the
+            // user just asserted they're one person — union unconditionally
+            // so a later rename/profile link can enroll all of them.
+            let _ =
+                self.union_pending_speechmatics_identifiers_for_speaker(to_speaker_id, &pending);
         }
         let _ = self.sync_transcript_document_snapshot(meeting_id, "speaker_cluster_merge")?;
         Ok(())
@@ -9238,6 +9269,60 @@ mod overlapping_schema_migration_tests {
         );
         let only = charlie_speakers[0];
         assert_eq!(only.name.as_deref(), Some("Charlie"));
+    }
+
+    #[test]
+    fn union_pending_speechmatics_identifiers_allows_disjoint_sets() {
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-union").unwrap();
+        let spk = db.insert_speaker("m-union", "S1").unwrap();
+        db.merge_pending_speechmatics_identifiers_for_speaker(&spk.id, &["print-a".into()])
+            .unwrap();
+        // Regular merge refuses disjoint prints (label-recycle defence)…
+        db.merge_pending_speechmatics_identifiers_for_speaker(&spk.id, &["print-b".into()])
+            .unwrap();
+        assert_eq!(
+            db.get_pending_speechmatics_identifiers_for_speaker(&spk.id)
+                .unwrap(),
+            vec!["print-a"]
+        );
+        // …but the manual-authority union must not.
+        db.union_pending_speechmatics_identifiers_for_speaker(&spk.id, &["print-b".into()])
+            .unwrap();
+        assert_eq!(
+            db.get_pending_speechmatics_identifiers_for_speaker(&spk.id)
+                .unwrap(),
+            vec!["print-a", "print-b"]
+        );
+    }
+
+    #[test]
+    fn merge_meeting_speaker_into_target_carries_pending_prints() {
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-merge-prints").unwrap();
+        let from = db.insert_speaker("m-merge-prints", "S1").unwrap();
+        let to = db.insert_speaker("m-merge-prints", "S2").unwrap();
+        db.merge_pending_speechmatics_identifiers_for_speaker(&from.id, &["print-from".into()])
+            .unwrap();
+        db.merge_pending_speechmatics_identifiers_for_speaker(&to.id, &["print-to".into()])
+            .unwrap();
+
+        db.merge_meeting_speaker_into_target("m-merge-prints", &from.id, &to.id, "test_merge")
+            .unwrap();
+
+        // Regression: prints used to be read AFTER the orphan row's DELETE
+        // (always empty) and the union refused disjoint sets — both meant a
+        // user merge silently lost the merged voice's enrollment material.
+        let stash = db
+            .get_pending_speechmatics_identifiers_for_speaker(&to.id)
+            .unwrap();
+        assert!(
+            stash.iter().any(|p| p == "print-from") && stash.iter().any(|p| p == "print-to"),
+            "target stash must hold both clusters' prints, got {stash:?}"
+        );
+        assert!(db.get_speaker(&from.id).unwrap().is_none());
     }
 
     #[test]

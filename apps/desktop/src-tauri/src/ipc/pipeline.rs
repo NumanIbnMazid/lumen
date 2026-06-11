@@ -907,9 +907,24 @@ pub fn reassign_meeting_speaker(
         if to_id == from_speaker_id {
             return Ok(());
         }
-        db.get_speaker(&to_id)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("speaker {to_id} not found"))?
+        match db.get_speaker(&to_id).map_err(|e| e.to_string())? {
+            Some(t) => t,
+            None => {
+                // During live capture speaker rows usually exist only in RAM —
+                // they reach SQLite at stop-flush. Resolve the target from the
+                // live buffer and persist a durable row now so the DB-side
+                // merge, match_source stamp, and profile link below have a row
+                // to act on. Without this, merging cluster A into cluster B
+                // mid-recording failed with "speaker not found".
+                let snap = audio
+                    .live_buffer_containing_speaker(&to_id)
+                    .and_then(|buf| buf.snapshot_speakers().into_iter().find(|s| s.id == to_id))
+                    .ok_or_else(|| format!("speaker {to_id} not found"))?;
+                db.upsert_speaker_row_for_enrollment(&snap, &[])
+                    .map_err(|e| e.to_string())?;
+                snap
+            }
+        }
     } else {
         let vp_id =
             crate::ipc::validation::validate_voice_profile_id(voice_profile_id.as_ref().unwrap())?
@@ -935,6 +950,12 @@ pub fn reassign_meeting_speaker(
     if let Some(ref vp_id) = profile_id {
         db.link_speaker_to_voice_profile(&target.id, vp_id)
             .map_err(|e| e.to_string())?;
+        // Mirror the link into the live buffer so GUARD 1 immediately blocks
+        // (or merges) any later auto-recognition that tries to attach this
+        // profile to a different cluster mid-session.
+        if let Some(buf) = audio.live_transcript_if_matches(&meeting_id) {
+            buf.apply_voice_profile_link_in_buffer(&target.id, vp_id);
+        }
         for identifier in &pending_db {
             let _ = db.insert_voice_profile_identifier(vp_id, "speechmatics", identifier);
         }
@@ -945,6 +966,25 @@ pub fn reassign_meeting_speaker(
         // Cross-session recognition flows entirely through
         // `voice_profile_identifier` (Speechmatics-issued speaker_identifiers)
         // now.
+    } else {
+        // Target has no voice profile yet (e.g. merging two anonymous
+        // clusters, or into a named-but-unlinked speaker). The drained prints
+        // were the merged voice's enrollment material — re-stash them on the
+        // target instead of dropping them, so a later rename / profile link
+        // promotes the full set and the next session recognises this voice.
+        let mut carried: Vec<String> = Vec::with_capacity(pending_db.len() + pending_live.len());
+        carried.extend(pending_db.iter().cloned());
+        carried.extend(pending_live.iter().cloned());
+        carried.sort();
+        carried.dedup();
+        if !carried.is_empty() {
+            let _ = db.union_pending_speechmatics_identifiers_for_speaker(&target.id, &carried);
+            if let Some(buf) = audio.live_transcript_if_matches(&meeting_id) {
+                if let Some(label) = buf.diarization_label_for_speaker_id(&target.id) {
+                    buf.union_pending_identifiers_for_label(&label, &carried);
+                }
+            }
+        }
     }
 
     let _ = app.emit("speaker-updated", meeting_id);
