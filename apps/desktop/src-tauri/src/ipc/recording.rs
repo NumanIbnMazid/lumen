@@ -280,10 +280,8 @@ pub fn stop_recording(
                 log::warn!("[lumen] flush_live_transcript_buffer failed: {e}");
             }
             let speakers_changed =
-                crate::transcription::speechmatics::replay_pending_speaker_results(
+                crate::transcription::speechmatics::finalize_speaker_enrollment_after_flush(
                     &db_clone,
-                    &meeting_id,
-                    &live_transcript,
                 );
 
             if let Err(e) = db_clone.sync_transcript_document_snapshot(&meeting_id, "live_only") {

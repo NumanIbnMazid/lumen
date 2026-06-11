@@ -939,8 +939,10 @@ fn persist_speakers_result(
 ) {
     let mut ui_refresh = false;
     if let Some(buf) = live_buffer {
+        // The engine accumulates every print this session; flush carries them
+        // into SQLite inside the transcript document, so no raw-payload
+        // replay queue is needed (brief 0024 phase 3).
         ui_refresh |= apply_speakers_result_to_live_buffer(v, meeting_id, db, buf);
-        buf.queue_speakers_result(v.clone());
     } else {
         ui_refresh |= persist_speakers_result_db(v, meeting_id, db);
     }
@@ -1276,20 +1278,22 @@ fn persist_speakers_result_db(v: &Value, meeting_id: &str, db: &Arc<DbHandle>) -
     changed
 }
 
-/// After live transcript rows are persisted from RAM, applies queued
-/// `SpeakersResult` payloads now that `speaker` rows exist in SQLite.
-pub fn replay_pending_speaker_results(
-    db: &Arc<DbHandle>,
-    meeting_id: &str,
-    buffer: &LiveTranscriptBuffer,
-) -> bool {
+/// After the live flush materialises engine state into SQLite (speaker rows
+/// carry names, profile links, and the full print stash from the transcript
+/// document), promote what the engine learned into the cross-session voice
+/// library:
+///
+/// - named / profile-linked speakers get their stashed prints written to
+///   `voice_profile_identifier` so the next session can enroll them;
+/// - speakers linked to a profile but missing a display name pick it up
+///   from the profile row.
+///
+/// This replaces the old raw-`SpeakersResult` replay queue: the engine
+/// snapshot in the flush document is already the consolidated truth, so
+/// re-running vendor payloads against SQLite (with brittle label → row
+/// lookups) is unnecessary.
+pub fn finalize_speaker_enrollment_after_flush(db: &Arc<DbHandle>) -> bool {
     let mut changed = false;
-    let queued = buffer.take_pending_speaker_results();
-    for v in queued {
-        if persist_speakers_result_db(&v, meeting_id, db) {
-            changed = true;
-        }
-    }
     let promoted_idents = db
         .backfill_voice_identifiers_from_pending_speakers()
         .unwrap_or(0);
@@ -2590,6 +2594,37 @@ mod tests {
             "two-print overlap must strengthen the enrollment with the new print"
         );
         let _ = profile_id;
+    }
+
+    #[test]
+    fn flush_then_finalize_enrolls_named_cluster_prints() {
+        // Brief 0024 phase 3: replaces the raw SpeakersResult replay queue.
+        // A cluster named mid-session with stashed prints must end up with
+        // `voice_profile_identifier` rows after flush + finalize, so the
+        // next session can enroll the voice.
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        db.insert_meeting("m-flush-enroll").unwrap();
+        let buffer = LiveTranscriptBuffer::new("m-flush-enroll".into());
+        let (row, _) = buffer.push_final_segment(0, 500, "hello".into(), None, None, Some("S1"));
+        let sid = row.speaker_id.expect("speaker id");
+        let _ =
+            buffer.observe_prints_for_label("S1", &["fin-print-1".into(), "fin-print-2".into()]);
+        assert!(buffer
+            .apply_speaker_name_if_in_buffer(&sid, "Alice")
+            .is_some());
+
+        db.flush_live_transcript_buffer("m-flush-enroll", &buffer)
+            .unwrap();
+        let changed = finalize_speaker_enrollment_after_flush(&db);
+        assert!(changed, "finalize must promote the stashed prints");
+
+        let enrollments = db.get_enrollments_by_vendor("speechmatics").unwrap();
+        let alice = enrollments
+            .iter()
+            .find(|e| e.profile_name == "Alice")
+            .expect("Alice enrollment");
+        assert!(alice.identifiers.iter().any(|i| i == "fin-print-1"));
+        assert!(alice.identifiers.iter().any(|i| i == "fin-print-2"));
     }
 
     #[test]

@@ -231,6 +231,7 @@ CREATE TABLE IF NOT EXISTS speaker (
     voice_profile_id                    TEXT,
     match_source                        TEXT NOT NULL DEFAULT 'unknown',
     pending_speechmatics_identifiers    TEXT NOT NULL DEFAULT '[]',
+    aliases                             TEXT NOT NULL DEFAULT '[]',
     created_at                          INTEGER NOT NULL,
     user_id                             TEXT,
     updated_at                          INTEGER,
@@ -1131,6 +1132,9 @@ impl DbHandle {
             // model column added to summary and transcript_document (brief 0022).
             "ALTER TABLE summary ADD COLUMN model TEXT",
             "ALTER TABLE transcript_document ADD COLUMN model TEXT",
+            // speaker table v2 (brief 0024): aliases the speaker engine
+            // resolved to this cluster during the live session.
+            "ALTER TABLE speaker ADD COLUMN aliases TEXT NOT NULL DEFAULT '[]'",
         ] {
             let _ = conn.execute(stmt, []);
         }
@@ -5847,6 +5851,22 @@ impl DbHandle {
         Ok(serde_json::from_str(&existing_json).unwrap_or_else(|_| Vec::new()))
     }
 
+    /// Labels the speaker engine resolved to this cluster during the live
+    /// session (schema v2, brief 0024). Empty for pre-v2 rows.
+    pub fn get_speaker_aliases(&self, speaker_id: &str) -> Result<Vec<String>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT aliases FROM speaker WHERE id = ?1",
+                params![speaker_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(json
+            .and_then(|j| serde_json::from_str(&j).ok())
+            .unwrap_or_default())
+    }
+
     pub fn voice_profile_display_name(
         &self,
         voice_profile_id: &str,
@@ -6111,21 +6131,27 @@ impl DbHandle {
 
     /// After live flush, promote stashed identifiers on named/linked speakers into the voice library.
     pub fn backfill_voice_identifiers_from_pending_speakers(&self) -> Result<usize, DbError> {
-        let rows: Vec<(String, Option<String>, Option<String>, String)> = {
+        let rows: Vec<(String, String, Option<String>, Option<String>, String)> = {
             let conn = self.conn.lock().unwrap();
             let mut stmt = conn.prepare(
-                "SELECT id, name, voice_profile_id, pending_speechmatics_identifiers \
+                "SELECT id, meeting_id, name, voice_profile_id, pending_speechmatics_identifiers \
                  FROM speaker \
                  WHERE pending_speechmatics_identifiers IS NOT NULL \
                    AND pending_speechmatics_identifiers != '[]'",
             )?;
             let mapped = stmt.query_map([], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
             })?;
             mapped.filter_map(Result::ok).collect()
         };
         let mut promoted = 0usize;
-        for (speaker_id, name, voice_profile_id, pending_json) in rows {
+        for (speaker_id, meeting_id, name, voice_profile_id, pending_json) in rows {
             let pending: Vec<String> =
                 serde_json::from_str(&pending_json).unwrap_or_else(|_| Vec::new());
             if pending.is_empty() {
@@ -6136,6 +6162,21 @@ impl DbHandle {
             } else if let Some(n) = name.as_deref().filter(|n| !n.trim().is_empty()) {
                 let pid = self.upsert_voice_profile_by_name(n)?;
                 if pid.is_empty() {
+                    continue;
+                }
+                // Cross-cluster guard: another speaker in the same meeting
+                // already holding this profile means two distinct voices share
+                // a display name — refuse the link and keep the stash intact
+                // so the user's later manual action can resolve it.
+                if self
+                    .meeting_voice_profile_claimed_by_other_speaker(&meeting_id, &pid, &speaker_id)
+                    .unwrap_or(false)
+                {
+                    log::warn!(
+                        "[db] backfill: skipped linking speaker {speaker_id} to voice \
+                         profile {pid} — another cluster in meeting {meeting_id} already \
+                         holds that profile"
+                    );
                     continue;
                 }
                 let _ = self.link_speaker_to_voice_profile(&speaker_id, &pid);
@@ -10063,6 +10104,7 @@ mod streaming_insert_tests {
                 updated_at: 1,
                 embedding_b64: None,
                 pending_speechmatics_identifiers: Vec::new(),
+                aliases: Vec::new(),
             }],
             segments: vec![TranscriptSegmentJson {
                 id: "seg-1".into(),
@@ -10670,6 +10712,142 @@ mod streaming_insert_tests {
     }
 
     #[test]
+    fn flush_document_v2_carries_engine_aliases_and_prints() {
+        // Brief 0024 phase 3: the flush document is schema v2 and each
+        // speaker carries the engine's alias set + print stash; both
+        // round-trip through the relational rebuild.
+        let (db, mid) = fresh_db_with_meeting();
+        let buf = crate::live_transcript_buffer::LiveTranscriptBuffer::new(mid.clone());
+        let (row, _) = buf.push_final_segment(0, 500, "hi".into(), None, None, Some("S1"));
+        let sid = row.speaker_id.clone().expect("speaker id");
+        let _ = buf.observe_prints_for_label("S1", &["print-a".into(), "print-b".into()]);
+        // Wire-echo recognition then a partial under the wire label: the
+        // engine aliases `lumen-vp-x` onto the same cluster.
+        assert!(buf.apply_voice_profile_recognition_for_label(
+            "S1",
+            "vp-x",
+            "Alice",
+            crate::speaker_engine::RecognitionSource::WireEcho,
+        ));
+        let resolved = buf.observe_partial_label("lumen-vp-x").expect("resolved");
+        assert_eq!(resolved.cluster_id, sid, "wire label must alias, not fork");
+
+        db.flush_live_transcript_buffer(&mid, &buf).expect("flush");
+
+        let doc = db
+            .test_read_transcript_document_json(&mid)
+            .expect("read")
+            .expect("doc");
+        assert_eq!(doc.schema, transcript_document::TRANSCRIPT_DOC_SCHEMA);
+        assert_eq!(doc.speakers.len(), 1);
+        assert_eq!(
+            doc.speakers[0].aliases,
+            vec!["S1".to_string(), "lumen-vp-x".to_string()]
+        );
+        assert_eq!(
+            doc.speakers[0].pending_speechmatics_identifiers,
+            vec!["print-a".to_string(), "print-b".to_string()]
+        );
+
+        // Materialised speaker row carries the aliases column.
+        assert_eq!(
+            db.get_speaker_aliases(&sid).expect("aliases"),
+            vec!["S1".to_string(), "lumen-vp-x".to_string()]
+        );
+
+        // Disk-side document rebuild keeps the aliases (lossless round trip).
+        db.sync_transcript_document_snapshot(&mid, "live_only")
+            .expect("sync doc");
+        let doc2 = db
+            .test_read_transcript_document_json(&mid)
+            .expect("read")
+            .expect("doc");
+        assert_eq!(
+            doc2.speakers[0].aliases,
+            vec!["S1".to_string(), "lumen-vp-x".to_string()]
+        );
+    }
+
+    #[test]
+    fn transcript_document_v1_blob_reads_with_empty_aliases() {
+        // v1 documents (older devices, pre-rewrite snapshots) must keep
+        // applying cleanly: `aliases` simply degrades to empty.
+        let json = serde_json::json!({
+            "schema": 1,
+            "speakers": [{
+                "id": "spk-v1",
+                "label": "S1",
+                "name": "Alice",
+                "match_source": "manual",
+                "created_at": 1,
+                "updated_at": 2,
+                "pending_speechmatics_identifiers": ["p1"]
+            }],
+            "segments": [{
+                "id": "seg-v1",
+                "start_ms": 0,
+                "end_ms": 100,
+                "text": "hello v1",
+                "speaker_id": "spk-v1"
+            }],
+            "metadata": { "source": "live_only" }
+        });
+        let doc: TranscriptJson = serde_json::from_value(json).expect("v1 parses");
+        assert!(doc.speakers[0].aliases.is_empty());
+
+        let (db, mid) = fresh_db_with_meeting();
+        db.apply_transcript_document_with_rebuild(&mid, &doc)
+            .expect("apply v1");
+        let speakers = db.get_speakers(&mid).expect("speakers");
+        assert_eq!(speakers.len(), 1);
+        assert_eq!(speakers[0].name.as_deref(), Some("Alice"));
+        assert_eq!(
+            db.get_speaker_aliases(&speakers[0].id).expect("aliases"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            db.get_pending_speechmatics_identifiers_for_speaker(&speakers[0].id)
+                .expect("pending"),
+            vec!["p1".to_string()]
+        );
+        let segs = db.get_transcript_segments(&mid).expect("segments");
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].text, "hello v1");
+    }
+
+    #[test]
+    fn backfill_pending_identifiers_refuses_cross_cluster_profile_claim() {
+        // Two distinct voices sharing the display name "Alice" in one
+        // meeting: the backfill must not link the second cluster to the
+        // profile the first already holds (would collapse two people).
+        let (db, mid) = fresh_db_with_meeting();
+        let alice_pid = db.upsert_voice_profile_by_name("Alice").expect("profile");
+        let s1 = db.insert_speaker(&mid, "S1").expect("s1");
+        db.link_speaker_to_voice_profile(&s1.id, &alice_pid)
+            .expect("link");
+        let s2 = db.insert_speaker(&mid, "S2").expect("s2");
+        db.update_speaker_name(&s2.id, "Alice").expect("name");
+        db.merge_pending_speechmatics_identifiers_for_speaker(&s2.id, &["s2-print".into()])
+            .expect("stash");
+
+        let _ = db
+            .backfill_voice_identifiers_from_pending_speakers()
+            .expect("backfill");
+
+        let s2_row = db.get_speaker(&s2.id).expect("get").expect("row");
+        assert!(
+            s2_row.voice_profile_id.is_none(),
+            "cross-cluster guard must refuse the second link"
+        );
+        assert_eq!(
+            db.get_pending_speechmatics_identifiers_for_speaker(&s2.id)
+                .expect("pending"),
+            vec!["s2-print".to_string()],
+            "stash must stay intact for later manual resolution"
+        );
+    }
+
+    #[test]
     fn apply_empty_transcript_document_rewrites_blob_and_clears_relational() {
         let (db, mid) = fresh_db_with_meeting();
         let buf = crate::live_transcript_buffer::LiveTranscriptBuffer::new(mid.clone());
@@ -11034,6 +11212,7 @@ mod speaker_pending_speechmatics_identifiers_tests {
                 updated_at: 1,
                 embedding_b64: None,
                 pending_speechmatics_identifiers: Vec::new(),
+                aliases: Vec::new(),
             }],
             segments: vec![TranscriptSegmentJson {
                 id: "seg-local".into(),
@@ -11158,6 +11337,7 @@ mod speaker_pending_speechmatics_identifiers_tests {
                 updated_at: 1,
                 embedding_b64: None,
                 pending_speechmatics_identifiers: Vec::new(),
+                aliases: Vec::new(),
             }],
             segments: vec![TranscriptSegmentJson {
                 id: "seg".into(),
@@ -11235,6 +11415,7 @@ mod speaker_pending_speechmatics_identifiers_tests {
                 updated_at: 1,
                 embedding_b64: None,
                 pending_speechmatics_identifiers: Vec::new(),
+                aliases: Vec::new(),
             }],
             segments: vec![TranscriptSegmentJson {
                 id: "seg".into(),
@@ -11319,6 +11500,7 @@ mod speaker_pending_speechmatics_identifiers_tests {
                 updated_at: 1,
                 embedding_b64: None,
                 pending_speechmatics_identifiers: Vec::new(),
+                aliases: Vec::new(),
             }],
             segments: vec![TranscriptSegmentJson {
                 id: "seg".into(),

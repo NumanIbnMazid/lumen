@@ -108,6 +108,9 @@ pub fn persist_batch_segments_replace_live(
                     // `build_json_from_db`. Carrying them through this fixture isn't
                     // necessary because batch never queries them directly.
                     pending_speechmatics_identifiers: Vec::new(),
+                    // Same reasoning as the print stash above: the next
+                    // document rebuild re-reads `speaker.aliases` from disk.
+                    aliases: Vec::new(),
                 },
             );
         }
@@ -157,6 +160,7 @@ pub fn persist_batch_segments_replace_live(
                     updated_at: now,
                     embedding_b64: None,
                     pending_speechmatics_identifiers: Vec::new(),
+                    aliases: Vec::new(),
                 };
                 label_to_id.insert(lab.clone(), id.clone());
                 speakers_by_id.insert(id.clone(), row);
@@ -205,7 +209,7 @@ pub fn persist_batch_segments_replace_live(
     });
 
     let doc = TranscriptJson {
-        schema: 1,
+        schema: crate::db::transcript_document::TRANSCRIPT_DOC_SCHEMA,
         speakers: speaker_vec,
         segments: out_segments,
         metadata: TranscriptMetadataJson {

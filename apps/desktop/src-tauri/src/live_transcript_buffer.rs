@@ -8,10 +8,9 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, RwLock},
 };
 
-use serde_json::Value;
 use uuid::Uuid;
 
 use crate::db::{now_ms, SpeakerRow, TranscriptSegmentRow};
@@ -20,7 +19,6 @@ use crate::speaker_engine::{
 };
 
 const MAX_SEGMENTS_IN_MEMORY: usize = 50_000;
-const MAX_PENDING_SPEAKERS_RESULTS: usize = 64;
 
 #[derive(Clone)]
 struct LiveTranscriptSegment {
@@ -41,8 +39,6 @@ pub struct LiveTranscriptBuffer {
     meeting_id: String,
     engine: SpeakerEngine,
     segments: RwLock<VecDeque<LiveTranscriptSegment>>,
-    /// `SpeakersResult` payloads received before rows exist in SQLite; replayed after flush.
-    pending_speaker_results: Mutex<VecDeque<Value>>,
 }
 
 impl LiveTranscriptBuffer {
@@ -51,7 +47,6 @@ impl LiveTranscriptBuffer {
             engine: SpeakerEngine::new(meeting_id.clone()),
             meeting_id,
             segments: RwLock::new(VecDeque::new()),
-            pending_speaker_results: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -227,29 +222,6 @@ impl LiveTranscriptBuffer {
     }
 
     // ------------------------------------------------------------------
-    // SpeakersResult replay queue
-    // ------------------------------------------------------------------
-
-    pub fn queue_speakers_result(&self, v: Value) {
-        let mut q = self
-            .pending_speaker_results
-            .lock()
-            .expect("pending speaker results lock poisoned");
-        q.push_back(v);
-        while q.len() > MAX_PENDING_SPEAKERS_RESULTS {
-            let _ = q.pop_front();
-        }
-    }
-
-    pub fn take_pending_speaker_results(&self) -> Vec<Value> {
-        let mut q = self
-            .pending_speaker_results
-            .lock()
-            .expect("pending speaker results lock poisoned");
-        q.drain(..).collect()
-    }
-
-    // ------------------------------------------------------------------
     // Speaker projection
     // ------------------------------------------------------------------
 
@@ -335,6 +307,12 @@ impl LiveTranscriptBuffer {
 
     pub fn pending_identifiers_for_speaker(&self, speaker_id: &str) -> Vec<String> {
         self.engine.prints_for_cluster(speaker_id)
+    }
+
+    /// Every label the engine resolved to this speaker's cluster (schema v2
+    /// `aliases` — flush document and `speaker.aliases` column).
+    pub fn aliases_for_speaker(&self, speaker_id: &str) -> Vec<String> {
+        self.engine.aliases_for_cluster(speaker_id)
     }
 
     pub fn take_pending_identifiers_for_speaker(&self, speaker_id: &str) -> Vec<String> {

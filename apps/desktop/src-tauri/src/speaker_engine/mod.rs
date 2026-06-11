@@ -977,6 +977,22 @@ impl SpeakerEngine {
         st.clusters.get(cluster_id).map(|c| self.cluster_to_row(c))
     }
 
+    /// Every label currently resolving to `cluster_id` through the alias
+    /// index (primary label included when it still points here), sorted for
+    /// stable persistence. This is the `aliases` column / document field of
+    /// schema v2 (brief 0024).
+    pub fn aliases_for_cluster(&self, cluster_id: &str) -> Vec<String> {
+        let st = self.read();
+        let mut labels: Vec<String> = st
+            .alias_index
+            .iter()
+            .filter(|(_, id)| id.as_str() == cluster_id)
+            .map(|(label, _)| label.clone())
+            .collect();
+        labels.sort();
+        labels
+    }
+
     /// Primary display label for a cluster.
     pub fn label_for_cluster(&self, cluster_id: &str) -> Option<String> {
         self.read()
