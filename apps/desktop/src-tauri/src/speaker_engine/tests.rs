@@ -1,0 +1,706 @@
+//! Engine regression suite. Most cases are ports of the hard-won invariants
+//! previously encoded in `live_transcript_buffer.rs` / `speechmatics.rs`
+//! tests; the scenario tests at the bottom exercise full-session shapes
+//! (label churn, recycled labels, enrolled-voice warm-up, manual corrections).
+
+use super::*;
+
+fn prints(ids: &[&str]) -> Vec<String> {
+    ids.iter().map(|s| s.to_string()).collect()
+}
+
+fn engine() -> SpeakerEngine {
+    SpeakerEngine::new("m-test".into())
+}
+
+// ---------------------------------------------------------------------
+// Label resolution
+// ---------------------------------------------------------------------
+
+#[test]
+fn resolve_creates_cluster_once_per_label() {
+    let e = engine();
+    let a = e.resolve_label("S1").expect("resolved");
+    assert!(a.created);
+    let b = e.resolve_label("S1").expect("resolved");
+    assert!(!b.created);
+    assert_eq!(a.cluster_id, b.cluster_id);
+    assert_eq!(e.snapshot_rows().len(), 1);
+}
+
+#[test]
+fn resolve_rejects_empty_labels() {
+    let e = engine();
+    assert!(e.resolve_label("").is_none());
+    assert!(e.resolve_label("   ").is_none());
+}
+
+#[test]
+fn wire_label_allocates_internal_l_cluster() {
+    let e = engine();
+    let r = e.resolve_label("lumen-vp-1").expect("resolved");
+    assert!(r.created);
+    let row = e.row_for_cluster(&r.cluster_id).expect("row");
+    assert_eq!(row.label, "L1");
+    // Sticky: the same wire label keeps resolving to the same cluster.
+    let again = e.resolve_label("lumen-vp-1").expect("resolved");
+    assert!(!again.created);
+    assert_eq!(again.cluster_id, r.cluster_id);
+    // A different enrolled voice gets its own slot.
+    let other = e.resolve_label("lumen-vp-2").expect("resolved");
+    assert!(other.created);
+    assert_eq!(e.row_for_cluster(&other.cluster_id).unwrap().label, "L2");
+}
+
+#[test]
+fn wire_label_reuses_cluster_already_linked_to_profile() {
+    let e = engine();
+    // S1 was manually linked to vp-9 (e.g. rename + profile link).
+    let s1 = e.resolve_label("S1").unwrap().cluster_id;
+    assert!(e.rename(&s1, "Ada"));
+    assert!(e.link_profile(&s1, "vp-9"));
+    // First sight of the wire label must alias onto S1's cluster, not fork L1.
+    let r = e.resolve_label("lumen-vp-9").expect("resolved");
+    assert!(!r.created);
+    assert_eq!(r.cluster_id, s1);
+}
+
+#[test]
+fn fork_labels_never_collide_with_seen_native_labels() {
+    let e = engine();
+    let _ = e.resolve_label("S1");
+    let _ = e.resolve_label("S7");
+    let s7 = e.resolve_label("S7").unwrap().cluster_id;
+    e.union_prints(&s7, &prints(&["a", "b"]));
+    let out = e
+        .observe_prints("S7", &prints(&["x", "y"]))
+        .expect("outcome");
+    assert!(out.forked);
+    let row = e.row_for_cluster(&out.cluster_id).expect("fork row");
+    assert_eq!(row.label, "S8");
+}
+
+// ---------------------------------------------------------------------
+// Observation + UI evidence
+// ---------------------------------------------------------------------
+
+#[test]
+fn active_partial_counts_as_ui_evidence_before_first_final() {
+    let e = engine();
+    let r = e.observe_partial("S1").expect("resolved");
+    // No finals yet — but the talker must be visible immediately.
+    let ui = e.snapshot_rows_with_evidence(&HashSet::new());
+    assert_eq!(ui.len(), 1);
+    assert_eq!(ui[0].id, r.cluster_id);
+    // Final commits: evidence comes from the segment set instead.
+    let f = e.observe_final("S1").expect("resolved");
+    assert_eq!(f.cluster_id, r.cluster_id);
+    assert!(e.active_partial_cluster_id().is_none());
+    let mut evidence = HashSet::new();
+    evidence.insert(f.cluster_id.clone());
+    assert_eq!(e.snapshot_rows_with_evidence(&evidence).len(), 1);
+}
+
+#[test]
+fn ui_snapshot_hides_anonymous_zero_evidence_clusters() {
+    let e = engine();
+    // Cluster created proactively (SpeakersResult ahead of any words).
+    let ghost = e.resolve_label("S3").unwrap().cluster_id;
+    e.clear_active_partial();
+    assert!(e.snapshot_rows_with_evidence(&HashSet::new()).is_empty());
+    // Named clusters always show.
+    assert!(e.rename(&ghost, "Pat"));
+    let ui = e.snapshot_rows_with_evidence(&HashSet::new());
+    assert_eq!(ui.len(), 1);
+    assert_eq!(ui[0].name.as_deref(), Some("Pat"));
+}
+
+// ---------------------------------------------------------------------
+// Prints: union + fork
+// ---------------------------------------------------------------------
+
+#[test]
+fn prints_union_and_dedupe() {
+    let e = engine();
+    let out1 = e.observe_prints("S1", &prints(&["a", "b"])).unwrap();
+    assert!(out1.changed);
+    assert!(!out1.forked);
+    // Accumulating snapshot (same voice): superset of the first batch.
+    let out2 = e.observe_prints("S1", &prints(&["a", "b", "c"])).unwrap();
+    assert!(out2.changed);
+    assert!(!out2.forked);
+    let stash = e.prints_for_cluster(&out1.cluster_id);
+    assert_eq!(stash, prints(&["a", "b", "c"]));
+    // Re-delivering known prints is a no-op.
+    let out3 = e.observe_prints("S1", &prints(&["a", "b", "c"])).unwrap();
+    assert!(!out3.changed);
+}
+
+#[test]
+fn single_print_disjoint_does_not_fork() {
+    let e = engine();
+    let out1 = e.observe_prints("S1", &prints(&["a"])).unwrap();
+    let out2 = e.observe_prints("S1", &prints(&["z"])).unwrap();
+    assert!(!out2.forked, "1-print evidence must never fork");
+    assert_eq!(out1.cluster_id, out2.cluster_id);
+    assert_eq!(e.prints_for_cluster(&out1.cluster_id), prints(&["a", "z"]));
+}
+
+#[test]
+fn disjoint_prints_fork_fresh_cluster_and_route_future_words() {
+    let e = engine();
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+    let _ = e.observe_prints("S1", &prints(&["a", "b", "c"]));
+    // Vendor recycled S1 for a different voice.
+    let out = e.observe_prints("S1", &prints(&["x", "y", "z"])).unwrap();
+    assert!(out.forked);
+    assert_ne!(out.cluster_id, s1);
+    // Future words tagged S1 land on the fork; past cluster untouched.
+    let next = e.observe_final("S1").unwrap();
+    assert_eq!(next.cluster_id, out.cluster_id);
+    assert_eq!(e.prints_for_cluster(&s1), prints(&["a", "b", "c"]));
+    assert_eq!(
+        e.prints_for_cluster(&out.cluster_id),
+        prints(&["x", "y", "z"])
+    );
+}
+
+#[test]
+fn low_jaccard_with_enough_evidence_forks() {
+    let e = engine();
+    let first: Vec<String> = (1..=5).map(|i| format!("print-{i}")).collect();
+    let out1 = e.observe_prints("S1", &first).unwrap();
+    assert!(!out1.forked);
+    let second: Vec<String> = (6..=10).map(|i| format!("print-{i}")).collect();
+    let out2 = e.observe_prints("S1", &second).unwrap();
+    assert!(out2.forked);
+}
+
+#[test]
+fn routed_label_never_forks() {
+    let e = engine();
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+    let _ = e.observe_prints("S1", &prints(&["a", "b"]));
+    // User corrected S1's future words onto a manual target.
+    assert!(e.register_manual_cluster("sp-g", "M1", Some("G"), None));
+    assert!(e.route_label_to_cluster("S1", "sp-g"));
+    // Disjoint prints arrive for S1 — must union (onto the target), not fork.
+    let out = e.observe_prints("S1", &prints(&["x", "y"])).unwrap();
+    assert!(!out.forked, "user-corrected labels must not fork");
+    assert_eq!(out.cluster_id, "sp-g");
+    let _ = s1;
+}
+
+#[test]
+fn union_prints_is_unconditional() {
+    let e = engine();
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+    let _ = e.observe_prints("S1", &prints(&["a", "b"]));
+    // Disjoint set that observe_prints would fork on — union takes it as-is.
+    e.union_prints(&s1, &prints(&["x", "y"]));
+    assert_eq!(e.prints_for_cluster(&s1), prints(&["a", "b", "x", "y"]));
+    // Still one cluster.
+    assert_eq!(e.snapshot_rows().len(), 1);
+}
+
+#[test]
+fn take_prints_drains_the_stash() {
+    let e = engine();
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+    let _ = e.observe_prints("S1", &prints(&["a", "b"]));
+    assert_eq!(e.take_prints_for_cluster(&s1), prints(&["a", "b"]));
+    assert!(e.prints_for_cluster(&s1).is_empty());
+}
+
+// ---------------------------------------------------------------------
+// Recognition + identity lattice
+// ---------------------------------------------------------------------
+
+#[test]
+fn recognition_attaches_profile_to_anonymous_cluster() {
+    let e = engine();
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+    let out = e.recognize("S1", "vp-1", "Alice", RecognitionSource::PrintOverlap);
+    assert_eq!(
+        out,
+        RecognitionOutcome::Applied {
+            cluster_id: s1.clone()
+        }
+    );
+    let row = e.row_for_cluster(&s1).unwrap();
+    assert_eq!(row.name.as_deref(), Some("Alice"));
+    assert_eq!(row.voice_profile_id.as_deref(), Some("vp-1"));
+    assert_eq!(row.match_source, "voice_library");
+}
+
+#[test]
+fn recognition_refuses_to_flip_an_already_linked_cluster() {
+    // When the biometric matcher flip-flops mid-session, the first match
+    // (made on the strongest evidence) wins; manual reassignment is the
+    // escape hatch.
+    let e = engine();
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+    assert!(matches!(
+        e.recognize("S1", "vp-alice", "Alice", RecognitionSource::PrintOverlap),
+        RecognitionOutcome::Applied { .. }
+    ));
+    let flip = e.recognize("S1", "vp-bob", "Bob", RecognitionSource::PrintOverlap);
+    assert_eq!(flip, RecognitionOutcome::Refused);
+    let row = e.row_for_cluster(&s1).unwrap();
+    assert_eq!(row.name.as_deref(), Some("Alice"));
+    assert_eq!(row.voice_profile_id.as_deref(), Some("vp-alice"));
+}
+
+#[test]
+fn recognition_is_idempotent_for_same_profile() {
+    let e = engine();
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+    let _ = e.recognize("S1", "vp-1", "Alice", RecognitionSource::PrintOverlap);
+    let again = e.recognize("S1", "vp-1", "Alice", RecognitionSource::PrintOverlap);
+    assert_eq!(again, RecognitionOutcome::Unchanged { cluster_id: s1 });
+}
+
+#[test]
+fn manual_identity_is_terminal_for_recognition() {
+    let e = engine();
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+    assert!(e.rename(&s1, "Bob"));
+    // Recognizer claims this is Alice — manual wins, no flip.
+    let out = e.recognize("S1", "vp-alice", "Alice", RecognitionSource::WireEcho);
+    assert_eq!(out, RecognitionOutcome::Refused);
+    let row = e.row_for_cluster(&s1).unwrap();
+    assert_eq!(row.name.as_deref(), Some("Bob"));
+    assert_eq!(row.match_source, "manual");
+    assert!(row.voice_profile_id.is_none());
+}
+
+#[test]
+fn recognition_completes_profile_link_when_manual_name_matches() {
+    // User typed "alice" before Speechmatics recognized the voice — the
+    // recognizer may complete the profile link but the identity stays manual.
+    let e = engine();
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+    assert!(e.rename(&s1, "alice"));
+    let out = e.recognize("S1", "vp-alice", "Alice", RecognitionSource::PrintOverlap);
+    assert_eq!(
+        out,
+        RecognitionOutcome::Applied {
+            cluster_id: s1.clone()
+        }
+    );
+    let row = e.row_for_cluster(&s1).unwrap();
+    assert_eq!(row.name.as_deref(), Some("alice"), "manual spelling kept");
+    assert_eq!(row.voice_profile_id.as_deref(), Some("vp-alice"));
+    assert_eq!(row.match_source, "manual");
+}
+
+#[test]
+fn cleared_manual_name_stays_terminal() {
+    // Un-naming a speaker is still a user decision; the recognizer must not
+    // immediately re-claim the cluster this session.
+    let e = engine();
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+    assert!(e.rename(&s1, "Bob"));
+    assert!(e.rename(&s1, ""));
+    let row = e.row_for_cluster(&s1).unwrap();
+    assert!(row.name.is_none());
+    assert_eq!(row.match_source, "manual");
+    let out = e.recognize("S1", "vp-x", "X", RecognitionSource::WireEcho);
+    assert_eq!(out, RecognitionOutcome::Refused);
+}
+
+#[test]
+fn recognition_refused_for_unseen_label() {
+    let e = engine();
+    assert_eq!(
+        e.recognize("S9", "vp-1", "Alice", RecognitionSource::PrintOverlap),
+        RecognitionOutcome::Refused
+    );
+    assert!(
+        e.snapshot_rows().is_empty(),
+        "refusal must not create clusters"
+    );
+}
+
+// ---------------------------------------------------------------------
+// Profile collisions (one person = one cluster)
+// ---------------------------------------------------------------------
+
+#[test]
+fn wire_echo_collision_merges_duplicate_into_canonical() {
+    let e = engine();
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+    let _ = e.recognize("S1", "vp-alice", "Alice", RecognitionSource::WireEcho);
+    // Label churn: Alice's words start arriving as S4.
+    let s4 = e.observe_final("S4").unwrap().cluster_id;
+    let out = e.recognize("S4", "vp-alice", "Alice", RecognitionSource::WireEcho);
+    match out {
+        RecognitionOutcome::Merged(effect) => {
+            assert_eq!(effect.orphan_id, s4);
+            assert_eq!(effect.canonical_id, s1);
+            assert_eq!(effect.reason, "voice_library_wire_redirect");
+        }
+        other => panic!("expected merge, got {other:?}"),
+    }
+    // S4 now resolves to the canonical cluster — no ghost can come back.
+    assert_eq!(e.resolve_label("S4").unwrap().cluster_id, s1);
+    assert_eq!(e.snapshot_rows().len(), 1);
+}
+
+#[test]
+fn print_overlap_collision_requires_same_voice_evidence() {
+    let e = engine();
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+    e.union_prints(&s1, &prints(&["a", "b", "c"]));
+    let _ = e.recognize("S1", "vp-alice", "Alice", RecognitionSource::PrintOverlap);
+    // A second cluster with DISJOINT prints also matches vp-alice (false
+    // positive) — must refuse, not merge two people.
+    let s2 = e.observe_final("S2").unwrap().cluster_id;
+    e.union_prints(&s2, &prints(&["x", "y", "z"]));
+    let out = e.recognize("S2", "vp-alice", "Alice", RecognitionSource::PrintOverlap);
+    assert_eq!(out, RecognitionOutcome::Refused);
+    assert_eq!(e.snapshot_rows().len(), 2);
+    // With overlapping prints the same collision merges.
+    let s3 = e.observe_final("S3").unwrap().cluster_id;
+    e.union_prints(&s3, &prints(&["a", "b", "q"]));
+    let out = e.recognize("S3", "vp-alice", "Alice", RecognitionSource::PrintOverlap);
+    assert!(matches!(out, RecognitionOutcome::Merged(_)));
+    let _ = s3;
+}
+
+#[test]
+fn collision_merge_never_eats_a_manual_cluster() {
+    // S2 was manually named Bob. A wire echo claims S2 is Alice (already on
+    // S1) — merging would erase Bob's manual identity. Refuse instead.
+    let e = engine();
+    let _s1 = e.observe_final("S1").unwrap().cluster_id;
+    let _ = e.recognize("S1", "vp-alice", "Alice", RecognitionSource::WireEcho);
+    let s2 = e.observe_final("S2").unwrap().cluster_id;
+    assert!(e.rename(&s2, "Bob"));
+    let out = e.recognize("S2", "vp-alice", "Alice", RecognitionSource::WireEcho);
+    assert_eq!(out, RecognitionOutcome::Refused);
+    assert_eq!(e.row_for_cluster(&s2).unwrap().name.as_deref(), Some("Bob"));
+    assert_eq!(e.snapshot_rows().len(), 2);
+}
+
+#[test]
+fn merge_remaps_wire_aliases_to_canonical() {
+    // Regression: after a merge, the sticky wire-label alias must follow the
+    // canonical cluster, or every later partial re-creates a ghost row.
+    let e = engine();
+    let l1 = e.resolve_label("lumen-vp-9").unwrap().cluster_id;
+    let _ = e.recognize("lumen-vp-9", "vp-9", "Ida", RecognitionSource::WireEcho);
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+    // Manual merge: the wire cluster folds into S1.
+    let effect = e.merge_clusters(&l1, &s1, "manual_merge").expect("merged");
+    assert_eq!(effect.orphan_id, l1);
+    // The wire label now resolves to S1's cluster — partials cannot resurrect.
+    assert_eq!(e.resolve_label("lumen-vp-9").unwrap().cluster_id, s1);
+    let row = e.row_for_cluster(&s1).unwrap();
+    assert_eq!(row.name.as_deref(), Some("Ida"));
+    assert_eq!(row.match_source, "manual");
+}
+
+// ---------------------------------------------------------------------
+// Manual merge + line correction
+// ---------------------------------------------------------------------
+
+#[test]
+fn manual_merge_unions_prints_and_upgrades_to_manual() {
+    let e = engine();
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+    e.union_prints(&s1, &prints(&["a", "b"]));
+    let _ = e.recognize("S1", "vp-alice", "Alice", RecognitionSource::PrintOverlap);
+    let s2 = e.observe_final("S2").unwrap().cluster_id;
+    e.union_prints(&s2, &prints(&["x", "y"]));
+    let effect = e
+        .merge_clusters(&s2, &s1, "manual_reassign")
+        .expect("merged");
+    assert_eq!(effect.orphan_id, s2);
+    assert_eq!(effect.canonical_id, s1);
+    // Prints traveled with the merge — the engine learns from the correction.
+    assert_eq!(e.prints_for_cluster(&s1), prints(&["a", "b", "x", "y"]));
+    let row = e.row_for_cluster(&s1).unwrap();
+    assert_eq!(row.name.as_deref(), Some("Alice"));
+    assert_eq!(row.match_source, "manual", "merge is a user assertion");
+    // Future S2 words follow the merge.
+    assert_eq!(e.observe_final("S2").unwrap().cluster_id, s1);
+    assert!(!e.contains_cluster(&s2));
+}
+
+#[test]
+fn merged_label_cannot_resurrect_ghost_rows() {
+    // The old map-based design re-created a row for a merged-away label on
+    // the next partial/SpeakersResult. With the alias index this must be
+    // structurally impossible.
+    let e = engine();
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+    let s2 = e.observe_final("S2").unwrap().cluster_id;
+    let _ = e
+        .merge_clusters(&s2, &s1, "manual_reassign")
+        .expect("merged");
+    // Partial, final, prints — none may bring S2's cluster back.
+    assert_eq!(e.observe_partial("S2").unwrap().cluster_id, s1);
+    assert_eq!(e.observe_final("S2").unwrap().cluster_id, s1);
+    let out = e.observe_prints("S2", &prints(&["p", "q"])).unwrap();
+    assert_eq!(out.cluster_id, s1);
+    assert!(!out.forked);
+    assert_eq!(e.snapshot_rows().len(), 1);
+}
+
+#[test]
+fn line_correction_routes_future_words_and_blocks_recognition() {
+    // GUARD 0 equivalent, by construction: after a per-line correction the
+    // label resolves to the manual target, and manual is terminal.
+    let e = engine();
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+    assert!(e.register_manual_cluster("sp-g", "M1", Some("G"), Some("vp-g")));
+    assert!(e.route_label_to_cluster("S1", "sp-g"));
+    // Future words follow the correction; the old cluster keeps its past.
+    assert_eq!(e.observe_final("S1").unwrap().cluster_id, "sp-g");
+    assert!(e.contains_cluster(&s1));
+    // Wire echo tries to name the old label as X — refused (manual target).
+    let out = e.recognize("S1", "vp-x", "X", RecognitionSource::WireEcho);
+    assert_eq!(out, RecognitionOutcome::Refused);
+    let g = e.row_for_cluster("sp-g").unwrap();
+    assert_eq!(g.name.as_deref(), Some("G"));
+}
+
+#[test]
+fn correction_detached_cluster_is_protected_from_consolidation() {
+    // The user said only SOME of S1's lines were G's. Even if the stashes
+    // overlap, consolidation must not fold the detached remainder into G.
+    let e = engine();
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+    e.union_prints(&s1, &prints(&["a", "b", "c"]));
+    assert!(e.register_manual_cluster("sp-g", "M1", Some("G"), None));
+    e.union_prints("sp-g", &prints(&["a", "b", "c"]));
+    assert!(e.route_label_to_cluster("S1", "sp-g"));
+    assert!(e.consolidate().is_empty());
+    assert!(e.contains_cluster(&s1));
+}
+
+#[test]
+fn register_manual_cluster_refuses_label_collision() {
+    let e = engine();
+    let _ = e.observe_final("S1");
+    assert!(!e.register_manual_cluster("sp-x", "S1", Some("X"), None));
+}
+
+// ---------------------------------------------------------------------
+// Consolidation
+// ---------------------------------------------------------------------
+
+#[test]
+fn consolidate_merges_relabelled_cluster_into_named() {
+    // Label churn: Alice spoke as S1 (named), then the vendor re-labelled
+    // her as S3. S3's stash contains S1's (snapshots accumulate).
+    let e = engine();
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+    e.union_prints(&s1, &prints(&["a", "b", "c"]));
+    let _ = e.recognize("S1", "vp-alice", "Alice", RecognitionSource::PrintOverlap);
+    let s3 = e.observe_final("S3").unwrap().cluster_id;
+    e.union_prints(&s3, &prints(&["a", "b", "c", "d"]));
+    let effects = e.consolidate();
+    assert_eq!(effects.len(), 1);
+    assert_eq!(effects[0].orphan_id, s3);
+    assert_eq!(effects[0].canonical_id, s1);
+    assert_eq!(e.snapshot_rows().len(), 1);
+    // S3's future words follow.
+    assert_eq!(e.observe_final("S3").unwrap().cluster_id, s1);
+}
+
+#[test]
+fn consolidate_merges_two_anonymous_clusters_into_earlier() {
+    let e = engine();
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+    e.union_prints(&s1, &prints(&["a", "b"]));
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let s2 = e.observe_final("S2").unwrap().cluster_id;
+    e.union_prints(&s2, &prints(&["a", "b", "c"]));
+    let effects = e.consolidate();
+    assert_eq!(effects.len(), 1);
+    assert_eq!(effects[0].orphan_id, s2, "later cluster folds into earlier");
+    assert_eq!(effects[0].canonical_id, s1);
+}
+
+#[test]
+fn consolidate_never_collapses_two_named_speakers() {
+    // Even with overlapping stashes (stash pollution), two clusters carrying
+    // different names are two people. Never collapse them.
+    let e = engine();
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+    e.union_prints(&s1, &prints(&["a", "b", "c"]));
+    let _ = e.recognize("S1", "vp-alice", "Alice", RecognitionSource::PrintOverlap);
+    let s2 = e.observe_final("S2").unwrap().cluster_id;
+    e.union_prints(&s2, &prints(&["a", "b", "c"]));
+    let _ = e.recognize("S2", "vp-bob", "Bob", RecognitionSource::PrintOverlap);
+    assert!(e.consolidate().is_empty());
+    assert_eq!(e.snapshot_rows().len(), 2);
+}
+
+#[test]
+fn consolidate_ignores_disjoint_or_weakly_overlapping_prints() {
+    let e = engine();
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+    e.union_prints(&s1, &prints(&["a", "b"]));
+    let s2 = e.observe_final("S2").unwrap().cluster_id;
+    e.union_prints(&s2, &prints(&["x", "y"]));
+    // One stray shared print is not enough either.
+    let s3 = e.observe_final("S3").unwrap().cluster_id;
+    e.union_prints(&s3, &prints(&["a", "q"]));
+    assert!(e.consolidate().is_empty());
+    assert_eq!(e.snapshot_rows().len(), 3);
+    let _ = (s1, s2, s3);
+}
+
+#[test]
+fn consolidate_never_merges_two_manual_clusters() {
+    let e = engine();
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+    e.union_prints(&s1, &prints(&["a", "b", "c"]));
+    assert!(e.rename(&s1, "Sam"));
+    let s2 = e.observe_final("S2").unwrap().cluster_id;
+    e.union_prints(&s2, &prints(&["a", "b", "c"]));
+    assert!(e.rename(&s2, "Sam"));
+    // Same name, same prints — but both are explicit user actions.
+    assert!(e.consolidate().is_empty());
+}
+
+#[test]
+fn consolidate_folds_anonymous_into_manual_canonical() {
+    let e = engine();
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+    e.union_prints(&s1, &prints(&["a", "b", "c"]));
+    assert!(e.rename(&s1, "Sam"));
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let s2 = e.observe_final("S2").unwrap().cluster_id;
+    e.union_prints(&s2, &prints(&["a", "b", "c", "d"]));
+    let effects = e.consolidate();
+    assert_eq!(effects.len(), 1);
+    assert_eq!(effects[0].canonical_id, s1, "manual side must be canonical");
+    assert_eq!(effects[0].orphan_id, s2);
+}
+
+// ---------------------------------------------------------------------
+// Full-session scenarios
+// ---------------------------------------------------------------------
+
+#[test]
+fn scenario_enrolled_voice_warm_up_then_biometric_lock() {
+    // Alice is enrolled. Diarization starts her as anonymous S1 (warm-up),
+    // accumulating prints; once the biometric matcher locks, words arrive
+    // under the wire label. The engine must end with ONE Alice cluster.
+    let e = engine();
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+    let _ = e.observe_prints("S1", &prints(&["a", "b", "c"]));
+    // Biometric lock: wire label appears and is recognized.
+    let _ = e.observe_partial("lumen-vp-alice");
+    let out = e.recognize(
+        "lumen-vp-alice",
+        "vp-alice",
+        "Alice",
+        RecognitionSource::WireEcho,
+    );
+    let wire_cluster = match out {
+        RecognitionOutcome::Applied { cluster_id } => cluster_id,
+        other => panic!("expected applied, got {other:?}"),
+    };
+    // SpeakersResult for the wire label carries the accumulated stash —
+    // containing the warm-up prints.
+    let _ = e.observe_prints("lumen-vp-alice", &prints(&["a", "b", "c", "d"]));
+    let effects = e.consolidate();
+    assert_eq!(effects.len(), 1);
+    assert_eq!(effects[0].orphan_id, s1, "warm-up cluster folds into named");
+    assert_eq!(effects[0].canonical_id, wire_cluster);
+    // Both labels now resolve to Alice.
+    assert_eq!(e.resolve_label("S1").unwrap().cluster_id, wire_cluster);
+    assert_eq!(
+        e.resolve_label("lumen-vp-alice").unwrap().cluster_id,
+        wire_cluster
+    );
+    let ui = e.snapshot_rows_with_evidence(&HashSet::new());
+    assert_eq!(ui.len(), 1);
+    assert_eq!(ui[0].name.as_deref(), Some("Alice"));
+}
+
+#[test]
+fn scenario_recycled_label_two_voices() {
+    // S1 speaks (voice A), goes quiet; vendor recycles S1 for voice B. The
+    // fork keeps A's history and routes new words to B; recognition then
+    // names each correctly.
+    let e = engine();
+    let a = e.observe_final("S1").unwrap().cluster_id;
+    let _ = e.observe_prints("S1", &prints(&["a1", "a2", "a3"]));
+    let _ = e.recognize("S1", "vp-a", "Anna", RecognitionSource::PrintOverlap);
+    // Recycle: disjoint prints arrive for S1.
+    let out = e
+        .observe_prints("S1", &prints(&["b1", "b2", "b3"]))
+        .unwrap();
+    assert!(out.forked);
+    let b = out.cluster_id.clone();
+    let _ = e.observe_final("S1");
+    let _ = e.recognize("S1", "vp-b", "Ben", RecognitionSource::PrintOverlap);
+    let rows = e.snapshot_rows();
+    assert_eq!(rows.len(), 2);
+    let anna = rows.iter().find(|r| r.id == a).expect("anna row");
+    let ben = rows.iter().find(|r| r.id == b).expect("ben row");
+    assert_eq!(anna.name.as_deref(), Some("Anna"));
+    assert_eq!(ben.name.as_deref(), Some("Ben"));
+    // No consolidation: disjoint stashes stay apart.
+    assert!(e.consolidate().is_empty());
+}
+
+#[test]
+fn scenario_mid_session_rename_survives_everything_automatic() {
+    let e = engine();
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+    let _ = e.observe_prints("S1", &prints(&["p1", "p2", "p3"]));
+    assert!(e.rename(&s1, "Coach"));
+    // Recognition, collisions, consolidation — nothing automatic may touch it.
+    assert_eq!(
+        e.recognize("S1", "vp-x", "X", RecognitionSource::WireEcho),
+        RecognitionOutcome::Refused
+    );
+    let s2 = e.observe_final("S2").unwrap().cluster_id;
+    e.union_prints(&s2, &prints(&["p1", "p2", "p3", "p4"]));
+    let effects = e.consolidate();
+    // The anonymous overlap-cluster folds INTO Coach, never the reverse.
+    assert_eq!(effects.len(), 1);
+    assert_eq!(effects[0].canonical_id, s1);
+    let row = e.row_for_cluster(&s1).unwrap();
+    assert_eq!(row.name.as_deref(), Some("Coach"));
+    assert_eq!(row.match_source, "manual");
+    assert_eq!(e.snapshot_rows().len(), 1);
+}
+
+#[test]
+fn scenario_five_person_meeting_label_churn_stays_five() {
+    // 5 people, vendor churns labels mid-session (S6..S10 re-label S1..S5
+    // with accumulating stashes). Consolidation must end at exactly 5.
+    let e = engine();
+    let mut originals = Vec::new();
+    for i in 1..=5 {
+        let label = format!("S{i}");
+        let id = e.observe_final(&label).unwrap().cluster_id;
+        let p: Vec<String> = (0..3).map(|j| format!("v{i}-p{j}")).collect();
+        e.union_prints(&id, &p);
+        originals.push(id);
+    }
+    // Re-labels always appear later than the voices they churn from.
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    for i in 1..=5 {
+        let label = format!("S{}", i + 5);
+        let id = e.observe_final(&label).unwrap().cluster_id;
+        let p: Vec<String> = (0..4).map(|j| format!("v{i}-p{j}")).collect();
+        e.union_prints(&id, &p);
+    }
+    assert_eq!(e.snapshot_rows().len(), 10);
+    let effects = e.consolidate();
+    assert_eq!(effects.len(), 5);
+    let rows = e.snapshot_rows();
+    assert_eq!(rows.len(), 5);
+    for id in originals {
+        assert!(rows.iter().any(|r| r.id == id), "originals are canonical");
+    }
+}

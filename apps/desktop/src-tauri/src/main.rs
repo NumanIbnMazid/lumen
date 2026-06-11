@@ -16,6 +16,7 @@ mod playback_http;
 mod post_meeting;
 mod recording_cleanup;
 mod session_chat_ai;
+mod speaker_engine;
 mod speechmatics_batch;
 mod sync;
 mod sync_util;
