@@ -106,7 +106,6 @@ fn ui_snapshot_hides_anonymous_zero_evidence_clusters() {
     let e = engine();
     // Cluster created proactively (SpeakersResult ahead of any words).
     let ghost = e.resolve_label("S3").unwrap().cluster_id;
-    e.clear_active_partial();
     assert!(e.snapshot_rows_with_evidence(&HashSet::new()).is_empty());
     // Named clusters always show.
     assert!(e.rename(&ghost, "Pat"));

@@ -980,9 +980,7 @@ pub fn reassign_meeting_speaker(
         if !carried.is_empty() {
             let _ = db.union_pending_speechmatics_identifiers_for_speaker(&target.id, &carried);
             if let Some(buf) = audio.live_transcript_if_matches(&meeting_id) {
-                if let Some(label) = buf.diarization_label_for_speaker_id(&target.id) {
-                    buf.union_pending_identifiers_for_label(&label, &carried);
-                }
+                buf.union_pending_identifiers_for_speaker(&target.id, &carried);
             }
         }
     }
