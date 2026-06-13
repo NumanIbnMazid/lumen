@@ -602,9 +602,37 @@ function setupDocumentListeners(store: TranscriptStore): () => void {
   };
 }
 
+/**
+ * Attach Tauri event + document listeners to a store. Idempotent: re-wires only
+ * when a prior idle dispose detached them (`unlistens.length === 0`).
+ *
+ * This is the recovery path for the live-transcript freeze: when a consumer
+ * remounts onto a store whose listeners were detached by `disposeIfIdle`, the
+ * cached transcript would otherwise sit frozen at its last value while live
+ * `transcript-segment` / `transcript-partial` events flowed past unheard. We
+ * re-subscribe and, for an already-primed store, fire a delta poll to recover
+ * any finals committed during the detached window.
+ */
+function ensureStoreSubscriptions(store: TranscriptStore): void {
+  if (!isTauriRuntime()) return;
+  if (store.unlistens.length > 0) return;
+  // `setupDocumentListeners` returns synchronously, so pushing its detach first
+  // makes `unlistens.length > 0` immediately — a second caller in the same tick
+  // bails on the guard above instead of double-subscribing the async Tauri
+  // event listeners (whose `.then` pushes resolve a tick later).
+  store.unlistens.push(setupDocumentListeners(store));
+  subscribeEvents(store);
+  if (store.primed) pollDelta(store);
+}
+
 function getOrCreateStore(meetingId: string): TranscriptStore {
   const existing = stores.get(meetingId);
-  if (existing) return existing;
+  if (existing) {
+    // A prior `disposeIfIdle` may have detached listeners while keeping the
+    // cached transcript — re-attach so live events resume for the new consumer.
+    ensureStoreSubscriptions(existing);
+    return existing;
+  }
   const store: TranscriptStore = {
     meetingId,
     finalSegments: [],
@@ -628,12 +656,10 @@ function getOrCreateStore(meetingId: string): TranscriptStore {
     partialRafId: null,
   };
   stores.set(meetingId, store);
-  // Kick off initial fetch + event subscriptions immediately so the first subscriber
+  // Kick off the initial snapshot fetch immediately so the first subscriber
   // sees recent data (or at worst, an empty list that fills on the next tick).
   void fetchSnapshot(store);
-  subscribeEvents(store);
-  const detach = setupDocumentListeners(store);
-  store.unlistens.push(detach);
+  ensureStoreSubscriptions(store);
   return store;
 }
 
@@ -647,16 +673,12 @@ function disposeIfIdle(store: TranscriptStore): void {
   if (store.primed && store.finalSegments.length > 3) {
     cancelPendingPartial(store);
     setPollInterval(store, null);
-    for (const fn of store.unlistens) {
-      try {
-        fn();
-      } catch {
-        /* listener already detached */
-      }
-    }
-    store.unlistens = [];
-    // Keep the data but detach listeners — the store will re-subscribe
-    // when a new consumer arrives and refetch if needed.
+    // Keep Tauri listeners attached. Detaching here (while keeping the cached
+    // store) left a zombie store that `getOrCreateStore` reused without any
+    // live events — the transcript froze on its last line while a recording
+    // kept streaming (Pulse, a separate webview, looked fine). The store is
+    // only retained for the active meeting, so the idle listeners just no-op
+    // on meeting-scoped events for other meetings.
     return;
   }
   cancelPendingPartial(store);

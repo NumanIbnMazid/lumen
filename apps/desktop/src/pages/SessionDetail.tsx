@@ -19,7 +19,7 @@ import {
 } from '../hooks/useSessions.js';
 import { useSpeakers } from '../hooks/useSpeakers.js';
 import { useSyncStatus } from '../hooks/useSyncStatus.js';
-import { useTranscript } from '../hooks/useTranscript.js';
+import { useTranscript, useTranscriptFinals } from '../hooks/useTranscript.js';
 import { displayDeviceLabel, formatDevicePlatform } from '../lib/deviceDisplay.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
@@ -138,6 +138,14 @@ export function SessionDetail() {
     !!id &&
     activeMeetingId === id &&
     (recordingStatus === 'recording' || recordingStatus === 'paused');
+
+  // Recap (Summary) is the default tab during live capture, so the Echo tab —
+  // and the only `LiveTranscript` subscriber on this page — is usually
+  // unmounted. Hold a lightweight finals subscription open at the page level
+  // while recording so the shared transcript store never goes idle (which would
+  // detach its Tauri event listeners and freeze the transcript when the user
+  // opens the Transcript tab). Finals-only: no partial re-renders.
+  useTranscriptFinals(isLive ? (id ?? null) : null, { isActive: isLive });
 
   // `get_meeting_playback_path` decrypts to a new temp file each call; drop cached URLs whenever
   // a recording finishes or this session transitions out of live so playback never pins stale paths.
