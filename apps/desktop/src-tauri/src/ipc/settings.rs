@@ -326,10 +326,13 @@ impl Default for CloudAccountProfile {
 }
 
 /// Subset of [`Settings`] replicated to Turso as `user_preferences` (no API keys, no local paths).
-/// Custom recap templates live in `summary_custom_template`; they are not part of this JSON blob.
+/// Custom recap template *definitions* live in `summary_custom_template`; the active template
+/// id (`summaryTemplate`) and recap defaults are part of this JSON blob.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncedSettingsPayload {
+    #[serde(default = "default_summary_template")]
+    pub summary_template: String,
     #[serde(default = "default_summary_output_language")]
     pub summary_output_language: String,
     #[serde(default = "default_summary_detail_level")]
@@ -375,11 +378,15 @@ pub struct SyncedSettingsPayload {
     pub max_speakers: u32,
     #[serde(default)]
     pub cloud_account_profile: CloudAccountProfile,
+    /// Model slug for session AI Assistant chat (AssemblyAI LLM Gateway).
+    #[serde(default = "default_chat_model")]
+    pub chat_model: String,
 }
 
 impl SyncedSettingsPayload {
     pub fn from_settings(s: &Settings) -> Self {
         Self {
+            summary_template: crate::db::sanitize_recap_template_id(&s.summary_template),
             summary_output_language: s.summary_output_language.clone(),
             summary_detail_level: s.summary_detail_level.clone(),
             summary_extra_instructions: s.summary_extra_instructions.clone(),
@@ -404,10 +411,12 @@ impl SyncedSettingsPayload {
             speaker_match_threshold: s.speaker_match_threshold,
             max_speakers: s.max_speakers,
             cloud_account_profile: s.cloud_account_profile.clone(),
+            chat_model: s.chat_model.clone(),
         }
     }
 
     pub fn merge_into(&self, target: &mut Settings) {
+        target.summary_template = crate::db::sanitize_recap_template_id(&self.summary_template);
         target.summary_output_language = self.summary_output_language.clone();
         target.summary_detail_level = self.summary_detail_level.clone();
         target.summary_extra_instructions = self.summary_extra_instructions.clone();
@@ -440,6 +449,11 @@ impl SyncedSettingsPayload {
         target.speaker_match_threshold = self.speaker_match_threshold;
         target.max_speakers = normalize_max_speakers(self.max_speakers);
         target.cloud_account_profile = self.cloud_account_profile.clone();
+        target.chat_model = if self.chat_model.trim().is_empty() {
+            default_chat_model()
+        } else {
+            self.chat_model.clone()
+        };
     }
 }
 
@@ -461,12 +475,21 @@ pub fn normalize_speaker_match_threshold(v: f32) -> f32 {
 fn normalize_settings_for_sync(s: &mut Settings) {
     s.speaker_match_threshold = normalize_speaker_match_threshold(s.speaker_match_threshold);
     s.max_speakers = normalize_max_speakers(s.max_speakers);
+    s.summary_template = crate::db::sanitize_recap_template_id(&s.summary_template);
+    if s.chat_model.trim().is_empty() {
+        s.chat_model = default_chat_model();
+    }
 }
 
-/// Keys every Turso `user_preferences.payload_json` must carry after brief 0024.
-const SYNCED_SPEAKER_SETTING_KEYS: &[&str] = &["speakerMatchThreshold", "maxSpeakers"];
+/// Keys every Turso `user_preferences.payload_json` must carry for a complete sync snapshot.
+const SYNCED_PAYLOAD_REQUIRED_KEYS: &[&str] = &[
+    "speakerMatchThreshold",
+    "maxSpeakers",
+    "summaryTemplate",
+    "chatModel",
+];
 
-/// True when a stored preferences blob predates synced speaker settings and must
+/// True when a stored preferences blob predates required synced fields and must
 /// be rebuilt before the next cloud push.
 pub(crate) fn synced_user_preferences_payload_stale(payload_json: &str) -> bool {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(payload_json) else {
@@ -475,7 +498,7 @@ pub(crate) fn synced_user_preferences_payload_stale(payload_json: &str) -> bool 
     let Some(obj) = v.as_object() else {
         return true;
     };
-    SYNCED_SPEAKER_SETTING_KEYS
+    SYNCED_PAYLOAD_REQUIRED_KEYS
         .iter()
         .any(|k| !obj.contains_key(*k))
 }
@@ -565,7 +588,7 @@ pub fn persist_user_preferences_snapshot(db: &crate::db::DbHandle) -> Result<(),
     if enqueue_cloud {
         if let Ok(Some(row)) = db.user_preferences_row_for_cloud_push(&uid) {
             if synced_user_preferences_payload_stale(&row.payload_json) {
-                log::info!("user_preferences: backfilling synced speaker settings for cloud push");
+                log::info!("user_preferences: backfilling synced settings payload for cloud push");
             }
         }
     }
@@ -578,8 +601,10 @@ pub fn queue_user_preferences_for_cloud_sync(db: &crate::db::DbHandle) -> Result
     persist_user_preferences_snapshot(db)
 }
 
-/// After a Turso pull: merge remote JSON into `~/.lumen/config.json` (secrets unchanged).
+/// After a Turso pull: merge remote JSON into `~/.lumen/config.json` (secrets unchanged)
+/// and mirror recap template prefs into SQLite so `get_settings` stays consistent.
 pub fn apply_remote_user_preferences_pulled_row(
+    db: &crate::db::DbHandle,
     row: &crate::sync::UserPreferencesPushRow,
 ) -> Result<(), String> {
     if row.deleted_at.is_some() {
@@ -603,6 +628,18 @@ pub fn apply_remote_user_preferences_pulled_row(
         std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
     }
     std::fs::write(&path, json).map_err(|e| e.to_string())?;
+    let uid = row.user_id.trim();
+    if !uid.is_empty() && uid != LOCAL_PREFS_USER_ID {
+        db.upsert_summary_template_prefs(
+            Some(uid),
+            &crate::db::SummaryTemplatePrefs {
+                active_template_id: current.summary_template.clone(),
+                store_version: current.summary_template_store_version,
+            },
+            crate::db::now_ms(),
+        )
+        .map_err(|e| e.to_string())?;
+    }
     emit_settings_sync_event(&current);
     Ok(())
 }
@@ -1287,11 +1324,15 @@ mod synced_settings_payload_tests {
                 .expect("serialize");
         assert!(json.contains("\"maxSpeakers\""));
         assert!(json.contains("\"speakerMatchThreshold\""));
+        assert!(json.contains("\"summaryTemplate\""));
+        assert!(json.contains("\"chatModel\""));
+        assert!(json.contains("\"summaryOutputLanguage\""));
+        assert!(json.contains("\"assemblyAiLlmGatewayModel\""));
     }
 
     #[test]
-    fn synced_payload_stale_when_max_speakers_missing() {
-        let stale = r#"{"theme":"midnight","speakerMatchThreshold":0.82}"#;
+    fn synced_payload_stale_when_required_keys_missing() {
+        let stale = r#"{"theme":"midnight","speakerMatchThreshold":0.82,"maxSpeakers":10}"#;
         assert!(super::synced_user_preferences_payload_stale(stale));
         let fresh =
             serde_json::to_string(&SyncedSettingsPayload::from_settings(&Settings::default()))
@@ -1310,5 +1351,19 @@ mod synced_settings_payload_tests {
         merged.max_speakers = 99;
         pulled.merge_into(&mut merged);
         assert_eq!(merged.max_speakers, 7);
+    }
+
+    #[test]
+    fn merge_round_trips_recap_template_and_chat_model() {
+        let mut local = Settings::default();
+        local.summary_template = "custom:abc".into();
+        local.chat_model = "gpt-5.2".into();
+        let p = SyncedSettingsPayload::from_settings(&local);
+        let json = serde_json::to_string(&p).expect("serialize");
+        let pulled: SyncedSettingsPayload = serde_json::from_str(&json).expect("deserialize");
+        let mut merged = Settings::default();
+        pulled.merge_into(&mut merged);
+        assert_eq!(merged.summary_template, "custom:abc");
+        assert_eq!(merged.chat_model, "gpt-5.2");
     }
 }
