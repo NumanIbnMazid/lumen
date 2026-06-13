@@ -21,6 +21,34 @@ export function stableSpeakerOrder(speakers: Speaker[]): string[] {
     .map((s) => s.id);
 }
 
+/**
+ * Numbering order that never leaves a transcript line unnumbered.
+ *
+ * {@link stableSpeakerOrder} only knows about speakers the backend has already
+ * projected into `speakers_list`. During a brand-new speaker's first live
+ * partial / first final, the transcript line already carries that speaker's id
+ * while the speaker-strip refresh (debounced behind the `speaker-updated`
+ * event) is still in flight, so the id is momentarily absent from the list and
+ * the line would render as a bare "Speaker" with no number. Appending any
+ * transcript-present ids (in first-seen order) keeps existing "Speaker N"
+ * indices fixed and gives the newcomer the next number immediately; the chip
+ * lands a beat later once the strip catches up — at the same index, because
+ * the backend also orders speakers by first appearance.
+ */
+export function speakerNumberingOrder(
+  speakers: Speaker[],
+  transcriptSpeakerIds: Array<string | null | undefined>
+): string[] {
+  const order = stableSpeakerOrder(speakers);
+  const seen = new Set(order);
+  for (const sid of transcriptSpeakerIds) {
+    if (!sid || seen.has(sid)) continue;
+    seen.add(sid);
+    order.push(sid);
+  }
+  return order;
+}
+
 export function speakerMatchStatus(speaker: Speaker): SpeakerMatchStatus {
   const raw = (speaker.matchSource ?? speaker.match_source ?? 'unknown').toLowerCase();
   if (raw === 'auto' || raw === 'voice_library') return 'auto';
