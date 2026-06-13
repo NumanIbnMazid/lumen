@@ -506,7 +506,9 @@ async fn pull_user_preferences(
         })?;
         let mut errors: Vec<String> = Vec::new();
         for r in &rows {
-            if let Err(e) = crate::ipc::settings::apply_remote_user_preferences_pulled_row(r) {
+            if let Err(e) =
+                crate::ipc::settings::apply_remote_user_preferences_pulled_row(&db_apply, r)
+            {
                 errors.push(redact_pii(&e));
             }
         }
