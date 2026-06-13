@@ -23,7 +23,7 @@ import {
   maxTranscriptSpanMs,
   needsSyntheticPlaybackTimeline,
 } from '../lib/playbackTranscriptHighlight.js';
-import { speakerCaptionName, stableSpeakerOrder } from '../lib/speakerDisplay.js';
+import { speakerCaptionName, speakerNumberingOrder } from '../lib/speakerDisplay.js';
 import {
   type Sentence,
   appendSegmentsToSentences,
@@ -354,9 +354,15 @@ export function LiveTranscript({
   // Match the speaker strip: backend speaker list order drives "Speaker N" labels
   // and palette indices. Fall back to first-seen order in the transcript when
   // diarization rows have not landed yet.
+  // Union the backend speaker-list order with ids already present in the
+  // transcript (finals + the in-flight partial). This keeps "Speaker N"
+  // numbering stable while guaranteeing a freshly-heard speaker gets a number
+  // on their first line, even before the debounced speaker-strip refresh lands.
+  const livePartialSpeakerId =
+    livePartialSegment?.speakerId ?? livePartialSegment?.speaker_id ?? null;
   const order = useMemo(
-    () => (speakers.length > 0 ? stableSpeakerOrder(speakers) : speakerOrder(finalSentences)),
-    [speakers, finalSentences]
+    () => speakerNumberingOrder(speakers, [...speakerOrder(finalSentences), livePartialSpeakerId]),
+    [speakers, finalSentences, livePartialSpeakerId]
   );
 
   // `transcriptTailMs` is used for playback timeline math. Partials extend the

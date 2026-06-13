@@ -29,4 +29,10 @@ maintenance burden of an `ALTER` chain, and we never silently destroy
 user data (the `.bak` copy is always there for inspection / recovery).
 
 For the cloud-side (Turso) schema, see
-`apps/desktop/src-tauri/src/sync/turso_bootstrap.rs`.
+`apps/desktop/src-tauri/src/sync/turso_bootstrap.rs` and
+`docs/sql/turso-baseline-schema.sql` (keep both in lock-step).
+
+**Local-only columns (not replicated to Turso):** `speaker.aliases`
+(brief 0024) and the entire `speaker` / `transcript_segment` materialised
+views. Speaker aliases sync inside `transcript_document` JSON
+(`doc_schema` v2), not as a remote table column.

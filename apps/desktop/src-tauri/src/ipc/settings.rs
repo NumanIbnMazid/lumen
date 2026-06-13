@@ -450,6 +450,36 @@ pub fn normalize_max_speakers(v: u32) -> u32 {
     v.clamp(2, 20)
 }
 
+/// Voice-slider range 0.6–0.95 (Settings UI "Speaker match strictness").
+pub fn normalize_speaker_match_threshold(v: f32) -> f32 {
+    if !v.is_finite() {
+        return default_speaker_match_threshold();
+    }
+    v.clamp(0.6, 0.95)
+}
+
+fn normalize_settings_for_sync(s: &mut Settings) {
+    s.speaker_match_threshold = normalize_speaker_match_threshold(s.speaker_match_threshold);
+    s.max_speakers = normalize_max_speakers(s.max_speakers);
+}
+
+/// Keys every Turso `user_preferences.payload_json` must carry after brief 0024.
+const SYNCED_SPEAKER_SETTING_KEYS: &[&str] = &["speakerMatchThreshold", "maxSpeakers"];
+
+/// True when a stored preferences blob predates synced speaker settings and must
+/// be rebuilt before the next cloud push.
+pub(crate) fn synced_user_preferences_payload_stale(payload_json: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(payload_json) else {
+        return true;
+    };
+    let Some(obj) = v.as_object() else {
+        return true;
+    };
+    SYNCED_SPEAKER_SETTING_KEYS
+        .iter()
+        .any(|k| !obj.contains_key(*k))
+}
+
 /// Validates a `live_caption_mode` string against the two values Speechmatics' realtime
 /// API accepts as `operating_point`. Unknown / blank values fall back to the default
 /// so we never send something the server will reject with HTTP 400 on `StartRecognition`.
@@ -525,12 +555,20 @@ pub(crate) fn merge_settings_from_db(db: &crate::db::DbHandle, mut s: Settings) 
 
 /// Writes the current settings snapshot into local `user_preferences` and queues Turso push when signed in.
 pub fn persist_user_preferences_snapshot(db: &crate::db::DbHandle) -> Result<(), String> {
-    let settings = merge_settings_from_db(db, load_settings_from_disk());
+    let mut settings = merge_settings_from_db(db, load_settings_from_disk());
+    normalize_settings_for_sync(&mut settings);
     let payload = SyncedSettingsPayload::from_settings(&settings);
     let json = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
     let now = crate::db::now_ms();
     let uid = prefs_user_id();
     let enqueue_cloud = uid != LOCAL_PREFS_USER_ID;
+    if enqueue_cloud {
+        if let Ok(Some(row)) = db.user_preferences_row_for_cloud_push(&uid) {
+            if synced_user_preferences_payload_stale(&row.payload_json) {
+                log::info!("user_preferences: backfilling synced speaker settings for cloud push");
+            }
+        }
+    }
     db.upsert_user_preferences_snapshot(&uid, &json, now, enqueue_cloud)
         .map_err(|e| e.to_string())
 }
@@ -881,6 +919,17 @@ pub(crate) fn load_settings_from_disk() -> Settings {
     if s.live_transcript_mode != mode_before {
         migrated = true;
     }
+    let threshold_before = s.speaker_match_threshold;
+    s.speaker_match_threshold = normalize_speaker_match_threshold(s.speaker_match_threshold);
+    if (s.speaker_match_threshold - threshold_before).abs() > f32::EPSILON {
+        migrated = true;
+    }
+    let max_speakers_before = s.max_speakers;
+    s.max_speakers = normalize_max_speakers(s.max_speakers);
+    if s.max_speakers != max_speakers_before {
+        migrated = true;
+    }
+
     let store_ver = s.summary_template_store_version.unwrap_or(0);
     if store_ver < SUMMARY_TEMPLATE_STORE_VERSION {
         s.summary_custom_templates
@@ -969,6 +1018,7 @@ pub fn save_settings_inner(
         settings.live_transcript_skip_to_live_keep_ms,
     );
     settings.live_transcript_mode = normalize_live_transcript_mode(&settings.live_transcript_mode);
+    normalize_settings_for_sync(&mut settings);
     settings.recordings_directory = settings.recordings_directory.trim().to_string();
     settings.config_revision = current.config_revision + 1;
     let mut disk_settings = settings.clone();
@@ -1228,5 +1278,37 @@ mod synced_settings_payload_tests {
         assert_eq!(local.assembly_ai_api_key.as_deref(), Some("aai-secret"));
         assert_eq!(local.hf_token.as_deref(), Some("hf-secret"));
         assert_eq!(local.recordings_directory, "/only/local");
+    }
+
+    #[test]
+    fn synced_payload_includes_speaker_settings_keys() {
+        let json =
+            serde_json::to_string(&SyncedSettingsPayload::from_settings(&Settings::default()))
+                .expect("serialize");
+        assert!(json.contains("\"maxSpeakers\""));
+        assert!(json.contains("\"speakerMatchThreshold\""));
+    }
+
+    #[test]
+    fn synced_payload_stale_when_max_speakers_missing() {
+        let stale = r#"{"theme":"midnight","speakerMatchThreshold":0.82}"#;
+        assert!(super::synced_user_preferences_payload_stale(stale));
+        let fresh =
+            serde_json::to_string(&SyncedSettingsPayload::from_settings(&Settings::default()))
+                .expect("serialize");
+        assert!(!super::synced_user_preferences_payload_stale(&fresh));
+    }
+
+    #[test]
+    fn merge_round_trips_max_speakers() {
+        let mut local = Settings::default();
+        local.max_speakers = 7;
+        let p = SyncedSettingsPayload::from_settings(&local);
+        let json = serde_json::to_string(&p).expect("serialize");
+        let pulled: SyncedSettingsPayload = serde_json::from_str(&json).expect("deserialize");
+        let mut merged = Settings::default();
+        merged.max_speakers = 99;
+        pulled.merge_into(&mut merged);
+        assert_eq!(merged.max_speakers, 7);
     }
 }

@@ -6,6 +6,7 @@ import {
   speakerDisplayName,
   speakerIsUnidentified,
   speakerMatchStatus,
+  speakerNumberingOrder,
   stableSpeakerOrder,
 } from './speakerDisplay.js';
 
@@ -82,5 +83,36 @@ describe('speakerDisplay', () => {
     const stable = stableSpeakerOrder(later);
     expect(speakerChipLabel(third, stable)).toBe('Speaker 3');
     expect(speakerCaptionName('sp-s3', new Map(), stable)).toBe('Speaker 3');
+  });
+
+  describe('speakerNumberingOrder', () => {
+    it('numbers a transcript speaker missing from the list (strip not caught up yet)', () => {
+      const speakers = [
+        speaker({ id: 'sp-1', created_at: 100 }),
+        speaker({ id: 'sp-2', created_at: 200 }),
+      ];
+      // The brand-new speaker `sp-3` is already in the transcript but the
+      // speaker-strip refresh has not landed, so it is absent from `speakers`.
+      const order = speakerNumberingOrder(speakers, ['sp-1', 'sp-2', 'sp-3']);
+      expect(order).toEqual(['sp-1', 'sp-2', 'sp-3']);
+      // Previously this rendered as a bare "Speaker"; now it gets a number.
+      expect(speakerCaptionName('sp-3', new Map(), order)).toBe('Speaker 3');
+    });
+
+    it('keeps existing list indices fixed and ignores nullish / duplicate ids', () => {
+      const speakers = [
+        speaker({ id: 'sp-b', created_at: 200 }),
+        speaker({ id: 'sp-a', created_at: 100 }),
+      ];
+      const order = speakerNumberingOrder(speakers, [null, 'sp-a', undefined, 'sp-a', 'sp-c']);
+      // List order is first-seen (created_at): sp-a, sp-b; sp-c appended once.
+      expect(order).toEqual(['sp-a', 'sp-b', 'sp-c']);
+    });
+
+    it('falls back to transcript-only order when the list is empty', () => {
+      const order = speakerNumberingOrder([], ['sp-x', 'sp-y']);
+      expect(order).toEqual(['sp-x', 'sp-y']);
+      expect(speakerCaptionName('sp-y', new Map(), order)).toBe('Speaker 2');
+    });
   });
 });

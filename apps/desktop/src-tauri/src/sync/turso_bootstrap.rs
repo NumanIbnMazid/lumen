@@ -373,4 +373,20 @@ mod tests {
         assert!(TURSO_SCHEMA.contains("CREATE TABLE IF NOT EXISTS summary_custom_template"));
         assert!(TURSO_SCHEMA.contains("idx_summary_custom_template_user"));
     }
+
+    #[test]
+    fn turso_schema_includes_session_chat_and_model_columns() {
+        assert!(TURSO_SCHEMA.contains("CREATE TABLE IF NOT EXISTS session_chat_message"));
+        assert!(TURSO_SCHEMA.contains("idx_session_chat_meeting"));
+        assert!(TURSO_SCHEMA.contains("idx_session_chat_user_updated"));
+        // CREATE TABLE definitions (fresh remotes) and REMOTE_COLUMN_MIGRATIONS
+        // (existing remotes) must both carry the brief-0022 model columns.
+        assert!(TURSO_SCHEMA.contains("model               TEXT"));
+        assert!(REMOTE_COLUMN_MIGRATIONS
+            .iter()
+            .any(|s| s.contains("summary ADD COLUMN model")));
+        assert!(REMOTE_COLUMN_MIGRATIONS
+            .iter()
+            .any(|s| s.contains("transcript_document ADD COLUMN model")));
+    }
 }

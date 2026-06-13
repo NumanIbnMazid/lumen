@@ -8,6 +8,8 @@
 -- Omitted on purpose (local-only on device):
 --   app_meta, meeting_search (FTS5), sync_state, sync_pull_cursor, sync_conflict,
 --   locally_purged_meeting, speaker, speaker_embedding, transcript_segment
+-- Speaker `aliases` (brief 0024) lives in the local `speaker` table and inside
+-- transcript_document JSON (doc_schema v2); it is not a replicated Turso column.
 
 CREATE TABLE IF NOT EXISTS _schema_version (
     version INTEGER PRIMARY KEY,
@@ -56,7 +58,8 @@ CREATE TABLE IF NOT EXISTS transcript_document (
     updated_at          INTEGER NOT NULL,
     deleted_at          INTEGER,
     origin_device_id    TEXT,
-    created_at          INTEGER NOT NULL
+    created_at          INTEGER NOT NULL,
+    model               TEXT
 );
 
 CREATE TABLE IF NOT EXISTS private_notes_document (
@@ -81,6 +84,7 @@ CREATE TABLE IF NOT EXISTS summary (
     output_language     TEXT,
     detail_level        TEXT,
     provider            TEXT NOT NULL,
+    model               TEXT,
     fallback_notice     TEXT,
     created_at          INTEGER NOT NULL,
     user_id             TEXT,
@@ -147,6 +151,20 @@ CREATE TABLE IF NOT EXISTS private_note (
     row_version             INTEGER NOT NULL DEFAULT 1
 );
 
+CREATE TABLE IF NOT EXISTS session_chat_message (
+    id               TEXT PRIMARY KEY,
+    meeting_id       TEXT NOT NULL,
+    role             TEXT NOT NULL,
+    content          TEXT NOT NULL,
+    model            TEXT,
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL DEFAULT 0,
+    user_id          TEXT,
+    deleted_at       INTEGER,
+    origin_device_id TEXT,
+    row_version      INTEGER NOT NULL DEFAULT 1
+);
+
 CREATE TABLE IF NOT EXISTS voice_profile (
     id                  TEXT PRIMARY KEY,
     name                TEXT NOT NULL,
@@ -211,6 +229,10 @@ CREATE INDEX IF NOT EXISTS idx_summary_section_summary    ON summary_section(sum
 CREATE INDEX IF NOT EXISTS idx_summary_action_item_summary ON summary_action_item(summary_id, position);
 CREATE INDEX IF NOT EXISTS idx_summary_timestamp_summary  ON summary_timestamp(summary_id, time_s);
 CREATE INDEX IF NOT EXISTS idx_private_note_meeting       ON private_note(meeting_id, timestamp_ms);
+CREATE INDEX IF NOT EXISTS idx_session_chat_meeting
+    ON session_chat_message(meeting_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_session_chat_user_updated
+    ON session_chat_message(user_id, updated_at);
 CREATE INDEX IF NOT EXISTS idx_meeting_user_updated       ON meeting(user_id, updated_at);
 CREATE INDEX IF NOT EXISTS idx_recording_user_updated     ON recording(user_id, updated_at);
 CREATE INDEX IF NOT EXISTS idx_transcript_document_user_updated

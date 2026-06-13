@@ -2,7 +2,7 @@ import { type ReactNode, type RefObject, memo, useCallback, useMemo } from 'reac
 import { useIncrementalGroupedSentences } from '../hooks/useIncrementalGroupedSentences.js';
 import { useSpeakers } from '../hooks/useSpeakers.js';
 import { useTranscriptFinals, useTranscriptPartial } from '../hooks/useTranscript.js';
-import { speakerCaptionName, stableSpeakerOrder } from '../lib/speakerDisplay.js';
+import { speakerCaptionName, speakerNumberingOrder } from '../lib/speakerDisplay.js';
 import {
   speakerLabelsFingerprint,
   useStableSpeakerChromeResolvers,
@@ -75,11 +75,16 @@ export const LiveTranscriptCaptionCore = memo(function LiveTranscriptCaptionCore
   const liveSpeakers = useSpeakers(meetingId);
   const listIsEmpty = !assumeHasContent && finalSegments.length === 0 && partialStructure == null;
 
+  // Union the backend speaker-list order with transcript-present ids (finals +
+  // in-flight partial) so a freshly-heard speaker is numbered on their first
+  // line, even before the debounced speaker-strip refresh lands.
+  const partialSpeakerId = partialStructure?.speakerId ?? partialStructure?.speaker_id ?? null;
   const order = useMemo(() => {
-    return liveSpeakers.speakers.length > 0
-      ? stableSpeakerOrder(liveSpeakers.speakers)
-      : speakerOrder(finalSentences);
-  }, [finalSentences, liveSpeakers.speakers]);
+    return speakerNumberingOrder(liveSpeakers.speakers, [
+      ...speakerOrder(finalSentences),
+      partialSpeakerId,
+    ]);
+  }, [finalSentences, liveSpeakers.speakers, partialSpeakerId]);
 
   const speakerLabelsRevision = useMemo(
     () => speakerLabelsFingerprint(liveSpeakers.speakers),
