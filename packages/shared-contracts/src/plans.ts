@@ -60,5 +60,7 @@ export const PlanRevision = z.object({
   effectiveFrom: EpochMs,
   /** Whether the plan is shown publicly on the landing pricing page. */
   isPublic: z.boolean(),
+  /** Paddle Billing price id for checkout (e.g. pri_01…). Managed in the admin dashboard. */
+  paddlePriceId: z.string().min(1).nullable().default(null),
 });
 export type PlanRevision = z.infer<typeof PlanRevision>;

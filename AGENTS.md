@@ -45,4 +45,5 @@ landing page never drift.
 
 - `pnpm test` — Vitest across packages + apps.
 - `pnpm typecheck` / `pnpm lint` — turbo + Biome.
-- `pnpm --filter @lumen/api dev` — run the cloud API locally.
+- `pnpm dev:cloud` — API + admin dashboard + landing (local); see `docs/guides/09-CLOUD_MONETIZATION_SETUP.md`.
+- `pnpm --filter @lumen/api dev` — run the cloud API only.

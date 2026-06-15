@@ -9,6 +9,11 @@ import type {
 } from '@lumen/shared-contracts';
 import type { RateLookup } from './drift.js';
 
+const OFFICIAL_VENDOR_URL: Record<ProviderRateCard['provider'], string> = {
+  speechmatics: 'https://www.speechmatics.com/pricing',
+  assemblyai: 'https://www.assemblyai.com/pricing',
+};
+
 /**
  * Seed vendor rates (USD), captured 2026 from public pricing. These are the
  * starting figures for the dashboard rate cards; the drift detector reconciles
@@ -39,7 +44,7 @@ function card(
     unit,
     unitCostUsd,
     effectiveFrom: 0,
-    source: 'pricing-page',
+    source: OFFICIAL_VENDOR_URL[provider],
     verifiedAt: 0,
   };
 }
@@ -118,6 +123,7 @@ export const DEFAULT_PLAN_REVISIONS: PlanRevision[] = [
     }),
     effectiveFrom: 0,
     isPublic: false,
+    paddlePriceId: null,
   },
   {
     id: 'rev_starter_1',
@@ -141,6 +147,7 @@ export const DEFAULT_PLAN_REVISIONS: PlanRevision[] = [
     }),
     effectiveFrom: 0,
     isPublic: true,
+    paddlePriceId: null,
   },
   {
     id: 'rev_pro_1',
@@ -164,6 +171,7 @@ export const DEFAULT_PLAN_REVISIONS: PlanRevision[] = [
     }),
     effectiveFrom: 0,
     isPublic: true,
+    paddlePriceId: null,
   },
   {
     id: 'rev_team_1',
@@ -192,5 +200,6 @@ export const DEFAULT_PLAN_REVISIONS: PlanRevision[] = [
     }),
     effectiveFrom: 0,
     isPublic: true,
+    paddlePriceId: null,
   },
 ];

@@ -15,10 +15,24 @@ const DEFAULT_TIMEOUT_SECS: u64 = 30;
 const LLM_TIMEOUT_SECS: u64 = 300;
 
 pub fn api_base_url() -> Option<String> {
+    if let Some(url) = option_env!("LUMEN_API_URL") {
+        let trimmed = url.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
     std::env::var("LUMEN_API_URL")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+/// Release builds set `LUMEN_MANAGED_RELEASE=1` at compile time to disable BYOK paths.
+pub fn managed_release_build() -> bool {
+    matches!(
+        option_env!("LUMEN_MANAGED_RELEASE"),
+        Some("1") | Some("true") | Some("TRUE")
+    )
 }
 
 pub fn cloud_platform_configured() -> bool {

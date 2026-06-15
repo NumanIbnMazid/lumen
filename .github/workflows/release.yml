@@ -253,10 +253,10 @@ jobs:
         working-directory: apps/desktop
         run: pnpm tauri build --target ${{ matrix.target }}
         env:
-          # Let clang-cl find the ARM64 MSVC headers / libs when building C extensions.
-          # whisper.cpp's CMakeLists picks up CC/CXX only when the generator is Ninja or Makefiles;
-          # the MSVC generator uses whatever cl.exe / clang-cl is on PATH.
           LIBCLANG_PATH: ${{ matrix.target == 'aarch64-pc-windows-msvc' && 'C:\Program Files\LLVM\bin' || '' }}
+          LUMEN_API_URL: ${{ vars.LUMEN_API_URL }}
+          LUMEN_ENTITLEMENT_PUBLIC_KEY: ${{ secrets.LUMEN_ENTITLEMENT_PUBLIC_KEY }}
+          LUMEN_MANAGED_RELEASE: '1'
 
       # Authenticode-sign Windows installers so Smart App Control / SmartScreen trust them
       # without Defender exclusions. Configure repo secrets WINDOWS_CODESIGN_PFX_BASE64 + PASSWORD.

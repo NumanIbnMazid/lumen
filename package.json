@@ -21,6 +21,7 @@
     "generate-installer-assets": "node scripts/generate-nsis-bitmaps.mjs",
     "tauri:setup": "cd apps/desktop && pnpm tauri info",
     "gen:bindings": "cd apps/desktop && cargo test",
+    "dev:cloud": "bash scripts/dev-cloud.sh",
     "reset": "bash scripts/reset.sh",
     "changeset": "changeset",
     "version": "changeset version",

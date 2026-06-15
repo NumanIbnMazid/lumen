@@ -147,6 +147,10 @@ export function SettingsPage() {
   const { settings, saving, save } = useSettings();
   const { status: cloudStatus } = useCloudEntitlements();
   const cloudConfigured = Boolean(cloudStatus.apiBase);
+  const managedRelease =
+    import.meta.env.VITE_LUMEN_MANAGED_RELEASE === 'true' ||
+    import.meta.env.VITE_LUMEN_MANAGED_RELEASE === '1';
+  const hideByokKeys = cloudConfigured || managedRelease;
   const [form, setForm] = useState<Settings | null>(null);
   const [activeTab, setActiveTab] = useState<SettingsTabId>('general');
   const [activeTranscriptionBackend, setActiveTranscriptionBackend] = useState<string | null>(null);
@@ -413,11 +417,11 @@ export function SettingsPage() {
 
             {activeTab === 'transcription' ? (
               <>
-                {cloudConfigured ? <ManagedConfigPanel /> : null}
+                {hideByokKeys ? <ManagedConfigPanel /> : null}
                 <Section
                   title="Transcription"
                   description={
-                    cloudConfigured
+                    hideByokKeys
                       ? 'Spoken language for live captions and batch refinement. Vendor keys and regions are managed by your plan.'
                       : 'Speechmatics powers live captions and offline batch transcription after recording stops.'
                   }
@@ -450,7 +454,7 @@ export function SettingsPage() {
                   ) : null}
                 </Section>
 
-                {cloudConfigured ? (
+                {hideByokKeys ? (
                   <Section
                     title="Live capture tuning"
                     description="Optional performance tweaks for fast talkers. Plan-managed quality and region settings apply automatically."
@@ -957,8 +961,8 @@ export function SettingsPage() {
 
             {activeTab === 'recap' ? (
               <>
-                {cloudConfigured ? <ManagedConfigPanel /> : null}
-                {!cloudConfigured ? (
+                {hideByokKeys ? <ManagedConfigPanel /> : null}
+                {!hideByokKeys ? (
                   <>
                     <Section
                       title="Recap engine"

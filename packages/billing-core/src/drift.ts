@@ -21,6 +21,7 @@ export interface DriftInput {
 export interface DetectedDrift {
   provider: ProviderRateCard['provider'];
   sku: string;
+  unit: ProviderRateCard['unit'];
   previousUnitCostUsd: number;
   observedUnitCostUsd: number;
   /** Signed fractional change: +0.10 means a 10% increase. */
@@ -37,6 +38,7 @@ export function detectDrift(input: DriftInput): DetectedDrift | null {
   return {
     provider: input.card.provider,
     sku: input.card.sku,
+    unit: input.card.unit,
     previousUnitCostUsd: prev,
     observedUnitCostUsd: input.observedUnitCostUsd,
     deltaFraction: delta,

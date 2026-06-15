@@ -27,7 +27,6 @@ export default defineConfig({
     target: ['es2022', 'chrome105', 'safari15'],
     minify: debug ? false : 'esbuild',
     sourcemap: debug,
-    // One large app chunk is expected; avoid noisy “>500 kB” warnings in CI.
     chunkSizeWarningLimit: 1200,
     rollupOptions: {
       output: {
@@ -53,5 +52,10 @@ export default defineConfig({
         },
       },
     },
+  },
+  define: {
+    'import.meta.env.VITE_LUMEN_MANAGED_RELEASE': JSON.stringify(
+      process.env.LUMEN_MANAGED_RELEASE === '1' ? 'true' : 'false'
+    ),
   },
 });

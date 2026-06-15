@@ -50,7 +50,7 @@ function latestPublicRevisions(revisions: readonly PlanRevision[]): PlanRevision
  * highlighted as the recommended pick (a common conversion pattern).
  */
 export function buildPricingCards(revisions: readonly PlanRevision[]): PricingCardVM[] {
-  const plans = latestPublicRevisions(revisions);
+  const plans = latestPublicRevisions(revisions).filter((r) => r.planSlug !== 'trial');
   const highlightIndex = plans.length >= 3 ? Math.floor(plans.length / 2) : -1;
   return plans.map((r, i) => ({
     slug: r.planSlug,

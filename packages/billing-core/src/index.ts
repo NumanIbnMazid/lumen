@@ -69,3 +69,19 @@ export {
   makeRateLookup,
   SEED_RATE_CARDS,
 } from './catalog.js';
+
+export {
+  scanRateCardsForDrift,
+  vendorPriceLabel,
+  VENDOR_PRICING_REFERENCE,
+  type VendorPriceObservation,
+} from './vendor-pricing.js';
+
+export {
+  buildPlanStudioSuggestions,
+  buildRateCardComparisons,
+  lookupVendorReference,
+  suggestMinPriceForMargin,
+  type PlanStudioSuggestion,
+  type RateCardComparisonRow,
+} from './plan-studio.js';

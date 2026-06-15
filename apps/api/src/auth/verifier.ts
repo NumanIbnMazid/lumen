@@ -22,6 +22,51 @@ export class StaticAuthVerifier implements AuthVerifier {
   }
 }
 
+/** Try verifiers in order — used so local dev tokens work alongside Supabase JWTs. */
+export class CompositeAuthVerifier implements AuthVerifier {
+  constructor(private readonly chain: readonly AuthVerifier[]) {}
+  async verify(bearerToken: string): Promise<AuthedUser | null> {
+    for (const verifier of this.chain) {
+      const user = await verifier.verify(bearerToken);
+      if (user) return user;
+    }
+    return null;
+  }
+}
+
+/** Opaque bearer tokens for local dev + Vitest (dashboard admin, sample users). */
+export function devStaticAuthTokens(): Map<string, AuthedUser> {
+  const adminToken = process.env.LUMEN_DEV_ADMIN_TOKEN?.trim() || 'tok-admin';
+  return new Map([
+    [adminToken, { userId: 'admin_user', isAdmin: true }],
+    ['tok-pro', { userId: 'pro_user', isAdmin: false }],
+    ['tok-free', { userId: 'free_user', isAdmin: false }],
+  ]);
+}
+
+export function buildAuthVerifier(
+  supabaseJwksUrl: string | null,
+  supabaseJwtIssuer: string | null
+): AuthVerifier {
+  const allowDevStatic =
+    process.env.NODE_ENV !== 'production' || process.env.LUMEN_ALLOW_DEV_AUTH === '1';
+  const verifiers: AuthVerifier[] = [];
+  if (allowDevStatic) {
+    verifiers.push(new StaticAuthVerifier(devStaticAuthTokens()));
+  }
+  if (supabaseJwksUrl) {
+    verifiers.push(new SupabaseJwtVerifier(supabaseJwksUrl, supabaseJwtIssuer));
+  }
+  if (verifiers.length === 0) {
+    return new StaticAuthVerifier(devStaticAuthTokens());
+  }
+  if (verifiers.length === 1) {
+    const single = verifiers.at(0);
+    if (single) return single;
+  }
+  return new CompositeAuthVerifier(verifiers);
+}
+
 /**
  * Verifies Supabase access tokens against the project JWKS. The admin claim is
  * read from an `app_metadata.role === 'admin'` style custom claim.

@@ -12,3 +12,8 @@ export {
   type AdminMarginRowVM,
   buildAdminMarginRows,
 } from './admin-margins.js';
+export {
+  formatRateCardLabel,
+  formatRateCardUnit,
+  formatRateCardUnitCost,
+} from './rate-cards.js';

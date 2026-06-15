@@ -1,6 +1,10 @@
 import type { GlobalConfigDefaults, UserConfigOverride } from '@lumen/billing-core';
 import type {
+  AppUser,
+  AuditLogEntry,
   PlanRevision,
+  PricingAlert,
+  PricingMonitorStatus,
   ProviderRateCard,
   Subscription,
   TrialGrant,
@@ -18,11 +22,24 @@ export interface ControlPlaneStore {
   // Plans
   listPlanRevisions(): Promise<PlanRevision[]>;
   getPlanRevision(id: string): Promise<PlanRevision | null>;
+  upsertPlanRevision(revision: PlanRevision): Promise<void>;
+  /** Removes a revision when no subscription references it. */
+  deletePlanRevision(id: string): Promise<{ deleted: boolean; reason?: string }>;
+
+  // App users (admin)
+  listAppUsers(): Promise<AppUser[]>;
+  getAppUser(userId: string): Promise<AppUser | null>;
+  upsertAppUser(user: AppUser): Promise<void>;
+  setAppUserStatus(userId: string, status: AppUser['status']): Promise<void>;
 
   // Subscriptions / trial
   getSubscriptionByUser(userId: string): Promise<Subscription | null>;
   upsertSubscription(subscription: Subscription): Promise<void>;
   getTrialGrant(userId: string): Promise<TrialGrant | null>;
+  getTrialByDeviceFingerprint(fingerprint: string): Promise<TrialGrant | null>;
+  upsertTrialGrant(grant: TrialGrant): Promise<void>;
+  listSubscriptions(): Promise<Subscription[]>;
+  listTrialGrants(): Promise<TrialGrant[]>;
 
   // Usage
   getUsageRollup(userId: string): Promise<UsageRollup>;
@@ -42,12 +59,36 @@ export interface ControlPlaneStore {
 
   // Managed config
   getGlobalConfigDefaults(): Promise<GlobalConfigDefaults>;
+  setGlobalConfigDefaults(defaults: GlobalConfigDefaults): Promise<void>;
   getUserConfigOverride(userId: string): Promise<UserConfigOverride | null>;
+  setUserConfigOverride(userId: string, override: UserConfigOverride): Promise<void>;
 
   // Provider rate cards
   listRateCards(): Promise<ProviderRateCard[]>;
+  updateRateCard(card: ProviderRateCard): Promise<void>;
+  deleteRateCard(id: string): Promise<boolean>;
+
+  // Pricing drift inbox
+  listPricingAlerts(): Promise<PricingAlert[]>;
+  getPricingAlert(id: string): Promise<PricingAlert | null>;
+  upsertPricingAlert(alert: PricingAlert): Promise<void>;
+  deletePricingAlert(id: string): Promise<boolean>;
+  getPricingMonitorStatus(): Promise<PricingMonitorStatus>;
+  setPricingMonitorLastRun(
+    at: number,
+    meta: { cardsChecked: number; driftsDetected: number; referenceSource: string }
+  ): Promise<void>;
 
   // Webhook idempotency
   hasProcessedWebhook(eventId: string): Promise<boolean>;
   markWebhookProcessed(eventId: string): Promise<void>;
+
+  // Audit (admin)
+  appendAudit(entry: {
+    actorUserId: string | null;
+    action: string;
+    target: string | null;
+    detail: Record<string, unknown> | null;
+  }): Promise<void>;
+  listAuditLog(limit?: number): Promise<AuditLogEntry[]>;
 }

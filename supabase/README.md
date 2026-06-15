@@ -7,6 +7,7 @@ Turso until a later consolidation phase.
 ## Layout
 
 - `migrations/0001_control_plane.sql` — schema + Row Level Security.
+- `migrations/0002_plan_revision_paddle_price.sql` — Paddle price id per revision.
 - `seed.sql` — launch plan ladder + provider rate cards (mirrors
   `packages/billing-core/src/catalog.ts`).
 
@@ -36,3 +37,6 @@ psql "$DATABASE_URL" -f supabase/seed.sql
 `apps/api` signs entitlement/config snapshots with an Ed25519 key
 (`LUMEN_SIGNING_PRIVATE_KEY`, PEM). Ship the matching public key to the desktop
 so it can verify cached snapshots offline. Rotate via `LUMEN_SIGNING_KEY_ID`.
+
+**Operator setup (Supabase, admin, MFA, Paddle, release):**  
+`docs/guides/09-CLOUD_MONETIZATION_SETUP.md`

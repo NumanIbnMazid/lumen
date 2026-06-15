@@ -1,31 +1,22 @@
 import { serve } from '@hono/node-server';
 import { createApp } from './app.js';
-import { StaticAuthVerifier, SupabaseJwtVerifier } from './auth/verifier.js';
+import { buildAuthVerifier } from './auth/verifier.js';
 import { generateSignerKeys, keysFromPrivatePem } from './crypto/signing.js';
-import { InMemoryStore } from './db/memory.js';
+import { createControlPlaneStore } from './db/factory.js';
+import { seedDevDashboardUsers } from './dev-seed.js';
 import { loadEnv } from './env.js';
 import { FakeBatchTranscriber } from './providers/batch.js';
 import { FakeLlmGateway, HttpLlmGateway } from './providers/llm.js';
 import { FakeSpeechmaticsMinter, HttpSpeechmaticsMinter } from './providers/speechmatics.js';
+import { startPricingMonitorScheduler } from './services/pricing-monitor.js';
 
-/**
- * Production-ish bootstrap. Uses real vendor adapters when keys are present and
- * Supabase JWT verification when configured; otherwise falls back to safe dev
- * fakes so the API can run locally without secrets.
- *
- * NOTE: the in-memory store is for dev only. Wire a Postgres-backed
- * ControlPlaneStore before serving real customers.
- */
-export function buildDeps() {
+export async function buildDeps() {
   const env = loadEnv();
   const signer = env.signingPrivateKeyPem
     ? keysFromPrivatePem(env.signingPrivateKeyPem)
     : generateSignerKeys();
 
-  const verifier =
-    env.supabaseJwksUrl !== null
-      ? new SupabaseJwtVerifier(env.supabaseJwksUrl, env.supabaseJwtIssuer)
-      : new StaticAuthVerifier(new Map());
+  const verifier = buildAuthVerifier(env.supabaseJwksUrl, env.supabaseJwtIssuer);
 
   const speechmatics = env.speechmaticsApiKey
     ? new HttpSpeechmaticsMinter(env.speechmaticsApiKey)
@@ -35,9 +26,15 @@ export function buildDeps() {
     ? new HttpLlmGateway(env.assemblyAiApiKey)
     : new FakeLlmGateway();
 
+  const { store, backend } = await createControlPlaneStore(env);
+  if (backend === 'memory' && process.env.NODE_ENV !== 'production') {
+    seedDevDashboardUsers(store);
+  }
+
   return {
     env,
-    store: new InMemoryStore(),
+    store,
+    backend,
     verifier,
     signer,
     speechmatics,
@@ -46,9 +43,26 @@ export function buildDeps() {
   };
 }
 
-if (process.argv[1]?.endsWith('server.ts') || process.argv[1]?.endsWith('server.js')) {
-  const deps = buildDeps();
+async function main() {
+  const deps = await buildDeps();
   const app = createApp(deps);
+  const now = () => Date.now();
+  const stopMonitor = startPricingMonitorScheduler(deps.store, now);
   serve({ fetch: app.fetch, port: deps.env.port });
-  console.log(`[lumen-api] listening on :${deps.env.port}`);
+  console.log(`[lumen-api] listening on :${deps.env.port} (store=${deps.backend})`);
+  if (process.env.NODE_ENV !== 'production') {
+    const paddle = deps.env.paddleClientToken
+      ? `${deps.env.paddleClientToken.slice(0, 8)}… (${deps.env.paddleEnvironment})`
+      : 'not set — add LUMEN_PADDLE_CLIENT_TOKEN to repo .env';
+    console.log(`[lumen-api] paddle checkout: ${paddle}`);
+  }
+  process.on('SIGINT', () => stopMonitor());
+  process.on('SIGTERM', () => stopMonitor());
+}
+
+if (process.argv[1]?.endsWith('server.ts') || process.argv[1]?.endsWith('server.js')) {
+  main().catch((err) => {
+    console.error('[lumen-api] fatal', err);
+    process.exit(1);
+  });
 }

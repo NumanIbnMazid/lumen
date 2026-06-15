@@ -55,9 +55,16 @@ fn ed25519_public_key_from_pem(pem: &str) -> Result<Vec<u8>, String> {
 }
 
 pub fn public_key_pem_from_env() -> Option<String> {
+    if let Some(pem) = option_env!("LUMEN_ENTITLEMENT_PUBLIC_KEY") {
+        let trimmed = pem.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.replace("\\n", "\n"));
+        }
+    }
     std::env::var("LUMEN_ENTITLEMENT_PUBLIC_KEY")
         .ok()
         .filter(|s| !s.trim().is_empty())
+        .map(|s| s.replace("\\n", "\n"))
 }
 
 pub fn verify_signed_payload(payload: &Value, signature_b64: &str, pem: &str) -> bool {

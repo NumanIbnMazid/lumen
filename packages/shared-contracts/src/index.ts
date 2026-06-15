@@ -51,6 +51,7 @@ export {
   PRICING_ALERT_STATUSES,
   PricingAlert,
   PricingAlertStatus,
+  PricingMonitorStatus,
   Provider,
   PROVIDERS,
   ProviderRateCard,
@@ -63,3 +64,16 @@ export {
   SignedEntitlement,
   signedEnvelope,
 } from './entitlements.js';
+
+export { AuditLogEntry } from './audit.js';
+export { APP_USER_STATUSES, AppUser, AppUserStatus } from './app-user.js';
+export {
+  CheckoutConfigResponse,
+  CreatePlanRevisionRequest,
+  PublicPlansResponse,
+  TrialClaimRequest,
+  UpdatePlanRevisionRequest,
+  UpdateGlobalConfigRequest,
+  UpdateUserStatusRequest,
+  UserConfigOverrideRequest,
+} from './admin.js';

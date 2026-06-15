@@ -9,5 +9,5 @@ export default defineConfig({
     alias: { '@': path.resolve(__dirname, './src') },
     dedupe: ['react', 'react-dom'],
   },
-  server: { port: 1430, strictPort: true },
+  server: { port: 1450, strictPort: true, host: '127.0.0.1' },
 });

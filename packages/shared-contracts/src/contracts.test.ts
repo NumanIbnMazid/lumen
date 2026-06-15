@@ -155,6 +155,7 @@ describe('provider + alert contracts', () => {
       id: 'al_1',
       provider: 'speechmatics',
       sku: 'rt_enhanced',
+      unit: 'hour',
       previousUnitCostUsd: 0.56,
       observedUnitCostUsd: 0.62,
       deltaFraction: 0.107,

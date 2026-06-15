@@ -17,14 +17,19 @@ const PADDLE_SECRET = 'whsec_test';
 function env(): ApiEnv {
   return {
     port: 0,
+    databaseUrl: null,
     signingPrivateKeyPem: null,
     signingKeyId: 'test',
     snapshotTtlMs: 7 * 86_400_000,
     speechmaticsApiKey: null,
     assemblyAiApiKey: null,
     paddleWebhookSecret: PADDLE_SECRET,
+    paddleClientToken: null,
+    paddleEnvironment: 'sandbox',
+    paddlePriceByRevision: {},
     supabaseJwksUrl: null,
     supabaseJwtIssuer: null,
+    corsOrigins: ['http://127.0.0.1:1440'],
   };
 }
 
@@ -65,8 +70,8 @@ function makeDeps(): AppDeps {
   };
 }
 
-const json = (body: unknown, token?: string): RequestInit => ({
-  method: 'POST',
+const json = (body: unknown, token?: string, method = 'POST'): RequestInit => ({
+  method,
   headers: {
     'content-type': 'application/json',
     ...(token ? { authorization: `Bearer ${token}` } : {}),
@@ -80,6 +85,19 @@ describe('health + auth', () => {
   it('reports healthy', async () => {
     const res = await createApp(makeDeps()).request('/healthz');
     expect(res.status).toBe(200);
+  });
+
+  it('allows CORS preflight from the local admin dashboard', async () => {
+    const res = await createApp(makeDeps()).request('/admin/plans', {
+      method: 'OPTIONS',
+      headers: {
+        origin: 'http://127.0.0.1:1440',
+        'access-control-request-method': 'GET',
+        'access-control-request-headers': 'authorization',
+      },
+    });
+    expect(res.status).toBe(204);
+    expect(res.headers.get('access-control-allow-origin')).toBe('http://127.0.0.1:1440');
   });
 
   it('rejects unauthenticated /me/entitlements', async () => {
@@ -274,6 +292,98 @@ describe('/admin', () => {
     expect(res.status).toBe(403);
   });
 
+  it('rejects missing auth with 401', async () => {
+    const res = await createApp(makeDeps()).request('/admin/plans');
+    expect(res.status).toBe(401);
+  });
+
+  it('returns admin overview', async () => {
+    const res = await createApp(makeDeps()).request('/admin/overview', auth('tok-admin'));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.plans.total).toBeGreaterThan(0);
+    expect(body.subscribers.active).toBe(1);
+  });
+
+  it('returns admin users with usage', async () => {
+    const res = await createApp(makeDeps()).request('/admin/users', auth('tok-admin'));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.users.some((u: { userId: string }) => u.userId === 'pro_user')).toBe(true);
+  });
+
+  it('returns global config defaults', async () => {
+    const res = await createApp(makeDeps()).request('/admin/config', auth('tok-admin'));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.defaults).toBeDefined();
+  });
+
+  it('updates global config', async () => {
+    const app = createApp(makeDeps());
+    const res = await app.request(
+      '/admin/config',
+      json({ recapModel: 'gpt-5-nano' }, 'tok-admin', 'PUT')
+    );
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.defaults.recapModel).toBe('gpt-5-nano');
+  });
+
+  it('lists public plans without auth', async () => {
+    const res = await createApp(makeDeps()).request('/plans');
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.plans.every((p: { isPublic: boolean }) => p.isPublic)).toBe(true);
+  });
+
+  it('creates a plan revision fork', async () => {
+    const app = createApp(makeDeps());
+    const res = await app.request(
+      '/admin/plans/revisions',
+      json({ baseRevisionId: 'rev_pro_1', priceUsd: 31 }, 'tok-admin')
+    );
+    expect(res.status).toBe(201);
+    const body = await res.json();
+    expect(body.revision.version).toBe(2);
+    expect(body.revision.priceUsd).toBe(31);
+  });
+
+  it('updates plan revision paddle price id in place', async () => {
+    const app = createApp(makeDeps());
+    const patch = await app.request(
+      '/admin/plans/revisions/rev_starter_1',
+      json({ paddlePriceId: 'pri_test_starter' }, 'tok-admin', 'PATCH')
+    );
+    expect(patch.status).toBe(200);
+    const body = (await patch.json()) as { revision: { paddlePriceId: string | null } };
+    expect(body.revision.paddlePriceId).toBe('pri_test_starter');
+  });
+
+  it('rejects pricing edits when subscribers are pinned', async () => {
+    const app = createApp(makeDeps());
+    const patch = await app.request(
+      '/admin/plans/revisions/rev_pro_1',
+      json({ priceUsd: 99 }, 'tok-admin', 'PATCH')
+    );
+    expect(patch.status).toBe(409);
+    expect(((await patch.json()) as { error: string }).error).toBe('pricing_locked');
+  });
+
+  it('deletes an unused plan revision', async () => {
+    const app = createApp(makeDeps());
+    const create = await app.request(
+      '/admin/plans/revisions',
+      json({ baseRevisionId: 'rev_pro_1', priceUsd: 99, isPublic: false }, 'tok-admin')
+    );
+    const { revision } = (await create.json()) as { revision: { id: string } };
+    const del = await app.request(`/admin/plans/revisions/${revision.id}`, {
+      method: 'DELETE',
+      headers: { authorization: 'Bearer tok-admin' },
+    });
+    expect(del.status).toBe(200);
+  });
+
   it('lets admins list plans and detect drift', async () => {
     const app = createApp(makeDeps());
     const plans = await app.request('/admin/plans', auth('tok-admin'));
@@ -281,10 +391,30 @@ describe('/admin', () => {
     const drift = await app.request(
       '/admin/drift-check',
       json(
-        { observations: [{ provider: 'speechmatics', sku: 'rt_enhanced', unitCostUsd: 0.7 }] },
+        {
+          observations: [
+            { provider: 'speechmatics', sku: 'rt_enhanced', unit: 'hour', unitCostUsd: 0.7 },
+          ],
+        },
         'tok-admin'
       )
     );
     expect(((await drift.json()) as { alerts: unknown[] }).alerts.length).toBe(1);
+  });
+
+  it('runs pricing monitor and opens inbox alerts on stale cards', async () => {
+    const deps = makeDeps();
+    const cards = await deps.store.listRateCards();
+    const stale = cards.map((c) =>
+      c.sku === 'rt_enhanced' && c.unit === 'hour' ? { ...c, unitCostUsd: 0.4 } : c
+    );
+    for (const c of stale) await deps.store.updateRateCard(c);
+
+    const app = createApp(deps);
+    const res = await app.request('/admin/pricing-monitor/run', json({}, 'tok-admin'));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { newAlerts: { sku: string }[]; pendingTotal: number };
+    expect(body.newAlerts.some((a) => a.sku === 'rt_enhanced')).toBe(true);
+    expect(body.pendingTotal).toBeGreaterThanOrEqual(1);
   });
 });
