@@ -134,20 +134,6 @@ pub fn send_chat(
     user_message: &str,
     live: Option<LiveSnapshot>,
 ) -> Result<String, String> {
-    let api_key = settings
-        .assembly_ai_api_key
-        .as_deref()
-        .filter(|k| !k.trim().is_empty())
-        .ok_or_else(|| {
-            "Add your AssemblyAI API key in Settings → Transcription to use the AI Assistant."
-                .to_string()
-        })?;
-
-    let model = settings.chat_model.trim().to_string();
-    if model.is_empty() {
-        return Err("Chat model is not configured. Check Settings → Recap → AI Assistant.".into());
-    }
-
     let (transcript, is_live, elapsed_s) = match live {
         Some(snapshot) => {
             let text = build_transcript_from_snapshot(&snapshot.segments, &snapshot.speakers);
@@ -161,6 +147,32 @@ pub fn send_chat(
         }
     };
     let system_content = build_system_prompt(app_name, &transcript, is_live, elapsed_s);
+
+    if crate::cloud::api_client::is_managed_mode() {
+        let mut proxy_msgs: Vec<(&str, &str)> = vec![("system", &system_content)];
+        for turn in history {
+            proxy_msgs.push((turn.role.as_str(), turn.content.as_str()));
+        }
+        proxy_msgs.push(("user", user_message));
+        return crate::cloud::api_client::proxy_chat(meeting_id, &proxy_msgs);
+    }
+    if crate::cloud::api_client::cloud_platform_configured() {
+        return Err(crate::cloud::api_client::managed_sign_in_required_message());
+    }
+
+    let api_key = settings
+        .assembly_ai_api_key
+        .as_deref()
+        .filter(|k| !k.trim().is_empty())
+        .ok_or_else(|| {
+            "Add your AssemblyAI API key in Settings → Transcription to use the AI Assistant."
+                .to_string()
+        })?;
+
+    let model = settings.chat_model.trim().to_string();
+    if model.is_empty() {
+        return Err("Chat model is not configured. Check Settings → Recap → AI Assistant.".into());
+    }
 
     let mut messages: Vec<ChatMessageBody> = vec![ChatMessageBody {
         role: "system".into(),

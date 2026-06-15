@@ -1,0 +1,49 @@
+import { z } from 'zod';
+import { AccuracyMode, SpeechmaticsRegion, TranscriptLatencyMode } from './primitives.js';
+
+/**
+ * Admin-managed technical configuration. These are the settings the plan moved
+ * out of the user's hands (region, accuracy, latency, models, speaker tuning).
+ *
+ * A {@link ManagedFieldPolicy} lets an admin either LOCK a value or expose a
+ * bounded set the user may pick from on a given plan. Vendor API keys are never
+ * part of this contract: they live only in the backend secret store.
+ */
+
+/** Policy for a single managed field of value type carried by `schema`. */
+function managedField<T extends z.ZodTypeAny>(schema: T) {
+  return z.object({
+    /** The effective/default value delivered to the client. */
+    value: schema,
+    /** When true the user cannot change it; UI shows it read-only. */
+    locked: z.boolean(),
+    /** Optional bounded set the user may choose from when not locked. */
+    allowed: z.array(schema).optional(),
+  });
+}
+
+export const AccuracyFieldPolicy = managedField(AccuracyMode);
+export type AccuracyFieldPolicy = z.infer<typeof AccuracyFieldPolicy>;
+
+export const LatencyFieldPolicy = managedField(TranscriptLatencyMode);
+export type LatencyFieldPolicy = z.infer<typeof LatencyFieldPolicy>;
+
+export const RegionFieldPolicy = managedField(SpeechmaticsRegion);
+export type RegionFieldPolicy = z.infer<typeof RegionFieldPolicy>;
+
+/**
+ * The merged, effective managed config delivered to a desktop client via
+ * `/me/config`. It is the result of: global app_config <- plan revision <-
+ * per-user override. Never contains secrets.
+ */
+export const EffectiveManagedConfig = z.object({
+  region: RegionFieldPolicy,
+  liveAccuracy: AccuracyFieldPolicy,
+  batchAccuracy: AccuracyFieldPolicy,
+  transcriptLatency: LatencyFieldPolicy,
+  recapModel: z.string().min(1),
+  chatModel: z.string().min(1),
+  maxSpeakers: z.number().int().min(2).max(20),
+  speakerThreshold: z.number().min(0.6).max(0.95),
+});
+export type EffectiveManagedConfig = z.infer<typeof EffectiveManagedConfig>;

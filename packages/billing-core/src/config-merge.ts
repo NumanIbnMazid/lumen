@@ -1,0 +1,80 @@
+import type {
+  AccuracyFieldPolicy,
+  AccuracyMode,
+  EffectiveManagedConfig,
+  LatencyFieldPolicy,
+  PlanTechnicalProfile,
+  RegionFieldPolicy,
+  SpeechmaticsRegion,
+  TranscriptLatencyMode,
+} from '@lumen/shared-contracts';
+
+/**
+ * Resolves the effective managed config delivered to a desktop client:
+ *
+ *   global app_config  <-  plan revision technical profile  <-  per-user override
+ *
+ * Locks are honoured: a user override is only applied when the field is NOT
+ * locked AND the chosen value is in the policy's `allowed` set (when present).
+ * Vendor secrets never appear here.
+ */
+
+/** Org-wide scalar defaults an admin may set; absent fields fall through to plan. */
+export interface GlobalConfigDefaults {
+  recapModel?: string;
+  chatModel?: string;
+  maxSpeakers?: number;
+  speakerThreshold?: number;
+}
+
+/** A user's chosen values for unlocked, user-adjustable fields. */
+export interface UserConfigOverride {
+  region?: SpeechmaticsRegion;
+  liveAccuracy?: AccuracyMode;
+  batchAccuracy?: AccuracyMode;
+  transcriptLatency?: TranscriptLatencyMode;
+}
+
+function applyPolicyOverride<P extends { value: V; locked: boolean; allowed?: V[] | undefined }, V>(
+  policy: P,
+  chosen: V | undefined
+): P {
+  if (chosen === undefined || policy.locked) return policy;
+  if (policy.allowed && !policy.allowed.includes(chosen)) return policy;
+  return { ...policy, value: chosen };
+}
+
+export function mergeEffectiveConfig(args: {
+  plan: PlanTechnicalProfile;
+  global?: GlobalConfigDefaults;
+  userOverride?: UserConfigOverride;
+}): EffectiveManagedConfig {
+  const { plan } = args;
+  const global = args.global ?? {};
+  const override = args.userOverride ?? {};
+
+  const region: RegionFieldPolicy = applyPolicyOverride(plan.region, override.region);
+  const liveAccuracy: AccuracyFieldPolicy = applyPolicyOverride(
+    plan.liveAccuracy,
+    override.liveAccuracy
+  );
+  const batchAccuracy: AccuracyFieldPolicy = applyPolicyOverride(
+    plan.batchAccuracy,
+    override.batchAccuracy
+  );
+  const transcriptLatency: LatencyFieldPolicy = applyPolicyOverride(
+    plan.transcriptLatency,
+    override.transcriptLatency
+  );
+
+  return {
+    region,
+    liveAccuracy,
+    batchAccuracy,
+    transcriptLatency,
+    recapModel: global.recapModel ?? plan.recapModel,
+    chatModel: global.chatModel ?? plan.chatModel,
+    maxSpeakers: global.maxSpeakers ?? plan.maxSpeakers,
+    speakerThreshold: global.speakerThreshold ?? plan.speakerThreshold,
+  };
+}

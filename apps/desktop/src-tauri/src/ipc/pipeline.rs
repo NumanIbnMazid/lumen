@@ -1211,7 +1211,7 @@ pub fn run_meeting_followup(
             &resolved_template,
             recap_lang,
             detail_for_ui,
-            true,
+            false,
             true,
             &settings,
             &db_c,

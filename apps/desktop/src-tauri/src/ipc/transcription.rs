@@ -28,6 +28,62 @@ pub(crate) fn kick_off_speechmatics(
     db: &Arc<DbHandle>,
 ) -> Result<Option<()>, String> {
     let settings = load_settings_from_disk();
+
+    // Managed cloud: mint a short-lived Speechmatics token (no master key on client).
+    if crate::cloud::api_client::cloud_platform_configured() {
+        if !crate::cloud::api_client::is_managed_mode() {
+            return Err(crate::cloud::api_client::managed_sign_in_required_message());
+        }
+        let token_resp = crate::cloud::api_client::mint_session_token(&meeting_id)?;
+        let uplink = crate::ipc::settings::LiveTranscriptUplinkSettings::from_settings(&settings);
+        let managed = crate::cloud::entitlements::trusted_config();
+        let live_caption_mode = managed
+            .as_ref()
+            .map(|c| c.live_accuracy.value.clone())
+            .unwrap_or_else(|| {
+                crate::ipc::settings::normalize_live_caption_mode(&settings.live_caption_mode)
+            });
+        let transcript_mode = managed
+            .as_ref()
+            .map(|c| c.transcript_latency.value.clone())
+            .unwrap_or_else(|| {
+                crate::ipc::settings::normalize_live_transcript_mode(&settings.live_transcript_mode)
+            });
+        let (live_transcript_max_delay, _) =
+            crate::ipc::settings::live_transcript_mode_to_streamer_params(&transcript_mode);
+        let configured_language = settings.transcription_language.trim().to_string();
+        let configured_language = if configured_language.is_empty() || configured_language == "auto"
+        {
+            None
+        } else {
+            Some(configured_language)
+        };
+        let region = token_resp.region.trim().to_ascii_lowercase();
+        let ring = audio.ring_buffer_arc();
+        let native_rate = audio.sample_rate();
+        let live_buffer = audio
+            .live_transcript_buffer()
+            .ok_or_else(|| "Start recording before live captions.".to_string())?;
+        transcription
+            .start_speechmatics(
+                app,
+                meeting_id,
+                ring,
+                native_rate,
+                configured_language,
+                token_resp.token,
+                region,
+                live_caption_mode,
+                live_transcript_max_delay,
+                transcript_mode,
+                uplink,
+                Arc::clone(db),
+                Some(live_buffer),
+            )
+            .map_err(|e| e.to_string())?;
+        return Ok(Some(()));
+    }
+
     let uplink = crate::ipc::settings::LiveTranscriptUplinkSettings::from_settings(&settings);
     let live_caption_mode =
         crate::ipc::settings::normalize_live_caption_mode(&settings.live_caption_mode);

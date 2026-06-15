@@ -16,8 +16,28 @@ use tauri::{AppHandle, Emitter};
 
 use crate::meeting_abort::POST_PROCESSING_ABORTED_MSG;
 
-fn batch_base_url() -> String {
-    crate::ipc::settings::speechmatics_batch_rest_base_url()
+fn batch_base_url(region_override: Option<&str>) -> String {
+    if let Ok(env) = std::env::var("SPEECHMATICS_BATCH_BASE_URL") {
+        let t = env.trim().trim_end_matches('/');
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    let r = region_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .or_else(|| {
+            let s = crate::ipc::settings::load_settings_from_disk();
+            let r = s.speechmatics_region.trim().to_ascii_lowercase();
+            if r.is_empty() {
+                None
+            } else {
+                Some(r)
+            }
+        })
+        .unwrap_or_else(|| "eu1".to_string());
+    format!("https://{}.asr.api.speechmatics.com/v2", r)
 }
 
 fn format_error_chain(e: &dyn std::error::Error) -> String {
@@ -129,13 +149,13 @@ fn build_transcription_job_config(
     }
 }
 
-fn fetch_job_json(api_key: &str, job_id: &str) -> Result<Value, String> {
+fn fetch_job_json(api_key: &str, api_base: &str, job_id: &str) -> Result<Value, String> {
     let api_key = api_key.trim();
     if api_key.is_empty() {
         return Err("Speechmatics API key is empty.".into());
     }
     let c = http_client()?;
-    let url = format!("{}/jobs/{}", batch_base_url().trim_end_matches('/'), job_id);
+    let url = format!("{}/jobs/{}", api_base.trim_end_matches('/'), job_id);
     let resp = c
         .get(&url)
         .bearer_auth(api_key)
@@ -178,7 +198,12 @@ fn speechmatics_unauthorized_hint() -> &'static str {
     "Verify the API key and set Settings → Speechmatics → Portal region (or SPEECHMATICS_BATCH_BASE_URL) to match where the key was issued — keys are region-scoped (eu1, eu2, us1, …)."
 }
 
-fn submit_job(api_key: &str, wav_path: &Path, config: &Value) -> Result<String, String> {
+fn submit_job(
+    api_key: &str,
+    api_base: &str,
+    wav_path: &Path,
+    config: &Value,
+) -> Result<String, String> {
     let api_key = api_key.trim();
     if api_key.is_empty() {
         return Err("Speechmatics API key is empty.".into());
@@ -210,7 +235,7 @@ fn submit_job(api_key: &str, wav_path: &Path, config: &Value) -> Result<String, 
     let ct_val =
         HeaderValue::from_str(&ct).map_err(|e| format!("multipart Content-Type header: {e}"))?;
     // Canonical path is `/v2/jobs` (no trailing slash); redirects can break multipart bodies.
-    let url = format!("{}/jobs", batch_base_url().trim_end_matches('/'));
+    let url = format!("{}/jobs", api_base.trim_end_matches('/'));
     let resp = c
         .post(&url)
         .bearer_auth(api_key)
@@ -244,13 +269,13 @@ fn submit_job(api_key: &str, wav_path: &Path, config: &Value) -> Result<String, 
         .ok_or_else(|| "batch submit: missing job id".to_string())
 }
 
-fn job_status(api_key: &str, job_id: &str) -> Result<String, String> {
+fn job_status(api_key: &str, api_base: &str, job_id: &str) -> Result<String, String> {
     let api_key = api_key.trim();
     if api_key.is_empty() {
         return Err("Speechmatics API key is empty.".into());
     }
     let c = http_client()?;
-    let url = format!("{}/jobs/{}", batch_base_url().trim_end_matches('/'), job_id);
+    let url = format!("{}/jobs/{}", api_base.trim_end_matches('/'), job_id);
     let resp = c
         .get(&url)
         .bearer_auth(api_key)
@@ -280,7 +305,12 @@ fn job_status(api_key: &str, job_id: &str) -> Result<String, String> {
         .ok_or_else(|| "poll: missing status".to_string())
 }
 
-fn wait_done<F: Fn() -> bool>(api_key: &str, job_id: &str, should_abort: &F) -> Result<(), String> {
+fn wait_done<F: Fn() -> bool>(
+    api_key: &str,
+    api_base: &str,
+    job_id: &str,
+    should_abort: &F,
+) -> Result<(), String> {
     let started = std::time::Instant::now();
     let max_wait = Duration::from_secs(3600);
     loop {
@@ -290,11 +320,11 @@ fn wait_done<F: Fn() -> bool>(api_key: &str, job_id: &str, should_abort: &F) -> 
         if started.elapsed() > max_wait {
             return Err("Speechmatics batch job timed out".into());
         }
-        let st = job_status(api_key, job_id)?;
+        let st = job_status(api_key, api_base, job_id)?;
         match st.to_lowercase().as_str() {
             "done" | "completed" | "finished" => return Ok(()),
             "failed" | "rejected" => {
-                let hint = fetch_job_json(api_key, job_id)
+                let hint = fetch_job_json(api_key, api_base, job_id)
                     .map(|v| format_job_api_errors(&v))
                     .unwrap_or_default();
                 return Err(format!("Speechmatics job failed (status={st}){hint}"));
@@ -304,7 +334,7 @@ fn wait_done<F: Fn() -> bool>(api_key: &str, job_id: &str, should_abort: &F) -> 
     }
 }
 
-fn fetch_transcript_json(api_key: &str, job_id: &str) -> Result<Value, String> {
+fn fetch_transcript_json(api_key: &str, api_base: &str, job_id: &str) -> Result<Value, String> {
     let api_key = api_key.trim();
     if api_key.is_empty() {
         return Err("Speechmatics API key is empty.".into());
@@ -312,7 +342,7 @@ fn fetch_transcript_json(api_key: &str, job_id: &str) -> Result<Value, String> {
     let c = http_client()?;
     let url = format!(
         "{}/jobs/{}/transcript?format=json-v2",
-        batch_base_url().trim_end_matches('/'),
+        api_base.trim_end_matches('/'),
         job_id
     );
     let resp = c
@@ -522,11 +552,13 @@ pub fn transcribe_wav<F: Fn() -> bool>(
     transcription_language: &str,
     language_identification_fallback: &str,
     operating_point: &str,
+    region_override: Option<&str>,
     replace_live_transcript: bool,
     db: &crate::db::DbHandle,
     app: &AppHandle,
     should_abort: F,
 ) -> Result<SpeechmaticsTranscribeOutcome, String> {
+    let api_base = batch_base_url(region_override);
     let fixed_lang: Option<String> = {
         let t = transcription_language.trim();
         if t.is_empty() || t.eq_ignore_ascii_case("auto") {
@@ -546,16 +578,16 @@ pub fn transcribe_wav<F: Fn() -> bool>(
         language_identification_fallback,
         operating_point,
     );
-    let job_id = submit_job(api_key, wav_path, &cfg)?;
+    let job_id = submit_job(api_key, &api_base, wav_path, &cfg)?;
     let _ = app.emit(
         "post-processing-started",
         json!({ "meetingId": meeting_id, "phase": "speechmatics_batch", "jobId": job_id }),
     );
-    wait_done(api_key, &job_id, &should_abort)?;
+    wait_done(api_key, &api_base, &job_id, &should_abort)?;
     if should_abort() {
         return Err(POST_PROCESSING_ABORTED_MSG.into());
     }
-    let transcript_root = fetch_transcript_json(api_key, &job_id)?;
+    let transcript_root = fetch_transcript_json(api_key, &api_base, &job_id)?;
 
     let results = transcript_root
         .get("results")

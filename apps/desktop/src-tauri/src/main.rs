@@ -4,6 +4,7 @@
 mod assemblyai_gateway_recap;
 mod audio;
 mod batch_transcript_persist;
+mod cloud;
 mod crypto;
 mod db;
 mod export;
@@ -33,6 +34,7 @@ use audio::RecordingHandle;
 use db::DbHandle;
 use export::{export_summary, export_transcript};
 use ipc::account_profile::{import_profile_avatar, resolve_profile_avatar_path};
+use ipc::cloud_platform::{cloud_flush_usage_outbox, cloud_get_status, cloud_refresh_platform};
 use ipc::cloud_sync::{
     get_sync_pause_state, get_sync_status_summary, list_meeting_conflicts,
     list_unresolved_sync_conflicts, reconcile_local_library_cloud_push, resolve_meeting_conflict,
@@ -434,6 +436,9 @@ fn main() {
             get_settings_boot,
             save_settings,
             get_supabase_auth_status,
+            cloud_get_status,
+            cloud_refresh_platform,
+            cloud_flush_usage_outbox,
             supabase_sign_in_with_password,
             supabase_sign_in_with_oauth,
             supabase_sign_out,

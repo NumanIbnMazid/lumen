@@ -1,0 +1,71 @@
+// @lumen/billing-core — pure pricing, COGS, margin, quota, grandfathering, and
+// provider-drift logic. No USD constants live in the authorization path; vendor
+// rates are always passed in from ProviderRateCard data.
+//
+// Rule: keep pure. No HTTP, SQL, or framework imports. Only @lumen/shared-contracts.
+
+export {
+  estimateMeetingCogs,
+  llmCostUsd,
+  sttCostUsd,
+  type MeetingCogsBreakdown,
+  type MeetingCogsInput,
+} from './cogs.js';
+
+export {
+  AI_CREDIT_USD,
+  creditsForLlmUsage,
+  secondsToMinutes,
+  usdToCredits,
+} from './credits.js';
+
+export {
+  breakEvenHours,
+  computeMargin,
+  netRevenueUsd,
+  PADDLE_FEE,
+  paymentFeeUsd,
+  type MarginInput,
+  type MarginResult,
+  type PaymentFee,
+} from './margin.js';
+
+export {
+  canConsumeAiCredits,
+  canStartLiveSession,
+  checkFeature,
+  isSnapshotUsable,
+  WARN_FRACTION,
+  type EnforcementDecision,
+  type EnforcementLevel,
+} from './quota.js';
+
+export {
+  migrationAdvice,
+  resolveSubscriptionRevision,
+  selectDefaultRevision,
+  type MigrationAdvice,
+} from './grandfather.js';
+
+export {
+  detectDrift,
+  estimateRevisionCogsUsd,
+  liveSkuForAccuracy,
+  revisionMarginImpact,
+  type DetectedDrift,
+  type DriftInput,
+  type RateLookup,
+  type RevisionMarginImpact,
+} from './drift.js';
+
+export {
+  mergeEffectiveConfig,
+  type GlobalConfigDefaults,
+  type UserConfigOverride,
+} from './config-merge.js';
+
+export {
+  DEFAULT_PLAN_REVISIONS,
+  makeRateLookup,
+  SEED_RATE_CARDS,
+} from './catalog.js';

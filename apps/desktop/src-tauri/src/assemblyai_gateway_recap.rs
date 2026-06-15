@@ -212,6 +212,7 @@ pub struct GatewayRecapOut {
 }
 
 pub fn summarize_transcript_via_assembly_gateway(
+    meeting_id: &str,
     settings: &Settings,
     recap_template_id: &str,
     output_language: &str,
@@ -219,15 +220,11 @@ pub fn summarize_transcript_via_assembly_gateway(
     transcript: &[TranscriptLineJson],
     should_abort: &mut impl FnMut() -> bool,
 ) -> Result<GatewayRecapOut, String> {
-    let key = settings
-        .assembly_ai_api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            "Add your AssemblyAI API key under Settings (used for recap via LLM Gateway)."
-                .to_string()
-        })?;
+    if crate::cloud::api_client::cloud_platform_configured()
+        && !crate::cloud::api_client::is_managed_mode()
+    {
+        return Err(crate::cloud::api_client::managed_sign_in_required_message());
+    }
 
     if transcript.is_empty() {
         return Err("No transcript lines to recap.".into());
@@ -283,18 +280,55 @@ pub fn summarize_transcript_via_assembly_gateway(
 
     if !extras.is_empty() {
         let sys_ex = sys + &format!("\n\nAdditional user instructions:\n{extras}");
-        return finish_chat(key, settings, transcript_eff, sys_ex, should_abort);
+        return finish_chat(meeting_id, settings, transcript_eff, sys_ex, should_abort);
     }
-    finish_chat(key, settings, transcript_eff, sys, should_abort)
+    finish_chat(meeting_id, settings, transcript_eff, sys, should_abort)
 }
 
 fn finish_chat(
-    key: &str,
+    meeting_id: &str,
     settings: &Settings,
     transcript_eff: String,
     system: String,
     should_abort: &mut impl FnMut() -> bool,
 ) -> Result<GatewayRecapOut, String> {
+    let nip = recap_user_turn_prefix_block().trim();
+    let user = format!(
+        "{nip}\n\nProduce the JSON recap now.\n\nTranscript:\n{}",
+        transcript_eff
+    );
+
+    if should_abort() {
+        return Err(POST_PROCESSING_ABORTED_MSG.to_string());
+    }
+
+    let raw = if crate::cloud::api_client::is_managed_mode() {
+        crate::cloud::api_client::proxy_recap(meeting_id, &[("system", &system), ("user", &user)])?
+    } else if crate::cloud::api_client::cloud_platform_configured() {
+        return Err(crate::cloud::api_client::managed_sign_in_required_message());
+    } else {
+        let key = settings
+            .assembly_ai_api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "Lumen cloud is not configured. Set LUMEN_API_URL and sign in to generate recaps."
+                    .to_string()
+            })?;
+        finish_chat_direct(key, settings, &system, &user, should_abort)?
+    };
+
+    parse_recap_json_response(&raw)
+}
+
+fn finish_chat_direct(
+    key: &str,
+    settings: &Settings,
+    system: &str,
+    user: &str,
+    should_abort: &mut impl FnMut() -> bool,
+) -> Result<String, String> {
     let region = settings.assembly_ai_llm_gateway_region.as_str();
     let url = gateway_base_url(region);
     let model = settings.assembly_ai_llm_gateway_model.trim();
@@ -304,22 +338,16 @@ fn finish_chat(
         model
     };
 
-    let nip = recap_user_turn_prefix_block().trim();
-    let user = format!(
-        "{nip}\n\nProduce the JSON recap now.\n\nTranscript:\n{}",
-        transcript_eff
-    );
-
     let req = ChatReq {
         model: model_use,
         messages: vec![
             Msg {
                 role: "system",
-                content: &system,
+                content: system,
             },
             Msg {
                 role: "user",
-                content: &user,
+                content: user,
             },
         ],
         temperature: Some(0.25),
@@ -378,12 +406,15 @@ fn finish_chat(
         let clip: String = body_txt.chars().take(220).collect();
         format!("LLM Gateway response parse {e}: {clip}")
     })?;
-    let raw = wrap
+    Ok(wrap
         .choices
         .first()
         .and_then(|c| c.message.content.clone())
-        .unwrap_or_default();
-    let clipped = strip_json_fence(&raw);
+        .unwrap_or_default())
+}
+
+fn parse_recap_json_response(raw: &str) -> Result<GatewayRecapOut, String> {
+    let clipped = strip_json_fence(raw);
     let trim = clipped.trim();
     let SummaryJson {
         title: title_opt,

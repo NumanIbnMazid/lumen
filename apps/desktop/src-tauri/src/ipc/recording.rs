@@ -316,6 +316,9 @@ pub fn stop_recording(
             if let Err(e) = db_clone.finish_meeting(&meeting_id, duration_ms as i64) {
                 log::warn!("[lumen] finish_meeting failed: {e}");
             }
+            crate::cloud::api_client::close_session(&meeting_id);
+            let billable_seconds = ((duration_ms + 999) / 1000) as i64;
+            crate::cloud::usage::record_stt_stream_tick(&meeting_id, billable_seconds);
             // Do NOT call `auto_title_meeting` here. That helper rewrites the
             // placeholder `Session-…` title to the first transcript segment
             // ("yeah so um…"), which is visible to the user for the seconds
