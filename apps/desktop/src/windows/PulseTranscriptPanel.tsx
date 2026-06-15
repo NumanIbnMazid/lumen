@@ -27,7 +27,24 @@ interface PulseTranscriptPanelProps {
   meetingId: string;
   showRecordingChrome: boolean;
   expandedWindowHeight: number;
+  planNotice?: string | null;
   onMinimize?: () => void;
+}
+
+function PulsePlanBlockedPlaceholder({ message }: { message: string }) {
+  return (
+    <div className="flex flex-col items-center justify-center gap-3 px-6 py-10 text-center">
+      <p className="text-xs font-semibold" style={{ color: 'var(--lumen-status-warn-text)' }}>
+        Live captions unavailable
+      </p>
+      <p className="text-[11px] leading-relaxed" style={{ color: 'var(--lumen-text-secondary)' }}>
+        {message}
+      </p>
+      <p className="text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
+        Audio is still recording. Transcript and recap will appear after you activate a plan.
+      </p>
+    </div>
+  );
 }
 
 function PulseTranscriptHeader({
@@ -179,6 +196,7 @@ export const PulseTranscriptPanel = memo(function PulseTranscriptPanel({
   meetingId,
   showRecordingChrome,
   expandedWindowHeight,
+  planNotice,
   onMinimize,
 }: PulseTranscriptPanelProps) {
   const atBottomRef = useRef(true);
@@ -265,14 +283,18 @@ export const PulseTranscriptPanel = memo(function PulseTranscriptPanel({
           onWheel={handleWheel}
           className="pulse-live-captions lumen-live-transcript-scroll h-full space-y-0.5 overflow-y-auto px-3 py-2 pb-14"
         >
-          <PulseCaptionsGate meetingId={meetingId}>
-            <PulseCaptionsBody
-              meetingId={meetingId}
-              scrollRef={scrollRef}
-              atBottomRef={atBottomRef}
-              suppressScrollHandlerUntilRef={suppressScrollHandlerUntilRef}
-            />
-          </PulseCaptionsGate>
+          {planNotice ? (
+            <PulsePlanBlockedPlaceholder message={planNotice} />
+          ) : (
+            <PulseCaptionsGate meetingId={meetingId}>
+              <PulseCaptionsBody
+                meetingId={meetingId}
+                scrollRef={scrollRef}
+                atBottomRef={atBottomRef}
+                suppressScrollHandlerUntilRef={suppressScrollHandlerUntilRef}
+              />
+            </PulseCaptionsGate>
+          )}
           <div ref={bottomRef} className="lumen-live-transcript-anchor" aria-hidden="true" />
         </div>
 

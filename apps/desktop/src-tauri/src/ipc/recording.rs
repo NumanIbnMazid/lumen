@@ -135,7 +135,25 @@ pub fn start_recording(
         Ok(None) => {
             log::debug!("[recording] start_recording: skipping Speechmatics kick-off (no API key)")
         }
-        Err(e) => log::warn!("[recording] start_recording: Speechmatics kick-off failed: {e}"),
+        Err(e) => {
+            if crate::cloud::quota::is_quota_blocked_err(&e) {
+                let reason = crate::cloud::quota::parse_quota_blocked(&e);
+                log::warn!(
+                    "[recording] live captions blocked: {}",
+                    reason.as_deref().unwrap_or("plan_limit")
+                );
+                let _ = app.emit(
+                    "live-captions-blocked",
+                    serde_json::json!({
+                        "meetingId": meeting_id,
+                        "reason": reason,
+                        "message": e,
+                    }),
+                );
+            } else {
+                log::warn!("[recording] start_recording: Speechmatics kick-off failed: {e}");
+            }
+        }
     }
 
     // Lengthen the cloud-sync debounce so the live transcript path doesn't trigger a Turso

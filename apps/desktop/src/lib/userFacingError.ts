@@ -15,9 +15,68 @@ const C_UNKNOWN = 'UNEXPECTED';
 const C_SIGNIN_CLOUD = 'SIGNIN_CLOUD';
 const C_SIGNIN_CREDENTIALS = 'SIGNIN_CREDENTIALS';
 const C_DEVICE_SETTINGS = 'DEVICE_SETTINGS';
+const C_PLAN = 'PLAN_LIMIT';
 
 function compact(s: string): string {
   return s.replace(/\s+/g, ' ').trim();
+}
+
+/** Parse `quota_blocked: {"error":"blocked","reason":"…"}` from backend strings. */
+export function parseQuotaBlockedReason(raw: string): string | null {
+  const lower = raw.toLowerCase();
+  if (!lower.includes('quota_blocked')) return null;
+  const jsonStart = raw.indexOf('{');
+  if (jsonStart < 0) return null;
+  try {
+    const body = JSON.parse(raw.slice(jsonStart)) as { reason?: string };
+    return body.reason ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function isQuotaBlockedError(reason: unknown): boolean {
+  return (
+    parseQuotaBlockedReason(stringifyReason(reason)) !== null ||
+    stringifyReason(reason).toLowerCase().includes('quota_blocked')
+  );
+}
+
+export function userMessageForQuotaReason(reason: string | null): string {
+  switch (reason) {
+    case 'subscription_inactive':
+      return 'Live captions need an active Lumen plan. Claim a free trial or subscribe at lumen.app, then open Settings → Cloud & sync and tap Refresh plan.';
+    case 'minutes_exhausted':
+      return 'You have used all transcription minutes on your plan. Upgrade or wait for your billing period to renew.';
+    case 'credits_exhausted':
+      return 'You have used all AI credits on your plan. Upgrade or wait for your billing period to renew.';
+    case 'concurrency_limit':
+      return 'Another live transcription session is already running on your account. Stop it first, then try again.';
+    case 'snapshot_expired':
+      return 'Your plan snapshot expired. Open Settings → Cloud & sync and tap Refresh plan, then try again.';
+    case 'feature_not_in_plan':
+      return 'Batch transcription and AI recap are not included on your current plan. Claim a free trial or upgrade at lumen.app, then refresh under Settings → Cloud & sync.';
+    default:
+      return 'Cloud transcription is unavailable on your current plan. Check Settings → Cloud & sync.';
+  }
+}
+
+export function describeQuotaBlockedError(reason: unknown): UserFacingError | null {
+  const raw = redactPaths(compact(stringifyReason(reason)));
+  const blockedReason = parseQuotaBlockedReason(raw);
+  if (!blockedReason && !raw.toLowerCase().includes('quota_blocked')) return null;
+  const userMessage = userMessageForQuotaReason(blockedReason);
+  return {
+    title: 'Cloud transcription unavailable',
+    userMessage,
+    code: C_PLAN,
+    copyReportText: buildCopyBlock(
+      C_PLAN,
+      blockedReason
+        ? `Quota blocked while starting live transcription (${blockedReason}).`
+        : 'Quota blocked while starting live transcription.'
+    ),
+  };
 }
 
 function redactPaths(s: string): string {
@@ -78,6 +137,9 @@ function userMessageForCloudSignInFailure(lower: string): string {
  * exposing implementation details.
  */
 export function describeUnknownError(reason: unknown): UserFacingError {
+  const quota = describeQuotaBlockedError(reason);
+  if (quota) return quota;
+
   const raw = redactPaths(compact(stringifyReason(reason)));
   const lower = raw.toLowerCase();
 

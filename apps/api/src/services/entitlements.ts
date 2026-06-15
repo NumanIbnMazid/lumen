@@ -1,5 +1,10 @@
 import { resolveSubscriptionRevision, selectDefaultRevision } from '@lumen/billing-core';
-import type { EntitlementSnapshot, PlanFeatureFlags, PlanRevision } from '@lumen/shared-contracts';
+import type {
+  EntitlementSnapshot,
+  PlanFeatureFlags,
+  PlanRevision,
+  Subscription,
+} from '@lumen/shared-contracts';
 import type { ControlPlaneStore } from '../db/port.js';
 
 const NO_FEATURES: PlanFeatureFlags = {
@@ -14,6 +19,11 @@ const TRIAL_PERIOD_MS = 30 * 86_400_000;
 
 function clampNonNeg(n: number): number {
   return n < 0 ? 0 : n;
+}
+
+/** Paddle `past_due` / `canceled` must not block an existing trial grant. */
+function isBillableSubscriptionStatus(status: Subscription['status']): boolean {
+  return status === 'active' || status === 'trialing';
 }
 
 /**
@@ -34,11 +44,14 @@ export async function buildEntitlement(
   let status: EntitlementSnapshot['status'] = 'canceled';
   let periodEnd = nowMs;
 
-  if (subscription) {
+  const activeSubscription =
+    subscription && isBillableSubscriptionStatus(subscription.status) ? subscription : null;
+
+  if (activeSubscription) {
     const byId = new Map((await store.listPlanRevisions()).map((r) => [r.id, r]));
-    revision = resolveSubscriptionRevision(subscription, byId);
-    status = subscription.status;
-    periodEnd = subscription.currentPeriodEnd;
+    revision = resolveSubscriptionRevision(activeSubscription, byId);
+    status = activeSubscription.status;
+    periodEnd = activeSubscription.currentPeriodEnd;
   } else {
     const trial = await store.getTrialGrant(userId);
     if (trial) {

@@ -1224,10 +1224,22 @@ pub fn run_meeting_followup(
                 );
                 return;
             }
-            eprintln!("[lumen] meeting follow-up error: {e}");
+            if crate::cloud::quota::is_quota_blocked_err(&e) {
+                let reason = crate::cloud::quota::parse_quota_blocked(&e);
+                log::warn!(
+                    "[lumen] meeting follow-up skipped (plan): {}",
+                    reason.as_deref().unwrap_or("plan_limit")
+                );
+            } else {
+                log::warn!("[lumen] meeting follow-up error: {e}");
+            }
             let _ = app_c.emit(
                 "summary-error",
-                serde_json::json!({ "meetingId": mid, "message": e }),
+                serde_json::json!({
+                    "meetingId": mid,
+                    "message": e,
+                    "reason": crate::cloud::quota::parse_quota_blocked(&e),
+                }),
             );
         }
     });

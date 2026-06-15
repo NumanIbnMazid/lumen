@@ -3,6 +3,11 @@ import { type UnlistenFn, listen } from '@tauri-apps/api/event';
 import { useSyncExternalStore } from 'react';
 import { presentAppError } from '../lib/globalErrorHandlers.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
+import {
+  describeQuotaBlockedError,
+  describeUnknownError,
+  userMessageForQuotaReason,
+} from '../lib/userFacingError.js';
 
 type RecordingStatus = 'idle' | 'recording' | 'paused' | 'stopping' | 'stopped';
 
@@ -15,6 +20,7 @@ interface RecordingState {
   error: string | null;
   systemAudioActive: boolean;
   systemAudioWarning: string | null;
+  liveCaptionsWarning: string | null;
   transcriptionBackend: string | null;
 }
 
@@ -24,6 +30,7 @@ interface UseRecordingReturn extends RecordingState {
   pause: () => Promise<void>;
   resume: () => Promise<void>;
   dismissSystemAudioWarning: () => void;
+  dismissLiveCaptionsWarning: () => void;
   dismissError: () => void;
 }
 
@@ -66,6 +73,7 @@ const INITIAL_STATE: RecordingState = {
   error: null,
   systemAudioActive: false,
   systemAudioWarning: null,
+  liveCaptionsWarning: null,
   transcriptionBackend: null,
 };
 
@@ -86,6 +94,7 @@ function projectStable(s: RecordingState): StableState {
     error: s.error,
     systemAudioActive: s.systemAudioActive,
     systemAudioWarning: s.systemAudioWarning,
+    liveCaptionsWarning: s.liveCaptionsWarning,
     transcriptionBackend: s.transcriptionBackend,
   };
 }
@@ -98,6 +107,7 @@ function stableEquals(a: StableState, b: StableState): boolean {
     a.error === b.error &&
     a.systemAudioActive === b.systemAudioActive &&
     a.systemAudioWarning === b.systemAudioWarning &&
+    a.liveCaptionsWarning === b.liveCaptionsWarning &&
     a.transcriptionBackend === b.transcriptionBackend
   );
 }
@@ -127,6 +137,7 @@ let activeSubscribers = 0;
 let lastHeartbeatMs = 0;
 let unlistenHeartbeat: UnlistenFn | null = null;
 let unlistenTranscriptError: UnlistenFn | null = null;
+let unlistenLiveCaptionsBlocked: UnlistenFn | null = null;
 let unlistenRecordingStopped: UnlistenFn | null = null;
 let unlistenRecordingFinalized: UnlistenFn | null = null;
 let unlistenRecordingFinalizeFailed: UnlistenFn | null = null;
@@ -163,10 +174,50 @@ function scheduleStopToIdleTransition(): void {
   }, 1500);
 }
 
+function quotaWarningMessage(reason: unknown, fallback?: string): string {
+  if (typeof reason === 'string' && reason.length > 0) {
+    return userMessageForQuotaReason(reason);
+  }
+  const described = describeQuotaBlockedError(fallback ?? reason);
+  if (described) return described.userMessage;
+  return userMessageForQuotaReason(null);
+}
+
+function setLiveCaptionsBlocked(payload: {
+  meetingId?: string;
+  reason?: string;
+  message?: string;
+}): void {
+  const s = currentState;
+  if (payload.meetingId && s.meetingId && payload.meetingId !== s.meetingId) return;
+  setState((cur) => ({
+    ...cur,
+    liveCaptionsWarning: quotaWarningMessage(payload.reason, payload.message),
+  }));
+}
+
 function humanizeError(err: unknown): string {
-  const message = String(err ?? 'unknown_error');
-  if (!message) return 'Something went wrong.';
-  return message;
+  const quota = describeQuotaBlockedError(err);
+  if (quota) return quota.userMessage;
+  return describeUnknownError(err).userMessage;
+}
+
+async function startLiveCaptions(
+  meetingId: string
+): Promise<{ quotaWarning?: string; error?: string }> {
+  try {
+    await invoke<void>('start_transcription', {
+      meeting_id: meetingId,
+      meetingId,
+      model: null,
+    });
+    return {};
+  } catch (e) {
+    const quota = describeQuotaBlockedError(e);
+    if (quota) return { quotaWarning: quota.userMessage };
+    presentAppError(e);
+    return { error: describeUnknownError(e).userMessage };
+  }
 }
 
 function startGlobalListeners(): void {
@@ -255,6 +306,19 @@ function startGlobalListeners(): void {
     unlistenSystemAudioLive = fn;
   });
 
+  void listen<{ meetingId?: string; reason?: string; message?: string }>(
+    'live-captions-blocked',
+    ({ payload }) => {
+      setLiveCaptionsBlocked(payload);
+    }
+  ).then((fn) => {
+    if (generation !== listenersGeneration) {
+      fn();
+      return;
+    }
+    unlistenLiveCaptionsBlocked = fn;
+  });
+
   void listen<string>('recording-stopped', ({ payload }) => {
     const s = currentState;
     if (s.meetingId && payload && s.meetingId !== payload) return;
@@ -270,6 +334,7 @@ function startGlobalListeners(): void {
       meetingId: null,
       systemAudioActive: false,
       systemAudioWarning: null,
+      liveCaptionsWarning: null,
       transcriptionBackend: null,
     }));
   }).then((fn) => {
@@ -368,6 +433,7 @@ function startGlobalListeners(): void {
               audioLevel: 0,
               systemAudioActive: false,
               systemAudioWarning: null,
+              liveCaptionsWarning: null,
               transcriptionBackend: null,
             };
           });
@@ -390,6 +456,8 @@ function stopGlobalListeners(): void {
   unlistenHeartbeat = null;
   unlistenTranscriptError?.();
   unlistenTranscriptError = null;
+  unlistenLiveCaptionsBlocked?.();
+  unlistenLiveCaptionsBlocked = null;
   unlistenRecordingStopped?.();
   unlistenRecordingStopped = null;
   unlistenRecordingFinalized?.();
@@ -425,7 +493,7 @@ const start = async (): Promise<void> => {
   let recordingStarted = false;
   try {
     clearStopTransitionTimer();
-    setState((s) => ({ ...s, error: null, systemAudioWarning: null }));
+    setState((s) => ({ ...s, error: null, systemAudioWarning: null, liveCaptionsWarning: null }));
     const res = await invoke<{
       meetingId: string;
       systemAudioActive: boolean;
@@ -456,17 +524,27 @@ const start = async (): Promise<void> => {
     // Pulse is preloaded hidden at startup so showing it is just an
     // `app.emit_to("pulse", "pulse-set-meeting-id", …)` + show, which no
     // longer races with anything on the main thread.
-    await Promise.all([
-      invokeWithFeedback<void>('open_pulse_window', {
-        meeting_id,
-        meetingId: meeting_id,
-      }),
-      invokeWithFeedback<void>('start_transcription', {
-        meeting_id,
-        meetingId: meeting_id,
-        model: null,
-      }),
-    ]);
+    const pulse = await invokeWithFeedback<void>('open_pulse_window', {
+      meeting_id,
+      meetingId: meeting_id,
+    });
+    const liveCaptions = await startLiveCaptions(meeting_id);
+    if (!pulse.ok) {
+      await invokeWithFeedback<void>('stop_recording');
+      setState((s) => ({
+        ...s,
+        status: 'idle',
+        meetingId: null,
+        error: 'Could not open the recording window. Please try again.',
+      }));
+      return;
+    }
+    if (liveCaptions.quotaWarning) {
+      setState((s) => ({ ...s, liveCaptionsWarning: liveCaptions.quotaWarning ?? null }));
+    }
+    if (liveCaptions.error) {
+      setState((s) => ({ ...s, error: liveCaptions.error ?? null }));
+    }
   } catch (e) {
     const msg = String(e);
     if (msg.toLowerCase().includes('already recording')) {
@@ -535,6 +613,10 @@ const dismissSystemAudioWarning = (): void => {
   setState((s) => ({ ...s, systemAudioWarning: null }));
 };
 
+const dismissLiveCaptionsWarning = (): void => {
+  setState((s) => ({ ...s, liveCaptionsWarning: null }));
+};
+
 const dismissError = (): void => {
   setState((s) => ({ ...s, error: null }));
 };
@@ -550,6 +632,7 @@ export function useRecording(): UseRecordingReturn {
     pause,
     resume,
     dismissSystemAudioWarning,
+    dismissLiveCaptionsWarning,
     dismissError,
   };
 }
@@ -572,6 +655,7 @@ export function useRecordingStable(): Omit<UseRecordingReturn, 'elapsedMs' | 'au
     pause,
     resume,
     dismissSystemAudioWarning,
+    dismissLiveCaptionsWarning,
     dismissError,
   };
 }

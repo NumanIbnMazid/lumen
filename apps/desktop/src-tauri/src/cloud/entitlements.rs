@@ -141,14 +141,18 @@ pub fn save_cache(cache: &CacheFile) -> Result<(), String> {
 }
 
 pub fn trusted_entitlement(now_ms: i64) -> Option<EntitlementSnapshot> {
-    let cache = load_cache();
-    let Some(signed) = cache.entitlement else {
-        return None;
-    };
-    if !verify_entitlement(&signed) {
+    let snap = cached_entitlement_payload()?;
+    if !is_snapshot_usable(&snap, now_ms) {
         return None;
     }
-    if !is_snapshot_usable(&signed.payload, now_ms) {
+    Some(snap)
+}
+
+/// Signed entitlement payload without requiring remaining minutes / billable status.
+pub fn cached_entitlement_payload() -> Option<EntitlementSnapshot> {
+    let cache = load_cache();
+    let signed = cache.entitlement?;
+    if !verify_entitlement(&signed) {
         return None;
     }
     Some(signed.payload)

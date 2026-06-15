@@ -34,6 +34,13 @@ pub(crate) fn kick_off_speechmatics(
         if !crate::cloud::api_client::is_managed_mode() {
             return Err(crate::cloud::api_client::managed_sign_in_required_message());
         }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        if let Some(reason) = crate::cloud::quota::live_block_reason(now_ms) {
+            return Err(crate::cloud::quota::quota_blocked_err(&reason));
+        }
         let token_resp = crate::cloud::api_client::mint_session_token(&meeting_id)?;
         let uplink = crate::ipc::settings::LiveTranscriptUplinkSettings::from_settings(&settings);
         let managed = crate::cloud::entitlements::trusted_config();

@@ -301,6 +301,13 @@ pub fn run_post_meeting(
                 crate::cloud::api_client::wav_duration_seconds(&tmp_wav).max(1) as i64;
 
             let (api_key, region_override) = if managed {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                if let Some(reason) = crate::cloud::quota::batch_block_reason(now_ms) {
+                    return Err(crate::cloud::quota::quota_blocked_err(&reason));
+                }
                 let lang = settings.transcription_language.trim();
                 let lang = if lang.is_empty() { "auto" } else { lang };
                 let batch_token = crate::cloud::api_client::gate_and_mint_batch_token(

@@ -46,6 +46,37 @@ function pulseExpandedWindowHeight(fullRecordingChrome: boolean): number {
   return fullRecordingChrome ? BOTH_VISIBLE_H : COMPACT_WITH_TRANSCRIPT_H;
 }
 
+function PulsePlanNotice({
+  message,
+  onDismiss,
+}: {
+  message: string;
+  onDismiss: () => void;
+}) {
+  return (
+    <div className="px-5 py-3">
+      <div
+        className="flex items-start gap-2 rounded-lg px-3 py-2 text-xs"
+        style={{
+          background: 'var(--lumen-status-warn-bg)',
+          border: '1px solid var(--lumen-status-warn-border)',
+          color: 'var(--lumen-status-warn-text)',
+        }}
+      >
+        <span className="flex-1 leading-relaxed">{message}</span>
+        <button
+          type="button"
+          onClick={onDismiss}
+          className="shrink-0 opacity-70 hover:opacity-100 transition-opacity lumen-interactive-hover rounded-md"
+          aria-label="Dismiss plan notice"
+        >
+          ✕
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export function Pulse() {
   const {
     status,
@@ -55,7 +86,9 @@ export function Pulse() {
     resume,
     stop,
     error,
+    liveCaptionsWarning,
     dismissError,
+    dismissLiveCaptionsWarning,
     transcriptionBackend,
   } = useRecording();
   const { meetingId: recordingMeetingId } = useRecordingStable();
@@ -461,17 +494,17 @@ export function Pulse() {
                 <div
                   className="flex items-start gap-2 rounded-lg px-3 py-2 text-xs"
                   style={{
-                    background: 'rgb(244 63 94 / 0.1)',
-                    border: '1px solid rgb(244 63 94 / 0.25)',
-                    color: 'rgb(251 113 133)',
+                    background: 'var(--lumen-status-live-bg)',
+                    border: '1px solid var(--lumen-status-live-border)',
+                    color: 'var(--lumen-status-live-text)',
                   }}
                 >
                   <span className="flex-1 leading-relaxed">{error}</span>
                   <button
                     type="button"
                     onClick={dismissError}
-                    className="shrink-0 opacity-70 hover:opacity-100 transition-opacity"
-                    aria-label="Dismiss transcription error"
+                    className="shrink-0 opacity-70 hover:opacity-100 transition-opacity lumen-interactive-hover rounded-md"
+                    aria-label="Dismiss error"
                   >
                     ✕
                   </button>
@@ -676,6 +709,10 @@ export function Pulse() {
           </div>
         )}
 
+        {liveCaptionsWarning ? (
+          <PulsePlanNotice message={liveCaptionsWarning} onDismiss={dismissLiveCaptionsWarning} />
+        ) : null}
+
         {/* Toggle strip: collapse/expand recording chrome · Transcript */}
         <div
           className="flex shrink-0 divide-x border-t"
@@ -733,6 +770,7 @@ export function Pulse() {
           meetingId={meetingId}
           showRecordingChrome={showRecordingChrome}
           expandedWindowHeight={expandedWindowHeight}
+          planNotice={liveCaptionsWarning}
           {...(!showRecordingChrome ? { onMinimize: minimizeAndFocusMain } : {})}
         />
       ) : null}
