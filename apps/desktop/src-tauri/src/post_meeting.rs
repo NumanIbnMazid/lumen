@@ -305,7 +305,9 @@ pub fn run_post_meeting(
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis() as i64)
                     .unwrap_or(0);
-                if let Some(reason) = crate::cloud::quota::batch_block_reason(now_ms) {
+                if let Some(reason) =
+                    crate::cloud::quota::batch_block_reason(now_ms, replace_live_transcript)
+                {
                     return Err(crate::cloud::quota::quota_blocked_err(&reason));
                 }
                 let lang = settings.transcription_language.trim();
@@ -314,6 +316,7 @@ pub fn run_post_meeting(
                     meeting_id,
                     batch_duration_secs as u64,
                     lang,
+                    replace_live_transcript,
                 )?;
                 (batch_token.token, Some(batch_token.region))
             } else if cloud_configured {

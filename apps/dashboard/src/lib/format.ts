@@ -3,6 +3,15 @@ export function formatWhen(ms: number | null): string {
   return new Date(ms).toLocaleString();
 }
 
+export function formatUsd(amount: number): string {
+  return new Intl.NumberFormat(undefined, {
+    style: 'currency',
+    currency: 'USD',
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(amount);
+}
+
 export function formatMinutes(minutes: number): string {
   if (minutes >= 60) {
     const hrs = minutes / 60;

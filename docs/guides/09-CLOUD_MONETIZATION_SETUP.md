@@ -359,6 +359,33 @@ LUMEN_PADDLE_PRICES_JSON='{"rev_starter_1":"pri_01...","rev_pro_1":"pri_01...","
 3. API env: `LUMEN_PADDLE_CLIENT_TOKEN=test_...`
 4. Landing reads checkout config from `GET /billing/checkout-config` (token is public).
 
+**Server API key (account page — saved cards + billing portal):**
+
+1. Paddle Sandbox → **Developer tools** → **Authentication** → create an **API key**.
+2. Root `.env`: `LUMEN_PADDLE_API_KEY=pdl_sdbx_apikey_…` (sandbox keys contain `_sdbx`).
+3. Restart `pnpm dev:cloud`. Signed-in users open http://127.0.0.1:1450/account for plan,
+   usage, saved cards, and Paddle portal links (invoices, update card, cancel).
+
+**Default payment link (required, even in Sandbox):**
+
+1. Paddle Sandbox → **Checkout** → **Checkout settings**.
+2. Set **Default payment link** to the full URL (not the Website approval screen):
+
+   `http://127.0.0.1:1450/checkout?plan=starter`
+
+   (`pnpm dev:cloud` prints this on startup as `LUMEN_CHECKOUT_DEFAULT_URL`.)
+
+**Website approval (Sandbox — skip):**
+
+The Website approval form only accepts real domains (`example.com`). It rejects
+`localhost` and `127.0.0.1` with “Invalid domain name”. That is expected. Paddle
+Sandbox does **not** require website approval for local dev — only the Default
+payment link above.
+
+If checkout still returns `checkout_domain_not_approved`, tunnel the landing app
+with ngrok, add the ngrok subdomain under Website approval (domain only, e.g.
+`abc123.ngrok-free.app`), and set Default payment link to the ngrok checkout URL.
+
 ### 5.3 Webhook
 
 1. Paddle → **Developer tools** → **Notifications** (or **Webhooks**).
@@ -505,6 +532,7 @@ Use this after configuration:
 | Dashboard **Access denied** after Google | Admin role not on JWT yet | §3.2 — update metadata, then sign out/in (not just refresh). |
 | OAuth redirect error | Dashboard URL not allowlisted | §3.3 — add `http://127.0.0.1:1440/**` to Supabase redirect URLs. |
 | MFA loop | Factor not enrolled | Enroll TOTP in Supabase for that user. |
+| Checkout “Something went wrong” (Paddle overlay) | Live account not verified, wrong env (live token + sandbox price), or missing Default payment link | Sandbox: `test_…` token + sandbox `pri_…`. Set **Default payment link** only (Checkout settings) — do **not** use Website approval for localhost. Live: finish onboarding + approve your real domain. |
 | Checkout “Paddle not configured” | Missing client token | Set `LUMEN_PADDLE_CLIENT_TOKEN` on API; restart API. |
 | Checkout “No Paddle price mapped” | Missing price JSON | Set `LUMEN_PADDLE_PRICES_JSON` with correct `rev_*` keys. |
 | Webhook ignored | Bad signature or secret | Match `LUMEN_PADDLE_WEBHOOK_SECRET` to Paddle notification secret. |

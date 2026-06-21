@@ -11,7 +11,26 @@ export interface SpeechmaticsTokenMinter {
     ttlSeconds: number;
   }): Promise<{ token: string; expiresAtMs: number; wssUrl: string }>;
   /** Short-lived batch API key for client-side Speechmatics batch upload. */
-  mintBatchToken(opts: { ttlSeconds: number }): Promise<{ token: string; expiresAtMs: number }>;
+  mintBatchToken(opts: {
+    region: SpeechmaticsRegion;
+    ttlSeconds: number;
+  }): Promise<{ token: string; expiresAtMs: number }>;
+}
+
+/**
+ * Management API `region` field when minting batch temporary keys (`eu`, `usa`, `au`).
+ * Distinct from the ASR hostname slug (`eu1`, `us1`, …) used for job submit.
+ */
+export function batchTempKeyRegion(region: SpeechmaticsRegion): string {
+  switch (region) {
+    case 'us1':
+    case 'us2':
+      return 'usa';
+    case 'au1':
+      return 'au';
+    default:
+      return 'eu';
+  }
 }
 
 const REGION_HOST: Record<SpeechmaticsRegion, string> = {
@@ -42,7 +61,10 @@ export class FakeSpeechmaticsMinter implements SpeechmaticsTokenMinter {
     };
   }
 
-  async mintBatchToken(opts: { ttlSeconds: number }): Promise<{
+  async mintBatchToken(opts: {
+    region: SpeechmaticsRegion;
+    ttlSeconds: number;
+  }): Promise<{
     token: string;
     expiresAtMs: number;
   }> {
@@ -83,7 +105,10 @@ export class HttpSpeechmaticsMinter implements SpeechmaticsTokenMinter {
     };
   }
 
-  async mintBatchToken(opts: { ttlSeconds: number }): Promise<{
+  async mintBatchToken(opts: {
+    region: SpeechmaticsRegion;
+    ttlSeconds: number;
+  }): Promise<{
     token: string;
     expiresAtMs: number;
   }> {
@@ -93,7 +118,10 @@ export class HttpSpeechmaticsMinter implements SpeechmaticsTokenMinter {
         Authorization: `Bearer ${this.masterKey}`,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ ttl: opts.ttlSeconds }),
+      body: JSON.stringify({
+        ttl: opts.ttlSeconds,
+        region: batchTempKeyRegion(opts.region),
+      }),
     });
     if (!res.ok) throw new Error(`speechmatics batch token mint failed: ${res.status}`);
     const json = (await res.json()) as { key_value: string };

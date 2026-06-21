@@ -7,6 +7,7 @@ import { useSettings } from '../hooks/useSettings.js';
 import { useSupabaseAuth } from '../hooks/useSupabaseAuth.js';
 import { APP_NAME } from '../lib/brand.js';
 import { LumenMark } from './LumenMark.js';
+import { PlanUsagePanel } from './PlanUsagePanel.js';
 import { RecordingInputControls } from './RecordingInputControls.js';
 import { SparkButton } from './SparkButton.js';
 
@@ -245,6 +246,9 @@ function SidebarAccountSection({ collapsed }: { collapsed: boolean }) {
                     </p>
                   ) : null}
                 </div>
+              </div>
+              <div className="px-3.5 pb-2">
+                <PlanUsagePanel variant="compact" />
               </div>
               <button
                 type="button"

@@ -50,13 +50,19 @@ pub fn live_block_reason(now_ms: i64) -> Option<String> {
     None
 }
 
-/// Why batch re-transcription cannot run (managed mode).
-pub fn batch_block_reason(now_ms: i64) -> Option<String> {
+/// Why batch STT cannot run (managed mode).
+///
+/// `reprocess` is true for explicit "re-transcribe at high accuracy" (Pro+).
+/// First-time post-meeting batch when no live transcript exists only needs minutes.
+pub fn batch_block_reason(now_ms: i64, reprocess: bool) -> Option<String> {
     if !super::api_client::is_managed_mode() {
         return None;
     }
     if let Some(reason) = live_block_reason(now_ms) {
         return Some(reason);
+    }
+    if !reprocess {
+        return None;
     }
     let Some(ent) = verified_cached_entitlement() else {
         return Some("subscription_inactive".into());
@@ -83,5 +89,15 @@ mod tests {
     #[test]
     fn live_block_when_not_managed() {
         assert!(live_block_reason(0).is_none());
+    }
+
+    #[test]
+    fn initial_batch_does_not_require_reprocess_feature() {
+        // Without cached entitlement, live/subscription checks may block — but
+        // the batchReprocess feature gate is skipped when reprocess=false.
+        assert_ne!(
+            batch_block_reason(0, false).as_deref(),
+            Some("feature_not_in_plan")
+        );
     }
 }

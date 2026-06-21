@@ -84,6 +84,26 @@ pub fn verify_signed_payload(payload: &Value, signature_b64: &str, pem: &str) ->
     pk.verify(&msg, &sig).is_ok()
 }
 
+pub fn verify_signed_envelope_from_wire(wire: &Value, label: &str) -> Result<(), String> {
+    let payload = wire
+        .get("payload")
+        .ok_or_else(|| format!("{label}: missing payload"))?;
+    let signature = wire
+        .get("signature")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("{label}: missing signature"))?;
+    let alg = wire.get("alg").and_then(|v| v.as_str()).unwrap_or("");
+    if alg != "ed25519" {
+        return Err(format!("{label}: unsupported signature alg"));
+    }
+    let pem = public_key_pem_from_env()
+        .ok_or_else(|| format!("{label}: LUMEN_ENTITLEMENT_PUBLIC_KEY not set"))?;
+    if !verify_signed_payload(payload, signature, &pem) {
+        return Err(format!("{label} signature invalid"));
+    }
+    Ok(())
+}
+
 pub fn verify_entitlement(signed: &SignedEntitlement) -> bool {
     let pem = public_key_pem_from_env();
     let Some(pem) = pem else {
@@ -115,7 +135,7 @@ pub fn is_snapshot_usable(entitlement: &EntitlementSnapshot, now_ms: i64) -> boo
         && (entitlement.status == "active" || entitlement.status == "trialing")
 }
 
-pub fn load_cache() -> CacheFile {
+fn load_cache() -> CacheFile {
     let path = cache_path();
     if !path.is_file() {
         return CacheFile {
@@ -130,7 +150,7 @@ pub fn load_cache() -> CacheFile {
     })
 }
 
-pub fn save_cache(cache: &CacheFile) -> Result<(), String> {
+fn save_cache(cache: &CacheFile) -> Result<(), String> {
     let path = cache_path();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -138,14 +158,6 @@ pub fn save_cache(cache: &CacheFile) -> Result<(), String> {
     let json = serde_json::to_string_pretty(cache).map_err(|e| e.to_string())?;
     fs::write(&path, json).map_err(|e| e.to_string())?;
     Ok(())
-}
-
-pub fn trusted_entitlement(now_ms: i64) -> Option<EntitlementSnapshot> {
-    let snap = cached_entitlement_payload()?;
-    if !is_snapshot_usable(&snap, now_ms) {
-        return None;
-    }
-    Some(snap)
 }
 
 /// Signed entitlement payload without requiring remaining minutes / billable status.
@@ -195,6 +207,33 @@ mod tests {
     fn canonicalize_sorts_object_keys() {
         let v = serde_json::json!({ "b": 1, "a": 2 });
         assert_eq!(canonicalize_json(&v), r#"{"a":2,"b":1}"#);
+    }
+
+    #[test]
+    fn config_payload_omits_absent_allowed_fields_on_reserialize() {
+        let raw = r#"{
+          "region": { "value": "eu1", "locked": true },
+          "liveAccuracy": { "value": "standard", "locked": true },
+          "batchAccuracy": {
+            "value": "standard",
+            "locked": false,
+            "allowed": ["standard", "enhanced"]
+          },
+          "transcriptLatency": { "value": "speed", "locked": true },
+          "recapModel": "gpt-5-nano",
+          "chatModel": "gemini-2.5-flash-lite",
+          "maxSpeakers": 12,
+          "speakerThreshold": 0.82
+        }"#;
+        let payload: EffectiveManagedConfig = serde_json::from_str(raw).expect("deserialize");
+        let value = serde_json::to_value(&payload).expect("to_value");
+        assert!(value["region"].get("allowed").is_none());
+        assert!(value["liveAccuracy"].get("allowed").is_none());
+        assert!(value["transcriptLatency"].get("allowed").is_none());
+        assert_eq!(
+            value["batchAccuracy"]["allowed"],
+            serde_json::json!(["standard", "enhanced"])
+        );
     }
 
     #[test]

@@ -601,6 +601,39 @@ pub fn queue_user_preferences_for_cloud_sync(db: &crate::db::DbHandle) -> Result
     persist_user_preferences_snapshot(db)
 }
 
+/// Clears the signed-in account's display profile from local config (sign-out / rejected switch).
+pub fn clear_cloud_identity_from_config() -> Result<(), String> {
+    let path = settings_path();
+    let mut current = load_settings_from_disk();
+    current.cloud_account_profile = CloudAccountProfile::default();
+    current.config_revision = current.config_revision.saturating_add(1);
+    let json = serde_json::to_string_pretty(&current).map_err(|e| e.to_string())?;
+    if let Some(p) = path.parent() {
+        std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&path, json).map_err(|e| e.to_string())?;
+    emit_settings_sync_event(&current);
+    Ok(())
+}
+
+/// Loads this account's cached `user_preferences` snapshot into config (profile, theme, etc.).
+pub fn hydrate_cloud_identity_from_user_prefs(
+    db: &crate::db::DbHandle,
+    user_id: &str,
+) -> Result<(), String> {
+    let uid = user_id.trim();
+    if uid.is_empty() {
+        return clear_cloud_identity_from_config();
+    }
+    let Some(row) = db
+        .user_preferences_row_for_cloud_push(uid)
+        .map_err(|e| e.to_string())?
+    else {
+        return clear_cloud_identity_from_config();
+    };
+    apply_remote_user_preferences_pulled_row(db, &row)
+}
+
 /// After a Turso pull: merge remote JSON into `~/.lumen/config.json` (secrets unchanged)
 /// and mirror recap template prefs into SQLite so `get_settings` stays consistent.
 pub fn apply_remote_user_preferences_pulled_row(
@@ -871,6 +904,7 @@ fn settings_path() -> PathBuf {
 /// `SPEECHMATICS_BATCH_BASE_URL` wins when set. Otherwise
 /// `https://{region}.asr.api.speechmatics.com/v2` from saved Settings.
 /// Speechmatics API keys are region-scoped; wrong host → HTTP 401 from nginx.
+#[allow(dead_code)]
 pub fn speechmatics_batch_rest_base_url() -> String {
     if let Ok(env) = std::env::var("SPEECHMATICS_BATCH_BASE_URL") {
         let t = env.trim().trim_end_matches('/');

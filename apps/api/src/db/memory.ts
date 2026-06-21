@@ -3,21 +3,24 @@ import {
   type GlobalConfigDefaults,
   SEED_RATE_CARDS,
   type UserConfigOverride,
-  secondsToMinutes,
-  usdToCredits,
 } from '@lumen/billing-core';
 import type {
   AppUser,
   AuditLogEntry,
+  BillingTransaction,
   PlanRevision,
   PricingAlert,
   PricingMonitorStatus,
   ProviderRateCard,
   Subscription,
   TrialGrant,
+  UsageAdjustmentTotals,
+  UsageAdminAdjustment,
   UsageEvent,
   UsageRollup,
 } from '@lumen/shared-contracts';
+import { billingTransactionFromSubscription } from '../billing/transaction-map.js';
+import { usageDeltasFromEvent } from '../services/usage-rollup.js';
 import type { ControlPlaneStore } from './port.js';
 
 interface UserUsage {
@@ -53,6 +56,9 @@ export class InMemoryStore implements ControlPlaneStore {
   private appUsers = new Map<string, AppUser>();
   private auditLog: AuditLogEntry[] = [];
   private auditSeq = 1;
+  private usageAdjustments: UsageAdminAdjustment[] = [];
+  private usageAdjustmentSeq = 1;
+  private billingTransactions = new Map<string, BillingTransaction>();
 
   constructor(revisions: readonly PlanRevision[] = DEFAULT_PLAN_REVISIONS) {
     for (const r of revisions) this.revisions.set(r.id, r);
@@ -61,6 +67,17 @@ export class InMemoryStore implements ControlPlaneStore {
   // --- test/seed helpers -------------------------------------------------
   seedSubscription(sub: Subscription): void {
     this.subscriptions.set(sub.userId, sub);
+    const plan = this.revisions.get(sub.planRevisionId);
+    if (plan) {
+      const txn = billingTransactionFromSubscription({
+        subscription: sub,
+        plan,
+        nowMs: sub.createdAt,
+        transactionId: `seed_${sub.paddleSubscriptionId ?? sub.id}`,
+      });
+      const key = txn.paddleTransactionId ?? txn.id;
+      this.billingTransactions.set(key, txn);
+    }
   }
   seedTrial(trial: TrialGrant): void {
     this.trials.set(trial.userId, trial);
@@ -166,13 +183,88 @@ export class InMemoryStore implements ControlPlaneStore {
       }
       u.seenEventIds.add(e.clientEventId);
       accepted += 1;
-      if (e.kind === 'stt.stream.tick' || e.kind === 'stt.batch.complete') {
-        u.minutesUsed += secondsToMinutes(e.billableSeconds ?? 0);
-      } else {
-        u.aiCreditsUsed += usdToCredits(e.estCostUsd);
-      }
+      const { minutes, aiCredits } = usageDeltasFromEvent(e);
+      u.minutesUsed += minutes;
+      u.aiCreditsUsed += aiCredits;
     }
     return { accepted, duplicates };
+  }
+
+  async getUsageAdjustmentTotals(
+    userId: string,
+    periodStart: number,
+    periodEnd: number
+  ): Promise<UsageAdjustmentTotals> {
+    const totals: UsageAdjustmentTotals = {
+      bonusMinutes: 0,
+      bonusAiCredits: 0,
+      reducedMinutes: 0,
+      reducedAiCredits: 0,
+    };
+    for (const row of this.usageAdjustments) {
+      if (row.userId !== userId) continue;
+      if (row.periodStart !== periodStart || row.periodEnd !== periodEnd) continue;
+      if (row.direction === 'bonus') {
+        totals.bonusMinutes += row.minutes;
+        totals.bonusAiCredits += row.aiCredits;
+      } else {
+        totals.reducedMinutes += row.minutes;
+        totals.reducedAiCredits += row.aiCredits;
+      }
+    }
+    return totals;
+  }
+
+  async recordUsageAdjustment(args: {
+    userId: string;
+    periodStart: number;
+    periodEnd: number;
+    direction: UsageAdminAdjustment['direction'];
+    minutes: number;
+    aiCredits: number;
+    actorUserId: string | null;
+  }): Promise<UsageAdminAdjustment> {
+    const row: UsageAdminAdjustment = {
+      id: `adj_${this.usageAdjustmentSeq++}`,
+      userId: args.userId,
+      periodStart: args.periodStart,
+      periodEnd: args.periodEnd,
+      direction: args.direction,
+      minutes: args.minutes,
+      aiCredits: args.aiCredits,
+      actorUserId: args.actorUserId,
+      createdAt: Date.now(),
+    };
+    this.usageAdjustments.push(row);
+    return row;
+  }
+
+  async listUsageAdjustmentsInRange(fromMs: number, toMs: number): Promise<UsageAdminAdjustment[]> {
+    return this.usageAdjustments.filter((a) => a.createdAt >= fromMs && a.createdAt < toMs);
+  }
+
+  async upsertBillingTransaction(transaction: BillingTransaction): Promise<void> {
+    const key = transaction.paddleTransactionId ?? transaction.id;
+    this.billingTransactions.set(key, transaction);
+  }
+
+  async listBillingTransactions(args: {
+    fromMs?: number;
+    toMs?: number;
+    userId?: string;
+    status?: BillingTransaction['status'];
+    limit?: number;
+  }): Promise<BillingTransaction[]> {
+    let rows = [...this.billingTransactions.values()];
+    const fromMs = args.fromMs;
+    const toMs = args.toMs;
+    if (fromMs !== undefined) rows = rows.filter((t) => t.occurredAt >= fromMs);
+    if (toMs !== undefined) rows = rows.filter((t) => t.occurredAt < toMs);
+    if (args.userId) rows = rows.filter((t) => t.userId === args.userId);
+    if (args.status) rows = rows.filter((t) => t.status === args.status);
+    rows.sort((a, b) => b.occurredAt - a.occurredAt);
+    const limit = args.limit ?? 500;
+    return rows.slice(0, limit);
   }
 
   // --- concurrency -------------------------------------------------------

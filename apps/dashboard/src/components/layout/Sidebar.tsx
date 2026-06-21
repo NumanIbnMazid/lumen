@@ -1,17 +1,17 @@
+import { NavLink } from 'react-router-dom';
 import { useAuth } from '../../lib/auth.js';
-import type { NavId } from '../../lib/nav.js';
 import { NAV_ITEMS } from '../../lib/nav.js';
 import { Button } from '../ui/Button.js';
 
-export function Sidebar({
-  active,
-  onNavigate,
-  pendingAlerts,
-}: {
-  active: NavId;
-  onNavigate: (id: NavId) => void;
-  pendingAlerts: number;
-}) {
+function navLinkClass(isActive: boolean): string {
+  return `flex w-full items-center justify-between rounded-lg px-3 py-2.5 text-left text-sm transition ${
+    isActive
+      ? 'bg-[var(--dash-sidebar-active)] text-white'
+      : 'text-slate-300 hover:bg-[var(--dash-sidebar-hover)] hover:text-white'
+  }`;
+}
+
+export function Sidebar({ pendingAlerts }: { pendingAlerts: number }) {
   const auth = useAuth();
   const signedInEmail = auth.mode === 'supabase' ? auth.session?.user.email : null;
 
@@ -31,21 +31,16 @@ export function Sidebar({
           </div>
         </div>
       </div>
-      <nav className="min-h-0 flex-1 overflow-y-auto px-3 py-4">
+      <nav className="min-h-0 flex-1 overflow-y-auto px-3 py-4" aria-label="Admin">
         <ul className="space-y-0.5">
           {NAV_ITEMS.map((item) => {
-            const isActive = item.id === active;
             const badge = item.id === 'pricing' && pendingAlerts > 0 ? pendingAlerts : undefined;
             return (
               <li key={item.id}>
-                <button
-                  type="button"
-                  onClick={() => onNavigate(item.id)}
-                  className={`flex w-full items-center justify-between rounded-lg px-3 py-2.5 text-left text-sm transition ${
-                    isActive
-                      ? 'bg-[var(--dash-sidebar-active)] text-white'
-                      : 'text-slate-300 hover:bg-[var(--dash-sidebar-hover)] hover:text-white'
-                  }`}
+                <NavLink
+                  to={item.path}
+                  end={item.path === '/'}
+                  className={({ isActive }) => navLinkClass(isActive)}
                 >
                   <span className="font-medium">{item.label}</span>
                   {badge ? (
@@ -53,7 +48,7 @@ export function Sidebar({
                       {badge}
                     </span>
                   ) : null}
-                </button>
+                </NavLink>
               </li>
             );
           })}

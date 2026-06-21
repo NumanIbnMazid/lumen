@@ -825,6 +825,7 @@ fn is_non_retryable_error(err: &str) -> bool {
     lower.contains("401")
         || lower.contains("403")
         || lower.contains("unauthorized")
+        || lower.contains("not authorized")
         || lower.contains("forbidden")
         || lower.contains("invalid speechmatics api key")
 }
@@ -2790,6 +2791,7 @@ mod tests {
             "Speechmatics connect: HTTP status 401 Unauthorized"
         ));
         assert!(is_non_retryable_error("Speechmatics: forbidden"));
+        assert!(is_non_retryable_error("Speechmatics: Not Authorized"));
         assert!(!is_non_retryable_error(
             "Speechmatics handshake timed out after 10s"
         ));

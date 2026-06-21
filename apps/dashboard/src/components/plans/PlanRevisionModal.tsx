@@ -1,8 +1,9 @@
 import type { PlanRevision } from '@lumen/shared-contracts';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Button } from '../ui/Button.js';
 import { Checkbox, FormField, Input, Select } from '../ui/FormField.js';
 import { Modal } from '../ui/Modal.js';
+import { planRevisionModalInitKey } from './planRevisionModalInit.js';
 
 export type PlanRevisionDraft = {
   baseRevisionId: string;
@@ -69,14 +70,32 @@ export function PlanRevisionModal({
   onSubmit: (draft: PlanRevisionDraft) => Promise<void>;
 }) {
   const [draft, setDraft] = useState<PlanRevisionDraft>(emptyDraft);
+  const lastInitKeyRef = useRef('');
   const pricingLocked = mode === 'edit' && subscriberCount > 0;
   const editRevision = editRevisionId ? plans.find((p) => p.id === editRevisionId) : undefined;
   const base = plans.find((p) => p.id === draft.baseRevisionId);
 
+  const initKey = planRevisionModalInitKey({
+    open,
+    mode,
+    editRevisionId,
+    initialBaseId,
+    suggestedPriceUsd,
+  });
+
+  // Initialize draft when the modal opens or fork target changes — not when admin
+  // data auto-refreshes every 60s (that would wipe in-progress edits).
   useEffect(() => {
-    if (!open) return;
-    if (mode === 'edit' && editRevision) {
-      setDraft(draftFromPlan(editRevision));
+    if (!open) {
+      lastInitKeyRef.current = '';
+      return;
+    }
+    if (lastInitKeyRef.current === initKey) return;
+    lastInitKeyRef.current = initKey;
+
+    if (mode === 'edit' && editRevisionId) {
+      const rev = plans.find((p) => p.id === editRevisionId);
+      if (rev) setDraft(draftFromPlan(rev));
       return;
     }
     if (initialBaseId) {
@@ -92,7 +111,7 @@ export function PlanRevisionModal({
     } else {
       setDraft(emptyDraft());
     }
-  }, [open, mode, editRevision, initialBaseId, plans, suggestedPriceUsd]);
+  }, [open, initKey, plans, mode, editRevisionId, initialBaseId, suggestedPriceUsd]);
 
   const applyBase = (id: string) => {
     const plan = plans.find((p) => p.id === id);

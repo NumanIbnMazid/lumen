@@ -21,10 +21,10 @@ export const UsageEvent = z.object({
   kind: UsageEventKind,
   meetingId: z.string().min(1).nullable(),
   /** Billable audio seconds for STT events. */
-  billableSeconds: Count.optional(),
+  billableSeconds: Count.nullish(),
   /** LLM input/output tokens for recap/chat events. */
-  inTokens: Count.optional(),
-  outTokens: Count.optional(),
+  inTokens: Count.nullish(),
+  outTokens: Count.nullish(),
   /** Client-estimated cost; server recomputes from rate cards as truth. */
   estCostUsd: UsdAmount,
   createdAt: EpochMs,

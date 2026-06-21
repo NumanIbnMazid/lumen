@@ -2,6 +2,7 @@ import type { PlanStudioSuggestion } from '@lumen/billing-core';
 import { formatPercent, formatUsd } from '@lumen/pricing-presentation';
 import type { ColumnDef } from '@tanstack/react-table';
 import { useEffect, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import {
   type PlanRevisionDraft,
   PlanRevisionModal,
@@ -19,7 +20,8 @@ import type { PlanStudioData } from '../lib/admin-api.js';
 
 const healthTone = { good: 'success', thin: 'warn', loss: 'danger' } as const;
 
-export function PlanStudioPage({ onGoPlans }: { onGoPlans?: () => void }) {
+export function PlanStudioPage() {
+  const navigate = useNavigate();
   const { data, loading, reload } = useAdminData();
   const [studio, setStudio] = useState<PlanStudioData | null>(null);
   const [targetMargin, setTargetMargin] = useState(55);
@@ -104,11 +106,9 @@ export function PlanStudioPage({ onGoPlans }: { onGoPlans?: () => void }) {
         title="Plan studio"
         description="Analyze unit economics, compare vendor list prices, and generate suggested plan pricing."
         action={
-          onGoPlans ? (
-            <Button variant="secondary" onClick={onGoPlans}>
-              Open plans
-            </Button>
-          ) : null
+          <Button variant="secondary" onClick={() => navigate('/plans')}>
+            Open plans
+          </Button>
         }
       />
 

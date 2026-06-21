@@ -28,6 +28,7 @@ export function AdminDataProvider({ children }: { children: ReactNode }) {
   const [busyAlertId, setBusyAlertId] = useState<string | null>(null);
 
   const reload = useCallback(async () => {
+    setLoading(true);
     setError(null);
     try {
       setData(await fetchAdminDashboard());

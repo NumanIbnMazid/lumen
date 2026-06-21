@@ -55,7 +55,7 @@ export function userMessageForQuotaReason(reason: string | null): string {
     case 'snapshot_expired':
       return 'Your plan snapshot expired. Open Settings → Cloud & sync and tap Refresh plan, then try again.';
     case 'feature_not_in_plan':
-      return 'Batch transcription and AI recap are not included on your current plan. Claim a free trial or upgrade at lumen.app, then refresh under Settings → Cloud & sync.';
+      return 'High-accuracy batch re-transcription is not included on your current plan. Upgrade at lumen.app, then refresh under Settings → Cloud & sync.';
     default:
       return 'Cloud transcription is unavailable on your current plan. Check Settings → Cloud & sync.';
   }
@@ -142,6 +142,32 @@ export function describeUnknownError(reason: unknown): UserFacingError {
 
   const raw = redactPaths(compact(stringifyReason(reason)));
   const lower = raw.toLowerCase();
+
+  if (lower.includes('speechmatics_unconfigured') || lower.includes('lumen_speechmatics_api_key')) {
+    return {
+      title: 'Cloud transcription unavailable',
+      userMessage:
+        'Cloud transcription is not configured on the Lumen API server yet. If you self-host apps/api, set LUMEN_SPEECHMATICS_API_KEY from the Speechmatics portal and restart the API.',
+      code: C_NETWORK,
+      copyReportText: buildCopyBlock(
+        C_NETWORK,
+        'Speechmatics vendor key missing on apps/api (speechmatics_unconfigured).'
+      ),
+    };
+  }
+
+  if (lower.includes('fake-batch-token')) {
+    return {
+      title: 'Cloud transcription unavailable',
+      userMessage:
+        'Cloud transcription is not configured on the Lumen API server yet. Set LUMEN_SPEECHMATICS_API_KEY on apps/api and restart it.',
+      code: C_NETWORK,
+      copyReportText: buildCopyBlock(
+        C_NETWORK,
+        'Desktop received a fake batch token from apps/api.'
+      ),
+    };
+  }
 
   if (
     lower.includes('invalid login') ||

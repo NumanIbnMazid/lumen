@@ -28,7 +28,7 @@ export async function buildDeps() {
 
   const { store, backend } = await createControlPlaneStore(env);
   if (backend === 'memory' && process.env.NODE_ENV !== 'production') {
-    seedDevDashboardUsers(store);
+    await seedDevDashboardUsers(store);
   }
 
   return {
@@ -50,6 +50,11 @@ async function main() {
   const stopMonitor = startPricingMonitorScheduler(deps.store, now);
   serve({ fetch: app.fetch, port: deps.env.port });
   console.log(`[lumen-api] listening on :${deps.env.port} (store=${deps.backend})`);
+  if (!deps.env.speechmaticsApiKey) {
+    console.warn(
+      '[lumen-api] LUMEN_SPEECHMATICS_API_KEY is not set — live captions and batch STT will fail until a real Speechmatics key is configured'
+    );
+  }
   if (process.env.NODE_ENV !== 'production') {
     const paddle = deps.env.paddleClientToken
       ? `${deps.env.paddleClientToken.slice(0, 8)}… (${deps.env.paddleEnvironment})`

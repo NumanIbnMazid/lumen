@@ -1,11 +1,11 @@
 import { useState } from 'react';
+import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AuthGate } from './components/AuthGate.js';
 import { DashboardLayout } from './components/layout/DashboardLayout.js';
 import { ErrorBanner } from './components/ui/Feedback.js';
 import { Spinner } from './components/ui/Spinner.js';
 import { AdminDataProvider, useAdminData } from './hooks/useAdminData.js';
 import { AuthProvider } from './lib/auth.js';
-import type { NavId } from './lib/nav.js';
 import { AuditPage } from './pages/AuditPage.js';
 import { ConfigPage } from './pages/ConfigPage.js';
 import { FinancePage } from './pages/FinancePage.js';
@@ -14,10 +14,11 @@ import { PlanStudioPage } from './pages/PlanStudioPage.js';
 import { PlansPage } from './pages/PlansPage.js';
 import { PricingPage } from './pages/PricingPage.js';
 import { RateCardsPage } from './pages/RateCardsPage.js';
+import { RevenuePage } from './pages/RevenuePage.js';
+import { TransactionsPage } from './pages/TransactionsPage.js';
 import { UsersPage } from './pages/UsersPage.js';
 
 function DashboardShell() {
-  const [nav, setNav] = useState<NavId>('overview');
   const [lastRefresh, setLastRefresh] = useState<number | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const { data, error, loading, reload } = useAdminData();
@@ -34,41 +35,8 @@ function DashboardShell() {
 
   const pendingAlerts = data?.overview.pricing.pendingAlerts ?? 0;
 
-  let page: React.ReactNode;
-  switch (nav) {
-    case 'overview':
-      page = <OverviewPage />;
-      break;
-    case 'plans':
-      page = <PlansPage />;
-      break;
-    case 'plan-studio':
-      page = <PlanStudioPage onGoPlans={() => setNav('plans')} />;
-      break;
-    case 'users':
-      page = <UsersPage />;
-      break;
-    case 'finance':
-      page = <FinancePage />;
-      break;
-    case 'rate-cards':
-      page = <RateCardsPage />;
-      break;
-    case 'pricing':
-      page = <PricingPage />;
-      break;
-    case 'config':
-      page = <ConfigPage />;
-      break;
-    case 'audit':
-      page = <AuditPage />;
-      break;
-  }
-
   return (
     <DashboardLayout
-      activeNav={nav}
-      onNavigate={setNav}
       pendingAlerts={pendingAlerts}
       lastRefresh={lastRefresh}
       onRefresh={handleRefresh}
@@ -80,7 +48,22 @@ function DashboardShell() {
           <Spinner label="Connecting to control plane…" />
         </div>
       ) : (
-        <div className={error ? 'mt-4' : ''}>{page}</div>
+        <div className={error ? 'mt-4' : ''}>
+          <Routes>
+            <Route path="/" element={<OverviewPage />} />
+            <Route path="/plans" element={<PlansPage />} />
+            <Route path="/plan-studio" element={<PlanStudioPage />} />
+            <Route path="/users" element={<UsersPage />} />
+            <Route path="/transactions" element={<TransactionsPage />} />
+            <Route path="/revenue" element={<RevenuePage />} />
+            <Route path="/finance" element={<FinancePage />} />
+            <Route path="/rate-cards" element={<RateCardsPage />} />
+            <Route path="/pricing" element={<PricingPage />} />
+            <Route path="/config" element={<ConfigPage />} />
+            <Route path="/audit" element={<AuditPage />} />
+            <Route path="*" element={<Navigate to="/" replace />} />
+          </Routes>
+        </div>
       )}
     </DashboardLayout>
   );
@@ -91,7 +74,9 @@ export function App() {
     <AuthProvider>
       <AuthGate>
         <AdminDataProvider>
-          <DashboardShell />
+          <BrowserRouter>
+            <DashboardShell />
+          </BrowserRouter>
         </AdminDataProvider>
       </AuthGate>
     </AuthProvider>

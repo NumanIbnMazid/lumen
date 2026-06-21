@@ -46,6 +46,7 @@ pub struct EntitlementSnapshot {
 pub struct ManagedFieldPolicy<T> {
     pub value: T,
     pub locked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub allowed: Option<Vec<T>>,
 }
 
@@ -85,4 +86,6 @@ pub struct CloudStatusPayload {
     pub config: Option<EffectiveManagedConfig>,
     pub snapshot_usable: bool,
     pub api_base: Option<String>,
+    /// Landing page account URL for billing / plan changes (optional).
+    pub account_portal_url: Option<String>,
 }

@@ -69,6 +69,7 @@ describe('mapPaddleEvent', () => {
         id: 'sub_pad_1',
         status: 'active',
         custom_data: { user_id: 'user_1', plan_revision_id: 'rev_pro_1' },
+        customer_id: 'ctm_pad_1',
         current_billing_period: { ends_at: '2026-08-01T00:00:00Z' },
       },
     };
@@ -77,6 +78,7 @@ describe('mapPaddleEvent', () => {
     expect(sub?.planRevisionId).toBe('rev_pro_1');
     expect(sub?.status).toBe('active');
     expect(sub?.paddleSubscriptionId).toBe('sub_pad_1');
+    expect(sub?.paddleCustomerId).toBe('ctm_pad_1');
   });
 
   it('marks canceled subscriptions', () => {

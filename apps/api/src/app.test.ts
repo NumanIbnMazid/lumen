@@ -4,6 +4,7 @@ import { SignedConfig, SignedEntitlement } from '@lumen/shared-contracts';
 import { describe, expect, it } from 'vitest';
 import { type AppDeps, createApp } from './app.js';
 import { StaticAuthVerifier } from './auth/verifier.js';
+import type { PaddleBillingApi } from './billing/paddle-api.js';
 import { generateSignerKeys, verifyPayload } from './crypto/signing.js';
 import { InMemoryStore } from './db/memory.js';
 import type { ApiEnv } from './env.js';
@@ -24,12 +25,49 @@ function env(): ApiEnv {
     speechmaticsApiKey: null,
     assemblyAiApiKey: null,
     paddleWebhookSecret: PADDLE_SECRET,
+    paddleApiKey: 'api_test',
     paddleClientToken: null,
     paddleEnvironment: 'sandbox',
     paddlePriceByRevision: {},
     supabaseJwksUrl: null,
     supabaseJwtIssuer: null,
     corsOrigins: ['http://127.0.0.1:1440'],
+    checkoutDefaultUrl: 'http://127.0.0.1:1450/checkout?plan=starter',
+  };
+}
+
+function starterSubscription(userId: string): Subscription {
+  return {
+    id: `sub_${userId}`,
+    userId,
+    orgId: null,
+    paddleSubscriptionId: 'pad_starter',
+    paddleCustomerId: 'ctm_starter',
+    status: 'active',
+    planRevisionId: 'rev_starter_1',
+    currentPeriodEnd: NOW + 30 * 86_400_000,
+    createdAt: NOW,
+    canceledAt: null,
+  };
+}
+
+function makeStarterDeps(): AppDeps {
+  const store = new InMemoryStore();
+  const signer = generateSignerKeys();
+  const verifier = new StaticAuthVerifier(
+    new Map([['tok-starter', { userId: 'starter_user', isAdmin: false }]])
+  );
+  store.seedSubscription(starterSubscription('starter_user'));
+  return {
+    env: env(),
+    store,
+    verifier,
+    signer,
+    speechmatics: new FakeSpeechmaticsMinter(),
+    llm: new FakeLlmGateway(),
+    batch: new FakeBatchTranscriber(),
+    paddleBilling: fakePaddle,
+    now: () => NOW,
   };
 }
 
@@ -39,6 +77,7 @@ function proSubscription(userId: string): Subscription {
     userId,
     orgId: null,
     paddleSubscriptionId: 'pad_1',
+    paddleCustomerId: 'ctm_test',
     status: 'active',
     planRevisionId: 'rev_pro_1',
     currentPeriodEnd: NOW + 30 * 86_400_000,
@@ -46,6 +85,50 @@ function proSubscription(userId: string): Subscription {
     canceledAt: null,
   };
 }
+
+const fakePaddle: PaddleBillingApi = {
+  async getTransaction(transactionId: string) {
+    return {
+      id: transactionId,
+      subscriptionId: 'sub_pad_1',
+      customerId: 'ctm_test',
+      customData: { user_id: 'pro_user', plan_revision_id: 'rev_pro_1' },
+      status: 'completed',
+    };
+  },
+  async getSubscriptionDetails() {
+    return {
+      id: 'sub_pad_1',
+      customerId: 'ctm_test',
+      status: 'active',
+      customData: { user_id: 'pro_user', plan_revision_id: 'rev_pro_1' },
+      periodEndMs: NOW + 30 * 86_400_000,
+    };
+  },
+  async getSubscriptionCustomerId() {
+    return 'ctm_test';
+  },
+  async listPaymentMethods() {
+    return [
+      {
+        id: 'pm_1',
+        type: 'card',
+        cardBrand: 'visa',
+        last4: '4242',
+        expiryMonth: 12,
+        expiryYear: 2030,
+        savedAt: NOW,
+      },
+    ];
+  },
+  async createPortalSession() {
+    return {
+      overviewUrl: 'https://portal.test/overview',
+      updatePaymentUrl: 'https://portal.test/update',
+      cancelSubscriptionUrl: 'https://portal.test/cancel',
+    };
+  },
+};
 
 function makeDeps(): AppDeps {
   const store = new InMemoryStore();
@@ -66,6 +149,7 @@ function makeDeps(): AppDeps {
     speechmatics: new FakeSpeechmaticsMinter(),
     llm: new FakeLlmGateway(),
     batch: new FakeBatchTranscriber(),
+    paddleBilling: fakePaddle,
     now: () => NOW,
   };
 }
@@ -190,6 +274,24 @@ describe('/session/batch-token', () => {
     expect(body.region).toBeTruthy();
   });
 
+  it('mints a batch token for Starter without batchReprocess (first-time post-meeting)', async () => {
+    const res = await createApp(makeStarterDeps()).request(
+      '/session/batch-token',
+      json({ reprocess: false }, 'tok-starter')
+    );
+    expect(res.status).toBe(200);
+  });
+
+  it('blocks reprocess (402) when batchReprocess is not on plan', async () => {
+    const res = await createApp(makeStarterDeps()).request(
+      '/session/batch-token',
+      json({ reprocess: true }, 'tok-starter')
+    );
+    expect(res.status).toBe(402);
+    const body = (await res.json()) as { reason: string };
+    expect(body.reason).toBe('feature_not_in_plan');
+  });
+
   it('blocks (402) when minutes are exhausted', async () => {
     const deps = makeDeps();
     await deps.store.recordUsageEvents('pro_user', [
@@ -248,6 +350,29 @@ describe('/usage/ingest', () => {
     const second = await app.request('/usage/ingest', json({ events: [event] }, 'tok-pro'));
     expect(((await first.json()) as { accepted: number }).accepted).toBe(1);
     expect(((await second.json()) as { duplicates: number }).duplicates).toBe(1);
+    const rollup = await deps.store.getUsageRollup('pro_user');
+    expect(rollup.minutesUsed).toBe(2);
+  });
+
+  it('accepts usage events when client userId differs (JWT is authoritative)', async () => {
+    const deps = makeDeps();
+    const event: UsageEvent = {
+      clientEventId: '33333333-3333-4333-8333-333333333334',
+      userId: 'wrong_user',
+      kind: 'stt.stream.tick',
+      meetingId: 'm2',
+      billableSeconds: 300,
+      estCostUsd: 0,
+      createdAt: NOW,
+    };
+    const res = await createApp(deps).request(
+      '/usage/ingest',
+      json({ events: [event] }, 'tok-pro')
+    );
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { accepted: number }).accepted).toBe(1);
+    const rollup = await deps.store.getUsageRollup('pro_user');
+    expect(rollup.minutesUsed).toBe(5);
   });
 });
 
@@ -310,6 +435,67 @@ describe('/admin', () => {
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(body.users.some((u: { userId: string }) => u.userId === 'pro_user')).toBe(true);
+    expect(body.users[0].usageAdjustments).toBeDefined();
+  });
+
+  it('grants bonus usage and reflects it in entitlements', async () => {
+    const deps = makeDeps();
+    const app = createApp(deps);
+    const grant = await app.request(
+      '/admin/users/pro_user/usage-adjustment',
+      json({ direction: 'bonus', minutes: 100, aiCredits: 25 }, 'tok-admin')
+    );
+    expect(grant.status).toBe(200);
+    const grantBody = (await grant.json()) as {
+      usageAdjustments: { bonusMinutes: number; bonusAiCredits: number };
+    };
+    expect(grantBody.usageAdjustments.bonusMinutes).toBe(100);
+    expect(grantBody.usageAdjustments.bonusAiCredits).toBe(25);
+
+    const ent = await app.request('/me/entitlements', auth('tok-pro'));
+    const env = SignedEntitlement.parse(await ent.json());
+    expect(env.payload.includedMinutes).toBe(1300);
+    expect(env.payload.aiCredits).toBe(6025);
+  });
+
+  it('reduces recorded usage for the current period', async () => {
+    const deps = makeDeps();
+    await deps.store.recordUsageEvents('pro_user', [
+      {
+        clientEventId: '00000000-0000-4000-8000-000000000010',
+        userId: 'pro_user',
+        kind: 'stt.stream.tick',
+        meetingId: 'm1',
+        billableSeconds: 7200,
+        estCostUsd: 0,
+        createdAt: NOW,
+      },
+    ]);
+    const app = createApp(deps);
+    const reduce = await app.request(
+      '/admin/users/pro_user/usage-adjustment',
+      json({ direction: 'usage_reduction', minutes: 60 }, 'tok-admin')
+    );
+    expect(reduce.status).toBe(200);
+    const body = (await reduce.json()) as { usage: { minutesUsed: number } };
+    expect(body.usage.minutesUsed).toBe(60);
+
+    const users = await app.request('/admin/users', auth('tok-admin'));
+    const list = (await users.json()) as {
+      users: { userId: string; usage: { minutesUsed: number } }[];
+    };
+    expect(list.users.find((u) => u.userId === 'pro_user')?.usage.minutesUsed).toBe(60);
+  });
+
+  it('rejects usage reductions beyond recorded usage', async () => {
+    const deps = makeDeps();
+    const app = createApp(deps);
+    const res = await app.request(
+      '/admin/users/pro_user/usage-adjustment',
+      json({ direction: 'usage_reduction', minutes: 1 }, 'tok-admin')
+    );
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as { error: string }).error).toBe('reduction_exceeds_minutes_used');
   });
 
   it('returns global config defaults', async () => {
@@ -416,5 +602,59 @@ describe('/admin', () => {
     const body = (await res.json()) as { newAlerts: { sku: string }[]; pendingTotal: number };
     expect(body.newAlerts.some((a) => a.sku === 'rt_enhanced')).toBe(true);
     expect(body.pendingTotal).toBeGreaterThanOrEqual(1);
+  });
+});
+
+describe('/me/account + billing portal', () => {
+  it('returns account summary for authenticated users', async () => {
+    const res = await createApp(makeDeps()).request('/me/account', auth('tok-pro'));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      entitlement: { planSlug: string };
+      paymentMethods: unknown[];
+    };
+    expect(body.entitlement.planSlug).toBe('pro');
+    expect(body.paymentMethods.length).toBe(1);
+  });
+
+  it('creates a billing portal session', async () => {
+    const res = await createApp(makeDeps()).request(
+      '/billing/portal-session',
+      json({ intent: 'overview' }, 'tok-pro')
+    );
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { url: string }).url).toContain('portal.test');
+  });
+
+  it('syncs checkout from a Paddle transaction id', async () => {
+    const res = await createApp(makeDeps()).request(
+      '/billing/sync-checkout',
+      json({ transactionId: 'txn_test_1' }, 'tok-pro')
+    );
+    expect(res.status).toBe(200);
+    const account = await createApp(makeDeps()).request('/me/billing-status', auth('tok-pro'));
+    const body = (await account.json()) as { active: boolean; planSlug: string };
+    expect(body.active).toBe(true);
+    expect(body.planSlug).toBe('pro');
+  });
+});
+
+describe('admin finance', () => {
+  it('lists seeded transactions for dev pro user', async () => {
+    const res = await createApp(makeDeps()).request('/admin/transactions', auth('tok-admin'));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { transactions: { userId: string | null }[] };
+    expect(body.transactions.some((t) => t.userId === 'pro_user')).toBe(true);
+  });
+
+  it('returns revenue report for a date range', async () => {
+    const from = NOW - 90 * 86_400_000;
+    const res = await createApp(makeDeps()).request(
+      `/admin/revenue?from=${from}&to=${NOW + 60_000}`,
+      auth('tok-admin')
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { summary: { grossRevenueUsd: number } };
+    expect(body.summary.grossRevenueUsd).toBeGreaterThan(0);
   });
 });

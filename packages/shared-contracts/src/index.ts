@@ -66,6 +66,22 @@ export {
 } from './entitlements.js';
 
 export { AuditLogEntry } from './audit.js';
+export {
+  BILLING_TRANSACTION_KINDS,
+  BILLING_TRANSACTION_STATUSES,
+  AdminTransactionsQuery,
+  AdminTransactionsResponse,
+  BillingTransaction,
+  BillingTransactionKind,
+  BillingTransactionStatus,
+} from './billing-transaction.js';
+export {
+  AdminRevenueReport,
+  AdminRevenueReportQuery,
+  RevenueMonthBreakdownRow,
+  RevenuePlanBreakdownRow,
+  RevenueUsageSupportSummary,
+} from './finance-report.js';
 export { APP_USER_STATUSES, AppUser, AppUserStatus } from './app-user.js';
 export {
   CheckoutConfigResponse,
@@ -76,4 +92,21 @@ export {
   UpdateGlobalConfigRequest,
   UpdateUserStatusRequest,
   UserConfigOverrideRequest,
+  USAGE_ADJUSTMENT_DIRECTIONS,
+  UsageAdjustmentDirection,
+  UsageAdjustmentTotals,
+  UsageAdminAdjustment,
+  AdminUsageAdjustmentRequest,
+  AdminUsageAdjustmentResponse,
 } from './admin.js';
+
+export {
+  AccountPaymentMethod,
+  AccountPlanOption,
+  AccountSubscriptionView,
+  AccountSummaryResponse,
+  PortalSessionRequest,
+  PortalSessionResponse,
+  SyncCheckoutRequest,
+  BillingStatusResponse,
+} from './account.js';

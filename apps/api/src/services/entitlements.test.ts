@@ -42,4 +42,33 @@ describe('buildEntitlement', () => {
     expect(snap.minutesRemaining).toBe(0);
     expect(snap.status).toBe('canceled');
   });
+
+  it('includes admin bonus grants in included allowance', async () => {
+    const store = new InMemoryStore();
+    store.seedSubscription({
+      id: 'sub_1',
+      userId: 'user_bonus',
+      orgId: null,
+      paddleSubscriptionId: 'pad_1',
+      paddleCustomerId: 'ctm_1',
+      status: 'active',
+      planRevisionId: 'rev_pro_1',
+      currentPeriodEnd: NOW + 30 * 86_400_000,
+      createdAt: NOW,
+      canceledAt: null,
+    });
+    await store.recordUsageAdjustment({
+      userId: 'user_bonus',
+      periodStart: 0,
+      periodEnd: Number.MAX_SAFE_INTEGER,
+      direction: 'bonus',
+      minutes: 50,
+      aiCredits: 10,
+      actorUserId: 'admin_1',
+    });
+
+    const snap = await buildEntitlement(store, 'user_bonus', NOW, TTL);
+    expect(snap.includedMinutes).toBe(1250);
+    expect(snap.aiCredits).toBe(6010);
+  });
 });

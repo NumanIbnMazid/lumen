@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
+  AI_CREDIT_USD,
   VENDOR_PRICING_REFERENCE,
   buildPlanStudioSuggestions,
   canConsumeAiCredits,
@@ -12,7 +13,11 @@ import {
 } from '@lumen/billing-core';
 import type { PlanRevision, ProviderRateCard, UsageEvent } from '@lumen/shared-contracts';
 import {
+  AdminRevenueReportQuery,
+  AdminUsageAdjustmentRequest,
   CreatePlanRevisionRequest,
+  PortalSessionRequest,
+  SyncCheckoutRequest,
   TrialClaimRequest,
   UpdateGlobalConfigRequest,
   UpdatePlanRevisionRequest,
@@ -24,23 +29,30 @@ import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { z } from 'zod';
 import { type AuthVerifier, type AuthedUser, bearerFromHeader } from './auth/verifier.js';
+import { type PaddleBillingApi, createPaddleBillingApi } from './billing/paddle-api.js';
 import { type PaddleEvent, mapPaddleEvent, verifyPaddleSignature } from './billing/paddle.js';
+import { mapPaddleTransactionEvent } from './billing/transaction-map.js';
 import { type SignerKeys, signPayload } from './crypto/signing.js';
 import type { ControlPlaneStore } from './db/port.js';
 import type { ApiEnv } from './env.js';
 import type { BatchTranscriber } from './providers/batch.js';
 import type { LlmGateway, LlmMessage } from './providers/llm.js';
 import type { SpeechmaticsTokenMinter } from './providers/speechmatics.js';
+import { buildAccountSummary, createBillingPortalUrl } from './services/account.js';
 import {
   PlanRevisionUpdateError,
   createPlanRevisionFromBase,
   updatePlanRevision,
 } from './services/admin-plans.js';
+import { ensureAppUser } from './services/app-user.js';
 import { recordAudit } from './services/audit.js';
+import { isBillableEntitlement, syncCheckoutTransaction } from './services/billing-sync.js';
 import { buildEffectiveConfig } from './services/config.js';
 import { buildEntitlement } from './services/entitlements.js';
+import { buildAdminRevenueReport } from './services/finance-admin.js';
 import { buildPricingMonitorReport, runPricingMonitor } from './services/pricing-monitor.js';
 import { claimTrial } from './services/trial.js';
+import { applyAdminUsageAdjustment, resolveEffectiveUsage } from './services/usage-adjustments.js';
 
 export interface AppDeps {
   env: ApiEnv;
@@ -50,6 +62,7 @@ export interface AppDeps {
   speechmatics: SpeechmaticsTokenMinter;
   llm: LlmGateway;
   batch: BatchTranscriber;
+  paddleBilling?: PaddleBillingApi;
   /** Injectable clock for deterministic tests. */
   now?: () => number;
 }
@@ -58,6 +71,22 @@ const SESSION_TOKEN_TTL_SECONDS = 60;
 const BATCH_TOKEN_TTL_SECONDS = 900;
 const RECAP_MAX_TOKENS = 16_384;
 const CHAT_MAX_TOKENS = 1_024;
+
+const SPEECHMATICS_UNCONFIGURED_BODY = {
+  error: 'speechmatics_unconfigured',
+  message:
+    'LUMEN_SPEECHMATICS_API_KEY is not set on this API host. Batch and live STT cannot run until the operator configures it.',
+} as const;
+
+/** Block token mint when the operator has not configured Speechmatics (except Vitest). */
+function speechmaticsUnconfiguredResponse(
+  c: { json: (body: unknown, status: number) => Response },
+  env: ApiEnv
+): Response | null {
+  if (env.speechmaticsApiKey) return null;
+  if (process.env.VITEST === 'true') return null;
+  return c.json(SPEECHMATICS_UNCONFIGURED_BODY, 503);
+}
 
 const AiProxyRequest = z.object({
   meetingId: z.string().min(1),
@@ -77,6 +106,11 @@ const BatchRequest = z.object({
   meetingId: z.string().min(1),
   durationSeconds: z.number().int().nonnegative(),
   language: z.string().min(1),
+  /** Explicit high-accuracy re-transcribe (Pro+). First-time post-meeting batch omits this. */
+  reprocess: z.boolean().optional().default(false),
+});
+const BatchTokenRequest = z.object({
+  reprocess: z.boolean().optional().default(false),
 });
 const DriftCheckRequest = z.object({
   observations: z
@@ -125,6 +159,12 @@ function corsOrigins(env: ApiEnv): string[] {
 export function createApp(deps: AppDeps): Hono {
   const app = new Hono();
   const now = deps.now ?? Date.now;
+  const paddleBilling =
+    deps.paddleBilling ??
+    createPaddleBillingApi({
+      apiKey: deps.env.paddleApiKey,
+      environment: deps.env.paddleEnvironment,
+    });
 
   // Browser apps (admin dashboard, landing) call the API from a different origin in dev.
   app.use(
@@ -140,7 +180,7 @@ export function createApp(deps: AppDeps): Hono {
 
   // --- authenticated user routes ---------------------------------------
   app.get('/me/entitlements', async (c) => {
-    const user = await authed(c.req.header('authorization'), deps.verifier);
+    const user = await authed(c.req.header('authorization'), deps);
     if (!user) return c.json({ error: 'unauthorized' }, 401);
     const payload = await buildEntitlement(deps.store, user.userId, now(), deps.env.snapshotTtlMs);
     return c.json({
@@ -152,7 +192,7 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   app.get('/me/config', async (c) => {
-    const user = await authed(c.req.header('authorization'), deps.verifier);
+    const user = await authed(c.req.header('authorization'), deps);
     if (!user) return c.json({ error: 'unauthorized' }, 401);
     const payload = await buildEffectiveConfig(deps.store, user.userId);
     return c.json({
@@ -163,9 +203,86 @@ export function createApp(deps: AppDeps): Hono {
     });
   });
 
+  app.get('/me/account', async (c) => {
+    const user = await authed(c.req.header('authorization'), deps);
+    if (!user) return c.json({ error: 'unauthorized' }, 401);
+    const summary = await buildAccountSummary({
+      store: deps.store,
+      userId: user.userId,
+      nowMs: now(),
+      env: deps.env,
+      paddle: paddleBilling,
+    });
+    return c.json(summary);
+  });
+
+  app.get('/me/billing-status', async (c) => {
+    const user = await authed(c.req.header('authorization'), deps);
+    if (!user) return c.json({ error: 'unauthorized' }, 401);
+    const entitlement = await buildEntitlement(
+      deps.store,
+      user.userId,
+      now(),
+      deps.env.snapshotTtlMs
+    );
+    const subscription = await deps.store.getSubscriptionByUser(user.userId);
+    return c.json({
+      active: isBillableEntitlement(entitlement.planSlug, entitlement.status),
+      planSlug: entitlement.planSlug,
+      status: entitlement.status,
+      hasSubscription: subscription !== null,
+    });
+  });
+
+  app.post('/billing/sync-checkout', async (c) => {
+    const user = await authed(c.req.header('authorization'), deps);
+    if (!user) return c.json({ error: 'unauthorized' }, 401);
+    const body = SyncCheckoutRequest.safeParse(await safeJson(c));
+    if (!body.success) return c.json({ error: 'bad_request' }, 400);
+    const result = await syncCheckoutTransaction({
+      store: deps.store,
+      userId: user.userId,
+      transactionId: body.data.transactionId,
+      nowMs: now(),
+      env: deps.env,
+      paddle: paddleBilling,
+    });
+    if (!result.ok) {
+      const code =
+        result.reason === 'forbidden'
+          ? 403
+          : result.reason === 'paddle_api_not_configured'
+            ? 503
+            : 409;
+      return c.json({ error: result.reason }, code);
+    }
+    return c.json({ ok: true, subscription: result.subscription });
+  });
+
+  app.post('/billing/portal-session', async (c) => {
+    const user = await authed(c.req.header('authorization'), deps);
+    if (!user) return c.json({ error: 'unauthorized' }, 401);
+    const body = PortalSessionRequest.safeParse(await safeJson(c));
+    if (!body.success) return c.json({ error: 'bad_request' }, 400);
+    try {
+      const url = await createBillingPortalUrl({
+        store: deps.store,
+        userId: user.userId,
+        intent: body.data.intent,
+        paddle: paddleBilling,
+      });
+      return c.json({ url, intent: body.data.intent });
+    } catch (err) {
+      const code = err instanceof Error ? err.message : 'portal_unavailable';
+      if (code === 'no_subscription') return c.json({ error: code }, 404);
+      if (code === 'no_paddle_customer') return c.json({ error: code }, 409);
+      return c.json({ error: 'portal_unavailable' }, 503);
+    }
+  });
+
   // --- live session token mint -----------------------------------------
   app.post('/session/token', async (c) => {
-    const user = await authed(c.req.header('authorization'), deps.verifier);
+    const user = await authed(c.req.header('authorization'), deps);
     if (!user) return c.json({ error: 'unauthorized' }, 401);
     const body = SessionTokenRequest.safeParse(await safeJson(c));
     if (!body.success) return c.json({ error: 'bad_request' }, 400);
@@ -182,6 +299,9 @@ export function createApp(deps: AppDeps): Hono {
       const code = decision.reason === 'concurrency_limit' ? 429 : 402;
       return c.json({ error: 'blocked', reason: decision.reason }, code);
     }
+
+    const speechmaticsBlocked = speechmaticsUnconfiguredResponse(c, deps.env);
+    if (speechmaticsBlocked) return speechmaticsBlocked;
 
     const config = await buildEffectiveConfig(deps.store, user.userId);
     const token = await deps.speechmatics.mintRealtimeToken({
@@ -201,7 +321,7 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   app.post('/session/close', async (c) => {
-    const user = await authed(c.req.header('authorization'), deps.verifier);
+    const user = await authed(c.req.header('authorization'), deps);
     if (!user) return c.json({ error: 'unauthorized' }, 401);
     const body = SessionCloseRequest.safeParse(await safeJson(c));
     if (!body.success) return c.json({ error: 'bad_request' }, 400);
@@ -210,20 +330,33 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   app.post('/session/batch-token', async (c) => {
-    const user = await authed(c.req.header('authorization'), deps.verifier);
+    const user = await authed(c.req.header('authorization'), deps);
     if (!user) return c.json({ error: 'unauthorized' }, 401);
+    const body = BatchTokenRequest.safeParse(await safeJson(c));
+    if (!body.success) return c.json({ error: 'bad_request' }, 400);
     const entitlement = await buildEntitlement(
       deps.store,
       user.userId,
       now(),
       deps.env.snapshotTtlMs
     );
-    const feature = checkFeature(entitlement, 'batchReprocess');
-    if (!feature.allow) return c.json({ error: 'blocked', reason: feature.reason }, 402);
+    if (body.data.reprocess) {
+      const feature = checkFeature(entitlement, 'batchReprocess');
+      if (!feature.allow) return c.json({ error: 'blocked', reason: feature.reason }, 402);
+    } else if (!isBillableEntitlement(entitlement.planSlug, entitlement.status)) {
+      return c.json({ error: 'blocked', reason: 'subscription_inactive' }, 402);
+    }
     if (entitlement.minutesRemaining <= 0)
       return c.json({ error: 'blocked', reason: 'minutes_exhausted' }, 402);
-    const token = await deps.speechmatics.mintBatchToken({ ttlSeconds: BATCH_TOKEN_TTL_SECONDS });
+
+    const speechmaticsBlocked = speechmaticsUnconfiguredResponse(c, deps.env);
+    if (speechmaticsBlocked) return speechmaticsBlocked;
+
     const config = await buildEffectiveConfig(deps.store, user.userId);
+    const token = await deps.speechmatics.mintBatchToken({
+      region: config.region.value,
+      ttlSeconds: BATCH_TOKEN_TTL_SECONDS,
+    });
     return c.json({
       token: token.token,
       expiresAtMs: token.expiresAtMs,
@@ -237,7 +370,7 @@ export function createApp(deps: AppDeps): Hono {
 
   // --- batch re-transcription gate -------------------------------------
   app.post('/transcribe/batch', async (c) => {
-    const user = await authed(c.req.header('authorization'), deps.verifier);
+    const user = await authed(c.req.header('authorization'), deps);
     if (!user) return c.json({ error: 'unauthorized' }, 401);
     const body = BatchRequest.safeParse(await safeJson(c));
     if (!body.success) return c.json({ error: 'bad_request' }, 400);
@@ -248,8 +381,12 @@ export function createApp(deps: AppDeps): Hono {
       now(),
       deps.env.snapshotTtlMs
     );
-    const feature = checkFeature(entitlement, 'batchReprocess');
-    if (!feature.allow) return c.json({ error: 'blocked', reason: feature.reason }, 402);
+    if (body.data.reprocess) {
+      const feature = checkFeature(entitlement, 'batchReprocess');
+      if (!feature.allow) return c.json({ error: 'blocked', reason: feature.reason }, 402);
+    } else if (!isBillableEntitlement(entitlement.planSlug, entitlement.status)) {
+      return c.json({ error: 'blocked', reason: 'subscription_inactive' }, 402);
+    }
     if (entitlement.minutesRemaining <= 0)
       return c.json({ error: 'blocked', reason: 'minutes_exhausted' }, 402);
 
@@ -265,12 +402,12 @@ export function createApp(deps: AppDeps): Hono {
 
   // --- usage ingest (idempotent) ----------------------------------------
   app.post('/usage/ingest', async (c) => {
-    const user = await authed(c.req.header('authorization'), deps.verifier);
+    const user = await authed(c.req.header('authorization'), deps);
     if (!user) return c.json({ error: 'unauthorized' }, 401);
     const parsed = UsageIngestRequest.safeParse(await safeJson(c));
     if (!parsed.success) return c.json({ error: 'bad_request' }, 400);
-    // Reject events that claim to belong to another user.
-    const events = parsed.data.events.filter((e) => e.userId === user.userId);
+    // Authoritative user id comes from the JWT — never trust (or drop) client-supplied userId.
+    const events = parsed.data.events.map((e) => ({ ...e, userId: user.userId }));
     const result = await deps.store.recordUsageEvents(user.userId, events);
     return c.json(result);
   });
@@ -299,27 +436,33 @@ export function createApp(deps: AppDeps): Hono {
 
     const sub = mapPaddleEvent(event, now());
     if (sub) await deps.store.upsertSubscription(sub);
+
+    const plans = await deps.store.listPlanRevisions();
+    const planById = new Map(plans.map((p) => [p.id, p]));
+    const txn = mapPaddleTransactionEvent(event, now(), planById);
+    if (txn) await deps.store.upsertBillingTransaction(txn);
+
     await deps.store.markWebhookProcessed(event.event_id);
     return c.json({ ok: true });
   });
 
   // --- admin (separate auth claim) --------------------------------------
   app.get('/admin/plans', async (c) => {
-    const auth = await adminUser(c.req.header('authorization'), deps.verifier);
+    const auth = await adminUser(c.req.header('authorization'), deps);
     const denied = adminDenied(c, auth);
     if (denied) return denied;
     return c.json({ plans: await deps.store.listPlanRevisions() });
   });
 
   app.get('/admin/rate-cards', async (c) => {
-    const auth = await adminUser(c.req.header('authorization'), deps.verifier);
+    const auth = await adminUser(c.req.header('authorization'), deps);
     const denied = adminDenied(c, auth);
     if (denied) return denied;
     return c.json({ rateCards: await deps.store.listRateCards() });
   });
 
   app.post('/admin/drift-check', async (c) => {
-    const auth = await adminUser(c.req.header('authorization'), deps.verifier);
+    const auth = await adminUser(c.req.header('authorization'), deps);
     const denied = adminDenied(c, auth);
     if (denied) return denied;
     const body = DriftCheckRequest.safeParse(await safeJson(c));
@@ -338,7 +481,7 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   app.get('/admin/pricing-alerts', async (c) => {
-    const auth = await adminUser(c.req.header('authorization'), deps.verifier);
+    const auth = await adminUser(c.req.header('authorization'), deps);
     const denied = adminDenied(c, auth);
     if (denied) return denied;
     return c.json({
@@ -348,7 +491,7 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   app.post('/admin/pricing-monitor/run', async (c) => {
-    const auth = await adminUser(c.req.header('authorization'), deps.verifier);
+    const auth = await adminUser(c.req.header('authorization'), deps);
     const denied = adminDenied(c, auth);
     if (denied) return denied;
     const result = await runPricingMonitor(deps.store, now);
@@ -356,7 +499,7 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   app.get('/admin/pricing-monitor/report', async (c) => {
-    const auth = await adminUser(c.req.header('authorization'), deps.verifier);
+    const auth = await adminUser(c.req.header('authorization'), deps);
     const denied = adminDenied(c, auth);
     if (denied) return denied;
     const report = await buildPricingMonitorReport(deps.store);
@@ -364,7 +507,7 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   app.get('/admin/plan-studio', async (c) => {
-    const auth = await adminUser(c.req.header('authorization'), deps.verifier);
+    const auth = await adminUser(c.req.header('authorization'), deps);
     const denied = adminDenied(c, auth);
     if (denied) return denied;
     const targetRaw = c.req.query('targetMargin');
@@ -382,7 +525,7 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   app.post('/admin/pricing-alerts/:id/approve', async (c) => {
-    const auth = await adminUser(c.req.header('authorization'), deps.verifier);
+    const auth = await adminUser(c.req.header('authorization'), deps);
     const denied = adminDenied(c, auth);
     if (denied) return denied;
     const id = c.req.param('id');
@@ -419,7 +562,7 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   app.post('/admin/pricing-alerts/:id/dismiss', async (c) => {
-    const auth = await adminUser(c.req.header('authorization'), deps.verifier);
+    const auth = await adminUser(c.req.header('authorization'), deps);
     const denied = adminDenied(c, auth);
     if (denied) return denied;
     const id = c.req.param('id');
@@ -436,7 +579,7 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   app.get('/admin/overview', async (c) => {
-    const auth = await adminUser(c.req.header('authorization'), deps.verifier);
+    const auth = await adminUser(c.req.header('authorization'), deps);
     const denied = adminDenied(c, auth);
     if (denied) return denied;
     const [plans, subs, monitor, rateCards] = await Promise.all([
@@ -460,7 +603,7 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   app.get('/admin/users', async (c) => {
-    const auth = await adminUser(c.req.header('authorization'), deps.verifier);
+    const auth = await adminUser(c.req.header('authorization'), deps);
     const denied = adminDenied(c, auth);
     if (denied) return denied;
     const [subs, trials, plans] = await Promise.all([
@@ -476,7 +619,10 @@ export function createApp(deps: AppDeps): Hono {
       [...userIds].map(async (userId) => {
         const subscription = subs.find((s) => s.userId === userId) ?? null;
         const trial = trials.find((t) => t.userId === userId) ?? null;
-        const usage = await deps.store.getUsageRollup(userId);
+        const { effective: usage, adjustments: usageAdjustments } = await resolveEffectiveUsage(
+          deps.store,
+          userId
+        );
         const activeSessions = await deps.store.getActiveSessionCount(userId);
         const plan = subscription
           ? (planById.get(subscription.planRevisionId) ?? null)
@@ -485,14 +631,14 @@ export function createApp(deps: AppDeps): Hono {
                 .filter((p) => p.planSlug === 'trial')
                 .sort((a, b) => b.version - a.version)[0] ?? null)
             : null;
-        return { userId, subscription, trial, usage, activeSessions, plan };
+        return { userId, subscription, trial, usage, usageAdjustments, activeSessions, plan };
       })
     );
     return c.json({ users });
   });
 
   app.get('/admin/config', async (c) => {
-    const auth = await adminUser(c.req.header('authorization'), deps.verifier);
+    const auth = await adminUser(c.req.header('authorization'), deps);
     const denied = adminDenied(c, auth);
     if (denied) return denied;
     const defaults = await deps.store.getGlobalConfigDefaults();
@@ -500,7 +646,7 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   app.put('/admin/config', async (c) => {
-    const auth = await adminUser(c.req.header('authorization'), deps.verifier);
+    const auth = await adminUser(c.req.header('authorization'), deps);
     const denied = adminDenied(c, auth);
     if (denied) return denied;
     const body = UpdateGlobalConfigRequest.safeParse(await safeJson(c));
@@ -518,7 +664,7 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   app.delete('/admin/config', async (c) => {
-    const auth = await adminUser(c.req.header('authorization'), deps.verifier);
+    const auth = await adminUser(c.req.header('authorization'), deps);
     const denied = adminDenied(c, auth);
     if (denied) return denied;
     await deps.store.setGlobalConfigDefaults({});
@@ -532,7 +678,7 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   app.post('/admin/plans/revisions', async (c) => {
-    const auth = await adminUser(c.req.header('authorization'), deps.verifier);
+    const auth = await adminUser(c.req.header('authorization'), deps);
     const denied = adminDenied(c, auth);
     if (denied) return denied;
     const body = CreatePlanRevisionRequest.safeParse(await safeJson(c));
@@ -552,7 +698,7 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   app.patch('/admin/plans/revisions/:id', async (c) => {
-    const auth = await adminUser(c.req.header('authorization'), deps.verifier);
+    const auth = await adminUser(c.req.header('authorization'), deps);
     const denied = adminDenied(c, auth);
     if (denied) return denied;
     const body = UpdatePlanRevisionRequest.safeParse(await safeJson(c));
@@ -579,7 +725,7 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   app.delete('/admin/plans/revisions/:id', async (c) => {
-    const auth = await adminUser(c.req.header('authorization'), deps.verifier);
+    const auth = await adminUser(c.req.header('authorization'), deps);
     const denied = adminDenied(c, auth);
     if (denied) return denied;
     const id = c.req.param('id');
@@ -598,7 +744,7 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   app.delete('/admin/rate-cards/:id', async (c) => {
-    const auth = await adminUser(c.req.header('authorization'), deps.verifier);
+    const auth = await adminUser(c.req.header('authorization'), deps);
     const denied = adminDenied(c, auth);
     if (denied) return denied;
     const id = c.req.param('id');
@@ -614,7 +760,7 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   app.delete('/admin/pricing-alerts/:id', async (c) => {
-    const auth = await adminUser(c.req.header('authorization'), deps.verifier);
+    const auth = await adminUser(c.req.header('authorization'), deps);
     const denied = adminDenied(c, auth);
     if (denied) return denied;
     const id = c.req.param('id');
@@ -630,7 +776,7 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   app.patch('/admin/users/:id/status', async (c) => {
-    const auth = await adminUser(c.req.header('authorization'), deps.verifier);
+    const auth = await adminUser(c.req.header('authorization'), deps);
     const denied = adminDenied(c, auth);
     if (denied) return denied;
     const userId = c.req.param('id');
@@ -647,7 +793,7 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   app.put('/admin/users/:id/config-override', async (c) => {
-    const auth = await adminUser(c.req.header('authorization'), deps.verifier);
+    const auth = await adminUser(c.req.header('authorization'), deps);
     const denied = adminDenied(c, auth);
     if (denied) return denied;
     const userId = c.req.param('id');
@@ -663,8 +809,91 @@ export function createApp(deps: AppDeps): Hono {
     return c.json({ ok: true, override: body.data });
   });
 
+  app.post('/admin/users/:id/usage-adjustment', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const userId = c.req.param('id');
+    const body = AdminUsageAdjustmentRequest.safeParse(await safeJson(c));
+    if (!body.success) return c.json({ error: 'bad_request' }, 400);
+    const result = await applyAdminUsageAdjustment(
+      deps.store,
+      userId,
+      body.data,
+      typeof auth === 'object' ? auth.userId : null,
+      now()
+    );
+    if (!result.ok) {
+      if (result.status === 409) return c.json({ error: result.error }, 409);
+      return c.json({ error: result.error }, 400);
+    }
+    await recordAudit(deps.store, {
+      actorUserId: typeof auth === 'object' ? auth.userId : null,
+      action: 'user.usage_adjustment',
+      target: userId,
+      detail: {
+        direction: body.data.direction,
+        minutes: body.data.minutes ?? 0,
+        aiCredits: body.data.aiCredits ?? 0,
+        adjustmentId: result.response.adjustment.id,
+      },
+    });
+    return c.json(result.response);
+  });
+
+  app.get('/admin/transactions', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const fromMs = parseQueryEpoch(c.req.query('from'));
+    const toMs = parseQueryEpoch(c.req.query('to'));
+    const userId = c.req.query('userId')?.trim() || undefined;
+    const limit = Number.parseInt(c.req.query('limit') ?? '500', 10);
+    const transactions = await deps.store.listBillingTransactions({
+      ...(fromMs !== null ? { fromMs } : {}),
+      ...(toMs !== null ? { toMs } : {}),
+      ...(userId ? { userId } : {}),
+      limit: Number.isFinite(limit) ? Math.min(limit, 500) : 500,
+    });
+    return c.json({ transactions, total: transactions.length });
+  });
+
+  app.get('/admin/users/:id/transactions', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const userId = c.req.param('id');
+    const fromMs = parseQueryEpoch(c.req.query('from'));
+    const toMs = parseQueryEpoch(c.req.query('to'));
+    const transactions = await deps.store.listBillingTransactions({
+      userId,
+      ...(fromMs !== null ? { fromMs } : {}),
+      ...(toMs !== null ? { toMs } : {}),
+      limit: 500,
+    });
+    return c.json({ transactions, total: transactions.length });
+  });
+
+  app.get('/admin/revenue', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const fromMs = parseQueryEpoch(c.req.query('from'));
+    const toMs = parseQueryEpoch(c.req.query('to'));
+    if (fromMs === null || toMs === null || toMs <= fromMs) {
+      return c.json(
+        { error: 'bad_request', message: 'from and to query params required (epoch ms)' },
+        400
+      );
+    }
+    const parsed = AdminRevenueReportQuery.safeParse({ from: fromMs, to: toMs });
+    if (!parsed.success) return c.json({ error: 'bad_request' }, 400);
+    const report = await buildAdminRevenueReport(deps.store, parsed.data.from, parsed.data.to);
+    return c.json(report);
+  });
+
   app.get('/admin/audit', async (c) => {
-    const auth = await adminUser(c.req.header('authorization'), deps.verifier);
+    const auth = await adminUser(c.req.header('authorization'), deps);
     const denied = adminDenied(c, auth);
     if (denied) return denied;
     const limit = Number.parseInt(c.req.query('limit') ?? '100', 10);
@@ -683,6 +912,7 @@ export function createApp(deps: AppDeps): Hono {
     return c.json({
       paddleClientToken: deps.env.paddleClientToken,
       paddleEnvironment: deps.env.paddleEnvironment,
+      defaultCheckoutUrl: deps.env.checkoutDefaultUrl,
       prices: plans.map((p) => ({
         planSlug: p.planSlug,
         revisionId: p.id,
@@ -692,7 +922,7 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   app.post('/trial/claim', async (c) => {
-    const user = await authed(c.req.header('authorization'), deps.verifier);
+    const user = await authed(c.req.header('authorization'), deps);
     if (!user) return c.json({ error: 'unauthorized' }, 401);
     const body = TrialClaimRequest.safeParse(await safeJson(c));
     if (!body.success) return c.json({ error: 'bad_request' }, 400);
@@ -702,6 +932,12 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   return app;
+}
+
+function parseQueryEpoch(raw: string | undefined): number | null {
+  if (!raw?.trim()) return null;
+  const n = Number.parseInt(raw, 10);
+  return Number.isFinite(n) ? n : null;
 }
 
 function resolvePaddlePriceId(
@@ -721,19 +957,25 @@ function latestPublicRevisionPerSlug(revisions: readonly PlanRevision[]): PlanRe
   return [...bySlug.values()];
 }
 
-async function authed(header: string | null | undefined, verifier: AuthVerifier) {
+async function authed(
+  header: string | null | undefined,
+  deps: Pick<AppDeps, 'verifier' | 'store'>
+): Promise<AuthedUser | null> {
   const token = bearerFromHeader(header);
   if (!token) return null;
-  return verifier.verify(token);
+  const user = await deps.verifier.verify(token);
+  if (!user) return null;
+  await ensureAppUser(deps.store, user);
+  return user;
 }
 
 type AdminAuthResult = AuthedUser | 'unauthorized' | 'forbidden';
 
 async function adminUser(
   header: string | null | undefined,
-  verifier: AuthVerifier
+  deps: Pick<AppDeps, 'verifier' | 'store'>
 ): Promise<AdminAuthResult> {
-  const user = await authed(header, verifier);
+  const user = await authed(header, deps);
   if (!user) return 'unauthorized';
   if (!user.isAdmin) return 'forbidden';
   return user;
@@ -759,7 +1001,7 @@ async function safeJson(c: any): Promise<unknown> {
 
 // biome-ignore lint/suspicious/noExplicitAny: Hono context type varies by route
 async function proxyAi(c: any, deps: AppDeps, now: () => number, kind: 'recap' | 'chat') {
-  const user = await authed(c.req.header('authorization'), deps.verifier);
+  const user = await authed(c.req.header('authorization'), deps);
   if (!user) return c.json({ error: 'unauthorized' }, 401);
   const body = AiProxyRequest.safeParse(await safeJson(c));
   if (!body.success) return c.json({ error: 'bad_request' }, 400);
@@ -779,6 +1021,11 @@ async function proxyAi(c: any, deps: AppDeps, now: () => number, kind: 'recap' |
   const cards = await deps.store.listRateCards();
   const model = kind === 'recap' ? config.recapModel : config.chatModel;
   const { inRate, outRate } = llmRates(cards, model);
+  if (inRate === 0 && outRate === 0) {
+    console.warn(
+      `[lumen-api] no rate card for model ${model}; LLM usage will bill the minimum credit unit`
+    );
+  }
 
   // Pre-check on an estimate so a tenant at zero credits is blocked up front.
   const inChars = (body.data.messages as LlmMessage[]).reduce((n, m) => n + m.content.length, 0);
@@ -794,7 +1041,10 @@ async function proxyAi(c: any, deps: AppDeps, now: () => number, kind: 'recap' |
     responseFormat: kind === 'recap' ? { type: 'json_object' } : undefined,
   });
 
-  const costUsd = llmCostUsd(result.inTokens, result.outTokens, inRate, outRate);
+  let costUsd = llmCostUsd(result.inTokens, result.outTokens, inRate, outRate);
+  if (costUsd === 0 && (result.inTokens > 0 || result.outTokens > 0)) {
+    costUsd = AI_CREDIT_USD;
+  }
   const event: UsageEvent = {
     clientEventId: randomUUID(),
     userId: user.userId,

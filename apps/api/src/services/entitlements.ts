@@ -1,11 +1,18 @@
-import { resolveSubscriptionRevision, selectDefaultRevision } from '@lumen/billing-core';
+import {
+  effectiveIncludedCredits,
+  effectiveIncludedMinutes,
+  resolveSubscriptionRevision,
+  selectDefaultRevision,
+} from '@lumen/billing-core';
 import type {
   EntitlementSnapshot,
   PlanFeatureFlags,
   PlanRevision,
   Subscription,
+  UsageAdjustmentTotals,
 } from '@lumen/shared-contracts';
 import type { ControlPlaneStore } from '../db/port.js';
+import { withEffectiveUsage } from './usage-adjustments.js';
 
 const NO_FEATURES: PlanFeatureFlags = {
   aiAssistant: false,
@@ -38,7 +45,13 @@ export async function buildEntitlement(
   snapshotTtlMs: number
 ): Promise<EntitlementSnapshot> {
   const subscription = await store.getSubscriptionByUser(userId);
-  const rollup = await store.getUsageRollup(userId);
+  const rawRollup = await store.getUsageRollup(userId);
+  const adjustments = await store.getUsageAdjustmentTotals(
+    userId,
+    rawRollup.periodStart,
+    rawRollup.periodEnd
+  );
+  const rollup = withEffectiveUsage(rawRollup, adjustments);
 
   let revision: PlanRevision | undefined;
   let status: EntitlementSnapshot['status'] = 'canceled';
@@ -70,6 +83,7 @@ export async function buildEntitlement(
         periodEnd,
         nowMs,
         snapshotTtlMs,
+        adjustments,
       });
     }
   }
@@ -85,6 +99,7 @@ export async function buildEntitlement(
     periodEnd,
     nowMs,
     snapshotTtlMs,
+    adjustments,
   });
 }
 
@@ -107,9 +122,10 @@ function finalize(args: {
   periodEnd: number;
   nowMs: number;
   snapshotTtlMs: number;
+  adjustments: UsageAdjustmentTotals;
 }): EntitlementSnapshot {
-  const includedMinutes = args.includedMinutes;
-  const aiCredits = args.aiCredits;
+  const includedMinutes = effectiveIncludedMinutes(args.includedMinutes, args.adjustments);
+  const aiCredits = effectiveIncludedCredits(args.aiCredits, args.adjustments);
   return {
     userId: args.userId,
     planSlug: args.revision?.planSlug ?? 'none',

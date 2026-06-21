@@ -8,6 +8,7 @@ import { type JWTPayload, createRemoteJWKSet, jwtVerify } from 'jose';
 export interface AuthedUser {
   userId: string;
   isAdmin: boolean;
+  email?: string | null;
 }
 
 export interface AuthVerifier {
@@ -87,7 +88,8 @@ export class SupabaseJwtVerifier implements AuthVerifier {
       });
       const userId = typeof payload.sub === 'string' ? payload.sub : null;
       if (!userId) return null;
-      return { userId, isAdmin: readAdminClaim(payload) };
+      const email = typeof payload.email === 'string' ? payload.email : null;
+      return { userId, isAdmin: readAdminClaim(payload), email };
     } catch {
       return null;
     }

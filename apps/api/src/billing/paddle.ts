@@ -58,12 +58,38 @@ const STATUS_MAP: Record<string, SubscriptionStatus> = {
   canceled: 'canceled',
 };
 
+/** Build a control-plane subscription row from Paddle subscription fields. */
+export function mapPaddleSubscriptionRecord(args: {
+  paddleSubscriptionId: string;
+  paddleCustomerId?: string | null;
+  status?: string;
+  userId: string;
+  planRevisionId: string;
+  periodEndMs: number;
+  nowMs: number;
+}): Subscription {
+  const status = STATUS_MAP[args.status ?? ''] ?? 'past_due';
+  return {
+    id: `sub_${args.paddleSubscriptionId}`,
+    userId: args.userId,
+    orgId: null,
+    paddleSubscriptionId: args.paddleSubscriptionId,
+    paddleCustomerId: args.paddleCustomerId ?? null,
+    status,
+    planRevisionId: args.planRevisionId,
+    currentPeriodEnd: args.periodEndMs,
+    createdAt: args.nowMs,
+    canceledAt: status === 'canceled' ? args.nowMs : null,
+  };
+}
+
 export interface PaddleEvent {
   event_id: string;
   event_type: string;
   data: {
     id: string;
     status?: string;
+    customer_id?: string;
     custom_data?: { user_id?: string; plan_revision_id?: string };
     current_billing_period?: { ends_at?: string };
   };
@@ -80,20 +106,17 @@ export function mapPaddleEvent(event: PaddleEvent, nowMs: number): Subscription 
   const planRevisionId = event.data.custom_data?.plan_revision_id;
   if (!userId || !planRevisionId) return null;
 
-  const status = STATUS_MAP[event.data.status ?? ''] ?? 'past_due';
   const periodEnd = event.data.current_billing_period?.ends_at
     ? Date.parse(event.data.current_billing_period.ends_at)
     : nowMs;
 
-  return {
-    id: `sub_${event.data.id}`,
-    userId,
-    orgId: null,
+  return mapPaddleSubscriptionRecord({
     paddleSubscriptionId: event.data.id,
-    status,
+    paddleCustomerId: event.data.customer_id ?? null,
+    status: event.data.status,
+    userId,
     planRevisionId,
-    currentPeriodEnd: Number.isFinite(periodEnd) ? periodEnd : nowMs,
-    createdAt: nowMs,
-    canceledAt: status === 'canceled' ? nowMs : null,
-  };
+    periodEndMs: Number.isFinite(periodEnd) ? periodEnd : nowMs,
+    nowMs,
+  });
 }

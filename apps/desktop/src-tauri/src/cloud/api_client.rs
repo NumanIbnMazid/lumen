@@ -28,6 +28,7 @@ pub fn api_base_url() -> Option<String> {
 }
 
 /// Release builds set `LUMEN_MANAGED_RELEASE=1` at compile time to disable BYOK paths.
+#[allow(dead_code)]
 pub fn managed_release_build() -> bool {
     matches!(
         option_env!("LUMEN_MANAGED_RELEASE"),
@@ -63,6 +64,7 @@ fn client(timeout_secs: u64) -> Result<Client, String> {
 #[serde(rename_all = "camelCase")]
 pub struct BatchTokenResponse {
     pub token: String,
+    #[allow(dead_code)]
     pub expires_at_ms: i64,
     pub region: String,
 }
@@ -79,7 +81,7 @@ pub fn fetch_entitlements() -> Result<SignedEntitlement, String> {
     if !resp.status().is_success() {
         return Err(format!("entitlements http {}", resp.status()));
     }
-    let signed: SignedEntitlement = resp.json().map_err(|e| format!("entitlements json: {e}"))?;
+    let signed: SignedEntitlement = parse_signed_cloud_response(resp, "entitlements")?;
     store_entitlement(signed.clone())?;
     Ok(signed)
 }
@@ -96,9 +98,20 @@ pub fn fetch_config() -> Result<SignedConfig, String> {
     if !resp.status().is_success() {
         return Err(format!("config http {}", resp.status()));
     }
-    let signed: SignedConfig = resp.json().map_err(|e| format!("config json: {e}"))?;
+    let signed: SignedConfig = parse_signed_cloud_response(resp, "config")?;
     store_config(signed.clone())?;
     Ok(signed)
+}
+
+fn parse_signed_cloud_response<T: serde::de::DeserializeOwned>(
+    resp: reqwest::blocking::Response,
+    label: &str,
+) -> Result<T, String> {
+    let body = resp.text().map_err(|e| format!("{label} body: {e}"))?;
+    let wire: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("{label} json: {e}"))?;
+    super::entitlements::verify_signed_envelope_from_wire(&wire, label)?;
+    serde_json::from_value(wire).map_err(|e| format!("{label} decode: {e}"))
 }
 
 pub fn refresh_platform_cache() -> Result<(), String> {
@@ -142,11 +155,23 @@ pub fn close_session(session_id: &str) {
     }
 }
 
+pub fn cloud_vendor_unconfigured_message() -> String {
+    "Cloud transcription is not configured on the Lumen API server. The operator must set LUMEN_SPEECHMATICS_API_KEY on apps/api (Speechmatics portal → API keys) and restart the API, then try again.".to_string()
+}
+
+fn parse_cloud_vendor_error(status: reqwest::StatusCode, body: &str) -> Option<String> {
+    if status.as_u16() == 503 && body.contains("speechmatics_unconfigured") {
+        return Some(cloud_vendor_unconfigured_message());
+    }
+    None
+}
+
 /// Gate batch STT on quota, then mint a short-lived Speechmatics batch API key.
 pub fn gate_and_mint_batch_token(
     meeting_id: &str,
     duration_seconds: u64,
     language: &str,
+    reprocess: bool,
 ) -> Result<BatchTokenResponse, String> {
     let base = api_base_url().ok_or_else(|| "LUMEN_API_URL not configured".to_string())?;
     let token = bearer_token().ok_or_else(|| managed_sign_in_required_message())?;
@@ -161,6 +186,7 @@ pub fn gate_and_mint_batch_token(
             "meetingId": meeting_id,
             "durationSeconds": duration_seconds,
             "language": language,
+            "reprocess": reprocess,
         }))
         .send()
         .map_err(|e| format!("batch gate failed: {e}"))?;
@@ -177,7 +203,7 @@ pub fn gate_and_mint_batch_token(
         .post(&batch_url)
         .header("Authorization", format!("Bearer {token}"))
         .header("Content-Type", "application/json")
-        .json(&json!({}))
+        .json(&json!({ "reprocess": reprocess }))
         .send()
         .map_err(|e| format!("batch token request failed: {e}"))?;
     if batch_resp.status() == 402 {
@@ -185,11 +211,20 @@ pub fn gate_and_mint_batch_token(
         return Err(format!("quota_blocked: {body}"));
     }
     if !batch_resp.status().is_success() {
-        return Err(format!("batch token http {}", batch_resp.status()));
+        let status = batch_resp.status();
+        let body = batch_resp.text().unwrap_or_default();
+        if let Some(msg) = parse_cloud_vendor_error(status, &body) {
+            return Err(msg);
+        }
+        return Err(format!("batch token http {status}: {body}"));
     }
-    batch_resp
+    let batch_token: BatchTokenResponse = batch_resp
         .json()
-        .map_err(|e| format!("batch token json: {e}"))
+        .map_err(|e| format!("batch token json: {e}"))?;
+    if batch_token.token.starts_with("fake-batch-token") {
+        return Err(cloud_vendor_unconfigured_message());
+    }
+    Ok(batch_token)
 }
 
 pub fn wav_duration_seconds(path: &Path) -> u64 {
@@ -256,14 +291,40 @@ pub fn proxy_chat(meeting_id: &str, messages: &[(&str, &str)]) -> Result<String,
 
 pub fn build_status(now_ms: i64) -> CloudStatusPayload {
     let managed = is_managed_mode();
-    let entitlement = super::entitlements::trusted_entitlement(now_ms);
+    let entitlement = super::entitlements::cached_entitlement_payload();
+    let snapshot_usable = entitlement
+        .as_ref()
+        .map(|e| super::entitlements::is_snapshot_usable(e, now_ms))
+        .unwrap_or(false);
     let config = super::entitlements::trusted_config();
-    let snapshot_usable = entitlement.is_some();
     CloudStatusPayload {
         managed_mode: managed,
         entitlement,
         config,
         snapshot_usable,
         api_base: api_base_url(),
+        account_portal_url: account_portal_url(),
+    }
+}
+
+/// Browser URL for plan management / billing (landing account page).
+pub fn account_portal_url() -> Option<String> {
+    if let Some(url) = option_env!("LUMEN_ACCOUNT_URL") {
+        let trimmed = url.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Ok(url) = std::env::var("LUMEN_ACCOUNT_URL") {
+        let trimmed = url.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    match api_base_url()?.as_str() {
+        u if u.contains("127.0.0.1:8787") || u.contains("localhost:8787") => {
+            Some("http://127.0.0.1:1450/account".to_string())
+        }
+        _ => None,
     }
 }

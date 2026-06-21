@@ -7,18 +7,23 @@ import {
 import type {
   AppUser,
   AuditLogEntry,
+  BillingTransaction,
   PlanRevision,
   PricingAlert,
   PricingMonitorStatus,
   ProviderRateCard,
   Subscription,
   TrialGrant,
+  UsageAdjustmentTotals,
+  UsageAdminAdjustment,
   UsageEvent,
   UsageRollup,
 } from '@lumen/shared-contracts';
 import pg from 'pg';
+import { emptyRollup, resolveUsagePeriod, usageDeltasFromEvent } from '../services/usage-rollup.js';
 import { parsePostgresPoolConfig } from './connection-url.js';
 import type { ControlPlaneStore } from './port.js';
+import { isPersistableUserId } from './user-id.js';
 
 const { Pool } = pg;
 
@@ -56,6 +61,7 @@ function rowToSub(r: pg.QueryResultRow): Subscription {
     userId: r.user_id,
     orgId: r.org_id,
     paddleSubscriptionId: r.paddle_subscription_id,
+    paddleCustomerId: r.paddle_customer_id ?? null,
     status: r.status,
     planRevisionId: r.plan_revision_id,
     currentPeriodEnd: new Date(r.current_period_end).getTime(),
@@ -92,6 +98,47 @@ function rowToAlert(r: pg.QueryResultRow): PricingAlert {
   };
 }
 
+function rowToUsageAdjustment(r: pg.QueryResultRow): UsageAdminAdjustment {
+  return {
+    id: String(r.id),
+    userId: r.user_id,
+    periodStart: new Date(r.period_start).getTime(),
+    periodEnd: new Date(r.period_end).getTime(),
+    direction: r.direction,
+    minutes: r.minutes,
+    aiCredits: r.ai_credits,
+    actorUserId: r.actor_user_id,
+    createdAt: new Date(r.created_at).getTime(),
+  };
+}
+
+function rowToBillingTransaction(r: pg.QueryResultRow): BillingTransaction {
+  return {
+    id: String(r.id),
+    paddleTransactionId: r.paddle_transaction_id ?? null,
+    userId: r.user_id ?? null,
+    paddleCustomerId: r.paddle_customer_id ?? null,
+    paddleSubscriptionId: r.paddle_subscription_id ?? null,
+    kind: r.kind,
+    status: r.status,
+    planRevisionId: r.plan_revision_id ?? null,
+    planSlug: r.plan_slug ?? null,
+    planDisplayName: r.plan_display_name ?? null,
+    billingInterval: r.billing_interval ?? null,
+    grossAmountUsd: Number(r.gross_amount_usd),
+    feeAmountUsd: Number(r.fee_amount_usd),
+    netAmountUsd: Number(r.net_amount_usd),
+    discountUsd: Number(r.discount_usd),
+    currency: r.currency,
+    paymentGateway: r.payment_gateway,
+    paymentMethodType: r.payment_method_type ?? null,
+    description: r.description ?? null,
+    paddleEventId: r.paddle_event_id ?? null,
+    occurredAt: new Date(r.occurred_at).getTime(),
+    createdAt: new Date(r.created_at).getTime(),
+  };
+}
+
 /** Postgres-backed control plane store (service role connection). */
 export class PostgresStore implements ControlPlaneStore {
   private monitor: MonitorMeta = {
@@ -118,6 +165,40 @@ export class PostgresStore implements ControlPlaneStore {
     await this.pool.query(`
       alter table public.pricing_plan_revision
         add column if not exists paddle_price_id text
+    `);
+    await this.pool.query(`
+      alter table public.subscription
+        add column if not exists paddle_customer_id text
+    `);
+    await this.pool.query(`
+      create table if not exists public.billing_transaction (
+        id uuid primary key default gen_random_uuid(),
+        paddle_transaction_id text unique,
+        user_id uuid references public.app_user (id) on delete set null,
+        paddle_customer_id text,
+        paddle_subscription_id text,
+        kind text not null check (kind in ('subscription_payment', 'one_time', 'refund')),
+        status text not null check (status in ('completed', 'refunded', 'failed', 'pending')),
+        plan_revision_id text,
+        plan_slug text,
+        plan_display_name text,
+        billing_interval text check (billing_interval in ('month', 'year')),
+        gross_amount_usd numeric(12, 4) not null default 0,
+        fee_amount_usd numeric(12, 4) not null default 0,
+        net_amount_usd numeric(12, 4) not null default 0,
+        discount_usd numeric(12, 4) not null default 0,
+        currency text not null default 'USD',
+        payment_gateway text not null default 'paddle',
+        payment_method_type text,
+        description text,
+        paddle_event_id text,
+        occurred_at timestamptz not null,
+        created_at timestamptz not null default now()
+      )
+    `);
+    await this.pool.query(`
+      create index if not exists billing_transaction_occurred_idx
+        on public.billing_transaction (occurred_at desc)
     `);
   }
 
@@ -246,6 +327,7 @@ export class PostgresStore implements ControlPlaneStore {
   }
 
   async getAppUser(userId: string): Promise<AppUser | null> {
+    if (!isPersistableUserId(userId)) return null;
     const { rows } = await this.pool.query('select * from app_user where id = $1', [userId]);
     if (!rows[0]) return null;
     const r = rows[0];
@@ -258,6 +340,7 @@ export class PostgresStore implements ControlPlaneStore {
   }
 
   async upsertAppUser(user: AppUser): Promise<void> {
+    if (!isPersistableUserId(user.id)) return;
     await this.pool.query(
       `insert into app_user (id, email, status, created_at)
        values ($1,$2,$3,to_timestamp($4/1000.0))
@@ -271,6 +354,7 @@ export class PostgresStore implements ControlPlaneStore {
   }
 
   async getSubscriptionByUser(userId: string): Promise<Subscription | null> {
+    if (!isPersistableUserId(userId)) return null;
     const { rows } = await this.pool.query(
       'select * from subscription where user_id = $1 order by created_at desc limit 1',
       [userId]
@@ -281,10 +365,12 @@ export class PostgresStore implements ControlPlaneStore {
   async upsertSubscription(subscription: Subscription): Promise<void> {
     await this.pool.query(
       `insert into subscription (
-        id, user_id, org_id, paddle_subscription_id, status, plan_revision_id,
+        id, user_id, org_id, paddle_subscription_id, paddle_customer_id, status, plan_revision_id,
         current_period_end, created_at, canceled_at
-      ) values ($1,$2,$3,$4,$5,$6,to_timestamp($7/1000.0),to_timestamp($8/1000.0),$9)
+      ) values ($1,$2,$3,$4,$5,$6,$7,to_timestamp($8/1000.0),to_timestamp($9/1000.0),$10)
       on conflict (id) do update set
+        paddle_subscription_id = excluded.paddle_subscription_id,
+        paddle_customer_id = coalesce(excluded.paddle_customer_id, subscription.paddle_customer_id),
         status = excluded.status,
         plan_revision_id = excluded.plan_revision_id,
         current_period_end = excluded.current_period_end,
@@ -294,6 +380,7 @@ export class PostgresStore implements ControlPlaneStore {
         subscription.userId,
         subscription.orgId,
         subscription.paddleSubscriptionId,
+        subscription.paddleCustomerId,
         subscription.status,
         subscription.planRevisionId,
         subscription.currentPeriodEnd,
@@ -304,6 +391,7 @@ export class PostgresStore implements ControlPlaneStore {
   }
 
   async getTrialGrant(userId: string): Promise<TrialGrant | null> {
+    if (!isPersistableUserId(userId)) return null;
     const { rows } = await this.pool.query('select * from trial_grant where user_id = $1', [
       userId,
     ]);
@@ -370,33 +458,109 @@ export class PostgresStore implements ControlPlaneStore {
   }
 
   async getUsageRollup(userId: string): Promise<UsageRollup> {
-    const { rows } = await this.pool.query(
-      'select * from usage_rollup where user_id = $1 order by period_start desc limit 1',
-      [userId]
-    );
-    if (rows[0]) {
-      const r = rows[0];
-      return {
+    if (!isPersistableUserId(userId)) {
+      return emptyRollup(
         userId,
-        periodStart: new Date(r.period_start).getTime(),
-        periodEnd: new Date(r.period_end).getTime(),
-        minutesUsed: r.minutes_used,
-        aiCreditsUsed: r.ai_credits_used,
-      };
+        resolveUsagePeriod({ subscription: null, trial: null, planRevision: null })
+      );
     }
+    const period = await this.resolveUsagePeriodForUser(userId);
+    const rollup = await this.aggregateUsageFromEvents(userId, period);
+    const user = await this.getAppUser(userId);
+    if (user) {
+      await this.reconcileUsageRollupRow(userId, period, rollup);
+    }
+    return rollup;
+  }
+
+  /** Authoritative per-period totals from the append-only event log. */
+  private async aggregateUsageFromEvents(
+    userId: string,
+    period: Awaited<ReturnType<PostgresStore['resolveUsagePeriodForUser']>>
+  ): Promise<UsageRollup> {
+    const { rows } = await this.pool.query(
+      `select kind, billable_seconds, est_cost_usd, in_tokens, out_tokens
+       from usage_event
+       where user_id = $1
+         and created_at >= to_timestamp($2 / 1000.0)
+         and created_at < to_timestamp($3 / 1000.0)`,
+      [userId, period.periodStart, period.periodEnd]
+    );
+
+    let minutesUsed = 0;
+    let aiCreditsUsed = 0;
+    for (const r of rows) {
+      const { minutes, aiCredits } = usageDeltasFromEvent({
+        clientEventId: '',
+        userId,
+        kind: r.kind,
+        meetingId: null,
+        billableSeconds: r.billable_seconds ?? undefined,
+        inTokens: r.in_tokens ?? undefined,
+        outTokens: r.out_tokens ?? undefined,
+        estCostUsd: Number(r.est_cost_usd ?? 0),
+        createdAt: 0,
+      });
+      minutesUsed += minutes;
+      aiCreditsUsed += aiCredits;
+    }
+
     return {
       userId,
-      periodStart: 0,
-      periodEnd: Number.MAX_SAFE_INTEGER,
-      minutesUsed: 0,
-      aiCreditsUsed: 0,
+      periodStart: period.periodStart,
+      periodEnd: period.periodEnd,
+      minutesUsed,
+      aiCreditsUsed,
     };
+  }
+
+  /** Keep the rollup cache aligned with the event log (repairs drift after partial writes). */
+  private async reconcileUsageRollupRow(
+    userId: string,
+    period: Awaited<ReturnType<PostgresStore['resolveUsagePeriodForUser']>>,
+    rollup: UsageRollup
+  ): Promise<void> {
+    await this.pool.query(
+      `insert into usage_rollup (
+        user_id, period_start, period_end, minutes_used, ai_credits_used
+      ) values ($1, to_timestamp($2 / 1000.0), to_timestamp($3 / 1000.0), $4, $5)
+      on conflict (user_id, period_start) do update set
+        minutes_used = excluded.minutes_used,
+        ai_credits_used = excluded.ai_credits_used,
+        period_end = excluded.period_end`,
+      [userId, period.periodStart, period.periodEnd, rollup.minutesUsed, rollup.aiCreditsUsed]
+    );
+  }
+
+  private async resolveUsagePeriodForUser(userId: string, nowMs = Date.now()) {
+    const subscription = await this.getSubscriptionByUser(userId);
+    const billable =
+      subscription && (subscription.status === 'active' || subscription.status === 'trialing');
+    const trial = billable ? null : await this.getTrialGrant(userId);
+    let planRevision = null;
+    if (subscription && billable) {
+      const revisions = await this.listPlanRevisions();
+      planRevision = revisions.find((r) => r.id === subscription.planRevisionId) ?? null;
+    }
+    const period = resolveUsagePeriod({
+      subscription: billable ? subscription : null,
+      trial,
+      planRevision,
+    });
+    // Paddle may lag advancing currentPeriodEnd; keep counting usage through "now".
+    if (billable && subscription && period.periodEnd < nowMs) {
+      return { ...period, periodEnd: nowMs + 60_000 };
+    }
+    return period;
   }
 
   async recordUsageEvents(
     userId: string,
     events: readonly UsageEvent[]
   ): Promise<{ accepted: number; duplicates: number }> {
+    if (!isPersistableUserId(userId)) return { accepted: 0, duplicates: events.length };
+    if (events.length === 0) return { accepted: 0, duplicates: 0 };
+    const period = await this.resolveUsagePeriodForUser(userId);
     let accepted = 0;
     let duplicates = 0;
     for (const e of events) {
@@ -419,10 +583,205 @@ export class PostgresStore implements ControlPlaneStore {
           e.createdAt,
         ]
       );
-      if (res.rowCount === 0) duplicates += 1;
-      else accepted += 1;
+      if (res.rowCount === 0) {
+        duplicates += 1;
+        continue;
+      }
+      accepted += 1;
+      const { minutes, aiCredits } = usageDeltasFromEvent(e);
+      if (minutes === 0 && aiCredits === 0) continue;
+      await this.pool.query(
+        `insert into usage_rollup (
+          user_id, period_start, period_end, minutes_used, ai_credits_used
+        ) values ($1, to_timestamp($2 / 1000.0), to_timestamp($3 / 1000.0), $4, $5)
+        on conflict (user_id, period_start) do update set
+          minutes_used = usage_rollup.minutes_used + excluded.minutes_used,
+          ai_credits_used = usage_rollup.ai_credits_used + excluded.ai_credits_used,
+          period_end = excluded.period_end`,
+        [userId, period.periodStart, period.periodEnd, minutes, aiCredits]
+      );
     }
     return { accepted, duplicates };
+  }
+
+  async getUsageAdjustmentTotals(
+    userId: string,
+    periodStart: number,
+    periodEnd: number
+  ): Promise<UsageAdjustmentTotals> {
+    if (!isPersistableUserId(userId)) {
+      return {
+        bonusMinutes: 0,
+        bonusAiCredits: 0,
+        reducedMinutes: 0,
+        reducedAiCredits: 0,
+      };
+    }
+    const { rows } = await this.pool.query(
+      `select direction,
+              coalesce(sum(minutes), 0)::int as minutes,
+              coalesce(sum(ai_credits), 0)::int as ai_credits
+       from usage_admin_adjustment
+       where user_id = $1
+         and period_start = to_timestamp($2 / 1000.0)
+         and period_end = to_timestamp($3 / 1000.0)
+       group by direction`,
+      [userId, periodStart, periodEnd]
+    );
+    const totals: UsageAdjustmentTotals = {
+      bonusMinutes: 0,
+      bonusAiCredits: 0,
+      reducedMinutes: 0,
+      reducedAiCredits: 0,
+    };
+    for (const r of rows) {
+      if (r.direction === 'bonus') {
+        totals.bonusMinutes = Number(r.minutes);
+        totals.bonusAiCredits = Number(r.ai_credits);
+      } else {
+        totals.reducedMinutes = Number(r.minutes);
+        totals.reducedAiCredits = Number(r.ai_credits);
+      }
+    }
+    return totals;
+  }
+
+  async recordUsageAdjustment(args: {
+    userId: string;
+    periodStart: number;
+    periodEnd: number;
+    direction: UsageAdminAdjustment['direction'];
+    minutes: number;
+    aiCredits: number;
+    actorUserId: string | null;
+  }): Promise<UsageAdminAdjustment> {
+    if (!isPersistableUserId(args.userId)) {
+      throw new Error('user_not_persistable');
+    }
+    const { rows } = await this.pool.query(
+      `insert into usage_admin_adjustment (
+        user_id, period_start, period_end, direction, minutes, ai_credits, actor_user_id
+      ) values (
+        $1, to_timestamp($2 / 1000.0), to_timestamp($3 / 1000.0), $4, $5, $6, $7
+      )
+      returning id, user_id, period_start, period_end, direction, minutes, ai_credits, actor_user_id, created_at`,
+      [
+        args.userId,
+        args.periodStart,
+        args.periodEnd,
+        args.direction,
+        args.minutes,
+        args.aiCredits,
+        args.actorUserId,
+      ]
+    );
+    const r = rows[0];
+    return {
+      id: String(r.id),
+      userId: r.user_id,
+      periodStart: new Date(r.period_start).getTime(),
+      periodEnd: new Date(r.period_end).getTime(),
+      direction: r.direction,
+      minutes: r.minutes,
+      aiCredits: r.ai_credits,
+      actorUserId: r.actor_user_id,
+      createdAt: new Date(r.created_at).getTime(),
+    };
+  }
+
+  async listUsageAdjustmentsInRange(fromMs: number, toMs: number): Promise<UsageAdminAdjustment[]> {
+    const { rows } = await this.pool.query(
+      `select id, user_id, period_start, period_end, direction, minutes, ai_credits, actor_user_id, created_at
+       from usage_admin_adjustment
+       where created_at >= to_timestamp($1 / 1000.0)
+         and created_at < to_timestamp($2 / 1000.0)
+       order by created_at desc`,
+      [fromMs, toMs]
+    );
+    return rows.map(rowToUsageAdjustment);
+  }
+
+  async upsertBillingTransaction(transaction: BillingTransaction): Promise<void> {
+    await this.pool.query(
+      `insert into billing_transaction (
+        id, paddle_transaction_id, user_id, paddle_customer_id, paddle_subscription_id,
+        kind, status, plan_revision_id, plan_slug, plan_display_name, billing_interval,
+        gross_amount_usd, fee_amount_usd, net_amount_usd, discount_usd, currency,
+        payment_gateway, payment_method_type, description, paddle_event_id, occurred_at, created_at
+      ) values (
+        $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,
+        to_timestamp($21/1000.0), to_timestamp($22/1000.0)
+      )
+      on conflict (paddle_transaction_id) do update set
+        status = excluded.status,
+        gross_amount_usd = excluded.gross_amount_usd,
+        fee_amount_usd = excluded.fee_amount_usd,
+        net_amount_usd = excluded.net_amount_usd,
+        discount_usd = excluded.discount_usd,
+        payment_method_type = excluded.payment_method_type,
+        description = excluded.description,
+        paddle_event_id = coalesce(excluded.paddle_event_id, billing_transaction.paddle_event_id)`,
+      [
+        transaction.id,
+        transaction.paddleTransactionId,
+        transaction.userId,
+        transaction.paddleCustomerId,
+        transaction.paddleSubscriptionId,
+        transaction.kind,
+        transaction.status,
+        transaction.planRevisionId,
+        transaction.planSlug,
+        transaction.planDisplayName,
+        transaction.billingInterval,
+        transaction.grossAmountUsd,
+        transaction.feeAmountUsd,
+        transaction.netAmountUsd,
+        transaction.discountUsd,
+        transaction.currency,
+        transaction.paymentGateway,
+        transaction.paymentMethodType,
+        transaction.description,
+        transaction.paddleEventId,
+        transaction.occurredAt,
+        transaction.createdAt,
+      ]
+    );
+  }
+
+  async listBillingTransactions(args: {
+    fromMs?: number;
+    toMs?: number;
+    userId?: string;
+    status?: BillingTransaction['status'];
+    limit?: number;
+  }): Promise<BillingTransaction[]> {
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    let idx = 1;
+    if (args.fromMs !== undefined) {
+      clauses.push(`occurred_at >= to_timestamp($${idx++} / 1000.0)`);
+      params.push(args.fromMs);
+    }
+    if (args.toMs !== undefined) {
+      clauses.push(`occurred_at < to_timestamp($${idx++} / 1000.0)`);
+      params.push(args.toMs);
+    }
+    if (args.userId) {
+      clauses.push(`user_id = $${idx++}`);
+      params.push(args.userId);
+    }
+    if (args.status) {
+      clauses.push(`status = $${idx++}`);
+      params.push(args.status);
+    }
+    const where = clauses.length > 0 ? `where ${clauses.join(' and ')}` : '';
+    const limit = args.limit ?? 500;
+    params.push(limit);
+    const { rows } = await this.pool.query(
+      `select * from billing_transaction ${where} order by occurred_at desc limit $${idx}`,
+      params
+    );
+    return rows.map(rowToBillingTransaction);
   }
 
   async getActiveSessionCount(_userId: string): Promise<number> {
@@ -463,6 +822,7 @@ export class PostgresStore implements ControlPlaneStore {
   }
 
   async getUserConfigOverride(userId: string): Promise<UserConfigOverride | null> {
+    if (!isPersistableUserId(userId)) return null;
     const { rows } = await this.pool.query(
       'select override from app_config_override where user_id = $1',
       [userId]

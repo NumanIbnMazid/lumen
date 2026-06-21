@@ -286,20 +286,34 @@ fn main() {
                                 log::warn!("stamp local user_id after session restore: {e}");
                             }
                             if let Err(e) =
+                                crate::ipc::settings::hydrate_cloud_identity_from_user_prefs(&db, &uid)
+                            {
+                                log::warn!("hydrate cloud profile after session restore: {e}");
+                            }
+                            if let Err(e) =
                                 crate::ipc::settings::queue_user_preferences_for_cloud_sync(&db)
                             {
                                 log::warn!("queue preferences after session restore: {e}");
                             }
                         }
+                        crate::cloud::usage::try_flush_pending();
                     }
                     Err(e) => log::warn!("Supabase session restore failed: {e}"),
                 }
+                // Retry usage flush periodically when offline at recording stop.
+                std::thread::spawn(|| {
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_secs(60));
+                        crate::cloud::usage::try_flush_pending();
+                    }
+                });
             }
 
             crate::sync::push_tick::spawn_background_worker(db.clone());
             app.manage(db.clone());
             crate::ipc::settings::register_settings_sync_emitter(app.handle().clone());
             crate::sync::register_cloud_sync_emitter(app.handle().clone());
+            crate::cloud::usage::register_usage_emitter(app.handle().clone());
 
             if crate::sync::supabase_auth::is_supabase_env_configured() {
                 crate::ipc::supabase_auth::emit_supabase_auth_changed(app.handle());

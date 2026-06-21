@@ -1,26 +1,34 @@
-import type { Subscription, TrialGrant } from '@lumen/shared-contracts';
+import type { Subscription } from '@lumen/shared-contracts';
+import { billingTransactionFromSubscription } from './billing/transaction-map.js';
+import type { ControlPlaneStore } from './db/port.js';
 
 const NOW = Date.now();
 
-export function seedDevDashboardUsers(store: {
-  seedSubscription: (sub: Subscription) => void;
-  seedTrial: (trial: TrialGrant) => void;
-  recordUsageEvents: (
-    userId: string,
-    events: readonly import('@lumen/shared-contracts').UsageEvent[]
-  ) => Promise<unknown>;
-}): void {
-  store.seedSubscription({
+export async function seedDevDashboardUsers(store: ControlPlaneStore): Promise<void> {
+  const proSub: Subscription = {
     id: 'sub_pro_user',
     userId: 'pro_user',
     orgId: null,
     paddleSubscriptionId: 'pad_dev_pro',
+    paddleCustomerId: 'ctm_dev_pro',
     status: 'active',
     planRevisionId: 'rev_pro_1',
     currentPeriodEnd: NOW + 30 * 86_400_000,
     createdAt: NOW - 14 * 86_400_000,
     canceledAt: null,
-  });
+  };
+  await store.upsertSubscription(proSub);
+  const plan = await store.getPlanRevision('rev_pro_1');
+  if (plan) {
+    await store.upsertBillingTransaction(
+      billingTransactionFromSubscription({
+        subscription: proSub,
+        plan,
+        nowMs: NOW,
+        transactionId: 'txn_dev_pro_initial',
+      })
+    );
+  }
   store.seedTrial({
     id: 'trial_free_user',
     userId: 'free_user',

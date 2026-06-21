@@ -36,6 +36,17 @@ fn voice_library_stamp_user_id() -> Option<String> {
     }
 }
 
+/// When cloud-signed-in, only list meetings owned by this account or not yet stamped.
+fn meeting_list_scope_user_id() -> String {
+    crate::sync::supabase_auth::session_user_id()
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+const MEETING_USER_SCOPE_SQL: &str =
+    " AND (?1 = '' OR TRIM(COALESCE(m.user_id, '')) = '' OR m.user_id = ?1)";
+
 #[derive(Debug, Error)]
 pub enum DbError {
     #[error("rusqlite: {0}")]
@@ -1774,12 +1785,13 @@ impl DbHandle {
     /// Re-enqueues every active local meeting for cloud push. Used after bulk "keep this device"
     /// conflict resolution or when the remote was wiped while local rows still exist.
     pub fn reconcile_local_library_cloud_push_queue(&self) -> Result<usize, DbError> {
-        let cloud_uid = crate::sync::cloud_sync_actor_user_id();
-        let cloud_uid = cloud_uid.trim();
-        if !cloud_uid.is_empty() && cloud_uid != crate::ipc::settings::LOCAL_PREFS_USER_ID {
-            let _ = self.migrate_local_summary_templates_to_user(cloud_uid);
-        }
+        let meetings = self.reconcile_meetings_cloud_push_queue()?;
+        let account = self.reconcile_account_cloud_push_queue()?;
+        Ok(meetings + account)
+    }
 
+    /// Re-enqueues meeting-scoped rows only (no voice library / templates / preferences).
+    pub fn reconcile_meetings_cloud_push_queue(&self) -> Result<usize, DbError> {
         let meeting_ids: Vec<String> = {
             let conn = self.conn.lock().unwrap();
             let mut stmt = conn
@@ -1795,15 +1807,30 @@ impl DbHandle {
         for meeting_id in &meeting_ids {
             Self::sync_enqueue_meeting_cloud_push_scope_conn(&tx, meeting_id)?;
         }
-        if !cloud_uid.is_empty() && cloud_uid != crate::ipc::settings::LOCAL_PREFS_USER_ID {
-            Self::sync_enqueue_account_cloud_push_scope_conn(&tx, cloud_uid)?;
-        }
         tx.commit()?;
         drop(conn);
-        if !meeting_ids.is_empty() || !cloud_uid.is_empty() {
+        if !meeting_ids.is_empty() {
             crate::sync::notifier::pulse_local_change();
         }
         Ok(meeting_ids.len())
+    }
+
+    /// Re-enqueues account-scoped rows (voice library, recap templates, preferences).
+    pub fn reconcile_account_cloud_push_queue(&self) -> Result<usize, DbError> {
+        let cloud_uid = crate::sync::cloud_sync_actor_user_id();
+        let cloud_uid = cloud_uid.trim();
+        if cloud_uid.is_empty() || cloud_uid == crate::ipc::settings::LOCAL_PREFS_USER_ID {
+            return Ok(0);
+        }
+        let _ = self.migrate_local_summary_templates_to_user(cloud_uid);
+
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        Self::sync_enqueue_account_cloud_push_scope_conn(&tx, cloud_uid)?;
+        tx.commit()?;
+        drop(conn);
+        crate::sync::notifier::pulse_local_change();
+        Ok(1)
     }
 
     /// Drops every `sync_state` row tied to a meeting before the meeting subtree is purged.
@@ -4073,6 +4100,7 @@ impl DbHandle {
     }
 
     pub fn list_meetings(&self) -> Result<Vec<MeetingRow>, DbError> {
+        let scope_uid = meeting_list_scope_user_id();
         let conn = self.conn.lock().unwrap();
         let audio = meeting_audio_device_select_sql("m.id");
         let sql = format!(
@@ -4083,12 +4111,12 @@ impl DbHandle {
                     {audio}
              FROM meeting m
              LEFT JOIN transcript_segment ts ON ts.meeting_id = m.id
-             WHERE m.deleted_at IS NULL
+             WHERE m.deleted_at IS NULL{MEETING_USER_SCOPE_SQL}
              GROUP BY m.id
              ORDER BY m.created_at DESC",
         );
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map([], |row| {
+        let rows = stmt.query_map(params![scope_uid], |row| {
             Ok(MeetingRow {
                 id: row.get(0)?,
                 title: row.get(1)?,
@@ -4114,6 +4142,7 @@ impl DbHandle {
         from_ms: Option<i64>,
         to_ms: Option<i64>,
     ) -> Result<Vec<MeetingRow>, DbError> {
+        let scope_uid = meeting_list_scope_user_id();
         let conn = self.conn.lock().unwrap();
         let q_norm = query
             .map(str::trim)
@@ -4134,6 +4163,7 @@ impl DbHandle {
                 WHERE m.deleted_at IS NULL
                   AND (?1 IS NULL OR m.created_at >= ?1)
                   AND (?2 IS NULL OR m.created_at <= ?2)
+                  AND (?7 = '' OR TRIM(COALESCE(m.user_id, '')) = '' OR m.user_id = ?7)
                 GROUP BY m.id
              ),
              scored AS (
@@ -4170,7 +4200,7 @@ impl DbHandle {
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(
-            params![from_ms, to_ms, q_norm, q_like, fts_phrase, fts_broad],
+            params![from_ms, to_ms, q_norm, q_like, fts_phrase, fts_broad, scope_uid],
             |row| {
                 Ok(MeetingRow {
                     id: row.get(0)?,
@@ -4193,6 +4223,7 @@ impl DbHandle {
     }
 
     pub fn get_meeting(&self, meeting_id: &str) -> Result<Option<MeetingRow>, DbError> {
+        let scope_uid = meeting_list_scope_user_id();
         let conn = self.conn.lock().unwrap();
         let audio = meeting_audio_device_select_sql("m.id");
         let sql = format!(
@@ -4204,10 +4235,11 @@ impl DbHandle {
              FROM meeting m
              LEFT JOIN transcript_segment ts ON ts.meeting_id = m.id
              WHERE m.id = ?1
+               AND (?2 = '' OR TRIM(COALESCE(m.user_id, '')) = '' OR m.user_id = ?2)
              GROUP BY m.id",
         );
         let mut stmt = conn.prepare(&sql)?;
-        let mut rows = stmt.query_map(params![meeting_id], |row| {
+        let mut rows = stmt.query_map(params![meeting_id, scope_uid], |row| {
             Ok(MeetingRow {
                 id: row.get(0)?,
                 title: row.get(1)?,
@@ -4268,6 +4300,7 @@ impl DbHandle {
     }
 
     pub fn list_trashed_meetings(&self) -> Result<Vec<MeetingRow>, DbError> {
+        let scope_uid = meeting_list_scope_user_id();
         let conn = self.conn.lock().unwrap();
         let audio = meeting_audio_device_select_sql("m.id");
         let sql = format!(
@@ -4278,12 +4311,12 @@ impl DbHandle {
                     {audio}
              FROM meeting m
              LEFT JOIN transcript_segment ts ON ts.meeting_id = m.id
-             WHERE m.deleted_at IS NOT NULL
+             WHERE m.deleted_at IS NOT NULL{MEETING_USER_SCOPE_SQL}
              GROUP BY m.id
              ORDER BY m.deleted_at DESC",
         );
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map([], |row| {
+        let rows = stmt.query_map(params![scope_uid], |row| {
             Ok(MeetingRow {
                 id: row.get(0)?,
                 title: row.get(1)?,
@@ -8223,6 +8256,43 @@ mod overlapping_schema_migration_tests {
             )
             .unwrap();
         assert_eq!(cursors, 14); // 13 original tables + session_chat_message added in brief 0020
+    }
+
+    #[test]
+    fn list_meetings_hides_other_cloud_accounts_when_signed_in() {
+        use super::DbHandle;
+        crate::sync::supabase_auth::test_reset_session_and_disk();
+        crate::sync::supabase_auth::test_seed_session_for_user_with_access_token(
+            "user-b",
+            "access-token-b",
+        );
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-user-a").unwrap();
+        db.insert_meeting("m-user-b").unwrap();
+        db.insert_meeting("m-local").unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE meeting SET user_id = 'user-a' WHERE id = 'm-user-a'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE meeting SET user_id = 'user-b' WHERE id = 'm-user-b'",
+                [],
+            )
+            .unwrap();
+        }
+        let visible: Vec<String> = db
+            .list_meetings()
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert!(visible.contains(&"m-user-b".to_string()));
+        assert!(visible.contains(&"m-local".to_string()));
+        assert!(!visible.contains(&"m-user-a".to_string()));
+        crate::sync::supabase_auth::test_reset_session_and_disk();
     }
 
     #[test]

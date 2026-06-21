@@ -154,6 +154,9 @@ fn fetch_job_json(api_key: &str, api_base: &str, job_id: &str) -> Result<Value, 
     if api_key.is_empty() {
         return Err("Speechmatics API key is empty.".into());
     }
+    if api_key.starts_with("fake-batch-token") {
+        return Err(crate::cloud::api_client::cloud_vendor_unconfigured_message());
+    }
     let c = http_client()?;
     let url = format!("{}/jobs/{}", api_base.trim_end_matches('/'), job_id);
     let resp = c
@@ -194,8 +197,16 @@ fn format_job_api_errors(v: &Value) -> String {
     }
 }
 
-fn speechmatics_unauthorized_hint() -> &'static str {
-    "Verify the API key and set Settings → Speechmatics → Portal region (or SPEECHMATICS_BATCH_BASE_URL) to match where the key was issued — keys are region-scoped (eu1, eu2, us1, …)."
+fn speechmatics_unauthorized_hint(api_base: &str) -> String {
+    if crate::cloud::api_client::is_managed_mode() {
+        return format!(
+            "Your Lumen plan is active, but Speechmatics rejected the batch token for {api_base}. \
+             The operator must set LUMEN_SPEECHMATICS_API_KEY on apps/api to a key from the same \
+             Speechmatics portal region as the plan (Dashboard → Plans → region, usually eu1 or us1), \
+             then restart the API."
+        );
+    }
+    "Verify the API key and set Settings → Speechmatics → Portal region (or SPEECHMATICS_BATCH_BASE_URL) to match where the key was issued — keys are region-scoped (eu1, eu2, us1, …).".to_string()
 }
 
 fn submit_job(
@@ -207,6 +218,9 @@ fn submit_job(
     let api_key = api_key.trim();
     if api_key.is_empty() {
         return Err("Speechmatics API key is empty.".into());
+    }
+    if api_key.starts_with("fake-batch-token") {
+        return Err(crate::cloud::api_client::cloud_vendor_unconfigured_message());
     }
     let c = http_client_batch_submit()?;
     let wav_metadata = std::fs::metadata(wav_path).map_err(|e| {
@@ -255,7 +269,7 @@ fn submit_job(
         if status.as_u16() == 401 {
             return Err(format!(
                 "Speechmatics batch submit HTTP 401 Unauthorized: {snippet} · {}",
-                speechmatics_unauthorized_hint()
+                speechmatics_unauthorized_hint(api_base)
             ));
         }
         return Err(format!(
@@ -273,6 +287,9 @@ fn job_status(api_key: &str, api_base: &str, job_id: &str) -> Result<String, Str
     let api_key = api_key.trim();
     if api_key.is_empty() {
         return Err("Speechmatics API key is empty.".into());
+    }
+    if api_key.starts_with("fake-batch-token") {
+        return Err(crate::cloud::api_client::cloud_vendor_unconfigured_message());
     }
     let c = http_client()?;
     let url = format!("{}/jobs/{}", api_base.trim_end_matches('/'), job_id);
@@ -338,6 +355,9 @@ fn fetch_transcript_json(api_key: &str, api_base: &str, job_id: &str) -> Result<
     let api_key = api_key.trim();
     if api_key.is_empty() {
         return Err("Speechmatics API key is empty.".into());
+    }
+    if api_key.starts_with("fake-batch-token") {
+        return Err(crate::cloud::api_client::cloud_vendor_unconfigured_message());
     }
     let c = http_client()?;
     let url = format!(

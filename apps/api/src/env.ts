@@ -19,6 +19,8 @@ export interface ApiEnv {
   assemblyAiApiKey: string | null;
   /** Paddle webhook signing secret for signature verification. */
   paddleWebhookSecret: string | null;
+  /** Paddle server API key for portal sessions and payment methods (secret). */
+  paddleApiKey: string | null;
   /** Paddle client-side token for checkout overlay (public, safe for landing). */
   paddleClientToken: string | null;
   paddleEnvironment: 'sandbox' | 'production';
@@ -29,6 +31,8 @@ export interface ApiEnv {
   supabaseJwtIssuer: string | null;
   /** Allowed CORS origins for browser clients (dashboard, landing). */
   corsOrigins: string[];
+  /** Paste into Paddle → Checkout → Default payment link. */
+  checkoutDefaultUrl: string;
 }
 
 function int(value: string | undefined, fallback: number): number {
@@ -55,6 +59,8 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): ApiEnv {
   if (paddleClientToken?.startsWith('live_')) paddleEnvironment = 'production';
   if (paddleClientToken?.startsWith('test_')) paddleEnvironment = 'sandbox';
   const corsRaw = source.LUMEN_CORS_ORIGINS ?? 'http://127.0.0.1:1440,http://127.0.0.1:1450';
+  const checkoutDefaultUrl =
+    source.LUMEN_CHECKOUT_DEFAULT_URL?.trim() || 'http://127.0.0.1:1450/checkout?plan=starter';
   return {
     port: int(source.PORT, 8787),
     databaseUrl: source.DATABASE_URL ?? source.LUMEN_DATABASE_URL ?? null,
@@ -64,6 +70,7 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): ApiEnv {
     speechmaticsApiKey: source.LUMEN_SPEECHMATICS_API_KEY ?? null,
     assemblyAiApiKey: source.LUMEN_ASSEMBLYAI_API_KEY ?? null,
     paddleWebhookSecret: source.LUMEN_PADDLE_WEBHOOK_SECRET ?? null,
+    paddleApiKey: source.LUMEN_PADDLE_API_KEY?.trim() || null,
     paddleClientToken,
     paddleEnvironment,
     paddlePriceByRevision: parseJsonRecord(source.LUMEN_PADDLE_PRICES_JSON),
@@ -73,5 +80,6 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): ApiEnv {
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean),
+    checkoutDefaultUrl,
   };
 }

@@ -126,8 +126,11 @@ fi
 [[ -n "${LUMEN_PADDLE_WEBHOOK_SECRET:-}" ]] && export LUMEN_PADDLE_WEBHOOK_SECRET
 [[ -n "${LUMEN_PADDLE_PRICES_JSON:-}" ]] && export LUMEN_PADDLE_PRICES_JSON
 export LUMEN_PADDLE_ENV="${LUMEN_PADDLE_ENV:-sandbox}"
+export LUMEN_CHECKOUT_DEFAULT_URL="${LUMEN_CHECKOUT_DEFAULT_URL:-http://127.0.0.1:${LANDING_PORT}/checkout?plan=starter}"
 if [[ -n "${LUMEN_PADDLE_CLIENT_TOKEN:-}" ]]; then
   echo "[dev-cloud] Paddle client token loaded (${LUMEN_PADDLE_CLIENT_TOKEN:0:8}…, env=${LUMEN_PADDLE_ENV})"
+  echo "[dev-cloud] Paddle Default payment link → paste in Checkout settings:"
+  echo "[dev-cloud]   ${LUMEN_CHECKOUT_DEFAULT_URL}"
 else
   echo "[dev-cloud] Paddle: no LUMEN_PADDLE_CLIENT_TOKEN in repo .env — checkout will show “not configured”"
   echo "[dev-cloud]   Add to $ROOT/.env (sandbox token test_… from sandbox-vendors.paddle.com) and restart"

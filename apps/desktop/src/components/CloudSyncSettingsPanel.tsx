@@ -8,6 +8,7 @@ import { describeSyncStatus, refreshSyncStatus, useSyncStatus } from '../hooks/u
 import type { DiagnosticInfo, SyncStatusSummary } from '../lib/diagnosticsTypes.js';
 import { describeUnknownError } from '../lib/userFacingError.js';
 import { CloudSyncConflictsSection } from './CloudSyncConflictsSection.js';
+import { PlanUsagePanel } from './PlanUsagePanel.js';
 
 function Spinner({ className }: { className?: string }) {
   return <span className={['lumen-spinner', className].filter(Boolean).join(' ')} aria-hidden />;
@@ -325,6 +326,8 @@ export function CloudSyncSettingsPanel() {
             Profile &amp; security
           </Link>
         </div>
+
+        {auth.signedIn ? <PlanUsagePanel /> : null}
 
         {lastAction ? (
           <p

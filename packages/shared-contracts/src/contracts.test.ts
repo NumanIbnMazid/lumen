@@ -130,6 +130,17 @@ describe('usage contracts', () => {
     expect(UsageIngestRequest.parse({ events: [event] }).events).toHaveLength(1);
   });
 
+  it('accepts null optional token fields from desktop serde', () => {
+    expect(
+      UsageEvent.parse({
+        ...event,
+        inTokens: null,
+        outTokens: null,
+        billableSeconds: null,
+      }).kind
+    ).toBe('stt.stream.tick');
+  });
+
   it('rejects an empty ingest batch', () => {
     expect(() => UsageIngestRequest.parse({ events: [] })).toThrow();
   });

@@ -1,6 +1,7 @@
 import type { PricingCardVM } from '@lumen/pricing-presentation';
 import { useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useLocation } from 'react-router-dom';
+import { SiteHeader } from '../components/SiteHeader.js';
 import { fetchPublicPlans, toPricingCards } from '../lib/api.js';
 
 function Check({ ok }: { ok: boolean }) {
@@ -50,6 +51,7 @@ function PricingCard({ card }: { card: PricingCardVM }) {
 }
 
 export function HomePage() {
+  const location = useLocation();
   const [cards, setCards] = useState<PricingCardVM[]>([]);
 
   useEffect(() => {
@@ -58,60 +60,68 @@ export function HomePage() {
       .catch(console.error);
   }, []);
 
+  useEffect(() => {
+    if (location.hash !== '#pricing') return;
+    document.getElementById('pricing')?.scrollIntoView({ behavior: 'smooth' });
+  }, [location.hash]);
+
   return (
-    <main className="min-h-screen bg-gray-50 text-gray-900">
-      <header className="mx-auto max-w-5xl px-6 py-16 text-center">
-        <h1 className="text-4xl font-bold tracking-tight sm:text-5xl">
-          Meeting transcription that respects your privacy
-        </h1>
-        <p className="mx-auto mt-4 max-w-2xl text-lg text-gray-600">
-          Lumen records, transcribes, and summarises your meetings with managed, high-accuracy
-          speech-to-text. No API keys to wrangle — just install and talk.
-        </p>
-        <div className="mt-8 flex justify-center gap-3">
-          <Link
-            to="/checkout?plan=trial"
-            className="rounded-lg bg-indigo-600 px-5 py-3 font-semibold text-white hover:bg-indigo-500"
-          >
-            Start free — 60 minutes
-          </Link>
-          <a
-            href="#pricing"
-            className="rounded-lg border border-gray-300 px-5 py-3 font-semibold text-gray-700 hover:bg-gray-100"
-          >
-            See pricing
-          </a>
-        </div>
-      </header>
+    <div className="min-h-screen bg-gray-50 text-gray-900">
+      <SiteHeader />
+      <main className="min-h-screen">
+        <header className="mx-auto max-w-5xl px-6 py-16 text-center">
+          <h1 className="text-4xl font-bold tracking-tight sm:text-5xl">
+            Meeting transcription that respects your privacy
+          </h1>
+          <p className="mx-auto mt-4 max-w-2xl text-lg text-gray-600">
+            Lumen records, transcribes, and summarises your meetings with managed, high-accuracy
+            speech-to-text. No API keys to wrangle — just install and talk.
+          </p>
+          <div className="mt-8 flex justify-center gap-3">
+            <Link
+              to="/checkout?plan=trial"
+              className="rounded-lg bg-indigo-600 px-5 py-3 font-semibold text-white hover:bg-indigo-500"
+            >
+              Start free — 60 minutes
+            </Link>
+            <a
+              href="#pricing"
+              className="rounded-lg border border-gray-300 px-5 py-3 font-semibold text-gray-700 hover:bg-gray-100"
+            >
+              See pricing
+            </a>
+          </div>
+        </header>
 
-      <section id="pricing" className="mx-auto max-w-6xl px-6 pb-20">
-        <h2 className="mb-8 text-center text-2xl font-bold">Simple, usage-based plans</h2>
-        <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
-          {cards.map((card) => (
-            <PricingCard key={card.slug} card={card} />
-          ))}
-        </div>
-      </section>
+        <section id="pricing" className="mx-auto max-w-6xl px-6 pb-20">
+          <h2 className="mb-8 text-center text-2xl font-bold">Simple, usage-based plans</h2>
+          <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
+            {cards.map((card) => (
+              <PricingCard key={card.slug} card={card} />
+            ))}
+          </div>
+        </section>
 
-      <footer className="border-t border-gray-200 bg-white">
-        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4 px-6 py-8 text-sm text-gray-500">
-          <span>© {new Date().getFullYear()} Lumen</span>
-          <nav className="flex gap-4">
-            <Link to="/legal/terms" className="hover:text-gray-900">
-              Terms
-            </Link>
-            <Link to="/legal/privacy" className="hover:text-gray-900">
-              Privacy
-            </Link>
-            <Link to="/legal/refund" className="hover:text-gray-900">
-              Refunds
-            </Link>
-            <Link to="/legal/acceptable-use" className="hover:text-gray-900">
-              Acceptable use
-            </Link>
-          </nav>
-        </div>
-      </footer>
-    </main>
+        <footer className="border-t border-gray-200 bg-white">
+          <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4 px-6 py-8 text-sm text-gray-500">
+            <span>© {new Date().getFullYear()} Lumen</span>
+            <nav className="flex gap-4">
+              <Link to="/legal/terms" className="hover:text-gray-900">
+                Terms
+              </Link>
+              <Link to="/legal/privacy" className="hover:text-gray-900">
+                Privacy
+              </Link>
+              <Link to="/legal/refund" className="hover:text-gray-900">
+                Refunds
+              </Link>
+              <Link to="/legal/acceptable-use" className="hover:text-gray-900">
+                Acceptable use
+              </Link>
+            </nav>
+          </div>
+        </footer>
+      </main>
+    </div>
   );
 }

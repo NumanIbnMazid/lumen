@@ -85,3 +85,24 @@ export {
   type PlanStudioSuggestion,
   type RateCardComparisonRow,
 } from './plan-studio.js';
+
+export {
+  EMPTY_USAGE_ADJUSTMENT_TOTALS,
+  MAX_USAGE_BONUS_CREDITS,
+  MAX_USAGE_BONUS_MINUTES,
+  effectiveAiCreditsUsed,
+  effectiveIncludedCredits,
+  effectiveIncludedMinutes,
+  effectiveMinutesUsed,
+  validateUsageAdjustment,
+  type UsageAdjustmentValidationError,
+} from './usage-adjustments.js';
+
+export {
+  buildRevenueReport,
+  computeMrrUsd,
+  estimatePaddleFeeNet,
+  type BuildRevenueReportInput,
+  type PlanPriceMeta,
+  type RevenueReportComputed,
+} from './finance-report.js';

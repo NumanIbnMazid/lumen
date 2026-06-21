@@ -2,12 +2,15 @@ import type { GlobalConfigDefaults, UserConfigOverride } from '@lumen/billing-co
 import type {
   AppUser,
   AuditLogEntry,
+  BillingTransaction,
   PlanRevision,
   PricingAlert,
   PricingMonitorStatus,
   ProviderRateCard,
   Subscription,
   TrialGrant,
+  UsageAdjustmentTotals,
+  UsageAdminAdjustment,
   UsageEvent,
   UsageRollup,
 } from '@lumen/shared-contracts';
@@ -51,6 +54,34 @@ export interface ControlPlaneStore {
     userId: string,
     events: readonly UsageEvent[]
   ): Promise<{ accepted: number; duplicates: number }>;
+
+  getUsageAdjustmentTotals(
+    userId: string,
+    periodStart: number,
+    periodEnd: number
+  ): Promise<UsageAdjustmentTotals>;
+
+  recordUsageAdjustment(args: {
+    userId: string;
+    periodStart: number;
+    periodEnd: number;
+    direction: UsageAdminAdjustment['direction'];
+    minutes: number;
+    aiCredits: number;
+    actorUserId: string | null;
+  }): Promise<UsageAdminAdjustment>;
+
+  listUsageAdjustmentsInRange(fromMs: number, toMs: number): Promise<UsageAdminAdjustment[]>;
+
+  // Billing ledger (admin finance)
+  upsertBillingTransaction(transaction: BillingTransaction): Promise<void>;
+  listBillingTransactions(args: {
+    fromMs?: number;
+    toMs?: number;
+    userId?: string;
+    status?: BillingTransaction['status'];
+    limit?: number;
+  }): Promise<BillingTransaction[]>;
 
   // Concurrency (per-tenant live session caps below vendor limits)
   getActiveSessionCount(userId: string): Promise<number>;

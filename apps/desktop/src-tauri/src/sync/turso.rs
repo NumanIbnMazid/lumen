@@ -966,17 +966,21 @@ pub async fn count_remote_active_voice_profiles(
     row.get(0).map_err(|e| format!("{e}"))
 }
 
-/// Counts non-deleted recap templates in Turso for the signed-in user.
+/// Counts non-deleted recap templates in Turso for the signed-in user (and legacy `__local__` rows).
 pub async fn count_remote_active_summary_custom_templates(
     conn: &libsql::Connection,
     scope_user_id: &str,
 ) -> Result<i64, String> {
+    let local_prefs = crate::ipc::settings::LOCAL_PREFS_USER_ID;
     let sql = "SELECT COUNT(*) FROM summary_custom_template
          WHERE deleted_at IS NULL
-           AND (?1 = '' OR user_id = ?2 OR TRIM(COALESCE(user_id, '')) = '')";
+           AND (?1 = '' OR user_id = ?2 OR user_id = ?3 OR TRIM(COALESCE(user_id, '')) = '')";
     let mut rows = with_remote_timeout(
         "summary_custom_template count query",
-        conn.query(&sql, libsql::params![scope_user_id, scope_user_id]),
+        conn.query(
+            &sql,
+            libsql::params![scope_user_id, scope_user_id, local_prefs],
+        ),
     )
     .await?;
     let row = rows
@@ -984,6 +988,63 @@ pub async fn count_remote_active_summary_custom_templates(
         .await
         .map_err(|e| format!("libsql summary_custom_template count row: {e}"))?
         .ok_or_else(|| "libsql summary_custom_template count: no row".to_string())?;
+    row.get(0).map_err(|e| format!("{e}"))
+}
+
+/// Unscoped meeting count — detects a wiped remote DB vs user_id partition mismatch.
+pub async fn count_remote_active_meetings_unscoped(
+    conn: &libsql::Connection,
+) -> Result<i64, String> {
+    let mut rows = with_remote_timeout(
+        "meeting unscoped count query",
+        conn.query("SELECT COUNT(*) FROM meeting WHERE deleted_at IS NULL", ()),
+    )
+    .await?;
+    let row = rows
+        .next()
+        .await
+        .map_err(|e| format!("libsql meeting unscoped count row: {e}"))?
+        .ok_or_else(|| "libsql meeting unscoped count: no row".to_string())?;
+    row.get(0).map_err(|e| format!("{e}"))
+}
+
+/// Unscoped voice-profile count.
+pub async fn count_remote_active_voice_profiles_unscoped(
+    conn: &libsql::Connection,
+) -> Result<i64, String> {
+    let mut rows = with_remote_timeout(
+        "voice_profile unscoped count query",
+        conn.query(
+            "SELECT COUNT(*) FROM voice_profile WHERE deleted_at IS NULL",
+            (),
+        ),
+    )
+    .await?;
+    let row = rows
+        .next()
+        .await
+        .map_err(|e| format!("libsql voice_profile unscoped count row: {e}"))?
+        .ok_or_else(|| "libsql voice_profile unscoped count: no row".to_string())?;
+    row.get(0).map_err(|e| format!("{e}"))
+}
+
+/// Unscoped recap-template count.
+pub async fn count_remote_active_summary_custom_templates_unscoped(
+    conn: &libsql::Connection,
+) -> Result<i64, String> {
+    let mut rows = with_remote_timeout(
+        "summary_custom_template unscoped count query",
+        conn.query(
+            "SELECT COUNT(*) FROM summary_custom_template WHERE deleted_at IS NULL",
+            (),
+        ),
+    )
+    .await?;
+    let row = rows
+        .next()
+        .await
+        .map_err(|e| format!("libsql summary_custom_template unscoped count row: {e}"))?
+        .ok_or_else(|| "libsql summary_custom_template unscoped count: no row".to_string())?;
     row.get(0).map_err(|e| format!("{e}"))
 }
 
@@ -1277,10 +1338,16 @@ pub async fn fetch_summary_custom_templates_changed_since_remote(
                     sections_json, position, updated_at, deleted_at
              FROM summary_custom_template
              WHERE updated_at > ?1
-               AND (?2 = '' OR user_id = ?3 OR TRIM(COALESCE(user_id, '')) = '')
+               AND (?2 = '' OR user_id = ?3 OR user_id = ?4 OR TRIM(COALESCE(user_id, '')) = '')
              ORDER BY updated_at ASC
-             LIMIT ?4",
-            libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
+             LIMIT ?5",
+            libsql::params![
+                since_exclusive,
+                scope_user_id,
+                scope_user_id,
+                crate::ipc::settings::LOCAL_PREFS_USER_ID,
+                limit
+            ],
         )
         .await
         .map_err(|e| format!("libsql summary_custom_template pull: {e}"))?;

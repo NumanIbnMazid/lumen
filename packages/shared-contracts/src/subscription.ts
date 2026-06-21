@@ -15,6 +15,8 @@ export const Subscription = z.object({
   userId: z.string().min(1),
   orgId: z.string().min(1).nullable(),
   paddleSubscriptionId: z.string().min(1).nullable(),
+  /** Paddle customer id (`ctm_…`) for portal + saved payment methods. */
+  paddleCustomerId: z.string().min(1).nullable().default(null),
   status: SubscriptionStatus,
   planRevisionId: z.string().min(1),
   currentPeriodEnd: EpochMs,

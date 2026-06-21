@@ -4,13 +4,18 @@ import type {
   VendorPriceObservation,
 } from '@lumen/billing-core';
 import type {
+  AdminRevenueReport,
+  AdminUsageAdjustmentRequest,
+  AdminUsageAdjustmentResponse,
   AuditLogEntry,
+  BillingTransaction,
   PlanRevision,
   PricingAlert,
   PricingMonitorStatus,
   ProviderRateCard,
   Subscription,
   TrialGrant,
+  UsageAdjustmentTotals,
   UsageRollup,
 } from '@lumen/shared-contracts';
 
@@ -119,6 +124,7 @@ export interface AdminUserRow {
   subscription: Subscription | null;
   trial: TrialGrant | null;
   usage: UsageRollup;
+  usageAdjustments: UsageAdjustmentTotals;
   activeSessions: number;
   plan: PlanRevision | null;
 }
@@ -233,6 +239,45 @@ export function updatePlanRevision(
 
 export function setUserStatus(userId: string, status: 'active' | 'suspended' | 'deleted') {
   return adminPatch<{ ok: true }>(`/admin/users/${encodeURIComponent(userId)}/status`, { status });
+}
+
+export function adjustUserUsage(userId: string, body: AdminUsageAdjustmentRequest) {
+  return adminPost<AdminUsageAdjustmentResponse>(
+    `/admin/users/${encodeURIComponent(userId)}/usage-adjustment`,
+    body
+  );
+}
+
+export function fetchTransactions(params?: {
+  fromMs?: number;
+  toMs?: number;
+  userId?: string;
+  limit?: number;
+}) {
+  const q = new URLSearchParams();
+  if (params?.fromMs !== undefined) q.set('from', String(params.fromMs));
+  if (params?.toMs !== undefined) q.set('to', String(params.toMs));
+  if (params?.userId) q.set('userId', params.userId);
+  if (params?.limit !== undefined) q.set('limit', String(params.limit));
+  const suffix = q.toString() ? `?${q.toString()}` : '';
+  return adminGet<{ transactions: BillingTransaction[]; total: number }>(
+    `/admin/transactions${suffix}`
+  );
+}
+
+export function fetchUserTransactions(userId: string, params?: { fromMs?: number; toMs?: number }) {
+  const q = new URLSearchParams();
+  if (params?.fromMs !== undefined) q.set('from', String(params.fromMs));
+  if (params?.toMs !== undefined) q.set('to', String(params.toMs));
+  const suffix = q.toString() ? `?${q.toString()}` : '';
+  return adminGet<{ transactions: BillingTransaction[]; total: number }>(
+    `/admin/users/${encodeURIComponent(userId)}/transactions${suffix}`
+  );
+}
+
+export function fetchRevenueReport(fromMs: number, toMs: number) {
+  const q = new URLSearchParams({ from: String(fromMs), to: String(toMs) });
+  return adminGet<AdminRevenueReport>(`/admin/revenue?${q.toString()}`);
 }
 
 export function deletePlanRevision(id: string) {

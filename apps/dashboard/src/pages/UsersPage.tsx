@@ -1,5 +1,7 @@
+import type { UsageAdjustmentDirection } from '@lumen/shared-contracts';
 import type { ColumnDef } from '@tanstack/react-table';
 import { useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { AdminTable, sortableHeader } from '../components/ui/AdminTable.js';
 import { Badge } from '../components/ui/Badge.js';
 import { Button } from '../components/ui/Button.js';
@@ -8,19 +10,54 @@ import { ConfirmDialog } from '../components/ui/ConfirmDialog.js';
 import { UsageBar } from '../components/ui/DataTable.js';
 import { DetailDrawer, DetailGrid, DetailSection } from '../components/ui/DetailDrawer.js';
 import { EmptyState } from '../components/ui/Feedback.js';
+import { FormField, Input, Select } from '../components/ui/FormField.js';
+import { Modal } from '../components/ui/Modal.js';
 import { PageHeader } from '../components/ui/PageHeader.js';
 import { Spinner } from '../components/ui/Spinner.js';
 import { useAdminData } from '../hooks/useAdminData.js';
 import type { AdminUserRow } from '../lib/admin-api.js';
-import { setUserStatus } from '../lib/admin-api.js';
+import { adjustUserUsage, setUserStatus } from '../lib/admin-api.js';
 import { formatWhen } from '../lib/format.js';
 
 type UserAction = 'suspend' | 'delete' | 'reactivate';
+
+const ADJUSTMENT_COPY: Record<
+  UsageAdjustmentDirection,
+  { title: string; description: string; minutesHint: string; creditsHint: string; submit: string }
+> = {
+  bonus: {
+    title: 'Grant bonus usage',
+    description:
+      'Adds extra included minutes and/or AI credits for this billing period. Does not change recorded usage.',
+    minutesHint: 'Bonus minutes to add to the plan allowance (max 10,000 per adjustment).',
+    creditsHint: 'Bonus AI credits to add to the plan allowance (max 10,000 per adjustment).',
+    submit: 'Grant bonus',
+  },
+  usage_reduction: {
+    title: 'Reduce recorded usage',
+    description:
+      'Lowers minutes used and/or AI credits used for this billing period. Cannot reduce below zero.',
+    minutesHint: 'Minutes to subtract from recorded usage (cannot exceed current effective usage).',
+    creditsHint: 'Credits to subtract from recorded usage (cannot exceed current effective usage).',
+    submit: 'Reduce usage',
+  },
+};
+
+function parseOptionalCount(raw: string): number {
+  const trimmed = raw.trim();
+  if (!trimmed) return 0;
+  const n = Number.parseInt(trimmed, 10);
+  return Number.isFinite(n) && n >= 0 ? n : Number.NaN;
+}
 
 export function UsersPage() {
   const { data, loading, reload } = useAdminData();
   const [selected, setSelected] = useState<AdminUserRow | null>(null);
   const [pendingAction, setPendingAction] = useState<UserAction | null>(null);
+  const [adjustOpen, setAdjustOpen] = useState(false);
+  const [adjustDirection, setAdjustDirection] = useState<UsageAdjustmentDirection>('bonus');
+  const [adjustMinutes, setAdjustMinutes] = useState('');
+  const [adjustCredits, setAdjustCredits] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -61,6 +98,12 @@ export function UsersPage() {
         cell: ({ row }) => row.original.usage.minutesUsed.toLocaleString(),
       },
       {
+        id: 'credits',
+        accessorFn: (row) => row.usage.aiCreditsUsed,
+        header: sortableHeader('AI credits used'),
+        cell: ({ row }) => row.original.usage.aiCreditsUsed.toLocaleString(),
+      },
+      {
         id: 'periodEnd',
         accessorFn: (row) => row.subscription?.currentPeriodEnd ?? 0,
         header: sortableHeader('Period end'),
@@ -81,6 +124,43 @@ export function UsersPage() {
       await setUserStatus(selected.userId, status);
       await reload();
       setPendingAction(null);
+      setSelected(null);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const openAdjustModal = (direction: UsageAdjustmentDirection) => {
+    setAdjustDirection(direction);
+    setAdjustMinutes('');
+    setAdjustCredits('');
+    setAdjustOpen(true);
+  };
+
+  const submitAdjustment = async () => {
+    if (!selected) return;
+    const minutes = parseOptionalCount(adjustMinutes);
+    const aiCredits = parseOptionalCount(adjustCredits);
+    if (Number.isNaN(minutes) || Number.isNaN(aiCredits)) {
+      setError('Enter whole numbers zero or greater.');
+      return;
+    }
+    if (minutes === 0 && aiCredits === 0) {
+      setError('Enter at least one minutes or AI credits amount.');
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      await adjustUserUsage(selected.userId, {
+        direction: adjustDirection,
+        ...(minutes > 0 ? { minutes } : {}),
+        ...(aiCredits > 0 ? { aiCredits } : {}),
+      });
+      await reload();
+      setAdjustOpen(false);
       setSelected(null);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -111,14 +191,24 @@ export function UsersPage() {
   if (!data) return null;
 
   const u = selected;
-  const includedMinutes = u?.plan?.includedMinutes ?? u?.trial?.minutes ?? 0;
-  const includedCredits = u?.plan?.aiCredits ?? u?.trial?.aiCredits ?? 0;
+  const baseMinutes = u?.plan?.includedMinutes ?? u?.trial?.minutes ?? 0;
+  const baseCredits = u?.plan?.aiCredits ?? u?.trial?.aiCredits ?? 0;
+  const bonusMinutes = u?.usageAdjustments?.bonusMinutes ?? 0;
+  const bonusCredits = u?.usageAdjustments?.bonusAiCredits ?? 0;
+  const includedMinutes = baseMinutes + bonusMinutes;
+  const includedCredits = baseCredits + bonusCredits;
+  const adjustCopy = ADJUSTMENT_COPY[adjustDirection];
 
   return (
     <>
       <PageHeader
         title="Users"
         description="Click a row to review usage, subscription details, and manage account status."
+        action={
+          <Button variant="secondary" onClick={() => void reload()} disabled={loading}>
+            {loading ? 'Refreshing…' : 'Refresh usage'}
+          </Button>
+        }
       />
       {error ? (
         <p className="mb-4 rounded-lg border border-rose-200 bg-rose-50 px-4 py-2 text-sm text-rose-800">
@@ -150,6 +240,18 @@ export function UsersPage() {
         footer={
           u ? (
             <>
+              <Button variant="secondary" onClick={() => openAdjustModal('bonus')}>
+                Grant bonus
+              </Button>
+              <Button variant="secondary" onClick={() => openAdjustModal('usage_reduction')}>
+                Reduce usage
+              </Button>
+              <Link
+                to={`/transactions?userId=${encodeURIComponent(u.userId)}`}
+                className="inline-flex items-center rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+              >
+                View payments
+              </Link>
               {u.subscription?.status !== 'active' && u.subscription?.status !== 'trialing' ? (
                 <Button variant="secondary" onClick={() => setPendingAction('reactivate')}>
                   Reactivate
@@ -204,6 +306,20 @@ export function UsersPage() {
                   included={includedCredits}
                   unit="cr"
                 />
+                {bonusMinutes > 0 || bonusCredits > 0 ? (
+                  <p className="text-xs text-slate-500">
+                    Includes admin bonus: {bonusMinutes.toLocaleString()} min,{' '}
+                    {bonusCredits.toLocaleString()} credits
+                  </p>
+                ) : null}
+                {(u.usageAdjustments?.reducedMinutes ?? 0) > 0 ||
+                (u.usageAdjustments?.reducedAiCredits ?? 0) > 0 ? (
+                  <p className="text-xs text-slate-500">
+                    Admin usage reductions applied:{' '}
+                    {(u.usageAdjustments?.reducedMinutes ?? 0).toLocaleString()} min,{' '}
+                    {(u.usageAdjustments?.reducedAiCredits ?? 0).toLocaleString()} credits
+                  </p>
+                ) : null}
               </div>
             </DetailSection>
             {u.trial ? (
@@ -220,6 +336,51 @@ export function UsersPage() {
           </>
         ) : null}
       </DetailDrawer>
+
+      <Modal
+        open={adjustOpen}
+        title={adjustCopy.title}
+        description={adjustCopy.description}
+        onClose={() => setAdjustOpen(false)}
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setAdjustOpen(false)} disabled={busy}>
+              Cancel
+            </Button>
+            <Button onClick={() => void submitAdjustment()} disabled={busy}>
+              {busy ? 'Saving…' : adjustCopy.submit}
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          <FormField label="Adjustment type">
+            <Select
+              value={adjustDirection}
+              onChange={(e) => setAdjustDirection(e.target.value as UsageAdjustmentDirection)}
+            >
+              <option value="bonus">Grant bonus allowance</option>
+              <option value="usage_reduction">Reduce recorded usage</option>
+            </Select>
+          </FormField>
+          <FormField label="Minutes" hint={adjustCopy.minutesHint}>
+            <Input
+              inputMode="numeric"
+              placeholder="0"
+              value={adjustMinutes}
+              onChange={(e) => setAdjustMinutes(e.target.value)}
+            />
+          </FormField>
+          <FormField label="AI credits" hint={adjustCopy.creditsHint}>
+            <Input
+              inputMode="numeric"
+              placeholder="0"
+              value={adjustCredits}
+              onChange={(e) => setAdjustCredits(e.target.value)}
+            />
+          </FormField>
+        </div>
+      </Modal>
 
       {pendingAction ? (
         <ConfirmDialog
