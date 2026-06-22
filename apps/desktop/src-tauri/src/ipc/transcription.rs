@@ -88,6 +88,12 @@ pub(crate) fn kick_off_speechmatics(
                 Some(live_buffer),
             )
             .map_err(|e| e.to_string())?;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        crate::cloud::quota::begin_live_session(now_ms);
+        crate::cloud::usage::mark_live_stt_started();
         return Ok(Some(()));
     }
 

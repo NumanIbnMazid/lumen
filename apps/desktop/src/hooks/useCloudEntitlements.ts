@@ -2,7 +2,7 @@ import { WARN_FRACTION, isSnapshotUsable } from '@lumen/billing-core';
 import type { EntitlementSnapshot } from '@lumen/shared-contracts';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useSyncExternalStore } from 'react';
 import {
   PLAN_REFRESH_FEEDBACK_MS,
   PLAN_REFRESH_IDLE,
@@ -44,145 +44,223 @@ const EMPTY: CloudStatus = {
   accountPortalUrl: null,
 };
 
-export function useCloudEntitlements() {
-  const [status, setStatus] = useState<CloudStatus>(EMPTY);
-  const [loading, setLoading] = useState(true);
-  const [refreshStatus, setRefreshStatus] = useState<PlanRefreshStatus>(PLAN_REFRESH_IDLE);
-  const feedbackTimerRef = useRef<number | null>(null);
+interface StoreSnapshot {
+  status: CloudStatus;
+  loading: boolean;
+  refreshStatus: PlanRefreshStatus;
+}
 
-  const clearFeedbackTimer = useCallback(() => {
-    if (feedbackTimerRef.current !== null) {
-      window.clearTimeout(feedbackTimerRef.current);
-      feedbackTimerRef.current = null;
-    }
-  }, []);
+const INITIAL: StoreSnapshot = {
+  status: EMPTY,
+  loading: true,
+  refreshStatus: PLAN_REFRESH_IDLE,
+};
 
-  const scheduleFeedbackReset = useCallback(() => {
-    clearFeedbackTimer();
-    feedbackTimerRef.current = window.setTimeout(() => {
-      setRefreshStatus(PLAN_REFRESH_IDLE);
-      feedbackTimerRef.current = null;
-    }, PLAN_REFRESH_FEEDBACK_MS);
-  }, [clearFeedbackTimer]);
+let snapshot = INITIAL;
+const subscribers = new Set<() => void>();
+let activeSubscribers = 0;
+let listenersStarted = false;
+let bootRefreshDone = false;
+let feedbackTimer: number | null = null;
 
-  const reload = useCallback(async () => {
-    try {
-      const raw = await invoke<{
-        managedMode: boolean;
-        entitlement?: EntitlementSnapshot | null;
-        config?: EffectiveManagedConfig | null;
-        snapshotUsable: boolean;
-        apiBase?: string | null;
-        accountPortalUrl?: string | null;
-      }>('cloud_get_status');
-      setStatus({
+function emit() {
+  for (const cb of subscribers) cb();
+}
+
+function setSnapshot(patch: Partial<StoreSnapshot>) {
+  snapshot = { ...snapshot, ...patch };
+  emit();
+}
+
+function clearFeedbackTimer() {
+  if (feedbackTimer !== null) {
+    window.clearTimeout(feedbackTimer);
+    feedbackTimer = null;
+  }
+}
+
+function scheduleFeedbackReset() {
+  clearFeedbackTimer();
+  feedbackTimer = window.setTimeout(() => {
+    setSnapshot({ refreshStatus: PLAN_REFRESH_IDLE });
+    feedbackTimer = null;
+  }, PLAN_REFRESH_FEEDBACK_MS);
+}
+
+async function reloadFromCache() {
+  try {
+    const raw = await invoke<{
+      managedMode: boolean;
+      entitlement?: EntitlementSnapshot | null;
+      config?: EffectiveManagedConfig | null;
+      snapshotUsable: boolean;
+      apiBase?: string | null;
+      accountPortalUrl?: string | null;
+    }>('cloud_get_status');
+    setSnapshot({
+      status: {
         managedMode: raw.managedMode,
         entitlement: raw.entitlement ?? null,
         config: raw.config ?? null,
         snapshotUsable: raw.snapshotUsable,
         apiBase: raw.apiBase ?? null,
         accountPortalUrl: raw.accountPortalUrl ?? null,
+      },
+      loading: false,
+    });
+  } catch {
+    setSnapshot({ status: EMPTY, loading: false });
+  }
+}
+
+async function refreshFromCloud(opts?: { silent?: boolean }) {
+  const silent = opts?.silent ?? false;
+  if (snapshot.refreshStatus.phase === 'running') return;
+
+  clearFeedbackTimer();
+  if (!silent) {
+    setSnapshot({
+      refreshStatus: {
+        phase: 'running',
+        message: 'Syncing plan, usage, and managed settings with Lumen cloud…',
+        finishedAt: null,
+      },
+    });
+  }
+
+  const applyStatus = (raw: {
+    managedMode: boolean;
+    entitlement?: EntitlementSnapshot | null;
+    config?: EffectiveManagedConfig | null;
+    snapshotUsable: boolean;
+    apiBase?: string | null;
+    accountPortalUrl?: string | null;
+  }) => {
+    setSnapshot({
+      status: {
+        managedMode: raw.managedMode,
+        entitlement: raw.entitlement ?? null,
+        config: raw.config ?? null,
+        snapshotUsable: raw.snapshotUsable,
+        apiBase: raw.apiBase ?? null,
+        accountPortalUrl: raw.accountPortalUrl ?? null,
+      },
+      loading: false,
+    });
+  };
+
+  const run = async () => {
+    const raw = await invoke<{
+      managedMode: boolean;
+      entitlement?: EntitlementSnapshot | null;
+      config?: EffectiveManagedConfig | null;
+      snapshotUsable: boolean;
+      apiBase?: string | null;
+      accountPortalUrl?: string | null;
+    }>('cloud_refresh_platform');
+    applyStatus(raw);
+  };
+
+  try {
+    if (silent) {
+      await run();
+    } else {
+      await withMinDuration(PLAN_REFRESH_MIN_MS, run);
+      setSnapshot({
+        refreshStatus: {
+          phase: 'success',
+          message: 'Plan and usage updated from Lumen cloud.',
+          finishedAt: Date.now(),
+        },
       });
-    } catch {
-      setStatus(EMPTY);
-    } finally {
-      setLoading(false);
+      scheduleFeedbackReset();
     }
-  }, []);
+  } catch (e) {
+    console.error('[lumen] cloud refresh failed', e);
+    await reloadFromCache();
+    if (!silent) {
+      setSnapshot({
+        refreshStatus: {
+          phase: 'error',
+          message: invokeErrorMessage(e),
+          finishedAt: Date.now(),
+        },
+      });
+      scheduleFeedbackReset();
+    }
+  } finally {
+    setSnapshot({ loading: false });
+  }
+}
 
-  const refresh = useCallback(
-    async (opts?: { silent?: boolean }) => {
-      const silent = opts?.silent ?? false;
-      if (refreshStatus.phase === 'running') return;
+async function bootstrap() {
+  await reloadFromCache();
+  if (!bootRefreshDone) {
+    bootRefreshDone = true;
+    await refreshFromCloud({ silent: true }).catch(() => reloadFromCache());
+  }
+}
 
-      clearFeedbackTimer();
-      if (!silent) {
-        setRefreshStatus({
-          phase: 'running',
-          message: 'Syncing plan, usage, and managed settings with Lumen cloud…',
-          finishedAt: null,
-        });
-      }
+let unlistenAuth: (() => void) | null = null;
+let unlistenUsage: (() => void) | null = null;
+let unlistenFinalized: (() => void) | null = null;
 
-      const applyStatus = (raw: {
-        managedMode: boolean;
-        entitlement?: EntitlementSnapshot | null;
-        config?: EffectiveManagedConfig | null;
-        snapshotUsable: boolean;
-        apiBase?: string | null;
-        accountPortalUrl?: string | null;
-      }) => {
-        setStatus({
-          managedMode: raw.managedMode,
-          entitlement: raw.entitlement ?? null,
-          config: raw.config ?? null,
-          snapshotUsable: raw.snapshotUsable,
-          apiBase: raw.apiBase ?? null,
-          accountPortalUrl: raw.accountPortalUrl ?? null,
-        });
-      };
+function startGlobalListeners() {
+  if (listenersStarted) return;
+  listenersStarted = true;
 
-      const run = async () => {
-        const raw = await invoke<{
-          managedMode: boolean;
-          entitlement?: EntitlementSnapshot | null;
-          config?: EffectiveManagedConfig | null;
-          snapshotUsable: boolean;
-          apiBase?: string | null;
-          accountPortalUrl?: string | null;
-        }>('cloud_refresh_platform');
-        applyStatus(raw);
-      };
+  void bootstrap();
 
-      try {
-        if (silent) {
-          await run();
-        } else {
-          await withMinDuration(PLAN_REFRESH_MIN_MS, run);
-          const finishedAt = Date.now();
-          setRefreshStatus({
-            phase: 'success',
-            message: 'Plan and usage updated from Lumen cloud.',
-            finishedAt,
-          });
-          scheduleFeedbackReset();
-        }
-      } catch (e) {
-        console.error('[lumen] cloud refresh failed', e);
-        await reload();
-        if (!silent) {
-          const finishedAt = Date.now();
-          setRefreshStatus({
-            phase: 'error',
-            message: invokeErrorMessage(e),
-            finishedAt,
-          });
-          scheduleFeedbackReset();
-        }
-      } finally {
-        setLoading(false);
-      }
-    },
-    [clearFeedbackTimer, refreshStatus.phase, reload, scheduleFeedbackReset]
-  );
+  void listen('supabase-auth-changed', () => {
+    void refreshFromCloud({ silent: true });
+  }).then((fn) => {
+    unlistenAuth = fn;
+  });
+  void listen('cloud-usage-updated', () => {
+    void reloadFromCache();
+  }).then((fn) => {
+    unlistenUsage = fn;
+  });
+  void listen<string>('recording-finalized', () => {
+    void reloadFromCache();
+  }).then((fn) => {
+    unlistenFinalized = fn;
+  });
+}
 
-  useEffect(() => () => clearFeedbackTimer(), [clearFeedbackTimer]);
+function stopGlobalListeners() {
+  listenersStarted = false;
+  unlistenAuth?.();
+  unlistenAuth = null;
+  unlistenUsage?.();
+  unlistenUsage = null;
+  unlistenFinalized?.();
+  unlistenFinalized = null;
+  clearFeedbackTimer();
+}
 
-  useEffect(() => {
-    reload().catch(console.error);
-    const unlistenAuth = listen('supabase-auth-changed', () => {
-      refresh({ silent: true }).catch(console.error);
-    });
-    const unlistenUsage = listen('cloud-usage-updated', () => {
-      refresh({ silent: true }).catch(console.error);
-    });
-    return () => {
-      unlistenAuth.then((fn) => fn()).catch(() => {});
-      unlistenUsage.then((fn) => fn()).catch(() => {});
-    };
-  }, [reload, refresh]);
+function subscribe(cb: () => void): () => void {
+  subscribers.add(cb);
+  activeSubscribers++;
+  if (activeSubscribers === 1) startGlobalListeners();
+  return () => {
+    subscribers.delete(cb);
+    activeSubscribers--;
+    if (activeSubscribers === 0) stopGlobalListeners();
+  };
+}
 
-  const entitlement = status.entitlement;
+function getSnapshot(): StoreSnapshot {
+  return snapshot;
+}
+
+export function useCloudEntitlements() {
+  const store = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+
+  const reload = useCallback(() => reloadFromCache(), []);
+  const refresh = useCallback((opts?: { silent?: boolean }) => refreshFromCloud(opts), []);
+
+  const entitlement = store.status.entitlement;
   const now = Date.now();
   const usable = entitlement ? isSnapshotUsable(entitlement, now) : false;
   const minutesPct =
@@ -197,10 +275,10 @@ export function useCloudEntitlements() {
   const warnCredits = creditsPct >= WARN_FRACTION;
 
   return {
-    status,
-    loading,
-    refreshStatus,
-    refreshing: refreshStatus.phase === 'running',
+    status: store.status,
+    loading: store.loading,
+    refreshStatus: store.refreshStatus,
+    refreshing: store.refreshStatus.phase === 'running',
     reload,
     refresh,
     entitlement,

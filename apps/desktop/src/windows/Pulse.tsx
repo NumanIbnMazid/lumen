@@ -5,6 +5,7 @@ import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
+import { useCloudEntitlements } from '../hooks/useCloudEntitlements.js';
 import { useRecording, useRecordingStable } from '../hooks/useRecording.js';
 import { useSettings } from '../hooks/useSettings.js';
 import { useTranscriptFinals } from '../hooks/useTranscript.js';
@@ -13,6 +14,7 @@ import {
   TRANSCRIPTION_LANGUAGE_AUTO_HINT,
   TRANSCRIPTION_LANGUAGE_OPTIONS,
 } from '../lib/transcriptionLanguageOptions.js';
+import { userMessageForQuotaReason } from '../lib/userFacingError.js';
 import { PulseTranscriptPanel } from './PulseTranscriptPanel.js';
 
 const WAVE_BARS = 40;
@@ -91,7 +93,8 @@ export function Pulse() {
     dismissLiveCaptionsWarning,
     transcriptionBackend,
   } = useRecording();
-  const { meetingId: recordingMeetingId } = useRecordingStable();
+  const { meetingId: recordingMeetingId, status: recordingStatus } = useRecordingStable();
+  const { entitlement } = useCloudEntitlements();
   const { settings, save, saving } = useSettings();
   const [muted, setMuted] = useState(false);
   const [bars, setBars] = useState<number[]>(Array(WAVE_BARS).fill(0));
@@ -112,6 +115,15 @@ export function Pulse() {
   const [eventMeetingId, setEventMeetingId] = useState<string | null>(initialMeetingId);
   /** Prefer explicit Pulse event; fall back to the recording singleton (polls `get_active_meeting_id`). */
   const meetingId = eventMeetingId ?? recordingMeetingId;
+
+  const transcriptPlanNotice = useMemo(() => {
+    if (liveCaptionsWarning) return liveCaptionsWarning;
+    const recording = recordingStatus === 'recording' || recordingStatus === 'paused';
+    if (recording && entitlement && entitlement.minutesRemaining <= 0) {
+      return userMessageForQuotaReason('minutes_exhausted');
+    }
+    return null;
+  }, [liveCaptionsWarning, recordingStatus, entitlement]);
 
   // Keep the shared transcript store subscribed while the panel is collapsed so
   // finals accumulate and event listeners stay attached (finals-only — no partial re-renders).
@@ -770,7 +782,7 @@ export function Pulse() {
           meetingId={meetingId}
           showRecordingChrome={showRecordingChrome}
           expandedWindowHeight={expandedWindowHeight}
-          planNotice={liveCaptionsWarning}
+          planNotice={transcriptPlanNotice}
           {...(!showRecordingChrome ? { onMinimize: minimizeAndFocusMain } : {})}
         />
       ) : null}

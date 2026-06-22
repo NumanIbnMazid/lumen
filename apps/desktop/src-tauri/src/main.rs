@@ -315,6 +315,17 @@ fn main() {
             crate::sync::register_cloud_sync_emitter(app.handle().clone());
             crate::cloud::usage::register_usage_emitter(app.handle().clone());
 
+            if crate::sync::supabase_auth::is_supabase_env_configured()
+                && crate::sync::supabase_auth::session_user_id().is_some()
+                && crate::cloud::api_client::is_managed_mode()
+            {
+                if let Err(e) = crate::cloud::api_client::fetch_entitlements() {
+                    log::debug!("[lumen] startup entitlement refresh: {e}");
+                } else {
+                    crate::cloud::usage::notify_usage_display_changed();
+                }
+            }
+
             if crate::sync::supabase_auth::is_supabase_env_configured() {
                 crate::ipc::supabase_auth::emit_supabase_auth_changed(app.handle());
                 if crate::sync::supabase_auth::session_user_id().is_some() {

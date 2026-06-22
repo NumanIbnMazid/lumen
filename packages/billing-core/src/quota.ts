@@ -1,4 +1,5 @@
 import type { EntitlementSnapshot, PlanFeatureFlags } from '@lumen/shared-contracts';
+import { secondsToMinutes } from './credits.js';
 
 /**
  * Server-authoritative enforcement decisions. The desktop runs the SAME checks
@@ -51,6 +52,24 @@ export function canStartLiveSession(
   if (activeSessions >= snapshot.concurrencyLimit)
     return { allow: false, level: 'blocked', reason: 'concurrency_limit' };
   if (snapshot.minutesRemaining <= snapshot.includedMinutes * (1 - WARN_FRACTION))
+    return { allow: true, level: 'warn', reason: 'near_minutes_cap' };
+  return ok;
+}
+
+/** May an already-open live session continue after `elapsedBillableSeconds`? */
+export function canContinueLiveSession(
+  snapshot: EntitlementSnapshot,
+  elapsedBillableSeconds: number,
+  nowMs: number
+): EnforcementDecision {
+  if (!isSnapshotUsable(snapshot, nowMs))
+    return { allow: false, level: 'blocked', reason: 'snapshot_expired' };
+  if (!isBillable(snapshot.status))
+    return { allow: false, level: 'blocked', reason: 'subscription_inactive' };
+  const consumedMinutes = secondsToMinutes(elapsedBillableSeconds);
+  const remainingAfter = snapshot.minutesRemaining - consumedMinutes;
+  if (remainingAfter <= 0) return { allow: false, level: 'blocked', reason: 'minutes_exhausted' };
+  if (remainingAfter <= snapshot.includedMinutes * (1 - WARN_FRACTION))
     return { allow: true, level: 'warn', reason: 'near_minutes_cap' };
   return ok;
 }

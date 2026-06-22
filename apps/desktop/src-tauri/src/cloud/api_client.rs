@@ -291,7 +291,8 @@ pub fn proxy_chat(meeting_id: &str, messages: &[(&str, &str)]) -> Result<String,
 
 pub fn build_status(now_ms: i64) -> CloudStatusPayload {
     let managed = is_managed_mode();
-    let entitlement = super::entitlements::cached_entitlement_payload();
+    let entitlement = super::entitlements::cached_entitlement_payload()
+        .map(super::usage::overlay_entitlement_snapshot);
     let snapshot_usable = entitlement
         .as_ref()
         .map(|e| super::entitlements::is_snapshot_usable(e, now_ms))

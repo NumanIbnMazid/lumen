@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
@@ -33,14 +34,105 @@ pub struct UsageEventRow {
 
 static USAGE_EMITTER: OnceLock<AppHandle> = OnceLock::new();
 
+/// Billable seconds for the active recording session (optimistic UI overlay).
+static ACTIVE_SESSION_BILLABLE_SECONDS: AtomicI64 = AtomicI64::new(0);
+/// Max STT seconds billable this recording (`-1` = transcription still running / uncapped).
+static LIVE_STT_BILLABLE_CAP: AtomicI64 = AtomicI64::new(-1);
+static LIVE_STT_STARTED: AtomicBool = AtomicBool::new(false);
+
 pub fn register_usage_emitter(app: AppHandle) {
     let _ = USAGE_EMITTER.set(app);
+}
+
+/// Reset per-recording STT billing state (call when a new recording starts).
+pub fn reset_live_stt_session() {
+    LIVE_STT_BILLABLE_CAP.store(-1, Ordering::Relaxed);
+    LIVE_STT_STARTED.store(false, Ordering::Relaxed);
+    clear_active_session_billable_seconds();
+}
+
+/// Managed cloud live captions actually started for this recording.
+pub fn mark_live_stt_started() {
+    LIVE_STT_STARTED.store(true, Ordering::Relaxed);
+}
+
+/// Stop counting STT usage after this many billable seconds (quota / transcription stop).
+pub fn cap_live_stt_billable_seconds(seconds: i64) {
+    let capped = seconds.max(0);
+    let prev = LIVE_STT_BILLABLE_CAP.load(Ordering::Relaxed);
+    if prev < 0 {
+        LIVE_STT_BILLABLE_CAP.store(capped, Ordering::Relaxed);
+    } else {
+        LIVE_STT_BILLABLE_CAP.store(prev.min(capped), Ordering::Relaxed);
+    }
+}
+
+/// STT billable seconds for overlay + final tick — capped when transcription stopped early.
+pub fn effective_live_stt_billable_seconds(recording_billable_seconds: i64) -> i64 {
+    if !LIVE_STT_STARTED.load(Ordering::Relaxed) {
+        return 0;
+    }
+    let recording = recording_billable_seconds.max(0);
+    let cap = LIVE_STT_BILLABLE_CAP.load(Ordering::Relaxed);
+    if cap < 0 {
+        return recording;
+    }
+    cap.min(recording)
+}
+
+pub fn set_active_session_billable_seconds(seconds: i64) {
+    ACTIVE_SESSION_BILLABLE_SECONDS.store(seconds.max(0), Ordering::Relaxed);
+}
+
+pub fn clear_active_session_billable_seconds() {
+    ACTIVE_SESSION_BILLABLE_SECONDS.store(0, Ordering::Relaxed);
+}
+
+fn pending_stt_billable_seconds() -> i64 {
+    read_all_events()
+        .iter()
+        .filter(|e| e.kind.starts_with("stt."))
+        .map(|e| e.billable_seconds.unwrap_or(0))
+        .sum()
+}
+
+fn overlay_billable_seconds() -> i64 {
+    let pending = pending_stt_billable_seconds();
+    let active = ACTIVE_SESSION_BILLABLE_SECONDS.load(Ordering::Relaxed);
+    pending + active
+}
+
+fn seconds_to_minutes(seconds: i64) -> i64 {
+    if seconds <= 0 {
+        return 0;
+    }
+    (seconds + 59) / 60
+}
+
+/// Apply optimistic minute deductions for pending/active usage without mutating the signed cache.
+pub fn overlay_entitlement_snapshot(
+    entitlement: super::types::EntitlementSnapshot,
+) -> super::types::EntitlementSnapshot {
+    let extra_seconds = overlay_billable_seconds();
+    if extra_seconds <= 0 {
+        return entitlement;
+    }
+    let extra_minutes = seconds_to_minutes(extra_seconds);
+    let mut ent = entitlement;
+    ent.minutes_used += extra_minutes;
+    ent.minutes_remaining = (ent.minutes_remaining - extra_minutes).max(0);
+    return ent;
 }
 
 fn emit_usage_updated() {
     if let Some(app) = USAGE_EMITTER.get() {
         let _ = app.emit("cloud-usage-updated", ());
     }
+}
+
+/// Notify the UI that optimistic usage overlays changed (active session tick, etc.).
+pub fn notify_usage_display_changed() {
+    emit_usage_updated();
 }
 
 fn outbox_path() -> PathBuf {
@@ -146,6 +238,7 @@ pub fn queue_and_try_flush(event: UsageEventRow) {
         log::warn!("[lumen] usage outbox queue failed: {e}");
         return;
     }
+    emit_usage_updated();
     match flush_outbox() {
         Ok(n) if n > 0 => {
             log::info!("[lumen] usage outbox flushed {n} event(s)");
@@ -291,5 +384,18 @@ mod tests {
         // record_stt_stream_tick is side-effectful; logic is billable_seconds == 0 early return.
         let billable = 0_i64;
         assert_eq!(if billable > 0 { billable.max(1) } else { 0 }, 0);
+    }
+
+    #[test]
+    fn effective_stt_billable_seconds_caps_after_quota_stop() {
+        reset_live_stt_session();
+        assert_eq!(effective_live_stt_billable_seconds(600), 0);
+
+        mark_live_stt_started();
+        assert_eq!(effective_live_stt_billable_seconds(120), 120);
+        cap_live_stt_billable_seconds(540);
+        assert_eq!(effective_live_stt_billable_seconds(720), 540);
+        assert_eq!(effective_live_stt_billable_seconds(300), 300);
+        reset_live_stt_session();
     }
 }

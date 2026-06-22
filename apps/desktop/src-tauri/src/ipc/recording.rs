@@ -52,6 +52,46 @@ impl Drop for ClearPostStopLive {
     }
 }
 
+fn maybe_stop_live_for_quota(
+    app: &tauri::AppHandle,
+    meeting_id: &str,
+    transcription: &Arc<TranscriptionHandle>,
+    billable_seconds: i64,
+) {
+    if transcription.active_backend().is_none() {
+        return;
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let exhausted = crate::cloud::quota::live_quota_exhausted(billable_seconds)
+        || crate::cloud::quota::live_continue_blocked(now_ms, billable_seconds).is_some();
+    if !exhausted {
+        return;
+    }
+    let reason = crate::cloud::quota::live_continue_blocked(now_ms, billable_seconds)
+        .unwrap_or_else(|| "minutes_exhausted".to_string());
+    log::warn!(
+        "[recording] live captions stopped after {} billable sec: {}",
+        billable_seconds,
+        reason
+    );
+    crate::cloud::usage::cap_live_stt_billable_seconds(billable_seconds);
+    transcription.stop();
+    crate::cloud::quota::end_live_session();
+    let message = crate::cloud::quota::quota_blocked_err(&reason);
+    let _ = app.emit(
+        "live-captions-blocked",
+        serde_json::json!({
+            "meetingId": meeting_id,
+            "reason": reason,
+            "message": message,
+        }),
+    );
+    crate::cloud::usage::notify_usage_display_changed();
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RecordingStateEvent {
@@ -101,6 +141,7 @@ pub fn start_recording(
         let _ = db.permanently_delete_meeting(&meeting_id);
         return Err(e.to_string());
     }
+    crate::cloud::usage::reset_live_stt_session();
 
     // Kick the Speechmatics WebSocket handshake off NOW, before we return
     // control to the frontend. The handshake (~200–500 ms TLS + auth + start)
@@ -161,24 +202,39 @@ pub fn start_recording(
     crate::sync::notifier::set_recording_active(true);
 
     // Heartbeat thread — emits recording-state every 100ms while recording.
-    // Stops automatically when the recording ends (is_active() returns false).
+    // Quota + usage overlay checks run every 30s (not every tick).
     let rh = Arc::clone(&handle);
+    let trx_hb = Arc::clone(&transcription);
+    let meeting_hb = meeting_id.clone();
     let app_clone = app.clone();
     std::thread::Builder::new()
         .name("lumen-heartbeat".into())
         .spawn(move || {
+            let mut ticks: u32 = 0;
             while rh.is_active() {
+                let duration_ms = rh.duration_ms();
                 let _ = app_clone.emit(
                     "recording-state",
                     RecordingStateEvent {
-                        duration_ms: rh.duration_ms(),
+                        duration_ms,
                         audio_level: rh.audio_level(),
                         muted: rh.is_muted(),
                         is_paused: rh.is_paused(),
                     },
                 );
+                ticks += 1;
+                if ticks % 100 == 0 {
+                    let recording_billable = ((duration_ms + 999) / 1000) as i64;
+                    let billable_seconds = crate::cloud::usage::effective_live_stt_billable_seconds(
+                        recording_billable,
+                    );
+                    crate::cloud::usage::set_active_session_billable_seconds(billable_seconds);
+                    crate::cloud::usage::notify_usage_display_changed();
+                    maybe_stop_live_for_quota(&app_clone, &meeting_hb, &trx_hb, recording_billable);
+                }
                 std::thread::sleep(Duration::from_millis(100));
             }
+            crate::cloud::usage::reset_live_stt_session();
         })
         .ok();
 
@@ -240,6 +296,15 @@ pub fn stop_recording(
     let meeting_id = pending.meeting_id().to_string();
     let duration_ms = pending.duration_ms();
     let finalize_meeting_id = meeting_id.clone();
+    let billable_seconds = crate::cloud::usage::effective_live_stt_billable_seconds(
+        ((duration_ms + 999) / 1000) as i64,
+    );
+
+    // Queue billable minutes immediately so a fast app close after stop still
+    // persists usage and the UI overlay updates without waiting for finalize.
+    crate::cloud::usage::record_stt_stream_tick(&meeting_id, billable_seconds);
+    crate::cloud::quota::end_live_session();
+    crate::cloud::usage::reset_live_stt_session();
 
     // Audio is halted from the UI's perspective — unblock sync debounce before
     // worker threads drain Speechmatics and finalize the WAV.
@@ -335,8 +400,7 @@ pub fn stop_recording(
                 log::warn!("[lumen] finish_meeting failed: {e}");
             }
             crate::cloud::api_client::close_session(&meeting_id);
-            let billable_seconds = ((duration_ms + 999) / 1000) as i64;
-            crate::cloud::usage::record_stt_stream_tick(&meeting_id, billable_seconds);
+            // Usage was queued at stop phase-1; do not bill twice on finalize.
             // Do NOT call `auto_title_meeting` here. That helper rewrites the
             // placeholder `Session-…` title to the first transcript segment
             // ("yeah so um…"), which is visible to the user for the seconds

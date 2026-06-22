@@ -15,6 +15,7 @@ import {
 } from './grandfather.js';
 import {
   canConsumeAiCredits,
+  canContinueLiveSession,
   canStartLiveSession,
   checkFeature,
   isSnapshotUsable,
@@ -87,6 +88,25 @@ describe('canStartLiveSession', () => {
   it('blocks when the cached snapshot grace expired', () => {
     const d = canStartLiveSession(snapshot(), 0, NOW + 8 * 86_400_000);
     expect(d.reason).toBe('snapshot_expired');
+  });
+});
+
+describe('canContinueLiveSession', () => {
+  it('allows while billable seconds stay within remaining minutes', () => {
+    const d = canContinueLiveSession(snapshot({ minutesRemaining: 9 }), 479, NOW);
+    expect(d.allow).toBe(true);
+  });
+
+  it('blocks once billable seconds exceed remaining minutes', () => {
+    const d = canContinueLiveSession(snapshot({ minutesRemaining: 9 }), 540, NOW);
+    expect(d.allow).toBe(false);
+    expect(d.reason).toBe('minutes_exhausted');
+  });
+
+  it('blocks a long session that started with partial quota', () => {
+    const d = canContinueLiveSession(snapshot({ minutesRemaining: 9 }), 12 * 60, NOW);
+    expect(d.allow).toBe(false);
+    expect(d.reason).toBe('minutes_exhausted');
   });
 });
 

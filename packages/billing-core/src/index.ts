@@ -31,6 +31,7 @@ export {
 } from './margin.js';
 
 export {
+  canContinueLiveSession,
   canConsumeAiCredits,
   canStartLiveSession,
   checkFeature,
