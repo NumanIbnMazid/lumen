@@ -8,6 +8,7 @@
 use std::fs::OpenOptions;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -233,6 +234,8 @@ struct PersistedRefreshPayload {
 }
 
 static SESSION: OnceLock<Mutex<Option<SupabaseSession>>> = OnceLock::new();
+static REFRESH_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
+static PROACTIVE_REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 fn session_mtx() -> &'static Mutex<Option<SupabaseSession>> {
     SESSION.get_or_init(|| Mutex::new(None))
@@ -857,8 +860,121 @@ pub fn sign_out() -> Result<(), String> {
     Ok(())
 }
 
+/// User-facing copy when a session exists but the access token cannot be renewed.
+pub const MSG_CLOUD_SESSION_REFRESH_FAILED: &str =
+    "Could not refresh your cloud session. Check your connection, then try again or sign out and sign in.";
+
+fn access_token_fresh_enough() -> bool {
+    if !is_supabase_env_configured() {
+        return true;
+    }
+    let now = unix_now_secs();
+    let g = session_guard_recoverable();
+    match g.as_ref() {
+        Some(s) => now < s.expires_at_unix.saturating_sub(120),
+        None => false,
+    }
+}
+
+fn session_may_need_refresh() -> bool {
+    if !is_supabase_env_configured() {
+        return false;
+    }
+    if access_token_fresh_enough() {
+        return false;
+    }
+    session_user_id().is_some() || has_persisted_refresh_token()
+}
+
+/// Runs GoTrue refresh on a dedicated thread with its own Tokio runtime.
+///
+/// **Never** call [`tauri::async_runtime::block_on`] from sync IPC: Tauri commands can
+/// execute on Tokio worker threads, and nesting `block_on` on the app runtime stalls every
+/// webview IPC handler (SSO return, record, window close, etc.).
+fn refresh_on_isolated_thread() -> Result<(), String> {
+    let handle = std::thread::Builder::new()
+        .name("lumen-supabase-refresh".into())
+        .spawn(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("refresh runtime: {e}"))?;
+            rt.block_on(ensure_fresh_access_token())
+        })
+        .map_err(|e| format!("spawn refresh thread: {e}"))?;
+    handle
+        .join()
+        .map_err(|_| "refresh thread panicked".to_string())?
+}
+
+/// Blocking refresh for sync paths that must have a JWT before an HTTP call (recording, usage).
+/// Fast-paths when the in-memory token still has >120 s of lifetime; coalesces concurrent
+/// refresh attempts behind [`REFRESH_MUTEX`].
+pub fn ensure_fresh_access_token_blocking() -> Result<(), String> {
+    if !is_supabase_env_configured() || access_token_fresh_enough() {
+        return Ok(());
+    }
+    let _guard = REFRESH_MUTEX
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .map_err(|_| "session refresh lock poisoned".to_string())?;
+    if access_token_fresh_enough() {
+        return Ok(());
+    }
+    refresh_on_isolated_thread()
+}
+
+/// JWT bearer for Lumen cloud API calls. Returns immediately when the cached token is valid;
+/// otherwise refreshes on an isolated thread (never blocks the Tauri async runtime).
+pub fn cloud_api_access_token() -> Result<String, String> {
+    if let Some(token) = current_access_token_for_turso() {
+        return Ok(token);
+    }
+    ensure_fresh_access_token_blocking()?;
+    if let Some(token) = current_access_token_for_turso() {
+        return Ok(token);
+    }
+    if session_user_id().is_some() || has_persisted_refresh_token() {
+        Err(MSG_CLOUD_SESSION_REFRESH_FAILED.to_string())
+    } else {
+        Err("sign in required".to_string())
+    }
+}
+
+/// True when Supabase reports an in-memory session (matches sidebar "signed in").
+pub fn cloud_session_active() -> bool {
+    session_user_id().is_some()
+}
+
+/// Schedules a non-blocking refresh when the token is near expiry or missing.
+pub fn spawn_proactive_token_refresh() {
+    if !session_may_need_refresh() {
+        return;
+    }
+    if PROACTIVE_REFRESH_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    tauri::async_runtime::spawn(async {
+        struct ClearInFlight;
+        impl Drop for ClearInFlight {
+            fn drop(&mut self) {
+                PROACTIVE_REFRESH_IN_FLIGHT.store(false, Ordering::SeqCst);
+            }
+        }
+        let _guard = ClearInFlight;
+        if let Err(e) = ensure_fresh_access_token().await {
+            log::debug!("proactive Supabase session refresh: {e}");
+        }
+    });
+}
+
 pub fn auth_status() -> Result<SupabaseAuthStatus, String> {
     let supabase_url_configured = is_supabase_env_configured();
+    // Read-only — never block on network here; SSO return and sidebar mount call this often.
+    spawn_proactive_token_refresh();
     // Audit F6: poison-resilient read.
     let g = session_guard_recoverable();
     let (signed_in, user_id, user_email) = match g.as_ref() {
@@ -1065,6 +1181,32 @@ pub fn test_seed_session_expiring_in_secs(access_token: &str, secs_left: i64) {
         refresh_token: "test-refresh-token".into(),
         expires_at_unix: now + secs_left,
     });
+}
+
+#[cfg(test)]
+mod cloud_api_access_token_tests {
+    use super::{
+        cloud_api_access_token, test_reset_session_and_disk, test_seed_session_expiring_in_secs,
+    };
+
+    #[test]
+    fn cloud_api_access_token_behavior() {
+        test_reset_session_and_disk();
+        assert!(cloud_api_access_token().is_err());
+
+        test_seed_session_expiring_in_secs("jwt-fresh", 3600);
+        assert_eq!(cloud_api_access_token().ok().as_deref(), Some("jwt-fresh"));
+
+        test_reset_session_and_disk();
+        test_seed_session_expiring_in_secs("jwt-expired", -10);
+        let err = cloud_api_access_token().expect_err("expected refresh failure");
+        assert!(
+            err.contains("Could not refresh your cloud session"),
+            "unexpected error: {err}"
+        );
+
+        test_reset_session_and_disk();
+    }
 }
 
 #[cfg(test)]

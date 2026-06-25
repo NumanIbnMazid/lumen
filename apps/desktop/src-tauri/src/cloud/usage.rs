@@ -332,8 +332,13 @@ pub fn flush_outbox() -> Result<usize, String> {
 
     let base = super::api_client::api_base_url()
         .ok_or_else(|| "LUMEN_API_URL not configured".to_string())?;
-    let token = crate::sync::supabase_auth::current_access_token_for_turso()
-        .ok_or_else(|| "sign in required to flush usage".to_string())?;
+    let token = crate::sync::supabase_auth::cloud_api_access_token().map_err(|e| {
+        if e == "sign in required" {
+            "sign in required to flush usage".to_string()
+        } else {
+            e
+        }
+    })?;
     let url = format!("{}/usage/ingest", base.trim_end_matches('/'));
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(30))

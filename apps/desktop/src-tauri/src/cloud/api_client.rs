@@ -41,7 +41,7 @@ pub fn cloud_platform_configured() -> bool {
 }
 
 pub fn is_managed_mode() -> bool {
-    cloud_platform_configured() && supabase_auth::has_usable_access_token()
+    cloud_platform_configured() && supabase_auth::cloud_session_active()
 }
 
 pub fn managed_sign_in_required_message() -> String {
@@ -49,8 +49,30 @@ pub fn managed_sign_in_required_message() -> String {
         .to_string()
 }
 
-fn bearer_token() -> Option<String> {
-    supabase_auth::current_access_token_for_turso()
+/// Ensures a usable Supabase JWT when the Lumen cloud API is configured.
+pub fn require_managed_cloud_session() -> Result<(), String> {
+    if !cloud_platform_configured() {
+        return Ok(());
+    }
+    supabase_auth::cloud_api_access_token()
+        .map(|_| ())
+        .map_err(|e| {
+            if e == "sign in required" {
+                managed_sign_in_required_message()
+            } else {
+                e
+            }
+        })
+}
+
+fn bearer_token() -> Result<String, String> {
+    supabase_auth::cloud_api_access_token().map_err(|e| {
+        if e == "sign in required" {
+            managed_sign_in_required_message()
+        } else {
+            e
+        }
+    })
 }
 
 fn client(timeout_secs: u64) -> Result<Client, String> {
@@ -71,7 +93,7 @@ pub struct BatchTokenResponse {
 
 pub fn fetch_entitlements() -> Result<SignedEntitlement, String> {
     let base = api_base_url().ok_or_else(|| "LUMEN_API_URL not configured".to_string())?;
-    let token = bearer_token().ok_or_else(|| "sign in required".to_string())?;
+    let token = bearer_token()?;
     let url = format!("{}/me/entitlements", base.trim_end_matches('/'));
     let resp = client(DEFAULT_TIMEOUT_SECS)?
         .get(&url)
@@ -88,7 +110,7 @@ pub fn fetch_entitlements() -> Result<SignedEntitlement, String> {
 
 pub fn fetch_config() -> Result<SignedConfig, String> {
     let base = api_base_url().ok_or_else(|| "LUMEN_API_URL not configured".to_string())?;
-    let token = bearer_token().ok_or_else(|| "sign in required".to_string())?;
+    let token = bearer_token()?;
     let url = format!("{}/me/config", base.trim_end_matches('/'));
     let resp = client(DEFAULT_TIMEOUT_SECS)?
         .get(&url)
@@ -122,7 +144,7 @@ pub fn refresh_platform_cache() -> Result<(), String> {
 
 pub fn mint_session_token(session_id: &str) -> Result<SessionTokenResponse, String> {
     let base = api_base_url().ok_or_else(|| "LUMEN_API_URL not configured".to_string())?;
-    let token = bearer_token().ok_or_else(|| "sign in required".to_string())?;
+    let token = bearer_token()?;
     let url = format!("{}/session/token", base.trim_end_matches('/'));
     let resp = client(DEFAULT_TIMEOUT_SECS)?
         .post(&url)
@@ -142,7 +164,7 @@ pub fn mint_session_token(session_id: &str) -> Result<SessionTokenResponse, Stri
 }
 
 pub fn close_session(session_id: &str) {
-    if let (Some(base), Some(token)) = (api_base_url(), bearer_token()) {
+    if let (Some(base), Ok(token)) = (api_base_url(), bearer_token()) {
         let url = format!("{}/session/close", base.trim_end_matches('/'));
         if let Ok(c) = client(DEFAULT_TIMEOUT_SECS) {
             let _ = c
@@ -174,7 +196,7 @@ pub fn gate_and_mint_batch_token(
     reprocess: bool,
 ) -> Result<BatchTokenResponse, String> {
     let base = api_base_url().ok_or_else(|| "LUMEN_API_URL not configured".to_string())?;
-    let token = bearer_token().ok_or_else(|| managed_sign_in_required_message())?;
+    let token = bearer_token()?;
     let base = base.trim_end_matches('/');
 
     let gate_url = format!("{}/transcribe/batch", base);
@@ -247,7 +269,7 @@ pub fn proxy_llm(
     messages: &[(&str, &str)],
 ) -> Result<String, String> {
     let base = api_base_url().ok_or_else(|| "LUMEN_API_URL not configured".to_string())?;
-    let token = bearer_token().ok_or_else(|| managed_sign_in_required_message())?;
+    let token = bearer_token()?;
     let url = format!("{}/{}", base.trim_end_matches('/'), endpoint);
     let msg_json: Vec<_> = messages
         .iter()

@@ -307,6 +307,16 @@ fn main() {
                         crate::cloud::usage::try_flush_pending();
                     }
                 });
+                // Proactively refresh Supabase JWTs before they hard-expire so cloud features
+                // keep working without blocking UI IPC on refresh.
+                tauri::async_runtime::spawn(async move {
+                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(90));
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    loop {
+                        interval.tick().await;
+                        crate::sync::supabase_auth::spawn_proactive_token_refresh();
+                    }
+                });
             }
 
             crate::sync::push_tick::spawn_background_worker(db.clone());
@@ -317,13 +327,24 @@ fn main() {
 
             if crate::sync::supabase_auth::is_supabase_env_configured()
                 && crate::sync::supabase_auth::session_user_id().is_some()
-                && crate::cloud::api_client::is_managed_mode()
             {
-                if let Err(e) = crate::cloud::api_client::fetch_entitlements() {
-                    log::debug!("[lumen] startup entitlement refresh: {e}");
-                } else {
-                    crate::cloud::usage::notify_usage_display_changed();
-                }
+                tauri::async_runtime::spawn(async move {
+                    if crate::sync::supabase_auth::ensure_fresh_access_token()
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    match tokio::task::spawn_blocking(|| {
+                        crate::cloud::api_client::fetch_entitlements()
+                    })
+                    .await
+                    {
+                        Ok(Ok(_)) => crate::cloud::usage::notify_usage_display_changed(),
+                        Ok(Err(e)) => log::debug!("[lumen] startup entitlement refresh: {e}"),
+                        Err(e) => log::debug!("[lumen] startup entitlement refresh join: {e}"),
+                    }
+                });
             }
 
             if crate::sync::supabase_auth::is_supabase_env_configured() {
@@ -359,20 +380,29 @@ fn main() {
                         if already_flushing
                             .swap(true, std::sync::atomic::Ordering::SeqCst)
                         {
-                            // Second close request while flush is already running: let it close.
                             return;
                         }
                         api.prevent_close();
+                        // Hide immediately so quit feels instant; upload continues off-thread.
+                        if let Some(w) = app_handle_for_exit.get_webview_window("main") {
+                            let _ = w.hide();
+                        }
                         let db_for_flush = db_flush.clone();
                         let app_exit = app_handle_for_exit.clone();
-                        tauri::async_runtime::spawn(async move {
-                            crate::sync::push_tick::flush_with_deadline(
-                                db_for_flush,
-                                std::time::Duration::from_secs(8),
-                            )
-                            .await;
-                            app_exit.exit(0);
-                        });
+                        std::thread::Builder::new()
+                            .name("lumen-shutdown-flush".into())
+                            .spawn(move || {
+                                let rt = tokio::runtime::Builder::new_current_thread()
+                                    .enable_all()
+                                    .build()
+                                    .expect("shutdown flush runtime");
+                                rt.block_on(crate::sync::push_tick::flush_with_deadline(
+                                    db_for_flush,
+                                    std::time::Duration::from_secs(3),
+                                ));
+                                app_exit.exit(0);
+                            })
+                            .ok();
                     }
                 });
             }

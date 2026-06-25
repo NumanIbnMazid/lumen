@@ -542,12 +542,6 @@ pub enum SyncTickOutcome {
     Paused,
 }
 
-/// Runs one interval tick with the standard safety-net timeout. Used by IPC callers and the
-/// shutdown flush — they don't need the outcome, only that a stuck remote can't wedge them.
-pub async fn run_cloud_sync_tick(db: &std::sync::Arc<crate::db::DbHandle>) {
-    let _ = run_cloud_sync_tick_bounded(db).await;
-}
-
 /// Wrap [`run_cloud_sync_tick_with_outcome`] with the whole-tick timeout. Returns
 /// `NeedsRetry` if the timeout fires so the worker schedules a short retry.
 pub async fn run_cloud_sync_tick_bounded(
@@ -1980,6 +1974,55 @@ pub fn spawn_background_worker(db: std::sync::Arc<crate::db::DbHandle>) {
     });
 }
 
+/// Best-effort upload during quit. Push-only, capped rounds — avoids wedging the UI behind a
+/// full sync tick (pull + dozens of `spawn_blocking` batches) while the window is closing.
+async fn run_shutdown_push_flush(db: &std::sync::Arc<crate::db::DbHandle>) {
+    if cloud_sync_paused_from_settings() || !should_spawn_background_worker() {
+        return;
+    }
+    let _tick_guard = cloud_sync_tick_mutex().lock().await;
+
+    if crate::sync::supabase_auth::is_supabase_env_configured()
+        && !super::turso::uses_env_token_as_turso_bearer()
+    {
+        if let Err(e) = crate::sync::supabase_auth::ensure_fresh_access_token().await {
+            log::warn!("shutdown sync: session refresh: {e}");
+        }
+    }
+
+    let remote_reachable = match super::turso::remote_credentials() {
+        Some((url, token)) => match super::turso::ping_remote(&url, &token).await {
+            Ok(()) => true,
+            Err(e) => {
+                log::warn!("shutdown sync: Turso ping failed: {e}");
+                false
+            }
+        },
+        None => false,
+    };
+
+    if !remote_reachable {
+        return;
+    }
+
+    let _ = tokio::task::spawn_blocking(crate::cloud::usage::try_flush_pending).await;
+
+    const SHUTDOWN_PUSH_ROUNDS: u32 = 3;
+    for round in 0..SHUTDOWN_PUSH_ROUNDS {
+        match push_once_after_ping(db).await {
+            Err(e) => {
+                log::warn!("shutdown sync push: {e}");
+                break;
+            }
+            Ok(false) => break,
+            Ok(true) if round + 1 == SHUTDOWN_PUSH_ROUNDS => {
+                log::info!("shutdown sync: stopped after {SHUTDOWN_PUSH_ROUNDS} push batches");
+            }
+            Ok(true) => {}
+        }
+    }
+}
+
 /// Runs a final sync tick during application shutdown, bounded by `deadline`. Used by
 /// `main.rs` to intercept the close request so a user who quits right after a meeting still
 /// has their library uploaded. Best-effort — if the deadline elapses we leave any rows still
@@ -1988,7 +2031,7 @@ pub async fn flush_with_deadline(db: std::sync::Arc<crate::db::DbHandle>, deadli
     if !should_spawn_background_worker() {
         return;
     }
-    match timeout(deadline, run_cloud_sync_tick(&db)).await {
+    match timeout(deadline, run_shutdown_push_flush(&db)).await {
         Ok(()) => {}
         Err(_) => log::warn!(
             "cloud sync shutdown flush: deadline elapsed after {} ms (uploads will resume on next launch)",

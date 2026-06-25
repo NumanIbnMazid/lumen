@@ -143,63 +143,19 @@ pub fn start_recording(
     }
     crate::cloud::usage::reset_live_stt_session();
 
-    // Kick the Speechmatics WebSocket handshake off NOW, before we return
-    // control to the frontend. The handshake (~200–500 ms TLS + auth + start)
-    // then overlaps with the frontend's `open_pulse_window` show + every
-    // mount-time IPC the user-visible UI fires. Without this, the UI flipped
-    // to "Recording" and the user started speaking before we'd even opened
-    // the WS — so the first ~300–800 ms of audio piled up in the ring buffer
-    // waiting for handshake before a single frame reached Speechmatics.
-    //
-    // Pulse is preloaded hidden at startup (see `build_pulse_window` in
-    // `main.rs`), so the Windows main-thread race that originally forced
-    // the frontend's "Pulse first, transcription second" serialisation is
-    // gone.
-    //
-    // Non-fatal: a missing API key or stale `TranscriptionHandle` lock here
-    // just means the user has no live captions; audio still records and the
-    // frontend can still call `start_transcription` after configuring the
-    // key. We log at debug — anything louder would be noise on every record.
-    let trx = Arc::clone(&transcription);
-    let db_for_trx = Arc::clone(&db);
-    let audio_for_trx = Arc::clone(&handle);
-    let app_for_trx = app.clone();
-    let meeting_for_trx = meeting_id.clone();
-    match crate::ipc::transcription::kick_off_speechmatics(
-        app_for_trx,
-        meeting_for_trx,
-        &trx,
-        &audio_for_trx,
-        &db_for_trx,
-    ) {
-        Ok(Some(())) => {}
-        Ok(None) => {
-            log::debug!("[recording] start_recording: skipping Speechmatics kick-off (no API key)")
-        }
-        Err(e) => {
-            if crate::cloud::quota::is_quota_blocked_err(&e) {
-                let reason = crate::cloud::quota::parse_quota_blocked(&e);
-                log::warn!(
-                    "[recording] live captions blocked: {}",
-                    reason.as_deref().unwrap_or("plan_limit")
-                );
-                let _ = app.emit(
-                    "live-captions-blocked",
-                    serde_json::json!({
-                        "meetingId": meeting_id,
-                        "reason": reason,
-                        "message": e,
-                    }),
-                );
-            } else {
-                log::warn!("[recording] start_recording: Speechmatics kick-off failed: {e}");
-            }
-        }
-    }
-
-    // Lengthen the cloud-sync debounce so the live transcript path doesn't trigger a Turso
-    // round-trip every few seconds. Stop / finalize clears the flag again.
+    // Lengthen the cloud-sync debounce before any live transcript rows enqueue so the
+    // worker does not run a full Turso tick on the IPC thread pool during capture.
     crate::sync::notifier::set_recording_active(true);
+
+    // Mint cloud tokens + open the Speechmatics WS on a worker thread — never block
+    // `start_recording` on HTTP (that wedged the whole webview for seconds).
+    crate::ipc::transcription::spawn_kick_off_speechmatics(
+        app.clone(),
+        meeting_id.clone(),
+        Arc::clone(&transcription),
+        Arc::clone(&handle),
+        Arc::clone(&db),
+    );
 
     // Heartbeat thread — emits recording-state every 100ms while recording.
     // Quota + usage overlay checks run every 30s (not every tick).

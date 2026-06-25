@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
 
 use crate::{
     audio::RecordingHandle,
@@ -9,17 +9,62 @@ use crate::{
     transcription::TranscriptionHandle,
 };
 
+fn emit_live_captions_kickoff_failure(app: &tauri::AppHandle, meeting_id: &str, err: String) {
+    if crate::cloud::quota::is_quota_blocked_err(&err) {
+        let reason = crate::cloud::quota::parse_quota_blocked(&err);
+        log::warn!(
+            "[recording] live captions blocked: {}",
+            reason.as_deref().unwrap_or("plan_limit")
+        );
+        let _ = app.emit(
+            "live-captions-blocked",
+            serde_json::json!({
+                "meetingId": meeting_id,
+                "reason": reason,
+                "message": err,
+            }),
+        );
+    } else {
+        log::warn!("[recording] Speechmatics kick-off failed: {err}");
+        let _ = app.emit("transcription-error", err);
+    }
+}
+
 /// Spawns the Speechmatics streamer for the active recording.
 ///
-/// Pulled out of the `start_transcription` IPC so `start_recording` can kick
-/// off the WebSocket handshake on the Rust side, in parallel with
-/// `open_pulse_window` on the frontend. Eliminates the ~500 ms cold-start tax
-/// where the UI flipped to "Recording" but the WS handshake had not yet
-/// started because the frontend awaited Pulse first.
-///
-/// Returns `Ok(None)` if Speechmatics is not configured (caller treats as
-/// non-fatal). Returns `Ok(Some(())) `on successful kick-off. Returns `Err`
-/// only for real failures (already running, audio not started).
+/// Network-heavy work (Supabase refresh, Lumen API session token mint) runs on a
+/// dedicated thread so sync IPC handlers return immediately and the webview stays
+/// responsive.
+pub(crate) fn spawn_kick_off_speechmatics(
+    app: tauri::AppHandle,
+    meeting_id: String,
+    transcription: Arc<TranscriptionHandle>,
+    audio: Arc<RecordingHandle>,
+    db: Arc<DbHandle>,
+) {
+    if !transcription.try_begin_kickoff() {
+        return;
+    }
+    let trx_for_err = Arc::clone(&transcription);
+    std::thread::Builder::new()
+        .name("lumen-live-stt-kickoff".into())
+        .spawn(move || {
+            let result =
+                kick_off_speechmatics(app.clone(), meeting_id.clone(), &transcription, &audio, &db);
+            transcription.end_kickoff();
+            if let Err(e) = result {
+                emit_live_captions_kickoff_failure(&app, &meeting_id, e);
+            }
+        })
+        .map_err(|e| {
+            trx_for_err.end_kickoff();
+            log::warn!("spawn live-stt kickoff thread: {e}");
+        })
+        .ok();
+}
+
+/// Blocking kick-off — used for BYOK (local API key, no cloud round-trip) and from the
+/// background thread above for managed cloud.
 pub(crate) fn kick_off_speechmatics(
     app: tauri::AppHandle,
     meeting_id: String,
@@ -31,9 +76,7 @@ pub(crate) fn kick_off_speechmatics(
 
     // Managed cloud: mint a short-lived Speechmatics token (no master key on client).
     if crate::cloud::api_client::cloud_platform_configured() {
-        if !crate::cloud::api_client::is_managed_mode() {
-            return Err(crate::cloud::api_client::managed_sign_in_required_message());
-        }
+        crate::cloud::api_client::require_managed_cloud_session()?;
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
@@ -169,7 +212,17 @@ pub fn start_transcription(
     // nothing is running yet (e.g. user toggled live captions off and back on
     // mid-session, or pre-warmed start failed silently because settings
     // weren't loaded yet).
-    if transcription.active_backend().is_some() {
+    if transcription.active_backend().is_some() || transcription.kickoff_in_flight() {
+        return Ok(());
+    }
+    if crate::cloud::api_client::cloud_platform_configured() {
+        spawn_kick_off_speechmatics(
+            app,
+            meeting_id,
+            Arc::clone(transcription.inner()),
+            Arc::clone(audio.inner()),
+            Arc::clone(db.inner()),
+        );
         return Ok(());
     }
     match kick_off_speechmatics(app, meeting_id, &transcription, &audio, &db)? {
