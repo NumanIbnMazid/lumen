@@ -4,7 +4,7 @@ import { SiteHeader } from '../components/SiteHeader.js';
 import { useAuth } from '../lib/auth.js';
 
 export function LoginPage() {
-  const { signIn, signUp, configured } = useAuth();
+  const { signIn, signUp, signInWithOAuth, configured } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
   const redirectTo = (location.state as { from?: string } | null)?.from ?? '/account';
@@ -43,6 +43,23 @@ export function LoginPage() {
           </p>
         ) : (
           <div className="mt-6 space-y-3 rounded-xl border border-gray-200 bg-white p-6 shadow-sm">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={async () => {
+                setBusy(true);
+                setError(null);
+                const err = await signInWithOAuth('google', redirectTo);
+                if (err) {
+                  setError(err);
+                  setBusy(false);
+                }
+              }}
+              className="w-full rounded-lg border border-gray-200 px-4 py-2 text-sm font-semibold text-gray-800 hover:bg-gray-50 disabled:opacity-50"
+            >
+              Continue with Google
+            </button>
+            <p className="text-center text-xs text-gray-400">or use email</p>
             <input
               type="email"
               className="w-full rounded-lg border border-gray-200 px-3 py-2 text-sm"

@@ -149,6 +149,10 @@ pub struct SpeechmaticsStreamer {
     /// speed/balanced, `"flexible"` for accuracy (allows up to ~4 s on
     /// ambiguous speech for the best wording).
     max_delay_mode: String,
+    /// User/plan strictness slider (0.60..0.95) remapped to Speechmatics speaker_sensitivity.
+    speaker_match_threshold: f32,
+    /// Maximum generic speakers to ask Speechmatics diarization to expose.
+    max_speakers: u32,
     uplink: LiveTranscriptUplinkSettings,
 }
 
@@ -167,6 +171,8 @@ impl SpeechmaticsStreamer {
         live_caption_mode: String,
         live_transcript_max_delay: f64,
         transcript_mode: String,
+        speaker_match_threshold: f32,
+        max_speakers: u32,
         uplink: LiveTranscriptUplinkSettings,
     ) -> Self {
         // `enhanced` is the long-standing Lumen default and what the
@@ -188,6 +194,8 @@ impl SpeechmaticsStreamer {
             operating_point,
             max_delay: mode_delay,
             max_delay_mode: mode_kind.to_string(),
+            speaker_match_threshold,
+            max_speakers,
             uplink,
         }
     }
@@ -224,6 +232,8 @@ impl SpeechmaticsStreamer {
             self.operating_point.clone(),
             self.max_delay,
             self.max_delay_mode.clone(),
+            self.speaker_match_threshold,
+            self.max_speakers,
             self.uplink,
             db,
             live_buffer,
@@ -247,6 +257,8 @@ async fn stream_with_reconnect(
     operating_point: String,
     max_delay: f64,
     max_delay_mode: String,
+    speaker_match_threshold: f32,
+    max_speakers: u32,
     uplink: LiveTranscriptUplinkSettings,
     db: Arc<DbHandle>,
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
@@ -284,6 +296,8 @@ async fn stream_with_reconnect(
             operating_point.clone(),
             max_delay,
             max_delay_mode.clone(),
+            speaker_match_threshold,
+            max_speakers,
             uplink,
             db.clone(),
             live_buffer.clone(),
@@ -346,9 +360,11 @@ async fn stream_once(
     native_rate: u32,
     language: Option<String>,
     region_slug: String,
-    _operating_point: String,
+    operating_point: String,
     max_delay: f64,
     max_delay_mode: String,
+    speaker_match_threshold: f32,
+    max_speakers: u32,
     uplink: LiveTranscriptUplinkSettings,
     db: Arc<DbHandle>,
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
@@ -440,7 +456,6 @@ async fn stream_once(
             Vec::new()
         }
     };
-    let settings = crate::ipc::settings::load_settings_from_disk();
     // Speechmatics' realtime API field is `speaker_sensitivity` (not
     // `speakers_sensitivity` — that typo made StartRecognition return
     // `invalid_config` and live captions never started).
@@ -453,9 +468,17 @@ async fn stream_once(
     // Remap the slider linearly onto 0.30..0.70 so the default lands at
     // ~0.55, straddling the vendor operating point while preserving the
     // slider's direction (raise = split more readily).
-    let strictness = settings.speaker_match_threshold.clamp(0.6, 0.95);
+    let strictness = speaker_match_threshold.clamp(0.6, 0.95);
     let speaker_sensitivity = 0.30 + (strictness - 0.60) * (0.40 / 0.35);
-    let max_speakers = crate::ipc::settings::normalize_max_speakers(settings.max_speakers);
+    let configured_max_speakers = crate::ipc::settings::normalize_max_speakers(max_speakers);
+    // Speechmatics treats `max_speakers` as a cap for generic diarization clusters;
+    // enrolled speakers supplied in `speakers` can appear in addition to that.
+    // Treat Lumen's setting as the total visible-speaker budget: reserve slots
+    // for enrolled profiles and ask the vendor for only the remaining generic
+    // clusters (floor 2 because Speechmatics diarization requires at least 2).
+    let generic_max_speakers = configured_max_speakers
+        .saturating_sub(known_speakers.len() as u32)
+        .clamp(2, configured_max_speakers);
 
     // `max_speakers` caps GENERIC (non-enrolled) cluster fan-out only —
     // enrolled voice-library speakers don't count against it, so it is safe
@@ -466,7 +489,7 @@ async fn stream_once(
         "get_speakers": true,
         "speaker_sensitivity": speaker_sensitivity,
         "prefer_current_speaker": true,
-        "max_speakers": max_speakers,
+        "max_speakers": generic_max_speakers,
     });
     if !known_speakers.is_empty() {
         let speakers_payload: Vec<Value> = known_speakers
@@ -480,22 +503,15 @@ async fn stream_once(
             .collect();
         log::info!(
             "[speechmatics] shipping {} enrollment(s) for cross-session voice matching \
-             (speaker_sensitivity={speaker_sensitivity:.2}, max_speakers={max_speakers})",
+             (speaker_sensitivity={speaker_sensitivity:.2}, generic_max_speakers={generic_max_speakers}, total_budget={configured_max_speakers})",
             speakers_payload.len(),
         );
         diarization_cfg["speakers"] = Value::Array(speakers_payload);
     }
-    // Pin to `enhanced` always. We tried respecting the user's `standard`
-    // choice for speed, but Speechmatics' standard operating point emits
-    // weaker `speaker_identifiers` on its `SpeakersResult` payloads, which
-    // silently broke cross-session voice matching: the very first meeting
-    // (where the user enrolls a name) was being recorded with standard
-    // mode, so the identifiers stashed for that voice profile were too
-    // soft for `enhanced`-trained matching in subsequent meetings to lock
-    // on. Pinning enhanced means enrollment quality is consistent across
-    // sessions. The per-frame inference cost vs standard is small relative
-    // to the 0.7 s `max_delay` floor — caption latency is dominated by
-    // that floor plus network RTT, not by operating-point inference.
+    // `operating_point` comes from signed managed config (or local BYOK settings),
+    // validated by `SpeechmaticsStreamer::new`. Plan defaults can still choose
+    // enhanced for stronger cross-session speaker identifiers, but the runtime
+    // must honor the signed value it displays to users/admins.
     //
     // `max_delay_mode` comes from the transcript-mode preset:
     //   - speed (default) and balanced use `"fixed"` so the worst-case
@@ -503,7 +519,7 @@ async fn stream_once(
     //   - accuracy uses `"flexible"`, which lets Speechmatics stretch toward
     //     ~4 s on ambiguous speech for the best wording (the user opted into
     //     "accuracy over speed" — bigger caption chunks are an acceptable cost).
-    let effective_operating_point = "enhanced";
+    let effective_operating_point = operating_point.as_str();
 
     ws_tx
         .send(Message::Text(
@@ -1656,6 +1672,8 @@ mod tests {
             caption_mode.into(),
             0.7,
             transcript_mode.into(),
+            0.82,
+            12,
             default_uplink(),
         )
     }

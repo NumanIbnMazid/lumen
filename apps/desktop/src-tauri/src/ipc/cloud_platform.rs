@@ -12,13 +12,20 @@ pub fn cloud_get_status() -> CloudStatusPayload {
 }
 
 #[tauri::command]
-pub fn cloud_refresh_platform() -> Result<CloudStatusPayload, String> {
-    api_client::refresh_platform_cache()?;
-    let _ = crate::cloud::usage::flush_outbox();
+pub async fn cloud_refresh_platform() -> Result<CloudStatusPayload, String> {
+    tokio::task::spawn_blocking(|| {
+        api_client::refresh_platform_cache()?;
+        let _ = crate::cloud::usage::flush_outbox();
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| format!("cloud refresh join: {e}"))??;
     Ok(cloud_get_status())
 }
 
 #[tauri::command]
-pub fn cloud_flush_usage_outbox() -> Result<usize, String> {
-    crate::cloud::usage::flush_outbox()
+pub async fn cloud_flush_usage_outbox() -> Result<usize, String> {
+    tokio::task::spawn_blocking(crate::cloud::usage::flush_outbox)
+        .await
+        .map_err(|e| format!("usage flush join: {e}"))?
 }

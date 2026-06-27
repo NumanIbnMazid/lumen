@@ -34,9 +34,10 @@ import { type PaddleEvent, mapPaddleEvent, verifyPaddleSignature } from './billi
 import { mapPaddleTransactionEvent } from './billing/transaction-map.js';
 import { type SignerKeys, signPayload } from './crypto/signing.js';
 import type { ControlPlaneStore } from './db/port.js';
+import { isPersistableUserId } from './db/user-id.js';
 import type { ApiEnv } from './env.js';
 import type { BatchTranscriber } from './providers/batch.js';
-import type { LlmGateway, LlmMessage } from './providers/llm.js';
+import type { LlmChatRequest, LlmGateway, LlmMessage } from './providers/llm.js';
 import type { SpeechmaticsTokenMinter } from './providers/speechmatics.js';
 import { buildAccountSummary, createBillingPortalUrl } from './services/account.js';
 import {
@@ -78,6 +79,12 @@ const SPEECHMATICS_UNCONFIGURED_BODY = {
     'LUMEN_SPEECHMATICS_API_KEY is not set on this API host. Batch and live STT cannot run until the operator configures it.',
 } as const;
 
+const ASSEMBLYAI_UNCONFIGURED_BODY = {
+  error: 'assemblyai_unconfigured',
+  message:
+    'LUMEN_ASSEMBLYAI_API_KEY is not set on this API host. Recap and chat cannot run until the operator configures it.',
+} as const;
+
 /** Block token mint when the operator has not configured Speechmatics (except Vitest). */
 function speechmaticsUnconfiguredResponse(
   c: { json: (body: unknown, status: number) => Response },
@@ -86,6 +93,16 @@ function speechmaticsUnconfiguredResponse(
   if (env.speechmaticsApiKey) return null;
   if (process.env.VITEST === 'true') return null;
   return c.json(SPEECHMATICS_UNCONFIGURED_BODY, 503);
+}
+
+/** Block fake LLM completions when the operator has not configured AssemblyAI (except Vitest). */
+function assemblyAiUnconfiguredResponse(
+  c: { json: (body: unknown, status: number) => Response },
+  env: ApiEnv
+): Response | null {
+  if (env.assemblyAiApiKey) return null;
+  if (process.env.VITEST === 'true') return null;
+  return c.json(ASSEMBLYAI_UNCONFIGURED_BODY, 503);
 }
 
 const AiProxyRequest = z.object({
@@ -108,6 +125,10 @@ const BatchRequest = z.object({
   language: z.string().min(1),
   /** Explicit high-accuracy re-transcribe (Pro+). First-time post-meeting batch omits this. */
   reprocess: z.boolean().optional().default(false),
+});
+const BatchMultipartFields = BatchRequest.extend({
+  fallbackLanguage: z.string().min(1).optional(),
+  audio: z.instanceof(Uint8Array).optional(),
 });
 const BatchTokenRequest = z.object({
   reprocess: z.boolean().optional().default(false),
@@ -300,15 +321,32 @@ export function createApp(deps: AppDeps): Hono {
       return c.json({ error: 'blocked', reason: decision.reason }, code);
     }
 
+    const reserved = await deps.store.tryOpenSession(
+      user.userId,
+      body.data.sessionId,
+      entitlement.concurrencyLimit
+    );
+    if (!reserved) {
+      return c.json({ error: 'blocked', reason: 'concurrency_limit' }, 429);
+    }
+
     const speechmaticsBlocked = speechmaticsUnconfiguredResponse(c, deps.env);
-    if (speechmaticsBlocked) return speechmaticsBlocked;
+    if (speechmaticsBlocked) {
+      await deps.store.closeSession(user.userId, body.data.sessionId);
+      return speechmaticsBlocked;
+    }
 
     const config = await buildEffectiveConfig(deps.store, user.userId);
-    const token = await deps.speechmatics.mintRealtimeToken({
-      region: config.region.value,
-      ttlSeconds: SESSION_TOKEN_TTL_SECONDS,
-    });
-    await deps.store.openSession(user.userId, body.data.sessionId);
+    let token: Awaited<ReturnType<AppDeps['speechmatics']['mintRealtimeToken']>>;
+    try {
+      token = await deps.speechmatics.mintRealtimeToken({
+        region: config.region.value,
+        ttlSeconds: SESSION_TOKEN_TTL_SECONDS,
+      });
+    } catch (err) {
+      await deps.store.closeSession(user.userId, body.data.sessionId);
+      throw err;
+    }
     return c.json({
       sessionId: body.data.sessionId,
       token: token.token,
@@ -372,7 +410,11 @@ export function createApp(deps: AppDeps): Hono {
   app.post('/transcribe/batch', async (c) => {
     const user = await authed(c.req.header('authorization'), deps);
     if (!user) return c.json({ error: 'unauthorized' }, 401);
-    const body = BatchRequest.safeParse(await safeJson(c));
+    const contentType = c.req.header('content-type') ?? '';
+    const isMultipart = contentType.toLowerCase().includes('multipart/form-data');
+    const body = isMultipart
+      ? await parseBatchMultipart(c)
+      : BatchMultipartFields.safeParse(await safeJson(c));
     if (!body.success) return c.json({ error: 'bad_request' }, 400);
 
     const entitlement = await buildEntitlement(
@@ -391,13 +433,38 @@ export function createApp(deps: AppDeps): Hono {
       return c.json({ error: 'blocked', reason: 'minutes_exhausted' }, 402);
 
     const config = await buildEffectiveConfig(deps.store, user.userId);
-    const job = await deps.batch.submit({
+    if (isMultipart) {
+      const speechmaticsBlocked = speechmaticsUnconfiguredResponse(c, deps.env);
+      if (speechmaticsBlocked) return speechmaticsBlocked;
+      if (!body.data.audio) return c.json({ error: 'bad_request', message: 'audio required' }, 400);
+      const result = await deps.batch.transcribe({
+        meetingId: body.data.meetingId,
+        durationSeconds: body.data.durationSeconds,
+        accuracy: config.batchAccuracy.value,
+        language: body.data.language,
+        fallbackLanguage: body.data.fallbackLanguage ?? 'en',
+        region: config.region.value,
+        audio: body.data.audio,
+      });
+      return c.json({
+        ok: true,
+        meetingId: body.data.meetingId,
+        durationSeconds: body.data.durationSeconds,
+        accuracy: config.batchAccuracy.value,
+        language: body.data.language,
+        jobId: result.jobId,
+        transcript: result.transcript,
+        mode: 'proxy',
+      });
+    }
+    return c.json({
+      ok: true,
       meetingId: body.data.meetingId,
       durationSeconds: body.data.durationSeconds,
       accuracy: config.batchAccuracy.value,
       language: body.data.language,
+      mode: 'token_gate',
     });
-    return c.json(job);
   });
 
   // --- usage ingest (idempotent) ----------------------------------------
@@ -431,18 +498,22 @@ export function createApp(deps: AppDeps): Hono {
     } catch {
       return c.json({ error: 'bad_json' }, 400);
     }
-    if (await deps.store.hasProcessedWebhook(event.event_id))
-      return c.json({ ok: true, duplicate: true });
+    const claimed = await deps.store.claimWebhook(event.event_id);
+    if (!claimed) return c.json({ ok: true, duplicate: true });
+    try {
+      const sub = mapPaddleEvent(event, now());
+      if (sub) await deps.store.upsertSubscription(sub);
 
-    const sub = mapPaddleEvent(event, now());
-    if (sub) await deps.store.upsertSubscription(sub);
+      const plans = await deps.store.listPlanRevisions();
+      const planById = new Map(plans.map((p) => [p.id, p]));
+      const txn = mapPaddleTransactionEvent(event, now(), planById);
+      if (txn) await deps.store.upsertBillingTransaction(txn);
 
-    const plans = await deps.store.listPlanRevisions();
-    const planById = new Map(plans.map((p) => [p.id, p]));
-    const txn = mapPaddleTransactionEvent(event, now(), planById);
-    if (txn) await deps.store.upsertBillingTransaction(txn);
-
-    await deps.store.markWebhookProcessed(event.event_id);
+      await deps.store.markWebhookProcessed(event.event_id);
+    } catch (err) {
+      await deps.store.releaseWebhookClaim(event.event_id);
+      throw err;
+    }
     return c.json({ ok: true });
   });
 
@@ -606,17 +677,45 @@ export function createApp(deps: AppDeps): Hono {
     const auth = await adminUser(c.req.header('authorization'), deps);
     const denied = adminDenied(c, auth);
     if (denied) return denied;
-    const [subs, trials, plans] = await Promise.all([
+    const [appUsers, subs, trials, plans] = await Promise.all([
+      deps.store.listAppUsers(),
       deps.store.listSubscriptions(),
       deps.store.listTrialGrants(),
       deps.store.listPlanRevisions(),
     ]);
     const planById = new Map(plans.map((p) => [p.id, p]));
+    const q = (c.req.query('q') ?? '').trim().toLowerCase();
+    const limitRaw = Number.parseInt(c.req.query('limit') ?? '100', 10);
+    const offsetRaw = Number.parseInt(c.req.query('offset') ?? '0', 10);
+    const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(limitRaw, 1), 500) : 100;
+    const offset = Number.isFinite(offsetRaw) ? Math.max(offsetRaw, 0) : 0;
     const userIds = new Set<string>();
+    const appUserById = new Map(appUsers.map((u) => [u.id, u]));
+    for (const u of appUsers) userIds.add(u.id);
     for (const s of subs) userIds.add(s.userId);
     for (const t of trials) userIds.add(t.userId);
+    const filteredUserIds = [...userIds]
+      .filter((userId) => {
+        if (!q) return true;
+        const appUser = appUserById.get(userId);
+        return (
+          userId.toLowerCase().includes(q) ||
+          appUser?.email.toLowerCase().includes(q) ||
+          subs
+            .find((s) => s.userId === userId)
+            ?.status.toLowerCase()
+            .includes(q)
+        );
+      })
+      .sort((a, b) => {
+        const aCreated = appUserById.get(a)?.createdAt ?? 0;
+        const bCreated = appUserById.get(b)?.createdAt ?? 0;
+        return bCreated - aCreated || a.localeCompare(b);
+      });
+    const pageUserIds = filteredUserIds.slice(offset, offset + limit);
     const users = await Promise.all(
-      [...userIds].map(async (userId) => {
+      pageUserIds.map(async (userId) => {
+        const appUser = appUserById.get(userId) ?? null;
         const subscription = subs.find((s) => s.userId === userId) ?? null;
         const trial = trials.find((t) => t.userId === userId) ?? null;
         const { effective: usage, adjustments: usageAdjustments } = await resolveEffectiveUsage(
@@ -631,10 +730,20 @@ export function createApp(deps: AppDeps): Hono {
                 .filter((p) => p.planSlug === 'trial')
                 .sort((a, b) => b.version - a.version)[0] ?? null)
             : null;
-        return { userId, subscription, trial, usage, usageAdjustments, activeSessions, plan };
+        return {
+          userId,
+          email: appUser?.email ?? null,
+          status: appUser?.status ?? 'active',
+          subscription,
+          trial,
+          usage,
+          usageAdjustments,
+          activeSessions,
+          plan,
+        };
       })
     );
-    return c.json({ users });
+    return c.json({ users, total: filteredUserIds.length, limit, offset });
   });
 
   app.get('/admin/config', async (c) => {
@@ -652,7 +761,9 @@ export function createApp(deps: AppDeps): Hono {
     const body = UpdateGlobalConfigRequest.safeParse(await safeJson(c));
     if (!body.success) return c.json({ error: 'bad_request' }, 400);
     const current = await deps.store.getGlobalConfigDefaults();
-    const next = { ...current, ...body.data };
+    const next = Object.fromEntries(
+      Object.entries({ ...current, ...body.data }).filter(([, value]) => value !== undefined)
+    ) as Awaited<ReturnType<ControlPlaneStore['getGlobalConfigDefaults']>>;
     await deps.store.setGlobalConfigDefaults(next);
     await recordAudit(deps.store, {
       actorUserId: typeof auth === 'object' ? auth.userId : null,
@@ -799,14 +910,17 @@ export function createApp(deps: AppDeps): Hono {
     const userId = c.req.param('id');
     const body = UserConfigOverrideRequest.safeParse(await safeJson(c));
     if (!body.success) return c.json({ error: 'bad_request' }, 400);
-    await deps.store.setUserConfigOverride(userId, body.data);
+    const override = Object.fromEntries(
+      Object.entries(body.data).filter(([, value]) => value !== undefined)
+    ) as Parameters<ControlPlaneStore['setUserConfigOverride']>[1];
+    await deps.store.setUserConfigOverride(userId, override);
     await recordAudit(deps.store, {
       actorUserId: typeof auth === 'object' ? auth.userId : null,
       action: 'user.config_override',
       target: userId,
-      detail: body.data as Record<string, unknown>,
+      detail: override as Record<string, unknown>,
     });
-    return c.json({ ok: true, override: body.data });
+    return c.json({ ok: true, override });
   });
 
   app.post('/admin/users/:id/usage-adjustment', async (c) => {
@@ -966,6 +1080,10 @@ async function authed(
   const user = await deps.verifier.verify(token);
   if (!user) return null;
   await ensureAppUser(deps.store, user);
+  if (isPersistableUserId(user.userId)) {
+    const appUser = await deps.store.getAppUser(user.userId);
+    if (appUser && appUser.status !== 'active') return null;
+  }
   return user;
 }
 
@@ -1000,11 +1118,37 @@ async function safeJson(c: any): Promise<unknown> {
 }
 
 // biome-ignore lint/suspicious/noExplicitAny: Hono context type varies by route
+async function parseBatchMultipart(c: any) {
+  try {
+    const form = await c.req.parseBody();
+    const file = form.audio;
+    const arrayBuffer =
+      file && typeof file === 'object' && 'arrayBuffer' in file
+        ? await (file as { arrayBuffer: () => Promise<ArrayBuffer> }).arrayBuffer()
+        : null;
+    const payload: Record<string, unknown> = {
+      meetingId: String(form.meetingId ?? ''),
+      durationSeconds: Number.parseInt(String(form.durationSeconds ?? '0'), 10),
+      language: String(form.language ?? 'auto'),
+      reprocess: String(form.reprocess ?? 'false') === 'true',
+      ...(form.fallbackLanguage ? { fallbackLanguage: String(form.fallbackLanguage) } : {}),
+      ...(arrayBuffer ? { audio: new Uint8Array(arrayBuffer) } : {}),
+    };
+    return BatchMultipartFields.safeParse(payload);
+  } catch {
+    return BatchMultipartFields.safeParse(null);
+  }
+}
+
+// biome-ignore lint/suspicious/noExplicitAny: Hono context type varies by route
 async function proxyAi(c: any, deps: AppDeps, now: () => number, kind: 'recap' | 'chat') {
   const user = await authed(c.req.header('authorization'), deps);
   if (!user) return c.json({ error: 'unauthorized' }, 401);
   const body = AiProxyRequest.safeParse(await safeJson(c));
   if (!body.success) return c.json({ error: 'bad_request' }, 400);
+
+  const assemblyAiBlocked = assemblyAiUnconfiguredResponse(c, deps.env);
+  if (assemblyAiBlocked) return assemblyAiBlocked;
 
   const entitlement = await buildEntitlement(
     deps.store,
@@ -1033,13 +1177,14 @@ async function proxyAi(c: any, deps: AppDeps, now: () => number, kind: 'recap' |
   const pre = canConsumeAiCredits(entitlement, Math.max(1, estCredits), now());
   if (!pre.allow) return c.json({ error: 'blocked', reason: pre.reason }, 402);
 
-  const result = await deps.llm.chat({
+  const llmRequest: LlmChatRequest = {
     model,
     messages: body.data.messages as LlmMessage[],
     maxTokens: kind === 'recap' ? RECAP_MAX_TOKENS : CHAT_MAX_TOKENS,
     temperature: kind === 'recap' ? 0.25 : 0.3,
-    responseFormat: kind === 'recap' ? { type: 'json_object' } : undefined,
-  });
+  };
+  if (kind === 'recap') llmRequest.responseFormat = { type: 'json_object' };
+  const result = await deps.llm.chat(llmRequest);
 
   let costUsd = llmCostUsd(result.inTokens, result.outTokens, inRate, outRate);
   if (costUsd === 0 && (result.inTokens > 0 || result.outTokens > 0)) {

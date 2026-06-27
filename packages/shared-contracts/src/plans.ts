@@ -30,6 +30,7 @@ export const PlanTechnicalProfile = z.object({
   chatModel: z.string().min(1),
   maxSpeakers: z.number().int().min(2).max(20),
   speakerThreshold: z.number().min(0.6).max(0.95),
+  postMeetingBatchEnabled: z.boolean().default(false),
 });
 export type PlanTechnicalProfile = z.infer<typeof PlanTechnicalProfile>;
 

@@ -48,12 +48,14 @@ export interface ControlPlaneStore {
   getUsageRollup(userId: string): Promise<UsageRollup>;
   /**
    * Append usage events idempotently. Returns how many were newly accepted vs
-   * ignored as duplicates (matched on (userId, clientEventId)).
+   * ignored as duplicates (matched on (userId, clientEventId)), plus the set of
+   * `clientEventId`s now durably stored (accepted OR already-present duplicate)
+   * so the client can drop exactly those from its outbox.
    */
   recordUsageEvents(
     userId: string,
     events: readonly UsageEvent[]
-  ): Promise<{ accepted: number; duplicates: number }>;
+  ): Promise<{ accepted: number; duplicates: number; ackedIds: string[] }>;
 
   getUsageAdjustmentTotals(
     userId: string,
@@ -87,6 +89,13 @@ export interface ControlPlaneStore {
   getActiveSessionCount(userId: string): Promise<number>;
   openSession(userId: string, sessionId: string): Promise<void>;
   closeSession(userId: string, sessionId: string): Promise<void>;
+  /**
+   * Atomically reserve a live session slot when the active count is below
+   * `concurrencyLimit`. Returns `true` when the slot was reserved (an open
+   * session row now exists for `sessionId`), `false` when the limit is hit.
+   * Re-reserving an already-open `sessionId` is idempotent and returns `true`.
+   */
+  tryOpenSession(userId: string, sessionId: string, concurrencyLimit: number): Promise<boolean>;
 
   // Managed config
   getGlobalConfigDefaults(): Promise<GlobalConfigDefaults>;
@@ -112,6 +121,10 @@ export interface ControlPlaneStore {
 
   // Webhook idempotency
   hasProcessedWebhook(eventId: string): Promise<boolean>;
+  /** First-writer claim for webhook processing. False means another worker already claimed it. */
+  claimWebhook(eventId: string): Promise<boolean>;
+  /** Releases a claim when processing fails before durable side effects complete. */
+  releaseWebhookClaim(eventId: string): Promise<void>;
   markWebhookProcessed(eventId: string): Promise<void>;
 
   // Audit (admin)

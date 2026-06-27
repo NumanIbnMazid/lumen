@@ -31,4 +31,10 @@ describe('describeUnknownError', () => {
     expect(described.code).toBe('PLAN_LIMIT');
     expect(described.userMessage).toContain('minutes');
   });
+
+  it('maps missing AssemblyAI server config to actionable cloud AI copy', () => {
+    const described = describeUnknownError('recap http 503: {"error":"assemblyai_unconfigured"}');
+    expect(described.title).toBe('Cloud AI unavailable');
+    expect(described.userMessage).toContain('LUMEN_ASSEMBLYAI_API_KEY');
+  });
 });

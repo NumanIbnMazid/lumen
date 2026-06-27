@@ -24,6 +24,7 @@ export interface EffectiveManagedConfig {
   chatModel: string;
   maxSpeakers: number;
   speakerThreshold: number;
+  postMeetingBatchEnabled: boolean;
 }
 
 export interface CloudStatus {

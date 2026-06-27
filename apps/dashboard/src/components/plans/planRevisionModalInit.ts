@@ -2,9 +2,9 @@
 export function planRevisionModalInitKey(args: {
   open: boolean;
   mode: 'create' | 'edit';
-  editRevisionId?: string | null;
-  initialBaseId?: string;
-  suggestedPriceUsd?: number;
+  editRevisionId?: string | null | undefined;
+  initialBaseId?: string | undefined;
+  suggestedPriceUsd?: number | undefined;
 }): string {
   if (!args.open) return '';
   return `${args.mode}:${args.editRevisionId ?? ''}:${args.initialBaseId ?? ''}:${args.suggestedPriceUsd ?? ''}`;

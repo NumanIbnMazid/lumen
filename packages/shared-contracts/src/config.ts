@@ -45,5 +45,12 @@ export const EffectiveManagedConfig = z.object({
   chatModel: z.string().min(1),
   maxSpeakers: z.number().int().min(2).max(20),
   speakerThreshold: z.number().min(0.6).max(0.95),
+  /**
+   * Whether Lumen runs automatic post-meeting batch transcription after a
+   * recording stops. Default OFF: the live transcript is the final transcript
+   * and no extra batch STT cost is incurred. Admin-enable per deployment.
+   * Explicit user "re-transcribe at high accuracy" (batchReprocess) is separate.
+   */
+  postMeetingBatchEnabled: z.boolean().default(false),
 });
 export type EffectiveManagedConfig = z.infer<typeof EffectiveManagedConfig>;

@@ -5,13 +5,25 @@ import { generateSignerKeys, keysFromPrivatePem } from './crypto/signing.js';
 import { createControlPlaneStore } from './db/factory.js';
 import { seedDevDashboardUsers } from './dev-seed.js';
 import { loadEnv } from './env.js';
-import { FakeBatchTranscriber } from './providers/batch.js';
+import { FakeBatchTranscriber, HttpSpeechmaticsBatchTranscriber } from './providers/batch.js';
 import { FakeLlmGateway, HttpLlmGateway } from './providers/llm.js';
 import { FakeSpeechmaticsMinter, HttpSpeechmaticsMinter } from './providers/speechmatics.js';
 import { startPricingMonitorScheduler } from './services/pricing-monitor.js';
 
 export async function buildDeps() {
   const env = loadEnv();
+  if (process.env.NODE_ENV === 'production') {
+    if (!env.signingPrivateKeyPem) {
+      throw new Error(
+        'LUMEN_SIGNING_PRIVATE_KEY is required in production so desktop clients can verify signed entitlements/config'
+      );
+    }
+    if (!env.supabaseJwksUrl && process.env.LUMEN_ALLOW_DEV_AUTH !== '1') {
+      throw new Error(
+        'LUMEN_SUPABASE_JWKS_URL is required in production; static dev auth is disabled'
+      );
+    }
+  }
   const signer = env.signingPrivateKeyPem
     ? keysFromPrivatePem(env.signingPrivateKeyPem)
     : generateSignerKeys();
@@ -39,7 +51,9 @@ export async function buildDeps() {
     signer,
     speechmatics,
     llm,
-    batch: new FakeBatchTranscriber(),
+    batch: env.speechmaticsApiKey
+      ? new HttpSpeechmaticsBatchTranscriber(env.speechmaticsApiKey)
+      : new FakeBatchTranscriber(),
   };
 }
 

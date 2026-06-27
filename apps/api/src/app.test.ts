@@ -208,6 +208,25 @@ describe('/me/entitlements', () => {
     expect(env.payload.minutesRemaining).toBe(0);
     expect(env.payload.features.aiAssistant).toBe(false);
   });
+
+  it('rejects suspended app users before returning entitlements', async () => {
+    const userId = '11111111-1111-4111-8111-111111111111';
+    const store = new InMemoryStore();
+    await store.upsertAppUser({
+      id: userId,
+      email: 'suspended@example.com',
+      status: 'suspended',
+      createdAt: NOW,
+    });
+    store.seedSubscription(starterSubscription(userId));
+    const deps: AppDeps = {
+      ...makeDeps(),
+      store,
+      verifier: new StaticAuthVerifier(new Map([['tok-suspended', { userId, isAdmin: false }]])),
+    };
+    const res = await createApp(deps).request('/me/entitlements', auth('tok-suspended'));
+    expect(res.status).toBe(401);
+  });
 });
 
 describe('/me/config', () => {
@@ -307,6 +326,32 @@ describe('/session/batch-token', () => {
     ]);
     const res = await createApp(deps).request('/session/batch-token', json({}, 'tok-pro'));
     expect(res.status).toBe(402);
+  });
+});
+
+describe('/transcribe/batch', () => {
+  it('accepts multipart audio and returns a proxied Speechmatics transcript', async () => {
+    const form = new FormData();
+    form.set('meetingId', 'm-batch');
+    form.set('durationSeconds', '12');
+    form.set('language', 'auto');
+    form.set('fallbackLanguage', 'en');
+    form.set('reprocess', 'false');
+    form.set('audio', new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'audio/wav' }), 'a.wav');
+    const res = await createApp(makeDeps()).request('/transcribe/batch', {
+      method: 'POST',
+      headers: { authorization: 'Bearer tok-pro' },
+      body: form,
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      mode: string;
+      jobId: string;
+      transcript: { results: unknown[] };
+    };
+    expect(body.mode).toBe('proxy');
+    expect(body.jobId).toContain('fake-batch');
+    expect(body.transcript.results.length).toBeGreaterThan(0);
   });
 });
 
@@ -425,7 +470,10 @@ describe('/admin', () => {
   it('returns admin overview', async () => {
     const res = await createApp(makeDeps()).request('/admin/overview', auth('tok-admin'));
     expect(res.status).toBe(200);
-    const body = await res.json();
+    const body = (await res.json()) as {
+      plans: { total: number };
+      subscribers: { active: number };
+    };
     expect(body.plans.total).toBeGreaterThan(0);
     expect(body.subscribers.active).toBe(1);
   });
@@ -433,9 +481,33 @@ describe('/admin', () => {
   it('returns admin users with usage', async () => {
     const res = await createApp(makeDeps()).request('/admin/users', auth('tok-admin'));
     expect(res.status).toBe(200);
-    const body = await res.json();
+    const body = (await res.json()) as {
+      users: Array<{ userId: string; usageAdjustments: unknown }>;
+    };
     expect(body.users.some((u: { userId: string }) => u.userId === 'pro_user')).toBe(true);
-    expect(body.users[0].usageAdjustments).toBeDefined();
+    expect(body.users[0]?.usageAdjustments).toBeDefined();
+  });
+
+  it('returns app users even when they have no trial or subscription', async () => {
+    const deps = makeDeps();
+    await deps.store.upsertAppUser({
+      id: '22222222-2222-4222-8222-222222222222',
+      email: 'viewer@example.com',
+      status: 'active',
+      createdAt: NOW,
+    });
+    const res = await createApp(deps).request('/admin/users', auth('tok-admin'));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      users: Array<{ userId: string; email: string | null; status: string }>;
+    };
+    expect(body.users).toContainEqual(
+      expect.objectContaining({
+        userId: '22222222-2222-4222-8222-222222222222',
+        email: 'viewer@example.com',
+        status: 'active',
+      })
+    );
   });
 
   it('grants bonus usage and reflects it in entitlements', async () => {
@@ -501,7 +573,7 @@ describe('/admin', () => {
   it('returns global config defaults', async () => {
     const res = await createApp(makeDeps()).request('/admin/config', auth('tok-admin'));
     expect(res.status).toBe(200);
-    const body = await res.json();
+    const body = (await res.json()) as { defaults: unknown };
     expect(body.defaults).toBeDefined();
   });
 
@@ -512,14 +584,14 @@ describe('/admin', () => {
       json({ recapModel: 'gpt-5-nano' }, 'tok-admin', 'PUT')
     );
     expect(res.status).toBe(200);
-    const body = await res.json();
+    const body = (await res.json()) as { defaults: { recapModel?: string } };
     expect(body.defaults.recapModel).toBe('gpt-5-nano');
   });
 
   it('lists public plans without auth', async () => {
     const res = await createApp(makeDeps()).request('/plans');
     expect(res.status).toBe(200);
-    const body = await res.json();
+    const body = (await res.json()) as { plans: Array<{ isPublic: boolean }> };
     expect(body.plans.every((p: { isPublic: boolean }) => p.isPublic)).toBe(true);
   });
 
@@ -530,7 +602,7 @@ describe('/admin', () => {
       json({ baseRevisionId: 'rev_pro_1', priceUsd: 31 }, 'tok-admin')
     );
     expect(res.status).toBe(201);
-    const body = await res.json();
+    const body = (await res.json()) as { revision: { version: number; priceUsd: number } };
     expect(body.revision.version).toBe(2);
     expect(body.revision.priceUsd).toBe(31);
   });

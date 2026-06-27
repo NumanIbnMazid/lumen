@@ -13,6 +13,7 @@ describe('buildEntitlement', () => {
       userId: 'user_1',
       orgId: null,
       paddleSubscriptionId: 'pad_old',
+      paddleCustomerId: null,
       status: 'canceled',
       planRevisionId: 'rev_pro_1',
       currentPeriodEnd: NOW - 86_400_000,

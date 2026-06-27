@@ -67,7 +67,14 @@ export function UsersPage() {
         accessorKey: 'userId',
         header: sortableHeader('User'),
         cell: ({ row }) => (
-          <span className="font-medium text-slate-900">{row.original.userId}</span>
+          <span className="flex flex-col">
+            <span className="font-medium text-slate-900">
+              {row.original.email ?? row.original.userId}
+            </span>
+            {row.original.email ? (
+              <span className="font-mono text-[11px] text-slate-500">{row.original.userId}</span>
+            ) : null}
+          </span>
         ),
       },
       {
@@ -78,13 +85,13 @@ export function UsersPage() {
       },
       {
         id: 'status',
-        accessorFn: (row) => row.subscription?.status ?? 'trial',
-        header: sortableHeader('Status'),
+        accessorFn: (row) => `${row.status}:${row.subscription?.status ?? 'none'}`,
+        header: sortableHeader('Account'),
         cell: ({ row }) => {
-          const status = row.original.subscription?.status ?? 'trial';
+          const status = row.original.status;
           return (
             <Badge
-              tone={status === 'active' ? 'success' : status === 'past_due' ? 'danger' : 'neutral'}
+              tone={status === 'active' ? 'success' : status === 'deleted' ? 'danger' : 'neutral'}
             >
               {status}
             </Badge>
@@ -252,17 +259,21 @@ export function UsersPage() {
               >
                 View payments
               </Link>
-              {u.subscription?.status !== 'active' && u.subscription?.status !== 'trialing' ? (
+              {u.status !== 'active' ? (
                 <Button variant="secondary" onClick={() => setPendingAction('reactivate')}>
                   Reactivate
                 </Button>
               ) : null}
-              <Button variant="secondary" onClick={() => setPendingAction('suspend')}>
-                Suspend
-              </Button>
-              <Button variant="danger" onClick={() => setPendingAction('delete')}>
-                Delete
-              </Button>
+              {u.status === 'active' ? (
+                <Button variant="secondary" onClick={() => setPendingAction('suspend')}>
+                  Suspend
+                </Button>
+              ) : null}
+              {u.status !== 'deleted' ? (
+                <Button variant="danger" onClick={() => setPendingAction('delete')}>
+                  Delete
+                </Button>
+              ) : null}
             </>
           ) : null
         }
@@ -273,8 +284,10 @@ export function UsersPage() {
               <DetailGrid
                 items={[
                   { label: 'Plan', value: u.plan?.displayName ?? 'Trial / none' },
+                  { label: 'Email', value: u.email ?? '—' },
+                  { label: 'Account status', value: u.status },
                   {
-                    label: 'Status',
+                    label: 'Subscription status',
                     value: u.subscription?.status ?? 'trial',
                   },
                   {

@@ -1356,7 +1356,17 @@ pub async fn speakers_list(
     if let Some(buf) = live {
         // UI snapshot: mirrors the disk-path ghost filter above — clusters
         // with no segment, no name, and no profile link stay internal.
-        let mut live_rows = buf.snapshot_speakers_for_ui();
+        let mut max_visible = crate::cloud::entitlements::trusted_config()
+            .map(|c| c.max_speakers as u32)
+            .unwrap_or_else(|| crate::ipc::settings::load_settings_from_disk().max_speakers)
+            .clamp(2, 20);
+        if let Some(ent) = crate::cloud::entitlements::cached_entitlement_payload() {
+            if ent.plan_slug != "team" && ent.plan_slug != "enterprise" {
+                max_visible = max_visible.min(8);
+            }
+        }
+        let max_visible = max_visible as usize;
+        let mut live_rows = buf.snapshot_speakers_for_ui_limited(max_visible);
         db.enrich_speaker_names_from_voice_profiles(&mut live_rows)
             .map_err(|e| e.to_string())?;
         let mut merged = merge_live_transcript_speakers_with_disk(live_rows, disk);

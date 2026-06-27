@@ -112,6 +112,12 @@ export function refreshSyncStatus(): void {
   void fetchSyncStatus();
 }
 
+/** Await a fresh status snapshot — used after an explicit "Sync now" action. */
+export async function refreshSyncStatusNow(): Promise<SyncStatusSummary | null> {
+  await fetchSyncStatus();
+  return currentSnap;
+}
+
 /** Singleton sync status store — one poll loop for all consumers. */
 export function useSyncStatus(): SyncStatusSummary | null {
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);

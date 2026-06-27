@@ -84,6 +84,7 @@ function profile(opts: {
     chatModel: opts.chatModel ?? 'gemini-2.5-flash-lite',
     maxSpeakers: opts.maxSpeakers,
     speakerThreshold: 0.82,
+    postMeetingBatchEnabled: false,
   };
 }
 
@@ -167,7 +168,7 @@ export const DEFAULT_PLAN_REVISIONS: PlanRevision[] = [
       batchAccuracy: 'enhanced',
       latency: 'accuracy',
       latencyLocked: false,
-      maxSpeakers: 12,
+      maxSpeakers: 8,
     }),
     effectiveFrom: 0,
     isPublic: true,

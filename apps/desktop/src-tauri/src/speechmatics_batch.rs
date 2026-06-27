@@ -556,29 +556,17 @@ pub struct SpeechmaticsTranscribeOutcome {
     pub transcript_lines: Vec<crate::ipc::recap_summary::TranscriptLineJson>,
 }
 
-/// Batch Speechmatics ASR + diarization for a decrypted WAV. When `replace_live_transcript` is
-/// true, replaces meeting transcript rows in the DB.
-///
-/// `language_identification_fallback` sets `language_identification_config.default_language` when
-/// `transcription_language` is empty or `auto`, and is used as the ASR language stored in the DB
-/// when per-token language is missing.
-///
-/// `operating_point` controls batch transcription quality: `enhanced` (default, higher quality)
-/// or `standard` (faster processing).
-pub fn transcribe_wav<F: Fn() -> bool>(
+#[allow(clippy::too_many_arguments)]
+pub fn transcribe_from_json_root<F: Fn() -> bool>(
     meeting_id: &str,
-    api_key: &str,
-    wav_path: &Path,
+    transcript_root: Value,
     transcription_language: &str,
     language_identification_fallback: &str,
-    operating_point: &str,
-    region_override: Option<&str>,
     replace_live_transcript: bool,
     db: &crate::db::DbHandle,
     app: &AppHandle,
     should_abort: F,
 ) -> Result<SpeechmaticsTranscribeOutcome, String> {
-    let api_base = batch_base_url(region_override);
     let fixed_lang: Option<String> = {
         let t = transcription_language.trim();
         if t.is_empty() || t.eq_ignore_ascii_case("auto") {
@@ -588,27 +576,6 @@ pub fn transcribe_wav<F: Fn() -> bool>(
         }
     };
     let fallback_iso = normalize_language_tag(language_identification_fallback);
-
-    if should_abort() {
-        return Err(POST_PROCESSING_ABORTED_MSG.into());
-    }
-
-    let cfg = build_transcription_job_config(
-        transcription_language,
-        language_identification_fallback,
-        operating_point,
-    );
-    let job_id = submit_job(api_key, &api_base, wav_path, &cfg)?;
-    let _ = app.emit(
-        "post-processing-started",
-        json!({ "meetingId": meeting_id, "phase": "speechmatics_batch", "jobId": job_id }),
-    );
-    wait_done(api_key, &api_base, &job_id, &should_abort)?;
-    if should_abort() {
-        return Err(POST_PROCESSING_ABORTED_MSG.into());
-    }
-    let transcript_root = fetch_transcript_json(api_key, &api_base, &job_id)?;
-
     let results = transcript_root
         .get("results")
         .and_then(|x| x.as_array())
@@ -640,4 +607,58 @@ pub fn transcribe_wav<F: Fn() -> bool>(
     }
 
     Ok(SpeechmaticsTranscribeOutcome { transcript_lines })
+}
+
+/// Batch Speechmatics ASR + diarization for a decrypted WAV. When `replace_live_transcript` is
+/// true, replaces meeting transcript rows in the DB.
+///
+/// `language_identification_fallback` sets `language_identification_config.default_language` when
+/// `transcription_language` is empty or `auto`, and is used as the ASR language stored in the DB
+/// when per-token language is missing.
+///
+/// `operating_point` controls batch transcription quality: `enhanced` (default, higher quality)
+/// or `standard` (faster processing).
+pub fn transcribe_wav<F: Fn() -> bool>(
+    meeting_id: &str,
+    api_key: &str,
+    wav_path: &Path,
+    transcription_language: &str,
+    language_identification_fallback: &str,
+    operating_point: &str,
+    region_override: Option<&str>,
+    replace_live_transcript: bool,
+    db: &crate::db::DbHandle,
+    app: &AppHandle,
+    should_abort: F,
+) -> Result<SpeechmaticsTranscribeOutcome, String> {
+    let api_base = batch_base_url(region_override);
+    if should_abort() {
+        return Err(POST_PROCESSING_ABORTED_MSG.into());
+    }
+
+    let cfg = build_transcription_job_config(
+        transcription_language,
+        language_identification_fallback,
+        operating_point,
+    );
+    let job_id = submit_job(api_key, &api_base, wav_path, &cfg)?;
+    let _ = app.emit(
+        "post-processing-started",
+        json!({ "meetingId": meeting_id, "phase": "speechmatics_batch", "jobId": job_id }),
+    );
+    wait_done(api_key, &api_base, &job_id, &should_abort)?;
+    if should_abort() {
+        return Err(POST_PROCESSING_ABORTED_MSG.into());
+    }
+    let transcript_root = fetch_transcript_json(api_key, &api_base, &job_id)?;
+    transcribe_from_json_root(
+        meeting_id,
+        transcript_root,
+        transcription_language,
+        language_identification_fallback,
+        replace_live_transcript,
+        db,
+        app,
+        should_abort,
+    )
 }

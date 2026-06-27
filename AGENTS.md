@@ -25,6 +25,16 @@ landing page never drift.
 - `packages/core`, `storage`, `ai-providers`, `exporters`, `ui`, `i18n`,
   `config` — desktop domain/support packages.
 
+
+## Project planning and tickets (mandatory)
+
+- The canonical project-management area is `docs/project/`.
+- Read `docs/project/README.md`, `docs/project/ROADMAP.md`, and `docs/project/status-board.md` before starting non-trivial work.
+- Every feature, bug fix, audit finding, product gap, or refactor must have a ticket in `docs/project/tickets/` before implementation unless it is a trivial one-line cleanup.
+- Use the ticket template at `docs/project/templates/ticket-template.md` and the status vocabulary in `docs/project/PROCESS.md`.
+- Keep ticket status and `docs/project/status-board.md` updated in the same change as code. If implementation is partial, mark the ticket `In Progress` and write the remaining work explicitly.
+- PRs/branches should reference ticket ids (for example `LUM-0017`) and update related briefs/audits/plans when scope changes.
+
 ## Cross-app contracts (read these first)
 
 - `packages/shared-contracts/src/*` — the canonical schemas.

@@ -137,6 +137,7 @@ pub fn start_recording(
         crate::ipc::settings::resolved_recordings_directory(),
         settings.mic_device,
         settings.capture_system_audio,
+        settings.capture_system_audio && settings.meeting_mute_privacy_enabled,
     ) {
         let _ = db.permanently_delete_meeting(&meeting_id);
         return Err(e.to_string());
@@ -228,6 +229,12 @@ pub fn set_capture_system_audio_live(
     let (active, warning) = handle
         .set_capture_system_audio(enabled)
         .map_err(|e| e.to_string())?;
+    if enabled
+        && active
+        && crate::ipc::settings::load_settings_from_disk().meeting_mute_privacy_enabled
+    {
+        handle.mute(true);
+    }
     let payload = SystemAudioLiveStatus {
         system_audio_active: active,
         system_audio_warning: warning.clone(),
@@ -258,7 +265,7 @@ pub fn stop_recording(
 
     // Queue billable minutes immediately so a fast app close after stop still
     // persists usage and the UI overlay updates without waiting for finalize.
-    crate::cloud::usage::record_stt_stream_tick(&meeting_id, billable_seconds);
+    crate::cloud::usage::record_stt_stream_tick_deferred(&meeting_id, billable_seconds);
     crate::cloud::quota::end_live_session();
     crate::cloud::usage::reset_live_stt_session();
 

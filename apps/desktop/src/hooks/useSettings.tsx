@@ -82,6 +82,9 @@ export interface Settings {
    * - `standard`: faster batch processing with slightly lower quality.
    */
   batchTranscriptionMode: 'standard' | 'enhanced';
+  /** BYOK/local mode only: automatically run post-meeting batch STT after stop
+   * when no live transcript exists. Managed mode uses signed admin config. */
+  postMeetingBatchEnabled: boolean;
   /**
    * Speechmatics realtime `max_delay` — lower = snappier captions, higher = smoother
    * phrasing with less partial retraction.
@@ -110,6 +113,9 @@ export interface Settings {
   /** Capture system audio (meeting participants, video audio) via the
    *  platform-native loopback API — no extra software required. */
   captureSystemAudio: boolean;
+  /** When system audio is on, start Lumen's local mic muted so meeting-app mute
+   *  does not still record private speech. */
+  meetingMutePrivacyEnabled: boolean;
   /** UI theme. "system" follows the OS preference. */
   theme: string;
   /** Minimum similarity (0..1) for automatic speaker profile matching. */
@@ -270,10 +276,13 @@ export function normalizeSettingsInbound(s: Settings): Settings {
     speakerMatchThreshold: parseSpeakerThreshold(s.speakerMatchThreshold),
     maxSpeakers: parseMaxSpeakers(s.maxSpeakers),
     captureSystemAudio: Boolean(s.captureSystemAudio),
+    meetingMutePrivacyEnabled:
+      s.meetingMutePrivacyEnabled !== undefined ? Boolean(s.meetingMutePrivacyEnabled) : true,
     summaryTemplate: normalizeRecapTemplateId(s.summaryTemplate ?? 'meeting'),
     speechmaticsRegion: region,
     liveCaptionMode,
     batchTranscriptionMode,
+    postMeetingBatchEnabled: Boolean(s.postMeetingBatchEnabled),
     liveTranscriptMaxDelay,
     liveTranscriptMode,
     liveTranscriptSkipToLiveEnabled:

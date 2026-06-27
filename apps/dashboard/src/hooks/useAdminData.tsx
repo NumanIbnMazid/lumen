@@ -1,4 +1,12 @@
-import { type ReactNode, createContext, useCallback, useContext, useEffect, useState } from 'react';
+import {
+  type ReactNode,
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+} from 'react';
 import {
   type AdminDashboardData,
   approvePricingAlert,
@@ -26,23 +34,37 @@ export function AdminDataProvider({ children }: { children: ReactNode }) {
   const [loading, setLoading] = useState(true);
   const [runningMonitor, setRunningMonitor] = useState(false);
   const [busyAlertId, setBusyAlertId] = useState<string | null>(null);
+  const reloadAbortRef = useRef<AbortController | null>(null);
+  const reloadSeqRef = useRef(0);
 
   const reload = useCallback(async () => {
+    reloadAbortRef.current?.abort();
+    const controller = new AbortController();
+    reloadAbortRef.current = controller;
+    const seq = ++reloadSeqRef.current;
     setLoading(true);
     setError(null);
     try {
-      setData(await fetchAdminDashboard());
+      const next = await fetchAdminDashboard(controller.signal);
+      if (seq === reloadSeqRef.current) setData(next);
     } catch (e) {
+      if (e instanceof DOMException && e.name === 'AbortError') return;
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setLoading(false);
+      if (seq === reloadSeqRef.current) {
+        setLoading(false);
+        reloadAbortRef.current = null;
+      }
     }
   }, []);
 
   useEffect(() => {
     reload().catch(console.error);
     const timer = setInterval(() => reload().catch(console.error), 60_000);
-    return () => clearInterval(timer);
+    return () => {
+      clearInterval(timer);
+      reloadAbortRef.current?.abort();
+    };
   }, [reload]);
 
   const runMonitor = async () => {

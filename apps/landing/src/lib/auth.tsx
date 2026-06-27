@@ -27,6 +27,7 @@ interface AuthContextValue {
     email: string,
     password: string
   ) => Promise<{ error: string | null; accessToken: string | null; userId: string | null }>;
+  signInWithOAuth: (provider: 'google' | 'apple', redirectPath?: string) => Promise<string | null>;
   signOut: () => Promise<void>;
 }
 
@@ -117,6 +118,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     hydrate(null);
   };
 
+  const signInWithOAuth = async (
+    provider: 'google' | 'apple',
+    redirectPath = '/account'
+  ): Promise<string | null> => {
+    if (!supabase) return 'Supabase is not configured (VITE_LUMEN_SUPABASE_*).';
+    const { error } = await supabase.auth.signInWithOAuth({
+      provider,
+      options: { redirectTo: `${window.location.origin}${redirectPath}` },
+    });
+    return error?.message ?? null;
+  };
+
   return (
     <AuthContext.Provider
       value={{
@@ -128,6 +141,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         email: session?.user.email ?? null,
         signIn,
         signUp,
+        signInWithOAuth,
         signOut,
       }}
     >

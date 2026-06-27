@@ -25,6 +25,7 @@ export interface GlobalConfigDefaults {
   chatModel?: string;
   maxSpeakers?: number;
   speakerThreshold?: number;
+  postMeetingBatchEnabled?: boolean;
 }
 
 /** A user's chosen values for unlocked, user-adjustable fields. */
@@ -76,5 +77,7 @@ export function mergeEffectiveConfig(args: {
     chatModel: global.chatModel ?? plan.chatModel,
     maxSpeakers: global.maxSpeakers ?? plan.maxSpeakers,
     speakerThreshold: global.speakerThreshold ?? plan.speakerThreshold,
+    postMeetingBatchEnabled:
+      global.postMeetingBatchEnabled ?? plan.postMeetingBatchEnabled ?? false,
   };
 }

@@ -225,6 +225,11 @@ pub struct Settings {
     ///   speed matters more than perfect accuracy.
     #[serde(default = "default_batch_transcription_mode")]
     pub batch_transcription_mode: String,
+    /// Whether Lumen should automatically run post-meeting batch STT after stop
+    /// when no live transcript exists. Default off to avoid surprise vendor cost.
+    /// Explicit user-triggered re-transcription is controlled separately.
+    #[serde(default)]
+    pub post_meeting_batch_enabled: bool,
     /// Speechmatics realtime `max_delay` seconds — `0.7` (low latency) or `2.0` (smoother).
     ///
     /// Driven by [`Self::live_transcript_mode`] at the IPC boundary; the field
@@ -262,6 +267,12 @@ pub struct Settings {
     /// platform-native loopback API. No extra software required.
     #[serde(default)]
     pub capture_system_audio: bool,
+    /// Privacy default for meeting apps: when system audio capture is enabled,
+    /// start Lumen's local mic muted so muting in Google Meet / Zoom does not
+    /// still record the user's private aside through Lumen. Users can unmute
+    /// Lumen explicitly during recording, or disable this setting.
+    #[serde(default = "default_meeting_mute_privacy_enabled")]
+    pub meeting_mute_privacy_enabled: bool,
     /// UI theme. "system" (default) follows the OS preference.
     /// Valid values: "system" | "midnight" | "eclipse" | "daybreak".
     #[serde(default = "default_theme")]
@@ -822,7 +833,10 @@ fn default_speaker_match_threshold() -> f32 {
     0.82
 }
 fn default_max_speakers() -> u32 {
-    10
+    8
+}
+fn default_meeting_mute_privacy_enabled() -> bool {
+    true
 }
 
 impl Default for Settings {
@@ -846,6 +860,7 @@ impl Default for Settings {
             speechmatics_region: default_speechmatics_region(),
             live_caption_mode: default_live_caption_mode(),
             batch_transcription_mode: default_batch_transcription_mode(),
+            post_meeting_batch_enabled: false,
             live_transcript_max_delay: default_live_transcript_max_delay(),
             live_transcript_mode: default_live_transcript_mode(),
             live_transcript_skip_to_live_enabled: default_live_transcript_skip_to_live_enabled(),
@@ -855,6 +870,7 @@ impl Default for Settings {
             live_transcript_skip_to_live_keep_ms: default_live_transcript_skip_to_live_keep_ms(),
             mic_device: None,
             capture_system_audio: false,
+            meeting_mute_privacy_enabled: default_meeting_mute_privacy_enabled(),
             theme: default_theme(),
             speaker_match_threshold: default_speaker_match_threshold(),
             max_speakers: default_max_speakers(),

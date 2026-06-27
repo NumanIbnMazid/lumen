@@ -99,6 +99,14 @@ pub(crate) fn kick_off_speechmatics(
             .unwrap_or_else(|| {
                 crate::ipc::settings::normalize_live_transcript_mode(&settings.live_transcript_mode)
             });
+        let speaker_match_threshold = managed
+            .as_ref()
+            .map(|c| c.speaker_threshold as f32)
+            .unwrap_or(settings.speaker_match_threshold);
+        let max_speakers = managed
+            .as_ref()
+            .map(|c| c.max_speakers as u32)
+            .unwrap_or(settings.max_speakers);
         let (live_transcript_max_delay, _) =
             crate::ipc::settings::live_transcript_mode_to_streamer_params(&transcript_mode);
         let configured_language = settings.transcription_language.trim().to_string();
@@ -126,6 +134,8 @@ pub(crate) fn kick_off_speechmatics(
                 live_caption_mode,
                 live_transcript_max_delay,
                 transcript_mode,
+                speaker_match_threshold,
+                max_speakers,
                 uplink,
                 Arc::clone(db),
                 Some(live_buffer),
@@ -138,6 +148,10 @@ pub(crate) fn kick_off_speechmatics(
         crate::cloud::quota::begin_live_session(now_ms);
         crate::cloud::usage::mark_live_stt_started();
         return Ok(Some(()));
+    }
+
+    if crate::cloud::api_client::managed_release_build() {
+        return Err(crate::cloud::api_client::managed_sign_in_required_message());
     }
 
     let uplink = crate::ipc::settings::LiveTranscriptUplinkSettings::from_settings(&settings);
@@ -187,6 +201,8 @@ pub(crate) fn kick_off_speechmatics(
             live_caption_mode,
             live_transcript_max_delay,
             transcript_mode,
+            settings.speaker_match_threshold,
+            settings.max_speakers,
             uplink,
             Arc::clone(db),
             Some(live_buffer),

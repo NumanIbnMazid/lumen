@@ -36,17 +36,29 @@ export async function fetchCheckoutConfig(): Promise<CheckoutConfig> {
   return res.json() as Promise<CheckoutConfig>;
 }
 
-function deviceFingerprint(): string {
+async function sha256Hex(input: string): Promise<string> {
+  const bytes = new TextEncoder().encode(input);
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function deviceFingerprint(): Promise<string> {
   const key = 'lumen_device_fp';
+  const traits = [
+    navigator.userAgent,
+    navigator.language,
+    Intl.DateTimeFormat().resolvedOptions().timeZone,
+    `${screen.width}x${screen.height}x${screen.colorDepth}`,
+  ].join('|');
   try {
     let fp = localStorage.getItem(key);
     if (!fp) {
       fp = crypto.randomUUID();
       localStorage.setItem(key, fp);
     }
-    return fp;
+    return `web_${await sha256Hex(`${fp}|${traits}`)}`;
   } catch {
-    return 'web-anonymous';
+    return `web_${await sha256Hex(`anonymous|${traits}`)}`;
   }
 }
 
@@ -59,7 +71,7 @@ export async function claimTrial(
       authorization: `Bearer ${accessToken}`,
       'content-type': 'application/json',
     },
-    body: JSON.stringify({ deviceFingerprint: deviceFingerprint() }),
+    body: JSON.stringify({ deviceFingerprint: await deviceFingerprint() }),
   });
   const body = (await res.json()) as {
     ok?: boolean;

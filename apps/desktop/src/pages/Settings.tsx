@@ -779,6 +779,32 @@ export function SettingsPage() {
                       </Field>
 
                       <Field
+                        label="Automatic batch after stop"
+                        requirement="optional"
+                        hint="Default off. Runs Speechmatics batch only when the meeting has no live transcript; explicit re-transcribe actions are separate."
+                      >
+                        <label className="mb-2 flex cursor-pointer items-start gap-2 text-sm">
+                          <input
+                            type="checkbox"
+                            checked={form.postMeetingBatchEnabled === true}
+                            onChange={(e) => set('postMeetingBatchEnabled', e.target.checked)}
+                            className="mt-0.5"
+                          />
+                          <span style={{ color: 'var(--lumen-text-secondary)' }}>
+                            Run a post-meeting batch transcription automatically when live captions
+                            did not produce a transcript.
+                          </span>
+                        </label>
+                        <p
+                          className="mt-1 text-[11px]"
+                          style={{ color: 'var(--lumen-text-muted)' }}
+                        >
+                          Keep this off to avoid surprise Speechmatics cost. You can still manually
+                          re-transcribe from a session when needed.
+                        </p>
+                      </Field>
+
+                      <Field
                         label="Batch transcription quality"
                         requirement="optional"
                         hint="Speechmatics operating point for post-meeting batch refinement. Takes effect on the next recording."

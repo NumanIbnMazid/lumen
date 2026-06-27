@@ -30,6 +30,7 @@ export function CheckoutPage() {
     email: sessionEmail,
     signIn,
     signUp,
+    signInWithOAuth,
     configured,
   } = useAuth();
   const isLoggedIn = Boolean(session && accessToken && userId);
@@ -38,6 +39,7 @@ export function CheckoutPage() {
   const isTrial = planSlug === 'trial';
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [authMode, setAuthMode] = useState<'signin' | 'signup'>('signin');
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -115,16 +117,15 @@ export function CheckoutPage() {
     if (accessToken && userId) {
       return { userId, accessToken };
     }
-    const attempt = await signIn(email, password);
-    if (attempt.accessToken && attempt.userId) {
-      return { userId: attempt.userId, accessToken: attempt.accessToken };
-    }
-    const created = await signUp(email, password);
-    if (created.error || !created.accessToken || !created.userId) {
-      setError(created.error ?? attempt.error ?? 'Sign in failed');
+    const result =
+      authMode === 'signin' ? await signIn(email, password) : await signUp(email, password);
+    if (result.error || !result.accessToken || !result.userId) {
+      setError(
+        result.error ?? (authMode === 'signin' ? 'Sign in failed' : 'Account creation failed')
+      );
       return null;
     }
-    return { userId: created.userId, accessToken: created.accessToken };
+    return { userId: result.userId, accessToken: result.accessToken };
   };
 
   const claimFreeTrial = async () => {
@@ -242,6 +243,43 @@ export function CheckoutPage() {
             </div>
           ) : (
             <>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true);
+                  setError(null);
+                  const err = await signInWithOAuth('google', `/checkout?plan=${planSlug}`);
+                  if (err) {
+                    setError(err);
+                    setBusy(false);
+                  }
+                }}
+                className="w-full rounded-lg border border-gray-200 px-3 py-2 text-sm font-semibold text-gray-800 hover:bg-gray-50 disabled:opacity-50"
+              >
+                Continue with Google
+              </button>
+              <p className="text-center text-xs text-gray-400">or use email</p>
+              <div className="grid grid-cols-2 rounded-lg border border-gray-200 p-1 text-xs">
+                <button
+                  type="button"
+                  className={`rounded-md px-2 py-1.5 ${
+                    authMode === 'signin' ? 'bg-gray-900 text-white' : 'text-gray-600'
+                  }`}
+                  onClick={() => setAuthMode('signin')}
+                >
+                  Sign in
+                </button>
+                <button
+                  type="button"
+                  className={`rounded-md px-2 py-1.5 ${
+                    authMode === 'signup' ? 'bg-gray-900 text-white' : 'text-gray-600'
+                  }`}
+                  onClick={() => setAuthMode('signup')}
+                >
+                  Create account
+                </button>
+              </div>
               <input
                 type="email"
                 className="w-full rounded-lg border border-gray-200 px-3 py-2 text-sm"
@@ -257,13 +295,15 @@ export function CheckoutPage() {
                 onChange={(e) => setPassword(e.target.value)}
               />
               <p className="text-xs text-gray-500">
-                Already have an account?{' '}
+                {authMode === 'signin'
+                  ? 'Use the same account as the desktop app.'
+                  : 'We will create your account before opening Paddle checkout.'}{' '}
                 <Link
                   to="/login"
                   state={{ from: `/checkout?plan=${planSlug}` }}
                   className="text-indigo-600 underline"
                 >
-                  Sign in
+                  Full sign-in page
                 </Link>
               </p>
             </>

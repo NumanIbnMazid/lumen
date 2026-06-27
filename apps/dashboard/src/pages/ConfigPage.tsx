@@ -39,7 +39,7 @@ const FIELDS = [
 
 export function ConfigPage() {
   const { data, loading, reload } = useAdminData();
-  const [draft, setDraft] = useState<Record<string, string>>({});
+  const [draft, setDraft] = useState<Record<string, string | boolean>>({});
   const [saving, setSaving] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
   const [message, setMessage] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
@@ -48,8 +48,14 @@ export function ConfigPage() {
   if (!data) return null;
 
   const cfg = data.config;
-  const val = (key: keyof typeof cfg) =>
-    draft[key] ?? (cfg[key] !== undefined ? String(cfg[key]) : '');
+  const val = (key: keyof typeof cfg): string => {
+    const raw = draft[key];
+    if (typeof raw === 'string') return raw;
+    if (raw !== undefined) return String(raw);
+    return cfg[key] !== undefined ? String(cfg[key]) : '';
+  };
+  const boolVal = (key: keyof typeof cfg, fallback = false) =>
+    typeof draft[key] === 'boolean' ? draft[key] : Boolean(cfg[key] ?? fallback);
 
   const save = async () => {
     setSaving(true);
@@ -60,6 +66,7 @@ export function ConfigPage() {
         ...(val('chatModel') ? { chatModel: val('chatModel') } : {}),
         ...(val('maxSpeakers') ? { maxSpeakers: Number(val('maxSpeakers')) } : {}),
         ...(val('speakerThreshold') ? { speakerThreshold: Number(val('speakerThreshold')) } : {}),
+        postMeetingBatchEnabled: boolVal('postMeetingBatchEnabled', false),
       });
       await reload();
       setDraft({});
@@ -135,6 +142,25 @@ export function ConfigPage() {
               />
             </FormField>
           ))}
+          <FormField
+            label="Automatic post-meeting batch"
+            hint="Default OFF. When enabled, desktop clients may run a server-side Speechmatics batch pass after a meeting with no live transcript or when explicitly reprocessing. Keep off to avoid extra STT cost."
+          >
+            <label className="flex items-start gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm">
+              <input
+                type="checkbox"
+                checked={boolVal('postMeetingBatchEnabled', false)}
+                onChange={(e) =>
+                  setDraft((d) => ({ ...d, postMeetingBatchEnabled: e.target.checked }))
+                }
+                className="mt-0.5 h-4 w-4"
+              />
+              <span>
+                Enable automatic batch transcription after meetings. Users can still use explicit
+                re-transcribe actions when their plan allows it.
+              </span>
+            </label>
+          </FormField>
         </div>
       </Card>
 

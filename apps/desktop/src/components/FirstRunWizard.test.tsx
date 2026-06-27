@@ -46,7 +46,7 @@ describe('FirstRunWizard', () => {
 
     await act(async () => {
       const buttons = container?.querySelectorAll('button');
-      const continueBtn = [...(buttons ?? [])].find((b) => b.textContent === 'Continue');
+      const continueBtn = [...(buttons ?? [])].find((b) => b.textContent?.includes('Continue'));
       continueBtn?.click();
     });
     expect(container?.textContent).toContain('Step 2 of 3');
@@ -54,7 +54,7 @@ describe('FirstRunWizard', () => {
 
     await act(async () => {
       const buttons = container?.querySelectorAll('button');
-      const continueBtn = [...(buttons ?? [])].find((b) => b.textContent === 'Continue');
+      const continueBtn = [...(buttons ?? [])].find((b) => b.textContent === 'Stay local for now');
       continueBtn?.click();
     });
     expect(container?.textContent).toContain('Step 3 of 3');

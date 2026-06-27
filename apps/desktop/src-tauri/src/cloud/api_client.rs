@@ -13,6 +13,8 @@ use super::types::{CloudStatusPayload, SessionTokenResponse, SignedConfig, Signe
 
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
 const LLM_TIMEOUT_SECS: u64 = 300;
+/// Batch upload + server-side Speechmatics poll can take a while for long meetings.
+const BATCH_PROXY_TIMEOUT_SECS: u64 = 1800;
 
 pub fn api_base_url() -> Option<String> {
     if let Some(url) = option_env!("LUMEN_API_URL") {
@@ -88,6 +90,7 @@ pub struct BatchTokenResponse {
     pub token: String,
     #[allow(dead_code)]
     pub expires_at_ms: i64,
+    #[allow(dead_code)]
     pub region: String,
 }
 
@@ -189,6 +192,10 @@ fn parse_cloud_vendor_error(status: reqwest::StatusCode, body: &str) -> Option<S
 }
 
 /// Gate batch STT on quota, then mint a short-lived Speechmatics batch API key.
+///
+/// Retained for the legacy client-direct batch path; managed batch now uploads through
+/// [`proxy_batch_transcribe`] so the desktop never receives a vendor batch key.
+#[allow(dead_code)]
 pub fn gate_and_mint_batch_token(
     meeting_id: &str,
     duration_seconds: u64,
@@ -247,6 +254,89 @@ pub fn gate_and_mint_batch_token(
         return Err(cloud_vendor_unconfigured_message());
     }
     Ok(batch_token)
+}
+
+/// Proxy batch transcription through `apps/api`: upload the decrypted WAV; the server submits
+/// the Speechmatics job with its master key and returns the `json-v2` transcript root. The
+/// desktop never sees a vendor key on this path.
+pub fn proxy_batch_transcribe(
+    meeting_id: &str,
+    wav_path: &Path,
+    duration_seconds: u64,
+    language: &str,
+    fallback_language: &str,
+    reprocess: bool,
+) -> Result<serde_json::Value, String> {
+    let base = api_base_url().ok_or_else(|| "LUMEN_API_URL not configured".to_string())?;
+    let token = bearer_token()?;
+    let url = format!("{}/transcribe/batch", base.trim_end_matches('/'));
+
+    let audio = std::fs::read(wav_path)
+        .map_err(|e| format!("failed to read decrypted audio {}: {e}", wav_path.display()))?;
+    if audio.is_empty() {
+        return Err(
+            "Decrypted recording is empty — recording file may be missing or corrupt.".into(),
+        );
+    }
+    let boundary = format!("LumenBatch{}", uuid::Uuid::new_v4().as_simple());
+    let mut body = Vec::with_capacity(audio.len() + 1024);
+    fn field(body: &mut Vec<u8>, boundary: &str, name: &str, value: &str) {
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes(),
+        );
+        body.extend_from_slice(value.as_bytes());
+        body.extend_from_slice(b"\r\n");
+    }
+    field(&mut body, &boundary, "meetingId", meeting_id);
+    field(
+        &mut body,
+        &boundary,
+        "durationSeconds",
+        &duration_seconds.to_string(),
+    );
+    field(&mut body, &boundary, "language", language);
+    field(&mut body, &boundary, "fallbackLanguage", fallback_language);
+    field(&mut body, &boundary, "reprocess", &reprocess.to_string());
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        b"Content-Disposition: form-data; name=\"audio\"; filename=\"session.wav\"\r\n",
+    );
+    body.extend_from_slice(b"Content-Type: audio/wav\r\n\r\n");
+    body.extend_from_slice(&audio);
+    body.extend_from_slice(b"\r\n");
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+
+    let resp = client(BATCH_PROXY_TIMEOUT_SECS)?
+        .post(&url)
+        .header("Authorization", format!("Bearer {token}"))
+        .header(
+            "Content-Type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body)
+        .send()
+        .map_err(|e| format!("batch proxy request failed: {e}"))?;
+    if resp.status() == 402 || resp.status() == 429 {
+        let body = resp.text().unwrap_or_default();
+        return Err(format!("quota_blocked: {body}"));
+    }
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().unwrap_or_default();
+        if let Some(msg) = parse_cloud_vendor_error(status, &body) {
+            return Err(msg);
+        }
+        return Err(format!(
+            "batch proxy http {status}: {}",
+            body.chars().take(400).collect::<String>()
+        ));
+    }
+    let parsed: serde_json::Value = resp.json().map_err(|e| format!("batch proxy json: {e}"))?;
+    parsed
+        .get("transcript")
+        .cloned()
+        .ok_or_else(|| "batch proxy: missing transcript in response".to_string())
 }
 
 pub fn wav_duration_seconds(path: &Path) -> u64 {

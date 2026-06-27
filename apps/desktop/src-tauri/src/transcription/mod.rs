@@ -99,6 +99,8 @@ impl TranscriptionHandle {
         live_caption_mode: String,
         live_transcript_max_delay: f64,
         transcript_mode: String,
+        speaker_match_threshold: f32,
+        max_speakers: u32,
         uplink: LiveTranscriptUplinkSettings,
         db: Arc<DbHandle>,
         live_buffer: Option<Arc<LiveTranscriptBuffer>>,
@@ -121,6 +123,8 @@ impl TranscriptionHandle {
             live_caption_mode,
             live_transcript_max_delay,
             transcript_mode,
+            speaker_match_threshold,
+            max_speakers,
             uplink,
         );
         let handle = std::thread::spawn(move || {

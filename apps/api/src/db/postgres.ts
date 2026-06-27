@@ -200,6 +200,36 @@ export class PostgresStore implements ControlPlaneStore {
       create index if not exists billing_transaction_occurred_idx
         on public.billing_transaction (occurred_at desc)
     `);
+    await this.pool.query(`
+      create table if not exists public.live_session (
+        user_id uuid not null references public.app_user (id) on delete cascade,
+        session_id text not null,
+        opened_at timestamptz not null default now(),
+        closed_at timestamptz,
+        primary key (user_id, session_id)
+      )
+    `);
+    await this.pool.query(`
+      create index if not exists live_session_active_user_idx
+        on public.live_session (user_id, opened_at desc)
+        where closed_at is null
+    `);
+    await this.pool.query(`
+      alter table public.app_config
+        add column if not exists post_meeting_batch_enabled boolean
+    `);
+    await this.pool.query('alter table public.live_session enable row level security');
+    await this.pool.query('alter table public.app_config enable row level security');
+    await this.pool.query('drop policy if exists live_session_admin_read on public.live_session');
+    await this.pool.query(`
+      create policy live_session_admin_read on public.live_session
+        for select using (public.is_admin())
+    `);
+    await this.pool.query('drop policy if exists app_config_admin_read on public.app_config');
+    await this.pool.query(`
+      create policy app_config_admin_read on public.app_config
+        for select using (public.is_admin())
+    `);
   }
 
   private async ensureSeeded(): Promise<void> {
@@ -557,51 +587,78 @@ export class PostgresStore implements ControlPlaneStore {
   async recordUsageEvents(
     userId: string,
     events: readonly UsageEvent[]
-  ): Promise<{ accepted: number; duplicates: number }> {
-    if (!isPersistableUserId(userId)) return { accepted: 0, duplicates: events.length };
-    if (events.length === 0) return { accepted: 0, duplicates: 0 };
+  ): Promise<{ accepted: number; duplicates: number; ackedIds: string[] }> {
+    if (!isPersistableUserId(userId)) {
+      // Non-persistable ids (dev tokens) are reported as durably acked so the
+      // client outbox does not retry forever, but nothing is stored.
+      return {
+        accepted: 0,
+        duplicates: events.length,
+        ackedIds: events.map((e) => e.clientEventId),
+      };
+    }
+    if (events.length === 0) return { accepted: 0, duplicates: 0, ackedIds: [] };
     const period = await this.resolveUsagePeriodForUser(userId);
     let accepted = 0;
     let duplicates = 0;
+    const ackedIds: string[] = [];
     for (const e of events) {
-      const res = await this.pool.query(
-        `insert into usage_event (
-          user_id, client_event_id, kind, meeting_id, billable_seconds,
-          in_tokens, out_tokens, est_cost_usd, created_at
-        ) values ($1,$2,$3,$4,$5,$6,$7,$8,to_timestamp($9/1000.0))
-        on conflict (user_id, client_event_id) do nothing
-        returning id`,
-        [
-          userId,
-          e.clientEventId,
-          e.kind,
-          e.meetingId,
-          e.billableSeconds ?? null,
-          e.inTokens ?? null,
-          e.outTokens ?? null,
-          e.estCostUsd,
-          e.createdAt,
-        ]
-      );
-      if (res.rowCount === 0) {
-        duplicates += 1;
-        continue;
+      // Each event's insert + rollup increment are one transaction so a crash
+      // can never leave the rollup over-counting (or the event without its
+      // rollup delta). The (user_id, client_event_id) unique index keeps it
+      // idempotent across retries.
+      const client = await this.pool.connect();
+      try {
+        await client.query('begin');
+        const res = await client.query(
+          `insert into usage_event (
+            user_id, client_event_id, kind, meeting_id, billable_seconds,
+            in_tokens, out_tokens, est_cost_usd, created_at
+          ) values ($1,$2,$3,$4,$5,$6,$7,$8,to_timestamp($9/1000.0))
+          on conflict (user_id, client_event_id) do nothing
+          returning id`,
+          [
+            userId,
+            e.clientEventId,
+            e.kind,
+            e.meetingId,
+            e.billableSeconds ?? null,
+            e.inTokens ?? null,
+            e.outTokens ?? null,
+            e.estCostUsd,
+            e.createdAt,
+          ]
+        );
+        if (res.rowCount === 0) {
+          await client.query('commit');
+          duplicates += 1;
+          ackedIds.push(e.clientEventId);
+          continue;
+        }
+        const { minutes, aiCredits } = usageDeltasFromEvent(e);
+        if (minutes !== 0 || aiCredits !== 0) {
+          await client.query(
+            `insert into usage_rollup (
+              user_id, period_start, period_end, minutes_used, ai_credits_used
+            ) values ($1, to_timestamp($2 / 1000.0), to_timestamp($3 / 1000.0), $4, $5)
+            on conflict (user_id, period_start) do update set
+              minutes_used = usage_rollup.minutes_used + excluded.minutes_used,
+              ai_credits_used = usage_rollup.ai_credits_used + excluded.ai_credits_used,
+              period_end = excluded.period_end`,
+            [userId, period.periodStart, period.periodEnd, minutes, aiCredits]
+          );
+        }
+        await client.query('commit');
+        accepted += 1;
+        ackedIds.push(e.clientEventId);
+      } catch (err) {
+        await client.query('rollback').catch(() => {});
+        throw err;
+      } finally {
+        client.release();
       }
-      accepted += 1;
-      const { minutes, aiCredits } = usageDeltasFromEvent(e);
-      if (minutes === 0 && aiCredits === 0) continue;
-      await this.pool.query(
-        `insert into usage_rollup (
-          user_id, period_start, period_end, minutes_used, ai_credits_used
-        ) values ($1, to_timestamp($2 / 1000.0), to_timestamp($3 / 1000.0), $4, $5)
-        on conflict (user_id, period_start) do update set
-          minutes_used = usage_rollup.minutes_used + excluded.minutes_used,
-          ai_credits_used = usage_rollup.ai_credits_used + excluded.ai_credits_used,
-          period_end = excluded.period_end`,
-        [userId, period.periodStart, period.periodEnd, minutes, aiCredits]
-      );
     }
-    return { accepted, duplicates };
+    return { accepted, duplicates, ackedIds };
   }
 
   async getUsageAdjustmentTotals(
@@ -784,39 +841,133 @@ export class PostgresStore implements ControlPlaneStore {
     return rows.map(rowToBillingTransaction);
   }
 
-  async getActiveSessionCount(_userId: string): Promise<number> {
-    return 0;
+  async getActiveSessionCount(userId: string): Promise<number> {
+    if (!isPersistableUserId(userId)) return 0;
+    const { rows } = await this.pool.query(
+      `select count(*)::int as n
+       from live_session
+       where user_id = $1
+         and closed_at is null`,
+      [userId]
+    );
+    return Number(rows[0]?.n ?? 0);
   }
-  async openSession(_userId: string, _sessionId: string): Promise<void> {}
-  async closeSession(_userId: string, _sessionId: string): Promise<void> {}
+
+  async openSession(userId: string, sessionId: string): Promise<void> {
+    if (!isPersistableUserId(userId)) return;
+    await this.pool.query(
+      `insert into live_session (user_id, session_id, opened_at, closed_at)
+       values ($1, $2, now(), null)
+       on conflict (user_id, session_id) do update set
+         opened_at = excluded.opened_at,
+         closed_at = null`,
+      [userId, sessionId]
+    );
+  }
+
+  async tryOpenSession(
+    userId: string,
+    sessionId: string,
+    concurrencyLimit: number
+  ): Promise<boolean> {
+    if (!isPersistableUserId(userId)) return false;
+    const limit = Math.max(0, Math.floor(concurrencyLimit));
+    if (limit <= 0) return false;
+    const client = await this.pool.connect();
+    try {
+      await client.query('begin');
+      // Serialize reservations for a user so count+insert cannot race across
+      // concurrent token-mint requests. hashtextextended is stable within PG and
+      // advisory locks are scoped to this transaction.
+      await client.query('select pg_advisory_xact_lock(hashtextextended($1, 0))', [
+        `live_session:${userId}`,
+      ]);
+      const existing = await client.query(
+        `select 1 from live_session
+         where user_id = $1 and session_id = $2 and closed_at is null`,
+        [userId, sessionId]
+      );
+      if (existing.rowCount && existing.rowCount > 0) {
+        await client.query('commit');
+        return true;
+      }
+      const { rows } = await client.query(
+        `select count(*)::int as n
+         from live_session
+         where user_id = $1
+           and closed_at is null`,
+        [userId]
+      );
+      if (Number(rows[0]?.n ?? 0) >= limit) {
+        await client.query('rollback');
+        return false;
+      }
+      await client.query(
+        `insert into live_session (user_id, session_id, opened_at, closed_at)
+         values ($1, $2, now(), null)
+         on conflict (user_id, session_id) do update set
+           opened_at = excluded.opened_at,
+           closed_at = null`,
+        [userId, sessionId]
+      );
+      await client.query('commit');
+      return true;
+    } catch (err) {
+      await client.query('rollback').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async closeSession(userId: string, sessionId: string): Promise<void> {
+    if (!isPersistableUserId(userId)) return;
+    await this.pool.query(
+      `update live_session
+       set closed_at = coalesce(closed_at, now())
+       where user_id = $1 and session_id = $2`,
+      [userId, sessionId]
+    );
+  }
 
   async getGlobalConfigDefaults(): Promise<GlobalConfigDefaults> {
     const { rows } = await this.pool.query('select * from app_config where id = 1');
     const r = rows[0];
     if (!r) return {};
-    return {
-      recapModel: r.recap_model ?? undefined,
-      chatModel: r.chat_model ?? undefined,
-      maxSpeakers: r.max_speakers ?? undefined,
-      speakerThreshold: r.speaker_threshold ? Number(r.speaker_threshold) : undefined,
-    };
+    const defaults: GlobalConfigDefaults = {};
+    if (r.recap_model) defaults.recapModel = r.recap_model;
+    if (r.chat_model) defaults.chatModel = r.chat_model;
+    if (r.max_speakers !== null && r.max_speakers !== undefined)
+      defaults.maxSpeakers = r.max_speakers;
+    if (r.speaker_threshold !== null && r.speaker_threshold !== undefined) {
+      defaults.speakerThreshold = Number(r.speaker_threshold);
+    }
+    if (r.post_meeting_batch_enabled !== null && r.post_meeting_batch_enabled !== undefined) {
+      defaults.postMeetingBatchEnabled = Boolean(r.post_meeting_batch_enabled);
+    }
+    return defaults;
   }
 
   async setGlobalConfigDefaults(defaults: GlobalConfigDefaults): Promise<void> {
     await this.pool.query(
-      `insert into app_config (id, recap_model, chat_model, max_speakers, speaker_threshold, updated_at)
-       values (1,$1,$2,$3,$4,now())
+      `insert into app_config (
+         id, recap_model, chat_model, max_speakers, speaker_threshold,
+         post_meeting_batch_enabled, updated_at
+       )
+       values (1,$1,$2,$3,$4,$5,now())
        on conflict (id) do update set
          recap_model = excluded.recap_model,
          chat_model = excluded.chat_model,
          max_speakers = excluded.max_speakers,
          speaker_threshold = excluded.speaker_threshold,
+         post_meeting_batch_enabled = excluded.post_meeting_batch_enabled,
          updated_at = now()`,
       [
         defaults.recapModel ?? null,
         defaults.chatModel ?? null,
         defaults.maxSpeakers ?? null,
         defaults.speakerThreshold ?? null,
+        defaults.postMeetingBatchEnabled ?? null,
       ]
     );
   }
@@ -921,6 +1072,18 @@ export class PostgresStore implements ControlPlaneStore {
       eventId,
     ]);
     return rows.length > 0;
+  }
+
+  async claimWebhook(eventId: string): Promise<boolean> {
+    const res = await this.pool.query(
+      'insert into webhook_event (event_id) values ($1) on conflict do nothing returning event_id',
+      [eventId]
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+
+  async releaseWebhookClaim(eventId: string): Promise<void> {
+    await this.pool.query('delete from webhook_event where event_id = $1', [eventId]);
   }
 
   async markWebhookProcessed(eventId: string): Promise<void> {

@@ -358,7 +358,16 @@ function AccountContent() {
                   credits · ${plan.priceUsd}/{plan.billingInterval}
                 </p>
               </div>
-              {!isCurrent && paddlePriceId ? (
+              {!isCurrent && subscription ? (
+                <button
+                  type="button"
+                  disabled={!billing.portalAvailable || portalBusy !== null}
+                  onClick={() => void openPortal('overview')}
+                  className="rounded-lg bg-gray-900 px-3 py-1.5 text-sm font-medium text-white hover:bg-gray-700 disabled:opacity-50"
+                >
+                  Change in portal
+                </button>
+              ) : !isCurrent && paddlePriceId ? (
                 <Link
                   to={`/checkout?plan=${encodeURIComponent(plan.planSlug)}`}
                   className="rounded-lg bg-gray-900 px-3 py-1.5 text-sm font-medium text-white hover:bg-gray-700"

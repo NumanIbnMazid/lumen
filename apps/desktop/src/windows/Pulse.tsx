@@ -401,6 +401,11 @@ export function Pulse() {
     }
   };
 
+  const setMeetingMutePrivacy = async (enabled: boolean) => {
+    if (!settings) return;
+    await save({ ...settings, meetingMutePrivacyEnabled: enabled });
+  };
+
   const toggleMute = async () => {
     const next = !muted;
     setMuted(next);
@@ -617,6 +622,26 @@ export function Pulse() {
                     />
                   </dd>
                 </div>
+                {settings?.captureSystemAudio ? (
+                  <div className="flex items-start justify-between gap-x-3 pt-1">
+                    <dt
+                      style={{ color: 'var(--lumen-text-muted)' }}
+                      className="max-w-[11rem] shrink text-[10px] leading-snug"
+                    >
+                      Start Lumen mic muted when capturing system audio
+                    </dt>
+                    <dd className="m-0">
+                      <input
+                        type="checkbox"
+                        checked={settings.meetingMutePrivacyEnabled}
+                        onChange={(e) => void setMeetingMutePrivacy(e.target.checked)}
+                        disabled={!settings || saving}
+                        className="h-4 w-4 cursor-pointer accent-indigo-400 disabled:cursor-not-allowed disabled:opacity-40"
+                        aria-label="Start Lumen mic muted when capturing system audio"
+                      />
+                    </dd>
+                  </div>
+                ) : null}
               </dl>
               {(settings?.transcriptionLanguage ?? 'auto').toLowerCase() === 'auto' ? (
                 <p
@@ -718,6 +743,20 @@ export function Pulse() {
               />
               <span style={{ color: 'var(--lumen-text-primary)' }}>Capture system audio</span>
             </label>
+            {settings?.captureSystemAudio ? (
+              <label className="flex cursor-pointer items-start gap-2 px-5 pb-3 text-[10px]">
+                <input
+                  type="checkbox"
+                  checked={settings.meetingMutePrivacyEnabled}
+                  onChange={(e) => void setMeetingMutePrivacy(e.target.checked)}
+                  disabled={!settings || saving}
+                  className="mt-0.5 h-4 w-4 shrink-0 cursor-pointer accent-indigo-400 disabled:cursor-not-allowed disabled:opacity-40"
+                />
+                <span className="leading-snug" style={{ color: 'var(--lumen-text-secondary)' }}>
+                  Start Lumen mic muted while recording system audio.
+                </span>
+              </label>
+            ) : null}
           </div>
         )}
 

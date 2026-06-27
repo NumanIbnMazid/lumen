@@ -172,22 +172,25 @@ export class InMemoryStore implements ControlPlaneStore {
   async recordUsageEvents(
     userId: string,
     events: readonly UsageEvent[]
-  ): Promise<{ accepted: number; duplicates: number }> {
+  ): Promise<{ accepted: number; duplicates: number; ackedIds: string[] }> {
     const u = this.usageFor(userId);
     let accepted = 0;
     let duplicates = 0;
+    const ackedIds: string[] = [];
     for (const e of events) {
       if (u.seenEventIds.has(e.clientEventId)) {
         duplicates += 1;
+        ackedIds.push(e.clientEventId);
         continue;
       }
       u.seenEventIds.add(e.clientEventId);
+      ackedIds.push(e.clientEventId);
       accepted += 1;
       const { minutes, aiCredits } = usageDeltasFromEvent(e);
       u.minutesUsed += minutes;
       u.aiCreditsUsed += aiCredits;
     }
-    return { accepted, duplicates };
+    return { accepted, duplicates, ackedIds };
   }
 
   async getUsageAdjustmentTotals(
@@ -276,6 +279,22 @@ export class InMemoryStore implements ControlPlaneStore {
     set.add(sessionId);
     this.sessions.set(userId, set);
   }
+  async tryOpenSession(
+    userId: string,
+    sessionId: string,
+    concurrencyLimit: number
+  ): Promise<boolean> {
+    const limit = Math.max(0, Math.floor(concurrencyLimit));
+    const set = this.sessions.get(userId) ?? new Set<string>();
+    if (set.has(sessionId)) {
+      this.sessions.set(userId, set);
+      return true;
+    }
+    if (set.size >= limit) return false;
+    set.add(sessionId);
+    this.sessions.set(userId, set);
+    return true;
+  }
   async closeSession(userId: string, sessionId: string): Promise<void> {
     this.sessions.get(userId)?.delete(sessionId);
   }
@@ -361,6 +380,14 @@ export class InMemoryStore implements ControlPlaneStore {
   // --- webhook idempotency ----------------------------------------------
   async hasProcessedWebhook(eventId: string): Promise<boolean> {
     return this.webhookIds.has(eventId);
+  }
+  async claimWebhook(eventId: string): Promise<boolean> {
+    if (this.webhookIds.has(eventId)) return false;
+    this.webhookIds.add(eventId);
+    return true;
+  }
+  async releaseWebhookClaim(eventId: string): Promise<void> {
+    this.webhookIds.delete(eventId);
   }
   async markWebhookProcessed(eventId: string): Promise<void> {
     this.webhookIds.add(eventId);

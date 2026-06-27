@@ -113,10 +113,10 @@ export function mapPaddleEvent(event: PaddleEvent, nowMs: number): Subscription 
   return mapPaddleSubscriptionRecord({
     paddleSubscriptionId: event.data.id,
     paddleCustomerId: event.data.customer_id ?? null,
-    status: event.data.status,
     userId,
     planRevisionId,
     periodEndMs: Number.isFinite(periodEnd) ? periodEnd : nowMs,
     nowMs,
+    ...(event.data.status ? { status: event.data.status } : {}),
   });
 }

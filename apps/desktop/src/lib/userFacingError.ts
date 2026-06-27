@@ -169,6 +169,19 @@ export function describeUnknownError(reason: unknown): UserFacingError {
     };
   }
 
+  if (lower.includes('assemblyai_unconfigured') || lower.includes('lumen_assemblyai_api_key')) {
+    return {
+      title: 'Cloud AI unavailable',
+      userMessage:
+        'Cloud recap and chat are not configured on the Lumen API server yet. If you self-host apps/api, set LUMEN_ASSEMBLYAI_API_KEY and restart the API.',
+      code: C_NETWORK,
+      copyReportText: buildCopyBlock(
+        C_NETWORK,
+        'AssemblyAI vendor key missing on apps/api (assemblyai_unconfigured).'
+      ),
+    };
+  }
+
   if (
     lower.includes('invalid login') ||
     lower.includes('invalid email or password') ||

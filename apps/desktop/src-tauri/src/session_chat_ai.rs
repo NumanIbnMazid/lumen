@@ -159,6 +159,9 @@ pub fn send_chat(
     if crate::cloud::api_client::cloud_platform_configured() {
         return Err(crate::cloud::api_client::managed_sign_in_required_message());
     }
+    if crate::cloud::api_client::managed_release_build() {
+        return Err(crate::cloud::api_client::managed_sign_in_required_message());
+    }
 
     let api_key = settings
         .assembly_ai_api_key

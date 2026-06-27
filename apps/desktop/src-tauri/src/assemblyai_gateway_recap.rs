@@ -306,6 +306,8 @@ fn finish_chat(
         crate::cloud::api_client::proxy_recap(meeting_id, &[("system", &system), ("user", &user)])?
     } else if crate::cloud::api_client::cloud_platform_configured() {
         return Err(crate::cloud::api_client::managed_sign_in_required_message());
+    } else if crate::cloud::api_client::managed_release_build() {
+        return Err(crate::cloud::api_client::managed_sign_in_required_message());
     } else {
         let key = settings
             .assembly_ai_api_key

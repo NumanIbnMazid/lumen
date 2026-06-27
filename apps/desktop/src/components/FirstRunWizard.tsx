@@ -4,13 +4,14 @@ import { APP_NAME } from '../lib/brand.js';
 
 interface Props {
   initialSettings: Settings;
-  onComplete: (settings: Settings) => void;
+  onComplete: (settings: Settings) => void | Promise<void>;
+  onSignIn?: (settings: Settings) => void | Promise<void>;
 }
 
 /** Ordered steps — cloud sign-in optional; managed plans use Lumen cloud keys. */
 type Step = 'welcome' | 'cloud' | 'ready';
 
-export function FirstRunWizard({ initialSettings, onComplete }: Props) {
+export function FirstRunWizard({ initialSettings, onComplete, onSignIn }: Props) {
   const [step, setStep] = useState<Step>('welcome');
   const [draft, _setDraft] = useState<Settings>(initialSettings);
 
@@ -22,7 +23,20 @@ export function FirstRunWizard({ initialSettings, onComplete }: Props) {
         {step === 'welcome' && <Welcome onNext={() => setStep('cloud')} />}
 
         {step === 'cloud' && (
-          <CloudStep onBack={() => setStep('welcome')} onNext={() => setStep('ready')} />
+          <CloudStep
+            onBack={() => setStep('welcome')}
+            onNext={() => setStep('ready')}
+            {...(onSignIn
+              ? {
+                  onSignIn: () =>
+                    onSignIn({
+                      ...draft,
+                      transcriptionBackend: 'speechmatics',
+                      firstRunComplete: true,
+                    }),
+                }
+              : {})}
+          />
         )}
 
         {step === 'ready' && (
@@ -89,7 +103,15 @@ function Welcome({ onNext }: { onNext: () => void }) {
 }
 
 /** Brief 0014 §A.4 — local-first; cloud is optional after deploy enables it and you sign in. */
-function CloudStep({ onBack, onNext }: { onBack: () => void; onNext: () => void }) {
+function CloudStep({
+  onBack,
+  onNext,
+  onSignIn,
+}: {
+  onBack: () => void;
+  onNext: () => void;
+  onSignIn?: () => void | Promise<void>;
+}) {
   return (
     <div className="flex flex-col gap-5">
       <div>
@@ -117,9 +139,10 @@ function CloudStep({ onBack, onNext }: { onBack: () => void; onNext: () => void 
         </li>
         <li>
           <strong className="font-medium" style={{ color: 'var(--lumen-text-primary)' }}>
-            Cloud later
+            Sign in now
           </strong>{' '}
-          — open Account and sign in when your administrator has enabled sync for your build.
+          — connect your Lumen account, refresh your plan snapshot, and use managed transcription
+          without pasting vendor API keys.
         </li>
       </ul>
       <div className="flex justify-between gap-2 pt-2">
@@ -134,11 +157,24 @@ function CloudStep({ onBack, onNext }: { onBack: () => void; onNext: () => void 
         <button
           type="button"
           onClick={onNext}
-          className="rounded-full px-6 py-2.5 text-sm font-semibold text-white transition-all hover:opacity-95 active:scale-[0.98]"
-          style={primaryCtaStyle}
+          className="rounded-full border px-5 py-2.5 text-sm font-medium transition-colors lumen-interactive-hover"
+          style={{
+            borderColor: 'var(--lumen-glass-border)',
+            color: 'var(--lumen-text-primary)',
+          }}
         >
-          Continue
+          Stay local for now
         </button>
+        {onSignIn ? (
+          <button
+            type="button"
+            onClick={() => void onSignIn()}
+            className="rounded-full px-6 py-2.5 text-sm font-semibold text-white transition-all hover:opacity-95 active:scale-[0.98]"
+            style={primaryCtaStyle}
+          >
+            Sign in now
+          </button>
+        ) : null}
       </div>
     </div>
   );

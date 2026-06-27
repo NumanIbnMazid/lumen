@@ -108,6 +108,17 @@ export function ManagedConfigPanel() {
         />
         <ManagedRow label="Recap model" value={config.recapModel} locked />
         <ManagedRow label="AI Assistant model" value={config.chatModel} locked />
+        <ManagedRow label="Max speakers" value={String(config.maxSpeakers)} locked />
+        <ManagedRow
+          label="Speaker match strictness"
+          value={config.speakerThreshold.toFixed(2)}
+          locked
+        />
+        <ManagedRow
+          label="Automatic batch after stop"
+          value={config.postMeetingBatchEnabled ? 'Enabled' : 'Off'}
+          locked
+        />
       </dl>
     </section>
   );

@@ -9,6 +9,7 @@ export {
   type AuthVerifier,
   type AuthedUser,
   bearerFromHeader,
+  RejectAllAuthVerifier,
   StaticAuthVerifier,
   SupabaseJwtVerifier,
 } from './auth/verifier.js';

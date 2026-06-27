@@ -24,6 +24,7 @@ export interface GlobalConfigDefaults {
   chatModel?: string;
   maxSpeakers?: number;
   speakerThreshold?: number;
+  postMeetingBatchEnabled?: boolean;
 }
 
 const API_BASE = import.meta.env.VITE_LUMEN_API_URL ?? 'http://127.0.0.1:8787';
@@ -40,11 +41,14 @@ function adminHeaders(): HeadersInit {
   };
 }
 
-async function adminGet<T>(path: string): Promise<T> {
+async function adminGet<T>(path: string, signal?: AbortSignal): Promise<T> {
   let res: Response;
   try {
-    res = await fetch(`${API_BASE}${path}`, { headers: adminHeaders() });
+    const init: RequestInit = { headers: adminHeaders() };
+    if (signal) init.signal = signal;
+    res = await fetch(`${API_BASE}${path}`, init);
   } catch {
+    if (signal?.aborted) throw new DOMException('Request aborted', 'AbortError');
     throw new Error(
       `Cannot reach API at ${API_BASE}. Start pnpm dev:cloud and ensure the API is listening on port 8787.`
     );
@@ -121,6 +125,8 @@ export interface AdminOverview {
 
 export interface AdminUserRow {
   userId: string;
+  email: string | null;
+  status: 'active' | 'suspended' | 'deleted';
   subscription: Subscription | null;
   trial: TrialGrant | null;
   usage: UsageRollup;
@@ -140,16 +146,19 @@ export interface AdminDashboardData {
   audit: AuditLogEntry[];
 }
 
-export async function fetchAdminDashboard(): Promise<AdminDashboardData> {
+export async function fetchAdminDashboard(signal?: AbortSignal): Promise<AdminDashboardData> {
   const [overview, plansRes, cardsRes, inboxRes, usersRes, configRes, auditRes] = await Promise.all(
     [
-      adminGet<AdminOverview>('/admin/overview'),
-      adminGet<{ plans: PlanRevision[] }>('/admin/plans'),
-      adminGet<{ rateCards: ProviderRateCard[] }>('/admin/rate-cards'),
-      adminGet<{ alerts: PricingAlert[]; monitor: PricingMonitorStatus }>('/admin/pricing-alerts'),
-      adminGet<{ users: AdminUserRow[] }>('/admin/users'),
-      adminGet<{ defaults: GlobalConfigDefaults }>('/admin/config'),
-      adminGet<{ entries: AuditLogEntry[] }>('/admin/audit'),
+      adminGet<AdminOverview>('/admin/overview', signal),
+      adminGet<{ plans: PlanRevision[] }>('/admin/plans', signal),
+      adminGet<{ rateCards: ProviderRateCard[] }>('/admin/rate-cards', signal),
+      adminGet<{ alerts: PricingAlert[]; monitor: PricingMonitorStatus }>(
+        '/admin/pricing-alerts',
+        signal
+      ),
+      adminGet<{ users: AdminUserRow[] }>('/admin/users', signal),
+      adminGet<{ defaults: GlobalConfigDefaults }>('/admin/config', signal),
+      adminGet<{ entries: AuditLogEntry[] }>('/admin/audit', signal),
     ]
   );
   return {

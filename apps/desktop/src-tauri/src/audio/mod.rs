@@ -120,16 +120,17 @@ impl RecordingHandle {
         recordings_dir: PathBuf,
         mic_device: Option<String>,
         capture_system_audio: bool,
+        start_mic_muted: bool,
     ) -> Result<(), AudioError> {
         let mut guard = crate::sync_util::safe_lock(&self.inner);
         if guard.is_some() {
             return Err(AudioError::AlreadyRecording);
         }
 
-        // New session always starts unmuted. `muted` outlives individual recordings
-        // (Pulse is preloaded across sessions); without this, heartbeat reports muted
-        // while a fresh mixer captures mic audio — Pulse shows "Unmute" incorrectly.
-        self.muted.store(false, Ordering::SeqCst);
+        // New session derives initial local-mic mute from meeting privacy mode.
+        // `muted` outlives individual recordings (Pulse is preloaded across sessions),
+        // so always reset it explicitly for the new session.
+        self.muted.store(start_mic_muted, Ordering::SeqCst);
 
         self.ring.clear();
 
@@ -167,6 +168,7 @@ impl RecordingHandle {
             Arc::clone(&mixed_rms),
             capture_system_audio,
         ));
+        mixer.set_mic_muted(start_mic_muted);
 
         let streams =
             vec![mic::start_stream(mic_device, Arc::clone(&mixer)).map_err(AudioError::Cpal)?];

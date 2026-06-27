@@ -61,6 +61,7 @@ export const UpdateGlobalConfigRequest = z.object({
   chatModel: z.string().min(1).optional(),
   maxSpeakers: z.number().int().min(2).max(20).optional(),
   speakerThreshold: z.number().min(0.6).max(0.95).optional(),
+  postMeetingBatchEnabled: z.boolean().optional(),
 });
 export type UpdateGlobalConfigRequest = z.infer<typeof UpdateGlobalConfigRequest>;
 

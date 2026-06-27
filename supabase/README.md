@@ -7,7 +7,7 @@ Turso until a later consolidation phase.
 ## Layout
 
 - `migrations/0001_control_plane.sql` — schema + Row Level Security.
-- `migrations/0002_plan_revision_paddle_price.sql` — Paddle price id per revision.
+- `migrations/0003_plan_revision_paddle_price.sql` — Paddle price id per revision.
 - `seed.sql` — launch plan ladder + provider rate cards (mirrors
   `packages/billing-core/src/catalog.ts`).
 

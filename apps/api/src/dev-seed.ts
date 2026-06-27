@@ -29,7 +29,7 @@ export async function seedDevDashboardUsers(store: ControlPlaneStore): Promise<v
       })
     );
   }
-  store.seedTrial({
+  await store.upsertTrialGrant({
     id: 'trial_free_user',
     userId: 'free_user',
     minutes: 60,

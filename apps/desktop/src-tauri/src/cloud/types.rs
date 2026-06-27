@@ -61,6 +61,8 @@ pub struct EffectiveManagedConfig {
     pub chat_model: String,
     pub max_speakers: i64,
     pub speaker_threshold: f64,
+    #[serde(default)]
+    pub post_meeting_batch_enabled: bool,
 }
 
 pub type SignedEntitlement = SignedEnvelope<EntitlementSnapshot>;

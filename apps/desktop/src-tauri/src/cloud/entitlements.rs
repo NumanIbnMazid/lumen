@@ -223,7 +223,8 @@ mod tests {
           "recapModel": "gpt-5-nano",
           "chatModel": "gemini-2.5-flash-lite",
           "maxSpeakers": 12,
-          "speakerThreshold": 0.82
+          "speakerThreshold": 0.82,
+          "postMeetingBatchEnabled": false
         }"#;
         let payload: EffectiveManagedConfig = serde_json::from_str(raw).expect("deserialize");
         let value = serde_json::to_value(&payload).expect("to_value");

@@ -261,6 +261,9 @@ pub fn try_flush_pending() {
     }
 }
 
+/// Blocking variant retained for non-UI paths (and tests). The Stop path uses
+/// [`record_stt_stream_tick_deferred`] so the button never waits on the network.
+#[allow(dead_code)]
 pub fn record_stt_stream_tick(meeting_id: &str, billable_seconds: i64) {
     if !should_queue_usage() {
         return;
@@ -288,6 +291,51 @@ pub fn record_stt_stream_tick(meeting_id: &str, billable_seconds: i64) {
         est_cost_usd: 0.0,
         created_at: now_ms(),
     });
+}
+
+/// Like [`record_stt_stream_tick`] but never blocks the caller on the network.
+///
+/// The event is appended to the on-disk outbox synchronously (cheap) so a fast
+/// app-close right after Stop still bills the minutes, then the `/usage/ingest`
+/// flush + entitlement refresh run on a background thread. This keeps the
+/// `stop_recording` IPC — and therefore the Stop button — responsive instead of
+/// hanging for the duration of the HTTP round-trip.
+pub fn record_stt_stream_tick_deferred(meeting_id: &str, billable_seconds: i64) {
+    if !should_queue_usage() {
+        return;
+    }
+    let billable_seconds = if billable_seconds > 0 {
+        billable_seconds.max(1)
+    } else {
+        0
+    };
+    if billable_seconds == 0 {
+        return;
+    }
+    let event = UsageEventRow {
+        client_event_id: uuid::Uuid::new_v4().to_string(),
+        user_id: String::new(),
+        kind: "stt.stream.tick".to_string(),
+        meeting_id: Some(meeting_id.to_string()),
+        billable_seconds: Some(billable_seconds),
+        in_tokens: None,
+        out_tokens: None,
+        est_cost_usd: 0.0,
+        created_at: now_ms(),
+    };
+    if let Err(e) = queue_event(event) {
+        log::warn!("[lumen] usage outbox queue failed at stop: {e}");
+        return;
+    }
+    // Optimistic UI overlay update is cheap and local.
+    emit_usage_updated();
+    // Network flush off the Stop path so the button returns immediately.
+    std::thread::Builder::new()
+        .name("lumen-usage-flush-stop".into())
+        .spawn(|| {
+            try_flush_pending();
+        })
+        .ok();
 }
 
 pub fn record_stt_batch_complete(meeting_id: &str, billable_seconds: i64) {
@@ -360,23 +408,50 @@ pub fn flush_outbox() -> Result<usize, String> {
     let body: serde_json::Value = resp.json().map_err(|e| format!("usage ingest json: {e}"))?;
     let accepted = body.get("accepted").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
     let duplicates = body.get("duplicates").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-    let acked = accepted + duplicates;
-    if acked == 0 && !events.is_empty() {
+    let acked_ids: HashSet<String> = body
+        .get("ackedIds")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_else(|| {
+            // Backwards-compatible fallback for older API hosts. This is less
+            // precise on partial ACKs, but preserves old behavior until the API
+            // has been upgraded.
+            events
+                .iter()
+                .take(accepted + duplicates)
+                .map(|e| e.client_event_id.clone())
+                .collect()
+        });
+    if acked_ids.is_empty() && !events.is_empty() {
         return Err("usage ingest rejected all events".into());
     }
-    if acked >= events.len() {
+    if acked_ids.len() >= events.len() {
         clear_outbox()?;
     } else {
-        // Partial ack should not happen once the server trusts JWT user id, but keep
-        // unacked rows on disk rather than dropping billable minutes.
+        // Keep only rows the server did not explicitly acknowledge. Do not infer
+        // by position — duplicates/accepted rows can be interleaved.
         log::warn!(
-            "[lumen] usage ingest partial ack ({acked}/{}); keeping remainder in outbox",
+            "[lumen] usage ingest partial ack ({}/{}); keeping remainder in outbox",
+            acked_ids.len(),
             events.len()
         );
-        let remaining: Vec<UsageEventRow> = events.into_iter().skip(acked).collect();
+        let remaining: Vec<UsageEventRow> = events
+            .into_iter()
+            .filter(|e| !acked_ids.contains(&e.client_event_id))
+            .collect();
         write_outbox_events(&remaining)?;
     }
-    let _ = sent_ids;
+    let unexpected: Vec<_> = acked_ids.difference(&sent_ids).collect();
+    if !unexpected.is_empty() {
+        log::warn!(
+            "[lumen] usage ingest acknowledged {} unknown event id(s)",
+            unexpected.len()
+        );
+    }
     Ok(accepted)
 }
 

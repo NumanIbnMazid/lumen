@@ -23,6 +23,13 @@ export class StaticAuthVerifier implements AuthVerifier {
   }
 }
 
+/** Fail-closed verifier used when production auth is misconfigured. */
+export class RejectAllAuthVerifier implements AuthVerifier {
+  async verify(_bearerToken: string): Promise<AuthedUser | null> {
+    return null;
+  }
+}
+
 /** Try verifiers in order — used so local dev tokens work alongside Supabase JWTs. */
 export class CompositeAuthVerifier implements AuthVerifier {
   constructor(private readonly chain: readonly AuthVerifier[]) {}
@@ -59,7 +66,7 @@ export function buildAuthVerifier(
     verifiers.push(new SupabaseJwtVerifier(supabaseJwksUrl, supabaseJwtIssuer));
   }
   if (verifiers.length === 0) {
-    return new StaticAuthVerifier(devStaticAuthTokens());
+    return new RejectAllAuthVerifier();
   }
   if (verifiers.length === 1) {
     const single = verifiers.at(0);
