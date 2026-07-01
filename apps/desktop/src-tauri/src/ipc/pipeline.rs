@@ -376,15 +376,15 @@ fn enroll_speaker_voice_prints(
         return;
     }
 
-    let mut promoted = 0usize;
-    for identifier in &identifiers {
-        if db
-            .insert_voice_profile_identifier(profile_id, "speechmatics", identifier)
-            .is_ok()
-        {
-            promoted += 1;
-        }
-    }
+    // Corrective enrollment (LUM-0025): a rename is a user assertion, so
+    // MOVE these prints onto the chosen profile even if a prior
+    // auto-recognition wrongly bound them to another voice-library profile.
+    // Plain `insert_voice_profile_identifier` is `INSERT OR IGNORE` and would
+    // silently keep the wrong binding, making the misidentification recur every
+    // session.
+    let promoted = db
+        .reassign_voice_profile_identifiers(profile_id, "speechmatics", &identifiers)
+        .unwrap_or(0);
     let _ = db.take_pending_speechmatics_identifiers_for_speaker(speaker_id);
     if let Some(buf) = live_buf {
         let _ = buf.take_pending_identifiers_for_speaker(speaker_id);
@@ -548,17 +548,14 @@ pub fn speaker_correct_lines(
     match target {
         LineCorrectionTarget::Speaker { speaker_id } => {
             crate::ipc::validation::validate_speaker_id(&speaker_id)?;
-            apply_sentence_speaker_range_only(
+            correct_lines_to_existing_speaker_impl(
                 &meeting_id,
                 start_ms,
                 end_ms,
-                Some(&speaker_id),
-                "manual_sentence_assign",
+                &speaker_id,
                 &db,
                 &audio,
             )?;
-            db.set_speaker_match_source(&speaker_id, "manual")
-                .map_err(|e| e.to_string())?;
         }
         LineCorrectionTarget::VoiceProfile { voice_profile_id } => {
             crate::ipc::validation::validate_voice_profile_id(&voice_profile_id)?;
@@ -594,6 +591,64 @@ pub fn speaker_correct_lines(
         }
     }
     let _ = app.emit("speaker-updated", meeting_id);
+    Ok(())
+}
+
+fn correct_lines_to_existing_speaker_impl(
+    meeting_id: &str,
+    start_ms: i64,
+    end_ms: i64,
+    target_speaker_id: &str,
+    db: &DbHandle,
+    audio: &crate::audio::RecordingHandle,
+) -> Result<(), String> {
+    let source_speaker_id =
+        dominant_speaker_id_in_range_before_assign(meeting_id, start_ms, end_ms, db, audio);
+    let target = db
+        .get_speaker(target_speaker_id)
+        .map_err(|e| e.to_string())?
+        .or_else(|| {
+            audio
+                .live_buffer_containing_speaker(target_speaker_id)
+                .and_then(|buf| {
+                    buf.snapshot_speakers()
+                        .into_iter()
+                        .find(|s| s.id == target_speaker_id)
+                })
+        })
+        .ok_or_else(|| format!("speaker {target_speaker_id} not found"))?;
+
+    apply_sentence_speaker_range_only(
+        meeting_id,
+        start_ms,
+        end_ms,
+        Some(target_speaker_id),
+        "manual_sentence_assign",
+        db,
+        audio,
+    )?;
+    db.set_speaker_match_source(target_speaker_id, "manual")
+        .map_err(|e| e.to_string())?;
+    if let Some(voice_profile_id) = target
+        .voice_profile_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+    {
+        promote_speechmatics_identifiers_after_line_correction(
+            meeting_id,
+            source_speaker_id.as_deref(),
+            target_speaker_id,
+            voice_profile_id,
+            db,
+            audio,
+        );
+    }
+    route_future_cluster_to_target_after_line_correction(
+        meeting_id,
+        source_speaker_id.as_deref(),
+        &target,
+        audio,
+    );
     Ok(())
 }
 
@@ -775,9 +830,10 @@ fn promote_speechmatics_identifiers_after_line_correction(
     }
     identifiers.sort();
     identifiers.dedup();
-    for identifier in identifiers {
-        let _ = db.insert_voice_profile_identifier(voice_profile_id, "speechmatics", &identifier);
-    }
+    // Corrective move (LUM-0025): a per-line correction is authoritative, so
+    // repoint these prints onto the target profile even if they were previously
+    // bound to a wrongly-matched one.
+    let _ = db.reassign_voice_profile_identifiers(voice_profile_id, "speechmatics", &identifiers);
 }
 
 /// After a per-line correction reassigns a line from a diarization cluster
@@ -999,12 +1055,15 @@ fn reassign_meeting_speaker_impl(
         if let Some(buf) = audio.live_transcript_if_matches(meeting_id) {
             buf.apply_voice_profile_link_in_buffer(&target.id, vp_id);
         }
-        for identifier in &pending_db {
-            let _ = db.insert_voice_profile_identifier(vp_id, "speechmatics", identifier);
-        }
-        for identifier in &pending_live {
-            let _ = db.insert_voice_profile_identifier(vp_id, "speechmatics", identifier);
-        }
+        // Corrective move (LUM-0025): a whole-cluster merge / assign-to-voice is
+        // a user assertion. Repoint the drained prints onto the chosen profile
+        // even if a prior auto-recognition wrongly bound them elsewhere, so the
+        // correction sticks across sessions instead of being ignored by the
+        // `INSERT OR IGNORE` enrollment path.
+        let mut reassigned: Vec<String> = Vec::with_capacity(pending_db.len() + pending_live.len());
+        reassigned.extend(pending_db.iter().cloned());
+        reassigned.extend(pending_live.iter().cloned());
+        let _ = db.reassign_voice_profile_identifiers(vp_id, "speechmatics", &reassigned);
     } else {
         // Target has no voice profile yet (e.g. merging two anonymous
         // clusters, or into a named-but-unlinked speaker). The drained prints
@@ -1958,7 +2017,8 @@ mod line_correction_target_tests {
     //! must stay in lockstep with `toLineCorrectionWire` in
     //! `apps/desktop/src/lib/speakerAssignActions.ts`.
 
-    use super::LineCorrectionTarget;
+    use super::{correct_lines_to_existing_speaker_impl, LineCorrectionTarget};
+    use crate::{audio::RecordingHandle, db::DbHandle};
 
     #[test]
     fn deserializes_every_frontend_wire_shape() {
@@ -1998,6 +2058,81 @@ mod line_correction_target_tests {
         let result: Result<LineCorrectionTarget, _> =
             serde_json::from_value(serde_json::json!({ "kind": "everyone" }));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn existing_speaker_line_correction_moves_prints_to_target_profile() {
+        let db = DbHandle::open_in_memory().expect("open in-memory DB");
+        db.insert_meeting("m-line-existing").expect("meeting");
+        let wrong = db
+            .upsert_voice_profile_by_name("Wrong")
+            .expect("wrong profile");
+        let right = db
+            .upsert_voice_profile_by_name("Right")
+            .expect("right profile");
+        let source = db
+            .insert_speaker_streaming("m-line-existing", "S1")
+            .expect("source speaker");
+        let target = db
+            .insert_speaker_streaming("m-line-existing", "S2")
+            .expect("target speaker");
+        db.link_speaker_to_voice_profile(&target.id, &right)
+            .expect("link target");
+        db.merge_pending_speechmatics_identifiers_for_speaker(&source.id, &["print-line".into()])
+            .expect("pending source print");
+        db.insert_voice_profile_identifier(&wrong, "speechmatics", "print-line")
+            .expect("wrong auto enrollment");
+        let seg = db
+            .insert_transcript_segment_streaming(
+                "m-line-existing",
+                1_000,
+                2_000,
+                "mis-tagged line",
+                Some("en"),
+                None,
+            )
+            .expect("segment");
+        db.assign_speaker_to_segment(&seg.id, &source.id, "precondition")
+            .expect("assign source");
+        let audio = RecordingHandle::new();
+
+        correct_lines_to_existing_speaker_impl(
+            "m-line-existing",
+            1_000,
+            2_000,
+            &target.id,
+            &db,
+            &audio,
+        )
+        .expect("line correction");
+
+        let corrected_segment = db
+            .get_transcript_segments("m-line-existing")
+            .expect("segments")
+            .into_iter()
+            .find(|row| row.id == seg.id)
+            .expect("corrected segment");
+        let target_after = db
+            .get_speaker(&target.id)
+            .expect("get target")
+            .expect("target speaker");
+        assert_eq!(
+            corrected_segment.speaker_id.as_deref(),
+            Some(target.id.as_str())
+        );
+        assert_eq!(target_after.match_source, "manual");
+        assert_eq!(
+            db.count_speechmatics_identifiers_for_profile(&wrong)
+                .expect("wrong count"),
+            0,
+            "correction must move print off the wrong auto-matched profile"
+        );
+        assert_eq!(
+            db.count_speechmatics_identifiers_for_profile(&right)
+                .expect("right count"),
+            1,
+            "existing speaker target's profile must learn the corrected print"
+        );
     }
 }
 

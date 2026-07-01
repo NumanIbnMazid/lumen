@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { type Speaker, speakerListsEqual } from './useSpeakers.js';
+import { type Speaker, speakerListsEqual, speakerRecognitionStatus } from './useSpeakers.js';
 
 function mk(
   id: string,
@@ -68,5 +68,34 @@ describe('speakerListsEqual', () => {
 
   it('empty lists are equal', () => {
     expect(speakerListsEqual([], [])).toBe(true);
+  });
+});
+
+describe('speakerRecognitionStatus', () => {
+  it('maps the backend `voice_library` auto value to `auto` (LUM-0025)', () => {
+    // Regression: the hook previously only checked for `auto`, so
+    // auto-recognized speakers (written as `voice_library` by the Rust identity
+    // lattice) rendered as `unknown` and users could not tell which
+    // attributions were machine guesses to double-check.
+    expect(speakerRecognitionStatus('voice_library')).toBe('auto');
+  });
+
+  it('maps the legacy `auto` value to `auto`', () => {
+    expect(speakerRecognitionStatus('auto')).toBe('auto');
+  });
+
+  it('maps `manual` to `manual`', () => {
+    expect(speakerRecognitionStatus('manual')).toBe('manual');
+  });
+
+  it('is case-insensitive', () => {
+    expect(speakerRecognitionStatus('Voice_Library')).toBe('auto');
+    expect(speakerRecognitionStatus('MANUAL')).toBe('manual');
+  });
+
+  it('falls back to `unknown` for null/undefined/other', () => {
+    expect(speakerRecognitionStatus(null)).toBe('unknown');
+    expect(speakerRecognitionStatus(undefined)).toBe('unknown');
+    expect(speakerRecognitionStatus('speechmatics_live')).toBe('unknown');
   });
 });
