@@ -1,8 +1,12 @@
 import type { GlobalConfigDefaults, UserConfigOverride } from '@lumen/billing-core';
 import type {
+  ApiCallLogEntry,
+  ApiCallLogListResponse,
+  ApiCallLogQuery,
   AppUser,
   AuditLogEntry,
   BillingTransaction,
+  ConfigRolloutJob,
   PlanRevision,
   PricingAlert,
   PricingMonitorStatus,
@@ -13,6 +17,7 @@ import type {
   UsageAdminAdjustment,
   UsageEvent,
   UsageRollup,
+  VendorBillingSnapshot,
 } from '@lumen/shared-contracts';
 
 /**
@@ -102,6 +107,35 @@ export interface ControlPlaneStore {
   setGlobalConfigDefaults(defaults: GlobalConfigDefaults): Promise<void>;
   getUserConfigOverride(userId: string): Promise<UserConfigOverride | null>;
   setUserConfigOverride(userId: string, override: UserConfigOverride): Promise<void>;
+  clearUserConfigOverride(userId: string): Promise<void>;
+
+  /** Platform-wide usage aggregates in `[sinceMs, untilMs)`. */
+  aggregateUsageInRange(
+    sinceMs: number,
+    untilMs: number
+  ): Promise<
+    Array<{
+      kind: string;
+      eventCount: number;
+      billableSeconds: number;
+      inTokens: number;
+      outTokens: number;
+      estCostUsd: number;
+      channel?: string | null;
+    }>
+  >;
+
+  /** @deprecated Prefer aggregateUsageInRange for bounded vendor ops periods. */
+  aggregateUsageSince(sinceMs: number): Promise<
+    Array<{
+      kind: string;
+      eventCount: number;
+      billableSeconds: number;
+      inTokens: number;
+      outTokens: number;
+      estCostUsd: number;
+    }>
+  >;
 
   // Provider rate cards
   listRateCards(): Promise<ProviderRateCard[]>;
@@ -135,4 +169,22 @@ export interface ControlPlaneStore {
     detail: Record<string, unknown> | null;
   }): Promise<void>;
   listAuditLog(limit?: number): Promise<AuditLogEntry[]>;
+
+  // Vendor billing snapshots (Phase 2)
+  upsertVendorBillingSnapshot(snapshot: VendorBillingSnapshot): Promise<void>;
+  listVendorBillingSnapshots(args: {
+    periodStart: number;
+    periodEnd: number;
+  }): Promise<VendorBillingSnapshot[]>;
+
+  // Managed config rollouts (Phase 2)
+  upsertConfigRollout(job: ConfigRolloutJob): Promise<void>;
+  getConfigRollout(id: string): Promise<ConfigRolloutJob | null>;
+  listConfigRollouts(limit?: number): Promise<ConfigRolloutJob[]>;
+
+  // API call observability (LUM-0028)
+  appendApiCallLog(entry: ApiCallLogEntry): Promise<void>;
+  listApiCallLogs(
+    query: ApiCallLogQuery & { limit: number; offset: number }
+  ): Promise<ApiCallLogListResponse>;
 }

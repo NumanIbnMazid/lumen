@@ -6,8 +6,10 @@ import { ErrorBanner } from './components/ui/Feedback.js';
 import { Spinner } from './components/ui/Spinner.js';
 import { AdminDataProvider, useAdminData } from './hooks/useAdminData.js';
 import { AuthProvider } from './lib/auth.js';
+import { ApiLogsPage } from './pages/ApiLogsPage.js';
 import { AuditPage } from './pages/AuditPage.js';
 import { ConfigPage } from './pages/ConfigPage.js';
+import { ConfigRolloutsPage } from './pages/ConfigRolloutsPage.js';
 import { FinancePage } from './pages/FinancePage.js';
 import { OverviewPage } from './pages/OverviewPage.js';
 import { PlanStudioPage } from './pages/PlanStudioPage.js';
@@ -17,6 +19,7 @@ import { RateCardsPage } from './pages/RateCardsPage.js';
 import { RevenuePage } from './pages/RevenuePage.js';
 import { TransactionsPage } from './pages/TransactionsPage.js';
 import { UsersPage } from './pages/UsersPage.js';
+import { VendorOpsPage } from './pages/VendorOpsPage.js';
 
 function DashboardShell() {
   const [lastRefresh, setLastRefresh] = useState<number | null>(null);
@@ -60,6 +63,9 @@ function DashboardShell() {
             <Route path="/rate-cards" element={<RateCardsPage />} />
             <Route path="/pricing" element={<PricingPage />} />
             <Route path="/config" element={<ConfigPage />} />
+            <Route path="/vendor-ops" element={<VendorOpsPage />} />
+            <Route path="/api-logs" element={<ApiLogsPage />} />
+            <Route path="/config-rollouts" element={<ConfigRolloutsPage />} />
             <Route path="/audit" element={<AuditPage />} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>

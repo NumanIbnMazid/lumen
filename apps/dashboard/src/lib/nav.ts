@@ -8,6 +8,9 @@ export type NavId =
   | 'finance'
   | 'rate-cards'
   | 'pricing'
+  | 'vendor-ops'
+  | 'api-logs'
+  | 'config-rollouts'
   | 'config'
   | 'audit';
 
@@ -39,6 +42,24 @@ export const NAV_ITEMS: Omit<NavItem, 'badge'>[] = [
   { id: 'finance', path: '/finance', label: 'Finance', description: 'Margins & economics' },
   { id: 'rate-cards', path: '/rate-cards', label: 'Rate cards', description: 'Vendor COGS' },
   { id: 'pricing', path: '/pricing', label: 'Pricing inbox', description: 'Drift monitor' },
+  {
+    id: 'vendor-ops',
+    path: '/vendor-ops',
+    label: 'Vendor ops',
+    description: 'Usage & billing cycles',
+  },
+  {
+    id: 'api-logs',
+    path: '/api-logs',
+    label: 'API logs',
+    description: 'Desktop proxy call trace',
+  },
+  {
+    id: 'config-rollouts',
+    path: '/config-rollouts',
+    label: 'Config rollouts',
+    description: 'Canary config jobs',
+  },
   { id: 'config', path: '/config', label: 'Managed config', description: 'Global defaults' },
   { id: 'audit', path: '/audit', label: 'Audit log', description: 'Operator actions' },
 ];

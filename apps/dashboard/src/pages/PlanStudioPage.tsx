@@ -1,4 +1,4 @@
-import type { PlanStudioSuggestion } from '@lumen/billing-core';
+import type { PlanStudioSuggestion, UtilizationMarginRow } from '@lumen/billing-core';
 import { formatPercent, formatUsd } from '@lumen/pricing-presentation';
 import type { ColumnDef } from '@tanstack/react-table';
 import { useEffect, useState } from 'react';
@@ -7,6 +7,8 @@ import {
   type PlanRevisionDraft,
   PlanRevisionModal,
 } from '../components/plans/PlanRevisionModal.js';
+import { technicalUpdateFromDraft } from '../components/plans/PlanTechnicalProfileEditor.js';
+import { AdminGuidePanel, AdminHelpButton } from '../components/ui/AdminGuide.js';
 import { AdminTable, sortableHeader } from '../components/ui/AdminTable.js';
 import { Badge } from '../components/ui/Badge.js';
 import { Button } from '../components/ui/Button.js';
@@ -75,10 +77,56 @@ export function PlanStudioPage() {
     },
   ];
 
+  const utilizationColumns: ColumnDef<UtilizationMarginRow>[] = [
+    {
+      accessorKey: 'displayName',
+      header: sortableHeader('Plan'),
+      cell: ({ row }) => (
+        <span className="font-medium text-slate-900">{row.original.displayName}</span>
+      ),
+    },
+    {
+      accessorKey: 'utilizationLabel',
+      header: 'Utilization',
+    },
+    {
+      accessorKey: 'priceUsd',
+      header: 'Price',
+      cell: ({ getValue }) => formatUsd(getValue<number>(), 0),
+    },
+    {
+      accessorKey: 'cogsUsd',
+      header: 'COGS',
+      cell: ({ getValue }) => formatUsd(getValue<number>(), 2),
+    },
+    {
+      accessorKey: 'grossMarginFraction',
+      header: sortableHeader('Gross margin'),
+      cell: ({ getValue }) => formatPercent(getValue<number>()),
+    },
+    {
+      accessorKey: 'health',
+      header: 'Health',
+      cell: ({ getValue }) => (
+        <Badge tone={healthTone[getValue<UtilizationMarginRow['health']>()]}>
+          {getValue<string>()}
+        </Badge>
+      ),
+    },
+  ];
+
   const submitRevision = async (draft: PlanRevisionDraft) => {
     if (!forkPlan) return;
     setBusy(true);
     try {
+      const basePlan = data?.plans.find(
+        (p) => p.id === (draft.baseRevisionId || forkPlan.revisionId)
+      );
+      const technical =
+        basePlan &&
+        Object.keys(technicalUpdateFromDraft(basePlan.technical, draft.technical)).length > 0
+          ? { technical: technicalUpdateFromDraft(basePlan.technical, draft.technical) }
+          : {};
       await createPlanRevision({
         baseRevisionId: draft.baseRevisionId || forkPlan.revisionId,
         ...(draft.planSlug.trim() ? { planSlug: draft.planSlug.trim() } : {}),
@@ -87,6 +135,7 @@ export function PlanStudioPage() {
         ...(draft.includedMinutes !== '' ? { includedMinutes: Number(draft.includedMinutes) } : {}),
         ...(draft.aiCredits !== '' ? { aiCredits: Number(draft.aiCredits) } : {}),
         isPublic: draft.isPublic,
+        ...technical,
       });
       await reload();
       setModalOpen(false);
@@ -106,11 +155,16 @@ export function PlanStudioPage() {
         title="Plan studio"
         description="Analyze unit economics, compare vendor list prices, and generate suggested plan pricing."
         action={
-          <Button variant="secondary" onClick={() => navigate('/plans')}>
-            Open plans
-          </Button>
+          <div className="flex flex-wrap gap-2">
+            <AdminHelpButton guideId="plan-studio" />
+            <Button variant="secondary" onClick={() => navigate('/plans')}>
+              Open plans
+            </Button>
+          </div>
         }
       />
+
+      <AdminGuidePanel guideId="plan-studio" />
 
       {error ? (
         <p className="mb-4 rounded-lg border border-rose-200 bg-rose-50 px-4 py-2 text-sm text-rose-800">
@@ -174,6 +228,19 @@ export function PlanStudioPage() {
           </Card>
 
           <Card
+            className="mb-6"
+            title="Utilization margin bands"
+            description="P50 / P95 / full included quota — scales minutes and AI credits before COGS estimate."
+          >
+            <AdminTable
+              data={studio.utilizationMargins}
+              columns={utilizationColumns}
+              searchPlaceholder="Search plans…"
+              hint="Uses stored rate cards. Validate against beta telemetry before changing prices."
+            />
+          </Card>
+
+          <Card
             title="Official vendor catalogue"
             description="Reference list prices from Speechmatics and AssemblyAI pricing pages."
           >
@@ -202,6 +269,7 @@ export function PlanStudioPage() {
           open={modalOpen}
           mode="create"
           plans={data.plans}
+          rateCards={data.rateCards}
           {...(forkPlan ? { initialBaseId: forkPlan.revisionId } : {})}
           {...(forkPlan ? { suggestedPriceUsd: forkPlan.suggestedMinPriceUsd } : {})}
           busy={busy}

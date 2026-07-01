@@ -1,4 +1,5 @@
 import type { ControlPlaneStore } from '../db/port.js';
+import { isPersistableUserId } from '../db/user-id.js';
 
 export async function recordAudit(
   store: ControlPlaneStore,
@@ -9,8 +10,10 @@ export async function recordAudit(
     detail?: Record<string, unknown> | null;
   }
 ): Promise<void> {
+  const actorUserId =
+    args.actorUserId && isPersistableUserId(args.actorUserId) ? args.actorUserId : null;
   await store.appendAudit({
-    actorUserId: args.actorUserId,
+    actorUserId,
     action: args.action,
     target: args.target ?? null,
     detail: args.detail ?? null,

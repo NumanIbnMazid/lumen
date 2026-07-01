@@ -1,3 +1,4 @@
+import { mergeTechnicalProfile } from '@lumen/billing-core';
 import type {
   CreatePlanRevisionRequest,
   PlanRevision,
@@ -46,6 +47,7 @@ export async function createPlanRevisionFromBase(
     isPublic: req.isPublic ?? base.isPublic,
     effectiveFrom: req.effectiveFrom ?? Date.now(),
     paddlePriceId: req.paddlePriceId !== undefined ? req.paddlePriceId : null,
+    technical: mergeTechnicalProfile(base.technical, req.technical),
   };
 
   await store.upsertPlanRevision(revision);
@@ -92,6 +94,9 @@ export async function updatePlanRevision(
     ...(req.concurrencyLimit !== undefined ? { concurrencyLimit: req.concurrencyLimit } : {}),
     ...(req.isPublic !== undefined ? { isPublic: req.isPublic } : {}),
     ...(req.paddlePriceId !== undefined ? { paddlePriceId: req.paddlePriceId } : {}),
+    ...(req.technical !== undefined
+      ? { technical: mergeTechnicalProfile(existing.technical, req.technical) }
+      : {}),
   };
 
   await store.upsertPlanRevision(revision);

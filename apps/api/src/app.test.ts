@@ -23,6 +23,7 @@ function env(): ApiEnv {
     signingKeyId: 'test',
     snapshotTtlMs: 7 * 86_400_000,
     speechmaticsApiKey: null,
+    speechmaticsRegion: 'eu1',
     assemblyAiApiKey: null,
     paddleWebhookSecret: PADDLE_SECRET,
     paddleApiKey: 'api_test',

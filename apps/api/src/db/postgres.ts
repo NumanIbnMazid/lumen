@@ -5,9 +5,13 @@ import {
   type UserConfigOverride,
 } from '@lumen/billing-core';
 import type {
+  ApiCallLogEntry,
+  ApiCallLogListResponse,
+  ApiCallLogQuery,
   AppUser,
   AuditLogEntry,
   BillingTransaction,
+  ConfigRolloutJob,
   PlanRevision,
   PricingAlert,
   PricingMonitorStatus,
@@ -18,6 +22,7 @@ import type {
   UsageAdminAdjustment,
   UsageEvent,
   UsageRollup,
+  VendorBillingSnapshot,
 } from '@lumen/shared-contracts';
 import pg from 'pg';
 import { emptyRollup, resolveUsagePeriod, usageDeltasFromEvent } from '../services/usage-rollup.js';
@@ -613,8 +618,8 @@ export class PostgresStore implements ControlPlaneStore {
         const res = await client.query(
           `insert into usage_event (
             user_id, client_event_id, kind, meeting_id, billable_seconds,
-            in_tokens, out_tokens, est_cost_usd, created_at
-          ) values ($1,$2,$3,$4,$5,$6,$7,$8,to_timestamp($9/1000.0))
+            in_tokens, out_tokens, est_cost_usd, created_at, metadata
+          ) values ($1,$2,$3,$4,$5,$6,$7,$8,to_timestamp($9/1000.0),$10::jsonb)
           on conflict (user_id, client_event_id) do nothing
           returning id`,
           [
@@ -627,6 +632,7 @@ export class PostgresStore implements ControlPlaneStore {
             e.outTokens ?? null,
             e.estCostUsd,
             e.createdAt,
+            e.metadata ? JSON.stringify(e.metadata) : null,
           ]
         );
         if (res.rowCount === 0) {
@@ -990,6 +996,82 @@ export class PostgresStore implements ControlPlaneStore {
     );
   }
 
+  async clearUserConfigOverride(userId: string): Promise<void> {
+    await this.pool.query('delete from app_config_override where user_id = $1', [userId]);
+  }
+
+  async aggregateUsageInRange(
+    sinceMs: number,
+    untilMs: number
+  ): Promise<
+    Array<{
+      kind: string;
+      eventCount: number;
+      billableSeconds: number;
+      inTokens: number;
+      outTokens: number;
+      estCostUsd: number;
+    }>
+  > {
+    const { rows } = await this.pool.query(
+      `select kind,
+              metadata->>'channel' as channel,
+              count(*)::int as event_count,
+              coalesce(sum(billable_seconds), 0)::int as billable_seconds,
+              coalesce(sum(in_tokens), 0)::int as in_tokens,
+              coalesce(sum(out_tokens), 0)::int as out_tokens,
+              coalesce(sum(est_cost_usd), 0)::float as est_cost_usd
+       from usage_event
+       where created_at >= to_timestamp($1 / 1000.0)
+         and created_at < to_timestamp($2 / 1000.0)
+       group by kind, metadata->>'channel'
+       order by est_cost_usd desc`,
+      [sinceMs, untilMs]
+    );
+    return rows.map((r) => ({
+      kind: r.kind as string,
+      channel: r.channel != null ? (r.channel as string) : null,
+      eventCount: Number(r.event_count),
+      billableSeconds: Number(r.billable_seconds),
+      inTokens: Number(r.in_tokens),
+      outTokens: Number(r.out_tokens),
+      estCostUsd: Number(r.est_cost_usd),
+    }));
+  }
+
+  async aggregateUsageSince(sinceMs: number): Promise<
+    Array<{
+      kind: string;
+      eventCount: number;
+      billableSeconds: number;
+      inTokens: number;
+      outTokens: number;
+      estCostUsd: number;
+    }>
+  > {
+    const { rows } = await this.pool.query(
+      `select kind,
+              count(*)::int as event_count,
+              coalesce(sum(billable_seconds), 0)::int as billable_seconds,
+              coalesce(sum(in_tokens), 0)::int as in_tokens,
+              coalesce(sum(out_tokens), 0)::int as out_tokens,
+              coalesce(sum(est_cost_usd), 0)::float as est_cost_usd
+       from usage_event
+       where created_at >= to_timestamp($1 / 1000.0)
+       group by kind
+       order by est_cost_usd desc`,
+      [sinceMs]
+    );
+    return rows.map((r) => ({
+      kind: r.kind as string,
+      eventCount: Number(r.event_count),
+      billableSeconds: Number(r.billable_seconds),
+      inTokens: Number(r.in_tokens),
+      outTokens: Number(r.out_tokens),
+      estCostUsd: Number(r.est_cost_usd),
+    }));
+  }
+
   async listRateCards(): Promise<ProviderRateCard[]> {
     const { rows } = await this.pool.query(
       'select * from provider_rate_card order by provider, sku'
@@ -1118,4 +1200,246 @@ export class PostgresStore implements ControlPlaneStore {
       createdAt: new Date(r.created_at).getTime(),
     }));
   }
+
+  async upsertVendorBillingSnapshot(snapshot: VendorBillingSnapshot): Promise<void> {
+    await this.pool.query(
+      `insert into vendor_billing_snapshot (
+        id, provider, period_start, period_end, billable_seconds,
+        in_tokens, out_tokens, reported_cost_usd, source, fetched_at, usage_breakdown
+      ) values ($1,$2,to_timestamp($3/1000.0),to_timestamp($4/1000.0),$5,$6,$7,$8,$9,to_timestamp($10/1000.0),$11::jsonb)
+      on conflict (id) do update set
+        provider = excluded.provider,
+        period_start = excluded.period_start,
+        period_end = excluded.period_end,
+        billable_seconds = excluded.billable_seconds,
+        in_tokens = excluded.in_tokens,
+        out_tokens = excluded.out_tokens,
+        reported_cost_usd = excluded.reported_cost_usd,
+        source = excluded.source,
+        fetched_at = excluded.fetched_at,
+        usage_breakdown = excluded.usage_breakdown`,
+      [
+        snapshot.id,
+        snapshot.provider,
+        snapshot.periodStart,
+        snapshot.periodEnd,
+        snapshot.billableSeconds,
+        snapshot.inTokens,
+        snapshot.outTokens,
+        snapshot.reportedCostUsd,
+        snapshot.source,
+        snapshot.fetchedAt,
+        snapshot.usageBreakdown ? JSON.stringify(snapshot.usageBreakdown) : null,
+      ]
+    );
+  }
+
+  async listVendorBillingSnapshots(args: {
+    periodStart: number;
+    periodEnd: number;
+  }): Promise<VendorBillingSnapshot[]> {
+    const { rows } = await this.pool.query(
+      `select * from vendor_billing_snapshot
+       where period_start < to_timestamp($2/1000.0)
+         and period_end > to_timestamp($1/1000.0)
+       order by fetched_at desc`,
+      [args.periodStart, args.periodEnd]
+    );
+    return rows.map(rowToVendorSnapshot);
+  }
+
+  async upsertConfigRollout(job: ConfigRolloutJob): Promise<void> {
+    await this.pool.query(
+      `insert into config_rollout (
+        id, status, canary_fraction, target, override, replace,
+        applied_user_ids, cohort_user_ids, actor_user_id, created_at, updated_at
+      ) values ($1,$2,$3,$4::jsonb,$5::jsonb,$6,$7::jsonb,$8::jsonb,$9,to_timestamp($10/1000.0),to_timestamp($11/1000.0))
+      on conflict (id) do update set
+        status = excluded.status,
+        canary_fraction = excluded.canary_fraction,
+        target = excluded.target,
+        override = excluded.override,
+        replace = excluded.replace,
+        applied_user_ids = excluded.applied_user_ids,
+        cohort_user_ids = excluded.cohort_user_ids,
+        actor_user_id = excluded.actor_user_id,
+        updated_at = excluded.updated_at`,
+      [
+        job.id,
+        job.status,
+        job.canaryFraction,
+        JSON.stringify(job.target),
+        JSON.stringify(job.override),
+        job.replace,
+        JSON.stringify(job.appliedUserIds),
+        JSON.stringify(job.cohortUserIds),
+        job.actorUserId,
+        job.createdAt,
+        job.updatedAt,
+      ]
+    );
+  }
+
+  async getConfigRollout(id: string): Promise<ConfigRolloutJob | null> {
+    const { rows } = await this.pool.query('select * from config_rollout where id = $1', [id]);
+    return rows[0] ? rowToConfigRollout(rows[0]) : null;
+  }
+
+  async listConfigRollouts(limit = 50): Promise<ConfigRolloutJob[]> {
+    const { rows } = await this.pool.query(
+      'select * from config_rollout order by updated_at desc limit $1',
+      [limit]
+    );
+    return rows.map(rowToConfigRollout);
+  }
+
+  async appendApiCallLog(entry: ApiCallLogEntry): Promise<void> {
+    await this.pool.query(
+      `insert into api_call_log (
+        id, request_id, user_id, user_email, provider, operation, channel,
+        meeting_id, session_id, status, http_status, duration_ms,
+        billable_seconds, in_tokens, out_tokens, est_cost_usd, error_code,
+        metadata, created_at
+      ) values (
+        $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18::jsonb,to_timestamp($19/1000.0)
+      )`,
+      [
+        entry.id,
+        entry.requestId,
+        entry.userId,
+        entry.userEmail,
+        entry.provider,
+        entry.operation,
+        entry.channel,
+        entry.meetingId,
+        entry.sessionId,
+        entry.status,
+        entry.httpStatus,
+        entry.durationMs,
+        entry.billableSeconds,
+        entry.inTokens,
+        entry.outTokens,
+        entry.estCostUsd,
+        entry.errorCode,
+        JSON.stringify(entry.metadata ?? {}),
+        entry.createdAt,
+      ]
+    );
+  }
+
+  async listApiCallLogs(
+    query: ApiCallLogQuery & { limit: number; offset: number }
+  ): Promise<ApiCallLogListResponse> {
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    let idx = 1;
+    if (query.userId) {
+      clauses.push(`user_id = $${idx++}`);
+      params.push(query.userId);
+    }
+    if (query.userEmail) {
+      clauses.push(`user_email ilike $${idx++}`);
+      params.push(`%${query.userEmail}%`);
+    }
+    if (query.provider) {
+      clauses.push(`provider = $${idx++}`);
+      params.push(query.provider);
+    }
+    if (query.operation) {
+      clauses.push(`operation = $${idx++}`);
+      params.push(query.operation);
+    }
+    if (query.status) {
+      clauses.push(`status = $${idx++}`);
+      params.push(query.status);
+    }
+    if (query.meetingId) {
+      clauses.push(`meeting_id = $${idx++}`);
+      params.push(query.meetingId);
+    }
+    if (query.fromMs !== undefined) {
+      clauses.push(`created_at >= to_timestamp($${idx++} / 1000.0)`);
+      params.push(query.fromMs);
+    }
+    if (query.toMs !== undefined) {
+      clauses.push(`created_at < to_timestamp($${idx++} / 1000.0)`);
+      params.push(query.toMs);
+    }
+    const where = clauses.length > 0 ? `where ${clauses.join(' and ')}` : '';
+    const countRes = await this.pool.query(
+      `select count(*)::int as total from api_call_log ${where}`,
+      params
+    );
+    const total = Number(countRes.rows[0]?.total ?? 0);
+    const listParams = [...params, query.limit, query.offset];
+    const { rows } = await this.pool.query(
+      `select * from api_call_log ${where}
+       order by created_at desc
+       limit $${idx++} offset $${idx++}`,
+      listParams
+    );
+    return {
+      entries: rows.map(rowToApiCallLog),
+      total,
+      limit: query.limit,
+      offset: query.offset,
+    };
+  }
+}
+
+function rowToVendorSnapshot(r: pg.QueryResultRow): VendorBillingSnapshot {
+  const usageBreakdown = r.usage_breakdown;
+  return {
+    id: r.id,
+    provider: r.provider,
+    periodStart: new Date(r.period_start).getTime(),
+    periodEnd: new Date(r.period_end).getTime(),
+    billableSeconds: r.billable_seconds != null ? Number(r.billable_seconds) : null,
+    inTokens: r.in_tokens != null ? Number(r.in_tokens) : null,
+    outTokens: r.out_tokens != null ? Number(r.out_tokens) : null,
+    reportedCostUsd: r.reported_cost_usd != null ? Number(r.reported_cost_usd) : null,
+    source: r.source,
+    fetchedAt: new Date(r.fetched_at).getTime(),
+    ...(Array.isArray(usageBreakdown) ? { usageBreakdown } : {}),
+  };
+}
+
+function rowToApiCallLog(r: pg.QueryResultRow): ApiCallLogEntry {
+  return {
+    id: r.id,
+    requestId: r.request_id,
+    userId: r.user_id,
+    userEmail: r.user_email,
+    provider: r.provider,
+    operation: r.operation,
+    channel: r.channel,
+    meetingId: r.meeting_id,
+    sessionId: r.session_id,
+    status: r.status,
+    httpStatus: r.http_status != null ? Number(r.http_status) : null,
+    durationMs: Number(r.duration_ms),
+    billableSeconds: r.billable_seconds != null ? Number(r.billable_seconds) : null,
+    inTokens: r.in_tokens != null ? Number(r.in_tokens) : null,
+    outTokens: r.out_tokens != null ? Number(r.out_tokens) : null,
+    estCostUsd: r.est_cost_usd != null ? Number(r.est_cost_usd) : null,
+    errorCode: r.error_code,
+    metadata: r.metadata ?? {},
+    createdAt: new Date(r.created_at).getTime(),
+  };
+}
+
+function rowToConfigRollout(r: pg.QueryResultRow): ConfigRolloutJob {
+  return {
+    id: r.id,
+    status: r.status,
+    canaryFraction: Number(r.canary_fraction),
+    target: r.target,
+    override: r.override,
+    replace: r.replace,
+    appliedUserIds: r.applied_user_ids ?? [],
+    cohortUserIds: r.cohort_user_ids ?? [],
+    actorUserId: r.actor_user_id,
+    createdAt: new Date(r.created_at).getTime(),
+    updatedAt: new Date(r.updated_at).getTime(),
+  };
 }

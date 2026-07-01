@@ -1,7 +1,40 @@
 import { z } from 'zod';
 import { PlanRevision } from './plans.js';
-import { Count, EpochMs, UsdAmount } from './primitives.js';
+import {
+  AccuracyMode,
+  Count,
+  EpochMs,
+  SpeechmaticsRegion,
+  TranscriptLatencyMode,
+  UsdAmount,
+} from './primitives.js';
+import { Provider } from './providers.js';
 import { UsageRollup } from './usage.js';
+
+/** Partial update for a managed field policy (value, lock, allowed set). */
+function managedFieldUpdate<T extends z.ZodTypeAny>(schema: T) {
+  return z
+    .object({
+      value: schema.optional(),
+      locked: z.boolean().optional(),
+      allowed: z.array(schema).optional(),
+    })
+    .optional();
+}
+
+/** Patch for plan technical profile — merged onto the base revision profile. */
+export const PlanTechnicalProfileUpdate = z.object({
+  region: managedFieldUpdate(SpeechmaticsRegion),
+  liveAccuracy: managedFieldUpdate(AccuracyMode),
+  batchAccuracy: managedFieldUpdate(AccuracyMode),
+  transcriptLatency: managedFieldUpdate(TranscriptLatencyMode),
+  recapModel: z.string().min(1).optional(),
+  chatModel: z.string().min(1).optional(),
+  maxSpeakers: z.number().int().min(2).max(20).optional(),
+  speakerThreshold: z.number().min(0.6).max(0.95).optional(),
+  postMeetingBatchEnabled: z.boolean().optional(),
+});
+export type PlanTechnicalProfileUpdate = z.infer<typeof PlanTechnicalProfileUpdate>;
 
 export const USAGE_ADJUSTMENT_DIRECTIONS = ['bonus', 'usage_reduction'] as const;
 export const UsageAdjustmentDirection = z.enum(USAGE_ADJUSTMENT_DIRECTIONS);
@@ -82,6 +115,7 @@ export const CreatePlanRevisionRequest = z.object({
     .min(1)
     .regex(/^[a-z][a-z0-9-]*$/, 'Use lowercase letters, numbers, and hyphens')
     .optional(),
+  technical: PlanTechnicalProfileUpdate.optional(),
 });
 export type CreatePlanRevisionRequest = z.infer<typeof CreatePlanRevisionRequest>;
 
@@ -95,6 +129,7 @@ export const UpdatePlanRevisionRequest = z.object({
   concurrencyLimit: z.number().int().positive().optional(),
   isPublic: z.boolean().optional(),
   paddlePriceId: z.union([z.string().min(1), z.null()]).optional(),
+  technical: PlanTechnicalProfileUpdate.optional(),
 });
 export type UpdatePlanRevisionRequest = z.infer<typeof UpdatePlanRevisionRequest>;
 
@@ -104,12 +139,101 @@ export const UpdateUserStatusRequest = z.object({
 export type UpdateUserStatusRequest = z.infer<typeof UpdateUserStatusRequest>;
 
 export const UserConfigOverrideRequest = z.object({
-  region: z.enum(['eu1', 'eu2', 'us1', 'us2', 'uk', 'au1']).optional(),
-  liveAccuracy: z.enum(['standard', 'enhanced']).optional(),
-  batchAccuracy: z.enum(['standard', 'enhanced']).optional(),
-  transcriptLatency: z.enum(['speed', 'balanced', 'accuracy']).optional(),
+  region: SpeechmaticsRegion.optional(),
+  liveAccuracy: AccuracyMode.optional(),
+  batchAccuracy: AccuracyMode.optional(),
+  transcriptLatency: TranscriptLatencyMode.optional(),
+  /** Admin-only scalars — bypass plan/global defaults when set. */
+  recapModel: z.string().min(1).optional(),
+  chatModel: z.string().min(1).optional(),
+  maxSpeakers: z.number().int().min(2).max(20).optional(),
+  speakerThreshold: z.number().min(0.6).max(0.95).optional(),
+  postMeetingBatchEnabled: z.boolean().optional(),
 });
 export type UserConfigOverrideRequest = z.infer<typeof UserConfigOverrideRequest>;
+
+export const BulkUserConfigOverrideRequest = z
+  .object({
+    userIds: z.array(z.string().min(1)).min(1).max(500).optional(),
+    planRevisionId: z.string().min(1).optional(),
+    planSlug: z.string().min(1).optional(),
+    override: UserConfigOverrideRequest,
+    /** When true, clears existing overrides before applying (default: merge). */
+    replace: z.boolean().optional(),
+  })
+  .superRefine((data, ctx) => {
+    const hasTarget =
+      (data.userIds?.length ?? 0) > 0 || data.planRevisionId !== undefined || data.planSlug;
+    if (!hasTarget) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'Provide userIds, planRevisionId, or planSlug',
+        path: ['userIds'],
+      });
+    }
+    if (Object.keys(data.override).length === 0) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'override must include at least one field',
+        path: ['override'],
+      });
+    }
+  });
+export type BulkUserConfigOverrideRequest = z.infer<typeof BulkUserConfigOverrideRequest>;
+
+export const BulkUserConfigOverrideResponse = z.object({
+  ok: z.literal(true),
+  updatedCount: Count,
+  userIds: z.array(z.string()),
+});
+export type BulkUserConfigOverrideResponse = z.infer<typeof BulkUserConfigOverrideResponse>;
+
+/** Platform-wide vendor usage snapshot for the admin Vendor Ops page. */
+export const VendorUsageKindBreakdown = z.object({
+  kind: z.string(),
+  provider: Provider,
+  channel: z.string().optional(),
+  label: z.string().optional(),
+  eventCount: Count,
+  billableSeconds: Count,
+  inTokens: Count,
+  outTokens: Count,
+  estCostUsd: UsdAmount,
+});
+export type VendorUsageKindBreakdown = z.infer<typeof VendorUsageKindBreakdown>;
+
+export const VendorUsageProviderSummary = z.object({
+  provider: Provider,
+  estCostUsd: UsdAmount,
+  billableHours: z.number().nonnegative(),
+  inTokens: Count,
+  outTokens: Count,
+  eventCount: Count,
+});
+export type VendorUsageProviderSummary = z.infer<typeof VendorUsageProviderSummary>;
+
+export const VendorBillingCycleRow = z.object({
+  userId: z.string().min(1),
+  email: z.string().nullable(),
+  planRevisionId: z.string().min(1),
+  planDisplayName: z.string(),
+  status: z.string(),
+  currentPeriodEnd: EpochMs,
+  priceUsd: UsdAmount,
+});
+export type VendorBillingCycleRow = z.infer<typeof VendorBillingCycleRow>;
+
+export const VendorUsageSummary = z.object({
+  periodStart: EpochMs,
+  periodEnd: EpochMs,
+  generatedAt: EpochMs,
+  byKind: z.array(VendorUsageKindBreakdown),
+  byProvider: z.array(VendorUsageProviderSummary),
+  activeSubscriptions: z.array(VendorBillingCycleRow),
+  totalEstCostUsd: UsdAmount,
+  note: z.string(),
+});
+export type VendorUsageSummary = z.infer<typeof VendorUsageSummary>;
 
 export const TrialClaimRequest = z.object({
   deviceFingerprint: z.string().min(8).max(256),

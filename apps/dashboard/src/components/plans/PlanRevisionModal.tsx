@@ -1,8 +1,13 @@
-import type { PlanRevision } from '@lumen/shared-contracts';
+import type { PlanRevision, ProviderRateCard } from '@lumen/shared-contracts';
 import { useEffect, useRef, useState } from 'react';
 import { Button } from '../ui/Button.js';
 import { Checkbox, FormField, Input, Select } from '../ui/FormField.js';
 import { Modal } from '../ui/Modal.js';
+import {
+  type PlanTechnicalDraft,
+  PlanTechnicalProfileEditor,
+  technicalDraftFromPlan,
+} from './PlanTechnicalProfileEditor.js';
 import { planRevisionModalInitKey } from './planRevisionModalInit.js';
 
 export type PlanRevisionDraft = {
@@ -15,6 +20,7 @@ export type PlanRevisionDraft = {
   overageUsdPerHour: string;
   paddlePriceId: string;
   isPublic: boolean;
+  technical: PlanTechnicalDraft;
 };
 
 function draftFromPlan(plan: PlanRevision): PlanRevisionDraft {
@@ -28,8 +34,25 @@ function draftFromPlan(plan: PlanRevision): PlanRevisionDraft {
     overageUsdPerHour: String(plan.overageUsdPerHour),
     paddlePriceId: plan.paddlePriceId ?? '',
     isPublic: plan.isPublic,
+    technical: technicalDraftFromPlan(plan),
   };
 }
+
+const emptyTechnicalDraft = (): PlanTechnicalDraft => ({
+  region: 'eu1',
+  regionLocked: true,
+  liveAccuracy: 'standard',
+  liveAccuracyLocked: true,
+  batchAccuracy: 'standard',
+  batchAccuracyLocked: false,
+  transcriptLatency: 'balanced',
+  transcriptLatencyLocked: false,
+  recapModel: 'gpt-5-nano',
+  chatModel: 'gemini-2.5-flash-lite',
+  maxSpeakers: '8',
+  speakerThreshold: '0.82',
+  postMeetingBatchEnabled: false,
+});
 
 const emptyDraft = (): PlanRevisionDraft => ({
   baseRevisionId: '',
@@ -41,6 +64,7 @@ const emptyDraft = (): PlanRevisionDraft => ({
   overageUsdPerHour: '',
   paddlePriceId: '',
   isPublic: true,
+  technical: emptyTechnicalDraft(),
 });
 
 export function PlanRevisionModal({
@@ -51,6 +75,7 @@ export function PlanRevisionModal({
   subscriberCount = 0,
   initialBaseId,
   suggestedPriceUsd,
+  rateCards,
   busy,
   error,
   onClose,
@@ -64,6 +89,7 @@ export function PlanRevisionModal({
   subscriberCount?: number;
   initialBaseId?: string;
   suggestedPriceUsd?: number;
+  rateCards: ProviderRateCard[];
   busy: boolean;
   error: string | null;
   onClose: () => void;
@@ -119,6 +145,9 @@ export function PlanRevisionModal({
     next.paddlePriceId = '';
     setDraft(next);
   };
+
+  const technicalBasePlan =
+    mode === 'edit' && editRevision ? editRevision : (base ?? editRevision ?? plans[0]);
 
   const submit = () => {
     if (mode === 'create' && !draft.baseRevisionId) return;
@@ -296,6 +325,20 @@ export function PlanRevisionModal({
           />
         </div>
       </div>
+
+      {technicalBasePlan ? (
+        <PlanTechnicalProfileEditor
+          draft={draft.technical}
+          onChange={(technical) => setDraft((d) => ({ ...d, technical }))}
+          rateCards={rateCards}
+          basePlan={technicalBasePlan}
+          pricingDraft={{
+            priceUsd: draft.priceUsd,
+            includedMinutes: draft.includedMinutes,
+            aiCredits: draft.aiCredits,
+          }}
+        />
+      ) : null}
 
       {error ? <p className="mt-4 text-sm text-rose-600">{error}</p> : null}
     </Modal>

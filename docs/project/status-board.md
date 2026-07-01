@@ -1,6 +1,6 @@
 # Lumen ticket status board
 
-**Updated:** 2026-07-02  
+**Updated:** 2026-07-02 (LUM-0028 → Done)  
 **Rule:** Update this board whenever a ticket status changes.
 
 ## Done
@@ -23,6 +23,9 @@
 | [LUM-0016](./tickets/desktop-quality/LUM-0016-cloud-sync-ux-consistency.md) | Cloud sync UX consistency | desktop-quality | P1 |
 | [LUM-0020](./tickets/operations/LUM-0020-supabase-migrations-and-rls.md) | Supabase migrations and RLS hygiene | operations | P0 |
 | [LUM-0024](./tickets/operations/LUM-0024-project-management-enforcement.md) | Project-management enforcement | operations | P1 |
+| [LUM-0026](./tickets/dashboard-landing/LUM-0026-managed-config-studio-and-vendor-ops.md) | Managed config studio & vendor ops | dashboard-landing | P0 |
+| [LUM-0027](./tickets/dashboard-landing/LUM-0027-vendor-sync-rollouts-utilization.md) | Vendor sync, rollouts, utilization margins | dashboard-landing | P0 |
+| [LUM-0028](./tickets/dashboard-landing/LUM-0028-api-call-observability-and-vendor-channels.md) | API call observability & vendor channels | dashboard-landing | P0 |
 
 ## In Progress
 

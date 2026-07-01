@@ -7,6 +7,7 @@ import {
   type PlanRevisionDraft,
   PlanRevisionModal,
 } from '../components/plans/PlanRevisionModal.js';
+import { technicalUpdateFromDraft } from '../components/plans/PlanTechnicalProfileEditor.js';
 import { AdminTable, sortableHeader } from '../components/ui/AdminTable.js';
 import { Badge } from '../components/ui/Badge.js';
 import { Button } from '../components/ui/Button.js';
@@ -24,8 +25,11 @@ function paddlePriceLabel(id: string | null | undefined): string {
   return id.length > 18 ? `${id.slice(0, 14)}…` : id;
 }
 
-function revisionBodyFromDraft(draft: PlanRevisionDraft) {
-  return {
+function revisionBodyFromDraft(
+  draft: PlanRevisionDraft,
+  basePlanTechnical?: PlanRevision['technical']
+) {
+  const body = {
     ...(draft.displayName ? { displayName: draft.displayName } : {}),
     ...(draft.priceUsd !== '' ? { priceUsd: Number(draft.priceUsd) } : {}),
     ...(draft.includedMinutes !== '' ? { includedMinutes: Number(draft.includedMinutes) } : {}),
@@ -36,6 +40,11 @@ function revisionBodyFromDraft(draft: PlanRevisionDraft) {
     paddlePriceId: draft.paddlePriceId.trim() ? draft.paddlePriceId.trim() : null,
     isPublic: draft.isPublic,
   };
+  if (basePlanTechnical) {
+    const technical = technicalUpdateFromDraft(basePlanTechnical, draft.technical);
+    if (Object.keys(technical).length > 0) return { ...body, technical };
+  }
+  return body;
 }
 
 export function PlansPage() {
@@ -156,7 +165,11 @@ export function PlansPage() {
     setBusy(true);
     setError(null);
     try {
-      const body = revisionBodyFromDraft(draft);
+      const baseTechnical =
+        modalMode === 'edit' && selected
+          ? selected.technical
+          : sorted.find((p) => p.id === draft.baseRevisionId)?.technical;
+      const body = revisionBodyFromDraft(draft, baseTechnical);
       if (modalMode === 'edit' && selectedId) {
         await updatePlanRevision(selectedId, body);
         setSuccess(`Updated ${selectedId}.`);
@@ -257,6 +270,7 @@ export function PlansPage() {
         open={modalOpen}
         mode={modalMode}
         plans={sorted}
+        rateCards={data?.rateCards ?? []}
         editRevisionId={modalMode === 'edit' ? selectedId : null}
         subscriberCount={subscriberCount}
         {...(forkBaseId ? { initialBaseId: forkBaseId } : {})}

@@ -1,15 +1,26 @@
 import type {
   PlanStudioSuggestion,
   RateCardComparisonRow,
+  UtilizationMarginRow,
   VendorPriceObservation,
 } from '@lumen/billing-core';
 import type {
   AdminRevenueReport,
   AdminUsageAdjustmentRequest,
   AdminUsageAdjustmentResponse,
+  AdvanceConfigRolloutRequest,
+  ApiCallLogEntry,
+  ApiCallLogSummary,
   AuditLogEntry,
   BillingTransaction,
+  BulkUserConfigOverrideRequest,
+  ConfigRolloutJob,
+  CreateConfigRolloutRequest,
+  EffectiveManagedConfig,
+  ManualSpeechmaticsPortalSnapshotRequest,
+  ManualVendorSnapshotRequest,
   PlanRevision,
+  PlanTechnicalProfileUpdate,
   PricingAlert,
   PricingMonitorStatus,
   ProviderRateCard,
@@ -17,6 +28,8 @@ import type {
   TrialGrant,
   UsageAdjustmentTotals,
   UsageRollup,
+  UserConfigOverrideRequest,
+  VendorUsageSummaryExtended,
 } from '@lumen/shared-contracts';
 
 export interface GlobalConfigDefaults {
@@ -108,7 +121,17 @@ async function adminPost<T>(path: string, body?: unknown): Promise<T> {
       `Cannot reach API at ${API_BASE}. Start pnpm dev:cloud and ensure the API is listening on port 8787.`
     );
   }
-  if (!res.ok) throw new Error(`${path} HTTP ${res.status}`);
+  if (!res.ok) {
+    let message = `${path} HTTP ${res.status}`;
+    try {
+      const err = (await res.json()) as { message?: string; error?: string };
+      if (err.message) message = err.message;
+      else if (err.error) message = err.error;
+    } catch {
+      /* ignore non-json body */
+    }
+    throw new Error(message);
+  }
   return res.json() as Promise<T>;
 }
 
@@ -200,6 +223,7 @@ export type PlanStudioData = {
   targetMarginFraction: number;
   suggestions: PlanStudioSuggestion[];
   vendorCatalogue: VendorPriceObservation[];
+  utilizationMargins: UtilizationMarginRow[];
 };
 
 export function approvePricingAlert(id: string) {
@@ -224,6 +248,7 @@ export function createPlanRevision(body: {
   overageUsdPerHour?: number;
   isPublic?: boolean;
   paddlePriceId?: string | null;
+  technical?: PlanTechnicalProfileUpdate;
 }) {
   return adminPost<{ revision: PlanRevision }>('/admin/plans/revisions', body);
 }
@@ -238,6 +263,7 @@ export function updatePlanRevision(
     overageUsdPerHour?: number;
     isPublic?: boolean;
     paddlePriceId?: string | null;
+    technical?: PlanTechnicalProfileUpdate;
   }
 ) {
   return adminPatch<{ revision: PlanRevision; subscriberCount: number }>(
@@ -254,6 +280,128 @@ export function adjustUserUsage(userId: string, body: AdminUsageAdjustmentReques
   return adminPost<AdminUsageAdjustmentResponse>(
     `/admin/users/${encodeURIComponent(userId)}/usage-adjustment`,
     body
+  );
+}
+
+export function fetchUserConfigOverride(userId: string) {
+  return adminGet<{ override: UserConfigOverrideRequest | null }>(
+    `/admin/users/${encodeURIComponent(userId)}/config-override`
+  );
+}
+
+export function fetchUserEffectiveConfig(userId: string) {
+  return adminGet<{ config: EffectiveManagedConfig }>(
+    `/admin/users/${encodeURIComponent(userId)}/effective-config`
+  );
+}
+
+export function setUserConfigOverride(userId: string, body: UserConfigOverrideRequest) {
+  return adminPut<{ ok: true; override: UserConfigOverrideRequest }>(
+    `/admin/users/${encodeURIComponent(userId)}/config-override`,
+    body
+  );
+}
+
+export function clearUserConfigOverride(userId: string) {
+  return adminDelete(`/admin/users/${encodeURIComponent(userId)}/config-override`);
+}
+
+export function bulkSetUserConfigOverride(body: BulkUserConfigOverrideRequest) {
+  return adminPost<{ ok: true; updatedCount: number; userIds: string[] }>(
+    '/admin/users/config-override/bulk',
+    body
+  );
+}
+
+import { type VendorUsageQueryParams, vendorUsageQueryString } from './vendor-period.js';
+
+export function fetchVendorUsage(params: VendorUsageQueryParams = {}) {
+  return adminGet<VendorUsageSummaryExtended>(
+    `/admin/vendor-usage${vendorUsageQueryString(params)}`
+  );
+}
+
+export function syncSpeechmaticsVendorUsage(params: VendorUsageQueryParams = {}) {
+  return adminPost<{
+    ok: true;
+    snapshot: { id: string; billableSeconds: number | null; reportedCostUsd: number | null };
+    summary: VendorUsageSummaryExtended;
+  }>(`/admin/vendor-usage/sync${vendorUsageQueryString(params)}`);
+}
+
+export function recordAssemblyAiVendorSnapshot(
+  body: ManualVendorSnapshotRequest,
+  params: VendorUsageQueryParams = {}
+) {
+  return adminPost<{ ok: true; summary: VendorUsageSummaryExtended }>(
+    `/admin/vendor-usage/assemblyai-snapshot${vendorUsageQueryString(params)}`,
+    body
+  );
+}
+
+export function recordSpeechmaticsPortalSnapshot(
+  body: ManualSpeechmaticsPortalSnapshotRequest,
+  params: VendorUsageQueryParams = {}
+) {
+  return adminPost<{ ok: true; summary: VendorUsageSummaryExtended }>(
+    `/admin/vendor-usage/speechmatics-portal-snapshot${vendorUsageQueryString(params)}`,
+    body
+  );
+}
+
+export function fetchApiLogs(
+  params: {
+    userId?: string;
+    userEmail?: string;
+    provider?: 'speechmatics' | 'assemblyai';
+    operation?: string;
+    status?: 'ok' | 'error' | 'blocked';
+    meetingId?: string;
+    fromMs?: number;
+    toMs?: number;
+    limit?: number;
+    offset?: number;
+  } = {}
+) {
+  const q = new URLSearchParams();
+  if (params.userId) q.set('userId', params.userId);
+  if (params.userEmail) q.set('userEmail', params.userEmail);
+  if (params.provider) q.set('provider', params.provider);
+  if (params.operation) q.set('operation', params.operation);
+  if (params.status) q.set('status', params.status);
+  if (params.meetingId) q.set('meetingId', params.meetingId);
+  if (params.fromMs !== undefined) q.set('from', String(params.fromMs));
+  if (params.toMs !== undefined) q.set('to', String(params.toMs));
+  if (params.limit !== undefined) q.set('limit', String(params.limit));
+  if (params.offset !== undefined) q.set('offset', String(params.offset));
+  const qs = q.toString();
+  return adminGet<{
+    entries: ApiCallLogEntry[];
+    total: number;
+    limit: number;
+    offset: number;
+    summary: ApiCallLogSummary;
+  }>(`/admin/api-logs${qs ? `?${qs}` : ''}`);
+}
+
+export function fetchConfigRollouts() {
+  return adminGet<{ rollouts: ConfigRolloutJob[] }>('/admin/config-rollouts');
+}
+
+export function createConfigRollout(body: CreateConfigRolloutRequest) {
+  return adminPost<{ ok: true; rollout: ConfigRolloutJob }>('/admin/config-rollouts', body);
+}
+
+export function advanceConfigRollout(id: string, body: AdvanceConfigRolloutRequest = {}) {
+  return adminPost<{ ok: true; rollout: ConfigRolloutJob }>(
+    `/admin/config-rollouts/${encodeURIComponent(id)}/advance`,
+    body
+  );
+}
+
+export function cancelConfigRollout(id: string) {
+  return adminPost<{ ok: true; rollout: ConfigRolloutJob }>(
+    `/admin/config-rollouts/${encodeURIComponent(id)}/cancel`
   );
 }
 

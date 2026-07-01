@@ -15,6 +15,8 @@ export interface ApiEnv {
   snapshotTtlMs: number;
   /** Speechmatics management API key (mints short-lived realtime tokens). */
   speechmaticsApiKey: string | null;
+  /** Speechmatics API region for usage reporting (default eu1). */
+  speechmaticsRegion: string;
   /** AssemblyAI key used to proxy recap + chat. */
   assemblyAiApiKey: string | null;
   /** Paddle webhook signing secret for signature verification. */
@@ -68,6 +70,7 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): ApiEnv {
     signingKeyId: source.LUMEN_SIGNING_KEY_ID ?? 'dev',
     snapshotTtlMs: int(source.LUMEN_SNAPSHOT_TTL_MS, 7 * DAY_MS),
     speechmaticsApiKey: source.LUMEN_SPEECHMATICS_API_KEY ?? null,
+    speechmaticsRegion: source.LUMEN_SPEECHMATICS_REGION ?? 'eu1',
     assemblyAiApiKey: source.LUMEN_ASSEMBLYAI_API_KEY ?? null,
     paddleWebhookSecret: source.LUMEN_PADDLE_WEBHOOK_SECRET ?? null,
     paddleApiKey: source.LUMEN_PADDLE_API_KEY?.trim() || null,

@@ -1,5 +1,7 @@
 import { z } from 'zod';
 import { Count, EpochMs, UsdAmount } from './primitives.js';
+import { AccuracyMode } from './primitives.js';
+import { Provider } from './providers.js';
 
 /**
  * Append-only usage facts emitted by the desktop client and (authoritatively)
@@ -15,6 +17,16 @@ export const USAGE_EVENT_KINDS = [
 export const UsageEventKind = z.enum(USAGE_EVENT_KINDS);
 export type UsageEventKind = z.infer<typeof UsageEventKind>;
 
+export const UsageEventMetadata = z.object({
+  provider: Provider.optional(),
+  channel: z.string().optional(),
+  accuracy: AccuracyMode.optional(),
+  model: z.string().optional(),
+  region: z.string().optional(),
+  sessionId: z.string().optional(),
+});
+export type UsageEventMetadata = z.infer<typeof UsageEventMetadata>;
+
 export const UsageEvent = z.object({
   clientEventId: z.string().uuid(),
   userId: z.string().min(1),
@@ -28,6 +40,8 @@ export const UsageEvent = z.object({
   /** Client-estimated cost; server recomputes from rate cards as truth. */
   estCostUsd: UsdAmount,
   createdAt: EpochMs,
+  /** Server-enriched SKU / model context for operator dashboards. */
+  metadata: UsageEventMetadata.optional(),
 });
 export type UsageEvent = z.infer<typeof UsageEvent>;
 

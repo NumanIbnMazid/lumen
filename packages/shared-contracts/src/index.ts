@@ -43,6 +43,7 @@ export {
   USAGE_EVENT_KINDS,
   UsageEvent,
   UsageEventKind,
+  UsageEventMetadata,
   UsageIngestRequest,
   UsageRollup,
 } from './usage.js';
@@ -67,6 +68,18 @@ export {
 
 export { AuditLogEntry } from './audit.js';
 export {
+  API_CALL_OPERATIONS,
+  API_CALL_STATUSES,
+  ApiCallLogEntry,
+  ApiCallLogListResponse,
+  ApiCallLogMetadata,
+  ApiCallLogQuery,
+  ApiCallLogSummary,
+  ApiCallOperation,
+  ApiCallStatus,
+  ObservabilityRuntimeConfig,
+} from './api-call-log.js';
+export {
   BILLING_TRANSACTION_KINDS,
   BILLING_TRANSACTION_STATUSES,
   AdminTransactionsQuery,
@@ -86,12 +99,19 @@ export { APP_USER_STATUSES, AppUser, AppUserStatus } from './app-user.js';
 export {
   CheckoutConfigResponse,
   CreatePlanRevisionRequest,
+  PlanTechnicalProfileUpdate,
   PublicPlansResponse,
   TrialClaimRequest,
   UpdatePlanRevisionRequest,
   UpdateGlobalConfigRequest,
   UpdateUserStatusRequest,
   UserConfigOverrideRequest,
+  BulkUserConfigOverrideRequest,
+  BulkUserConfigOverrideResponse,
+  VendorUsageSummary,
+  VendorUsageKindBreakdown,
+  VendorUsageProviderSummary,
+  VendorBillingCycleRow,
   USAGE_ADJUSTMENT_DIRECTIONS,
   UsageAdjustmentDirection,
   UsageAdjustmentTotals,
@@ -99,6 +119,35 @@ export {
   AdminUsageAdjustmentRequest,
   AdminUsageAdjustmentResponse,
 } from './admin.js';
+
+export {
+  VendorReconciliationRow,
+  VendorBillingSnapshot,
+  ManualVendorSnapshotRequest,
+  ManualSpeechmaticsPortalSnapshotRequest,
+  VendorUsageSummaryExtended,
+  VendorUsageBreakdownRow,
+  VendorCostSummary,
+  SpeechmaticsUsageChannel,
+  SPEECHMATICS_USAGE_CHANNELS,
+  SpeechmaticsPortalBreakdownEntry,
+} from './vendor-ops.js';
+
+export {
+  VENDOR_USAGE_PERIOD_MODES,
+  VendorUsagePeriodMode,
+  VendorUsagePeriodQuery,
+  type ResolvedVendorUsagePeriod,
+} from './vendor-period.js';
+
+export {
+  CONFIG_ROLLOUT_STATUSES,
+  ConfigRolloutStatus,
+  ConfigRolloutTarget,
+  ConfigRolloutJob,
+  CreateConfigRolloutRequest,
+  AdvanceConfigRolloutRequest,
+} from './config-rollout.js';
 
 export {
   AccountPaymentMethod,

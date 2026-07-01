@@ -108,11 +108,16 @@ export function PlanDetailContent({
           items={[
             { label: 'Live STT', value: plan.technical.liveAccuracy.value },
             { label: 'Batch STT', value: plan.technical.batchAccuracy.value },
+            { label: 'Transcript mode', value: plan.technical.transcriptLatency.value },
             { label: 'Recap model', value: plan.technical.recapModel },
             { label: 'Chat model', value: plan.technical.chatModel },
             { label: 'Max speakers', value: plan.technical.maxSpeakers },
             { label: 'Speaker threshold', value: plan.technical.speakerThreshold },
             { label: 'Region', value: plan.technical.region.value },
+            {
+              label: 'Post-meeting batch',
+              value: plan.technical.postMeetingBatchEnabled ? 'Enabled' : 'Off',
+            },
           ]}
         />
       </DetailSection>

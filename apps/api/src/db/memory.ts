@@ -5,9 +5,13 @@ import {
   type UserConfigOverride,
 } from '@lumen/billing-core';
 import type {
+  ApiCallLogEntry,
+  ApiCallLogListResponse,
+  ApiCallLogQuery,
   AppUser,
   AuditLogEntry,
   BillingTransaction,
+  ConfigRolloutJob,
   PlanRevision,
   PricingAlert,
   PricingMonitorStatus,
@@ -18,6 +22,7 @@ import type {
   UsageAdminAdjustment,
   UsageEvent,
   UsageRollup,
+  VendorBillingSnapshot,
 } from '@lumen/shared-contracts';
 import { billingTransactionFromSubscription } from '../billing/transaction-map.js';
 import { usageDeltasFromEvent } from '../services/usage-rollup.js';
@@ -59,6 +64,10 @@ export class InMemoryStore implements ControlPlaneStore {
   private usageAdjustments: UsageAdminAdjustment[] = [];
   private usageAdjustmentSeq = 1;
   private billingTransactions = new Map<string, BillingTransaction>();
+  private usageEventLog: UsageEvent[] = [];
+  private vendorSnapshots: VendorBillingSnapshot[] = [];
+  private apiCallLogs: ApiCallLogEntry[] = [];
+  private configRollouts = new Map<string, ConfigRolloutJob>();
 
   constructor(revisions: readonly PlanRevision[] = DEFAULT_PLAN_REVISIONS) {
     for (const r of revisions) this.revisions.set(r.id, r);
@@ -186,6 +195,7 @@ export class InMemoryStore implements ControlPlaneStore {
       u.seenEventIds.add(e.clientEventId);
       ackedIds.push(e.clientEventId);
       accepted += 1;
+      this.usageEventLog.push({ ...e, userId });
       const { minutes, aiCredits } = usageDeltasFromEvent(e);
       u.minutesUsed += minutes;
       u.aiCreditsUsed += aiCredits;
@@ -312,6 +322,99 @@ export class InMemoryStore implements ControlPlaneStore {
   async setUserConfigOverride(userId: string, override: UserConfigOverride): Promise<void> {
     this.overrides.set(userId, override);
   }
+  async clearUserConfigOverride(userId: string): Promise<void> {
+    this.overrides.delete(userId);
+  }
+
+  async aggregateUsageInRange(
+    sinceMs: number,
+    untilMs: number
+  ): Promise<
+    Array<{
+      kind: string;
+      eventCount: number;
+      billableSeconds: number;
+      inTokens: number;
+      outTokens: number;
+      estCostUsd: number;
+      channel?: string | null;
+    }>
+  > {
+    const byKey = new Map<
+      string,
+      {
+        kind: string;
+        channel: string | null;
+        eventCount: number;
+        billableSeconds: number;
+        inTokens: number;
+        outTokens: number;
+        estCostUsd: number;
+      }
+    >();
+    for (const e of this.usageEventLog) {
+      if (e.createdAt < sinceMs || e.createdAt >= untilMs) continue;
+      const channel = e.metadata?.channel ?? null;
+      const key = `${e.kind}|${channel ?? ''}`;
+      const row = byKey.get(key) ?? {
+        kind: e.kind,
+        channel,
+        eventCount: 0,
+        billableSeconds: 0,
+        inTokens: 0,
+        outTokens: 0,
+        estCostUsd: 0,
+      };
+      row.eventCount += 1;
+      row.billableSeconds += e.billableSeconds ?? 0;
+      row.inTokens += e.inTokens ?? 0;
+      row.outTokens += e.outTokens ?? 0;
+      row.estCostUsd += e.estCostUsd;
+      byKey.set(key, row);
+    }
+    return [...byKey.values()];
+  }
+
+  async aggregateUsageSince(sinceMs: number): Promise<
+    Array<{
+      kind: string;
+      eventCount: number;
+      billableSeconds: number;
+      inTokens: number;
+      outTokens: number;
+      estCostUsd: number;
+    }>
+  > {
+    const byKind = new Map<
+      string,
+      {
+        kind: string;
+        eventCount: number;
+        billableSeconds: number;
+        inTokens: number;
+        outTokens: number;
+        estCostUsd: number;
+      }
+    >();
+    for (const e of this.usageEventLog) {
+      if (e.createdAt < sinceMs) continue;
+      const row = byKind.get(e.kind) ?? {
+        kind: e.kind,
+        eventCount: 0,
+        billableSeconds: 0,
+        inTokens: 0,
+        outTokens: 0,
+        estCostUsd: 0,
+      };
+      row.eventCount += 1;
+      row.billableSeconds += e.billableSeconds ?? 0;
+      row.inTokens += e.inTokens ?? 0;
+      row.outTokens += e.outTokens ?? 0;
+      row.estCostUsd += e.estCostUsd;
+      byKind.set(e.kind, row);
+    }
+    return [...byKind.values()];
+  }
 
   async listSubscriptions(): Promise<Subscription[]> {
     return [...this.subscriptions.values()];
@@ -411,5 +514,67 @@ export class InMemoryStore implements ControlPlaneStore {
 
   async listAuditLog(limit = 100): Promise<AuditLogEntry[]> {
     return this.auditLog.slice(0, limit);
+  }
+
+  async upsertVendorBillingSnapshot(snapshot: VendorBillingSnapshot): Promise<void> {
+    const idx = this.vendorSnapshots.findIndex((s) => s.id === snapshot.id);
+    if (idx >= 0) this.vendorSnapshots[idx] = snapshot;
+    else this.vendorSnapshots.push(snapshot);
+  }
+
+  async listVendorBillingSnapshots(args: {
+    periodStart: number;
+    periodEnd: number;
+  }): Promise<VendorBillingSnapshot[]> {
+    return this.vendorSnapshots.filter(
+      (s) => s.periodStart < args.periodEnd && s.periodEnd > args.periodStart
+    );
+  }
+
+  async upsertConfigRollout(job: ConfigRolloutJob): Promise<void> {
+    this.configRollouts.set(job.id, job);
+  }
+
+  async getConfigRollout(id: string): Promise<ConfigRolloutJob | null> {
+    return this.configRollouts.get(id) ?? null;
+  }
+
+  async listConfigRollouts(limit = 50): Promise<ConfigRolloutJob[]> {
+    return [...this.configRollouts.values()]
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, limit);
+  }
+
+  async appendApiCallLog(entry: ApiCallLogEntry): Promise<void> {
+    this.apiCallLogs.unshift(entry);
+    if (this.apiCallLogs.length > 10_000) {
+      this.apiCallLogs.length = 10_000;
+    }
+  }
+
+  async listApiCallLogs(
+    query: ApiCallLogQuery & { limit: number; offset: number }
+  ): Promise<ApiCallLogListResponse> {
+    let rows = this.apiCallLogs;
+    if (query.userId) rows = rows.filter((r) => r.userId === query.userId);
+    if (query.userEmail) {
+      const needle = query.userEmail.toLowerCase();
+      rows = rows.filter((r) => r.userEmail?.toLowerCase().includes(needle));
+    }
+    if (query.provider) rows = rows.filter((r) => r.provider === query.provider);
+    if (query.operation) rows = rows.filter((r) => r.operation === query.operation);
+    if (query.status) rows = rows.filter((r) => r.status === query.status);
+    if (query.meetingId) rows = rows.filter((r) => r.meetingId === query.meetingId);
+    if (query.fromMs !== undefined) {
+      const fromMs = query.fromMs;
+      rows = rows.filter((r) => r.createdAt >= fromMs);
+    }
+    if (query.toMs !== undefined) {
+      const toMs = query.toMs;
+      rows = rows.filter((r) => r.createdAt < toMs);
+    }
+    const total = rows.length;
+    const entries = rows.slice(query.offset, query.offset + query.limit);
+    return { entries, total, limit: query.limit, offset: query.offset };
   }
 }

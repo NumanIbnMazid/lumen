@@ -28,12 +28,17 @@ export interface GlobalConfigDefaults {
   postMeetingBatchEnabled?: boolean;
 }
 
-/** A user's chosen values for unlocked, user-adjustable fields. */
+/** A user's chosen values for unlocked, user-adjustable fields plus admin overrides. */
 export interface UserConfigOverride {
   region?: SpeechmaticsRegion;
   liveAccuracy?: AccuracyMode;
   batchAccuracy?: AccuracyMode;
   transcriptLatency?: TranscriptLatencyMode;
+  recapModel?: string;
+  chatModel?: string;
+  maxSpeakers?: number;
+  speakerThreshold?: number;
+  postMeetingBatchEnabled?: boolean;
 }
 
 function applyPolicyOverride<P extends { value: V; locked: boolean; allowed?: V[] | undefined }, V>(
@@ -73,11 +78,14 @@ export function mergeEffectiveConfig(args: {
     liveAccuracy,
     batchAccuracy,
     transcriptLatency,
-    recapModel: global.recapModel ?? plan.recapModel,
-    chatModel: global.chatModel ?? plan.chatModel,
-    maxSpeakers: global.maxSpeakers ?? plan.maxSpeakers,
-    speakerThreshold: global.speakerThreshold ?? plan.speakerThreshold,
+    recapModel: override.recapModel ?? global.recapModel ?? plan.recapModel,
+    chatModel: override.chatModel ?? global.chatModel ?? plan.chatModel,
+    maxSpeakers: override.maxSpeakers ?? global.maxSpeakers ?? plan.maxSpeakers,
+    speakerThreshold: override.speakerThreshold ?? global.speakerThreshold ?? plan.speakerThreshold,
     postMeetingBatchEnabled:
-      global.postMeetingBatchEnabled ?? plan.postMeetingBatchEnabled ?? false,
+      override.postMeetingBatchEnabled ??
+      global.postMeetingBatchEnabled ??
+      plan.postMeetingBatchEnabled ??
+      false,
   };
 }

@@ -1,6 +1,7 @@
 import { buildAdminMarginRows } from '@lumen/pricing-presentation';
 import type { ColumnDef } from '@tanstack/react-table';
 import { useMemo, useState } from 'react';
+import { AdminGuidePanel, AdminHelpButton } from '../components/ui/AdminGuide.js';
 import { AdminTable, sortableHeader } from '../components/ui/AdminTable.js';
 import { Badge } from '../components/ui/Badge.js';
 import { Card } from '../components/ui/Card.js';
@@ -56,7 +57,9 @@ export function FinancePage() {
       <PageHeader
         title="Finance"
         description="Full-utilization economics per plan revision (read-only analysis)."
+        action={<AdminHelpButton guideId="finance" />}
       />
+      <AdminGuidePanel guideId="finance" />
       <Card>
         <AdminTable
           data={rows}

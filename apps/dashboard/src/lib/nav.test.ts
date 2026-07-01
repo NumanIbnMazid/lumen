@@ -7,6 +7,8 @@ describe('navIdFromPath', () => {
     expect(navIdFromPath('/plans')).toBe('plans');
     expect(navIdFromPath('/plan-studio')).toBe('plan-studio');
     expect(navIdFromPath('/pricing')).toBe('pricing');
+    expect(navIdFromPath('/vendor-ops')).toBe('vendor-ops');
+    expect(navIdFromPath('/config-rollouts')).toBe('config-rollouts');
   });
 
   it('falls back to overview for unknown paths', () => {

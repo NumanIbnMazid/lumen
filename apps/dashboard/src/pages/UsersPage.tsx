@@ -1,6 +1,6 @@
 import type { UsageAdjustmentDirection } from '@lumen/shared-contracts';
 import type { ColumnDef } from '@tanstack/react-table';
-import { useMemo, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { AdminTable, sortableHeader } from '../components/ui/AdminTable.js';
 import { Badge } from '../components/ui/Badge.js';
@@ -14,6 +14,11 @@ import { FormField, Input, Select } from '../components/ui/FormField.js';
 import { Modal } from '../components/ui/Modal.js';
 import { PageHeader } from '../components/ui/PageHeader.js';
 import { Spinner } from '../components/ui/Spinner.js';
+import { EffectiveConfigPreview } from '../components/users/EffectiveConfigPreview.js';
+import {
+  BulkUserConfigModal,
+  UserConfigOverrideModal,
+} from '../components/users/UserConfigOverrideModal.js';
 import { useAdminData } from '../hooks/useAdminData.js';
 import type { AdminUserRow } from '../lib/admin-api.js';
 import { adjustUserUsage, setUserStatus } from '../lib/admin-api.js';
@@ -60,9 +65,35 @@ export function UsersPage() {
   const [adjustCredits, setAdjustCredits] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [configOpen, setConfigOpen] = useState(false);
+  const [bulkConfigOpen, setBulkConfigOpen] = useState(false);
+  const [checkedUserIds, setCheckedUserIds] = useState<Set<string>>(() => new Set());
+
+  const toggleUserChecked = useCallback((userId: string, checked: boolean) => {
+    setCheckedUserIds((prev) => {
+      const next = new Set(prev);
+      if (checked) next.add(userId);
+      else next.delete(userId);
+      return next;
+    });
+  }, []);
 
   const columns = useMemo<ColumnDef<AdminUserRow>[]>(
     () => [
+      {
+        id: 'select',
+        header: () => null,
+        cell: ({ row }) => (
+          <input
+            type="checkbox"
+            className="h-4 w-4"
+            checked={checkedUserIds.has(row.original.userId)}
+            aria-label={`Select ${row.original.email ?? row.original.userId}`}
+            onClick={(e) => e.stopPropagation()}
+            onChange={(e) => toggleUserChecked(row.original.userId, e.target.checked)}
+          />
+        ),
+      },
       {
         accessorKey: 'userId',
         header: sortableHeader('User'),
@@ -118,7 +149,7 @@ export function UsersPage() {
           row.original.subscription ? formatWhen(row.original.subscription.currentPeriodEnd) : '—',
       },
     ],
-    []
+    [checkedUserIds, toggleUserChecked]
   );
 
   const runAction = async (action: UserAction) => {
@@ -212,11 +243,29 @@ export function UsersPage() {
         title="Users"
         description="Click a row to review usage, subscription details, and manage account status."
         action={
-          <Button variant="secondary" onClick={() => void reload()} disabled={loading}>
-            {loading ? 'Refreshing…' : 'Refresh usage'}
-          </Button>
+          <div className="flex flex-wrap gap-2">
+            <Button variant="secondary" onClick={() => setBulkConfigOpen(true)}>
+              Bulk config override
+              {checkedUserIds.size > 0 ? ` (${checkedUserIds.size} selected)` : ''}
+            </Button>
+            {checkedUserIds.size > 0 ? (
+              <Button variant="secondary" onClick={() => setCheckedUserIds(new Set())}>
+                Clear selection
+              </Button>
+            ) : null}
+            <Button variant="secondary" onClick={() => void reload()} disabled={loading}>
+              {loading ? 'Refreshing…' : 'Refresh usage'}
+            </Button>
+          </div>
         }
       />
+      <p className="-mt-4 mb-6 text-sm text-slate-500">
+        Bulk override applies immediately to the target user group. For staged canary promotion, use{' '}
+        <Link to="/config-rollouts" className="font-medium text-indigo-700 underline">
+          Config rollouts
+        </Link>
+        .
+      </p>
       {error ? (
         <p className="mb-4 rounded-lg border border-rose-200 bg-rose-50 px-4 py-2 text-sm text-rose-800">
           {error}
@@ -247,6 +296,9 @@ export function UsersPage() {
         footer={
           u ? (
             <>
+              <Button variant="secondary" onClick={() => setConfigOpen(true)}>
+                Config override
+              </Button>
               <Button variant="secondary" onClick={() => openAdjustModal('bonus')}>
                 Grant bonus
               </Button>
@@ -304,6 +356,9 @@ export function UsersPage() {
                   },
                 ]}
               />
+            </DetailSection>
+            <DetailSection title="Effective managed config">
+              <EffectiveConfigPreview userId={u.userId} />
             </DetailSection>
             <DetailSection title="Usage this period">
               <div className="space-y-4">
@@ -406,6 +461,27 @@ export function UsersPage() {
           onConfirm={() => void runAction(pendingAction)}
         />
       ) : null}
+
+      <UserConfigOverrideModal
+        open={configOpen}
+        userId={u?.userId ?? null}
+        rateCards={data.rateCards}
+        {...(u?.email !== undefined && u?.email !== null ? { email: u.email } : {})}
+        onClose={() => setConfigOpen(false)}
+        onSaved={() => void reload()}
+      />
+
+      <BulkUserConfigModal
+        open={bulkConfigOpen}
+        plans={data.plans}
+        rateCards={data.rateCards}
+        {...(checkedUserIds.size > 0 ? { initialUserIds: [...checkedUserIds] } : {})}
+        onClose={() => setBulkConfigOpen(false)}
+        onSaved={() => {
+          setCheckedUserIds(new Set());
+          void reload();
+        }}
+      />
     </>
   );
 }

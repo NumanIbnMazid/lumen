@@ -51,13 +51,17 @@ export {
 export {
   detectDrift,
   estimateRevisionCogsUsd,
+  batchSkuForAccuracy,
   liveSkuForAccuracy,
   revisionMarginImpact,
+  revisionTechnicalMarginDelta,
   type DetectedDrift,
   type DriftInput,
   type RateLookup,
   type RevisionMarginImpact,
 } from './drift.js';
+
+export { mergeTechnicalProfile } from './technical-profile.js';
 
 export {
   mergeEffectiveConfig,
@@ -107,3 +111,12 @@ export {
   type PlanPriceMeta,
   type RevenueReportComputed,
 } from './finance-report.js';
+
+export {
+  DEFAULT_UTILIZATION_FRACTIONS,
+  buildUtilizationMarginRows,
+  estimateRevisionCogsAtUtilization,
+  utilizationMarginBandsForRevision,
+  type UtilizationFraction,
+  type UtilizationMarginRow,
+} from './utilization-margin.js';

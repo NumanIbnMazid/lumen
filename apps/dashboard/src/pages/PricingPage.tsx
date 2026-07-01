@@ -5,6 +5,7 @@ import type { PricingAlert } from '@lumen/shared-contracts';
 import type { ColumnDef } from '@tanstack/react-table';
 import { useEffect, useMemo, useState } from 'react';
 import { VendorComparisonTable } from '../components/pricing/VendorComparisonTable.js';
+import { AdminGuidePanel, AdminHelpButton } from '../components/ui/AdminGuide.js';
 import { AdminTable, sortableHeader } from '../components/ui/AdminTable.js';
 import { Badge } from '../components/ui/Badge.js';
 import { Button } from '../components/ui/Button.js';
@@ -146,11 +147,15 @@ export function PricingPage() {
         title="Pricing inbox"
         description="Review vendor price drift — click a row for details and actions."
         action={
-          <Button onClick={() => void handleRunMonitor()} disabled={runningMonitor}>
-            {runningMonitor ? 'Running monitor…' : 'Run monitor now'}
-          </Button>
+          <div className="flex flex-wrap gap-2">
+            <AdminHelpButton guideId="pricing-inbox" />
+            <Button onClick={() => void handleRunMonitor()} disabled={runningMonitor}>
+              {runningMonitor ? 'Running monitor…' : 'Run monitor now'}
+            </Button>
+          </div>
         }
       />
+      <AdminGuidePanel guideId="pricing-inbox" />
 
       {error ? (
         <p className="mb-4 rounded-lg border border-rose-200 bg-rose-50 px-4 py-2 text-sm text-rose-800">

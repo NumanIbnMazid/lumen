@@ -1,41 +1,15 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { ModelSelectField } from '../components/config/ModelSelectField.js';
+import { AdminGuidePanel, AdminHelpButton } from '../components/ui/AdminGuide.js';
 import { Button } from '../components/ui/Button.js';
 import { Card } from '../components/ui/Card.js';
 import { ConfirmDialog } from '../components/ui/ConfirmDialog.js';
-import { FormField, Input } from '../components/ui/FormField.js';
+import { Checkbox, FormField, Input } from '../components/ui/FormField.js';
 import { PageHeader } from '../components/ui/PageHeader.js';
 import { Spinner } from '../components/ui/Spinner.js';
 import { useAdminData } from '../hooks/useAdminData.js';
 import { resetGlobalConfig, updateGlobalConfig } from '../lib/admin-api.js';
-
-const FIELDS = [
-  {
-    key: 'recapModel' as const,
-    label: 'Recap model',
-    hint: 'Default LLM for meeting recaps across managed plans.',
-    placeholder: 'e.g. gpt-4o-mini',
-  },
-  {
-    key: 'chatModel' as const,
-    label: 'Chat model',
-    hint: 'Default model for in-session AI assistant.',
-    placeholder: 'e.g. gpt-4o-mini',
-  },
-  {
-    key: 'maxSpeakers' as const,
-    label: 'Max speakers',
-    hint: 'Upper bound on diarization labels (2–20).',
-    placeholder: '8',
-    type: 'number',
-  },
-  {
-    key: 'speakerThreshold' as const,
-    label: 'Speaker threshold',
-    hint: 'Confidence cutoff for auto speaker assignment (0.6–0.95).',
-    placeholder: '0.85',
-    type: 'number',
-  },
-];
 
 export function ConfigPage() {
   const { data, loading, reload } = useAdminData();
@@ -43,6 +17,8 @@ export function ConfigPage() {
   const [saving, setSaving] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
   const [message, setMessage] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
+
+  const rateCards = useMemo(() => data?.rateCards ?? [], [data?.rateCards]);
 
   if (loading && !data) return <Spinner label="Loading config…" />;
   if (!data) return null;
@@ -100,13 +76,18 @@ export function ConfigPage() {
     }
   };
 
+  const recapModel =
+    draft.recapModel !== undefined ? String(draft.recapModel) : (cfg.recapModel ?? '');
+  const chatModel = draft.chatModel !== undefined ? String(draft.chatModel) : (cfg.chatModel ?? '');
+
   return (
     <>
       <PageHeader
         title="Managed config"
-        description="Org-wide defaults layered under each plan’s technical profile."
+        description="Org-wide scalar defaults — layered with plan profiles and per-user overrides."
         action={
           <div className="flex flex-wrap gap-2">
+            <AdminHelpButton guideId="managed-config" />
             <Button variant="secondary" onClick={() => setConfirmReset(true)} disabled={saving}>
               Reset all
             </Button>
@@ -116,6 +97,7 @@ export function ConfigPage() {
           </div>
         }
       />
+      <AdminGuidePanel guideId="managed-config" />
       {message ? (
         <p
           className={`mb-4 rounded-lg border px-4 py-2 text-sm ${
@@ -129,37 +111,70 @@ export function ConfigPage() {
       ) : null}
       <Card
         title="Global defaults"
-        description="Leave a field empty on save to keep the current stored value unchanged."
+        description="Scalars only. When set, global values override plan defaults unless a user has a per-user override."
       >
+        <p className="mb-6 text-sm text-slate-500">
+          Precedence: per-user override → global (this page) → plan revision. Policy fields
+          (accuracy, region) are edited on Plans. LLM options come from{' '}
+          <Link to="/rate-cards" className="text-indigo-700 underline">
+            rate cards
+          </Link>{' '}
+          (AssemblyAI gateway SKUs).
+        </p>
         <div className="grid gap-6 sm:grid-cols-2">
-          {FIELDS.map((field) => (
-            <FormField key={field.key} label={field.label} hint={field.hint}>
-              <Input
-                type={field.type ?? 'text'}
-                placeholder={field.placeholder}
-                value={val(field.key)}
-                onChange={(e) => setDraft((d) => ({ ...d, [field.key]: e.target.value }))}
-              />
-            </FormField>
-          ))}
+          <ModelSelectField
+            label="Recap model"
+            hint="Default LLM for meeting recaps across managed plans."
+            value={recapModel}
+            rateCards={rateCards}
+            onChange={(recapModel) => setDraft((d) => ({ ...d, recapModel }))}
+          />
+          <ModelSelectField
+            label="Chat model"
+            hint="Default model for in-session AI assistant."
+            value={chatModel}
+            rateCards={rateCards}
+            onChange={(chatModel) => setDraft((d) => ({ ...d, chatModel }))}
+          />
+          <FormField
+            label="Max speakers"
+            hint="Diarization cap (2–20). Speechmatics floor is 2; 20 bounds cluster fan-out on large calls."
+          >
+            <Input
+              type="number"
+              min={2}
+              max={20}
+              placeholder="8"
+              value={val('maxSpeakers')}
+              onChange={(e) => setDraft((d) => ({ ...d, maxSpeakers: e.target.value }))}
+            />
+          </FormField>
+          <FormField
+            label="Speaker threshold"
+            hint="Confidence cutoff for auto speaker assignment (0.6–0.95)."
+          >
+            <Input
+              type="number"
+              min={0.6}
+              max={0.95}
+              step={0.01}
+              placeholder="0.85"
+              value={val('speakerThreshold')}
+              onChange={(e) => setDraft((d) => ({ ...d, speakerThreshold: e.target.value }))}
+            />
+          </FormField>
           <FormField
             label="Automatic post-meeting batch"
-            hint="Default OFF. When enabled, desktop clients may run a server-side Speechmatics batch pass after a meeting with no live transcript or when explicitly reprocessing. Keep off to avoid extra STT cost."
+            hint="Default OFF. When enabled, desktop clients may run a server-side Speechmatics batch pass after a meeting. Keep off to avoid extra STT cost."
+            className="sm:col-span-2"
           >
-            <label className="flex items-start gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm">
-              <input
-                type="checkbox"
-                checked={boolVal('postMeetingBatchEnabled', false)}
-                onChange={(e) =>
-                  setDraft((d) => ({ ...d, postMeetingBatchEnabled: e.target.checked }))
-                }
-                className="mt-0.5 h-4 w-4"
-              />
-              <span>
-                Enable automatic batch transcription after meetings. Users can still use explicit
-                re-transcribe actions when their plan allows it.
-              </span>
-            </label>
+            <Checkbox
+              label="Enable automatic batch transcription after meetings"
+              checked={boolVal('postMeetingBatchEnabled', false)}
+              onChange={(postMeetingBatchEnabled) =>
+                setDraft((d) => ({ ...d, postMeetingBatchEnabled }))
+              }
+            />
           </FormField>
         </div>
       </Card>

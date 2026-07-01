@@ -72,6 +72,25 @@ describe('updatePlanRevision', () => {
     expect(fork.id).toBe('rev_starter-plus_1');
   });
 
+  it('updates technical profile on fork', async () => {
+    const store = new InMemoryStore();
+    const fork = await createPlanRevisionFromBase(store, {
+      baseRevisionId: 'rev_starter_1',
+      technical: { liveAccuracy: { value: 'enhanced', locked: true } },
+    });
+    expect(fork.technical.liveAccuracy.value).toBe('enhanced');
+    expect(fork.technical.liveAccuracy.locked).toBe(true);
+  });
+
+  it('updates technical profile in place', async () => {
+    const store = new InMemoryStore();
+    const result = await updatePlanRevision(store, 'rev_starter_1', {
+      technical: { recapModel: 'gpt-4o-mini', chatModel: 'gpt-4o-mini' },
+    });
+    expect(result.revision.technical.recapModel).toBe('gpt-4o-mini');
+    expect(result.revision.technical.chatModel).toBe('gpt-4o-mini');
+  });
+
   it('throws not_found for unknown revision', async () => {
     const store = new InMemoryStore();
     await expect(
