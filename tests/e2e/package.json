@@ -6,7 +6,8 @@
     "test:ui": "playwright test --ui",
     "test:headed": "playwright test --headed",
     "test:debug": "playwright test --debug",
-    "report": "playwright show-report reports/playwright"
+    "report": "playwright show-report reports/playwright",
+    "launch:smoke": "node scripts/launch-smoke.mjs"
   },
   "devDependencies": {
     "@playwright/test": "^1.48.0",

@@ -520,6 +520,41 @@ Use this after configuration:
 - [ ] Paddle sandbox checkout completes; webhook creates subscription
 - [ ] `LUMEN_SPEECHMATICS_API_KEY` set; live session token mint succeeds
 - [ ] Release build has `LUMEN_API_URL` embedded; BYOK hidden in Settings
+- [ ] `pnpm smoke:launch` writes a current report under `reports/launch-smoke/`
+
+### 9.1 Repeatable launch smoke script
+
+After `pnpm dev:cloud` is running, execute the local smoke from the repo root:
+
+```bash
+pnpm smoke:launch
+```
+
+The default run is safe for local development: missing Paddle/vendor keys become
+warnings unless strict flags are enabled. The report path is printed at the end
+and `reports/launch-smoke/latest.json` is overwritten with the newest evidence.
+
+For staging or launch gating, make missing vendor/Paddle configuration fail and
+exercise mutating paths:
+
+```bash
+LUMEN_SMOKE_API_URL=https://api.staging.lumen.app \
+LUMEN_SMOKE_DASHBOARD_URL=https://admin.staging.lumen.app \
+LUMEN_SMOKE_LANDING_URL=https://staging.lumen.app \
+LUMEN_SMOKE_ADMIN_TOKEN="$ADMIN_JWT" \
+LUMEN_SMOKE_USER_TOKEN="$PAID_USER_JWT" \
+LUMEN_SMOKE_TRIAL_TOKEN="$DISPOSABLE_TRIAL_USER_JWT" \
+LUMEN_SMOKE_REQUIRE_ENTITLED=1 \
+LUMEN_SMOKE_REQUIRE_VENDOR=1 \
+LUMEN_SMOKE_REQUIRE_PADDLE=1 \
+LUMEN_SMOKE_MUTATING=1 \
+pnpm smoke:launch
+```
+
+Use only sandbox/staging accounts for the mutating mode, and make
+`LUMEN_SMOKE_USER_TOKEN` a paid/active entitlement. Mutating mode posts a
+one-second usage event to validate idempotent ledger writes and may claim a
+trial for the disposable user token.
 
 ---
 
