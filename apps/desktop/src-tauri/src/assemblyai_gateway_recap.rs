@@ -424,12 +424,7 @@ fn parse_recap_json_response(raw: &str) -> Result<GatewayRecapOut, String> {
         sections: sec_rows,
         action_items,
         key_timestamps,
-    }: SummaryJson = serde_json::from_str(trim)
-        .or_else(|_| serde_json::from_str(&escape_control_chars_in_json_strings(trim)))
-        .map_err(|e| {
-            let pre: String = trim.chars().take(240).collect();
-            format!("Recap JSON: {e} (prefix {pre})")
-        })?;
+    } = parse_summary_json_payload(trim)?;
 
     let session_list_title_out = session_list_title.as_ref().and_then(|s| {
         let t = s.trim();
@@ -503,6 +498,28 @@ fn parse_recap_json_response(raw: &str) -> Result<GatewayRecapOut, String> {
     })
 }
 
+fn parse_summary_json_payload(trim: &str) -> Result<SummaryJson, String> {
+    // Parse through `Value` first instead of deserializing directly into `SummaryJson`.
+    // Some LLMs emit recoverable duplicate object keys (for example two
+    // `transcript_evidence` fields inside one section). Direct struct
+    // deserialization rejects those as duplicate fields, while Value parsing
+    // collapses to the last value and lets us keep the recap.
+    let value: Value = serde_json::from_str(trim).or_else(|first_err| {
+        let escaped = escape_control_chars_in_json_strings(trim);
+        serde_json::from_str(&escaped).map_err(|second_err| {
+            let pre: String = trim.chars().take(240).collect();
+            format!(
+                "Recap JSON: {second_err} after escaping control characters; first parse error: {first_err} (prefix {pre})"
+            )
+        })
+    })?;
+
+    serde_json::from_value(value).map_err(|e| {
+        let pre: String = trim.chars().take(240).collect();
+        format!("Recap JSON shape: {e} (prefix {pre})")
+    })
+}
+
 /// Keep the first and last `max_chars / 2` Unicode scalars when the transcript exceeds `max_chars`.
 fn truncate_transcript_for_latency(transcript: &str, max_chars: usize) -> String {
     let char_count = transcript.chars().count();
@@ -522,7 +539,74 @@ fn truncate_transcript_for_latency(transcript: &str, max_chars: usize) -> String
 
 #[cfg(test)]
 mod tests {
-    use super::truncate_transcript_for_latency;
+    use super::{parse_recap_json_response, truncate_transcript_for_latency};
+
+    #[test]
+    fn parse_recap_json_response_allows_duplicate_transcript_evidence() {
+        let raw = r#"{
+          "title": "Loan-status alignment and admin dashboard enhancements",
+          "session_list_title": "Status Alignment & Admin Dashboard",
+          "sections": [
+            {
+              "title": "Executive Summary",
+              "content": "- The team aligned on status governance. [00:01-00:20]",
+              "speakers": ["Alex"],
+              "start_time_s": 1,
+              "end_time_s": 20,
+              "transcript_evidence": "first emitted value",
+              "transcript_evidence": ["second emitted value", "final support quote"]
+            }
+          ],
+          "action_items": [],
+          "key_timestamps": [{ "label": "Status alignment", "time_s": 1 }]
+        }"#;
+
+        let parsed = parse_recap_json_response(raw).expect("duplicate evidence should recover");
+
+        assert_eq!(
+            parsed.title,
+            "Loan-status alignment and admin dashboard enhancements"
+        );
+        assert_eq!(
+            parsed.session_list_title.as_deref(),
+            Some("Status Alignment & Admin Dashboard")
+        );
+        assert_eq!(parsed.sections.len(), 1);
+        assert_eq!(
+            parsed.sections[0].transcript_context.as_deref(),
+            Some("second emitted value\n\nfinal support quote")
+        );
+    }
+
+    #[test]
+    fn parse_recap_json_response_still_escapes_raw_newlines_in_strings() {
+        let raw = r#"{
+          "title": "Meeting recap",
+          "session_list_title": "Parser recovery",
+          "sections": [
+            {
+              "title": "Summary",
+              "content": "Line one
+Line two",
+              "speakers": [],
+              "start_time_s": null,
+              "end_time_s": null,
+              "transcript_evidence": "Quote one
+Quote two"
+            }
+          ],
+          "action_items": [],
+          "key_timestamps": []
+        }"#;
+
+        let parsed = parse_recap_json_response(raw).expect("raw newlines should recover");
+
+        assert_eq!(parsed.sections[0].content, "Line one\nLine two");
+        assert_eq!(
+            parsed.sections[0].transcript_context.as_deref(),
+            Some("Quote one\nQuote two")
+        );
+    }
 
     #[test]
     fn truncate_transcript_for_latency_splits_on_char_boundaries() {

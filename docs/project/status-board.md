@@ -1,6 +1,6 @@
 # Lumen ticket status board
 
-**Updated:** 2026-07-02 (LUM-0028 → Done)  
+**Updated:** 2026-07-04 (LUM-0017 speaker turn-boundary fix; LUM-0029 Done)  
 **Rule:** Update this board whenever a ticket status changes.
 
 ## Done
@@ -26,6 +26,7 @@
 | [LUM-0026](./tickets/dashboard-landing/LUM-0026-managed-config-studio-and-vendor-ops.md) | Managed config studio & vendor ops | dashboard-landing | P0 |
 | [LUM-0027](./tickets/dashboard-landing/LUM-0027-vendor-sync-rollouts-utilization.md) | Vendor sync, rollouts, utilization margins | dashboard-landing | P0 |
 | [LUM-0028](./tickets/dashboard-landing/LUM-0028-api-call-observability-and-vendor-channels.md) | API call observability & vendor channels | dashboard-landing | P0 |
+| [LUM-0029](./tickets/desktop-quality/LUM-0029-recap-json-duplicate-evidence.md) | Recap JSON duplicate evidence recovery | desktop-quality | P0 |
 
 ## In Progress
 
@@ -33,7 +34,7 @@
 |---|---|---|---|---|
 | [LUM-0010](./tickets/desktop-quality/LUM-0010-first-run-cloud-onboarding.md) | First-run cloud onboarding | desktop-quality | P0 | Route-to-sign-in implemented; embedded trial activation remains. |
 | [LUM-0013](./tickets/dashboard-landing/LUM-0013-dashboard-performance-and-data-loading.md) | Dashboard performance and data loading | dashboard-landing | P1 | Cancellation/pagination baseline done; bulk summaries remain. |
-| [LUM-0017](./tickets/desktop-quality/LUM-0017-speaker-identification-quality.md) | Speaker identification quality | desktop-quality | P0 | Managed thresholds wired; fixture-driven QA remains. |
+| [LUM-0017](./tickets/desktop-quality/LUM-0017-speaker-identification-quality.md) | Speaker identification quality | desktop-quality | P0 | Turn-boundary final speaker blip fix landed; broader fixture-driven QA remains. |
 | [LUM-0025](./tickets/desktop-quality/LUM-0025-speaker-correction-negative-learning.md) | Speaker correction: negative learning | desktop-quality | P0 | Corrective identifier re-pointing + UI provenance fix landed; live multi-speaker QA remains. |
 | [LUM-0018](./tickets/desktop-quality/LUM-0018-transcription-quality-and-latency.md) | Transcription quality and latency | desktop-quality | P0 | Core fixes landed; vendor/live QA remains. |
 | [LUM-0019](./tickets/desktop-quality/LUM-0019-ui-ux-consistency-pass.md) | UI/UX consistency pass | desktop-quality | P1 | Token usage improving; full UX review remains. |

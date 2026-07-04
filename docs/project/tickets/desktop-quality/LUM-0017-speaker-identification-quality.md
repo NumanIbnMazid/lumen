@@ -5,7 +5,7 @@
 **Priority:** P0  
 **Owner:** Unassigned  
 **Created:** 2026-06-27  
-**Updated:** 2026-06-27  
+**Updated:** 2026-07-04  
 **Related:** briefs/0010-speaker-identification.md; briefs/0019-speaker-misidentification-analysis.md
 
 ## Problem
@@ -81,3 +81,4 @@ No new schema planned unless fixtures expose missing audit fields.
 - 2026-06-27 — Partially implemented. The remaining tasks below must be finished before the ticket can move to Done.
 
 - 2026-06-27 — Added over-detection mitigation: non-Team managed plans cap visible speakers to 8, Speechmatics generic max subtracts enrolled profiles, and live UI/document flush suppresses weak anonymous artifact clusters beyond the budget.
+- 2026-07-04 — Reduced live garbage-speaker rows at turn boundaries: committed Speechmatics finals now use the dominant per-word speaker label instead of the last word's label, while partials still use the latest word for responsive handoff preview. Added regression tests for trailing speaker blips and dominant incoming speakers. Verification: `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --bin lumen speechmatics::tests`, `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --bin lumen live_transcript_buffer::tests`, and `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --bin lumen speaker_engine`.

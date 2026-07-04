@@ -1352,7 +1352,7 @@ fn emit_segment(
         .and_then(|w| w["alternatives"][0]["language"].as_str())
         .unwrap_or("en")
         .to_string();
-    let speaker_label = diarization_label_from_partial(v);
+    let speaker_label = diarization_label_from_final(v);
 
     if let Some(buf) = live_buffer {
         // The engine resolves the diarization tag — native `S{n}` or the
@@ -1464,6 +1464,115 @@ fn diarization_label_from_partial(v: &Value) -> Option<String> {
         .filter(|s| !s.is_empty())
         .last()
         .map(str::to_string)
+}
+
+fn diarization_label_from_final(v: &Value) -> Option<String> {
+    dominant_diarization_label(v).or_else(|| diarization_label_from_partial(v))
+}
+
+fn dominant_diarization_label(v: &Value) -> Option<String> {
+    let words: Vec<WordSpeakerSpan> = v["results"]
+        .as_array()?
+        .iter()
+        .filter(|w| w.get("type").and_then(|t| t.as_str()) == Some("word"))
+        .filter_map(word_speaker_span)
+        .collect();
+
+    dominant_label_from_word_spans(&words)
+}
+
+#[derive(Debug, Clone)]
+struct WordSpeakerSpan {
+    label: String,
+    start_s: Option<f64>,
+    end_s: Option<f64>,
+}
+
+fn word_speaker_span(w: &Value) -> Option<WordSpeakerSpan> {
+    let alt0 = w.get("alternatives")?.as_array()?.first()?;
+    let label = alt0.get("speaker")?.as_str()?.trim();
+    if label.is_empty() {
+        return None;
+    }
+    let start_s = pick_word_time_s(w, alt0, &["time", "start_time", "start"]);
+    let end_s = pick_word_time_s(w, alt0, &["end_time", "end"]);
+    Some(WordSpeakerSpan {
+        label: label.to_string(),
+        start_s,
+        end_s,
+    })
+}
+
+fn pick_word_time_s(word: &Value, alt: &Value, keys: &[&str]) -> Option<f64> {
+    keys.iter()
+        .find_map(|k| word.get(*k).and_then(Value::as_f64))
+        .or_else(|| {
+            keys.iter()
+                .find_map(|k| alt.get(*k).and_then(Value::as_f64))
+        })
+        .filter(|v| v.is_finite())
+}
+
+fn dominant_label_from_word_spans(words: &[WordSpeakerSpan]) -> Option<String> {
+    use std::collections::HashMap;
+
+    let mut order: Vec<String> = Vec::new();
+    let mut scores: HashMap<String, f64> = HashMap::new();
+    let mut last_label: Option<&str> = None;
+    let mut last_end_s: Option<f64> = None;
+
+    for word in words {
+        if !scores.contains_key(&word.label) {
+            order.push(word.label.clone());
+        }
+
+        let mut weight = match (word.start_s, word.end_s) {
+            (Some(start), Some(end)) if end > start => (end - start).clamp(0.01, 3.0),
+            _ => 1.0,
+        };
+
+        // When timings are absent on the first word of a new label run, borrow
+        // the gap from the previous word end if it is sensible. Otherwise fall
+        // back to a single-word vote.
+        if weight == 1.0 {
+            if let (Some(prev_end), Some(end)) = (last_end_s, word.end_s) {
+                if end > prev_end {
+                    weight = (end - prev_end).clamp(0.01, 3.0);
+                }
+            }
+        }
+
+        *scores.entry(word.label.clone()).or_insert(0.0) += weight;
+        last_label = Some(word.label.as_str());
+        last_end_s = word.end_s.or(word.start_s).or(last_end_s);
+    }
+
+    if scores.is_empty() {
+        return None;
+    }
+
+    let last_label = last_label?;
+    let (winner, _) = order
+        .iter()
+        .filter_map(|label| scores.get(label).map(|score| (label.as_str(), *score)))
+        .max_by(|(label_a, score_a), (label_b, score_b)| {
+            score_a
+                .partial_cmp(score_b)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                // Stable tie-breaker: prefer the later speaker at a genuine
+                // handoff, but only when the whole segment is otherwise tied.
+                .then_with(|| {
+                    if *label_a == last_label && *label_b != last_label {
+                        std::cmp::Ordering::Greater
+                    } else if *label_b == last_label && *label_a != last_label {
+                        std::cmp::Ordering::Less
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+        })?;
+
+    Some(winner.to_string())
 }
 
 /// Map a partial's diarization label to a live-buffer speaker UUID, creating
@@ -2764,6 +2873,50 @@ mod tests {
         });
         assert_eq!(
             diarization_label_from_partial(&payload).as_deref(),
+            Some("S2")
+        );
+    }
+
+    #[test]
+    fn diarization_label_from_final_ignores_trailing_speaker_blip() {
+        let payload = serde_json::json!({
+            "results": [
+                {"type": "word", "start_time": 0.00, "end_time": 0.45, "alternatives": [{"speaker": "S1", "content": "we"}]},
+                {"type": "word", "start_time": 0.45, "end_time": 0.90, "alternatives": [{"speaker": "S1", "content": "should"}]},
+                {"type": "word", "start_time": 0.90, "end_time": 1.35, "alternatives": [{"speaker": "S1", "content": "ship"}]},
+                {"type": "word", "start_time": 1.35, "end_time": 1.80, "alternatives": [{"speaker": "S1", "content": "this"}]},
+                {"type": "word", "start_time": 1.80, "end_time": 1.92, "alternatives": [{"speaker": "S2", "content": "yeah"}]}
+            ]
+        });
+
+        // Partials keep using the newest word so the live UI can react quickly
+        // at a speaker handoff.
+        assert_eq!(
+            diarization_label_from_partial(&payload).as_deref(),
+            Some("S2")
+        );
+        // Finals use the dominant label so one trailing blip does not create a
+        // committed garbage speaker row.
+        assert_eq!(
+            diarization_label_from_final(&payload).as_deref(),
+            Some("S1")
+        );
+    }
+
+    #[test]
+    fn diarization_label_from_final_uses_dominant_incoming_speaker() {
+        let payload = serde_json::json!({
+            "results": [
+                {"type": "word", "start_time": 0.00, "end_time": 0.10, "alternatives": [{"speaker": "S1", "content": "okay"}]},
+                {"type": "word", "start_time": 0.10, "end_time": 0.55, "alternatives": [{"speaker": "S2", "content": "the"}]},
+                {"type": "word", "start_time": 0.55, "end_time": 1.00, "alternatives": [{"speaker": "S2", "content": "answer"}]},
+                {"type": "word", "start_time": 1.00, "end_time": 1.45, "alternatives": [{"speaker": "S2", "content": "is"}]},
+                {"type": "word", "start_time": 1.45, "end_time": 1.90, "alternatives": [{"speaker": "S2", "content": "yes"}]}
+            ]
+        });
+
+        assert_eq!(
+            diarization_label_from_final(&payload).as_deref(),
             Some("S2")
         );
     }
