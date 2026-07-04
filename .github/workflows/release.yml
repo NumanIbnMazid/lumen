@@ -110,6 +110,7 @@ jobs:
       - name: Install Linux Tauri system deps
         if: runner.os == 'Linux'
         run: |
+          sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev \
             libssl-dev \
@@ -153,6 +154,7 @@ jobs:
           $llvmBin = "C:\Program Files\LLVM\bin"
           if (Test-Path $llvmBin) {
             "$llvmBin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            "LIBCLANG_PATH=$llvmBin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           }
 
           # ── 2. MSVC ARM64 + ARM64EC + LLVM toolset via VS installer ─────────
@@ -193,13 +195,19 @@ jobs:
             Write-Host "VS Build Tools installed"
           }
 
+      - name: Install LLVM (libclang for coreaudio-sys bindgen)
+        if: runner.os == 'macOS'
+        run: |
+          brew install llvm
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
+
       # Pass `--target` to the Tauri CLI (`tauri build -t`), not after `--` as runner-only args.
       # Otherwise Cargo emits `target/<triple>/release/` but the bundler resolves `target/release/` -> ENOENT.
       - name: Build Tauri app
         working-directory: apps/desktop
         run: pnpm tauri build --target ${{ matrix.target }}
         env:
-          LIBCLANG_PATH: ${{ matrix.target == 'aarch64-pc-windows-msvc' && 'C:\Program Files\LLVM\bin' || '' }}
           LUMEN_API_URL: ${{ vars.LUMEN_API_URL }}
           LUMEN_ENTITLEMENT_PUBLIC_KEY: ${{ secrets.LUMEN_ENTITLEMENT_PUBLIC_KEY }}
           LUMEN_SUPABASE_URL: ${{ vars.LUMEN_SUPABASE_URL }}
