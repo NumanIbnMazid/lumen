@@ -1,6 +1,9 @@
 //! IPC for cloud entitlements, managed config, and usage flush.
 
-use crate::cloud::{api_client, types::CloudStatusPayload};
+use crate::cloud::{
+    api_client,
+    types::{CloudStatusPayload, TrialClaimPayload},
+};
 
 #[tauri::command]
 pub fn cloud_get_status() -> CloudStatusPayload {
@@ -21,6 +24,24 @@ pub async fn cloud_refresh_platform() -> Result<CloudStatusPayload, String> {
     .await
     .map_err(|e| format!("cloud refresh join: {e}"))??;
     Ok(cloud_get_status())
+}
+
+#[tauri::command]
+pub async fn cloud_claim_trial(device_fingerprint: String) -> Result<TrialClaimPayload, String> {
+    tokio::task::spawn_blocking(move || {
+        let result = api_client::claim_trial(&device_fingerprint)?;
+        if result.ok
+            || matches!(
+                result.reason.as_deref(),
+                Some("already_claimed" | "has_subscription")
+            )
+        {
+            let _ = api_client::refresh_platform_cache();
+        }
+        Ok::<TrialClaimPayload, String>(result)
+    })
+    .await
+    .map_err(|e| format!("trial claim join: {e}"))?
 }
 
 #[tauri::command]

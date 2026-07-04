@@ -1,11 +1,11 @@
 # LUM — First-run cloud onboarding
 
-**Status:** In Progress  
+**Status:** In Review
 **Track:** desktop-quality  
 **Priority:** P0  
 **Owner:** Unassigned  
 **Created:** 2026-06-27  
-**Updated:** 2026-06-27  
+**Updated:** 2026-07-05
 **Related:** docs/audits/cloud-monetization-platform-branch-audit-2026-06-27.md#high-6
 
 ## Problem
@@ -57,18 +57,18 @@ No schema changes.
 
 ## Acceptance criteria
 
-- [ ] User can choose local-only or sign-in now; future acceptance requires trial claim and plan snapshot in wizard before Done.
-- [ ] Relevant app typechecks pass.
-- [ ] Relevant unit/integration tests pass.
-- [ ] User-facing error/loading/empty states are clear where UI is touched.
-- [ ] `docs/project/status-board.md` reflects the current status.
+- [x] User can choose local-only or sign-in now; wizard now embeds sign-in, trial claim, entitlement/config refresh, and a plan snapshot before Done.
+- [x] Relevant app typechecks pass.
+- [x] Relevant unit/integration tests pass.
+- [x] User-facing error/loading/empty states are clear where UI is touched.
+- [x] `docs/project/status-board.md` reflects the current status.
 
 ## Verification
 
-- [ ] Run targeted tests for touched app(s).
-- [ ] Run typecheck for touched TypeScript package/app.
-- [ ] Run `cargo check` or targeted Rust tests when `apps/desktop/src-tauri` changes.
-- [ ] Manual smoke test for the user/operator flow if UI or vendor calls are involved.
+- [x] `pnpm --filter @lumen/desktop test -- src/components/FirstRunWizard.test.tsx`
+- [x] `pnpm --filter @lumen/desktop typecheck`
+- [x] `cargo fmt --check` and `cargo check -p lumen`
+- [ ] Manual smoke test against a configured Supabase/API environment remains for release QA.
 
 ## Risks / edge cases
 
@@ -77,5 +77,15 @@ No schema changes.
 - Offline desktop behavior must degrade gracefully when cloud calls fail.
 
 ## Notes / updates
+
+- 2026-07-05 — Implementation complete and moved to `In Review`; release QA should smoke the live Supabase/API trial-claim path.
+
+- 2026-07-05 — Loop checkpoint:
+  - Agent/model: fugu via Codex, manual AI Loop mode.
+  - Files changed: `apps/desktop/src/components/FirstRunWizard.tsx`, `apps/desktop/src/components/FirstRunWizard.test.tsx`, `apps/desktop/src-tauri/src/cloud/api_client.rs`, `apps/desktop/src-tauri/src/cloud/types.rs`, `apps/desktop/src-tauri/src/ipc/cloud_platform.rs`, `apps/desktop/src-tauri/src/main.rs`.
+  - Verification run: `pnpm --filter @lumen/desktop test -- src/components/FirstRunWizard.test.tsx`; `pnpm --filter @lumen/desktop typecheck`; `pnpm exec biome check apps/desktop/src/components/FirstRunWizard.tsx apps/desktop/src/components/FirstRunWizard.test.tsx`; `cargo fmt --check`; `cargo check -p lumen`.
+  - Result: embedded sign-in now claims/handles trial, refreshes entitlements/config, triggers cloud sync, and shows the plan snapshot before Finish setup.
+  - Remaining work: real environment smoke with configured Supabase/API before release.
+  - Blockers: none for local implementation.
 
 - 2026-06-27 — Partially implemented. The remaining tasks below must be finished before the ticket can move to Done.

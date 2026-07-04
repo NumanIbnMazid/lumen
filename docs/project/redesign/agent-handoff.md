@@ -196,3 +196,13 @@ Do not commit local OpenClaw workspace template files (`HEARTBEAT.md`, `IDENTITY
   - Added `.github/workflows/project-automation.yml`; it is opt-in via `LUMEN_PROJECT_TOKEN` and skips without failing if the secret is missing.
   - Verification passed: `pnpm loop:test`, `pnpm exec biome check scripts/ai-loop`, and PR status dry-run for `LUM-0044`.
   - Remaining: create/ship PR when ready; real PR-event transition will be exercised by the first PR that references a `LUM-####` id and has `LUMEN_PROJECT_TOKEN` configured, or by the manual fallback command.
+
+
+## Latest loop checkpoint — LUM-0010 first-run onboarding
+
+- 2026-07-05 — First-run cloud onboarding implementation complete:
+  - Added desktop IPC `cloud_claim_trial` for authenticated `/trial/claim` without exposing bearer tokens to the UI.
+  - First-run wizard now embeds email/Google sign-in, claims or handles trial state, refreshes signed entitlement/config snapshots, triggers cloud sync, and shows a plan snapshot before Finish setup.
+  - Added `FirstRunWizard.test.tsx` for the email sign-in → trial claim → refresh → finish path.
+  - Verification passed: `pnpm --filter @lumen/desktop test -- src/components/FirstRunWizard.test.tsx`, `pnpm --filter @lumen/desktop typecheck`, Biome check for touched wizard files, `cargo fmt --check`, `cargo check -p lumen`.
+  - Remaining: release QA smoke with real configured Supabase/API trial-claim account.
