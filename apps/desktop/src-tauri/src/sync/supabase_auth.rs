@@ -428,6 +428,12 @@ pub fn is_supabase_env_configured() -> bool {
 }
 
 fn supabase_url_trimmed() -> Option<String> {
+    if let Some(v) = option_env!("LUMEN_SUPABASE_URL") {
+        let t = v.trim();
+        if !t.is_empty() {
+            return Some(t.trim_end_matches('/').to_string());
+        }
+    }
     let v = std::env::var("LUMEN_SUPABASE_URL").ok()?;
     let t = v.trim();
     if t.is_empty() {
@@ -438,6 +444,12 @@ fn supabase_url_trimmed() -> Option<String> {
 }
 
 fn supabase_anon_key_trimmed() -> Option<String> {
+    if let Some(v) = option_env!("LUMEN_SUPABASE_ANON_KEY") {
+        let t = v.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
     let v = std::env::var("LUMEN_SUPABASE_ANON_KEY").ok()?;
     let t = v.trim();
     if t.is_empty() {
