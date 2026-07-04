@@ -1,6 +1,6 @@
 # Lumen ticket status board
 
-**Updated:** 2026-07-04 (LUM-0017 speaker turn-boundary fix; LUM-0029 Done)  
+**Updated:** 2026-07-05 (redesign research loop: LUM-0031/LUM-0032 In Progress)  
 **Rule:** Update this board whenever a ticket status changes.
 
 ## Done
@@ -32,6 +32,9 @@
 
 | Ticket | Title | Track | Priority | Notes |
 |---|---|---|---|---|
+| [LUM-0030](./tickets/operations/LUM-0030-lumen-2-redesign-program-command-center.md) | Lumen 2.0 redesign program command center | operations | P0 | Program plan, tickets, handoff protocol, and roadmap reset in progress. |
+| [LUM-0031](./tickets/dashboard-landing/LUM-0031-competitive-product-research-and-feature-synthesis.md) | Competitive product research and feature synthesis | dashboard-landing | P0 | Market axes + wedge captured; feature-requirement matrix remains. |
+| [LUM-0032](./tickets/desktop-quality/LUM-0032-speech-vendor-benchmark-and-routing-decision.md) | Speech vendor benchmark and routing decision | desktop-quality | P0 | Vendor landscape captured; measured fixture benchmark remains. |
 | [LUM-0010](./tickets/desktop-quality/LUM-0010-first-run-cloud-onboarding.md) | First-run cloud onboarding | desktop-quality | P0 | Route-to-sign-in implemented; embedded trial activation remains. |
 | [LUM-0013](./tickets/dashboard-landing/LUM-0013-dashboard-performance-and-data-loading.md) | Dashboard performance and data loading | dashboard-landing | P1 | Cancellation/pagination baseline done; bulk summaries remain. |
 | [LUM-0017](./tickets/desktop-quality/LUM-0017-speaker-identification-quality.md) | Speaker identification quality | desktop-quality | P0 | Turn-boundary final speaker blip fix landed; broader fixture-driven QA remains. |
@@ -45,6 +48,16 @@
 
 | Ticket | Title | Track | Priority |
 |---|---|---|---|
+| [LUM-0033](./tickets/cloud-platform/LUM-0033-cloud-sync-data-platform-reset.md) | Cloud sync and data platform reset | cloud-platform | P0 |
+| [LUM-0034](./tickets/desktop-quality/LUM-0034-desktop-ui-ux-redesign-and-theme-system.md) | Desktop UI/UX redesign and theme system | desktop-quality | P0 |
+| [LUM-0035](./tickets/dashboard-landing/LUM-0035-meeting-calendar-and-app-integrations.md) | Meeting calendar and app integrations | dashboard-landing | P1 |
+| [LUM-0036](./tickets/desktop-quality/LUM-0036-mobile-tablet-and-cross-platform-strategy.md) | Mobile, tablet, iOS, and Android strategy | desktop-quality | P2 |
+| [LUM-0037](./tickets/dashboard-landing/LUM-0037-admin-dashboard-redesign-operator-console.md) | Admin dashboard redesign as operator console | dashboard-landing | P0 |
+| [LUM-0038](./tickets/dashboard-landing/LUM-0038-landing-seo-growth-and-checkout-redesign.md) | Landing, SEO, growth, and checkout redesign | dashboard-landing | P0 |
+| [LUM-0039](./tickets/cloud-platform/LUM-0039-payment-gateway-and-global-subscription-review.md) | Payment gateway and global subscription review | cloud-platform | P0 |
+| [LUM-0040](./tickets/operations/LUM-0040-ai-loop-engineering-and-agent-automation.md) | AI Loop Engineering and agent automation | operations | P0 |
+| [LUM-0041](./tickets/operations/LUM-0041-privacy-security-compliance-redesign-review.md) | Privacy, security, and compliance redesign review | operations | P0 |
+| [LUM-0042](./tickets/desktop-quality/LUM-0042-quality-regression-fixtures-and-design-qa-harness.md) | Quality regression fixtures and design QA harness | desktop-quality | P1 |
 | [LUM-0023](./tickets/desktop-quality/LUM-0023-regression-fixtures-for-core-quality.md) | Regression fixtures for transcription/speaker/sync | desktop-quality | P1 |
 
 ## Blocked
