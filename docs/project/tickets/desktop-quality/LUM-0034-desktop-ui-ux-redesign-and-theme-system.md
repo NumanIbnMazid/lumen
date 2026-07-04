@@ -1,0 +1,77 @@
+# LUM-0034 — Desktop UI/UX redesign and theme system
+
+**Status:** Todo  
+**Track:** desktop-quality  
+**Priority:** P0  
+**Owner:** Unassigned  
+**Created:** 2026-07-05  
+**Updated:** 2026-07-05  
+**Related:** `docs/project/redesign/2026-lumen-ai-meeting-platform-redesign.md`
+
+## Problem
+
+The current app does not meet the desired professional product quality. Desktop IA, live meeting UX, speaker repair, settings, and all themes need a cohesive redesign.
+
+## Goals
+
+- Redesign desktop information architecture.
+- Implement token-driven Midnight, Eclipse, and Daybreak themes.
+- Create Live Meeting, Meetings Library, Speaker Studio, Automations, and Settings surfaces.
+- Retire or reconcile conflicting current setup.
+
+## Non-goals
+
+- Mobile app implementation.
+- Vendor benchmark implementation except surfaces needed to expose decisions.
+
+## User stories
+
+- As the product owner, I want this work represented in a durable ticket so any AI agent can resume without relying on chat history.
+
+## Scope
+
+### In scope
+
+- Redesign desktop information architecture.
+- Implement token-driven Midnight, Eclipse, and Daybreak themes.
+- Create Live Meeting, Meetings Library, Speaker Studio, Automations, and Settings surfaces.
+- Retire or reconcile conflicting current setup.
+
+### Out of scope
+
+- Mobile app implementation.
+- Vendor benchmark implementation except surfaces needed to expose decisions.
+
+## Implementation plan
+
+- `apps/desktop/src/*` — React app routes/components.
+- `packages/ui/src/*` — tokens/components.
+- `apps/desktop/src-tauri/*` — window/state integration only as needed.
+- `briefs/0009-app-redesign.md` — supersede/update.
+
+## Data model / migrations
+
+None for planning. Any implementation ticket that changes data shapes must update `packages/shared-contracts` first and document migrations/rollback.
+
+## Acceptance criteria
+
+- [ ] All new colors use `--lumen-*` tokens.
+- [ ] Navigation works across redesigned surfaces.
+- [ ] Live meeting UX handles active/idle states.
+- [ ] Speaker repair UX supports reassign/merge/split flows at design level.
+- [ ] Design review screenshots are captured before marking done.
+
+## Verification
+
+- [ ] Review linked docs/tickets for consistency.
+- [ ] Run targeted tests/typechecks once implementation touches code.
+- [ ] Confirm `docs/project/status-board.md` is updated with the current status.
+
+## Risks / edge cases
+
+- Scope is large; split into smaller follow-up tickets before implementation if any slice exceeds 1-3 days.
+- Agent handoff can fail if progress is stored only in chat; keep notes in this file.
+
+## Notes / updates
+
+- 2026-07-05 — Ticket created for Lumen 2.0 redesign planning.

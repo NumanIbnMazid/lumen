@@ -1,0 +1,96 @@
+# Lumen redesign agent handoff
+
+**Last updated:** 2026-07-05 (research loop)  
+**Branch:** `redesign/lumen-ai-meeting-platform`  
+**Current program ticket:** `LUM-0030`  
+**Current phase:** Phase 0 — Program setup and research
+
+## Read first, in order
+
+1. `AGENTS.md`
+2. `docs/project/README.md`
+3. `docs/project/PROCESS.md`
+4. `docs/project/ROADMAP.md`
+5. `docs/project/status-board.md`
+6. `docs/project/redesign/2026-lumen-ai-meeting-platform-redesign.md`
+7. The specific `docs/project/tickets/**/LUM-####-*.md` ticket you are working on
+
+## Current decision state
+
+- Continue in the existing monorepo.
+- Work is isolated on `redesign/lumen-ai-meeting-platform`.
+- Use GitHub Issues + GitHub Projects v2 as the external/free automation board, while keeping repo-local tickets canonical.
+- Keep Paddle as the default payment gateway/Merchant of Record unless onboarding/payout verification blocks it.
+- Do not switch speech vendors yet. Build benchmarks first; measure Bengali, code-switching, live latency, diarization, and cost.
+- Use Supabase Postgres/Auth as the SaaS control plane; local SQLite + SQLCipher remains the desktop offline cache.
+- Treat AI Loop Engineering as an operations system: small tickets, state on disk, verification logs, retryable loops, and explicit notification rules.
+
+## How to resume after token/model/provider switch
+
+1. Run `git status --short --branch`.
+2. Open this handoff and the active ticket.
+3. If no active ticket is obvious, choose the top `In Progress` ticket in `docs/project/status-board.md`.
+4. Do not start implementation unless the ticket exists and is `Ready` or `In Progress`.
+5. Before editing code, update the ticket note with what you are about to do.
+6. After every meaningful milestone, update:
+   - this file;
+   - the active ticket `Notes / updates` section;
+   - `docs/project/status-board.md` if status changed.
+7. Run the narrowest verification command for the touched app/package.
+8. If verification is too expensive or blocked, record the exact blocker and next command.
+
+## Loop checkpoint template
+
+Use this block at the bottom of the active ticket after each loop:
+
+```markdown
+- YYYY-MM-DD — Loop checkpoint:
+  - Agent/model:
+  - Files changed:
+  - Verification run:
+  - Result:
+  - Remaining work:
+  - Blockers:
+```
+
+## Notification policy
+
+Notify the owner only when blocked by external credentials, paid-provider limits, legal/payment account setup, or a decision that materially changes scope.
+
+Preferred notification channels, in order:
+
+1. Email to `numanibnmazid@gmail.com` via configured transactional email provider.
+2. WhatsApp to `+8801685238317` only after the WhatsApp provider is configured outside the repo.
+
+Never commit notification secrets. Use environment variables only.
+
+Notification subject format:
+
+```text
+[Lumen AI Loop][<ticket id>][<branch>] <short blocker>
+```
+
+Notification body must include:
+
+- repo path;
+- branch;
+- ticket;
+- exact blocker;
+- what was already tried;
+- what the owner needs to do;
+- safe command to resume.
+
+## Open blockers
+
+- External accounts are not configured from this session: Paddle, Supabase, Cloudflare, Google/Microsoft calendar, Zoom, Teams, Slack, email/WhatsApp notification provider.
+- AI credit reset detection depends on provider-specific CLI/API error messages; no runner exists yet.
+- Competitor admin panels are not publicly accessible without accounts; research should use public docs, screenshots, trial accounts when available, and user-provided credentials only when explicitly shared.
+
+## Next best action
+
+Research loop done for `LUM-0031`/`LUM-0032`/`LUM-0039`; findings in `docs/project/redesign/research-findings-2026-07-05.md`.
+
+Next agent should:
+1. Build the competitor feature-requirement matrix (`LUM-0031`) and create per-feature implementation tickets.
+2. Build speech benchmark fixtures + harness (`LUM-0032`) and record measured WER/CER/DER/latency/cost.
+3. Then run the `/autoplan` gate on the redesign plan before starting `LUM-0034` desktop UI code.

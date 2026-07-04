@@ -1,7 +1,7 @@
 # Lumen whole-project roadmap
 
-**Updated:** 2026-06-27  
-**Primary program:** Cloud monetization platform + desktop quality hardening  
+**Updated:** 2026-07-05  
+**Primary program:** Lumen 2.0 AI meeting platform redesign + cloud monetization hardening  
 **Canonical ticket board:** [status-board.md](./status-board.md)
 
 ## Product direction
@@ -86,13 +86,28 @@ Key outcomes:
 - CI verifies affected apps;
 - support runbooks exist for auth, billing, usage, transcription, and sync incidents.
 
+### Phase F — Lumen 2.0 AI meeting platform redesign
+
+**Objective:** Redesign the product from strategy through ship using the gstack loop, with durable tickets and agent handoff so work can continue across AI models/providers.
+
+**Tickets:** LUM-0030 through LUM-0042  
+**Status:** In Progress / Todo.
+
+Key outcomes:
+
+- competitive research from Jamie, Fireflies, Fathom, tl;dv, Otter, Granola, Krisp, and adjacent products is converted into Lumen-specific product decisions;
+- desktop, dashboard, landing, themes, integrations, mobile strategy, and admin/operator tooling are redesigned coherently;
+- Bengali and multilingual speech quality are benchmarked before final vendor selection;
+- cloud sync, payment, privacy, security, and project automation are reviewed before implementation;
+- AI Loop Engineering makes each work unit resumable by another agent after token/model/provider switches.
+
 ## Current priority order
 
-1. Complete launch QA and smoke scripts for managed cloud flows (`LUM-0021`).
-2. Finish full first-run trial activation inside desktop, not only route-to-sign-in (`LUM-0010`).
-3. Add high-signal transcription/speaker QA fixtures (`LUM-0017`, `LUM-0018`).
-4. Improve dashboard scalability beyond current pagination/cancellation baseline (`LUM-0013`).
-5. Add observability/diagnostics dashboards and support export (`LUM-0022`).
+1. Stabilize the Lumen 2.0 redesign command center and handoff (`LUM-0030`).
+2. Complete competitive/product synthesis and speech vendor benchmark planning (`LUM-0031`, `LUM-0032`).
+3. Lock the desktop UI/theme redesign and dashboard/landing IA before broad implementation (`LUM-0034`, `LUM-0037`, `LUM-0038`).
+4. Review cloud sync, payment, privacy/security, and loop automation choices (`LUM-0033`, `LUM-0039`, `LUM-0040`, `LUM-0041`).
+5. Continue launch QA and observability hardening for existing managed cloud flows (`LUM-0021`, `LUM-0022`).
 
 ## Maintenance rules
 
