@@ -1621,13 +1621,19 @@ export function createApp(deps: AppDeps): Hono {
     if (denied) return denied;
     let query: ApiCallLogQuery;
     try {
+      const userId = c.req.query('userId');
+      const userEmail = c.req.query('userEmail');
+      const provider = c.req.query('provider');
+      const operation = c.req.query('operation');
+      const status = c.req.query('status');
+      const meetingId = c.req.query('meetingId');
       query = parseApiCallLogQuery({
-        userId: c.req.query('userId'),
-        userEmail: c.req.query('userEmail'),
-        provider: c.req.query('provider'),
-        operation: c.req.query('operation'),
-        status: c.req.query('status'),
-        meetingId: c.req.query('meetingId'),
+        ...(userId ? { userId } : {}),
+        ...(userEmail ? { userEmail } : {}),
+        ...(provider ? { provider } : {}),
+        ...(operation ? { operation } : {}),
+        ...(status ? { status } : {}),
+        ...(meetingId ? { meetingId } : {}),
         fromMs: parseQueryEpoch(c.req.query('from')),
         toMs: parseQueryEpoch(c.req.query('to')),
         limit: parseQueryEpoch(c.req.query('limit')),

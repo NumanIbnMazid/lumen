@@ -44,6 +44,7 @@ const planRevision: PlanRevision = {
   technical: { ...config },
   effectiveFrom: 1_700_000_000_000,
   isPublic: true,
+  paddlePriceId: null,
 };
 
 describe('config contracts', () => {
@@ -86,6 +87,7 @@ describe('subscription + trial contracts', () => {
       userId: 'user_1',
       orgId: null,
       paddleSubscriptionId: 'pad_1',
+      paddleCustomerId: null,
       status: 'active',
       planRevisionId: 'rev_pro_1',
       currentPeriodEnd: 1_800_000_000_000,

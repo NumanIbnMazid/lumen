@@ -154,7 +154,7 @@ export function mergeSpeechmaticsBreakdownWithSnapshots(args: {
         (portalSeconds > 0 ? sttCostUsd(portalSeconds, rates('speechmatics', sku)) : null);
       merged.push({
         id: `sm_${entry.channel}`,
-        label: CHANNEL_LABEL[entry.channel],
+        label: CHANNEL_LABEL[entry.channel] ?? entry.channel,
         provider: 'speechmatics',
         channel: entry.channel,
         billableSeconds: internal?.billableSeconds ?? null,
@@ -253,7 +253,7 @@ export function portalBreakdownRowsFromEntries(
       totalSeconds > 0 ? (totalReportedCostUsd * entry.billableSeconds) / totalSeconds : 0;
     return {
       id: `portal_${entry.channel}`,
-      label: CHANNEL_LABEL[entry.channel],
+      label: CHANNEL_LABEL[entry.channel] ?? entry.channel,
       provider: 'speechmatics' as const,
       channel: entry.channel,
       billableSeconds: entry.billableSeconds,

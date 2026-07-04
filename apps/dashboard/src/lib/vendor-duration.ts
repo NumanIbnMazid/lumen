@@ -6,10 +6,17 @@ export function parseDurationToSeconds(input: string): number | null {
     const parts = trimmed.split(':').map((p) => Number.parseFloat(p));
     if (parts.some((p) => !Number.isFinite(p))) return null;
     if (parts.length === 3) {
-      return Math.round(parts[0] * 3600 + parts[1] * 60 + parts[2]);
+      const h = parts[0];
+      const m = parts[1];
+      const s = parts[2];
+      if (h === undefined || m === undefined || s === undefined) return null;
+      return Math.round(h * 3600 + m * 60 + s);
     }
     if (parts.length === 2) {
-      return Math.round(parts[0] * 3600 + parts[1] * 60);
+      const h = parts[0];
+      const m = parts[1];
+      if (h === undefined || m === undefined) return null;
+      return Math.round(h * 3600 + m * 60);
     }
     return null;
   }

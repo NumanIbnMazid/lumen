@@ -362,7 +362,7 @@ LUMEN_PADDLE_PRICES_JSON='{"rev_starter_1":"pri_01...","rev_pro_1":"pri_01...","
 **Server API key (account page — saved cards + billing portal):**
 
 1. Paddle Sandbox → **Developer tools** → **Authentication** → create an **API key**.
-2. Root `.env`: `LUMEN_PADDLE_API_KEY=pdl_sdbx_apikey_…` (sandbox keys contain `_sdbx`).
+2. Root `.env`: `LUMEN_PADDLE_API_KEY=<your sandbox API key>` (sandbox keys contain `_sdbx`).
 3. Restart `pnpm dev:cloud`. Signed-in users open http://127.0.0.1:1450/account for plan,
    usage, saved cards, and Paddle portal links (invoices, update card, cancel).
 

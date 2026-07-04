@@ -416,11 +416,11 @@ export function VendorOpsPage() {
             <StatCard
               label="Internal est. (Lumen)"
               value={formatUsd(costSummary?.internalEstCostUsd ?? summary.totalEstCostUsd)}
-              hint={
-                costSummary
-                  ? `${costSummary.internalBillableHours.toFixed(2)} hr STT in ledger`
-                  : undefined
-              }
+              {...(costSummary
+                ? {
+                    hint: `${costSummary.internalBillableHours.toFixed(2)} hr STT in ledger`,
+                  }
+                : {})}
             />
             <StatCard
               label="Vendor API (Speechmatics)"

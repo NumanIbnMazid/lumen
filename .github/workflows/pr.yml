@@ -116,6 +116,7 @@ jobs:
   lint-python:
     name: Lint (Python)
     runs-on: ubuntu-latest
+    if: hashFiles('apps/sidecar/pyproject.toml') != ''
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
@@ -131,6 +132,7 @@ jobs:
   test-python:
     name: Test (Python)
     runs-on: ubuntu-latest
+    if: hashFiles('apps/sidecar/pyproject.toml') != ''
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
