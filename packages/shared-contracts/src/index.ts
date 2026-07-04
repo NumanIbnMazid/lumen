@@ -60,6 +60,24 @@ export {
 } from './providers.js';
 
 export {
+  CAPABILITIES,
+  Capability,
+  CapabilityRoute,
+  KNOWN_VENDOR_IDS,
+  VENDOR_AUTH_MODES,
+  VENDOR_ROUTE_SELECTOR_KINDS,
+  VENDOR_STATUSES,
+  Vendor,
+  VendorAuthMode,
+  VendorChangeSideEffectPreview,
+  VendorId,
+  VendorRouteSelector,
+  VendorRouteSelectorKind,
+  VendorRoutingPolicy,
+  VendorStatus,
+} from './vendor-routing.js';
+
+export {
   EntitlementSnapshot,
   SignedConfig,
   SignedEntitlement,

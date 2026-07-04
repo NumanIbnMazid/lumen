@@ -1,6 +1,6 @@
 # Lumen redesign agent handoff
 
-**Last updated:** 2026-07-05 (research loop)  
+**Last updated:** 2026-07-05 (LUM-0043 contracts slice)  
 **Branch:** `redesign/lumen-ai-meeting-platform`  
 **Current program ticket:** `LUM-0030`  
 **Current phase:** Phase 0 — Program setup and research
@@ -92,8 +92,17 @@ Notification body must include:
 Research loop done for `LUM-0031`/`LUM-0032`/`LUM-0039`; findings in `docs/project/redesign/research-findings-2026-07-05.md`.
 
 Next agent should:
-1. Build the competitor feature-requirement matrix (`LUM-0031`) and create per-feature implementation tickets.
+1. Continue `LUM-0043`: add `packages/ai-providers` capability interfaces/registry and wrap current API providers behind adapters.
 2. Build speech benchmark fixtures + harness (`LUM-0032`) and record measured WER/CER/DER/latency/cost.
 3. Then run the `/autoplan` gate on the redesign plan before starting `LUM-0034` desktop UI code.
 
 Reference docs added this session: `competitive-feature-matrix.md`, `vendor-routing-architecture.md`, `research-findings-2026-07-05.md`.
+
+## Latest loop checkpoint
+
+- 2026-07-05 — `LUM-0043` contracts slice complete:
+  - Added `packages/shared-contracts/src/vendor-routing.ts`.
+  - Exported vendor routing schemas from `packages/shared-contracts/src/index.ts`.
+  - Extended `UsageEventMetadata` with `vendorId` + `capability` while keeping legacy `provider`.
+  - Added shared-contract tests for open vendor IDs, vendor registry records, routing policies, usage metadata, and side-effect previews.
+  - Verification passed: `pnpm --filter @lumen/shared-contracts test` and `pnpm --filter @lumen/shared-contracts typecheck`.

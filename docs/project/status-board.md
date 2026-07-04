@@ -1,6 +1,6 @@
 # Lumen ticket status board
 
-**Updated:** 2026-07-05 (added LUM-0043 vendor routing architecture; research loop)  
+**Updated:** 2026-07-05 (LUM-0043 contracts-first implementation started)  
 **Rule:** Update this board whenever a ticket status changes.
 
 ## Done
@@ -35,6 +35,7 @@
 | [LUM-0030](./tickets/operations/LUM-0030-lumen-2-redesign-program-command-center.md) | Lumen 2.0 redesign program command center | operations | P0 | Program plan, tickets, handoff protocol, and roadmap reset in progress. |
 | [LUM-0031](./tickets/dashboard-landing/LUM-0031-competitive-product-research-and-feature-synthesis.md) | Competitive product research and feature synthesis | dashboard-landing | P0 | Market axes + wedge captured; feature-requirement matrix remains. |
 | [LUM-0032](./tickets/desktop-quality/LUM-0032-speech-vendor-benchmark-and-routing-decision.md) | Speech vendor benchmark and routing decision | desktop-quality | P0 | Vendor landscape captured; measured fixture benchmark remains. |
+| [LUM-0043](./tickets/cloud-platform/LUM-0043-vendor-abstraction-and-routing-platform.md) | Vendor abstraction, capability routing, hot-swap side effects | cloud-platform | P0 | Contracts-first implementation started; shared-contracts slice passing. |
 | [LUM-0010](./tickets/desktop-quality/LUM-0010-first-run-cloud-onboarding.md) | First-run cloud onboarding | desktop-quality | P0 | Route-to-sign-in implemented; embedded trial activation remains. |
 | [LUM-0013](./tickets/dashboard-landing/LUM-0013-dashboard-performance-and-data-loading.md) | Dashboard performance and data loading | dashboard-landing | P1 | Cancellation/pagination baseline done; bulk summaries remain. |
 | [LUM-0017](./tickets/desktop-quality/LUM-0017-speaker-identification-quality.md) | Speaker identification quality | desktop-quality | P0 | Turn-boundary final speaker blip fix landed; broader fixture-driven QA remains. |
@@ -48,7 +49,6 @@
 
 | Ticket | Title | Track | Priority |
 |---|---|---|---|
-| [LUM-0043](./tickets/cloud-platform/LUM-0043-vendor-abstraction-and-routing-platform.md) | Vendor abstraction, capability routing, hot-swap side effects | cloud-platform | P0 (Ready) |
 | [LUM-0033](./tickets/cloud-platform/LUM-0033-cloud-sync-data-platform-reset.md) | Cloud sync and data platform reset | cloud-platform | P0 |
 | [LUM-0034](./tickets/desktop-quality/LUM-0034-desktop-ui-ux-redesign-and-theme-system.md) | Desktop UI/UX redesign and theme system | desktop-quality | P0 |
 | [LUM-0035](./tickets/dashboard-landing/LUM-0035-meeting-calendar-and-app-integrations.md) | Meeting calendar and app integrations | dashboard-landing | P1 |
