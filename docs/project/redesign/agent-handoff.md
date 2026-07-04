@@ -106,3 +106,10 @@ Reference docs added this session: `competitive-feature-matrix.md`, `vendor-rout
   - Extended `UsageEventMetadata` with `vendorId` + `capability` while keeping legacy `provider`.
   - Added shared-contract tests for open vendor IDs, vendor registry records, routing policies, usage metadata, and side-effect previews.
   - Verification passed: `pnpm --filter @lumen/shared-contracts test` and `pnpm --filter @lumen/shared-contracts typecheck`.
+
+- 2026-07-05 — `LUM-0043` ai-providers slice complete:
+  - `packages/ai-providers/src/index.ts` now defines capability interfaces and `ProviderRegistry`.
+  - Fake adapters cover batch STT and recap/chat LLM for tests.
+  - `packages/ai-providers/package.json` now depends on `@lumen/shared-contracts`.
+  - Verification passed: `pnpm --filter @lumen/ai-providers lint`, `test`, `typecheck`.
+  - Next: wrap current `apps/api/src/providers/*` implementations behind the registry/policy resolver, or add billing-core side-effect preview helpers.
