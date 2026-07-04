@@ -9,7 +9,9 @@ use serde_json::json;
 use crate::sync::supabase_auth;
 
 use super::entitlements::{store_config, store_entitlement};
-use super::types::{CloudStatusPayload, SessionTokenResponse, SignedConfig, SignedEntitlement};
+use super::types::{
+    CloudStatusPayload, SessionTokenResponse, SignedConfig, SignedEntitlement, TrialClaimPayload,
+};
 
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
 const LLM_TIMEOUT_SECS: u64 = 300;
@@ -143,6 +145,41 @@ pub fn refresh_platform_cache() -> Result<(), String> {
     fetch_entitlements()?;
     fetch_config()?;
     Ok(())
+}
+
+pub fn claim_trial(device_fingerprint: &str) -> Result<TrialClaimPayload, String> {
+    let fingerprint = device_fingerprint.trim();
+    if fingerprint.len() < 8 {
+        return Err("device fingerprint unavailable".to_string());
+    }
+    let base = api_base_url().ok_or_else(|| "LUMEN_API_URL not configured".to_string())?;
+    let token = bearer_token()?;
+    let url = format!("{}/trial/claim", base.trim_end_matches('/'));
+    let resp = client(DEFAULT_TIMEOUT_SECS)?
+        .post(&url)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Content-Type", "application/json")
+        .json(&json!({ "deviceFingerprint": fingerprint }))
+        .send()
+        .map_err(|e| format!("trial claim request failed: {e}"))?;
+    let status = resp.status();
+    let body = resp.text().map_err(|e| format!("trial claim body: {e}"))?;
+    if status.is_success() {
+        return serde_json::from_str(&body).map_err(|e| format!("trial claim json: {e}"));
+    }
+    if status.as_u16() == 409 {
+        let reason = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
+            .unwrap_or_else(|| "conflict".to_string());
+        return Ok(TrialClaimPayload {
+            ok: false,
+            minutes: None,
+            ai_credits: None,
+            reason: Some(reason),
+        });
+    }
+    Err(format!("trial claim http {status}: {body}"))
 }
 
 pub fn mint_session_token(session_id: &str) -> Result<SessionTokenResponse, String> {
