@@ -1,7 +1,7 @@
 // Parses the canonical repo-local ticket board and ticket files.
 // Pure Node, no dependencies, so any agent/runtime can run it.
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -42,15 +42,17 @@ export function listTicketFiles(dir = TICKETS_DIR) {
 /** Parse one ticket file into a structured record. */
 export function parseTicket(path) {
   const body = readFileSync(path, 'utf8');
-  const idMatch = body.match(/LUM-\d{4}/);
-  const titleMatch = body.match(/^#\s+(LUM-\d{4})\s+—\s+(.+)$/m);
+  const filenameId = basename(path).match(/^(LUM-\d{4})/)?.[1] ?? null;
+  const bodyId = body.match(/LUM-\d{4}/)?.[0] ?? null;
+  const id = filenameId ?? bodyId;
+  const titleMatch = body.match(/^#\s+(?:LUM-\d{4}|LUM)\s+—\s+(.+)$/m);
   const track = readFieldFromTicket(body, 'Track');
   const status = readFieldFromTicket(body, 'Status');
   const priorityRaw = readFieldFromTicket(body, 'Priority');
   const priority = priorityRaw ? (priorityRaw.match(/P[0-3]/)?.[0] ?? priorityRaw) : null;
   return {
-    id: idMatch ? idMatch[0] : null,
-    title: titleMatch ? titleMatch[2].trim() : null,
+    id,
+    title: titleMatch ? titleMatch[1].trim() : null,
     track: track ?? null,
     status: status ? status.replace(/\s*\(.*\)\s*$/, '').trim() : null,
     priority,

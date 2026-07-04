@@ -1,6 +1,6 @@
 # LUM-0044 — GitHub board + PR automation (free, agent-driven)
 
-**Status:** Blocked  
+**Status:** In Progress  
 **Track:** operations  
 **Priority:** P1  
 **Owner:** Unassigned  
@@ -12,8 +12,7 @@
 
 The owner wants a free project-management board with automated tickets, status
 updates, and PR creation that AI agents can drive. Repo-local tickets exist and
-are canonical, but there is no external mirror or PR automation, and the `gh` CLI
-token is currently invalid so nothing can be pushed to GitHub yet.
+are canonical, but there is no external mirror or PR automation, the `gh` CLI token was invalid initially, then refreshed; the sync is now partially complete and resumable.
 
 ## Goals
 
@@ -47,7 +46,9 @@ token is currently invalid so nothing can be pushed to GitHub yet.
 ## Implementation plan
 
 - Document the design (done: `project-board-automation.md`).
-- After `gh` re-auth: implement `gh-sync.mjs` and a PR automation workflow.
+- Implement `gh-sync.mjs` and CLI wrapper (in progress; dry-run/test passing).
+- Resume idempotent live sync after partial run created project/items.
+- Add PR automation workflow after issue/project mirror is complete.
 
 ## Data model / migrations
 
@@ -55,7 +56,7 @@ None.
 
 ## Acceptance criteria
 
-- [ ] `gh auth status` succeeds (owner action).
+- [x] `gh auth status` succeeds.
 - [ ] Each repo-local ticket has a matching GitHub issue with an `LUM-####` marker.
 - [ ] Ticket status maps to the Project column automatically.
 - [ ] Opening/merging a PR moves the linked issue column.
@@ -64,16 +65,19 @@ None.
 ## Verification
 
 - [ ] `gh auth status`
-- [ ] Dry-run sync prints planned issue/column changes before applying.
-- [ ] `docs/project/status-board.md` reflects the current status.
+- [x] Dry-run sync prints planned issue/column changes before applying.
+- [x] `docs/project/status-board.md` reflects the current status.
 
 ## Risks / edge cases
 
 - Duplicate issues if matching is not idempotent — always match by `LUM-####`.
-- Rate limits on bulk sync — batch and back off.
+- Rate limits on bulk sync — current script was refactored to cache issue/item lists and retry/back off.
+- Previous live run hit GraphQL rate limit after partially syncing; rerun is idempotent.
 
 ## Notes / updates
 
 - 2026-07-05 — Opened. Design documented. BLOCKED on owner running
   `gh auth login -h github.com`; token for `NumanIbnMazid` is invalid in this
   environment, so GitHub mirroring/PR automation cannot proceed yet.
+
+- 2026-07-05 — GitHub auth refreshed and project sync started. Created/reused GitHub Project **Lumen Redesign** (#2) and mirrored at least `LUM-0001` (issue #41). Live sync hit GitHub GraphQL API rate limit after project reached 35 items. Rate limit later reset to full (`5000/5000`). Script was updated to cache issues/project items, add retry/backoff, link project to repo, parse all legacy tickets (`LUM-0001` onward), and expose `pnpm loop:github-sync:live`. Next session should run `pnpm loop:github-sync:live` to finish remaining tickets, then verify project has 44 items.

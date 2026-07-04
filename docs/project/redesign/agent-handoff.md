@@ -132,8 +132,9 @@ Reference docs added this session: `competitive-feature-matrix.md`, `vendor-rout
   - Safety: default `--dry-run`; `--live` refuses unattended agent spawn until the
     human-gated checklist in `ai-loop-engineering.md` is satisfied.
   - Environment: OpenClaw gateway is running with WhatsApp+Anthropic (usable for
-    notifications now); OpenClaw `coding-agent` disabled + global workspace (needs
-    `openclaw configure` to become a repo executor); `gh` token invalid.
+  - OpenClaw executor configured (2026-07-05): `lumen` agent on repo workspace,
+    model `fugu-api-sakana-ai/fugu`, ACP harness `openclaw` (not Cursor). See
+    `openclaw-setup.md`. `gh` token still invalid (blocks `LUM-0044`).
   - New docs: `openclaw-setup.md`, `project-board-automation.md`. New ticket `LUM-0044` (Blocked on `gh` auth).
   - Verification: `pnpm loop:test` → 12/12 pass; dry-run and notify-test verified.
 
@@ -157,3 +158,29 @@ Reference docs added this session: `competitive-feature-matrix.md`, `vendor-rout
   `docs/project/redesign/requirements-traceability.md`.
 - Owner credential/setup index (what the agent can't do without a login) is in
   `docs/project/redesign/owner-setup-and-credentials.md`.
+
+
+## Saved session — 2026-07-05 GitHub/OpenClaw automation pause
+
+Stopped because the user asked to save and start a new session. Resume state:
+
+- Branch: `redesign/lumen-ai-meeting-platform`.
+- Working goal: `LUM-0044` GitHub board + PR automation, after `gh` auth refresh.
+- `gh auth status` succeeds with repo + project scopes.
+- GitHub Project **Lumen Redesign** exists as user project #2 and currently has 35 items.
+- Example mirrored issue: `LUM-0001` → `https://github.com/NumanIbnMazid/lumen/issues/41`.
+- First live sync command hit GitHub GraphQL rate limit after partial success; rate limit later reset to full (`5000/5000`).
+- Code changes in this save add/refine:
+  - `scripts/ai-loop/lib/gh-sync.mjs`
+  - `scripts/ai-loop/github-sync.mjs`
+  - `scripts/ai-loop/lib/gh-sync.test.mjs`
+  - board parser legacy-ticket fix (`LUM-0001` onward)
+  - `pnpm loop:github-sync:live`
+  - `.gitignore` for local OpenClaw workspace files
+- Next command for the next session: `pnpm loop:github-sync:live`. The sync is idempotent. After it finishes, verify project #2 has 44 items, then update `LUM-0044` acceptance criteria and add PR automation workflow.
+- Verification already run this session before save:
+  - `pnpm loop:test` → 15 tests pass.
+  - `pnpm exec biome check scripts/ai-loop` → clean.
+  - Dry-run sync covers 44 tickets (`LUM-0001` through `LUM-0044`).
+
+Do not commit local OpenClaw workspace template files (`HEARTBEAT.md`, `IDENTITY.md`, `SOUL.md`, `TOOLS.md`, `USER.md`, `openclaw-workspace-state.json`); they are now gitignored.

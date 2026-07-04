@@ -44,6 +44,14 @@ docs/project/redesign/loop-runs/*
 # Claude Code internal files
 .claude/
 
+# OpenClaw local workspace files (machine-local, may contain personal memory)
+/HEARTBEAT.md
+/IDENTITY.md
+/SOUL.md
+/TOOLS.md
+/USER.md
+/openclaw-workspace-state.json
+
 # Secrets — never commit these
 .env
 .env.*
