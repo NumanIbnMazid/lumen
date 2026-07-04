@@ -1,4 +1,4 @@
-import type { PlanRevision, Provider, ProviderRateCard, RateUnit } from '@lumen/shared-contracts';
+import type { PlanRevision, ProviderRateCard, RateUnit, VendorId } from '@lumen/shared-contracts';
 import { makeRateLookup } from './catalog.js';
 import { estimateRevisionCogsUsd, liveSkuForAccuracy } from './drift.js';
 import { PADDLE_FEE, type PaymentFee, breakEvenHours, computeMargin } from './margin.js';
@@ -6,7 +6,7 @@ import type { VendorPriceObservation } from './vendor-pricing.js';
 
 export interface RateCardComparisonRow {
   cardId: string | null;
-  provider: Provider;
+  provider: VendorId;
   sku: string;
   unit: RateUnit;
   label: string;
@@ -20,7 +20,7 @@ export interface RateCardComparisonRow {
 }
 
 export function lookupVendorReference(
-  provider: Provider,
+  provider: VendorId,
   sku: string,
   unit: RateUnit,
   reference: readonly VendorPriceObservation[]

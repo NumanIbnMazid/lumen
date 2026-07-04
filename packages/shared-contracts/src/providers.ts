@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { Count, EpochMs, UsdAmount } from './primitives.js';
+import { VendorId } from './vendor-routing.js';
 
 /**
  * Vendor cost catalogue. Drives COGS/margin math and the price-drift detector.
@@ -19,7 +20,7 @@ export type RateUnit = z.infer<typeof RateUnit>;
 
 export const ProviderRateCard = z.object({
   id: z.string().min(1),
-  provider: Provider,
+  provider: VendorId,
   /** e.g. "rt_enhanced", "rt_standard", "batch_enhanced", "llm:gpt-5-nano". */
   sku: z.string().min(1),
   unit: RateUnit,
@@ -39,7 +40,7 @@ export type PricingAlertStatus = z.infer<typeof PricingAlertStatus>;
 /** Raised when observed vendor cost drifts beyond threshold from the card. */
 export const PricingAlert = z.object({
   id: z.string().min(1),
-  provider: Provider,
+  provider: VendorId,
   sku: z.string().min(1),
   unit: RateUnit,
   previousUnitCostUsd: UsdAmount,

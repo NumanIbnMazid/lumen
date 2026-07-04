@@ -120,3 +120,8 @@ export {
   type UtilizationFraction,
   type UtilizationMarginRow,
 } from './utilization-margin.js';
+
+export {
+  previewVendorChangeSideEffects,
+  type VendorChangePreviewInput,
+} from './vendor-change.js';

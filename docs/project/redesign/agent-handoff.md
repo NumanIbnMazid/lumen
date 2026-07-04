@@ -113,3 +113,10 @@ Reference docs added this session: `competitive-feature-matrix.md`, `vendor-rout
   - `packages/ai-providers/package.json` now depends on `@lumen/shared-contracts`.
   - Verification passed: `pnpm --filter @lumen/ai-providers lint`, `test`, `typecheck`.
   - Next: wrap current `apps/api/src/providers/*` implementations behind the registry/policy resolver, or add billing-core side-effect preview helpers.
+
+- 2026-07-05 — `LUM-0043` billing side-effect preview slice complete:
+  - `ProviderRateCard.provider` and `PricingAlert.provider` now accept open `VendorId`.
+  - `packages/billing-core/src/vendor-change.ts` adds `previewVendorChangeSideEffects`.
+  - Tests added in `packages/billing-core/src/vendor-change.test.ts`.
+  - Verification passed: `pnpm --filter @lumen/shared-contracts test/typecheck`, `pnpm --filter @lumen/billing-core test/typecheck`, `pnpm --filter @lumen/ai-providers test/typecheck`, `pnpm --filter @lumen/api typecheck`, `pnpm --filter @lumen/dashboard typecheck`.
+  - Next: API routing-policy persistence/resolution endpoints, then Dashboard Vendor Registry/Routing Policy UI.
