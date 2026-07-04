@@ -145,3 +145,15 @@ Reference docs added this session: `competitive-feature-matrix.md`, `vendor-rout
    this repo so OpenClaw can run loop turns (see `openclaw-setup.md`).
 3. Optional email alerts: set `LUMEN_NOTIFY_EMAIL_CMD` (and `LUMEN_NOTIFY_EMAIL_TO`)
    to a local send command; WhatsApp already works via OpenClaw.
+
+## Verification + traceability (added 2026-07-05)
+
+- Whole-repo verification is green on this branch:
+  - `pnpm typecheck` → 14/14 packages/apps pass.
+  - `pnpm test` → 85 files / 637 tests pass.
+  - `pnpm biome check .` → 439 files clean.
+  - `pnpm loop:test` → 12/12 pass.
+- Requirement coverage across all three prompts is tracked in
+  `docs/project/redesign/requirements-traceability.md`.
+- Owner credential/setup index (what the agent can't do without a login) is in
+  `docs/project/redesign/owner-setup-and-credentials.md`.
