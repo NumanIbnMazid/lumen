@@ -15,34 +15,27 @@ concurrency:
 jobs:
   # ------------------------------------------------------------------
   # Build one installer per OS + CPU (Rust target triple).
-  # Each job:
-  #   1. Build the PyInstaller sidecar for that OS/arch.
-  #   2. Copy it into src-tauri/binaries/ with the Tauri triple suffix.
-  #   3. pnpm tauri build -> .dmg / .deb / .AppImage / .msi.
-  #   4. Upload installers; artifact folder name is lumen-<triple> (matches matrix.target).
+  # Python sidecar was removed (e5489d2); build.rs writes a 0-byte stub if needed.
+  # Each job: pnpm tauri build -> .dmg / .deb / .AppImage / .msi / .exe.
   # ------------------------------------------------------------------
   build:
     strategy:
       fail-fast: false
       matrix:
         include:
-          # Both macOS rows use macos-14 - GitHub's macos-13 Intel pool often never assigns a runner.
-          # Intel DMG + sidecar: PyInstaller runs under Rosetta (arch -x86_64); Tauri builds with --target.
+          # Intel macOS row builds under Rosetta on Apple Silicon CI runners.
           - os: macos-14
             target: aarch64-apple-darwin
-            sidecar_suffix: aarch64-apple-darwin
             upload_glob: apps/desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
             artifact_name: lumen-aarch64-apple-darwin
 
           - os: macos-14
             target: x86_64-apple-darwin
-            sidecar_suffix: x86_64-apple-darwin
             upload_glob: apps/desktop/src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
             artifact_name: lumen-x86_64-apple-darwin
 
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-            sidecar_suffix: x86_64-unknown-linux-gnu
             upload_glob: |
               apps/desktop/src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb
               apps/desktop/src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage
@@ -50,7 +43,6 @@ jobs:
 
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            sidecar_suffix: aarch64-unknown-linux-gnu
             upload_glob: |
               apps/desktop/src-tauri/target/aarch64-unknown-linux-gnu/release/bundle/deb/*.deb
               apps/desktop/src-tauri/target/aarch64-unknown-linux-gnu/release/bundle/appimage/*.AppImage
@@ -58,7 +50,6 @@ jobs:
 
           - os: windows-2022
             target: x86_64-pc-windows-msvc
-            sidecar_suffix: x86_64-pc-windows-msvc
             upload_glob: |
               apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*setup*.exe
               apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
@@ -66,7 +57,6 @@ jobs:
 
           - os: windows-11-arm
             target: aarch64-pc-windows-msvc
-            sidecar_suffix: aarch64-pc-windows-msvc
             upload_glob: |
               apps/desktop/src-tauri/target/aarch64-pc-windows-msvc/release/bundle/nsis/*setup*.exe
               apps/desktop/src-tauri/target/aarch64-pc-windows-msvc/release/bundle/msi/*.msi
@@ -92,50 +82,6 @@ jobs:
             VERSION="$(node -p "require('./package.json').version")"
           fi
           node scripts/sync-app-version.mjs --set "$VERSION"
-
-      # -- Python / sidecar --
-      - uses: astral-sh/setup-uv@v5
-
-      # PyTorch torchcodec wheels link FFmpeg libavutil; brew installs dylibs so
-      # pyannote import during PyInstaller analysis avoids dlopen warnings on Apple runners.
-      - name: Install FFmpeg (macOS sidecar / torchcodec)
-        if: runner.os == 'macOS'
-        run: brew install ffmpeg
-
-      - name: Install Linux system libs (sidecar deps)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libsndfile1 ffmpeg
-
-      # Intel macOS matrix row must run uv + PyInstaller under Rosetta so wheels and the
-      # bundled binary are x86_64 (Apple Silicon CI). Same `target/*/release/bundle/` layout as `tauri build --target`.
-      - name: Sidecar - Python, deps, PyInstaller
-        shell: bash
-        run: |
-          set -euo pipefail
-          SC="${{ github.workspace }}/apps/sidecar"
-          if [[ "${{ runner.os }}" == "macOS" && "${{ matrix.target }}" == "x86_64-apple-darwin" ]]; then
-            arch -x86_64 bash -lc "set -euo pipefail; cd '$SC' && uv python install 3.11 && uv sync --extra package && uv run pyinstaller --noconfirm --log-level WARN lumen-sidecar.spec"
-          else
-            cd "$SC"
-            uv python install 3.11
-            uv sync --extra package
-            uv run pyinstaller --noconfirm --log-level WARN lumen-sidecar.spec
-          fi
-
-      - name: Copy sidecar binary into Tauri binaries dir
-        shell: bash
-        run: |
-          mkdir -p apps/desktop/src-tauri/binaries
-          src="apps/sidecar/dist/lumen-sidecar/lumen-sidecar"
-          dst="apps/desktop/src-tauri/binaries/lumen-sidecar-${{ matrix.sidecar_suffix }}"
-          if [[ "${{ runner.os }}" == "Windows" ]]; then
-            cp "${src}.exe" "${dst}.exe"
-          else
-            cp "$src" "$dst"
-          fi
 
       # -- JS / frontend --
       - uses: pnpm/action-setup@v4
@@ -256,6 +202,8 @@ jobs:
           LIBCLANG_PATH: ${{ matrix.target == 'aarch64-pc-windows-msvc' && 'C:\Program Files\LLVM\bin' || '' }}
           LUMEN_API_URL: ${{ vars.LUMEN_API_URL }}
           LUMEN_ENTITLEMENT_PUBLIC_KEY: ${{ secrets.LUMEN_ENTITLEMENT_PUBLIC_KEY }}
+          LUMEN_SUPABASE_URL: ${{ vars.LUMEN_SUPABASE_URL }}
+          LUMEN_SUPABASE_ANON_KEY: ${{ secrets.LUMEN_SUPABASE_ANON_KEY }}
           LUMEN_MANAGED_RELEASE: '1'
 
       # Authenticode-sign Windows installers so Smart App Control / SmartScreen trust them
@@ -304,20 +252,36 @@ jobs:
           prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
           body: |
+            ### Lumen v1 — managed desktop (Paddle **sandbox**)
+
+            This is the first public desktop release. Cloud billing uses **Paddle Sandbox** only — no live payment processing. Sign in with your Lumen account to use managed transcription, recap, and chat; local-first recording works offline without cloud.
+
+            Configure the control-plane API URL at build time via the `LUMEN_API_URL` repository variable. The entitlement verification public key and Supabase auth settings are baked into the binary at compile time.
+
             ### Installers
 
-            Each [workflow artifact](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}) folder is named **`lumen-<rust-target-triple>`** (same triple `rustc -vV` prints as `host:` on that machine). Pick the row that matches your OS and CPU.
+            Pick the row that matches your OS and CPU (`rustc -vV` → `host:`).
 
-            | OS / CPU | Rust target | Artifact folder | Bundled installers |
-            |----------|--------------|-------------------|---------------------|
-            | macOS Apple Silicon | `aarch64-apple-darwin` | `lumen-aarch64-apple-darwin` | `.dmg` |
-            | macOS Intel | `x86_64-apple-darwin` | `lumen-x86_64-apple-darwin` | `.dmg` |
-            | Linux x64 | `x86_64-unknown-linux-gnu` | `lumen-x86_64-unknown-linux-gnu` | `.deb`, `.AppImage` |
-            | Linux ARM64 | `aarch64-unknown-linux-gnu` | `lumen-aarch64-unknown-linux-gnu` | `.deb`, `.AppImage` |
-            | Windows x64 | `x86_64-pc-windows-msvc` | `lumen-x86_64-pc-windows-msvc` | **`*-setup.exe`** (NSIS), **`.msi`** (WiX) |
-            | Windows ARM64 | `aarch64-pc-windows-msvc` | `lumen-aarch64-pc-windows-msvc` | **`*-setup.exe`** (NSIS), **`.msi`** (WiX) |
+            | OS / CPU | Rust target | Bundled installers |
+            |----------|-------------|-------------------|
+            | macOS Apple Silicon | `aarch64-apple-darwin` | `.dmg` |
+            | macOS Intel | `x86_64-apple-darwin` | `.dmg` |
+            | Linux x64 | `x86_64-unknown-linux-gnu` | `.deb`, `.AppImage` |
+            | Linux ARM64 | `aarch64-unknown-linux-gnu` | `.deb`, `.AppImage` |
+            | Windows x64 | `x86_64-pc-windows-msvc` | `*-setup.exe` (NSIS), `.msi` |
+            | Windows ARM64 | `aarch64-pc-windows-msvc` | `*-setup.exe` (NSIS), `.msi` |
 
-            **Windows trust:** When repository secrets `WINDOWS_CODESIGN_PFX_BASE64` and `WINDOWS_CODESIGN_PASSWORD` are configured, release CI Authenticode-signs `*-setup.exe` and `.msi` installers (Smart App Control / SmartScreen–friendly). Unsigned artifacts are only for testing before signing is set up.
+            ### macOS first launch
 
-            Version tag **${{ github.ref_name }}** is written into `package.json`, `Cargo.toml`, and `tauri.conf.json` before each build, so **Settings -> About** matches this release.
+            Unsigned builds may show Gatekeeper warnings. After installing to `/Applications`:
+
+            ```bash
+            xattr -dr com.apple.quarantine /Applications/Lumen.app
+            ```
+
+            ### Windows trust
+
+            When `WINDOWS_CODESIGN_PFX_BASE64` and `WINDOWS_CODESIGN_PASSWORD` secrets are configured, installers are Authenticode-signed. Otherwise treat as test builds.
+
+            **Settings → About** shows version **${{ github.ref_name }}**.
           files: dist/**/*
