@@ -54,14 +54,11 @@ overhead, and PR automation is harder than native GitHub.
 - A scheduled Action (or local cron) can run `pnpm loop` in dry-run to produce a
   "next ticket" report. Live execution stays gated per the AI Loop doc.
 
-## BLOCKER (owner action required)
+## Current state (2026-07-05)
 
-`gh auth status` currently fails: the token for account `NumanIbnMazid` is
-invalid. Until the owner runs `gh auth login -h github.com`, GitHub mirroring and
-PR automation cannot run. Repo-local tickets remain fully functional meanwhile.
+`gh auth status` now succeeds with GitHub Projects scope. Live sync started and created/reused GitHub Project **Lumen Redesign** (#2), but the first implementation hit a GraphQL rate limit after the project reached 35 items. The sync script has since been refactored to cache issue/project item lists and add retry/backoff. Resume with `pnpm loop:github-sync:live`; it is idempotent and should finish mirroring all 44 repo-local tickets.
 
 ## Why not commit any of this as live automation yet
 
-- No valid `gh` token in this environment.
-- Live automation that opens issues/PRs should be enabled deliberately by the
-  owner, not silently by an agent, to avoid noisy or duplicate external state.
+- Issue/project mirroring is safe to resume because it is idempotent by `LUM-####`.
+- PR automation workflow is still pending until the issue/project mirror is complete.

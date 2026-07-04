@@ -1,6 +1,6 @@
 # Lumen ticket status board
 
-**Updated:** 2026-07-05 (AI loop runner: LUM-0040 In Progress; LUM-0044 Blocked)  
+**Updated:** 2026-07-05 (LUM-0044 GitHub sync partial; resume idempotent live sync)  
 **Rule:** Update this board whenever a ticket status changes.
 
 ## Done
@@ -37,6 +37,7 @@
 | [LUM-0032](./tickets/desktop-quality/LUM-0032-speech-vendor-benchmark-and-routing-decision.md) | Speech vendor benchmark and routing decision | desktop-quality | P0 | Vendor landscape captured; measured fixture benchmark remains. |
 | [LUM-0043](./tickets/cloud-platform/LUM-0043-vendor-abstraction-and-routing-platform.md) | Vendor abstraction, capability routing, hot-swap side effects | cloud-platform | P0 | Contracts-first implementation started; shared-contracts slice passing. |
 | [LUM-0040](./tickets/operations/LUM-0040-ai-loop-engineering-and-agent-automation.md) | AI Loop Engineering and agent automation | operations | P0 | Dry-run loop runner + budget/blocker/notify libs + tests landed; live executor gated. |
+| [LUM-0044](./tickets/operations/LUM-0044-github-board-and-pr-automation.md) | GitHub board + PR automation | operations | P1 | GitHub auth fixed; project #2 has 35 items; resume `pnpm loop:github-sync:live`. |
 | [LUM-0010](./tickets/desktop-quality/LUM-0010-first-run-cloud-onboarding.md) | First-run cloud onboarding | desktop-quality | P0 | Route-to-sign-in implemented; embedded trial activation remains. |
 | [LUM-0013](./tickets/dashboard-landing/LUM-0013-dashboard-performance-and-data-loading.md) | Dashboard performance and data loading | dashboard-landing | P1 | Cancellation/pagination baseline done; bulk summaries remain. |
 | [LUM-0017](./tickets/desktop-quality/LUM-0017-speaker-identification-quality.md) | Speaker identification quality | desktop-quality | P0 | Turn-boundary final speaker blip fix landed; broader fixture-driven QA remains. |
@@ -63,9 +64,7 @@
 
 ## Blocked
 
-| Ticket | Title | Track | Priority | Blocker |
-|---|---|---|---|---|
-| [LUM-0044](./tickets/operations/LUM-0044-github-board-and-pr-automation.md) | GitHub board + PR automation | operations | P1 | `gh` token invalid; owner must run `gh auth login`. |
+_No blocked tickets at this time._
 
 ## Deferred
 

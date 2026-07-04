@@ -30,6 +30,8 @@
     "loop": "node scripts/ai-loop/run.mjs --dry-run",
     "loop:next": "node scripts/ai-loop/run.mjs --dry-run --json",
     "loop:notify-test": "node scripts/ai-loop/run.mjs --notify-test",
+    "loop:github-sync": "node scripts/ai-loop/github-sync.mjs --dry-run",
+    "loop:github-sync:live": "node scripts/ai-loop/github-sync.mjs --live",
     "loop:test": "node --test \"scripts/ai-loop/lib/*.test.mjs\""
   },
   "devDependencies": {

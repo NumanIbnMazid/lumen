@@ -1,27 +1,33 @@
 # OpenClaw setup for the Lumen AI loop
 
 **Created:** 2026-07-05  
+**Updated:** 2026-07-05  
 **Related:** `LUM-0040`, `docs/project/redesign/ai-loop-engineering.md`
 
 OpenClaw is the user's orchestrator. This doc records the verified local state and
-the exact, minimal steps to use it as an optional loop executor and notifier —
-without putting any secret in the repo.
+the exact steps to use it as an optional loop executor and notifier — without
+putting any secret in the repo.
 
 ## Verified state (2026-07-05)
 
 - Binary: `/opt/homebrew/bin/openclaw` (v2026.6.11).
 - Gateway: local, running, `ws://127.0.0.1:18789` (LaunchAgent loaded).
-- Model: `anthropic/claude-opus-4-7` configured.
+- **Primary model:** `fugu-api-sakana-ai/fugu` (Sakana Fugu custom provider at
+  `https://api.sakana.ai/v1`). Also configured: `fugu-ultra-api-sakana-ai/fugu-ultra`.
 - Channels: `whatsapp` enabled, DM allow-list includes `8801685238317`.
-- `coding-agent` skill: disabled.
-- Agent workspace: global `~/.openclaw/workspace` (not repo-scoped).
+- **`coding-agent` skill:** enabled.
+- **ACP backend:** `acpx` enabled; default harness **`openclaw`** (native OpenClaw
+  runtime using the configured Fugu model — **not** Cursor/Codex CLI).
+- **Repo agent:** `lumen` → workspace `~/Workspace/Personal/Projects/lumen`, model
+  `fugu-api-sakana-ai/fugu`.
+- **Global agent:** `main` → workspace `~/.openclaw/workspace` (unchanged).
 
 Config lives at `~/.openclaw/openclaw.json` (contains the gateway token — never
 copy it into this repo).
 
-## Use 1 — Notifications (ready now, no new setup)
+## Use 1 — Notifications (ready now)
 
-The loop can already send WhatsApp to the owner via OpenClaw:
+The loop can send WhatsApp to the owner via OpenClaw:
 
 ```bash
 # dry-run preview (safe):
@@ -31,25 +37,66 @@ pnpm loop:notify-test
 openclaw message send --channel whatsapp --target +8801685238317 --message "test"
 ```
 
-If that real send works, WhatsApp blocker alerts are fully wired.
+## Use 2 — Repo-scoped coding executor (configured)
 
-## Use 2 — Repo-scoped coding executor (optional, do later)
+Run coding turns against this repo with the **lumen** agent and **Fugu**:
 
-To let OpenClaw run coding turns against this branch, a human should:
+```bash
+cd ~/Workspace/Personal/Projects/lumen
 
-1. Enable a coding runtime/skill:
-   ```bash
-   openclaw configure           # enable coding-agent / ACP runtime
-   openclaw models status       # confirm provider auth is healthy
-   ```
-2. Point a spawned session at this repo (working dir = repo root) on branch
-   `redesign/lumen-ai-meeting-platform`.
-3. Give it the loop contract: read `docs/project/redesign/agent-handoff.md`, work
-   ONE ticket, update ticket/board/handoff, never auto-merge.
-4. Set `OPENCLAW_SESSION=1` so gstack skills run in non-interactive mode.
-5. Test with a throwaway ticket in `--dry-run` semantics before unattended use.
+# One-shot turn (verified 2026-07-05):
+openclaw agent --agent lumen \
+  --message "Read docs/project/redesign/agent-handoff.md and summarize the next ticket." \
+  --json
 
-Until steps 1-5 are done and verified, keep `run.mjs` in `--dry-run`.
+# Explicit model override (usually unnecessary — lumen defaults to fugu):
+openclaw agent --agent lumen --model fugu-api-sakana-ai/fugu --message "..."
+```
+
+From WhatsApp/chat (gateway session), spawn ACP with the native OpenClaw harness
+(still uses Fugu via gateway routing):
+
+```text
+/acp spawn openclaw --mode session -- "Work on the next LUM ticket per agent-handoff.md"
+```
+
+Loop contract for any executor:
+
+1. Read `docs/project/redesign/agent-handoff.md`.
+2. Work **ONE** ticket on branch `redesign/lumen-ai-meeting-platform`.
+3. Update ticket, status board, and handoff.
+4. Never auto-merge.
+5. Set `OPENCLAW_SESSION=1` for non-interactive gstack skills.
+
+Until a human enables `--live` on `scripts/ai-loop/run.mjs`, keep the loop in
+`--dry-run`.
+
+## Configuration applied (owner machine, not in git)
+
+These were set via `openclaw config set` / `openclaw agents add` on 2026-07-05:
+
+```bash
+openclaw agents add lumen --non-interactive \
+  --workspace "$HOME/Workspace/Personal/Projects/lumen" \
+  --model fugu-api-sakana-ai/fugu
+
+openclaw config set skills.entries.coding-agent.enabled true
+openclaw config set plugins.entries.acpx.enabled true
+openclaw config set acp.enabled true
+openclaw config set acp.backend acpx
+openclaw config set acp.defaultAgent openclaw
+openclaw config set acp.allowedAgents '["openclaw","claude","codex","opencode"]' --strict-json
+openclaw config set plugins.entries.acpx.config.permissionMode approve-all
+openclaw config set plugins.entries.acpx.config.nonInteractivePermissions deny
+openclaw config set plugins.entries.acpx.config.probeAgent openclaw
+openclaw config set plugins.allow '["acpx","whatsapp"]' --strict-json
+
+openclaw gateway restart
+openclaw models status
+```
+
+Do **not** set `acp.defaultAgent` to `cursor` when using Sakana Fugu — Cursor is
+a separate ACP harness CLI. Fugu runs through OpenClaw's native agent runtime.
 
 ## Safety
 
