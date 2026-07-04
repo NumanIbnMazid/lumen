@@ -6,6 +6,12 @@ import { AccuracyMode, TranscriptLatencyMode } from './primitives.js';
 import { PricingAlert, ProviderRateCard } from './providers.js';
 import { Subscription, TrialGrant } from './subscription.js';
 import { UsageEvent, UsageIngestRequest } from './usage.js';
+import {
+  Vendor,
+  VendorChangeSideEffectPreview,
+  VendorId,
+  VendorRoutingPolicy,
+} from './vendor-routing.js';
 
 const config: EffectiveManagedConfig = {
   region: { value: 'eu1', locked: true },
@@ -146,6 +152,99 @@ describe('usage contracts', () => {
 
   it('rejects an empty ingest batch', () => {
     expect(() => UsageIngestRequest.parse({ events: [] })).toThrow();
+  });
+});
+
+describe('vendor routing contracts', () => {
+  it('accepts new vendor ids without editing a closed enum', () => {
+    expect(VendorId.parse('soniox')).toBe('soniox');
+    expect(VendorId.parse('custom-vendor-1')).toBe('custom-vendor-1');
+    expect(() => VendorId.parse('Speechmatics')).toThrow();
+    expect(() => VendorId.parse('x')).toThrow();
+  });
+
+  it('accepts a vendor registry record with multilingual capabilities', () => {
+    const vendor: Vendor = {
+      id: 'soniox',
+      displayName: 'Soniox',
+      status: 'benchmark-only',
+      capabilities: ['stt.live', 'diarization', 'language.detect'],
+      regions: ['global'],
+      languages: ['bn', 'en'],
+      supportsBengali: true,
+      supportsCodeSwitching: true,
+      authMode: 'server-proxy',
+      trainsOnCustomerData: false,
+      updatedAt: 1_800_000_000_000,
+    };
+
+    expect(Vendor.parse(vendor)).toEqual(vendor);
+  });
+
+  it('accepts a routing policy with capability-level primary, fallbacks, and selectors', () => {
+    const policy: VendorRoutingPolicy = {
+      version: 3,
+      routes: [
+        {
+          capability: 'stt.live',
+          primaryVendorId: 'speechmatics',
+          fallbackVendorIds: ['deepgram'],
+          selectors: [{ kind: 'language', match: 'bn', vendorId: 'soniox' }],
+          failoverAfterConsecutiveErrors: 2,
+          enabled: true,
+        },
+        {
+          capability: 'llm.recap',
+          primaryVendorId: 'assemblyai',
+          fallbackVendorIds: [],
+          selectors: [],
+          failoverAfterConsecutiveErrors: 3,
+          enabled: true,
+        },
+      ],
+      updatedAt: 1_800_000_000_000,
+      updatedBy: 'admin@example.com',
+    };
+
+    expect(VendorRoutingPolicy.parse(policy)).toEqual(policy);
+  });
+
+  it('keeps usage metadata backward compatible while adding vendorId and capability', () => {
+    const event: UsageEvent = {
+      clientEventId: '11111111-1111-4111-8111-111111111111',
+      userId: 'user_1',
+      kind: 'stt.stream.tick',
+      meetingId: 'meeting_1',
+      billableSeconds: 60,
+      estCostUsd: 0.0093,
+      createdAt: 1_800_000_000_000,
+      metadata: {
+        provider: 'speechmatics',
+        vendorId: 'soniox',
+        capability: 'stt.live',
+        channel: 'rt_multilingual',
+        accuracy: 'enhanced',
+        region: 'global',
+      },
+    };
+
+    expect(UsageEvent.parse(event)).toEqual(event);
+  });
+
+  it('describes vendor-change side effects before an operator commits', () => {
+    const preview: VendorChangeSideEffectPreview = {
+      capability: 'stt.live',
+      fromVendorId: 'speechmatics',
+      toVendorId: 'soniox',
+      rateCardsResolved: false,
+      missingRateCardSkus: ['soniox:stt-live-multilingual'],
+      marginDeltaP50: -0.04,
+      marginDeltaP95: -0.09,
+      plansBelowTarget: ['starter'],
+      requiresPricingVerification: true,
+    };
+
+    expect(VendorChangeSideEffectPreview.parse(preview)).toEqual(preview);
   });
 });
 

@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { Count, EpochMs, UsdAmount } from './primitives.js';
 import { AccuracyMode } from './primitives.js';
 import { Provider } from './providers.js';
+import { Capability, VendorId } from './vendor-routing.js';
 
 /**
  * Append-only usage facts emitted by the desktop client and (authoritatively)
@@ -18,7 +19,14 @@ export const UsageEventKind = z.enum(USAGE_EVENT_KINDS);
 export type UsageEventKind = z.infer<typeof UsageEventKind>;
 
 export const UsageEventMetadata = z.object({
+  /**
+   * Legacy provider enum kept for backward compatibility with existing rows.
+   * New rows should prefer `vendorId` + `capability` so vendors are open and
+   * usage can be grouped by purpose even when multiple vendors serve one flow.
+   */
   provider: Provider.optional(),
+  vendorId: VendorId.optional(),
+  capability: Capability.optional(),
   channel: z.string().optional(),
   accuracy: AccuracyMode.optional(),
   model: z.string().optional(),

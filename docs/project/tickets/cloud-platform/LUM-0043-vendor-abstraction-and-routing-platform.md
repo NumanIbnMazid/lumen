@@ -1,6 +1,6 @@
 # LUM-0043 — Vendor abstraction, capability routing, and hot-swap side-effect propagation
 
-**Status:** Ready  
+**Status:** In Progress  
 **Track:** cloud-platform  
 **Priority:** P0  
 **Owner:** Unassigned  
@@ -91,3 +91,4 @@ Vendors are hardcoded: `packages/shared-contracts/src/providers.ts` fixes `PROVI
 ## Notes / updates
 
 - 2026-07-05 — Ticket opened from owner requirement (dashboard-configurable, multi-vendor, side-effect-aware vendor management). Architecture in `docs/project/redesign/vendor-routing-architecture.md`. Marked Ready; implementation must pass the `/autoplan` gate and go contracts-first.
+- 2026-07-05 — Implementation started contracts-first. Added `packages/shared-contracts/src/vendor-routing.ts` with open `VendorId`, `Capability`, `Vendor`, `VendorRoutingPolicy`, selectors, fallbacks, and `VendorChangeSideEffectPreview`. Extended `UsageEventMetadata` with backward-compatible `vendorId` + `capability`. Verification: `pnpm --filter @lumen/shared-contracts test` and `pnpm --filter @lumen/shared-contracts typecheck` passed.
