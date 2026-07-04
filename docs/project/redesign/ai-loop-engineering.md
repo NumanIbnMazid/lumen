@@ -112,12 +112,50 @@ Configuration work should be a separate implementation slice:
 - No auto-PR merge; use review/ship workflow.
 - If an agent is unsure whether a command will stop its own runtime, it must warn the user instead of running it.
 
-## First implementation slice
+## First implementation slice — DONE (2026-07-05)
 
-Build a local-only runner prototype that:
+Implemented in `scripts/ai-loop/` (dependency-free Node, runnable by any agent):
 
-- reads `docs/project/status-board.md`;
-- selects one `Ready` or `In Progress` ticket;
-- prints the context bundle it would feed an agent;
-- supports `--dry-run` only;
-- does not execute agents or send notifications yet.
+- `lib/board.mjs` — parses tickets + status board; deterministic `selectNextTicket`.
+- `lib/budget.mjs` — token estimate, checkpoint threshold, and blocker
+  classification (`ok` / `wait` / `notify`) with reset-hint parsing.
+- `lib/context.mjs` — bounded context bundle, checkpoint writer, JSONL run log.
+- `lib/notify.mjs` — standard subject/body; WhatsApp via OpenClaw; email via a
+  user-provided command. Dry-run by default.
+- `run.mjs` — CLI. Default `--dry-run`. `--live` is gated (no unattended spawn).
+- Tests: `lib/board.test.mjs`, `lib/budget.test.mjs` (run with `pnpm loop:test`).
+
+Commands: `pnpm loop`, `pnpm loop:next`, `pnpm loop:notify-test`, `pnpm loop:test`.
+
+## Local environment findings (2026-07-05)
+
+- `openclaw` is installed (`/opt/homebrew/bin/openclaw`, v2026.6.11), gateway
+  running on `ws://127.0.0.1:18789`, WhatsApp channel enabled and allow-listed to
+  `8801685238317`, Anthropic (`claude-opus-4-7`) configured. So WhatsApp
+  notifications can work through the user's own OpenClaw without new credentials.
+- OpenClaw's `coding-agent` skill is currently **disabled**, and the default
+  agent workspace is global (`~/.openclaw/workspace`), not this repo. Repo-scoped
+  execution therefore needs a deliberate setup step (see
+  `docs/project/redesign/openclaw-setup.md`), which is why live execution stays
+  gated for now.
+- `gh` CLI is installed but its token is **invalid** (`gh auth status` fails).
+  GitHub Issues/Projects automation is blocked until the owner re-authenticates
+  (`gh auth login`). Repo-local tickets remain the canonical board meanwhile.
+
+## Enabling live execution (human-gated checklist)
+
+Do NOT enable unattended agent runs until all of these are true:
+
+1. An executor is chosen and callable non-interactively (e.g. `codex exec`,
+   `claude -p`, `cursor`, or `openclaw agent`), verified on a throwaway prompt.
+2. The target ticket is explicitly marked safe for unattended edits by the owner.
+3. A notification channel is verified live (`pnpm loop:notify-test` then one real
+   send) so blockers reach the owner.
+4. A wall-clock and per-run token cap are set so a runaway loop stops itself.
+5. Git safety: work stays on the redesign branch; no auto-merge; commits go
+   through the existing lefthook (biome + typecheck + commitlint) gate.
+
+When enabling, extend `run.mjs` `--live` to: build the bundle → spawn the chosen
+executor with the bundle on stdin → capture output → `classifyResult` → on `ok`
+run the ticket's verification → update ticket/board/handoff → commit → on `wait`
+sleep until reset+buffer → on `notify` call `notifyOwner` and stop.

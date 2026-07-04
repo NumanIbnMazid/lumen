@@ -26,7 +26,11 @@
     "changeset": "changeset",
     "version": "changeset version",
     "release": "changeset publish",
-    "smoke:launch": "node tests/e2e/scripts/launch-smoke.mjs"
+    "smoke:launch": "node tests/e2e/scripts/launch-smoke.mjs",
+    "loop": "node scripts/ai-loop/run.mjs --dry-run",
+    "loop:next": "node scripts/ai-loop/run.mjs --dry-run --json",
+    "loop:notify-test": "node scripts/ai-loop/run.mjs --notify-test",
+    "loop:test": "node --test \"scripts/ai-loop/lib/*.test.mjs\""
   },
   "devDependencies": {
     "@biomejs/biome": "^1.9.4",
