@@ -1,0 +1,102 @@
+// Notification module for the AI loop.
+// Default is DRY-RUN: it prints what it WOULD send. Real sending only happens
+// when explicitly enabled AND the required env/credentials exist. No secrets
+// are ever read from or written to the repo.
+import { spawnSync } from 'node:child_process';
+
+export const OWNER_EMAIL = 'numanibnmazid@gmail.com';
+export const OWNER_WHATSAPP = '+8801685238317';
+
+/** Build a standardized subject line. */
+export function buildSubject(ticketId, branch, blocker) {
+  return `[Lumen AI Loop][${ticketId ?? 'no-ticket'}][${branch ?? 'no-branch'}] ${blocker}`;
+}
+
+/** Build a standardized body with everything the owner needs to act. */
+export function buildBody({ ticketId, branch, blocker, tried, action, resume }) {
+  return [
+    `Repo: ${process.env.PWD ?? '(cwd)'}`,
+    `Branch: ${branch ?? '-'}`,
+    `Ticket: ${ticketId ?? '-'}`,
+    '',
+    `Blocker: ${blocker}`,
+    `Already tried: ${tried ?? '-'}`,
+    `Action needed from you: ${action ?? '-'}`,
+    `Safe command to resume: ${resume ?? '-'}`,
+  ].join('\n');
+}
+
+/**
+ * Send a WhatsApp message via the locally-configured OpenClaw gateway.
+ * Only attempts when live=true. Returns a result descriptor either way.
+ */
+export function sendWhatsAppViaOpenClaw({ to, message, live }) {
+  const target = to ?? OWNER_WHATSAPP;
+  if (!live) {
+    return { channel: 'whatsapp', sent: false, dryRun: true, to: target, message };
+  }
+  // Uses the user's own OpenClaw config (WhatsApp plugin already enabled).
+  const args = [
+    'message',
+    'send',
+    '--channel',
+    'whatsapp',
+    '--target',
+    target,
+    '--message',
+    message,
+  ];
+  const res = spawnSync('openclaw', args, { encoding: 'utf8' });
+  return {
+    channel: 'whatsapp',
+    sent: res.status === 0,
+    dryRun: false,
+    to: target,
+    exitCode: res.status,
+    stderr: (res.stderr ?? '').slice(0, 500),
+  };
+}
+
+/**
+ * Send email. Real sending requires a provider configured via env; otherwise
+ * dry-run. We intentionally do not embed any SDK — this shells to a user-provided
+ * command in LUMEN_NOTIFY_EMAIL_CMD if present (e.g. a himalaya/msmtp wrapper).
+ */
+export function sendEmail({ to, subject, body, live }) {
+  const target = to ?? process.env.LUMEN_NOTIFY_EMAIL_TO ?? OWNER_EMAIL;
+  const cmd = process.env.LUMEN_NOTIFY_EMAIL_CMD;
+  if (!live || !cmd) {
+    return {
+      channel: 'email',
+      sent: false,
+      dryRun: true,
+      to: target,
+      subject,
+      hasCmd: Boolean(cmd),
+    };
+  }
+  // The command receives subject via arg and body via stdin.
+  const res = spawnSync(cmd, [target, subject], { input: body, encoding: 'utf8', shell: true });
+  return {
+    channel: 'email',
+    sent: res.status === 0,
+    dryRun: false,
+    to: target,
+    exitCode: res.status,
+    stderr: (res.stderr ?? '').slice(0, 500),
+  };
+}
+
+/** High-level: notify the owner across configured channels. */
+export function notifyOwner(payload, { live = false, channels = ['whatsapp', 'email'] } = {}) {
+  const subject = buildSubject(payload.ticketId, payload.branch, payload.blocker);
+  const body = buildBody(payload);
+  const results = [];
+  if (channels.includes('whatsapp')) {
+    results.push(sendWhatsAppViaOpenClaw({ message: `${subject}\n\n${body}`, live }));
+  }
+  if (channels.includes('email')) {
+    results.push(sendEmail({ subject, body, live }));
+  }
+  return { subject, body, results };
+}

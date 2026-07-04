@@ -37,6 +37,10 @@ desktop.ini
 # Lumen local data
 .lumen/
 
+# AI loop generated artifacts (keep the dir + .gitkeep, ignore run outputs)
+docs/project/redesign/loop-runs/*
+!docs/project/redesign/loop-runs/.gitkeep
+
 # Claude Code internal files
 .claude/
 

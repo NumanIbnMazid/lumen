@@ -1,9 +1,9 @@
 # Lumen redesign agent handoff
 
-**Last updated:** 2026-07-05 (LUM-0043 contracts slice)  
+**Last updated:** 2026-07-05 (AI loop runner slice)  
 **Branch:** `redesign/lumen-ai-meeting-platform`  
 **Current program ticket:** `LUM-0030`  
-**Current phase:** Phase 0 — Program setup and research
+**Current phase:** Phase 0 — Program setup + automation (AI loop)
 
 ## Read first, in order
 
@@ -120,3 +120,28 @@ Reference docs added this session: `competitive-feature-matrix.md`, `vendor-rout
   - Tests added in `packages/billing-core/src/vendor-change.test.ts`.
   - Verification passed: `pnpm --filter @lumen/shared-contracts test/typecheck`, `pnpm --filter @lumen/billing-core test/typecheck`, `pnpm --filter @lumen/ai-providers test/typecheck`, `pnpm --filter @lumen/api typecheck`, `pnpm --filter @lumen/dashboard typecheck`.
   - Next: API routing-policy persistence/resolution endpoints, then Dashboard Vendor Registry/Routing Policy UI.
+
+- 2026-07-05 — AI Loop runner slice complete (`LUM-0040`, In Progress):
+  - Added `scripts/ai-loop/` dependency-free runner: `run.mjs` + `lib/board.mjs`,
+    `lib/budget.mjs`, `lib/context.mjs`, `lib/notify.mjs`, plus unit tests.
+  - Commands: `pnpm loop`, `pnpm loop:next`, `pnpm loop:notify-test`, `pnpm loop:test`.
+  - Behavior: selects next actionable ticket (In Progress > Ready, P0→P3, id),
+    builds a bounded context bundle, estimates tokens, writes checkpoint + JSONL
+    run log to `docs/project/redesign/loop-runs/` (gitignored), classifies
+    rate/credit/auth/network blockers, and previews WhatsApp/email notifications.
+  - Safety: default `--dry-run`; `--live` refuses unattended agent spawn until the
+    human-gated checklist in `ai-loop-engineering.md` is satisfied.
+  - Environment: OpenClaw gateway is running with WhatsApp+Anthropic (usable for
+    notifications now); OpenClaw `coding-agent` disabled + global workspace (needs
+    `openclaw configure` to become a repo executor); `gh` token invalid.
+  - New docs: `openclaw-setup.md`, `project-board-automation.md`. New ticket `LUM-0044` (Blocked on `gh` auth).
+  - Verification: `pnpm loop:test` → 12/12 pass; dry-run and notify-test verified.
+
+## Owner actions needed (unblock automation)
+
+1. `gh auth login -h github.com` — re-authenticate so `LUM-0044` GitHub board/PR
+   automation can run.
+2. Optional: `openclaw configure` to enable a coding runtime + point a session at
+   this repo so OpenClaw can run loop turns (see `openclaw-setup.md`).
+3. Optional email alerts: set `LUMEN_NOTIFY_EMAIL_CMD` (and `LUMEN_NOTIFY_EMAIL_TO`)
+   to a local send command; WhatsApp already works via OpenClaw.
