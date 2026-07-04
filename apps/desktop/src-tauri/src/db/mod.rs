@@ -36,6 +36,17 @@ fn voice_library_stamp_user_id() -> Option<String> {
     }
 }
 
+/// When cloud-signed-in, only list meetings owned by this account or not yet stamped.
+fn meeting_list_scope_user_id() -> String {
+    crate::sync::supabase_auth::session_user_id()
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+const MEETING_USER_SCOPE_SQL: &str =
+    " AND (?1 = '' OR TRIM(COALESCE(m.user_id, '')) = '' OR m.user_id = ?1)";
+
 #[derive(Debug, Error)]
 pub enum DbError {
     #[error("rusqlite: {0}")]
@@ -1774,12 +1785,13 @@ impl DbHandle {
     /// Re-enqueues every active local meeting for cloud push. Used after bulk "keep this device"
     /// conflict resolution or when the remote was wiped while local rows still exist.
     pub fn reconcile_local_library_cloud_push_queue(&self) -> Result<usize, DbError> {
-        let cloud_uid = crate::sync::cloud_sync_actor_user_id();
-        let cloud_uid = cloud_uid.trim();
-        if !cloud_uid.is_empty() && cloud_uid != crate::ipc::settings::LOCAL_PREFS_USER_ID {
-            let _ = self.migrate_local_summary_templates_to_user(cloud_uid);
-        }
+        let meetings = self.reconcile_meetings_cloud_push_queue()?;
+        let account = self.reconcile_account_cloud_push_queue()?;
+        Ok(meetings + account)
+    }
 
+    /// Re-enqueues meeting-scoped rows only (no voice library / templates / preferences).
+    pub fn reconcile_meetings_cloud_push_queue(&self) -> Result<usize, DbError> {
         let meeting_ids: Vec<String> = {
             let conn = self.conn.lock().unwrap();
             let mut stmt = conn
@@ -1795,15 +1807,30 @@ impl DbHandle {
         for meeting_id in &meeting_ids {
             Self::sync_enqueue_meeting_cloud_push_scope_conn(&tx, meeting_id)?;
         }
-        if !cloud_uid.is_empty() && cloud_uid != crate::ipc::settings::LOCAL_PREFS_USER_ID {
-            Self::sync_enqueue_account_cloud_push_scope_conn(&tx, cloud_uid)?;
-        }
         tx.commit()?;
         drop(conn);
-        if !meeting_ids.is_empty() || !cloud_uid.is_empty() {
+        if !meeting_ids.is_empty() {
             crate::sync::notifier::pulse_local_change();
         }
         Ok(meeting_ids.len())
+    }
+
+    /// Re-enqueues account-scoped rows (voice library, recap templates, preferences).
+    pub fn reconcile_account_cloud_push_queue(&self) -> Result<usize, DbError> {
+        let cloud_uid = crate::sync::cloud_sync_actor_user_id();
+        let cloud_uid = cloud_uid.trim();
+        if cloud_uid.is_empty() || cloud_uid == crate::ipc::settings::LOCAL_PREFS_USER_ID {
+            return Ok(0);
+        }
+        let _ = self.migrate_local_summary_templates_to_user(cloud_uid);
+
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        Self::sync_enqueue_account_cloud_push_scope_conn(&tx, cloud_uid)?;
+        tx.commit()?;
+        drop(conn);
+        crate::sync::notifier::pulse_local_change();
+        Ok(1)
     }
 
     /// Drops every `sync_state` row tied to a meeting before the meeting subtree is purged.
@@ -4073,6 +4100,7 @@ impl DbHandle {
     }
 
     pub fn list_meetings(&self) -> Result<Vec<MeetingRow>, DbError> {
+        let scope_uid = meeting_list_scope_user_id();
         let conn = self.conn.lock().unwrap();
         let audio = meeting_audio_device_select_sql("m.id");
         let sql = format!(
@@ -4083,12 +4111,12 @@ impl DbHandle {
                     {audio}
              FROM meeting m
              LEFT JOIN transcript_segment ts ON ts.meeting_id = m.id
-             WHERE m.deleted_at IS NULL
+             WHERE m.deleted_at IS NULL{MEETING_USER_SCOPE_SQL}
              GROUP BY m.id
              ORDER BY m.created_at DESC",
         );
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map([], |row| {
+        let rows = stmt.query_map(params![scope_uid], |row| {
             Ok(MeetingRow {
                 id: row.get(0)?,
                 title: row.get(1)?,
@@ -4114,6 +4142,7 @@ impl DbHandle {
         from_ms: Option<i64>,
         to_ms: Option<i64>,
     ) -> Result<Vec<MeetingRow>, DbError> {
+        let scope_uid = meeting_list_scope_user_id();
         let conn = self.conn.lock().unwrap();
         let q_norm = query
             .map(str::trim)
@@ -4134,6 +4163,7 @@ impl DbHandle {
                 WHERE m.deleted_at IS NULL
                   AND (?1 IS NULL OR m.created_at >= ?1)
                   AND (?2 IS NULL OR m.created_at <= ?2)
+                  AND (?7 = '' OR TRIM(COALESCE(m.user_id, '')) = '' OR m.user_id = ?7)
                 GROUP BY m.id
              ),
              scored AS (
@@ -4170,7 +4200,7 @@ impl DbHandle {
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(
-            params![from_ms, to_ms, q_norm, q_like, fts_phrase, fts_broad],
+            params![from_ms, to_ms, q_norm, q_like, fts_phrase, fts_broad, scope_uid],
             |row| {
                 Ok(MeetingRow {
                     id: row.get(0)?,
@@ -4193,6 +4223,7 @@ impl DbHandle {
     }
 
     pub fn get_meeting(&self, meeting_id: &str) -> Result<Option<MeetingRow>, DbError> {
+        let scope_uid = meeting_list_scope_user_id();
         let conn = self.conn.lock().unwrap();
         let audio = meeting_audio_device_select_sql("m.id");
         let sql = format!(
@@ -4204,10 +4235,11 @@ impl DbHandle {
              FROM meeting m
              LEFT JOIN transcript_segment ts ON ts.meeting_id = m.id
              WHERE m.id = ?1
+               AND (?2 = '' OR TRIM(COALESCE(m.user_id, '')) = '' OR m.user_id = ?2)
              GROUP BY m.id",
         );
         let mut stmt = conn.prepare(&sql)?;
-        let mut rows = stmt.query_map(params![meeting_id], |row| {
+        let mut rows = stmt.query_map(params![meeting_id, scope_uid], |row| {
             Ok(MeetingRow {
                 id: row.get(0)?,
                 title: row.get(1)?,
@@ -4268,6 +4300,7 @@ impl DbHandle {
     }
 
     pub fn list_trashed_meetings(&self) -> Result<Vec<MeetingRow>, DbError> {
+        let scope_uid = meeting_list_scope_user_id();
         let conn = self.conn.lock().unwrap();
         let audio = meeting_audio_device_select_sql("m.id");
         let sql = format!(
@@ -4278,12 +4311,12 @@ impl DbHandle {
                     {audio}
              FROM meeting m
              LEFT JOIN transcript_segment ts ON ts.meeting_id = m.id
-             WHERE m.deleted_at IS NOT NULL
+             WHERE m.deleted_at IS NOT NULL{MEETING_USER_SCOPE_SQL}
              GROUP BY m.id
              ORDER BY m.deleted_at DESC",
         );
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map([], |row| {
+        let rows = stmt.query_map(params![scope_uid], |row| {
             Ok(MeetingRow {
                 id: row.get(0)?,
                 title: row.get(1)?,
@@ -5993,6 +6026,129 @@ impl DbHandle {
             Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::VoiceProfileIdentifier, &id)?;
         }
         Ok(())
+    }
+
+    /// Authoritatively (re)bind vendor voice-prints to `target_profile_id`
+    /// — the "negative learning" primitive (LUM-0025).
+    ///
+    /// Unlike [`Self::insert_voice_profile_identifier`] (which is
+    /// `INSERT OR IGNORE` and therefore a silent no-op once a print is bound
+    /// to *any* profile), this MOVES each identifier onto the target:
+    ///
+    /// - a print currently on the wrong profile is repointed to the target;
+    /// - a tombstoned print (`deleted_at` set) is revived onto the target;
+    /// - a print not present anywhere is inserted fresh;
+    /// - a print already live on the target is left untouched.
+    ///
+    /// This is what makes a manual correction *stick across sessions*: the
+    /// session's prints stop matching the wrong voice-library profile and
+    /// start matching the corrected one. It must only ever be called from a
+    /// user-authored correction path (rename / merge / assign-voice / per-line
+    /// correction) — auto-recognition stays additive via
+    /// [`Self::insert_voice_profile_identifier`] so the vendor's biometric
+    /// matcher can never steal a print away from a profile a human confirmed.
+    ///
+    /// The `UNIQUE(vendor, identifier)` constraint guarantees at most one row
+    /// per `(vendor, identifier)`, so each identifier resolves to a single
+    /// existing row (live or tombstoned). Returns the number of rows actually
+    /// moved/created/revived (prints already on the target do not count).
+    pub fn reassign_voice_profile_identifiers(
+        &self,
+        target_profile_id: &str,
+        vendor: &str,
+        identifiers: &[String],
+    ) -> Result<usize, DbError> {
+        let cleaned: Vec<String> = identifiers
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if cleaned.is_empty() {
+            return Ok(0);
+        }
+        let now = now_ms();
+        let stamp = voice_library_stamp_user_id();
+        let conn = self.conn.lock().unwrap();
+
+        // Never resurrect a deleted profile by attaching prints to it.
+        let live: bool = conn
+            .query_row(
+                "SELECT deleted_at IS NULL FROM voice_profile WHERE id = ?1",
+                params![target_profile_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if !live {
+            return Ok(0);
+        }
+
+        let mut moved = 0usize;
+        for identifier in &cleaned {
+            // Existing row for this (vendor, identifier), if any — including a
+            // tombstone. `UNIQUE(vendor, identifier)` means at most one.
+            let existing: Option<(String, String, Option<i64>)> = conn
+                .query_row(
+                    "SELECT id, voice_profile_id, deleted_at FROM voice_profile_identifier \
+                     WHERE vendor = ?1 AND identifier = ?2",
+                    params![vendor, identifier],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+
+            let row_id = match existing {
+                Some((row_id, current_profile, deleted_at)) => {
+                    // Already live on the target: nothing to do.
+                    if current_profile == target_profile_id && deleted_at.is_none() {
+                        continue;
+                    }
+                    // Repoint (and revive if tombstoned) onto the target.
+                    // When signed in, also stamp the active user so the moved
+                    // row stays in the same cloud-sync partition as the target
+                    // profile. Signed-out/default mode keeps the existing
+                    // owner stamp (usually NULL/legacy) for offline-only data.
+                    match &stamp {
+                        Some(uid) => conn.execute(
+                            "UPDATE voice_profile_identifier \
+                             SET voice_profile_id = ?1, user_id = ?2, deleted_at = NULL, updated_at = ?3 \
+                             WHERE id = ?4",
+                            params![target_profile_id, uid, now, row_id],
+                        )?,
+                        None => conn.execute(
+                            "UPDATE voice_profile_identifier \
+                             SET voice_profile_id = ?1, deleted_at = NULL, updated_at = ?2 \
+                             WHERE id = ?3",
+                            params![target_profile_id, now, row_id],
+                        )?,
+                    };
+                    row_id
+                }
+                None => {
+                    let new_id = Uuid::new_v4().to_string();
+                    match &stamp {
+                        Some(uid) => conn.execute(
+                            "INSERT INTO voice_profile_identifier \
+                             (id, voice_profile_id, vendor, identifier, created_at, user_id, updated_at) \
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                            params![new_id, target_profile_id, vendor, identifier, now, uid, now],
+                        )?,
+                        None => conn.execute(
+                            "INSERT INTO voice_profile_identifier \
+                             (id, voice_profile_id, vendor, identifier, created_at, updated_at) \
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                            params![new_id, target_profile_id, vendor, identifier, now, now],
+                        )?,
+                    };
+                    new_id
+                }
+            };
+            Self::sync_enqueue_row_push_conn(
+                &conn,
+                SyncPushTable::VoiceProfileIdentifier,
+                &row_id,
+            )?;
+            moved += 1;
+        }
+        Ok(moved)
     }
 
     /// Resolve a voice profile from any Speechmatics identifier observed this session.
@@ -8223,6 +8379,43 @@ mod overlapping_schema_migration_tests {
             )
             .unwrap();
         assert_eq!(cursors, 14); // 13 original tables + session_chat_message added in brief 0020
+    }
+
+    #[test]
+    fn list_meetings_hides_other_cloud_accounts_when_signed_in() {
+        use super::DbHandle;
+        crate::sync::supabase_auth::test_reset_session_and_disk();
+        crate::sync::supabase_auth::test_seed_session_for_user_with_access_token(
+            "user-b",
+            "access-token-b",
+        );
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-user-a").unwrap();
+        db.insert_meeting("m-user-b").unwrap();
+        db.insert_meeting("m-local").unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE meeting SET user_id = 'user-a' WHERE id = 'm-user-a'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE meeting SET user_id = 'user-b' WHERE id = 'm-user-b'",
+                [],
+            )
+            .unwrap();
+        }
+        let visible: Vec<String> = db
+            .list_meetings()
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert!(visible.contains(&"m-user-b".to_string()));
+        assert!(visible.contains(&"m-local".to_string()));
+        assert!(!visible.contains(&"m-user-a".to_string()));
+        crate::sync::supabase_auth::test_reset_session_and_disk();
     }
 
     #[test]
@@ -11655,6 +11848,179 @@ mod speaker_pending_speechmatics_identifiers_tests {
             "expected voice profile and recap template rows in push queue"
         );
 
+        std::env::remove_var("LUMEN_CLOUD_SYNC_USER_ID");
+    }
+
+    // ---------------------------------------------------------------------
+    // LUM-0025 — negative learning: corrective identifier re-pointing
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn reassign_moves_print_off_wrong_profile_and_correction_sticks() {
+        // The compounding-misidentification scenario: auto-recognition bound a
+        // voice-print to the WRONG profile (Bob). A user correction to the right
+        // profile (Alice) must MOVE the print — plain insert would be ignored by
+        // `INSERT OR IGNORE` under `UNIQUE(vendor, identifier)`, leaving the
+        // wrong match to recur every session.
+        let db = DbHandle::open_in_memory().expect("open in-memory DB");
+        let alice = db.upsert_voice_profile_by_name("Alice").expect("alice");
+        let bob = db.upsert_voice_profile_by_name("Bob").expect("bob");
+
+        // Auto-recognition (additive) wrongly enrolled Alice's voice under Bob.
+        db.insert_voice_profile_identifier(&bob, "speechmatics", "print-x")
+            .expect("insert");
+        let before = db
+            .strongest_voice_profile_match_top_two(&["print-x".to_string()])
+            .expect("match")
+            .expect("some");
+        assert_eq!(before.0, bob, "precondition: print matches wrong profile");
+
+        // User corrects: move the print onto Alice.
+        let moved = db
+            .reassign_voice_profile_identifiers(&alice, "speechmatics", &["print-x".to_string()])
+            .expect("reassign");
+        assert_eq!(moved, 1, "one print moved");
+
+        // The wrong profile no longer owns it; the correct one does.
+        assert_eq!(
+            db.count_speechmatics_identifiers_for_profile(&bob)
+                .expect("count bob"),
+            0,
+            "print must leave the wrong profile"
+        );
+        let after = db
+            .strongest_voice_profile_match_top_two(&["print-x".to_string()])
+            .expect("match")
+            .expect("some");
+        assert_eq!(after.0, alice, "correction sticks: print now matches Alice");
+    }
+
+    #[test]
+    fn reassign_is_idempotent_when_already_on_target() {
+        let db = DbHandle::open_in_memory().expect("open in-memory DB");
+        let alice = db.upsert_voice_profile_by_name("Alice").expect("alice");
+        db.insert_voice_profile_identifier(&alice, "speechmatics", "print-a")
+            .expect("insert");
+
+        let moved = db
+            .reassign_voice_profile_identifiers(&alice, "speechmatics", &["print-a".to_string()])
+            .expect("reassign");
+        assert_eq!(moved, 0, "print already on target must not count as moved");
+        assert_eq!(
+            db.count_speechmatics_identifiers_for_profile(&alice)
+                .expect("count"),
+            1,
+            "no duplicate row created"
+        );
+    }
+
+    #[test]
+    fn reassign_revives_tombstoned_identifier_onto_target() {
+        // A tombstoned print (deleted_at set) must be revived onto the target,
+        // not left deleted — otherwise `UNIQUE(vendor, identifier)` would make a
+        // fresh insert a silent no-op and the correction would lose the print.
+        let db = DbHandle::open_in_memory().expect("open in-memory DB");
+        let alice = db.upsert_voice_profile_by_name("Alice").expect("alice");
+        db.insert_voice_profile_identifier(&alice, "speechmatics", "print-t")
+            .expect("insert");
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE voice_profile_identifier SET deleted_at = 1 \
+                 WHERE vendor = 'speechmatics' AND identifier = 'print-t'",
+                [],
+            )
+            .expect("tombstone");
+        }
+        assert_eq!(
+            db.count_speechmatics_identifiers_for_profile(&alice)
+                .expect("count"),
+            0,
+            "precondition: tombstoned print is not counted"
+        );
+
+        let moved = db
+            .reassign_voice_profile_identifiers(&alice, "speechmatics", &["print-t".to_string()])
+            .expect("reassign");
+        assert_eq!(moved, 1, "revived print counts as moved");
+        assert_eq!(
+            db.count_speechmatics_identifiers_for_profile(&alice)
+                .expect("count"),
+            1,
+            "revived print is live again on the target"
+        );
+    }
+
+    #[test]
+    fn reassign_refuses_deleted_target_profile() {
+        let db = DbHandle::open_in_memory().expect("open in-memory DB");
+        let ghost = db.upsert_voice_profile_by_name("Ghost").expect("ghost");
+        db.delete_voice_profile(&ghost).expect("delete");
+        let moved = db
+            .reassign_voice_profile_identifiers(&ghost, "speechmatics", &["print-g".to_string()])
+            .expect("reassign");
+        assert_eq!(moved, 0, "must not attach prints to a deleted profile");
+    }
+
+    #[test]
+    fn insert_voice_profile_identifier_is_additive_and_never_steals_print() {
+        // Auto-recognition must stay additive: once a print is bound to a profile,
+        // a later insert onto a different profile is a silent no-op (INSERT OR
+        // IGNORE under UNIQUE(vendor, identifier)). Only manual reassign moves it.
+        let db = DbHandle::open_in_memory().expect("open in-memory DB");
+        let alice = db.upsert_voice_profile_by_name("Alice").expect("alice");
+        let bob = db.upsert_voice_profile_by_name("Bob").expect("bob");
+        db.insert_voice_profile_identifier(&alice, "speechmatics", "print-steal")
+            .expect("first bind");
+
+        db.insert_voice_profile_identifier(&bob, "speechmatics", "print-steal")
+            .expect("steal attempt");
+
+        assert_eq!(
+            db.count_speechmatics_identifiers_for_profile(&alice)
+                .expect("alice count"),
+            1,
+            "print must stay on the first profile"
+        );
+        assert_eq!(
+            db.count_speechmatics_identifiers_for_profile(&bob)
+                .expect("bob count"),
+            0,
+            "additive insert must not move the print"
+        );
+        let match_profile = db
+            .strongest_voice_profile_match_top_two(&["print-steal".to_string()])
+            .expect("match")
+            .expect("some")
+            .0;
+        assert_eq!(match_profile, alice);
+    }
+
+    #[test]
+    fn reassign_restamps_moved_print_to_active_cloud_user() {
+        let db = DbHandle::open_in_memory().expect("open in-memory DB");
+        std::env::set_var("LUMEN_CLOUD_SYNC_USER_ID", "user-a");
+        let wrong = db.upsert_voice_profile_by_name("Wrong").expect("wrong");
+        db.insert_voice_profile_identifier(&wrong, "speechmatics", "print-cloud")
+            .expect("insert wrong");
+
+        std::env::set_var("LUMEN_CLOUD_SYNC_USER_ID", "user-b");
+        let right = db.upsert_voice_profile_by_name("Right").expect("right");
+        db.reassign_voice_profile_identifiers(&right, "speechmatics", &["print-cloud".to_string()])
+            .expect("reassign");
+
+        let (owner, profile): (Option<String>, String) = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT user_id, voice_profile_id FROM voice_profile_identifier \
+                 WHERE vendor = 'speechmatics' AND identifier = 'print-cloud'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("row")
+        };
+        assert_eq!(profile, right);
+        assert_eq!(owner.as_deref(), Some("user-b"));
         std::env::remove_var("LUMEN_CLOUD_SYNC_USER_ID");
     }
 }

@@ -21,10 +21,12 @@
     "generate-installer-assets": "node scripts/generate-nsis-bitmaps.mjs",
     "tauri:setup": "cd apps/desktop && pnpm tauri info",
     "gen:bindings": "cd apps/desktop && cargo test",
+    "dev:cloud": "bash scripts/dev-cloud.sh",
     "reset": "bash scripts/reset.sh",
     "changeset": "changeset",
     "version": "changeset version",
-    "release": "changeset publish"
+    "release": "changeset publish",
+    "smoke:launch": "node tests/e2e/scripts/launch-smoke.mjs"
   },
   "devDependencies": {
     "@biomejs/biome": "^1.9.4",
@@ -41,5 +43,8 @@
     "node": ">=20",
     "pnpm": ">=9"
   },
-  "packageManager": "pnpm@9.15.0"
+  "packageManager": "pnpm@9.15.0",
+  "dependencies": {
+    "zod": "^4.4.3"
+  }
 }

@@ -17,6 +17,8 @@
     "sync-version": "node ../../scripts/sync-app-version.mjs"
   },
   "dependencies": {
+    "@lumen/billing-core": "workspace:*",
+    "@lumen/shared-contracts": "workspace:*",
     "@tauri-apps/api": "^2.1.1",
     "@tauri-apps/plugin-dialog": "^2",
     "@tauri-apps/plugin-fs": "^2",

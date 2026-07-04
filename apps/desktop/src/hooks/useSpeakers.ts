@@ -36,6 +36,25 @@ export interface Speaker {
  * the glass-wrapped transcript section. On Windows WebView2 that shows
  * up as a faint periodic blink.
  */
+export type SpeakerRecognitionStatus = 'auto' | 'manual' | 'unknown';
+
+/**
+ * Map a raw `speaker.match_source` value to the provenance the UI renders.
+ *
+ * The Rust identity lattice writes `voice_library` for auto-recognized
+ * speakers (see `speaker_engine::Identity::match_source`); some legacy callers
+ * used `auto`. Both mean "the machine guessed this" and must render as `auto`
+ * so the UI can prompt the user to double-check the attribution. Manual
+ * corrections write `manual`; anything else (including `unknown`) is
+ * unattributed.
+ */
+export function speakerRecognitionStatus(raw: string | null | undefined): SpeakerRecognitionStatus {
+  const value = (raw ?? 'unknown').toLowerCase();
+  if (value === 'auto' || value === 'voice_library') return 'auto';
+  if (value === 'manual') return 'manual';
+  return 'unknown';
+}
+
 export function speakerListsEqual(a: Speaker[], b: Speaker[]): boolean {
   if (a === b) return true;
   if (a.length !== b.length) return false;
@@ -111,12 +130,9 @@ export function useSpeakers(meetingId: string | null) {
   }, [speakers]);
 
   const speakerStatusMap = useMemo(() => {
-    const map = new Map<string, 'auto' | 'manual' | 'unknown'>();
+    const map = new Map<string, SpeakerRecognitionStatus>();
     for (const s of speakers) {
-      const raw = (s.matchSource ?? s.match_source ?? 'unknown').toLowerCase();
-      const status: 'auto' | 'manual' | 'unknown' =
-        raw === 'auto' ? 'auto' : raw === 'manual' ? 'manual' : 'unknown';
-      map.set(s.id, status);
+      map.set(s.id, speakerRecognitionStatus(s.matchSource ?? s.match_source));
     }
     return map;
   }, [speakers]);

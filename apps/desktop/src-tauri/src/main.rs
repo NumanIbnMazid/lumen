@@ -4,6 +4,7 @@
 mod assemblyai_gateway_recap;
 mod audio;
 mod batch_transcript_persist;
+mod cloud;
 mod crypto;
 mod db;
 mod export;
@@ -33,6 +34,7 @@ use audio::RecordingHandle;
 use db::DbHandle;
 use export::{export_summary, export_transcript};
 use ipc::account_profile::{import_profile_avatar, resolve_profile_avatar_path};
+use ipc::cloud_platform::{cloud_flush_usage_outbox, cloud_get_status, cloud_refresh_platform};
 use ipc::cloud_sync::{
     get_sync_pause_state, get_sync_status_summary, list_meeting_conflicts,
     list_unresolved_sync_conflicts, reconcile_local_library_cloud_push, resolve_meeting_conflict,
@@ -284,20 +286,66 @@ fn main() {
                                 log::warn!("stamp local user_id after session restore: {e}");
                             }
                             if let Err(e) =
+                                crate::ipc::settings::hydrate_cloud_identity_from_user_prefs(&db, &uid)
+                            {
+                                log::warn!("hydrate cloud profile after session restore: {e}");
+                            }
+                            if let Err(e) =
                                 crate::ipc::settings::queue_user_preferences_for_cloud_sync(&db)
                             {
                                 log::warn!("queue preferences after session restore: {e}");
                             }
                         }
+                        crate::cloud::usage::try_flush_pending();
                     }
                     Err(e) => log::warn!("Supabase session restore failed: {e}"),
                 }
+                // Retry usage flush periodically when offline at recording stop.
+                std::thread::spawn(|| {
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_secs(60));
+                        crate::cloud::usage::try_flush_pending();
+                    }
+                });
+                // Proactively refresh Supabase JWTs before they hard-expire so cloud features
+                // keep working without blocking UI IPC on refresh.
+                tauri::async_runtime::spawn(async move {
+                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(90));
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    loop {
+                        interval.tick().await;
+                        crate::sync::supabase_auth::spawn_proactive_token_refresh();
+                    }
+                });
             }
 
             crate::sync::push_tick::spawn_background_worker(db.clone());
             app.manage(db.clone());
             crate::ipc::settings::register_settings_sync_emitter(app.handle().clone());
             crate::sync::register_cloud_sync_emitter(app.handle().clone());
+            crate::cloud::usage::register_usage_emitter(app.handle().clone());
+
+            if crate::sync::supabase_auth::is_supabase_env_configured()
+                && crate::sync::supabase_auth::session_user_id().is_some()
+            {
+                tauri::async_runtime::spawn(async move {
+                    if crate::sync::supabase_auth::ensure_fresh_access_token()
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    match tokio::task::spawn_blocking(|| {
+                        crate::cloud::api_client::fetch_entitlements()
+                    })
+                    .await
+                    {
+                        Ok(Ok(_)) => crate::cloud::usage::notify_usage_display_changed(),
+                        Ok(Err(e)) => log::debug!("[lumen] startup entitlement refresh: {e}"),
+                        Err(e) => log::debug!("[lumen] startup entitlement refresh join: {e}"),
+                    }
+                });
+            }
 
             if crate::sync::supabase_auth::is_supabase_env_configured() {
                 crate::ipc::supabase_auth::emit_supabase_auth_changed(app.handle());
@@ -332,20 +380,29 @@ fn main() {
                         if already_flushing
                             .swap(true, std::sync::atomic::Ordering::SeqCst)
                         {
-                            // Second close request while flush is already running: let it close.
                             return;
                         }
                         api.prevent_close();
+                        // Hide immediately so quit feels instant; upload continues off-thread.
+                        if let Some(w) = app_handle_for_exit.get_webview_window("main") {
+                            let _ = w.hide();
+                        }
                         let db_for_flush = db_flush.clone();
                         let app_exit = app_handle_for_exit.clone();
-                        tauri::async_runtime::spawn(async move {
-                            crate::sync::push_tick::flush_with_deadline(
-                                db_for_flush,
-                                std::time::Duration::from_secs(8),
-                            )
-                            .await;
-                            app_exit.exit(0);
-                        });
+                        std::thread::Builder::new()
+                            .name("lumen-shutdown-flush".into())
+                            .spawn(move || {
+                                let rt = tokio::runtime::Builder::new_current_thread()
+                                    .enable_all()
+                                    .build()
+                                    .expect("shutdown flush runtime");
+                                rt.block_on(crate::sync::push_tick::flush_with_deadline(
+                                    db_for_flush,
+                                    std::time::Duration::from_secs(3),
+                                ));
+                                app_exit.exit(0);
+                            })
+                            .ok();
                     }
                 });
             }
@@ -434,6 +491,9 @@ fn main() {
             get_settings_boot,
             save_settings,
             get_supabase_auth_status,
+            cloud_get_status,
+            cloud_refresh_platform,
+            cloud_flush_usage_outbox,
             supabase_sign_in_with_password,
             supabase_sign_in_with_oauth,
             supabase_sign_out,

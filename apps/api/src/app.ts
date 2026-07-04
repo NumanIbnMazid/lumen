@@ -1,0 +1,1920 @@
+import { randomUUID } from 'node:crypto';
+import {
+  AI_CREDIT_USD,
+  VENDOR_PRICING_REFERENCE,
+  buildPlanStudioSuggestions,
+  buildUtilizationMarginRows,
+  canConsumeAiCredits,
+  canStartLiveSession,
+  checkFeature,
+  creditsForLlmUsage,
+  detectDrift,
+  llmCostUsd,
+  lookupVendorReference,
+} from '@lumen/billing-core';
+import { MetricsRegistry } from '@lumen/observability-core';
+import { DEFAULT_OBSERVABILITY_CONFIG } from '@lumen/observability-core';
+import type {
+  ApiCallLogQuery,
+  PlanRevision,
+  ProviderRateCard,
+  UsageEvent,
+  VendorUsagePeriodQuery,
+} from '@lumen/shared-contracts';
+import {
+  AdminRevenueReportQuery,
+  AdminUsageAdjustmentRequest,
+  AdvanceConfigRolloutRequest,
+  BulkUserConfigOverrideRequest,
+  CreateConfigRolloutRequest,
+  CreatePlanRevisionRequest,
+  ManualSpeechmaticsPortalSnapshotRequest,
+  ManualVendorSnapshotRequest,
+  PortalSessionRequest,
+  SyncCheckoutRequest,
+  TrialClaimRequest,
+  UpdateGlobalConfigRequest,
+  UpdatePlanRevisionRequest,
+  UpdateUserStatusRequest,
+  UsageIngestRequest,
+  UserConfigOverrideRequest,
+} from '@lumen/shared-contracts';
+import { Hono } from 'hono';
+import { cors } from 'hono/cors';
+import { z } from 'zod';
+import { type AuthVerifier, type AuthedUser, bearerFromHeader } from './auth/verifier.js';
+import { type PaddleBillingApi, createPaddleBillingApi } from './billing/paddle-api.js';
+import { type PaddleEvent, mapPaddleEvent, verifyPaddleSignature } from './billing/paddle.js';
+import { mapPaddleTransactionEvent } from './billing/transaction-map.js';
+import { type SignerKeys, signPayload } from './crypto/signing.js';
+import type { ControlPlaneStore } from './db/port.js';
+import { isPersistableUserId } from './db/user-id.js';
+import type { ApiEnv } from './env.js';
+import {
+  beginApiCall,
+  finishApiCall,
+  resolveUserEmail,
+  speechmaticsChannel,
+} from './observability/helpers.js';
+import { ApiCallRecorder } from './observability/recorder.js';
+import type { BatchTranscriber } from './providers/batch.js';
+import type { LlmChatRequest, LlmGateway, LlmMessage } from './providers/llm.js';
+import type { SpeechmaticsTokenMinter } from './providers/speechmatics.js';
+import { buildAccountSummary, createBillingPortalUrl } from './services/account.js';
+import {
+  PlanRevisionUpdateError,
+  createPlanRevisionFromBase,
+  updatePlanRevision,
+} from './services/admin-plans.js';
+import {
+  applyBulkUserConfigOverride,
+  mergeUserConfigOverridePatch,
+} from './services/admin-user-config.js';
+import {
+  listApiCallLogs,
+  parseApiCallLogQuery,
+  summarizeApiCallLogs,
+} from './services/api-call-logs.js';
+import { ensureAppUser } from './services/app-user.js';
+import { recordAudit } from './services/audit.js';
+import { isBillableEntitlement, syncCheckoutTransaction } from './services/billing-sync.js';
+import {
+  advanceConfigRollout,
+  cancelConfigRollout,
+  createConfigRollout,
+} from './services/config-rollout.js';
+import { buildEffectiveConfig } from './services/config.js';
+import { buildEntitlement } from './services/entitlements.js';
+import { buildAdminRevenueReport } from './services/finance-admin.js';
+import { buildPricingMonitorReport, runPricingMonitor } from './services/pricing-monitor.js';
+import { claimTrial } from './services/trial.js';
+import { applyAdminUsageAdjustment, resolveEffectiveUsage } from './services/usage-adjustments.js';
+import { enrichUsageEventsForIngest } from './services/usage-enrich.js';
+import { parseVendorUsagePeriodQuery } from './services/vendor-period.js';
+import {
+  createSpeechmaticsUsageClient,
+  recordManualAssemblyAiSnapshot,
+  recordManualSpeechmaticsPortalSnapshot,
+  syncSpeechmaticsVendorSnapshot,
+} from './services/vendor-sync.js';
+import { buildVendorUsageSummary } from './services/vendor-usage.js';
+
+export interface AppDeps {
+  env: ApiEnv;
+  store: ControlPlaneStore;
+  verifier: AuthVerifier;
+  signer: SignerKeys;
+  speechmatics: SpeechmaticsTokenMinter;
+  llm: LlmGateway;
+  batch: BatchTranscriber;
+  paddleBilling?: PaddleBillingApi;
+  /** Injectable clock for deterministic tests. */
+  now?: () => number;
+  metrics?: import('@lumen/observability-core').MetricsRegistry;
+  apiCalls?: import('./observability/recorder.js').ApiCallRecorder;
+}
+
+const SESSION_TOKEN_TTL_SECONDS = 60;
+const BATCH_TOKEN_TTL_SECONDS = 900;
+const RECAP_MAX_TOKENS = 16_384;
+const CHAT_MAX_TOKENS = 1_024;
+
+const SPEECHMATICS_UNCONFIGURED_BODY = {
+  error: 'speechmatics_unconfigured',
+  message:
+    'LUMEN_SPEECHMATICS_API_KEY is not set on this API host. Batch and live STT cannot run until the operator configures it.',
+} as const;
+
+const ASSEMBLYAI_UNCONFIGURED_BODY = {
+  error: 'assemblyai_unconfigured',
+  message:
+    'LUMEN_ASSEMBLYAI_API_KEY is not set on this API host. Recap and chat cannot run until the operator configures it.',
+} as const;
+
+/** Block token mint when the operator has not configured Speechmatics (except Vitest). */
+function speechmaticsUnconfiguredResponse(
+  c: { json: (body: unknown, status: number) => Response },
+  env: ApiEnv
+): Response | null {
+  if (env.speechmaticsApiKey) return null;
+  if (process.env.VITEST === 'true') return null;
+  return c.json(SPEECHMATICS_UNCONFIGURED_BODY, 503);
+}
+
+/** Block fake LLM completions when the operator has not configured AssemblyAI (except Vitest). */
+function assemblyAiUnconfiguredResponse(
+  c: { json: (body: unknown, status: number) => Response },
+  env: ApiEnv
+): Response | null {
+  if (env.assemblyAiApiKey) return null;
+  if (process.env.VITEST === 'true') return null;
+  return c.json(ASSEMBLYAI_UNCONFIGURED_BODY, 503);
+}
+
+const AiProxyRequest = z.object({
+  meetingId: z.string().min(1),
+  messages: z
+    .array(
+      z.object({
+        role: z.enum(['system', 'user', 'assistant']),
+        content: z.string(),
+      })
+    )
+    .min(1),
+});
+
+const SessionTokenRequest = z.object({ sessionId: z.string().min(1) });
+const SessionCloseRequest = z.object({ sessionId: z.string().min(1) });
+const BatchRequest = z.object({
+  meetingId: z.string().min(1),
+  durationSeconds: z.number().int().nonnegative(),
+  language: z.string().min(1),
+  /** Explicit high-accuracy re-transcribe (Pro+). First-time post-meeting batch omits this. */
+  reprocess: z.boolean().optional().default(false),
+});
+const BatchMultipartFields = BatchRequest.extend({
+  fallbackLanguage: z.string().min(1).optional(),
+  audio: z.instanceof(Uint8Array).optional(),
+});
+const BatchTokenRequest = z.object({
+  reprocess: z.boolean().optional().default(false),
+});
+const DriftCheckRequest = z.object({
+  observations: z
+    .array(
+      z.object({
+        provider: z.enum(['speechmatics', 'assemblyai']),
+        sku: z.string(),
+        unit: z.enum(['hour', 'mtok_in', 'mtok_out']),
+        unitCostUsd: z.number(),
+      })
+    )
+    .min(1),
+});
+
+function llmRates(
+  cards: readonly ProviderRateCard[],
+  model: string
+): { inRate: number; outRate: number } {
+  const sku = `llm:${model}`;
+  const inRate = cards.find(
+    (c) => c.provider === 'assemblyai' && c.sku === sku && c.unit === 'mtok_in'
+  );
+  const outRate = cards.find(
+    (c) => c.provider === 'assemblyai' && c.sku === sku && c.unit === 'mtok_out'
+  );
+  return { inRate: inRate?.unitCostUsd ?? 0, outRate: outRate?.unitCostUsd ?? 0 };
+}
+
+const DEFAULT_CORS_ORIGINS = [
+  'http://127.0.0.1:1440',
+  'http://localhost:1440',
+  'http://127.0.0.1:1450',
+  'http://localhost:1450',
+  'http://127.0.0.1:5173',
+  'http://localhost:5173',
+];
+
+function corsOrigins(env: ApiEnv): string[] {
+  return env.corsOrigins.length > 0 ? env.corsOrigins : DEFAULT_CORS_ORIGINS;
+}
+
+/**
+ * Build the Hono app. All dependencies are injected so the same app can run
+ * against the in-memory store + fakes (tests) or Postgres + real vendors (prod).
+ */
+export function createApp(deps: AppDeps): Hono {
+  const app = new Hono();
+  const now = deps.now ?? Date.now;
+  const metrics = deps.metrics ?? new MetricsRegistry();
+  const apiCalls = deps.apiCalls ?? new ApiCallRecorder({ store: deps.store, metrics });
+  const paddleBilling =
+    deps.paddleBilling ??
+    createPaddleBillingApi({
+      apiKey: deps.env.paddleApiKey,
+      environment: deps.env.paddleEnvironment,
+    });
+
+  // Browser apps (admin dashboard, landing) call the API from a different origin in dev.
+  app.use(
+    '*',
+    cors({
+      origin: corsOrigins(deps.env),
+      allowHeaders: ['Authorization', 'Content-Type'],
+      allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    })
+  );
+
+  app.get('/healthz', (c) => c.json({ ok: true }));
+
+  // --- authenticated user routes ---------------------------------------
+  app.get('/me/entitlements', async (c) => {
+    const user = await authed(c.req.header('authorization'), deps);
+    if (!user) return c.json({ error: 'unauthorized' }, 401);
+    const payload = await buildEntitlement(deps.store, user.userId, now(), deps.env.snapshotTtlMs);
+    return c.json({
+      payload,
+      signature: signPayload(payload, deps.signer.privateKey),
+      alg: 'ed25519',
+      keyId: deps.env.signingKeyId,
+    });
+  });
+
+  app.get('/me/config', async (c) => {
+    const user = await authed(c.req.header('authorization'), deps);
+    if (!user) return c.json({ error: 'unauthorized' }, 401);
+    const payload = await buildEffectiveConfig(deps.store, user.userId);
+    return c.json({
+      payload,
+      signature: signPayload(payload, deps.signer.privateKey),
+      alg: 'ed25519',
+      keyId: deps.env.signingKeyId,
+    });
+  });
+
+  app.get('/me/account', async (c) => {
+    const user = await authed(c.req.header('authorization'), deps);
+    if (!user) return c.json({ error: 'unauthorized' }, 401);
+    const summary = await buildAccountSummary({
+      store: deps.store,
+      userId: user.userId,
+      nowMs: now(),
+      env: deps.env,
+      paddle: paddleBilling,
+    });
+    return c.json(summary);
+  });
+
+  app.get('/me/billing-status', async (c) => {
+    const user = await authed(c.req.header('authorization'), deps);
+    if (!user) return c.json({ error: 'unauthorized' }, 401);
+    const entitlement = await buildEntitlement(
+      deps.store,
+      user.userId,
+      now(),
+      deps.env.snapshotTtlMs
+    );
+    const subscription = await deps.store.getSubscriptionByUser(user.userId);
+    return c.json({
+      active: isBillableEntitlement(entitlement.planSlug, entitlement.status),
+      planSlug: entitlement.planSlug,
+      status: entitlement.status,
+      hasSubscription: subscription !== null,
+    });
+  });
+
+  app.post('/billing/sync-checkout', async (c) => {
+    const user = await authed(c.req.header('authorization'), deps);
+    if (!user) return c.json({ error: 'unauthorized' }, 401);
+    const body = SyncCheckoutRequest.safeParse(await safeJson(c));
+    if (!body.success) return c.json({ error: 'bad_request' }, 400);
+    const result = await syncCheckoutTransaction({
+      store: deps.store,
+      userId: user.userId,
+      transactionId: body.data.transactionId,
+      nowMs: now(),
+      env: deps.env,
+      paddle: paddleBilling,
+    });
+    if (!result.ok) {
+      const code =
+        result.reason === 'forbidden'
+          ? 403
+          : result.reason === 'paddle_api_not_configured'
+            ? 503
+            : 409;
+      return c.json({ error: result.reason }, code);
+    }
+    return c.json({ ok: true, subscription: result.subscription });
+  });
+
+  app.post('/billing/portal-session', async (c) => {
+    const user = await authed(c.req.header('authorization'), deps);
+    if (!user) return c.json({ error: 'unauthorized' }, 401);
+    const body = PortalSessionRequest.safeParse(await safeJson(c));
+    if (!body.success) return c.json({ error: 'bad_request' }, 400);
+    try {
+      const url = await createBillingPortalUrl({
+        store: deps.store,
+        userId: user.userId,
+        intent: body.data.intent,
+        paddle: paddleBilling,
+      });
+      return c.json({ url, intent: body.data.intent });
+    } catch (err) {
+      const code = err instanceof Error ? err.message : 'portal_unavailable';
+      if (code === 'no_subscription') return c.json({ error: code }, 404);
+      if (code === 'no_paddle_customer') return c.json({ error: code }, 409);
+      return c.json({ error: 'portal_unavailable' }, 503);
+    }
+  });
+
+  // --- live session token mint -----------------------------------------
+  app.post('/session/token', async (c) => {
+    const apiCtx = beginApiCall(c.req.header('x-request-id'));
+    const user = await authed(c.req.header('authorization'), deps);
+    if (!user) {
+      await finishApiCall(apiCalls, apiCtx, {
+        provider: 'speechmatics',
+        operation: 'speechmatics.session_token',
+        status: 'error',
+        httpStatus: 401,
+        errorCode: 'unauthorized',
+      });
+      return c.json({ error: 'unauthorized' }, 401);
+    }
+    const body = SessionTokenRequest.safeParse(await safeJson(c));
+    if (!body.success) {
+      await finishApiCall(apiCalls, apiCtx, {
+        provider: 'speechmatics',
+        operation: 'speechmatics.session_token',
+        userId: user.userId,
+        userEmail: await resolveUserEmail(deps.store, user.userId),
+        status: 'error',
+        httpStatus: 400,
+        errorCode: 'bad_request',
+      });
+      return c.json({ error: 'bad_request' }, 400);
+    }
+
+    const entitlement = await buildEntitlement(
+      deps.store,
+      user.userId,
+      now(),
+      deps.env.snapshotTtlMs
+    );
+    const active = await deps.store.getActiveSessionCount(user.userId);
+    const decision = canStartLiveSession(entitlement, active, now());
+    if (!decision.allow) {
+      const code = decision.reason === 'concurrency_limit' ? 429 : 402;
+      await finishApiCall(apiCalls, apiCtx, {
+        provider: 'speechmatics',
+        operation: 'speechmatics.session_token',
+        userId: user.userId,
+        userEmail: await resolveUserEmail(deps.store, user.userId),
+        sessionId: body.data.sessionId,
+        status: 'blocked',
+        httpStatus: code,
+        errorCode: decision.reason,
+      });
+      return c.json({ error: 'blocked', reason: decision.reason }, code);
+    }
+
+    const reserved = await deps.store.tryOpenSession(
+      user.userId,
+      body.data.sessionId,
+      entitlement.concurrencyLimit
+    );
+    if (!reserved) {
+      await finishApiCall(apiCalls, apiCtx, {
+        provider: 'speechmatics',
+        operation: 'speechmatics.session_token',
+        userId: user.userId,
+        userEmail: await resolveUserEmail(deps.store, user.userId),
+        sessionId: body.data.sessionId,
+        status: 'blocked',
+        httpStatus: 429,
+        errorCode: 'concurrency_limit',
+      });
+      return c.json({ error: 'blocked', reason: 'concurrency_limit' }, 429);
+    }
+
+    const speechmaticsBlocked = speechmaticsUnconfiguredResponse(c, deps.env);
+    if (speechmaticsBlocked) {
+      await deps.store.closeSession(user.userId, body.data.sessionId);
+      await finishApiCall(apiCalls, apiCtx, {
+        provider: 'speechmatics',
+        operation: 'speechmatics.session_token',
+        userId: user.userId,
+        userEmail: await resolveUserEmail(deps.store, user.userId),
+        sessionId: body.data.sessionId,
+        status: 'error',
+        httpStatus: 503,
+        errorCode: 'speechmatics_unconfigured',
+      });
+      return speechmaticsBlocked;
+    }
+
+    const config = await buildEffectiveConfig(deps.store, user.userId);
+    const channel = speechmaticsChannel('live', config.liveAccuracy.value);
+    let token: Awaited<ReturnType<AppDeps['speechmatics']['mintRealtimeToken']>>;
+    try {
+      token = await deps.speechmatics.mintRealtimeToken({
+        region: config.region.value,
+        ttlSeconds: SESSION_TOKEN_TTL_SECONDS,
+      });
+    } catch (err) {
+      await deps.store.closeSession(user.userId, body.data.sessionId);
+      await finishApiCall(apiCalls, apiCtx, {
+        provider: 'speechmatics',
+        operation: 'speechmatics.session_token',
+        userId: user.userId,
+        userEmail: await resolveUserEmail(deps.store, user.userId),
+        sessionId: body.data.sessionId,
+        channel,
+        status: 'error',
+        httpStatus: 502,
+        errorCode: err instanceof Error ? err.message : 'mint_failed',
+        metadata: { region: config.region.value, accuracy: config.liveAccuracy.value },
+      });
+      throw err;
+    }
+    await finishApiCall(apiCalls, apiCtx, {
+      provider: 'speechmatics',
+      operation: 'speechmatics.session_token',
+      userId: user.userId,
+      userEmail: await resolveUserEmail(deps.store, user.userId),
+      sessionId: body.data.sessionId,
+      channel,
+      status: 'ok',
+      httpStatus: 200,
+      metadata: { region: config.region.value, accuracy: config.liveAccuracy.value },
+    });
+    return c.json({
+      sessionId: body.data.sessionId,
+      token: token.token,
+      wssUrl: token.wssUrl,
+      expiresAtMs: token.expiresAtMs,
+      region: config.region.value,
+      minutesRemaining: entitlement.minutesRemaining,
+      warn: decision.level === 'warn',
+    });
+  });
+
+  app.post('/session/close', async (c) => {
+    const user = await authed(c.req.header('authorization'), deps);
+    if (!user) return c.json({ error: 'unauthorized' }, 401);
+    const body = SessionCloseRequest.safeParse(await safeJson(c));
+    if (!body.success) return c.json({ error: 'bad_request' }, 400);
+    await deps.store.closeSession(user.userId, body.data.sessionId);
+    return c.json({ ok: true });
+  });
+
+  app.post('/session/batch-token', async (c) => {
+    const apiCtx = beginApiCall(c.req.header('x-request-id'));
+    const user = await authed(c.req.header('authorization'), deps);
+    if (!user) {
+      await finishApiCall(apiCalls, apiCtx, {
+        provider: 'speechmatics',
+        operation: 'speechmatics.batch_token',
+        status: 'error',
+        httpStatus: 401,
+        errorCode: 'unauthorized',
+      });
+      return c.json({ error: 'unauthorized' }, 401);
+    }
+    const body = BatchTokenRequest.safeParse(await safeJson(c));
+    if (!body.success) {
+      await finishApiCall(apiCalls, apiCtx, {
+        provider: 'speechmatics',
+        operation: 'speechmatics.batch_token',
+        userId: user.userId,
+        userEmail: await resolveUserEmail(deps.store, user.userId),
+        status: 'error',
+        httpStatus: 400,
+        errorCode: 'bad_request',
+      });
+      return c.json({ error: 'bad_request' }, 400);
+    }
+    const entitlement = await buildEntitlement(
+      deps.store,
+      user.userId,
+      now(),
+      deps.env.snapshotTtlMs
+    );
+    if (body.data.reprocess) {
+      const feature = checkFeature(entitlement, 'batchReprocess');
+      if (!feature.allow) {
+        await finishApiCall(apiCalls, apiCtx, {
+          provider: 'speechmatics',
+          operation: 'speechmatics.batch_token',
+          userId: user.userId,
+          userEmail: await resolveUserEmail(deps.store, user.userId),
+          status: 'blocked',
+          httpStatus: 402,
+          errorCode: feature.reason,
+        });
+        return c.json({ error: 'blocked', reason: feature.reason }, 402);
+      }
+    } else if (!isBillableEntitlement(entitlement.planSlug, entitlement.status)) {
+      await finishApiCall(apiCalls, apiCtx, {
+        provider: 'speechmatics',
+        operation: 'speechmatics.batch_token',
+        userId: user.userId,
+        userEmail: await resolveUserEmail(deps.store, user.userId),
+        status: 'blocked',
+        httpStatus: 402,
+        errorCode: 'subscription_inactive',
+      });
+      return c.json({ error: 'blocked', reason: 'subscription_inactive' }, 402);
+    }
+    if (entitlement.minutesRemaining <= 0) {
+      await finishApiCall(apiCalls, apiCtx, {
+        provider: 'speechmatics',
+        operation: 'speechmatics.batch_token',
+        userId: user.userId,
+        userEmail: await resolveUserEmail(deps.store, user.userId),
+        status: 'blocked',
+        httpStatus: 402,
+        errorCode: 'minutes_exhausted',
+      });
+      return c.json({ error: 'blocked', reason: 'minutes_exhausted' }, 402);
+    }
+
+    const speechmaticsBlocked = speechmaticsUnconfiguredResponse(c, deps.env);
+    if (speechmaticsBlocked) {
+      await finishApiCall(apiCalls, apiCtx, {
+        provider: 'speechmatics',
+        operation: 'speechmatics.batch_token',
+        userId: user.userId,
+        userEmail: await resolveUserEmail(deps.store, user.userId),
+        status: 'error',
+        httpStatus: 503,
+        errorCode: 'speechmatics_unconfigured',
+      });
+      return speechmaticsBlocked;
+    }
+
+    const config = await buildEffectiveConfig(deps.store, user.userId);
+    const channel = speechmaticsChannel('batch', config.batchAccuracy.value);
+    const token = await deps.speechmatics.mintBatchToken({
+      region: config.region.value,
+      ttlSeconds: BATCH_TOKEN_TTL_SECONDS,
+    });
+    await finishApiCall(apiCalls, apiCtx, {
+      provider: 'speechmatics',
+      operation: 'speechmatics.batch_token',
+      userId: user.userId,
+      userEmail: await resolveUserEmail(deps.store, user.userId),
+      channel,
+      status: 'ok',
+      httpStatus: 200,
+      metadata: { region: config.region.value, accuracy: config.batchAccuracy.value },
+    });
+    return c.json({
+      token: token.token,
+      expiresAtMs: token.expiresAtMs,
+      region: config.region.value,
+    });
+  });
+
+  // --- recap + chat proxy (credit-metered) ------------------------------
+  app.post('/recap', (c) => proxyAi(c, deps, apiCalls, now, 'recap'));
+  app.post('/chat', (c) => proxyAi(c, deps, apiCalls, now, 'chat'));
+
+  // --- batch re-transcription gate -------------------------------------
+  app.post('/transcribe/batch', async (c) => {
+    const apiCtx = beginApiCall(c.req.header('x-request-id'));
+    const user = await authed(c.req.header('authorization'), deps);
+    if (!user) return c.json({ error: 'unauthorized' }, 401);
+    const contentType = c.req.header('content-type') ?? '';
+    const isMultipart = contentType.toLowerCase().includes('multipart/form-data');
+    const body = isMultipart
+      ? await parseBatchMultipart(c)
+      : BatchMultipartFields.safeParse(await safeJson(c));
+    if (!body.success) return c.json({ error: 'bad_request' }, 400);
+
+    const entitlement = await buildEntitlement(
+      deps.store,
+      user.userId,
+      now(),
+      deps.env.snapshotTtlMs
+    );
+    if (body.data.reprocess) {
+      const feature = checkFeature(entitlement, 'batchReprocess');
+      if (!feature.allow) return c.json({ error: 'blocked', reason: feature.reason }, 402);
+    } else if (!isBillableEntitlement(entitlement.planSlug, entitlement.status)) {
+      return c.json({ error: 'blocked', reason: 'subscription_inactive' }, 402);
+    }
+    if (entitlement.minutesRemaining <= 0)
+      return c.json({ error: 'blocked', reason: 'minutes_exhausted' }, 402);
+
+    const config = await buildEffectiveConfig(deps.store, user.userId);
+    if (isMultipart) {
+      const speechmaticsBlocked = speechmaticsUnconfiguredResponse(c, deps.env);
+      if (speechmaticsBlocked) return speechmaticsBlocked;
+      if (!body.data.audio) return c.json({ error: 'bad_request', message: 'audio required' }, 400);
+      const result = await deps.batch.transcribe({
+        meetingId: body.data.meetingId,
+        durationSeconds: body.data.durationSeconds,
+        accuracy: config.batchAccuracy.value,
+        language: body.data.language,
+        fallbackLanguage: body.data.fallbackLanguage ?? 'en',
+        region: config.region.value,
+        audio: body.data.audio,
+      });
+      const channel = speechmaticsChannel('batch', config.batchAccuracy.value);
+      await finishApiCall(apiCalls, apiCtx, {
+        provider: 'speechmatics',
+        operation: 'speechmatics.batch_transcribe',
+        userId: user.userId,
+        userEmail: await resolveUserEmail(deps.store, user.userId),
+        meetingId: body.data.meetingId,
+        channel,
+        status: 'ok',
+        httpStatus: 200,
+        billableSeconds: body.data.durationSeconds,
+        metadata: {
+          region: config.region.value,
+          accuracy: config.batchAccuracy.value,
+          language: body.data.language,
+          jobId: result.jobId,
+        },
+      });
+      return c.json({
+        ok: true,
+        meetingId: body.data.meetingId,
+        durationSeconds: body.data.durationSeconds,
+        accuracy: config.batchAccuracy.value,
+        language: body.data.language,
+        jobId: result.jobId,
+        transcript: result.transcript,
+        mode: 'proxy',
+      });
+    }
+    const channel = speechmaticsChannel('batch', config.batchAccuracy.value);
+    await finishApiCall(apiCalls, apiCtx, {
+      provider: 'speechmatics',
+      operation: 'speechmatics.batch_transcribe',
+      userId: user.userId,
+      userEmail: await resolveUserEmail(deps.store, user.userId),
+      meetingId: body.data.meetingId,
+      channel,
+      status: 'ok',
+      httpStatus: 200,
+      billableSeconds: body.data.durationSeconds,
+      metadata: {
+        region: config.region.value,
+        accuracy: config.batchAccuracy.value,
+        language: body.data.language,
+        mode: 'token_gate',
+      },
+    });
+    return c.json({
+      ok: true,
+      meetingId: body.data.meetingId,
+      durationSeconds: body.data.durationSeconds,
+      accuracy: config.batchAccuracy.value,
+      language: body.data.language,
+      mode: 'token_gate',
+    });
+  });
+
+  // --- usage ingest (idempotent) ----------------------------------------
+  app.post('/usage/ingest', async (c) => {
+    const apiCtx = beginApiCall(c.req.header('x-request-id'));
+    const user = await authed(c.req.header('authorization'), deps);
+    if (!user) {
+      await finishApiCall(apiCalls, apiCtx, {
+        provider: 'assemblyai',
+        operation: 'usage.ingest',
+        status: 'error',
+        httpStatus: 401,
+        errorCode: 'unauthorized',
+      });
+      return c.json({ error: 'unauthorized' }, 401);
+    }
+    const parsed = UsageIngestRequest.safeParse(await safeJson(c));
+    if (!parsed.success) {
+      await finishApiCall(apiCalls, apiCtx, {
+        provider: 'assemblyai',
+        operation: 'usage.ingest',
+        userId: user.userId,
+        userEmail: await resolveUserEmail(deps.store, user.userId),
+        status: 'error',
+        httpStatus: 400,
+        errorCode: 'bad_request',
+        metadata: { eventCount: 0 },
+      });
+      return c.json({ error: 'bad_request' }, 400);
+    }
+    const events = parsed.data.events.map((e) => ({ ...e, userId: user.userId }));
+    const enriched = await enrichUsageEventsForIngest(deps.store, user.userId, events);
+    const result = await deps.store.recordUsageEvents(user.userId, enriched);
+    const billableSeconds = enriched.reduce((s, e) => s + (e.billableSeconds ?? 0), 0);
+    const inTokens = enriched.reduce((s, e) => s + (e.inTokens ?? 0), 0);
+    const outTokens = enriched.reduce((s, e) => s + (e.outTokens ?? 0), 0);
+    const estCostUsd = enriched.reduce((s, e) => s + e.estCostUsd, 0);
+    await finishApiCall(apiCalls, apiCtx, {
+      provider: enriched.some((e) => e.kind.startsWith('stt.')) ? 'speechmatics' : 'assemblyai',
+      operation: 'usage.ingest',
+      userId: user.userId,
+      userEmail: await resolveUserEmail(deps.store, user.userId),
+      status: 'ok',
+      httpStatus: 200,
+      billableSeconds,
+      inTokens,
+      outTokens,
+      estCostUsd,
+      metadata: {
+        eventCount: events.length,
+        accepted: result.accepted,
+        duplicates: result.duplicates,
+      },
+    });
+    return c.json(result);
+  });
+
+  // --- Paddle webhook (signature-verified, idempotent) ------------------
+  app.post('/billing/webhook', async (c) => {
+    const secret = deps.env.paddleWebhookSecret;
+    if (!secret) return c.json({ error: 'not_configured' }, 503);
+    const raw = await c.req.text();
+    const ok = verifyPaddleSignature({
+      rawBody: raw,
+      signatureHeader: c.req.header('paddle-signature'),
+      secret,
+      nowMs: now(),
+    });
+    if (!ok) return c.json({ error: 'bad_signature' }, 400);
+
+    let event: PaddleEvent;
+    try {
+      event = JSON.parse(raw) as PaddleEvent;
+    } catch {
+      return c.json({ error: 'bad_json' }, 400);
+    }
+    const claimed = await deps.store.claimWebhook(event.event_id);
+    if (!claimed) return c.json({ ok: true, duplicate: true });
+    try {
+      const sub = mapPaddleEvent(event, now());
+      if (sub) await deps.store.upsertSubscription(sub);
+
+      const plans = await deps.store.listPlanRevisions();
+      const planById = new Map(plans.map((p) => [p.id, p]));
+      const txn = mapPaddleTransactionEvent(event, now(), planById);
+      if (txn) await deps.store.upsertBillingTransaction(txn);
+
+      await deps.store.markWebhookProcessed(event.event_id);
+    } catch (err) {
+      await deps.store.releaseWebhookClaim(event.event_id);
+      throw err;
+    }
+    return c.json({ ok: true });
+  });
+
+  // --- admin (separate auth claim) --------------------------------------
+  app.get('/admin/plans', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    return c.json({ plans: await deps.store.listPlanRevisions() });
+  });
+
+  app.get('/admin/rate-cards', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    return c.json({ rateCards: await deps.store.listRateCards() });
+  });
+
+  app.post('/admin/drift-check', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const body = DriftCheckRequest.safeParse(await safeJson(c));
+    if (!body.success) return c.json({ error: 'bad_request' }, 400);
+    const cards = await deps.store.listRateCards();
+    const alerts = [];
+    for (const obs of body.data.observations) {
+      const card = cards.find(
+        (x) => x.provider === obs.provider && x.sku === obs.sku && x.unit === obs.unit
+      );
+      if (!card) continue;
+      const drift = detectDrift({ card, observedUnitCostUsd: obs.unitCostUsd });
+      if (drift) alerts.push(drift);
+    }
+    return c.json({ alerts });
+  });
+
+  app.get('/admin/pricing-alerts', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    return c.json({
+      alerts: await deps.store.listPricingAlerts(),
+      monitor: await deps.store.getPricingMonitorStatus(),
+    });
+  });
+
+  app.post('/admin/pricing-monitor/run', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const result = await runPricingMonitor(deps.store, now);
+    return c.json(result);
+  });
+
+  app.get('/admin/pricing-monitor/report', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const report = await buildPricingMonitorReport(deps.store);
+    return c.json(report);
+  });
+
+  app.get('/admin/plan-studio', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const targetRaw = c.req.query('targetMargin');
+    const targetMargin = targetRaw ? Number.parseFloat(targetRaw) : 0.55;
+    const [plans, rateCards] = await Promise.all([
+      deps.store.listPlanRevisions(),
+      deps.store.listRateCards(),
+    ]);
+    const marginTarget = Number.isFinite(targetMargin) ? targetMargin : 0.55;
+    return c.json({
+      targetMarginFraction: marginTarget,
+      suggestions: buildPlanStudioSuggestions(plans, rateCards, marginTarget),
+      vendorCatalogue: VENDOR_PRICING_REFERENCE,
+      utilizationMargins: buildUtilizationMarginRows(plans, rateCards),
+    });
+  });
+
+  app.post('/admin/pricing-alerts/:id/approve', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const id = c.req.param('id');
+    const alert = await deps.store.getPricingAlert(id);
+    if (!alert) return c.json({ error: 'not_found' }, 404);
+    if (alert.status !== 'pending') return c.json({ error: 'already_resolved' }, 409);
+
+    const cards = await deps.store.listRateCards();
+    const card = cards.find(
+      (x) => x.provider === alert.provider && x.sku === alert.sku && x.unit === alert.unit
+    );
+    if (card) {
+      const vendorRef = lookupVendorReference(
+        alert.provider,
+        alert.sku,
+        alert.unit,
+        VENDOR_PRICING_REFERENCE
+      );
+      await deps.store.updateRateCard({
+        ...card,
+        unitCostUsd: alert.observedUnitCostUsd,
+        source: vendorRef?.sourceUrl ?? vendorRef?.source ?? 'pricing-monitor',
+        verifiedAt: now(),
+      });
+    }
+    await deps.store.upsertPricingAlert({ ...alert, status: 'approved' });
+    await recordAudit(deps.store, {
+      actorUserId: typeof auth === 'object' ? auth.userId : null,
+      action: 'pricing_alert.approve',
+      target: id,
+      detail: { observedUnitCostUsd: alert.observedUnitCostUsd },
+    });
+    return c.json({ ok: true });
+  });
+
+  app.post('/admin/pricing-alerts/:id/dismiss', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const id = c.req.param('id');
+    const alert = await deps.store.getPricingAlert(id);
+    if (!alert) return c.json({ error: 'not_found' }, 404);
+    if (alert.status !== 'pending') return c.json({ error: 'already_resolved' }, 409);
+    await deps.store.upsertPricingAlert({ ...alert, status: 'dismissed' });
+    await recordAudit(deps.store, {
+      actorUserId: typeof auth === 'object' ? auth.userId : null,
+      action: 'pricing_alert.dismiss',
+      target: id,
+    });
+    return c.json({ ok: true });
+  });
+
+  app.get('/admin/overview', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const [plans, subs, monitor, rateCards] = await Promise.all([
+      deps.store.listPlanRevisions(),
+      deps.store.listSubscriptions(),
+      deps.store.getPricingMonitorStatus(),
+      deps.store.listRateCards(),
+    ]);
+    const active = subs.filter((s) => s.status === 'active').length;
+    const trialing = subs.filter((s) => s.status === 'trialing').length;
+    return c.json({
+      plans: { total: plans.length, public: plans.filter((p) => p.isPublic).length },
+      subscribers: { total: subs.length, active, trialing },
+      pricing: {
+        pendingAlerts: monitor.pendingAlertCount,
+        lastRunAt: monitor.lastRunAt,
+        intervalMs: monitor.intervalMs,
+      },
+      rateCards: rateCards.length,
+    });
+  });
+
+  app.get('/admin/users', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const [appUsers, subs, trials, plans] = await Promise.all([
+      deps.store.listAppUsers(),
+      deps.store.listSubscriptions(),
+      deps.store.listTrialGrants(),
+      deps.store.listPlanRevisions(),
+    ]);
+    const planById = new Map(plans.map((p) => [p.id, p]));
+    const q = (c.req.query('q') ?? '').trim().toLowerCase();
+    const limitRaw = Number.parseInt(c.req.query('limit') ?? '100', 10);
+    const offsetRaw = Number.parseInt(c.req.query('offset') ?? '0', 10);
+    const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(limitRaw, 1), 500) : 100;
+    const offset = Number.isFinite(offsetRaw) ? Math.max(offsetRaw, 0) : 0;
+    const userIds = new Set<string>();
+    const appUserById = new Map(appUsers.map((u) => [u.id, u]));
+    for (const u of appUsers) userIds.add(u.id);
+    for (const s of subs) userIds.add(s.userId);
+    for (const t of trials) userIds.add(t.userId);
+    const filteredUserIds = [...userIds]
+      .filter((userId) => {
+        if (!q) return true;
+        const appUser = appUserById.get(userId);
+        return (
+          userId.toLowerCase().includes(q) ||
+          appUser?.email.toLowerCase().includes(q) ||
+          subs
+            .find((s) => s.userId === userId)
+            ?.status.toLowerCase()
+            .includes(q)
+        );
+      })
+      .sort((a, b) => {
+        const aCreated = appUserById.get(a)?.createdAt ?? 0;
+        const bCreated = appUserById.get(b)?.createdAt ?? 0;
+        return bCreated - aCreated || a.localeCompare(b);
+      });
+    const pageUserIds = filteredUserIds.slice(offset, offset + limit);
+    const users = await Promise.all(
+      pageUserIds.map(async (userId) => {
+        const appUser = appUserById.get(userId) ?? null;
+        const subscription = subs.find((s) => s.userId === userId) ?? null;
+        const trial = trials.find((t) => t.userId === userId) ?? null;
+        const { effective: usage, adjustments: usageAdjustments } = await resolveEffectiveUsage(
+          deps.store,
+          userId
+        );
+        const activeSessions = await deps.store.getActiveSessionCount(userId);
+        const plan = subscription
+          ? (planById.get(subscription.planRevisionId) ?? null)
+          : trial
+            ? ([...plans]
+                .filter((p) => p.planSlug === 'trial')
+                .sort((a, b) => b.version - a.version)[0] ?? null)
+            : null;
+        return {
+          userId,
+          email: appUser?.email ?? null,
+          status: appUser?.status ?? 'active',
+          subscription,
+          trial,
+          usage,
+          usageAdjustments,
+          activeSessions,
+          plan,
+        };
+      })
+    );
+    return c.json({ users, total: filteredUserIds.length, limit, offset });
+  });
+
+  app.get('/admin/config', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const defaults = await deps.store.getGlobalConfigDefaults();
+    return c.json({ defaults });
+  });
+
+  app.put('/admin/config', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const body = UpdateGlobalConfigRequest.safeParse(await safeJson(c));
+    if (!body.success) return c.json({ error: 'bad_request' }, 400);
+    const current = await deps.store.getGlobalConfigDefaults();
+    const next = Object.fromEntries(
+      Object.entries({ ...current, ...body.data }).filter(([, value]) => value !== undefined)
+    ) as Awaited<ReturnType<ControlPlaneStore['getGlobalConfigDefaults']>>;
+    await deps.store.setGlobalConfigDefaults(next);
+    await recordAudit(deps.store, {
+      actorUserId: typeof auth === 'object' ? auth.userId : null,
+      action: 'config.update_global',
+      target: 'app_config',
+      detail: next as Record<string, unknown>,
+    });
+    return c.json({ defaults: next });
+  });
+
+  app.delete('/admin/config', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    await deps.store.setGlobalConfigDefaults({});
+    await recordAudit(deps.store, {
+      actorUserId: typeof auth === 'object' ? auth.userId : null,
+      action: 'config.reset_global',
+      target: 'app_config',
+      detail: null,
+    });
+    return c.json({ defaults: {} });
+  });
+
+  app.post('/admin/plans/revisions', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const body = CreatePlanRevisionRequest.safeParse(await safeJson(c));
+    if (!body.success) return c.json({ error: 'bad_request' }, 400);
+    try {
+      const revision = await createPlanRevisionFromBase(deps.store, body.data);
+      await recordAudit(deps.store, {
+        actorUserId: typeof auth === 'object' ? auth.userId : null,
+        action: 'plan.create_revision',
+        target: revision.id,
+        detail: { planSlug: revision.planSlug, version: revision.version },
+      });
+      return c.json({ revision }, 201);
+    } catch {
+      return c.json({ error: 'base_revision_not_found' }, 404);
+    }
+  });
+
+  app.patch('/admin/plans/revisions/:id', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const body = UpdatePlanRevisionRequest.safeParse(await safeJson(c));
+    if (!body.success) return c.json({ error: 'bad_request' }, 400);
+    try {
+      const result = await updatePlanRevision(deps.store, c.req.param('id'), body.data);
+      await recordAudit(deps.store, {
+        actorUserId: typeof auth === 'object' ? auth.userId : null,
+        action: 'plan.update_revision',
+        target: result.revision.id,
+        detail: {
+          subscriberCount: result.subscriberCount,
+          fields: Object.keys(body.data),
+        },
+      });
+      return c.json(result);
+    } catch (err) {
+      if (err instanceof PlanRevisionUpdateError) {
+        const status = err.code === 'not_found' ? 404 : 409;
+        return c.json({ error: err.code, message: err.message }, status);
+      }
+      throw err;
+    }
+  });
+
+  app.delete('/admin/plans/revisions/:id', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const id = c.req.param('id');
+    const result = await deps.store.deletePlanRevision(id);
+    if (!result.deleted) {
+      const status = result.reason === 'not_found' ? 404 : 409;
+      return c.json({ error: result.reason ?? 'delete_failed' }, status);
+    }
+    await recordAudit(deps.store, {
+      actorUserId: typeof auth === 'object' ? auth.userId : null,
+      action: 'plan.delete_revision',
+      target: id,
+      detail: null,
+    });
+    return c.json({ ok: true });
+  });
+
+  app.delete('/admin/rate-cards/:id', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const id = c.req.param('id');
+    const deleted = await deps.store.deleteRateCard(id);
+    if (!deleted) return c.json({ error: 'not_found' }, 404);
+    await recordAudit(deps.store, {
+      actorUserId: typeof auth === 'object' ? auth.userId : null,
+      action: 'rate_card.delete',
+      target: id,
+      detail: null,
+    });
+    return c.json({ ok: true });
+  });
+
+  app.delete('/admin/pricing-alerts/:id', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const id = c.req.param('id');
+    const deleted = await deps.store.deletePricingAlert(id);
+    if (!deleted) return c.json({ error: 'not_found' }, 404);
+    await recordAudit(deps.store, {
+      actorUserId: typeof auth === 'object' ? auth.userId : null,
+      action: 'pricing_alert.delete',
+      target: id,
+      detail: null,
+    });
+    return c.json({ ok: true });
+  });
+
+  app.patch('/admin/users/:id/status', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const userId = c.req.param('id');
+    const body = UpdateUserStatusRequest.safeParse(await safeJson(c));
+    if (!body.success) return c.json({ error: 'bad_request' }, 400);
+    await deps.store.setAppUserStatus(userId, body.data.status);
+    await recordAudit(deps.store, {
+      actorUserId: typeof auth === 'object' ? auth.userId : null,
+      action: 'user.set_status',
+      target: userId,
+      detail: { status: body.data.status },
+    });
+    return c.json({ ok: true });
+  });
+
+  app.get('/admin/users/:id/effective-config', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const userId = c.req.param('id');
+    const config = await buildEffectiveConfig(deps.store, userId);
+    return c.json({ config });
+  });
+
+  app.get('/admin/users/:id/config-override', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const userId = c.req.param('id');
+    const override = await deps.store.getUserConfigOverride(userId);
+    return c.json({ override });
+  });
+
+  app.put('/admin/users/:id/config-override', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const userId = c.req.param('id');
+    const body = UserConfigOverrideRequest.safeParse(await safeJson(c));
+    if (!body.success) return c.json({ error: 'bad_request' }, 400);
+    const existing = await deps.store.getUserConfigOverride(userId);
+    const override = mergeUserConfigOverridePatch(existing, body.data);
+    await deps.store.setUserConfigOverride(userId, override);
+    await recordAudit(deps.store, {
+      actorUserId: typeof auth === 'object' ? auth.userId : null,
+      action: 'user.config_override',
+      target: userId,
+      detail: override as Record<string, unknown>,
+    });
+    return c.json({ ok: true, override });
+  });
+
+  app.delete('/admin/users/:id/config-override', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const userId = c.req.param('id');
+    await deps.store.clearUserConfigOverride(userId);
+    await recordAudit(deps.store, {
+      actorUserId: typeof auth === 'object' ? auth.userId : null,
+      action: 'user.config_override_clear',
+      target: userId,
+      detail: null,
+    });
+    return c.json({ ok: true });
+  });
+
+  app.post('/admin/users/config-override/bulk', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const body = BulkUserConfigOverrideRequest.safeParse(await safeJson(c));
+    if (!body.success) return c.json({ error: 'bad_request' }, 400);
+    const result = await applyBulkUserConfigOverride(deps.store, body.data);
+    await recordAudit(deps.store, {
+      actorUserId: typeof auth === 'object' ? auth.userId : null,
+      action: 'user.config_override_bulk',
+      target: 'bulk',
+      detail: {
+        updatedCount: result.updatedCount,
+        fields: Object.keys(body.data.override),
+        planRevisionId: body.data.planRevisionId ?? null,
+        planSlug: body.data.planSlug ?? null,
+      },
+    });
+    return c.json({ ok: true as const, ...result });
+  });
+
+  app.get('/admin/vendor-usage', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    let periodQuery: VendorUsagePeriodQuery;
+    try {
+      periodQuery = parseVendorUsagePeriodQuery(vendorPeriodArgs(c));
+    } catch {
+      return c.json({ error: 'invalid_period' }, 400);
+    }
+    const summary = await buildVendorUsageSummary(deps.store, now(), periodQuery);
+    return c.json(summary);
+  });
+
+  app.post('/admin/vendor-usage/sync', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const nowMs = now();
+    let periodQuery: VendorUsagePeriodQuery;
+    try {
+      periodQuery = parseVendorUsagePeriodQuery(vendorPeriodArgs(c));
+    } catch {
+      return c.json({ error: 'invalid_period' }, 400);
+    }
+    const summaryBefore = await buildVendorUsageSummary(deps.store, nowMs, periodQuery);
+    const client = createSpeechmaticsUsageClient(deps.env);
+    const rateCards = await deps.store.listRateCards();
+    try {
+      const snapshot = await syncSpeechmaticsVendorSnapshot(
+        deps.store,
+        client,
+        rateCards,
+        summaryBefore.periodStart,
+        summaryBefore.periodEnd,
+        nowMs
+      );
+      await recordAudit(deps.store, {
+        actorUserId: typeof auth === 'object' ? auth.userId : null,
+        action: 'vendor.sync_speechmatics',
+        target: snapshot.id,
+        detail: {
+          billableSeconds: snapshot.billableSeconds,
+          reportedCostUsd: snapshot.reportedCostUsd,
+          periodMode: summaryBefore.periodMode,
+        },
+      });
+      const summary = await buildVendorUsageSummary(deps.store, nowMs, periodQuery);
+      return c.json({ ok: true as const, snapshot, summary });
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      return c.json({ error: 'sync_failed', message }, 502);
+    }
+  });
+
+  app.post('/admin/vendor-usage/assemblyai-snapshot', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const body = ManualVendorSnapshotRequest.safeParse(await safeJson(c));
+    if (!body.success) return c.json({ error: 'bad_request' }, 400);
+    const nowMs = now();
+    let periodQuery: VendorUsagePeriodQuery;
+    try {
+      periodQuery = parseVendorUsagePeriodQuery(vendorPeriodArgs(c));
+    } catch {
+      return c.json({ error: 'invalid_period' }, 400);
+    }
+    const summaryBefore = await buildVendorUsageSummary(deps.store, nowMs, periodQuery);
+    const periodStart = body.data.periodStart ?? summaryBefore.periodStart;
+    const periodEnd = body.data.periodEnd ?? summaryBefore.periodEnd;
+    const snapshot = await recordManualAssemblyAiSnapshot(deps.store, {
+      periodStart,
+      periodEnd,
+      reportedCostUsd: body.data.reportedCostUsd,
+      ...(body.data.billableSeconds !== undefined
+        ? { billableSeconds: body.data.billableSeconds }
+        : {}),
+      ...(body.data.inTokens !== undefined ? { inTokens: body.data.inTokens } : {}),
+      ...(body.data.outTokens !== undefined ? { outTokens: body.data.outTokens } : {}),
+      nowMs,
+    });
+    await recordAudit(deps.store, {
+      actorUserId: typeof auth === 'object' ? auth.userId : null,
+      action: 'vendor.manual_assemblyai_snapshot',
+      target: snapshot.id,
+      detail: { reportedCostUsd: snapshot.reportedCostUsd },
+    });
+    const summary = await buildVendorUsageSummary(deps.store, nowMs, periodQuery);
+    return c.json({ ok: true as const, snapshot, summary });
+  });
+
+  app.post('/admin/vendor-usage/speechmatics-portal-snapshot', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const body = ManualSpeechmaticsPortalSnapshotRequest.safeParse(await safeJson(c));
+    if (!body.success) return c.json({ error: 'bad_request' }, 400);
+    const nowMs = now();
+    let periodQuery: VendorUsagePeriodQuery;
+    try {
+      periodQuery = parseVendorUsagePeriodQuery(vendorPeriodArgs(c));
+    } catch {
+      return c.json({ error: 'invalid_period' }, 400);
+    }
+    const summaryBefore = await buildVendorUsageSummary(deps.store, nowMs, periodQuery);
+    const periodStart = body.data.periodStart ?? summaryBefore.periodStart;
+    const periodEnd = body.data.periodEnd ?? summaryBefore.periodEnd;
+    const snapshot = await recordManualSpeechmaticsPortalSnapshot(deps.store, {
+      periodStart,
+      periodEnd,
+      reportedCostUsd: body.data.reportedCostUsd,
+      billableSeconds: body.data.billableSeconds,
+      ...(body.data.breakdown?.length ? { breakdown: body.data.breakdown } : {}),
+      nowMs,
+    });
+    await recordAudit(deps.store, {
+      actorUserId: typeof auth === 'object' ? auth.userId : null,
+      action: 'vendor.manual_speechmatics_portal_snapshot',
+      target: snapshot.id,
+      detail: {
+        reportedCostUsd: snapshot.reportedCostUsd,
+        billableSeconds: snapshot.billableSeconds,
+        periodMode: summaryBefore.periodMode,
+      },
+    });
+    const summary = await buildVendorUsageSummary(deps.store, nowMs, periodQuery);
+    return c.json({ ok: true as const, snapshot, summary });
+  });
+
+  app.get('/admin/config-rollouts', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const rollouts = await deps.store.listConfigRollouts();
+    return c.json({ rollouts });
+  });
+
+  app.post('/admin/config-rollouts', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const body = CreateConfigRolloutRequest.safeParse(await safeJson(c));
+    if (!body.success) return c.json({ error: 'bad_request' }, 400);
+    try {
+      const job = await createConfigRollout(
+        deps.store,
+        body.data,
+        typeof auth === 'object' ? auth.userId : null,
+        now()
+      );
+      await recordAudit(deps.store, {
+        actorUserId: typeof auth === 'object' ? auth.userId : null,
+        action: 'config_rollout.create',
+        target: job.id,
+        detail: {
+          cohortSize: job.cohortUserIds.length,
+          canaryFraction: job.canaryFraction,
+          fields: Object.keys(body.data.override),
+        },
+      });
+      return c.json({ ok: true as const, rollout: job });
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      if (message === 'override_empty') return c.json({ error: message }, 400);
+      throw e;
+    }
+  });
+
+  app.post('/admin/config-rollouts/:id/advance', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const id = c.req.param('id');
+    const body = AdvanceConfigRolloutRequest.safeParse(await safeJson(c));
+    if (!body.success) return c.json({ error: 'bad_request' }, 400);
+    try {
+      const rollout = await advanceConfigRollout(deps.store, id, body.data, now());
+      await recordAudit(deps.store, {
+        actorUserId: typeof auth === 'object' ? auth.userId : null,
+        action: 'config_rollout.advance',
+        target: id,
+        detail: {
+          status: rollout.status,
+          appliedCount: rollout.appliedUserIds.length,
+          canaryFraction: rollout.canaryFraction,
+        },
+      });
+      return c.json({ ok: true as const, rollout });
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      if (message === 'not_found') return c.json({ error: message }, 404);
+      if (message === 'rollout_closed') return c.json({ error: message }, 409);
+      throw e;
+    }
+  });
+
+  app.post('/admin/config-rollouts/:id/cancel', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const id = c.req.param('id');
+    try {
+      const rollout = await cancelConfigRollout(deps.store, id, now());
+      await recordAudit(deps.store, {
+        actorUserId: typeof auth === 'object' ? auth.userId : null,
+        action: 'config_rollout.cancel',
+        target: id,
+        detail: { status: rollout.status },
+      });
+      return c.json({ ok: true as const, rollout });
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      if (message === 'not_found') return c.json({ error: message }, 404);
+      throw e;
+    }
+  });
+
+  app.post('/admin/users/:id/usage-adjustment', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const userId = c.req.param('id');
+    const body = AdminUsageAdjustmentRequest.safeParse(await safeJson(c));
+    if (!body.success) return c.json({ error: 'bad_request' }, 400);
+    const result = await applyAdminUsageAdjustment(
+      deps.store,
+      userId,
+      body.data,
+      typeof auth === 'object' ? auth.userId : null,
+      now()
+    );
+    if (!result.ok) {
+      if (result.status === 409) return c.json({ error: result.error }, 409);
+      return c.json({ error: result.error }, 400);
+    }
+    await recordAudit(deps.store, {
+      actorUserId: typeof auth === 'object' ? auth.userId : null,
+      action: 'user.usage_adjustment',
+      target: userId,
+      detail: {
+        direction: body.data.direction,
+        minutes: body.data.minutes ?? 0,
+        aiCredits: body.data.aiCredits ?? 0,
+        adjustmentId: result.response.adjustment.id,
+      },
+    });
+    return c.json(result.response);
+  });
+
+  app.get('/admin/transactions', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const fromMs = parseQueryEpoch(c.req.query('from'));
+    const toMs = parseQueryEpoch(c.req.query('to'));
+    const userId = c.req.query('userId')?.trim() || undefined;
+    const limit = Number.parseInt(c.req.query('limit') ?? '500', 10);
+    const transactions = await deps.store.listBillingTransactions({
+      ...(fromMs !== null ? { fromMs } : {}),
+      ...(toMs !== null ? { toMs } : {}),
+      ...(userId ? { userId } : {}),
+      limit: Number.isFinite(limit) ? Math.min(limit, 500) : 500,
+    });
+    return c.json({ transactions, total: transactions.length });
+  });
+
+  app.get('/admin/users/:id/transactions', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const userId = c.req.param('id');
+    const fromMs = parseQueryEpoch(c.req.query('from'));
+    const toMs = parseQueryEpoch(c.req.query('to'));
+    const transactions = await deps.store.listBillingTransactions({
+      userId,
+      ...(fromMs !== null ? { fromMs } : {}),
+      ...(toMs !== null ? { toMs } : {}),
+      limit: 500,
+    });
+    return c.json({ transactions, total: transactions.length });
+  });
+
+  app.get('/admin/revenue', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const fromMs = parseQueryEpoch(c.req.query('from'));
+    const toMs = parseQueryEpoch(c.req.query('to'));
+    if (fromMs === null || toMs === null || toMs <= fromMs) {
+      return c.json(
+        { error: 'bad_request', message: 'from and to query params required (epoch ms)' },
+        400
+      );
+    }
+    const parsed = AdminRevenueReportQuery.safeParse({ from: fromMs, to: toMs });
+    if (!parsed.success) return c.json({ error: 'bad_request' }, 400);
+    const report = await buildAdminRevenueReport(deps.store, parsed.data.from, parsed.data.to);
+    return c.json(report);
+  });
+
+  app.get('/admin/audit', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const limit = Number.parseInt(c.req.query('limit') ?? '100', 10);
+    return c.json({ entries: await deps.store.listAuditLog(Number.isFinite(limit) ? limit : 100) });
+  });
+
+  app.get('/plans', async (c) => {
+    const plans = await deps.store.listPlanRevisions();
+    return c.json({ plans: plans.filter((p) => p.isPublic) });
+  });
+
+  app.get('/billing/checkout-config', async (c) => {
+    const plans = latestPublicRevisionPerSlug(
+      (await deps.store.listPlanRevisions()).filter((p) => p.planSlug !== 'trial')
+    );
+    return c.json({
+      paddleClientToken: deps.env.paddleClientToken,
+      paddleEnvironment: deps.env.paddleEnvironment,
+      defaultCheckoutUrl: deps.env.checkoutDefaultUrl,
+      prices: plans.map((p) => ({
+        planSlug: p.planSlug,
+        revisionId: p.id,
+        paddlePriceId: resolvePaddlePriceId(p, deps.env),
+      })),
+    });
+  });
+
+  app.post('/trial/claim', async (c) => {
+    const user = await authed(c.req.header('authorization'), deps);
+    if (!user) return c.json({ error: 'unauthorized' }, 401);
+    const body = TrialClaimRequest.safeParse(await safeJson(c));
+    if (!body.success) return c.json({ error: 'bad_request' }, 400);
+    const result = await claimTrial(deps.store, user.userId, body.data, now());
+    if (!result.ok) return c.json({ error: result.reason }, 409);
+    return c.json(result);
+  });
+
+  app.get('/metrics', (c) => {
+    if (!DEFAULT_OBSERVABILITY_CONFIG.metricsEnabled) {
+      return c.text('metrics disabled', 503);
+    }
+    return c.text(metrics.renderPrometheus(), 200, {
+      'Content-Type': 'text/plain; version=0.0.4; charset=utf-8',
+    });
+  });
+
+  app.get('/admin/observability/config', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    return c.json({
+      apiCallLogEnabled: DEFAULT_OBSERVABILITY_CONFIG.apiCallLogEnabled,
+      metricsEnabled: DEFAULT_OBSERVABILITY_CONFIG.metricsEnabled,
+      defaultListLimit: DEFAULT_OBSERVABILITY_CONFIG.defaultListLimit,
+      maxListLimit: DEFAULT_OBSERVABILITY_CONFIG.maxListLimit,
+      metricsPath: '/metrics',
+    });
+  });
+
+  app.get('/admin/api-logs', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    let query: ApiCallLogQuery;
+    try {
+      const userId = c.req.query('userId');
+      const userEmail = c.req.query('userEmail');
+      const provider = c.req.query('provider');
+      const operation = c.req.query('operation');
+      const status = c.req.query('status');
+      const meetingId = c.req.query('meetingId');
+      query = parseApiCallLogQuery({
+        ...(userId ? { userId } : {}),
+        ...(userEmail ? { userEmail } : {}),
+        ...(provider ? { provider } : {}),
+        ...(operation ? { operation } : {}),
+        ...(status ? { status } : {}),
+        ...(meetingId ? { meetingId } : {}),
+        fromMs: parseQueryEpoch(c.req.query('from')),
+        toMs: parseQueryEpoch(c.req.query('to')),
+        limit: parseQueryEpoch(c.req.query('limit')),
+        offset: parseQueryEpoch(c.req.query('offset')),
+      });
+    } catch {
+      return c.json({ error: 'invalid_query' }, 400);
+    }
+    const result = await listApiCallLogs(deps.store, query);
+    const summary = summarizeApiCallLogs(result.entries);
+    return c.json({ ...result, summary });
+  });
+
+  return app;
+}
+
+function parseQueryEpoch(raw: string | undefined): number | null {
+  if (!raw?.trim()) return null;
+  const n = Number.parseInt(raw, 10);
+  return Number.isFinite(n) ? n : null;
+}
+
+function vendorPeriodArgs(c: { req: { query: (k: string) => string | undefined } }) {
+  const period = c.req.query('period')?.trim();
+  return {
+    ...(period ? { period } : {}),
+    fromMs: parseQueryEpoch(c.req.query('from')),
+    toMs: parseQueryEpoch(c.req.query('to')),
+  };
+}
+
+function resolvePaddlePriceId(
+  revision: { id: string; paddlePriceId?: string | null },
+  env: ApiEnv
+): string | null {
+  return revision.paddlePriceId ?? env.paddlePriceByRevision[revision.id] ?? null;
+}
+
+function latestPublicRevisionPerSlug(revisions: readonly PlanRevision[]): PlanRevision[] {
+  const bySlug = new Map<string, PlanRevision>();
+  for (const r of revisions) {
+    if (!r.isPublic) continue;
+    const current = bySlug.get(r.planSlug);
+    if (!current || r.version > current.version) bySlug.set(r.planSlug, r);
+  }
+  return [...bySlug.values()];
+}
+
+async function authed(
+  header: string | null | undefined,
+  deps: Pick<AppDeps, 'verifier' | 'store'>
+): Promise<AuthedUser | null> {
+  const token = bearerFromHeader(header);
+  if (!token) return null;
+  const user = await deps.verifier.verify(token);
+  if (!user) return null;
+  await ensureAppUser(deps.store, user);
+  if (isPersistableUserId(user.userId)) {
+    const appUser = await deps.store.getAppUser(user.userId);
+    if (appUser && appUser.status !== 'active') return null;
+  }
+  return user;
+}
+
+type AdminAuthResult = AuthedUser | 'unauthorized' | 'forbidden';
+
+async function adminUser(
+  header: string | null | undefined,
+  deps: Pick<AppDeps, 'verifier' | 'store'>
+): Promise<AdminAuthResult> {
+  const user = await authed(header, deps);
+  if (!user) return 'unauthorized';
+  if (!user.isAdmin) return 'forbidden';
+  return user;
+}
+
+function adminDenied(
+  c: { json: (body: unknown, status: number) => Response },
+  auth: AdminAuthResult
+) {
+  if (auth === 'unauthorized') return c.json({ error: 'unauthorized' }, 401);
+  if (auth === 'forbidden') return c.json({ error: 'forbidden' }, 403);
+  return null;
+}
+
+// biome-ignore lint/suspicious/noExplicitAny: Hono context type varies by route
+async function safeJson(c: any): Promise<unknown> {
+  try {
+    return await c.req.json();
+  } catch {
+    return null;
+  }
+}
+
+// biome-ignore lint/suspicious/noExplicitAny: Hono context type varies by route
+async function parseBatchMultipart(c: any) {
+  try {
+    const form = await c.req.parseBody();
+    const file = form.audio;
+    const arrayBuffer =
+      file && typeof file === 'object' && 'arrayBuffer' in file
+        ? await (file as { arrayBuffer: () => Promise<ArrayBuffer> }).arrayBuffer()
+        : null;
+    const payload: Record<string, unknown> = {
+      meetingId: String(form.meetingId ?? ''),
+      durationSeconds: Number.parseInt(String(form.durationSeconds ?? '0'), 10),
+      language: String(form.language ?? 'auto'),
+      reprocess: String(form.reprocess ?? 'false') === 'true',
+      ...(form.fallbackLanguage ? { fallbackLanguage: String(form.fallbackLanguage) } : {}),
+      ...(arrayBuffer ? { audio: new Uint8Array(arrayBuffer) } : {}),
+    };
+    return BatchMultipartFields.safeParse(payload);
+  } catch {
+    return BatchMultipartFields.safeParse(null);
+  }
+}
+
+async function proxyAi(
+  // biome-ignore lint/suspicious/noExplicitAny: Hono context type varies by route
+  c: any,
+  deps: AppDeps,
+  apiCalls: ApiCallRecorder,
+  now: () => number,
+  kind: 'recap' | 'chat'
+) {
+  const apiCtx = beginApiCall(c.req.header('x-request-id'));
+  const operation = kind === 'recap' ? 'assemblyai.recap' : 'assemblyai.chat';
+  const user = await authed(c.req.header('authorization'), deps);
+  if (!user) {
+    await finishApiCall(apiCalls, apiCtx, {
+      provider: 'assemblyai',
+      operation,
+      status: 'error',
+      httpStatus: 401,
+      errorCode: 'unauthorized',
+    });
+    return c.json({ error: 'unauthorized' }, 401);
+  }
+  const body = AiProxyRequest.safeParse(await safeJson(c));
+  if (!body.success) {
+    await finishApiCall(apiCalls, apiCtx, {
+      provider: 'assemblyai',
+      operation,
+      userId: user.userId,
+      userEmail: await resolveUserEmail(deps.store, user.userId),
+      status: 'error',
+      httpStatus: 400,
+      errorCode: 'bad_request',
+    });
+    return c.json({ error: 'bad_request' }, 400);
+  }
+
+  const assemblyAiBlocked = assemblyAiUnconfiguredResponse(c, deps.env);
+  if (assemblyAiBlocked) {
+    await finishApiCall(apiCalls, apiCtx, {
+      provider: 'assemblyai',
+      operation,
+      userId: user.userId,
+      userEmail: await resolveUserEmail(deps.store, user.userId),
+      meetingId: body.data.meetingId,
+      status: 'error',
+      httpStatus: 503,
+      errorCode: 'assemblyai_unconfigured',
+    });
+    return assemblyAiBlocked;
+  }
+
+  const entitlement = await buildEntitlement(
+    deps.store,
+    user.userId,
+    now(),
+    deps.env.snapshotTtlMs
+  );
+  if (kind === 'chat') {
+    const gate = checkFeature(entitlement, 'aiAssistant');
+    if (!gate.allow) {
+      await finishApiCall(apiCalls, apiCtx, {
+        provider: 'assemblyai',
+        operation,
+        userId: user.userId,
+        userEmail: await resolveUserEmail(deps.store, user.userId),
+        meetingId: body.data.meetingId,
+        status: 'blocked',
+        httpStatus: 402,
+        errorCode: gate.reason,
+      });
+      return c.json({ error: 'blocked', reason: gate.reason }, 402);
+    }
+  }
+
+  const config = await buildEffectiveConfig(deps.store, user.userId);
+  const cards = await deps.store.listRateCards();
+  const model = kind === 'recap' ? config.recapModel : config.chatModel;
+  const channel = `llm:${model}`;
+  const { inRate, outRate } = llmRates(cards, model);
+  if (inRate === 0 && outRate === 0) {
+    console.warn(
+      `[lumen-api] no rate card for model ${model}; LLM usage will bill the minimum credit unit`
+    );
+  }
+
+  const inChars = (body.data.messages as LlmMessage[]).reduce((n, m) => n + m.content.length, 0);
+  const estCredits = creditsForLlmUsage(Math.ceil(inChars / 4), 256, inRate, outRate);
+  const pre = canConsumeAiCredits(entitlement, Math.max(1, estCredits), now());
+  if (!pre.allow) {
+    await finishApiCall(apiCalls, apiCtx, {
+      provider: 'assemblyai',
+      operation,
+      userId: user.userId,
+      userEmail: await resolveUserEmail(deps.store, user.userId),
+      meetingId: body.data.meetingId,
+      channel,
+      status: 'blocked',
+      httpStatus: 402,
+      errorCode: pre.reason,
+      metadata: { model },
+    });
+    return c.json({ error: 'blocked', reason: pre.reason }, 402);
+  }
+
+  const llmRequest: LlmChatRequest = {
+    model,
+    messages: body.data.messages as LlmMessage[],
+    maxTokens: kind === 'recap' ? RECAP_MAX_TOKENS : CHAT_MAX_TOKENS,
+    temperature: kind === 'recap' ? 0.25 : 0.3,
+  };
+  if (kind === 'recap') llmRequest.responseFormat = { type: 'json_object' };
+  let result: Awaited<ReturnType<AppDeps['llm']['chat']>>;
+  try {
+    result = await deps.llm.chat(llmRequest);
+  } catch (err) {
+    await finishApiCall(apiCalls, apiCtx, {
+      provider: 'assemblyai',
+      operation,
+      userId: user.userId,
+      userEmail: await resolveUserEmail(deps.store, user.userId),
+      meetingId: body.data.meetingId,
+      channel,
+      status: 'error',
+      httpStatus: 502,
+      errorCode: err instanceof Error ? err.message : 'llm_failed',
+      metadata: { model },
+    });
+    throw err;
+  }
+
+  let costUsd = llmCostUsd(result.inTokens, result.outTokens, inRate, outRate);
+  if (costUsd === 0 && (result.inTokens > 0 || result.outTokens > 0)) {
+    costUsd = AI_CREDIT_USD;
+  }
+  const event: UsageEvent = {
+    clientEventId: randomUUID(),
+    userId: user.userId,
+    kind: kind === 'recap' ? 'recap.complete' : 'chat.complete',
+    meetingId: body.data.meetingId,
+    inTokens: result.inTokens,
+    outTokens: result.outTokens,
+    estCostUsd: costUsd,
+    createdAt: now(),
+    metadata: { provider: 'assemblyai', channel, model },
+  };
+  const [enriched] = await enrichUsageEventsForIngest(deps.store, user.userId, [event]);
+  await deps.store.recordUsageEvents(user.userId, [enriched ?? event]);
+
+  await finishApiCall(apiCalls, apiCtx, {
+    provider: 'assemblyai',
+    operation,
+    userId: user.userId,
+    userEmail: await resolveUserEmail(deps.store, user.userId),
+    meetingId: body.data.meetingId,
+    channel,
+    status: 'ok',
+    httpStatus: 200,
+    inTokens: result.inTokens,
+    outTokens: result.outTokens,
+    estCostUsd: costUsd,
+    metadata: { model },
+  });
+
+  return c.json({
+    content: result.content,
+    usage: { inTokens: result.inTokens, outTokens: result.outTokens },
+  });
+}

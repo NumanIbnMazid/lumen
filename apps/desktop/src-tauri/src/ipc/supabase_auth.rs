@@ -15,20 +15,21 @@ pub fn emit_supabase_auth_changed(app: &AppHandle) {
     }
 }
 
-async fn stamp_actor_and_queue_preferences_background(db: Arc<DbHandle>, uid: String) {
+async fn after_cloud_sign_in(db: Arc<DbHandle>, uid: String) {
     tauri::async_runtime::spawn(async move {
         match tokio::task::spawn_blocking(move || {
             db.stamp_cloud_actor_user_id_if_missing(&uid)
                 .map_err(|e| e.to_string())?;
+            crate::ipc::settings::hydrate_cloud_identity_from_user_prefs(&db, &uid)?;
             crate::ipc::settings::queue_user_preferences_for_cloud_sync(&db)
         })
         .await
         {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                log::warn!("stamp local user_id / queue preferences after sign-in: {e}")
+                log::warn!("post sign-in cloud setup: {e}")
             }
-            Err(e) => log::warn!("stamp local user_id join after sign-in: {e}"),
+            Err(e) => log::warn!("post sign-in cloud setup join: {e}"),
         }
         crate::sync::notifier::pulse_local_change();
     });
@@ -39,33 +40,23 @@ pub fn get_supabase_auth_status() -> Result<supabase_auth::SupabaseAuthStatus, S
     supabase_auth::auth_status()
 }
 
-/// Error message returned when a second Supabase account tries to sign in on a device that
-/// already has queued / replicated rows for a different account. Wiping the queue would
-/// silently delete the previous account's unpushed local writes, so we make the user sign
-/// out first (and, in a future iteration, run a documented "switch account" reset that
-/// scrubs the queue and reassigns rows). See audit F43.
+/// Blocks signing in as a different user without signing out first.
 const ACCOUNT_SWITCH_BLOCKED_MSG: &str =
-    "This device is already signed in under a different account. Sign out first, then sign in with the new account.";
+    "You're still signed in under another account. Sign out first, then sign in with the account you want.";
 
-/// Returns `Ok(())` if the local DB has no `cloud_sync_actor_user_id` yet (fresh install,
-/// or first-ever sign-in), or if the existing actor matches `new_user_id`. Otherwise blocks
-/// the sign-in with [`ACCOUNT_SWITCH_BLOCKED_MSG`] so we don't re-stamp account A's queue
-/// rows with account B's user_id.
-fn guard_account_switch(new_user_id: &str) -> Result<(), String> {
+fn guard_account_switch(prior_user_id: Option<&str>, new_user_id: &str) -> Result<(), String> {
     let new_uid = new_user_id.trim();
     if new_uid.is_empty() {
         return Ok(());
     }
-    let current = crate::sync::cloud_sync_actor_user_id();
-    let current = current.trim();
-    if current.is_empty() {
+    let Some(prior) = prior_user_id.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(());
-    }
-    if current == new_uid {
+    };
+    if prior == new_uid {
         return Ok(());
     }
     log::warn!(
-        "blocked Supabase account switch: device has actor_user_id set to a different account (sign out first)"
+        "blocked Supabase account switch: prior_user_id={prior} new_user_id={new_uid} (sign out first)"
     );
     Err(ACCOUNT_SWITCH_BLOCKED_MSG.to_string())
 }
@@ -77,17 +68,16 @@ pub async fn supabase_sign_in_with_password(
     email: String,
     password: String,
 ) -> Result<supabase_auth::SupabaseAuthStatus, String> {
+    let prior_user_id = supabase_auth::session_user_id();
     let status = supabase_auth::sign_in_with_password(email.trim(), password.as_str()).await?;
     if let Some(uid) = status.user_id.clone().filter(|s| !s.is_empty()) {
-        if let Err(e) = guard_account_switch(&uid) {
-            // Drop the just-acquired Supabase session so a follow-up `auth_status` reflects
-            // signed-out; otherwise the in-memory session would survive the rejection and
-            // the frontend would see a half-signed-in state.
+        if let Err(e) = guard_account_switch(prior_user_id.as_deref(), &uid) {
             let _ = supabase_auth::sign_out();
+            let _ = crate::ipc::settings::clear_cloud_identity_from_config();
             emit_supabase_auth_changed(&app);
             return Err(e);
         }
-        stamp_actor_and_queue_preferences_background(db.inner().clone(), uid).await;
+        after_cloud_sign_in(db.inner().clone(), uid).await;
     }
     emit_supabase_auth_changed(&app);
     Ok(status)
@@ -99,22 +89,28 @@ pub async fn supabase_sign_in_with_oauth(
     db: State<'_, Arc<DbHandle>>,
     provider: String,
 ) -> Result<supabase_auth::SupabaseAuthStatus, String> {
+    let prior_user_id = supabase_auth::session_user_id();
     let status = supabase_auth::sign_in_with_oauth(provider.trim()).await?;
     if let Some(uid) = status.user_id.clone().filter(|s| !s.is_empty()) {
-        if let Err(e) = guard_account_switch(&uid) {
+        if let Err(e) = guard_account_switch(prior_user_id.as_deref(), &uid) {
             let _ = supabase_auth::sign_out();
+            let _ = crate::ipc::settings::clear_cloud_identity_from_config();
             emit_supabase_auth_changed(&app);
             return Err(e);
         }
-        stamp_actor_and_queue_preferences_background(db.inner().clone(), uid).await;
+        after_cloud_sign_in(db.inner().clone(), uid).await;
     }
     emit_supabase_auth_changed(&app);
     Ok(status)
 }
 
 #[tauri::command]
-pub fn supabase_sign_out(app: AppHandle) -> Result<(), String> {
+pub fn supabase_sign_out(app: AppHandle, db: State<'_, Arc<DbHandle>>) -> Result<(), String> {
     supabase_auth::sign_out()?;
+    if let Err(e) = crate::ipc::settings::clear_cloud_identity_from_config() {
+        log::warn!("clear cloud profile on sign-out: {e}");
+    }
+    let _ = db;
     emit_supabase_auth_changed(&app);
     Ok(())
 }
@@ -128,5 +124,22 @@ pub async fn supabase_request_password_reset(email: String) -> Result<(), String
 pub async fn supabase_delete_my_account() -> Result<(), String> {
     supabase_auth::delete_current_user().await?;
     super::account_profile::remove_profile_avatar_files();
+    let _ = crate::ipc::settings::clear_cloud_identity_from_config();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::guard_account_switch;
+
+    #[test]
+    fn guard_allows_first_sign_in_and_same_account() {
+        assert!(guard_account_switch(None, "user-a").is_ok());
+        assert!(guard_account_switch(Some("user-a"), "user-a").is_ok());
+    }
+
+    #[test]
+    fn guard_blocks_switch_without_sign_out() {
+        assert!(guard_account_switch(Some("user-a"), "user-b").is_err());
+    }
 }

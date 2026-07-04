@@ -22,6 +22,7 @@ function baseSettings(overrides: Partial<Settings> = {}): Settings {
     speechmaticsRegion: 'eu1',
     liveCaptionMode: 'enhanced',
     batchTranscriptionMode: 'enhanced',
+    postMeetingBatchEnabled: false,
     liveTranscriptMaxDelay: 0.7,
     liveTranscriptMode: 'accuracy',
     liveTranscriptSkipToLiveEnabled: false,
@@ -30,6 +31,7 @@ function baseSettings(overrides: Partial<Settings> = {}): Settings {
     liveTranscriptSkipToLiveKeepMs: 300,
     micDevice: null,
     captureSystemAudio: false,
+    meetingMutePrivacyEnabled: true,
     theme: 'system',
     speakerMatchThreshold: 0.82,
     maxSpeakers: 10,
@@ -69,6 +71,12 @@ describe('normalizeSettingsInbound', () => {
       normalizeSettingsInbound(baseSettings({ assemblyAiLlmGatewayRegion: 'xx' }))
         .assemblyAiLlmGatewayRegion
     ).toBe('us');
+  });
+
+  it('defaults meeting mute privacy on for older configs', () => {
+    const { meetingMutePrivacyEnabled: _legacyField, ...legacy } = baseSettings();
+    const n = normalizeSettingsInbound(legacy as Settings);
+    expect(n.meetingMutePrivacyEnabled).toBe(true);
   });
 
   it('filters sys- templates and dedupes ids', () => {

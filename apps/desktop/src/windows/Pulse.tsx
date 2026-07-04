@@ -5,6 +5,7 @@ import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
+import { useCloudEntitlements } from '../hooks/useCloudEntitlements.js';
 import { useRecording, useRecordingStable } from '../hooks/useRecording.js';
 import { useSettings } from '../hooks/useSettings.js';
 import { useTranscriptFinals } from '../hooks/useTranscript.js';
@@ -13,6 +14,7 @@ import {
   TRANSCRIPTION_LANGUAGE_AUTO_HINT,
   TRANSCRIPTION_LANGUAGE_OPTIONS,
 } from '../lib/transcriptionLanguageOptions.js';
+import { userMessageForQuotaReason } from '../lib/userFacingError.js';
 import { PulseTranscriptPanel } from './PulseTranscriptPanel.js';
 
 const WAVE_BARS = 40;
@@ -46,6 +48,37 @@ function pulseExpandedWindowHeight(fullRecordingChrome: boolean): number {
   return fullRecordingChrome ? BOTH_VISIBLE_H : COMPACT_WITH_TRANSCRIPT_H;
 }
 
+function PulsePlanNotice({
+  message,
+  onDismiss,
+}: {
+  message: string;
+  onDismiss: () => void;
+}) {
+  return (
+    <div className="px-5 py-3">
+      <div
+        className="flex items-start gap-2 rounded-lg px-3 py-2 text-xs"
+        style={{
+          background: 'var(--lumen-status-warn-bg)',
+          border: '1px solid var(--lumen-status-warn-border)',
+          color: 'var(--lumen-status-warn-text)',
+        }}
+      >
+        <span className="flex-1 leading-relaxed">{message}</span>
+        <button
+          type="button"
+          onClick={onDismiss}
+          className="shrink-0 opacity-70 hover:opacity-100 transition-opacity lumen-interactive-hover rounded-md"
+          aria-label="Dismiss plan notice"
+        >
+          ✕
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export function Pulse() {
   const {
     status,
@@ -55,10 +88,13 @@ export function Pulse() {
     resume,
     stop,
     error,
+    liveCaptionsWarning,
     dismissError,
+    dismissLiveCaptionsWarning,
     transcriptionBackend,
   } = useRecording();
-  const { meetingId: recordingMeetingId } = useRecordingStable();
+  const { meetingId: recordingMeetingId, status: recordingStatus } = useRecordingStable();
+  const { entitlement } = useCloudEntitlements();
   const { settings, save, saving } = useSettings();
   const [muted, setMuted] = useState(false);
   const [bars, setBars] = useState<number[]>(Array(WAVE_BARS).fill(0));
@@ -79,6 +115,15 @@ export function Pulse() {
   const [eventMeetingId, setEventMeetingId] = useState<string | null>(initialMeetingId);
   /** Prefer explicit Pulse event; fall back to the recording singleton (polls `get_active_meeting_id`). */
   const meetingId = eventMeetingId ?? recordingMeetingId;
+
+  const transcriptPlanNotice = useMemo(() => {
+    if (liveCaptionsWarning) return liveCaptionsWarning;
+    const recording = recordingStatus === 'recording' || recordingStatus === 'paused';
+    if (recording && entitlement && entitlement.minutesRemaining <= 0) {
+      return userMessageForQuotaReason('minutes_exhausted');
+    }
+    return null;
+  }, [liveCaptionsWarning, recordingStatus, entitlement]);
 
   // Keep the shared transcript store subscribed while the panel is collapsed so
   // finals accumulate and event listeners stay attached (finals-only — no partial re-renders).
@@ -356,6 +401,11 @@ export function Pulse() {
     }
   };
 
+  const setMeetingMutePrivacy = async (enabled: boolean) => {
+    if (!settings) return;
+    await save({ ...settings, meetingMutePrivacyEnabled: enabled });
+  };
+
   const toggleMute = async () => {
     const next = !muted;
     setMuted(next);
@@ -461,17 +511,17 @@ export function Pulse() {
                 <div
                   className="flex items-start gap-2 rounded-lg px-3 py-2 text-xs"
                   style={{
-                    background: 'rgb(244 63 94 / 0.1)',
-                    border: '1px solid rgb(244 63 94 / 0.25)',
-                    color: 'rgb(251 113 133)',
+                    background: 'var(--lumen-status-live-bg)',
+                    border: '1px solid var(--lumen-status-live-border)',
+                    color: 'var(--lumen-status-live-text)',
                   }}
                 >
                   <span className="flex-1 leading-relaxed">{error}</span>
                   <button
                     type="button"
                     onClick={dismissError}
-                    className="shrink-0 opacity-70 hover:opacity-100 transition-opacity"
-                    aria-label="Dismiss transcription error"
+                    className="shrink-0 opacity-70 hover:opacity-100 transition-opacity lumen-interactive-hover rounded-md"
+                    aria-label="Dismiss error"
                   >
                     ✕
                   </button>
@@ -572,6 +622,26 @@ export function Pulse() {
                     />
                   </dd>
                 </div>
+                {settings?.captureSystemAudio ? (
+                  <div className="flex items-start justify-between gap-x-3 pt-1">
+                    <dt
+                      style={{ color: 'var(--lumen-text-muted)' }}
+                      className="max-w-[11rem] shrink text-[10px] leading-snug"
+                    >
+                      Start Lumen mic muted when capturing system audio
+                    </dt>
+                    <dd className="m-0">
+                      <input
+                        type="checkbox"
+                        checked={settings.meetingMutePrivacyEnabled}
+                        onChange={(e) => void setMeetingMutePrivacy(e.target.checked)}
+                        disabled={!settings || saving}
+                        className="h-4 w-4 cursor-pointer accent-indigo-400 disabled:cursor-not-allowed disabled:opacity-40"
+                        aria-label="Start Lumen mic muted when capturing system audio"
+                      />
+                    </dd>
+                  </div>
+                ) : null}
               </dl>
               {(settings?.transcriptionLanguage ?? 'auto').toLowerCase() === 'auto' ? (
                 <p
@@ -673,8 +743,26 @@ export function Pulse() {
               />
               <span style={{ color: 'var(--lumen-text-primary)' }}>Capture system audio</span>
             </label>
+            {settings?.captureSystemAudio ? (
+              <label className="flex cursor-pointer items-start gap-2 px-5 pb-3 text-[10px]">
+                <input
+                  type="checkbox"
+                  checked={settings.meetingMutePrivacyEnabled}
+                  onChange={(e) => void setMeetingMutePrivacy(e.target.checked)}
+                  disabled={!settings || saving}
+                  className="mt-0.5 h-4 w-4 shrink-0 cursor-pointer accent-indigo-400 disabled:cursor-not-allowed disabled:opacity-40"
+                />
+                <span className="leading-snug" style={{ color: 'var(--lumen-text-secondary)' }}>
+                  Start Lumen mic muted while recording system audio.
+                </span>
+              </label>
+            ) : null}
           </div>
         )}
+
+        {liveCaptionsWarning ? (
+          <PulsePlanNotice message={liveCaptionsWarning} onDismiss={dismissLiveCaptionsWarning} />
+        ) : null}
 
         {/* Toggle strip: collapse/expand recording chrome · Transcript */}
         <div
@@ -733,6 +821,7 @@ export function Pulse() {
           meetingId={meetingId}
           showRecordingChrome={showRecordingChrome}
           expandedWindowHeight={expandedWindowHeight}
+          planNotice={transcriptPlanNotice}
           {...(!showRecordingChrome ? { onMinimize: minimizeAndFocusMain } : {})}
         />
       ) : null}

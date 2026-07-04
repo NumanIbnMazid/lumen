@@ -4,15 +4,16 @@ import { APP_NAME } from '../lib/brand.js';
 
 interface Props {
   initialSettings: Settings;
-  onComplete: (settings: Settings) => void;
+  onComplete: (settings: Settings) => void | Promise<void>;
+  onSignIn?: (settings: Settings) => void | Promise<void>;
 }
 
-/** Ordered steps (brief 0014 §A.4 — cloud choice before transcription key entry). */
-type Step = 'welcome' | 'cloud' | 'speechmatics';
+/** Ordered steps — cloud sign-in optional; managed plans use Lumen cloud keys. */
+type Step = 'welcome' | 'cloud' | 'ready';
 
-export function FirstRunWizard({ initialSettings, onComplete }: Props) {
+export function FirstRunWizard({ initialSettings, onComplete, onSignIn }: Props) {
   const [step, setStep] = useState<Step>('welcome');
-  const [draft, setDraft] = useState<Settings>(initialSettings);
+  const [draft, _setDraft] = useState<Settings>(initialSettings);
 
   return (
     <div className="app-bg flex min-h-screen items-center justify-center px-4 py-10">
@@ -22,13 +23,24 @@ export function FirstRunWizard({ initialSettings, onComplete }: Props) {
         {step === 'welcome' && <Welcome onNext={() => setStep('cloud')} />}
 
         {step === 'cloud' && (
-          <CloudStep onBack={() => setStep('welcome')} onNext={() => setStep('speechmatics')} />
+          <CloudStep
+            onBack={() => setStep('welcome')}
+            onNext={() => setStep('ready')}
+            {...(onSignIn
+              ? {
+                  onSignIn: () =>
+                    onSignIn({
+                      ...draft,
+                      transcriptionBackend: 'speechmatics',
+                      firstRunComplete: true,
+                    }),
+                }
+              : {})}
+          />
         )}
 
-        {step === 'speechmatics' && (
-          <SpeechmaticsKeyStep
-            apiKey={draft.speechmaticsApiKey ?? ''}
-            onChange={(v) => setDraft((d) => ({ ...d, speechmaticsApiKey: v || null }))}
+        {step === 'ready' && (
+          <ReadyStep
             onBack={() => setStep('cloud')}
             onFinish={() =>
               onComplete({
@@ -74,11 +86,9 @@ function Welcome({ onNext }: { onNext: () => void }) {
   return (
     <div className="flex flex-col gap-5">
       <p className="text-sm leading-relaxed" style={{ color: 'var(--lumen-text-secondary)' }}>
-        {APP_NAME} uses <span style={{ color: 'var(--lumen-text-primary)' }}>Speechmatics</span> for
-        live captions, speaker labels, and offline batch transcription. Session recaps use{' '}
-        <span style={{ color: 'var(--lumen-text-primary)' }}>AssemblyAI</span>&apos;s LLM Gateway —
-        add that API key in Settings after setup. Next is optional cloud sync; then your
-        Speechmatics key.
+        {APP_NAME} records meetings on your machine with optional cloud sync and managed AI
+        transcription when you sign in with a Lumen plan. Next you can choose cloud sync; then
+        finish setup.
       </p>
       <button
         type="button"
@@ -93,7 +103,15 @@ function Welcome({ onNext }: { onNext: () => void }) {
 }
 
 /** Brief 0014 §A.4 — local-first; cloud is optional after deploy enables it and you sign in. */
-function CloudStep({ onBack, onNext }: { onBack: () => void; onNext: () => void }) {
+function CloudStep({
+  onBack,
+  onNext,
+  onSignIn,
+}: {
+  onBack: () => void;
+  onNext: () => void;
+  onSignIn?: () => void | Promise<void>;
+}) {
   return (
     <div className="flex flex-col gap-5">
       <div>
@@ -121,9 +139,10 @@ function CloudStep({ onBack, onNext }: { onBack: () => void; onNext: () => void 
         </li>
         <li>
           <strong className="font-medium" style={{ color: 'var(--lumen-text-primary)' }}>
-            Cloud later
+            Sign in now
           </strong>{' '}
-          — open Account and sign in when your administrator has enabled sync for your build.
+          — connect your Lumen account, refresh your plan snapshot, and use managed transcription
+          without pasting vendor API keys.
         </li>
       </ul>
       <div className="flex justify-between gap-2 pt-2">
@@ -138,59 +157,45 @@ function CloudStep({ onBack, onNext }: { onBack: () => void; onNext: () => void 
         <button
           type="button"
           onClick={onNext}
-          className="rounded-full px-6 py-2.5 text-sm font-semibold text-white transition-all hover:opacity-95 active:scale-[0.98]"
-          style={primaryCtaStyle}
+          className="rounded-full border px-5 py-2.5 text-sm font-medium transition-colors lumen-interactive-hover"
+          style={{
+            borderColor: 'var(--lumen-glass-border)',
+            color: 'var(--lumen-text-primary)',
+          }}
         >
-          Continue
+          Stay local for now
         </button>
+        {onSignIn ? (
+          <button
+            type="button"
+            onClick={() => void onSignIn()}
+            className="rounded-full px-6 py-2.5 text-sm font-semibold text-white transition-all hover:opacity-95 active:scale-[0.98]"
+            style={primaryCtaStyle}
+          >
+            Sign in now
+          </button>
+        ) : null}
       </div>
     </div>
   );
 }
 
-function SpeechmaticsKeyStep({
-  apiKey,
-  onChange,
-  onBack,
-  onFinish,
-}: {
-  apiKey: string;
-  onChange: (v: string) => void;
-  onBack: () => void;
-  onFinish: () => void;
-}) {
-  const trimmed = apiKey.trim();
+function ReadyStep({ onBack, onFinish }: { onBack: () => void; onFinish: () => void }) {
   return (
     <div className="flex flex-col gap-5">
       <div>
         <h2 className="text-base font-medium" style={{ color: 'var(--lumen-text-primary)' }}>
-          Speechmatics API key
+          You&apos;re ready
         </h2>
-        <p className="mt-1 text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
-          Stored only on this device. Without it, recording and captions stay disabled.
-        </p>
-      </div>
-
-      <label className="flex flex-col gap-1.5">
-        <span
-          className="text-xs font-medium uppercase tracking-wider"
+        <p
+          className="mt-2 text-sm leading-relaxed"
           style={{ color: 'var(--lumen-text-secondary)' }}
         >
-          API key
-        </span>
-        <input
-          type="password"
-          className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-sm outline-none focus:glass-input-focus placeholder:opacity-40"
-          style={{
-            color: 'var(--lumen-text-primary)',
-            caretColor: 'var(--lumen-input-border-focus)',
-          }}
-          placeholder="…"
-          value={apiKey}
-          onChange={(e) => onChange(e.target.value)}
-        />
-      </label>
-
+          Sign in under Settings → Cloud & sync to use your Lumen plan (managed transcription and
+          AI). You can record locally anytime; live captions require sign-in when{' '}
+          <code className="text-xs">LUMEN_API_URL</code> is configured.
+        </p>
+      </div>
       <div className="flex justify-between gap-2 pt-2">
         <button
           type="button"
@@ -203,8 +208,7 @@ function SpeechmaticsKeyStep({
         <button
           type="button"
           onClick={onFinish}
-          disabled={!trimmed}
-          className="rounded-full px-6 py-2.5 text-sm font-semibold text-white transition-all hover:opacity-95 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40"
+          className="rounded-full px-6 py-2.5 text-sm font-semibold text-white transition-all hover:opacity-95 active:scale-[0.98]"
           style={primaryCtaStyle}
         >
           Finish setup

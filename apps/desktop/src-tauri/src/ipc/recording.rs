@@ -52,6 +52,46 @@ impl Drop for ClearPostStopLive {
     }
 }
 
+fn maybe_stop_live_for_quota(
+    app: &tauri::AppHandle,
+    meeting_id: &str,
+    transcription: &Arc<TranscriptionHandle>,
+    billable_seconds: i64,
+) {
+    if transcription.active_backend().is_none() {
+        return;
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let exhausted = crate::cloud::quota::live_quota_exhausted(billable_seconds)
+        || crate::cloud::quota::live_continue_blocked(now_ms, billable_seconds).is_some();
+    if !exhausted {
+        return;
+    }
+    let reason = crate::cloud::quota::live_continue_blocked(now_ms, billable_seconds)
+        .unwrap_or_else(|| "minutes_exhausted".to_string());
+    log::warn!(
+        "[recording] live captions stopped after {} billable sec: {}",
+        billable_seconds,
+        reason
+    );
+    crate::cloud::usage::cap_live_stt_billable_seconds(billable_seconds);
+    transcription.stop();
+    crate::cloud::quota::end_live_session();
+    let message = crate::cloud::quota::quota_blocked_err(&reason);
+    let _ = app.emit(
+        "live-captions-blocked",
+        serde_json::json!({
+            "meetingId": meeting_id,
+            "reason": reason,
+            "message": message,
+        }),
+    );
+    crate::cloud::usage::notify_usage_display_changed();
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RecordingStateEvent {
@@ -97,70 +137,61 @@ pub fn start_recording(
         crate::ipc::settings::resolved_recordings_directory(),
         settings.mic_device,
         settings.capture_system_audio,
+        settings.capture_system_audio && settings.meeting_mute_privacy_enabled,
     ) {
         let _ = db.permanently_delete_meeting(&meeting_id);
         return Err(e.to_string());
     }
+    crate::cloud::usage::reset_live_stt_session();
 
-    // Kick the Speechmatics WebSocket handshake off NOW, before we return
-    // control to the frontend. The handshake (~200–500 ms TLS + auth + start)
-    // then overlaps with the frontend's `open_pulse_window` show + every
-    // mount-time IPC the user-visible UI fires. Without this, the UI flipped
-    // to "Recording" and the user started speaking before we'd even opened
-    // the WS — so the first ~300–800 ms of audio piled up in the ring buffer
-    // waiting for handshake before a single frame reached Speechmatics.
-    //
-    // Pulse is preloaded hidden at startup (see `build_pulse_window` in
-    // `main.rs`), so the Windows main-thread race that originally forced
-    // the frontend's "Pulse first, transcription second" serialisation is
-    // gone.
-    //
-    // Non-fatal: a missing API key or stale `TranscriptionHandle` lock here
-    // just means the user has no live captions; audio still records and the
-    // frontend can still call `start_transcription` after configuring the
-    // key. We log at debug — anything louder would be noise on every record.
-    let trx = Arc::clone(&transcription);
-    let db_for_trx = Arc::clone(&db);
-    let audio_for_trx = Arc::clone(&handle);
-    let app_for_trx = app.clone();
-    let meeting_for_trx = meeting_id.clone();
-    match crate::ipc::transcription::kick_off_speechmatics(
-        app_for_trx,
-        meeting_for_trx,
-        &trx,
-        &audio_for_trx,
-        &db_for_trx,
-    ) {
-        Ok(Some(())) => {}
-        Ok(None) => {
-            log::debug!("[recording] start_recording: skipping Speechmatics kick-off (no API key)")
-        }
-        Err(e) => log::warn!("[recording] start_recording: Speechmatics kick-off failed: {e}"),
-    }
-
-    // Lengthen the cloud-sync debounce so the live transcript path doesn't trigger a Turso
-    // round-trip every few seconds. Stop / finalize clears the flag again.
+    // Lengthen the cloud-sync debounce before any live transcript rows enqueue so the
+    // worker does not run a full Turso tick on the IPC thread pool during capture.
     crate::sync::notifier::set_recording_active(true);
 
+    // Mint cloud tokens + open the Speechmatics WS on a worker thread — never block
+    // `start_recording` on HTTP (that wedged the whole webview for seconds).
+    crate::ipc::transcription::spawn_kick_off_speechmatics(
+        app.clone(),
+        meeting_id.clone(),
+        Arc::clone(&transcription),
+        Arc::clone(&handle),
+        Arc::clone(&db),
+    );
+
     // Heartbeat thread — emits recording-state every 100ms while recording.
-    // Stops automatically when the recording ends (is_active() returns false).
+    // Quota + usage overlay checks run every 30s (not every tick).
     let rh = Arc::clone(&handle);
+    let trx_hb = Arc::clone(&transcription);
+    let meeting_hb = meeting_id.clone();
     let app_clone = app.clone();
     std::thread::Builder::new()
         .name("lumen-heartbeat".into())
         .spawn(move || {
+            let mut ticks: u32 = 0;
             while rh.is_active() {
+                let duration_ms = rh.duration_ms();
                 let _ = app_clone.emit(
                     "recording-state",
                     RecordingStateEvent {
-                        duration_ms: rh.duration_ms(),
+                        duration_ms,
                         audio_level: rh.audio_level(),
                         muted: rh.is_muted(),
                         is_paused: rh.is_paused(),
                     },
                 );
+                ticks += 1;
+                if ticks % 100 == 0 {
+                    let recording_billable = ((duration_ms + 999) / 1000) as i64;
+                    let billable_seconds = crate::cloud::usage::effective_live_stt_billable_seconds(
+                        recording_billable,
+                    );
+                    crate::cloud::usage::set_active_session_billable_seconds(billable_seconds);
+                    crate::cloud::usage::notify_usage_display_changed();
+                    maybe_stop_live_for_quota(&app_clone, &meeting_hb, &trx_hb, recording_billable);
+                }
                 std::thread::sleep(Duration::from_millis(100));
             }
+            crate::cloud::usage::reset_live_stt_session();
         })
         .ok();
 
@@ -198,6 +229,12 @@ pub fn set_capture_system_audio_live(
     let (active, warning) = handle
         .set_capture_system_audio(enabled)
         .map_err(|e| e.to_string())?;
+    if enabled
+        && active
+        && crate::ipc::settings::load_settings_from_disk().meeting_mute_privacy_enabled
+    {
+        handle.mute(true);
+    }
     let payload = SystemAudioLiveStatus {
         system_audio_active: active,
         system_audio_warning: warning.clone(),
@@ -222,6 +259,15 @@ pub fn stop_recording(
     let meeting_id = pending.meeting_id().to_string();
     let duration_ms = pending.duration_ms();
     let finalize_meeting_id = meeting_id.clone();
+    let billable_seconds = crate::cloud::usage::effective_live_stt_billable_seconds(
+        ((duration_ms + 999) / 1000) as i64,
+    );
+
+    // Queue billable minutes immediately so a fast app close after stop still
+    // persists usage and the UI overlay updates without waiting for finalize.
+    crate::cloud::usage::record_stt_stream_tick_deferred(&meeting_id, billable_seconds);
+    crate::cloud::quota::end_live_session();
+    crate::cloud::usage::reset_live_stt_session();
 
     // Audio is halted from the UI's perspective — unblock sync debounce before
     // worker threads drain Speechmatics and finalize the WAV.
@@ -316,6 +362,8 @@ pub fn stop_recording(
             if let Err(e) = db_clone.finish_meeting(&meeting_id, duration_ms as i64) {
                 log::warn!("[lumen] finish_meeting failed: {e}");
             }
+            crate::cloud::api_client::close_session(&meeting_id);
+            // Usage was queued at stop phase-1; do not bill twice on finalize.
             // Do NOT call `auto_title_meeting` here. That helper rewrites the
             // placeholder `Session-…` title to the first transcript segment
             // ("yeah so um…"), which is visible to the user for the seconds

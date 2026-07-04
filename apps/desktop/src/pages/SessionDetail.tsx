@@ -3,11 +3,13 @@ import { listen } from '@tauri-apps/api/event';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { ExportMenu } from '../components/ExportMenu.js';
+import { LiveCaptionsQuotaBanner } from '../components/LiveCaptionsQuotaBanner.js';
 import { LiveTranscript } from '../components/LiveTranscript.js';
 import { SessionAssistant } from '../components/SessionAssistant.js';
 import { SessionRecapTab } from '../components/SessionRecapTab.js';
 import { SpeakerManagementPanel } from '../components/SpeakerManagementPanel.js';
 import { SyncConflictsBanner } from '../components/SyncConflictsBanner.js';
+import { useCloudEntitlements } from '../hooks/useCloudEntitlements.js';
 import { useHtmlMediaClock } from '../hooks/useHtmlMediaClock.js';
 import { type NoteRow, useMargins } from '../hooks/useMargins.js';
 import { useRecording, useRecordingStable } from '../hooks/useRecording.js';
@@ -40,6 +42,7 @@ import {
   readRecapJumpMsFromLocationState,
 } from '../lib/recapJumpNavigation.js';
 import { groupIntoSentences } from '../lib/transcript.js';
+import { userMessageForQuotaReason } from '../lib/userFacingError.js';
 
 type Tab = 'summary' | 'transcript' | 'notes' | 'audioPlayback' | 'videoPlayback';
 /** Decrypted WAV paths from Rust (`get_meeting_playback_path` / `playback-ready`). */
@@ -691,9 +694,25 @@ function EchoTab({
   }, [location.pathname, location.search, location.hash, location.state, navigate]);
 
   const { speakers } = useSpeakers(meetingId);
+  const { liveCaptionsWarning } = useRecordingStable();
+  const { entitlement } = useCloudEntitlements();
+
+  const liveQuotaNotice = useMemo(() => {
+    if (!isLive) return null;
+    if (liveCaptionsWarning) return liveCaptionsWarning;
+    if (entitlement && entitlement.minutesRemaining <= 0) {
+      return userMessageForQuotaReason('minutes_exhausted');
+    }
+    return null;
+  }, [isLive, liveCaptionsWarning, entitlement]);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden">
+      {liveQuotaNotice ? (
+        <div className="shrink-0 px-1">
+          <LiveCaptionsQuotaBanner message={liveQuotaNotice} />
+        </div>
+      ) : null}
       {meetingId && speakers.length > 0 ? (
         <section className="shrink-0" aria-label="Transcript header">
           <SpeakerManagementPanel meetingId={meetingId} speakers={speakers} />

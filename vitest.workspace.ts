@@ -24,6 +24,32 @@ export default defineWorkspace([
   },
   {
     test: {
+      name: 'api',
+      include: ['apps/api/src/**/*.{test,spec}.ts'],
+      environment: 'node',
+      reporters: ['default', 'junit'],
+      outputFile: { junit: 'reports/junit/api.xml' },
+      coverage: {
+        provider: 'v8',
+        include: ['apps/api/src/**'],
+        exclude: [
+          '**/*.test.ts',
+          '**/*.spec.ts',
+          'apps/api/src/server.ts',
+          'apps/api/src/index.ts',
+        ],
+        reporter: ['text', 'html', 'json', 'json-summary'],
+        reportsDirectory: 'reports/coverage',
+        thresholds: {
+          lines: 35,
+          functions: 35,
+          branches: 55,
+        },
+      },
+    },
+  },
+  {
+    test: {
       name: 'desktop',
       include: ['apps/desktop/src/**/*.{test,spec}.{ts,tsx}'],
       environment: 'happy-dom',

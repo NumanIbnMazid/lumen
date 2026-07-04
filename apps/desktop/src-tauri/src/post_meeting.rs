@@ -127,6 +127,25 @@ fn primary_recap_section_title(template_id: &str) -> String {
     s.to_string()
 }
 
+/// Whether post-meeting batch STT should run. Skips automatic re-transcription
+/// when a live transcript already exists (COGS fix — see phase3 desktop spec).
+pub fn should_run_batch_stt(
+    replace_live_transcript: bool,
+    existing_line_count: usize,
+    auto_batch_enabled: bool,
+) -> bool {
+    replace_live_transcript || (auto_batch_enabled && existing_line_count == 0)
+}
+
+fn automatic_post_meeting_batch_enabled(settings: &Settings) -> bool {
+    if crate::cloud::api_client::is_managed_mode() {
+        return crate::cloud::entitlements::trusted_config()
+            .map(|c| c.post_meeting_batch_enabled)
+            .unwrap_or(false);
+    }
+    settings.post_meeting_batch_enabled
+}
+
 fn run_recap_and_persist(
     meeting_id: &str,
     recap_tpl: &str,
@@ -156,6 +175,7 @@ fn run_recap_and_persist(
     let mut should_abort_recap =
         || should_abort_post_processing(db_recap_abort.as_ref(), mid_recap_abort.as_str());
     let out = assemblyai_gateway_recap::summarize_transcript_via_assembly_gateway(
+        meeting_id,
         settings,
         recap_tpl,
         recap_lang,
@@ -269,7 +289,11 @@ pub fn run_post_meeting(
     };
 
     let existing_lines = transcript_lines_from_db(db.as_ref(), meeting_id).unwrap_or_default();
-    let need_stt = replace_live_transcript || existing_lines.is_empty();
+    let need_stt = should_run_batch_stt(
+        replace_live_transcript,
+        existing_lines.len(),
+        automatic_post_meeting_batch_enabled(settings),
+    );
 
     let transcript_lines = if !need_stt {
         existing_lines
@@ -287,15 +311,70 @@ pub fn run_post_meeting(
             move || should_abort_post_processing(db_abort.as_ref(), mid_abort.as_str());
 
         let lines_res = (|| -> Result<Vec<TranscriptLineJson>, String> {
-            let key = settings
-                .speechmatics_api_key
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    "Add your Speechmatics API key under Settings (live captions and batch transcription)."
-                        .to_string()
-                })?;
+            let managed = crate::cloud::api_client::is_managed_mode();
+            let cloud_configured = crate::cloud::api_client::cloud_platform_configured();
+
+            let batch_duration_secs =
+                crate::cloud::api_client::wav_duration_seconds(&tmp_wav).max(1) as i64;
+
+            if managed {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                if let Some(reason) =
+                    crate::cloud::quota::batch_block_reason(now_ms, replace_live_transcript)
+                {
+                    return Err(crate::cloud::quota::quota_blocked_err(&reason));
+                }
+                let lang = settings.transcription_language.trim();
+                let lang = if lang.is_empty() { "auto" } else { lang };
+                let sm_fallback = settings.summary_output_language.trim();
+                let sm_fallback = if sm_fallback.is_empty() {
+                    "en"
+                } else {
+                    sm_fallback
+                };
+                // Managed mode: upload audio to apps/api, which submits the Speechmatics
+                // job with the server master key and returns the json-v2 transcript root.
+                let transcript_root = crate::cloud::api_client::proxy_batch_transcribe(
+                    meeting_id,
+                    &tmp_wav,
+                    batch_duration_secs as u64,
+                    lang,
+                    sm_fallback,
+                    replace_live_transcript,
+                )?;
+                let outcome = speechmatics_batch::transcribe_from_json_root(
+                    meeting_id,
+                    transcript_root,
+                    settings.transcription_language.as_str(),
+                    sm_fallback,
+                    replace_live_transcript,
+                    db.as_ref(),
+                    app,
+                    should_abort,
+                )?;
+                crate::cloud::usage::record_stt_batch_complete(meeting_id, batch_duration_secs);
+                return Ok(outcome.transcript_lines);
+            }
+
+            let (api_key, region_override) = if cloud_configured {
+                return Err(crate::cloud::api_client::managed_sign_in_required_message());
+            } else if crate::cloud::api_client::managed_release_build() {
+                return Err(crate::cloud::api_client::managed_sign_in_required_message());
+            } else {
+                let key = settings
+                    .speechmatics_api_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "Set LUMEN_API_URL and sign in to transcribe with your Lumen plan."
+                            .to_string()
+                    })?;
+                (key.to_string(), None::<String>)
+            };
 
             let sm_fallback = settings.summary_output_language.trim();
             let sm_fallback = if sm_fallback.is_empty() {
@@ -306,13 +385,15 @@ pub fn run_post_meeting(
             let batch_mode = crate::ipc::settings::normalize_batch_transcription_mode(
                 &settings.batch_transcription_mode,
             );
+
             let outcome = speechmatics_batch::transcribe_wav(
                 meeting_id,
-                key,
+                &api_key,
                 &tmp_wav,
                 settings.transcription_language.as_str(),
                 sm_fallback,
                 &batch_mode,
+                region_override.as_deref(),
                 replace_live_transcript,
                 db.as_ref(),
                 app,
@@ -363,4 +444,17 @@ pub fn run_post_meeting(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_run_batch_stt;
+
+    #[test]
+    fn batch_stt_skipped_when_live_transcript_exists() {
+        assert!(!should_run_batch_stt(false, 12, true));
+        assert!(should_run_batch_stt(true, 12, false));
+        assert!(!should_run_batch_stt(false, 0, false));
+        assert!(should_run_batch_stt(false, 0, true));
+    }
 }

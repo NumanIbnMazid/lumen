@@ -45,6 +45,7 @@ desktop.ini
 .env.*
 !.env.example
 config.json
+.dev/
 
 # Coverage
 coverage/

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
 
 use crate::{
     audio::RecordingHandle,
@@ -9,17 +9,62 @@ use crate::{
     transcription::TranscriptionHandle,
 };
 
+fn emit_live_captions_kickoff_failure(app: &tauri::AppHandle, meeting_id: &str, err: String) {
+    if crate::cloud::quota::is_quota_blocked_err(&err) {
+        let reason = crate::cloud::quota::parse_quota_blocked(&err);
+        log::warn!(
+            "[recording] live captions blocked: {}",
+            reason.as_deref().unwrap_or("plan_limit")
+        );
+        let _ = app.emit(
+            "live-captions-blocked",
+            serde_json::json!({
+                "meetingId": meeting_id,
+                "reason": reason,
+                "message": err,
+            }),
+        );
+    } else {
+        log::warn!("[recording] Speechmatics kick-off failed: {err}");
+        let _ = app.emit("transcription-error", err);
+    }
+}
+
 /// Spawns the Speechmatics streamer for the active recording.
 ///
-/// Pulled out of the `start_transcription` IPC so `start_recording` can kick
-/// off the WebSocket handshake on the Rust side, in parallel with
-/// `open_pulse_window` on the frontend. Eliminates the ~500 ms cold-start tax
-/// where the UI flipped to "Recording" but the WS handshake had not yet
-/// started because the frontend awaited Pulse first.
-///
-/// Returns `Ok(None)` if Speechmatics is not configured (caller treats as
-/// non-fatal). Returns `Ok(Some(())) `on successful kick-off. Returns `Err`
-/// only for real failures (already running, audio not started).
+/// Network-heavy work (Supabase refresh, Lumen API session token mint) runs on a
+/// dedicated thread so sync IPC handlers return immediately and the webview stays
+/// responsive.
+pub(crate) fn spawn_kick_off_speechmatics(
+    app: tauri::AppHandle,
+    meeting_id: String,
+    transcription: Arc<TranscriptionHandle>,
+    audio: Arc<RecordingHandle>,
+    db: Arc<DbHandle>,
+) {
+    if !transcription.try_begin_kickoff() {
+        return;
+    }
+    let trx_for_err = Arc::clone(&transcription);
+    std::thread::Builder::new()
+        .name("lumen-live-stt-kickoff".into())
+        .spawn(move || {
+            let result =
+                kick_off_speechmatics(app.clone(), meeting_id.clone(), &transcription, &audio, &db);
+            transcription.end_kickoff();
+            if let Err(e) = result {
+                emit_live_captions_kickoff_failure(&app, &meeting_id, e);
+            }
+        })
+        .map_err(|e| {
+            trx_for_err.end_kickoff();
+            log::warn!("spawn live-stt kickoff thread: {e}");
+        })
+        .ok();
+}
+
+/// Blocking kick-off — used for BYOK (local API key, no cloud round-trip) and from the
+/// background thread above for managed cloud.
 pub(crate) fn kick_off_speechmatics(
     app: tauri::AppHandle,
     meeting_id: String,
@@ -28,6 +73,87 @@ pub(crate) fn kick_off_speechmatics(
     db: &Arc<DbHandle>,
 ) -> Result<Option<()>, String> {
     let settings = load_settings_from_disk();
+
+    // Managed cloud: mint a short-lived Speechmatics token (no master key on client).
+    if crate::cloud::api_client::cloud_platform_configured() {
+        crate::cloud::api_client::require_managed_cloud_session()?;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        if let Some(reason) = crate::cloud::quota::live_block_reason(now_ms) {
+            return Err(crate::cloud::quota::quota_blocked_err(&reason));
+        }
+        let token_resp = crate::cloud::api_client::mint_session_token(&meeting_id)?;
+        let uplink = crate::ipc::settings::LiveTranscriptUplinkSettings::from_settings(&settings);
+        let managed = crate::cloud::entitlements::trusted_config();
+        let live_caption_mode = managed
+            .as_ref()
+            .map(|c| c.live_accuracy.value.clone())
+            .unwrap_or_else(|| {
+                crate::ipc::settings::normalize_live_caption_mode(&settings.live_caption_mode)
+            });
+        let transcript_mode = managed
+            .as_ref()
+            .map(|c| c.transcript_latency.value.clone())
+            .unwrap_or_else(|| {
+                crate::ipc::settings::normalize_live_transcript_mode(&settings.live_transcript_mode)
+            });
+        let speaker_match_threshold = managed
+            .as_ref()
+            .map(|c| c.speaker_threshold as f32)
+            .unwrap_or(settings.speaker_match_threshold);
+        let max_speakers = managed
+            .as_ref()
+            .map(|c| c.max_speakers as u32)
+            .unwrap_or(settings.max_speakers);
+        let (live_transcript_max_delay, _) =
+            crate::ipc::settings::live_transcript_mode_to_streamer_params(&transcript_mode);
+        let configured_language = settings.transcription_language.trim().to_string();
+        let configured_language = if configured_language.is_empty() || configured_language == "auto"
+        {
+            None
+        } else {
+            Some(configured_language)
+        };
+        let region = token_resp.region.trim().to_ascii_lowercase();
+        let ring = audio.ring_buffer_arc();
+        let native_rate = audio.sample_rate();
+        let live_buffer = audio
+            .live_transcript_buffer()
+            .ok_or_else(|| "Start recording before live captions.".to_string())?;
+        transcription
+            .start_speechmatics(
+                app,
+                meeting_id,
+                ring,
+                native_rate,
+                configured_language,
+                token_resp.token,
+                region,
+                live_caption_mode,
+                live_transcript_max_delay,
+                transcript_mode,
+                speaker_match_threshold,
+                max_speakers,
+                uplink,
+                Arc::clone(db),
+                Some(live_buffer),
+            )
+            .map_err(|e| e.to_string())?;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        crate::cloud::quota::begin_live_session(now_ms);
+        crate::cloud::usage::mark_live_stt_started();
+        return Ok(Some(()));
+    }
+
+    if crate::cloud::api_client::managed_release_build() {
+        return Err(crate::cloud::api_client::managed_sign_in_required_message());
+    }
+
     let uplink = crate::ipc::settings::LiveTranscriptUplinkSettings::from_settings(&settings);
     let live_caption_mode =
         crate::ipc::settings::normalize_live_caption_mode(&settings.live_caption_mode);
@@ -75,6 +201,8 @@ pub(crate) fn kick_off_speechmatics(
             live_caption_mode,
             live_transcript_max_delay,
             transcript_mode,
+            settings.speaker_match_threshold,
+            settings.max_speakers,
             uplink,
             Arc::clone(db),
             Some(live_buffer),
@@ -100,7 +228,17 @@ pub fn start_transcription(
     // nothing is running yet (e.g. user toggled live captions off and back on
     // mid-session, or pre-warmed start failed silently because settings
     // weren't loaded yet).
-    if transcription.active_backend().is_some() {
+    if transcription.active_backend().is_some() || transcription.kickoff_in_flight() {
+        return Ok(());
+    }
+    if crate::cloud::api_client::cloud_platform_configured() {
+        spawn_kick_off_speechmatics(
+            app,
+            meeting_id,
+            Arc::clone(transcription.inner()),
+            Arc::clone(audio.inner()),
+            Arc::clone(db.inner()),
+        );
         return Ok(());
     }
     match kick_off_speechmatics(app, meeting_id, &transcription, &audio, &db)? {

@@ -235,11 +235,84 @@ impl LiveTranscriptBuffer {
     /// forks that never received a word) are internal bookkeeping and must
     /// not reach the speaker strip or the flush document.
     pub fn snapshot_speakers_for_ui(&self) -> Vec<SpeakerRow> {
+        self.snapshot_speakers_for_ui_limited(usize::MAX)
+    }
+
+    /// Same as [`Self::snapshot_speakers_for_ui`], but treats `max_visible` as a
+    /// hard budget for anonymous clusters. Named/manual/profile-linked speakers
+    /// are always kept; anonymous clusters compete by evidence strength (number
+    /// of segments, total spoken duration, then first appearance). This suppresses
+    /// short vendor over-detection artifacts like `Speaker 10` / `Speaker 11`
+    /// when the meeting has fewer real participants than Speechmatics briefly
+    /// hypothesized.
+    pub fn snapshot_speakers_for_ui_limited(&self, max_visible: usize) -> Vec<SpeakerRow> {
         let evidence: HashSet<String> = {
             let g = self.segments.read().unwrap_or_else(|e| e.into_inner());
             g.iter().filter_map(|r| r.speaker_id.clone()).collect()
         };
-        self.engine.snapshot_rows_with_evidence(&evidence)
+        let rows = self.engine.snapshot_rows_with_evidence(&evidence);
+        if rows.len() <= max_visible {
+            return rows;
+        }
+
+        #[derive(Default, Clone, Copy)]
+        struct Stat {
+            count: usize,
+            duration_ms: i64,
+            first_start_ms: i64,
+        }
+
+        let mut stats: HashMap<String, Stat> = HashMap::new();
+        {
+            let g = self.segments.read().unwrap_or_else(|e| e.into_inner());
+            for seg in g.iter() {
+                let Some(sid) = seg.speaker_id.as_ref() else {
+                    continue;
+                };
+                let entry = stats.entry(sid.clone()).or_insert(Stat {
+                    count: 0,
+                    duration_ms: 0,
+                    first_start_ms: seg.start_ms,
+                });
+                entry.count += 1;
+                entry.duration_ms += seg.end_ms.saturating_sub(seg.start_ms).max(0);
+                entry.first_start_ms = entry.first_start_ms.min(seg.start_ms);
+            }
+        }
+
+        let mut protected = Vec::new();
+        let mut anonymous = Vec::new();
+        for row in rows {
+            let has_identity = row.name.as_ref().is_some_and(|n| !n.trim().is_empty())
+                || row
+                    .voice_profile_id
+                    .as_ref()
+                    .is_some_and(|p| !p.trim().is_empty())
+                || row.match_source == "manual";
+            if has_identity {
+                protected.push(row);
+            } else {
+                anonymous.push(row);
+            }
+        }
+
+        let slots = max_visible.saturating_sub(protected.len());
+        anonymous.sort_by(|a, b| {
+            let sa = stats.get(&a.id).copied().unwrap_or_default();
+            let sb = stats.get(&b.id).copied().unwrap_or_default();
+            sb.count
+                .cmp(&sa.count)
+                .then_with(|| sb.duration_ms.cmp(&sa.duration_ms))
+                .then_with(|| sa.first_start_ms.cmp(&sb.first_start_ms))
+                .then_with(|| a.label.cmp(&b.label))
+        });
+        protected.extend(anonymous.into_iter().take(slots));
+        protected.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.label.cmp(&b.label))
+        });
+        protected
     }
 
     pub fn contains_speaker_id(&self, speaker_id: &str) -> bool {
@@ -647,6 +720,56 @@ mod tests {
             Some(resolved.cluster_id.as_str())
         );
         assert_eq!(b.snapshot_speakers_for_ui().len(), 1);
+    }
+
+    #[test]
+    fn limited_ui_snapshot_suppresses_weak_anonymous_over_detection() {
+        let b = LiveTranscriptBuffer::new("m-overdetect".into());
+        // Six known speakers (like named voice-library matches) are protected.
+        for i in 1..=6 {
+            let label = format!("S{i}");
+            let (row, _) = b.push_final_segment(
+                i * 1000,
+                i * 1000 + 800,
+                format!("known {i}"),
+                Some("en".into()),
+                None,
+                Some(&label),
+            );
+            let sid = row.speaker_id.expect("known sid");
+            assert_eq!(
+                b.apply_speaker_name_if_in_buffer(&sid, &format!("Person {i}")),
+                Some("m-overdetect".into())
+            );
+        }
+
+        // S7 has real evidence; S8-S11 are short split artifacts.
+        for n in 0..4 {
+            let _ = b.push_final_segment(
+                10_000 + n * 1000,
+                10_700 + n * 1000,
+                format!("real anonymous {n}"),
+                Some("en".into()),
+                None,
+                Some("S7"),
+            );
+        }
+        for label in ["S8", "S9", "S10", "S11"] {
+            let _ = b.push_final_segment(
+                20_000,
+                20_250,
+                format!("artifact {label}"),
+                Some("en".into()),
+                None,
+                Some(label),
+            );
+        }
+
+        let ui = b.snapshot_speakers_for_ui_limited(7);
+        assert_eq!(ui.len(), 7);
+        assert!(ui.iter().any(|s| s.label == "S7"));
+        assert!(!ui.iter().any(|s| s.label == "S10"));
+        assert!(!ui.iter().any(|s| s.label == "S11"));
     }
 
     #[test]

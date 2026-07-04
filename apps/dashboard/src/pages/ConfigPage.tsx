@@ -1,0 +1,193 @@
+import { useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { ModelSelectField } from '../components/config/ModelSelectField.js';
+import { AdminGuidePanel, AdminHelpButton } from '../components/ui/AdminGuide.js';
+import { Button } from '../components/ui/Button.js';
+import { Card } from '../components/ui/Card.js';
+import { ConfirmDialog } from '../components/ui/ConfirmDialog.js';
+import { Checkbox, FormField, Input } from '../components/ui/FormField.js';
+import { PageHeader } from '../components/ui/PageHeader.js';
+import { Spinner } from '../components/ui/Spinner.js';
+import { useAdminData } from '../hooks/useAdminData.js';
+import { resetGlobalConfig, updateGlobalConfig } from '../lib/admin-api.js';
+
+export function ConfigPage() {
+  const { data, loading, reload } = useAdminData();
+  const [draft, setDraft] = useState<Record<string, string | boolean>>({});
+  const [saving, setSaving] = useState(false);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const [message, setMessage] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
+
+  const rateCards = useMemo(() => data?.rateCards ?? [], [data?.rateCards]);
+
+  if (loading && !data) return <Spinner label="Loading config…" />;
+  if (!data) return null;
+
+  const cfg = data.config;
+  const val = (key: keyof typeof cfg): string => {
+    const raw = draft[key];
+    if (typeof raw === 'string') return raw;
+    if (raw !== undefined) return String(raw);
+    return cfg[key] !== undefined ? String(cfg[key]) : '';
+  };
+  const boolVal = (key: keyof typeof cfg, fallback = false) =>
+    typeof draft[key] === 'boolean' ? draft[key] : Boolean(cfg[key] ?? fallback);
+
+  const save = async () => {
+    setSaving(true);
+    setMessage(null);
+    try {
+      await updateGlobalConfig({
+        ...(val('recapModel') ? { recapModel: val('recapModel') } : {}),
+        ...(val('chatModel') ? { chatModel: val('chatModel') } : {}),
+        ...(val('maxSpeakers') ? { maxSpeakers: Number(val('maxSpeakers')) } : {}),
+        ...(val('speakerThreshold') ? { speakerThreshold: Number(val('speakerThreshold')) } : {}),
+        postMeetingBatchEnabled: boolVal('postMeetingBatchEnabled', false),
+      });
+      await reload();
+      setDraft({});
+      setMessage({ tone: 'ok', text: 'Global defaults saved.' });
+    } catch (e) {
+      setMessage({
+        tone: 'err',
+        text: e instanceof Error ? e.message : String(e),
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const reset = async () => {
+    setSaving(true);
+    setMessage(null);
+    try {
+      await resetGlobalConfig();
+      await reload();
+      setDraft({});
+      setConfirmReset(false);
+      setMessage({ tone: 'ok', text: 'Global defaults cleared.' });
+    } catch (e) {
+      setMessage({
+        tone: 'err',
+        text: e instanceof Error ? e.message : String(e),
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const recapModel =
+    draft.recapModel !== undefined ? String(draft.recapModel) : (cfg.recapModel ?? '');
+  const chatModel = draft.chatModel !== undefined ? String(draft.chatModel) : (cfg.chatModel ?? '');
+
+  return (
+    <>
+      <PageHeader
+        title="Managed config"
+        description="Org-wide scalar defaults — layered with plan profiles and per-user overrides."
+        action={
+          <div className="flex flex-wrap gap-2">
+            <AdminHelpButton guideId="managed-config" />
+            <Button variant="secondary" onClick={() => setConfirmReset(true)} disabled={saving}>
+              Reset all
+            </Button>
+            <Button onClick={save} disabled={saving}>
+              {saving ? 'Saving…' : 'Save changes'}
+            </Button>
+          </div>
+        }
+      />
+      <AdminGuidePanel guideId="managed-config" />
+      {message ? (
+        <p
+          className={`mb-4 rounded-lg border px-4 py-2 text-sm ${
+            message.tone === 'ok'
+              ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+              : 'border-rose-200 bg-rose-50 text-rose-800'
+          }`}
+        >
+          {message.text}
+        </p>
+      ) : null}
+      <Card
+        title="Global defaults"
+        description="Scalars only. When set, global values override plan defaults unless a user has a per-user override."
+      >
+        <p className="mb-6 text-sm text-slate-500">
+          Precedence: per-user override → global (this page) → plan revision. Policy fields
+          (accuracy, region) are edited on Plans. LLM options come from{' '}
+          <Link to="/rate-cards" className="text-indigo-700 underline">
+            rate cards
+          </Link>{' '}
+          (AssemblyAI gateway SKUs).
+        </p>
+        <div className="grid gap-6 sm:grid-cols-2">
+          <ModelSelectField
+            label="Recap model"
+            hint="Default LLM for meeting recaps across managed plans."
+            value={recapModel}
+            rateCards={rateCards}
+            onChange={(recapModel) => setDraft((d) => ({ ...d, recapModel }))}
+          />
+          <ModelSelectField
+            label="Chat model"
+            hint="Default model for in-session AI assistant."
+            value={chatModel}
+            rateCards={rateCards}
+            onChange={(chatModel) => setDraft((d) => ({ ...d, chatModel }))}
+          />
+          <FormField
+            label="Max speakers"
+            hint="Diarization cap (2–20). Speechmatics floor is 2; 20 bounds cluster fan-out on large calls."
+          >
+            <Input
+              type="number"
+              min={2}
+              max={20}
+              placeholder="8"
+              value={val('maxSpeakers')}
+              onChange={(e) => setDraft((d) => ({ ...d, maxSpeakers: e.target.value }))}
+            />
+          </FormField>
+          <FormField
+            label="Speaker threshold"
+            hint="Confidence cutoff for auto speaker assignment (0.6–0.95)."
+          >
+            <Input
+              type="number"
+              min={0.6}
+              max={0.95}
+              step={0.01}
+              placeholder="0.85"
+              value={val('speakerThreshold')}
+              onChange={(e) => setDraft((d) => ({ ...d, speakerThreshold: e.target.value }))}
+            />
+          </FormField>
+          <FormField
+            label="Automatic post-meeting batch"
+            hint="Default OFF. When enabled, desktop clients may run a server-side Speechmatics batch pass after a meeting. Keep off to avoid extra STT cost."
+            className="sm:col-span-2"
+          >
+            <Checkbox
+              label="Enable automatic batch transcription after meetings"
+              checked={boolVal('postMeetingBatchEnabled', false)}
+              onChange={(postMeetingBatchEnabled) =>
+                setDraft((d) => ({ ...d, postMeetingBatchEnabled }))
+              }
+            />
+          </FormField>
+        </div>
+      </Card>
+
+      <ConfirmDialog
+        open={confirmReset}
+        title="Reset global config?"
+        description="Clears all org-wide defaults. Plan technical profiles are unaffected."
+        confirmLabel="Reset all"
+        busy={saving}
+        onCancel={() => setConfirmReset(false)}
+        onConfirm={() => void reset()}
+      />
+    </>
+  );
+}

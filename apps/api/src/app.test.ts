@@ -1,0 +1,733 @@
+import { createHmac } from 'node:crypto';
+import type { Subscription, UsageEvent } from '@lumen/shared-contracts';
+import { SignedConfig, SignedEntitlement } from '@lumen/shared-contracts';
+import { describe, expect, it } from 'vitest';
+import { type AppDeps, createApp } from './app.js';
+import { StaticAuthVerifier } from './auth/verifier.js';
+import type { PaddleBillingApi } from './billing/paddle-api.js';
+import { generateSignerKeys, verifyPayload } from './crypto/signing.js';
+import { InMemoryStore } from './db/memory.js';
+import type { ApiEnv } from './env.js';
+import { FakeBatchTranscriber } from './providers/batch.js';
+import { FakeLlmGateway } from './providers/llm.js';
+import { FakeSpeechmaticsMinter } from './providers/speechmatics.js';
+
+const NOW = 1_700_000_000_000;
+const PADDLE_SECRET = 'test_paddle_webhook_secret';
+
+function env(): ApiEnv {
+  return {
+    port: 0,
+    databaseUrl: null,
+    signingPrivateKeyPem: null,
+    signingKeyId: 'test',
+    snapshotTtlMs: 7 * 86_400_000,
+    speechmaticsApiKey: null,
+    speechmaticsRegion: 'eu1',
+    assemblyAiApiKey: null,
+    paddleWebhookSecret: PADDLE_SECRET,
+    paddleApiKey: 'api_test',
+    paddleClientToken: null,
+    paddleEnvironment: 'sandbox',
+    paddlePriceByRevision: {},
+    supabaseJwksUrl: null,
+    supabaseJwtIssuer: null,
+    corsOrigins: ['http://127.0.0.1:1440'],
+    checkoutDefaultUrl: 'http://127.0.0.1:1450/checkout?plan=starter',
+  };
+}
+
+function starterSubscription(userId: string): Subscription {
+  return {
+    id: `sub_${userId}`,
+    userId,
+    orgId: null,
+    paddleSubscriptionId: 'pad_starter',
+    paddleCustomerId: 'ctm_starter',
+    status: 'active',
+    planRevisionId: 'rev_starter_1',
+    currentPeriodEnd: NOW + 30 * 86_400_000,
+    createdAt: NOW,
+    canceledAt: null,
+  };
+}
+
+function makeStarterDeps(): AppDeps {
+  const store = new InMemoryStore();
+  const signer = generateSignerKeys();
+  const verifier = new StaticAuthVerifier(
+    new Map([['tok-starter', { userId: 'starter_user', isAdmin: false }]])
+  );
+  store.seedSubscription(starterSubscription('starter_user'));
+  return {
+    env: env(),
+    store,
+    verifier,
+    signer,
+    speechmatics: new FakeSpeechmaticsMinter(),
+    llm: new FakeLlmGateway(),
+    batch: new FakeBatchTranscriber(),
+    paddleBilling: fakePaddle,
+    now: () => NOW,
+  };
+}
+
+function proSubscription(userId: string): Subscription {
+  return {
+    id: `sub_${userId}`,
+    userId,
+    orgId: null,
+    paddleSubscriptionId: 'pad_1',
+    paddleCustomerId: 'ctm_test',
+    status: 'active',
+    planRevisionId: 'rev_pro_1',
+    currentPeriodEnd: NOW + 30 * 86_400_000,
+    createdAt: NOW,
+    canceledAt: null,
+  };
+}
+
+const fakePaddle: PaddleBillingApi = {
+  async getTransaction(transactionId: string) {
+    return {
+      id: transactionId,
+      subscriptionId: 'sub_pad_1',
+      customerId: 'ctm_test',
+      customData: { user_id: 'pro_user', plan_revision_id: 'rev_pro_1' },
+      status: 'completed',
+    };
+  },
+  async getSubscriptionDetails() {
+    return {
+      id: 'sub_pad_1',
+      customerId: 'ctm_test',
+      status: 'active',
+      customData: { user_id: 'pro_user', plan_revision_id: 'rev_pro_1' },
+      periodEndMs: NOW + 30 * 86_400_000,
+    };
+  },
+  async getSubscriptionCustomerId() {
+    return 'ctm_test';
+  },
+  async listPaymentMethods() {
+    return [
+      {
+        id: 'pm_1',
+        type: 'card',
+        cardBrand: 'visa',
+        last4: '4242',
+        expiryMonth: 12,
+        expiryYear: 2030,
+        savedAt: NOW,
+      },
+    ];
+  },
+  async createPortalSession() {
+    return {
+      overviewUrl: 'https://portal.test/overview',
+      updatePaymentUrl: 'https://portal.test/update',
+      cancelSubscriptionUrl: 'https://portal.test/cancel',
+    };
+  },
+};
+
+function makeDeps(): AppDeps {
+  const store = new InMemoryStore();
+  const signer = generateSignerKeys();
+  const verifier = new StaticAuthVerifier(
+    new Map([
+      ['tok-pro', { userId: 'pro_user', isAdmin: false }],
+      ['tok-free', { userId: 'free_user', isAdmin: false }],
+      ['tok-admin', { userId: 'admin_user', isAdmin: true }],
+    ])
+  );
+  store.seedSubscription(proSubscription('pro_user'));
+  return {
+    env: env(),
+    store,
+    verifier,
+    signer,
+    speechmatics: new FakeSpeechmaticsMinter(),
+    llm: new FakeLlmGateway(),
+    batch: new FakeBatchTranscriber(),
+    paddleBilling: fakePaddle,
+    now: () => NOW,
+  };
+}
+
+const json = (body: unknown, token?: string, method = 'POST'): RequestInit => ({
+  method,
+  headers: {
+    'content-type': 'application/json',
+    ...(token ? { authorization: `Bearer ${token}` } : {}),
+  },
+  body: JSON.stringify(body),
+});
+
+const auth = (token: string): RequestInit => ({ headers: { authorization: `Bearer ${token}` } });
+
+describe('health + auth', () => {
+  it('reports healthy', async () => {
+    const res = await createApp(makeDeps()).request('/healthz');
+    expect(res.status).toBe(200);
+  });
+
+  it('allows CORS preflight from the local admin dashboard', async () => {
+    const res = await createApp(makeDeps()).request('/admin/plans', {
+      method: 'OPTIONS',
+      headers: {
+        origin: 'http://127.0.0.1:1440',
+        'access-control-request-method': 'GET',
+        'access-control-request-headers': 'authorization',
+      },
+    });
+    expect(res.status).toBe(204);
+    expect(res.headers.get('access-control-allow-origin')).toBe('http://127.0.0.1:1440');
+  });
+
+  it('rejects unauthenticated /me/entitlements', async () => {
+    const res = await createApp(makeDeps()).request('/me/entitlements');
+    expect(res.status).toBe(401);
+  });
+});
+
+describe('/me/entitlements', () => {
+  it('returns a verifiable signed entitlement for a Pro user', async () => {
+    const deps = makeDeps();
+    const res = await createApp(deps).request('/me/entitlements', auth('tok-pro'));
+    expect(res.status).toBe(200);
+    const env = SignedEntitlement.parse(await res.json());
+    expect(env.payload.planSlug).toBe('pro');
+    expect(env.payload.includedMinutes).toBe(1200);
+    expect(verifyPayload(env.payload, env.signature, deps.signer.publicKey)).toBe(true);
+  });
+
+  it('returns a locked zero-quota snapshot for a user with no plan', async () => {
+    const res = await createApp(makeDeps()).request('/me/entitlements', auth('tok-free'));
+    const env = SignedEntitlement.parse(await res.json());
+    expect(env.payload.planSlug).toBe('none');
+    expect(env.payload.minutesRemaining).toBe(0);
+    expect(env.payload.features.aiAssistant).toBe(false);
+  });
+
+  it('rejects suspended app users before returning entitlements', async () => {
+    const userId = '11111111-1111-4111-8111-111111111111';
+    const store = new InMemoryStore();
+    await store.upsertAppUser({
+      id: userId,
+      email: 'suspended@example.com',
+      status: 'suspended',
+      createdAt: NOW,
+    });
+    store.seedSubscription(starterSubscription(userId));
+    const deps: AppDeps = {
+      ...makeDeps(),
+      store,
+      verifier: new StaticAuthVerifier(new Map([['tok-suspended', { userId, isAdmin: false }]])),
+    };
+    const res = await createApp(deps).request('/me/entitlements', auth('tok-suspended'));
+    expect(res.status).toBe(401);
+  });
+});
+
+describe('/me/config', () => {
+  it('returns signed managed config', async () => {
+    const deps = makeDeps();
+    const res = await createApp(deps).request('/me/config', auth('tok-pro'));
+    const env = SignedConfig.parse(await res.json());
+    expect(env.payload.region.value).toBeTruthy();
+    expect(verifyPayload(env.payload, env.signature, deps.signer.publicKey)).toBe(true);
+  });
+});
+
+describe('/session/token', () => {
+  it('mints a token for an entitled user', async () => {
+    const res = await createApp(makeDeps()).request(
+      '/session/token',
+      json({ sessionId: 's1' }, 'tok-pro')
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { token: string; wssUrl: string };
+    expect(body.token).toContain('fake-rt-token');
+    expect(body.wssUrl).toContain('rt.speechmatics.com');
+  });
+
+  it('blocks (402) when minutes are exhausted', async () => {
+    const deps = makeDeps();
+    await deps.store.recordUsageEvents('pro_user', [
+      {
+        clientEventId: '11111111-1111-4111-8111-111111111111',
+        userId: 'pro_user',
+        kind: 'stt.stream.tick',
+        meetingId: null,
+        billableSeconds: 1200 * 60,
+        estCostUsd: 0,
+        createdAt: NOW,
+      },
+    ]);
+    const res = await createApp(deps).request(
+      '/session/token',
+      json({ sessionId: 's1' }, 'tok-pro')
+    );
+    expect(res.status).toBe(402);
+    expect(((await res.json()) as { reason: string }).reason).toBe('minutes_exhausted');
+  });
+
+  it('blocks (429) at the concurrency limit', async () => {
+    const deps = makeDeps();
+    await deps.store.openSession('pro_user', 'a');
+    await deps.store.openSession('pro_user', 'b'); // pro concurrency = 2
+    const res = await createApp(deps).request(
+      '/session/token',
+      json({ sessionId: 'c' }, 'tok-pro')
+    );
+    expect(res.status).toBe(429);
+  });
+});
+
+describe('/session/batch-token', () => {
+  it('mints a batch token for an entitled user', async () => {
+    const res = await createApp(makeDeps()).request('/session/batch-token', json({}, 'tok-pro'));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { token: string; region: string };
+    expect(body.token).toContain('fake-batch-token');
+    expect(body.region).toBeTruthy();
+  });
+
+  it('mints a batch token for Starter without batchReprocess (first-time post-meeting)', async () => {
+    const res = await createApp(makeStarterDeps()).request(
+      '/session/batch-token',
+      json({ reprocess: false }, 'tok-starter')
+    );
+    expect(res.status).toBe(200);
+  });
+
+  it('blocks reprocess (402) when batchReprocess is not on plan', async () => {
+    const res = await createApp(makeStarterDeps()).request(
+      '/session/batch-token',
+      json({ reprocess: true }, 'tok-starter')
+    );
+    expect(res.status).toBe(402);
+    const body = (await res.json()) as { reason: string };
+    expect(body.reason).toBe('feature_not_in_plan');
+  });
+
+  it('blocks (402) when minutes are exhausted', async () => {
+    const deps = makeDeps();
+    await deps.store.recordUsageEvents('pro_user', [
+      {
+        clientEventId: '33333333-3333-4333-8333-333333333333',
+        userId: 'pro_user',
+        kind: 'stt.stream.tick',
+        meetingId: null,
+        billableSeconds: 1200 * 60,
+        estCostUsd: 0,
+        createdAt: NOW,
+      },
+    ]);
+    const res = await createApp(deps).request('/session/batch-token', json({}, 'tok-pro'));
+    expect(res.status).toBe(402);
+  });
+});
+
+describe('/transcribe/batch', () => {
+  it('accepts multipart audio and returns a proxied Speechmatics transcript', async () => {
+    const form = new FormData();
+    form.set('meetingId', 'm-batch');
+    form.set('durationSeconds', '12');
+    form.set('language', 'auto');
+    form.set('fallbackLanguage', 'en');
+    form.set('reprocess', 'false');
+    form.set('audio', new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'audio/wav' }), 'a.wav');
+    const res = await createApp(makeDeps()).request('/transcribe/batch', {
+      method: 'POST',
+      headers: { authorization: 'Bearer tok-pro' },
+      body: form,
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      mode: string;
+      jobId: string;
+      transcript: { results: unknown[] };
+    };
+    expect(body.mode).toBe('proxy');
+    expect(body.jobId).toContain('fake-batch');
+    expect(body.transcript.results.length).toBeGreaterThan(0);
+  });
+});
+
+describe('/chat + /recap proxy', () => {
+  it('gates chat behind the aiAssistant feature (free user -> 402)', async () => {
+    const res = await createApp(makeDeps()).request(
+      '/chat',
+      json({ meetingId: 'm1', messages: [{ role: 'user', content: 'hi' }] }, 'tok-free')
+    );
+    expect(res.status).toBe(402);
+  });
+
+  it('proxies chat for a Pro user and records usage', async () => {
+    const deps = makeDeps();
+    const res = await createApp(deps).request(
+      '/chat',
+      json({ meetingId: 'm1', messages: [{ role: 'user', content: 'summarise' }] }, 'tok-pro')
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { content: string };
+    expect(body.content).toContain('fake completion');
+    const rollup = await deps.store.getUsageRollup('pro_user');
+    expect(rollup.aiCreditsUsed).toBeGreaterThanOrEqual(0);
+  });
+});
+
+describe('/usage/ingest', () => {
+  it('is idempotent on clientEventId', async () => {
+    const deps = makeDeps();
+    const event: UsageEvent = {
+      clientEventId: '22222222-2222-4222-8222-222222222222',
+      userId: 'pro_user',
+      kind: 'stt.stream.tick',
+      meetingId: 'm1',
+      billableSeconds: 120,
+      estCostUsd: 0.001,
+      createdAt: NOW,
+    };
+    const app = createApp(deps);
+    const first = await app.request('/usage/ingest', json({ events: [event] }, 'tok-pro'));
+    const second = await app.request('/usage/ingest', json({ events: [event] }, 'tok-pro'));
+    expect(((await first.json()) as { accepted: number }).accepted).toBe(1);
+    expect(((await second.json()) as { duplicates: number }).duplicates).toBe(1);
+    const rollup = await deps.store.getUsageRollup('pro_user');
+    expect(rollup.minutesUsed).toBe(2);
+  });
+
+  it('accepts usage events when client userId differs (JWT is authoritative)', async () => {
+    const deps = makeDeps();
+    const event: UsageEvent = {
+      clientEventId: '33333333-3333-4333-8333-333333333334',
+      userId: 'wrong_user',
+      kind: 'stt.stream.tick',
+      meetingId: 'm2',
+      billableSeconds: 300,
+      estCostUsd: 0,
+      createdAt: NOW,
+    };
+    const res = await createApp(deps).request(
+      '/usage/ingest',
+      json({ events: [event] }, 'tok-pro')
+    );
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { accepted: number }).accepted).toBe(1);
+    const rollup = await deps.store.getUsageRollup('pro_user');
+    expect(rollup.minutesUsed).toBe(5);
+  });
+});
+
+describe('/billing/webhook', () => {
+  it('rejects a bad signature', async () => {
+    const res = await createApp(makeDeps()).request('/billing/webhook', {
+      method: 'POST',
+      headers: { 'paddle-signature': 'ts=1;h1=bad' },
+      body: '{}',
+    });
+    expect(res.status).toBe(400);
+  });
+
+  it('upserts a subscription on a valid signed event', async () => {
+    const deps = makeDeps();
+    const body = JSON.stringify({
+      event_id: 'evt_x',
+      event_type: 'subscription.activated',
+      data: {
+        id: 'pad_new',
+        status: 'active',
+        custom_data: { user_id: 'free_user', plan_revision_id: 'rev_starter_1' },
+        current_billing_period: { ends_at: '2026-09-01T00:00:00Z' },
+      },
+    });
+    const ts = Math.floor(NOW / 1000);
+    const h1 = createHmac('sha256', PADDLE_SECRET).update(`${ts}:${body}`).digest('hex');
+    const res = await createApp(deps).request('/billing/webhook', {
+      method: 'POST',
+      headers: { 'paddle-signature': `ts=${ts};h1=${h1}` },
+      body,
+    });
+    expect(res.status).toBe(200);
+    const sub = await deps.store.getSubscriptionByUser('free_user');
+    expect(sub?.planRevisionId).toBe('rev_starter_1');
+  });
+});
+
+describe('/admin', () => {
+  it('forbids non-admins', async () => {
+    const res = await createApp(makeDeps()).request('/admin/plans', auth('tok-pro'));
+    expect(res.status).toBe(403);
+  });
+
+  it('rejects missing auth with 401', async () => {
+    const res = await createApp(makeDeps()).request('/admin/plans');
+    expect(res.status).toBe(401);
+  });
+
+  it('returns admin overview', async () => {
+    const res = await createApp(makeDeps()).request('/admin/overview', auth('tok-admin'));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      plans: { total: number };
+      subscribers: { active: number };
+    };
+    expect(body.plans.total).toBeGreaterThan(0);
+    expect(body.subscribers.active).toBe(1);
+  });
+
+  it('returns admin users with usage', async () => {
+    const res = await createApp(makeDeps()).request('/admin/users', auth('tok-admin'));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      users: Array<{ userId: string; usageAdjustments: unknown }>;
+    };
+    expect(body.users.some((u: { userId: string }) => u.userId === 'pro_user')).toBe(true);
+    expect(body.users[0]?.usageAdjustments).toBeDefined();
+  });
+
+  it('returns app users even when they have no trial or subscription', async () => {
+    const deps = makeDeps();
+    await deps.store.upsertAppUser({
+      id: '22222222-2222-4222-8222-222222222222',
+      email: 'viewer@example.com',
+      status: 'active',
+      createdAt: NOW,
+    });
+    const res = await createApp(deps).request('/admin/users', auth('tok-admin'));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      users: Array<{ userId: string; email: string | null; status: string }>;
+    };
+    expect(body.users).toContainEqual(
+      expect.objectContaining({
+        userId: '22222222-2222-4222-8222-222222222222',
+        email: 'viewer@example.com',
+        status: 'active',
+      })
+    );
+  });
+
+  it('grants bonus usage and reflects it in entitlements', async () => {
+    const deps = makeDeps();
+    const app = createApp(deps);
+    const grant = await app.request(
+      '/admin/users/pro_user/usage-adjustment',
+      json({ direction: 'bonus', minutes: 100, aiCredits: 25 }, 'tok-admin')
+    );
+    expect(grant.status).toBe(200);
+    const grantBody = (await grant.json()) as {
+      usageAdjustments: { bonusMinutes: number; bonusAiCredits: number };
+    };
+    expect(grantBody.usageAdjustments.bonusMinutes).toBe(100);
+    expect(grantBody.usageAdjustments.bonusAiCredits).toBe(25);
+
+    const ent = await app.request('/me/entitlements', auth('tok-pro'));
+    const env = SignedEntitlement.parse(await ent.json());
+    expect(env.payload.includedMinutes).toBe(1300);
+    expect(env.payload.aiCredits).toBe(6025);
+  });
+
+  it('reduces recorded usage for the current period', async () => {
+    const deps = makeDeps();
+    await deps.store.recordUsageEvents('pro_user', [
+      {
+        clientEventId: '00000000-0000-4000-8000-000000000010',
+        userId: 'pro_user',
+        kind: 'stt.stream.tick',
+        meetingId: 'm1',
+        billableSeconds: 7200,
+        estCostUsd: 0,
+        createdAt: NOW,
+      },
+    ]);
+    const app = createApp(deps);
+    const reduce = await app.request(
+      '/admin/users/pro_user/usage-adjustment',
+      json({ direction: 'usage_reduction', minutes: 60 }, 'tok-admin')
+    );
+    expect(reduce.status).toBe(200);
+    const body = (await reduce.json()) as { usage: { minutesUsed: number } };
+    expect(body.usage.minutesUsed).toBe(60);
+
+    const users = await app.request('/admin/users', auth('tok-admin'));
+    const list = (await users.json()) as {
+      users: { userId: string; usage: { minutesUsed: number } }[];
+    };
+    expect(list.users.find((u) => u.userId === 'pro_user')?.usage.minutesUsed).toBe(60);
+  });
+
+  it('rejects usage reductions beyond recorded usage', async () => {
+    const deps = makeDeps();
+    const app = createApp(deps);
+    const res = await app.request(
+      '/admin/users/pro_user/usage-adjustment',
+      json({ direction: 'usage_reduction', minutes: 1 }, 'tok-admin')
+    );
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as { error: string }).error).toBe('reduction_exceeds_minutes_used');
+  });
+
+  it('returns global config defaults', async () => {
+    const res = await createApp(makeDeps()).request('/admin/config', auth('tok-admin'));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { defaults: unknown };
+    expect(body.defaults).toBeDefined();
+  });
+
+  it('updates global config', async () => {
+    const app = createApp(makeDeps());
+    const res = await app.request(
+      '/admin/config',
+      json({ recapModel: 'gpt-5-nano' }, 'tok-admin', 'PUT')
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { defaults: { recapModel?: string } };
+    expect(body.defaults.recapModel).toBe('gpt-5-nano');
+  });
+
+  it('lists public plans without auth', async () => {
+    const res = await createApp(makeDeps()).request('/plans');
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { plans: Array<{ isPublic: boolean }> };
+    expect(body.plans.every((p: { isPublic: boolean }) => p.isPublic)).toBe(true);
+  });
+
+  it('creates a plan revision fork', async () => {
+    const app = createApp(makeDeps());
+    const res = await app.request(
+      '/admin/plans/revisions',
+      json({ baseRevisionId: 'rev_pro_1', priceUsd: 31 }, 'tok-admin')
+    );
+    expect(res.status).toBe(201);
+    const body = (await res.json()) as { revision: { version: number; priceUsd: number } };
+    expect(body.revision.version).toBe(2);
+    expect(body.revision.priceUsd).toBe(31);
+  });
+
+  it('updates plan revision paddle price id in place', async () => {
+    const app = createApp(makeDeps());
+    const patch = await app.request(
+      '/admin/plans/revisions/rev_starter_1',
+      json({ paddlePriceId: 'pri_test_starter' }, 'tok-admin', 'PATCH')
+    );
+    expect(patch.status).toBe(200);
+    const body = (await patch.json()) as { revision: { paddlePriceId: string | null } };
+    expect(body.revision.paddlePriceId).toBe('pri_test_starter');
+  });
+
+  it('rejects pricing edits when subscribers are pinned', async () => {
+    const app = createApp(makeDeps());
+    const patch = await app.request(
+      '/admin/plans/revisions/rev_pro_1',
+      json({ priceUsd: 99 }, 'tok-admin', 'PATCH')
+    );
+    expect(patch.status).toBe(409);
+    expect(((await patch.json()) as { error: string }).error).toBe('pricing_locked');
+  });
+
+  it('deletes an unused plan revision', async () => {
+    const app = createApp(makeDeps());
+    const create = await app.request(
+      '/admin/plans/revisions',
+      json({ baseRevisionId: 'rev_pro_1', priceUsd: 99, isPublic: false }, 'tok-admin')
+    );
+    const { revision } = (await create.json()) as { revision: { id: string } };
+    const del = await app.request(`/admin/plans/revisions/${revision.id}`, {
+      method: 'DELETE',
+      headers: { authorization: 'Bearer tok-admin' },
+    });
+    expect(del.status).toBe(200);
+  });
+
+  it('lets admins list plans and detect drift', async () => {
+    const app = createApp(makeDeps());
+    const plans = await app.request('/admin/plans', auth('tok-admin'));
+    expect(plans.status).toBe(200);
+    const drift = await app.request(
+      '/admin/drift-check',
+      json(
+        {
+          observations: [
+            { provider: 'speechmatics', sku: 'rt_enhanced', unit: 'hour', unitCostUsd: 0.7 },
+          ],
+        },
+        'tok-admin'
+      )
+    );
+    expect(((await drift.json()) as { alerts: unknown[] }).alerts.length).toBe(1);
+  });
+
+  it('runs pricing monitor and opens inbox alerts on stale cards', async () => {
+    const deps = makeDeps();
+    const cards = await deps.store.listRateCards();
+    const stale = cards.map((c) =>
+      c.sku === 'rt_enhanced' && c.unit === 'hour' ? { ...c, unitCostUsd: 0.4 } : c
+    );
+    for (const c of stale) await deps.store.updateRateCard(c);
+
+    const app = createApp(deps);
+    const res = await app.request('/admin/pricing-monitor/run', json({}, 'tok-admin'));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { newAlerts: { sku: string }[]; pendingTotal: number };
+    expect(body.newAlerts.some((a) => a.sku === 'rt_enhanced')).toBe(true);
+    expect(body.pendingTotal).toBeGreaterThanOrEqual(1);
+  });
+});
+
+describe('/me/account + billing portal', () => {
+  it('returns account summary for authenticated users', async () => {
+    const res = await createApp(makeDeps()).request('/me/account', auth('tok-pro'));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      entitlement: { planSlug: string };
+      paymentMethods: unknown[];
+    };
+    expect(body.entitlement.planSlug).toBe('pro');
+    expect(body.paymentMethods.length).toBe(1);
+  });
+
+  it('creates a billing portal session', async () => {
+    const res = await createApp(makeDeps()).request(
+      '/billing/portal-session',
+      json({ intent: 'overview' }, 'tok-pro')
+    );
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { url: string }).url).toContain('portal.test');
+  });
+
+  it('syncs checkout from a Paddle transaction id', async () => {
+    const res = await createApp(makeDeps()).request(
+      '/billing/sync-checkout',
+      json({ transactionId: 'txn_test_1' }, 'tok-pro')
+    );
+    expect(res.status).toBe(200);
+    const account = await createApp(makeDeps()).request('/me/billing-status', auth('tok-pro'));
+    const body = (await account.json()) as { active: boolean; planSlug: string };
+    expect(body.active).toBe(true);
+    expect(body.planSlug).toBe('pro');
+  });
+});
+
+describe('admin finance', () => {
+  it('lists seeded transactions for dev pro user', async () => {
+    const res = await createApp(makeDeps()).request('/admin/transactions', auth('tok-admin'));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { transactions: { userId: string | null }[] };
+    expect(body.transactions.some((t) => t.userId === 'pro_user')).toBe(true);
+  });
+
+  it('returns revenue report for a date range', async () => {
+    const from = NOW - 90 * 86_400_000;
+    const res = await createApp(makeDeps()).request(
+      `/admin/revenue?from=${from}&to=${NOW + 60_000}`,
+      auth('tok-admin')
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { summary: { grossRevenueUsd: number } };
+    expect(body.summary.grossRevenueUsd).toBeGreaterThan(0);
+  });
+});

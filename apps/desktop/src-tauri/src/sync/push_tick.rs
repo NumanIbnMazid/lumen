@@ -152,7 +152,7 @@ fn record_remote_ping_outcome(ok: bool) {
 /// Rows claimed per push round. Larger batches reduce per-row overhead; we still upload one
 /// libsql statement per row (the API does not expose multi-row UPSERT), but fewer
 /// transactions on the local SQLite mutex keeps the live recording path responsive.
-const PUSH_BATCH_SIZE: usize = 200;
+const PUSH_BATCH_SIZE: usize = 50;
 
 /// Debounce window after a `pulse_local_change` before the worker runs a tick. Short enough to
 /// feel instant ("I just hit Save"); long enough to coalesce streaming transcript updates into
@@ -180,10 +180,15 @@ const RETRY_INTERVAL_SECS: u64 = 30;
 /// than this and we abort the tick, mark `NeedsRetry`, and pick up next interval — far better
 /// than a wedged worker silently never progressing.
 /// Whole-tick safety net (audit F9). Per-operation timeouts in `turso` should fire first.
-const TICK_TIMEOUT_SECS: u64 = 90;
+const TICK_TIMEOUT_BASE_SECS: u64 = 180;
+const TICK_TIMEOUT_MAX_SECS: u64 = 600;
+const TICK_TIMEOUT_PER_PENDING_SECS: u64 = 2;
+
+/// Skip pull phases while the push queue is deep so a tick spends its budget uploading.
+const DEFER_PULL_QUEUE_DEPTH: i64 = 30;
 
 const MAX_PUSH_ROUNDS_ENV: &str = "LUMEN_CLOUD_SYNC_MAX_PUSH_ROUNDS";
-const DEFAULT_MAX_PUSH_ROUNDS: u32 = 10;
+const DEFAULT_MAX_PUSH_ROUNDS: u32 = 40;
 const ABS_MAX_PUSH_ROUNDS_CAP: u32 = 200;
 
 /// Persisted in local `app_meta` so "last synced" survives app restarts.
@@ -246,6 +251,13 @@ fn parse_max_push_rounds_env_value(s: &str) -> Option<u32> {
 
 fn clamp_push_rounds(n: u32) -> u32 {
     n.clamp(1, ABS_MAX_PUSH_ROUNDS_CAP)
+}
+
+/// Scale the whole-tick ceiling with queue depth so large backlogs can drain without aborting
+/// mid-batch (each row is a sequential remote upsert).
+fn tick_timeout_for_pending(pending: i64) -> u64 {
+    let extra = pending.max(0) as u64 * TICK_TIMEOUT_PER_PENDING_SECS;
+    (TICK_TIMEOUT_BASE_SECS + extra).clamp(TICK_TIMEOUT_BASE_SECS, TICK_TIMEOUT_MAX_SECS)
 }
 
 /// How many `sync_claim_pending_push_batch` iterations to run after a successful ping, per tick.
@@ -530,19 +542,20 @@ pub enum SyncTickOutcome {
     Paused,
 }
 
-/// Runs one interval tick with the standard safety-net timeout. Used by IPC callers and the
-/// shutdown flush — they don't need the outcome, only that a stuck remote can't wedge them.
-pub async fn run_cloud_sync_tick(db: &std::sync::Arc<crate::db::DbHandle>) {
-    let _ = run_cloud_sync_tick_bounded(db).await;
-}
-
 /// Wrap [`run_cloud_sync_tick_with_outcome`] with the whole-tick timeout. Returns
 /// `NeedsRetry` if the timeout fires so the worker schedules a short retry.
 pub async fn run_cloud_sync_tick_bounded(
     db: &std::sync::Arc<crate::db::DbHandle>,
 ) -> SyncTickOutcome {
+    let db_pending = std::sync::Arc::clone(db);
+    let pending = tokio::task::spawn_blocking(move || db_pending.sync_pending_count())
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or(0);
+    let timeout_secs = tick_timeout_for_pending(pending);
     match timeout(
-        Duration::from_secs(TICK_TIMEOUT_SECS),
+        Duration::from_secs(timeout_secs),
         run_cloud_sync_tick_with_outcome(db),
     )
     .await
@@ -550,9 +563,24 @@ pub async fn run_cloud_sync_tick_bounded(
         Ok(outcome) => outcome,
         Err(_) => {
             set_last_turso_ping_diagnostic(Some(&format!(
-                "Sync attempt exceeded {TICK_TIMEOUT_SECS} s and was cancelled; will retry shortly."
+                "Sync attempt exceeded {timeout_secs} s and was cancelled; will retry shortly."
             )));
-            log::warn!("cloud sync tick: aborted after {TICK_TIMEOUT_SECS} s safety timeout");
+            log::warn!("cloud sync tick: aborted after {timeout_secs} s safety timeout");
+            let db_recover = std::sync::Arc::clone(db);
+            match tokio::task::spawn_blocking(move || {
+                db_recover.recover_sync_queue_stale_in_flight()
+            })
+            .await
+            {
+                Ok(Ok(n)) if n > 0 => {
+                    log::info!(
+                        "cloud sync timeout: reset {n} in_flight row(s) to pending_push for retry"
+                    );
+                }
+                Ok(Err(e)) => log::warn!("cloud sync timeout in_flight recovery: {e}"),
+                Err(e) => log::warn!("cloud sync timeout in_flight recovery task: {e}"),
+                _ => {}
+            }
             SyncTickOutcome::NeedsRetry
         }
     }
@@ -635,13 +663,44 @@ pub async fn run_cloud_sync_tick_with_outcome(
         return SyncTickOutcome::NeedsRetry;
     }
 
+    // Rows left `in_flight` by a prior timeout or crash block new claims — reset before push.
+    let db_reset = db.clone();
+    match tokio::task::spawn_blocking(move || db_reset.recover_sync_queue_stale_in_flight()).await {
+        Ok(Ok(n)) if n > 0 => {
+            log::info!("cloud sync: reset {n} stale in_flight row(s) before push");
+        }
+        Ok(Err(e)) => log::warn!("cloud sync in_flight recovery: {e}"),
+        Err(e) => log::warn!("cloud sync in_flight recovery task: {e}"),
+        _ => {}
+    }
+
+    if let Some((url, token)) = super::turso::remote_credentials() {
+        if let Err(e) = maybe_reconcile_after_empty_remote(db, &url, &token).await {
+            log::warn!("cloud sync reconcile: {e}");
+        }
+    }
+
+    // Usage minutes are queued locally at recording stop; flush when cloud is reachable.
+    let _ = tokio::task::spawn_blocking(crate::cloud::usage::try_flush_pending).await;
+
+    let pending_before_push = db.sync_pending_count().unwrap_or(0);
+    let defer_pull = pending_before_push > DEFER_PULL_QUEUE_DEPTH;
+    if defer_pull {
+        log::info!(
+            "cloud sync: deferring pull ({pending_before_push} queue rows; threshold {DEFER_PULL_QUEUE_DEPTH}) to prioritize push"
+        );
+    }
+
     // On cold start, pull remote rows before pushing so stale local queue entries do not
     // create false OCC conflicts against already-synced Turso state.
-    if BOOT_PULL_BEFORE_PUSH.swap(false, Ordering::SeqCst) {
+    if !defer_pull && BOOT_PULL_BEFORE_PUSH.swap(false, Ordering::SeqCst) {
         match super::pull_tick::pull_once_after_ping(db).await {
             Ok(()) => record_pulled_now(),
             Err(e) => log::warn!("cloud sync boot pull: {e}"),
         }
+    } else if defer_pull {
+        // Keep boot-pull enabled for the next tick once the queue drains.
+        BOOT_PULL_BEFORE_PUSH.store(true, Ordering::SeqCst);
     }
 
     let max_push_rounds = max_push_rounds_per_tick();
@@ -668,14 +727,18 @@ pub async fn run_cloud_sync_tick_with_outcome(
     // Single pull is enough — the second pass the legacy tick did was a defensive double-take
     // because pulls and pushes used to run on the same 2-min cadence. With event-driven
     // wake-ups the next local-or-remote change will trigger another tick anyway.
-    let pull_ok = match super::pull_tick::pull_once_after_ping(db).await {
-        Ok(()) => {
-            record_pulled_now();
-            true
-        }
-        Err(e) => {
-            log::warn!("cloud sync [tick={tick_id}] pull: {e}");
-            false
+    let pull_ok = if defer_pull {
+        true
+    } else {
+        match super::pull_tick::pull_once_after_ping(db).await {
+            Ok(()) => {
+                record_pulled_now();
+                true
+            }
+            Err(e) => {
+                log::warn!("cloud sync [tick={tick_id}] pull: {e}");
+                false
+            }
         }
     };
     // Even when push_ok / pull_ok report no errors, individual rows can have been reverted
@@ -691,8 +754,8 @@ pub async fn run_cloud_sync_tick_with_outcome(
     }
 }
 
-/// One push batch after a successful ping. Returns `Ok(true)` if work was claimed (more batches may
-/// be needed), `Ok(false)` if there was nothing to send.
+/// After a successful ping, optionally re-enqueue local rows when Turso was wiped. Runs once per
+/// sync tick (not per push batch) so a drained queue is not immediately bulk re-queued.
 async fn maybe_reconcile_after_empty_remote(
     db: &std::sync::Arc<crate::db::DbHandle>,
     url: &str,
@@ -734,28 +797,60 @@ async fn maybe_reconcile_after_empty_remote(
     let user_id = super::cloud_sync_actor_user_id();
     let remote_meetings =
         super::turso::count_remote_active_meetings(&remote_conn, &user_id).await?;
+    let remote_meetings_any =
+        super::turso::count_remote_active_meetings_unscoped(&remote_conn).await?;
     let remote_voice_profiles =
         super::turso::count_remote_active_voice_profiles(&remote_conn, &user_id).await?;
+    let remote_voice_profiles_any =
+        super::turso::count_remote_active_voice_profiles_unscoped(&remote_conn).await?;
     let remote_templates =
         super::turso::count_remote_active_summary_custom_templates(&remote_conn, &user_id).await?;
+    let remote_templates_any =
+        super::turso::count_remote_active_summary_custom_templates_unscoped(&remote_conn).await?;
 
-    let meetings_missing = local_meetings > 0 && remote_meetings == 0;
-    let voice_profiles_missing = local_voice_profiles > 0 && remote_voice_profiles == 0;
-    let templates_missing = local_templates > 0 && remote_templates == 0;
-    if !meetings_missing && !voice_profiles_missing && !templates_missing {
+    let meetings_truly_missing =
+        local_meetings > 0 && remote_meetings == 0 && remote_meetings_any == 0;
+    let voice_profiles_truly_missing =
+        local_voice_profiles > 0 && remote_voice_profiles == 0 && remote_voice_profiles_any == 0;
+    let templates_truly_missing =
+        local_templates > 0 && remote_templates == 0 && remote_templates_any == 0;
+
+    if local_meetings > 0 && remote_meetings == 0 && remote_meetings_any > 0 {
+        log::warn!(
+            "cloud sync: remote has {remote_meetings_any} meeting(s) but none match user scope; \
+             skipping bulk meeting re-enqueue (check meeting.user_id on Turso)"
+        );
+    }
+
+    if !meetings_truly_missing && !voice_profiles_truly_missing && !templates_truly_missing {
         return Ok(());
     }
 
-    log::info!(
-        "cloud sync: remote missing local data (meetings local={local_meetings} remote={remote_meetings}, \
-         voice_profiles local={local_voice_profiles} remote={remote_voice_profiles}, \
-         templates local={local_templates} remote={remote_templates}); re-queueing for upload"
-    );
-    let db_reconcile = db.clone();
-    tokio::task::spawn_blocking(move || db_reconcile.reconcile_local_library_cloud_push_queue())
-        .await
-        .map_err(|e| format!("reconcile join: {e}"))?
-        .map_err(|e| format!("reconcile: {e}"))?;
+    if meetings_truly_missing {
+        log::info!(
+            "cloud sync: remote has no meetings; re-enqueueing {local_meetings} local meeting(s) for upload"
+        );
+        let db_reconcile = db.clone();
+        tokio::task::spawn_blocking(move || db_reconcile.reconcile_meetings_cloud_push_queue())
+            .await
+            .map_err(|e| format!("reconcile meetings join: {e}"))?
+            .map_err(|e| format!("reconcile meetings: {e}"))?;
+    }
+
+    if voice_profiles_truly_missing || templates_truly_missing {
+        log::info!(
+            "cloud sync: remote missing account-scoped data \
+             (voice_profiles local={local_voice_profiles} remote={remote_voice_profiles}, \
+             templates local={local_templates} remote={remote_templates}); \
+             re-enqueueing account scope only"
+        );
+        let db_reconcile = db.clone();
+        tokio::task::spawn_blocking(move || db_reconcile.reconcile_account_cloud_push_queue())
+            .await
+            .map_err(|e| format!("reconcile account join: {e}"))?
+            .map_err(|e| format!("reconcile account: {e}"))?;
+    }
+
     Ok(())
 }
 
@@ -780,8 +875,6 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
         db_maint.heal_transcript_documents_for_cloud_sync()
     })
     .await;
-
-    maybe_reconcile_after_empty_remote(db, &url, &token).await?;
 
     let db_claim = db.clone();
     let claimed = tokio::task::spawn_blocking(move || {
@@ -1881,6 +1974,55 @@ pub fn spawn_background_worker(db: std::sync::Arc<crate::db::DbHandle>) {
     });
 }
 
+/// Best-effort upload during quit. Push-only, capped rounds — avoids wedging the UI behind a
+/// full sync tick (pull + dozens of `spawn_blocking` batches) while the window is closing.
+async fn run_shutdown_push_flush(db: &std::sync::Arc<crate::db::DbHandle>) {
+    if cloud_sync_paused_from_settings() || !should_spawn_background_worker() {
+        return;
+    }
+    let _tick_guard = cloud_sync_tick_mutex().lock().await;
+
+    if crate::sync::supabase_auth::is_supabase_env_configured()
+        && !super::turso::uses_env_token_as_turso_bearer()
+    {
+        if let Err(e) = crate::sync::supabase_auth::ensure_fresh_access_token().await {
+            log::warn!("shutdown sync: session refresh: {e}");
+        }
+    }
+
+    let remote_reachable = match super::turso::remote_credentials() {
+        Some((url, token)) => match super::turso::ping_remote(&url, &token).await {
+            Ok(()) => true,
+            Err(e) => {
+                log::warn!("shutdown sync: Turso ping failed: {e}");
+                false
+            }
+        },
+        None => false,
+    };
+
+    if !remote_reachable {
+        return;
+    }
+
+    let _ = tokio::task::spawn_blocking(crate::cloud::usage::try_flush_pending).await;
+
+    const SHUTDOWN_PUSH_ROUNDS: u32 = 3;
+    for round in 0..SHUTDOWN_PUSH_ROUNDS {
+        match push_once_after_ping(db).await {
+            Err(e) => {
+                log::warn!("shutdown sync push: {e}");
+                break;
+            }
+            Ok(false) => break,
+            Ok(true) if round + 1 == SHUTDOWN_PUSH_ROUNDS => {
+                log::info!("shutdown sync: stopped after {SHUTDOWN_PUSH_ROUNDS} push batches");
+            }
+            Ok(true) => {}
+        }
+    }
+}
+
 /// Runs a final sync tick during application shutdown, bounded by `deadline`. Used by
 /// `main.rs` to intercept the close request so a user who quits right after a meeting still
 /// has their library uploaded. Best-effort — if the deadline elapses we leave any rows still
@@ -1889,12 +2031,32 @@ pub async fn flush_with_deadline(db: std::sync::Arc<crate::db::DbHandle>, deadli
     if !should_spawn_background_worker() {
         return;
     }
-    match timeout(deadline, run_cloud_sync_tick(&db)).await {
+    match timeout(deadline, run_shutdown_push_flush(&db)).await {
         Ok(()) => {}
         Err(_) => log::warn!(
             "cloud sync shutdown flush: deadline elapsed after {} ms (uploads will resume on next launch)",
             deadline.as_millis()
         ),
+    }
+}
+
+#[cfg(test)]
+mod tick_timeout_tests {
+    use super::tick_timeout_for_pending;
+
+    #[test]
+    fn base_timeout_without_queue() {
+        assert_eq!(tick_timeout_for_pending(0), 180);
+    }
+
+    #[test]
+    fn scales_with_pending_rows() {
+        assert_eq!(tick_timeout_for_pending(100), 380);
+    }
+
+    #[test]
+    fn caps_at_max() {
+        assert_eq!(tick_timeout_for_pending(500), 600);
     }
 }
 

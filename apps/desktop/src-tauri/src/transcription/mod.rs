@@ -4,7 +4,10 @@
 pub mod speechmatics;
 
 use std::{
-    sync::{mpsc, Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    },
     thread::JoinHandle,
 };
 
@@ -53,6 +56,8 @@ pub struct TranscriptionHandle {
     stop_tx: Mutex<Option<mpsc::SyncSender<()>>>,
     join: Mutex<Option<JoinHandle<()>>>,
     active_backend: Arc<Mutex<Option<String>>>,
+    /// True while a background thread is minting a cloud token / opening Speechmatics.
+    kickoff_in_flight: AtomicBool,
 }
 
 impl TranscriptionHandle {
@@ -61,7 +66,24 @@ impl TranscriptionHandle {
             stop_tx: Mutex::new(None),
             join: Mutex::new(None),
             active_backend: Arc::new(Mutex::new(None)),
+            kickoff_in_flight: AtomicBool::new(false),
         }
+    }
+
+    /// Reserves a single kick-off attempt (managed cloud mint + WS handshake runs off-thread).
+    pub fn try_begin_kickoff(&self) -> bool {
+        if self.active_backend().is_some() {
+            return false;
+        }
+        !self.kickoff_in_flight.swap(true, Ordering::SeqCst)
+    }
+
+    pub fn end_kickoff(&self) {
+        self.kickoff_in_flight.store(false, Ordering::SeqCst);
+    }
+
+    pub fn kickoff_in_flight(&self) -> bool {
+        self.kickoff_in_flight.load(Ordering::SeqCst)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -77,6 +99,8 @@ impl TranscriptionHandle {
         live_caption_mode: String,
         live_transcript_max_delay: f64,
         transcript_mode: String,
+        speaker_match_threshold: f32,
+        max_speakers: u32,
         uplink: LiveTranscriptUplinkSettings,
         db: Arc<DbHandle>,
         live_buffer: Option<Arc<LiveTranscriptBuffer>>,
@@ -99,6 +123,8 @@ impl TranscriptionHandle {
             live_caption_mode,
             live_transcript_max_delay,
             transcript_mode,
+            speaker_match_threshold,
+            max_speakers,
             uplink,
         );
         let handle = std::thread::spawn(move || {

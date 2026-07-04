@@ -37,7 +37,9 @@ export function AboutPanel() {
           style={{ color: 'var(--lumen-text-secondary)' }}
         >
           Local-first meeting companion: encrypted recordings, live captions, batch transcription,
-          and AI recaps. Cloud vendors only receive data when you configure API keys in Settings.
+          and AI recaps. Local recordings stay on this device; managed plans process transcription
+          and AI requests through Lumen cloud and its vendor processors, while BYOK/local-only
+          installs use only the providers you configure.
         </p>
       </section>
 
