@@ -72,3 +72,4 @@ None for planning. Any implementation ticket that changes data shapes must updat
 
 - 2026-07-05 — Ticket created for Lumen 2.0 redesign planning.
 - 2026-07-05 — Loop checkpoint (Fugu/Codex): initial competitive research recorded in `docs/project/redesign/research-findings-2026-07-05.md`. Identified 4 market axes (bot vs bot-free, personal vs team archive, post-meeting execution, multilingual depth) and Lumen's wedge. Remaining: build full feature-requirement matrix and spawn per-feature implementation tickets.
+- 2026-07-05 — Feature-requirement matrix written to `docs/project/redesign/competitive-feature-matrix.md` with must-match/differentiate/later/reject decisions and first IA for desktop, dashboard, and landing. Remaining: create per-feature implementation tickets after the `/autoplan` gate.

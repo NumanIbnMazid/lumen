@@ -95,3 +95,5 @@ Next agent should:
 1. Build the competitor feature-requirement matrix (`LUM-0031`) and create per-feature implementation tickets.
 2. Build speech benchmark fixtures + harness (`LUM-0032`) and record measured WER/CER/DER/latency/cost.
 3. Then run the `/autoplan` gate on the redesign plan before starting `LUM-0034` desktop UI code.
+
+Reference docs added this session: `competitive-feature-matrix.md`, `vendor-routing-architecture.md`, `research-findings-2026-07-05.md`.
