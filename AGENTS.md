@@ -57,3 +57,26 @@ landing page never drift.
 - `pnpm typecheck` / `pnpm lint` — turbo + Biome.
 - `pnpm dev:cloud` — API + admin dashboard + landing (local); see `docs/guides/09-CLOUD_MONETIZATION_SETUP.md`.
 - `pnpm --filter @lumen/api dev` — run the cloud API only.
+
+## gstack (AI engineering workflow)
+
+gstack is installed at `~/gstack` and registered for AI agents in `~/.codex/skills/`,
+so its skills are available in agent sessions here. Use it for structured
+planning, review, QA, and release work — while still honoring the ticket,
+testing, and authorship rules above.
+
+- Planning: `/office-hours`, `/plan-ceo-review`, `/plan-eng-review`,
+  `/plan-design-review`, `/autoplan`, `/spec`.
+- Implementation + review: `/review`, `/investigate`, `/qa`, `/qa-only`,
+  `/design-review`, `/browse`.
+- Release + ops: `/ship`, `/land-and-deploy`, `/health`, `/cso`, `/retro`,
+  `/document-release`.
+- Safety: `/careful`, `/freeze`, `/guard`, `/unfreeze`.
+- Full skill list and details: `~/gstack/AGENTS.md`.
+
+Rules for this repo:
+- Any non-trivial change surfaced or produced via gstack still needs a ticket in
+  `docs/project/tickets/` and a `docs/project/status-board.md` update.
+- `/ship` and release skills must follow the delivery non-negotiables: PR to
+  `main`, green CI, Conventional Commits, and no AI/tool attribution.
+- Prefer gstack `/browse` for web browsing tasks.
