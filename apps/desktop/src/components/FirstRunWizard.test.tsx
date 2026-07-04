@@ -35,18 +35,18 @@ describe('FirstRunWizard', () => {
     root = null;
   });
 
-  it('runs welcome → optional cloud → Speechmatics across three steps', async () => {
+  it('runs welcome → optional cloud → ready across three steps', async () => {
     const onComplete = vi.fn();
     await act(async () => {
       root?.render(<FirstRunWizard initialSettings={baseSettings} onComplete={onComplete} />);
     });
     expect(container?.textContent).toContain('Step 1 of 3');
-    expect(container?.textContent).toMatch(/Speechmatics/i);
+    expect(container?.textContent).toMatch(/Lumen plan/i);
     expect(container?.textContent).not.toContain('Cloud library (optional)');
 
     await act(async () => {
       const buttons = container?.querySelectorAll('button');
-      const continueBtn = [...(buttons ?? [])].find((b) => b.textContent === 'Continue');
+      const continueBtn = [...(buttons ?? [])].find((b) => b.textContent?.includes('Continue'));
       continueBtn?.click();
     });
     expect(container?.textContent).toContain('Step 2 of 3');
@@ -54,10 +54,10 @@ describe('FirstRunWizard', () => {
 
     await act(async () => {
       const buttons = container?.querySelectorAll('button');
-      const continueBtn = [...(buttons ?? [])].find((b) => b.textContent === 'Continue');
+      const continueBtn = [...(buttons ?? [])].find((b) => b.textContent === 'Stay local for now');
       continueBtn?.click();
     });
     expect(container?.textContent).toContain('Step 3 of 3');
-    expect(container?.textContent).toContain('Speechmatics API key');
+    expect(container?.textContent).toContain("You're ready");
   });
 });

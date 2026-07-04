@@ -10,6 +10,7 @@ import { Link, useNavigate } from 'react-router-dom';
 
 import 'react-datepicker/dist/react-datepicker.css';
 
+import { PlanUsagePanel } from '../components/PlanUsagePanel.js';
 import { useProfileAvatar } from '../hooks/useProfileAvatar.js';
 import { type CloudAccountProfile, useSettings } from '../hooks/useSettings.js';
 import type { SupabaseAuthStatus } from '../lib/diagnosticsTypes.js';
@@ -228,6 +229,8 @@ export function AccountProfilePage() {
           Supabase automatically.
         </p>
       </div>
+
+      <PlanUsagePanel />
 
       <div className="glass rounded-2xl p-6 space-y-5">
         <div className="flex flex-wrap items-center gap-4">

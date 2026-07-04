@@ -374,6 +374,28 @@ export function RecordingInputControls({ className = '' }: { className?: string 
         </span>
       </label>
 
+      {settings?.captureSystemAudio ? (
+        <label
+          className="flex cursor-pointer items-start gap-2 rounded-lg px-2 py-1.5"
+          style={{ background: 'var(--lumen-input-fill)' }}
+        >
+          <input
+            type="checkbox"
+            checked={settings.meetingMutePrivacyEnabled}
+            onChange={(e) => void patch({ meetingMutePrivacyEnabled: e.target.checked })}
+            disabled={!settings || saving}
+            className="mt-0.5 h-4 w-4 shrink-0 cursor-pointer accent-indigo-400 disabled:cursor-not-allowed disabled:opacity-40"
+          />
+          <span
+            className="text-[10px] leading-snug"
+            style={{ color: 'var(--lumen-text-secondary)' }}
+          >
+            Respect meeting mute privacy: start Lumen&apos;s mic muted while system audio records
+            others. Unmute Lumen only when you explicitly want your muted-in-meeting voice recorded.
+          </span>
+        </label>
+      ) : null}
+
       {lockInputs && (
         <p className="text-[9px] leading-snug px-0.5" style={{ color: 'var(--lumen-text-muted)' }}>
           Microphone and spoken language apply when you start a new recording.

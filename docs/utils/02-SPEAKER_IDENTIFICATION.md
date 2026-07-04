@@ -135,6 +135,30 @@ Each manual operation feeds the learning loop: stashed prints are promoted to
 `voice_profile_identifier` rows so the next session recognizes the corrected
 voice biometrically.
 
+### Corrective (negative) learning — LUM-0025
+
+The learning loop is **two-way**. Auto-recognition is *additive*: it enrolls
+prints with `insert_voice_profile_identifier` (`INSERT OR IGNORE`), so it can
+fill a profile but never steal a print already bound to another profile.
+Manual corrections are *authoritative*: rename, merge, assign-voice, and
+per-line correction route their prints through
+`reassign_voice_profile_identifiers`, which **moves** each print onto the chosen
+profile — off any profile a prior auto-match wrongly bound it to, reviving
+tombstones as needed.
+
+Why this matters: `voice_profile_identifier` has `UNIQUE(vendor, identifier)`,
+so a vendor voice-print belongs to exactly one profile. Without the corrective
+move, a wrong auto-match would pin the print to the wrong profile forever (the
+re-enroll would be a silent `INSERT OR IGNORE` no-op) and
+`strongest_voice_profile_match_top_two` would keep returning the wrong voice
+every session. The corrective move is what makes "fix it once and it stays
+fixed" true across sessions. It never resurrects a deleted target profile.
+
+What still cannot be auto-repaired: a vendor *over-merge* (one Speechmatics
+`S{n}` covering two physical voices in one turn) — see audit SEV-7. The managed
+recovery is per-line correction, which moves the mis-tagged lines and routes the
+anonymous cluster's future words to the target.
+
 ## Persistence
 
 - **During live capture** everything lives in RAM (engine + segment buffer).

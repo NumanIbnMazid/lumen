@@ -149,6 +149,10 @@ pub struct SpeechmaticsStreamer {
     /// speed/balanced, `"flexible"` for accuracy (allows up to ~4 s on
     /// ambiguous speech for the best wording).
     max_delay_mode: String,
+    /// User/plan strictness slider (0.60..0.95) remapped to Speechmatics speaker_sensitivity.
+    speaker_match_threshold: f32,
+    /// Maximum generic speakers to ask Speechmatics diarization to expose.
+    max_speakers: u32,
     uplink: LiveTranscriptUplinkSettings,
 }
 
@@ -167,6 +171,8 @@ impl SpeechmaticsStreamer {
         live_caption_mode: String,
         live_transcript_max_delay: f64,
         transcript_mode: String,
+        speaker_match_threshold: f32,
+        max_speakers: u32,
         uplink: LiveTranscriptUplinkSettings,
     ) -> Self {
         // `enhanced` is the long-standing Lumen default and what the
@@ -188,6 +194,8 @@ impl SpeechmaticsStreamer {
             operating_point,
             max_delay: mode_delay,
             max_delay_mode: mode_kind.to_string(),
+            speaker_match_threshold,
+            max_speakers,
             uplink,
         }
     }
@@ -224,6 +232,8 @@ impl SpeechmaticsStreamer {
             self.operating_point.clone(),
             self.max_delay,
             self.max_delay_mode.clone(),
+            self.speaker_match_threshold,
+            self.max_speakers,
             self.uplink,
             db,
             live_buffer,
@@ -247,6 +257,8 @@ async fn stream_with_reconnect(
     operating_point: String,
     max_delay: f64,
     max_delay_mode: String,
+    speaker_match_threshold: f32,
+    max_speakers: u32,
     uplink: LiveTranscriptUplinkSettings,
     db: Arc<DbHandle>,
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
@@ -284,6 +296,8 @@ async fn stream_with_reconnect(
             operating_point.clone(),
             max_delay,
             max_delay_mode.clone(),
+            speaker_match_threshold,
+            max_speakers,
             uplink,
             db.clone(),
             live_buffer.clone(),
@@ -346,9 +360,11 @@ async fn stream_once(
     native_rate: u32,
     language: Option<String>,
     region_slug: String,
-    _operating_point: String,
+    operating_point: String,
     max_delay: f64,
     max_delay_mode: String,
+    speaker_match_threshold: f32,
+    max_speakers: u32,
     uplink: LiveTranscriptUplinkSettings,
     db: Arc<DbHandle>,
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
@@ -440,7 +456,6 @@ async fn stream_once(
             Vec::new()
         }
     };
-    let settings = crate::ipc::settings::load_settings_from_disk();
     // Speechmatics' realtime API field is `speaker_sensitivity` (not
     // `speakers_sensitivity` — that typo made StartRecognition return
     // `invalid_config` and live captions never started).
@@ -453,9 +468,17 @@ async fn stream_once(
     // Remap the slider linearly onto 0.30..0.70 so the default lands at
     // ~0.55, straddling the vendor operating point while preserving the
     // slider's direction (raise = split more readily).
-    let strictness = settings.speaker_match_threshold.clamp(0.6, 0.95);
+    let strictness = speaker_match_threshold.clamp(0.6, 0.95);
     let speaker_sensitivity = 0.30 + (strictness - 0.60) * (0.40 / 0.35);
-    let max_speakers = crate::ipc::settings::normalize_max_speakers(settings.max_speakers);
+    let configured_max_speakers = crate::ipc::settings::normalize_max_speakers(max_speakers);
+    // Speechmatics treats `max_speakers` as a cap for generic diarization clusters;
+    // enrolled speakers supplied in `speakers` can appear in addition to that.
+    // Treat Lumen's setting as the total visible-speaker budget: reserve slots
+    // for enrolled profiles and ask the vendor for only the remaining generic
+    // clusters (floor 2 because Speechmatics diarization requires at least 2).
+    let generic_max_speakers = configured_max_speakers
+        .saturating_sub(known_speakers.len() as u32)
+        .clamp(2, configured_max_speakers);
 
     // `max_speakers` caps GENERIC (non-enrolled) cluster fan-out only —
     // enrolled voice-library speakers don't count against it, so it is safe
@@ -466,7 +489,7 @@ async fn stream_once(
         "get_speakers": true,
         "speaker_sensitivity": speaker_sensitivity,
         "prefer_current_speaker": true,
-        "max_speakers": max_speakers,
+        "max_speakers": generic_max_speakers,
     });
     if !known_speakers.is_empty() {
         let speakers_payload: Vec<Value> = known_speakers
@@ -480,22 +503,15 @@ async fn stream_once(
             .collect();
         log::info!(
             "[speechmatics] shipping {} enrollment(s) for cross-session voice matching \
-             (speaker_sensitivity={speaker_sensitivity:.2}, max_speakers={max_speakers})",
+             (speaker_sensitivity={speaker_sensitivity:.2}, generic_max_speakers={generic_max_speakers}, total_budget={configured_max_speakers})",
             speakers_payload.len(),
         );
         diarization_cfg["speakers"] = Value::Array(speakers_payload);
     }
-    // Pin to `enhanced` always. We tried respecting the user's `standard`
-    // choice for speed, but Speechmatics' standard operating point emits
-    // weaker `speaker_identifiers` on its `SpeakersResult` payloads, which
-    // silently broke cross-session voice matching: the very first meeting
-    // (where the user enrolls a name) was being recorded with standard
-    // mode, so the identifiers stashed for that voice profile were too
-    // soft for `enhanced`-trained matching in subsequent meetings to lock
-    // on. Pinning enhanced means enrollment quality is consistent across
-    // sessions. The per-frame inference cost vs standard is small relative
-    // to the 0.7 s `max_delay` floor — caption latency is dominated by
-    // that floor plus network RTT, not by operating-point inference.
+    // `operating_point` comes from signed managed config (or local BYOK settings),
+    // validated by `SpeechmaticsStreamer::new`. Plan defaults can still choose
+    // enhanced for stronger cross-session speaker identifiers, but the runtime
+    // must honor the signed value it displays to users/admins.
     //
     // `max_delay_mode` comes from the transcript-mode preset:
     //   - speed (default) and balanced use `"fixed"` so the worst-case
@@ -503,7 +519,7 @@ async fn stream_once(
     //   - accuracy uses `"flexible"`, which lets Speechmatics stretch toward
     //     ~4 s on ambiguous speech for the best wording (the user opted into
     //     "accuracy over speed" — bigger caption chunks are an acceptable cost).
-    let effective_operating_point = "enhanced";
+    let effective_operating_point = operating_point.as_str();
 
     ws_tx
         .send(Message::Text(
@@ -825,6 +841,7 @@ fn is_non_retryable_error(err: &str) -> bool {
     lower.contains("401")
         || lower.contains("403")
         || lower.contains("unauthorized")
+        || lower.contains("not authorized")
         || lower.contains("forbidden")
         || lower.contains("invalid speechmatics api key")
 }
@@ -1335,7 +1352,7 @@ fn emit_segment(
         .and_then(|w| w["alternatives"][0]["language"].as_str())
         .unwrap_or("en")
         .to_string();
-    let speaker_label = diarization_label_from_partial(v);
+    let speaker_label = diarization_label_from_final(v);
 
     if let Some(buf) = live_buffer {
         // The engine resolves the diarization tag — native `S{n}` or the
@@ -1447,6 +1464,115 @@ fn diarization_label_from_partial(v: &Value) -> Option<String> {
         .filter(|s| !s.is_empty())
         .last()
         .map(str::to_string)
+}
+
+fn diarization_label_from_final(v: &Value) -> Option<String> {
+    dominant_diarization_label(v).or_else(|| diarization_label_from_partial(v))
+}
+
+fn dominant_diarization_label(v: &Value) -> Option<String> {
+    let words: Vec<WordSpeakerSpan> = v["results"]
+        .as_array()?
+        .iter()
+        .filter(|w| w.get("type").and_then(|t| t.as_str()) == Some("word"))
+        .filter_map(word_speaker_span)
+        .collect();
+
+    dominant_label_from_word_spans(&words)
+}
+
+#[derive(Debug, Clone)]
+struct WordSpeakerSpan {
+    label: String,
+    start_s: Option<f64>,
+    end_s: Option<f64>,
+}
+
+fn word_speaker_span(w: &Value) -> Option<WordSpeakerSpan> {
+    let alt0 = w.get("alternatives")?.as_array()?.first()?;
+    let label = alt0.get("speaker")?.as_str()?.trim();
+    if label.is_empty() {
+        return None;
+    }
+    let start_s = pick_word_time_s(w, alt0, &["time", "start_time", "start"]);
+    let end_s = pick_word_time_s(w, alt0, &["end_time", "end"]);
+    Some(WordSpeakerSpan {
+        label: label.to_string(),
+        start_s,
+        end_s,
+    })
+}
+
+fn pick_word_time_s(word: &Value, alt: &Value, keys: &[&str]) -> Option<f64> {
+    keys.iter()
+        .find_map(|k| word.get(*k).and_then(Value::as_f64))
+        .or_else(|| {
+            keys.iter()
+                .find_map(|k| alt.get(*k).and_then(Value::as_f64))
+        })
+        .filter(|v| v.is_finite())
+}
+
+fn dominant_label_from_word_spans(words: &[WordSpeakerSpan]) -> Option<String> {
+    use std::collections::HashMap;
+
+    let mut order: Vec<String> = Vec::new();
+    let mut scores: HashMap<String, f64> = HashMap::new();
+    let mut last_label: Option<&str> = None;
+    let mut last_end_s: Option<f64> = None;
+
+    for word in words {
+        if !scores.contains_key(&word.label) {
+            order.push(word.label.clone());
+        }
+
+        let mut weight = match (word.start_s, word.end_s) {
+            (Some(start), Some(end)) if end > start => (end - start).clamp(0.01, 3.0),
+            _ => 1.0,
+        };
+
+        // When timings are absent on the first word of a new label run, borrow
+        // the gap from the previous word end if it is sensible. Otherwise fall
+        // back to a single-word vote.
+        if weight == 1.0 {
+            if let (Some(prev_end), Some(end)) = (last_end_s, word.end_s) {
+                if end > prev_end {
+                    weight = (end - prev_end).clamp(0.01, 3.0);
+                }
+            }
+        }
+
+        *scores.entry(word.label.clone()).or_insert(0.0) += weight;
+        last_label = Some(word.label.as_str());
+        last_end_s = word.end_s.or(word.start_s).or(last_end_s);
+    }
+
+    if scores.is_empty() {
+        return None;
+    }
+
+    let last_label = last_label?;
+    let (winner, _) = order
+        .iter()
+        .filter_map(|label| scores.get(label).map(|score| (label.as_str(), *score)))
+        .max_by(|(label_a, score_a), (label_b, score_b)| {
+            score_a
+                .partial_cmp(score_b)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                // Stable tie-breaker: prefer the later speaker at a genuine
+                // handoff, but only when the whole segment is otherwise tied.
+                .then_with(|| {
+                    if *label_a == last_label && *label_b != last_label {
+                        std::cmp::Ordering::Greater
+                    } else if *label_b == last_label && *label_a != last_label {
+                        std::cmp::Ordering::Less
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+        })?;
+
+    Some(winner.to_string())
 }
 
 /// Map a partial's diarization label to a live-buffer speaker UUID, creating
@@ -1655,6 +1781,8 @@ mod tests {
             caption_mode.into(),
             0.7,
             transcript_mode.into(),
+            0.82,
+            12,
             default_uplink(),
         )
     }
@@ -2750,6 +2878,50 @@ mod tests {
     }
 
     #[test]
+    fn diarization_label_from_final_ignores_trailing_speaker_blip() {
+        let payload = serde_json::json!({
+            "results": [
+                {"type": "word", "start_time": 0.00, "end_time": 0.45, "alternatives": [{"speaker": "S1", "content": "we"}]},
+                {"type": "word", "start_time": 0.45, "end_time": 0.90, "alternatives": [{"speaker": "S1", "content": "should"}]},
+                {"type": "word", "start_time": 0.90, "end_time": 1.35, "alternatives": [{"speaker": "S1", "content": "ship"}]},
+                {"type": "word", "start_time": 1.35, "end_time": 1.80, "alternatives": [{"speaker": "S1", "content": "this"}]},
+                {"type": "word", "start_time": 1.80, "end_time": 1.92, "alternatives": [{"speaker": "S2", "content": "yeah"}]}
+            ]
+        });
+
+        // Partials keep using the newest word so the live UI can react quickly
+        // at a speaker handoff.
+        assert_eq!(
+            diarization_label_from_partial(&payload).as_deref(),
+            Some("S2")
+        );
+        // Finals use the dominant label so one trailing blip does not create a
+        // committed garbage speaker row.
+        assert_eq!(
+            diarization_label_from_final(&payload).as_deref(),
+            Some("S1")
+        );
+    }
+
+    #[test]
+    fn diarization_label_from_final_uses_dominant_incoming_speaker() {
+        let payload = serde_json::json!({
+            "results": [
+                {"type": "word", "start_time": 0.00, "end_time": 0.10, "alternatives": [{"speaker": "S1", "content": "okay"}]},
+                {"type": "word", "start_time": 0.10, "end_time": 0.55, "alternatives": [{"speaker": "S2", "content": "the"}]},
+                {"type": "word", "start_time": 0.55, "end_time": 1.00, "alternatives": [{"speaker": "S2", "content": "answer"}]},
+                {"type": "word", "start_time": 1.00, "end_time": 1.45, "alternatives": [{"speaker": "S2", "content": "is"}]},
+                {"type": "word", "start_time": 1.45, "end_time": 1.90, "alternatives": [{"speaker": "S2", "content": "yes"}]}
+            ]
+        });
+
+        assert_eq!(
+            diarization_label_from_final(&payload).as_deref(),
+            Some("S2")
+        );
+    }
+
+    #[test]
     fn partial_speaker_switch_resolves_incoming_cluster_immediately() {
         use crate::live_transcript_buffer::LiveTranscriptBuffer;
         let db = Arc::new(DbHandle::open_in_memory().unwrap());
@@ -2790,6 +2962,7 @@ mod tests {
             "Speechmatics connect: HTTP status 401 Unauthorized"
         ));
         assert!(is_non_retryable_error("Speechmatics: forbidden"));
+        assert!(is_non_retryable_error("Speechmatics: Not Authorized"));
         assert!(!is_non_retryable_error(
             "Speechmatics handshake timed out after 10s"
         ));

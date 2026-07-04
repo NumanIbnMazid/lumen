@@ -9,6 +9,7 @@ import {
   useRef,
   useState,
 } from 'react';
+import { LiveCaptionsQuotaBanner } from '../components/LiveCaptionsQuotaBanner.js';
 import { LiveTranscriptCaptionCore } from '../components/LiveTranscriptCaptionCore.js';
 import { useTranscriptFinals, useTranscriptPartial } from '../hooks/useTranscript.js';
 import {
@@ -27,7 +28,16 @@ interface PulseTranscriptPanelProps {
   meetingId: string;
   showRecordingChrome: boolean;
   expandedWindowHeight: number;
+  planNotice?: string | null;
   onMinimize?: () => void;
+}
+
+function PulsePlanBlockedPlaceholder({ message }: { message: string }) {
+  return (
+    <div className="flex flex-col items-center justify-center gap-3 px-6 py-10 text-center">
+      <LiveCaptionsQuotaBanner message={message} compact />
+    </div>
+  );
 }
 
 function PulseTranscriptHeader({
@@ -175,10 +185,53 @@ const PulseCaptionsBody = memo(function PulseCaptionsBody({
   );
 });
 
+/** When captions already landed, show quota banner above transcript — not a full-screen replacement. */
+const PulseCaptionsWithOptionalNotice = memo(function PulseCaptionsWithOptionalNotice({
+  meetingId,
+  planNotice,
+  scrollRef,
+  atBottomRef,
+  suppressScrollHandlerUntilRef,
+}: {
+  meetingId: string;
+  planNotice?: string | null;
+  scrollRef: RefObject<HTMLDivElement | null>;
+  atBottomRef: RefObject<boolean>;
+  suppressScrollHandlerUntilRef: RefObject<number>;
+}) {
+  const finalSegments = useTranscriptFinals(meetingId, { isActive: true });
+  const hasTranscript = finalSegments.length > 0;
+
+  if (planNotice && !hasTranscript) {
+    return <PulsePlanBlockedPlaceholder message={planNotice} />;
+  }
+
+  const body = (
+    <PulseCaptionsBody
+      meetingId={meetingId}
+      scrollRef={scrollRef}
+      atBottomRef={atBottomRef}
+      suppressScrollHandlerUntilRef={suppressScrollHandlerUntilRef}
+    />
+  );
+
+  return (
+    <>
+      {planNotice ? (
+        <div className="mb-2">
+          <LiveCaptionsQuotaBanner message={planNotice} compact />
+        </div>
+      ) : null}
+      {hasTranscript ? body : <PulseCaptionsGate meetingId={meetingId}>{body}</PulseCaptionsGate>}
+    </>
+  );
+});
+
 export const PulseTranscriptPanel = memo(function PulseTranscriptPanel({
   meetingId,
   showRecordingChrome,
   expandedWindowHeight,
+  planNotice,
   onMinimize,
 }: PulseTranscriptPanelProps) {
   const atBottomRef = useRef(true);
@@ -265,14 +318,24 @@ export const PulseTranscriptPanel = memo(function PulseTranscriptPanel({
           onWheel={handleWheel}
           className="pulse-live-captions lumen-live-transcript-scroll h-full space-y-0.5 overflow-y-auto px-3 py-2 pb-14"
         >
-          <PulseCaptionsGate meetingId={meetingId}>
-            <PulseCaptionsBody
+          {planNotice ? (
+            <PulseCaptionsWithOptionalNotice
               meetingId={meetingId}
+              planNotice={planNotice}
               scrollRef={scrollRef}
               atBottomRef={atBottomRef}
               suppressScrollHandlerUntilRef={suppressScrollHandlerUntilRef}
             />
-          </PulseCaptionsGate>
+          ) : (
+            <PulseCaptionsGate meetingId={meetingId}>
+              <PulseCaptionsBody
+                meetingId={meetingId}
+                scrollRef={scrollRef}
+                atBottomRef={atBottomRef}
+                suppressScrollHandlerUntilRef={suppressScrollHandlerUntilRef}
+              />
+            </PulseCaptionsGate>
+          )}
           <div ref={bottomRef} className="lumen-live-transcript-anchor" aria-hidden="true" />
         </div>
 

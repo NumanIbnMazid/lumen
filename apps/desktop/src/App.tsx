@@ -22,7 +22,16 @@ function GatedAppBody() {
   const { settings, save } = useSettings();
   if (settings === null) return <AppBootShell />;
   if (!settings.firstRunComplete) {
-    return <FirstRunWizard initialSettings={settings} onComplete={(next) => void save(next)} />;
+    return (
+      <FirstRunWizard
+        initialSettings={settings}
+        onComplete={(next) => void save(next)}
+        onSignIn={async (next) => {
+          await save(next);
+          window.history.replaceState(null, '', '/sign-in');
+        }}
+      />
+    );
   }
   return (
     <BrowserRouter>

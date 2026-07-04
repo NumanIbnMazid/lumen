@@ -57,6 +57,19 @@ pub struct TranscriptSpeakerJson {
 /// any version ≥ 1 (fields degrade through serde defaults).
 pub const TRANSCRIPT_DOC_SCHEMA: i32 = 2;
 
+fn effective_live_speaker_budget() -> usize {
+    let mut budget = crate::cloud::entitlements::trusted_config()
+        .map(|c| c.max_speakers as u32)
+        .unwrap_or_else(|| crate::ipc::settings::load_settings_from_disk().max_speakers)
+        .clamp(2, 20);
+    if let Some(ent) = crate::cloud::entitlements::cached_entitlement_payload() {
+        if ent.plan_slug != "team" && ent.plan_slug != "enterprise" {
+            budget = budget.min(8);
+        }
+    }
+    budget as usize
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct TranscriptSegmentJson {
@@ -261,7 +274,9 @@ pub(crate) fn transcript_json_from_live_buffer(
     // Filtered snapshot: anonymous zero-segment ghost rows (proactive
     // partial/SpeakersResult creations, abandoned forks) must not be
     // persisted into SQLite or the synced transcript document.
-    let mut speakers = buffer.snapshot_speakers_for_ui();
+    let mut speakers = buffer.snapshot_speakers_for_ui_limited(effective_live_speaker_budget());
+    let visible_speaker_ids: std::collections::HashSet<String> =
+        speakers.iter().map(|s| s.id.clone()).collect();
     if speakers.is_empty() && segments.is_empty() {
         return Ok(None);
     }
@@ -306,7 +321,7 @@ pub(crate) fn transcript_json_from_live_buffer(
             text: t.text,
             language: t.language,
             confidence: t.confidence,
-            speaker_id: t.speaker_id,
+            speaker_id: t.speaker_id.filter(|id| visible_speaker_ids.contains(id)),
             speaker_update_reason: t.speaker_update_reason,
             created_at: Some(t.created_at),
             speaker_updated_at: t.speaker_updated_at,

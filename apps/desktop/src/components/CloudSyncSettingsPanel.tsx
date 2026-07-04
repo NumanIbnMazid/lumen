@@ -4,10 +4,16 @@ import { Link } from 'react-router-dom';
 
 import { usePolling } from '../hooks/usePolling.js';
 import { useSupabaseAuth } from '../hooks/useSupabaseAuth.js';
-import { describeSyncStatus, refreshSyncStatus, useSyncStatus } from '../hooks/useSyncStatus.js';
+import {
+  describeSyncStatus,
+  refreshSyncStatus,
+  refreshSyncStatusNow,
+  useSyncStatus,
+} from '../hooks/useSyncStatus.js';
 import type { DiagnosticInfo, SyncStatusSummary } from '../lib/diagnosticsTypes.js';
 import { describeUnknownError } from '../lib/userFacingError.js';
 import { CloudSyncConflictsSection } from './CloudSyncConflictsSection.js';
+import { PlanUsagePanel } from './PlanUsagePanel.js';
 
 function Spinner({ className }: { className?: string }) {
   return <span className={['lumen-spinner', className].filter(Boolean).join(' ')} aria-hidden />;
@@ -75,8 +81,9 @@ export function CloudSyncSettingsPanel() {
     const before = summary?.lastSyncedAtUnixMs ?? null;
     try {
       await invoke('trigger_cloud_sync_now');
+      const after = await refreshSyncStatusNow();
       setLastAction(
-        summary?.lastSyncedAtUnixMs !== before
+        after?.lastSyncedAtUnixMs !== before
           ? 'Sync run complete.'
           : 'Sync requested. Will retry if it did not complete.'
       );
@@ -325,6 +332,8 @@ export function CloudSyncSettingsPanel() {
             Profile &amp; security
           </Link>
         </div>
+
+        {auth.signedIn ? <PlanUsagePanel /> : null}
 
         {lastAction ? (
           <p

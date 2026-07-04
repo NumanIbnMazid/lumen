@@ -17,9 +17,12 @@ import { AboutPanel } from '../components/AboutPanel.js';
 import { CloudSyncSettingsPanel } from '../components/CloudSyncSettingsPanel.js';
 import { DevicesSettingsPanel } from '../components/DevicesSettingsPanel.js';
 import { HelpDiagnosticsPanel } from '../components/HelpDiagnosticsPanel.js';
+import { ManagedConfigPanel } from '../components/ManagedConfigPanel.js';
+import { PlanUsagePanel } from '../components/PlanUsagePanel.js';
 import { RecapTemplatePicker } from '../components/RecapTemplatePicker.js';
 import { SummaryTemplateManagerModal } from '../components/SummaryTemplateManagerModal.js';
 import { ThemePicker } from '../components/ThemePicker.js';
+import { useCloudEntitlements } from '../hooks/useCloudEntitlements.js';
 import { type Settings, normalizeSettingsInbound, useSettings } from '../hooks/useSettings.js';
 import type { ThemeKey } from '../hooks/useTheme.js';
 import { recordClientError } from '../lib/clientErrorBuffer.js';
@@ -142,6 +145,12 @@ const SettingsTabStrip = memo(function SettingsTabStrip({
 export function SettingsPage() {
   const location = useLocation();
   const { settings, saving, save } = useSettings();
+  const { status: cloudStatus } = useCloudEntitlements();
+  const cloudConfigured = Boolean(cloudStatus.apiBase);
+  const managedRelease =
+    import.meta.env.VITE_LUMEN_MANAGED_RELEASE === 'true' ||
+    import.meta.env.VITE_LUMEN_MANAGED_RELEASE === '1';
+  const hideByokKeys = cloudConfigured || managedRelease;
   const [form, setForm] = useState<Settings | null>(null);
   const [activeTab, setActiveTab] = useState<SettingsTabId>('general');
   const [activeTranscriptionBackend, setActiveTranscriptionBackend] = useState<string | null>(null);
@@ -353,6 +362,8 @@ export function SettingsPage() {
                   </Field>
                 </Section>
 
+                <PlanUsagePanel />
+
                 <Section
                   title="Storage"
                   description="Encrypted session audio is stored on disk under this folder (one subfolder per session)."
@@ -406,9 +417,14 @@ export function SettingsPage() {
 
             {activeTab === 'transcription' ? (
               <>
+                {hideByokKeys ? <ManagedConfigPanel /> : null}
                 <Section
                   title="Transcription"
-                  description="Speechmatics powers live captions and offline batch transcription after recording stops."
+                  description={
+                    hideByokKeys
+                      ? 'Spoken language for live captions and batch refinement. Vendor keys and regions are managed by your plan.'
+                      : 'Speechmatics powers live captions and offline batch transcription after recording stops.'
+                  }
                 >
                   <Field
                     label="Spoken language"
@@ -438,395 +454,596 @@ export function SettingsPage() {
                   ) : null}
                 </Section>
 
-                <Section
-                  title="Speechmatics"
-                  description="Live WebSocket captions and Speechmatics batch jobs share this key. Regions are scoped to your Speechmatics portal."
-                >
-                  <Field
-                    label="API key"
-                    requirement="required"
-                    hint="WebSocket captions + Speechmatics batch when it's the batch provider"
+                {hideByokKeys ? (
+                  <Section
+                    title="Live capture tuning"
+                    description="Optional performance tweaks for fast talkers. Plan-managed quality and region settings apply automatically."
                   >
-                    <input
-                      type="password"
-                      className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-sm placeholder-white/30 outline-none focus:glass-input-focus"
-                      style={{ color: 'var(--lumen-text-primary)' }}
-                      placeholder="…"
-                      value={form.speechmaticsApiKey ?? ''}
-                      onChange={(e) => set('speechmaticsApiKey', e.target.value || null)}
-                    />
-                    <p className="mt-1 text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
+                    <p className="text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
                       Live caption backend:{' '}
                       <span style={{ color: 'var(--lumen-text-secondary)' }}>
                         {activeBackendLabel}
                       </span>
                     </p>
-                  </Field>
-
-                  <Field
-                    label="Portal region"
-                    requirement="required"
-                    hint="Must match API key issuance (wrong region → HTTP 401). Pick the geographically closest region — live caption lag is dominated by network round-trip to Speechmatics."
-                  >
-                    <select
-                      className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm outline-none focus:glass-input-focus"
-                      style={{ color: 'var(--lumen-text-primary)' }}
-                      value={form.speechmaticsRegion || 'eu1'}
-                      onChange={(e) => set('speechmaticsRegion', e.target.value)}
+                    <Field
+                      label="Fast-speech catch-up"
+                      requirement="optional"
+                      hint="When the audio uplink falls behind (fast talkers, heavy CPU load), jump captions to near-live speech instead of transcribing stale audio."
                     >
-                      <option value="eu1">EU (eu1) — best for Europe</option>
-                      <option value="eu2">EU West (eu2) — best for Western Europe</option>
-                      <option value="us1">US East (us1) — best for North America</option>
-                      <option value="us2">US West (us2) — best for North America</option>
-                      <option value="uk">UK (uk) — best for UK / Ireland</option>
-                      <option value="au1">Australia (au1) — best for Asia / Oceania</option>
-                    </select>
-                    <p className="mt-1 text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
-                      If your live transcript feels laggy: the wrong region adds 200-400 ms of
-                      round-trip on every caption. From South / Southeast Asia or Oceania, switching
-                      to <code>au1</code> typically saves ~250 ms versus <code>eu1</code>.
-                    </p>
-                  </Field>
-
-                  <Field
-                    label="Transcript mode"
-                    requirement="optional"
-                    hint="Trade caption latency for transcription accuracy. Takes effect on the next recording."
-                  >
-                    <select
-                      className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm outline-none focus:glass-input-focus"
-                      style={{ color: 'var(--lumen-text-primary)' }}
-                      value={form.liveTranscriptMode || 'accuracy'}
-                      onChange={(e) => {
-                        const v = e.target.value;
-                        set(
-                          'liveTranscriptMode',
-                          v === 'balanced' || v === 'accuracy' ? v : 'speed'
-                        );
-                      }}
-                    >
-                      <option value="speed">Speed — low-latency captions (default)</option>
-                      <option value="balanced">
-                        Balanced — slightly longer finalisation for cleaner wording
-                      </option>
-                      <option value="accuracy">
-                        Accuracy — most accurate transcription, larger caption chunks
-                      </option>
-                    </select>
-                    <p className="mt-1 text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
-                      Speed keeps the current ~0.7&nbsp;s finalisation. Accuracy lets Speechmatics
-                      take up to ~3–4&nbsp;s on ambiguous speech for the best wording — partials
-                      still stream at ~150&nbsp;ms regardless.
-                    </p>
-                  </Field>
-
-                  <Field
-                    label="Live caption quality"
-                    requirement="optional"
-                    hint="Speechmatics operating point for live captions. Takes effect on the next recording."
-                  >
-                    <select
-                      className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm outline-none focus:glass-input-focus"
-                      style={{ color: 'var(--lumen-text-primary)' }}
-                      value={form.liveCaptionMode || 'enhanced'}
-                      onChange={(e) => {
-                        const v = e.target.value;
-                        set('liveCaptionMode', v === 'standard' ? 'standard' : 'enhanced');
-                      }}
-                    >
-                      <option value="enhanced">
-                        Enhanced — stable, well-segmented captions (recommended)
-                      </option>
-                      <option value="standard">
-                        Standard — faster final output, more partial rewrites
-                      </option>
-                    </select>
-                    <p className="mt-1 text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
-                      Enhanced produces smoother live captions with fewer wording retractions.
-                      Standard may feel faster but partials often change wording before finalising.
-                    </p>
-                  </Field>
-
-                  <Field
-                    label="Speaker match strictness"
-                    requirement="optional"
-                    hint="How eagerly Speechmatics matches live speech to enrolled voices. Higher = stricter (fewer false matches when voices sound similar). Takes effect on the next recording."
-                  >
-                    <div className="flex items-center gap-3">
-                      <input
-                        type="range"
-                        min={60}
-                        max={95}
-                        step={1}
-                        value={Math.round((form.speakerMatchThreshold ?? 0.82) * 100)}
-                        onChange={(e) => set('speakerMatchThreshold', Number(e.target.value) / 100)}
-                        className="min-w-0 flex-1 cursor-pointer"
-                        aria-valuemin={0.6}
-                        aria-valuemax={0.95}
-                        aria-valuenow={form.speakerMatchThreshold ?? 0.82}
-                      />
-                      <span
-                        className="w-12 shrink-0 text-right font-mono text-sm tabular-nums"
-                        style={{ color: 'var(--lumen-text-secondary)' }}
-                      >
-                        {(form.speakerMatchThreshold ?? 0.82).toFixed(2)}
-                      </span>
-                    </div>
-                    <p className="mt-1 text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
-                      Default 0.82. Raise toward 0.90–0.95 if different speakers are still being
-                      labelled as the same person. Lower only if confirmed voices are not recognised
-                      across meetings.
-                    </p>
-                  </Field>
-
-                  <Field
-                    label="Maximum speakers"
-                    requirement="optional"
-                    hint="Upper bound on distinct new speakers diarization may detect in one session. Voices recognised from your library don't count against it. Takes effect on the next recording."
-                  >
-                    <div className="flex items-center gap-3">
-                      <input
-                        type="range"
-                        min={2}
-                        max={20}
-                        step={1}
-                        value={form.maxSpeakers ?? 10}
-                        onChange={(e) => set('maxSpeakers', Number(e.target.value))}
-                        className="min-w-0 flex-1 cursor-pointer"
-                        aria-valuemin={2}
-                        aria-valuemax={20}
-                        aria-valuenow={form.maxSpeakers ?? 10}
-                      />
-                      <span
-                        className="w-12 shrink-0 text-right font-mono text-sm tabular-nums"
-                        style={{ color: 'var(--lumen-text-secondary)' }}
-                      >
-                        {form.maxSpeakers ?? 10}
-                      </span>
-                    </div>
-                    <p className="mt-1 text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
-                      Default 10. Set close to your typical meeting size — a tighter cap directly
-                      prevents one person fanning out into several "Speaker N" entries.
-                    </p>
-                  </Field>
-
-                  <Field
-                    label="Batch transcription quality"
-                    requirement="optional"
-                    hint="Speechmatics operating point for post-meeting batch refinement. Takes effect on the next recording."
-                  >
-                    <select
-                      className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm outline-none focus:glass-input-focus"
-                      style={{ color: 'var(--lumen-text-primary)' }}
-                      value={form.batchTranscriptionMode || 'enhanced'}
-                      onChange={(e) => {
-                        const v = e.target.value;
-                        set('batchTranscriptionMode', v === 'standard' ? 'standard' : 'enhanced');
-                      }}
-                    >
-                      <option value="enhanced">
-                        Enhanced — higher quality, better diarization (recommended)
-                      </option>
-                      <option value="standard">
-                        Standard — faster processing, slightly lower accuracy
-                      </option>
-                    </select>
-                    <p className="mt-1 text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
-                      Enhanced delivers the best transcription quality for your durable transcript.
-                      Standard processes faster but may miss subtle wording or speaker distinctions.
-                    </p>
-                  </Field>
-
-                  <Field
-                    label="Fast-speech catch-up"
-                    requirement="optional"
-                    hint="When the audio uplink falls behind (fast talkers, heavy CPU load), jump captions to near-live speech instead of transcribing stale audio."
-                  >
-                    <label className="mb-3 flex cursor-pointer items-center gap-2 text-sm">
-                      <input
-                        type="checkbox"
-                        checked={form.liveTranscriptSkipToLiveEnabled === true}
-                        onChange={(e) => set('liveTranscriptSkipToLiveEnabled', e.target.checked)}
-                      />
-                      <span style={{ color: 'var(--lumen-text-secondary)' }}>
-                        Skip to live when uplink backlog grows
-                      </span>
-                    </label>
-                    <div className="grid gap-3 sm:grid-cols-3">
-                      <div>
-                        <span
-                          className="mb-1 block text-xs"
-                          style={{ color: 'var(--lumen-text-secondary)' }}
-                        >
-                          Max uplink buffer (s)
+                      <label className="mb-3 flex cursor-pointer items-center gap-2 text-sm">
+                        <input
+                          type="checkbox"
+                          checked={form.liveTranscriptSkipToLiveEnabled === true}
+                          onChange={(e) => set('liveTranscriptSkipToLiveEnabled', e.target.checked)}
+                        />
+                        <span style={{ color: 'var(--lumen-text-secondary)' }}>
+                          Skip to live when uplink backlog grows
                         </span>
-                        <select
-                          className="glass-input w-full rounded-lg px-2 py-1.5 text-sm outline-none focus:glass-input-focus"
+                      </label>
+                      <div className="grid gap-3 sm:grid-cols-3">
+                        <div>
+                          <span
+                            className="mb-1 block text-xs"
+                            style={{ color: 'var(--lumen-text-secondary)' }}
+                          >
+                            Max uplink buffer (s)
+                          </span>
+                          <select
+                            className="glass-input w-full rounded-lg px-2 py-1.5 text-sm outline-none focus:glass-input-focus"
+                            style={{ color: 'var(--lumen-text-primary)' }}
+                            value={String(form.liveTranscriptUplinkMaxSeconds ?? 2)}
+                            onChange={(e) =>
+                              set('liveTranscriptUplinkMaxSeconds', Number(e.target.value))
+                            }
+                          >
+                            <option value="1">1</option>
+                            <option value="2">2</option>
+                            <option value="3">3</option>
+                            <option value="5">5</option>
+                          </select>
+                        </div>
+                        <div>
+                          <span
+                            className="mb-1 block text-xs"
+                            style={{
+                              color:
+                                form.liveTranscriptSkipToLiveEnabled === false
+                                  ? 'var(--lumen-text-muted)'
+                                  : 'var(--lumen-text-secondary)',
+                            }}
+                          >
+                            Skip after backlog (s)
+                          </span>
+                          <select
+                            className="glass-input w-full rounded-lg px-2 py-1.5 text-sm outline-none focus:glass-input-focus"
+                            style={{
+                              color:
+                                form.liveTranscriptSkipToLiveEnabled === false
+                                  ? 'var(--lumen-text-muted)'
+                                  : 'var(--lumen-text-primary)',
+                              opacity: form.liveTranscriptSkipToLiveEnabled === false ? 0.5 : 1,
+                              cursor:
+                                form.liveTranscriptSkipToLiveEnabled === false
+                                  ? 'not-allowed'
+                                  : 'default',
+                            }}
+                            value={String(form.liveTranscriptSkipToLiveAfterSeconds ?? 1)}
+                            onChange={(e) =>
+                              set('liveTranscriptSkipToLiveAfterSeconds', Number(e.target.value))
+                            }
+                            disabled={form.liveTranscriptSkipToLiveEnabled === false}
+                          >
+                            <option value="0.5">0.5</option>
+                            <option value="1">1</option>
+                            <option value="1.5">1.5</option>
+                            <option value="2">2</option>
+                          </select>
+                        </div>
+                        <div>
+                          <span
+                            className="mb-1 block text-xs"
+                            style={{
+                              color:
+                                form.liveTranscriptSkipToLiveEnabled === false
+                                  ? 'var(--lumen-text-muted)'
+                                  : 'var(--lumen-text-secondary)',
+                            }}
+                          >
+                            Keep trailing audio (ms)
+                          </span>
+                          <select
+                            className="glass-input w-full rounded-lg px-2 py-1.5 text-sm outline-none focus:glass-input-focus"
+                            style={{
+                              color:
+                                form.liveTranscriptSkipToLiveEnabled === false
+                                  ? 'var(--lumen-text-muted)'
+                                  : 'var(--lumen-text-primary)',
+                              opacity: form.liveTranscriptSkipToLiveEnabled === false ? 0.5 : 1,
+                              cursor:
+                                form.liveTranscriptSkipToLiveEnabled === false
+                                  ? 'not-allowed'
+                                  : 'default',
+                            }}
+                            value={String(form.liveTranscriptSkipToLiveKeepMs ?? 300)}
+                            onChange={(e) =>
+                              set('liveTranscriptSkipToLiveKeepMs', Number(e.target.value))
+                            }
+                            disabled={form.liveTranscriptSkipToLiveEnabled === false}
+                          >
+                            <option value="200">200</option>
+                            <option value="300">300</option>
+                            <option value="500">500</option>
+                          </select>
+                        </div>
+                      </div>
+                      <p className="mt-2 text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
+                        Defaults: 2 s buffer, skip after 1 s backlog, keep 300 ms. Takes effect on
+                        the next recording.
+                      </p>
+                    </Field>
+                  </Section>
+                ) : (
+                  <>
+                    <Section
+                      title="Speechmatics"
+                      description="Live WebSocket captions and Speechmatics batch jobs share this key. Regions are scoped to your Speechmatics portal."
+                    >
+                      <Field
+                        label="API key"
+                        requirement="required"
+                        hint="WebSocket captions + Speechmatics batch when it's the batch provider"
+                      >
+                        <input
+                          type="password"
+                          className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-sm placeholder-white/30 outline-none focus:glass-input-focus"
                           style={{ color: 'var(--lumen-text-primary)' }}
-                          value={String(form.liveTranscriptUplinkMaxSeconds ?? 2)}
-                          onChange={(e) =>
-                            set('liveTranscriptUplinkMaxSeconds', Number(e.target.value))
-                          }
+                          placeholder="…"
+                          value={form.speechmaticsApiKey ?? ''}
+                          onChange={(e) => set('speechmaticsApiKey', e.target.value || null)}
+                        />
+                        <p
+                          className="mt-1 text-[11px]"
+                          style={{ color: 'var(--lumen-text-muted)' }}
                         >
-                          <option value="1">1</option>
-                          <option value="2">2</option>
-                          <option value="3">3</option>
-                          <option value="5">5</option>
-                        </select>
-                      </div>
-                      <div>
-                        <span
-                          className="mb-1 block text-xs"
-                          style={{
-                            color:
-                              form.liveTranscriptSkipToLiveEnabled === false
-                                ? 'var(--lumen-text-muted)'
-                                : 'var(--lumen-text-secondary)',
-                          }}
-                        >
-                          Skip after backlog (s)
-                        </span>
-                        <select
-                          className="glass-input w-full rounded-lg px-2 py-1.5 text-sm outline-none focus:glass-input-focus"
-                          style={{
-                            color:
-                              form.liveTranscriptSkipToLiveEnabled === false
-                                ? 'var(--lumen-text-muted)'
-                                : 'var(--lumen-text-primary)',
-                            opacity: form.liveTranscriptSkipToLiveEnabled === false ? 0.5 : 1,
-                            cursor:
-                              form.liveTranscriptSkipToLiveEnabled === false
-                                ? 'not-allowed'
-                                : 'default',
-                          }}
-                          value={String(form.liveTranscriptSkipToLiveAfterSeconds ?? 1)}
-                          onChange={(e) =>
-                            set('liveTranscriptSkipToLiveAfterSeconds', Number(e.target.value))
-                          }
-                          disabled={form.liveTranscriptSkipToLiveEnabled === false}
-                        >
-                          <option value="0.5">0.5</option>
-                          <option value="1">1</option>
-                          <option value="1.5">1.5</option>
-                          <option value="2">2</option>
-                        </select>
-                      </div>
-                      <div>
-                        <span
-                          className="mb-1 block text-xs"
-                          style={{
-                            color:
-                              form.liveTranscriptSkipToLiveEnabled === false
-                                ? 'var(--lumen-text-muted)'
-                                : 'var(--lumen-text-secondary)',
-                          }}
-                        >
-                          Keep trailing audio (ms)
-                        </span>
-                        <select
-                          className="glass-input w-full rounded-lg px-2 py-1.5 text-sm outline-none focus:glass-input-focus"
-                          style={{
-                            color:
-                              form.liveTranscriptSkipToLiveEnabled === false
-                                ? 'var(--lumen-text-muted)'
-                                : 'var(--lumen-text-primary)',
-                            opacity: form.liveTranscriptSkipToLiveEnabled === false ? 0.5 : 1,
-                            cursor:
-                              form.liveTranscriptSkipToLiveEnabled === false
-                                ? 'not-allowed'
-                                : 'default',
-                          }}
-                          value={String(form.liveTranscriptSkipToLiveKeepMs ?? 300)}
-                          onChange={(e) =>
-                            set('liveTranscriptSkipToLiveKeepMs', Number(e.target.value))
-                          }
-                          disabled={form.liveTranscriptSkipToLiveEnabled === false}
-                        >
-                          <option value="200">200</option>
-                          <option value="300">300</option>
-                          <option value="500">500</option>
-                        </select>
-                      </div>
-                    </div>
-                    <p className="mt-2 text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
-                      Defaults: 2 s buffer, skip after 1 s backlog, keep 300 ms. Takes effect on the
-                      next recording.
-                    </p>
-                  </Field>
-                </Section>
+                          Live caption backend:{' '}
+                          <span style={{ color: 'var(--lumen-text-secondary)' }}>
+                            {activeBackendLabel}
+                          </span>
+                        </p>
+                      </Field>
 
-                <Section
-                  title="AssemblyAI"
-                  description="Recap text is generated through AssemblyAI's LLM Gateway (not on Speechmatics servers)."
-                >
-                  <Field
-                    label="API key"
-                    requirement="required"
-                    hint="Used for session recaps via the LLM Gateway"
-                  >
-                    <input
-                      type="password"
-                      className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-sm placeholder-white/30 outline-none focus:glass-input-focus"
-                      style={{ color: 'var(--lumen-text-primary)' }}
-                      placeholder="…"
-                      value={form.assemblyAiApiKey ?? ''}
-                      onChange={(e) => set('assemblyAiApiKey', e.target.value || null)}
-                    />
-                  </Field>
-                </Section>
+                      <Field
+                        label="Portal region"
+                        requirement="required"
+                        hint="Must match API key issuance (wrong region → HTTP 401). Pick the geographically closest region — live caption lag is dominated by network round-trip to Speechmatics."
+                      >
+                        <select
+                          className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm outline-none focus:glass-input-focus"
+                          style={{ color: 'var(--lumen-text-primary)' }}
+                          value={form.speechmaticsRegion || 'eu1'}
+                          onChange={(e) => set('speechmaticsRegion', e.target.value)}
+                        >
+                          <option value="eu1">EU (eu1) — best for Europe</option>
+                          <option value="eu2">EU West (eu2) — best for Western Europe</option>
+                          <option value="us1">US East (us1) — best for North America</option>
+                          <option value="us2">US West (us2) — best for North America</option>
+                          <option value="uk">UK (uk) — best for UK / Ireland</option>
+                          <option value="au1">Australia (au1) — best for Asia / Oceania</option>
+                        </select>
+                        <p
+                          className="mt-1 text-[11px]"
+                          style={{ color: 'var(--lumen-text-muted)' }}
+                        >
+                          If your live transcript feels laggy: the wrong region adds 200-400 ms of
+                          round-trip on every caption. From South / Southeast Asia or Oceania,
+                          switching to <code>au1</code> typically saves ~250 ms versus{' '}
+                          <code>eu1</code>.
+                        </p>
+                      </Field>
+
+                      <Field
+                        label="Transcript mode"
+                        requirement="optional"
+                        hint="Trade caption latency for transcription accuracy. Takes effect on the next recording."
+                      >
+                        <select
+                          className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm outline-none focus:glass-input-focus"
+                          style={{ color: 'var(--lumen-text-primary)' }}
+                          value={form.liveTranscriptMode || 'accuracy'}
+                          onChange={(e) => {
+                            const v = e.target.value;
+                            set(
+                              'liveTranscriptMode',
+                              v === 'balanced' || v === 'accuracy' ? v : 'speed'
+                            );
+                          }}
+                        >
+                          <option value="speed">Speed — low-latency captions (default)</option>
+                          <option value="balanced">
+                            Balanced — slightly longer finalisation for cleaner wording
+                          </option>
+                          <option value="accuracy">
+                            Accuracy — most accurate transcription, larger caption chunks
+                          </option>
+                        </select>
+                        <p
+                          className="mt-1 text-[11px]"
+                          style={{ color: 'var(--lumen-text-muted)' }}
+                        >
+                          Speed keeps the current ~0.7&nbsp;s finalisation. Accuracy lets
+                          Speechmatics take up to ~3–4&nbsp;s on ambiguous speech for the best
+                          wording — partials still stream at ~150&nbsp;ms regardless.
+                        </p>
+                      </Field>
+
+                      <Field
+                        label="Live caption quality"
+                        requirement="optional"
+                        hint="Speechmatics operating point for live captions. Takes effect on the next recording."
+                      >
+                        <select
+                          className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm outline-none focus:glass-input-focus"
+                          style={{ color: 'var(--lumen-text-primary)' }}
+                          value={form.liveCaptionMode || 'enhanced'}
+                          onChange={(e) => {
+                            const v = e.target.value;
+                            set('liveCaptionMode', v === 'standard' ? 'standard' : 'enhanced');
+                          }}
+                        >
+                          <option value="enhanced">
+                            Enhanced — stable, well-segmented captions (recommended)
+                          </option>
+                          <option value="standard">
+                            Standard — faster final output, more partial rewrites
+                          </option>
+                        </select>
+                        <p
+                          className="mt-1 text-[11px]"
+                          style={{ color: 'var(--lumen-text-muted)' }}
+                        >
+                          Enhanced produces smoother live captions with fewer wording retractions.
+                          Standard may feel faster but partials often change wording before
+                          finalising.
+                        </p>
+                      </Field>
+
+                      <Field
+                        label="Speaker match strictness"
+                        requirement="optional"
+                        hint="How eagerly Speechmatics matches live speech to enrolled voices. Higher = stricter (fewer false matches when voices sound similar). Takes effect on the next recording."
+                      >
+                        <div className="flex items-center gap-3">
+                          <input
+                            type="range"
+                            min={60}
+                            max={95}
+                            step={1}
+                            value={Math.round((form.speakerMatchThreshold ?? 0.82) * 100)}
+                            onChange={(e) =>
+                              set('speakerMatchThreshold', Number(e.target.value) / 100)
+                            }
+                            className="min-w-0 flex-1 cursor-pointer"
+                            aria-valuemin={0.6}
+                            aria-valuemax={0.95}
+                            aria-valuenow={form.speakerMatchThreshold ?? 0.82}
+                          />
+                          <span
+                            className="w-12 shrink-0 text-right font-mono text-sm tabular-nums"
+                            style={{ color: 'var(--lumen-text-secondary)' }}
+                          >
+                            {(form.speakerMatchThreshold ?? 0.82).toFixed(2)}
+                          </span>
+                        </div>
+                        <p
+                          className="mt-1 text-[11px]"
+                          style={{ color: 'var(--lumen-text-muted)' }}
+                        >
+                          Default 0.82. Raise toward 0.90–0.95 if different speakers are still being
+                          labelled as the same person. Lower only if confirmed voices are not
+                          recognised across meetings.
+                        </p>
+                      </Field>
+
+                      <Field
+                        label="Maximum speakers"
+                        requirement="optional"
+                        hint="Upper bound on distinct new speakers diarization may detect in one session. Voices recognised from your library don't count against it. Takes effect on the next recording."
+                      >
+                        <div className="flex items-center gap-3">
+                          <input
+                            type="range"
+                            min={2}
+                            max={20}
+                            step={1}
+                            value={form.maxSpeakers ?? 10}
+                            onChange={(e) => set('maxSpeakers', Number(e.target.value))}
+                            className="min-w-0 flex-1 cursor-pointer"
+                            aria-valuemin={2}
+                            aria-valuemax={20}
+                            aria-valuenow={form.maxSpeakers ?? 10}
+                          />
+                          <span
+                            className="w-12 shrink-0 text-right font-mono text-sm tabular-nums"
+                            style={{ color: 'var(--lumen-text-secondary)' }}
+                          >
+                            {form.maxSpeakers ?? 10}
+                          </span>
+                        </div>
+                        <p
+                          className="mt-1 text-[11px]"
+                          style={{ color: 'var(--lumen-text-muted)' }}
+                        >
+                          Default 10. Set close to your typical meeting size — a tighter cap
+                          directly prevents one person fanning out into several "Speaker N" entries.
+                        </p>
+                      </Field>
+
+                      <Field
+                        label="Automatic batch after stop"
+                        requirement="optional"
+                        hint="Default off. Runs Speechmatics batch only when the meeting has no live transcript; explicit re-transcribe actions are separate."
+                      >
+                        <label className="mb-2 flex cursor-pointer items-start gap-2 text-sm">
+                          <input
+                            type="checkbox"
+                            checked={form.postMeetingBatchEnabled === true}
+                            onChange={(e) => set('postMeetingBatchEnabled', e.target.checked)}
+                            className="mt-0.5"
+                          />
+                          <span style={{ color: 'var(--lumen-text-secondary)' }}>
+                            Run a post-meeting batch transcription automatically when live captions
+                            did not produce a transcript.
+                          </span>
+                        </label>
+                        <p
+                          className="mt-1 text-[11px]"
+                          style={{ color: 'var(--lumen-text-muted)' }}
+                        >
+                          Keep this off to avoid surprise Speechmatics cost. You can still manually
+                          re-transcribe from a session when needed.
+                        </p>
+                      </Field>
+
+                      <Field
+                        label="Batch transcription quality"
+                        requirement="optional"
+                        hint="Speechmatics operating point for post-meeting batch refinement. Takes effect on the next recording."
+                      >
+                        <select
+                          className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm outline-none focus:glass-input-focus"
+                          style={{ color: 'var(--lumen-text-primary)' }}
+                          value={form.batchTranscriptionMode || 'enhanced'}
+                          onChange={(e) => {
+                            const v = e.target.value;
+                            set(
+                              'batchTranscriptionMode',
+                              v === 'standard' ? 'standard' : 'enhanced'
+                            );
+                          }}
+                        >
+                          <option value="enhanced">
+                            Enhanced — higher quality, better diarization (recommended)
+                          </option>
+                          <option value="standard">
+                            Standard — faster processing, slightly lower accuracy
+                          </option>
+                        </select>
+                        <p
+                          className="mt-1 text-[11px]"
+                          style={{ color: 'var(--lumen-text-muted)' }}
+                        >
+                          Enhanced delivers the best transcription quality for your durable
+                          transcript. Standard processes faster but may miss subtle wording or
+                          speaker distinctions.
+                        </p>
+                      </Field>
+
+                      <Field
+                        label="Fast-speech catch-up"
+                        requirement="optional"
+                        hint="When the audio uplink falls behind (fast talkers, heavy CPU load), jump captions to near-live speech instead of transcribing stale audio."
+                      >
+                        <label className="mb-3 flex cursor-pointer items-center gap-2 text-sm">
+                          <input
+                            type="checkbox"
+                            checked={form.liveTranscriptSkipToLiveEnabled === true}
+                            onChange={(e) =>
+                              set('liveTranscriptSkipToLiveEnabled', e.target.checked)
+                            }
+                          />
+                          <span style={{ color: 'var(--lumen-text-secondary)' }}>
+                            Skip to live when uplink backlog grows
+                          </span>
+                        </label>
+                        <div className="grid gap-3 sm:grid-cols-3">
+                          <div>
+                            <span
+                              className="mb-1 block text-xs"
+                              style={{ color: 'var(--lumen-text-secondary)' }}
+                            >
+                              Max uplink buffer (s)
+                            </span>
+                            <select
+                              className="glass-input w-full rounded-lg px-2 py-1.5 text-sm outline-none focus:glass-input-focus"
+                              style={{ color: 'var(--lumen-text-primary)' }}
+                              value={String(form.liveTranscriptUplinkMaxSeconds ?? 2)}
+                              onChange={(e) =>
+                                set('liveTranscriptUplinkMaxSeconds', Number(e.target.value))
+                              }
+                            >
+                              <option value="1">1</option>
+                              <option value="2">2</option>
+                              <option value="3">3</option>
+                              <option value="5">5</option>
+                            </select>
+                          </div>
+                          <div>
+                            <span
+                              className="mb-1 block text-xs"
+                              style={{
+                                color:
+                                  form.liveTranscriptSkipToLiveEnabled === false
+                                    ? 'var(--lumen-text-muted)'
+                                    : 'var(--lumen-text-secondary)',
+                              }}
+                            >
+                              Skip after backlog (s)
+                            </span>
+                            <select
+                              className="glass-input w-full rounded-lg px-2 py-1.5 text-sm outline-none focus:glass-input-focus"
+                              style={{
+                                color:
+                                  form.liveTranscriptSkipToLiveEnabled === false
+                                    ? 'var(--lumen-text-muted)'
+                                    : 'var(--lumen-text-primary)',
+                                opacity: form.liveTranscriptSkipToLiveEnabled === false ? 0.5 : 1,
+                                cursor:
+                                  form.liveTranscriptSkipToLiveEnabled === false
+                                    ? 'not-allowed'
+                                    : 'default',
+                              }}
+                              value={String(form.liveTranscriptSkipToLiveAfterSeconds ?? 1)}
+                              onChange={(e) =>
+                                set('liveTranscriptSkipToLiveAfterSeconds', Number(e.target.value))
+                              }
+                              disabled={form.liveTranscriptSkipToLiveEnabled === false}
+                            >
+                              <option value="0.5">0.5</option>
+                              <option value="1">1</option>
+                              <option value="1.5">1.5</option>
+                              <option value="2">2</option>
+                            </select>
+                          </div>
+                          <div>
+                            <span
+                              className="mb-1 block text-xs"
+                              style={{
+                                color:
+                                  form.liveTranscriptSkipToLiveEnabled === false
+                                    ? 'var(--lumen-text-muted)'
+                                    : 'var(--lumen-text-secondary)',
+                              }}
+                            >
+                              Keep trailing audio (ms)
+                            </span>
+                            <select
+                              className="glass-input w-full rounded-lg px-2 py-1.5 text-sm outline-none focus:glass-input-focus"
+                              style={{
+                                color:
+                                  form.liveTranscriptSkipToLiveEnabled === false
+                                    ? 'var(--lumen-text-muted)'
+                                    : 'var(--lumen-text-primary)',
+                                opacity: form.liveTranscriptSkipToLiveEnabled === false ? 0.5 : 1,
+                                cursor:
+                                  form.liveTranscriptSkipToLiveEnabled === false
+                                    ? 'not-allowed'
+                                    : 'default',
+                              }}
+                              value={String(form.liveTranscriptSkipToLiveKeepMs ?? 300)}
+                              onChange={(e) =>
+                                set('liveTranscriptSkipToLiveKeepMs', Number(e.target.value))
+                              }
+                              disabled={form.liveTranscriptSkipToLiveEnabled === false}
+                            >
+                              <option value="200">200</option>
+                              <option value="300">300</option>
+                              <option value="500">500</option>
+                            </select>
+                          </div>
+                        </div>
+                        <p
+                          className="mt-2 text-[11px]"
+                          style={{ color: 'var(--lumen-text-muted)' }}
+                        >
+                          Defaults: 2 s buffer, skip after 1 s backlog, keep 300 ms. Takes effect on
+                          the next recording.
+                        </p>
+                      </Field>
+                    </Section>
+
+                    <Section
+                      title="AssemblyAI"
+                      description="Recap text is generated through AssemblyAI's LLM Gateway (not on Speechmatics servers)."
+                    >
+                      <Field
+                        label="API key"
+                        requirement="required"
+                        hint="Used for session recaps via the LLM Gateway"
+                      >
+                        <input
+                          type="password"
+                          className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-sm placeholder-white/30 outline-none focus:glass-input-focus"
+                          style={{ color: 'var(--lumen-text-primary)' }}
+                          placeholder="…"
+                          value={form.assemblyAiApiKey ?? ''}
+                          onChange={(e) => set('assemblyAiApiKey', e.target.value || null)}
+                        />
+                      </Field>
+                    </Section>
+                  </>
+                )}
               </>
             ) : null}
 
             {activeTab === 'recap' ? (
               <>
-                <Section
-                  title="Recap engine"
-                  description='First recap after recording uses defaults below plus "Recap defaults". Regenerate uses the Session Recap tab (template, language, detail). Recaps use AssemblyAI LLM Gateway.'
-                >
-                  <Field
-                    label="LLM Gateway model"
-                    requirement="optional"
-                    hint='AssemblyAI model slug (default "gpt-5-nano"); check AssemblyAI docs for current ids'
-                  >
-                    <input
-                      type="text"
-                      className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-sm outline-none focus:glass-input-focus"
-                      style={{ color: 'var(--lumen-text-primary)' }}
-                      value={form.assemblyAiLlmGatewayModel}
-                      onChange={(e) => set('assemblyAiLlmGatewayModel', e.target.value)}
-                    />
-                  </Field>
-                  <Field label="LLM Gateway region" requirement="optional" hint="API host locality">
-                    <select
-                      className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm outline-none focus:glass-input-focus"
-                      style={{ color: 'var(--lumen-text-primary)' }}
-                      value={form.assemblyAiLlmGatewayRegion}
-                      onChange={(e) => set('assemblyAiLlmGatewayRegion', e.target.value)}
+                {hideByokKeys ? <ManagedConfigPanel /> : null}
+                {!hideByokKeys ? (
+                  <>
+                    <Section
+                      title="Recap engine"
+                      description='First recap after recording uses defaults below plus "Recap defaults". Regenerate uses the Session Recap tab (template, language, detail). Recaps use AssemblyAI LLM Gateway.'
                     >
-                      <option value="us">United States</option>
-                      <option value="eu">European Union</option>
-                    </select>
-                  </Field>
-                </Section>
+                      <Field
+                        label="LLM Gateway model"
+                        requirement="optional"
+                        hint='AssemblyAI model slug (default "gpt-5-nano"); check AssemblyAI docs for current ids'
+                      >
+                        <input
+                          type="text"
+                          className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-sm outline-none focus:glass-input-focus"
+                          style={{ color: 'var(--lumen-text-primary)' }}
+                          value={form.assemblyAiLlmGatewayModel}
+                          onChange={(e) => set('assemblyAiLlmGatewayModel', e.target.value)}
+                        />
+                      </Field>
+                      <Field
+                        label="LLM Gateway region"
+                        requirement="optional"
+                        hint="API host locality"
+                      >
+                        <select
+                          className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm outline-none focus:glass-input-focus"
+                          style={{ color: 'var(--lumen-text-primary)' }}
+                          value={form.assemblyAiLlmGatewayRegion}
+                          onChange={(e) => set('assemblyAiLlmGatewayRegion', e.target.value)}
+                        >
+                          <option value="us">United States</option>
+                          <option value="eu">European Union</option>
+                        </select>
+                      </Field>
+                    </Section>
 
-                <Section
-                  title="AI Assistant"
-                  description="Chat with the AI inside any session to ask questions about the transcript. Uses the same AssemblyAI LLM Gateway as recaps."
-                >
-                  <Field
-                    label="Chat model"
-                    requirement="optional"
-                    hint="AssemblyAI model slug for chat (default: gemini-2.5-flash-lite)"
-                  >
-                    <input
-                      type="text"
-                      className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-sm outline-none focus:glass-input-focus"
-                      style={{ color: 'var(--lumen-text-primary)' }}
-                      value={form.chatModel}
-                      onChange={(e) => set('chatModel', e.target.value)}
-                    />
-                  </Field>
-                </Section>
+                    <Section
+                      title="AI Assistant"
+                      description="Chat with the AI inside any session to ask questions about the transcript. Uses the same AssemblyAI LLM Gateway as recaps."
+                    >
+                      <Field
+                        label="Chat model"
+                        requirement="optional"
+                        hint="AssemblyAI model slug for chat (default: gemini-2.5-flash-lite)"
+                      >
+                        <input
+                          type="text"
+                          className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-sm outline-none focus:glass-input-focus"
+                          style={{ color: 'var(--lumen-text-primary)' }}
+                          value={form.chatModel}
+                          onChange={(e) => set('chatModel', e.target.value)}
+                        />
+                      </Field>
+                    </Section>
+                  </>
+                ) : null}
 
                 <Section
                   title="First recap defaults"

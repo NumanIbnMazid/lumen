@@ -1,5 +1,15 @@
 # Useful Helpers
 
+## App Runners
+
+Generate env files and start api and dashboard:
+pnpm dev:cloud
+or
+./scripts/dev-cloud.sh
+
+Run the desktop app:
+./scripts/start.sh
+
 ## Database
 
 ### Reset local SQLite (fresh library on this device)
@@ -59,3 +69,15 @@ Gemini 2.5 Flash Lite -> $0.10 / 1M -> $0.40 / 1M -> gemini-2.5-flash-lite
 ### Github Workflow
 
 - Run Github Workflow: gh workflow run release.yml --ref v0.1.0
+
+### Test Passwords
+
+- 786@Test12345
+
+Card Details:
+
+Card number - 4242 4242 4242 4242
+Name on card - Test User
+Expiry - 12/30
+CVC - 100
+Zip - 10001

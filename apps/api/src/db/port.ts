@@ -1,0 +1,190 @@
+import type { GlobalConfigDefaults, UserConfigOverride } from '@lumen/billing-core';
+import type {
+  ApiCallLogEntry,
+  ApiCallLogListResponse,
+  ApiCallLogQuery,
+  AppUser,
+  AuditLogEntry,
+  BillingTransaction,
+  ConfigRolloutJob,
+  PlanRevision,
+  PricingAlert,
+  PricingMonitorStatus,
+  ProviderRateCard,
+  Subscription,
+  TrialGrant,
+  UsageAdjustmentTotals,
+  UsageAdminAdjustment,
+  UsageEvent,
+  UsageRollup,
+  VendorBillingSnapshot,
+} from '@lumen/shared-contracts';
+
+/**
+ * The control-plane persistence port. The HTTP layer and services depend only
+ * on this interface, so the in-memory store (tests/dev) and a Postgres-backed
+ * store (production) are interchangeable. Postgres RLS enforces tenant scoping;
+ * this interface assumes the caller has already authenticated the user.
+ */
+export interface ControlPlaneStore {
+  // Plans
+  listPlanRevisions(): Promise<PlanRevision[]>;
+  getPlanRevision(id: string): Promise<PlanRevision | null>;
+  upsertPlanRevision(revision: PlanRevision): Promise<void>;
+  /** Removes a revision when no subscription references it. */
+  deletePlanRevision(id: string): Promise<{ deleted: boolean; reason?: string }>;
+
+  // App users (admin)
+  listAppUsers(): Promise<AppUser[]>;
+  getAppUser(userId: string): Promise<AppUser | null>;
+  upsertAppUser(user: AppUser): Promise<void>;
+  setAppUserStatus(userId: string, status: AppUser['status']): Promise<void>;
+
+  // Subscriptions / trial
+  getSubscriptionByUser(userId: string): Promise<Subscription | null>;
+  upsertSubscription(subscription: Subscription): Promise<void>;
+  getTrialGrant(userId: string): Promise<TrialGrant | null>;
+  getTrialByDeviceFingerprint(fingerprint: string): Promise<TrialGrant | null>;
+  upsertTrialGrant(grant: TrialGrant): Promise<void>;
+  listSubscriptions(): Promise<Subscription[]>;
+  listTrialGrants(): Promise<TrialGrant[]>;
+
+  // Usage
+  getUsageRollup(userId: string): Promise<UsageRollup>;
+  /**
+   * Append usage events idempotently. Returns how many were newly accepted vs
+   * ignored as duplicates (matched on (userId, clientEventId)), plus the set of
+   * `clientEventId`s now durably stored (accepted OR already-present duplicate)
+   * so the client can drop exactly those from its outbox.
+   */
+  recordUsageEvents(
+    userId: string,
+    events: readonly UsageEvent[]
+  ): Promise<{ accepted: number; duplicates: number; ackedIds: string[] }>;
+
+  getUsageAdjustmentTotals(
+    userId: string,
+    periodStart: number,
+    periodEnd: number
+  ): Promise<UsageAdjustmentTotals>;
+
+  recordUsageAdjustment(args: {
+    userId: string;
+    periodStart: number;
+    periodEnd: number;
+    direction: UsageAdminAdjustment['direction'];
+    minutes: number;
+    aiCredits: number;
+    actorUserId: string | null;
+  }): Promise<UsageAdminAdjustment>;
+
+  listUsageAdjustmentsInRange(fromMs: number, toMs: number): Promise<UsageAdminAdjustment[]>;
+
+  // Billing ledger (admin finance)
+  upsertBillingTransaction(transaction: BillingTransaction): Promise<void>;
+  listBillingTransactions(args: {
+    fromMs?: number;
+    toMs?: number;
+    userId?: string;
+    status?: BillingTransaction['status'];
+    limit?: number;
+  }): Promise<BillingTransaction[]>;
+
+  // Concurrency (per-tenant live session caps below vendor limits)
+  getActiveSessionCount(userId: string): Promise<number>;
+  openSession(userId: string, sessionId: string): Promise<void>;
+  closeSession(userId: string, sessionId: string): Promise<void>;
+  /**
+   * Atomically reserve a live session slot when the active count is below
+   * `concurrencyLimit`. Returns `true` when the slot was reserved (an open
+   * session row now exists for `sessionId`), `false` when the limit is hit.
+   * Re-reserving an already-open `sessionId` is idempotent and returns `true`.
+   */
+  tryOpenSession(userId: string, sessionId: string, concurrencyLimit: number): Promise<boolean>;
+
+  // Managed config
+  getGlobalConfigDefaults(): Promise<GlobalConfigDefaults>;
+  setGlobalConfigDefaults(defaults: GlobalConfigDefaults): Promise<void>;
+  getUserConfigOverride(userId: string): Promise<UserConfigOverride | null>;
+  setUserConfigOverride(userId: string, override: UserConfigOverride): Promise<void>;
+  clearUserConfigOverride(userId: string): Promise<void>;
+
+  /** Platform-wide usage aggregates in `[sinceMs, untilMs)`. */
+  aggregateUsageInRange(
+    sinceMs: number,
+    untilMs: number
+  ): Promise<
+    Array<{
+      kind: string;
+      eventCount: number;
+      billableSeconds: number;
+      inTokens: number;
+      outTokens: number;
+      estCostUsd: number;
+      channel?: string | null;
+    }>
+  >;
+
+  /** @deprecated Prefer aggregateUsageInRange for bounded vendor ops periods. */
+  aggregateUsageSince(sinceMs: number): Promise<
+    Array<{
+      kind: string;
+      eventCount: number;
+      billableSeconds: number;
+      inTokens: number;
+      outTokens: number;
+      estCostUsd: number;
+    }>
+  >;
+
+  // Provider rate cards
+  listRateCards(): Promise<ProviderRateCard[]>;
+  updateRateCard(card: ProviderRateCard): Promise<void>;
+  deleteRateCard(id: string): Promise<boolean>;
+
+  // Pricing drift inbox
+  listPricingAlerts(): Promise<PricingAlert[]>;
+  getPricingAlert(id: string): Promise<PricingAlert | null>;
+  upsertPricingAlert(alert: PricingAlert): Promise<void>;
+  deletePricingAlert(id: string): Promise<boolean>;
+  getPricingMonitorStatus(): Promise<PricingMonitorStatus>;
+  setPricingMonitorLastRun(
+    at: number,
+    meta: { cardsChecked: number; driftsDetected: number; referenceSource: string }
+  ): Promise<void>;
+
+  // Webhook idempotency
+  hasProcessedWebhook(eventId: string): Promise<boolean>;
+  /** First-writer claim for webhook processing. False means another worker already claimed it. */
+  claimWebhook(eventId: string): Promise<boolean>;
+  /** Releases a claim when processing fails before durable side effects complete. */
+  releaseWebhookClaim(eventId: string): Promise<void>;
+  markWebhookProcessed(eventId: string): Promise<void>;
+
+  // Audit (admin)
+  appendAudit(entry: {
+    actorUserId: string | null;
+    action: string;
+    target: string | null;
+    detail: Record<string, unknown> | null;
+  }): Promise<void>;
+  listAuditLog(limit?: number): Promise<AuditLogEntry[]>;
+
+  // Vendor billing snapshots (Phase 2)
+  upsertVendorBillingSnapshot(snapshot: VendorBillingSnapshot): Promise<void>;
+  listVendorBillingSnapshots(args: {
+    periodStart: number;
+    periodEnd: number;
+  }): Promise<VendorBillingSnapshot[]>;
+
+  // Managed config rollouts (Phase 2)
+  upsertConfigRollout(job: ConfigRolloutJob): Promise<void>;
+  getConfigRollout(id: string): Promise<ConfigRolloutJob | null>;
+  listConfigRollouts(limit?: number): Promise<ConfigRolloutJob[]>;
+
+  // API call observability (LUM-0028)
+  appendApiCallLog(entry: ApiCallLogEntry): Promise<void>;
+  listApiCallLogs(
+    query: ApiCallLogQuery & { limit: number; offset: number }
+  ): Promise<ApiCallLogListResponse>;
+}

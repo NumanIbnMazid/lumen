@@ -703,6 +703,75 @@ button.lumen-transcript-time--clickable:hover {
   }
 }
 
+@keyframes lumen-plan-refresh-flash {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--lumen-status-success-border) 70%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+.lumen-plan-refresh-flash {
+  animation: lumen-plan-refresh-flash 1.4s ease-out 1;
+}
+.lumen-plan-refresh-btn-ok {
+  border-color: var(--lumen-status-success-border) !important;
+  color: var(--lumen-status-success-text) !important;
+  background-color: var(--lumen-status-success-bg) !important;
+}
+.lumen-plan-refresh-btn-err {
+  border-color: var(--lumen-status-warn-border) !important;
+  color: var(--lumen-status-warn-text) !important;
+  background-color: var(--lumen-status-warn-bg) !important;
+}
+.lumen-plan-refresh-btn-busy {
+  background-color: var(--lumen-status-info-bg) !important;
+  border-color: var(--lumen-status-info-border) !important;
+}
+.lumen-plan-usage-sync-overlay {
+  background-color: color-mix(in srgb, var(--lumen-glass-fill) 72%, transparent);
+  backdrop-filter: blur(2px);
+}
+@keyframes lumen-plan-refresh-banner-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.72;
+  }
+}
+.lumen-plan-refresh-banner-active {
+  animation: lumen-plan-refresh-banner-pulse 1.4s ease-in-out infinite;
+}
+@keyframes lumen-plan-usage-stat-pop {
+  0% {
+    transform: scale(1);
+  }
+  35% {
+    transform: scale(1.04);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+.lumen-plan-usage-updated .lumen-plan-usage-stat-emphasis {
+  animation: lumen-plan-usage-stat-pop 0.55s ease-out 1;
+  color: var(--lumen-status-success-text);
+}
+@media (prefers-reduced-motion: reduce) {
+  .lumen-plan-refresh-flash {
+    animation: none;
+    box-shadow: inset 0 0 0 1px var(--lumen-status-success-border);
+  }
+  .lumen-plan-refresh-banner-active {
+    animation: none;
+  }
+  .lumen-plan-usage-updated .lumen-plan-usage-stat-emphasis {
+    animation: none;
+  }
+}
+
 /* Typing-indicator dots used by SessionAssistant while the AI is responding. */
 @keyframes lumen-dot-pulse {
   0%,

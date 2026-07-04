@@ -118,13 +118,28 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - id: sidecar
+        run: |
+          if [[ -f apps/sidecar/pyproject.toml ]]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Skip (no sidecar)
+        if: steps.sidecar.outputs.present != 'true'
+        run: echo "apps/sidecar not in repo — skipping Python lint"
       - uses: astral-sh/setup-uv@v5
-      - run: uv python install 3.11
-      - working-directory: apps/sidecar
+        if: steps.sidecar.outputs.present == 'true'
+      - if: steps.sidecar.outputs.present == 'true'
+        run: uv python install 3.11
+      - if: steps.sidecar.outputs.present == 'true'
+        working-directory: apps/sidecar
         run: uv sync --extra dev
-      - working-directory: apps/sidecar
+      - if: steps.sidecar.outputs.present == 'true'
+        working-directory: apps/sidecar
         run: uv run ruff check
-      - working-directory: apps/sidecar
+      - if: steps.sidecar.outputs.present == 'true'
+        working-directory: apps/sidecar
         run: uv run mypy lumen_ai
         continue-on-error: true
 
@@ -133,9 +148,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - id: sidecar
+        run: |
+          if [[ -f apps/sidecar/pyproject.toml ]]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Skip (no sidecar)
+        if: steps.sidecar.outputs.present != 'true'
+        run: echo "apps/sidecar not in repo — skipping Python tests"
       - uses: astral-sh/setup-uv@v5
-      - run: uv python install 3.11
-      - working-directory: apps/sidecar
+        if: steps.sidecar.outputs.present == 'true'
+      - if: steps.sidecar.outputs.present == 'true'
+        run: uv python install 3.11
+      - if: steps.sidecar.outputs.present == 'true'
+        working-directory: apps/sidecar
         run: |
           uv sync --extra dev
           uv run pytest --tb=short

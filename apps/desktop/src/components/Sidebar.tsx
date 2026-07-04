@@ -2,11 +2,13 @@ import { invoke } from '@tauri-apps/api/core';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { NavLink, useLocation, useNavigate } from 'react-router-dom';
 
+import { useCloudEntitlements } from '../hooks/useCloudEntitlements.js';
 import { useProfileAvatar } from '../hooks/useProfileAvatar.js';
 import { useSettings } from '../hooks/useSettings.js';
 import { useSupabaseAuth } from '../hooks/useSupabaseAuth.js';
 import { APP_NAME } from '../lib/brand.js';
 import { LumenMark } from './LumenMark.js';
+import { PlanUsagePanel } from './PlanUsagePanel.js';
 import { RecordingInputControls } from './RecordingInputControls.js';
 import { SparkButton } from './SparkButton.js';
 
@@ -80,6 +82,8 @@ function SidebarAccountSection({ collapsed }: { collapsed: boolean }) {
   const auth = useSupabaseAuth();
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
+  // Warm the shared entitlements store as soon as the sidebar mounts (not when the menu opens).
+  useCloudEntitlements();
 
   const name = useMemo((): string => {
     if (auth?.signedIn) {
@@ -245,6 +249,9 @@ function SidebarAccountSection({ collapsed }: { collapsed: boolean }) {
                     </p>
                   ) : null}
                 </div>
+              </div>
+              <div className="px-3.5 pb-2">
+                <PlanUsagePanel variant="compact" />
               </div>
               <button
                 type="button"

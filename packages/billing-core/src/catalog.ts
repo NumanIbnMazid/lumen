@@ -1,0 +1,206 @@
+import type {
+  AccuracyMode,
+  PlanFeatureFlags,
+  PlanRevision,
+  PlanTechnicalProfile,
+  ProviderRateCard,
+  SpeechmaticsRegion,
+  TranscriptLatencyMode,
+} from '@lumen/shared-contracts';
+import type { RateLookup } from './drift.js';
+
+const OFFICIAL_VENDOR_URL: Record<ProviderRateCard['provider'], string> = {
+  speechmatics: 'https://www.speechmatics.com/pricing',
+  assemblyai: 'https://www.assemblyai.com/pricing',
+};
+
+/**
+ * Seed vendor rates (USD), captured 2026 from public pricing. These are the
+ * starting figures for the dashboard rate cards; the drift detector reconciles
+ * them against real invoices/usage over time.
+ */
+export const SEED_RATE_CARDS: ProviderRateCard[] = [
+  card('rc_sm_rt_enh', 'speechmatics', 'rt_enhanced', 'hour', 0.56),
+  card('rc_sm_rt_std', 'speechmatics', 'rt_standard', 'hour', 0.24),
+  card('rc_sm_b_enh', 'speechmatics', 'batch_enhanced', 'hour', 0.4),
+  card('rc_sm_b_std', 'speechmatics', 'batch_standard', 'hour', 0.24),
+  card('rc_aai_nano_in', 'assemblyai', 'llm:gpt-5-nano', 'mtok_in', 0.05),
+  card('rc_aai_nano_out', 'assemblyai', 'llm:gpt-5-nano', 'mtok_out', 0.4),
+  card('rc_aai_flash_in', 'assemblyai', 'llm:gemini-2.5-flash-lite', 'mtok_in', 0.1),
+  card('rc_aai_flash_out', 'assemblyai', 'llm:gemini-2.5-flash-lite', 'mtok_out', 0.4),
+];
+
+function card(
+  id: string,
+  provider: ProviderRateCard['provider'],
+  sku: string,
+  unit: ProviderRateCard['unit'],
+  unitCostUsd: number
+): ProviderRateCard {
+  return {
+    id,
+    provider,
+    sku,
+    unit,
+    unitCostUsd,
+    effectiveFrom: 0,
+    source: OFFICIAL_VENDOR_URL[provider],
+    verifiedAt: 0,
+  };
+}
+
+/** Build a {@link RateLookup} from a set of rate cards (first match wins). */
+export function makeRateLookup(cards: readonly ProviderRateCard[]): RateLookup {
+  return (provider, sku) => {
+    const hit = cards.find((c) => c.provider === provider && c.sku === sku);
+    if (!hit) throw new Error(`no rate card for ${provider}/${sku}`);
+    return hit.unitCostUsd;
+  };
+}
+
+function profile(opts: {
+  region?: SpeechmaticsRegion;
+  liveAccuracy: AccuracyMode;
+  liveLocked: boolean;
+  batchAccuracy: AccuracyMode;
+  latency: TranscriptLatencyMode;
+  latencyLocked: boolean;
+  maxSpeakers: number;
+  recapModel?: string;
+  chatModel?: string;
+}): PlanTechnicalProfile {
+  const accuracyAllowed: AccuracyMode[] = ['standard', 'enhanced'];
+  const latencyAllowed: TranscriptLatencyMode[] = ['speed', 'balanced', 'accuracy'];
+  return {
+    region: { value: opts.region ?? 'eu1', locked: true },
+    liveAccuracy: opts.liveLocked
+      ? { value: opts.liveAccuracy, locked: true }
+      : { value: opts.liveAccuracy, locked: false, allowed: accuracyAllowed },
+    batchAccuracy: { value: opts.batchAccuracy, locked: false, allowed: accuracyAllowed },
+    transcriptLatency: opts.latencyLocked
+      ? { value: opts.latency, locked: true }
+      : { value: opts.latency, locked: false, allowed: latencyAllowed },
+    recapModel: opts.recapModel ?? 'gpt-5-nano',
+    chatModel: opts.chatModel ?? 'gemini-2.5-flash-lite',
+    maxSpeakers: opts.maxSpeakers,
+    speakerThreshold: 0.82,
+    postMeetingBatchEnabled: false,
+  };
+}
+
+const features = (f: Partial<PlanFeatureFlags>): PlanFeatureFlags => ({
+  aiAssistant: false,
+  batchReprocess: false,
+  cloudSync: false,
+  export: true,
+  teamAdmin: false,
+  ...f,
+});
+
+/**
+ * The illustrative launch ladder. Numbers are a defensible starting point to be
+ * validated against beta P95 telemetry before locking (see docs/phase2/10).
+ */
+export const DEFAULT_PLAN_REVISIONS: PlanRevision[] = [
+  {
+    id: 'rev_trial_1',
+    planSlug: 'trial',
+    version: 1,
+    displayName: 'Free trial',
+    priceUsd: 0,
+    billingInterval: 'month',
+    includedMinutes: 60,
+    aiCredits: 200,
+    overageUsdPerHour: 0,
+    concurrencyLimit: 1,
+    features: features({ aiAssistant: true }),
+    technical: profile({
+      liveAccuracy: 'standard',
+      liveLocked: true,
+      batchAccuracy: 'standard',
+      latency: 'speed',
+      latencyLocked: true,
+      maxSpeakers: 6,
+    }),
+    effectiveFrom: 0,
+    isPublic: false,
+    paddlePriceId: null,
+  },
+  {
+    id: 'rev_starter_1',
+    planSlug: 'starter',
+    version: 1,
+    displayName: 'Starter',
+    priceUsd: 12,
+    billingInterval: 'month',
+    includedMinutes: 480,
+    aiCredits: 1500,
+    overageUsdPerHour: 0.9,
+    concurrencyLimit: 1,
+    features: features({ aiAssistant: true, cloudSync: true }),
+    technical: profile({
+      liveAccuracy: 'standard',
+      liveLocked: true,
+      batchAccuracy: 'standard',
+      latency: 'balanced',
+      latencyLocked: true,
+      maxSpeakers: 8,
+    }),
+    effectiveFrom: 0,
+    isPublic: true,
+    paddlePriceId: null,
+  },
+  {
+    id: 'rev_pro_1',
+    planSlug: 'pro',
+    version: 1,
+    displayName: 'Pro',
+    priceUsd: 29,
+    billingInterval: 'month',
+    includedMinutes: 1200,
+    aiCredits: 6000,
+    overageUsdPerHour: 0.9,
+    concurrencyLimit: 2,
+    features: features({ aiAssistant: true, batchReprocess: true, cloudSync: true }),
+    technical: profile({
+      liveAccuracy: 'enhanced',
+      liveLocked: false,
+      batchAccuracy: 'enhanced',
+      latency: 'accuracy',
+      latencyLocked: false,
+      maxSpeakers: 8,
+    }),
+    effectiveFrom: 0,
+    isPublic: true,
+    paddlePriceId: null,
+  },
+  {
+    id: 'rev_team_1',
+    planSlug: 'team',
+    version: 1,
+    displayName: 'Team',
+    priceUsd: 79,
+    billingInterval: 'month',
+    includedMinutes: 2400,
+    aiCredits: 12000,
+    overageUsdPerHour: 0.9,
+    concurrencyLimit: 5,
+    features: features({
+      aiAssistant: true,
+      batchReprocess: true,
+      cloudSync: true,
+      teamAdmin: true,
+    }),
+    technical: profile({
+      liveAccuracy: 'enhanced',
+      liveLocked: false,
+      batchAccuracy: 'enhanced',
+      latency: 'accuracy',
+      latencyLocked: false,
+      maxSpeakers: 20,
+    }),
+    effectiveFrom: 0,
+    isPublic: true,
+    paddlePriceId: null,
+  },
+];

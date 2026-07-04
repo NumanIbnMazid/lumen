@@ -29,6 +29,7 @@ import {
   sectionGroupsAlignedWithSummary,
 } from '../lib/summaryTemplateCatalog.js';
 import { stripTimestampCitations } from '../lib/summaryTimestampCitations.js';
+import { describeQuotaBlockedError, userMessageForQuotaReason } from '../lib/userFacingError.js';
 import { RecapTemplatePicker } from './RecapTemplatePicker.js';
 import {
   SummaryMarkdownEditor,
@@ -430,10 +431,16 @@ function SessionRecapTabInner({
           setPhase('error');
           generationBaselineCreatedAtRef.current = null;
           setRegenBusy(false);
-          const msg =
-            typeof payload.message === 'string' && payload.message
-              ? payload.message
-              : 'Recap generation failed. Try again.';
+          const rawMessage =
+            typeof payload.message === 'string' && payload.message ? payload.message : '';
+          const reason =
+            typeof payload.reason === 'string' && payload.reason ? payload.reason : null;
+          const quota = describeQuotaBlockedError(rawMessage);
+          const msg = reason
+            ? userMessageForQuotaReason(reason)
+            : quota
+              ? quota.userMessage
+              : rawMessage || 'Recap generation failed. Try again.';
           setError(msg);
         },
       ],

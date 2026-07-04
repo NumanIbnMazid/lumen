@@ -1,0 +1,87 @@
+import { serve } from '@hono/node-server';
+import { createApp } from './app.js';
+import { buildAuthVerifier } from './auth/verifier.js';
+import { generateSignerKeys, keysFromPrivatePem } from './crypto/signing.js';
+import { createControlPlaneStore } from './db/factory.js';
+import { seedDevDashboardUsers } from './dev-seed.js';
+import { loadEnv } from './env.js';
+import { FakeBatchTranscriber, HttpSpeechmaticsBatchTranscriber } from './providers/batch.js';
+import { FakeLlmGateway, HttpLlmGateway } from './providers/llm.js';
+import { FakeSpeechmaticsMinter, HttpSpeechmaticsMinter } from './providers/speechmatics.js';
+import { startPricingMonitorScheduler } from './services/pricing-monitor.js';
+
+export async function buildDeps() {
+  const env = loadEnv();
+  if (process.env.NODE_ENV === 'production') {
+    if (!env.signingPrivateKeyPem) {
+      throw new Error(
+        'LUMEN_SIGNING_PRIVATE_KEY is required in production so desktop clients can verify signed entitlements/config'
+      );
+    }
+    if (!env.supabaseJwksUrl && process.env.LUMEN_ALLOW_DEV_AUTH !== '1') {
+      throw new Error(
+        'LUMEN_SUPABASE_JWKS_URL is required in production; static dev auth is disabled'
+      );
+    }
+  }
+  const signer = env.signingPrivateKeyPem
+    ? keysFromPrivatePem(env.signingPrivateKeyPem)
+    : generateSignerKeys();
+
+  const verifier = buildAuthVerifier(env.supabaseJwksUrl, env.supabaseJwtIssuer);
+
+  const speechmatics = env.speechmaticsApiKey
+    ? new HttpSpeechmaticsMinter(env.speechmaticsApiKey)
+    : new FakeSpeechmaticsMinter();
+
+  const llm = env.assemblyAiApiKey
+    ? new HttpLlmGateway(env.assemblyAiApiKey)
+    : new FakeLlmGateway();
+
+  const { store, backend } = await createControlPlaneStore(env);
+  if (backend === 'memory' && process.env.NODE_ENV !== 'production') {
+    await seedDevDashboardUsers(store);
+  }
+
+  return {
+    env,
+    store,
+    backend,
+    verifier,
+    signer,
+    speechmatics,
+    llm,
+    batch: env.speechmaticsApiKey
+      ? new HttpSpeechmaticsBatchTranscriber(env.speechmaticsApiKey)
+      : new FakeBatchTranscriber(),
+  };
+}
+
+async function main() {
+  const deps = await buildDeps();
+  const app = createApp(deps);
+  const now = () => Date.now();
+  const stopMonitor = startPricingMonitorScheduler(deps.store, now);
+  serve({ fetch: app.fetch, port: deps.env.port });
+  console.log(`[lumen-api] listening on :${deps.env.port} (store=${deps.backend})`);
+  if (!deps.env.speechmaticsApiKey) {
+    console.warn(
+      '[lumen-api] LUMEN_SPEECHMATICS_API_KEY is not set — live captions and batch STT will fail until a real Speechmatics key is configured'
+    );
+  }
+  if (process.env.NODE_ENV !== 'production') {
+    const paddle = deps.env.paddleClientToken
+      ? `${deps.env.paddleClientToken.slice(0, 8)}… (${deps.env.paddleEnvironment})`
+      : 'not set — add LUMEN_PADDLE_CLIENT_TOKEN to repo .env';
+    console.log(`[lumen-api] paddle checkout: ${paddle}`);
+  }
+  process.on('SIGINT', () => stopMonitor());
+  process.on('SIGTERM', () => stopMonitor());
+}
+
+if (process.argv[1]?.endsWith('server.ts') || process.argv[1]?.endsWith('server.js')) {
+  main().catch((err) => {
+    console.error('[lumen-api] fatal', err);
+    process.exit(1);
+  });
+}

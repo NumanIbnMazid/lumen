@@ -1,0 +1,161 @@
+// @lumen/shared-contracts — the single source of truth for the cloud control
+// plane data shapes (plans, entitlements, managed config, usage, providers).
+// Consumed directly by apps/api, apps/dashboard, apps/landing, and mirrored
+// into the desktop Rust host so the client and server never drift.
+//
+// Rule: keep this package pure (zod only). No HTTP, SQL, or framework imports.
+
+export {
+  ACCURACY_MODES,
+  AccuracyMode,
+  BILLING_INTERVALS,
+  BillingInterval,
+  Count,
+  EpochMs,
+  SPEECHMATICS_REGIONS,
+  SpeechmaticsRegion,
+  TRANSCRIPT_LATENCY_MODES,
+  TranscriptLatencyMode,
+  UsdAmount,
+} from './primitives.js';
+
+export {
+  AccuracyFieldPolicy,
+  EffectiveManagedConfig,
+  LatencyFieldPolicy,
+  RegionFieldPolicy,
+} from './config.js';
+
+export {
+  PlanFeatureFlags,
+  PlanRevision,
+  PlanTechnicalProfile,
+} from './plans.js';
+
+export {
+  SUBSCRIPTION_STATUSES,
+  Subscription,
+  SubscriptionStatus,
+  TrialGrant,
+} from './subscription.js';
+
+export {
+  USAGE_EVENT_KINDS,
+  UsageEvent,
+  UsageEventKind,
+  UsageEventMetadata,
+  UsageIngestRequest,
+  UsageRollup,
+} from './usage.js';
+
+export {
+  PRICING_ALERT_STATUSES,
+  PricingAlert,
+  PricingAlertStatus,
+  PricingMonitorStatus,
+  Provider,
+  PROVIDERS,
+  ProviderRateCard,
+  RateUnit,
+} from './providers.js';
+
+export {
+  EntitlementSnapshot,
+  SignedConfig,
+  SignedEntitlement,
+  signedEnvelope,
+} from './entitlements.js';
+
+export { AuditLogEntry } from './audit.js';
+export {
+  API_CALL_OPERATIONS,
+  API_CALL_STATUSES,
+  ApiCallLogEntry,
+  ApiCallLogListResponse,
+  ApiCallLogMetadata,
+  ApiCallLogQuery,
+  ApiCallLogSummary,
+  ApiCallOperation,
+  ApiCallStatus,
+  ObservabilityRuntimeConfig,
+} from './api-call-log.js';
+export {
+  BILLING_TRANSACTION_KINDS,
+  BILLING_TRANSACTION_STATUSES,
+  AdminTransactionsQuery,
+  AdminTransactionsResponse,
+  BillingTransaction,
+  BillingTransactionKind,
+  BillingTransactionStatus,
+} from './billing-transaction.js';
+export {
+  AdminRevenueReport,
+  AdminRevenueReportQuery,
+  RevenueMonthBreakdownRow,
+  RevenuePlanBreakdownRow,
+  RevenueUsageSupportSummary,
+} from './finance-report.js';
+export { APP_USER_STATUSES, AppUser, AppUserStatus } from './app-user.js';
+export {
+  CheckoutConfigResponse,
+  CreatePlanRevisionRequest,
+  PlanTechnicalProfileUpdate,
+  PublicPlansResponse,
+  TrialClaimRequest,
+  UpdatePlanRevisionRequest,
+  UpdateGlobalConfigRequest,
+  UpdateUserStatusRequest,
+  UserConfigOverrideRequest,
+  BulkUserConfigOverrideRequest,
+  BulkUserConfigOverrideResponse,
+  VendorUsageSummary,
+  VendorUsageKindBreakdown,
+  VendorUsageProviderSummary,
+  VendorBillingCycleRow,
+  USAGE_ADJUSTMENT_DIRECTIONS,
+  UsageAdjustmentDirection,
+  UsageAdjustmentTotals,
+  UsageAdminAdjustment,
+  AdminUsageAdjustmentRequest,
+  AdminUsageAdjustmentResponse,
+} from './admin.js';
+
+export {
+  VendorReconciliationRow,
+  VendorBillingSnapshot,
+  ManualVendorSnapshotRequest,
+  ManualSpeechmaticsPortalSnapshotRequest,
+  VendorUsageSummaryExtended,
+  VendorUsageBreakdownRow,
+  VendorCostSummary,
+  SpeechmaticsUsageChannel,
+  SPEECHMATICS_USAGE_CHANNELS,
+  SpeechmaticsPortalBreakdownEntry,
+} from './vendor-ops.js';
+
+export {
+  VENDOR_USAGE_PERIOD_MODES,
+  VendorUsagePeriodMode,
+  VendorUsagePeriodQuery,
+  type ResolvedVendorUsagePeriod,
+} from './vendor-period.js';
+
+export {
+  CONFIG_ROLLOUT_STATUSES,
+  ConfigRolloutStatus,
+  ConfigRolloutTarget,
+  ConfigRolloutJob,
+  CreateConfigRolloutRequest,
+  AdvanceConfigRolloutRequest,
+} from './config-rollout.js';
+
+export {
+  AccountPaymentMethod,
+  AccountPlanOption,
+  AccountSubscriptionView,
+  AccountSummaryResponse,
+  PortalSessionRequest,
+  PortalSessionResponse,
+  SyncCheckoutRequest,
+  BillingStatusResponse,
+} from './account.js';
