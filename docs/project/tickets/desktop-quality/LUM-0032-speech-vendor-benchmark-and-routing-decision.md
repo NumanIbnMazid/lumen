@@ -73,3 +73,4 @@ None for planning. Any implementation ticket that changes data shapes must updat
 
 - 2026-07-05 — Ticket created for Lumen 2.0 redesign planning.
 - 2026-07-05 — Loop checkpoint (Fugu/Codex): vendor landscape captured in `docs/project/redesign/research-findings-2026-07-05.md`. Interim direction: Soniox + Speechmatics + Deepgram Nova-3 lead for live Bengali/code-switch; Speechmatics/ElevenLabs/AssemblyAI for batch. NOTE: AssemblyAI streaming does not cover Bengali well; Deepgram Bengali is monolingual for code-switch. Remaining: build fixtures + run measured WER/CER/DER/latency/cost benchmark before any production migration.
+- 2026-07-05 — Cross-link: benchmark verdicts must feed the routing-policy defaults defined in `LUM-0043` (`docs/project/redesign/vendor-routing-architecture.md`). Vendor choice is per-capability, not global.

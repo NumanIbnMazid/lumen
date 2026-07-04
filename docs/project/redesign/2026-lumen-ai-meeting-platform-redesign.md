@@ -140,6 +140,12 @@ Decision criteria:
 | Privacy | Clear retention controls, DPA/subprocessor story, opt-out from training. |
 | Operations | Usage APIs, error codes, observability, retry/fallback behavior. |
 
+## Vendor routing architecture
+
+Vendors must be modular, dashboard-configurable, hot-swappable, and multi-vendor-per-capability, with automatic propagation of all side effects (pricing pull, COGS recompute, margin preview, plan-pricing flags, entitlement/quota remap, usage accounting, dashboard reflection, canary rollout, audit).
+
+User flows bind to capabilities (e.g. `stt.live`, `stt.batch`, `diarization`, `llm.recap`), never to a concrete vendor. A dashboard-owned routing policy selects primary/fallback vendors per capability with language/plan/region/experiment selectors. See `docs/project/redesign/vendor-routing-architecture.md` and `LUM-0043`.
+
 ## Speaker identity strategy
 
 Use a hybrid model:

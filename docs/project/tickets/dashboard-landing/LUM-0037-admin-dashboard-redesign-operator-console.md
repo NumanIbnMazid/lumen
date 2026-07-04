@@ -72,3 +72,4 @@ None for planning. Any implementation ticket that changes data shapes must updat
 ## Notes / updates
 
 - 2026-07-05 — Ticket created for Lumen 2.0 redesign planning.
+- 2026-07-05 — Cross-link: dashboard must expose the Vendor Registry + Routing Policy UI from `LUM-0043` (hot-swap vendors per capability with margin-impact preview, pricing pull, and canary rollout).

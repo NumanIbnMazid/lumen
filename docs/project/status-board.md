@@ -1,6 +1,6 @@
 # Lumen ticket status board
 
-**Updated:** 2026-07-05 (redesign research loop: LUM-0031/LUM-0032 In Progress)  
+**Updated:** 2026-07-05 (added LUM-0043 vendor routing architecture; research loop)  
 **Rule:** Update this board whenever a ticket status changes.
 
 ## Done
@@ -48,6 +48,7 @@
 
 | Ticket | Title | Track | Priority |
 |---|---|---|---|
+| [LUM-0043](./tickets/cloud-platform/LUM-0043-vendor-abstraction-and-routing-platform.md) | Vendor abstraction, capability routing, hot-swap side effects | cloud-platform | P0 (Ready) |
 | [LUM-0033](./tickets/cloud-platform/LUM-0033-cloud-sync-data-platform-reset.md) | Cloud sync and data platform reset | cloud-platform | P0 |
 | [LUM-0034](./tickets/desktop-quality/LUM-0034-desktop-ui-ux-redesign-and-theme-system.md) | Desktop UI/UX redesign and theme system | desktop-quality | P0 |
 | [LUM-0035](./tickets/dashboard-landing/LUM-0035-meeting-calendar-and-app-integrations.md) | Meeting calendar and app integrations | dashboard-landing | P1 |
