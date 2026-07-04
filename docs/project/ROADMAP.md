@@ -90,7 +90,7 @@ Key outcomes:
 
 **Objective:** Redesign the product from strategy through ship using the gstack loop, with durable tickets and agent handoff so work can continue across AI models/providers.
 
-**Tickets:** LUM-0030 through LUM-0042  
+**Tickets:** LUM-0030 through LUM-0043  
 **Status:** In Progress / Todo.
 
 Key outcomes:
@@ -99,7 +99,8 @@ Key outcomes:
 - desktop, dashboard, landing, themes, integrations, mobile strategy, and admin/operator tooling are redesigned coherently;
 - Bengali and multilingual speech quality are benchmarked before final vendor selection;
 - cloud sync, payment, privacy, security, and project automation are reviewed before implementation;
-- AI Loop Engineering makes each work unit resumable by another agent after token/model/provider switches.
+- AI Loop Engineering makes each work unit resumable by another agent after token/model/provider switches;
+- vendors are dashboard-configurable and hot-swappable per capability, with automatic pricing/COGS/margin/plan/usage side-effect propagation (`LUM-0043`).
 
 ## Current priority order
 

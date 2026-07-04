@@ -22,6 +22,7 @@
 - Use GitHub Issues + GitHub Projects v2 as the external/free automation board, while keeping repo-local tickets canonical.
 - Keep Paddle as the default payment gateway/Merchant of Record unless onboarding/payout verification blocks it.
 - Do not switch speech vendors yet. Build benchmarks first; measure Bengali, code-switching, live latency, diarization, and cost.
+- Vendor management must be dashboard-configurable, hot-swappable, and multi-vendor-per-capability with full side-effect propagation. Architecture: `docs/project/redesign/vendor-routing-architecture.md` (`LUM-0043`, Ready).
 - Use Supabase Postgres/Auth as the SaaS control plane; local SQLite + SQLCipher remains the desktop offline cache.
 - Treat AI Loop Engineering as an operations system: small tickets, state on disk, verification logs, retryable loops, and explicit notification rules.
 

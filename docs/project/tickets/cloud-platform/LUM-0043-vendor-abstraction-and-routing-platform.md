@@ -1,0 +1,93 @@
+# LUM-0043 — Vendor abstraction, capability routing, and hot-swap side-effect propagation
+
+**Status:** Ready  
+**Track:** cloud-platform  
+**Priority:** P0  
+**Owner:** Unassigned  
+**Created:** 2026-07-05  
+**Updated:** 2026-07-05  
+**Related:** `docs/project/redesign/vendor-routing-architecture.md`, `LUM-0032`, `LUM-0026`, `LUM-0027`, `LUM-0028`, `LUM-0037`, `LUM-0033`
+
+## Problem
+
+Vendors are hardcoded: `packages/shared-contracts/src/providers.ts` fixes `PROVIDERS = ['speechmatics','assemblyai']`, `apps/api/src/providers/*` instantiate concrete clients directly, and `billing-core` price references are keyed to that fixed set. Operators cannot switch vendors or run multiple vendors per capability from the dashboard, and a vendor change does not automatically propagate to pricing, COGS, margins, plans, entitlements, usage accounting, and dashboard views.
+
+## Goals
+
+- Make vendor identity data-driven (open registry), not a closed enum.
+- Bind user flows to capabilities (purposes), never to concrete vendors.
+- Add a dashboard-owned routing policy that is hot-swappable without breaking user flows.
+- Support multiple vendors for multiple capabilities simultaneously, with language/plan/region/experiment selectors and fallbacks.
+- Propagate every side effect of a vendor change: pricing pull, COGS recompute, margin preview, plan-pricing flags, entitlement/quota remap, usage accounting continuity, dashboard reflection, canary rollout, and audit.
+
+## Non-goals
+
+- Choosing the final production vendors (that is `LUM-0032`, benchmark-driven).
+- Putting any vendor secret on desktop/mobile clients.
+- Building brand-new billing UI from scratch where `LUM-0026/0027/0028` already provide Vendor Ops, rate cards, drift, utilization, and rollouts.
+
+## User stories
+
+- As an operator, I want to switch `stt.live` from Speechmatics to Soniox for Bengali users from the dashboard, without a deploy and without breaking recording.
+- As an operator, I want to see margin impact at P50/P95 before I commit a vendor change.
+- As an operator, I want a vendor change to fail safe via canary rollout and be fully audited.
+- As a developer, I want to add a new vendor by writing adapter files + registry entries + rate cards, with zero user-flow code changes.
+
+## Scope
+
+### In scope
+
+- Contract model: open `VendorId`, `Vendor`, `Capability`, `VendorRoutingPolicy`; add `vendorId` + `capability` to usage events (backward compatible).
+- `packages/ai-providers`: capability interfaces, per-vendor adapters, registry, and `Fake*` adapters.
+- `apps/api`: resolve adapters via routing policy; admin policy read/write endpoints with audit + canary rollout; keep existing endpoints stable.
+- `packages/billing-core`: COGS/margin keyed by (vendorId, capability, sku); vendor-change side-effect preview helper.
+- `apps/dashboard`: Vendor Registry + Routing Policy UI with margin-impact preview, pricing pull/verify, and canary rollout controls.
+
+### Out of scope
+
+- Final vendor selection and production migration cutover (separate tickets after `LUM-0032`).
+- Client-side vendor secrets or direct client vendor calls.
+
+## Implementation plan
+
+- `packages/shared-contracts/src/providers.ts` — open vendor id, `Vendor`, capability enum, keep legacy ids valid.
+- `packages/shared-contracts/src/vendor-routing.ts` — new `VendorRoutingPolicy` contract.
+- `packages/shared-contracts/src/usage.ts` — add `vendorId`/`capability` fields (optional for old rows).
+- `packages/ai-providers/src/*` — capability interfaces, registry, adapters, fakes; wrap existing `apps/api/src/providers/*`.
+- `apps/api/src/providers/*` — route via registry+policy; add policy admin endpoints.
+- `apps/api/src/services/*` — vendor-change side-effect orchestration + audit + rollout.
+- `packages/billing-core/src/*` — COGS/margin keyed by (vendorId, capability, sku); side-effect preview.
+- `apps/dashboard/src/*` — Vendor Registry + Routing Policy pages reusing Vendor Ops/Finance.
+
+## Data model / migrations
+
+- Add `vendor_id` and `capability` columns to usage/rate-card tables where missing (nullable/backfill). Update `packages/shared-contracts` first; write forward + rollback migration notes. Preserve existing `speechmatics`/`assemblyai` rows.
+
+## Acceptance criteria
+
+- [ ] No user-flow module imports a concrete vendor after migration; all go through capability resolution.
+- [ ] Adding a vendor requires only adapter files + registry entries + rate cards (no user-flow edits).
+- [ ] Routing policy supports primary + fallback + language/plan/region selectors per capability.
+- [ ] Changing a vendor from the dashboard triggers pricing verification, COGS recompute, and margin preview before commit.
+- [ ] Vendor change applies via canary rollout with promote/cancel and writes an audit entry with margin delta.
+- [ ] Usage events record vendorId + capability so historical vs new-vendor spend are separable.
+- [ ] Every capability has a `Fake*` adapter and tests cover resolution, fallback, and side-effect preview.
+
+## Verification
+
+- [ ] `pnpm --filter @lumen/shared-contracts test`
+- [ ] `pnpm --filter @lumen/billing-core test`
+- [ ] `pnpm --filter @lumen/api test`
+- [ ] `pnpm --filter @lumen/dashboard test`
+- [ ] Manual: dashboard switch `stt.live` vendor → margin preview → canary → promote → Vendor Ops reflects new vendor.
+
+## Risks / edge cases
+
+- Unit mismatch across vendors (per-second vs per-token) must be normalized in COGS/quota mapping.
+- Missing rate card for a new vendor SKU must block or clearly warn before routing production traffic.
+- Mid-session vendor switch must not affect in-flight sessions; apply on next session/token issuance.
+- Signed-config propagation must respect offline grace so clients never hard-break.
+
+## Notes / updates
+
+- 2026-07-05 — Ticket opened from owner requirement (dashboard-configurable, multi-vendor, side-effect-aware vendor management). Architecture in `docs/project/redesign/vendor-routing-architecture.md`. Marked Ready; implementation must pass the `/autoplan` gate and go contracts-first.
