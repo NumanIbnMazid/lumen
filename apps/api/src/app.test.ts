@@ -13,7 +13,7 @@ import { FakeLlmGateway } from './providers/llm.js';
 import { FakeSpeechmaticsMinter } from './providers/speechmatics.js';
 
 const NOW = 1_700_000_000_000;
-const PADDLE_SECRET = 'whsec_test';
+const PADDLE_SECRET = 'test_paddle_webhook_secret';
 
 function env(): ApiEnv {
   return {

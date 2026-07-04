@@ -7,7 +7,7 @@ import {
   verifyPaddleSignature,
 } from './paddle.js';
 
-const SECRET = 'whsec_test';
+const SECRET = 'test_paddle_webhook_secret';
 
 function sign(rawBody: string, ts: number): string {
   const h1 = createHmac('sha256', SECRET).update(`${ts}:${rawBody}`).digest('hex');
