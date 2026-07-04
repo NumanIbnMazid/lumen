@@ -9,7 +9,7 @@ import type {
 } from '@lumen/shared-contracts';
 import type { RateLookup } from './drift.js';
 
-const OFFICIAL_VENDOR_URL: Record<ProviderRateCard['provider'], string> = {
+const OFFICIAL_VENDOR_URL: Partial<Record<ProviderRateCard['provider'], string>> = {
   speechmatics: 'https://www.speechmatics.com/pricing',
   assemblyai: 'https://www.assemblyai.com/pricing',
 };
@@ -44,7 +44,7 @@ function card(
     unit,
     unitCostUsd,
     effectiveFrom: 0,
-    source: OFFICIAL_VENDOR_URL[provider],
+    source: OFFICIAL_VENDOR_URL[provider] ?? 'manual',
     verifiedAt: 0,
   };
 }

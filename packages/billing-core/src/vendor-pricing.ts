@@ -1,4 +1,4 @@
-import type { Provider, ProviderRateCard, RateUnit } from '@lumen/shared-contracts';
+import type { ProviderRateCard, RateUnit, VendorId } from '@lumen/shared-contracts';
 import { type DetectedDrift, detectDrift } from './drift.js';
 
 /**
@@ -6,7 +6,7 @@ import { type DetectedDrift, detectDrift } from './drift.js';
  * feed. The pricing monitor compares these figures against stored rate cards.
  */
 export interface VendorPriceObservation {
-  provider: Provider;
+  provider: VendorId;
   sku: string;
   unit: RateUnit;
   unitCostUsd: number;
@@ -97,7 +97,7 @@ export const VENDOR_PRICING_REFERENCE: readonly VendorPriceObservation[] = [
 ];
 
 function obs(
-  provider: Provider,
+  provider: VendorId,
   sku: string,
   unit: RateUnit,
   unitCostUsd: number,
@@ -139,7 +139,7 @@ export function scanRateCardsForDrift(
 }
 
 /** Lookup a human label for a (provider, sku, unit) triple. */
-export function vendorPriceLabel(provider: Provider, sku: string, unit: RateUnit): string {
+export function vendorPriceLabel(provider: VendorId, sku: string, unit: RateUnit): string {
   const hit = VENDOR_PRICING_REFERENCE.find(
     (r) => r.provider === provider && r.sku === sku && r.unit === unit
   );
