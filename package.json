@@ -32,7 +32,9 @@
     "loop:notify-test": "node scripts/ai-loop/run.mjs --notify-test",
     "loop:github-sync": "node scripts/ai-loop/github-sync.mjs --dry-run",
     "loop:github-sync:live": "node scripts/ai-loop/github-sync.mjs --live",
-    "loop:test": "node --test \"scripts/ai-loop/lib/*.test.mjs\""
+    "loop:test": "node --test \"scripts/ai-loop/lib/*.test.mjs\"",
+    "loop:github-pr-status": "node scripts/ai-loop/github-pr-status.mjs --dry-run",
+    "loop:github-pr-status:live": "node scripts/ai-loop/github-pr-status.mjs --live"
   },
   "devDependencies": {
     "@biomejs/biome": "^1.9.4",

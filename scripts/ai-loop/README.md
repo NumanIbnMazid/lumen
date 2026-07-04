@@ -13,6 +13,8 @@ pnpm loop              # dry-run: pick next ticket, build context, checkpoint
 pnpm loop:next         # dry-run JSON (machine readable)
 pnpm loop:notify-test  # preview the owner notification (no send)
 pnpm loop:test         # unit tests for selection/budget/blocker logic
+pnpm loop:github-sync # dry-run GitHub Issues + Project mirror
+pnpm loop:github-pr-status # dry-run linked PR ticket status update
 ```
 
 Direct usage:
@@ -21,6 +23,8 @@ Direct usage:
 node scripts/ai-loop/run.mjs --dry-run              # default, safe
 node scripts/ai-loop/run.mjs --ticket LUM-0043      # target a specific ticket
 node scripts/ai-loop/run.mjs --dry-run --json       # JSON output
+node scripts/ai-loop/github-sync.mjs --live             # manually mirror tickets to GitHub
+node scripts/ai-loop/github-pr-status.mjs --live --status in-review --text "Refs LUM-0044"
 ```
 
 ## What it does (dry-run)
@@ -72,3 +76,19 @@ Both are dry-run unless `live` is set and the channel is configured.
 See `docs/project/redesign/ai-loop-engineering.md` → "Enabling live execution".
 Do not enable unattended execution without: a chosen executor CLI, a per-ticket
 allow decision, and a verified notification channel.
+
+
+## GitHub board manual fallback
+
+GitHub Issues + Projects v2 is a mirror of repo-local tickets. If Actions, usage
+quota, or token scopes block hosted automation, keep working locally and run the
+manual scripts instead:
+
+```bash
+pnpm loop:github-sync:live
+pnpm loop:github-pr-status:live -- --status in-review --text "Refs LUM-####"
+```
+
+The optional workflow `.github/workflows/project-automation.yml` requires a repo
+secret named `LUMEN_PROJECT_TOKEN` with `repo` + `project` scope. Without that
+secret, it exits with a notice and does not block PR checks.

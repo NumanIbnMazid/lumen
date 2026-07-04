@@ -1,8 +1,8 @@
 # Lumen redesign agent handoff
 
-**Last updated:** 2026-07-05 (AI loop runner slice)  
-**Branch:** `redesign/lumen-ai-meeting-platform`  
-**Current program ticket:** `LUM-0030`  
+**Last updated:** 2026-07-05 (GitHub mirror + PR status automation)
+**Branch:** `redesign/lumen-ai-meeting-platform`
+**Current program ticket:** `LUM-0030`
 **Current phase:** Phase 0 — Program setup + automation (AI loop)
 
 ## Read first, in order
@@ -134,14 +134,13 @@ Reference docs added this session: `competitive-feature-matrix.md`, `vendor-rout
   - Environment: OpenClaw gateway is running with WhatsApp+Anthropic (usable for
   - OpenClaw executor configured (2026-07-05): `lumen` agent on repo workspace,
     model `fugu-api-sakana-ai/fugu`, ACP harness `openclaw` (not Cursor). See
-    `openclaw-setup.md`. `gh` token still invalid (blocks `LUM-0044`).
-  - New docs: `openclaw-setup.md`, `project-board-automation.md`. New ticket `LUM-0044` (Blocked on `gh` auth).
+    `openclaw-setup.md`. GitHub auth is now valid and the ticket mirror is complete.
+  - New docs: `openclaw-setup.md`, `project-board-automation.md`. New ticket `LUM-0044`; GitHub auth blocker later resolved.
   - Verification: `pnpm loop:test` → 12/12 pass; dry-run and notify-test verified.
 
-## Owner actions needed (unblock automation)
+## Owner actions needed (optional automation)
 
-1. `gh auth login -h github.com` — re-authenticate so `LUM-0044` GitHub board/PR
-   automation can run.
+1. Optional GitHub PR status automation: add a repo secret `LUMEN_PROJECT_TOKEN` with `repo` + `project` scope. Without it, use `pnpm loop:github-pr-status:live` manually.
 2. Optional: `openclaw configure` to enable a coding runtime + point a session at
    this repo so OpenClaw can run loop turns (see `openclaw-setup.md`).
 3. Optional email alerts: set `LUMEN_NOTIFY_EMAIL_CMD` (and `LUMEN_NOTIFY_EMAIL_TO`)
@@ -167,9 +166,10 @@ Stopped because the user asked to save and start a new session. Resume state:
 - Branch: `redesign/lumen-ai-meeting-platform`.
 - Working goal: `LUM-0044` GitHub board + PR automation, after `gh` auth refresh.
 - `gh auth status` succeeds with repo + project scopes.
-- GitHub Project **Lumen Redesign** exists as user project #2 and currently has 35 items.
+- GitHub Project **Lumen Redesign** exists as user project #2 and has 44 LUM items.
+- The repo has 44 mirrored LUM issues.
 - Example mirrored issue: `LUM-0001` → `https://github.com/NumanIbnMazid/lumen/issues/41`.
-- First live sync command hit GitHub GraphQL rate limit after partial success; rate limit later reset to full (`5000/5000`).
+- First live sync command hit GitHub GraphQL rate limit after partial success; the resumed idempotent sync later completed all tickets.
 - Code changes in this save add/refine:
   - `scripts/ai-loop/lib/gh-sync.mjs`
   - `scripts/ai-loop/github-sync.mjs`
@@ -177,10 +177,22 @@ Stopped because the user asked to save and start a new session. Resume state:
   - board parser legacy-ticket fix (`LUM-0001` onward)
   - `pnpm loop:github-sync:live`
   - `.gitignore` for local OpenClaw workspace files
-- Next command for the next session: `pnpm loop:github-sync:live`. The sync is idempotent. After it finishes, verify project #2 has 44 items, then update `LUM-0044` acceptance criteria and add PR automation workflow.
+- GitHub mirror is complete. Next command for board drift is `pnpm loop:github-sync:live`; it is idempotent.
+- PR status manual fallback: `pnpm loop:github-pr-status:live -- --status in-review --text "Refs LUM-####"`. The optional workflow only runs when `LUMEN_PROJECT_TOKEN` is configured.
 - Verification already run this session before save:
   - `pnpm loop:test` → 15 tests pass.
   - `pnpm exec biome check scripts/ai-loop` → clean.
   - Dry-run sync covers 44 tickets (`LUM-0001` through `LUM-0044`).
 
 Do not commit local OpenClaw workspace template files (`HEARTBEAT.md`, `IDENTITY.md`, `SOUL.md`, `TOOLS.md`, `USER.md`, `openclaw-workspace-state.json`); they are now gitignored.
+
+
+## Latest loop checkpoint — LUM-0044 mirror resume
+
+- 2026-07-05 — GitHub mirror + PR status automation slice complete:
+  - Ran `pnpm loop:github-sync:live`; all 44 tickets processed.
+  - Verified GitHub Project #2 has 44 LUM items and the repo has 44 LUM issues.
+  - Added `scripts/ai-loop/github-pr-status.mjs` and `scripts/ai-loop/lib/pr-status.mjs` for manual/free-mode PR status transitions.
+  - Added `.github/workflows/project-automation.yml`; it is opt-in via `LUMEN_PROJECT_TOKEN` and skips without failing if the secret is missing.
+  - Verification passed: `pnpm loop:test`, `pnpm exec biome check scripts/ai-loop`, and PR status dry-run for `LUM-0044`.
+  - Remaining: create/ship PR when ready; real PR-event transition will be exercised by the first PR that references a `LUM-####` id and has `LUMEN_PROJECT_TOKEN` configured, or by the manual fallback command.

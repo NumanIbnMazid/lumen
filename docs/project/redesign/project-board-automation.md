@@ -47,7 +47,8 @@ overhead, and PR automation is harder than native GitHub.
 - Branch names include the ticket id (`redesign/...` already used; per-ticket
   branches can be `feat/LUM-0043-...`).
 - PR body includes `Refs LUM-####` (and `Closes #<issue>` when it fully delivers).
-- A GitHub Action on PR open/merge moves the linked issue's Project column.
+- Local/manual path: `pnpm loop:github-pr-status:live -- --status in-review --text "Refs LUM-####"`.
+- Optional GitHub Action: `.github/workflows/project-automation.yml` moves linked issues to `In Review` when a non-draft PR opens/updates, `In Progress` for drafts, and `Done` when merged. It only runs when the repo secret `LUMEN_PROJECT_TOKEN` is configured, so missing Actions quota/secrets never blocks local work.
 
 ### Phase 3 — scheduled loop (opt-in, gated)
 
@@ -56,9 +57,20 @@ overhead, and PR automation is harder than native GitHub.
 
 ## Current state (2026-07-05)
 
-`gh auth status` now succeeds with GitHub Projects scope. Live sync started and created/reused GitHub Project **Lumen Redesign** (#2), but the first implementation hit a GraphQL rate limit after the project reached 35 items. The sync script has since been refactored to cache issue/project item lists and add retry/backoff. Resume with `pnpm loop:github-sync:live`; it is idempotent and should finish mirroring all 44 repo-local tickets.
+`gh auth status` succeeds with GitHub Projects scope. Live sync completed: GitHub Project **Lumen Redesign** (#2) has 44 LUM items and the repo has 44 mirrored LUM issues. `scripts/ai-loop/github-sync.mjs` remains the idempotent source-of-truth mirror from repo-local tickets to GitHub.
 
-## Why not commit any of this as live automation yet
+PR status automation now has two paths:
 
-- Issue/project mirroring is safe to resume because it is idempotent by `LUM-####`.
-- PR automation workflow is still pending until the issue/project mirror is complete.
+- Manual/local, free-mode safe: run `pnpm loop:github-pr-status:live -- --status in-review --text "Refs LUM-####"` or pass `--from-pr-event <event.json>`.
+- GitHub Actions, opt-in: add a repo secret named `LUMEN_PROJECT_TOKEN` with `repo` + `project` scope. If that secret is absent, the workflow exits with a notice and does not fail the PR.
+
+## Free-mode fallback rule
+
+If GitHub Actions quota, token scope, or any hosted automation blocks the path, keep the repo-local ticket canonical and run the local scripts manually:
+
+```bash
+pnpm loop:github-sync:live
+pnpm loop:github-pr-status:live -- --status in-review --text "Refs LUM-####"
+```
+
+Never wait on hosted automation to continue implementation.
