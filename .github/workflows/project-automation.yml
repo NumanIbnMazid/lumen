@@ -1,0 +1,49 @@
+name: Project Automation
+
+on:
+  pull_request:
+    branches: [main]
+    types:
+      - opened
+      - edited
+      - reopened
+      - ready_for_review
+      - converted_to_draft
+      - synchronize
+      - closed
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+
+jobs:
+  linked-ticket-status:
+    name: Linked ticket project status
+    runs-on: ubuntu-latest
+    env:
+      LUMEN_PROJECT_TOKEN_CONFIGURED: ${{ secrets.LUMEN_PROJECT_TOKEN != '' }}
+    steps:
+      - name: Skip if project token is not configured
+        if: env.LUMEN_PROJECT_TOKEN_CONFIGURED != 'true'
+        run: |
+          echo "::notice::LUMEN_PROJECT_TOKEN is not configured. Skipping Projects v2 update."
+          echo "::notice::Manual fallback: pnpm loop:github-pr-status:live -- --from-pr-event <event.json>"
+
+      - uses: actions/checkout@v4
+        if: env.LUMEN_PROJECT_TOKEN_CONFIGURED == 'true'
+
+      - uses: actions/setup-node@v4
+        if: env.LUMEN_PROJECT_TOKEN_CONFIGURED == 'true'
+        with:
+          node-version: 20
+
+      - name: Move linked LUM issues
+        if: env.LUMEN_PROJECT_TOKEN_CONFIGURED == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.LUMEN_PROJECT_TOKEN }}
+        run: node scripts/ai-loop/github-pr-status.mjs --live --from-pr-event "$GITHUB_EVENT_PATH"

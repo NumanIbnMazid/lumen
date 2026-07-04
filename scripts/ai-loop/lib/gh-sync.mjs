@@ -27,7 +27,7 @@ export const TRACK_OPTIONS = [
   'operations',
 ];
 
-function gh(args, opts = {}) {
+export function gh(args, opts = {}) {
   const out = execFileSync('gh', args, {
     cwd: REPO_ROOT,
     encoding: 'utf8',
@@ -42,7 +42,7 @@ function sleep(ms) {
 }
 
 // Retry wrapper for transient GitHub rate limits / abuse limits.
-function ghRetry(args, { retries = 5, baseMs = 20000 } = {}) {
+export function ghRetry(args, { retries = 5, baseMs = 20000 } = {}) {
   let attempt = 0;
   for (;;) {
     try {
@@ -61,7 +61,7 @@ function ghRetry(args, { retries = 5, baseMs = 20000 } = {}) {
   }
 }
 
-function ghJsonRetry(args, opts) {
+export function ghJsonRetry(args, opts) {
   const text = ghRetry(args, opts);
   return text ? JSON.parse(text) : null;
 }
@@ -363,6 +363,47 @@ function setSingleSelect(project, item, field, value, { dryRun }) {
     id,
   ]);
   return { action: 'set-field', field: field.name, value };
+}
+
+export function setTicketProjectStatus(ticketId, status, { dryRun = true } = {}) {
+  if (!STATUS_OPTIONS.includes(status)) {
+    throw new Error(`Unsupported Lumen Status: ${status}`);
+  }
+
+  if (dryRun) {
+    return {
+      ticket: ticketId,
+      status,
+      issue: { action: 'would-find-issue', ticket: ticketId },
+      item: { action: 'would-find-project-item', ticket: ticketId },
+      field: { action: 'would-set-field', field: 'Lumen Status', value: status },
+    };
+  }
+
+  const project = ensureProject({ dryRun });
+  const statusField = ensureSingleSelectField(project.number, 'Lumen Status', STATUS_OPTIONS, {
+    dryRun,
+  });
+  const issueCache = keyByLumId(listAllMirroredIssues());
+  const issue = findExistingIssue({ id: ticketId }, issueCache);
+  if (!issue) {
+    return {
+      ticket: ticketId,
+      status,
+      issue: { action: 'missing-issue', ticket: ticketId },
+      item: null,
+      field: null,
+    };
+  }
+
+  const itemCache = new Map(
+    projectItems(project.number)
+      .map((projectItem) => [projectItem.content?.url, projectItem])
+      .filter(([url]) => url)
+  );
+  const item = addIssueToProject(project.number, issue, { dryRun, itemCache });
+  const field = setSingleSelect(project, item, statusField, status, { dryRun });
+  return { ticket: ticketId, status, issue, item, field };
 }
 
 function setText(project, item, field, value, { dryRun }) {

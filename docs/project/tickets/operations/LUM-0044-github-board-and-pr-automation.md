@@ -57,15 +57,19 @@ None.
 ## Acceptance criteria
 
 - [x] `gh auth status` succeeds.
-- [ ] Each repo-local ticket has a matching GitHub issue with an `LUM-####` marker.
-- [ ] Ticket status maps to the Project column automatically.
-- [ ] Opening/merging a PR moves the linked issue column.
-- [ ] No secrets committed.
+- [x] Each repo-local ticket has a matching GitHub issue with an `LUM-####` marker.
+- [x] Ticket status maps to the Project column automatically via `pnpm loop:github-sync:live`.
+- [x] Opening/merging a PR moves the linked issue column when `LUMEN_PROJECT_TOKEN` is configured; local/manual fallback is `pnpm loop:github-pr-status:live`.
+- [x] No secrets committed.
 
 ## Verification
 
-- [ ] `gh auth status`
+- [x] `gh auth status`
 - [x] Dry-run sync prints planned issue/column changes before applying.
+- [x] Live sync verified 44 GitHub Project items and 44 mirrored LUM issues.
+- [x] `pnpm loop:test`
+- [x] `pnpm exec biome check scripts/ai-loop`
+- [x] `pnpm loop:github-pr-status -- --status in-review --text "Refs LUM-0044"` dry-run
 - [x] `docs/project/status-board.md` reflects the current status.
 
 ## Risks / edge cases
@@ -81,3 +85,5 @@ None.
   environment, so GitHub mirroring/PR automation cannot proceed yet.
 
 - 2026-07-05 — GitHub auth refreshed and project sync started. Created/reused GitHub Project **Lumen Redesign** (#2) and mirrored at least `LUM-0001` (issue #41). Live sync hit GitHub GraphQL API rate limit after project reached 35 items. Rate limit later reset to full (`5000/5000`). Script was updated to cache issues/project items, add retry/backoff, link project to repo, parse all legacy tickets (`LUM-0001` onward), and expose `pnpm loop:github-sync:live`. Next session should run `pnpm loop:github-sync:live` to finish remaining tickets, then verify project has 44 items.
+
+- 2026-07-05 — Resumed after rate-limit handoff. `pnpm loop:github-sync:live` completed all 44 tickets. Verified GitHub Project #2 has 44 LUM items and the repo has 44 LUM issues. Added a local/manual PR status updater (`scripts/ai-loop/github-pr-status.mjs`) plus an opt-in GitHub Actions workflow (`.github/workflows/project-automation.yml`) that only runs when `LUMEN_PROJECT_TOKEN` is configured, so GitHub Free/Actions limits or missing secrets do not block manual progress.

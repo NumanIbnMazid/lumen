@@ -7,6 +7,7 @@ function parseArgs(argv) {
   const args = { dryRun: true, limit: null, ticketId: null, json: false };
   for (let i = 2; i < argv.length; i += 1) {
     const a = argv[i];
+    if (a === '--') continue;
     if (a === '--live') args.dryRun = false;
     else if (a === '--dry-run') args.dryRun = true;
     else if (a === '--json') args.json = true;
