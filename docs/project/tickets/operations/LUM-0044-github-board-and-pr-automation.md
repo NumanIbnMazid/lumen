@@ -1,6 +1,6 @@
 # LUM-0044 — GitHub board + PR automation (free, agent-driven)
 
-**Status:** In Progress  
+**Status:** In Review
 **Track:** operations  
 **Priority:** P1  
 **Owner:** Unassigned  
@@ -79,6 +79,8 @@ None.
 - Previous live run hit GraphQL rate limit after partially syncing; rerun is idempotent.
 
 ## Notes / updates
+
+- 2026-07-05 — Implementation committed and moved to `In Review`. Remaining verification is the first real PR event or manual live `pnpm loop:github-pr-status:live` run against a referenced ticket.
 
 - 2026-07-05 — Opened. Design documented. BLOCKED on owner running
   `gh auth login -h github.com`; token for `NumanIbnMazid` is invalid in this
