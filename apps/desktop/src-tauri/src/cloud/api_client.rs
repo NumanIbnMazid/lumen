@@ -69,7 +69,7 @@ pub fn require_managed_cloud_session() -> Result<(), String> {
         })
 }
 
-fn bearer_token() -> Result<String, String> {
+pub(crate) fn bearer_token() -> Result<String, String> {
     supabase_auth::cloud_api_access_token().map_err(|e| {
         if e == "sign in required" {
             managed_sign_in_required_message()
@@ -79,7 +79,7 @@ fn bearer_token() -> Result<String, String> {
     })
 }
 
-fn client(timeout_secs: u64) -> Result<Client, String> {
+pub(crate) fn client(timeout_secs: u64) -> Result<Client, String> {
     Client::builder()
         .timeout(std::time::Duration::from_secs(timeout_secs))
         .build()
