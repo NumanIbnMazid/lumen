@@ -384,14 +384,31 @@ LIVE-PATH routing, /admin/vendors, recorder widened to open VendorId, audit trai
    idempotent retry, per-user scoping + 401. 24 contracts + 168 api tests, both clean.
    Desktop Rust hookup (read local corrections → PUT, pull on startup) is a later desktop slice.
 
-13. [NEXT] Correction-leg follow-through: named-speaker profiles sync (the "correction-trained"
-   asset the positioning rests on). Mirror slice 12's shapes for `NamedSpeaker` (id, displayName,
-   embeddingRef nullable — embeddings stay local/desktop for privacy, only the label graph
-   syncs; createdAt, updatedAt, deviceId, revision OCC) + `GET/PUT /sync/named-speakers`.
-   Reuse the same OCC store pattern (port + memory + postgres idempotent DDL) and test matrix
-   (roundtrip, conflict+rebase, idempotent retry, scoping). Then: /design-review pass to decide
-   the dashboard vendor-ops UI layout and build it against GET /admin/vendors +
-   GET/PUT /admin/routing-policy + POST /admin/routing-policy/preview.
+13. [DONE] Named-speaker profile cloud sync shipped (commit e519622). `NamedSpeaker` contracts
+   (embeddingRef nullable — embeddings stay LOCAL for privacy, only the label graph syncs) +
+   Write/Sync/Conflict shapes; store port `upsertNamedSpeaker`/`listNamedSpeakers` with the same
+   in-store per-row OCC (memory Map + postgres `named_speaker` table, idempotent DDL, create/
+   update split, idempotent-retry on content match); `GET/PUT /sync/named-speakers`. 4 endpoint
+   tests (roundtrip, conflict→409→rebase→rev2, idempotent retry, per-user scope + 401). 24
+   contracts + 172 api tests, both clean. The correction leg's cloud backbone is now COMPLETE
+   (corrections + named-speaker graph); desktop Rust push/pull hookup is a later desktop slice.
+
+CORRECTION LEG (paid path) backend COMPLETE: /sync/speaker-corrections + /sync/named-speakers,
+both per-row OCC, per-user scoped, retry-safe. Paid path status: capture (stt.live provisioning)
+✓, transcript (stt.batch + llm routing) ✓, correction (sync backbone) ✓, sync ✓, billing
+(entitlements/usage/Paddle) already built. The backend spine of the ONE paid path is in place.
+
+14. [NEXT] /design-review pass on the dashboard vendor-ops UI, then build it. This is the first
+   FRONTEND slice — per the decision protocol, decide the layout via /design-review (don't pause)
+   then implement against the ready endpoints: GET /admin/vendors (registry + routing summary),
+   GET/PUT /admin/routing-policy (raw editor), POST /admin/routing-policy/preview (side-effect
+   preview before commit). Find the dashboard app (likely apps/dashboard or apps/web), match its
+   existing component/styling conventions, keep the slice bounded (one page: vendor list +
+   per-capability routing summary, read-only first; edit/preview as a follow-up). Verify with the
+   dashboard package's typecheck + tests. If the frontend genuinely needs visual taste calls,
+   make them via /design-review and note them; do not pause. After: wire correction-leg desktop
+   Rust (push local corrections, pull on startup) OR entitlement-leg polish — pick per what's
+   most load-bearing for a first paid cohort.
 5. Then (skeleton, after live path): dashboard vendor UI (LUM-0037) consuming /admin/vendors.
 6. Owner-gated / parallel: LUM-0032 Bengali benchmark (needs real audio).
 
