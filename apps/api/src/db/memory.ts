@@ -23,6 +23,7 @@ import type {
   UsageEvent,
   UsageRollup,
   VendorBillingSnapshot,
+  VendorRoutingPolicy,
 } from '@lumen/shared-contracts';
 import { billingTransactionFromSubscription } from '../billing/transaction-map.js';
 import { usageDeltasFromEvent } from '../services/usage-rollup.js';
@@ -58,6 +59,7 @@ export class InMemoryStore implements ControlPlaneStore {
   private pricingMonitorIntervalMs = 86_400_000;
   private webhookIds = new Set<string>();
   private globalDefaults: GlobalConfigDefaults = {};
+  private routingPolicy: VendorRoutingPolicy | null = null;
   private appUsers = new Map<string, AppUser>();
   private auditLog: AuditLogEntry[] = [];
   private auditSeq = 1;
@@ -315,6 +317,12 @@ export class InMemoryStore implements ControlPlaneStore {
   }
   async setGlobalConfigDefaults(defaults: GlobalConfigDefaults): Promise<void> {
     this.globalDefaults = defaults;
+  }
+  async getRoutingPolicy(): Promise<VendorRoutingPolicy | null> {
+    return this.routingPolicy;
+  }
+  async setRoutingPolicy(policy: VendorRoutingPolicy): Promise<void> {
+    this.routingPolicy = policy;
   }
   async getUserConfigOverride(userId: string): Promise<UserConfigOverride | null> {
     return this.overrides.get(userId) ?? null;

@@ -4,6 +4,7 @@ import {
   defaultVendorSeed,
   resolveVendorChain,
   summarizeRouting,
+  validateRoutingPolicy,
 } from '@lumen/ai-providers';
 import {
   AI_CREDIT_USD,
@@ -45,7 +46,7 @@ import {
   UsageIngestRequest,
   UserConfigOverrideRequest,
 } from '@lumen/shared-contracts';
-import type { VendorRoutingPolicy } from '@lumen/shared-contracts';
+import { VendorRoutingPolicy } from '@lumen/shared-contracts';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { z } from 'zod';
@@ -656,8 +657,9 @@ export function createApp(deps: AppDeps): Hono {
       // routed vendor falls back to the direct path. No policy → legacy direct path.
       let result: { jobId: string; transcript: unknown };
       let routedVendor = 'speechmatics';
-      const resolvedBatchVendor = deps.routingPolicy
-        ? (resolveVendorChain(deps.routingPolicy, 'stt.batch', {
+      const activePolicy = (await deps.store.getRoutingPolicy()) ?? deps.routingPolicy;
+      const resolvedBatchVendor = activePolicy
+        ? (resolveVendorChain(activePolicy, 'stt.batch', {
             language: body.data.language,
             region: config.region.value,
           })[0] ?? null)
@@ -870,12 +872,33 @@ export function createApp(deps: AppDeps): Hono {
     if (denied) return denied;
     const at = deps.now?.() ?? Date.now();
     const vendors = defaultVendorSeed(at);
-    const policy = deps.routingPolicy ?? defaultRoutingPolicy(at);
+    const policy =
+      (await deps.store.getRoutingPolicy()) ?? deps.routingPolicy ?? defaultRoutingPolicy(at);
     return c.json({
       vendors,
       routing: summarizeRouting(policy, vendors),
       policyVersion: policy.version,
     });
+  });
+
+  // Persist the dashboard-owned routing policy (LUM-0043). Validated against the
+  // vendor registry (no routing to unknown/inactive/capability-mismatched vendors)
+  // and the zod schema before it is stored. The batch handler + /admin/vendors read it.
+  app.put('/admin/routing-policy', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const parsed = VendorRoutingPolicy.safeParse(await safeJson(c));
+    if (!parsed.success) {
+      return c.json({ error: 'bad_request', message: 'invalid routing policy' }, 400);
+    }
+    const at = deps.now?.() ?? Date.now();
+    const problems = validateRoutingPolicy(parsed.data, defaultVendorSeed(at));
+    if (problems.length > 0) {
+      return c.json({ error: 'invalid_policy', problems }, 422);
+    }
+    await deps.store.setRoutingPolicy(parsed.data);
+    return c.json({ ok: true, policyVersion: parsed.data.version });
   });
 
   app.post('/admin/drift-check', async (c) => {

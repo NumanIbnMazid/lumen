@@ -400,6 +400,61 @@ describe('/admin/vendors', () => {
   });
 });
 
+describe('PUT /admin/routing-policy', () => {
+  it('persists a valid policy; /admin/vendors then reflects it', async () => {
+    const deps = makeDeps();
+    const app = createApp(deps);
+    const policy = defaultRoutingPolicy(NOW);
+    const put = await app.request('/admin/routing-policy', json(policy, 'tok-admin', 'PUT'));
+    expect(put.status).toBe(200);
+    // The stored policy is now what /admin/vendors summarizes.
+    const view = await app.request('/admin/vendors', auth('tok-admin'));
+    const body = (await view.json()) as { policyVersion: number };
+    expect(body.policyVersion).toBe(policy.version);
+  });
+
+  it('rejects a schema-invalid body with 400', async () => {
+    const res = await createApp(makeDeps()).request(
+      '/admin/routing-policy',
+      json({ not: 'a policy' }, 'tok-admin', 'PUT')
+    );
+    expect(res.status).toBe(400);
+  });
+
+  it('rejects a policy routing to a non-active vendor with 422', async () => {
+    // deepgram is benchmark-only in the seed → validateRoutingPolicy flags it.
+    const bad = {
+      version: 2,
+      updatedAt: NOW,
+      routes: [
+        {
+          capability: 'stt.batch',
+          primaryVendorId: 'deepgram',
+          fallbackVendorIds: [],
+          selectors: [],
+          failoverAfterConsecutiveErrors: 3,
+          enabled: true,
+        },
+      ],
+    };
+    const res = await createApp(makeDeps()).request(
+      '/admin/routing-policy',
+      json(bad, 'tok-admin', 'PUT')
+    );
+    expect(res.status).toBe(422);
+    const body = (await res.json()) as { problems: string[] };
+    expect(body.problems.some((p) => /not active/.test(p))).toBe(true);
+  });
+
+  it('forbids non-admin', async () => {
+    const res = await createApp(makeDeps()).request(
+      '/admin/routing-policy',
+      json(defaultRoutingPolicy(NOW), 'tok-pro', 'PUT')
+    );
+    expect(res.status).toBe(403);
+  });
+});
+
 describe('/chat + /recap proxy', () => {
   it('gates chat behind the aiAssistant feature (free user -> 402)', async () => {
     const res = await createApp(makeDeps()).request(
