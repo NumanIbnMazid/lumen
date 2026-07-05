@@ -104,11 +104,34 @@ node scripts/ai-loop/run.mjs --live --executor codex
 
 Note: Codex also appears in gstack `/plan-eng-review` as an optional independent "outside voice" reviewer — that is unrelated to the executor. Turn it off with `gstack-config set codex_reviews disabled`.
 
+### Automatic skill + model selection
+Each turn the loop **decides which gstack skill to run** and **which model to use**, so it
+works independently without you picking:
+
+- **Skill** (`lib/skill-router.mjs`): bug → `/investigate`; a red feature with no design doc
+  → `/spec`; ticket In Review → `/review`; otherwise implement directly.
+- **Model** (`lib/model-router.mjs`), cheapest-that-fits for token efficiency:
+  `haiku` (trivial edits) · `sonnet` (standard green work) · `opus` (complex/red code,
+  investigation, review) · `fable` (hardest reasoning: architecture, planning, P0 features).
+  When the **daily token budget** drops below 15%, it steps down one tier to keep working
+  cheaply. Override per run with `--model <tier|id>` or `LUMEN_LOOP_MODEL`.
+
+The chosen skill + model are printed each turn and recorded in the run log.
+
 ---
 
 ## 6. Notifications
 
-The loop alerts you only on a real blocker (approval needed, credit limit, guard rejection, turn complete). Two channels, tried in order:
+The loop alerts you by **severity**, so routine chatter goes to one channel and anything
+needing you goes to both:
+
+| Severity | Channels | When |
+|----------|----------|------|
+| **common** | WhatsApp only | routine FYI: turn complete, budget stop |
+| **urgent** | WhatsApp **+** email | needs your review/action: approval gate, credit/auth blocker, guard rejection, commit failure, a starved red ticket |
+
+Two channels: WhatsApp is primary; email is the independent fallback (and the second
+belt-and-suspenders channel for urgent alerts).
 
 ### Email (independent channel, required for live)
 `LUMEN_NOTIFY_EMAIL_CMD` points to `scripts/ai-loop/notify-email.sh`, which (1) always appends every alert to `docs/project/redesign/loop-runs/notifications.log` (gitignored, a guaranteed record) and (2) sends a **real email via Gmail SMTP** using `msmtp`.
@@ -211,6 +234,50 @@ Rule: product-UI tickets (`LUM-0034/0037/0038`) must pass a real `/autoplan` gat
 
 ---
 
+## 10b. GitHub Project board
+
+All repo-local tickets are mirrored to **GitHub Project #2 "Lumen Redesign"**
+(<https://github.com/users/NumanIbnMazid/projects/2>). Repo tickets stay canonical; the
+board is the mirror. Configured fields (single-select):
+
+| Field | Options |
+|-------|---------|
+| **Lumen Status** | Todo · Ready · In Progress · Blocked · In Review · Done · Deferred |
+| **Type** | Bug · Feature · Chore · Docs · Test · Research |
+| **Priority** | P0 · P1 · P2 · P3 |
+| **Track** | cloud-platform · desktop-quality · dashboard-landing · operations |
+| **Ticket ID** | text (LUM-####) |
+
+Keep the board in sync (idempotent — run any time a ticket's status/type changes; the loop
+also moves tickets to In Review on a completed turn):
+
+```bash
+pnpm loop:github-sync:live      # push status + type + priority + track for every ticket
+pnpm loop:github-sync           # dry-run preview
+```
+
+Ticket **Type** is inferred from the title (`ticketType` in `lib/skill-router.mjs`); to set
+it explicitly, add a `**Type:** Bug` line to the ticket file. PR-driven column moves use
+`pnpm loop:github-pr-status:live` (see `docs/project/redesign/project-board-automation.md`).
+
+**Recommended views** (GitHub's API can't create views — add these in the UI once, each is a
+few clicks via **+ New view**):
+
+1. **Board — Status** (Board layout, group by *Lumen Status*): the main kanban — Todo → Ready
+   → In Progress → Blocked → In Review → Done.
+2. **Active** (Table, filter `lumen-status:"In Progress","In Review"`): what's in flight now.
+3. **By Track** (Board, group by *Track*): work per surface (cloud / desktop / dashboard / ops).
+4. **By Type** (Board, group by *Type*): Bugs vs Features vs Docs vs Test vs Research.
+5. **Priority queue** (Table, sort by *Priority* asc, filter `-lumen-status:Done,Deferred`):
+   what to pick up next, P0 first.
+
+"Merged" is not a separate status — the loop marks a finished ticket **In Review** (never Done;
+a human merges), and merged PRs show under the built-in *Linked pull requests* field. If you
+want a distinct **Merged** column, add it to the *Lumen Status* field in the UI (Settings →
+Lumen Status → + add option) and the sync will use it.
+
+---
+
 ## 11. Command reference
 
 ```
@@ -221,6 +288,7 @@ node scripts/ai-loop/run.mjs [flags]
   --ticket LUM-####         target a specific ticket
   --mode full|hybrid|human  autonomy level (default full; env LUMEN_LOOP_MODE)
   --executor claude|openclaw|codex   who writes the code (default claude; env LUMEN_LOOP_EXECUTOR)
+  --model haiku|sonnet|opus|fable    force a model (default: auto by task + budget; env LUMEN_LOOP_MODEL)
   --allow-red-unattended    let `full` run red/unknown tickets unattended (env LUMEN_LOOP_ALLOW_RED)
   --allow-notify-spof       skip the email-fallback requirement (not recommended)
   --token-limit N           per-run context token bound (default 200000)
@@ -236,8 +304,8 @@ pnpm scripts:
   pnpm loop:github-pr-status[:live]   move project columns on PR status
 
 Environment:
-  LUMEN_LOOP_MODE, LUMEN_LOOP_EXECUTOR, LUMEN_LOOP_ALLOW_RED, LUMEN_LOOP_DAILY_CAP
-  LUMEN_NOTIFY_EMAIL_CMD, LUMEN_NOTIFY_EMAIL_TO
+  LUMEN_LOOP_MODE, LUMEN_LOOP_EXECUTOR, LUMEN_LOOP_MODEL, LUMEN_LOOP_ALLOW_RED,
+  LUMEN_LOOP_DAILY_CAP, LUMEN_NOTIFY_EMAIL_CMD, LUMEN_NOTIFY_EMAIL_TO
 ```
 
 ---
