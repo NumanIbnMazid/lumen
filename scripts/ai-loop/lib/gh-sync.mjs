@@ -6,6 +6,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { REPO_ROOT, loadTickets } from './board.mjs';
+import { ticketType } from './skill-router.mjs';
 
 export const PROJECT_TITLE = 'Lumen Redesign';
 export const PROJECT_OWNER = 'NumanIbnMazid';
@@ -20,6 +21,13 @@ export const STATUS_OPTIONS = [
   'Deferred',
 ];
 export const PRIORITY_OPTIONS = ['P0', 'P1', 'P2', 'P3'];
+// Capitalized to match the board's Type single-select options.
+export const TYPE_OPTIONS = ['Bug', 'Feature', 'Chore', 'Docs', 'Test', 'Research'];
+/** Ticket → board Type option (capitalized). */
+export function ticketTypeOption(ticket) {
+  const t = ticketType(ticket); // 'bug' | 'feature' | ...
+  return t.charAt(0).toUpperCase() + t.slice(1);
+}
 export const TRACK_OPTIONS = [
   'cloud-platform',
   'desktop-quality',
@@ -437,6 +445,7 @@ export function syncTickets({ dryRun = true, limit = null, ticketId = null } = {
     dryRun,
   });
   const trackField = ensureSingleSelectField(project.number, 'Track', TRACK_OPTIONS, { dryRun });
+  const typeField = ensureSingleSelectField(project.number, 'Type', TYPE_OPTIONS, { dryRun });
   const ticketField = ensureTextField(project.number, 'Ticket ID', { dryRun });
   const issueCache = dryRun ? new Map() : keyByLumId(listAllMirroredIssues());
   const itemCache = dryRun
@@ -456,6 +465,7 @@ export function syncTickets({ dryRun = true, limit = null, ticketId = null } = {
       setSingleSelect(project, item, statusField, ticket.status, { dryRun }),
       setSingleSelect(project, item, priorityField, ticket.priority, { dryRun }),
       setSingleSelect(project, item, trackField, ticket.track, { dryRun }),
+      setSingleSelect(project, item, typeField, ticketTypeOption(ticket), { dryRun }),
       setText(project, item, ticketField, ticket.id, { dryRun }),
     ];
     results.push({ ticket: ticket.id, title: ticket.title, issue, item, fields: fieldResults });
@@ -464,7 +474,7 @@ export function syncTickets({ dryRun = true, limit = null, ticketId = null } = {
     dryRun,
     project,
     projectLink,
-    fields: { statusField, priorityField, trackField, ticketField },
+    fields: { statusField, priorityField, trackField, typeField, ticketField },
     results,
   };
 }
