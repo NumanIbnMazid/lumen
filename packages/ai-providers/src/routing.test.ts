@@ -1,7 +1,8 @@
+import { VendorRoutingPolicy as VendorRoutingPolicySchema } from '@lumen/shared-contracts';
 import type { VendorRoutingPolicy } from '@lumen/shared-contracts';
 import { describe, expect, it } from 'vitest';
 import { FakeBatchTranscriber, ProviderRegistry } from './index.js';
-import { resolveAdapter, resolveVendorChain, routeFor } from './routing.js';
+import { defaultRoutingPolicy, resolveAdapter, resolveVendorChain, routeFor } from './routing.js';
 
 function policy(
   overrides: Partial<VendorRoutingPolicy['routes'][number]> = {}
@@ -43,6 +44,17 @@ describe('resolveVendorChain', () => {
   it('returns [] for an unrouted or disabled capability', () => {
     expect(resolveVendorChain(policy(), 'llm.chat')).toEqual([]);
     expect(resolveVendorChain(policy({ enabled: false }), 'stt.batch')).toEqual([]);
+  });
+});
+
+describe('defaultRoutingPolicy', () => {
+  it('is schema-valid and encodes the Bengali wedge', () => {
+    const p = defaultRoutingPolicy(1_700_000_000_000);
+    expect(() => VendorRoutingPolicySchema.parse(p)).not.toThrow();
+    // Bengali batch STT routes to Speechmatics via the language selector.
+    expect(resolveVendorChain(p, 'stt.batch', { language: 'bn' })[0]).toBe('speechmatics');
+    // Recap/chat go to AssemblyAI.
+    expect(resolveVendorChain(p, 'llm.recap')).toEqual(['assemblyai']);
   });
 });
 

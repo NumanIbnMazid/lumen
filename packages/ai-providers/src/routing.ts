@@ -17,6 +17,49 @@ export interface RoutingContext {
   experiment?: string;
 }
 
+/**
+ * A sensible starting routing policy (version 0) the dashboard can then edit.
+ * Encodes the Lumen wedge: Bengali batch STT routes to Speechmatics; everything
+ * else uses Speechmatics primary with AssemblyAI fallback; recap/chat use
+ * AssemblyAI. `now` is injected so this stays pure/testable.
+ */
+export function defaultRoutingPolicy(now: number): VendorRoutingPolicy {
+  const route = (
+    capability: Capability,
+    primaryVendorId: VendorId,
+    fallbackVendorIds: VendorId[] = [],
+    selectors: CapabilityRoute['selectors'] = []
+  ): CapabilityRoute => ({
+    capability,
+    primaryVendorId,
+    fallbackVendorIds,
+    selectors,
+    failoverAfterConsecutiveErrors: 3,
+    enabled: true,
+  });
+  return {
+    version: 0,
+    updatedAt: now,
+    updatedBy: 'system:default',
+    routes: [
+      route(
+        'stt.batch',
+        'speechmatics',
+        ['assemblyai'],
+        [{ kind: 'language', match: 'bn', vendorId: 'speechmatics' }]
+      ),
+      route(
+        'stt.live',
+        'speechmatics',
+        [],
+        [{ kind: 'language', match: 'bn', vendorId: 'speechmatics' }]
+      ),
+      route('llm.recap', 'assemblyai'),
+      route('llm.chat', 'assemblyai'),
+    ],
+  };
+}
+
 /** Does a selector match the request context? Language also matches by base tag. */
 function selectorMatches(kind: string, match: string, ctx: RoutingContext): boolean {
   switch (kind) {
