@@ -14,7 +14,13 @@ putting any secret in the repo.
 - Gateway: local, running, `ws://127.0.0.1:18789` (LaunchAgent loaded).
 - **Primary model:** `fugu-api-sakana-ai/fugu` (Sakana Fugu custom provider at
   `https://api.sakana.ai/v1`). Also configured: `fugu-ultra-api-sakana-ai/fugu-ultra`.
-- Channels: `whatsapp` enabled, DM allow-list includes `8801685238317`.
+- Channels: `whatsapp` plugin enabled + DM allow-list includes `8801685238317`, **but
+  the WhatsApp Web session is NOT linked** (verified 2026-07-05: a live send returns
+  `OutboundDeliveryError: No active WhatsApp Web listener`). Until you run
+  `openclaw channels login --channel whatsapp` and link a phone, WhatsApp alerts do NOT
+  send. The loop's independent email fallback (`LUMEN_NOTIFY_EMAIL_CMD`, e.g.
+  `scripts/ai-loop/notify-email.sh`) is currently the ONLY working notification channel —
+  this is exactly why finding A2 requires it before unattended `--live`.
 - **`coding-agent` skill:** enabled.
 - **ACP backend:** `acpx` enabled; default harness **`openclaw`** (native OpenClaw
   runtime using the configured Fugu model — **not** Cursor/Codex CLI).

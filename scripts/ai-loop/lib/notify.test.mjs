@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import {
   OWNER_EMAIL,
@@ -72,4 +75,40 @@ test('notifyOwner honors an explicit channel subset', () => {
   );
   assert.equal(results.length, 1);
   assert.equal(results[0].channel, 'email');
+});
+
+test('sendEmail passes a metacharacter subject intact (no shell, no injection)', () => {
+  // Regression: a real subject contains [] () — → which a shell would break on
+  // (syntax error) or, worse, execute. The command must receive it as literal argv.
+  const dir = mkdtempSync(join(tmpdir(), 'lumen-notify-'));
+  const capture = join(dir, 'capture.txt');
+  const script = join(dir, 'sink.cjs');
+  // Sink writes argv[2] (recipient), argv[3] (subject), and stdin (body).
+  writeFileSync(
+    script,
+    [
+      'let b="";process.stdin.on("data",d=>b+=d).on("end",()=>{',
+      'require("node:fs").writeFileSync(process.argv[2], JSON.stringify({to:process.argv[3],subject:process.argv[4],body:b}));',
+      '});',
+    ].join('\n')
+  );
+  const prevCmd = process.env.LUMEN_NOTIFY_EMAIL_CMD;
+  // A wrapper exe: `node sink.mjs <capture>` receives (recipient, subject) appended.
+  const wrapper = join(dir, 'send');
+  writeFileSync(wrapper, `#!/usr/bin/env bash\nexec node ${script} ${capture} "$@"\n`, {
+    mode: 0o755,
+  });
+  process.env.LUMEN_NOTIFY_EMAIL_CMD = wrapper;
+  try {
+    const nasty =
+      '[Lumen AI Loop][LUM-0032][br] Approval — mode=full risk=red (needs --allow-red) → owner $(whoami) `id`';
+    const r = sendEmail({ to: 'me@example.com', subject: nasty, body: 'hi\nthere', live: true });
+    assert.equal(r.sent, true, `expected send, got ${JSON.stringify(r)}`);
+    const got = JSON.parse(readFileSync(capture, 'utf8'));
+    assert.equal(got.subject, nasty); // exact, including $(...) and backticks as literal text
+    assert.equal(got.body.trim(), 'hi\nthere');
+  } finally {
+    if (prevCmd === undefined) process.env.LUMEN_NOTIFY_EMAIL_CMD = undefined;
+    else process.env.LUMEN_NOTIFY_EMAIL_CMD = prevCmd;
+  }
 });
