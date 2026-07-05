@@ -310,3 +310,54 @@ Deliverables:
 - Every cloud data shape starts in `packages/shared-contracts`.
 - Every billing/economics decision flows through `packages/billing-core`.
 - Every loop is resumable from docs and tickets without relying on chat history.
+
+---
+
+## /autoplan review (2026-07-05, autonomous — owner delegated)
+
+Ran CEO + Eng + Design + DX review with a consolidated Codex outside voice. Both models
+converged. Decisions auto-made per the 6 principles; scope-cut flagged as a USER CHALLENGE
+(owner's "redesign everything" direction is preserved as default — override on return).
+
+### Cross-model consensus (Claude + Codex CONFIRMED)
+- **Reframe (positioning):** the wedge is "correction-trained multilingual meeting memory,"
+  with Bengali as the proof point — not "Bengali transcription." Sharper, defensible.
+- **Architecture is sound but at risk of "control-plane theater":** the vendor platform
+  (registry + dashboard-owned policy + adapters + billing preview) is the right primitive,
+  but it is DECORATIVE until the live request path uses the resolver. Wire it immediately.
+- **Biggest risk is NOT architecture — it's unproven Bengali/speaker advantage.** Routing
+  optimizes hypothetical margin/coverage while real WER/DER/latency/cost are unmeasured
+  (LUM-0032 has not run).
+
+### USER CHALLENGE — hard scope cut (both models; owner decides on return)
+Owner said "redesign everything (desktop, dashboard, landing, mobile, payments, integrations)."
+Both models recommend shipping ONE paid path first and DEFERRING the rest:
+- **Ship:** desktop capture → transcript/summary → speaker correction → cloud sync → billing entitlement.
+- **Defer:** mobile (LUM-0036), broad meeting integrations (LUM-0035), programmatic SEO +
+  competitor pages (part of LUM-0038), CRM/export packs (LUM-0046), clips (LUM-0047),
+  heavy admin-console polish (keep LUM-0037 skeleton-only for now).
+- **Cost if wrong:** if the owner's broad direction was right, we lose parallelism — but the
+  models judge the bigger risk is boiling the ocean before proving the wedge.
+
+### Reversed decision (mine, this session)
+I earlier deferred "route the live batch handler through the resolver" as too risky to do
+unattended. Codex + this review make it the **#1 next slice** — the platform is worthless
+until production traffic exercises it. Correct call: do it SUPERVISED (in-session, with the
+`@lumen/api` test suite), not via the unattended loop. Decision reversed.
+
+### Prioritized plan for remaining work
+1. **Route the live batch-transcription handler through `resolveAdapter`** (LUM-0043 finish) —
+   makes the platform real; attribute usage to the resolved vendorId. Verify: `@lumen/api` tests.
+2. **Persist/serve the `VendorRoutingPolicy`** in the signed managed-config snapshot (store + endpoint).
+3. **Harden the ONE paid path** (capture → transcript → correction → sync → entitlement) — shippable core.
+4. **LUM-0032 Bengali benchmark** (owner-gated: needs real audio) — blocks positioning/pricing/default
+   routing/language-confidence UI; runs in PARALLEL with 1-3, does not block plumbing.
+5. **Skeleton** desktop themes (LUM-0034) + dashboard vendor view (LUM-0037) — after the live path.
+6. **Deferred:** LUM-0036, 0035, 0046, 0047, 0048, programmatic-SEO half of 0038.
+
+### DX + Design notes
+- AI loop DX (LUM-0040) is strong (status/notify/spec-aware). Vendor API is clean/capability-based.
+- Desktop themes (Midnight/Eclipse/Daybreak, token-driven) sound — but skeleton-first; language-confidence
+  UI must wait for measured LUM-0032 data.
+- Dashboard vendor UI: backend helpers exist (`summarizeRouting`, `validateRoutingPolicy`); build the UI
+  against real operational needs after the live path + config persistence, not imagined knobs.
