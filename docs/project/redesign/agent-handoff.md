@@ -259,12 +259,13 @@ After each: package typecheck + tests, commit (lowercase-leading subject!), upda
 
 1. [DONE] Route live batch handler through the resolver (apps/api /transcribe/batch).
 2. [DONE] Read-only /admin/vendors endpoint (vendor seed + routing summary) for the dashboard.
-3. [NEXT] Persist the routing policy: add getRoutingPolicy/setRoutingPolicy to db/port.ts +
-   memory.ts (+ postgres.ts — needs a config row/migration, do carefully). Load it in the batch
-   handler (store.getRoutingPolicy() ?? default). Add PUT /admin/routing-policy that runs
-   validateRoutingPolicy(policy, defaultVendorSeed) before persisting. Tests for memory + endpoint.
-4. Then: widen the observability recorder provider field to open VendorId (drops the
-   assemblyai/speechmatics narrowing in app.ts).
+3. [DONE] Persist routing policy: store get/setRoutingPolicy (port+memory+postgres via idempotent
+   `add column if not exists routing_policy jsonb`); batch handler + /admin/vendors read it; validated
+   PUT /admin/routing-policy (schema 400, validateRoutingPolicy 422, non-admin 403). 150 api tests, 14/14.
+4. [NEXT] Widen the observability recorder `provider` field from the closed enum to open VendorId
+   (drops the `routedVendor === assemblyai ? ... : speechmatics` narrowing in app.ts:~692). Touch
+   observability-core/recorder types + shared-contracts ApiCall provider field; run @lumen/api +
+   @lumen/observability-core typecheck + tests.
 5. Then (skeleton, after live path): dashboard vendor UI (LUM-0037) consuming /admin/vendors.
 6. Owner-gated / parallel: LUM-0032 Bengali benchmark (needs real audio).
 
