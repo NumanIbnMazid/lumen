@@ -1,6 +1,6 @@
 # LUM-0032 — Speech vendor benchmark and routing decision
 
-**Status:** In Progress  
+**Status:** Blocked (harness built; needs owner-provided real Bengali/code-switch audio)  
 **Track:** desktop-quality  
 **Priority:** P0  
 **Owner:** Unassigned  

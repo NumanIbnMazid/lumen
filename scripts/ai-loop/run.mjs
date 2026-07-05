@@ -111,12 +111,17 @@ function main() {
   const sorted = actionableSorted(tickets, args.ticket ? { onlyId: args.ticket } : {});
   let skippedRed = [];
   let ticket;
+  // `noGreen` = no unattended-runnable (green) ticket exists, so we're only
+  // gating the top red as a fallback. Used to print an honest "nothing to
+  // auto-run" summary instead of a message that reads like a per-ticket error.
+  let noGreen = false;
   if (args.ticket) {
     ticket = sorted[0] ?? null;
   } else {
     const picked = pickRunnable(sorted, { mode, allowRed });
     skippedRed = picked.skippedRed;
     ticket = picked.ticket ?? sorted[0] ?? null; // fall back to top (will gate) or none
+    noGreen = !picked.ticket && ticket != null;
   }
 
   if (args.notifyTest) {
@@ -222,6 +227,16 @@ function main() {
     console.log(
       `GATED: ${ticket.id} — ${decision.reason}. ${due ? 'Owner notified.' : 'Already notified recently (suppressed).'}`
     );
+    if (noGreen) {
+      const reds = skippedRed.length ? skippedRed.join(', ') : ticket.id;
+      console.log(
+        `No green (unattended-runnable) tickets on the board — nothing to auto-run. ` +
+          `${skippedRed.length || 1} red ticket(s) need oversight: ${reds}. ` +
+          `This is expected for product/UI work: run them in an interactive session, or ` +
+          `force one with --allow-red-unattended. Mark done work In Review/Done and asset-blocked ` +
+          `work Blocked so the board reflects reality.`
+      );
+    }
     return;
   }
 
