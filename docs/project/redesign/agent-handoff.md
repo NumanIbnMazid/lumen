@@ -361,17 +361,28 @@ LIVE-PATH routing, /admin/vendors, recorder widened to open VendorId, audit trai
    shows the worst CER (32.5%) — the exact signal the benchmark exists to surface. When real
    Bengali audio arrives: record vendor hypotheses into a manifest and re-run, zero code changes.
 
-11. [NEXT] stt.live token-provisioning capability shape (LUM-0043 follow-through, paid-path
-   capture leg). Today `/session/token` mints Speechmatics realtime JWTs directly; stt.live in
-   the registry has no adapter because live STT is client-connects-direct token provisioning,
-   not a server-side transcriber. Slice: add a `LiveAccessProvisioner` capability interface to
-   packages/ai-providers (provisionLiveAccess(req) → { vendorId, token, expiresAt, wsUrl? }),
-   implement `SpeechmaticsLiveProvisioner` in apps/api wrapping the existing minter, resolve the
-   vendor for `stt.live` from the active routing policy in the /session/token handler (attribute
-   the api-call log to the resolved vendor like batch/llm), fall back to direct minter when the
-   resolved vendor has no provisioner. Tests: default policy resolves speechmatics + attribution
-   test with a phantom vendor (capture-recorder pattern from the llm slice). apps/api +
-   ai-providers only. After this: paid-path correction leg (speaker-correction cloud sync shapes).
+11. [DONE] stt.live access provisioning shipped (commit 3073ecd). `LiveAccessProvisioner` /
+   `LiveAccessRequest` / `LiveAccessGrant` capability interfaces in ai-providers (documented as
+   token PROVISIONING, client-connects-direct); `SpeechmaticsLiveProvisioner` in apps/api
+   registry wrapping the existing minter; `/session/token` resolves the stt.live vendor from
+   the active policy, attributes ALL 8 call-log paths to the resolved vendor, mints through the
+   capability seam for speechmatics, falls back to the direct minter for any routed vendor
+   without a provisioner (grant still issued — no user-facing breakage). 2 attribution tests
+   (default→speechmatics, phantom vendor→attributed + 200 via fallback). 44 ai-providers +
+   164 api tests, both typecheck clean. RESOLVER NOW COVERS the full AI surface: stt.live,
+   stt.batch, llm.recap, llm.chat.
+
+12. [NEXT] Paid-path correction leg: speaker-correction sync contracts. The desktop app stores
+   local speaker corrections (LUM-0025 negative learning); the paid path needs them to survive
+   reinstalls + flow to other devices via cloud sync. Slice (contracts + api only, no desktop
+   Rust): add `SpeakerCorrection` schema to shared-contracts (meetingId, segmentRef, fromLabel,
+   toLabel|namedSpeakerId, correctedAt, deviceId, revision for OCC — mirror the cloud-sync-v2
+   OCC lessons: guard on baseRevision, last-write-wins on conflict), store port get/set/list
+   (memory + postgres `speaker_corrections` table via idempotent DDL), `GET/PUT
+   /sync/speaker-corrections` endpoints (auth'd, per-user, meeting-scoped list + upsert batch
+   with OCC conflict response). Tests: roundtrip, OCC conflict → 409 with server state,
+   idempotent re-put. shared-contracts + apps/api. After: entitlement-leg polish or dashboard
+   vendor UI via /design-review.
 5. Then (skeleton, after live path): dashboard vendor UI (LUM-0037) consuming /admin/vendors.
 6. Owner-gated / parallel: LUM-0032 Bengali benchmark (needs real audio).
 
