@@ -250,3 +250,32 @@ Do not commit local OpenClaw workspace template files (`HEARTBEAT.md`, `IDENTITY
 - 2026-07-05 — Redesign command-center ticket moved to `In Review`:
   - Verified program plan, handoff, roadmap phase, status board, and gstack workflow docs exist and cross-reference the redesign tickets.
   - No code touched; child implementation continues in follow-up tickets.
+
+
+## Latest loop checkpoint — LUM-0040 autonomy policy core (eng-reviewed)
+
+- 2026-07-05 — Claude Fable 5 ran `/office-hours` → `/plan-eng-review` → implement on the
+  autonomous-loop plan:
+  - Design doc (APPROVED, hardened): `~/.gstack/projects/NumanIbnMazid-lumen/numanibnmazid-redesign-lumen-ai-meeting-platform-design-20260705-125824.md`.
+  - Autonomy = runtime mode `full`(default)/`hybrid`/`human`; `full` runs green unattended,
+    red/unknown needs `--allow-red-unattended` (off). Fail-closed classifier (unknown→red).
+  - Landed `scripts/ai-loop/lib/policy.mjs` + `policy.test.mjs`; backfilled `context.test.mjs`
+    and `notify.test.mjs`. `pnpm loop:test` → 42 pass. Biome clean.
+  - Executor policy (owner-confirmed 2026-07-05): **Claude-primary** (Claude Code headless /
+    `claude -p`, or OpenClaw `claude` ACP harness), with **Fugu-via-OpenClaw and Codex as side
+    fallbacks**. Supersedes the earlier Fugu-default assumption in `openclaw-setup.md`. Codex's
+    only role elsewhere is gstack's optional review "outside voice" — NOT the loop executor.
+  - Next agent: implement the 14 P1/P2 tasks in
+    `~/.gstack/projects/NumanIbnMazid-lumen/tasks-eng-review-20260705-131546.jsonl` — start with
+    A2 email fallback + clean-worktree/dedicated-worktree, THEN wire `run.mjs` executor spawn
+    (Claude primary). Do NOT enable real `--live` agent execution until A2 (notify SPOF) is resolved.
+  - Uncommitted: policy core + tests + docs are in the working tree; commit before the loop
+    starts mutating files.
+
+## Latest loop checkpoint — LUM-0031 competitive synthesis
+
+- 2026-07-05 — Competitive synthesis moved to `In Review`:
+  - Replaced future-ticket placeholders in `competitive-feature-matrix.md` with concrete backlog tickets.
+  - Created `LUM-0045` multi-meeting AI chat/search, `LUM-0046` CRM/webhook/export packs, `LUM-0047` clips/shareable moments, and `LUM-0048` audio preprocessing/noise strategy.
+  - Updated status board and roadmap ticket range.
+  - GitHub mirror sync required for `LUM-0031` and `LUM-0045`-`LUM-0048`.
