@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { parseNameOnly, parseNumstatLines, parsePorcelain } from './git.mjs';
+import { isTestFile, parseNameOnly, parseNumstatLines, parsePorcelain } from './git.mjs';
+
+test('isTestFile detects common test/spec paths', () => {
+  assert.equal(isTestFile('scripts/ai-loop/lib/policy.test.mjs'), true);
+  assert.equal(isTestFile('src/foo.spec.ts'), true);
+  assert.equal(isTestFile('apps/desktop/src-tauri/src/speaker_engine/tests.rs'), true);
+  assert.equal(isTestFile('foo_test.go'), true);
+  assert.equal(isTestFile('src/app.ts'), false);
+  assert.equal(isTestFile('docs/readme.md'), false);
+});
 
 test('parsePorcelain extracts paths, handling status codes and renames', () => {
   const out = [

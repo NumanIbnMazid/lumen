@@ -53,6 +53,23 @@ test('self-modification of the loop is always red', () => {
   );
 });
 
+test('"dashboard" does not match the green keyword "board" (word-boundary regression)', () => {
+  // "Dashboard performance" is product UI work — must NOT be green just because
+  // "dashboard" contains the substring "board".
+  assert.equal(
+    classifyTicketRisk({
+      title: 'Dashboard performance and data loading',
+      track: 'dashboard-landing',
+    }),
+    'red'
+  );
+  // A real board ticket is still green.
+  assert.equal(
+    classifyTicketRisk({ title: 'GitHub board automation', track: 'operations' }),
+    'green'
+  );
+});
+
 test('the docs/ ticket PATH does not leak the "doc" green keyword (fail-closed regression)', () => {
   // Every ticket file lives under docs/project/tickets/. A product ticket with
   // no green keyword in its title/track must classify red even though its path
