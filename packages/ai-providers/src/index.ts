@@ -6,6 +6,7 @@
 
 import type { Capability, VendorId } from '@lumen/shared-contracts';
 
+export * from './benchmark.js';
 export * from './routing.js';
 export * from './vendor-seed.js';
 
