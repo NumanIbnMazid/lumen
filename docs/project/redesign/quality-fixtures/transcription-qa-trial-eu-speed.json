@@ -1,0 +1,38 @@
+{
+  "fixtureId": "transcription-smoke-trial-eu-speed",
+  "description": "Trial-plan low-latency smoke fixture. Replace hypothesis/timestamps with live vendor capture during release QA.",
+  "plan": "trial",
+  "region": "eu2",
+  "language": "en",
+  "latencyMode": "speed",
+  "accuracyMode": "standard",
+  "segments": [
+    {
+      "id": "seg-1",
+      "reference": "please start the recording before the standup begins",
+      "hypothesis": "please start the recording before the standup begins",
+      "audioEndMs": 900,
+      "captionFinalizedAtMs": 1240
+    },
+    {
+      "id": "seg-2",
+      "reference": "we need the notes quickly after the call",
+      "hypothesis": "we need the notes quickly after the call",
+      "audioEndMs": 2300,
+      "captionFinalizedAtMs": 2790
+    },
+    {
+      "id": "seg-3",
+      "reference": "latency matters more than perfect punctuation here",
+      "hypothesis": "latency matters more than perfect punctuation here",
+      "audioEndMs": 3600,
+      "captionFinalizedAtMs": 4150
+    }
+  ],
+  "thresholds": {
+    "maxWer": 0.08,
+    "maxCer": 0.04,
+    "maxP50LatencyMs": 550,
+    "maxP95LatencyMs": 650
+  }
+}

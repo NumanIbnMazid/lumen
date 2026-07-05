@@ -1,0 +1,38 @@
+{
+  "fixtureId": "transcription-smoke-managed-us-balanced",
+  "description": "Small deterministic smoke fixture for the transcription QA harness. Replace or extend with live vendor captures for release QA.",
+  "plan": "pro",
+  "region": "us1",
+  "language": "en",
+  "latencyMode": "balanced",
+  "accuracyMode": "enhanced",
+  "segments": [
+    {
+      "id": "seg-1",
+      "reference": "hello team welcome to the weekly planning meeting",
+      "hypothesis": "hello team welcome to the weekly planning meeting",
+      "audioEndMs": 1200,
+      "captionFinalizedAtMs": 1680
+    },
+    {
+      "id": "seg-2",
+      "reference": "today we need to review launch risks and owners",
+      "hypothesis": "today we need to review launch risk and owners",
+      "audioEndMs": 3400,
+      "captionFinalizedAtMs": 4090
+    },
+    {
+      "id": "seg-3",
+      "reference": "please capture the action items before we leave",
+      "hypothesis": "please capture the action items before we leave",
+      "audioEndMs": 5200,
+      "captionFinalizedAtMs": 6010
+    }
+  ],
+  "thresholds": {
+    "maxWer": 0.08,
+    "maxCer": 0.04,
+    "maxP50LatencyMs": 750,
+    "maxP95LatencyMs": 1000
+  }
+}
