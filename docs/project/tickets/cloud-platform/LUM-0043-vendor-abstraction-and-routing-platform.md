@@ -145,3 +145,14 @@ Vendors are hardcoded: `packages/shared-contracts/src/providers.ts` fixes `PROVI
        `previewVendorChangeSideEffects` + `validateRoutingPolicy`.
     4. `stt.live` capability is temp-token provisioning (NOT a server transcriber) — needs its own
        access-provisioning shape, not a batch-style adapter.
+
+- 2026-07-05 — Loop checkpoint (autoplan #1 done — live path is REAL, not theater):
+  Routed the live batch-transcription handler (`apps/api/src/app.ts /transcribe/batch`) through
+  the vendor resolver: when `deps.routingPolicy` is present it resolves the `stt.batch` vendor via
+  `resolveVendorChain`, runs through `SpeechmaticsBatchAdapter`, and attributes usage to the
+  resolved vendor (`metadata.routedVendor`). Backward-compatible (no policy → legacy direct path).
+  Wired the default policy in `server.ts`. Verification: whole-repo `pnpm typecheck` 14/14;
+  `@lumen/api` **144 tests** (added a routed-path test). This closes the autoplan finding that the
+  platform was "control-plane theater" until production traffic exercised the resolver.
+  Next: persist/serve the dashboard-owned policy in signed config (replacing the default), then the
+  observability recorder `provider` field widening to open VendorId.
