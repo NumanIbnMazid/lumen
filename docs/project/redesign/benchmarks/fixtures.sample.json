@@ -1,0 +1,26 @@
+[
+  {
+    "id": "bn-basic-greeting",
+    "language": "bn",
+    "codeSwitching": false,
+    "reference": "আমি ভালো আছি আপনি কেমন আছেন",
+    "hypothesis": "আমি ভাল আছি আপনি কেমন আছেন",
+    "vendorId": "speechmatics"
+  },
+  {
+    "id": "bn-en-code-switch-meeting",
+    "language": "bn",
+    "codeSwitching": true,
+    "reference": "আমরা আগামীকাল সকাল দশটায় meeting শুরু করব এবং agenda আগে পাঠাব",
+    "hypothesis": "আমরা আগামীকাল সকাল দশটায় মিটিং শুরু করব এবং এজেন্ডা আগে পাঠাব",
+    "vendorId": "speechmatics"
+  },
+  {
+    "id": "en-clean-control",
+    "language": "en",
+    "codeSwitching": false,
+    "reference": "let us review the quarterly numbers before the client call",
+    "hypothesis": "let us review the quarterly numbers before the client call",
+    "vendorId": "assemblyai"
+  }
+]
