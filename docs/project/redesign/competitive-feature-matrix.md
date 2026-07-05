@@ -40,6 +40,11 @@ This matrix converts competitor observations into Lumen decisions. It is not a c
 | Note templates | Granola's template-driven notes are its core loop. | **Already built ✓** (desktop `summary_custom_template` + prompt library). Keep parity when redesigning surfaces. | Done | `LUM-0034` surfaces |
 | Language auto-detect + manual | Otter/Fireflies auto-detect; owner requires auto + manual + mixed-language sessions. | **Must match.** Multilingual-first: popular languages, auto-detect, manual pick, code-switching in general. | P0 | `LUM-0051` |
 
+> **Granular companion:** `competitive-feature-deep-dive.md` (2026-07-05) — per-app inventory of
+> small features, UX details, edge cases, exact plan limits, and consent flows for all 7 apps,
+> with an Adopt/Adapt/Skip plan mapping ~45 details onto tickets. This matrix stays strategic;
+> the deep dive is the ticket-level requirements source.
+
 ### Coverage verification (2026-07-05, CEO/eng review pass)
 
 All 7 input products re-audited feature-by-feature against this matrix: Jamie (bot-free ✓, assistant
