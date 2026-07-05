@@ -231,6 +231,37 @@ describe('/me/entitlements', () => {
   });
 });
 
+describe('/me/paid-path-status', () => {
+  it('reports enabled paid-path capabilities for a Pro user', async () => {
+    const res = await createApp(makeDeps()).request('/me/paid-path-status', auth('tok-pro'));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      planSlug: string;
+      capabilities: { key: string; enabled: boolean }[];
+    };
+    expect(body.planSlug).toBe('pro');
+    expect(body.capabilities.map((c) => c.key)).toEqual([
+      'capture',
+      'transcript.batch',
+      'transcript.ai',
+      'correction.sync',
+    ]);
+    expect(body.capabilities.every((c) => c.enabled)).toBe(true);
+  });
+
+  it('blocks the whole path for a user with no plan', async () => {
+    const res = await createApp(makeDeps()).request('/me/paid-path-status', auth('tok-free'));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { capabilities: { enabled: boolean }[] };
+    expect(body.capabilities.every((c) => !c.enabled)).toBe(true);
+  });
+
+  it('rejects unauthenticated access', async () => {
+    const res = await createApp(makeDeps()).request('/me/paid-path-status');
+    expect(res.status).toBe(401);
+  });
+});
+
 describe('/me/config', () => {
   it('returns signed managed config', async () => {
     const deps = makeDeps();

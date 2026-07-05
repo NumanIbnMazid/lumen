@@ -19,12 +19,14 @@ import {
   detectDrift,
   llmCostUsd,
   lookupVendorReference,
+  paidPathCapabilities,
   previewVendorChangeSideEffects,
 } from '@lumen/billing-core';
 import { MetricsRegistry } from '@lumen/observability-core';
 import { DEFAULT_OBSERVABILITY_CONFIG } from '@lumen/observability-core';
 import type {
   ApiCallLogQuery,
+  PaidPathStatus,
   PlanRevision,
   ProviderRateCard,
   UsageEvent,
@@ -294,6 +296,27 @@ export function createApp(deps: AppDeps): Hono {
       alg: 'ed25519',
       keyId: deps.env.signingKeyId,
     });
+  });
+
+  // Per-user paid-path readiness (LUM-0043 paid path). One authed read the
+  // desktop first-run + support use to see which paid-path capabilities are
+  // enabled and why any are blocked. Composes the real enforcement gates.
+  app.get('/me/paid-path-status', async (c) => {
+    const user = await authed(c.req.header('authorization'), deps);
+    if (!user) return c.json({ error: 'unauthorized' }, 401);
+    const at = now();
+    const snapshot = await buildEntitlement(deps.store, user.userId, at, deps.env.snapshotTtlMs);
+    const activeSessions = await deps.store.getActiveSessionCount(user.userId);
+    const status: PaidPathStatus = {
+      userId: user.userId,
+      planSlug: snapshot.planSlug,
+      status: snapshot.status,
+      generatedAt: at,
+      minutesRemaining: snapshot.minutesRemaining,
+      aiCreditsRemaining: snapshot.aiCreditsRemaining,
+      capabilities: paidPathCapabilities(snapshot, { activeSessions, nowMs: at }),
+    };
+    return c.json(status);
   });
 
   app.get('/me/config', async (c) => {

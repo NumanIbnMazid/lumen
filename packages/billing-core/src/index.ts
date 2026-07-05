@@ -36,9 +36,12 @@ export {
   canStartLiveSession,
   checkFeature,
   isSnapshotUsable,
+  paidPathCapabilities,
   WARN_FRACTION,
   type EnforcementDecision,
   type EnforcementLevel,
+  type PaidPathCapabilityStatus,
+  type PaidPathStatusOptions,
 } from './quota.js';
 
 export {
