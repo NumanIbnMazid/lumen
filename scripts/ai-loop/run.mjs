@@ -18,15 +18,29 @@
 // See docs/project/redesign/ai-loop-engineering.md and the LUM-0040 design doc.
 import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { loadTickets, selectNextTicket } from './lib/board.mjs';
 import { classifyResult, estimateTokens, retryDelaySeconds } from './lib/budget.mjs';
-import { appendRunLog, buildContextBundle, writeCheckpoint } from './lib/context.mjs';
+import {
+  LOOP_RUNS_DIR,
+  appendRunLog,
+  buildContextBundle,
+  writeCheckpoint,
+} from './lib/context.mjs';
 import { resolveExecutor, runExecutor } from './lib/executor.mjs';
 import { changedFilesSince, changedLinesSince, headSha, isWorktreeClean } from './lib/git.mjs';
 import { checkDiffScope, scanSecrets } from './lib/guard.mjs';
 import { notifyOwner } from './lib/notify.mjs';
 import { decideTurn, preflightLive } from './lib/orchestrate.mjs';
 import { allowRedUnattended, parseVerificationCommands, resolveMode } from './lib/policy.mjs';
+import {
+  DEFAULT_DAILY_CAP,
+  dailyTotal,
+  loadState,
+  overDailyCap,
+  recordTokens,
+  saveState,
+} from './lib/state.mjs';
 
 function parseArgs(argv) {
   const args = {
@@ -181,6 +195,26 @@ function main() {
     return;
   }
 
+  // Daily token-budget guard (persistent, crash-safe, dedupes retries).
+  const stateFile = join(LOOP_RUNS_DIR, 'loop-state.json');
+  const today = new Date().toISOString().slice(0, 10); // UTC date
+  const dailyCap = Number(process.env.LUMEN_LOOP_DAILY_CAP ?? DEFAULT_DAILY_CAP);
+  let loopState = loadState(stateFile);
+  if (overDailyCap(loopState, today, dailyCap)) {
+    console.error(
+      `Daily token budget reached (${dailyTotal(loopState, today)}/${dailyCap} for ${today}). Stopping — resets at UTC midnight.`
+    );
+    appendRunLog({
+      event: 'budget_stop',
+      mode,
+      branch,
+      ticket: ticket.id,
+      day: today,
+      cap: dailyCap,
+    });
+    return;
+  }
+
   // Execute one turn in the current worktree. (Dedicated-worktree isolation is
   // the next hardening step; today the clean-worktree preflight is the guard.)
   const base = headSha();
@@ -295,6 +329,9 @@ function main() {
   }
   const commit = headSha();
   markInReview(ticket);
+  // Record this turn's token cost against the persistent daily budget (dedupe by commit).
+  loopState = recordTokens(loopState, today, commit ?? base, tokens);
+  saveState(stateFile, loopState);
   const preview = alert(
     {
       ticketId: ticket.id,
