@@ -225,3 +225,13 @@ Do not commit local OpenClaw workspace template files (`HEARTBEAT.md`, `IDENTITY
   - Added `docs/project/redesign/transcription-qa-harness.md` and package scripts `transcription:qa` / `transcription:qa:test`.
   - Verification passed: `pnpm transcription:qa:test`, `pnpm transcription:qa`, Biome check for scripts/package/fixtures.
   - LUM-0018 moved to `In Review`; live vendor QA can replace/extend fixture hypotheses without changing the harness.
+
+
+## Latest loop checkpoint — LUM-0021 launch evidence summary
+
+- 2026-07-05 — Launch readiness evidence hygiene slice complete:
+  - Added `tests/e2e/scripts/launch-smoke-summary.mjs` and test.
+  - Added package scripts `smoke:launch:summary` and `smoke:launch:summary:test`.
+  - Updated launch checklist/setup guide with the summary command.
+  - Verification passed: `pnpm smoke:launch:summary:test`, `pnpm smoke:launch:summary -- --limit 1`, Biome check for touched scripts/package.
+  - LUM-0021 moved to `In Review`; strict staging smoke with real vendor/Paddle credentials remains required before `Done`.
