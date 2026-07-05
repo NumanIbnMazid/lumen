@@ -1,6 +1,6 @@
 # Lumen ticket status board
 
-**Updated:** 2026-07-05 (LUM-0030 command center moved to In Review)
+**Updated:** 2026-07-05 (LUM-0031 competitive synthesis moved to In Review)
 **Rule:** Update this board whenever a ticket status changes.
 
 ## Done
@@ -32,7 +32,6 @@
 
 | Ticket | Title | Track | Priority | Notes |
 |---|---|---|---|---|
-| [LUM-0031](./tickets/dashboard-landing/LUM-0031-competitive-product-research-and-feature-synthesis.md) | Competitive product research and feature synthesis | dashboard-landing | P0 | Market axes + wedge captured; feature-requirement matrix remains. |
 | [LUM-0032](./tickets/desktop-quality/LUM-0032-speech-vendor-benchmark-and-routing-decision.md) | Speech vendor benchmark and routing decision | desktop-quality | P0 | Vendor landscape captured; measured fixture benchmark remains. |
 | [LUM-0043](./tickets/cloud-platform/LUM-0043-vendor-abstraction-and-routing-platform.md) | Vendor abstraction, capability routing, hot-swap side effects | cloud-platform | P0 | Contracts-first implementation started; shared-contracts slice passing. |
 | [LUM-0040](./tickets/operations/LUM-0040-ai-loop-engineering-and-agent-automation.md) | AI Loop Engineering and agent automation | operations | P0 | Dry-run loop runner + budget/blocker/notify libs + tests landed; live executor gated. |
@@ -44,6 +43,7 @@
 
 | Ticket | Title | Track | Priority | Notes |
 |---|---|---|---|---|
+| [LUM-0031](./tickets/dashboard-landing/LUM-0031-competitive-product-research-and-feature-synthesis.md) | Competitive product research and feature synthesis | dashboard-landing | P0 | Competitive matrix and child backlog tickets `LUM-0045`-`LUM-0048` created. |
 | [LUM-0030](./tickets/operations/LUM-0030-lumen-2-redesign-program-command-center.md) | Lumen 2.0 redesign program command center | operations | P0 | Program plan, handoff, roadmap phase, status board, and gstack workflow are in place. |
 | [LUM-0025](./tickets/desktop-quality/LUM-0025-speaker-correction-negative-learning.md) | Speaker correction: negative learning | desktop-quality | P0 | Manual QA protocol added; automated reassign/speaker/typecheck verification passes; live wrong-match evidence remains before Done. |
 | [LUM-0021](./tickets/operations/LUM-0021-launch-qa-and-release-readiness.md) | Launch QA and release readiness | operations | P0 | Launch smoke evidence summarizer added; strict staging vendor/Paddle smoke remains before Done. |
@@ -65,6 +65,10 @@
 | [LUM-0039](./tickets/cloud-platform/LUM-0039-payment-gateway-and-global-subscription-review.md) | Payment gateway and global subscription review | cloud-platform | P0 |
 | [LUM-0041](./tickets/operations/LUM-0041-privacy-security-compliance-redesign-review.md) | Privacy, security, and compliance redesign review | operations | P0 |
 | [LUM-0042](./tickets/desktop-quality/LUM-0042-quality-regression-fixtures-and-design-qa-harness.md) | Quality regression fixtures and design QA harness | desktop-quality | P1 |
+| [LUM-0045](./tickets/dashboard-landing/LUM-0045-multi-meeting-ai-chat-and-search.md) | Multi-meeting AI chat and semantic search | dashboard-landing | P1 |
+| [LUM-0046](./tickets/dashboard-landing/LUM-0046-crm-webhook-and-export-automation-packs.md) | CRM, webhook, and export automation packs | dashboard-landing | P2 |
+| [LUM-0047](./tickets/dashboard-landing/LUM-0047-meeting-clips-and-shareable-moments.md) | Meeting clips and shareable moments | dashboard-landing | P2 |
+| [LUM-0048](./tickets/desktop-quality/LUM-0048-audio-preprocessing-and-noise-reduction-strategy.md) | Audio preprocessing and noise reduction strategy | desktop-quality | P2 |
 | [LUM-0023](./tickets/desktop-quality/LUM-0023-regression-fixtures-for-core-quality.md) | Regression fixtures for transcription/speaker/sync | desktop-quality | P1 |
 
 ## Blocked

@@ -23,13 +23,13 @@ This matrix converts competitor observations into Lumen decisions. It is not a c
 | AI summary | All major products provide summary/action items. | **Must match.** Recap, action items, decisions, risks, follow-ups. | P0 | Follow-up from `LUM-0034` / cloud LLM tickets |
 | Personal notes + AI enhancement | Granola's taste advantage is calm personal notes augmented by AI. | **Differentiate.** Private notes are first-class and can guide recap generation without exposing raw notes by default. | P0 | `LUM-0034` |
 | Team searchable archive | Fireflies/Otter provide workspace search and knowledge base. | **Must match.** Search meetings, speakers, decisions, action items; cloud synced. | P0 | `LUM-0033`, `LUM-0034` |
-| Multi-meeting AI chat | Fireflies/tl;dv trend toward meeting knowledge Q&A. | **Differentiate later.** Build after sync/search foundation. | P1 | New ticket after `LUM-0033` |
+| Multi-meeting AI chat | Fireflies/tl;dv trend toward meeting knowledge Q&A. | **Differentiate later.** Build after sync/search foundation. | P1 | `LUM-0045` |
 | Speaker identification | Market has labels, but repair UX is weak. | **Differentiate.** Speaker Studio: reassign, merge/split, negative learning, voice match, confidence queue. | P0 | `LUM-0034`, `LUM-0032`, existing `LUM-0017/0025` |
 | Bengali + code-switching | Category appears broad-language but shallow for Bengali/code-switching. | **Differentiate.** Bengali and multilingual spoken situations are core benchmark gates. | P0 | `LUM-0032`, `LUM-0043` |
 | Vendor routing | Competitors hide vendor choices. Owner requires configurability. | **Differentiate internally.** Dashboard hot-swap per capability; multi-vendor routing; margin-safe. | P0 | `LUM-0043`, `LUM-0037` |
-| CRM workflows | Fireflies/Fathom/tl;dv target sales. | **Later / persona-specific.** Ship generic webhooks/exports first; CRM packs later. | P2 | Future integrations ticket |
-| Clips/reels | Fathom/tl;dv use clips for sharing moments. | **Later.** Useful after transcript timestamps and permissions are robust. | P2 | Future ticket |
-| Noise cancellation | Krisp owns this category. | **Partner/integrate later.** Do not build deep noise cancellation now; support pre-processing hook. | P2 | Future audio quality ticket |
+| CRM workflows | Fireflies/Fathom/tl;dv target sales. | **Later / persona-specific.** Ship generic webhooks/exports first; CRM packs later. | P2 | `LUM-0046` |
+| Clips/reels | Fathom/tl;dv use clips for sharing moments. | **Later.** Useful after transcript timestamps and permissions are robust. | P2 | `LUM-0047` |
+| Noise cancellation | Krisp owns this category. | **Partner/integrate later.** Do not build deep noise cancellation now; support pre-processing hook. | P2 | `LUM-0048` |
 | Calendar notifications | Krisp/Fathom/Fireflies all use meeting context. | **Must match.** Upcoming meetings, start notifications, auto-title. | P0 | `LUM-0035` |
 | Mute-state reflection | Owner request; platform-specific and fragile. | **Investigate.** Support where official APIs/OS state allow; never promise universal control. | P1 | `LUM-0035` |
 | Admin/operator console | Fireflies/Otter enterprise expectations; Lumen has vendor/billing ops needs. | **Differentiate.** Vendor routing, margin, usage, support export, audit. | P0 | `LUM-0037`, `LUM-0043` |
@@ -66,7 +66,7 @@ This matrix converts competitor observations into Lumen decisions. It is not a c
 6. Comparisons — honest alternatives to Fireflies/Otter/Fathom/tl;dv/Granola/Jamie/Krisp.
 7. Download / onboarding — choose plan, install desktop, first meeting success.
 
-## Follow-up implementation tickets to create after /autoplan
+## Follow-up implementation tickets
 
 - Desktop Today + Live Meeting shell.
 - Desktop Meetings search/archive.
@@ -75,4 +75,8 @@ This matrix converts competitor observations into Lumen decisions. It is not a c
 - Dashboard Vendor Registry + Routing Policy (`LUM-0043` implementation slices).
 - Landing SEO page map and first content pages.
 - Calendar integration proof of concept.
-- Multi-meeting AI chat/search after sync foundation.
+- Multi-meeting AI chat/search after sync foundation (`LUM-0045`).
+- CRM/export automation packs (`LUM-0046`).
+- Meeting clips/shareable moments (`LUM-0047`).
+- Audio preprocessing/noise-reduction strategy (`LUM-0048`).
+

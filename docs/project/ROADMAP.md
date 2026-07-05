@@ -90,7 +90,7 @@ Key outcomes:
 
 **Objective:** Redesign the product from strategy through ship using the gstack loop, with durable tickets and agent handoff so work can continue across AI models/providers.
 
-**Tickets:** LUM-0030 through LUM-0043  
+**Tickets:** LUM-0030 through LUM-0048
 **Status:** In Progress / Todo.
 
 Key outcomes:

@@ -59,6 +59,10 @@ Gemini 2.5 Flash Lite -> $0.10 / 1M -> $0.40 / 1M -> gemini-2.5-flash-lite
 
 ## Others
 
+## codex fugu in full access mode
+
+codex-fugu --sandbox danger-full-access --ask-for-approval never
+
 ### Windows ARM Dependencies
 
 - Visual Studio Build Tools
