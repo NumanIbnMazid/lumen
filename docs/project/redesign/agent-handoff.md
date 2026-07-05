@@ -252,6 +252,33 @@ Do not commit local OpenClaw workspace template files (`HEARTBEAT.md`, `IDENTITY
   - No code touched; child implementation continues in follow-up tickets.
 
 
+## Latest loop checkpoint — LUM-0040 hardening + notifications live
+
+- 2026-07-05 — Claude Fable 5 continued the loop hardening:
+  - **Both notification channels now work.** WhatsApp confirmed received by owner. Email
+    wired via **msmtp + Gmail SMTP** (app password in macOS Keychain, not on disk); real
+    test email delivered (0 msmtp errors). `notify-email.sh` logs locally AND sends real
+    email; a send failure never breaks the loop. Setup in `AUTOMATION.md` §6.
+  - **New root doc:** `AUTOMATION.md` — full usage guide (modes, commands, safety, notify,
+    troubleshooting).
+  - **Skip-red-to-green selection:** the loop now advances on green work instead of halting
+    when a red ticket sits on top (`pickRunnable`), tracking skipped reds for a starvation
+    nudge after N green cycles. NOTE: right now ALL 6 actionable tickets classify red (real
+    vendor/UI/infra work), so in `full` mode the loop correctly gates+stops — there is no
+    safe green actionable ticket. Mark a docs/fixtures ticket `Ready` to give the loop green work.
+  - **Assertion-integrity guard wired** (rejects turns that weaken/delete existing test
+    assertions, via `git show base:path` vs worktree).
+  - **Classifier fix:** word-boundary matching — "dashboard" no longer matches green keyword
+    "board". Regression tests added.
+  - New tested libs: `state.mjs` (persistent daily budget + starvation), `guard.mjs`,
+    `git.mjs`, `orchestrate.mjs`, `executor.mjs`, `minimatch.mjs`, `policy.mjs`.
+    `pnpm loop:test` → **88 pass**. 10 commits this session.
+  - **Dedicated per-ticket worktree: deliberately deferred.** A fresh git worktree lacks
+    installed deps (node_modules / cargo target), so verification can't run there without an
+    expensive per-turn install. The clean-worktree preflight + per-ticket WIP commit already
+    provide the isolation value for a solo, review-gated flow. Revisit as a per-ticket BRANCH
+    (not worktree) if multi-turn parallelism is needed.
+
 ## Latest loop checkpoint — LUM-0040 first live run + fixes
 
 - 2026-07-05 — Ran `node scripts/ai-loop/run.mjs --live` for real (Claude Fable 5).
