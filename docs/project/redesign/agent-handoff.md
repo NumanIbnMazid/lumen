@@ -284,16 +284,27 @@ BACKEND vendor platform (LUM-0043) is now essentially COMPLETE: registry, 3 adap
 default policy, vendor seed, validation, diff, summary, PERSISTENCE (store get/set + validated PUT),
 LIVE-PATH routing, /admin/vendors, recorder widened to open VendorId, audit trail. All verified.
 
-6. [NEXT — safe backend polish] Seed-persist the default routing policy on server boot: in
-   buildDeps/server startup, if `store.getRoutingPolicy()` is null, `setRoutingPolicy(default)`
-   once so the stored policy becomes the single source of truth and the editor/preview always
-   load a concrete versioned policy (today the batch handler + admin GET fall back to the
-   in-memory default, which is correct but leaves nothing for the editor to diff against on a
-   fresh DB). Bounded + verifiable: idempotent (only writes when absent), add a server/db test.
-   Touch apps/api only. After this, the vendor-platform backend has no further safe autonomous
-   slices — everything left is OWNER-GATED: (a) SCOPE-CUT decision (ship one paid path vs full
-   surface), (b) LUM-0032 Bengali benchmark (needs real audio), (c) dashboard vendor UI (visual
-   taste), (d) desktop themes LUM-0034 (visual taste). Notify + pause when 6 is done.
+6. [DONE] Seed-persist the default routing policy on server boot. Added
+   `apps/api/src/services/seed-routing-policy.ts` (`ensureDefaultRoutingPolicy(store, at)` —
+   writes the default only when `getRoutingPolicy()` is null; returns whether it seeded) and
+   wired it into `buildDeps` after store creation. Idempotent: restarts and operator-edited
+   policies are never clobbered. The editor/preview now always load a concrete versioned policy
+   on a fresh DB. 2 new tests (seeds-when-empty, idempotent-never-overwrites), 160 api pass,
+   typecheck clean, commit 57eeb05.
+
+*** VENDOR-PLATFORM BACKEND (LUM-0043) IS FULLY COMPLETE — SAFE AUTONOMOUS RUNWAY DRAINED. ***
+   Delivered this autonomous run: registry + 3 adapters, resolver, default policy, vendor seed,
+   validation, diff, summary, persistence (get/set + validated PUT), live-path routing,
+   GET /admin/vendors, GET/PUT/POST-preview /admin/routing-policy, audit trail, recorder widened
+   to open VendorId, boot-time seed, operator/dev guide (vendor-platform.md). All verified, all
+   committed, nothing pushed.
+
+7. [NEXT — OWNER-GATED, blocked] No safe autonomous backend slices remain. Everything left needs
+   the owner: (a) SCOPE-CUT decision (ship one narrow paid path vs full surface); (b) LUM-0032
+   Bengali benchmark (needs real audio); (c) dashboard vendor UI LUM-0037 (visual taste);
+   (d) desktop themes LUM-0034 (visual taste); (e) billing side-effect margin deltas need a
+   per-capability COGS/SKU mapping decision (currently 0 — see vendor-change.ts). Owner notified
+   on WhatsApp + email; loop PAUSED (no wakeup scheduled) — resume on any of the above.
 5. Then (skeleton, after live path): dashboard vendor UI (LUM-0037) consuming /admin/vendors.
 6. Owner-gated / parallel: LUM-0032 Bengali benchmark (needs real audio).
 
