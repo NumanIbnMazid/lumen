@@ -521,20 +521,29 @@ sent per the notification policy — surfaced to the owner in-session instead. *
    /sync/* + reconciler as the future mobile/web path; do not wire into desktop. Reconciler
    (ce68c61) is a harmless pure fn either way.
 
-*** OWNER DECISION NEEDED (LUM-0033, P0): which cloud data-plane owns speaker/content sync — unify
-on the redesign's Postgres control plane (retire Turso, big migration) OR keep a clean two-plane
-boundary (Turso=content, Postgres=control) and scope the new /sync/* to mobile/web? This gates all
-further desktop sync wiring and is the owner's explicit "define boundaries before implementing"
-call. Not cost/account, so no interrupt sent per policy — surfaced in-session + decision log. ***
+*** LUM-0033 RESOLVED (CEO review 2026-07-05, decision 9b2ff08e): ONE data plane — Postgres/apps-api
+becomes the single content-sync source of truth, retiring Turso via a PHASED, flag-gated,
+rollback-safe migration (voice_profile first: dual-write + read-verify behind LUMEN_SYNC_PLANE=
+postgres, Turso fallback until verified, then retire). Interim: do NOT wire /sync/* into desktop
+Turso tables. New endpoints serve mobile/web now. Full decision + phased plan in the LUM-0033
+ticket (now Ready). This unblocks the migration DIRECTION; the migration itself is follow-up
+tickets (a)-(d) in LUM-0033, each ≤1-3 days — larger than a single unsupervised heartbeat slice. ***
 
-24. [NEXT — small safe-hardening only; substantive work is owner-gated] The paid path, operator UI,
-   landing, benchmark, AI loop, desktop sync CLIENT + reconciler are all COMPLETE. Everything
-   substantive left needs the owner (LUM-0033 data-plane decision, D-level product/UX, real Bengali
-   audio, account/infra). Remaining safe autonomous slices (ONE per heartbeat, then idle — do not
-   manufacture work): (a) Rust test asserting sync push payloads never carry embedding/voiceprint
-   data (privacy invariant); (b) api contract-parity test (/sync/* + /me/paid-path-status JSON ↔
-   published zod schemas); (c) a top-level REDESIGN-STATUS.md program summary for the owner. After
-   these, STOP — real progress requires an owner decision.
+24. [DONE] Privacy-invariant Rust test (commit 2be8509) — sync push payloads carry only an opaque
+   embeddingRef handle, exact-key allow-list, no voiceprint/vector/identifier keys. 11 sync tests.
+
+25. [NEXT] First LUM-0033 migration slice (a): desktop voice_profile dual-write behind
+   `LUMEN_SYNC_PLANE=postgres`. Phased + rollback-safe per the LUM-0033 decision. Bounded scope for
+   ONE slice: add the flag read (env, default `turso`) + a `voice_profile`-only path that, WHEN the
+   flag is `postgres`, ALSO pushes the profile via `cloud::sync::push_named_speakers` (dual-write;
+   Turso remains primary) and logs the SyncOutcome — NO read cutover, NO Turso removal yet. INSPECT
+   first: where voice_profile writes happen (the rename/enroll path) + how existing flags are read
+   (option_env!/std::env in api_client.rs). Do NOT touch the live SpeakerEngine merge. Add a cargo
+   test for the flag parse + that dual-write is gated off by default. If the write-site wiring turns
+   out to touch the engine or is taste-heavy, DEFER to a follow-up ticket and instead take the last
+   safe-hardening slice: api contract-parity test (/sync/* + /me/paid-path-status JSON ↔ published
+   zod schemas). After that, the autonomous runway is drained — real progress needs the owner
+   (execute the multi-slice LUM-0033 migration, real Bengali audio, or account/infra).
 
 15. [AFTER 14] Vendor-routing EDITOR slice: edit mode on VendorRoutingPage (change primary/
    fallbacks/selectors per capability) → POST /admin/routing-policy/preview panel (show margin
