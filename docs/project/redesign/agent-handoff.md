@@ -265,13 +265,20 @@ After each: package typecheck + tests, commit (lowercase-leading subject!), upda
 4. [DONE] Widened usage/observability `provider` field (ApiCallLogEntry/Query/Summary + admin
    VendorUsageKind/ProviderSummary) from the closed enum to open VendorId; dropped the app.ts
    narrowing. Superset change, whole-repo 14/14, 150 api + 24 contract tests.
-5. [NEXT] Dashboard vendor view (LUM-0037), SKELETON-first per autoplan: a read-only admin page
-   that fetches GET /admin/vendors and renders the vendor table (id, status, capabilities, Bengali)
-   + the per-capability routing summary. Minimal, no editing yet. Find the dashboard app
-   (apps/dashboard), mirror an existing admin page pattern, run its typecheck+tests. IF the frontend
-   is too taste-heavy to do well unsupervised, do a backend slice instead: a POST
-   /admin/routing-policy/preview that runs diffRoutingPolicies + previewVendorChangeSideEffects
-   (billing-core) so operators see margin impact before applying a vendor change (Prompt 2).
+5. [SWAPPED->DONE (audit slice)] Dashboard vendor view + billing-preview BOTH deferred as too
+   risky unsupervised (frontend = visual taste, needs owner; billing preview = non-trivial SKU
+   derivation, rate-card SKUs are channel-based not capability:vendor). Instead shipped: audit-log
+   on PUT /admin/routing-policy (records actor + changed-capability diff). 151 api tests.
+
+BACKEND vendor platform (LUM-0043) is now essentially COMPLETE: registry, 3 adapters, resolver,
+default policy, vendor seed, validation, diff, summary, PERSISTENCE (store get/set + validated PUT),
+LIVE-PATH routing, /admin/vendors, recorder widened to open VendorId, audit trail. All verified.
+
+6. [NEXT — OWNER-GATED, autonomous runway thinning] The remaining high-value redesign work needs
+   owner input or is large frontend: (a) SCOPE-CUT decision (ship one paid path vs full surface),
+   (b) LUM-0032 Bengali benchmark (needs real audio), (c) dashboard vendor UI (visual taste),
+   (d) desktop themes LUM-0034 (visual taste). Safe backend polish still available if continuing:
+   GET /admin/routing-policy (raw policy for the editor); seed-persist the default policy on boot.
 5. Then (skeleton, after live path): dashboard vendor UI (LUM-0037) consuming /admin/vendors.
 6. Owner-gated / parallel: LUM-0032 Bengali benchmark (needs real audio).
 
