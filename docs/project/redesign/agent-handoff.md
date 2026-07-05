@@ -404,16 +404,29 @@ commit 686843e). Grounded finding: dashboard = React 18 + Vite + Tailwind v4 + r
 Spinner/AdminGuidePanel) + admin-api.ts (adminGet/Post/Put). An existing VendorOpsPage already
 covers usage/cost, so routing gets its OWN page (config != usage). Decision logged 71a8e34e.
 
-14. [NEXT] Build read-only `VendorRoutingPage` (Approach A from the design doc). apps/dashboard
-   only: (a) `admin-api.ts` add `fetchVendors()` → GET /admin/vendors (types from
-   @lumen/shared-contracts); (b) `pages/VendorRoutingPage.tsx` — PageHeader + AdminGuidePanel,
-   vendor registry AdminTable (id, status Badge, Bengali Badge, capabilities) + routing-summary
-   AdminTable (capability, primary vendor, primary-active Badge, fallbacks, Bengali-selector
-   Badge), loading/empty/error states, policyVersion in header; (c) nav.ts + App.tsx route
-   ("Vendor Routing"); (d) tests mirroring existing lib tests + whatever component render the
-   dashboard test setup supports. Verify `pnpm --filter @lumen/dashboard typecheck` AND its
-   tests. Reuse the kit — do NOT add frontend deps. If a real visual-taste call arises, decide
-   via /design-review, don't pause.
+14. [DONE] Read-only `VendorRoutingPage` shipped (commit f495cdc). apps/dashboard only:
+   `admin-api.ts` `fetchVendors()` + local RoutingSummaryRow/AdminVendorsResponse types (mirrored
+   so the bundle doesn't pull @lumen/ai-providers); `pages/VendorRoutingPage.tsx` (independent
+   fetch w/ AbortController, StatCards for active-vendors/Bengali-routes/inactive-primaries,
+   capability-routing AdminTable + vendor-registry AdminTable, loading/error/empty states,
+   policyVersion in header); pure `lib/vendor-routing-view.ts` helpers (capabilityLabel,
+   vendorStatusTone, vendorName, primaryHealthTone — inactive primary flagged DANGER) + 4 tests;
+   nav.ts + App.tsx route + nav.test assertion. Reused the component kit, no new deps. 24
+   dashboard tests, typecheck clean. FIRST frontend slice of the redesign landed.
+
+15. [NEXT] Vendor-routing EDITOR on VendorRoutingPage (the mutating slice; preview-before-PUT is
+   MANDATORY per design-doc premise 4). apps/dashboard + admin-api only: (a) admin-api add
+   `fetchRoutingPolicy()` (GET /admin/routing-policy → { policy }), `previewRoutingPolicy(policy)`
+   (POST /admin/routing-policy/preview → { changes, previews }), `putRoutingPolicy(policy)` (PUT
+   → { ok, policyVersion, changes } | 422 { problems }); (b) edit mode: per-capability change the
+   primary vendor from a select of registry vendors that advertise the capability + are active
+   (mirror validateRoutingPolicy client-side to disable invalid picks), bump version; (c) a
+   Preview panel that calls preview and renders margin deltas + missingRateCardSkus +
+   requiresPricingVerification BEFORE the Save/PUT is enabled; (d) handle 422 problems + success
+   (re-fetch, toast). Keep fallbacks/selectors read-only in this slice (primary-swap only) to stay
+   bounded. Tests: pure helpers (client-side validity filter, preview-summary formatting).
+   Verify dashboard typecheck + tests. After: correction-leg desktop Rust hookup OR entitlement
+   polish — pick per first-paid-cohort load-bearing-ness.
 
 15. [AFTER 14] Vendor-routing EDITOR slice: edit mode on VendorRoutingPage (change primary/
    fallbacks/selectors per capability) → POST /admin/routing-policy/preview panel (show margin
