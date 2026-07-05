@@ -7,6 +7,8 @@ import type {
   AuditLogEntry,
   BillingTransaction,
   ConfigRolloutJob,
+  NamedSpeaker,
+  NamedSpeakerWrite,
   PlanRevision,
   PricingAlert,
   PricingMonitorStatus,
@@ -207,4 +209,14 @@ export interface ControlPlaneStore {
     | { status: 'conflict'; server: SpeakerCorrection }
   >;
   listSpeakerCorrections(userId: string, meetingId?: string): Promise<SpeakerCorrection[]>;
+
+  // Named-speaker profile sync (LUM-0025, correction leg). Same per-row OCC
+  // contract as speaker corrections: the label graph syncs, embeddings stay local.
+  upsertNamedSpeaker(
+    userId: string,
+    write: NamedSpeakerWrite
+  ): Promise<
+    { status: 'applied'; speaker: NamedSpeaker } | { status: 'conflict'; server: NamedSpeaker }
+  >;
+  listNamedSpeakers(userId: string): Promise<NamedSpeaker[]>;
 }

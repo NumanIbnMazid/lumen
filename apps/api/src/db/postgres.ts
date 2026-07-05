@@ -12,6 +12,8 @@ import type {
   AuditLogEntry,
   BillingTransaction,
   ConfigRolloutJob,
+  NamedSpeaker,
+  NamedSpeakerWrite,
   PlanRevision,
   PricingAlert,
   PricingMonitorStatus,
@@ -249,6 +251,20 @@ export class PostgresStore implements ControlPlaneStore {
     await this.pool.query(`
       create index if not exists speaker_correction_meeting_idx
         on public.speaker_correction (user_id, meeting_id)
+    `);
+    await this.pool.query(`
+      create table if not exists public.named_speaker (
+        user_id uuid not null references public.app_user (id) on delete cascade,
+        id text not null,
+        display_name text not null,
+        embedding_ref text,
+        created_at timestamptz not null,
+        updated_at timestamptz not null,
+        device_id text not null,
+        revision integer not null check (revision >= 1),
+        synced_at timestamptz not null default now(),
+        primary key (user_id, id)
+      )
     `);
     await this.pool.query('alter table public.live_session enable row level security');
     await this.pool.query('alter table public.app_config enable row level security');
@@ -1510,6 +1526,86 @@ export class PostgresStore implements ControlPlaneStore {
     );
     return rows.map(rowToSpeakerCorrection);
   }
+
+  async upsertNamedSpeaker(
+    userId: string,
+    write: NamedSpeakerWrite
+  ): Promise<
+    { status: 'applied'; speaker: NamedSpeaker } | { status: 'conflict'; server: NamedSpeaker }
+  > {
+    const { baseRevision, ...content } = write;
+    if (!isPersistableUserId(userId)) {
+      return { status: 'conflict', server: { ...content, revision: 0 } };
+    }
+    const values = [
+      userId,
+      content.id,
+      content.displayName,
+      content.embeddingRef,
+      content.createdAt,
+      content.updatedAt,
+      content.deviceId,
+    ];
+    // Split create/update so a baseRevision > 0 write against a missing row
+    // conflicts instead of silently creating (matches the memory store).
+    const { rows } =
+      baseRevision === 0
+        ? await this.pool.query(
+            `insert into named_speaker
+               (user_id, id, display_name, embedding_ref, created_at, updated_at,
+                device_id, revision, synced_at)
+             values ($1,$2,$3,$4,to_timestamp($5/1000.0),to_timestamp($6/1000.0),$7,1,now())
+             on conflict (user_id, id) do nothing
+             returning *`,
+            values
+          )
+        : await this.pool.query(
+            `update named_speaker set
+               display_name = $3,
+               embedding_ref = $4,
+               created_at = to_timestamp($5/1000.0),
+               updated_at = to_timestamp($6/1000.0),
+               device_id = $7,
+               revision = $8,
+               synced_at = now()
+             where user_id = $1 and id = $2 and revision = $9
+             returning *`,
+            [...values, baseRevision + 1, baseRevision]
+          );
+    if (rows[0]) return { status: 'applied', speaker: rowToNamedSpeaker(rows[0]) };
+    const current = await this.pool.query(
+      'select * from named_speaker where user_id = $1 and id = $2',
+      [userId, content.id]
+    );
+    const server = current.rows[0] ? rowToNamedSpeaker(current.rows[0]) : null;
+    if (!server) return { status: 'conflict', server: { ...content, revision: 0 } };
+    const { revision: _rev, ...serverContent } = server;
+    if (JSON.stringify(serverContent) === JSON.stringify(content)) {
+      return { status: 'applied', speaker: server };
+    }
+    return { status: 'conflict', server };
+  }
+
+  async listNamedSpeakers(userId: string): Promise<NamedSpeaker[]> {
+    if (!isPersistableUserId(userId)) return [];
+    const { rows } = await this.pool.query(
+      'select * from named_speaker where user_id = $1 order by created_at asc',
+      [userId]
+    );
+    return rows.map(rowToNamedSpeaker);
+  }
+}
+
+function rowToNamedSpeaker(r: pg.QueryResultRow): NamedSpeaker {
+  return {
+    id: r.id,
+    displayName: r.display_name,
+    embeddingRef: r.embedding_ref ?? null,
+    createdAt: new Date(r.created_at).getTime(),
+    updatedAt: new Date(r.updated_at).getTime(),
+    deviceId: r.device_id,
+    revision: Number(r.revision),
+  };
 }
 
 function rowToSpeakerCorrection(r: pg.QueryResultRow): SpeakerCorrection {
