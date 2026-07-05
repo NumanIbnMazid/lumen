@@ -31,7 +31,9 @@ import type {
   UsageRollup,
   UserConfigOverrideRequest,
   Vendor,
+  VendorChangeSideEffectPreview,
   VendorId,
+  VendorRoutingPolicy,
   VendorUsageSummaryExtended,
 } from '@lumen/shared-contracts';
 
@@ -345,6 +347,48 @@ export interface AdminVendorsResponse {
 
 export function fetchVendors(signal?: AbortSignal) {
   return adminGet<AdminVendorsResponse>('/admin/vendors', signal);
+}
+
+export interface RouteChange {
+  capability: Capability;
+  fromVendorId: VendorId | null;
+  toVendorId: VendorId;
+}
+
+export function fetchRoutingPolicy(signal?: AbortSignal) {
+  return adminGet<{ policy: VendorRoutingPolicy }>('/admin/routing-policy', signal);
+}
+
+export function previewRoutingPolicy(policy: VendorRoutingPolicy) {
+  return adminPost<{ changes: RouteChange[]; previews: VendorChangeSideEffectPreview[] }>(
+    '/admin/routing-policy/preview',
+    { policy }
+  );
+}
+
+export type PutRoutingPolicyResult =
+  | { ok: true; policyVersion: number; changes: RouteChange[] }
+  | { ok: false; problems: string[] };
+
+/**
+ * PUT the routing policy. Returns a discriminated result so the editor can show
+ * the 422 validation problems inline instead of a generic thrown error.
+ */
+export async function putRoutingPolicy(
+  policy: VendorRoutingPolicy
+): Promise<PutRoutingPolicyResult> {
+  const res = await fetch(`${API_BASE}/admin/routing-policy`, {
+    method: 'PUT',
+    headers: adminHeaders(),
+    body: JSON.stringify(policy),
+  });
+  if (res.status === 422) {
+    const body = (await res.json()) as { problems?: string[] };
+    return { ok: false, problems: body.problems ?? ['invalid routing policy'] };
+  }
+  if (!res.ok) throw new Error(`/admin/routing-policy HTTP ${res.status}`);
+  const body = (await res.json()) as { policyVersion: number; changes: RouteChange[] };
+  return { ok: true, policyVersion: body.policyVersion, changes: body.changes };
 }
 
 export function syncSpeechmaticsVendorUsage(params: VendorUsageQueryParams = {}) {

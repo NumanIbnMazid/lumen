@@ -1,17 +1,34 @@
-import type { Capability, Vendor } from '@lumen/shared-contracts';
+import type {
+  Capability,
+  Vendor,
+  VendorChangeSideEffectPreview,
+  VendorRoutingPolicy,
+} from '@lumen/shared-contracts';
 import type { ColumnDef } from '@tanstack/react-table';
 import { useEffect, useMemo, useState } from 'react';
 import { AdminTable, sortableHeader } from '../components/ui/AdminTable.js';
 import { Badge } from '../components/ui/Badge.js';
+import { Button } from '../components/ui/Button.js';
 import { Card } from '../components/ui/Card.js';
+import { Select } from '../components/ui/FormField.js';
 import { PageHeader } from '../components/ui/PageHeader.js';
 import { Spinner } from '../components/ui/Spinner.js';
 import { StatCard } from '../components/ui/StatCard.js';
 import {
   type AdminVendorsResponse,
   type RoutingSummaryRow,
+  fetchRoutingPolicy,
   fetchVendors,
+  previewRoutingPolicy,
+  putRoutingPolicy,
 } from '../lib/admin-api.js';
+import {
+  applyPrimarySwap,
+  eligiblePrimaryVendors,
+  pendingPrimarySwaps,
+  preparePolicyForSave,
+  previewSummaryLine,
+} from '../lib/vendor-routing-edit.js';
 import {
   capabilityLabel,
   primaryHealthTone,
@@ -24,15 +41,32 @@ export function VendorRoutingPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
+  // Editor state. `base` is the policy we diff/save against; `draft` carries the
+  // in-progress swaps. `preview` is cleared on every edit so Save always follows
+  // a fresh preview (preview-before-PUT).
+  const [base, setBase] = useState<VendorRoutingPolicy | null>(null);
+  const [draft, setDraft] = useState<VendorRoutingPolicy | null>(null);
+  const [preview, setPreview] = useState<VendorChangeSideEffectPreview[] | null>(null);
+  const [busy, setBusy] = useState<'idle' | 'entering' | 'previewing' | 'saving'>('idle');
+  const [problems, setProblems] = useState<string[] | null>(null);
+  const editing = draft !== null && base !== null;
+
+  const load = () => {
+    setLoading(true);
+    setError(null);
+    return fetchVendors()
+      .then(setData)
+      .catch((e) => setError(e instanceof Error ? e.message : String(e)))
+      .finally(() => setLoading(false));
+  };
+
   useEffect(() => {
     const controller = new AbortController();
     setLoading(true);
-    setError(null);
     fetchVendors(controller.signal)
       .then(setData)
       .catch((e) => {
-        if (controller.signal.aborted) return;
-        setError(e instanceof Error ? e.message : String(e));
+        if (!controller.signal.aborted) setError(e instanceof Error ? e.message : String(e));
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoading(false);
@@ -41,6 +75,63 @@ export function VendorRoutingPage() {
   }, []);
 
   const vendors = data?.vendors ?? [];
+
+  const enterEdit = async () => {
+    setBusy('entering');
+    setProblems(null);
+    try {
+      const { policy } = await fetchRoutingPolicy();
+      setBase(policy);
+      setDraft(policy);
+      setPreview(null);
+    } catch (e) {
+      setProblems([e instanceof Error ? e.message : String(e)]);
+    } finally {
+      setBusy('idle');
+    }
+  };
+
+  const cancelEdit = () => {
+    setBase(null);
+    setDraft(null);
+    setPreview(null);
+    setProblems(null);
+  };
+
+  const swaps = base && draft ? pendingPrimarySwaps(base, draft) : [];
+
+  const runPreview = async () => {
+    if (!draft) return;
+    setBusy('previewing');
+    setProblems(null);
+    try {
+      const res = await previewRoutingPolicy(draft);
+      setPreview(res.previews);
+    } catch (e) {
+      setProblems([e instanceof Error ? e.message : String(e)]);
+    } finally {
+      setBusy('idle');
+    }
+  };
+
+  const save = async () => {
+    if (!draft || !base) return;
+    setBusy('saving');
+    setProblems(null);
+    try {
+      const result = await putRoutingPolicy(preparePolicyForSave(draft, base, Date.now()));
+      if (!result.ok) {
+        setProblems(result.problems);
+        return;
+      }
+      cancelEdit();
+      await load(); // refresh the summary from the newly-stored policy
+    } catch (e) {
+      setProblems([e instanceof Error ? e.message : String(e)]);
+    } finally {
+      setBusy('idle');
+    }
+  };
 
   const routingColumns = useMemo<ColumnDef<RoutingSummaryRow>[]>(
     () => [
@@ -54,14 +145,40 @@ export function VendorRoutingPage() {
       {
         accessorKey: 'primaryVendorId',
         header: 'Primary',
-        cell: ({ row }) => (
-          <div className="flex items-center gap-2">
-            <span>{vendorName(vendors, row.original.primaryVendorId)}</span>
-            <Badge tone={primaryHealthTone(row.original.primaryActive)}>
-              {row.original.primaryActive ? 'active' : 'inactive'}
-            </Badge>
-          </div>
-        ),
+        cell: ({ row }) => {
+          const capability = row.original.capability;
+          if (editing && draft) {
+            const options = eligiblePrimaryVendors(vendors, capability);
+            const current =
+              draft.routes.find((r) => r.capability === capability)?.primaryVendorId ??
+              row.original.primaryVendorId;
+            return (
+              <Select
+                value={current}
+                onChange={(e) => {
+                  // Any edit invalidates a prior preview (preview-before-save).
+                  setDraft(applyPrimarySwap(draft, capability, e.target.value));
+                  setPreview(null);
+                  setProblems(null);
+                }}
+              >
+                {options.map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {v.displayName}
+                  </option>
+                ))}
+              </Select>
+            );
+          }
+          return (
+            <div className="flex items-center gap-2">
+              <span>{vendorName(vendors, row.original.primaryVendorId)}</span>
+              <Badge tone={primaryHealthTone(row.original.primaryActive)}>
+                {row.original.primaryActive ? 'active' : 'inactive'}
+              </Badge>
+            </div>
+          );
+        },
       },
       {
         id: 'fallbacks',
@@ -95,7 +212,7 @@ export function VendorRoutingPage() {
         ),
       },
     ],
-    [vendors]
+    [vendors, editing, draft]
   );
 
   const vendorColumns = useMemo<ColumnDef<Vendor>[]>(
@@ -162,12 +279,13 @@ export function VendorRoutingPage() {
   const activeVendors = vendors.filter((v) => v.status === 'active').length;
   const bengaliRoutes = data.routing.filter((r) => r.hasBengaliSelector).length;
   const inactivePrimaries = data.routing.filter((r) => !r.primaryActive).length;
+  const canSave = editing && preview !== null && swaps.length > 0 && busy === 'idle';
 
   return (
     <>
       <PageHeader
         title="Vendor routing"
-        description={`Capability → vendor policy (v${data.policyVersion}). Read-only; editing lands next.`}
+        description={`Capability → vendor policy (v${data.policyVersion}).`}
       />
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
@@ -184,7 +302,68 @@ export function VendorRoutingPage() {
         />
       </div>
 
-      <Card title="Capability routing">
+      <Card
+        title="Capability routing"
+        action={
+          editing ? (
+            <div className="flex items-center gap-2">
+              <Button variant="ghost" onClick={cancelEdit} disabled={busy !== 'idle'}>
+                Cancel
+              </Button>
+              <Button
+                variant="secondary"
+                onClick={runPreview}
+                disabled={swaps.length === 0 || busy !== 'idle'}
+              >
+                {busy === 'previewing' ? 'Previewing…' : 'Preview changes'}
+              </Button>
+              <Button onClick={save} disabled={!canSave}>
+                {busy === 'saving' ? 'Saving…' : 'Save'}
+              </Button>
+            </div>
+          ) : (
+            <Button variant="secondary" onClick={enterEdit} disabled={busy !== 'idle'}>
+              {busy === 'entering' ? 'Loading…' : 'Edit routing'}
+            </Button>
+          )
+        }
+      >
+        {editing ? (
+          <p className="mb-3 text-xs text-slate-500">
+            Swap a capability's primary vendor (active vendors advertising that capability only).
+            You must Preview side effects before Save is enabled.
+            {swaps.length > 0 ? ` ${swaps.length} pending change(s).` : ''}
+          </p>
+        ) : null}
+
+        {problems && problems.length > 0 ? (
+          <div className="mb-3 rounded-lg border border-rose-200 bg-rose-50 p-3">
+            <p className="text-sm font-medium text-rose-700">Could not apply routing change:</p>
+            <ul className="mt-1 list-disc pl-5 text-xs text-rose-700">
+              {problems.map((p) => (
+                <li key={p}>{p}</li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
+
+        {editing && preview ? (
+          <div className="mb-3 rounded-lg border border-slate-200 bg-slate-50 p-3">
+            <p className="text-sm font-medium text-slate-700">
+              Preview ({preview.length} change{preview.length === 1 ? '' : 's'})
+            </p>
+            {preview.length === 0 ? (
+              <p className="mt-1 text-xs text-slate-500">No primary-route changes to preview.</p>
+            ) : (
+              <ul className="mt-1 space-y-1 text-xs text-slate-600">
+                {preview.map((p) => (
+                  <li key={p.capability}>{previewSummaryLine(p)}</li>
+                ))}
+              </ul>
+            )}
+          </div>
+        ) : null}
+
         <AdminTable
           data={data.routing}
           columns={routingColumns}
