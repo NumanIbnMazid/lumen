@@ -1,11 +1,11 @@
 # LUM-0025 — Speaker correction: negative learning (un-teach wrong matches)
 
-**Status:** In Progress  
+**Status:** In Review
 **Track:** desktop-quality  
 **Priority:** P0  
 **Owner:** Unassigned  
 **Created:** 2026-07-01  
-**Updated:** 2026-07-02  
+**Updated:** 2026-07-05
 **Related:** briefs/0024-speaker-engine-rewrite.md; briefs/0019-speaker-misidentification-analysis.md; docs/audits/speaker-identification-feature-audit-2026-06-11.md; docs/project/tickets/desktop-quality/LUM-0017-speaker-identification-quality.md
 
 ## Problem
@@ -129,7 +129,7 @@ table already registered for `VoiceProfileIdentifier`.
 
 - [x] `cargo test reassign` + `cargo test speaker` (engine + db + speechmatics tests).
 - [x] `pnpm --filter @lumen/desktop typecheck`.
-- [ ] Manual smoke: recognise wrong → correct → confirm next-session match flips.
+- [ ] Manual smoke: recognise wrong → correct → confirm next-session match flips. Protocol added at `docs/project/redesign/speaker-negative-learning-qa.md`; live audio evidence remains before `Done`.
 
 ## Risks / edge cases
 
@@ -141,6 +141,16 @@ table already registered for `VoiceProfileIdentifier`.
 - Must not resurrect a deleted target profile — re-point verifies target live.
 
 ## Notes / updates
+
+- 2026-07-05 — Manual QA protocol added and ticket moved to `In Review`. Automated negative-learning checks are green; live wrong-match correction evidence remains before `Done`.
+
+- 2026-07-05 — Loop checkpoint:
+  - Agent/model: fugu via Codex, manual AI Loop mode.
+  - Files changed: `docs/project/redesign/speaker-negative-learning-qa.md`.
+  - Verification run: `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --bin lumen reassign`; `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --bin lumen speaker`; `pnpm --filter @lumen/desktop typecheck`.
+  - Result: added repeatable manual QA protocol for the remaining wrong-match → correction → next-session recognition smoke; automated checks passed.
+  - Remaining work: capture live manual audio evidence before `Done`.
+  - Blockers: live multi-speaker/manual audio evidence is external; local automated verification is complete.
 
 - 2026-07-01 — Root cause proven (one-way learning loop + `INSERT OR IGNORE`
   under `UNIQUE(vendor, identifier)`). Implementing the negative-learning

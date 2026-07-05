@@ -1,6 +1,6 @@
 # Lumen ticket status board
 
-**Updated:** 2026-07-05 (LUM-0021 launch smoke evidence summary moved to In Review)
+**Updated:** 2026-07-05 (LUM-0025 negative-learning QA protocol moved to In Review)
 **Rule:** Update this board whenever a ticket status changes.
 
 ## Done
@@ -38,7 +38,6 @@
 | [LUM-0043](./tickets/cloud-platform/LUM-0043-vendor-abstraction-and-routing-platform.md) | Vendor abstraction, capability routing, hot-swap side effects | cloud-platform | P0 | Contracts-first implementation started; shared-contracts slice passing. |
 | [LUM-0040](./tickets/operations/LUM-0040-ai-loop-engineering-and-agent-automation.md) | AI Loop Engineering and agent automation | operations | P0 | Dry-run loop runner + budget/blocker/notify libs + tests landed; live executor gated. |
 | [LUM-0013](./tickets/dashboard-landing/LUM-0013-dashboard-performance-and-data-loading.md) | Dashboard performance and data loading | dashboard-landing | P1 | Cancellation/pagination baseline done; bulk summaries remain. |
-| [LUM-0025](./tickets/desktop-quality/LUM-0025-speaker-correction-negative-learning.md) | Speaker correction: negative learning | desktop-quality | P0 | Corrective identifier re-pointing + UI provenance fix landed; live multi-speaker QA remains. |
 | [LUM-0019](./tickets/desktop-quality/LUM-0019-ui-ux-consistency-pass.md) | UI/UX consistency pass | desktop-quality | P1 | Token usage improving; full UX review remains. |
 | [LUM-0022](./tickets/operations/LUM-0022-observability-and-diagnostics.md) | Observability and diagnostics | operations | P1 | Partial diagnostics exist; cloud metrics/tracing remain. |
 
@@ -46,6 +45,7 @@
 
 | Ticket | Title | Track | Priority | Notes |
 |---|---|---|---|---|
+| [LUM-0025](./tickets/desktop-quality/LUM-0025-speaker-correction-negative-learning.md) | Speaker correction: negative learning | desktop-quality | P0 | Manual QA protocol added; automated reassign/speaker/typecheck verification passes; live wrong-match evidence remains before Done. |
 | [LUM-0021](./tickets/operations/LUM-0021-launch-qa-and-release-readiness.md) | Launch QA and release readiness | operations | P0 | Launch smoke evidence summarizer added; strict staging vendor/Paddle smoke remains before Done. |
 | [LUM-0018](./tickets/desktop-quality/LUM-0018-transcription-quality-and-latency.md) | Transcription quality and latency | desktop-quality | P0 | WER/CER + p50/p95 latency harness and trial/pro/team smoke fixtures added; live vendor captures can feed same harness. |
 | [LUM-0017](./tickets/desktop-quality/LUM-0017-speaker-identification-quality.md) | Speaker identification quality | desktop-quality | P0 | Named fixtures added for same-voice, label churn, false wire echo, manual correction, and cross-session recognition; targeted Rust checks pass. |
