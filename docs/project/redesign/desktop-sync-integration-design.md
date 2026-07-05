@@ -3,8 +3,50 @@
 Shaped via engineering-review rigor (autonomous, owner away). The cloud sync CLIENT is done +
 tested (`apps/desktop/src-tauri/src/cloud/sync.rs`, commit a7567c2). This doc specs how it wires
 into the desktop's local speaker model — the step that makes the correction leg real in the
-product. It is a design doc, not code: the wiring touches a 1024-line identity engine with
-data-integrity stakes, so the merge-precedence rules must be decided before code lands.
+product.
+
+## ⚠️ CRITICAL FINDING (2026-07-05, decision cce57be9) — do NOT wire yet
+
+While scoping the DB wiring (item 23) I found the desktop **already has a live cloud-sync
+system** (briefs 0014/0017, `apps/desktop/src-tauri/src/sync/`): `push_tick`/`pull_tick` against a
+**Turso/libSQL** remote, Supabase-auth-gated (`LUMEN_CLOUD_SYNC_URL`), with per-table cursors,
+dependency ordering, tombstones, and a conflict model (`row_version` + `sync_state`). Its push
+order already includes **`voice_profile`, `voice_embedding`, `voice_profile_identifier`,
+`meeting`, `transcript_document`, `summary`**.
+
+So the new LUM-0025 `/sync/*` endpoints I built (apps/api, **Postgres**, `revision`-OCC) are a
+**second, parallel sync path for tables the desktop already syncs via Turso.** Wiring
+`pull_named_speakers()` into `voice_profile` would have two systems with different conflict models
+writing the same rows → data corruption. Implication: **the correction leg is likely ALREADY
+cross-device on desktop** via the existing Turso sync; my `/sync/*` backend may be redundant for
+desktop (its real value is a future mobile/web client that has no Turso replica).
+
+This is precisely **LUM-0033** ("Cloud sync and data platform reset", P0, Todo): *"Review local
+SQLite/Turso/Supabase split. Define cloud source-of-truth boundaries and sync conflict model.
+Update shared contracts BEFORE implementation."* That boundary is unresolved, so the wiring is
+blocked on it.
+
+### Options (LUM-0033 — needs the owner; large + data-integrity stakes)
+- **A (recommended long-term): one data plane.** Migrate desktop content sync onto the redesign's
+  Postgres/apps-api control plane; retire Turso. Coherent with the redesign's unified-control-plane
+  thesis, but a large migration with a data-move + rollback plan (LUM-0033's stated non-goal is a
+  destructive migration without rollback).
+- **B (recommended interim): clean two-plane boundary.** Turso keeps content sync
+  (meetings/transcripts/voice profiles); Postgres owns the control plane (entitlements, usage,
+  billing, vendor routing). Then the LUM-0025 `/sync/*` endpoints are **desktop-redundant** →
+  repurpose them as the **mobile/web** cross-client path (no Turso there), and do NOT wire them
+  into the desktop. Lowest risk; ships nothing that collides.
+- **C: retire LUM-0025 `/sync/*`.** If Turso is the sole content-sync path for all clients, the new
+  endpoints are dead code; keep only if mobile/web is imminent.
+
+**Interim autonomous call:** treat the desktop correction leg as ALREADY served by Turso; keep the
+`/sync/*` endpoints + reconciler as the mobile/web path (Option B), and do NOT wire them into the
+desktop until LUM-0033 picks A vs B. The reconciler (commit ce68c61) is a harmless pure function
+either way. Full LUM-0033 reset is owner-gated (P0, explicit "define before implementing").
+
+---
+
+The wiring notes below are RETAINED for reference but are BLOCKED by the finding above.
 
 ## The two sides
 

@@ -509,18 +509,32 @@ sent per the notification policy — surfaced to the owner in-session instead. *
    `reconcile_speaker_correction` + 5 tests in cloud/sync.rs (10 sync tests total, cargo green).
    Design doc updated with RESOLVED decisions.
 
-23. [NEXT] Wire the reconciler into a DB pull-on-boot (the safe half, now unblocked by D1-D3). In
-   cloud/api_client.rs `refresh_platform_cache` (called on boot/sign-in), after entitlement/config,
-   add a best-effort `sync::pull_named_speakers()` → for each remote, load the local `voice_profile`
-   by id, call `reconcile_named_speaker`, and on `AdoptRemote` upsert the profile display name;
-   non-fatal on error, log counts. INSPECT the db API first (apps/desktop/src-tauri/src/db/mod.rs):
-   find the voice_profile upsert/get-by-id fns; if a get-by-id or display-name-upsert doesn't exist,
-   that's the bounded slice (add it + a db test) before wiring. Do NOT mutate the live SpeakerEngine
-   or rewrite completed-meeting transcripts — profile display names only. Verify cargo test.
-   DEFER (needs owner/product): push-on-rename enqueue into ipc/sync_queue.rs + the per-meeting
-   correction apply path (touches the live engine + is the conflict-UX surface). After #23 the
-   correction leg is functionally cross-device for the profile graph; the rest is product/UX +
-   real Bengali audio + account/infra, all owner-gated.
+23. [BLOCKED — architecture finding, decision cce57be9] Do NOT wire the reconciler into
+   voice_profile. The desktop ALREADY has a live cloud-sync system (briefs 0014/0017,
+   apps/desktop/src-tauri/src/sync/: push_tick/pull_tick → Turso/libSQL, Supabase-gated, per-table
+   cursors + conflict model) that already syncs voice_profile/voice_embedding/voice_profile_identifier/
+   meeting/transcript. The new LUM-0025 /sync/* (Postgres, revision-OCC) DUPLICATES this for the
+   same tables — two conflict models on one table = corruption. This is LUM-0033 (P0 Todo, "define
+   cloud source-of-truth boundaries BEFORE implementation"). See the CRITICAL FINDING in
+   docs/project/redesign/desktop-sync-integration-design.md with options A/B/C. Interim call
+   (Option B): the desktop correction leg is likely ALREADY cross-device via Turso; keep the new
+   /sync/* + reconciler as the future mobile/web path; do not wire into desktop. Reconciler
+   (ce68c61) is a harmless pure fn either way.
+
+*** OWNER DECISION NEEDED (LUM-0033, P0): which cloud data-plane owns speaker/content sync — unify
+on the redesign's Postgres control plane (retire Turso, big migration) OR keep a clean two-plane
+boundary (Turso=content, Postgres=control) and scope the new /sync/* to mobile/web? This gates all
+further desktop sync wiring and is the owner's explicit "define boundaries before implementing"
+call. Not cost/account, so no interrupt sent per policy — surfaced in-session + decision log. ***
+
+24. [NEXT — small safe-hardening only; substantive work is owner-gated] The paid path, operator UI,
+   landing, benchmark, AI loop, desktop sync CLIENT + reconciler are all COMPLETE. Everything
+   substantive left needs the owner (LUM-0033 data-plane decision, D-level product/UX, real Bengali
+   audio, account/infra). Remaining safe autonomous slices (ONE per heartbeat, then idle — do not
+   manufacture work): (a) Rust test asserting sync push payloads never carry embedding/voiceprint
+   data (privacy invariant); (b) api contract-parity test (/sync/* + /me/paid-path-status JSON ↔
+   published zod schemas); (c) a top-level REDESIGN-STATUS.md program summary for the owner. After
+   these, STOP — real progress requires an owner decision.
 
 15. [AFTER 14] Vendor-routing EDITOR slice: edit mode on VendorRoutingPage (change primary/
    fallbacks/selectors per capability) → POST /admin/routing-policy/preview panel (show margin
