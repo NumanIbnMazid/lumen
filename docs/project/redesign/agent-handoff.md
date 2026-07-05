@@ -322,12 +322,25 @@ LIVE-PATH routing, /admin/vendors, recorder widened to open VendorId, audit trai
    to open VendorId, boot-time seed, operator/dev guide (vendor-platform.md). All verified, all
    committed, nothing pushed.
 
-7. [NEXT — OWNER-GATED, blocked] No safe autonomous backend slices remain. Everything left needs
-   the owner: (a) SCOPE-CUT decision (ship one narrow paid path vs full surface); (b) LUM-0032
-   Bengali benchmark (needs real audio); (c) dashboard vendor UI LUM-0037 (visual taste);
-   (d) desktop themes LUM-0034 (visual taste); (e) billing side-effect margin deltas need a
-   per-capability COGS/SKU mapping decision (currently 0 — see vendor-change.ts). Owner notified
-   on WhatsApp + email; loop PAUSED (no wakeup scheduled) — resume on any of the above.
+7. [CORRECTED — was wrongly marked "owner-gated/paused"] Owner direction 2026-07-05: DO NOT pause
+   for decisions; take them via gstack review skills and keep shipping (see "Autonomous decision
+   protocol" above). CEO-review lens applied: the SCOPE call was ALREADY DECIDED by the earlier
+   autoplan (decision-log: "ship ONE paid path capture->transcript->correction->sync->billing,
+   correction-trained multilingual positioning"), so it was never a real blocker — logged the
+   reaffirmation (decision 65476a5c). Re-triaged the other "gated" items: (b) Bengali benchmark
+   needs real audio = build the harness/fixtures scaffold, don't pause; (c)(d) UI = decide taste
+   via /design-review and implement; (e) margin deltas = a scoped billing-core follow-up, not a
+   stop. NOTHING here is owner-gated; only cost/credit/account issues would be.
+
+8. [NEXT] Route the LLM path (`/recap` + `/chat`, capabilities `llm.recap`/`llm.chat`) through the
+   resolver, mirroring the `stt.batch` live-path work. In `proxyAi`: load the active policy
+   (`store.getRoutingPolicy() ?? deps.routingPolicy`), `resolveVendorChain(policy, 'llm.recap'|
+   'llm.chat', {...})`, and attribute usage to the resolved vendor id in the recorder `provider:`
+   fields (now open VendorId) instead of the hardcoded `'assemblyai'`. CARE: do NOT change the
+   closed `ApiCallOperation` enum values (`assemblyai.recap`/`assemblyai.chat`) and keep the
+   COGS/rate lookup correct (assemblyai is the only active LLM vendor today, so resolved==assemblyai
+   — assert behavior is unchanged). Add tests: resolved vendor is attributed; unchanged when policy
+   absent. Touch apps/api only. This completes resolver coverage across the paid path's LLM leg.
 5. Then (skeleton, after live path): dashboard vendor UI (LUM-0037) consuming /admin/vendors.
 6. Owner-gated / parallel: LUM-0032 Bengali benchmark (needs real audio).
 
