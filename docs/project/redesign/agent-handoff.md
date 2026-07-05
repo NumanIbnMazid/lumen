@@ -252,6 +252,29 @@ Do not commit local OpenClaw workspace template files (`HEARTBEAT.md`, `IDENTITY
   - No code touched; child implementation continues in follow-up tickets.
 
 
+## ACTIVE CONTINUATION — redesign execution (owner away, autonomous)
+
+Prioritized queue (from the /autoplan review). Do these in order; each is a bounded, verifiable slice.
+After each: package typecheck + tests, commit (lowercase-leading subject!), update this block.
+
+1. [DONE] Route live batch handler through the resolver (apps/api /transcribe/batch).
+2. [DONE] Read-only /admin/vendors endpoint (vendor seed + routing summary) for the dashboard.
+3. [NEXT] Persist the routing policy: add getRoutingPolicy/setRoutingPolicy to db/port.ts +
+   memory.ts (+ postgres.ts — needs a config row/migration, do carefully). Load it in the batch
+   handler (store.getRoutingPolicy() ?? default). Add PUT /admin/routing-policy that runs
+   validateRoutingPolicy(policy, defaultVendorSeed) before persisting. Tests for memory + endpoint.
+4. Then: widen the observability recorder provider field to open VendorId (drops the
+   assemblyai/speechmatics narrowing in app.ts).
+5. Then (skeleton, after live path): dashboard vendor UI (LUM-0037) consuming /admin/vendors.
+6. Owner-gated / parallel: LUM-0032 Bengali benchmark (needs real audio).
+
+Deferred by autoplan (do NOT start): mobile (0036), broad integrations (0035), programmatic SEO
+(half of 0038), CRM/export (0046), clips (0047), noise (0048). Routing recap/chat through the
+resolver is deferred too (10+ hardcoded assemblyai refs, one LLM vendor — low value now).
+
+Quirks: commitlint rejects Capitalized/LUM-#### leading subjects — lead with a lowercase verb.
+turbo typecheck (pre-commit) skips *.test.ts — always run `pnpm --filter <pkg> typecheck`.
+
 ## Latest loop checkpoint — autonomous session (owner away ~4-5h)
 
 - 2026-07-05 — Claude Fable 5 worked autonomously. NO nested `claude -p` executor was
