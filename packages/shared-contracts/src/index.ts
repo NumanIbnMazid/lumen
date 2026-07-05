@@ -94,6 +94,14 @@ export {
   SpeakerCorrectionWrite,
 } from './speaker-correction.js';
 export {
+  NamedSpeaker,
+  NamedSpeakerConflict,
+  NamedSpeakerListResponse,
+  NamedSpeakerSyncRequest,
+  NamedSpeakerSyncResponse,
+  NamedSpeakerWrite,
+} from './named-speaker.js';
+export {
   API_CALL_OPERATIONS,
   API_CALL_STATUSES,
   ApiCallLogEntry,

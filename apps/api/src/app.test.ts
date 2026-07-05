@@ -436,6 +436,93 @@ describe('/sync/speaker-corrections', () => {
   });
 });
 
+describe('/sync/named-speakers', () => {
+  const write = (over: Record<string, unknown> = {}) => ({
+    id: 'spk-1',
+    displayName: 'Rahim',
+    embeddingRef: null,
+    createdAt: NOW,
+    updatedAt: NOW,
+    deviceId: 'dev-a',
+    baseRevision: 0,
+    ...over,
+  });
+
+  it('roundtrips: PUT create then GET returns it at revision 1', async () => {
+    const deps = makeDeps();
+    const app = createApp(deps);
+    const put = await app.request(
+      '/sync/named-speakers',
+      json({ speakers: [write()] }, 'tok-pro', 'PUT')
+    );
+    expect(put.status).toBe(200);
+    const putBody = (await put.json()) as { applied: { revision: number }[] };
+    expect(putBody.applied[0]?.revision).toBe(1);
+
+    const get = await app.request('/sync/named-speakers', auth('tok-pro'));
+    const body = (await get.json()) as { speakers: { displayName: string }[] };
+    expect(body.speakers).toHaveLength(1);
+    expect(body.speakers[0]?.displayName).toBe('Rahim');
+  });
+
+  it('OCC conflict on stale rename returns 409, then rebase applies at revision 2', async () => {
+    const deps = makeDeps();
+    const app = createApp(deps);
+    await app.request('/sync/named-speakers', json({ speakers: [write()] }, 'tok-pro', 'PUT'));
+    const res = await app.request(
+      '/sync/named-speakers',
+      json(
+        { speakers: [write({ displayName: 'Rahim Uddin', deviceId: 'dev-b' })] },
+        'tok-pro',
+        'PUT'
+      )
+    );
+    expect(res.status).toBe(409);
+    const body = (await res.json()) as {
+      conflicts: { server: { displayName: string; revision: number } }[];
+    };
+    expect(body.conflicts[0]?.server.displayName).toBe('Rahim');
+    expect(body.conflicts[0]?.server.revision).toBe(1);
+
+    const rebased = await app.request(
+      '/sync/named-speakers',
+      json(
+        { speakers: [write({ displayName: 'Rahim Uddin', deviceId: 'dev-b', baseRevision: 1 })] },
+        'tok-pro',
+        'PUT'
+      )
+    );
+    expect(rebased.status).toBe(200);
+    expect(
+      ((await rebased.json()) as { applied: { revision: number }[] }).applied[0]?.revision
+    ).toBe(2);
+  });
+
+  it('idempotent re-put after a lost ack is applied, not conflicted', async () => {
+    const deps = makeDeps();
+    const app = createApp(deps);
+    await app.request('/sync/named-speakers', json({ speakers: [write()] }, 'tok-pro', 'PUT'));
+    const retry = await app.request(
+      '/sync/named-speakers',
+      json({ speakers: [write()] }, 'tok-pro', 'PUT')
+    );
+    expect(retry.status).toBe(200);
+    expect(((await retry.json()) as { applied: { revision: number }[] }).applied[0]?.revision).toBe(
+      1
+    );
+  });
+
+  it('scopes per user and rejects unauthenticated access', async () => {
+    const deps = makeDeps();
+    const app = createApp(deps);
+    await app.request('/sync/named-speakers', json({ speakers: [write()] }, 'tok-pro', 'PUT'));
+    const other = await app.request('/sync/named-speakers', auth('tok-free'));
+    expect(((await other.json()) as { speakers: unknown[] }).speakers).toHaveLength(0);
+    const anon = await app.request('/sync/named-speakers');
+    expect(anon.status).toBe(401);
+  });
+});
+
 describe('/session/batch-token', () => {
   it('mints a batch token for an entitled user', async () => {
     const res = await createApp(makeDeps()).request('/session/batch-token', json({}, 'tok-pro'));

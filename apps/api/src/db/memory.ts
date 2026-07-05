@@ -12,6 +12,8 @@ import type {
   AuditLogEntry,
   BillingTransaction,
   ConfigRolloutJob,
+  NamedSpeaker,
+  NamedSpeakerWrite,
   PlanRevision,
   PricingAlert,
   PricingMonitorStatus,
@@ -74,6 +76,8 @@ export class InMemoryStore implements ControlPlaneStore {
   private configRollouts = new Map<string, ConfigRolloutJob>();
   /** Keyed `${userId}:${correctionId}` — corrections are per-user rows. */
   private speakerCorrections = new Map<string, SpeakerCorrection>();
+  /** Keyed `${userId}:${speakerId}` — named-speaker profiles are per-user rows. */
+  private namedSpeakers = new Map<string, NamedSpeaker>();
 
   constructor(revisions: readonly PlanRevision[] = DEFAULT_PLAN_REVISIONS) {
     for (const r of revisions) this.revisions.set(r.id, r);
@@ -625,6 +629,53 @@ export class InMemoryStore implements ControlPlaneStore {
       .filter((row) => meetingId === undefined || row.meetingId === meetingId);
     return rows.sort((a, b) => a.correctedAt - b.correctedAt);
   }
+
+  async upsertNamedSpeaker(
+    userId: string,
+    write: NamedSpeakerWrite
+  ): Promise<
+    { status: 'applied'; speaker: NamedSpeaker } | { status: 'conflict'; server: NamedSpeaker }
+  > {
+    const key = `${userId}:${write.id}`;
+    const existing = this.namedSpeakers.get(key) ?? null;
+    const { baseRevision, ...content } = write;
+    const currentRevision = existing?.revision ?? 0;
+    if (currentRevision !== baseRevision) {
+      // Retry-safety: a re-put matching the server row is applied (lost ack).
+      if (existing && sameNamedSpeakerContent(existing, content)) {
+        return { status: 'applied', speaker: existing };
+      }
+      if (existing) return { status: 'conflict', server: existing };
+      // baseRevision > 0 against a missing row — client is out of sync.
+      return { status: 'conflict', server: { ...content, revision: 0 } };
+    }
+    const speaker: NamedSpeaker = { ...content, revision: baseRevision + 1 };
+    this.namedSpeakers.set(key, speaker);
+    return { status: 'applied', speaker };
+  }
+
+  async listNamedSpeakers(userId: string): Promise<NamedSpeaker[]> {
+    const prefix = `${userId}:`;
+    return [...this.namedSpeakers.entries()]
+      .filter(([key]) => key.startsWith(prefix))
+      .map(([, value]) => value)
+      .sort((a, b) => a.createdAt - b.createdAt);
+  }
+}
+
+/** Content equality ignoring the server-owned revision. */
+function sameNamedSpeakerContent(
+  a: Omit<NamedSpeaker, 'revision'>,
+  b: Omit<NamedSpeaker, 'revision'>
+): boolean {
+  return (
+    a.id === b.id &&
+    a.displayName === b.displayName &&
+    a.embeddingRef === b.embeddingRef &&
+    a.createdAt === b.createdAt &&
+    a.updatedAt === b.updatedAt &&
+    a.deviceId === b.deviceId
+  );
 }
 
 /** Content equality ignoring the server-owned revision. */

@@ -48,7 +48,11 @@ import {
   UsageIngestRequest,
   UserConfigOverrideRequest,
 } from '@lumen/shared-contracts';
-import { SpeakerCorrectionSyncRequest, VendorRoutingPolicy } from '@lumen/shared-contracts';
+import {
+  NamedSpeakerSyncRequest,
+  SpeakerCorrectionSyncRequest,
+  VendorRoutingPolicy,
+} from '@lumen/shared-contracts';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { z } from 'zod';
@@ -565,6 +569,34 @@ export function createApp(deps: AppDeps): Hono {
     for (const write of body.data.corrections) {
       const result = await deps.store.upsertSpeakerCorrection(user.userId, write);
       if (result.status === 'applied') applied.push(result.correction);
+      else conflicts.push({ id: write.id, server: result.server });
+    }
+    if (conflicts.length > 0) {
+      return c.json({ error: 'conflict', applied, conflicts }, 409);
+    }
+    return c.json({ applied, conflicts });
+  });
+
+  // Named-speaker profile sync (LUM-0025 → correction leg). The label graph
+  // syncs across devices; voice embeddings stay local (only embeddingRef here).
+  // Same per-row OCC semantics as speaker corrections.
+  app.get('/sync/named-speakers', async (c) => {
+    const user = await authed(c.req.header('authorization'), deps);
+    if (!user) return c.json({ error: 'unauthorized' }, 401);
+    const speakers = await deps.store.listNamedSpeakers(user.userId);
+    return c.json({ speakers });
+  });
+
+  app.put('/sync/named-speakers', async (c) => {
+    const user = await authed(c.req.header('authorization'), deps);
+    if (!user) return c.json({ error: 'unauthorized' }, 401);
+    const body = NamedSpeakerSyncRequest.safeParse(await safeJson(c));
+    if (!body.success) return c.json({ error: 'bad_request' }, 400);
+    const applied = [];
+    const conflicts = [];
+    for (const write of body.data.speakers) {
+      const result = await deps.store.upsertNamedSpeaker(user.userId, write);
+      if (result.status === 'applied') applied.push(result.speaker);
       else conflicts.push({ id: write.id, server: result.server });
     }
     if (conflicts.length > 0) {
