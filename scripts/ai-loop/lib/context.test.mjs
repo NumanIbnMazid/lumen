@@ -15,8 +15,8 @@ test('buildContextBundle includes the selected ticket header and loop rules', ()
   const bundle = buildContextBundle(ticket);
   assert.ok(bundle.includes('LUM-0040 — AI Loop Engineering'));
   assert.ok(bundle.includes('Status: In Progress'));
-  assert.ok(bundle.includes('Implement only this ticket. One ticket per loop.'));
-  assert.ok(bundle.includes('Never commit secrets. Never auto-merge.'));
+  assert.ok(bundle.includes('Implement ONLY this ticket. One ticket per loop.'));
+  assert.ok(bundle.includes('Never write secrets. Never auto-merge.'));
 });
 
 test('buildContextBundle stays bounded (headLines caps read-first excerpts)', () => {
