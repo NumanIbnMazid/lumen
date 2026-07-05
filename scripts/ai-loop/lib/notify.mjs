@@ -93,16 +93,28 @@ export function sendEmail({ to, subject, body, live }) {
   };
 }
 
-/** High-level: notify the owner across configured channels. */
-export function notifyOwner(payload, { live = false, channels = ['whatsapp', 'email'] } = {}) {
+/**
+ * Map a notification severity to channels:
+ *   'common'  → WhatsApp only (routine FYI: turn complete, budget stop).
+ *   'urgent'  → WhatsApp + email (needs your review/action: approval gate, blocker,
+ *               guard reject, commit failed). Belt-and-suspenders so it can't be missed.
+ * Explicit `channels` still overrides this mapping.
+ */
+export function channelsForSeverity(severity) {
+  return severity === 'urgent' ? ['whatsapp', 'email'] : ['whatsapp'];
+}
+
+/** High-level: notify the owner. Pass `severity` ('common'|'urgent') OR explicit `channels`. */
+export function notifyOwner(payload, { live = false, severity = 'urgent', channels } = {}) {
+  const chosen = channels ?? channelsForSeverity(severity);
   const subject = buildSubject(payload.ticketId, payload.branch, payload.blocker);
   const body = buildBody(payload);
   const results = [];
-  if (channels.includes('whatsapp')) {
+  if (chosen.includes('whatsapp')) {
     results.push(sendWhatsAppViaOpenClaw({ message: `${subject}\n\n${body}`, live }));
   }
-  if (channels.includes('email')) {
+  if (chosen.includes('email')) {
     results.push(sendEmail({ subject, body, live }));
   }
-  return { subject, body, results };
+  return { subject, body, severity, channels: chosen, results };
 }

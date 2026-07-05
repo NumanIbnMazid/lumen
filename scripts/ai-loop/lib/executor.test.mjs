@@ -21,6 +21,14 @@ test('buildExecutorCommand: claude is headless/non-interactive', () => {
   assert.ok(args.includes('-p'));
   assert.ok(args.includes('do the ticket'));
   assert.ok(args.includes('--output-format'));
+  assert.ok(!args.includes('--model')); // no model → flag omitted
+});
+
+test('buildExecutorCommand: claude passes --model when given', () => {
+  const { args } = buildExecutorCommand('claude', 'ctx', '/repo', 'claude-opus-4-8');
+  const i = args.indexOf('--model');
+  assert.ok(i >= 0);
+  assert.equal(args[i + 1], 'claude-opus-4-8');
 });
 
 test('buildExecutorCommand: openclaw uses the lumen agent', () => {

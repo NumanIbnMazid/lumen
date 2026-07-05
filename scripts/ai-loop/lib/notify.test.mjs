@@ -77,6 +77,28 @@ test('notifyOwner honors an explicit channel subset', () => {
   assert.equal(results[0].channel, 'email');
 });
 
+test('severity common → WhatsApp only; urgent → both', () => {
+  const common = notifyOwner(
+    { ticketId: 'LUM-1', branch: 'b', blocker: 'fyi' },
+    { severity: 'common' }
+  );
+  assert.deepEqual(common.channels, ['whatsapp']);
+  assert.equal(common.results.length, 1);
+  assert.equal(common.results[0].channel, 'whatsapp');
+
+  const urgent = notifyOwner(
+    { ticketId: 'LUM-1', branch: 'b', blocker: 'review needed' },
+    { severity: 'urgent' }
+  );
+  assert.deepEqual(urgent.channels, ['whatsapp', 'email']);
+  assert.equal(urgent.results.length, 2);
+});
+
+test('default severity is urgent (safe default — both channels)', () => {
+  const r = notifyOwner({ ticketId: 'LUM-1', branch: 'b', blocker: 'x' }, {});
+  assert.deepEqual(r.channels, ['whatsapp', 'email']);
+});
+
 test('sendEmail passes a metacharacter subject intact (no shell, no injection)', () => {
   // Regression: a real subject contains [] () — → which a shell would break on
   // (syntax error) or, worse, execute. The command must receive it as literal argv.

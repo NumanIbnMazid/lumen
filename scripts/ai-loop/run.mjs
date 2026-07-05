@@ -37,9 +37,11 @@ import {
   showFileAtRef,
 } from './lib/git.mjs';
 import { assertionIntegrityOk, checkDiffScope, scanSecrets } from './lib/guard.mjs';
+import { modelOverride, selectModel } from './lib/model-router.mjs';
 import { notifyOwner } from './lib/notify.mjs';
 import { decideTurn, pickRunnable, preflightLive } from './lib/orchestrate.mjs';
 import { allowRedUnattended, parseVerificationCommands, resolveMode } from './lib/policy.mjs';
+import { selectSkill } from './lib/skill-router.mjs';
 import {
   DEFAULT_DAILY_CAP,
   DEFAULT_STARVATION_THRESHOLD,
@@ -84,9 +86,12 @@ function currentBranch() {
   }
 }
 
-/** Notify the owner, preferring an independent channel when possible. */
-function alert(payload, live) {
-  return notifyOwner(payload, { live, channels: ['whatsapp', 'email'] });
+/**
+ * Notify the owner. `severity` routes channels: 'common' → WhatsApp only (routine
+ * FYI); 'urgent' → WhatsApp + email (needs your review/action).
+ */
+function alert(payload, live, severity = 'urgent') {
+  return notifyOwner(payload, { live, severity });
 }
 
 function main() {
@@ -239,14 +244,36 @@ function main() {
     return;
   }
 
+  // Decide the gstack skill for this ticket and the model (token-aware).
+  const skillChoice = selectSkill(ticket, { risk: decision.risk, hasDesignDoc: false });
+  const dailyRemainingFraction = Math.max(0, (dailyCap - dailyTotal(loopState, today)) / dailyCap);
+  const modelChoice = selectModel({
+    risk: decision.risk,
+    skill: skillChoice.skill,
+    title: ticket.title ?? '',
+    priority: ticket.priority ?? 'P2',
+    dailyRemainingFraction,
+  });
+  const model = modelOverride(process.env, argv) ?? modelChoice.model;
+  // Tell the executor which skill to run, prepended to the context bundle.
+  const skillLine =
+    skillChoice.skill === 'implement'
+      ? '## This turn\nImplement this ticket directly (no skill needed).'
+      : `## This turn\nRun the gstack skill \`/${skillChoice.skill}\` for this ticket (${skillChoice.rationale}).`;
+  const turnBundle = `${skillLine}\n\n${bundle}`;
+  console.log(
+    `Skill: /${skillChoice.skill} (${skillChoice.type}) · Model: ${modelChoice.tier} (${modelChoice.rationale})`
+  );
+
   // Execute one turn in the current worktree. (Dedicated-worktree isolation is
   // the next hardening step; today the clean-worktree preflight is the guard.)
   const base = headSha();
   const result = runExecutor({
-    bundle,
+    bundle: turnBundle,
     cwd: process.cwd(),
     live: true,
     executor,
+    model,
     env: process.env,
   });
 
@@ -417,28 +444,36 @@ function main() {
     loopState = resetGreenSinceRed(loopState);
   }
   saveState(stateFile, loopState);
+  // Routine completion: WhatsApp only (common). If a red ticket is starving, the
+  // nudge escalates it to urgent (both channels) so it isn't missed.
+  const completeSeverity = starvationNudge ? 'urgent' : 'common';
   const preview = alert(
     {
       ticketId: ticket.id,
       branch,
       blocker: `Turn complete — ${ticket.id} moved to In Review`,
-      tried: `${executor} ran; verification + guards passed; committed ${commit}`,
+      tried: `${executor}/${modelChoice.tier} ran /${skillChoice.skill}; verification + guards passed; committed ${commit}`,
       action: `Review the diff and approve/merge when ready.${starvationNudge}`,
       resume: `git show ${commit}`,
     },
-    true
+    true,
+    completeSeverity
   );
   appendRunLog({
     event: 'turn_complete',
     mode,
     executor,
+    model: modelChoice.tier,
+    skill: skillChoice.skill,
+    type: skillChoice.type,
     branch,
     ticket: ticket.id,
     base,
     commit,
     changedFiles: changed.length,
     spotCheck: scope.spotCheck,
-    notify: preview.results.map((r) => r.channel),
+    severity: completeSeverity,
+    notify: preview.channels,
   });
   console.log(`DONE: ${ticket.id} committed ${commit}, moved to In Review. Owner notified.`);
 }
