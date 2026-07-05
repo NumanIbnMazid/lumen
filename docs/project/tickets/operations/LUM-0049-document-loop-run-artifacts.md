@@ -50,3 +50,4 @@ The AI loop writes several artifacts under `docs/project/redesign/loop-runs/` (g
 ## Notes / updates
 
 - 2026-07-05 — Ticket created as a safe green task to exercise one autonomous loop turn end to end.
+- 2026-07-05 — Implemented: added `docs/project/redesign/loop-artifacts.md` documenting all five loop-runs artifacts (`runs.jsonl`, `checkpoint-*.md`, `notifications.log`, `loop-state.json`, `msmtp-errors.log`) in a table, with links back to `AUTOMATION.md` and `ai-loop-engineering.md`. Descriptions verified against live artifact samples. Both verification commands pass; all acceptance criteria met.
