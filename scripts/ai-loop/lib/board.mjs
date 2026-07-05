@@ -68,12 +68,11 @@ export function loadTickets() {
 }
 
 /**
- * Select the next ticket for a loop.
- * Rule: prefer `In Progress` over `Ready`; within a status, sort by priority
- * (P0 first) then by ticket id (stable). This is deterministic so different
- * agents/models converge on the same next unit of work.
+ * Actionable tickets in deterministic loop order: `In Progress` before `Ready`;
+ * within a status, priority (P0 first) then ticket id. Deterministic so different
+ * agents/models converge on the same order. `onlyId` narrows to one ticket.
  */
-export function selectNextTicket(tickets, { onlyId } = {}) {
+export function actionableSorted(tickets, { onlyId } = {}) {
   const candidates = tickets.filter((t) => {
     if (onlyId) return t.id === onlyId;
     return ACTIONABLE_STATUSES.has(t.status ?? '');
@@ -86,5 +85,10 @@ export function selectNextTicket(tickets, { onlyId } = {}) {
     if (pr !== 0) return pr;
     return (a.id ?? '').localeCompare(b.id ?? '');
   });
-  return candidates[0] ?? null;
+  return candidates;
+}
+
+/** The single next ticket (top of the actionable order), or null. */
+export function selectNextTicket(tickets, opts = {}) {
+  return actionableSorted(tickets, opts)[0] ?? null;
 }

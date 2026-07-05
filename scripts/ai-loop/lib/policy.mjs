@@ -94,8 +94,10 @@ export function classifyTicketRisk(ticket) {
   if (SELF_MOD_MARKERS.some((m) => hay.includes(m) || pathHay.includes(m))) return 'red';
   // Any red keyword wins.
   if (RED_KEYWORDS.some((k) => new RegExp(`\\b${k}\\b`).test(hay))) return 'red';
-  // Green only on an affirmative low-risk match (title/track, not the docs/ path).
-  if (GREEN_KEYWORDS.some((k) => hay.includes(k))) return 'green';
+  // Green only on an affirmative low-risk match. Word-boundary, NOT substring —
+  // else "dashboard" matches the green keyword "board" and a dashboard-UI ticket
+  // gets misclassified green (the same leak class as the docs/ path).
+  if (GREEN_KEYWORDS.some((k) => new RegExp(`\\b${k}\\b`).test(hay))) return 'green';
   // Unmatched ⇒ red (fail-closed).
   return 'red';
 }

@@ -4,6 +4,29 @@
 import { classifyTicketRisk, shouldRunUnattended } from './policy.mjs';
 
 /**
+ * Pick the next ticket the loop can actually RUN unattended, skipping tickets
+ * that would only gate. This is what keeps the loop making progress: if the top
+ * ticket is red (and not allowed unattended), the loop moves on to the next
+ * green ticket instead of halting — while remembering the skipped red ones so a
+ * red critical-path ticket doesn't silently starve.
+ *
+ * @param {object[]} sortedActionable tickets in loop order (board.actionableSorted)
+ * @param {{mode:string, allowRed:boolean}} policy
+ * @returns {{ticket:object|null, risk:string|null, skippedRed:string[]}}
+ */
+export function pickRunnable(sortedActionable, { mode, allowRed = false }) {
+  const skippedRed = [];
+  for (const t of sortedActionable ?? []) {
+    const risk = classifyTicketRisk(t);
+    if (shouldRunUnattended({ risk, mode, allowRed })) {
+      return { ticket: t, risk, skippedRed };
+    }
+    if (risk === 'red') skippedRed.push(t.id);
+  }
+  return { ticket: null, risk: null, skippedRed };
+}
+
+/**
  * Decide the action for a turn.
  * @param {object} o
  * @param {object|null} o.ticket selected ticket (null ⇒ nothing to do)

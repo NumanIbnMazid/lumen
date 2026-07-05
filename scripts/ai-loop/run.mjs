@@ -19,7 +19,7 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { loadTickets, selectNextTicket } from './lib/board.mjs';
+import { actionableSorted, loadTickets } from './lib/board.mjs';
 import { classifyResult, estimateTokens, retryDelaySeconds } from './lib/budget.mjs';
 import {
   LOOP_RUNS_DIR,
@@ -28,18 +28,29 @@ import {
   writeCheckpoint,
 } from './lib/context.mjs';
 import { resolveExecutor, runExecutor } from './lib/executor.mjs';
-import { changedFilesSince, changedLinesSince, headSha, isWorktreeClean } from './lib/git.mjs';
-import { checkDiffScope, scanSecrets } from './lib/guard.mjs';
+import {
+  changedFilesSince,
+  changedLinesSince,
+  headSha,
+  isTestFile,
+  isWorktreeClean,
+  showFileAtRef,
+} from './lib/git.mjs';
+import { assertionIntegrityOk, checkDiffScope, scanSecrets } from './lib/guard.mjs';
 import { notifyOwner } from './lib/notify.mjs';
-import { decideTurn, preflightLive } from './lib/orchestrate.mjs';
+import { decideTurn, pickRunnable, preflightLive } from './lib/orchestrate.mjs';
 import { allowRedUnattended, parseVerificationCommands, resolveMode } from './lib/policy.mjs';
 import {
   DEFAULT_DAILY_CAP,
+  DEFAULT_STARVATION_THRESHOLD,
+  bumpGreenSinceRed,
   dailyTotal,
   loadState,
   overDailyCap,
   recordTokens,
+  resetGreenSinceRed,
   saveState,
+  shouldNudgeRedStarvation,
 } from './lib/state.mjs';
 
 function parseArgs(argv) {
@@ -86,7 +97,20 @@ function main() {
   const executor = resolveExecutor(process.env, argv);
   const allowRed = allowRedUnattended(process.env, argv);
   const tickets = loadTickets();
-  const ticket = selectNextTicket(tickets, args.ticket ? { onlyId: args.ticket } : {});
+  // Selection: with --ticket, target exactly that ticket. Otherwise pick the next
+  // ticket the loop can actually RUN (skipping tickets that would only gate), so a
+  // red ticket at the top doesn't halt progress on green work below it. `skippedRed`
+  // remembers reds that were passed over, for the starvation nudge.
+  const sorted = actionableSorted(tickets, args.ticket ? { onlyId: args.ticket } : {});
+  let skippedRed = [];
+  let ticket;
+  if (args.ticket) {
+    ticket = sorted[0] ?? null;
+  } else {
+    const picked = pickRunnable(sorted, { mode, allowRed });
+    skippedRed = picked.skippedRed;
+    ticket = picked.ticket ?? sorted[0] ?? null; // fall back to top (will gate) or none
+  }
 
   if (args.notifyTest) {
     const preview = alert(
@@ -272,9 +296,26 @@ function main() {
   const scope = checkDiffScope(changed, declaredGlobs, { changedLines });
   const secrets = scanSecrets(changed.join('\n'));
 
+  // Assertion-integrity: block a turn that weakens/deletes existing test assertions
+  // (the "weaken the test to make it pass" failure mode). Compare before (base) vs
+  // after (working tree) across the changed test files.
+  const changedTests = changed.filter(isTestFile);
+  let before = '';
+  let after = '';
+  for (const f of changedTests) {
+    before += `${showFileAtRef(base, f)}\n`;
+    try {
+      after += `${readFileSync(f, 'utf8')}\n`;
+    } catch {
+      /* file deleted this turn → counts as assertions removed (correctly flagged) */
+    }
+  }
+  const assertions = assertionIntegrityOk(before, after);
+
   const failures = [];
   if (!scope.ok) failures.push(`diff-scope: ${scope.reason} [${scope.offending.join(', ')}]`);
   if (!secrets.clean) failures.push(`secret-scan: ${secrets.hits.join(', ')}`);
+  if (!assertions.ok) failures.push(`assertion-integrity: ${assertions.reason}`);
   if (verifyCmds.length === 0) {
     failures.push('no runnable verification commands in ticket (treated as unsafe)');
   }
@@ -331,6 +372,19 @@ function main() {
   markInReview(ticket);
   // Record this turn's token cost against the persistent daily budget (dedupe by commit).
   loopState = recordTokens(loopState, today, commit ?? base, tokens);
+  // Starvation tracking: this green turn ran while some red tickets waited. Count the
+  // green-since-red streak; when it crosses the threshold, add a nudge so a red
+  // critical-path ticket doesn't wait forever, then reset the streak.
+  let starvationNudge = '';
+  if (skippedRed.length > 0) {
+    loopState = bumpGreenSinceRed(loopState);
+    if (shouldNudgeRedStarvation(loopState, DEFAULT_STARVATION_THRESHOLD)) {
+      starvationNudge = ` ⚠️ ${skippedRed.length} red ticket(s) waiting for approval (${skippedRed.join(', ')}) — please review; they've been skipped for several green cycles.`;
+      loopState = resetGreenSinceRed(loopState);
+    }
+  } else {
+    loopState = resetGreenSinceRed(loopState);
+  }
   saveState(stateFile, loopState);
   const preview = alert(
     {
@@ -338,7 +392,7 @@ function main() {
       branch,
       blocker: `Turn complete — ${ticket.id} moved to In Review`,
       tried: `${executor} ran; verification + guards passed; committed ${commit}`,
-      action: 'Review the diff and approve/merge when ready.',
+      action: `Review the diff and approve/merge when ready.${starvationNudge}`,
       resume: `git show ${commit}`,
     },
     true

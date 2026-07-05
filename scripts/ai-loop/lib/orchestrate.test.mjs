@@ -1,9 +1,36 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { decideTurn, preflightLive } from './orchestrate.mjs';
+import { decideTurn, pickRunnable, preflightLive } from './orchestrate.mjs';
 
 const green = { id: 'LUM-1', title: 'transcription qa harness docs', track: 'operations' };
 const red = { id: 'LUM-2', title: 'desktop UI redesign', track: 'desktop-quality' };
+
+// --- pickRunnable: keep-working + starvation tracking ---
+
+test('pickRunnable skips a top red ticket and runs the next green (full mode)', () => {
+  const r = pickRunnable([red, green], { mode: 'full', allowRed: false });
+  assert.equal(r.ticket.id, 'LUM-1');
+  assert.deepEqual(r.skippedRed, ['LUM-2']); // the red one waited
+});
+
+test('pickRunnable runs a red top ticket when allowRed', () => {
+  const r = pickRunnable([red, green], { mode: 'full', allowRed: true });
+  assert.equal(r.ticket.id, 'LUM-2');
+  assert.deepEqual(r.skippedRed, []);
+});
+
+test('pickRunnable returns no ticket in human mode (all gate), records skipped reds', () => {
+  const r = pickRunnable([red, green], { mode: 'human', allowRed: false });
+  assert.equal(r.ticket, null);
+  assert.deepEqual(r.skippedRed, ['LUM-2']);
+});
+
+test('pickRunnable on an all-red board returns null + all skipped', () => {
+  const red2 = { id: 'LUM-3', title: 'billing migration', track: 'cloud' };
+  const r = pickRunnable([red, red2], { mode: 'full', allowRed: false });
+  assert.equal(r.ticket, null);
+  assert.deepEqual(r.skippedRed, ['LUM-2', 'LUM-3']);
+});
 
 test('no ticket → none', () => {
   assert.equal(decideTurn({ ticket: null, mode: 'full', live: true }).action, 'none');

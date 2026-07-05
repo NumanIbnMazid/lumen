@@ -76,3 +76,22 @@ export function changedLinesSince(baseSha, cwd = process.cwd()) {
     return 0;
   }
 }
+
+/**
+ * File contents at a ref (e.g. the base commit), for before/after comparison.
+ * Returns '' when the path did not exist at that ref (a newly added file).
+ */
+export function showFileAtRef(ref, path, cwd = process.cwd()) {
+  try {
+    return git(['show', `${ref}:${path}`], cwd);
+  } catch {
+    return '';
+  }
+}
+
+/** Heuristic: is this a test/spec file? Covers JS/TS (.test./.spec.), Go
+ * (_test.), a tests/ directory, and a file literally named test(s).<ext>
+ * (the Rust `tests.rs` convention). */
+export function isTestFile(path) {
+  return /(\.test\.|\.spec\.|_tests?\.|(^|\/)tests?\/|(^|\/)tests?\.[a-z]+$)/.test(path ?? '');
+}
