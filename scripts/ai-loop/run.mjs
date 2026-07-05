@@ -17,7 +17,7 @@
 //
 // See docs/project/redesign/ai-loop-engineering.md and the LUM-0040 design doc.
 import { execFileSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { actionableSorted, loadTickets } from './lib/board.mjs';
 import { classifyResult, estimateTokens, retryDelaySeconds } from './lib/budget.mjs';
@@ -260,8 +260,12 @@ function main() {
     return;
   }
 
-  // Decide the gstack skill for this ticket and the model (token-aware).
-  const skillChoice = selectSkill(ticket, { risk: decision.risk, hasDesignDoc: false });
+  // Decide the gstack skill for this ticket and the model (token-aware). A prior
+  // /spec turn drops a `docs/project/redesign/<TICKET>-*-spec.md`; detecting it flips
+  // the router from /spec to /implement so the loop advances a feature across turns
+  // instead of re-speccing forever.
+  const hasDesignDoc = specDocExists(ticket.id);
+  const skillChoice = selectSkill(ticket, { risk: decision.risk, hasDesignDoc });
   const dailyRemainingFraction = Math.max(0, (dailyCap - dailyTotal(loopState, today)) / dailyCap);
   const modelChoice = selectModel({
     risk: decision.risk,
@@ -363,11 +367,16 @@ function main() {
     failures.push('no runnable verification commands in ticket (treated as unsafe)');
   }
 
-  // Run verification commands (best-effort; a failure is a guard failure).
+  // Run verification commands. On a /spec turn the deliverable is RED-first tests
+  // (they SHOULD fail), so a failing test command is expected — only typecheck-style
+  // commands must pass. On any other turn, every command must pass.
+  const isSpecTurn = skillChoice.skill === 'spec';
   for (const cmd of verifyCmds) {
+    const isTestCmd = /\b(test|vitest|jest)\b/.test(cmd);
     try {
       execFileSync('bash', ['-lc', cmd], { encoding: 'utf8', stdio: 'pipe' });
     } catch {
+      if (isSpecTurn && isTestCmd) continue; // red tests are the point of a spec turn
       failures.push(`verification failed: \`${cmd}\``);
       break;
     }
@@ -503,6 +512,17 @@ function readTicketBody(ticket) {
     return readFileSync(ticket.path, 'utf8');
   } catch {
     return '';
+  }
+}
+
+/** True when a prior /spec turn dropped a spec doc for this ticket. */
+function specDocExists(ticketId) {
+  try {
+    const dir = join(process.cwd(), 'docs', 'project', 'redesign');
+    const re = new RegExp(`^${ticketId}\\b.*spec.*\\.md$`, 'i');
+    return readdirSync(dir).some((f) => re.test(f));
+  } catch {
+    return false;
   }
 }
 
