@@ -1,6 +1,9 @@
 import { z } from 'zod';
 import { Count, EpochMs, UsdAmount } from './primitives.js';
-import { Provider } from './providers.js';
+// Open vendor id (LUM-0043): usage/observability attributes to any routed vendor,
+// not just the legacy speechmatics/assemblyai pair. VendorId is a superset, so
+// existing rows/values stay valid.
+import { VendorId } from './vendor-routing.js';
 
 export const API_CALL_STATUSES = ['ok', 'error', 'blocked'] as const;
 export const ApiCallStatus = z.enum(API_CALL_STATUSES);
@@ -40,7 +43,7 @@ export const ApiCallLogEntry = z.object({
   requestId: z.string().min(1),
   userId: z.string().nullable(),
   userEmail: z.string().nullable(),
-  provider: Provider,
+  provider: VendorId,
   operation: ApiCallOperation,
   /** SKU channel: rt_enhanced, batch_standard, llm:model, etc. */
   channel: z.string().nullable(),
@@ -62,7 +65,7 @@ export type ApiCallLogEntry = z.infer<typeof ApiCallLogEntry>;
 export const ApiCallLogQuery = z.object({
   userId: z.string().optional(),
   userEmail: z.string().optional(),
-  provider: Provider.optional(),
+  provider: VendorId.optional(),
   operation: ApiCallOperation.optional(),
   status: ApiCallStatus.optional(),
   meetingId: z.string().optional(),
@@ -88,7 +91,7 @@ export const ApiCallLogSummary = z.object({
   avgDurationMs: z.number().nonnegative(),
   byProvider: z.array(
     z.object({
-      provider: Provider,
+      provider: VendorId,
       count: Count,
       errorCount: Count,
     })
