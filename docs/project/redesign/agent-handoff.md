@@ -501,15 +501,26 @@ decisions), (2) real Bengali audio for the benchmark, (3) account/infra setup (S
 Cloudflare, notification providers). None are cost/credit/account-blocking-NOW, so no interrupt was
 sent per the notification policy — surfaced to the owner in-session instead. ***
 
-22. [NEXT — small safe-hardening only; substantive work needs owner] If continuing autonomously with
-   NO owner input, only these bounded, non-taste, non-engine slices remain (each ~one commit):
-   (a) a Rust test asserting the sync push payloads (SpeakerCorrectionWrite/NamedSpeakerWrite) never
-   carry embedding/voiceprint data (privacy invariant from the design doc D-notes);
-   (b) a contract-parity test (api package) asserting /sync/* + /me/paid-path-status response JSON
-   round-trips through the published zod schemas (guards desktop wire types against drift);
-   (c) doc polish: a top-level REDESIGN-STATUS.md summarizing what shipped this program for the owner.
-   Do at most ONE per heartbeat; after these, STOP taking new slices and idle — the loop should not
-   manufacture work. Real progress now requires the owner (D1-D3, audio, or accounts).
+22. [DONE] D1-D3 + strategic call DECIDED via /plan-ceo-review (owner-delegated) and IMPLEMENTED as
+   tested pure reconcile logic (commit ce68c61). D1 last-writer-wins among Manual by timestamp,
+   deviceId tie-break, newer un-pushed local wins, recognizer guesses never sync (69e0949c). D2
+   silent last-write-wins rebase, no modal (52ff7fd5). D3 whole-label + profiles only, per-line
+   detach local (d43cc1a9). Strategic: build now safe-first (28b3950f). `reconcile_named_speaker` /
+   `reconcile_speaker_correction` + 5 tests in cloud/sync.rs (10 sync tests total, cargo green).
+   Design doc updated with RESOLVED decisions.
+
+23. [NEXT] Wire the reconciler into a DB pull-on-boot (the safe half, now unblocked by D1-D3). In
+   cloud/api_client.rs `refresh_platform_cache` (called on boot/sign-in), after entitlement/config,
+   add a best-effort `sync::pull_named_speakers()` → for each remote, load the local `voice_profile`
+   by id, call `reconcile_named_speaker`, and on `AdoptRemote` upsert the profile display name;
+   non-fatal on error, log counts. INSPECT the db API first (apps/desktop/src-tauri/src/db/mod.rs):
+   find the voice_profile upsert/get-by-id fns; if a get-by-id or display-name-upsert doesn't exist,
+   that's the bounded slice (add it + a db test) before wiring. Do NOT mutate the live SpeakerEngine
+   or rewrite completed-meeting transcripts — profile display names only. Verify cargo test.
+   DEFER (needs owner/product): push-on-rename enqueue into ipc/sync_queue.rs + the per-meeting
+   correction apply path (touches the live engine + is the conflict-UX surface). After #23 the
+   correction leg is functionally cross-device for the profile graph; the rest is product/UX +
+   real Bengali audio + account/infra, all owner-gated.
 
 15. [AFTER 14] Vendor-routing EDITOR slice: edit mode on VendorRoutingPage (change primary/
    fallbacks/selectors per capability) → POST /admin/routing-policy/preview panel (show margin

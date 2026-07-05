@@ -40,23 +40,22 @@ data-integrity stakes, so the merge-precedence rules must be decided before code
 - **Push triggers:** a Manual rename or a per-line correction (engine emits the effect today). Enqueue into the existing `ipc/sync_queue.rs` `sync_state` rows (add `speaker_correction` / `named_speaker` kinds) so push is offline-safe + retryable — do NOT push inline on the hot path.
 - **Pull trigger:** `cloud/api_client.rs::refresh_platform_cache` (already called on boot/sign-in). Add best-effort `sync::pull_speaker_corrections(None)` + `pull_named_speakers()`, non-fatal on error, reconcile into `voice_profile` / `speaker` by `id` + `revision` (apply when remote `revision` > local last-synced).
 
-## Decisions that gate the wiring (OWNER / product — data integrity)
+## Decisions — RESOLVED 2026-07-05 (owner-delegated, decided via /plan-ceo-review)
 
-**D1 — Precedence: does a remote rename override a local `Manual` label?**
-The engine treats `Manual` as terminal on-device. Cross-device, a newer remote Manual rename is
-also user intent. Proposed: **last-writer-by `correctedAt`/`updatedAt` wins among Manual assertions**;
-a remote *recognizer* guess never overrides a local Manual (it can't cross the device boundary as
-non-Manual anyway, since only corrections sync). Needs an explicit owner call — getting it wrong
-silently relabels speakers.
+**D1 — Precedence [RESOLVED].** Last-writer-wins among **Manual** assertions, compared by
+`correctedAt`/`updatedAt` with `deviceId` as a deterministic tie-break. A newer un-pushed local
+Manual edit wins over an older remote one. Recognizer guesses never sync, so only user-set Manual
+labels ever cross the device boundary. Implemented + tested as pure `reconcile_named_speaker` /
+`reconcile_speaker_correction` (`cloud/sync.rs`, commit ce68c61). Decision 69e0949c.
 
-**D2 — Conflict UX on 409.** Silent last-write-wins rebase, or surface "this speaker was renamed on
-another device" to the user? Proposed: silent for the label graph (low stakes, cheap to re-correct),
-consistent with the cloud-sync-v2 last-write-wins posture. Owner/product call.
+**D2 — 409 UX [RESOLVED].** Silent last-write-wins rebase, logged for diagnostics, **no blocking
+modal in v1** (label re-correction is cheap; matches cloud-sync-v2 posture). Decision 52ff7fd5.
 
-**D3 — Negative-learning interaction.** A `correction_detached` (per-line "only some lines were
-this speaker") has no cloud representation yet — the sync model is whole-label. Proposed: sync only
-whole-label renames + named-speaker profiles in v1; leave per-line detach local-only. Revisit if
-cross-device per-line fidelity is needed.
+**D3 — Negative-learning [RESOLVED].** v1 syncs **whole-label renames + named-speaker profiles
+only**; per-line `correction_detached` stays device-local, revisit later. Decision d43cc1a9.
+
+**Strategic [RESOLVED].** Build now, safe-first: ship the tested reconcile logic + pull-into-profile-
+store (no live-engine mutation) before push-on-rename conflict UX. Decision 28b3950f.
 
 ## Bounded slices (once D1–D3 are decided)
 
