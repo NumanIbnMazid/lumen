@@ -1,28 +1,48 @@
 #!/usr/bin/env node
 // Lumen AI Loop runner (LUM-0040).
 //
-// SAFETY FIRST: default mode is --dry-run. In dry-run the runner NEVER executes
-// an agent, NEVER sends a notification, and NEVER mutates git. It only:
-//   - selects the next ticket from the repo-local board,
-//   - builds a bounded context bundle,
-//   - estimates the token budget,
-//   - writes a checkpoint + run-log entry.
+// SAFETY MODEL
+//   Default mode is --dry-run: NEVER spawns an agent, sends a notification, or
+//   mutates git. It selects a ticket, classifies its blast radius, decides the
+//   turn action, builds a bounded bundle, estimates tokens, and writes a
+//   checkpoint + run-log entry.
 //
-// Live execution (--live) is intentionally gated and, for now, refuses to run
-// unattended agent turns until a human enables it per-ticket. This mirrors the
-// AI Loop Engineering safety rails in docs/project/redesign/ai-loop-engineering.md.
-import { execSync } from 'node:child_process';
+//   --live enables real execution, gated by:
+//     - autonomy mode (full|hybrid|human, default full) + risk classifier;
+//       red/unknown tickets in `full` need --allow-red-unattended (off by default);
+//     - a live preflight (A2): needs an email fallback OR --allow-notify-spof,
+//       and a clean worktree;
+//     - post-execution guards: verification, diff-scope, secret scan — a bad
+//       turn is NOT committed. The executor is Claude by default.
+//
+// See docs/project/redesign/ai-loop-engineering.md and the LUM-0040 design doc.
+import { execFileSync } from 'node:child_process';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { loadTickets, selectNextTicket } from './lib/board.mjs';
-import { estimateTokens } from './lib/budget.mjs';
+import { classifyResult, estimateTokens, retryDelaySeconds } from './lib/budget.mjs';
 import { appendRunLog, buildContextBundle, writeCheckpoint } from './lib/context.mjs';
+import { resolveExecutor, runExecutor } from './lib/executor.mjs';
+import { changedFilesSince, changedLinesSince, headSha, isWorktreeClean } from './lib/git.mjs';
+import { checkDiffScope, scanSecrets } from './lib/guard.mjs';
 import { notifyOwner } from './lib/notify.mjs';
+import { decideTurn, preflightLive } from './lib/orchestrate.mjs';
+import { allowRedUnattended, parseVerificationCommands, resolveMode } from './lib/policy.mjs';
 
 function parseArgs(argv) {
-  const args = { dryRun: true, ticket: null, json: false, notifyTest: false, tokenLimit: 200000 };
+  const args = {
+    dryRun: true,
+    ticket: null,
+    json: false,
+    notifyTest: false,
+    tokenLimit: 200000,
+    live: false,
+  };
   for (let i = 2; i < argv.length; i += 1) {
     const a = argv[i];
-    if (a === '--live') args.dryRun = false;
-    else if (a === '--dry-run') args.dryRun = true;
+    if (a === '--live') {
+      args.live = true;
+      args.dryRun = false;
+    } else if (a === '--dry-run') args.dryRun = true;
     else if (a === '--json') args.json = true;
     else if (a === '--notify-test') args.notifyTest = true;
     else if (a === '--ticket') args.ticket = argv[++i];
@@ -33,29 +53,38 @@ function parseArgs(argv) {
 
 function currentBranch() {
   try {
-    return execSync('git rev-parse --abbrev-ref HEAD', { encoding: 'utf8' }).trim();
+    return execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8' }).trim();
   } catch {
     return 'unknown';
   }
 }
 
+/** Notify the owner, preferring an independent channel when possible. */
+function alert(payload, live) {
+  return notifyOwner(payload, { live, channels: ['whatsapp', 'email'] });
+}
+
 function main() {
-  const args = parseArgs(process.argv);
+  const argv = process.argv;
+  const args = parseArgs(argv);
   const branch = currentBranch();
+  const mode = resolveMode(process.env, argv);
+  const executor = resolveExecutor(process.env, argv);
+  const allowRed = allowRedUnattended(process.env, argv);
   const tickets = loadTickets();
   const ticket = selectNextTicket(tickets, args.ticket ? { onlyId: args.ticket } : {});
 
   if (args.notifyTest) {
-    const preview = notifyOwner(
+    const preview = alert(
       {
         ticketId: ticket?.id ?? 'LUM-0040',
         branch,
         blocker: 'Notification channel test (dry-run)',
         tried: 'n/a',
-        action: 'No action needed — this is a dry-run test of the notifier.',
+        action: 'No action needed — dry-run test of the notifier.',
         resume: 'node scripts/ai-loop/run.mjs --dry-run',
       },
-      { live: false }
+      false
     );
     console.log('[notify-test] would send:\n');
     console.log(preview.subject);
@@ -66,57 +95,259 @@ function main() {
     return;
   }
 
-  if (!ticket) {
+  const decision = decideTurn({ ticket, mode, allowRed, live: args.live });
+
+  if (decision.action === 'none') {
     console.log('No actionable (Ready / In Progress) ticket found on the board.');
-    appendRunLog({ event: 'select', outcome: 'none', branch });
+    appendRunLog({ event: 'select', outcome: 'none', branch, mode });
     return;
   }
 
   const bundle = buildContextBundle(ticket);
   const tokens = estimateTokens(bundle);
-
-  const summary = [
+  const baseSummary = [
     `Selected ${ticket.id} — ${ticket.title}`,
     `Status ${ticket.status} · Track ${ticket.track} · Priority ${ticket.priority}`,
+    `Mode ${mode} · Executor ${executor} · Risk ${decision.risk} · Action ${decision.action}`,
     `Context bundle ~${tokens} tokens (limit ${args.tokenLimit}).`,
-    args.dryRun
-      ? 'DRY-RUN: no agent executed, no notification sent, no git mutation.'
-      : 'LIVE mode is gated: unattended agent execution is not enabled yet.',
   ].join('\n');
 
-  const checkpoint = writeCheckpoint(ticket, summary);
-  appendRunLog({
-    event: 'loop',
-    mode: args.dryRun ? 'dry-run' : 'live',
-    branch,
-    ticket: ticket.id,
-    status: ticket.status,
-    tokens,
-    tokenLimit: args.tokenLimit,
-    checkpoint: checkpoint.replace(`${process.cwd()}/`, ''),
-  });
-
-  if (!args.dryRun) {
-    // Guard rail: refuse unattended agent execution until explicitly implemented
-    // and approved. This keeps --live safe by default.
-    console.error(
-      'LIVE execution is not enabled in this build. The runner prepared a context ' +
-        'bundle and checkpoint but will not spawn an agent unattended. See ' +
-        'docs/project/redesign/ai-loop-engineering.md for the enablement steps.'
-    );
+  // -------- DRY RUN: plan only, no side effects --------
+  if (!args.live) {
+    const checkpoint = writeCheckpoint(ticket, `${baseSummary}\n${decision.reason}`);
+    appendRunLog({
+      event: 'plan',
+      mode,
+      executor,
+      risk: decision.risk,
+      action: decision.action,
+      branch,
+      ticket: ticket.id,
+      tokens,
+      checkpoint: checkpoint.replace(`${process.cwd()}/`, ''),
+    });
+    if (args.json) {
+      console.log(
+        JSON.stringify({ ticket, mode, executor, decision, tokens, checkpoint }, null, 2)
+      );
+    } else {
+      console.log('# Lumen AI Loop — dry run\n');
+      console.log(baseSummary);
+      console.log(`Decision: ${decision.reason}`);
+      console.log(`\nCheckpoint written: ${checkpoint.replace(`${process.cwd()}/`, '')}`);
+    }
+    return;
   }
 
-  if (args.json) {
-    console.log(
-      JSON.stringify({ ticket, tokens, tokenLimit: args.tokenLimit, checkpoint, branch }, null, 2)
+  // -------- LIVE: gated real execution --------
+
+  // Gate: this ticket is not eligible to run unattended in the current mode.
+  if (decision.action === 'gate') {
+    const preview = alert(
+      {
+        ticketId: ticket.id,
+        branch,
+        blocker: `Approval needed — ${decision.reason}`,
+        tried: 'classified as needing owner approval before an autonomous edit',
+        action: `Review ${ticket.id} and run it yourself, or re-run the loop with the appropriate mode/flag.`,
+        resume: `node scripts/ai-loop/run.mjs --ticket ${ticket.id} --live --allow-red-unattended`,
+      },
+      true
     );
-  } else {
-    console.log('# Lumen AI Loop — dry run\n');
-    console.log(summary);
-    console.log(`\nCheckpoint written: ${checkpoint.replace(`${process.cwd()}/`, '')}`);
-    console.log('\n----- CONTEXT BUNDLE PREVIEW (first 40 lines) -----');
-    console.log(bundle.split('\n').slice(0, 40).join('\n'));
-    console.log('----- END PREVIEW -----');
+    appendRunLog({
+      event: 'gated',
+      mode,
+      risk: decision.risk,
+      branch,
+      ticket: ticket.id,
+      notify: preview.results.map((r) => r.channel),
+    });
+    console.log(`GATED: ${ticket.id} — ${decision.reason}. Owner notified.`);
+    return;
+  }
+
+  // Preflight (A2 notify-SPOF + clean worktree).
+  const pf = preflightLive({ env: process.env, argv, worktreeClean: isWorktreeClean() });
+  if (!pf.ok) {
+    console.error('LIVE preflight failed:');
+    for (const b of pf.blockers) console.error(`  - ${b}`);
+    appendRunLog({
+      event: 'preflight_fail',
+      mode,
+      branch,
+      ticket: ticket.id,
+      blockers: pf.blockers,
+    });
+    return;
+  }
+
+  // Execute one turn in the current worktree. (Dedicated-worktree isolation is
+  // the next hardening step; today the clean-worktree preflight is the guard.)
+  const base = headSha();
+  const result = runExecutor({
+    bundle,
+    cwd: process.cwd(),
+    live: true,
+    executor,
+    env: process.env,
+  });
+
+  // Classify provider/agent outcome first (credit/rate/auth/network).
+  const cls = classifyResult({
+    exitCode: result.exitCode,
+    stdout: result.stdout,
+    stderr: result.stderr,
+  });
+  if (cls.outcome !== 'ok') {
+    const delay = retryDelaySeconds(cls.resetHint);
+    // Notify-first: credit/rate/auth limits alert the owner (no silent sleep).
+    const preview = alert(
+      {
+        ticketId: ticket.id,
+        branch,
+        blocker: `Executor blocked: ${cls.reason}${delay ? ` (reset in ~${delay}s)` : ''}`,
+        tried: `ran ${executor} for ${ticket.id}`,
+        action:
+          cls.reason === 'auth_or_credentials'
+            ? 'Re-authenticate the executor.'
+            : 'Wait for the provider reset or top up credits.',
+        resume: `node scripts/ai-loop/run.mjs --ticket ${ticket.id} --live`,
+      },
+      true
+    );
+    appendRunLog({
+      event: 'blocked',
+      reason: cls.reason,
+      mode,
+      branch,
+      ticket: ticket.id,
+      base,
+      resetHint: cls.resetHint,
+      notify: preview.results.map((r) => r.channel),
+    });
+    console.error(`BLOCKED: ${cls.reason}. Owner notified. Loop stopped (notify-first).`);
+    return;
+  }
+
+  // Guards on the resulting diff.
+  const changed = changedFilesSince(base).filter(Boolean);
+  const changedLines = changedLinesSince(base);
+  const verifyCmds = parseVerificationCommands(readTicketBody(ticket));
+  const declaredGlobs = deriveGlobs(ticket);
+
+  const scope = checkDiffScope(changed, declaredGlobs, { changedLines });
+  const secrets = scanSecrets(changed.join('\n'));
+
+  const failures = [];
+  if (!scope.ok) failures.push(`diff-scope: ${scope.reason} [${scope.offending.join(', ')}]`);
+  if (!secrets.clean) failures.push(`secret-scan: ${secrets.hits.join(', ')}`);
+  if (verifyCmds.length === 0) {
+    failures.push('no runnable verification commands in ticket (treated as unsafe)');
+  }
+
+  // Run verification commands (best-effort; a failure is a guard failure).
+  for (const cmd of verifyCmds) {
+    try {
+      execFileSync('bash', ['-lc', cmd], { encoding: 'utf8', stdio: 'pipe' });
+    } catch {
+      failures.push(`verification failed: \`${cmd}\``);
+      break;
+    }
+  }
+
+  if (failures.length > 0) {
+    const preview = alert(
+      {
+        ticketId: ticket.id,
+        branch,
+        blocker: `Guard rejected the turn (${failures.length} issue(s))`,
+        tried: failures.join(' | '),
+        action: `Review the changes for ${ticket.id}; nothing was committed.`,
+        resume: `git diff ${base}`,
+      },
+      true
+    );
+    appendRunLog({
+      event: 'guard_reject',
+      mode,
+      branch,
+      ticket: ticket.id,
+      base,
+      failures,
+      notify: preview.results.map((r) => r.channel),
+    });
+    console.error(`GUARD REJECT: ${failures.join(' | ')}. Nothing committed. Owner notified.`);
+    return;
+  }
+
+  // Passed all guards: stage only the changed (in-scope) files, never `-A`; commit WIP.
+  try {
+    if (changed.length > 0) execFileSync('git', ['add', '--', ...changed], { stdio: 'pipe' });
+    execFileSync(
+      'git',
+      ['commit', '-m', `WIP: ${ticket.id} — autonomous loop turn (${executor})`],
+      {
+        stdio: 'pipe',
+      }
+    );
+  } catch (e) {
+    console.error(`Commit failed: ${e.message}`);
+  }
+  const commit = headSha();
+  markInReview(ticket);
+  const preview = alert(
+    {
+      ticketId: ticket.id,
+      branch,
+      blocker: `Turn complete — ${ticket.id} moved to In Review`,
+      tried: `${executor} ran; verification + guards passed; committed ${commit}`,
+      action: 'Review the diff and approve/merge when ready.',
+      resume: `git show ${commit}`,
+    },
+    true
+  );
+  appendRunLog({
+    event: 'turn_complete',
+    mode,
+    executor,
+    branch,
+    ticket: ticket.id,
+    base,
+    commit,
+    changedFiles: changed.length,
+    spotCheck: scope.spotCheck,
+    notify: preview.results.map((r) => r.channel),
+  });
+  console.log(`DONE: ${ticket.id} committed ${commit}, moved to In Review. Owner notified.`);
+}
+
+/** Read a ticket's markdown body from disk. */
+function readTicketBody(ticket) {
+  try {
+    return readFileSync(ticket.path, 'utf8');
+  } catch {
+    return '';
+  }
+}
+
+/** Derive the allowed edit globs for a ticket. Conservative by track. */
+function deriveGlobs(ticket) {
+  const t = (ticket.track ?? '').toLowerCase();
+  if (t.includes('operations')) return ['docs/**', 'scripts/**', '.github/**'];
+  if (t.includes('desktop')) return ['apps/desktop/**', 'docs/**'];
+  if (t.includes('cloud')) return ['apps/api/**', 'packages/**', 'docs/**'];
+  if (t.includes('dashboard')) return ['apps/dashboard/**', 'apps/landing/**', 'docs/**'];
+  return ['docs/**']; // fail-narrow
+}
+
+/** Flip a ticket's Status to In Review (never Done). */
+function markInReview(ticket) {
+  try {
+    const body = readTicketBody(ticket);
+    const next = body.replace(/(\*\*Status:\*\*\s*).+/, '$1In Review');
+    if (next !== body) writeFileSync(ticket.path, next);
+  } catch {
+    /* best effort; run-log commit SHA remains source of truth */
   }
 }
 
