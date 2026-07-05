@@ -36,7 +36,9 @@
     "loop:github-pr-status": "node scripts/ai-loop/github-pr-status.mjs --dry-run",
     "loop:github-pr-status:live": "node scripts/ai-loop/github-pr-status.mjs --live",
     "transcription:qa": "node scripts/transcription-qa/metrics.mjs docs/project/redesign/quality-fixtures/transcription-qa-*.json",
-    "transcription:qa:test": "node --test \"scripts/transcription-qa/*.test.mjs\""
+    "transcription:qa:test": "node --test \"scripts/transcription-qa/*.test.mjs\"",
+    "smoke:launch:summary": "node tests/e2e/scripts/launch-smoke-summary.mjs",
+    "smoke:launch:summary:test": "node --test tests/e2e/scripts/launch-smoke-summary.test.mjs"
   },
   "devDependencies": {
     "@biomejs/biome": "^1.9.4",

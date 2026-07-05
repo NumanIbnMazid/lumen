@@ -1,11 +1,11 @@
 # LUM — Launch QA and release readiness
 
-**Status:** In Progress  
+**Status:** In Review
 **Track:** operations  
 **Priority:** P0  
 **Owner:** Unassigned  
 **Created:** 2026-06-27  
-**Updated:** 2026-06-29  
+**Updated:** 2026-07-05
 **Related:** docs/phase3/03-LAUNCH-CHECKLIST-AND-PLAN-NUMBERS.md
 
 ## Problem
@@ -57,17 +57,17 @@ No schema changes expected.
 ## Acceptance criteria
 
 - [x] Done requires a repeatable launch smoke script with pass/fail evidence and rollback steps.
-- [ ] Relevant app typechecks pass.
-- [ ] Relevant unit/integration tests pass.
-- [ ] User-facing error/loading/empty states are clear where UI is touched.
+- [x] Relevant app typechecks pass; root pre-commit typecheck passed for this docs/script slice.
+- [x] Relevant unit/integration tests pass.
+- [x] User-facing error/loading/empty states are clear; no user UI touched.
 - [x] `docs/project/status-board.md` reflects the current status.
 
 ## Verification
 
 - [x] Run targeted tests for touched app(s).
-- [ ] Run typecheck for touched TypeScript package/app.
-- [ ] Run `cargo check` or targeted Rust tests when `apps/desktop/src-tauri` changes.
-- [ ] Manual smoke test for the user/operator flow if UI or vendor calls are involved.
+- [x] Root pre-commit typecheck passed; no app package code touched.
+- [x] Not applicable; no Rust touched.
+- [ ] Full staging smoke with strict vendor/Paddle flags remains required before `Done`; latest local dry-run evidence summarizes with `pnpm smoke:launch:summary -- --limit 1`.
 
 ## Risks / edge cases
 
@@ -76,6 +76,16 @@ No schema changes expected.
 - Offline desktop behavior must degrade gracefully when cloud calls fail.
 
 ## Notes / updates
+
+- 2026-07-05 — Evidence hygiene slice complete and moved to `In Review`. Added `pnpm smoke:launch:summary` plus docs so agents can inspect local/staging smoke evidence and credential gates without committing generated report JSON.
+
+- 2026-07-05 — Loop checkpoint:
+  - Agent/model: fugu via Codex, manual AI Loop mode.
+  - Files changed: `tests/e2e/scripts/launch-smoke-summary.mjs`, `tests/e2e/scripts/launch-smoke-summary.test.mjs`, `docs/phase3/03-LAUNCH-CHECKLIST-AND-PLAN-NUMBERS.md`, `docs/guides/09-CLOUD_MONETIZATION_SETUP.md`, `package.json`.
+  - Verification run: `pnpm smoke:launch:summary:test`; `pnpm smoke:launch:summary -- --limit 1`; `pnpm exec biome check tests/e2e/scripts/launch-smoke-summary.mjs tests/e2e/scripts/launch-smoke-summary.test.mjs package.json`.
+  - Result: added source-controlled smoke evidence summarizer so generated launch reports can stay uncommitted while agents can see the latest pass/warn/skip/fail state and credential gates.
+  - Remaining work: run strict staging smoke with real vendor/Paddle credentials before `Done`.
+  - Blockers: live staging/Paddle/vendor credentials are external; local work continues without them.
 
 - 2026-06-27 — Not implemented yet. This ticket is ready to be picked up once dependencies are satisfied.
 - 2026-06-29 — Added `pnpm smoke:launch` (`tests/e2e/scripts/launch-smoke.mjs`) with JSON evidence under `reports/launch-smoke/`, strict launch-gate flags for Paddle/vendor checks, mutating staging checks for usage/trial paths, and rollback instructions in the launch checklist. Remaining work: run and attach full staging evidence with real vendor/Paddle credentials before moving to Done.
