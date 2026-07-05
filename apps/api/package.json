@@ -17,6 +17,7 @@
   },
   "dependencies": {
     "@hono/node-server": "^1.13.7",
+    "@lumen/ai-providers": "workspace:*",
     "@lumen/billing-core": "workspace:*",
     "@lumen/observability-core": "workspace:*",
     "@lumen/shared-contracts": "workspace:*",
