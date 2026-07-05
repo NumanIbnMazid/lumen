@@ -1,0 +1,261 @@
+# Lumen Automation Guide
+
+How the Lumen AI Loop works and how to run it. The automation blends three tools:
+
+- **gstack** — the plan→ship engineering workflow (skills like `/office-hours`, `/plan-eng-review`, `/ship`).
+- **AI Loop** — `scripts/ai-loop/`: a dependency-free runner that picks a ticket, runs an executor on it, verifies, checkpoints, and notifies. This is what "the agent works on its own" means.
+- **OpenClaw** — the notifier (WhatsApp) and an optional side executor.
+
+**Core principle:** the repo is the memory, conversation history is a cache. Every loop turn leaves enough state on disk (`docs/project/tickets/`, `docs/project/redesign/agent-handoff.md`, `docs/project/redesign/loop-runs/`) for the next agent — or the next model/provider — to resume without reading chat history.
+
+---
+
+## 1. Quick start
+
+```bash
+# Plan a turn without doing anything (safe, default):
+pnpm loop                       # picks the top actionable ticket, shows the decision
+pnpm loop:next                  # same, as JSON
+
+# See a notification preview (nothing sent):
+pnpm loop:notify-test
+
+# Run one real turn (see "Going live" for prerequisites):
+node scripts/ai-loop/run.mjs --live
+```
+
+`pnpm loop` is **dry-run by default**: it never spawns an agent, never sends a notification, never touches git. It only selects a ticket, classifies it, and writes a checkpoint.
+
+---
+
+## 2. Autonomy modes
+
+Autonomy is a runtime setting — change it any time, no code change. Default is `full`.
+
+| Mode | Green tickets (docs, fixtures, tests, board) | Red / unknown tickets (UI, schema, billing, security, payments) |
+|------|----------------------------------------------|-----------------------------------------------------------------|
+| **`full`** (default) | run unattended | run unattended **only with `--allow-red-unattended`**; otherwise notify + gate |
+| **`hybrid`** | run unattended | prepare + notify you for approval, then skip |
+| **`human`** | prepare + notify for approval | prepare + notify for approval |
+
+Set the mode by flag or env (flag wins):
+
+```bash
+node scripts/ai-loop/run.mjs --live --mode hybrid
+LUMEN_LOOP_MODE=human node scripts/ai-loop/run.mjs --live
+```
+
+`full` grinds the entire *green* backlog with no human input. Unattended edits to *red* tickets need one explicit opt-in:
+
+```bash
+node scripts/ai-loop/run.mjs --live --allow-red-unattended   # or LUMEN_LOOP_ALLOW_RED=true
+```
+
+**Recommended first run:** `--mode hybrid` for a few cycles (watch it prove itself on green work, keep a human gate on red), then switch to `full`.
+
+---
+
+## 3. Risk classification (green vs red)
+
+Each ticket is classified from its **title + track** (never its file path). Fail-closed: anything not affirmatively green is treated as **red**.
+
+- **Green** (low blast radius): titles about docs, fixtures, harness, board, automation, research, synthesis, metrics, runbook.
+- **Red** (high blast radius): titles about UI/UX, schema, migration, billing, payment, auth, security, vendor, sync, onboarding, entitlement — plus anything unmatched, and anything touching the loop itself (`scripts/ai-loop/`).
+
+Check how a ticket classifies:
+
+```bash
+node scripts/ai-loop/run.mjs --dry-run --ticket LUM-0044 --json | grep risk
+```
+
+---
+
+## 4. What a live turn actually does
+
+```
+resolve mode + executor + allow-red
+  → pick ticket → classify risk → decideTurn (execute | gate | none)
+  → if gate:   notify you for approval, do NOT edit, move on
+  → if execute:
+       preflight: needs an email fallback OR --allow-notify-spof, AND a clean worktree
+       daily token budget check (stop if over cap)
+       run the executor (Claude by default), non-interactive, timeout-bounded
+       classify result: credit/rate/auth limit → NOTIFY you, stop (never a silent sleep)
+       guards on the diff: scope (declared globs) + secret scan + ticket ## Verification commands
+       all pass → commit "WIP: LUM-####" (staged files only, never git add -A)
+                → move ticket to In Review (NEVER Done) → notify you with a diff summary
+       any guard fails → nothing committed → notify you
+```
+
+Nothing irreversible happens without a guard passing. The loop never auto-merges and never marks a ticket `Done` — that stays your call.
+
+---
+
+## 5. The executor (who writes the code)
+
+Default is **Claude** (`claude -p`, headless/non-interactive). Fugu-via-OpenClaw and Codex are side fallbacks.
+
+```bash
+node scripts/ai-loop/run.mjs --live --executor claude     # default
+node scripts/ai-loop/run.mjs --live --executor openclaw   # Fugu via OpenClaw
+node scripts/ai-loop/run.mjs --live --executor codex
+# or: LUMEN_LOOP_EXECUTOR=claude
+```
+
+Note: Codex also appears in gstack `/plan-eng-review` as an optional independent "outside voice" reviewer — that is unrelated to the executor. Turn it off with `gstack-config set codex_reviews disabled`.
+
+---
+
+## 6. Notifications
+
+The loop alerts you only on a real blocker (approval needed, credit limit, guard rejection, turn complete). Two channels, tried in order:
+
+### Email fallback (independent, required for live)
+`LUMEN_NOTIFY_EMAIL_CMD` must point to an **executable** that takes `(recipient, subject)` as arguments and the body on stdin. A ready-made local sink ships in the repo:
+
+```bash
+export LUMEN_NOTIFY_EMAIL_CMD="$PWD/scripts/ai-loop/notify-email.sh"
+```
+
+By default `notify-email.sh` appends every alert to `docs/project/redesign/loop-runs/notifications.log` (gitignored) — a guaranteed independent record. **To get real email delivery**, edit the one send line in `notify-email.sh` to call your provider, e.g.:
+
+```bash
+printf '%s\n\n%s\n' "$SUBJECT" "$BODY" | msmtp "$TO"        # msmtp
+# or a curl to Resend/Postmark, or `mail -s "$SUBJECT" "$TO"`
+```
+
+Optional: `LUMEN_NOTIFY_EMAIL_TO` overrides the recipient (default `numanibnmazid@gmail.com`).
+
+### WhatsApp (via OpenClaw)
+WhatsApp routes through your OpenClaw gateway. **It must be linked first** (one-time):
+
+```bash
+openclaw channels login --channel whatsapp     # scan the QR with your phone
+openclaw channels status                       # should show whatsapp: linked
+```
+
+Until linked, WhatsApp sends fail with `No active WhatsApp Web listener` — which is exactly why the email fallback is required before going live (finding A2: the loop must be able to reach you even if the OpenClaw gateway is down).
+
+Preview what a notification looks like without sending:
+
+```bash
+pnpm loop:notify-test
+```
+
+---
+
+## 7. Going live (checklist)
+
+1. **Email fallback set:** `export LUMEN_NOTIFY_EMAIL_CMD="$PWD/scripts/ai-loop/notify-email.sh"` (or pass `--allow-notify-spof` to consciously skip — not recommended).
+2. **Clean worktree:** commit or stash first. The loop refuses to run dirty so it never commits your uncommitted edits.
+3. **Pick a target:** default picks the top actionable ticket; add `--ticket LUM-####` to target one.
+4. Run: `node scripts/ai-loop/run.mjs --live` (add `--mode hybrid` for your first cycles).
+
+---
+
+## 8. Token & credit limits
+
+- **Daily token budget** (persistent, crash-safe): the loop tallies estimated tokens per UTC day in `docs/project/redesign/loop-runs/loop-state.json` and stops when it hits the cap (default 1.5M; set `LUMEN_LOOP_DAILY_CAP`). Retries are deduped so they don't double-count. Resets at UTC midnight.
+- **Per-run context budget:** `--token-limit` (default 200000) bounds the context bundle.
+- **Provider credit / rate limits:** the loop detects them from executor output and **notifies you first** (it never silently sleeps). If a reset time is clearly parseable it can schedule a retry; otherwise it stops with the exact resume command.
+
+---
+
+## 9. Resuming after an interruption
+
+Because the repo is the memory, any agent (or you) can resume:
+
+```bash
+git status --short --branch
+# read, in order:
+#   docs/project/redesign/agent-handoff.md      (latest state + next action)
+#   docs/project/status-board.md                (ticket board)
+#   the active LUM-#### ticket                   (its own checkpoint log)
+#   docs/project/redesign/loop-runs/             (run log + checkpoints, gitignored)
+```
+
+Every turn appends a JSONL record to `loop-runs/runs.jsonl` and a checkpoint markdown, and updates the ticket + handoff.
+
+---
+
+## 10. gstack workflow (plan → ship)
+
+The loop implements tickets; gstack shapes and reviews them. Typical flow:
+
+| Step | Command |
+|------|---------|
+| Shape a new idea | `/office-hours` |
+| Turn intent into a ticket | `/spec` |
+| Lock architecture + tests | `/plan-eng-review` |
+| Full review gauntlet | `/autoplan` |
+| Debug a failure | `/investigate` |
+| QA a web flow | `/qa` |
+| Pre-landing code review | `/review` |
+| Open a PR | `/ship` |
+| Save / restore context | `/context-save` · `/context-restore` |
+
+On Claude these are unprefixed (`/office-hours`); on Codex/Fugu they are `gstack-`-prefixed (`/gstack-office-hours`).
+
+Rule: product-UI tickets (`LUM-0034/0037/0038`) must pass a real `/autoplan` gate before the loop implements them.
+
+---
+
+## 11. Command reference
+
+```
+node scripts/ai-loop/run.mjs [flags]
+
+  --dry-run                 plan only, no side effects (default)
+  --live                    real execution (needs the going-live checklist)
+  --ticket LUM-####         target a specific ticket
+  --mode full|hybrid|human  autonomy level (default full; env LUMEN_LOOP_MODE)
+  --executor claude|openclaw|codex   who writes the code (default claude; env LUMEN_LOOP_EXECUTOR)
+  --allow-red-unattended    let `full` run red/unknown tickets unattended (env LUMEN_LOOP_ALLOW_RED)
+  --allow-notify-spof       skip the email-fallback requirement (not recommended)
+  --token-limit N           per-run context token bound (default 200000)
+  --json                    machine-readable output
+  --notify-test             preview a notification without sending
+
+pnpm scripts:
+  pnpm loop                 = run.mjs --dry-run
+  pnpm loop:next            = run.mjs --dry-run --json
+  pnpm loop:notify-test     = run.mjs --notify-test
+  pnpm loop:test            = run the ai-loop unit tests
+  pnpm loop:github-sync[:live]        mirror tickets to GitHub Issues/Projects
+  pnpm loop:github-pr-status[:live]   move project columns on PR status
+
+Environment:
+  LUMEN_LOOP_MODE, LUMEN_LOOP_EXECUTOR, LUMEN_LOOP_ALLOW_RED, LUMEN_LOOP_DAILY_CAP
+  LUMEN_NOTIFY_EMAIL_CMD, LUMEN_NOTIFY_EMAIL_TO
+```
+
+---
+
+## 12. Safety guarantees (true in every mode, including `full`)
+
+- Fail-closed classification (unknown → red).
+- The loop never edits its own code (`scripts/ai-loop/`) unattended.
+- Refuses to start on a dirty worktree.
+- Runs each ticket's `## Verification` commands; a failure blocks the commit.
+- Diff-scope guard (declared globs) + secret scan before any commit or notification.
+- Stages only changed in-scope files (never `git add -A`); commits `WIP:`, never auto-merges.
+- Moves tickets to `In Review`, never `Done`.
+- Notifies you first on credit/rate/auth limits — never a silent sleep.
+
+---
+
+## 13. Troubleshooting
+
+| Symptom | Cause / fix |
+|---------|-------------|
+| `LIVE preflight failed: notify SPOF (A2)` | Set `LUMEN_NOTIFY_EMAIL_CMD`, or pass `--allow-notify-spof`. |
+| `LIVE preflight failed: worktree is dirty` | Commit or stash your changes first. |
+| WhatsApp not received | Not linked. Run `openclaw channels login --channel whatsapp`. |
+| Email not received | `notify-email.sh` logs locally by default; wire a real provider in its send line. |
+| Every ticket gates in `full` | They're classified red (product work). Use `--allow-red-unattended`, or run them yourself. |
+| `Daily token budget reached` | Cap hit for the UTC day; raise `LUMEN_LOOP_DAILY_CAP` or wait for reset. |
+| Loop picks nothing | No `Ready`/`In Progress` ticket on the board. |
+
+---
+
+_Owner: `numanibnmazid@gmail.com` · Loop ticket: `LUM-0040` · Full model in `docs/project/redesign/ai-loop-engineering.md`._
