@@ -34,7 +34,24 @@ This matrix converts competitor observations into Lumen decisions. It is not a c
 | Mute-state reflection | Owner request; platform-specific and fragile. | **Investigate.** Support where official APIs/OS state allow; never promise universal control. | P1 | `LUM-0035` |
 | Admin/operator console | Fireflies/Otter enterprise expectations; Lumen has vendor/billing ops needs. | **Differentiate.** Vendor routing, margin, usage, support export, audit. | P0 | `LUM-0037`, `LUM-0043` |
 | Public docs/help | All mature SaaS need docs/security pages. | **Must match.** VitePress docs + landing support/security/legal. | P1 | `LUM-0038`, docs tickets |
-| Programmatic SEO | Competitor alternative/language pages are acquisition paths. | **Must match carefully.** Honest pages for Bengali transcription, meeting notes, integrations, alternatives. | P1 | `LUM-0038` |
+| Programmatic SEO | Competitor alternative/language pages are acquisition paths. | **Must match carefully.** Honest pages for multilingual transcription, meeting notes, integrations, alternatives. | P1 | `LUM-0038` |
+| Conversation analytics | Fireflies/tl;dv/Fathom surface talk-time, speaker stats, topic trackers, team dashboards. | **Must match (gap found in 2026-07-05 verification).** Per-meeting talk-time/speaker share first; team trends later. | P1 | `LUM-0052` |
+| Collaborative annotations | Otter/tl;dv/Fathom let teams comment, highlight, and assign action items inside the transcript. | **Must match (gap found in 2026-07-05 verification).** Comments + highlights + action-item assignment on synced transcripts. | P1 | `LUM-0053` |
+| Note templates | Granola's template-driven notes are its core loop. | **Already built ✓** (desktop `summary_custom_template` + prompt library). Keep parity when redesigning surfaces. | Done | `LUM-0034` surfaces |
+| Language auto-detect + manual | Otter/Fireflies auto-detect; owner requires auto + manual + mixed-language sessions. | **Must match.** Multilingual-first: popular languages, auto-detect, manual pick, code-switching in general. | P0 | `LUM-0051` |
+
+### Coverage verification (2026-07-05, CEO/eng review pass)
+
+All 7 input products re-audited feature-by-feature against this matrix: Jamie (bot-free ✓, assistant
+chat → 0045), Fireflies (bots ✓, search ✓, AskFred → 0045, CRM → 0046, soundbites → 0047,
+**analytics → 0052 NEW**), Fathom (instant summaries ✓, clips ✓, Ask → 0045), tl;dv (clips ✓,
+multi-meeting reports → 0045, coaching folded into 0046/0052), Otter (live transcript ✓, channels/
+search ✓, **in-transcript collaboration → 0053 NEW**), Granola (personal notes ✓, **templates
+already built ✓**), Krisp (bot-free ✓, noise → 0048). Verdict: coverage complete after adding
+LUM-0052 + LUM-0053. Sequencing: paid-path spine (DONE) → UI/UX surfaces (LUM-0034 phases B-F;
+theme system Midnight/Eclipse/Daybreak + accents ALREADY BUILT in packages/ui + useTheme) →
+feature waves 0035 → 0045 → 0052/0053 → 0046/0047/0048. Deferred ≠ cut: every row above remains
+roadmap-committed per the owner's "all best features" directive.
 
 ## First redesigned desktop IA from matrix
 
