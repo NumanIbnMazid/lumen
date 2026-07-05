@@ -472,19 +472,31 @@ harness is COMPLETE (awaits real audio), the AI-loop automation is COMPLETE, and
 SEO are COMPLETE. What remains is DESKTOP (Rust) integration — connecting the built cloud backend to
 the actual product — which needs the desktop surface. ***
 
-20. [NEXT] Reassess apps/desktop for the correction-sync client surface. Read apps/desktop stack
-   (Tauri/Rust?) + any existing cloud HTTP client (entitlement/config fetch, usage ingest — those
-   already talk to the api). If a Rust cloud-client layer exists: add the speaker-correction +
-   named-speaker SYNC client (push local corrections on change via PUT /sync/*, pull on startup via
-   GET /sync/*, handle the 409 conflict shape) mirroring the existing client's patterns + tests
-   (cargo test). This is the highest-value remaining slice — it makes the correction leg real in the
-   product. If the desktop Rust surface is NOT ready for a bounded slice (no client layer, or it
-   needs UI/taste work), DO NOT force it: instead take a bounded backend hardening slice (e.g. a
-   contract test asserting the /sync/* + /me/paid-path-status response shapes match the published
-   zod schemas) and NOTE in this queue that desktop integration is the next big rock needing the
-   owner's involvement (it is product/UX, not pure backend). Verify the touched package's build +
-   tests. Reassess honestly: autonomous backend/landing runway is largely drained; desktop is where
-   the remaining value is.
+20. [DONE] Desktop Rust correction-sync CLIENT shipped (commit a7567c2). The Tauri crate
+   (apps/desktop/src-tauri, bin `lumen`) has a mature blocking-reqwest cloud client
+   (cloud/api_client.rs). Added `cloud/sync.rs`: camelCase serde wire types (SpeakerCorrection[
+   Write], NamedSpeaker[Write], SyncConflict, generic SyncOutcome), `push_speaker_corrections`/
+   `pull_speaker_corrections`/`push_named_speakers`/`pull_named_speakers` against PUT/GET /sync/*,
+   and a pure `parse_sync_outcome(status, body)` that treats 200 AND 409 as valid (409 carries
+   applied + conflicts for rebase; 401→sign-in; else error). Exposed api_client `bearer_token`/
+   `client` as pub(crate). 5 cargo tests (200 applied, 409 conflict-with-server-state, named-speaker
+   parse, 401/500 mapping, write serialises baseRevision + omits revision). `cargo test cloud::sync`
+   green, cargo-fmt clean. `#![allow(dead_code)]` until wired (client complete, wiring is the UX slice).
+
+21. [NEXT — product/UX, flag for owner] Wiring the sync client into the desktop startup + correction-
+   change flows is the follow-up that makes the correction leg REAL in the product, BUT it is
+   product/UX work (when to push/pull, conflict-resolution UX, offline queue integration with the
+   existing ipc/sync_queue.rs) — not a pure-backend bounded slice safe to do fully unsupervised.
+   NEXT AGENT: reassess. Best bounded autonomous slice available: wire pull_* into the existing
+   startup cloud refresh (cloud/api_client.rs `refresh_platform_cache` is called on sign-in/boot —
+   add a best-effort `sync::pull_speaker_corrections(None)` + `pull_named_speakers()` that logs
+   count on success and is non-fatal on error, storing into whatever local store the desktop uses
+   for speaker labels — INSPECT first: find where speaker corrections/named speakers live locally,
+   e.g. a sqlite table or the meeting store). If the local store wiring is non-trivial/taste-heavy,
+   DEFER and note that push-on-change + conflict UX needs owner/product involvement. Otherwise the
+   autonomous runway is genuinely drained — the paid path, operator UI, landing, benchmark, AI loop,
+   and the desktop sync client are all COMPLETE; remaining work is product/UX + real-asset (Bengali
+   audio) + account/infra (Supabase/Paddle/Cloudflare) which are owner-gated by the notification policy.
 
 15. [AFTER 14] Vendor-routing EDITOR slice: edit mode on VendorRoutingPage (change primary/
    fallbacks/selectors per capability) → POST /admin/routing-policy/preview panel (show margin
