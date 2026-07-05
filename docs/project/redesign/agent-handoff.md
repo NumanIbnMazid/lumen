@@ -341,15 +341,28 @@ LIVE-PATH routing, /admin/vendors, recorder widened to open VendorId, audit trai
    UUID user ids in tests — isPersistableUserId). 162 api tests, typecheck clean. Resolver now
    covers stt.batch + llm.recap + llm.chat on the paid path.
 
-9. [NEXT] LUM-0032 Bengali benchmark scaffold (decision protocol: missing real audio = build the
-   harness, don't pause). Build `packages/`-level or `scripts/benchmark/` STT benchmark harness:
-   fixture manifest schema (audio path, reference transcript, language, code-switch flags),
-   WER/CER computation (implement Levenshtein-based WER/CER in TS with tests — no new deps),
-   DER placeholder, cost/latency capture hooks, and a runner that walks a fixtures dir and emits
-   a scored JSON/markdown report. Ship with 2-3 tiny SYNTHETIC text-only fixtures (reference vs
-   simulated-hypothesis strings) so the metric math is fully tested; real Bengali audio slots in
-   later without code changes. Verifiable: unit tests for WER/CER edge cases (empty ref, unicode
-   Bengali graphemes, code-switch tokens). Then next: wire `stt.live` token-provisioning shape.
+9. [DONE] LUM-0032 Bengali benchmark CORE shipped (commit de1cebf):
+   `packages/ai-providers/src/benchmark.ts` — normalizeTranscript (strips Bengali danda ।॥),
+   wordTokens/graphemeTokens (Intl.Segmenter so ক+ি = ONE grapheme), editStats (two-row
+   Levenshtein with S/D/I counts, honest empty-ref semantics), wer/cer, BenchmarkFixture
+   manifest shape (language, codeSwitching, vendorId, latency/cost hooks, audioPath reserved),
+   scoreFixture (DER=null placeholder), buildReport (micro-averaged overall + code-switching
+   subset + by-vendor), renderReportMarkdown. 15 tests incl. Bengali vowel-sign graphemes and
+   code-switch transliteration cases; 41 ai-providers tests, typecheck clean, no new deps.
+   Real audio slots in later: the runner just fills `hypothesis` from a vendor call.
+
+10. [NEXT] Benchmark RUNNER: `scripts/benchmark/run.mjs` (pure node, mirrors scripts/ai-loop
+   style) — reads a fixtures manifest JSON (array of BenchmarkFixture minus hypothesis, plus
+   optional precomputed hypothesis for offline mode), imports the compiled metric core is NOT
+   possible from .mjs without a build, so: keep the runner thin — read manifest, POST each
+   fixture's audio to the api `/transcribe/batch` when LUMEN_BENCH_LIVE=1 (else use the
+   manifest's `hypothesis` field), then shell to a tiny TS scorer via
+   `pnpm --filter @lumen/ai-providers exec vitest run` is wrong — instead add
+   `packages/ai-providers/src/benchmark-cli.ts` (reads JSON on stdin, writes report JSON+md to
+   stdout) and invoke with tsx/node --loader if available; verify what the repo uses to run TS
+   scripts first. Ship `docs/project/redesign/benchmarks/fixtures.sample.json` with the 3
+   synthetic fixtures. Acceptance: `node scripts/benchmark/run.mjs --offline` produces a report
+   md from the sample manifest. After this: stt.live token-provisioning capability shape.
 5. Then (skeleton, after live path): dashboard vendor UI (LUM-0037) consuming /admin/vendors.
 6. Owner-gated / parallel: LUM-0032 Bengali benchmark (needs real audio).
 
