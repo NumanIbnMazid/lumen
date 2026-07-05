@@ -191,6 +191,27 @@ pnpm loop:notify-test
 
 ---
 
+## 7b. Continuous unattended operation (scheduler)
+
+So work continues **without any editor or app open**, a macOS LaunchAgent runs the loop on
+a schedule:
+
+```bash
+scripts/ai-loop/launchd/install.sh            # install + load (runs every 30 min)
+scripts/ai-loop/launchd/install.sh uninstall  # stop + remove
+```
+
+It runs `loop-continuous.mjs --live` and is **green-only by design** (no
+`--allow-red-unattended`): it autonomously completes verifiable green tickets and only
+**gates** red product tickets for a human — with gate-notification dedup, so you get "approval
+needed for LUM-####" **once per ticket per 12h**, never every interval. The clean-worktree
+preflight means it never conflicts with your active local edits (it no-ops on a dirty tree).
+Logs: `docs/project/redesign/loop-runs/launchd.{out,err}.log`.
+
+Red product work (UI, vendor, billing) is deliberately NOT run unattended: those tickets are
+complex and lack machine-checkable verification, so a human (or an interactive Claude session)
+drives them while the board + notifications track progress.
+
 ## 8. Token & credit limits
 
 - **Daily token budget** (persistent, crash-safe): the loop tallies estimated tokens per UTC day in `docs/project/redesign/loop-runs/loop-state.json` and stops when it hits the cap (default 1.5M; set `LUMEN_LOOP_DAILY_CAP`). Retries are deduped so they don't double-count. Resets at UTC midnight.
