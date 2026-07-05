@@ -203,6 +203,18 @@ fn cloud_sync_paused_from_settings() -> bool {
     crate::ipc::settings::load_settings_from_disk().cloud_sync_paused
 }
 
+/// Stable device id for the Postgres-plane shadow write (LUM-0033 dual-write);
+/// falls back to a constant so the shadow push never blocks on it.
+async fn device_id_for_shadow(db: &std::sync::Arc<crate::db::DbHandle>) -> String {
+    let dbc = db.clone();
+    tokio::task::spawn_blocking(move || dbc.install_device_id())
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .flatten()
+        .unwrap_or_else(|| "desktop-unknown".to_string())
+}
+
 fn record_successful_sync(db: &crate::db::DbHandle) {
     let now = unix_ms_wall_clock();
     LAST_SUCCESSFUL_SYNC_UNIX_MS.store(now, Ordering::SeqCst);
@@ -1164,7 +1176,43 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
         };
 
         match super::turso::upsert_voice_profile_remote(&remote_conn, &snap).await {
-            Ok(()) => succeeded.push((voice_profile_table.to_string(), snap.id.clone())),
+            Ok(()) => {
+                succeeded.push((voice_profile_table.to_string(), snap.id.clone()));
+                // LUM-0033 phased migration (decision 9b2ff08e): shadow dual-write
+                // the profile label graph to the Postgres plane when
+                // LUMEN_SYNC_PLANE=postgres. Best-effort and non-fatal by design —
+                // Turso remains the primary; failures only log. Deleted profiles
+                // are skipped (no tombstone on the Postgres plane yet).
+                if crate::cloud::sync::sync_plane() == crate::cloud::sync::SyncPlane::Postgres
+                    && snap.deleted_at.is_none()
+                {
+                    let write = crate::cloud::sync::NamedSpeakerWrite {
+                        id: snap.id.clone(),
+                        display_name: snap.name.clone(),
+                        embedding_ref: None,
+                        created_at: snap.created_at,
+                        updated_at: snap.updated_at.unwrap_or(snap.created_at),
+                        device_id: device_id_for_shadow(&db).await,
+                        base_revision: 0,
+                    };
+                    let profile_id = snap.id.clone();
+                    let shadow = tokio::task::spawn_blocking(move || {
+                        crate::cloud::sync::push_named_speakers_lww(&[write])
+                    })
+                    .await;
+                    match shadow {
+                        Ok(Ok(applied)) => log::info!(
+                            "sync-plane shadow push voice_profile {profile_id}: {applied} applied"
+                        ),
+                        Ok(Err(e)) => log::warn!(
+                            "sync-plane shadow push voice_profile {profile_id} failed (non-fatal): {e}"
+                        ),
+                        Err(e) => log::warn!(
+                            "sync-plane shadow push voice_profile {profile_id} join failed: {e}"
+                        ),
+                    }
+                }
+            }
             Err(e) => {
                 log::warn!("cloud sync push voice_profile {}: {}", snap.id, e);
                 failed_voice_profile_ids.insert(snap.id.clone());
