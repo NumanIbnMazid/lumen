@@ -1,6 +1,6 @@
 # LUM-0049 — Document run-log and state artifacts
 
-**Status:** Ready
+**Status:** In Review
 **Track:** operations
 **Priority:** P2
 **Owner:** Unassigned

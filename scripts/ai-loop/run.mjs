@@ -382,13 +382,16 @@ function main() {
     return;
   }
 
-  // Passed all guards: stage only the changed (in-scope) files, never `-A`; commit.
-  // Use a Conventional-Commits message (lowercase type + scope + lowercase subject)
-  // so repo commitlint hooks accept it — a `WIP:` prefix is NOT a valid type and
-  // silently fails the commit.
+  // Passed all guards. Flip the ticket to In Review FIRST so the status change is
+  // part of the committed turn (not left dirty in the working tree afterward).
+  markInReview(ticket);
+  const ticketRel = ticket.path.replace(`${process.cwd()}/`, '');
+  const toStage = [...new Set([...changed, ticketRel])];
+  // Stage only these in-scope files, never `-A`; commit with a Conventional-Commits
+  // message (a `WIP:` prefix is NOT a valid type and silently fails the commitlint hook).
   let commitErr = null;
   try {
-    if (changed.length > 0) execFileSync('git', ['add', '--', ...changed], { stdio: 'pipe' });
+    execFileSync('git', ['add', '--', ...toStage], { stdio: 'pipe' });
     execFileSync(
       'git',
       ['commit', '-m', `chore(ai-loop): autonomous turn for ${ticket.id} (${executor})`],
@@ -427,7 +430,7 @@ function main() {
     );
     return;
   }
-  markInReview(ticket);
+  // (ticket was already flipped to In Review before the commit, above)
   // Record this turn's token cost against the persistent daily budget (dedupe by commit).
   loopState = recordTokens(loopState, today, commit ?? base, tokens);
   // Starvation tracking: this green turn ran while some red tickets waited. Count the
