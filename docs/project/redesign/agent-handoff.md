@@ -252,6 +252,27 @@ Do not commit local OpenClaw workspace template files (`HEARTBEAT.md`, `IDENTITY
   - No code touched; child implementation continues in follow-up tickets.
 
 
+## Latest loop checkpoint — first REAL autonomous turn (LUM-0049) + fixes
+
+- 2026-07-05 — Ran a genuine unattended loop turn end to end and watched it.
+  - Created green demo ticket `LUM-0049` (docs). The loop skipped the red In-Progress
+    tickets, picked LUM-0049, spawned **Claude** (`claude -p`) which autonomously wrote
+    `docs/project/redesign/loop-artifacts.md` (accurate — it read `scripts/ai-loop/` source),
+    guards passed, committed `chore(ai-loop): autonomous turn for LUM-0049`, moved the ticket
+    to In Review, notified. Commit `1b40466`. First true "agent works on its own" turn.
+  - **Two bugs the live run caught and FIXED:** (1) the old `WIP:` commit message failed repo
+    commitlint so nothing committed; (2) the runner reported DONE + moved the ticket + sent a
+    false "committed" notification anyway. Now uses a Conventional-Commits message, verifies
+    HEAD advanced, and on a rejected commit notifies honestly + leaves changes in the tree.
+    Also scoped the executor bundle away from runner-owned files (board/handoff).
+  - **Email reliability finding (open):** msmtp reads the Gmail app password from the macOS
+    Keychain. During the loop run the Keychain read failed once (likely login keychain locked
+    during the long executor turn); direct sends work. The local `notifications.log` fallback
+    captured the alert (A2 net held) and WhatsApp works. For a reliable UNATTENDED loop, keep
+    the login keychain unlocked, or switch msmtp to a 0600 file secret
+    (`passwordeval "cat ~/.config/lumen/smtp-pass"`). Owner decision.
+  - `pnpm loop:test` → **89 pass**.
+
 ## Latest loop checkpoint — LUM-0040 hardening + notifications live
 
 - 2026-07-05 — Claude Fable 5 continued the loop hardening:
