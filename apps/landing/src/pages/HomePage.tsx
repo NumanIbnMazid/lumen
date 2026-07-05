@@ -3,6 +3,8 @@ import { useEffect, useState } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import { SiteHeader } from '../components/SiteHeader.js';
 import { fetchPublicPlans, toPricingCards } from '../lib/api.js';
+import { applyDocumentHead } from '../lib/document-head.js';
+import { LANDING_HERO, LANDING_META, LANDING_VALUE_PROPS } from '../lib/landing-content.js';
 
 function Check({ ok }: { ok: boolean }) {
   return <span className={ok ? 'text-emerald-600' : 'text-gray-300'}>{ok ? '✓' : '—'}</span>;
@@ -55,6 +57,10 @@ export function HomePage() {
   const [cards, setCards] = useState<PricingCardVM[]>([]);
 
   useEffect(() => {
+    applyDocumentHead(LANDING_META);
+  }, []);
+
+  useEffect(() => {
     fetchPublicPlans()
       .then((plans) => setCards(toPricingCards(plans)))
       .catch(console.error);
@@ -70,30 +76,42 @@ export function HomePage() {
       <SiteHeader />
       <main className="min-h-screen">
         <header className="mx-auto max-w-5xl px-6 py-16 text-center">
-          <h1 className="text-4xl font-bold tracking-tight sm:text-5xl">
-            Meeting transcription that respects your privacy
-          </h1>
-          <p className="mx-auto mt-4 max-w-2xl text-lg text-gray-600">
-            Lumen records, transcribes, and summarises your meetings with managed, high-accuracy
-            speech-to-text. No API keys to wrangle — just install and talk.
+          <p className="text-sm font-semibold uppercase tracking-wide text-indigo-600">
+            {LANDING_HERO.eyebrow}
           </p>
+          <h1 className="mt-3 text-4xl font-bold tracking-tight sm:text-5xl">
+            {LANDING_HERO.headline}
+          </h1>
+          <p className="mx-auto mt-4 max-w-2xl text-lg text-gray-600">{LANDING_HERO.subhead}</p>
           <div className="mt-8 flex justify-center gap-3">
             <Link
-              to="/checkout?plan=trial"
+              to={LANDING_HERO.primaryCta.href}
               className="rounded-lg bg-indigo-600 px-5 py-3 font-semibold text-white hover:bg-indigo-500"
             >
-              Start free — 60 minutes
+              {LANDING_HERO.primaryCta.label}
             </Link>
             <a
-              href="#pricing"
+              href={LANDING_HERO.secondaryCta.href}
               className="rounded-lg border border-gray-300 px-5 py-3 font-semibold text-gray-700 hover:bg-gray-100"
             >
-              See pricing
+              {LANDING_HERO.secondaryCta.label}
             </a>
           </div>
         </header>
 
-        <section id="pricing" className="mx-auto max-w-6xl px-6 pb-20">
+        <section className="mx-auto max-w-6xl px-6 pb-4">
+          <h2 className="mb-8 text-center text-2xl font-bold">Why Lumen</h2>
+          <div className="grid gap-6 sm:grid-cols-2">
+            {LANDING_VALUE_PROPS.map((prop) => (
+              <div key={prop.title} className="rounded-2xl border border-gray-200 bg-white p-6">
+                <h3 className="text-lg font-semibold text-gray-900">{prop.title}</h3>
+                <p className="mt-2 text-sm text-gray-600">{prop.body}</p>
+              </div>
+            ))}
+          </div>
+        </section>
+
+        <section id="pricing" className="mx-auto max-w-6xl px-6 py-20">
           <h2 className="mb-8 text-center text-2xl font-bold">Simple, usage-based plans</h2>
           <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
             {cards.map((card) => (
