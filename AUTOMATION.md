@@ -212,6 +212,24 @@ Red product work (UI, vendor, billing) is deliberately NOT run unattended: those
 complex and lack machine-checkable verification, so a human (or an interactive Claude session)
 drives them while the board + notifications track progress.
 
+## 7c. In-session continuation (heartbeat cron — fixes the "loop looks stopped" gap)
+
+When an interactive Claude session drives the red/product work, single-shot wakeups
+(ScheduleWakeup) are fragile: each turn must re-schedule the next, and a user message can
+supersede a pending wakeup — the chain dies silently and the loop "stops". Fix (2026-07-05):
+the session also registers a **recurring cron heartbeat** (`CronCreate`, every 25 min) carrying
+the queue-driven continuation prompt. Properties:
+
+- **No re-schedule dependency** — fires on schedule even if a turn forgot to re-arm.
+- **Idempotent** — the prompt starts with a skip guard (last commit <10 min old → skip), so an
+  overlapping ScheduleWakeup tick doesn't double-work.
+- **Self-renewing** — the prompt instructs re-creating the heartbeat before its 7-day expiry.
+- **Session-scoped** — it dies with the Claude session; the LaunchAgent (7b) remains the
+  cross-session fallback (green-only, credit-gated by design).
+- **Decision protocol** — the prompt embeds "decide via gstack review skills, never pause for
+  scope/design; interrupt the owner only for cost/credit/billing/account-critical blockers"
+  (see `docs/project/redesign/agent-handoff.md` → "Autonomous decision protocol").
+
 ## 8. Token & credit limits
 
 - **Daily token budget** (persistent, crash-safe): the loop tallies estimated tokens per UTC day in `docs/project/redesign/loop-runs/loop-state.json` and stops when it hits the cap (default 1.5M; set `LUMEN_LOOP_DAILY_CAP`). Retries are deduped so they don't double-count. Resets at UTC midnight.
