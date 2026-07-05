@@ -6,6 +6,8 @@
 
 import type { Capability, VendorId } from '@lumen/shared-contracts';
 
+export * from './routing.js';
+
 export interface ProviderContext {
   userId: string;
   meetingId?: string;
