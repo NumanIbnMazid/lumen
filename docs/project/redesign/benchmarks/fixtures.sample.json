@@ -16,6 +16,14 @@
     "vendorId": "speechmatics"
   },
   {
+    "id": "hi-en-code-switch-standup",
+    "language": "hi",
+    "codeSwitching": true,
+    "reference": "कल का deadline miss नहीं होना चाहिए इसलिए हम आज release branch freeze करेंगे",
+    "hypothesis": "कल का डेडलाइन miss नहीं होना चाहिए इसलिए हम आज release branch freeze करेंगे",
+    "vendorId": "speechmatics"
+  },
+  {
     "id": "en-clean-control",
     "language": "en",
     "codeSwitching": false,

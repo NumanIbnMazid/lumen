@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { LANDING_META } from './landing-content.js';
+import { LANDING_META, SUPPORTED_LANGUAGE_TAGS } from './landing-content.js';
 import { softwareApplicationJsonLd } from './structured-data.js';
 
 describe('softwareApplicationJsonLd', () => {
@@ -11,7 +11,11 @@ describe('softwareApplicationJsonLd', () => {
     expect(ld.description).toBe(LANDING_META.description);
     expect(ld.applicationCategory).toBe('BusinessApplication');
     expect(ld.url).toBe(LANDING_META.url);
-    // The multilingual wedge is declared to crawlers.
+    // Multilingual support declared to crawlers: the popular-language sample,
+    // with Bengali first-class among them (not a single-language product).
+    expect(ld.inLanguage).toEqual([...SUPPORTED_LANGUAGE_TAGS]);
+    expect(ld.inLanguage.length).toBeGreaterThanOrEqual(8);
+    expect(ld.inLanguage).toContain('en');
     expect(ld.inLanguage).toContain('bn');
     // Serialises to valid JSON (what the injected <script> emits).
     expect(() => JSON.parse(JSON.stringify(ld))).not.toThrow();

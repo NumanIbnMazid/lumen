@@ -70,10 +70,13 @@
 | [LUM-0047](./tickets/dashboard-landing/LUM-0047-meeting-clips-and-shareable-moments.md) | Meeting clips and shareable moments | dashboard-landing | P2 |
 | [LUM-0048](./tickets/desktop-quality/LUM-0048-audio-preprocessing-and-noise-reduction-strategy.md) | Audio preprocessing and noise reduction strategy | desktop-quality | P2 |
 | [LUM-0023](./tickets/desktop-quality/LUM-0023-regression-fixtures-for-core-quality.md) | Regression fixtures for transcription/speaker/sync | desktop-quality | P1 |
+| [LUM-0051](./tickets/desktop-quality/LUM-0051-language-auto-detect-and-manual-selection.md) | Language auto-detect + manual selection (multilingual-first) | desktop-quality | P0 |
 
 ## Blocked
 
-_No blocked tickets at this time._
+| Ticket | Title | Track | Priority | Blocker |
+|--------|-------|-------|----------|---------|
+| [LUM-0032](./tickets/desktop-quality/LUM-0032-speech-vendor-benchmark-and-routing-decision.md) | Speech vendor benchmark and routing decision | desktop-quality | P0 | Harness built; needs owner-provided real multilingual/code-switch audio. |
 
 ## Deferred
 

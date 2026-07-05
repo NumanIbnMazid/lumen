@@ -1,4 +1,4 @@
-import type { LandingMeta } from './landing-content.js';
+import { type LandingMeta, SUPPORTED_LANGUAGE_TAGS } from './landing-content.js';
 
 /** A schema.org offer, used when public plan prices are known. */
 export interface JsonLdOffer {
@@ -41,8 +41,9 @@ export function softwareApplicationJsonLd(
     applicationCategory: 'BusinessApplication',
     operatingSystem: 'macOS, Windows',
     url: meta.url,
-    // The Bengali/code-switching wedge, made explicit to crawlers.
-    inLanguage: ['bn', 'en'],
+    // Multilingual support declared to crawlers: the most popular supported
+    // languages (Bengali first-class among them), not a single-language product.
+    inLanguage: [...SUPPORTED_LANGUAGE_TAGS],
   };
   if (offers && offers.length > 0) {
     base.offers = offers.map((o) => ({

@@ -1,0 +1,72 @@
+# LUM-0051 — Language auto-detect + manual selection across live and batch
+
+**Status:** Ready  
+**Track:** desktop-quality  
+**Priority:** P0  
+**Owner:** Unassigned  
+**Created:** 2026-07-05  
+**Updated:** 2026-07-05  
+**Related:** `LUM-0032` (vendor benchmark), `LUM-0043` (vendor routing), owner positioning correction 2026-07-05
+
+## Problem
+
+Lumen is multilingual-first: it must support the most popular languages (Bengali first-class among
+them), let users pick the session language manually, auto-detect it when they don't, and keep up
+when speakers mix languages in one session (code-switching in general — any language pair, not a
+specific one). Today the pieces exist but are not wired end to end:
+
+- `language.detect` is a declared capability in `packages/ai-providers` (interface
+  `LanguageDetector`, vendors advertise it in the seed) but no adapter implements it.
+- The batch path accepts `language` + `fallbackLanguage` (defaults `auto` at the form layer) —
+  behavior for `auto` is vendor-dependent and unverified.
+- The live path (`/session/token` provisioning) has no explicit language/auto-detect contract.
+- Desktop UI has no clear "Auto / pick a language" selection surface contract.
+
+## Goals
+
+- Manual selection: user picks a session language from the supported list (or per-meeting default).
+- Auto-detect: when set to Auto, the language is detected (vendor-native where supported, or via a
+  `language.detect` adapter) and recorded on the meeting.
+- Code-switching: mixed-language sessions transcribe without forcing a single language; the routing
+  policy's per-language selectors still apply to the detected/declared primary language.
+- The detected/selected language is attributed on usage/observability rows (`metadata.language`).
+
+## Non-goals
+
+- Per-utterance language tagging in the transcript UI (later polish).
+- New vendors; use the existing registry/routing platform.
+
+## Scope
+
+### In scope
+
+- Implement a `language.detect` adapter for at least one active vendor (Speechmatics batch language
+  identification) behind the capability registry.
+- Define the `auto` contract for `/transcribe/batch` (server resolves `auto` → detect → route with
+  the detected language) and document live-path behavior.
+- Shared-contracts: meeting language fields (`declaredLanguage`, `detectedLanguage`) where needed.
+- Desktop: settings/session contract for Auto vs manual (implementation may be a follow-up slice).
+- Tests: auto flows through routing selectors (e.g. detected `bn` hits the `bn` selector), manual
+  overrides detection, unknown language falls back to `fallbackLanguage`.
+
+### Out of scope
+
+- Mobile UI.
+
+## Acceptance criteria
+
+- [ ] `language: "auto"` on batch produces a transcript and records the detected language.
+- [ ] Manual language selection bypasses detection and routes via the policy selectors.
+- [ ] Mixed-language fixtures (e.g. bn-en, hi-en) pass the benchmark harness scoring path.
+- [ ] Usage rows carry the effective language.
+
+## Verification
+
+- [ ] `pnpm --filter @lumen/api test` + `--filter @lumen/ai-providers test` green.
+- [ ] Benchmark offline run includes at least two different code-switch language pairs.
+
+## Notes / updates
+
+- 2026-07-05 — Created from owner positioning correction: multilingual-first (popular languages,
+  auto-detect + manual), Bengali required but not the identity, code-switching = any mixed
+  languages in a session.

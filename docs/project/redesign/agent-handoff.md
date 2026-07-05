@@ -532,6 +532,16 @@ tickets (a)-(d) in LUM-0033, each ≤1-3 days — larger than a single unsupervi
 24. [DONE] Privacy-invariant Rust test (commit 2be8509) — sync push payloads carry only an opaque
    embeddingRef handle, exact-key allow-list, no voiceprint/vector/identifier keys. 11 sync tests.
 
+POSITIONING CORRECTION (owner, 2026-07-05, decision 53c773e8): Lumen is MULTILINGUAL-FIRST —
+support the most popular languages with AUTO-DETECT + manual selection; Bengali is a required
+first-class language, NOT the identity; code-switching = ANY languages mixed in one session.
+Landing hero/value-props/meta/OG + JSON-LD `inLanguage` reframed (commit below); routing `bn`
+selector unchanged (a per-language quality route); benchmark sample gained a hi-en code-switch
+fixture; NEW TICKET LUM-0051 (P0, Ready) = language auto-detect + manual selection end to end
+(language.detect adapter, `auto` contract on batch, meeting language fields, routing tests).
+LUM-0051 is a strong candidate next slice. Never re-drift copy to "Bangla-first" — a landing test
+now guards the hero against it.
+
 25. [NEXT] First LUM-0033 migration slice (a): desktop voice_profile dual-write behind
    `LUMEN_SYNC_PLANE=postgres`. Phased + rollback-safe per the LUM-0033 decision. Bounded scope for
    ONE slice: add the flag read (env, default `turso`) + a `voice_profile`-only path that, WHEN the

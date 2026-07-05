@@ -1,19 +1,39 @@
-// Landing copy for the decided positioning: correction-trained multilingual
-// meeting memory, with Bengali/code-switching as the proof point (scope decision
-// 2026-07-05). Single source of truth — index.html mirrors LANDING_META for
-// crawlers, and HomePage renders the hero + value props at runtime.
+// Landing copy for the decided positioning: correction-trained MULTILINGUAL
+// meeting memory. Owner direction (2026-07-05): support the most popular
+// languages with auto-detection + manual selection; Bengali is a required
+// first-class language, NOT the product identity; "code-switching" means
+// speakers mixing ANY languages in one session. Single source of truth —
+// index.html mirrors LANDING_META for crawlers, HomePage renders at runtime.
 
 export interface CtaLink {
   label: string;
   href: string;
 }
 
+/**
+ * BCP-47 tags surfaced to crawlers (JSON-LD `inLanguage`). A representative
+ * sample of the most popular supported languages — not the exhaustive vendor
+ * list. Bengali is deliberately present as a first-class member, not the headline.
+ */
+export const SUPPORTED_LANGUAGE_TAGS = [
+  'en',
+  'es',
+  'hi',
+  'ar',
+  'pt',
+  'fr',
+  'de',
+  'bn',
+  'ja',
+  'ko',
+] as const;
+
 export const LANDING_HERO = {
   eyebrow: 'Correction-trained · Multilingual',
-  headline: "The meeting memory that learns who's talking — in Bangla, English, or both.",
+  headline: "The meeting memory that learns who's talking — in any language you speak.",
   subhead:
-    'Lumen transcribes code-switched Bengali-English meetings, and every time you correct a ' +
-    'speaker it remembers — across devices, across meetings.',
+    'Lumen auto-detects the language, keeps up when speakers switch languages mid-meeting, ' +
+    'and every time you correct a speaker it remembers — across devices, across meetings.',
   primaryCta: { label: 'Start free — 60 minutes', href: '/checkout?plan=trial' } as CtaLink,
   secondaryCta: { label: 'See pricing', href: '#pricing' } as CtaLink,
 } as const;
@@ -29,8 +49,12 @@ export const LANDING_VALUE_PROPS: ValueProp[] = [
     body: 'Rename a speaker once and Lumen keeps it. Corrections sync to every device, so your team’s names are never lost to a reinstall.',
   },
   {
-    title: 'Built for Bangla + code-switching',
-    body: 'First-class Bengali and mixed Bangla-English transcription, benchmarked on real code-switched speech — not an afterthought bolted onto an English model.',
+    title: 'Speaks your languages',
+    body: 'High-accuracy transcription in the world’s most popular languages — including first-class Bengali. Pick the language yourself or let Lumen detect it automatically.',
+  },
+  {
+    title: 'Handles mixed-language meetings',
+    body: 'Real meetings switch languages mid-sentence. Lumen follows code-switched speech instead of forcing every session into one language.',
   },
   {
     title: 'Your memory, everywhere',
@@ -54,12 +78,13 @@ export interface LandingMeta {
 export const LANDING_META: LandingMeta = {
   title: 'Lumen — correction-trained multilingual meeting memory',
   description:
-    'Lumen transcribes Bengali and code-switched meetings and learns your speaker corrections ' +
-    'across devices. Managed, private, and accurate.',
+    'Lumen transcribes meetings in the world’s most popular languages — auto-detected or ' +
+    'manually chosen, seamless when speakers mix languages — and learns your speaker ' +
+    'corrections across devices.',
   ogTitle: 'Lumen — meeting memory that learns who’s talking',
   ogDescription:
-    'Code-switched Bengali-English transcription that remembers your speaker corrections across ' +
-    'devices and meetings.',
+    'Multilingual transcription with automatic language detection and code-switching support, ' +
+    'that remembers your speaker corrections across devices and meetings.',
   ogType: 'website',
   url: 'https://lumen.app/',
 };
