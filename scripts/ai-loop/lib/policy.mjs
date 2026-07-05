@@ -165,16 +165,36 @@ export function parseVerificationCommands(body) {
     }
     if (inSection && /^##\s+/.test(line)) break; // next section ends it
     if (!inSection) continue;
-    // Collect every backtick-quoted command on a checkbox/bullet line.
+    // Collect backtick-quoted RUNNABLE commands on a checkbox/bullet line.
     if (/^\s*[-*]\s/.test(line)) {
       const cmds = line.match(/`([^`]+)`/g);
       if (cmds) {
         for (const c of cmds) {
           const cmd = c.replace(/`/g, '').trim();
-          if (cmd) out.push(cmd);
+          if (cmd && isRunnableCommand(cmd)) out.push(cmd);
         }
       }
     }
   }
   return out;
+}
+
+/** Leading tokens we accept as real verification commands. */
+const RUNNABLE_LEADERS =
+  /^(pnpm|npm|npx|node|deno|bun|cargo|rustc|bash|sh|zsh|make|git|grep|find|test|tsc|vitest|jest|biome|eslint|prettier|python3?|go|ruby|rake|docker|curl)\b/;
+
+/**
+ * Is a backtick string an actual runnable command, not a bare file path or
+ * identifier? (LUM tickets often backtick file paths like `docs/x.md`, which must
+ * NOT be executed.) A command either starts with a known executable, or clearly
+ * chains shell operators.
+ */
+export function isRunnableCommand(s) {
+  const t = s.trim();
+  if (!t) return false;
+  if (RUNNABLE_LEADERS.test(t)) return true;
+  // A bare token with no spaces that looks like a path/filename is NOT a command.
+  if (!/\s/.test(t)) return false;
+  // Otherwise require a shell operator to treat it as a command line.
+  return /(&&|\|\||\||;|\brun\b)/.test(t);
 }
