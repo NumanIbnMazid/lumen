@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { resolveVendorChain } from '@lumen/ai-providers';
 import {
   AI_CREDIT_USD,
   VENDOR_PRICING_REFERENCE,
@@ -39,6 +40,7 @@ import {
   UsageIngestRequest,
   UserConfigOverrideRequest,
 } from '@lumen/shared-contracts';
+import type { VendorRoutingPolicy } from '@lumen/shared-contracts';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { z } from 'zod';
@@ -59,6 +61,7 @@ import {
 import { ApiCallRecorder } from './observability/recorder.js';
 import type { BatchTranscriber } from './providers/batch.js';
 import type { LlmChatRequest, LlmGateway, LlmMessage } from './providers/llm.js';
+import { SpeechmaticsBatchAdapter } from './providers/registry.js';
 import type { SpeechmaticsTokenMinter } from './providers/speechmatics.js';
 import { buildAccountSummary, createBillingPortalUrl } from './services/account.js';
 import {
@@ -107,6 +110,13 @@ export interface AppDeps {
   speechmatics: SpeechmaticsTokenMinter;
   llm: LlmGateway;
   batch: BatchTranscriber;
+  /**
+   * Optional dashboard-owned vendor routing policy (LUM-0043). When present, batch
+   * transcription resolves its vendor by capability (`stt.batch`) via the routing
+   * resolver and runs through the capability adapter, attributing usage to the
+   * resolved vendor. Absent → the legacy direct `batch` path (backward compatible).
+   */
+  routingPolicy?: VendorRoutingPolicy;
   paddleBilling?: PaddleBillingApi;
   /** Injectable clock for deterministic tests. */
   now?: () => number;
@@ -634,18 +644,55 @@ export function createApp(deps: AppDeps): Hono {
       const speechmaticsBlocked = speechmaticsUnconfiguredResponse(c, deps.env);
       if (speechmaticsBlocked) return speechmaticsBlocked;
       if (!body.data.audio) return c.json({ error: 'bad_request', message: 'audio required' }, 400);
-      const result = await deps.batch.transcribe({
-        meetingId: body.data.meetingId,
-        durationSeconds: body.data.durationSeconds,
-        accuracy: config.batchAccuracy.value,
-        language: body.data.language,
-        fallbackLanguage: body.data.fallbackLanguage ?? 'en',
-        region: config.region.value,
-        audio: body.data.audio,
-      });
+      // Vendor routing (LUM-0043): when a routing policy is wired, resolve the
+      // stt.batch vendor by capability and run through the capability adapter so
+      // production traffic exercises the resolver and usage is attributed to the
+      // resolved vendor. Only `speechmatics` has a batch adapter today, so any other
+      // routed vendor falls back to the direct path. No policy → legacy direct path.
+      let result: { jobId: string; transcript: unknown };
+      let routedVendor = 'speechmatics';
+      const resolvedBatchVendor = deps.routingPolicy
+        ? (resolveVendorChain(deps.routingPolicy, 'stt.batch', {
+            language: body.data.language,
+            region: config.region.value,
+          })[0] ?? null)
+        : null;
+      if (resolvedBatchVendor === 'speechmatics') {
+        const adapter = new SpeechmaticsBatchAdapter(deps.batch, {
+          region: config.region.value,
+          accuracy: config.batchAccuracy.value,
+        });
+        const cap = await adapter.transcribeBatch({
+          audio: body.data.audio,
+          durationSeconds: body.data.durationSeconds,
+          language: body.data.language,
+          fallbackLanguage: body.data.fallbackLanguage ?? 'en',
+          context: {
+            userId: user.userId,
+            meetingId: body.data.meetingId,
+            region: config.region.value,
+            language: body.data.language,
+          },
+        });
+        result = { jobId: cap.vendorJobId, transcript: cap.transcript };
+        routedVendor = cap.usage.vendorId;
+      } else {
+        result = await deps.batch.transcribe({
+          meetingId: body.data.meetingId,
+          durationSeconds: body.data.durationSeconds,
+          accuracy: config.batchAccuracy.value,
+          language: body.data.language,
+          fallbackLanguage: body.data.fallbackLanguage ?? 'en',
+          region: config.region.value,
+          audio: body.data.audio,
+        });
+      }
       const channel = speechmaticsChannel('batch', config.batchAccuracy.value);
       await finishApiCall(apiCalls, apiCtx, {
-        provider: 'speechmatics',
+        // Legacy recorder field is the closed provider enum; the open resolved
+        // vendor is preserved in metadata.routedVendor. (Widening the recorder to
+        // VendorId is a separate follow-up.)
+        provider: routedVendor === 'assemblyai' ? 'assemblyai' : 'speechmatics',
         operation: 'speechmatics.batch_transcribe',
         userId: user.userId,
         userEmail: await resolveUserEmail(deps.store, user.userId),
@@ -659,6 +706,7 @@ export function createApp(deps: AppDeps): Hono {
           accuracy: config.batchAccuracy.value,
           language: body.data.language,
           jobId: result.jobId,
+          routedVendor,
         },
       });
       return c.json({

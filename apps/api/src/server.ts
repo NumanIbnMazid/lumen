@@ -1,4 +1,5 @@
 import { serve } from '@hono/node-server';
+import { defaultRoutingPolicy } from '@lumen/ai-providers';
 import { createApp } from './app.js';
 import { buildAuthVerifier } from './auth/verifier.js';
 import { generateSignerKeys, keysFromPrivatePem } from './crypto/signing.js';
@@ -54,6 +55,10 @@ export async function buildDeps() {
     batch: env.speechmaticsApiKey
       ? new HttpSpeechmaticsBatchTranscriber(env.speechmaticsApiKey)
       : new FakeBatchTranscriber(),
+    // LUM-0043: wire the default vendor routing policy so batch transcription
+    // resolves its vendor by capability on the live path. Dashboard-owned policy
+    // persistence replaces this default in a follow-up.
+    routingPolicy: defaultRoutingPolicy(Date.now()),
   };
 }
 
