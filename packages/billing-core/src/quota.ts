@@ -100,3 +100,73 @@ export function checkFeature(
     ? ok
     : { allow: false, level: 'blocked', reason: 'feature_not_in_plan' };
 }
+
+/** Combine gates: first blocked wins, else first warn, else ok. */
+function worst(...decisions: EnforcementDecision[]): EnforcementDecision {
+  return (
+    decisions.find((d) => d.level === 'blocked') ?? decisions.find((d) => d.level === 'warn') ?? ok
+  );
+}
+
+export interface PaidPathStatusOptions {
+  activeSessions: number;
+  nowMs: number;
+}
+
+export interface PaidPathCapabilityStatus {
+  key: 'capture' | 'transcript.batch' | 'transcript.ai' | 'correction.sync';
+  label: string;
+  enabled: boolean;
+  level: EnforcementLevel;
+  reason: EnforcementDecision['reason'];
+}
+
+/**
+ * Compose the real enforcement gates into a per-capability readiness view of the
+ * ONE paid path. Reuses canStartLiveSession / canConsumeAiCredits / checkFeature
+ * so the diagnostic can never drift from what the endpoints actually enforce.
+ * `canConsumeAiCredits(snapshot, 0, now)` is an "is the account live" probe
+ * (checks snapshot-usable + billable without requiring any credits).
+ */
+export function paidPathCapabilities(
+  snapshot: EntitlementSnapshot,
+  opts: PaidPathStatusOptions
+): PaidPathCapabilityStatus[] {
+  const accountLive = canConsumeAiCredits(snapshot, 0, opts.nowMs);
+  const rows: Array<{
+    key: PaidPathCapabilityStatus['key'];
+    label: string;
+    d: EnforcementDecision;
+  }> = [
+    {
+      key: 'capture',
+      label: 'Live capture & transcription',
+      d: canStartLiveSession(snapshot, opts.activeSessions, opts.nowMs),
+    },
+    {
+      key: 'transcript.batch',
+      label: 'High-accuracy batch re-transcription',
+      d: worst(
+        checkFeature(snapshot, 'batchReprocess'),
+        canConsumeAiCredits(snapshot, 1, opts.nowMs)
+      ),
+    },
+    {
+      key: 'transcript.ai',
+      label: 'AI recap & chat',
+      d: worst(checkFeature(snapshot, 'aiAssistant'), canConsumeAiCredits(snapshot, 1, opts.nowMs)),
+    },
+    {
+      key: 'correction.sync',
+      label: 'Speaker corrections cloud sync',
+      d: worst(checkFeature(snapshot, 'cloudSync'), accountLive),
+    },
+  ];
+  return rows.map(({ key, label, d }) => ({
+    key,
+    label,
+    enabled: d.allow,
+    level: d.level,
+    reason: d.reason,
+  }));
+}

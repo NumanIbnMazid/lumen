@@ -86,6 +86,13 @@ export {
 
 export { AuditLogEntry } from './audit.js';
 export {
+  PAID_PATH_CAPABILITIES,
+  PaidPathCapabilityKey,
+  PaidPathCapabilityStatus,
+  PaidPathLevel,
+  PaidPathStatus,
+} from './paid-path-status.js';
+export {
   SpeakerCorrection,
   SpeakerCorrectionConflict,
   SpeakerCorrectionListResponse,
