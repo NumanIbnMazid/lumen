@@ -165,3 +165,14 @@ test('returns empty when no runnable commands (caller treats as red)', () => {
   assert.deepEqual(parseVerificationCommands(body), []);
   assert.deepEqual(parseVerificationCommands(''), []);
 });
+
+test('ignores backtick FILE PATHS — only real commands count', () => {
+  // Regression: LUM-0032 backticks a file path in its Verification section; the
+  // loop must NOT try to execute `docs/project/status-board.md` as a command.
+  const body = [
+    '## Verification',
+    '- [ ] Confirm `docs/project/status-board.md` is updated with the current status.',
+    '- [ ] Run `pnpm --filter @lumen/api typecheck`',
+  ].join('\n');
+  assert.deepEqual(parseVerificationCommands(body), ['pnpm --filter @lumen/api typecheck']);
+});
