@@ -1,6 +1,6 @@
 # LUM-0043 — Vendor abstraction, capability routing, and hot-swap side-effect propagation
 
-**Status:** In Progress  
+**Status:** In Review (backend + operator UI complete this session; awaiting merge/live verify)  
 **Track:** cloud-platform  
 **Priority:** P0  
 **Owner:** Unassigned  
