@@ -400,6 +400,28 @@ describe('/admin/vendors', () => {
   });
 });
 
+describe('GET /admin/routing-policy', () => {
+  it('returns the default policy when none is stored, then the stored one after a PUT', async () => {
+    const deps = makeDeps();
+    const app = createApp(deps);
+    const first = await app.request('/admin/routing-policy', auth('tok-admin'));
+    expect(first.status).toBe(200);
+    const before = (await first.json()) as { policy: { version: number; routes: unknown[] } };
+    expect(before.policy.routes.length).toBeGreaterThan(0);
+
+    const custom = { ...defaultRoutingPolicy(NOW), version: 7 };
+    await app.request('/admin/routing-policy', json(custom, 'tok-admin', 'PUT'));
+    const after = await app.request('/admin/routing-policy', auth('tok-admin'));
+    const body = (await after.json()) as { policy: { version: number } };
+    expect(body.policy.version).toBe(7);
+  });
+
+  it('forbids non-admin', async () => {
+    const res = await createApp(makeDeps()).request('/admin/routing-policy', auth('tok-pro'));
+    expect(res.status).toBe(403);
+  });
+});
+
 describe('PUT /admin/routing-policy', () => {
   it('persists a valid policy; /admin/vendors then reflects it', async () => {
     const deps = makeDeps();
