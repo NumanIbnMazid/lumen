@@ -339,6 +339,103 @@ describe('/session/token', () => {
   });
 });
 
+describe('/sync/speaker-corrections', () => {
+  const write = (over: Record<string, unknown> = {}) => ({
+    id: 'corr-1',
+    meetingId: 'm1',
+    segmentRef: 'seg-42',
+    fromLabel: 'S2',
+    toLabel: 'Rahim',
+    namedSpeakerId: null,
+    correctedAt: NOW,
+    deviceId: 'dev-a',
+    baseRevision: 0,
+    ...over,
+  });
+
+  it('roundtrips: PUT create then GET returns it at revision 1', async () => {
+    const deps = makeDeps();
+    const app = createApp(deps);
+    const put = await app.request(
+      '/sync/speaker-corrections',
+      json({ corrections: [write()] }, 'tok-pro', 'PUT')
+    );
+    expect(put.status).toBe(200);
+    const putBody = (await put.json()) as { applied: { revision: number }[] };
+    expect(putBody.applied[0]?.revision).toBe(1);
+
+    const get = await app.request('/sync/speaker-corrections?meetingId=m1', auth('tok-pro'));
+    expect(get.status).toBe(200);
+    const body = (await get.json()) as { corrections: { id: string; toLabel: string }[] };
+    expect(body.corrections).toHaveLength(1);
+    expect(body.corrections[0]?.toLabel).toBe('Rahim');
+  });
+
+  it('OCC conflict: stale baseRevision returns 409 with the server state', async () => {
+    const deps = makeDeps();
+    const app = createApp(deps);
+    await app.request(
+      '/sync/speaker-corrections',
+      json({ corrections: [write()] }, 'tok-pro', 'PUT')
+    );
+    // Second device writes against baseRevision 0 with DIFFERENT content.
+    const res = await app.request(
+      '/sync/speaker-corrections',
+      json({ corrections: [write({ toLabel: 'Karim', deviceId: 'dev-b' })] }, 'tok-pro', 'PUT')
+    );
+    expect(res.status).toBe(409);
+    const body = (await res.json()) as {
+      error: string;
+      conflicts: { id: string; server: { toLabel: string; revision: number } }[];
+    };
+    expect(body.error).toBe('conflict');
+    expect(body.conflicts[0]?.server.toLabel).toBe('Rahim');
+    expect(body.conflicts[0]?.server.revision).toBe(1);
+    // Rebase on the server revision → applies.
+    const rebased = await app.request(
+      '/sync/speaker-corrections',
+      json(
+        { corrections: [write({ toLabel: 'Karim', deviceId: 'dev-b', baseRevision: 1 })] },
+        'tok-pro',
+        'PUT'
+      )
+    );
+    expect(rebased.status).toBe(200);
+    const rebasedBody = (await rebased.json()) as { applied: { revision: number }[] };
+    expect(rebasedBody.applied[0]?.revision).toBe(2);
+  });
+
+  it('idempotent re-put: identical retry after a lost ack is applied, not conflicted', async () => {
+    const deps = makeDeps();
+    const app = createApp(deps);
+    await app.request(
+      '/sync/speaker-corrections',
+      json({ corrections: [write()] }, 'tok-pro', 'PUT')
+    );
+    // Same content, same baseRevision (the ack was lost; the client retries).
+    const retry = await app.request(
+      '/sync/speaker-corrections',
+      json({ corrections: [write()] }, 'tok-pro', 'PUT')
+    );
+    expect(retry.status).toBe(200);
+    const body = (await retry.json()) as { applied: { revision: number }[] };
+    expect(body.applied[0]?.revision).toBe(1);
+  });
+
+  it('scopes corrections per user and rejects unauthenticated access', async () => {
+    const deps = makeDeps();
+    const app = createApp(deps);
+    await app.request(
+      '/sync/speaker-corrections',
+      json({ corrections: [write()] }, 'tok-pro', 'PUT')
+    );
+    const other = await app.request('/sync/speaker-corrections', auth('tok-free'));
+    expect(((await other.json()) as { corrections: unknown[] }).corrections).toHaveLength(0);
+    const anon = await app.request('/sync/speaker-corrections');
+    expect(anon.status).toBe(401);
+  });
+});
+
 describe('/session/batch-token', () => {
   it('mints a batch token for an entitled user', async () => {
     const res = await createApp(makeDeps()).request('/session/batch-token', json({}, 'tok-pro'));

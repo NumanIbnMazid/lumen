@@ -86,6 +86,14 @@ export {
 
 export { AuditLogEntry } from './audit.js';
 export {
+  SpeakerCorrection,
+  SpeakerCorrectionConflict,
+  SpeakerCorrectionListResponse,
+  SpeakerCorrectionSyncRequest,
+  SpeakerCorrectionSyncResponse,
+  SpeakerCorrectionWrite,
+} from './speaker-correction.js';
+export {
   API_CALL_OPERATIONS,
   API_CALL_STATUSES,
   ApiCallLogEntry,

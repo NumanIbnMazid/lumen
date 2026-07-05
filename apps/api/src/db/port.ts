@@ -11,6 +11,8 @@ import type {
   PricingAlert,
   PricingMonitorStatus,
   ProviderRateCard,
+  SpeakerCorrection,
+  SpeakerCorrectionWrite,
   Subscription,
   TrialGrant,
   UsageAdjustmentTotals,
@@ -192,4 +194,17 @@ export interface ControlPlaneStore {
   listApiCallLogs(
     query: ApiCallLogQuery & { limit: number; offset: number }
   ): Promise<ApiCallLogListResponse>;
+
+  // Speaker-correction sync (LUM-0025, paid-path correction leg). OCC lives in
+  // the store so the revision check + write is atomic per backend:
+  // applied → revision = baseRevision + 1; conflict → current server state.
+  // A retry whose content matches the server row is applied idempotently.
+  upsertSpeakerCorrection(
+    userId: string,
+    write: SpeakerCorrectionWrite
+  ): Promise<
+    | { status: 'applied'; correction: SpeakerCorrection }
+    | { status: 'conflict'; server: SpeakerCorrection }
+  >;
+  listSpeakerCorrections(userId: string, meetingId?: string): Promise<SpeakerCorrection[]>;
 }

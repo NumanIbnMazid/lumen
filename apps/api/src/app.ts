@@ -48,7 +48,7 @@ import {
   UsageIngestRequest,
   UserConfigOverrideRequest,
 } from '@lumen/shared-contracts';
-import { VendorRoutingPolicy } from '@lumen/shared-contracts';
+import { SpeakerCorrectionSyncRequest, VendorRoutingPolicy } from '@lumen/shared-contracts';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { z } from 'zod';
@@ -539,6 +539,38 @@ export function createApp(deps: AppDeps): Hono {
     if (!body.success) return c.json({ error: 'bad_request' }, 400);
     await deps.store.closeSession(user.userId, body.data.sessionId);
     return c.json({ ok: true });
+  });
+
+  // Speaker-correction sync (LUM-0025 → paid-path correction leg). Corrections
+  // survive reinstalls and flow across devices. OCC per row: non-conflicting
+  // writes apply (partial success); conflicts return the server state with 409.
+  app.get('/sync/speaker-corrections', async (c) => {
+    const user = await authed(c.req.header('authorization'), deps);
+    if (!user) return c.json({ error: 'unauthorized' }, 401);
+    const meetingId = c.req.query('meetingId');
+    const corrections = await deps.store.listSpeakerCorrections(
+      user.userId,
+      meetingId === undefined || meetingId === '' ? undefined : meetingId
+    );
+    return c.json({ corrections });
+  });
+
+  app.put('/sync/speaker-corrections', async (c) => {
+    const user = await authed(c.req.header('authorization'), deps);
+    if (!user) return c.json({ error: 'unauthorized' }, 401);
+    const body = SpeakerCorrectionSyncRequest.safeParse(await safeJson(c));
+    if (!body.success) return c.json({ error: 'bad_request' }, 400);
+    const applied = [];
+    const conflicts = [];
+    for (const write of body.data.corrections) {
+      const result = await deps.store.upsertSpeakerCorrection(user.userId, write);
+      if (result.status === 'applied') applied.push(result.correction);
+      else conflicts.push({ id: write.id, server: result.server });
+    }
+    if (conflicts.length > 0) {
+      return c.json({ error: 'conflict', applied, conflicts }, 409);
+    }
+    return c.json({ applied, conflicts });
   });
 
   app.post('/session/batch-token', async (c) => {

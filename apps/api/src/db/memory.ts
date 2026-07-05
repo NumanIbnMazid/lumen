@@ -16,6 +16,8 @@ import type {
   PricingAlert,
   PricingMonitorStatus,
   ProviderRateCard,
+  SpeakerCorrection,
+  SpeakerCorrectionWrite,
   Subscription,
   TrialGrant,
   UsageAdjustmentTotals,
@@ -70,6 +72,8 @@ export class InMemoryStore implements ControlPlaneStore {
   private vendorSnapshots: VendorBillingSnapshot[] = [];
   private apiCallLogs: ApiCallLogEntry[] = [];
   private configRollouts = new Map<string, ConfigRolloutJob>();
+  /** Keyed `${userId}:${correctionId}` — corrections are per-user rows. */
+  private speakerCorrections = new Map<string, SpeakerCorrection>();
 
   constructor(revisions: readonly PlanRevision[] = DEFAULT_PLAN_REVISIONS) {
     for (const r of revisions) this.revisions.set(r.id, r);
@@ -585,4 +589,57 @@ export class InMemoryStore implements ControlPlaneStore {
     const entries = rows.slice(query.offset, query.offset + query.limit);
     return { entries, total, limit: query.limit, offset: query.offset };
   }
+
+  async upsertSpeakerCorrection(
+    userId: string,
+    write: SpeakerCorrectionWrite
+  ): Promise<
+    | { status: 'applied'; correction: SpeakerCorrection }
+    | { status: 'conflict'; server: SpeakerCorrection }
+  > {
+    const key = `${userId}:${write.id}`;
+    const existing = this.speakerCorrections.get(key) ?? null;
+    const { baseRevision, ...content } = write;
+    const currentRevision = existing?.revision ?? 0;
+    if (currentRevision !== baseRevision) {
+      // Retry-safety: a re-put whose content already matches the server row is
+      // treated as applied (the client's earlier write landed; the ack was lost).
+      if (existing && sameCorrectionContent(existing, content)) {
+        return { status: 'applied', correction: existing };
+      }
+      if (existing) return { status: 'conflict', server: existing };
+      // baseRevision > 0 against a missing row — client is out of sync.
+      // revision 0 signals "no such row on the server" (see contract docs).
+      return { status: 'conflict', server: { ...content, revision: 0 } };
+    }
+    const correction: SpeakerCorrection = { ...content, revision: baseRevision + 1 };
+    this.speakerCorrections.set(key, correction);
+    return { status: 'applied', correction };
+  }
+
+  async listSpeakerCorrections(userId: string, meetingId?: string): Promise<SpeakerCorrection[]> {
+    const prefix = `${userId}:`;
+    const rows = [...this.speakerCorrections.entries()]
+      .filter(([key]) => key.startsWith(prefix))
+      .map(([, value]) => value)
+      .filter((row) => meetingId === undefined || row.meetingId === meetingId);
+    return rows.sort((a, b) => a.correctedAt - b.correctedAt);
+  }
+}
+
+/** Content equality ignoring the server-owned revision. */
+function sameCorrectionContent(
+  a: Omit<SpeakerCorrection, 'revision'>,
+  b: Omit<SpeakerCorrection, 'revision'>
+): boolean {
+  return (
+    a.id === b.id &&
+    a.meetingId === b.meetingId &&
+    a.segmentRef === b.segmentRef &&
+    a.fromLabel === b.fromLabel &&
+    a.toLabel === b.toLabel &&
+    a.namedSpeakerId === b.namedSpeakerId &&
+    a.correctedAt === b.correctedAt &&
+    a.deviceId === b.deviceId
+  );
 }
