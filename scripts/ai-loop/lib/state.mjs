@@ -9,10 +9,29 @@ import { dirname, join } from 'node:path';
 
 export const DEFAULT_DAILY_CAP = 1_500_000;
 export const DEFAULT_STARVATION_THRESHOLD = 8;
+export const DEFAULT_GATE_NOTIFY_WINDOW_MS = 12 * 60 * 60 * 1000; // 12h
 
 /** A fresh state object. */
 export function emptyState() {
-  return { daily: {}, seenRuns: [], greenSinceRed: 0 };
+  return { daily: {}, seenRuns: [], greenSinceRed: 0, gatedNotifiedAt: {} };
+}
+
+/**
+ * Should we notify the owner that a ticket is gated? True only if we haven't
+ * already alerted for this ticket within the window — so a scheduled loop
+ * doesn't re-send "approval needed for LUM-XXXX" every interval. (pure)
+ */
+export function gateNotifyDue(state, ticketId, nowMs, windowMs = DEFAULT_GATE_NOTIFY_WINDOW_MS) {
+  const last = state?.gatedNotifiedAt?.[ticketId];
+  return !last || nowMs - last >= windowMs;
+}
+
+/** Record that we alerted for a gated ticket at nowMs. (pure) */
+export function recordGateNotify(state, ticketId, nowMs) {
+  return {
+    ...state,
+    gatedNotifiedAt: { ...(state.gatedNotifiedAt ?? {}), [ticketId]: nowMs },
+  };
 }
 
 /**

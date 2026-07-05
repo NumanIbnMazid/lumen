@@ -47,8 +47,10 @@ import {
   DEFAULT_STARVATION_THRESHOLD,
   bumpGreenSinceRed,
   dailyTotal,
+  gateNotifyDue,
   loadState,
   overDailyCap,
+  recordGateNotify,
   recordTokens,
   resetGreenSinceRed,
   saveState,
@@ -186,26 +188,40 @@ function main() {
 
   // Gate: this ticket is not eligible to run unattended in the current mode.
   if (decision.action === 'gate') {
-    const preview = alert(
-      {
-        ticketId: ticket.id,
-        branch,
-        blocker: `Approval needed — ${decision.reason}`,
-        tried: 'classified as needing owner approval before an autonomous edit',
-        action: `Review ${ticket.id} and run it yourself, or re-run the loop with the appropriate mode/flag.`,
-        resume: `node scripts/ai-loop/run.mjs --ticket ${ticket.id} --live --allow-red-unattended`,
-      },
-      true
-    );
+    // Dedup gate notifications so a SCHEDULED loop doesn't alert for the same
+    // ticket every interval — notify at most once per ticket per window.
+    const gateStateFile = join(LOOP_RUNS_DIR, 'loop-state.json');
+    const gateState = loadState(gateStateFile);
+    const nowMs = Date.parse(new Date().toISOString());
+    const due = gateNotifyDue(gateState, ticket.id, nowMs);
+    let notify = [];
+    if (due) {
+      const preview = alert(
+        {
+          ticketId: ticket.id,
+          branch,
+          blocker: `Approval needed — ${decision.reason}`,
+          tried: 'classified as needing owner approval before an autonomous edit',
+          action: `Review ${ticket.id} and run it yourself, or re-run the loop with the appropriate mode/flag.`,
+          resume: `node scripts/ai-loop/run.mjs --ticket ${ticket.id} --live --allow-red-unattended`,
+        },
+        true
+      );
+      saveState(gateStateFile, recordGateNotify(gateState, ticket.id, nowMs));
+      notify = preview.channels;
+    }
     appendRunLog({
       event: 'gated',
       mode,
       risk: decision.risk,
       branch,
       ticket: ticket.id,
-      notify: preview.results.map((r) => r.channel),
+      notified: due,
+      notify,
     });
-    console.log(`GATED: ${ticket.id} — ${decision.reason}. Owner notified.`);
+    console.log(
+      `GATED: ${ticket.id} — ${decision.reason}. ${due ? 'Owner notified.' : 'Already notified recently (suppressed).'}`
+    );
     return;
   }
 

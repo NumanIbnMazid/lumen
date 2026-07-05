@@ -7,13 +7,25 @@ import {
   bumpGreenSinceRed,
   dailyTotal,
   emptyState,
+  gateNotifyDue,
   loadState,
   overDailyCap,
+  recordGateNotify,
   recordTokens,
   resetGreenSinceRed,
   saveState,
   shouldNudgeRedStarvation,
 } from './state.mjs';
+
+test('gate-notify dedup: due once, then suppressed within the window', () => {
+  const t0 = 1_700_000_000_000;
+  let s = emptyState();
+  assert.equal(gateNotifyDue(s, 'LUM-0032', t0), true); // never notified
+  s = recordGateNotify(s, 'LUM-0032', t0);
+  assert.equal(gateNotifyDue(s, 'LUM-0032', t0 + 60_000), false); // 1 min later: suppressed
+  assert.equal(gateNotifyDue(s, 'LUM-0032', t0 + 13 * 60 * 60 * 1000), true); // 13h later: due again
+  assert.equal(gateNotifyDue(s, 'LUM-0099', t0 + 60_000), true); // a different ticket is independent
+});
 
 test('recordTokens sums per UTC date', () => {
   let s = emptyState();
