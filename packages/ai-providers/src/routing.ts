@@ -5,6 +5,7 @@
 import type {
   Capability,
   CapabilityRoute,
+  Vendor,
   VendorId,
   VendorRoutingPolicy,
 } from '@lumen/shared-contracts';
@@ -132,4 +133,68 @@ export function resolveAdapter<C extends ImplementedCapability>(
   throw new Error(
     `No registered adapter for capability ${capability} among routed vendors: ${chain.join(', ')}`
   );
+}
+
+/** A single capability route change between two policy versions. */
+export interface RouteChange {
+  capability: Capability;
+  fromVendorId: VendorId | null;
+  toVendorId: VendorId;
+}
+
+/**
+ * Diff two routing policies by PRIMARY vendor per capability. Emits one change
+ * per capability whose primary vendor differs (added routes have from=null).
+ * This is the exact input previewVendorChangeSideEffects needs, so the dashboard
+ * can show margin/rate-card impact before applying a policy edit.
+ */
+export function diffRoutingPolicies(
+  oldPolicy: VendorRoutingPolicy | null,
+  newPolicy: VendorRoutingPolicy
+): RouteChange[] {
+  const oldPrimary = new Map<Capability, VendorId>();
+  for (const r of oldPolicy?.routes ?? []) oldPrimary.set(r.capability, r.primaryVendorId);
+  const changes: RouteChange[] = [];
+  for (const r of newPolicy.routes) {
+    const from = oldPrimary.get(r.capability) ?? null;
+    if (from !== r.primaryVendorId) {
+      changes.push({ capability: r.capability, fromVendorId: from, toVendorId: r.primaryVendorId });
+    }
+  }
+  return changes;
+}
+
+/** Dashboard display row for one capability's routing. */
+export interface RoutingSummaryRow {
+  capability: Capability;
+  enabled: boolean;
+  primaryVendorId: VendorId;
+  primaryActive: boolean;
+  fallbackVendorIds: VendorId[];
+  selectorCount: number;
+  /** True when a language=bn selector routes this capability (the Bengali wedge). */
+  hasBengaliSelector: boolean;
+}
+
+/**
+ * Render a routing policy for the dashboard: per capability, the primary/fallbacks,
+ * whether the primary vendor is currently active in the registry seed, and whether
+ * a Bengali language selector is in play.
+ */
+export function summarizeRouting(
+  policy: VendorRoutingPolicy,
+  vendors: Vendor[] = []
+): RoutingSummaryRow[] {
+  const active = new Set(vendors.filter((v) => v.status === 'active').map((v) => v.id));
+  return policy.routes.map((r) => ({
+    capability: r.capability,
+    enabled: r.enabled,
+    primaryVendorId: r.primaryVendorId,
+    primaryActive: active.has(r.primaryVendorId),
+    fallbackVendorIds: r.fallbackVendorIds,
+    selectorCount: r.selectors.length,
+    hasBengaliSelector: r.selectors.some(
+      (s) => s.kind === 'language' && s.match.toLowerCase().split('-')[0] === 'bn'
+    ),
+  }));
 }

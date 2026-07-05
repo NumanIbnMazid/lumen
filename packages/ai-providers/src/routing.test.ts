@@ -2,7 +2,15 @@ import { VendorRoutingPolicy as VendorRoutingPolicySchema } from '@lumen/shared-
 import type { VendorRoutingPolicy } from '@lumen/shared-contracts';
 import { describe, expect, it } from 'vitest';
 import { FakeBatchTranscriber, ProviderRegistry } from './index.js';
-import { defaultRoutingPolicy, resolveAdapter, resolveVendorChain, routeFor } from './routing.js';
+import {
+  defaultRoutingPolicy,
+  diffRoutingPolicies,
+  resolveAdapter,
+  resolveVendorChain,
+  routeFor,
+  summarizeRouting,
+} from './routing.js';
+import { defaultVendorSeed } from './vendor-seed.js';
 
 function policy(
   overrides: Partial<VendorRoutingPolicy['routes'][number]> = {}
@@ -103,5 +111,40 @@ describe('resolveAdapter', () => {
   it('throws when the capability is unrouted', () => {
     const registry = new ProviderRegistry();
     expect(() => resolveAdapter(registry, policy(), 'llm.chat')).toThrow(/No enabled route/);
+  });
+});
+
+describe('diffRoutingPolicies', () => {
+  it('emits a change when a primary vendor differs; added route has from=null', () => {
+    const oldP = defaultRoutingPolicy(1);
+    // Swap stt.batch primary to deepgram.
+    const newP = {
+      ...oldP,
+      routes: oldP.routes.map((r) =>
+        r.capability === 'stt.batch' ? { ...r, primaryVendorId: 'deepgram' as const } : r
+      ),
+    };
+    expect(diffRoutingPolicies(oldP, newP)).toEqual([
+      { capability: 'stt.batch', fromVendorId: 'speechmatics', toVendorId: 'deepgram' },
+    ]);
+    // From a null baseline, every route is an addition.
+    expect(diffRoutingPolicies(null, oldP).length).toBe(oldP.routes.length);
+  });
+
+  it('emits nothing when primaries are unchanged', () => {
+    const p = defaultRoutingPolicy(1);
+    expect(diffRoutingPolicies(p, p)).toEqual([]);
+  });
+});
+
+describe('summarizeRouting', () => {
+  it('marks the primary active state and the Bengali selector', () => {
+    const rows = summarizeRouting(defaultRoutingPolicy(1), defaultVendorSeed(1));
+    const batch = rows.find((r) => r.capability === 'stt.batch');
+    expect(batch?.primaryVendorId).toBe('speechmatics');
+    expect(batch?.primaryActive).toBe(true); // speechmatics is active in the seed
+    expect(batch?.hasBengaliSelector).toBe(true);
+    const recap = rows.find((r) => r.capability === 'llm.recap');
+    expect(recap?.hasBengaliSelector).toBe(false);
   });
 });

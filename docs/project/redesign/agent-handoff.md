@@ -252,6 +252,28 @@ Do not commit local OpenClaw workspace template files (`HEARTBEAT.md`, `IDENTITY
   - No code touched; child implementation continues in follow-up tickets.
 
 
+## Latest loop checkpoint — autonomous session (owner away ~4-5h)
+
+- 2026-07-05 — Claude Fable 5 worked autonomously. NO nested `claude -p` executor was
+  spawned (owner asked not to burn credits); the launchd scheduler was UNINSTALLED. Direct
+  implementation only.
+  - **Vendor platform (LUM-0043) is a feature-complete pure backbone**: capability registry
+    + 3 real adapters (batch STT, LLM recap/chat, diarization), resolver, default policy
+    (Bengali wedge), vendor seed (9 vendors — honest verified-vs-pending), policy validation,
+    policy diff, dashboard summary. Whole-repo `pnpm typecheck` 14/14; `@lumen/ai-providers`
+    23 tests + `@lumen/api` provider tests pass.
+  - **LUM-0050** (diarization adapter) done: the AI loop autonomously spec-authored it (chose
+    `/spec` + Fable); implementation completed. In Review.
+  - **Loop tooling**: added `pnpm loop:status` (view activity) + `pnpm loop:go` (live+allow-red,
+    manual only); gate-notification dedup; spec-aware guard + design-doc detection +
+    spec-turn-stays-In-Progress (so the loop can do spec→implement→review across turns); fixed a
+    verification-parser bug (it executed backtick file paths). Launchd removed (no auto burn).
+  - **Next (supervised)**: route the live batch handler through the resolver; persist/serve the
+    routing policy in signed config; Dashboard Vendor Registry UI (LUM-0037). Detail in the
+    LUM-0043 ticket checkpoint.
+  - **Resume the loop manually**: run `pnpm loop:status`, then `pnpm loop:go -- --ticket LUM-####`
+    on a ticket with runnable `## Verification` commands (set `LUMEN_NOTIFY_EMAIL_CMD` first).
+
 ## Latest loop checkpoint — first REAL autonomous turn (LUM-0049) + fixes
 
 - 2026-07-05 — Ran a genuine unattended loop turn end to end and watched it.
