@@ -407,9 +407,11 @@ function main() {
     return;
   }
 
-  // Passed all guards. Flip the ticket to In Review FIRST so the status change is
-  // part of the committed turn (not left dirty in the working tree afterward).
-  markInReview(ticket);
+  // Passed all guards. Advance the ticket status as part of the committed turn.
+  // A /spec turn is NOT done — keep it In Progress so the NEXT turn (now that a spec
+  // doc exists) routes to /implement. Any other completed turn moves it to In Review.
+  const nextStatus = skillChoice.skill === 'spec' ? 'In Progress' : 'In Review';
+  setTicketStatus(ticket, nextStatus);
   const ticketRel = ticket.path.replace(`${process.cwd()}/`, '');
   const toStage = [...new Set([...changed, ticketRel])];
   // Stage only these in-scope files, never `-A`; commit with a Conventional-Commits
@@ -433,7 +435,7 @@ function main() {
       {
         ticketId: ticket.id,
         branch,
-        blocker: `Turn produced changes but the COMMIT FAILED — nothing was committed`,
+        blocker: 'Turn produced changes but the COMMIT FAILED — nothing was committed',
         tried: `${executor} ran and guards passed, but git commit was rejected: ${commitErr ?? 'HEAD did not advance'}`,
         action: `Review the changes in the working tree for ${ticket.id} and commit them by hand, or fix the commit hook.`,
         resume: `git status && git diff ${base}`,
@@ -536,11 +538,11 @@ function deriveGlobs(ticket) {
   return ['docs/**']; // fail-narrow
 }
 
-/** Flip a ticket's Status to In Review (never Done). */
-function markInReview(ticket) {
+/** Set a ticket's Status (never Done — a human decides that). */
+function setTicketStatus(ticket, status) {
   try {
     const body = readTicketBody(ticket);
-    const next = body.replace(/(\*\*Status:\*\*\s*).+/, '$1In Review');
+    const next = body.replace(/(\*\*Status:\*\*\s*).+/, `$1${status}`);
     if (next !== body) writeFileSync(ticket.path, next);
   } catch {
     /* best effort; run-log commit SHA remains source of truth */

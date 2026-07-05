@@ -29,6 +29,8 @@
     "smoke:launch": "node tests/e2e/scripts/launch-smoke.mjs",
     "loop": "node scripts/ai-loop/run.mjs --dry-run",
     "loop:run": "node scripts/ai-loop/loop-continuous.mjs",
+    "loop:status": "node scripts/ai-loop/status.mjs",
+    "loop:go": "node scripts/ai-loop/loop-continuous.mjs --live --allow-red-unattended",
     "loop:next": "node scripts/ai-loop/run.mjs --dry-run --json",
     "loop:notify-test": "node scripts/ai-loop/run.mjs --notify-test",
     "loop:github-sync": "node scripts/ai-loop/github-sync.mjs --dry-run",

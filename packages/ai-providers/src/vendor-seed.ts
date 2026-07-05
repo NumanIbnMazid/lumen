@@ -1,0 +1,194 @@
+// Default vendor registry seed for the dashboard (LUM-0037) and routing validation.
+// ADVISORY DATA, editable from the dashboard — it does not constrain VendorId.
+//
+// Honesty rule: only the two vendors we actually have adapters for (speechmatics,
+// assemblyai) are `active` with confidently-known capabilities. The rest are
+// `benchmark-only` with their advertised capabilities, and Bengali/code-switching
+// are left `false` with a note until LUM-0032 measures them — we do not assert
+// unverified vendor claims as fact.
+import type { Capability, Vendor, VendorRoutingPolicy } from '@lumen/shared-contracts';
+
+// trainsOnCustomerData is optional in the seed (defaults false) — we don't assert
+// a privacy posture for unverified candidates.
+type SeedVendor = Omit<Vendor, 'updatedAt' | 'trainsOnCustomerData'> & {
+  trainsOnCustomerData?: boolean;
+};
+
+const SEED: SeedVendor[] = [
+  {
+    id: 'speechmatics',
+    displayName: 'Speechmatics',
+    status: 'active',
+    capabilities: ['stt.live', 'stt.batch', 'diarization', 'language.detect'],
+    regions: ['eu1', 'eu2', 'us1', 'us2', 'uk', 'au1'],
+    languages: ['en', 'bn', 'hi', 'ur', 'ar', 'es', 'fr', 'de'],
+    supportsBengali: true,
+    supportsCodeSwitching: true,
+    authMode: 'temp-token',
+    trainsOnCustomerData: false,
+    notes:
+      'Primary STT + diarization. Realtime uses a per-session temp token; batch via server proxy.',
+  },
+  {
+    id: 'assemblyai',
+    displayName: 'AssemblyAI',
+    status: 'active',
+    capabilities: ['stt.batch', 'diarization', 'llm.recap', 'llm.chat'],
+    regions: ['us', 'eu'],
+    languages: ['en', 'es', 'fr', 'de', 'hi'],
+    supportsBengali: false,
+    supportsCodeSwitching: false,
+    authMode: 'server-proxy',
+    notes: 'LLM recap/chat gateway + batch STT. Bengali not verified — pending LUM-0032.',
+  },
+  {
+    id: 'deepgram',
+    displayName: 'Deepgram',
+    status: 'benchmark-only',
+    capabilities: ['stt.live', 'stt.batch', 'diarization', 'language.detect'],
+    regions: ['us', 'eu'],
+    languages: ['en'],
+    supportsBengali: false,
+    supportsCodeSwitching: false,
+    authMode: 'server-proxy',
+    notes:
+      'Candidate. Capabilities advertised; Bengali/code-switching unverified — pending LUM-0032.',
+  },
+  {
+    id: 'soniox',
+    displayName: 'Soniox',
+    status: 'benchmark-only',
+    capabilities: ['stt.live', 'stt.batch', 'language.detect'],
+    regions: [],
+    languages: [],
+    supportsBengali: false,
+    supportsCodeSwitching: false,
+    authMode: 'server-proxy',
+    notes: 'Candidate (strong multilingual claims). Unverified — pending LUM-0032.',
+  },
+  {
+    id: 'gladia',
+    displayName: 'Gladia',
+    status: 'benchmark-only',
+    capabilities: ['stt.live', 'stt.batch', 'diarization'],
+    regions: [],
+    languages: [],
+    supportsBengali: false,
+    supportsCodeSwitching: false,
+    authMode: 'server-proxy',
+    notes: 'Candidate. Unverified — pending LUM-0032.',
+  },
+  {
+    id: 'google',
+    displayName: 'Google Speech-to-Text',
+    status: 'benchmark-only',
+    capabilities: ['stt.live', 'stt.batch', 'diarization', 'translation'],
+    regions: [],
+    languages: [],
+    supportsBengali: false,
+    supportsCodeSwitching: false,
+    authMode: 'server-proxy',
+    notes: 'Candidate. Unverified — pending LUM-0032.',
+  },
+  {
+    id: 'azure',
+    displayName: 'Azure AI Speech',
+    status: 'benchmark-only',
+    capabilities: ['stt.live', 'stt.batch', 'diarization', 'translation'],
+    regions: [],
+    languages: [],
+    supportsBengali: false,
+    supportsCodeSwitching: false,
+    authMode: 'server-proxy',
+    notes: 'Candidate. Unverified — pending LUM-0032.',
+  },
+  {
+    id: 'aws',
+    displayName: 'AWS Transcribe',
+    status: 'benchmark-only',
+    capabilities: ['stt.live', 'stt.batch', 'diarization'],
+    regions: [],
+    languages: [],
+    supportsBengali: false,
+    supportsCodeSwitching: false,
+    authMode: 'server-proxy',
+    notes: 'Candidate. Unverified — pending LUM-0032.',
+  },
+  {
+    id: 'elevenlabs',
+    displayName: 'ElevenLabs',
+    status: 'benchmark-only',
+    capabilities: ['stt.batch'],
+    regions: [],
+    languages: [],
+    supportsBengali: false,
+    supportsCodeSwitching: false,
+    authMode: 'server-proxy',
+    notes: 'Candidate (Scribe STT). Unverified — pending LUM-0032.',
+  },
+];
+
+/** The default vendor registry seed, stamped with `now`. */
+export function defaultVendorSeed(now: number): Vendor[] {
+  return SEED.map((v) => ({ trainsOnCustomerData: false, ...v, updatedAt: now }));
+}
+
+/**
+ * Validate a routing policy against the vendor registry: every routed vendor must
+ * exist, be `active`, and advertise the capability it's routed for. Returns the
+ * list of problems (empty = valid) so the dashboard can block a bad policy write
+ * before it ships in the signed config.
+ */
+export function validateRoutingPolicy(policy: VendorRoutingPolicy, vendors: Vendor[]): string[] {
+  const byId = new Map(vendors.map((v) => [v.id, v]));
+  const problems: string[] = [];
+  const check = (vendorId: string, capability: Capability, where: string) => {
+    const v = byId.get(vendorId);
+    if (!v) {
+      problems.push(`${where}: unknown vendor '${vendorId}'`);
+      return;
+    }
+    if (v.status !== 'active') {
+      problems.push(`${where}: vendor '${vendorId}' is ${v.status}, not active`);
+    }
+    if (!v.capabilities.includes(capability)) {
+      problems.push(`${where}: vendor '${vendorId}' does not advertise '${capability}'`);
+    }
+  };
+  for (const route of policy.routes) {
+    if (!route.enabled) continue;
+    check(route.primaryVendorId, route.capability, `${route.capability} primary`);
+    for (const f of route.fallbackVendorIds) {
+      check(f, route.capability, `${route.capability} fallback`);
+    }
+    for (const s of route.selectors) {
+      check(s.vendorId, route.capability, `${route.capability} selector ${s.kind}=${s.match}`);
+    }
+  }
+  return problems;
+}
+
+/** Vendors that are active AND advertise a capability. */
+export function vendorsForCapability(vendors: Vendor[], capability: Capability): Vendor[] {
+  return vendors.filter((v) => v.status === 'active' && v.capabilities.includes(capability));
+}
+
+/**
+ * Language coverage for the admin dashboard: for a capability, which active
+ * vendors advertise a language (base-tag match, so `bn` matches `bn-BD`), and
+ * whether any of them flags Bengali support.
+ */
+export function languageCoverage(
+  vendors: Vendor[],
+  capability: Capability,
+  language: string
+): { vendorIds: string[]; anyBengali: boolean } {
+  const base = language.toLowerCase().split('-')[0];
+  const matches = vendorsForCapability(vendors, capability).filter((v) =>
+    v.languages.some((l) => l.toLowerCase().split('-')[0] === base)
+  );
+  return {
+    vendorIds: matches.map((v) => v.id),
+    anyBengali: base === 'bn' && matches.some((v) => v.supportsBengali),
+  };
+}

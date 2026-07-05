@@ -118,3 +118,30 @@ Vendors are hardcoded: `packages/shared-contracts/src/providers.ts` fixes `PROVI
   - Next: live STT (`stt.live`, streaming) + diarization adapters; then the API endpoints that
     persist/serve the routing policy inside the signed managed-config snapshot; then the
     Dashboard Vendor Registry / Routing Policy UI (LUM-0037) with the billing side-effect preview.
+
+- 2026-07-05 — Loop checkpoint (Claude Fable 5 — autonomous session, vendor platform build-out):
+  The capability-routing backbone is now feature-complete as pure, tested code:
+  - `packages/ai-providers/src/`: capability interfaces + `ProviderRegistry`; real adapters
+    (`SpeechmaticsBatchAdapter` stt.batch, `AssemblyAiLlmAdapter` llm.recap/chat,
+    `SpeechmaticsDiarizer` diarization); `routing.ts` resolver
+    (`resolveVendorChain`/`resolveAdapter`, selectors→primary→fallbacks, bn↔bn-BD),
+    `defaultRoutingPolicy` (Bengali wedge), `diffRoutingPolicies` (feeds billing preview),
+    `summarizeRouting` (dashboard rows); `vendor-seed.ts` `defaultVendorSeed` (9 vendors —
+    speechmatics/assemblyai active, rest benchmark-only, Bengali only where verified) +
+    `validateRoutingPolicy` (blocks unknown/non-active/capability-mismatched routes).
+  - `apps/api/src/providers/registry.ts`: `buildProviderRegistry(wiring)` registers the real
+    adapters from the concrete providers.
+  - `packages/billing-core/src/vendor-change.ts`: `previewVendorChangeSideEffects` (pre-existing)
+    is the margin/rate-card preview; `diffRoutingPolicies` produces its input.
+  - Verification: whole-repo `pnpm typecheck` 14/14; `@lumen/ai-providers` 23 tests, `@lumen/api`
+    provider tests pass. NOTE quirk: the pre-commit `turbo typecheck` skips test files — always
+    run `pnpm --filter <pkg> typecheck` to catch test type errors.
+  - NOT done (needs care / decisions, left for a supervised pass):
+    1. Route the LIVE batch-transcription handler (`apps/api/src/app.ts:~637`, `deps.batch.transcribe`)
+       through `resolveAdapter(registry, policy, 'stt.batch', ctx)` + attribute usage to the resolved
+       vendorId. Touches the request path — do with the full `@lumen/api` test run.
+    2. Persist/serve the `VendorRoutingPolicy` in the signed managed-config snapshot (store + endpoint).
+    3. Dashboard Vendor Registry / Routing Policy UI (LUM-0037) consuming `summarizeRouting` +
+       `previewVendorChangeSideEffects` + `validateRoutingPolicy`.
+    4. `stt.live` capability is temp-token provisioning (NOT a server transcriber) — needs its own
+       access-provisioning shape, not a batch-style adapter.
