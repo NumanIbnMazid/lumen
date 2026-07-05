@@ -10,6 +10,7 @@ import { FakeBatchTranscriber, HttpSpeechmaticsBatchTranscriber } from './provid
 import { FakeLlmGateway, HttpLlmGateway } from './providers/llm.js';
 import { FakeSpeechmaticsMinter, HttpSpeechmaticsMinter } from './providers/speechmatics.js';
 import { startPricingMonitorScheduler } from './services/pricing-monitor.js';
+import { ensureDefaultRoutingPolicy } from './services/seed-routing-policy.js';
 
 export async function buildDeps() {
   const env = loadEnv();
@@ -43,6 +44,10 @@ export async function buildDeps() {
   if (backend === 'memory' && process.env.NODE_ENV !== 'production') {
     await seedDevDashboardUsers(store);
   }
+  // LUM-0043: make the default routing policy concrete on first boot so the admin
+  // editor + preview always load a real versioned policy. Idempotent — never
+  // overwrites an operator-edited policy on restart.
+  await ensureDefaultRoutingPolicy(store, Date.now());
 
   return {
     env,
