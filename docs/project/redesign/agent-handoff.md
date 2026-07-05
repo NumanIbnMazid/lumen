@@ -443,17 +443,23 @@ transcript (stt.batch + llm routing) ✓, correction (speaker-correction + named
 sync (per-row OCC) ✓, billing (entitlements/usage/Paddle) ✓, readiness diagnostic ✓. Vendor-routing
 UI (view + edit) ✓. Bengali benchmark harness ✓ (awaits real audio). AI loop automation ✓.
 
-17. [NEXT] Reassess: the ONE paid path's backend + operator UI are complete. Remaining redesign
-   value is either (a) DESKTOP Rust wiring (correction push/pull, paid-path-status first-run gate,
-   live-transcript UX) — deferred per backend-first, needs the Rust surface; or (b) LANDING/SEO
-   (apps/landing) — the acquisition top-of-funnel for the wedge; or (c) hardening: an end-to-end
-   integration test that walks capture→transcript→correction-sync→status for one user against the
-   in-memory store (proves the whole paid path composes). Take (c) FIRST — it is backend, bounded,
-   high-value (a regression net for the whole spine), and needs no new assets: add
-   apps/api/src/paid-path.e2e.test.ts driving the real app over /session/token → /transcribe/batch
-   → PUT /sync/speaker-corrections → PUT /sync/named-speakers → GET /me/paid-path-status for a Pro
-   user, asserting each leg succeeds and the status reflects it. Then (b) landing, then (a) desktop
-   when the Rust surface is in play. Verify @lumen/api typecheck + tests.
+17. [DONE] Paid-path e2e regression net shipped (commit e7f4b7b). `apps/api/src/paid-path.e2e.test.ts`
+   drives the real app (self-contained harness, throwing Paddle proxy proves the path never calls
+   billing) through capture (/session/token) → transcript (/transcribe/batch multipart) →
+   correction (PUT /sync/speaker-corrections + /sync/named-speakers) → sync round-trip reads →
+   readiness (GET /me/paid-path-status all-enabled) for a Pro user. 176 api tests, typecheck clean.
+   The whole spine is now proven to compose end to end, guarded against regression.
+
+18. [NEXT] Landing/SEO wedge page (apps/landing) — top-of-funnel for the correction-trained
+   multilingual positioning. FIRST reassess apps/landing: read its stack + existing pages/routes/
+   components (it's a separate app; match conventions like the dashboard slice did). Then build ONE
+   bounded slice: a hero + value section that states the wedge (Bengali/code-switching meeting
+   memory that learns your speaker corrections), with the SEO essentials (title/meta/description,
+   semantic headings, OG tags) — NO backend calls, static content. If layout taste calls arise,
+   decide via /design-review, don't pause. Keep it bounded (one page/section, not a full site).
+   Verify the landing package's typecheck + tests (add a small content/meta unit test if the setup
+   supports it). After: desktop Rust wiring when that surface is in play, or deeper landing (pricing
+   page wired to GET /public/plans if it exists). Reassess against the queue before starting.
 
 15. [AFTER 14] Vendor-routing EDITOR slice: edit mode on VendorRoutingPage (change primary/
    fallbacks/selectors per capability) → POST /admin/routing-policy/preview panel (show margin
