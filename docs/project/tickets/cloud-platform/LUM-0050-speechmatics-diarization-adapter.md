@@ -1,6 +1,6 @@
 # LUM-0050 — Speechmatics diarization capability adapter
 
-**Status:** Ready
+**Status:** In Review
 **Track:** cloud-platform
 **Priority:** P1
 **Owner:** Unassigned
@@ -41,3 +41,8 @@ The vendor capability registry (LUM-0043) has adapters for `stt.batch` and `llm.
 ## Notes / updates
 
 - 2026-07-05 — Created as a tightly-scoped, machine-verifiable slice so the AI loop can implement it autonomously.
+- 2026-07-05 — `/spec` loop: executable spec authored before implementation (red-first).
+  - Behavioral contract: `docs/project/redesign/LUM-0050-diarization-adapter-spec.md` (job defaults, transcript→SpeakerTurn mapping table, error semantics, registration rule).
+  - Executable form: `SpeechmaticsDiarizer (LUM-0050 executable spec)` block in `apps/api/src/providers/registry.test.ts` — 6 tests, currently failing by design. `SpeechmaticsDiarizer` exists in `registry.ts` as a typed throwing stub so `pnpm --filter @lumen/api typecheck` and lint stay green and the 7 pre-existing tests still pass.
+  - Spec decisions beyond the ticket text: timestamps read from `alternatives[0].time/.end_time` with fallback to result-level `start_time`/`end_time` (real Speechmatics json-v2 puts them on the result item; `FakeBatchTranscriber` puts them in the alternative — the adapter must handle both); malformed transcript throws, empty `results` returns `[]`; job defaults mirror `SpeechmaticsBatchAdapter` (accuracy `enhanced`, region `opts → context → eu2`, language `context.language → auto`).
+  - Next loop: implement `diarize()` + the `buildProviderRegistry` registration to turn the 6 spec tests green. No contract changes needed — `Diarizer`/`SpeakerTurn`/`diarization` already exist in `@lumen/ai-providers` and `shared-contracts`.
