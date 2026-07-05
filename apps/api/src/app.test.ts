@@ -453,6 +453,31 @@ describe('PUT /admin/routing-policy', () => {
     );
     expect(res.status).toBe(403);
   });
+
+  it('records an audit entry with the changed capabilities', async () => {
+    const deps = makeDeps();
+    const app = createApp(deps);
+    // First write establishes the baseline (all routes are additions from null).
+    await app.request('/admin/routing-policy', json(defaultRoutingPolicy(NOW), 'tok-admin', 'PUT'));
+    // Second write moves stt.batch to a different (active) vendor → one change.
+    const base = defaultRoutingPolicy(NOW);
+    const next = {
+      ...base,
+      version: base.version + 1,
+      routes: base.routes.map((r) =>
+        r.capability === 'stt.batch' ? { ...r, primaryVendorId: 'assemblyai' } : r
+      ),
+    };
+    const res = await app.request('/admin/routing-policy', json(next, 'tok-admin', 'PUT'));
+    const body = (await res.json()) as { changes: { capability: string; toVendorId: string }[] };
+    expect(body.changes).toContainEqual({
+      capability: 'stt.batch',
+      fromVendorId: 'speechmatics',
+      toVendorId: 'assemblyai',
+    });
+    const audit = await deps.store.listAuditLog(10);
+    expect(audit.some((e) => e.action === 'routing_policy.update')).toBe(true);
+  });
 });
 
 describe('/chat + /recap proxy', () => {

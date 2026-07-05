@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import {
   defaultRoutingPolicy,
   defaultVendorSeed,
+  diffRoutingPolicies,
   resolveVendorChain,
   summarizeRouting,
   validateRoutingPolicy,
@@ -895,8 +896,17 @@ export function createApp(deps: AppDeps): Hono {
     if (problems.length > 0) {
       return c.json({ error: 'invalid_policy', problems }, 422);
     }
+    const previous = await deps.store.getRoutingPolicy();
     await deps.store.setRoutingPolicy(parsed.data);
-    return c.json({ ok: true, policyVersion: parsed.data.version });
+    // Audit trail: record who changed vendor routing and which capabilities moved.
+    const changes = diffRoutingPolicies(previous, parsed.data);
+    await recordAudit(deps.store, {
+      actorUserId: typeof auth === 'object' ? auth.userId : null,
+      action: 'routing_policy.update',
+      target: `v${parsed.data.version}`,
+      detail: { version: parsed.data.version, changes },
+    });
+    return c.json({ ok: true, policyVersion: parsed.data.version, changes });
   });
 
   app.post('/admin/drift-check', async (c) => {
