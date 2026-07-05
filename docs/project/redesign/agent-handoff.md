@@ -559,18 +559,28 @@ tickets, read the deep dive's relevant section first — it is the ticket-level 
 source. LUM-0034's Live Meeting surface must include: meeting-detection popup (Granola-style),
 capture dial (transcript/audio choice), pause widget, cap warnings, view-old-notes-during-call.
 
-25. [NEXT] First LUM-0033 migration slice (a): desktop voice_profile dual-write behind
-   `LUMEN_SYNC_PLANE=postgres`. Phased + rollback-safe per the LUM-0033 decision. Bounded scope for
-   ONE slice: add the flag read (env, default `turso`) + a `voice_profile`-only path that, WHEN the
-   flag is `postgres`, ALSO pushes the profile via `cloud::sync::push_named_speakers` (dual-write;
-   Turso remains primary) and logs the SyncOutcome — NO read cutover, NO Turso removal yet. INSPECT
-   first: where voice_profile writes happen (the rename/enroll path) + how existing flags are read
-   (option_env!/std::env in api_client.rs). Do NOT touch the live SpeakerEngine merge. Add a cargo
-   test for the flag parse + that dual-write is gated off by default. If the write-site wiring turns
-   out to touch the engine or is taste-heavy, DEFER to a follow-up ticket and instead take the last
-   safe-hardening slice: api contract-parity test (/sync/* + /me/paid-path-status JSON ↔ published
-   zod schemas). After that, the autonomous runway is drained — real progress needs the owner
-   (execute the multi-slice LUM-0033 migration, real Bengali audio, or account/infra).
+25. [DONE] LUM-0033 migration slice (a) shipped (commit 7c9c7c7). Eng call: dual-write does NOT
+   live at the 6 DB write-sites (no HTTP in DbHandle hot paths) — it hooks the ONE clean seam,
+   the background push worker (`sync/push_tick.rs`), right after a successful Turso
+   `upsert_voice_profile_remote`. Added to cloud/sync.rs: `SyncPlane` + pure `parse_sync_plane`
+   (only exact `postgres` opts in; default Turso), `rebase_conflicted_named_speakers` (pure
+   last-write-wins rebase per D2 — our content re-sent on the server's revision), and
+   `push_named_speakers_lww` (one rebase retry). push_tick shadow-push: gated on the flag,
+   skips deleted profiles (no tombstone on the new plane yet), spawn_blocking, best-effort +
+   non-fatal (log info/warn), Turso remains primary. `device_id_for_shadow` falls back to a
+   constant. 3 new cargo tests (14 sync tests total), cargo check clean, fmt clean. Rollback =
+   unset the env var. Next LUM-0033 slices (b) read-verify + (c) cutover remain owner-paced.
+
+26. [NEXT] Take stock, then the next most load-bearing autonomous slice. Strong candidates, pick
+   ONE per the decision protocol: (a) LUM-0051 first backend slice — `language.detect` adapter
+   (Speechmatics batch language-identification) behind the capability registry + the `auto`
+   contract on /transcribe/batch (resolve auto → detect → route with detected language),
+   contracts fields declaredLanguage/detectedLanguage, tests incl. detected `bn` hits the bn
+   selector (deep-dive UX target: Fireflies-style per-meeting picker); (b) LUM-0034 phase B
+   design pass (/plan-design-review on the five-surface IA — produces the design doc gating the
+   first surface build; read the deep-dive Live Meeting requirements first); (c) api
+   contract-parity test. Recommendation: (a) — P0, backend, bounded, directly executes the
+   owner's multilingual/auto-detect directive.
 
 15. [AFTER 14] Vendor-routing EDITOR slice: edit mode on VendorRoutingPage (change primary/
    fallbacks/selectors per capability) → POST /admin/routing-policy/preview panel (show margin
