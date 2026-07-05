@@ -269,16 +269,31 @@ After each: package typecheck + tests, commit (lowercase-leading subject!), upda
    risky unsupervised (frontend = visual taste, needs owner; billing preview = non-trivial SKU
    derivation, rate-card SKUs are channel-based not capability:vendor). Instead shipped: audit-log
    on PUT /admin/routing-policy (records actor + changed-capability diff). 151 api tests.
+5b. [DONE (documented backend fallback)] POST /admin/routing-policy/preview — the read-only
+   billing-preview endpoint deferred in 5. Diffs a candidate policy vs the active one
+   (diffRoutingPolicies) and, per changed primary route, runs billing-core
+   previewVendorChangeSideEffects → missing rate cards + margin-regression flags. requiredSkus
+   defaults to the SKUs the replaced (from) vendor already prices (coverage the new vendor must
+   match), overridable via requiredSkusByCapability; optional targetGrossMarginFraction. Never
+   persists. admin-gated (403), schema 400, invalid-policy 422. 5 new tests, 158 api pass,
+   typecheck clean, commit d29903f. NOTE: margin deltas stay 0 until per-capability COGS routing
+   exists (billing-core limitation, documented in vendor-change.ts) — today's useful signal is
+   rateCardsResolved / missingRateCardSkus. That completes the vendor-platform CRUD+preview lane.
 
 BACKEND vendor platform (LUM-0043) is now essentially COMPLETE: registry, 3 adapters, resolver,
 default policy, vendor seed, validation, diff, summary, PERSISTENCE (store get/set + validated PUT),
 LIVE-PATH routing, /admin/vendors, recorder widened to open VendorId, audit trail. All verified.
 
-6. [NEXT — OWNER-GATED, autonomous runway thinning] The remaining high-value redesign work needs
-   owner input or is large frontend: (a) SCOPE-CUT decision (ship one paid path vs full surface),
-   (b) LUM-0032 Bengali benchmark (needs real audio), (c) dashboard vendor UI (visual taste),
-   (d) desktop themes LUM-0034 (visual taste). Safe backend polish still available if continuing:
-   GET /admin/routing-policy (raw policy for the editor); seed-persist the default policy on boot.
+6. [NEXT — safe backend polish] Seed-persist the default routing policy on server boot: in
+   buildDeps/server startup, if `store.getRoutingPolicy()` is null, `setRoutingPolicy(default)`
+   once so the stored policy becomes the single source of truth and the editor/preview always
+   load a concrete versioned policy (today the batch handler + admin GET fall back to the
+   in-memory default, which is correct but leaves nothing for the editor to diff against on a
+   fresh DB). Bounded + verifiable: idempotent (only writes when absent), add a server/db test.
+   Touch apps/api only. After this, the vendor-platform backend has no further safe autonomous
+   slices — everything left is OWNER-GATED: (a) SCOPE-CUT decision (ship one paid path vs full
+   surface), (b) LUM-0032 Bengali benchmark (needs real audio), (c) dashboard vendor UI (visual
+   taste), (d) desktop themes LUM-0034 (visual taste). Notify + pause when 6 is done.
 5. Then (skeleton, after live path): dashboard vendor UI (LUM-0037) consuming /admin/vendors.
 6. Owner-gated / parallel: LUM-0032 Bengali benchmark (needs real audio).
 
