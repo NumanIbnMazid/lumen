@@ -59,8 +59,14 @@ export function sendWhatsAppViaOpenClaw({ to, message, live }) {
 
 /**
  * Send email. Real sending requires a provider configured via env; otherwise
- * dry-run. We intentionally do not embed any SDK — this shells to a user-provided
- * command in LUMEN_NOTIFY_EMAIL_CMD if present (e.g. a himalaya/msmtp wrapper).
+ * dry-run. We intentionally do not embed any SDK — LUMEN_NOTIFY_EMAIL_CMD must be
+ * a single EXECUTABLE (e.g. scripts/ai-loop/notify-email.sh, or a himalaya/msmtp
+ * wrapper) that receives (recipient, subject) as argv and the body on stdin.
+ *
+ * NOTE: we run WITHOUT a shell (shell:false). The subject legitimately contains
+ * shell metacharacters — `[]`, `()`, `—`, `→` from the standard subject format —
+ * and running through /bin/sh both breaks on them (syntax error) and would let a
+ * malicious ticket title inject commands. Passing argv directly avoids both.
  */
 export function sendEmail({ to, subject, body, live }) {
   const target = to ?? process.env.LUMEN_NOTIFY_EMAIL_TO ?? OWNER_EMAIL;
@@ -75,8 +81,8 @@ export function sendEmail({ to, subject, body, live }) {
       hasCmd: Boolean(cmd),
     };
   }
-  // The command receives subject via arg and body via stdin.
-  const res = spawnSync(cmd, [target, subject], { input: body, encoding: 'utf8', shell: true });
+  // Direct exec: subject/body are data, never shell-parsed.
+  const res = spawnSync(cmd, [target, subject], { input: body, encoding: 'utf8' });
   return {
     channel: 'email',
     sent: res.status === 0,
