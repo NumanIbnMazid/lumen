@@ -398,17 +398,30 @@ both per-row OCC, per-user scoped, retry-safe. Paid path status: capture (stt.li
 ✓, transcript (stt.batch + llm routing) ✓, correction (sync backbone) ✓, sync ✓, billing
 (entitlements/usage/Paddle) already built. The backend spine of the ONE paid path is in place.
 
-14. [NEXT] /design-review pass on the dashboard vendor-ops UI, then build it. This is the first
-   FRONTEND slice — per the decision protocol, decide the layout via /design-review (don't pause)
-   then implement against the ready endpoints: GET /admin/vendors (registry + routing summary),
-   GET/PUT /admin/routing-policy (raw editor), POST /admin/routing-policy/preview (side-effect
-   preview before commit). Find the dashboard app (likely apps/dashboard or apps/web), match its
-   existing component/styling conventions, keep the slice bounded (one page: vendor list +
-   per-capability routing summary, read-only first; edit/preview as a follow-up). Verify with the
-   dashboard package's typecheck + tests. If the frontend genuinely needs visual taste calls,
-   make them via /design-review and note them; do not pause. After: wire correction-leg desktop
-   Rust (push local corrections, pull on startup) OR entitlement-leg polish — pick per what's
-   most load-bearing for a first paid cohort.
+DESIGN DOC (item 14): docs/project/redesign/vendor-routing-ui-design.md (shaped via /office-hours,
+commit 686843e). Grounded finding: dashboard = React 18 + Vite + Tailwind v4 + react-router v7 +
+@tanstack/react-table, mature component kit (Card/Button/Badge/PageHeader/StatCard/AdminTable/
+Spinner/AdminGuidePanel) + admin-api.ts (adminGet/Post/Put). An existing VendorOpsPage already
+covers usage/cost, so routing gets its OWN page (config != usage). Decision logged 71a8e34e.
+
+14. [NEXT] Build read-only `VendorRoutingPage` (Approach A from the design doc). apps/dashboard
+   only: (a) `admin-api.ts` add `fetchVendors()` → GET /admin/vendors (types from
+   @lumen/shared-contracts); (b) `pages/VendorRoutingPage.tsx` — PageHeader + AdminGuidePanel,
+   vendor registry AdminTable (id, status Badge, Bengali Badge, capabilities) + routing-summary
+   AdminTable (capability, primary vendor, primary-active Badge, fallbacks, Bengali-selector
+   Badge), loading/empty/error states, policyVersion in header; (c) nav.ts + App.tsx route
+   ("Vendor Routing"); (d) tests mirroring existing lib tests + whatever component render the
+   dashboard test setup supports. Verify `pnpm --filter @lumen/dashboard typecheck` AND its
+   tests. Reuse the kit — do NOT add frontend deps. If a real visual-taste call arises, decide
+   via /design-review, don't pause.
+
+15. [AFTER 14] Vendor-routing EDITOR slice: edit mode on VendorRoutingPage (change primary/
+   fallbacks/selectors per capability) → POST /admin/routing-policy/preview panel (show margin
+   deltas + missing rate cards) → PUT /admin/routing-policy with optimistic update + validation
+   (422) + conflict handling; surface the audit trail. Preview-before-PUT is mandatory (premise 4
+   in the design doc). Then: correction-leg desktop Rust hookup (push local corrections/named
+   speakers, pull on startup) OR entitlement-leg polish — pick per what's most load-bearing for a
+   first paid cohort.
 5. Then (skeleton, after live path): dashboard vendor UI (LUM-0037) consuming /admin/vendors.
 6. Owner-gated / parallel: LUM-0032 Bengali benchmark (needs real audio).
 
