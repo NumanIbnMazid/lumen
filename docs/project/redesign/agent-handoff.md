@@ -459,16 +459,32 @@ UI (view + edit) ✓. Bengali benchmark harness ✓ (awaits real audio). AI loop
    managed/private). 5 new tests (content wedge keywords + CTA + meta; head-tag derivation), 9
    landing tests, typecheck + biome clean.
 
-19. [NEXT] Landing SEO essentials, part 2 (apps/landing) — structured data + crawler files.
-   (a) `lib/structured-data.ts` pure `softwareApplicationJsonLd(meta, plans?)` building a
-   schema.org SoftwareApplication JSON-LD object (name, description, applicationCategory
-   'BusinessApplication', offers if public plans are known) + a helper to inject it as a
-   `<script type="application/ld+json">` at runtime (mirror document-head.ts split: pure builder +
-   thin DOM apply); render/inject on HomePage. (b) static `public/robots.txt` (allow all, point at
-   sitemap) + `public/sitemap.xml` (/, /legal/* routes) — Vite serves `public/` at root. Tests:
-   pure JSON-LD builder (valid @context/@type, name/description present). Verify @lumen/landing
-   typecheck + tests. After: desktop Rust wiring when that surface is in play; otherwise reassess
-   for the next-most load-bearing gap (deeper landing, or an ops/observability slice).
+19. [DONE] Landing SEO part 2 shipped (commit 666f858). `lib/structured-data.ts` pure
+   `softwareApplicationJsonLd(meta, offers?)` (schema.org SoftwareApplication, `inLanguage: [bn,en]`
+   declaring the wedge, optional offers) + `injectJsonLd` DOM helper; HomePage injects on mount.
+   Static `public/robots.txt` (allow-all + sitemap pointer) + `public/sitemap.xml` (/ + 4 legal
+   routes, valid XML). 2 new tests (valid @context/@type/name/description, offers on/off). 11
+   landing tests, typecheck + biome clean.
+
+*** REDESIGN STATUS: the ONE paid path is COMPLETE end to end (capture→transcript→correction→sync→
+billing, e2e-proven), the vendor-routing operator UI (view+edit) is COMPLETE, the Bengali benchmark
+harness is COMPLETE (awaits real audio), the AI-loop automation is COMPLETE, and the landing wedge +
+SEO are COMPLETE. What remains is DESKTOP (Rust) integration — connecting the built cloud backend to
+the actual product — which needs the desktop surface. ***
+
+20. [NEXT] Reassess apps/desktop for the correction-sync client surface. Read apps/desktop stack
+   (Tauri/Rust?) + any existing cloud HTTP client (entitlement/config fetch, usage ingest — those
+   already talk to the api). If a Rust cloud-client layer exists: add the speaker-correction +
+   named-speaker SYNC client (push local corrections on change via PUT /sync/*, pull on startup via
+   GET /sync/*, handle the 409 conflict shape) mirroring the existing client's patterns + tests
+   (cargo test). This is the highest-value remaining slice — it makes the correction leg real in the
+   product. If the desktop Rust surface is NOT ready for a bounded slice (no client layer, or it
+   needs UI/taste work), DO NOT force it: instead take a bounded backend hardening slice (e.g. a
+   contract test asserting the /sync/* + /me/paid-path-status response shapes match the published
+   zod schemas) and NOTE in this queue that desktop integration is the next big rock needing the
+   owner's involvement (it is product/UX, not pure backend). Verify the touched package's build +
+   tests. Reassess honestly: autonomous backend/landing runway is largely drained; desktop is where
+   the remaining value is.
 
 15. [AFTER 14] Vendor-routing EDITOR slice: edit mode on VendorRoutingPage (change primary/
    fallbacks/selectors per capability) → POST /admin/routing-policy/preview panel (show margin
