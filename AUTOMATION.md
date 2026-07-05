@@ -110,21 +110,32 @@ Note: Codex also appears in gstack `/plan-eng-review` as an optional independent
 
 The loop alerts you only on a real blocker (approval needed, credit limit, guard rejection, turn complete). Two channels, tried in order:
 
-### Email fallback (independent, required for live)
-`LUMEN_NOTIFY_EMAIL_CMD` must point to an **executable** that takes `(recipient, subject)` as arguments and the body on stdin. A ready-made local sink ships in the repo:
+### Email (independent channel, required for live)
+`LUMEN_NOTIFY_EMAIL_CMD` points to `scripts/ai-loop/notify-email.sh`, which (1) always appends every alert to `docs/project/redesign/loop-runs/notifications.log` (gitignored, a guaranteed record) and (2) sends a **real email via Gmail SMTP** using `msmtp`.
 
 ```bash
 export LUMEN_NOTIFY_EMAIL_CMD="$PWD/scripts/ai-loop/notify-email.sh"
 ```
 
-By default `notify-email.sh` appends every alert to `docs/project/redesign/loop-runs/notifications.log` (gitignored) — a guaranteed independent record. **To get real email delivery**, edit the one send line in `notify-email.sh` to call your provider, e.g.:
+**Why msmtp + Gmail:** completely free (uses your own Gmail, no third-party service, no domain), reliable delivery, and the secret never touches disk — it lives in the macOS Keychain.
+
+**One-time setup (2 steps, ~3 minutes):**
+
+1. Create a Gmail **App Password** at <https://myaccount.google.com/apppasswords> (requires 2-Step Verification on). Copy the 16-character password.
+2. Store it in the Keychain (replace `xxxx...`):
+
+   ```bash
+   security add-generic-password -s lumen-msmtp-gmail -a numanibnmazid@gmail.com -w 'xxxxxxxxxxxxxxxx'
+   ```
+
+That's it — `msmtp` (config at `~/.msmtprc`) reads the password from the Keychain on demand. Test it:
 
 ```bash
-printf '%s\n\n%s\n' "$SUBJECT" "$BODY" | msmtp "$TO"        # msmtp
-# or a curl to Resend/Postmark, or `mail -s "$SUBJECT" "$TO"`
+echo "test body" | scripts/ai-loop/notify-email.sh numanibnmazid@gmail.com "[Lumen AI Loop] test"
+# check your inbox; msmtp errors (if any) land in loop-runs/msmtp-errors.log
 ```
 
-Optional: `LUMEN_NOTIFY_EMAIL_TO` overrides the recipient (default `numanibnmazid@gmail.com`).
+If msmtp isn't set up or a send fails, the loop still records every alert in `notifications.log` — a send failure never breaks the loop. To switch providers (Resend/Postmark), change only the send block in `notify-email.sh`. Optional: `LUMEN_NOTIFY_EMAIL_TO` overrides the recipient.
 
 ### WhatsApp (via OpenClaw)
 WhatsApp routes through your OpenClaw gateway. **It must be linked first** (one-time):
