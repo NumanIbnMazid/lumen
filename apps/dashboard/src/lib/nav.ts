@@ -9,6 +9,7 @@ export type NavId =
   | 'rate-cards'
   | 'pricing'
   | 'vendor-ops'
+  | 'vendor-routing'
   | 'api-logs'
   | 'config-rollouts'
   | 'config'
@@ -47,6 +48,12 @@ export const NAV_ITEMS: Omit<NavItem, 'badge'>[] = [
     path: '/vendor-ops',
     label: 'Vendor ops',
     description: 'Usage & billing cycles',
+  },
+  {
+    id: 'vendor-routing',
+    path: '/vendor-routing',
+    label: 'Vendor routing',
+    description: 'Capability → vendor policy',
   },
   {
     id: 'api-logs',
