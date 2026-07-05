@@ -332,15 +332,24 @@ LIVE-PATH routing, /admin/vendors, recorder widened to open VendorId, audit trai
    via /design-review and implement; (e) margin deltas = a scoped billing-core follow-up, not a
    stop. NOTHING here is owner-gated; only cost/credit/account issues would be.
 
-8. [NEXT] Route the LLM path (`/recap` + `/chat`, capabilities `llm.recap`/`llm.chat`) through the
-   resolver, mirroring the `stt.batch` live-path work. In `proxyAi`: load the active policy
-   (`store.getRoutingPolicy() ?? deps.routingPolicy`), `resolveVendorChain(policy, 'llm.recap'|
-   'llm.chat', {...})`, and attribute usage to the resolved vendor id in the recorder `provider:`
-   fields (now open VendorId) instead of the hardcoded `'assemblyai'`. CARE: do NOT change the
-   closed `ApiCallOperation` enum values (`assemblyai.recap`/`assemblyai.chat`) and keep the
-   COGS/rate lookup correct (assemblyai is the only active LLM vendor today, so resolved==assemblyai
-   — assert behavior is unchanged). Add tests: resolved vendor is attributed; unchanged when policy
-   absent. Touch apps/api only. This completes resolver coverage across the paid path's LLM leg.
+8. [DONE] Routed the LLM path (`/recap` + `/chat`) through the resolver (commit 3a0170f). In
+   `proxyAi`: resolves `llm.recap`/`llm.chat` via the active policy, attributes all recorder
+   `provider:` fields + rate lookup (`llmRates` now takes the routed vendor) to the resolved
+   vendor. Usage-event metadata keeps legacy closed `provider` and carries open `vendorId` +
+   `capability` (per the UsageEventMetadata schema's own guidance). Closed `ApiCallOperation`
+   enum untouched. 2 new tests via an injected capture recorder (store persistence is gated on
+   UUID user ids in tests — isPersistableUserId). 162 api tests, typecheck clean. Resolver now
+   covers stt.batch + llm.recap + llm.chat on the paid path.
+
+9. [NEXT] LUM-0032 Bengali benchmark scaffold (decision protocol: missing real audio = build the
+   harness, don't pause). Build `packages/`-level or `scripts/benchmark/` STT benchmark harness:
+   fixture manifest schema (audio path, reference transcript, language, code-switch flags),
+   WER/CER computation (implement Levenshtein-based WER/CER in TS with tests — no new deps),
+   DER placeholder, cost/latency capture hooks, and a runner that walks a fixtures dir and emits
+   a scored JSON/markdown report. Ship with 2-3 tiny SYNTHETIC text-only fixtures (reference vs
+   simulated-hypothesis strings) so the metric math is fully tested; real Bengali audio slots in
+   later without code changes. Verifiable: unit tests for WER/CER edge cases (empty ref, unicode
+   Bengali graphemes, code-switch tokens). Then next: wire `stt.live` token-provisioning shape.
 5. Then (skeleton, after live path): dashboard vendor UI (LUM-0037) consuming /admin/vendors.
 6. Owner-gated / parallel: LUM-0032 Bengali benchmark (needs real audio).
 
