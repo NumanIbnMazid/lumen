@@ -20,9 +20,11 @@ export interface RoutingContext {
 
 /**
  * A sensible starting routing policy (version 0) the dashboard can then edit.
- * Encodes the Lumen wedge: Bengali batch STT routes to Speechmatics; everything
- * else uses Speechmatics primary with AssemblyAI fallback; recap/chat use
- * AssemblyAI. `now` is injected so this stays pure/testable.
+ * Lumen is multilingual-first; per-language selectors let operators route any
+ * language to its best vendor. The default pins `bn` (Bengali — a required
+ * first-class language) to Speechmatics; everything else uses Speechmatics
+ * primary with AssemblyAI fallback; recap/chat use AssemblyAI. `now` is
+ * injected so this stays pure/testable.
  */
 export function defaultRoutingPolicy(now: number): VendorRoutingPolicy {
   const route = (
@@ -172,7 +174,7 @@ export interface RoutingSummaryRow {
   primaryActive: boolean;
   fallbackVendorIds: VendorId[];
   selectorCount: number;
-  /** True when a language=bn selector routes this capability (the Bengali wedge). */
+  /** True when a language=bn selector routes this capability (Bengali is a required first-class language). */
   hasBengaliSelector: boolean;
 }
 

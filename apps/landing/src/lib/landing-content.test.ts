@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { LANDING_HERO, LANDING_META, LANDING_VALUE_PROPS } from './landing-content.js';
 
 describe('landing content', () => {
-  it('states the decided wedge: correction-trained, multilingual/Bengali, cross-device', () => {
+  it('states the decided positioning: multilingual + auto-detect, correction-trained, cross-device', () => {
     const blob = [
       LANDING_HERO.eyebrow,
       LANDING_HERO.headline,
@@ -11,10 +11,16 @@ describe('landing content', () => {
     ]
       .join(' ')
       .toLowerCase();
-    expect(blob).toContain('bengali'); // via value props
-    expect(blob).toMatch(/bangla/);
+    expect(blob).toMatch(/language/); // multilingual-first
+    expect(blob).toMatch(/detect/); // auto language detection
+    expect(blob).toMatch(/switch|mixed|code-switch/); // mixed-language sessions in general
+    expect(blob).toContain('bengali'); // first-class member, mentioned once
     expect(blob).toMatch(/correct/); // correction-trained wedge
     expect(blob).toMatch(/sync|device/); // cross-device memory
+    // Guard against re-drifting into a single-language identity: Bengali/Bangla
+    // must not headline the hero.
+    const hero = `${LANDING_HERO.eyebrow} ${LANDING_HERO.headline}`.toLowerCase();
+    expect(hero).not.toMatch(/bangla|bengali/);
   });
 
   it('has a real CTA to the trial checkout', () => {
@@ -32,7 +38,8 @@ describe('landing content', () => {
 
   it('carries SEO meta aligned to the positioning', () => {
     expect(LANDING_META.title.toLowerCase()).toContain('multilingual');
-    expect(LANDING_META.description.toLowerCase()).toContain('bengali');
+    expect(LANDING_META.description.toLowerCase()).toMatch(/languages/);
+    expect(LANDING_META.description.toLowerCase()).toMatch(/auto-detect|detect/);
     expect(LANDING_META.url).toMatch(/^https:\/\//);
   });
 });
