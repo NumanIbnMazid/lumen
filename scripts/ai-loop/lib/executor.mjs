@@ -29,7 +29,7 @@ export function resolveExecutor(env = {}, argv = []) {
  * - openclaw: `openclaw agent --agent lumen --message <prompt> --json`
  * - codex:    `codex exec <prompt> -C <cwd> --json`
  */
-export function buildExecutorCommand(executor, bundle, cwd) {
+export function buildExecutorCommand(executor, bundle, cwd, model) {
   switch (executor) {
     case 'openclaw':
       return {
@@ -38,11 +38,12 @@ export function buildExecutorCommand(executor, bundle, cwd) {
       };
     case 'codex':
       return { cmd: 'codex', args: ['exec', bundle, '-C', cwd, '--json'] };
-    default: // claude
-      return {
-        cmd: 'claude',
-        args: ['-p', bundle, '--permission-mode', 'acceptEdits', '--output-format', 'json'],
-      };
+    default: {
+      // claude headless; pass the loop-chosen model when provided.
+      const args = ['-p', bundle, '--permission-mode', 'acceptEdits', '--output-format', 'json'];
+      if (model) args.push('--model', model);
+      return { cmd: 'claude', args };
+    }
   }
 }
 
@@ -56,14 +57,22 @@ export function buildExecutorCommand(executor, bundle, cwd) {
  * @param {string} o.cwd dedicated worktree path
  * @param {boolean} o.live
  * @param {string} [o.executor]
+ * @param {string} [o.model] model id for the claude executor
  * @param {number} [o.timeoutMs]
  * @param {object} [o.env]
  */
-export function runExecutor({ bundle, cwd, live, executor, timeoutMs, env } = {}) {
+export function runExecutor({ bundle, cwd, live, executor, model, timeoutMs, env } = {}) {
   const exe = executor ?? DEFAULT_EXECUTOR;
-  const { cmd, args } = buildExecutorCommand(exe, bundle ?? '', cwd ?? process.cwd());
+  const { cmd, args } = buildExecutorCommand(exe, bundle ?? '', cwd ?? process.cwd(), model);
   if (!live) {
-    return { executor: exe, spawned: false, dryRun: true, cmd, argsPreview: args.length };
+    return {
+      executor: exe,
+      spawned: false,
+      dryRun: true,
+      cmd,
+      model: model ?? null,
+      argsPreview: args.length,
+    };
   }
   // Env allowlist: pass through PATH/HOME/auth-ish vars only; never the whole env.
   const allow = ['PATH', 'HOME', 'USER', 'SHELL', 'LANG', 'TERM'];
