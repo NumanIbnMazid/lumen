@@ -206,3 +206,12 @@ Do not commit local OpenClaw workspace template files (`HEARTBEAT.md`, `IDENTITY
   - Added `FirstRunWizard.test.tsx` for the email sign-in → trial claim → refresh → finish path.
   - Verification passed: `pnpm --filter @lumen/desktop test -- src/components/FirstRunWizard.test.tsx`, `pnpm --filter @lumen/desktop typecheck`, Biome check for touched wizard files, `cargo fmt --check`, `cargo check -p lumen`.
   - Remaining: release QA smoke with real configured Supabase/API trial-claim account.
+
+
+## Latest loop checkpoint — LUM-0017 named speaker fixtures
+
+- 2026-07-05 — Speaker identification fixture slice complete:
+  - Added named fixture catalog in `apps/desktop/src-tauri/src/speaker_engine/tests.rs` covering same-voice overlap, label churn, false wire echo, manual correction, and cross-session enrolled recognition.
+  - Added fixture-driven runner so the LUM-0017 acceptance criteria are enforced by stable searchable fixture IDs.
+  - Verification passed: `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --bin lumen speaker_engine`, `cargo fmt --check`, `cargo check -p lumen`.
+  - LUM-0017 moved to `In Review`; broader live multi-speaker QA should continue under release/design QA tickets.

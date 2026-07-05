@@ -1,11 +1,11 @@
 # LUM — Speaker identification quality
 
-**Status:** In Progress  
+**Status:** In Review
 **Track:** desktop-quality  
 **Priority:** P0  
 **Owner:** Unassigned  
 **Created:** 2026-06-27  
-**Updated:** 2026-07-04  
+**Updated:** 2026-07-05
 **Related:** briefs/0010-speaker-identification.md; briefs/0019-speaker-misidentification-analysis.md
 
 ## Problem
@@ -57,18 +57,18 @@ No new schema planned unless fixtures expose missing audit fields.
 
 ## Acceptance criteria
 
-- [ ] Done requires named regression fixtures for same-voice, label churn, false wire echo, manual correction, and cross-session recognition.
-- [ ] Relevant app typechecks pass.
-- [ ] Relevant unit/integration tests pass.
-- [ ] User-facing error/loading/empty states are clear where UI is touched.
-- [ ] `docs/project/status-board.md` reflects the current status.
+- [x] Done requires named regression fixtures for same-voice, label churn, false wire echo, manual correction, and cross-session recognition.
+- [x] Relevant app typechecks pass.
+- [x] Relevant unit/integration tests pass.
+- [x] User-facing error/loading/empty states are clear where UI is touched; no UI changed in this fixture slice.
+- [x] `docs/project/status-board.md` reflects the current status.
 
 ## Verification
 
-- [ ] Run targeted tests for touched app(s).
-- [ ] Run typecheck for touched TypeScript package/app.
-- [ ] Run `cargo check` or targeted Rust tests when `apps/desktop/src-tauri` changes.
-- [ ] Manual smoke test for the user/operator flow if UI or vendor calls are involved.
+- [x] `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --bin lumen speaker_engine`
+- [x] Not applicable; no TypeScript touched in this slice.
+- [x] `cargo fmt --check` and `cargo check -p lumen`
+- [x] Not applicable; pure speaker-engine regression fixture slice.
 
 ## Risks / edge cases
 
@@ -77,6 +77,16 @@ No new schema planned unless fixtures expose missing audit fields.
 - Offline desktop behavior must degrade gracefully when cloud calls fail.
 
 ## Notes / updates
+
+- 2026-07-05 — Named regression fixture slice complete. Added a fixture catalog and fixture-driven scenario runner in `speaker_engine/tests.rs`; moved the ticket acceptance criteria to verified for this slice.
+
+- 2026-07-05 — Loop checkpoint:
+  - Agent/model: fugu via Codex, manual AI Loop mode.
+  - Files changed: `apps/desktop/src-tauri/src/speaker_engine/tests.rs`.
+  - Verification run: `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --bin lumen speaker_engine`; `cargo fmt --check`; `cargo check -p lumen`.
+  - Result: added searchable named fixtures `speaker-same-voice-overlap`, `speaker-label-churn-five-voices`, `speaker-false-wire-echo-manual-refusal`, `speaker-manual-correction-future-routing`, and `speaker-cross-session-enrolled-warmup`; all targeted checks passed.
+  - Remaining work: live multi-speaker QA remains covered by broader `LUM-0042`/release QA, not this pure fixture slice.
+  - Blockers: none.
 
 - 2026-06-27 — Partially implemented. The remaining tasks below must be finished before the ticket can move to Done.
 

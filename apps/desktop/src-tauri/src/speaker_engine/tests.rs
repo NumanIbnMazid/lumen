@@ -703,3 +703,225 @@ fn scenario_five_person_meeting_label_churn_stays_five() {
         assert!(rows.iter().any(|r| r.id == id), "originals are canonical");
     }
 }
+
+// ---------------------------------------------------------------------
+// Named acceptance fixtures
+// ---------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FixtureKind {
+    SameVoice,
+    LabelChurn,
+    FalseWireEcho,
+    ManualCorrection,
+    CrossSessionRecognition,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct NamedSpeakerFixture {
+    id: &'static str,
+    kind: FixtureKind,
+    protects: &'static str,
+}
+
+const NAMED_SPEAKER_FIXTURES: &[NamedSpeakerFixture] = &[
+    NamedSpeakerFixture {
+        id: "speaker-same-voice-overlap",
+        kind: FixtureKind::SameVoice,
+        protects: "same physical voice split across two labels consolidates to one speaker",
+    },
+    NamedSpeakerFixture {
+        id: "speaker-label-churn-five-voices",
+        kind: FixtureKind::LabelChurn,
+        protects: "five real voices stay five after vendor relabels S1..S5 as S6..S10",
+    },
+    NamedSpeakerFixture {
+        id: "speaker-false-wire-echo-manual-refusal",
+        kind: FixtureKind::FalseWireEcho,
+        protects: "enrolled wire-label false positive cannot erase a manual speaker",
+    },
+    NamedSpeakerFixture {
+        id: "speaker-manual-correction-future-routing",
+        kind: FixtureKind::ManualCorrection,
+        protects: "manual line correction routes future words and blocks automatic relabeling",
+    },
+    NamedSpeakerFixture {
+        id: "speaker-cross-session-enrolled-warmup",
+        kind: FixtureKind::CrossSessionRecognition,
+        protects: "anonymous warm-up cluster merges into the enrolled cross-session voice",
+    },
+];
+
+fn run_named_fixture(fixture: NamedSpeakerFixture) {
+    match fixture.kind {
+        FixtureKind::SameVoice => {
+            let e = engine();
+            let s1 = e.observe_final("S1").unwrap().cluster_id;
+            e.union_prints(&s1, &prints(&["same-a", "same-b", "same-c"]));
+            let s4 = e.observe_final("S4").unwrap().cluster_id;
+            e.union_prints(&s4, &prints(&["same-a", "same-b", "same-c", "same-d"]));
+
+            let effects = e.consolidate();
+
+            assert_eq!(effects.len(), 1, "{}", fixture.protects);
+            assert_eq!(effects[0].orphan_id, s4);
+            assert_eq!(effects[0].canonical_id, s1);
+            assert_eq!(e.snapshot_rows().len(), 1);
+            assert_eq!(e.observe_final("S4").unwrap().cluster_id, s1);
+        }
+        FixtureKind::LabelChurn => {
+            let e = engine();
+            let mut originals = Vec::new();
+            for i in 1..=5 {
+                let label = format!("S{i}");
+                let id = e.observe_final(&label).unwrap().cluster_id;
+                e.union_prints(
+                    &id,
+                    &(0..3)
+                        .map(|j| format!("fixture-v{i}-p{j}"))
+                        .collect::<Vec<_>>(),
+                );
+                originals.push(id);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            for i in 1..=5 {
+                let label = format!("S{}", i + 5);
+                let id = e.observe_final(&label).unwrap().cluster_id;
+                e.union_prints(
+                    &id,
+                    &(0..4)
+                        .map(|j| format!("fixture-v{i}-p{j}"))
+                        .collect::<Vec<_>>(),
+                );
+            }
+
+            let effects = e.consolidate();
+            let rows = e.snapshot_rows();
+
+            assert_eq!(effects.len(), 5, "{}", fixture.protects);
+            assert_eq!(rows.len(), 5, "{}", fixture.protects);
+            for id in originals {
+                assert!(rows.iter().any(|r| r.id == id), "{}", fixture.protects);
+            }
+        }
+        FixtureKind::FalseWireEcho => {
+            let e = engine();
+            let _alice = e.observe_final("S1").unwrap().cluster_id;
+            let _ = e.recognize("S1", "vp-alice", "Alice", RecognitionSource::WireEcho);
+            let bob = e.observe_final("S2").unwrap().cluster_id;
+            assert!(e.rename(&bob, "Bob"));
+
+            let out = e.recognize("S2", "vp-alice", "Alice", RecognitionSource::WireEcho);
+
+            assert_eq!(out, RecognitionOutcome::Refused, "{}", fixture.protects);
+            assert_eq!(
+                e.row_for_cluster(&bob).unwrap().name.as_deref(),
+                Some("Bob")
+            );
+            assert_eq!(e.snapshot_rows().len(), 2);
+        }
+        FixtureKind::ManualCorrection => {
+            let e = engine();
+            let old = e.observe_final("S1").unwrap().cluster_id;
+            e.union_prints(&old, &prints(&["old-a", "old-b", "old-c"]));
+            assert!(e.register_manual_cluster("manual-target", "M1", Some("Grace"), Some("vp-g")));
+
+            assert!(e.route_label_to_cluster("S1", "manual-target"));
+            let future = e.observe_final("S1").unwrap().cluster_id;
+            let recognition = e.recognize("S1", "vp-x", "X", RecognitionSource::WireEcho);
+
+            assert_eq!(future, "manual-target", "{}", fixture.protects);
+            assert_eq!(
+                recognition,
+                RecognitionOutcome::Refused,
+                "{}",
+                fixture.protects
+            );
+            assert!(
+                e.contains_cluster(&old),
+                "old lines remain on the detached cluster"
+            );
+            assert_eq!(
+                e.row_for_cluster("manual-target").unwrap().name.as_deref(),
+                Some("Grace")
+            );
+        }
+        FixtureKind::CrossSessionRecognition => {
+            let e = engine();
+            let warmup = e.observe_final("S1").unwrap().cluster_id;
+            let _ = e.observe_prints("S1", &prints(&["alice-a", "alice-b", "alice-c"]));
+            let _ = e.observe_partial("lumen-vp-alice");
+            let out = e.recognize(
+                "lumen-vp-alice",
+                "vp-alice",
+                "Alice",
+                RecognitionSource::WireEcho,
+            );
+            let recognized = match out {
+                RecognitionOutcome::Applied { cluster_id } => cluster_id,
+                other => panic!(
+                    "{}: expected applied recognition, got {other:?}",
+                    fixture.id
+                ),
+            };
+            let _ = e.observe_prints(
+                "lumen-vp-alice",
+                &prints(&["alice-a", "alice-b", "alice-c", "alice-d"]),
+            );
+
+            let effects = e.consolidate();
+
+            assert_eq!(effects.len(), 1, "{}", fixture.protects);
+            assert_eq!(effects[0].orphan_id, warmup);
+            assert_eq!(effects[0].canonical_id, recognized);
+            assert_eq!(e.resolve_label("S1").unwrap().cluster_id, recognized);
+            assert_eq!(
+                e.resolve_label("lumen-vp-alice").unwrap().cluster_id,
+                recognized
+            );
+            assert_eq!(e.snapshot_rows()[0].name.as_deref(), Some("Alice"));
+        }
+    }
+}
+
+#[test]
+fn named_regression_fixture_catalog_covers_lum_0017_acceptance() {
+    let required = [
+        FixtureKind::SameVoice,
+        FixtureKind::LabelChurn,
+        FixtureKind::FalseWireEcho,
+        FixtureKind::ManualCorrection,
+        FixtureKind::CrossSessionRecognition,
+    ];
+
+    for kind in required {
+        assert!(
+            NAMED_SPEAKER_FIXTURES
+                .iter()
+                .any(|fixture| fixture.kind == kind),
+            "missing required speaker fixture kind: {kind:?}"
+        );
+    }
+
+    let mut ids = std::collections::HashSet::new();
+    for fixture in NAMED_SPEAKER_FIXTURES {
+        assert!(
+            ids.insert(fixture.id),
+            "duplicate speaker fixture id: {}",
+            fixture.id
+        );
+        assert!(
+            fixture.id.starts_with("speaker-"),
+            "fixture id should be stable and searchable: {}",
+            fixture.id
+        );
+        assert!(!fixture.protects.trim().is_empty());
+    }
+}
+
+#[test]
+fn named_regression_fixtures_hold_speaker_quality_invariants() {
+    for fixture in NAMED_SPEAKER_FIXTURES {
+        run_named_fixture(*fixture);
+    }
+}
