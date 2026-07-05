@@ -408,3 +408,22 @@ turbo typecheck (pre-commit) skips *.test.ts — always run `pnpm --filter <pkg>
   - Created `LUM-0045` multi-meeting AI chat/search, `LUM-0046` CRM/webhook/export packs, `LUM-0047` clips/shareable moments, and `LUM-0048` audio preprocessing/noise strategy.
   - Updated status board and roadmap ticket range.
   - GitHub mirror sync required for `LUM-0031` and `LUM-0045`-`LUM-0048`.
+
+## Latest loop checkpoint — LUM-0043 vendor platform COMPLETE + runway paused
+
+- 2026-07-05 — Claude Fable 5 closed the vendor-routing backbone end to end (44 session commits,
+  whole-repo typecheck green, nothing pushed):
+  - Capability registry + 3 real adapters, resolver (`resolveVendorChain`, selectors→primary→
+    fallbacks, `bn`↔`bn-BD`), 9-vendor seed + `validateRoutingPolicy`, policy persistence
+    (`app_config.routing_policy jsonb`), live batch-STT path routes through the resolver and
+    attributes usage to the routed vendor, recorder widened to open `VendorId`.
+  - Admin CRUD: `GET /admin/vendors`, `GET /admin/routing-policy`, `PUT /admin/routing-policy`
+    (schema + registry validation, audit entry with changed-capability diff). 153 api tests pass.
+  - Operator/dev guide: `docs/project/redesign/vendor-platform.md` (incl. how to add a vendor).
+  - **Safe autonomous backend runway is now drained.** Everything left is owner-gated:
+    (1) SCOPE decision — narrow one paid path vs full surface; (2) LUM-0032 Bengali benchmark
+    needs real audio; (3) dashboard vendor UI + desktop themes are visual-taste work;
+    (4) billing side-effect preview endpoint needs a capability→vendor SKU mapping.
+  - Owner notified 2026-07-05 on WhatsApp + email. **Loop paused (no wakeup scheduled)** — an
+    unattended re-fire would only re-discover owner-gated work and burn tokens. Resume on any of
+    the four decisions above.
