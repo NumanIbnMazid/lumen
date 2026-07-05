@@ -372,17 +372,26 @@ LIVE-PATH routing, /admin/vendors, recorder widened to open VendorId, audit trai
    164 api tests, both typecheck clean. RESOLVER NOW COVERS the full AI surface: stt.live,
    stt.batch, llm.recap, llm.chat.
 
-12. [NEXT] Paid-path correction leg: speaker-correction sync contracts. The desktop app stores
-   local speaker corrections (LUM-0025 negative learning); the paid path needs them to survive
-   reinstalls + flow to other devices via cloud sync. Slice (contracts + api only, no desktop
-   Rust): add `SpeakerCorrection` schema to shared-contracts (meetingId, segmentRef, fromLabel,
-   toLabel|namedSpeakerId, correctedAt, deviceId, revision for OCC — mirror the cloud-sync-v2
-   OCC lessons: guard on baseRevision, last-write-wins on conflict), store port get/set/list
-   (memory + postgres `speaker_corrections` table via idempotent DDL), `GET/PUT
-   /sync/speaker-corrections` endpoints (auth'd, per-user, meeting-scoped list + upsert batch
-   with OCC conflict response). Tests: roundtrip, OCC conflict → 409 with server state,
-   idempotent re-put. shared-contracts + apps/api. After: entitlement-leg polish or dashboard
-   vendor UI via /design-review.
+12. [DONE] Speaker-correction cloud sync shipped (commit c2fe061). `SpeakerCorrection` +
+   Write/SyncRequest/SyncResponse/Conflict contracts (revision 0 in a conflict = "no such row
+   on server"); store port `upsertSpeakerCorrection`/`listSpeakerCorrections` with OCC INSIDE
+   the store for per-backend atomicity — memory Map impl + postgres `speaker_correction` table
+   (idempotent DDL, create/update split so baseRevision>0 against a missing row CONFLICTS
+   instead of silently creating); retry-safety: a re-put whose content matches the server row
+   is applied idempotently (lost-ack case). `GET/PUT /sync/speaker-corrections` (auth'd,
+   per-user, meetingId filter; partial success — applied + conflicts, 409 when any conflict,
+   server state included for rebase). 4 endpoint tests: roundtrip, conflict→409→rebase→rev2,
+   idempotent retry, per-user scoping + 401. 24 contracts + 168 api tests, both clean.
+   Desktop Rust hookup (read local corrections → PUT, pull on startup) is a later desktop slice.
+
+13. [NEXT] Correction-leg follow-through: named-speaker profiles sync (the "correction-trained"
+   asset the positioning rests on). Mirror slice 12's shapes for `NamedSpeaker` (id, displayName,
+   embeddingRef nullable — embeddings stay local/desktop for privacy, only the label graph
+   syncs; createdAt, updatedAt, deviceId, revision OCC) + `GET/PUT /sync/named-speakers`.
+   Reuse the same OCC store pattern (port + memory + postgres idempotent DDL) and test matrix
+   (roundtrip, conflict+rebase, idempotent retry, scoping). Then: /design-review pass to decide
+   the dashboard vendor-ops UI layout and build it against GET /admin/vendors +
+   GET/PUT /admin/routing-policy + POST /admin/routing-policy/preview.
 5. Then (skeleton, after live path): dashboard vendor UI (LUM-0037) consuming /admin/vendors.
 6. Owner-gated / parallel: LUM-0032 Bengali benchmark (needs real audio).
 
