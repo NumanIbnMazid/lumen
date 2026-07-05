@@ -1,5 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { resolveVendorChain } from '@lumen/ai-providers';
+import {
+  defaultRoutingPolicy,
+  defaultVendorSeed,
+  resolveVendorChain,
+  summarizeRouting,
+} from '@lumen/ai-providers';
 import {
   AI_CREDIT_USD,
   VENDOR_PRICING_REFERENCE,
@@ -854,6 +859,23 @@ export function createApp(deps: AppDeps): Hono {
     const denied = adminDenied(c, auth);
     if (denied) return denied;
     return c.json({ rateCards: await deps.store.listRateCards() });
+  });
+
+  // Vendor registry + effective routing for the operator console (LUM-0037/LUM-0043).
+  // Read-only: the dashboard renders the vendor table + per-capability routing (primary,
+  // fallbacks, active state, Bengali selector) from this.
+  app.get('/admin/vendors', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const at = deps.now?.() ?? Date.now();
+    const vendors = defaultVendorSeed(at);
+    const policy = deps.routingPolicy ?? defaultRoutingPolicy(at);
+    return c.json({
+      vendors,
+      routing: summarizeRouting(policy, vendors),
+      policyVersion: policy.version,
+    });
   });
 
   app.post('/admin/drift-check', async (c) => {
