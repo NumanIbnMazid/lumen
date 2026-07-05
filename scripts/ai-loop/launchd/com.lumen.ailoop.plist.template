@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Lumen AI Loop scheduler (LaunchAgent). Runs the continuous loop on an interval so
+  work continues without the Claude app open. GREEN-ONLY by design: it does not pass
+  --allow-red-unattended, so it autonomously does verifiable green tickets and merely
+  gates (notify-once, deduped) red product tickets for a human. Install with
+  scripts/ai-loop/launchd/install.sh (fills __PLACEHOLDERS__).
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.lumen.ailoop</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>__NODE__</string>
+    <string>__REPO__/scripts/ai-loop/loop-continuous.mjs</string>
+    <string>--live</string>
+    <string>--max-turns</string>
+    <string>5</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>__REPO__</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>__NODE_DIR__:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>LUMEN_NOTIFY_EMAIL_CMD</key>
+    <string>__REPO__/scripts/ai-loop/notify-email.sh</string>
+    <key>LUMEN_LOOP_MODE</key>
+    <string>full</string>
+  </dict>
+
+  <key>StartInterval</key>
+  <integer>1800</integer>
+
+  <key>RunAtLoad</key>
+  <false/>
+
+  <key>StandardOutPath</key>
+  <string>__REPO__/docs/project/redesign/loop-runs/launchd.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>__REPO__/docs/project/redesign/loop-runs/launchd.err.log</string>
+</dict>
+</plist>
