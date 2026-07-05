@@ -18,6 +18,7 @@ import type {
   UsageEvent,
   UsageRollup,
   VendorBillingSnapshot,
+  VendorRoutingPolicy,
 } from '@lumen/shared-contracts';
 
 /**
@@ -105,6 +106,10 @@ export interface ControlPlaneStore {
   // Managed config
   getGlobalConfigDefaults(): Promise<GlobalConfigDefaults>;
   setGlobalConfigDefaults(defaults: GlobalConfigDefaults): Promise<void>;
+  // Dashboard-owned vendor routing policy (LUM-0043). null when never set (callers
+  // fall back to the default policy).
+  getRoutingPolicy(): Promise<VendorRoutingPolicy | null>;
+  setRoutingPolicy(policy: VendorRoutingPolicy): Promise<void>;
   getUserConfigOverride(userId: string): Promise<UserConfigOverride | null>;
   setUserConfigOverride(userId: string, override: UserConfigOverride): Promise<void>;
   clearUserConfigOverride(userId: string): Promise<void>;

@@ -23,6 +23,7 @@ import type {
   UsageEvent,
   UsageRollup,
   VendorBillingSnapshot,
+  VendorRoutingPolicy,
 } from '@lumen/shared-contracts';
 import pg from 'pg';
 import { emptyRollup, resolveUsagePeriod, usageDeltasFromEvent } from '../services/usage-rollup.js';
@@ -222,6 +223,10 @@ export class PostgresStore implements ControlPlaneStore {
     await this.pool.query(`
       alter table public.app_config
         add column if not exists post_meeting_batch_enabled boolean
+    `);
+    await this.pool.query(`
+      alter table public.app_config
+        add column if not exists routing_policy jsonb
     `);
     await this.pool.query('alter table public.live_session enable row level security');
     await this.pool.query('alter table public.app_config enable row level security');
@@ -975,6 +980,20 @@ export class PostgresStore implements ControlPlaneStore {
         defaults.speakerThreshold ?? null,
         defaults.postMeetingBatchEnabled ?? null,
       ]
+    );
+  }
+
+  async getRoutingPolicy(): Promise<VendorRoutingPolicy | null> {
+    const { rows } = await this.pool.query('select routing_policy from app_config where id = 1');
+    const raw = rows[0]?.routing_policy;
+    return raw ? (raw as VendorRoutingPolicy) : null;
+  }
+
+  async setRoutingPolicy(policy: VendorRoutingPolicy): Promise<void> {
+    await this.pool.query(
+      `insert into app_config (id, routing_policy) values (1, $1::jsonb)
+       on conflict (id) do update set routing_policy = excluded.routing_policy, updated_at = now()`,
+      [JSON.stringify(policy)]
     );
   }
 
