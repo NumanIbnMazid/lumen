@@ -9,13 +9,13 @@
 # CONTRACT (matches lib/notify.mjs sendEmail): args = "$1" recipient, "$2"
 # subject; body arrives on stdin.
 #
-# DEFAULT BEHAVIOR: append the alert to a local, gitignored log — a guaranteed
-# independent sink. Replace the `tee`/append line with a real mail command
-# (msmtp, himalaya, sendmail, a curl to Resend/Postmark, etc.) to get real email:
-#
-#   printf '%s\n\n%s\n' "$SUBJECT" "$BODY" | msmtp "$TO"
-#
-# so this file is the ONE place to wire your provider later.
+# BEHAVIOR:
+#   1. ALWAYS append the alert to a local, gitignored log (a guaranteed
+#      independent record, even if real email fails).
+#   2. If `msmtp` is installed, ALSO send a real email via Gmail SMTP using
+#      ~/.msmtprc (the app password is read from the macOS Keychain — no secret
+#      lives in any file). One-time setup: see AUTOMATION.md section 6.
+# To swap providers, change only the SEND step below (e.g. curl to Resend).
 set -euo pipefail
 
 TO="${1:-numanibnmazid@gmail.com}"
@@ -27,6 +27,7 @@ LOG_DIR="$ROOT/docs/project/redesign/loop-runs"
 mkdir -p "$LOG_DIR"
 LOG="$LOG_DIR/notifications.log"
 
+# 1. Local independent record (never fails the notification).
 {
   printf '===== %s =====\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   printf 'To: %s\n' "$TO"
@@ -34,4 +35,20 @@ LOG="$LOG_DIR/notifications.log"
   printf '%s\n\n' "$BODY"
 } >> "$LOG"
 
-echo "notify-email fallback: appended to $LOG (recipient $TO)"
+# 2. Real email via msmtp (best-effort; a failure here does not fail the loop —
+#    the local log above already captured the alert).
+if command -v msmtp >/dev/null 2>&1; then
+  if {
+    printf 'To: %s\n' "$TO"
+    printf 'From: %s\n' "numanibnmazid@gmail.com"
+    printf 'Subject: %s\n' "$SUBJECT"
+    printf 'Content-Type: text/plain; charset=UTF-8\n\n'
+    printf '%s\n' "$BODY"
+  } | msmtp "$TO" 2>>"$LOG_DIR/msmtp-errors.log"; then
+    echo "notify-email: logged + sent real email to $TO via msmtp"
+  else
+    echo "notify-email: logged to $LOG; msmtp send failed (see loop-runs/msmtp-errors.log — likely Keychain app password not set yet)"
+  fi
+else
+  echo "notify-email: appended to $LOG (msmtp not installed — local log only)"
+fi
