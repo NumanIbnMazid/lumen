@@ -355,20 +355,51 @@ function main() {
     return;
   }
 
-  // Passed all guards: stage only the changed (in-scope) files, never `-A`; commit WIP.
+  // Passed all guards: stage only the changed (in-scope) files, never `-A`; commit.
+  // Use a Conventional-Commits message (lowercase type + scope + lowercase subject)
+  // so repo commitlint hooks accept it — a `WIP:` prefix is NOT a valid type and
+  // silently fails the commit.
+  let commitErr = null;
   try {
     if (changed.length > 0) execFileSync('git', ['add', '--', ...changed], { stdio: 'pipe' });
     execFileSync(
       'git',
-      ['commit', '-m', `WIP: ${ticket.id} — autonomous loop turn (${executor})`],
-      {
-        stdio: 'pipe',
-      }
+      ['commit', '-m', `chore(ai-loop): autonomous turn for ${ticket.id} (${executor})`],
+      { stdio: 'pipe' }
     );
   } catch (e) {
-    console.error(`Commit failed: ${e.message}`);
+    commitErr = (e.stderr?.toString?.() || e.message || '').slice(0, 600);
   }
   const commit = headSha();
+  // Verify the commit ACTUALLY landed (HEAD moved). A failed commit hook leaves
+  // HEAD unchanged; do NOT report success or mark In Review in that case.
+  if (commit === base) {
+    const preview = alert(
+      {
+        ticketId: ticket.id,
+        branch,
+        blocker: `Turn produced changes but the COMMIT FAILED — nothing was committed`,
+        tried: `${executor} ran and guards passed, but git commit was rejected: ${commitErr ?? 'HEAD did not advance'}`,
+        action: `Review the changes in the working tree for ${ticket.id} and commit them by hand, or fix the commit hook.`,
+        resume: `git status && git diff ${base}`,
+      },
+      true
+    );
+    appendRunLog({
+      event: 'commit_failed',
+      mode,
+      executor,
+      branch,
+      ticket: ticket.id,
+      base,
+      error: commitErr,
+      notify: preview.results.map((r) => r.channel),
+    });
+    console.error(
+      `COMMIT FAILED: changes left in the working tree, ticket NOT moved. ${commitErr ?? ''}`
+    );
+    return;
+  }
   markInReview(ticket);
   // Record this turn's token cost against the persistent daily budget (dedupe by commit).
   loopState = recordTokens(loopState, today, commit ?? base, tokens);

@@ -63,11 +63,13 @@ export function buildContextBundle(ticket, { headLines = 60 } = {}) {
   }
 
   parts.push('\n## Loop rules');
-  parts.push('- Implement only this ticket. One ticket per loop.');
-  parts.push('- Update ticket Notes, status-board, and handoff after each milestone.');
-  parts.push('- Run the narrowest verification command for the touched app/package.');
-  parts.push('- Never commit secrets. Never auto-merge. Never force-kill unknown PIDs.');
-  parts.push('- On rate/credit limit: checkpoint and wait/notify — do not bypass limits.');
+  parts.push('- Implement ONLY this ticket. One ticket per loop. Stay within its declared scope.');
+  parts.push('- Do NOT edit the status board or agent-handoff — the runner updates those.');
+  parts.push('  You may add to THIS ticket file\'s own "Notes / updates" section.');
+  parts.push('- Do NOT commit; the runner stages + commits after its guards pass.');
+  parts.push('- Do NOT edit test assertions on a non-test ticket.');
+  parts.push('- Never write secrets. Never auto-merge. Never force-kill unknown PIDs.');
+  parts.push('- On rate/credit limit: stop — do not bypass limits.');
   return parts.join('\n');
 }
 
