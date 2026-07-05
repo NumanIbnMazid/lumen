@@ -483,20 +483,33 @@ the actual product — which needs the desktop surface. ***
    parse, 401/500 mapping, write serialises baseRevision + omits revision). `cargo test cloud::sync`
    green, cargo-fmt clean. `#![allow(dead_code)]` until wired (client complete, wiring is the UX slice).
 
-21. [NEXT — product/UX, flag for owner] Wiring the sync client into the desktop startup + correction-
-   change flows is the follow-up that makes the correction leg REAL in the product, BUT it is
-   product/UX work (when to push/pull, conflict-resolution UX, offline queue integration with the
-   existing ipc/sync_queue.rs) — not a pure-backend bounded slice safe to do fully unsupervised.
-   NEXT AGENT: reassess. Best bounded autonomous slice available: wire pull_* into the existing
-   startup cloud refresh (cloud/api_client.rs `refresh_platform_cache` is called on sign-in/boot —
-   add a best-effort `sync::pull_speaker_corrections(None)` + `pull_named_speakers()` that logs
-   count on success and is non-fatal on error, storing into whatever local store the desktop uses
-   for speaker labels — INSPECT first: find where speaker corrections/named speakers live locally,
-   e.g. a sqlite table or the meeting store). If the local store wiring is non-trivial/taste-heavy,
-   DEFER and note that push-on-change + conflict UX needs owner/product involvement. Otherwise the
-   autonomous runway is genuinely drained — the paid path, operator UI, landing, benchmark, AI loop,
-   and the desktop sync client are all COMPLETE; remaining work is product/UX + real-asset (Bengali
-   audio) + account/infra (Supabase/Paddle/Cloudflare) which are owner-gated by the notification policy.
+21. [DONE — designed, wiring deferred to owner] Investigated the sync↔desktop wiring. Local stores
+   exist (`speaker`, `voice_profile`, `voice_profile_identifier` tables) + a 1024-line
+   `speaker_engine` with monotonic/Manual-terminal/negative-learning semantics. Merging remote
+   corrections in has speaker-relabel data-integrity stakes → NOT a safe unsupervised slice.
+   Produced an eng-review design doc (commit 3afc6a8, decision 46cfd886):
+   docs/project/redesign/desktop-sync-integration-design.md — full mapping (NamedSpeaker↔voice_profile,
+   embeddings stay local; correction↔per-meeting alias re-point), push/pull triggers, offline-queue
+   reuse, failure modes, AND three OWNER decisions that gate the code: D1 remote-vs-local Manual
+   precedence, D2 409 conflict UX, D3 negative-learning sync scope.
+
+*** AUTONOMOUS RUNWAY DRAINED. Everything substantive in the redesign is COMPLETE: paid path
+(capture→transcript→correction→sync→billing, e2e-proven), vendor-routing operator UI (view+edit),
+Bengali benchmark harness, AI-loop automation, landing wedge + SEO, and the desktop sync client.
+Remaining work is all owner-gated: (1) desktop sync WIRING (needs D1-D3 product/data-integrity
+decisions), (2) real Bengali audio for the benchmark, (3) account/infra setup (Supabase, Paddle,
+Cloudflare, notification providers). None are cost/credit/account-blocking-NOW, so no interrupt was
+sent per the notification policy — surfaced to the owner in-session instead. ***
+
+22. [NEXT — small safe-hardening only; substantive work needs owner] If continuing autonomously with
+   NO owner input, only these bounded, non-taste, non-engine slices remain (each ~one commit):
+   (a) a Rust test asserting the sync push payloads (SpeakerCorrectionWrite/NamedSpeakerWrite) never
+   carry embedding/voiceprint data (privacy invariant from the design doc D-notes);
+   (b) a contract-parity test (api package) asserting /sync/* + /me/paid-path-status response JSON
+   round-trips through the published zod schemas (guards desktop wire types against drift);
+   (c) doc polish: a top-level REDESIGN-STATUS.md summarizing what shipped this program for the owner.
+   Do at most ONE per heartbeat; after these, STOP taking new slices and idle — the loop should not
+   manufacture work. Real progress now requires the owner (D1-D3, audio, or accounts).
 
 15. [AFTER 14] Vendor-routing EDITOR slice: edit mode on VendorRoutingPage (change primary/
    fallbacks/selectors per capability) → POST /admin/routing-policy/preview panel (show margin
