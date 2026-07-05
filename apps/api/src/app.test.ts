@@ -607,6 +607,56 @@ describe('/chat + /recap proxy', () => {
     const rollup = await deps.store.getUsageRollup('pro_user');
     expect(rollup.aiCreditsUsed).toBeGreaterThanOrEqual(0);
   });
+
+  // Capture recorder: test users aren't UUIDs so entries never persist to the
+  // store (isPersistableUserId gate) — observe attribution at the record() call.
+  const captureRecorder = () => {
+    const calls: { provider: string; operation: string }[] = [];
+    const recorder = {
+      record: async (input: { provider: string; operation: string }) => {
+        calls.push({ provider: input.provider, operation: input.operation });
+        return null;
+      },
+    } as unknown as NonNullable<AppDeps['apiCalls']>;
+    return { calls, recorder };
+  };
+
+  it('attributes the call log to assemblyai when no routing policy is wired', async () => {
+    const { calls, recorder } = captureRecorder();
+    const deps: AppDeps = { ...makeDeps(), apiCalls: recorder };
+    const res = await createApp(deps).request(
+      '/chat',
+      json({ meetingId: 'm1', messages: [{ role: 'user', content: 'hi' }] }, 'tok-pro')
+    );
+    expect(res.status).toBe(200);
+    const entry = calls.find((e) => e.operation === 'assemblyai.chat');
+    expect(entry?.provider).toBe('assemblyai');
+  });
+
+  it('attributes the call log to the routed llm.chat vendor when a policy is wired', async () => {
+    // Directly wire a policy routing llm.chat elsewhere (bypasses PUT validation on
+    // purpose — this exercises attribution, not the registry gate). The operation id
+    // stays on the closed enum; only provider attribution follows the route.
+    const base = defaultRoutingPolicy(NOW);
+    const { calls, recorder } = captureRecorder();
+    const deps: AppDeps = {
+      ...makeDeps(),
+      apiCalls: recorder,
+      routingPolicy: {
+        ...base,
+        routes: base.routes.map((r) =>
+          r.capability === 'llm.chat' ? { ...r, primaryVendorId: 'phantom-llm' } : r
+        ),
+      },
+    };
+    const res = await createApp(deps).request(
+      '/chat',
+      json({ meetingId: 'm1', messages: [{ role: 'user', content: 'hi' }] }, 'tok-pro')
+    );
+    expect(res.status).toBe(200);
+    const entry = calls.find((e) => e.operation === 'assemblyai.chat');
+    expect(entry?.provider).toBe('phantom-llm');
+  });
 });
 
 describe('/usage/ingest', () => {

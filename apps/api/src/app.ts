@@ -223,14 +223,17 @@ const RoutingPolicyPreviewRequest = z.object({
 
 function llmRates(
   cards: readonly ProviderRateCard[],
-  model: string
+  model: string,
+  // LUM-0043: rates follow the routed LLM vendor so COGS stays correct if the
+  // routing policy ever moves llm.* off assemblyai (the only active vendor today).
+  provider = 'assemblyai'
 ): { inRate: number; outRate: number } {
   const sku = `llm:${model}`;
   const inRate = cards.find(
-    (c) => c.provider === 'assemblyai' && c.sku === sku && c.unit === 'mtok_in'
+    (c) => c.provider === provider && c.sku === sku && c.unit === 'mtok_in'
   );
   const outRate = cards.find(
-    (c) => c.provider === 'assemblyai' && c.sku === sku && c.unit === 'mtok_out'
+    (c) => c.provider === provider && c.sku === sku && c.unit === 'mtok_out'
   );
   return { inRate: inRate?.unitCostUsd ?? 0, outRate: outRate?.unitCostUsd ?? 0 };
 }
@@ -1938,11 +1941,22 @@ async function proxyAi(
   kind: 'recap' | 'chat'
 ) {
   const apiCtx = beginApiCall(c.req.header('x-request-id'));
+  // Operation ids stay on the closed ApiCallOperation enum; only the provider
+  // attribution below follows the routed vendor (LUM-0043).
   const operation = kind === 'recap' ? 'assemblyai.recap' : 'assemblyai.chat';
+  // Vendor routing (LUM-0043): resolve the llm.recap/llm.chat vendor from the
+  // active policy so usage/observability attribute to the routed vendor. Only
+  // assemblyai has an LLM gateway today, so the resolved vendor is assemblyai
+  // unless an operator points the route elsewhere; no policy → assemblyai.
+  const llmCapability = kind === 'recap' ? ('llm.recap' as const) : ('llm.chat' as const);
+  const llmPolicy = (await deps.store.getRoutingPolicy()) ?? deps.routingPolicy;
+  const llmVendor = llmPolicy
+    ? (resolveVendorChain(llmPolicy, llmCapability, {})[0] ?? 'assemblyai')
+    : 'assemblyai';
   const user = await authed(c.req.header('authorization'), deps);
   if (!user) {
     await finishApiCall(apiCalls, apiCtx, {
-      provider: 'assemblyai',
+      provider: llmVendor,
       operation,
       status: 'error',
       httpStatus: 401,
@@ -1953,7 +1967,7 @@ async function proxyAi(
   const body = AiProxyRequest.safeParse(await safeJson(c));
   if (!body.success) {
     await finishApiCall(apiCalls, apiCtx, {
-      provider: 'assemblyai',
+      provider: llmVendor,
       operation,
       userId: user.userId,
       userEmail: await resolveUserEmail(deps.store, user.userId),
@@ -1967,7 +1981,7 @@ async function proxyAi(
   const assemblyAiBlocked = assemblyAiUnconfiguredResponse(c, deps.env);
   if (assemblyAiBlocked) {
     await finishApiCall(apiCalls, apiCtx, {
-      provider: 'assemblyai',
+      provider: llmVendor,
       operation,
       userId: user.userId,
       userEmail: await resolveUserEmail(deps.store, user.userId),
@@ -1989,7 +2003,7 @@ async function proxyAi(
     const gate = checkFeature(entitlement, 'aiAssistant');
     if (!gate.allow) {
       await finishApiCall(apiCalls, apiCtx, {
-        provider: 'assemblyai',
+        provider: llmVendor,
         operation,
         userId: user.userId,
         userEmail: await resolveUserEmail(deps.store, user.userId),
@@ -2006,7 +2020,7 @@ async function proxyAi(
   const cards = await deps.store.listRateCards();
   const model = kind === 'recap' ? config.recapModel : config.chatModel;
   const channel = `llm:${model}`;
-  const { inRate, outRate } = llmRates(cards, model);
+  const { inRate, outRate } = llmRates(cards, model, llmVendor);
   if (inRate === 0 && outRate === 0) {
     console.warn(
       `[lumen-api] no rate card for model ${model}; LLM usage will bill the minimum credit unit`
@@ -2018,7 +2032,7 @@ async function proxyAi(
   const pre = canConsumeAiCredits(entitlement, Math.max(1, estCredits), now());
   if (!pre.allow) {
     await finishApiCall(apiCalls, apiCtx, {
-      provider: 'assemblyai',
+      provider: llmVendor,
       operation,
       userId: user.userId,
       userEmail: await resolveUserEmail(deps.store, user.userId),
@@ -2044,7 +2058,7 @@ async function proxyAi(
     result = await deps.llm.chat(llmRequest);
   } catch (err) {
     await finishApiCall(apiCalls, apiCtx, {
-      provider: 'assemblyai',
+      provider: llmVendor,
       operation,
       userId: user.userId,
       userEmail: await resolveUserEmail(deps.store, user.userId),
@@ -2071,13 +2085,21 @@ async function proxyAi(
     outTokens: result.outTokens,
     estCostUsd: costUsd,
     createdAt: now(),
-    metadata: { provider: 'assemblyai', channel, model },
+    // Legacy `provider` stays on the closed enum for existing consumers; the open
+    // vendorId + capability fields carry the routed attribution (LUM-0043).
+    metadata: {
+      provider: 'assemblyai',
+      vendorId: llmVendor,
+      capability: llmCapability,
+      channel,
+      model,
+    },
   };
   const [enriched] = await enrichUsageEventsForIngest(deps.store, user.userId, [event]);
   await deps.store.recordUsageEvents(user.userId, [enriched ?? event]);
 
   await finishApiCall(apiCalls, apiCtx, {
-    provider: 'assemblyai',
+    provider: llmVendor,
     operation,
     userId: user.userId,
     userEmail: await resolveUserEmail(deps.store, user.userId),
