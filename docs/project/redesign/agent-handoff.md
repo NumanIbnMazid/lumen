@@ -450,16 +450,25 @@ UI (view + edit) ✓. Bengali benchmark harness ✓ (awaits real audio). AI loop
    readiness (GET /me/paid-path-status all-enabled) for a Pro user. 176 api tests, typecheck clean.
    The whole spine is now proven to compose end to end, guarded against regression.
 
-18. [NEXT] Landing/SEO wedge page (apps/landing) — top-of-funnel for the correction-trained
-   multilingual positioning. FIRST reassess apps/landing: read its stack + existing pages/routes/
-   components (it's a separate app; match conventions like the dashboard slice did). Then build ONE
-   bounded slice: a hero + value section that states the wedge (Bengali/code-switching meeting
-   memory that learns your speaker corrections), with the SEO essentials (title/meta/description,
-   semantic headings, OG tags) — NO backend calls, static content. If layout taste calls arise,
-   decide via /design-review, don't pause. Keep it bounded (one page/section, not a full site).
-   Verify the landing package's typecheck + tests (add a small content/meta unit test if the setup
-   supports it). After: desktop Rust wiring when that surface is in play, or deeper landing (pricing
-   page wired to GET /public/plans if it exists). Reassess against the queue before starting.
+18. [DONE] Landing hero + SEO reframed to the wedge (commit 9007bab). apps/landing is React 18 +
+   Vite SPA. New `lib/landing-content.ts` (single source: hero eyebrow/headline/subhead/CTAs,
+   4 value props, LANDING_META) + `lib/document-head.ts` (pure `buildHeadTags` + DOM `applyDocumentHead`,
+   no jsdom dep). HomePage renders the new hero + "Why Lumen" value grid and applies the head on
+   mount; index.html title/description reframed + OG/twitter tags added (crawlable baseline). Copy
+   states the decided positioning (correction-trained, Bangla + code-switching, cross-device memory,
+   managed/private). 5 new tests (content wedge keywords + CTA + meta; head-tag derivation), 9
+   landing tests, typecheck + biome clean.
+
+19. [NEXT] Landing SEO essentials, part 2 (apps/landing) — structured data + crawler files.
+   (a) `lib/structured-data.ts` pure `softwareApplicationJsonLd(meta, plans?)` building a
+   schema.org SoftwareApplication JSON-LD object (name, description, applicationCategory
+   'BusinessApplication', offers if public plans are known) + a helper to inject it as a
+   `<script type="application/ld+json">` at runtime (mirror document-head.ts split: pure builder +
+   thin DOM apply); render/inject on HomePage. (b) static `public/robots.txt` (allow all, point at
+   sitemap) + `public/sitemap.xml` (/, /legal/* routes) — Vite serves `public/` at root. Tests:
+   pure JSON-LD builder (valid @context/@type, name/description present). Verify @lumen/landing
+   typecheck + tests. After: desktop Rust wiring when that surface is in play; otherwise reassess
+   for the next-most load-bearing gap (deeper landing, or an ops/observability slice).
 
 15. [AFTER 14] Vendor-routing EDITOR slice: edit mode on VendorRoutingPage (change primary/
    fallbacks/selectors per capability) → POST /admin/routing-policy/preview panel (show margin
