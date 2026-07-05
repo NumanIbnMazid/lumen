@@ -220,6 +220,47 @@ export function buildReport(fixtures: readonly BenchmarkFixture[], at: number): 
   };
 }
 
+/**
+ * Parse + validate a fixtures manifest (JSON array of BenchmarkFixture).
+ * Throws with a fixture-indexed message on the first structural problem so the
+ * CLI fails loudly instead of scoring garbage. Offline scoring requires a
+ * non-empty `hypothesis` on every fixture (live runners fill it from a vendor).
+ */
+export function parseFixtureManifest(json: string): BenchmarkFixture[] {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(json);
+  } catch (err) {
+    throw new Error(`manifest is not valid JSON: ${err instanceof Error ? err.message : err}`);
+  }
+  if (!Array.isArray(raw)) throw new Error('manifest must be a JSON array of fixtures');
+  return raw.map((item, index) => {
+    const at = `fixture[${index}]`;
+    if (typeof item !== 'object' || item === null) throw new Error(`${at} must be an object`);
+    const f = item as Record<string, unknown>;
+    for (const key of ['id', 'language', 'reference', 'hypothesis', 'vendorId'] as const) {
+      if (typeof f[key] !== 'string' || f[key].length === 0) {
+        throw new Error(`${at}.${key} must be a non-empty string`);
+      }
+    }
+    if (typeof f.codeSwitching !== 'boolean') {
+      throw new Error(`${at}.codeSwitching must be a boolean`);
+    }
+    const fixture: BenchmarkFixture = {
+      id: f.id as string,
+      language: f.language as string,
+      codeSwitching: f.codeSwitching,
+      reference: f.reference as string,
+      hypothesis: f.hypothesis as string,
+      vendorId: f.vendorId as string,
+    };
+    if (typeof f.latencyMs === 'number') fixture.latencyMs = f.latencyMs;
+    if (typeof f.estCostUsd === 'number') fixture.estCostUsd = f.estCostUsd;
+    if (typeof f.audioPath === 'string') fixture.audioPath = f.audioPath;
+    return fixture;
+  });
+}
+
 /** Render the report as a compact markdown table (runner writes it to disk). */
 export function renderReportMarkdown(report: BenchmarkReport): string {
   const pct = (x: number) => `${(x * 100).toFixed(1)}%`;

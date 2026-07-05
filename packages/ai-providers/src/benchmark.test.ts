@@ -6,6 +6,7 @@ import {
   editStats,
   graphemeTokens,
   normalizeTranscript,
+  parseFixtureManifest,
   renderReportMarkdown,
   scoreFixture,
   wer,
@@ -150,5 +151,42 @@ describe('scoreFixture + buildReport', () => {
     expect(md).toContain('| speechmatics | 2 |');
     expect(md).toContain('| bn-en-switch | bn | yes |');
     expect(md).toContain('Code-switching subset: WER');
+  });
+});
+
+describe('parseFixtureManifest', () => {
+  const valid = {
+    id: 'f1',
+    language: 'bn',
+    codeSwitching: false,
+    reference: 'আমি ভালো আছি',
+    hypothesis: 'আমি ভাল আছি',
+    vendorId: 'speechmatics',
+  };
+
+  it('parses a valid manifest and keeps optional capture fields', () => {
+    const parsed = parseFixtureManifest(
+      JSON.stringify([{ ...valid, latencyMs: 700, audioPath: 'a.wav' }])
+    );
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0]?.latencyMs).toBe(700);
+    expect(parsed[0]?.audioPath).toBe('a.wav');
+    expect(parsed[0]?.estCostUsd).toBeUndefined();
+  });
+
+  it('rejects non-JSON, non-array, and non-object entries with clear messages', () => {
+    expect(() => parseFixtureManifest('nope')).toThrow(/not valid JSON/);
+    expect(() => parseFixtureManifest('{}')).toThrow(/must be a JSON array/);
+    expect(() => parseFixtureManifest('[42]')).toThrow(/fixture\[0\] must be an object/);
+  });
+
+  it('rejects missing/empty required strings and a missing codeSwitching flag', () => {
+    expect(() => parseFixtureManifest(JSON.stringify([{ ...valid, hypothesis: '' }]))).toThrow(
+      /fixture\[0\]\.hypothesis/
+    );
+    const { codeSwitching: _drop, ...noFlag } = valid;
+    expect(() => parseFixtureManifest(JSON.stringify([noFlag]))).toThrow(
+      /fixture\[0\]\.codeSwitching/
+    );
   });
 });
