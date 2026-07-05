@@ -104,3 +104,17 @@ Vendors are hardcoded: `packages/shared-contracts/src/providers.ts` fixes `PROVI
   - Next: wrap the live STT (`stt.live`), diarization, and LLM recap/chat providers the same
     way; then the routing-policy resolver (capability → vendor by language/plan/region) and the
     API endpoints that persist/resolve the dashboard-owned routing policy.
+
+- 2026-07-05 — Loop checkpoint (routing resolver + LLM adapters):
+  - Added AssemblyAI `llm.recap`/`llm.chat` adapters (`apps/api/src/providers/registry.ts`);
+    `buildProviderRegistry` now takes a wiring object and registers only wired capabilities.
+  - Added the routing RESOLVER in `@lumen/ai-providers` (`routing.ts`): `resolveVendorChain`
+    (selectors first-match → primary → fallbacks, deduped; language matches by base tag so
+    `bn` ↔ `bn-BD`) and `resolveAdapter` (first routed vendor that has a registered adapter,
+    walking the failover chain). This is the interpreter of the dashboard-owned
+    `VendorRoutingPolicy`.
+  - Verification: `pnpm --filter @lumen/ai-providers typecheck` clean, 12 tests pass;
+    `pnpm --filter @lumen/api typecheck` clean, 7 adapter tests pass.
+  - Next: live STT (`stt.live`, streaming) + diarization adapters; then the API endpoints that
+    persist/serve the routing policy inside the signed managed-config snapshot; then the
+    Dashboard Vendor Registry / Routing Policy UI (LUM-0037) with the billing side-effect preview.
