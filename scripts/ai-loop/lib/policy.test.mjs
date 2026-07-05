@@ -28,6 +28,18 @@ test('docs/fixtures/board work is green', () => {
   );
 });
 
+test('"Document ..." titles are green (documentation work)', () => {
+  assert.equal(
+    classifyTicketRisk({ title: 'Document run-log and state artifacts', track: 'operations' }),
+    'green'
+  );
+  // but a red keyword still wins:
+  assert.equal(
+    classifyTicketRisk({ title: 'Document the payment flow', track: 'operations' }),
+    'red'
+  );
+});
+
 test('a red keyword always wins over a green one', () => {
   // "fixtures" is green, but "vendor" is red → red.
   assert.equal(
