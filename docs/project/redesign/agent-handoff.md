@@ -427,17 +427,33 @@ covers usage/cost, so routing gets its OWN page (config != usage). Decision logg
    vendor-routing-edit.ts + 5 tests. 29 dashboard tests, typecheck + biome clean. VENDOR-ROUTING
    UI (view + edit) COMPLETE — LUM-0043 is now fully operable from the dashboard.
 
-16. [NEXT] Correction-leg desktop→cloud wiring is Rust (desktop) — defer per the backend-first
-   rule. Instead do the next backend slice that makes the paid path demoable end-to-end: seed a
-   dev/demo dataset + a `GET /me/speaker-corrections` + `GET /me/named-speakers` USER-facing read
-   (the sync endpoints are PUT-write + list; add authed user-scoped GETs already exist as
-   /sync/*). Actually the sync GETs exist — so the real next gap is ENTITLEMENT-LEG polish for a
-   first paid cohort: audit that the paid path's gates (canStartLiveSession, canConsumeAiCredits,
-   checkFeature) return correct signals for trial→pro transitions, and add a `GET /me/paid-path
-   -status` diagnostic endpoint that reports, for the authed user, which paid-path capabilities
-   are currently enabled (capture/transcript/correction-sync/ai-credits) + why any are blocked —
-   a single call the desktop first-run + support can use. apps/api only; contracts + endpoint +
-   tests. Reassess against the queue before starting; if a more load-bearing gap exists, take it.
+16. [DONE] `GET /me/paid-path-status` diagnostic shipped (commit f61c289). Contract
+   `PaidPathStatus` (userId, planSlug, status, minutesRemaining, aiCreditsRemaining, capabilities[
+   key/label/enabled/level/reason]); billing-core `paidPathCapabilities(snapshot, {activeSessions,
+   nowMs})` COMPOSES the real gates via a `worst()` combiner (canStartLiveSession for capture,
+   checkFeature+canConsumeAiCredits for transcript.batch/ai, checkFeature('cloudSync')+account-live
+   probe for correction.sync) so the diagnostic can never drift from actual enforcement; endpoint
+   wraps it with active-session count. 6 billing-core tests (healthy/concurrency/minutes/credits/
+   feature/expired/inactive) + 3 api tests (pro enabled, no-plan blocked, 401). 24 contracts + 66
+   billing + 175 api tests, all typecheck clean. Desktop first-run + support now have one authed
+   call for paid-path readiness.
+
+PAID PATH backend spine is COMPLETE + observable end to end: capture (stt.live provisioning) ✓,
+transcript (stt.batch + llm routing) ✓, correction (speaker-correction + named-speaker sync) ✓,
+sync (per-row OCC) ✓, billing (entitlements/usage/Paddle) ✓, readiness diagnostic ✓. Vendor-routing
+UI (view + edit) ✓. Bengali benchmark harness ✓ (awaits real audio). AI loop automation ✓.
+
+17. [NEXT] Reassess: the ONE paid path's backend + operator UI are complete. Remaining redesign
+   value is either (a) DESKTOP Rust wiring (correction push/pull, paid-path-status first-run gate,
+   live-transcript UX) — deferred per backend-first, needs the Rust surface; or (b) LANDING/SEO
+   (apps/landing) — the acquisition top-of-funnel for the wedge; or (c) hardening: an end-to-end
+   integration test that walks capture→transcript→correction-sync→status for one user against the
+   in-memory store (proves the whole paid path composes). Take (c) FIRST — it is backend, bounded,
+   high-value (a regression net for the whole spine), and needs no new assets: add
+   apps/api/src/paid-path.e2e.test.ts driving the real app over /session/token → /transcribe/batch
+   → PUT /sync/speaker-corrections → PUT /sync/named-speakers → GET /me/paid-path-status for a Pro
+   user, asserting each leg succeeds and the status reflects it. Then (b) landing, then (a) desktop
+   when the Rust surface is in play. Verify @lumen/api typecheck + tests.
 
 15. [AFTER 14] Vendor-routing EDITOR slice: edit mode on VendorRoutingPage (change primary/
    fallbacks/selectors per capability) → POST /admin/routing-policy/preview panel (show margin
