@@ -5,6 +5,7 @@ import { SiteHeader } from '../components/SiteHeader.js';
 import { fetchPublicPlans, toPricingCards } from '../lib/api.js';
 import { applyDocumentHead } from '../lib/document-head.js';
 import { LANDING_HERO, LANDING_META, LANDING_VALUE_PROPS } from '../lib/landing-content.js';
+import { injectJsonLd, softwareApplicationJsonLd } from '../lib/structured-data.js';
 
 function Check({ ok }: { ok: boolean }) {
   return <span className={ok ? 'text-emerald-600' : 'text-gray-300'}>{ok ? '✓' : '—'}</span>;
@@ -58,6 +59,7 @@ export function HomePage() {
 
   useEffect(() => {
     applyDocumentHead(LANDING_META);
+    injectJsonLd(softwareApplicationJsonLd(LANDING_META));
   }, []);
 
   useEffect(() => {
