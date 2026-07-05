@@ -420,4 +420,75 @@ mod tests {
             Reconciliation::Unchanged
         );
     }
+
+    // --- privacy invariant: voiceprints/embeddings never leave the device ---
+
+    fn json_keys(v: &serde_json::Value) -> Vec<String> {
+        v.as_object()
+            .map(|o| o.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn push_payloads_never_carry_voiceprint_or_embedding_vector_data() {
+        // NamedSpeaker carries only an opaque `embeddingRef` handle, never the
+        // vector; the wire shape must not grow a field that could leak biometrics.
+        let ns = NamedSpeakerWrite {
+            id: "s".into(),
+            display_name: "Rahim".into(),
+            embedding_ref: Some("local-handle-1".into()),
+            created_at: 1,
+            updated_at: 1,
+            device_id: "d".into(),
+            base_revision: 0,
+        };
+        let v = serde_json::to_value(&ns).unwrap();
+        let keys = json_keys(&v);
+        // Exact allow-list of synced fields — a new field must be a deliberate change here.
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(
+            sorted,
+            vec![
+                "baseRevision",
+                "createdAt",
+                "deviceId",
+                "displayName",
+                "embeddingRef",
+                "id",
+                "updatedAt",
+            ]
+        );
+        // No key hints at raw biometric payloads.
+        for k in &keys {
+            let lk = k.to_lowercase();
+            assert!(!lk.contains("voiceprint"), "leaks voiceprint via `{k}`");
+            assert!(!lk.contains("vector"), "leaks embedding vector via `{k}`");
+            assert!(!lk.contains("identifier"), "leaks identifier via `{k}`");
+        }
+        // embeddingRef is a short opaque handle, not vector data.
+        assert_eq!(
+            v.get("embeddingRef").and_then(|x| x.as_str()),
+            Some("local-handle-1")
+        );
+
+        // Speaker corrections carry no embedding-shaped field at all.
+        let cw = SpeakerCorrectionWrite {
+            id: "c".into(),
+            meeting_id: "m".into(),
+            segment_ref: "s".into(),
+            from_label: "S2".into(),
+            to_label: "Rahim".into(),
+            named_speaker_id: None,
+            corrected_at: 1,
+            device_id: "d".into(),
+            base_revision: 0,
+        };
+        for k in json_keys(&serde_json::to_value(&cw).unwrap()) {
+            let lk = k.to_lowercase();
+            assert!(
+                !lk.contains("embedding") && !lk.contains("voiceprint") && !lk.contains("vector")
+            );
+        }
+    }
 }
