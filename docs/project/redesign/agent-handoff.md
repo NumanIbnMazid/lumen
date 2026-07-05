@@ -243,3 +243,10 @@ Do not commit local OpenClaw workspace template files (`HEARTBEAT.md`, `IDENTITY
   - Added `docs/project/redesign/speaker-negative-learning-qa.md` with wrong-match → manual correction → next-session recognition smoke steps and evidence template.
   - Verification passed: `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --bin lumen reassign`, `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --bin lumen speaker`, `pnpm --filter @lumen/desktop typecheck`.
   - LUM-0025 moved to `In Review`; live manual audio evidence remains before `Done`.
+
+
+## Latest loop checkpoint — LUM-0030 command center review
+
+- 2026-07-05 — Redesign command-center ticket moved to `In Review`:
+  - Verified program plan, handoff, roadmap phase, status board, and gstack workflow docs exist and cross-reference the redesign tickets.
+  - No code touched; child implementation continues in follow-up tickets.

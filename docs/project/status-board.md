@@ -1,6 +1,6 @@
 # Lumen ticket status board
 
-**Updated:** 2026-07-05 (LUM-0025 negative-learning QA protocol moved to In Review)
+**Updated:** 2026-07-05 (LUM-0030 command center moved to In Review)
 **Rule:** Update this board whenever a ticket status changes.
 
 ## Done
@@ -32,7 +32,6 @@
 
 | Ticket | Title | Track | Priority | Notes |
 |---|---|---|---|---|
-| [LUM-0030](./tickets/operations/LUM-0030-lumen-2-redesign-program-command-center.md) | Lumen 2.0 redesign program command center | operations | P0 | Program plan, tickets, handoff protocol, and roadmap reset in progress. |
 | [LUM-0031](./tickets/dashboard-landing/LUM-0031-competitive-product-research-and-feature-synthesis.md) | Competitive product research and feature synthesis | dashboard-landing | P0 | Market axes + wedge captured; feature-requirement matrix remains. |
 | [LUM-0032](./tickets/desktop-quality/LUM-0032-speech-vendor-benchmark-and-routing-decision.md) | Speech vendor benchmark and routing decision | desktop-quality | P0 | Vendor landscape captured; measured fixture benchmark remains. |
 | [LUM-0043](./tickets/cloud-platform/LUM-0043-vendor-abstraction-and-routing-platform.md) | Vendor abstraction, capability routing, hot-swap side effects | cloud-platform | P0 | Contracts-first implementation started; shared-contracts slice passing. |
@@ -45,6 +44,7 @@
 
 | Ticket | Title | Track | Priority | Notes |
 |---|---|---|---|---|
+| [LUM-0030](./tickets/operations/LUM-0030-lumen-2-redesign-program-command-center.md) | Lumen 2.0 redesign program command center | operations | P0 | Program plan, handoff, roadmap phase, status board, and gstack workflow are in place. |
 | [LUM-0025](./tickets/desktop-quality/LUM-0025-speaker-correction-negative-learning.md) | Speaker correction: negative learning | desktop-quality | P0 | Manual QA protocol added; automated reassign/speaker/typecheck verification passes; live wrong-match evidence remains before Done. |
 | [LUM-0021](./tickets/operations/LUM-0021-launch-qa-and-release-readiness.md) | Launch QA and release readiness | operations | P0 | Launch smoke evidence summarizer added; strict staging vendor/Paddle smoke remains before Done. |
 | [LUM-0018](./tickets/desktop-quality/LUM-0018-transcription-quality-and-latency.md) | Transcription quality and latency | desktop-quality | P0 | WER/CER + p50/p95 latency harness and trial/pro/team smoke fixtures added; live vendor captures can feed same harness. |
