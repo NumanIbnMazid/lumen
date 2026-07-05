@@ -880,6 +880,19 @@ export function createApp(deps: AppDeps): Hono {
     });
   });
 
+  // Raw editable routing policy for the dashboard editor (the stored one, or the
+  // default when never set). /admin/vendors returns the rendered summary; this
+  // returns the full policy the operator PUTs back.
+  app.get('/admin/routing-policy', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const at = deps.now?.() ?? Date.now();
+    const policy =
+      (await deps.store.getRoutingPolicy()) ?? deps.routingPolicy ?? defaultRoutingPolicy(at);
+    return c.json({ policy });
+  });
+
   // Persist the dashboard-owned routing policy (LUM-0043). Validated against the
   // vendor registry (no routing to unknown/inactive/capability-mismatched vendors)
   // and the zod schema before it is stored. The batch handler + /admin/vendors read it.
