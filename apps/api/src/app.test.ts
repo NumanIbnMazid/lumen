@@ -380,6 +380,26 @@ describe('/transcribe/batch', () => {
   });
 });
 
+describe('/admin/vendors', () => {
+  it('returns the vendor registry + routing summary for an admin', async () => {
+    const res = await createApp(makeDeps()).request('/admin/vendors', auth('tok-admin'));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      vendors: { id: string; status: string; supportsBengali: boolean }[];
+      routing: { capability: string; primaryVendorId: string; hasBengaliSelector: boolean }[];
+    };
+    expect(body.vendors.find((v) => v.id === 'speechmatics')?.supportsBengali).toBe(true);
+    const batch = body.routing.find((r) => r.capability === 'stt.batch');
+    expect(batch?.primaryVendorId).toBe('speechmatics');
+    expect(batch?.hasBengaliSelector).toBe(true);
+  });
+
+  it('forbids non-admin users', async () => {
+    const res = await createApp(makeDeps()).request('/admin/vendors', auth('tok-pro'));
+    expect(res.status).toBe(403);
+  });
+});
+
 describe('/chat + /recap proxy', () => {
   it('gates chat behind the aiAssistant feature (free user -> 402)', async () => {
     const res = await createApp(makeDeps()).request(
