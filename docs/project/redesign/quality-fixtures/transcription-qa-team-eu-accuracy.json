@@ -1,0 +1,38 @@
+{
+  "fixtureId": "transcription-smoke-team-eu-accuracy",
+  "description": "Team-plan accuracy-mode smoke fixture with a slightly stricter quality threshold and relaxed latency threshold.",
+  "plan": "team",
+  "region": "eu2",
+  "language": "en",
+  "latencyMode": "accuracy",
+  "accuracyMode": "enhanced",
+  "segments": [
+    {
+      "id": "seg-1",
+      "reference": "the customer asked for a written summary with decisions",
+      "hypothesis": "the customer asked for a written summary with decisions",
+      "audioEndMs": 1000,
+      "captionFinalizedAtMs": 1810
+    },
+    {
+      "id": "seg-2",
+      "reference": "make sure action items include owners and due dates",
+      "hypothesis": "make sure action items include owners and due dates",
+      "audioEndMs": 2800,
+      "captionFinalizedAtMs": 3710
+    },
+    {
+      "id": "seg-3",
+      "reference": "the transcript should preserve product names and numbers",
+      "hypothesis": "the transcript should preserve product names and number",
+      "audioEndMs": 4500,
+      "captionFinalizedAtMs": 5520
+    }
+  ],
+  "thresholds": {
+    "maxWer": 0.06,
+    "maxCer": 0.03,
+    "maxP50LatencyMs": 950,
+    "maxP95LatencyMs": 1100
+  }
+}

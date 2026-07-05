@@ -215,3 +215,13 @@ Do not commit local OpenClaw workspace template files (`HEARTBEAT.md`, `IDENTITY
   - Added fixture-driven runner so the LUM-0017 acceptance criteria are enforced by stable searchable fixture IDs.
   - Verification passed: `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --bin lumen speaker_engine`, `cargo fmt --check`, `cargo check -p lumen`.
   - LUM-0017 moved to `In Review`; broader live multi-speaker QA should continue under release/design QA tickets.
+
+
+## Latest loop checkpoint — LUM-0018 transcription QA harness
+
+- 2026-07-05 — Transcription quality/latency harness complete:
+  - Added `scripts/transcription-qa/metrics.mjs` for WER, CER, and p50/p95 caption-latency calculations.
+  - Added smoke fixtures for trial/eu2/speed, pro/us1/balanced, and team/eu2/accuracy under `docs/project/redesign/quality-fixtures/`.
+  - Added `docs/project/redesign/transcription-qa-harness.md` and package scripts `transcription:qa` / `transcription:qa:test`.
+  - Verification passed: `pnpm transcription:qa:test`, `pnpm transcription:qa`, Biome check for scripts/package/fixtures.
+  - LUM-0018 moved to `In Review`; live vendor QA can replace/extend fixture hypotheses without changing the harness.
