@@ -351,18 +351,27 @@ LIVE-PATH routing, /admin/vendors, recorder widened to open VendorId, audit trai
    code-switch transliteration cases; 41 ai-providers tests, typecheck clean, no new deps.
    Real audio slots in later: the runner just fills `hypothesis` from a vendor call.
 
-10. [NEXT] Benchmark RUNNER: `scripts/benchmark/run.mjs` (pure node, mirrors scripts/ai-loop
-   style) — reads a fixtures manifest JSON (array of BenchmarkFixture minus hypothesis, plus
-   optional precomputed hypothesis for offline mode), imports the compiled metric core is NOT
-   possible from .mjs without a build, so: keep the runner thin — read manifest, POST each
-   fixture's audio to the api `/transcribe/batch` when LUMEN_BENCH_LIVE=1 (else use the
-   manifest's `hypothesis` field), then shell to a tiny TS scorer via
-   `pnpm --filter @lumen/ai-providers exec vitest run` is wrong — instead add
-   `packages/ai-providers/src/benchmark-cli.ts` (reads JSON on stdin, writes report JSON+md to
-   stdout) and invoke with tsx/node --loader if available; verify what the repo uses to run TS
-   scripts first. Ship `docs/project/redesign/benchmarks/fixtures.sample.json` with the 3
-   synthetic fixtures. Acceptance: `node scripts/benchmark/run.mjs --offline` produces a report
-   md from the sample manifest. After this: stt.live token-provisioning capability shape.
+10. [DONE] Benchmark runner shipped (commit a915b1e). `parseFixtureManifest` (fixture-indexed
+   validation errors) in benchmark.ts + 4 tests (44 total); thin `benchmark-cli.ts` (fs/argv
+   only, logic stays unit-tested); `scripts/benchmark/run.mjs` runs the scorer via apps/api's
+   tsx (`pnpm --filter @lumen/api exec tsx` — no new toolchain/deps); `--live` exits loudly
+   (needs real audio + burns credits) instead of pretending. Sample manifest with 3 synthetic
+   fixtures at docs/project/redesign/benchmarks/fixtures.sample.json. ACCEPTANCE VERIFIED:
+   `node scripts/benchmark/run.mjs --offline` → report.json/md; code-switch fixture correctly
+   shows the worst CER (32.5%) — the exact signal the benchmark exists to surface. When real
+   Bengali audio arrives: record vendor hypotheses into a manifest and re-run, zero code changes.
+
+11. [NEXT] stt.live token-provisioning capability shape (LUM-0043 follow-through, paid-path
+   capture leg). Today `/session/token` mints Speechmatics realtime JWTs directly; stt.live in
+   the registry has no adapter because live STT is client-connects-direct token provisioning,
+   not a server-side transcriber. Slice: add a `LiveAccessProvisioner` capability interface to
+   packages/ai-providers (provisionLiveAccess(req) → { vendorId, token, expiresAt, wsUrl? }),
+   implement `SpeechmaticsLiveProvisioner` in apps/api wrapping the existing minter, resolve the
+   vendor for `stt.live` from the active routing policy in the /session/token handler (attribute
+   the api-call log to the resolved vendor like batch/llm), fall back to direct minter when the
+   resolved vendor has no provisioner. Tests: default policy resolves speechmatics + attribution
+   test with a phantom vendor (capture-recorder pattern from the llm slice). apps/api +
+   ai-providers only. After this: paid-path correction leg (speaker-correction cloud sync shapes).
 5. Then (skeleton, after live path): dashboard vendor UI (LUM-0037) consuming /admin/vendors.
 6. Owner-gated / parallel: LUM-0032 Bengali benchmark (needs real audio).
 
