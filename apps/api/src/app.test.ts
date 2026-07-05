@@ -1,4 +1,5 @@
 import { createHmac } from 'node:crypto';
+import { defaultRoutingPolicy } from '@lumen/ai-providers';
 import type { Subscription, UsageEvent } from '@lumen/shared-contracts';
 import { SignedConfig, SignedEntitlement } from '@lumen/shared-contracts';
 import { describe, expect, it } from 'vitest';
@@ -352,6 +353,29 @@ describe('/transcribe/batch', () => {
     };
     expect(body.mode).toBe('proxy');
     expect(body.jobId).toContain('fake-batch');
+    expect(body.transcript.results.length).toBeGreaterThan(0);
+  });
+
+  it('routes through the capability resolver when a routing policy is wired (LUM-0043)', async () => {
+    // With the default routing policy, stt.batch resolves to speechmatics and runs
+    // through the SpeechmaticsBatchAdapter; the response is equivalent and the API
+    // call is attributed to the resolved vendor.
+    const deps: AppDeps = { ...makeDeps(), routingPolicy: defaultRoutingPolicy(NOW) };
+    const form = new FormData();
+    form.set('meetingId', 'm-routed');
+    form.set('durationSeconds', '20');
+    form.set('language', 'bn'); // Bengali → the bn selector still resolves speechmatics
+    form.set('fallbackLanguage', 'en');
+    form.set('reprocess', 'false');
+    form.set('audio', new Blob([new Uint8Array([9, 8, 7])], { type: 'audio/wav' }), 'a.wav');
+    const res = await createApp(deps).request('/transcribe/batch', {
+      method: 'POST',
+      headers: { authorization: 'Bearer tok-pro' },
+      body: form,
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { jobId: string; transcript: { results: unknown[] } };
+    expect(body.jobId).toContain('fake-batch'); // still the same underlying transcriber
     expect(body.transcript.results.length).toBeGreaterThan(0);
   });
 });
