@@ -20,6 +20,7 @@ import { RevenuePage } from './pages/RevenuePage.js';
 import { TransactionsPage } from './pages/TransactionsPage.js';
 import { UsersPage } from './pages/UsersPage.js';
 import { VendorOpsPage } from './pages/VendorOpsPage.js';
+import { VendorRoutingPage } from './pages/VendorRoutingPage.js';
 
 function DashboardShell() {
   const [lastRefresh, setLastRefresh] = useState<number | null>(null);
@@ -64,6 +65,7 @@ function DashboardShell() {
             <Route path="/pricing" element={<PricingPage />} />
             <Route path="/config" element={<ConfigPage />} />
             <Route path="/vendor-ops" element={<VendorOpsPage />} />
+            <Route path="/vendor-routing" element={<VendorRoutingPage />} />
             <Route path="/api-logs" element={<ApiLogsPage />} />
             <Route path="/config-rollouts" element={<ConfigRolloutsPage />} />
             <Route path="/audit" element={<AuditPage />} />

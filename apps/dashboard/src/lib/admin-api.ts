@@ -14,6 +14,7 @@ import type {
   AuditLogEntry,
   BillingTransaction,
   BulkUserConfigOverrideRequest,
+  Capability,
   ConfigRolloutJob,
   CreateConfigRolloutRequest,
   EffectiveManagedConfig,
@@ -29,6 +30,8 @@ import type {
   UsageAdjustmentTotals,
   UsageRollup,
   UserConfigOverrideRequest,
+  Vendor,
+  VendorId,
   VendorUsageSummaryExtended,
 } from '@lumen/shared-contracts';
 
@@ -319,6 +322,29 @@ export function fetchVendorUsage(params: VendorUsageQueryParams = {}) {
   return adminGet<VendorUsageSummaryExtended>(
     `/admin/vendor-usage${vendorUsageQueryString(params)}`
   );
+}
+
+// Vendor routing (LUM-0043). RoutingSummaryRow lives in @lumen/ai-providers (a
+// backend package); we mirror its display shape here so the dashboard bundle does
+// not pull the provider package in.
+export interface RoutingSummaryRow {
+  capability: Capability;
+  enabled: boolean;
+  primaryVendorId: VendorId;
+  primaryActive: boolean;
+  fallbackVendorIds: VendorId[];
+  selectorCount: number;
+  hasBengaliSelector: boolean;
+}
+
+export interface AdminVendorsResponse {
+  vendors: Vendor[];
+  routing: RoutingSummaryRow[];
+  policyVersion: number;
+}
+
+export function fetchVendors(signal?: AbortSignal) {
+  return adminGet<AdminVendorsResponse>('/admin/vendors', signal);
 }
 
 export function syncSpeechmaticsVendorUsage(params: VendorUsageQueryParams = {}) {
