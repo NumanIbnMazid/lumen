@@ -696,10 +696,8 @@ export function createApp(deps: AppDeps): Hono {
       }
       const channel = speechmaticsChannel('batch', config.batchAccuracy.value);
       await finishApiCall(apiCalls, apiCtx, {
-        // Legacy recorder field is the closed provider enum; the open resolved
-        // vendor is preserved in metadata.routedVendor. (Widening the recorder to
-        // VendorId is a separate follow-up.)
-        provider: routedVendor === 'assemblyai' ? 'assemblyai' : 'speechmatics',
+        // Attributed to the resolved vendor (open VendorId — recorder widened, LUM-0043).
+        provider: routedVendor,
         operation: 'speechmatics.batch_transcribe',
         userId: user.userId,
         userEmail: await resolveUserEmail(deps.store, user.userId),

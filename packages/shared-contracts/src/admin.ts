@@ -8,8 +8,8 @@ import {
   TranscriptLatencyMode,
   UsdAmount,
 } from './primitives.js';
-import { Provider } from './providers.js';
 import { UsageRollup } from './usage.js';
+import { VendorId } from './vendor-routing.js';
 
 /** Partial update for a managed field policy (value, lock, allowed set). */
 function managedFieldUpdate<T extends z.ZodTypeAny>(schema: T) {
@@ -191,7 +191,7 @@ export type BulkUserConfigOverrideResponse = z.infer<typeof BulkUserConfigOverri
 /** Platform-wide vendor usage snapshot for the admin Vendor Ops page. */
 export const VendorUsageKindBreakdown = z.object({
   kind: z.string(),
-  provider: Provider,
+  provider: VendorId,
   channel: z.string().optional(),
   label: z.string().optional(),
   eventCount: Count,
@@ -203,7 +203,7 @@ export const VendorUsageKindBreakdown = z.object({
 export type VendorUsageKindBreakdown = z.infer<typeof VendorUsageKindBreakdown>;
 
 export const VendorUsageProviderSummary = z.object({
-  provider: Provider,
+  provider: VendorId,
   estCostUsd: UsdAmount,
   billableHours: z.number().nonnegative(),
   inTokens: Count,
