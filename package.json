@@ -28,6 +28,7 @@
     "release": "changeset publish",
     "smoke:launch": "node tests/e2e/scripts/launch-smoke.mjs",
     "loop": "node scripts/ai-loop/run.mjs --dry-run",
+    "loop:run": "node scripts/ai-loop/loop-continuous.mjs",
     "loop:next": "node scripts/ai-loop/run.mjs --dry-run --json",
     "loop:notify-test": "node scripts/ai-loop/run.mjs --notify-test",
     "loop:github-sync": "node scripts/ai-loop/github-sync.mjs --dry-run",

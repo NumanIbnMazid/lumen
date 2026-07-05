@@ -22,6 +22,10 @@ pnpm loop:notify-test
 
 # Run one real turn (see "Going live" for prerequisites):
 node scripts/ai-loop/run.mjs --live
+
+# Keep working: drain the green queue turn-after-turn until a gate/blocker/budget stop:
+pnpm loop:run -- --live                    # up to 10 turns (default)
+pnpm loop:run -- --live --max-turns 25     # more turns
 ```
 
 `pnpm loop` is **dry-run by default**: it never spawns an agent, never sends a notification, never touches git. It only selects a ticket, classifies it, and writes a checkpoint.
