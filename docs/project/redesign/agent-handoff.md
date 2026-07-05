@@ -252,6 +252,28 @@ Do not commit local OpenClaw workspace template files (`HEARTBEAT.md`, `IDENTITY
   - No code touched; child implementation continues in follow-up tickets.
 
 
+## Latest loop checkpoint — LUM-0040 first live run + fixes
+
+- 2026-07-05 — Ran `node scripts/ai-loop/run.mjs --live` for real (Claude Fable 5).
+  - Result: correctly GATED the top ticket LUM-0032 (red) and notified — no autonomous edits,
+    zero git mutation on a gate. The live pipeline works.
+  - **Critical finding: WhatsApp is NOT linked.** `openclaw message send` returns
+    `OutboundDeliveryError: No active WhatsApp Web listener`. The independent email fallback
+    (`scripts/ai-loop/notify-email.sh` via `LUMEN_NOTIFY_EMAIL_CMD`) is the ONLY working
+    channel. To enable WhatsApp: `openclaw channels login --channel whatsapp`. Doc corrected
+    in `openclaw-setup.md`.
+  - **Bug fixed: notify shell-injection/breakage.** `sendEmail` ran the fallback via
+    `shell:true` with an unquoted subject; real subjects contain `[]()—→` → shell exit 2 (no
+    send) and a ticket title with `$()`/backticks could inject. Now runs without a shell;
+    regression test added. Verified live: full notification now delivered intact.
+  - Added persistent crash-safe daily token budget (`lib/state.mjs`, gitignored
+    `loop-runs/loop-state.json`); dedupes retries, stops at `LUMEN_LOOP_DAILY_CAP`.
+  - `pnpm loop:test` → **82 pass**. 5 commits landed on this branch (docs + 4 ai-loop).
+  - Remaining hardening (not blocking): dedicated per-ticket worktree, wire
+    `assertionIntegrityOk` + starvation nudge into run.mjs's live/gate paths.
+  - To link WhatsApp OR run a real GREEN turn: set `LUMEN_NOTIFY_EMAIL_CMD`, keep a clean
+    tree, `node scripts/ai-loop/run.mjs --live --ticket <green-Ready-ticket>`.
+
 ## Latest loop checkpoint — LUM-0040 autonomy policy core (eng-reviewed)
 
 - 2026-07-05 — Claude Fable 5 ran `/office-hours` → `/plan-eng-review` → implement on the
