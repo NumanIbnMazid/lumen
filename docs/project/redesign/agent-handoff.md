@@ -414,19 +414,30 @@ covers usage/cost, so routing gets its OWN page (config != usage). Decision logg
    nav.ts + App.tsx route + nav.test assertion. Reused the component kit, no new deps. 24
    dashboard tests, typecheck clean. FIRST frontend slice of the redesign landed.
 
-15. [NEXT] Vendor-routing EDITOR on VendorRoutingPage (the mutating slice; preview-before-PUT is
-   MANDATORY per design-doc premise 4). apps/dashboard + admin-api only: (a) admin-api add
-   `fetchRoutingPolicy()` (GET /admin/routing-policy → { policy }), `previewRoutingPolicy(policy)`
-   (POST /admin/routing-policy/preview → { changes, previews }), `putRoutingPolicy(policy)` (PUT
-   → { ok, policyVersion, changes } | 422 { problems }); (b) edit mode: per-capability change the
-   primary vendor from a select of registry vendors that advertise the capability + are active
-   (mirror validateRoutingPolicy client-side to disable invalid picks), bump version; (c) a
-   Preview panel that calls preview and renders margin deltas + missingRateCardSkus +
-   requiresPricingVerification BEFORE the Save/PUT is enabled; (d) handle 422 problems + success
-   (re-fetch, toast). Keep fallbacks/selectors read-only in this slice (primary-swap only) to stay
-   bounded. Tests: pure helpers (client-side validity filter, preview-summary formatting).
-   Verify dashboard typecheck + tests. After: correction-leg desktop Rust hookup OR entitlement
-   polish — pick per first-paid-cohort load-bearing-ness.
+15. [DONE] Vendor-routing EDITOR shipped (commit 500e3fd). apps/dashboard + admin-api only:
+   admin-api `fetchRoutingPolicy()`, `previewRoutingPolicy(policy)`, `putRoutingPolicy(policy)`
+   (discriminated result — 422 → { ok:false, problems } surfaced inline, not thrown). Editor on
+   VendorRoutingPage: "Edit routing" loads the raw policy; per-capability primary becomes a
+   Select of `eligiblePrimaryVendors` (active + advertises the capability — client mirror of
+   validateRoutingPolicy so no pick can 422); every edit CLEARS the preview so Save is gated on a
+   fresh Preview (preview-before-PUT enforced); Preview panel shows previewSummaryLine per change
+   (unpriced SKUs / pricing-verification / plans-below-target); Save bumps version once
+   (preparePolicyForSave), PUTs, re-fetches; 422 problems render in a rose panel. Fallbacks/
+   selectors kept read-only (primary-swap only) to stay bounded. Pure helpers in
+   vendor-routing-edit.ts + 5 tests. 29 dashboard tests, typecheck + biome clean. VENDOR-ROUTING
+   UI (view + edit) COMPLETE — LUM-0043 is now fully operable from the dashboard.
+
+16. [NEXT] Correction-leg desktop→cloud wiring is Rust (desktop) — defer per the backend-first
+   rule. Instead do the next backend slice that makes the paid path demoable end-to-end: seed a
+   dev/demo dataset + a `GET /me/speaker-corrections` + `GET /me/named-speakers` USER-facing read
+   (the sync endpoints are PUT-write + list; add authed user-scoped GETs already exist as
+   /sync/*). Actually the sync GETs exist — so the real next gap is ENTITLEMENT-LEG polish for a
+   first paid cohort: audit that the paid path's gates (canStartLiveSession, canConsumeAiCredits,
+   checkFeature) return correct signals for trial→pro transitions, and add a `GET /me/paid-path
+   -status` diagnostic endpoint that reports, for the authed user, which paid-path capabilities
+   are currently enabled (capture/transcript/correction-sync/ai-credits) + why any are blocked —
+   a single call the desktop first-run + support can use. apps/api only; contracts + endpoint +
+   tests. Reassess against the queue before starting; if a more load-bearing gap exists, take it.
 
 15. [AFTER 14] Vendor-routing EDITOR slice: edit mode on VendorRoutingPage (change primary/
    fallbacks/selectors per capability) → POST /admin/routing-policy/preview panel (show margin
