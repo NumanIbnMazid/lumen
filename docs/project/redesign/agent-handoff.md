@@ -54,9 +54,32 @@ Use this block at the bottom of the active ticket after each loop:
   - Blockers:
 ```
 
+## Autonomous decision protocol (owner delegated)
+
+The owner is away for long stretches and has delegated ALL non-critical decisions. Standing rule:
+
+1. **Keep working by yourself.** Never mark work "PAUSED — owner-gated" for a scope, product, or
+   design decision. Decisions are not blockers — they are work.
+2. **When a decision is needed, take it yourself via the matching gstack review skill**, log it,
+   and proceed in the loop:
+   - scope / strategy / positioning → `/plan-ceo-review`
+   - architecture / data flow / build order → `/plan-eng-review`
+   - UI / visual taste → `/design-consultation` or `/design-review`
+   - product framing / "is this worth building" → `/office-hours`
+   Record every such call in the decision log (`~/.gstack/projects/…/decisions` and/or the ticket
+   `Notes`), then implement against it.
+3. **A missing external ASSET is not a stop** — e.g. no real benchmark audio → build the harness +
+   fixtures scaffold and note the validation gap; don't pause.
+4. **On each scheduled wakeup:** re-check this queue / the agent scheduler and continue. If a
+   decision surfaces, decide via a review skill instead of pausing. Then schedule the next wakeup.
+
 ## Notification policy
 
-Notify the owner only when blocked by external credentials, paid-provider limits, legal/payment account setup, or a decision that materially changes scope.
+Interrupt the owner (WhatsApp + email) ONLY for genuinely critical blockers: **cost / credit /
+billing issues, paid-provider limits, legal or payment-account setup, or a destructive/irreversible
+action.** Everything else — scope, design, product decisions — you decide via the protocol above and
+keep shipping. (Superseded the earlier "notify on any scope-changing decision" rule per owner
+direction 2026-07-05.)
 
 Preferred notification channels, in order:
 
