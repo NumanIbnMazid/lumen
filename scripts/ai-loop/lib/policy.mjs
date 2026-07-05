@@ -50,6 +50,7 @@ const RED_KEYWORDS = [
 const GREEN_KEYWORDS = [
   'doc',
   'docs',
+  'document',
   'documentation',
   'fixture',
   'fixtures',
