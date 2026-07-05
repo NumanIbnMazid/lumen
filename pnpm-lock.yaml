@@ -45,6 +45,9 @@ importers:
       '@hono/node-server':
         specifier: ^1.13.7
         version: 1.19.14(hono@4.12.25)
+      '@lumen/ai-providers':
+        specifier: workspace:*
+        version: link:../../packages/ai-providers
       '@lumen/billing-core':
         specifier: workspace:*
         version: link:../../packages/billing-core
@@ -304,6 +307,9 @@ importers:
       '@lumen/core':
         specifier: workspace:*
         version: link:../core
+      '@lumen/shared-contracts':
+        specifier: workspace:*
+        version: link:../shared-contracts
     devDependencies:
       '@biomejs/biome':
         specifier: ^1.9.4

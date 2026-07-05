@@ -94,3 +94,13 @@ Vendors are hardcoded: `packages/shared-contracts/src/providers.ts` fixes `PROVI
 - 2026-07-05 — Implementation started contracts-first. Added `packages/shared-contracts/src/vendor-routing.ts` with open `VendorId`, `Capability`, `Vendor`, `VendorRoutingPolicy`, selectors, fallbacks, and `VendorChangeSideEffectPreview`. Extended `UsageEventMetadata` with backward-compatible `vendorId` + `capability`. Verification: `pnpm --filter @lumen/shared-contracts test` and `pnpm --filter @lumen/shared-contracts typecheck` passed.
 - 2026-07-05 — `packages/ai-providers` slice complete. Added capability interfaces, `ProviderRegistry`, usage estimates carrying `vendorId` + `capability`, and fake batch/LLM adapters for tests. Verification passed: `pnpm --filter @lumen/ai-providers lint`, `test`, and `typecheck`. Note: local workspace symlink for `@lumen/shared-contracts` was refreshed for verification; future `pnpm install` will materialize it normally from package.json.
 - 2026-07-05 — Billing side-effect preview slice complete. Opened `ProviderRateCard.provider` and `PricingAlert.provider` to `VendorId` so Soniox/Deepgram/etc. can have rate cards and drift alerts without schema edits. Added `packages/billing-core/src/vendor-change.ts` with `previewVendorChangeSideEffects` for missing SKU detection, pricing-verification flags, and plan margin flags. Verification passed: shared-contracts tests/typecheck, billing-core tests/typecheck, ai-providers tests/typecheck, plus API and dashboard typechecks.
+
+- 2026-07-05 — Loop checkpoint (Claude Fable 5 — first real adapter):
+  - Wired the concrete Speechmatics batch STT provider behind the `@lumen/ai-providers`
+    capability registry: `apps/api/src/providers/registry.ts` adds `SpeechmaticsBatchAdapter`
+    (maps the capability `stt.batch` request/result + emits a normalized ProviderUsageEstimate)
+    and `buildProviderRegistry()`. Added `@lumen/ai-providers` as an api workspace dep.
+  - Verification: `pnpm --filter @lumen/api typecheck` clean; `registry.test.ts` 4/4 pass.
+  - Next: wrap the live STT (`stt.live`), diarization, and LLM recap/chat providers the same
+    way; then the routing-policy resolver (capability → vendor by language/plan/region) and the
+    API endpoints that persist/resolve the dashboard-owned routing policy.
