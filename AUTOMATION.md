@@ -10,6 +10,47 @@ How the Lumen AI Loop works and how to run it. The automation blends three tools
 
 ---
 
+## 0. Stop the scheduler
+
+Two independent schedulers can be driving the loop. Stop the one(s) that are actually running —
+check both, since they're easy to confuse:
+
+**A. In-session heartbeat (Claude session cron, `CronCreate` — fires every ~25 min while this
+chat session is open).** This is what's been sending the `[Lumen autonomous loop heartbeat]`
+messages. Ask Claude to cancel it (it calls `CronDelete` on the job id), or just close/end this
+session — the job dies with it and does not persist across sessions or app restarts.
+
+**B. Cross-session background loop (macOS LaunchAgent, `com.lumen.ailoop`) — survives closing
+this chat, runs on your Mac on a fixed interval via `launchctl` even with no session open.**
+Check if it's loaded:
+
+```bash
+launchctl list | grep com.lumen.ailoop
+```
+
+If that prints a line, it's loaded (a `-` in the PID column just means it's idle between runs,
+not that it's off). Stop and remove it:
+
+```bash
+scripts/ai-loop/launchd/install.sh uninstall
+```
+
+That unloads the job and deletes its plist — the loop will not run again until you
+re-run `scripts/ai-loop/launchd/install.sh` (see §7b). To pause without uninstalling:
+
+```bash
+launchctl bootout "gui/$(id -u)/com.lumen.ailoop"   # stops it now; re-loads on next login/reboot
+```
+
+Uninstall (removes the plist) is the reliable stop; `bootout` alone can come back after a login
+or reboot if the plist is still on disk.
+
+**Neither scheduler force-quits an in-progress turn.** A turn already running to completion is
+by design (so it finishes its verification/commit cleanly instead of leaving a half-done edit);
+it simply won't be re-triggered afterward once you've stopped the scheduler(s) above.
+
+---
+
 ## 1. Quick start
 
 ```bash
