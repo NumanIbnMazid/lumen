@@ -502,6 +502,90 @@ describe('PUT /admin/routing-policy', () => {
   });
 });
 
+describe('POST /admin/routing-policy/preview', () => {
+  const moveBatchToAssemblyAi = () => {
+    const base = defaultRoutingPolicy(NOW);
+    return {
+      ...base,
+      version: base.version + 1,
+      routes: base.routes.map((r) =>
+        r.capability === 'stt.batch' ? { ...r, primaryVendorId: 'assemblyai' } : r
+      ),
+    };
+  };
+
+  it('returns no previews when the candidate changes no primary route', async () => {
+    const res = await createApp(makeDeps()).request(
+      '/admin/routing-policy/preview',
+      json({ policy: defaultRoutingPolicy(NOW) }, 'tok-admin')
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { changes: unknown[]; previews: unknown[] };
+    expect(body.changes).toEqual([]);
+    expect(body.previews).toEqual([]);
+  });
+
+  it('flags missing rate cards when a route moves to a vendor without matching SKUs', async () => {
+    const res = await createApp(makeDeps()).request(
+      '/admin/routing-policy/preview',
+      json({ policy: moveBatchToAssemblyAi() }, 'tok-admin')
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      previews: {
+        capability: string;
+        toVendorId: string;
+        rateCardsResolved: boolean;
+        missingRateCardSkus: string[];
+        requiresPricingVerification: boolean;
+      }[];
+    };
+    expect(body.previews).toHaveLength(1);
+    const p = body.previews[0];
+    expect(p?.capability).toBe('stt.batch');
+    expect(p?.toVendorId).toBe('assemblyai');
+    // assemblyai prices only llm:* SKUs, so speechmatics's batch SKUs are unpriced.
+    expect(p?.rateCardsResolved).toBe(false);
+    expect(p?.missingRateCardSkus).toContain('batch_standard');
+    expect(p?.requiresPricingVerification).toBe(true);
+  });
+
+  it('honors requiredSkusByCapability overrides', async () => {
+    const res = await createApp(makeDeps()).request(
+      '/admin/routing-policy/preview',
+      json(
+        {
+          policy: moveBatchToAssemblyAi(),
+          requiredSkusByCapability: { 'stt.batch': ['llm:gpt-5-nano'] },
+        },
+        'tok-admin'
+      )
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      previews: { missingRateCardSkus: string[]; requiresPricingVerification: boolean }[];
+    };
+    expect(body.previews[0]?.missingRateCardSkus).toEqual([]);
+    expect(body.previews[0]?.requiresPricingVerification).toBe(false);
+  });
+
+  it('rejects a schema-invalid body with 400', async () => {
+    const res = await createApp(makeDeps()).request(
+      '/admin/routing-policy/preview',
+      json({ policy: { not: 'valid' } }, 'tok-admin')
+    );
+    expect(res.status).toBe(400);
+  });
+
+  it('forbids non-admin', async () => {
+    const res = await createApp(makeDeps()).request(
+      '/admin/routing-policy/preview',
+      json({ policy: defaultRoutingPolicy(NOW) }, 'tok-pro')
+    );
+    expect(res.status).toBe(403);
+  });
+});
+
 describe('/chat + /recap proxy', () => {
   it('gates chat behind the aiAssistant feature (free user -> 402)', async () => {
     const res = await createApp(makeDeps()).request(

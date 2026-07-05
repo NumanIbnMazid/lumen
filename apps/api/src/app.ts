@@ -19,6 +19,7 @@ import {
   detectDrift,
   llmCostUsd,
   lookupVendorReference,
+  previewVendorChangeSideEffects,
 } from '@lumen/billing-core';
 import { MetricsRegistry } from '@lumen/observability-core';
 import { DEFAULT_OBSERVABILITY_CONFIG } from '@lumen/observability-core';
@@ -207,6 +208,17 @@ const DriftCheckRequest = z.object({
       })
     )
     .min(1),
+});
+
+// Body for POST /admin/routing-policy/preview (LUM-0043). `policy` is the candidate
+// the operator is about to PUT. `requiredSkusByCapability` optionally overrides the
+// SKU set a changed route must be priced for (default: the SKUs the replaced vendor
+// already prices — the coverage the new vendor must match).
+const RoutingPolicyPreviewRequest = z.object({
+  policy: VendorRoutingPolicy,
+  // Keyed by capability id (plain string keys; unknown keys are simply never matched).
+  requiredSkusByCapability: z.record(z.string(), z.array(z.string().min(1))).optional(),
+  targetGrossMarginFraction: z.number().positive().max(1).optional(),
 });
 
 function llmRates(
@@ -920,6 +932,58 @@ export function createApp(deps: AppDeps): Hono {
       detail: { version: parsed.data.version, changes },
     });
     return c.json({ ok: true, policyVersion: parsed.data.version, changes });
+  });
+
+  // Preview the pricing/margin side effects of a candidate routing policy BEFORE it
+  // is committed (LUM-0043). Read-only: never persists. For each capability whose
+  // primary vendor moves vs the active policy, run the billing-core side-effect
+  // preview so operators see missing rate cards + margin regressions up front.
+  app.post('/admin/routing-policy/preview', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const parsed = RoutingPolicyPreviewRequest.safeParse(await safeJson(c));
+    if (!parsed.success) {
+      return c.json({ error: 'bad_request', message: 'invalid preview request' }, 400);
+    }
+    const at = deps.now?.() ?? Date.now();
+    const problems = validateRoutingPolicy(parsed.data.policy, defaultVendorSeed(at));
+    if (problems.length > 0) {
+      return c.json({ error: 'invalid_policy', problems }, 422);
+    }
+    const current =
+      (await deps.store.getRoutingPolicy()) ?? deps.routingPolicy ?? defaultRoutingPolicy(at);
+    const changes = diffRoutingPolicies(current, parsed.data.policy);
+    const [rateCards, revisions] = await Promise.all([
+      deps.store.listRateCards(),
+      deps.store.listPlanRevisions(),
+    ]);
+    // The SKUs a vendor currently prices, keyed by vendor id — used as the default
+    // "coverage the new vendor must match" when the caller supplies no override.
+    const skusByVendor = new Map<string, string[]>();
+    for (const card of rateCards) {
+      const list = skusByVendor.get(card.provider) ?? [];
+      if (!list.includes(card.sku)) list.push(card.sku);
+      skusByVendor.set(card.provider, list);
+    }
+    const overrides: Record<string, string[]> = parsed.data.requiredSkusByCapability ?? {};
+    const previews = changes.map((change) => {
+      const requiredSkus =
+        overrides[change.capability] ??
+        (change.fromVendorId ? (skusByVendor.get(change.fromVendorId) ?? []) : []);
+      return previewVendorChangeSideEffects({
+        capability: change.capability,
+        fromVendorId: change.fromVendorId,
+        toVendorId: change.toVendorId,
+        requiredSkus,
+        rateCards,
+        revisions,
+        ...(parsed.data.targetGrossMarginFraction !== undefined
+          ? { targetGrossMarginFraction: parsed.data.targetGrossMarginFraction }
+          : {}),
+      });
+    });
+    return c.json({ changes, previews });
   });
 
   app.post('/admin/drift-check', async (c) => {
