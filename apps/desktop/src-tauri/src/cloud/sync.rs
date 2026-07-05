@@ -174,6 +174,68 @@ pub fn push_named_speakers(
     put_sync("/sync/named-speakers", json!({ "speakers": writes }))
 }
 
+// ---------------------------------------------------------------------------
+// Sync-plane flag (LUM-0033 phased migration, decision 9b2ff08e).
+// `LUMEN_SYNC_PLANE=postgres` enables the SHADOW DUAL-WRITE of voice profiles
+// to the Postgres plane alongside the primary Turso push. Default: turso only.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncPlane {
+    Turso,
+    Postgres,
+}
+
+/// Pure parse so the flag semantics are testable: only the exact value
+/// `postgres` (case-insensitive, trimmed) opts in; anything else is Turso.
+pub fn parse_sync_plane(raw: Option<&str>) -> SyncPlane {
+    match raw.map(|s| s.trim().to_ascii_lowercase()) {
+        Some(ref v) if v == "postgres" => SyncPlane::Postgres,
+        _ => SyncPlane::Turso,
+    }
+}
+
+pub fn sync_plane() -> SyncPlane {
+    parse_sync_plane(std::env::var("LUMEN_SYNC_PLANE").ok().as_deref())
+}
+
+/// From a push outcome, build the rebased writes for conflicted rows:
+/// last-write-wins (decision D2/52ff7fd5) — re-send our content against the
+/// server's current revision. Pure, so the rebase rule is testable.
+pub fn rebase_conflicted_named_speakers(
+    outcome: &SyncOutcome<NamedSpeaker>,
+    original: &[NamedSpeakerWrite],
+) -> Vec<NamedSpeakerWrite> {
+    outcome
+        .conflicts
+        .iter()
+        .filter_map(|c| {
+            original
+                .iter()
+                .find(|w| w.id == c.id)
+                .map(|w| NamedSpeakerWrite {
+                    base_revision: c.server.revision,
+                    ..w.clone()
+                })
+        })
+        .collect()
+}
+
+/// Push with ONE last-write-wins rebase retry on conflicts. Returns the number
+/// of rows applied across both attempts. Best-effort caller-side logging.
+pub fn push_named_speakers_lww(writes: &[NamedSpeakerWrite]) -> Result<usize, String> {
+    let first = push_named_speakers(writes)?;
+    let mut applied = first.applied.len();
+    if first.has_conflicts() {
+        let rebased = rebase_conflicted_named_speakers(&first, writes);
+        if !rebased.is_empty() {
+            let second = push_named_speakers(&rebased)?;
+            applied += second.applied.len();
+        }
+    }
+    Ok(applied)
+}
+
 /// Pull all named-speaker profiles for the user.
 pub fn pull_named_speakers() -> Result<Vec<NamedSpeaker>, String> {
     let (base, token) = sync_base()?;
@@ -419,6 +481,55 @@ mod tests {
             reconcile_speaker_correction(Some(&local), &corr("Rahim", 99, "b")),
             Reconciliation::Unchanged
         );
+    }
+
+    // --- sync-plane flag + last-write-wins rebase (LUM-0033 dual-write) ---
+
+    #[test]
+    fn sync_plane_defaults_to_turso_and_only_postgres_opts_in() {
+        assert_eq!(parse_sync_plane(None), SyncPlane::Turso);
+        assert_eq!(parse_sync_plane(Some("")), SyncPlane::Turso);
+        assert_eq!(parse_sync_plane(Some("turso")), SyncPlane::Turso);
+        assert_eq!(parse_sync_plane(Some("yes")), SyncPlane::Turso);
+        assert_eq!(parse_sync_plane(Some("Postgres")), SyncPlane::Postgres);
+        assert_eq!(parse_sync_plane(Some("  postgres ")), SyncPlane::Postgres);
+    }
+
+    #[test]
+    fn rebase_reuses_our_content_against_the_server_revision() {
+        let write = NamedSpeakerWrite {
+            id: "spk1".into(),
+            display_name: "Local Rahim".into(),
+            embedding_ref: None,
+            created_at: 1,
+            updated_at: 9,
+            device_id: "dev-a".into(),
+            base_revision: 0,
+        };
+        let outcome = SyncOutcome::<NamedSpeaker> {
+            applied: vec![],
+            conflicts: vec![SyncConflict {
+                id: "spk1".into(),
+                server: ns("spk1", "Server Rahim", 5, "dev-b"),
+            }],
+        };
+        let rebased = rebase_conflicted_named_speakers(&outcome, &[write.clone()]);
+        assert_eq!(rebased.len(), 1);
+        // Our content wins (last-write-wins), stamped on the server's revision.
+        assert_eq!(rebased[0].display_name, "Local Rahim");
+        assert_eq!(rebased[0].base_revision, 1);
+    }
+
+    #[test]
+    fn rebase_ignores_conflicts_for_rows_we_did_not_send() {
+        let outcome = SyncOutcome::<NamedSpeaker> {
+            applied: vec![],
+            conflicts: vec![SyncConflict {
+                id: "other".into(),
+                server: ns("other", "X", 5, "d"),
+            }],
+        };
+        assert!(rebase_conflicted_named_speakers(&outcome, &[]).is_empty());
     }
 
     // --- privacy invariant: voiceprints/embeddings never leave the device ---
