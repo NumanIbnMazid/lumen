@@ -551,6 +551,14 @@ paid-path spine (DONE) → LUM-0034 phases B-F (IA + Live Meeting/Meetings Libra
 Automations/Settings surfaces; run /plan-design-review first) → LUM-0051 language auto-detect →
 LUM-0035 calendar/integrations → LUM-0045 multi-meeting chat → LUM-0052/0053 → LUM-0046/0047/0048.
 
+DEEP DIVE DONE (owner directive, decision 92e28ce0): competitive-feature-deep-dive.md — 462-line
+per-app inventory (small features, UX details, edge cases, exact limits, consent flows) for all 7
+apps via 3 parallel research agents, plus an Adopt/Adapt/Skip plan mapping ~45 details onto
+LUM-0017/0025/0033/0034/0035/0039/0041/0045/0047/0051/0052/0053. When implementing ANY of those
+tickets, read the deep dive's relevant section first — it is the ticket-level UX requirements
+source. LUM-0034's Live Meeting surface must include: meeting-detection popup (Granola-style),
+capture dial (transcript/audio choice), pause widget, cap warnings, view-old-notes-during-call.
+
 25. [NEXT] First LUM-0033 migration slice (a): desktop voice_profile dual-write behind
    `LUMEN_SYNC_PLANE=postgres`. Phased + rollback-safe per the LUM-0033 decision. Bounded scope for
    ONE slice: add the flag read (env, default `turso`) + a `voice_profile`-only path that, WHEN the
