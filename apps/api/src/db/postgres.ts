@@ -16,6 +16,8 @@ import type {
   PricingAlert,
   PricingMonitorStatus,
   ProviderRateCard,
+  SpeakerCorrection,
+  SpeakerCorrectionWrite,
   Subscription,
   TrialGrant,
   UsageAdjustmentTotals,
@@ -227,6 +229,26 @@ export class PostgresStore implements ControlPlaneStore {
     await this.pool.query(`
       alter table public.app_config
         add column if not exists routing_policy jsonb
+    `);
+    await this.pool.query(`
+      create table if not exists public.speaker_correction (
+        user_id uuid not null references public.app_user (id) on delete cascade,
+        id text not null,
+        meeting_id text not null,
+        segment_ref text not null,
+        from_label text not null,
+        to_label text not null,
+        named_speaker_id text,
+        corrected_at timestamptz not null,
+        device_id text not null,
+        revision integer not null check (revision >= 1),
+        updated_at timestamptz not null default now(),
+        primary key (user_id, id)
+      )
+    `);
+    await this.pool.query(`
+      create index if not exists speaker_correction_meeting_idx
+        on public.speaker_correction (user_id, meeting_id)
     `);
     await this.pool.query('alter table public.live_session enable row level security');
     await this.pool.query('alter table public.app_config enable row level security');
@@ -1404,6 +1426,104 @@ export class PostgresStore implements ControlPlaneStore {
       offset: query.offset,
     };
   }
+
+  async upsertSpeakerCorrection(
+    userId: string,
+    write: SpeakerCorrectionWrite
+  ): Promise<
+    | { status: 'applied'; correction: SpeakerCorrection }
+    | { status: 'conflict'; server: SpeakerCorrection }
+  > {
+    const { baseRevision, ...content } = write;
+    if (!isPersistableUserId(userId)) {
+      // Dev-auth users are not uuid-backed; report absence rather than lying.
+      return { status: 'conflict', server: { ...content, revision: 0 } };
+    }
+    // Atomic OCC, split by intent so a baseRevision > 0 write against a missing
+    // row conflicts instead of silently creating (matches the memory store):
+    // create (base 0) inserts only when absent; update touches only the row
+    // whose stored revision equals baseRevision.
+    const values = [
+      userId,
+      content.id,
+      content.meetingId,
+      content.segmentRef,
+      content.fromLabel,
+      content.toLabel,
+      content.namedSpeakerId,
+      content.correctedAt,
+      content.deviceId,
+    ];
+    const { rows } =
+      baseRevision === 0
+        ? await this.pool.query(
+            `insert into speaker_correction
+               (user_id, id, meeting_id, segment_ref, from_label, to_label,
+                named_speaker_id, corrected_at, device_id, revision, updated_at)
+             values ($1,$2,$3,$4,$5,$6,$7,to_timestamp($8/1000.0),$9,1,now())
+             on conflict (user_id, id) do nothing
+             returning *`,
+            values
+          )
+        : await this.pool.query(
+            `update speaker_correction set
+               meeting_id = $3,
+               segment_ref = $4,
+               from_label = $5,
+               to_label = $6,
+               named_speaker_id = $7,
+               corrected_at = to_timestamp($8/1000.0),
+               device_id = $9,
+               revision = $10,
+               updated_at = now()
+             where user_id = $1 and id = $2 and revision = $11
+             returning *`,
+            [...values, baseRevision + 1, baseRevision]
+          );
+    if (rows[0]) return { status: 'applied', correction: rowToSpeakerCorrection(rows[0]) };
+    // OCC refused the write (or insert path with baseRevision > 0): fetch the
+    // server state; a retry whose content already matches is applied.
+    const current = await this.pool.query(
+      'select * from speaker_correction where user_id = $1 and id = $2',
+      [userId, content.id]
+    );
+    const server = current.rows[0] ? rowToSpeakerCorrection(current.rows[0]) : null;
+    if (!server) return { status: 'conflict', server: { ...content, revision: 0 } };
+    const { revision: _rev, ...serverContent } = server;
+    if (JSON.stringify(serverContent) === JSON.stringify(content)) {
+      return { status: 'applied', correction: server };
+    }
+    return { status: 'conflict', server };
+  }
+
+  async listSpeakerCorrections(userId: string, meetingId?: string): Promise<SpeakerCorrection[]> {
+    if (!isPersistableUserId(userId)) return [];
+    const params: unknown[] = [userId];
+    let where = 'user_id = $1';
+    if (meetingId !== undefined) {
+      params.push(meetingId);
+      where += ' and meeting_id = $2';
+    }
+    const { rows } = await this.pool.query(
+      `select * from speaker_correction where ${where} order by corrected_at asc`,
+      params
+    );
+    return rows.map(rowToSpeakerCorrection);
+  }
+}
+
+function rowToSpeakerCorrection(r: pg.QueryResultRow): SpeakerCorrection {
+  return {
+    id: r.id,
+    meetingId: r.meeting_id,
+    segmentRef: r.segment_ref,
+    fromLabel: r.from_label,
+    toLabel: r.to_label,
+    namedSpeakerId: r.named_speaker_id ?? null,
+    correctedAt: new Date(r.corrected_at).getTime(),
+    deviceId: r.device_id,
+    revision: Number(r.revision),
+  };
 }
 
 function rowToVendorSnapshot(r: pg.QueryResultRow): VendorBillingSnapshot {
