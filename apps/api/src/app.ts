@@ -69,7 +69,7 @@ import {
 import { ApiCallRecorder } from './observability/recorder.js';
 import type { BatchTranscriber } from './providers/batch.js';
 import type { LlmChatRequest, LlmGateway, LlmMessage } from './providers/llm.js';
-import { SpeechmaticsBatchAdapter } from './providers/registry.js';
+import { SpeechmaticsBatchAdapter, SpeechmaticsLiveProvisioner } from './providers/registry.js';
 import type { SpeechmaticsTokenMinter } from './providers/speechmatics.js';
 import { buildAccountSummary, createBillingPortalUrl } from './services/account.js';
 import {
@@ -384,10 +384,18 @@ export function createApp(deps: AppDeps): Hono {
   // --- live session token mint -----------------------------------------
   app.post('/session/token', async (c) => {
     const apiCtx = beginApiCall(c.req.header('x-request-id'));
+    // Vendor routing (LUM-0043): stt.live is token PROVISIONING (the client
+    // connects to the vendor socket directly), so the policy decides which
+    // vendor's access we grant + attribute. Only speechmatics has a live
+    // provisioner today; other routed vendors fall back to the direct minter.
+    const livePolicy = (await deps.store.getRoutingPolicy()) ?? deps.routingPolicy;
+    const liveVendor = livePolicy
+      ? (resolveVendorChain(livePolicy, 'stt.live', {})[0] ?? 'speechmatics')
+      : 'speechmatics';
     const user = await authed(c.req.header('authorization'), deps);
     if (!user) {
       await finishApiCall(apiCalls, apiCtx, {
-        provider: 'speechmatics',
+        provider: liveVendor,
         operation: 'speechmatics.session_token',
         status: 'error',
         httpStatus: 401,
@@ -398,7 +406,7 @@ export function createApp(deps: AppDeps): Hono {
     const body = SessionTokenRequest.safeParse(await safeJson(c));
     if (!body.success) {
       await finishApiCall(apiCalls, apiCtx, {
-        provider: 'speechmatics',
+        provider: liveVendor,
         operation: 'speechmatics.session_token',
         userId: user.userId,
         userEmail: await resolveUserEmail(deps.store, user.userId),
@@ -420,7 +428,7 @@ export function createApp(deps: AppDeps): Hono {
     if (!decision.allow) {
       const code = decision.reason === 'concurrency_limit' ? 429 : 402;
       await finishApiCall(apiCalls, apiCtx, {
-        provider: 'speechmatics',
+        provider: liveVendor,
         operation: 'speechmatics.session_token',
         userId: user.userId,
         userEmail: await resolveUserEmail(deps.store, user.userId),
@@ -439,7 +447,7 @@ export function createApp(deps: AppDeps): Hono {
     );
     if (!reserved) {
       await finishApiCall(apiCalls, apiCtx, {
-        provider: 'speechmatics',
+        provider: liveVendor,
         operation: 'speechmatics.session_token',
         userId: user.userId,
         userEmail: await resolveUserEmail(deps.store, user.userId),
@@ -455,7 +463,7 @@ export function createApp(deps: AppDeps): Hono {
     if (speechmaticsBlocked) {
       await deps.store.closeSession(user.userId, body.data.sessionId);
       await finishApiCall(apiCalls, apiCtx, {
-        provider: 'speechmatics',
+        provider: liveVendor,
         operation: 'speechmatics.session_token',
         userId: user.userId,
         userEmail: await resolveUserEmail(deps.store, user.userId),
@@ -471,14 +479,25 @@ export function createApp(deps: AppDeps): Hono {
     const channel = speechmaticsChannel('live', config.liveAccuracy.value);
     let token: Awaited<ReturnType<AppDeps['speechmatics']['mintRealtimeToken']>>;
     try {
-      token = await deps.speechmatics.mintRealtimeToken({
-        region: config.region.value,
-        ttlSeconds: SESSION_TOKEN_TTL_SECONDS,
-      });
+      if (liveVendor === 'speechmatics') {
+        // Grant access through the stt.live capability seam.
+        const grant = await new SpeechmaticsLiveProvisioner(deps.speechmatics).provisionLiveAccess({
+          region: config.region.value,
+          ttlSeconds: SESSION_TOKEN_TTL_SECONDS,
+          context: { userId: user.userId },
+        });
+        token = { token: grant.token, expiresAtMs: grant.expiresAtMs, wssUrl: grant.wssUrl ?? '' };
+      } else {
+        // Routed vendor has no live provisioner yet — direct minter fallback.
+        token = await deps.speechmatics.mintRealtimeToken({
+          region: config.region.value,
+          ttlSeconds: SESSION_TOKEN_TTL_SECONDS,
+        });
+      }
     } catch (err) {
       await deps.store.closeSession(user.userId, body.data.sessionId);
       await finishApiCall(apiCalls, apiCtx, {
-        provider: 'speechmatics',
+        provider: liveVendor,
         operation: 'speechmatics.session_token',
         userId: user.userId,
         userEmail: await resolveUserEmail(deps.store, user.userId),
@@ -492,7 +511,7 @@ export function createApp(deps: AppDeps): Hono {
       throw err;
     }
     await finishApiCall(apiCalls, apiCtx, {
-      provider: 'speechmatics',
+      provider: liveVendor,
       operation: 'speechmatics.session_token',
       userId: user.userId,
       userEmail: await resolveUserEmail(deps.store, user.userId),

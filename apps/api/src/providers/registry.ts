@@ -9,6 +9,9 @@ import type {
   ChatLlm as CapChatLlm,
   DiarizationRequest as CapDiarizationRequest,
   Diarizer as CapDiarizer,
+  LiveAccessGrant as CapLiveAccessGrant,
+  LiveAccessProvisioner as CapLiveAccessProvisioner,
+  LiveAccessRequest as CapLiveAccessRequest,
   LlmRequest as CapLlmRequest,
   LlmResult as CapLlmResult,
   RecapLlm as CapRecapLlm,
@@ -18,6 +21,7 @@ import { ProviderRegistry } from '@lumen/ai-providers';
 import type { SpeechmaticsRegion, VendorId } from '@lumen/shared-contracts';
 import type { BatchTranscriber as HttpBatchTranscriber } from './batch.js';
 import type { LlmGateway } from './llm.js';
+import type { SpeechmaticsTokenMinter } from './speechmatics.js';
 
 const SPEECHMATICS: VendorId = 'speechmatics';
 const ASSEMBLYAI: VendorId = 'assemblyai';
@@ -61,6 +65,31 @@ export class SpeechmaticsBatchAdapter implements CapBatchTranscriber {
         sku: `speechmatics:stt-batch:${accuracy}`,
         billableSeconds: req.durationSeconds,
       },
+    };
+  }
+}
+
+/**
+ * Adapts the Speechmatics realtime token minter to the capability-level
+ * `stt.live` access-provisioning interface (LUM-0043): live STT is
+ * client-connects-direct, so the capability grants a short-lived token +
+ * endpoint rather than streaming audio through the server.
+ */
+export class SpeechmaticsLiveProvisioner implements CapLiveAccessProvisioner {
+  readonly vendorId = SPEECHMATICS;
+
+  constructor(private readonly minter: SpeechmaticsTokenMinter) {}
+
+  async provisionLiveAccess(req: CapLiveAccessRequest): Promise<CapLiveAccessGrant> {
+    const minted = await this.minter.mintRealtimeToken({
+      region: (req.region as SpeechmaticsRegion) ?? DEFAULT_REGION,
+      ttlSeconds: req.ttlSeconds,
+    });
+    return {
+      vendorId: SPEECHMATICS,
+      token: minted.token,
+      expiresAtMs: minted.expiresAtMs,
+      wssUrl: minted.wssUrl,
     };
   }
 }

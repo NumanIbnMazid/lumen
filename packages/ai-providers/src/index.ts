@@ -47,6 +47,31 @@ export interface LiveTranscriptSegment {
   confidence?: number;
 }
 
+/**
+ * stt.live is temp-token provisioning, not server-side transcription: the
+ * client connects to the vendor's realtime socket directly, so the capability
+ * grants ACCESS (short-lived token + endpoint) rather than running audio
+ * through the server (LUM-0043).
+ */
+export interface LiveAccessRequest {
+  region: string;
+  ttlSeconds: number;
+  context: ProviderContext;
+}
+
+export interface LiveAccessGrant {
+  vendorId: VendorId;
+  token: string;
+  expiresAtMs: number;
+  /** Realtime endpoint the client should connect to, when vendor-specific. */
+  wssUrl?: string;
+}
+
+export interface LiveAccessProvisioner {
+  readonly vendorId: VendorId;
+  provisionLiveAccess(req: LiveAccessRequest): Promise<LiveAccessGrant>;
+}
+
 export interface BatchTranscribeRequest {
   audio: Uint8Array;
   durationSeconds: number;

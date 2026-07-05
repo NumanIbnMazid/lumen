@@ -284,6 +284,59 @@ describe('/session/token', () => {
     );
     expect(res.status).toBe(429);
   });
+
+  it('attributes the call log to speechmatics under the default routing policy', async () => {
+    const calls: { provider: string; operation: string }[] = [];
+    const recorder = {
+      record: async (input: { provider: string; operation: string }) => {
+        calls.push({ provider: input.provider, operation: input.operation });
+        return null;
+      },
+    } as unknown as NonNullable<AppDeps['apiCalls']>;
+    const deps: AppDeps = {
+      ...makeDeps(),
+      apiCalls: recorder,
+      routingPolicy: defaultRoutingPolicy(NOW),
+    };
+    const res = await createApp(deps).request(
+      '/session/token',
+      json({ sessionId: 's-route' }, 'tok-pro')
+    );
+    expect(res.status).toBe(200);
+    const entry = calls.find((e) => e.operation === 'speechmatics.session_token');
+    expect(entry?.provider).toBe('speechmatics');
+  });
+
+  it('attributes the routed stt.live vendor and still grants access via fallback', async () => {
+    const calls: { provider: string; operation: string }[] = [];
+    const recorder = {
+      record: async (input: { provider: string; operation: string }) => {
+        calls.push({ provider: input.provider, operation: input.operation });
+        return null;
+      },
+    } as unknown as NonNullable<AppDeps['apiCalls']>;
+    const base = defaultRoutingPolicy(NOW);
+    const deps: AppDeps = {
+      ...makeDeps(),
+      apiCalls: recorder,
+      routingPolicy: {
+        ...base,
+        routes: base.routes.map((r) =>
+          r.capability === 'stt.live' ? { ...r, primaryVendorId: 'phantom-live', selectors: [] } : r
+        ),
+      },
+    };
+    const res = await createApp(deps).request(
+      '/session/token',
+      json({ sessionId: 's-phantom' }, 'tok-pro')
+    );
+    // No live provisioner for the phantom vendor → direct-minter fallback still works.
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { token: string };
+    expect(body.token).toContain('fake-rt-token');
+    const entry = calls.find((e) => e.operation === 'speechmatics.session_token');
+    expect(entry?.provider).toBe('phantom-live');
+  });
 });
 
 describe('/session/batch-token', () => {
