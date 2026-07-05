@@ -542,6 +542,15 @@ fixture; NEW TICKET LUM-0051 (P0, Ready) = language auto-detect + manual selecti
 LUM-0051 is a strong candidate next slice. Never re-drift copy to "Bangla-first" — a landing test
 now guards the hero against it.
 
+COVERAGE VERIFICATION (owner directive re-affirmed 2026-07-05, decision 2b87adaf): all 7 competitor
+apps re-audited against the matrix — PASS after 2 gap tickets: LUM-0052 conversation analytics,
+LUM-0053 collaborative annotations. Verified ALREADY BUILT: Granola-style note templates
+(summary_custom_template + prompt library) and the full theme system (packages/ui tokens: glass +
+8 accents; useTheme: system|midnight|eclipse|daybreak). Deferred ≠ cut — the roadmap now reads:
+paid-path spine (DONE) → LUM-0034 phases B-F (IA + Live Meeting/Meetings Library/Speaker Studio/
+Automations/Settings surfaces; run /plan-design-review first) → LUM-0051 language auto-detect →
+LUM-0035 calendar/integrations → LUM-0045 multi-meeting chat → LUM-0052/0053 → LUM-0046/0047/0048.
+
 25. [NEXT] First LUM-0033 migration slice (a): desktop voice_profile dual-write behind
    `LUMEN_SYNC_PLANE=postgres`. Phased + rollback-safe per the LUM-0033 decision. Bounded scope for
    ONE slice: add the flag read (env, default `turso`) + a `voice_profile`-only path that, WHEN the

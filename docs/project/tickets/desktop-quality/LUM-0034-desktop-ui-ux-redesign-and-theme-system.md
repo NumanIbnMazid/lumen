@@ -1,6 +1,6 @@
 # LUM-0034 — Desktop UI/UX redesign and theme system
 
-**Status:** Todo  
+**Status:** Ready (themes built; IA + five surfaces remain — phases B–F)  
 **Track:** desktop-quality  
 **Priority:** P0  
 **Owner:** Unassigned  
@@ -75,3 +75,10 @@ None for planning. Any implementation ticket that changes data shapes must updat
 ## Notes / updates
 
 - 2026-07-05 — Ticket created for Lumen 2.0 redesign planning.
+- 2026-07-05 — Coverage verification (decision 2b87adaf): the THEME SYSTEM goal is ALREADY BUILT —
+  `packages/ui/src/tokens.ts` (glass aesthetic + 8 accent colors) and desktop
+  `useTheme`/`documentTheme` with `system|midnight|eclipse|daybreak` keys (Phase A/A.5 work).
+  Remaining scope = information architecture + the five surfaces (Live Meeting, Meetings Library,
+  Speaker Studio, Automations, Settings) — phases B–F. This is the active next phase after the
+  paid-path spine; run `/plan-design-review` on the surface plan before implementation, and keep
+  copy multilingual-first (decision 53c773e8). Status Todo → Ready.
