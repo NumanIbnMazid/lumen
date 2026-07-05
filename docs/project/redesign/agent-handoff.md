@@ -262,10 +262,16 @@ After each: package typecheck + tests, commit (lowercase-leading subject!), upda
 3. [DONE] Persist routing policy: store get/setRoutingPolicy (port+memory+postgres via idempotent
    `add column if not exists routing_policy jsonb`); batch handler + /admin/vendors read it; validated
    PUT /admin/routing-policy (schema 400, validateRoutingPolicy 422, non-admin 403). 150 api tests, 14/14.
-4. [NEXT] Widen the observability recorder `provider` field from the closed enum to open VendorId
-   (drops the `routedVendor === assemblyai ? ... : speechmatics` narrowing in app.ts:~692). Touch
-   observability-core/recorder types + shared-contracts ApiCall provider field; run @lumen/api +
-   @lumen/observability-core typecheck + tests.
+4. [DONE] Widened usage/observability `provider` field (ApiCallLogEntry/Query/Summary + admin
+   VendorUsageKind/ProviderSummary) from the closed enum to open VendorId; dropped the app.ts
+   narrowing. Superset change, whole-repo 14/14, 150 api + 24 contract tests.
+5. [NEXT] Dashboard vendor view (LUM-0037), SKELETON-first per autoplan: a read-only admin page
+   that fetches GET /admin/vendors and renders the vendor table (id, status, capabilities, Bengali)
+   + the per-capability routing summary. Minimal, no editing yet. Find the dashboard app
+   (apps/dashboard), mirror an existing admin page pattern, run its typecheck+tests. IF the frontend
+   is too taste-heavy to do well unsupervised, do a backend slice instead: a POST
+   /admin/routing-policy/preview that runs diffRoutingPolicies + previewVendorChangeSideEffects
+   (billing-core) so operators see margin impact before applying a vendor change (Prompt 2).
 5. Then (skeleton, after live path): dashboard vendor UI (LUM-0037) consuming /admin/vendors.
 6. Owner-gated / parallel: LUM-0032 Bengali benchmark (needs real audio).
 
