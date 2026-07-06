@@ -4024,7 +4024,6 @@ impl DbHandle {
     /// auto-detected language when auto ran (or `None`). Either may be `None` to
     /// leave that column unchanged is NOT supported here — pass the current value
     /// to preserve it. No-op-safe: unknown meeting id updates 0 rows.
-    #[allow(dead_code)]
     pub fn set_meeting_languages(
         &self,
         meeting_id: &str,
@@ -4042,7 +4041,6 @@ impl DbHandle {
 
     /// Read a meeting's `(declared_language, detected_language)`. Missing meeting
     /// or NULL columns yield `(None, None)`.
-    #[allow(dead_code)]
     pub fn meeting_languages(
         &self,
         meeting_id: &str,
@@ -8319,6 +8317,25 @@ mod overlapping_schema_migration_tests {
         let row = listed.iter().find(|m| m.id == "m-lang").unwrap();
         assert_eq!(row.declared_language.as_deref(), Some("auto"));
         assert_eq!(row.detected_language.as_deref(), Some("hi"));
+    }
+
+    #[test]
+    fn post_meeting_detected_write_preserves_declared() {
+        // Mirrors the speechmatics_batch post-meeting path: read the declared language, then
+        // write detected without clobbering declared (LUM-0054 slice 2b).
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-auto").unwrap();
+        // Record-start persisted the user's "auto" selection.
+        db.set_meeting_languages("m-auto", Some("auto"), None)
+            .unwrap();
+        // Post-meeting: detection resolved to Bengali. Read declared, write both.
+        let declared = db.meeting_languages("m-auto").unwrap().0;
+        assert_eq!(declared.as_deref(), Some("auto"));
+        db.set_meeting_languages("m-auto", declared.as_deref(), Some("bn"))
+            .unwrap();
+        let got = db.get_meeting("m-auto").unwrap().unwrap();
+        assert_eq!(got.declared_language.as_deref(), Some("auto"));
+        assert_eq!(got.detected_language.as_deref(), Some("bn"));
     }
 
     /// `open_in_memory` registers the install `device` row and enqueues it for cloud push; tests

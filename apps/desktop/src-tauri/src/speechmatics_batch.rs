@@ -604,6 +604,17 @@ pub fn transcribe_from_json_root<F: Fn() -> bool>(
             Some(fallback_iso.as_str()),
             app,
         )?;
+        // Persist the language auto-detection resolved to (LUM-0054). Speechmatics only populates
+        // `language_identification` metadata when the job ran with `language: "auto"`, so a
+        // present `meta_lang` means detection actually ran — preserve the user's declared choice.
+        if let Some(detected) = meta_lang.as_deref() {
+            let declared = db.meeting_languages(meeting_id).ok().and_then(|(d, _)| d);
+            if let Err(e) =
+                db.set_meeting_languages(meeting_id, declared.as_deref(), Some(detected))
+            {
+                log::warn!("[lumen] persist detected language for {meeting_id} failed: {e}");
+            }
+        }
     }
 
     Ok(SpeechmaticsTranscribeOutcome { transcript_lines })

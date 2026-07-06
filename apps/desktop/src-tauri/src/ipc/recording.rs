@@ -130,6 +130,14 @@ pub fn start_recording(
     let meeting_id = Uuid::new_v4().to_string();
     crate::ipc::validation::validate_meeting_id(&meeting_id)?;
     db.insert_meeting(&meeting_id).map_err(|e| e.to_string())?;
+    // Record the language the user selected for this meeting (a code or "auto"), so the session
+    // shows the language it was actually recorded in rather than whatever the setting is later
+    // (LUM-0054). `detected_language` stays null until post-meeting auto-detection resolves it.
+    if let Err(e) =
+        db.set_meeting_languages(&meeting_id, Some(&settings.transcription_language), None)
+    {
+        log::warn!("[lumen] persist declared language for {meeting_id} failed: {e}");
+    }
     db.insert_recording(&meeting_id, &meeting_id)
         .map_err(|e| e.to_string())?;
     if let Err(e) = handle.start(
