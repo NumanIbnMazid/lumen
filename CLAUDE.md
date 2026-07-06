@@ -13,6 +13,15 @@ Available skills: /office-hours, /plan-ceo-review, /plan-eng-review, /plan-desig
 /document-release, /document-generate, /codex, /cso, /autoplan, /spec, /careful, /freeze,
 /guard, /unfreeze, /gstack-upgrade, /learn.
 
+## Design intelligence (ui-ux-pro-max)
+
+Installed in `.claude/skills/` (ui-ux-pro-max + design, ui-styling, brand,
+banner-design, design-system, slides). These are description-triggered — Claude
+auto-invokes them on UI/design work (building/refactoring components, choosing
+color/typography/spacing/layout, reviewing UI code). They inform the *build*;
+gstack's `/design-review` runs the *review* pass. Update with
+`npx ui-ux-pro-max-cli update`.
+
 ## devkit
 
 This repo runs on the [agentic-dev-kit](https://github.com/numanibnmazid/agentic-dev-kit).
