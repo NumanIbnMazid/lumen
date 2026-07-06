@@ -44,3 +44,11 @@ detected language drives selectors + attribution, via the existing `LanguageDete
 seam (optional `deps.languageDetector`, `FakeLanguageDetector` for tests). Manual language never
 calls the detector; no detector → fallbackLanguage. Real Speechmatics language-ID adapter deferred
 to a follow-up (needs the vendor API shape — research before coding). Commit 3de5980.
+
+## 2026-07-06 — LUM-0034 desktop five-surface IA (devkit loop, design pass)
+Decided (design, auto): five surfaces — Live Meeting / Meetings Library / Speaker Studio /
+Automations / Settings — as a RE-IA reusing existing components under new routes (not a rewrite);
+Automations is a new top-level surface. Full spec + deep-dive UX mapping + phase C-F build sequence
+in docs/project/redesign/desktop-ia-design.md. Phase C (nav shell + five routes + scaffolds) is the
+first buildable slice. /design-shotgun visual variants deferred (theme tokens already constrain the
+visual language).

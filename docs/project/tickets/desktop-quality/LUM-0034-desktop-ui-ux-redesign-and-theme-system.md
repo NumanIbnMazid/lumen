@@ -1,6 +1,6 @@
 # LUM-0034 — Desktop UI/UX redesign and theme system
 
-**Status:** Ready (themes built; IA + five surfaces remain — phases B–F)  
+**Status:** In Progress (themes built; phase B IA design done; phases C–F build remain)  
 **Track:** desktop-quality  
 **Priority:** P0  
 **Owner:** Unassigned  
@@ -82,3 +82,9 @@ None for planning. Any implementation ticket that changes data shapes must updat
   Speaker Studio, Automations, Settings) — phases B–F. This is the active next phase after the
   paid-path spine; run `/plan-design-review` on the surface plan before implementation, and keep
   copy multilingual-first (decision 53c773e8). Status Todo → Ready.
+- 2026-07-06 — Phase B DONE (devkit loop, decision 2026-07-06 design pass): five-surface IA design
+  doc at docs/project/redesign/desktop-ia-design.md — Live Meeting / Meetings Library / Speaker
+  Studio / Automations / Settings, each with job/reuse-map/deep-dive-UX-requirements/states, plus
+  the phase C-F build sequence. Key call: re-IA reusing existing components under new routes (NOT a
+  rewrite). Phase C = nav shell + five routes + surface scaffolds (first buildable slice). Status
+  Ready → In Progress.
