@@ -1,9 +1,20 @@
 # Lumen Automation Guide
 
+> **Migration (2026-07-06):** Lumen now runs on the
+> [agentic-dev-kit](https://github.com/numanibnmazid/agentic-dev-kit) plugin.
+> Interactive/autonomous work goes through the kit — `/devkit:loop`,
+> `/devkit:doctor`, `/devkit:configure`, or `ai-loop --dry-run` (config in
+> `devkit.config.json`, mapped to preserve Lumen's exact behavior). The kit
+> adds a decision engine, Reflexion retries, learning→skillify, and a
+> cross-platform scheduler (macOS/Linux/Windows). The `scripts/ai-loop/` runner
+> below remains the **legacy CI + GitHub-sync path** and is unchanged; retiring
+> it is a separate ticket. Everything in this guide still describes the shared
+> model — tickets, tracks, risk gating, notifications — which both paths honor.
+
 How the Lumen AI Loop works and how to run it. The automation blends three tools:
 
 - **gstack** — the plan→ship engineering workflow (skills like `/office-hours`, `/plan-eng-review`, `/ship`).
-- **AI Loop** — `scripts/ai-loop/`: a dependency-free runner that picks a ticket, runs an executor on it, verifies, checkpoints, and notifies. This is what "the agent works on its own" means.
+- **AI Loop** — the devkit runner (or legacy `scripts/ai-loop/`): a dependency-free runner that picks a ticket, runs an executor on it, verifies, checkpoints, and notifies. This is what "the agent works on its own" means.
 - **OpenClaw** — the notifier (WhatsApp) and an optional side executor.
 
 **Core principle:** the repo is the memory, conversation history is a cache. Every loop turn leaves enough state on disk (`docs/project/tickets/`, `docs/project/redesign/agent-handoff.md`, `docs/project/redesign/loop-runs/`) for the next agent — or the next model/provider — to resume without reading chat history.

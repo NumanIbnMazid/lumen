@@ -42,7 +42,12 @@ docs/project/redesign/loop-runs/*
 !docs/project/redesign/loop-runs/.gitkeep
 
 # Claude Code internal files
-.claude/
+.claude/*
+# ...but track the shared plugin/marketplace config so teammates get devkit
+!.claude/settings.json
+
+# devkit AI Loop state (checkpoints, budget, learnings — machine-local)
+.devkit/
 
 # OpenClaw local workspace files (machine-local, may contain personal memory)
 /HEARTBEAT.md
