@@ -27,6 +27,7 @@ Full kit docs (philosophy, guides, commands, config reference):
   role-switch review (record in `docs/project/decisions.md`). Gate ONLY
   owner-sensitive issues — cost, billing, Paddle/payment, credentials, legal,
   destructive/irreversible actions.
-- **Commands**: `/devkit:loop` (run the loop) · `/devkit:doctor` (health) ·
-  `/devkit:configure` (notifications/scheduler) · `/devkit:sync` (updates) ·
-  `ai-loop --dry-run` (plan from shell).
+- **Commands**: `/devkit:loop` (run the loop) · `/devkit:dashboard` (visual
+  control panel for all config) · `/devkit:doctor` (health) · `/devkit:configure`
+  (notifications/scheduler) · `/devkit:sync` (updates) · `ai-loop --dry-run`
+  (plan from shell).
