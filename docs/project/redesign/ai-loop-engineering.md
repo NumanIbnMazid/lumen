@@ -1,5 +1,12 @@
 # AI Loop Engineering for Lumen
 
+> **Historical design doc.** The loop it describes now runs as the
+> [agentic-dev-kit](https://github.com/numanibnmazid/agentic-dev-kit) plugin —
+> the vendored `scripts/ai-loop/` was removed (2026-07-06). Kept as design
+> rationale; for how to run the loop today see `AUTOMATION.md` and
+> `devkit.config.json`. Module/path references below point at the original
+> vendored layout, now superseded by the kit runner.
+
 **Status:** Draft operating model  
 **Created:** 2026-07-05  
 **Related ticket:** `LUM-0040`

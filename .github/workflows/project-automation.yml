@@ -42,8 +42,20 @@ jobs:
         with:
           node-version: 20
 
+      # Fetch the agentic-dev-kit runner (this repo's automation layer) — it is
+      # not installed in CI, so we clone it shallow. Pin DEVKIT_REF to a tag for
+      # reproducibility; main tracks latest.
+      - name: Fetch devkit runner
+        if: env.LUMEN_PROJECT_TOKEN_CONFIGURED == 'true'
+        env:
+          DEVKIT_REF: main
+        run: |
+          git clone --depth 1 --branch "$DEVKIT_REF" \
+            https://github.com/numanibnmazid/agentic-dev-kit.git "$RUNNER_TMP/devkit"
+          echo "DEVKIT_HOME=$RUNNER_TMP/devkit" >> "$GITHUB_ENV"
+
       - name: Move linked LUM issues
         if: env.LUMEN_PROJECT_TOKEN_CONFIGURED == 'true'
         env:
           GH_TOKEN: ${{ secrets.LUMEN_PROJECT_TOKEN }}
-        run: node scripts/ai-loop/github-pr-status.mjs --live --from-pr-event "$GITHUB_EVENT_PATH"
+        run: node scripts/devkit.mjs github-pr-status.mjs --live --from-pr-event "$GITHUB_EVENT_PATH"

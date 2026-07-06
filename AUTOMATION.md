@@ -1,20 +1,21 @@
 # Lumen Automation Guide
 
-> **Migration (2026-07-06):** Lumen now runs on the
-> [agentic-dev-kit](https://github.com/numanibnmazid/agentic-dev-kit) plugin.
-> Interactive/autonomous work goes through the kit — `/devkit:loop`,
-> `/devkit:doctor`, `/devkit:configure`, or `ai-loop --dry-run` (config in
-> `devkit.config.json`, mapped to preserve Lumen's exact behavior). The kit
-> adds a decision engine, Reflexion retries, learning→skillify, and a
-> cross-platform scheduler (macOS/Linux/Windows). The `scripts/ai-loop/` runner
-> below remains the **legacy CI + GitHub-sync path** and is unchanged; retiring
-> it is a separate ticket. Everything in this guide still describes the shared
-> model — tickets, tracks, risk gating, notifications — which both paths honor.
+> **Now running on [agentic-dev-kit](https://github.com/numanibnmazid/agentic-dev-kit)
+> (2026-07-06).** Lumen's automation is the devkit plugin — there is no longer a
+> vendored `scripts/ai-loop/` (removed). Run the loop via `/devkit:loop`,
+> `/devkit:doctor`, `/devkit:configure`, `ai-loop --dry-run`, or the `pnpm loop*`
+> scripts (which call the installed runner through `scripts/devkit.mjs`). Config
+> lives in `devkit.config.json`, mapped to preserve Lumen's exact behavior
+> (LUM- tickets, tracks, Ready/In-Progress queue, risk gating, 1.5M cap, Project
+> "Lumen Redesign"). The kit adds a decision engine, Reflexion retries,
+> learning→skillify, and a cross-platform scheduler (macOS/Linux/Windows).
+> Prereq: run the kit installer once per machine (see the repo README).
+> The model below — tickets, tracks, risk gating, notifications — is unchanged.
 
 How the Lumen AI Loop works and how to run it. The automation blends three tools:
 
 - **gstack** — the plan→ship engineering workflow (skills like `/office-hours`, `/plan-eng-review`, `/ship`).
-- **AI Loop** — the devkit runner (or legacy `scripts/ai-loop/`): a dependency-free runner that picks a ticket, runs an executor on it, verifies, checkpoints, and notifies. This is what "the agent works on its own" means.
+- **AI Loop** — the devkit runner: a dependency-free runner that picks a ticket, runs an executor on it, verifies, checkpoints, and notifies. This is what "the agent works on its own" means. Invoked via `/devkit:loop` or `pnpm loop*` → `scripts/devkit.mjs` → the installed kit runner.
 - **OpenClaw** — the notifier (WhatsApp) and an optional side executor.
 
 **Core principle:** the repo is the memory, conversation history is a cache. Every loop turn leaves enough state on disk (`docs/project/tickets/`, `docs/project/redesign/agent-handoff.md`, `docs/project/redesign/loop-runs/`) for the next agent — or the next model/provider — to resume without reading chat history.
@@ -43,11 +44,11 @@ If that prints a line, it's loaded (a `-` in the PID column just means it's idle
 not that it's off). Stop and remove it:
 
 ```bash
-scripts/ai-loop/launchd/install.sh uninstall
+~/.agentic-dev-kit/plugins/devkit/runner/scheduler/install.sh uninstall
 ```
 
 That unloads the job and deletes its plist — the loop will not run again until you
-re-run `scripts/ai-loop/launchd/install.sh` (see §7b). To pause without uninstalling:
+re-run `~/.agentic-dev-kit/plugins/devkit/runner/scheduler/install.sh` (see §7b). To pause without uninstalling:
 
 ```bash
 launchctl bootout "gui/$(id -u)/com.lumen.ailoop"   # stops it now; re-loads on next login/reboot
@@ -70,10 +71,10 @@ pnpm loop                       # picks the top actionable ticket, shows the dec
 pnpm loop:next                  # same, as JSON
 
 # See a notification preview (nothing sent):
-pnpm loop:notify-test
+ai-loop --notify-test
 
 # Run one real turn (see "Going live" for prerequisites):
-node scripts/ai-loop/run.mjs --live
+ai-loop --live
 
 # Keep working: drain the green queue turn-after-turn until a gate/blocker/budget stop:
 pnpm loop:run -- --live                    # up to 10 turns (default)
@@ -97,14 +98,14 @@ Autonomy is a runtime setting — change it any time, no code change. Default is
 Set the mode by flag or env (flag wins):
 
 ```bash
-node scripts/ai-loop/run.mjs --live --mode hybrid
-LUMEN_LOOP_MODE=human node scripts/ai-loop/run.mjs --live
+ai-loop --live --mode hybrid
+DEVKIT_LOOP_MODE=human ai-loop --live
 ```
 
 `full` grinds the entire *green* backlog with no human input. Unattended edits to *red* tickets need one explicit opt-in:
 
 ```bash
-node scripts/ai-loop/run.mjs --live --allow-red-unattended   # or LUMEN_LOOP_ALLOW_RED=true
+ai-loop --live --allow-red-unattended   # or DEVKIT_LOOP_ALLOW_RED=true
 ```
 
 **Recommended first run:** `--mode hybrid` for a few cycles (watch it prove itself on green work, keep a human gate on red), then switch to `full`.
@@ -116,12 +117,12 @@ node scripts/ai-loop/run.mjs --live --allow-red-unattended   # or LUMEN_LOOP_ALL
 Each ticket is classified from its **title + track** (never its file path). Fail-closed: anything not affirmatively green is treated as **red**.
 
 - **Green** (low blast radius): titles about docs, fixtures, harness, board, automation, research, synthesis, metrics, runbook.
-- **Red** (high blast radius): titles about UI/UX, schema, migration, billing, payment, auth, security, vendor, sync, onboarding, entitlement — plus anything unmatched, and anything touching the loop itself (`scripts/ai-loop/`).
+- **Red** (high blast radius): titles about UI/UX, schema, migration, billing, payment, auth, security, vendor, sync, onboarding, entitlement — plus anything unmatched, and anything touching the loop itself (the devkit runner).
 
 Check how a ticket classifies:
 
 ```bash
-node scripts/ai-loop/run.mjs --dry-run --ticket LUM-0044 --json | grep risk
+ai-loop --dry-run --ticket LUM-0044 --json | grep risk
 ```
 
 ---
@@ -152,10 +153,10 @@ Nothing irreversible happens without a guard passing. The loop never auto-merges
 Default is **Claude** (`claude -p`, headless/non-interactive). Fugu-via-OpenClaw and Codex are side fallbacks.
 
 ```bash
-node scripts/ai-loop/run.mjs --live --executor claude     # default
-node scripts/ai-loop/run.mjs --live --executor openclaw   # Fugu via OpenClaw
-node scripts/ai-loop/run.mjs --live --executor codex
-# or: LUMEN_LOOP_EXECUTOR=claude
+ai-loop --live --executor claude     # default
+ai-loop --live --executor openclaw   # Fugu via OpenClaw
+ai-loop --live --executor codex
+# or: DEVKIT_LOOP_EXECUTOR=claude
 ```
 
 Note: Codex also appears in gstack `/plan-eng-review` as an optional independent "outside voice" reviewer — that is unrelated to the executor. Turn it off with `gstack-config set codex_reviews disabled`.
@@ -170,7 +171,7 @@ works independently without you picking:
   `haiku` (trivial edits) · `sonnet` (standard green work) · `opus` (complex/red code,
   investigation, review) · `fable` (hardest reasoning: architecture, planning, P0 features).
   When the **daily token budget** drops below 15%, it steps down one tier to keep working
-  cheaply. Override per run with `--model <tier|id>` or `LUMEN_LOOP_MODEL`.
+  cheaply. Override per run with `--model <tier|id>` or `DEVKIT_LOOP_MODEL`.
 
 The chosen skill + model are printed each turn and recorded in the run log.
 
@@ -190,10 +191,10 @@ Two channels: WhatsApp is primary; email is the independent fallback (and the se
 belt-and-suspenders channel for urgent alerts).
 
 ### Email (independent channel, required for live)
-`LUMEN_NOTIFY_EMAIL_CMD` points to `scripts/ai-loop/notify-email.sh`, which (1) always appends every alert to `docs/project/redesign/loop-runs/notifications.log` (gitignored, a guaranteed record) and (2) sends a **real email via Gmail SMTP** using `msmtp`.
+`DEVKIT_NOTIFY_EMAIL_CMD` points to `~/.agentic-dev-kit/plugins/devkit/runner/notify-email.sh`, which (1) always appends every alert to `docs/project/redesign/loop-runs/notifications.log` (gitignored, a guaranteed record) and (2) sends a **real email via Gmail SMTP** using `msmtp`.
 
 ```bash
-export LUMEN_NOTIFY_EMAIL_CMD="$PWD/scripts/ai-loop/notify-email.sh"
+export DEVKIT_NOTIFY_EMAIL_CMD="~/.agentic-dev-kit/plugins/devkit/runner/notify-email.sh"
 ```
 
 **Why msmtp + Gmail:** completely free (uses your own Gmail, no third-party service, no domain), reliable delivery, and the secret never touches disk — it lives in the macOS Keychain.
@@ -210,11 +211,11 @@ export LUMEN_NOTIFY_EMAIL_CMD="$PWD/scripts/ai-loop/notify-email.sh"
 That's it — `msmtp` (config at `~/.msmtprc`) reads the password from the Keychain on demand. Test it:
 
 ```bash
-echo "test body" | scripts/ai-loop/notify-email.sh numanibnmazid@gmail.com "[Lumen AI Loop] test"
+echo "test body" | ~/.agentic-dev-kit/plugins/devkit/runner/notify-email.sh numanibnmazid@gmail.com "[Lumen AI Loop] test"
 # check your inbox; msmtp errors (if any) land in loop-runs/msmtp-errors.log
 ```
 
-If msmtp isn't set up or a send fails, the loop still records every alert in `notifications.log` — a send failure never breaks the loop. To switch providers (Resend/Postmark), change only the send block in `notify-email.sh`. Optional: `LUMEN_NOTIFY_EMAIL_TO` overrides the recipient.
+If msmtp isn't set up or a send fails, the loop still records every alert in `notifications.log` — a send failure never breaks the loop. To switch providers (Resend/Postmark), change only the send block in `notify-email.sh`. Optional: `DEVKIT_NOTIFY_EMAIL_TO` overrides the recipient.
 
 ### WhatsApp (via OpenClaw)
 WhatsApp routes through your OpenClaw gateway. **It must be linked first** (one-time):
@@ -229,17 +230,17 @@ Until linked, WhatsApp sends fail with `No active WhatsApp Web listener` — whi
 Preview what a notification looks like without sending:
 
 ```bash
-pnpm loop:notify-test
+ai-loop --notify-test
 ```
 
 ---
 
 ## 7. Going live (checklist)
 
-1. **Email fallback set:** `export LUMEN_NOTIFY_EMAIL_CMD="$PWD/scripts/ai-loop/notify-email.sh"` (or pass `--allow-notify-spof` to consciously skip — not recommended).
+1. **Email fallback set:** `export DEVKIT_NOTIFY_EMAIL_CMD="~/.agentic-dev-kit/plugins/devkit/runner/notify-email.sh"` (or pass `--allow-notify-spof` to consciously skip — not recommended).
 2. **Clean worktree:** commit or stash first. The loop refuses to run dirty so it never commits your uncommitted edits.
 3. **Pick a target:** default picks the top actionable ticket; add `--ticket LUM-####` to target one.
-4. Run: `node scripts/ai-loop/run.mjs --live` (add `--mode hybrid` for your first cycles).
+4. Run: `ai-loop --live` (add `--mode hybrid` for your first cycles).
 
 ---
 
@@ -249,8 +250,8 @@ So work continues **without any editor or app open**, a macOS LaunchAgent runs t
 a schedule:
 
 ```bash
-scripts/ai-loop/launchd/install.sh            # install + load (runs every 30 min)
-scripts/ai-loop/launchd/install.sh uninstall  # stop + remove
+~/.agentic-dev-kit/plugins/devkit/runner/scheduler/install.sh            # install + load (runs every 30 min)
+~/.agentic-dev-kit/plugins/devkit/runner/scheduler/install.sh uninstall  # stop + remove
 ```
 
 It runs `loop-continuous.mjs --live` and is **green-only by design** (no
@@ -284,7 +285,7 @@ the queue-driven continuation prompt. Properties:
 
 ## 8. Token & credit limits
 
-- **Daily token budget** (persistent, crash-safe): the loop tallies estimated tokens per UTC day in `docs/project/redesign/loop-runs/loop-state.json` and stops when it hits the cap (default 1.5M; set `LUMEN_LOOP_DAILY_CAP`). Retries are deduped so they don't double-count. Resets at UTC midnight.
+- **Daily token budget** (persistent, crash-safe): the loop tallies estimated tokens per UTC day in `docs/project/redesign/loop-runs/loop-state.json` and stops when it hits the cap (default 1.5M; set `DEVKIT_LOOP_DAILY_CAP`). Retries are deduped so they don't double-count. Resets at UTC midnight.
 - **Per-run context budget:** `--token-limit` (default 200000) bounds the context bundle.
 - **Provider credit / rate limits:** the loop detects them from executor output and **notifies you first** (it never silently sleeps). If a reset time is clearly parseable it can schedule a retry; otherwise it stops with the exact resume command.
 
@@ -376,15 +377,15 @@ Lumen Status → + add option) and the sync will use it.
 ## 11. Command reference
 
 ```
-node scripts/ai-loop/run.mjs [flags]
+ai-loop [flags]
 
   --dry-run                 plan only, no side effects (default)
   --live                    real execution (needs the going-live checklist)
   --ticket LUM-####         target a specific ticket
-  --mode full|hybrid|human  autonomy level (default full; env LUMEN_LOOP_MODE)
-  --executor claude|openclaw|codex   who writes the code (default claude; env LUMEN_LOOP_EXECUTOR)
-  --model haiku|sonnet|opus|fable    force a model (default: auto by task + budget; env LUMEN_LOOP_MODEL)
-  --allow-red-unattended    let `full` run red/unknown tickets unattended (env LUMEN_LOOP_ALLOW_RED)
+  --mode full|hybrid|human  autonomy level (default full; env DEVKIT_LOOP_MODE)
+  --executor claude|openclaw|codex   who writes the code (default claude; env DEVKIT_LOOP_EXECUTOR)
+  --model haiku|sonnet|opus|fable    force a model (default: auto by task + budget; env DEVKIT_LOOP_MODEL)
+  --allow-red-unattended    let `full` run red/unknown tickets unattended (env DEVKIT_LOOP_ALLOW_RED)
   --allow-notify-spof       skip the email-fallback requirement (not recommended)
   --token-limit N           per-run context token bound (default 200000)
   --json                    machine-readable output
@@ -393,14 +394,14 @@ node scripts/ai-loop/run.mjs [flags]
 pnpm scripts:
   pnpm loop                 = run.mjs --dry-run
   pnpm loop:next            = run.mjs --dry-run --json
-  pnpm loop:notify-test     = run.mjs --notify-test
+  ai-loop --notify-test     = ai-loop --notify-test
   pnpm loop:test            = run the ai-loop unit tests
   pnpm loop:github-sync[:live]        mirror tickets to GitHub Issues/Projects
   pnpm loop:github-pr-status[:live]   move project columns on PR status
 
 Environment:
-  LUMEN_LOOP_MODE, LUMEN_LOOP_EXECUTOR, LUMEN_LOOP_MODEL, LUMEN_LOOP_ALLOW_RED,
-  LUMEN_LOOP_DAILY_CAP, LUMEN_NOTIFY_EMAIL_CMD, LUMEN_NOTIFY_EMAIL_TO
+  DEVKIT_LOOP_MODE, DEVKIT_LOOP_EXECUTOR, DEVKIT_LOOP_MODEL, DEVKIT_LOOP_ALLOW_RED,
+  DEVKIT_LOOP_DAILY_CAP, DEVKIT_NOTIFY_EMAIL_CMD, DEVKIT_NOTIFY_EMAIL_TO
 ```
 
 ---
@@ -408,7 +409,7 @@ Environment:
 ## 12. Safety guarantees (true in every mode, including `full`)
 
 - Fail-closed classification (unknown → red).
-- The loop never edits its own code (`scripts/ai-loop/`) unattended.
+- The loop never edits its own code (the devkit runner) unattended.
 - Refuses to start on a dirty worktree.
 - Runs each ticket's `## Verification` commands; a failure blocks the commit.
 - Diff-scope guard (declared globs) + secret scan before any commit or notification.
@@ -422,12 +423,12 @@ Environment:
 
 | Symptom | Cause / fix |
 |---------|-------------|
-| `LIVE preflight failed: notify SPOF (A2)` | Set `LUMEN_NOTIFY_EMAIL_CMD`, or pass `--allow-notify-spof`. |
+| `LIVE preflight failed: notify SPOF (A2)` | Set `DEVKIT_NOTIFY_EMAIL_CMD`, or pass `--allow-notify-spof`. |
 | `LIVE preflight failed: worktree is dirty` | Commit or stash your changes first. |
 | WhatsApp not received | Not linked. Run `openclaw channels login --channel whatsapp`. |
 | Email not received | `notify-email.sh` logs locally by default; wire a real provider in its send line. |
 | Every ticket gates in `full` | They're classified red (product work). Use `--allow-red-unattended`, or run them yourself. |
-| `Daily token budget reached` | Cap hit for the UTC day; raise `LUMEN_LOOP_DAILY_CAP` or wait for reset. |
+| `Daily token budget reached` | Cap hit for the UTC day; raise `DEVKIT_LOOP_DAILY_CAP` or wait for reset. |
 | Loop picks nothing | No `Ready`/`In Progress` ticket on the board. |
 
 ---

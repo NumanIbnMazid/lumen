@@ -15,17 +15,25 @@ Historical decisions predating this log live in
 - **Reversible**: yes/no + how
 -->
 
-## 2026-07-06 — Adopt agentic-dev-kit as Lumen's automation layer
-- **Ticket**: (migration — chore/adopt-devkit)
+## 2026-07-06 — Fully retire scripts/ai-loop; devkit is the sole automation
+- **Ticket**: (migration — chore/adopt-devkit, merged to redesign)
 - **Role**: engineering
-- **Decision**: Wire Lumen to the devkit plugin via `devkit.config.json` +
-  `.claude/settings.json`, mapping Lumen's existing conventions (LUM- prefix,
-  tracks, Ready/In-Progress work queue, risk keywords, 1.5M cap, owner
-  contacts). Kept `scripts/ai-loop/` as the legacy CI/GitHub-sync path.
-- **Rationale**: The kit runner reproduces Lumen's exact selection behavior
-  (verified: identical `LUM-0013 red gate` output) while adding the decision
-  engine, Reflexion retries, learning→skillify, and cross-platform scheduler.
-  Retiring `scripts/ai-loop/` and rewiring CI/GitHub-sync is deferred (red-zone,
-  separate ticket).
-- **Reversible**: yes — delete `devkit.config.json` + `.claude/settings.json`;
-  `scripts/ai-loop/` remains fully functional.
+- **Decision**: Removed the vendored `scripts/ai-loop/` runner (40 files)
+  entirely. Devkit is now Lumen's only automation layer. Everything still needed
+  was adopted into it: (1) `pnpm loop*` scripts + CI now call the installed kit
+  runner through a tiny locator `scripts/devkit.mjs`; (2) GitHub sync + PR-status
+  automation run on the devkit runner's `github-sync.mjs`/`github-pr-status.mjs`,
+  configured via `devkit.config.json` `github` block (owner NumanIbnMazid,
+  project "Lumen Redesign" #2, field "Lumen Status" — derived automatically from
+  project name); (3) `.github/workflows/project-automation.yml` clones the kit in
+  CI and invokes it. Config maps Lumen's conventions (LUM- prefix, tracks,
+  Ready/In-Progress queue, risk keywords, 1.5M cap, contacts).
+- **Rationale**: Two parallel runners are a maintenance trap. The devkit runner
+  is a faithful superset — verified identical selection (`LUM-0013 red gate`) and
+  identical GitHub-sync plan (Project "Lumen Redesign", field "Lumen Status", all
+  53 tickets) via dry-run — and adds the decision engine, Reflexion retries,
+  learning→skillify, and cross-platform scheduler. No behavior lost.
+- **Reversible**: yes — `git revert` the merge restores `scripts/ai-loop/`.
+- **Not done live**: GitHub Project mutation was verified dry-run only; the first
+  live `github-sync` / CI PR-status run mutates the real Project — left to run in
+  Lumen's own CI on real PR events (owner-controlled), not triggered here.
