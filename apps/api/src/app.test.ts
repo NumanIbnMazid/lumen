@@ -10,6 +10,7 @@ import { generateSignerKeys, verifyPayload } from './crypto/signing.js';
 import { InMemoryStore } from './db/memory.js';
 import type { ApiEnv } from './env.js';
 import { FakeBatchTranscriber } from './providers/batch.js';
+import { FakeLanguageDetector } from './providers/language.js';
 import { FakeLlmGateway } from './providers/llm.js';
 import { FakeSpeechmaticsMinter } from './providers/speechmatics.js';
 
@@ -645,6 +646,75 @@ describe('/transcribe/batch', () => {
     const body = (await res.json()) as { jobId: string; transcript: { results: unknown[] } };
     expect(body.jobId).toContain('fake-batch'); // still the same underlying transcriber
     expect(body.transcript.results.length).toBeGreaterThan(0);
+  });
+
+  const batchForm = (language: string) => {
+    const form = new FormData();
+    form.set('meetingId', 'm-lang');
+    form.set('durationSeconds', '20');
+    form.set('language', language);
+    form.set('fallbackLanguage', 'en');
+    form.set('reprocess', 'false');
+    form.set('audio', new Blob([new Uint8Array([1, 2, 3])], { type: 'audio/wav' }), 'a.wav');
+    return form;
+  };
+  const postBatch = (deps: AppDeps, language: string) =>
+    createApp(deps).request('/transcribe/batch', {
+      method: 'POST',
+      headers: { authorization: 'Bearer tok-pro' },
+      body: batchForm(language),
+    });
+
+  it('auto-detects the language and routes it through the resolver (LUM-0051)', async () => {
+    // Detector reports Bengali → the effective language is `bn`, which hits the
+    // bn quality selector, and the response records the detection.
+    const deps: AppDeps = {
+      ...makeDeps(),
+      routingPolicy: defaultRoutingPolicy(NOW),
+      languageDetector: new FakeLanguageDetector('bn'),
+    };
+    const res = await postBatch(deps, 'auto');
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      language: string;
+      declaredLanguage: string;
+      detectedLanguage: string | null;
+      jobId: string;
+    };
+    expect(body.declaredLanguage).toBe('auto');
+    expect(body.detectedLanguage).toBe('bn');
+    expect(body.language).toBe('bn'); // effective language used for routing/attribution
+    expect(body.jobId).toContain('fake-batch');
+  });
+
+  it('falls back to fallbackLanguage for auto when no detector is wired', async () => {
+    const deps: AppDeps = { ...makeDeps(), routingPolicy: defaultRoutingPolicy(NOW) };
+    const res = await postBatch(deps, 'auto');
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { language: string; detectedLanguage: string | null };
+    expect(body.language).toBe('en'); // fallbackLanguage
+    expect(body.detectedLanguage).toBeNull();
+  });
+
+  it('honors a manual language and never calls the detector', async () => {
+    let called = false;
+    const detector = {
+      async detectLanguage() {
+        called = true;
+        return { primaryLanguage: 'bn', languages: [{ language: 'bn', confidence: 1 }] };
+      },
+    };
+    const deps: AppDeps = {
+      ...makeDeps(),
+      routingPolicy: defaultRoutingPolicy(NOW),
+      languageDetector: detector,
+    };
+    const res = await postBatch(deps, 'en');
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { language: string; detectedLanguage: string | null };
+    expect(body.language).toBe('en');
+    expect(body.detectedLanguage).toBeNull();
+    expect(called).toBe(false);
   });
 });
 
