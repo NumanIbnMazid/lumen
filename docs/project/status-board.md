@@ -1,6 +1,6 @@
 # Lumen ticket status board
 
-**Updated:** 2026-07-05 (LUM-0031 competitive synthesis moved to In Review)
+**Updated:** 2026-07-06 (LUM-0054 slice 1 landed → In Progress)
 **Rule:** Update this board whenever a ticket status changes.
 
 ## Done
@@ -38,6 +38,7 @@
 | [LUM-0013](./tickets/dashboard-landing/LUM-0013-dashboard-performance-and-data-loading.md) | Dashboard performance and data loading | dashboard-landing | P1 | Cancellation/pagination baseline done; bulk summaries remain. |
 | [LUM-0019](./tickets/desktop-quality/LUM-0019-ui-ux-consistency-pass.md) | UI/UX consistency pass | desktop-quality | P1 | Token usage improving; full UX review remains. |
 | [LUM-0022](./tickets/operations/LUM-0022-observability-and-diagnostics.md) | Observability and diagnostics | operations | P1 | Partial diagnostics exist; cloud metrics/tracing remain. |
+| [LUM-0054](./tickets/desktop-quality/LUM-0054-persist-per-meeting-language.md) | Persist per-meeting transcription + detected language | desktop-quality | P1 | Slice 1: meeting-table language columns + DB api + Turso schema landed (9ac2c99). Next: write at record/post-meeting, surface on SessionRow, place LanguageChip. |
 
 ## In Review
 
@@ -73,7 +74,6 @@
 | [LUM-0051](./tickets/desktop-quality/LUM-0051-language-auto-detect-and-manual-selection.md) | Language auto-detect + manual selection (multilingual-first) | desktop-quality | P0 |
 | [LUM-0052](./tickets/dashboard-landing/LUM-0052-conversation-analytics.md) | Conversation analytics (talk-time, speaker stats) | dashboard-landing | P1 |
 | [LUM-0053](./tickets/dashboard-landing/LUM-0053-collaborative-annotations.md) | Collaborative annotations (comments, highlights, action items) | dashboard-landing | P1 |
-| [LUM-0054](./tickets/desktop-quality/LUM-0054-persist-per-meeting-language.md) | Persist per-meeting transcription + detected language | desktop-quality | P1 |
 
 ## Blocked
 
