@@ -67,3 +67,12 @@ mirrored in Turso per LUM-0033) plus DB accessors + a round-trip test — WITHOU
 can't regress reads; deferring the read-model + write-site wiring to slice 2 keeps each turn
 independently verifiable and reviewable. Non-owner-gated (no cost/billing/data-loss surface).
 Commit 9ac2c99.
+
+## 2026-07-06 — LUM-0054 slice 2(c): read-model surfacing before write sites (devkit loop)
+Decided (eng, auto): surface `declared_language`/`detected_language` on the `MeetingRow` read model
+(all 4 query sites) as an independent slice BEFORE wiring the write sites. The columns read null
+until slice 2(a/b) writes them, but exposing them on the read model is additive, verifiable, and
+unblocks the LanguageChip UI + a language filter independently of the record-start/post-meeting
+plumbing (which touches more entangled command handlers). Verified single-threaded (118/118 db);
+the parallel failures are a pre-existing test-isolation bug (task_b4d8fb37), not a regression.
+Commit 98bf28c.

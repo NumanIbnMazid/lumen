@@ -617,20 +617,32 @@ capture dial (transcript/audio choice), pause widget, cap warnings, view-old-not
    were deliberately NOT touched — surfacing on the read model is slice 2. Decided via /plan-eng-review
    lens (schema-additive, non-owner-gated, columns are nullable so no backfill needed).
 
-32. [NEXT] LUM-0054 slice 2 — wire the write sites + surface on the read model. (a) Write
-   `declared_language` at recording start from the active transcription setting (call
-   `set_meeting_languages(id, Some(setting), None)` at the meeting-insert / record-start site —
-   `insert_meeting()` is at db/mod.rs:3386). (b) Post-meeting, write `detected_language` from the
-   LUM-0051 batch response's `detectedLanguage` (needs the batch-response plumbing into the desktop
-   post-meeting path — `apps/desktop/src-tauri/src/post_meeting.rs`). (c) Add `declared_language` +
-   `detected_language` to `SessionRow` (struct at db/mod.rs:594) and the 4 SELECT sites
-   (4120/4205/4243/4320 pre-slice-1 line numbers — re-grep). Add a Rust test that a meeting inserted
-   with a language surfaces it on `list_meetings()`/`get_meeting()`. Verify cargo test + `pnpm
-   --filter @lumen/desktop typecheck`. THEN (slice 3) place `<LanguageChip
+32. [DONE via devkit loop 2026-07-06, commit 98bf28c] LUM-0054 slice 2(c) — surfaced the language on
+   the read model. Added `declared_language` + `detected_language` (optional, camelCase serde,
+   omitted when null) to `MeetingRow` (struct at db/mod.rs:596) and threaded the two columns through
+   ALL FOUR query sites: `list_meetings`, `search_meetings` (both the `filtered` CTE inner select
+   and the outer `f.` select), `get_meeting`, `list_trashed_meetings` — appended after the `{audio}`
+   block as SELECT indices 13/14. Extended the round-trip test to assert `get_meeting` +
+   `list_meetings` surface the persisted language. cargo test green single-threaded (118/118 db).
+   ⚠️ Discovered a PRE-EXISTING parallel test-isolation bug: 2–3 db tests fail only under default
+   parallel `cargo test` (shared process-global sign-in scope via `meeting_list_scope_user_id()`);
+   all pass in isolation and with `--test-threads=1`, and one of them fails on committed HEAD too.
+   Flagged as a separate task (task_b4d8fb37) — NOT a regression from this slice.
+
+33. [NEXT] LUM-0054 slice 2(a/b) — wire the WRITE sites (columns currently read null). (a) Write
+   `declared_language` at recording start from the active transcription setting: call
+   `set_meeting_languages(meeting_id, Some(setting_language), None)` right after the meeting is
+   created — `insert_meeting()` is at db/mod.rs:3386; find the command/handler that calls it at
+   record-start and thread the current transcription-language setting through. (b) Post-meeting,
+   write `detected_language` from the LUM-0051 batch response's `detectedLanguage` — plumb it into
+   the desktop post-meeting path (`apps/desktop/src-tauri/src/post_meeting.rs` /
+   `batch_transcript_persist.rs`) and call `set_meeting_languages(id, declared, Some(detected))`.
+   Add a Rust test that a recorded meeting surfaces its declared language via `get_meeting`. Verify
+   cargo test + `pnpm --filter @lumen/desktop typecheck`. THEN (slice 3) place `<LanguageChip
    selected={session.declaredLanguage} detected={session.detectedLanguage} />` on SessionDetail +
-   optional Meetings Library language filter. Non-owner-gated; decide via /plan-eng-review lens.
-   Alternatives if a write-site is entangled: (b) Speaker Studio sound-clip-naming affordance;
-   (c) Meetings Library language-filter UI (also needs this slice's SessionRow fields).
+   optional Meetings Library language filter (the read-model fields now exist). Non-owner-gated;
+   decide via /plan-eng-review lens. Alternatives if a write-site is entangled: Speaker Studio
+   sound-clip-naming affordance; Meetings Library language-filter UI (now unblocked by slice 2(c)).
 
 15. [AFTER 14] Vendor-routing EDITOR slice: edit mode on VendorRoutingPage (change primary/
    fallbacks/selectors per capability) → POST /admin/routing-policy/preview panel (show margin
