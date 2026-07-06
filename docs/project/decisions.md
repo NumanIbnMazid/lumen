@@ -52,3 +52,9 @@ Automations is a new top-level surface. Full spec + deep-dive UX mapping + phase
 in docs/project/redesign/desktop-ia-design.md. Phase C (nav shell + five routes + scaffolds) is the
 first buildable slice. /design-shotgun visual variants deferred (theme tokens already constrain the
 visual language).
+
+## 2026-07-06 — defer LanguageChip placement to LUM-0054 (devkit loop)
+Decided (eng, auto): the meeting record carries no language field, so placing the LanguageChip
+correctly requires persisting per-meeting declared+detected language (new ticket LUM-0054, Rust
+DB + sync + TS). A global-setting proxy would mislabel historical meetings — rejected. This turn's
+clean slice was the contract-parity test guarding the sync/paid-path wire schemas. Commit 25978a9.
