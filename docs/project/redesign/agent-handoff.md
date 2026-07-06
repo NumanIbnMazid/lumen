@@ -582,16 +582,22 @@ capture dial (transcript/audio choice), pause widget, cap warnings, view-old-not
    Library / Speaker Studio / Automations / Settings, each mapped to existing components + deep-dive
    UX + states, with phase C-F build sequence. LUM-0034 → In Progress.
 
-28. [NEXT] LUM-0034 phase C — nav shell + five routes (the first buildable UI slice, bounded/low
-   risk per design D3). apps/desktop only: add a left-rail nav component (5 destinations: /live
-   /meetings /speakers /automations /settings) using packages/ui tokens + data-theme (no hardcoded
-   colors); re-point App.tsx routes to the five surfaces, mapping existing pages under new paths
-   (Home→/live, SessionsList/SessionDetail/TrashList→/meetings, VoicesLibrary→/speakers,
-   Settings/Account→/settings, new empty Automations scaffold at /automations); keep old routes as
-   redirects so nothing 404s. Do NOT restyle the surface internals yet (that's phases D-F) — this
-   slice is IA + nav only. Verify `pnpm --filter @lumen/desktop typecheck` + tests (add a nav render
-   test + a route-map test). Read desktop-ia-design.md first. If a surface's existing page is
-   entangled such that re-routing risks breakage, scaffold a thin wrapper route and note it.
+28. [DONE via devkit loop 2026-07-06] LUM-0034 phase C — five-surface nav shell (commit 352e730).
+   Sidebar NAV reshaped to Live/Meetings/Speakers/Automations/Settings (exported `NAV_DESTINATIONS`
+   for testable IA); kept existing route paths (Live=`/`, Meetings=`/sessions`, Speakers=
+   `/voices-library`) + added new-IA aliases (`/live` `/meetings` `/speakers`) + `/automations`
+   scaffold page with a designed empty state. No surface internals restyled (phases D-F). 5 files,
+   +2 tests (nav IA + Automations render), 361 desktop tests pass, typecheck clean.
+
+29. [NEXT] LUM-0034 phase D — Live Meeting surface polish, ONE bounded piece (read desktop-ia-
+   design.md §1 + deep-dive Live Meeting reqs first). Best first sub-slice: the LANGUAGE CHIP on the
+   Live surface — a small control showing "Auto" (with the detected language once resolved) or a
+   manual language pick, wired to the LUM-0051 batch `auto`/manual contract + settings default.
+   Pure-ish: a `LanguageChip` component (packages/ui tokens) + the supported-language list (reuse/
+   share the landing SUPPORTED_LANGUAGE_TAGS concept or a desktop constant) + a render/interaction
+   test. Keep it to the control + wiring to the setting; do NOT rebuild the whole Live surface.
+   Alternatives if that's blocked: (b) Meetings Library search-filter shell; (c) Speaker Studio
+   sound-clip-naming affordance (the differentiator, but bigger). Recommendation: (a).
 
 15. [AFTER 14] Vendor-routing EDITOR slice: edit mode on VendorRoutingPage (change primary/
    fallbacks/selectors per capability) → POST /admin/routing-policy/preview panel (show margin
