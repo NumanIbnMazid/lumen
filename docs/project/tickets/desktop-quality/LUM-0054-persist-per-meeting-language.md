@@ -1,6 +1,6 @@
 # LUM-0054 — Persist per-meeting transcription + detected language
 
-**Status:** In Progress  
+**Status:** In Review  
 **Track:** desktop-quality  
 **Priority:** P1  
 **Owner:** Unassigned  
@@ -39,10 +39,12 @@ actually used, plus the auto-detected language when `auto` was selected.
 - Per-utterance language tagging.
 
 ## Acceptance criteria
-- [ ] A meeting recorded with a manual language shows that language on detail regardless of the
-      current setting.
-- [ ] An `auto` meeting shows "Auto · <detected>" once detection resolved.
-- [ ] Rust + desktop typecheck/tests green.
+- [x] A meeting recorded with a manual language shows that language on detail regardless of the
+      current setting. _(Code complete: declared written at record-start from settings; chip reads the
+      persisted value, not the live setting. Live-QA confirmation pending.)_
+- [x] An `auto` meeting shows "Auto · <detected>" once detection resolved. _(Code complete: detected
+      written post-meeting from Speechmatics metadata; chip renders "Auto · <detected>". Live-QA pending.)_
+- [x] Rust + desktop typecheck/tests green.
 
 ## Notes / updates
 - 2026-07-06 — Created from LUM-0034 phase D scope discovery (meeting record lacks a language field).
@@ -54,6 +56,11 @@ actually used, plus the auto-detected language when `auto` was selected.
 - 2026-07-06 — Slice 2(a/b) landed (41b65f1): `declared_language` written at record-start from
   `settings.transcription_language`; `detected_language` written post-meeting from the Speechmatics
   language-identification metadata (preserving declared). The full storage→read-model→write path is
-  live; recorded meetings now carry real language data. **Remaining:** slice 3 — place the
-  `LanguageChip` on SessionDetail (+ optional Meetings Library language filter). Then acceptance
-  criteria 1 & 2 are UI-verifiable.
+  live; recorded meetings now carry real language data.
+- 2026-07-06 — Slice 3 landed (789b8ff): `LanguageChip` placed in the SessionDetail meta row
+  (`declaredLanguage`/`detectedLanguage` added to the `SessionRow` TS type). Renders manual language,
+  "Auto · <detected>", or nothing for legacy meetings. Chip is token-themed → theme parity is
+  automatic. Desktop typecheck + LanguageChip tests green. → **In Review**: all acceptance criteria
+  met in code; the only remaining step is a live-QA pass (record a manual + an auto meeting, confirm
+  the chip) — that needs real audio (owner-gated per LUM-0032). **Optional follow-up (not blocking):**
+  a Meetings Library language filter (`search_meetings` already carries the columns).

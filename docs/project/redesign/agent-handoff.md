@@ -640,19 +640,33 @@ capture dial (transcript/audio choice), pause widget, cap warnings, view-old-not
    preserve-declared behavior. cargo test 119/119 db (single-threaded) + `pnpm --filter @lumen/desktop
    typecheck` green. The full storage→read-model→write path is now live; columns carry real data.
 
-34. [NEXT] LUM-0054 slice 3 — the UI (LanguageChip already built, commit 5a4429b). `MeetingRow`
-   now serializes `declaredLanguage` / `detectedLanguage` (camelCase, omitted when null). (a) On
-   SessionDetail (the meeting detail page — find the component rendering a single session's header;
-   likely `apps/desktop/src/pages/` SessionDetail/MeetingDetail), place `<LanguageChip
-   selected={session.declaredLanguage} detected={session.detectedLanguage} />` near the title/meta
-   row; render nothing when both are absent (legacy meetings). Use `languageLabel(code)` from
-   `apps/desktop/src/lib/transcriptionLanguageOptions.ts` for display; show "Auto · <detected>" when
-   declared==='auto' && detected. (b) OPTIONAL follow-up: a language filter in the Meetings Library
-   search bar (the read-model field + `search_meetings` now support it — a WHERE clause + a filter
-   chip). Add/extend a desktop component test. Verify `pnpm --filter @lumen/desktop typecheck` +
-   tests. This is a UI slice → do a design pass (tokens/theme parity across midnight/eclipse/
-   daybreak) before building. Non-owner-gated; decide via /plan-design-review + /plan-eng-review lens.
-   This CLOSES LUM-0054 and unblocks the LUM-0034 phase-D language surfacing.
+34. [DONE via devkit loop 2026-07-06, commit 789b8ff] LUM-0054 slice 3 — the UI. Added
+   `declaredLanguage` / `detectedLanguage` to the `SessionRow` TS type (mirrors the Rust MeetingRow
+   serde fields) and placed `<LanguageChip selected={session.declaredLanguage}
+   detected={session.detectedLanguage ?? null} />` in the SessionDetail meta row (date · duration ·
+   chip), guarded on `session.declaredLanguage` so legacy meetings render nothing. The chip (built
+   commit 5a4429b) already renders "Auto · <detected>" / manual label and is token-themed → theme
+   parity automatic (no design pass needed). exactOptionalPropertyTypes required `?? null` on the
+   detected prop. Desktop typecheck + LanguageChip tests (3) green. **LUM-0054 → In Review**: whole
+   storage→read-model→write→UI path shipped; all 3 acceptance criteria met in code, only live-QA
+   (real audio, owner-gated per LUM-0032) remains.
+
+35. [NEXT] Advance LUM-0034 phase D/E or the optional LUM-0054 Library filter — pick the highest-value
+   bounded slice. Candidates, in rough priority:
+   (a) **Meetings Library language filter** (finishes LUM-0054's optional follow-up + LUM-0034 phase-D
+   Library polish): the `SessionRow` now carries `declaredLanguage`/`detectedLanguage` and
+   `search_meetings` already SELECTs them. Add a language filter chip/dropdown to the Meetings Library
+   (`apps/desktop/src/pages/SessionsList.tsx`) that filters the rendered list client-side by language
+   (cheap — no new query), and show the `<LanguageChip>` on each session card for consistency with
+   SessionDetail. Component test + typecheck.
+   (b) **LUM-0034 phase E — Speaker Studio** surface (the five-surface IA's `/voices-library`):
+   review `docs/project/redesign/desktop-ia-design.md` + the competitive deep-dive's Speaker sections,
+   then take one bounded build slice (e.g. the sound-clip naming affordance, or the speaker-merge UX).
+   (c) **LUM-0034 phase F — Automations** surface: the `Automations.tsx` scaffold exists (empty
+   state) — wire the first real automation card per the deep-dive's Adopt list.
+   Route: UI → design-token parity check + component test; feature → /devkit:tdd. Non-owner-gated;
+   decide via /plan-design-review + /plan-eng-review lens. Owner-gated (do NOT auto-do): real
+   Bengali/code-switch benchmark audio, account/infra, LUM-0034 visual-taste calls.
 
 15. [AFTER 14] Vendor-routing EDITOR slice: edit mode on VendorRoutingPage (change primary/
    fallbacks/selectors per capability) → POST /admin/routing-policy/preview panel (show margin
