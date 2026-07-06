@@ -17,6 +17,8 @@ Available skills: /office-hours, /plan-ceo-review, /plan-eng-review, /plan-desig
 
 This repo runs on the [agentic-dev-kit](https://github.com/numanibnmazid/agentic-dev-kit).
 Loop config: `devkit.config.json`. Automation guide: `AUTOMATION.md`.
+Full kit docs (philosophy, guides, commands, config reference):
+[docs/index.md](https://github.com/numanibnmazid/agentic-dev-kit/blob/main/docs/index.md).
 - **Ticket-first**: every change needs a `LUM-####` ticket in `docs/project/tickets/`.
   A ticket enters the loop's work queue only at status **Ready** or **In Progress**
   (Todo is backlog — promote it to Ready to schedule it).
