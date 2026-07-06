@@ -62,5 +62,8 @@ actually used, plus the auto-detected language when `auto` was selected.
   "Auto · <detected>", or nothing for legacy meetings. Chip is token-themed → theme parity is
   automatic. Desktop typecheck + LanguageChip tests green. → **In Review**: all acceptance criteria
   met in code; the only remaining step is a live-QA pass (record a manual + an auto meeting, confirm
-  the chip) — that needs real audio (owner-gated per LUM-0032). **Optional follow-up (not blocking):**
-  a Meetings Library language filter (`search_meetings` already carries the columns).
+  the chip) — that needs real audio (owner-gated per LUM-0032).
+- 2026-07-06 — Optional follow-up landed (4001a17): Meetings Library language filter (client-side,
+  no new query) + `LanguageChip` on each session card. Filter/derivation extracted to a pure
+  `sessionLanguageFilter` lib with 7 unit tests. Feature scope now fully built; still In Review
+  pending the same live-QA pass.
