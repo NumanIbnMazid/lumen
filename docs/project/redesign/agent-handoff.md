@@ -589,15 +589,26 @@ capture dial (transcript/audio choice), pause widget, cap warnings, view-old-not
    scaffold page with a designed empty state. No surface internals restyled (phases D-F). 5 files,
    +2 tests (nav IA + Automations render), 361 desktop tests pass, typecheck clean.
 
-29. [NEXT] LUM-0034 phase D — Live Meeting surface polish, ONE bounded piece (read desktop-ia-
-   design.md §1 + deep-dive Live Meeting reqs first). Best first sub-slice: the LANGUAGE CHIP on the
-   Live surface — a small control showing "Auto" (with the detected language once resolved) or a
-   manual language pick, wired to the LUM-0051 batch `auto`/manual contract + settings default.
-   Pure-ish: a `LanguageChip` component (packages/ui tokens) + the supported-language list (reuse/
-   share the landing SUPPORTED_LANGUAGE_TAGS concept or a desktop constant) + a render/interaction
-   test. Keep it to the control + wiring to the setting; do NOT rebuild the whole Live surface.
-   Alternatives if that's blocked: (b) Meetings Library search-filter shell; (c) Speaker Studio
-   sound-clip-naming affordance (the differentiator, but bigger). Recommendation: (a).
+29. [DONE via devkit loop 2026-07-06] LUM-0034 phase D — LanguageChip (commit 5a4429b). Existing
+   code leverage: desktop already has the transcriptionLanguage setting + picker; the real gap was
+   SURFACING the detected language. Added `languageLabel()` (base-tag aware, unknown→upper-case) +
+   read-only `LanguageChip` (manual → language; auto → "Auto" then "Auto · <detected>" per the
+   Fireflies/deep-dive requirement). +6 tests, 367 desktop pass, typecheck clean. NOTE: the chip is
+   built + tested but not yet PLACED on the Live/meeting-detail surface, and the pipeline doesn't
+   yet thread `detectedLanguage` (from the LUM-0051 batch response) to the UI — that wiring is the
+   next sub-slice.
+
+30. [NEXT] LUM-0034 phase D cont. — place LanguageChip on the meeting/session detail header and
+   thread `detectedLanguage` through. Read SessionDetail.tsx + how a meeting's language is stored/
+   read locally (transcriptCursor has a per-segment `language`; the batch response now returns
+   `detectedLanguage` — LUM-0051). Bounded: render `<LanguageChip selected={meetingLanguageSetting}
+   detected={meetingDetectedLanguage} />` in the detail header, sourcing detected from the stored
+   meeting language (fall back to the segment language or null). If the meeting record has no
+   detected-language field yet, add a minimal read from existing transcript segment language (no new
+   pipeline write this slice) and note the persisted-field follow-up. Verify desktop typecheck +
+   tests (render test that the chip appears on a meeting with a language). Alternatives if the detail
+   wiring is entangled: (b) Speaker Studio sound-clip-naming affordance (differentiator); (c)
+   Meetings Library search-filter shell. Recommendation: (a).
 
 15. [AFTER 14] Vendor-routing EDITOR slice: edit mode on VendorRoutingPage (change primary/
    fallbacks/selectors per capability) → POST /admin/routing-policy/preview panel (show margin
