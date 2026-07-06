@@ -577,16 +577,21 @@ capture dial (transcript/audio choice), pause widget, cap warnings, view-old-not
    honored, detector not called; no detector → fallbackLanguage; response gains declaredLanguage/
    detectedLanguage. 3 tests, 179 api pass. LUM-0051 → In Progress.
 
-27. [NEXT] Continue LUM-0051 OR pivot to LUM-0034 design pass — decision protocol, pick ONE:
-   (a) LUM-0051 next slice — real `SpeechmaticsLanguageDetector` adapter (batch language-ID) in
-   apps/api/providers wired into buildDeps behind the same seam, so `auto` works on live traffic
-   (needs the Speechmatics language-ID call shape — /devkit:research it first; do NOT guess the
-   API); add shared-contracts meeting language fields (declaredLanguage/detectedLanguage) if a
-   persisted contract is needed; (b) LUM-0034 phase B — /plan-design-review (or /design-shotgun)
-   on the five-surface IA (Live Meeting/Meetings Library/Speaker Studio/Automations/Settings),
-   reading the deep-dive Live Meeting requirements first, producing the design doc that gates the
-   first surface build. Recommendation: (b) — the UI/UX redesign is the owner's headline ask and
-   the paid-path backbone is done; (a) is bounded but needs a real vendor API lookup (research).
+27. [DONE via devkit loop 2026-07-06] LUM-0034 phase B — five-surface IA design doc
+   (docs/project/redesign/desktop-ia-design.md). Re-IA (not rewrite) into Live Meeting / Meetings
+   Library / Speaker Studio / Automations / Settings, each mapped to existing components + deep-dive
+   UX + states, with phase C-F build sequence. LUM-0034 → In Progress.
+
+28. [NEXT] LUM-0034 phase C — nav shell + five routes (the first buildable UI slice, bounded/low
+   risk per design D3). apps/desktop only: add a left-rail nav component (5 destinations: /live
+   /meetings /speakers /automations /settings) using packages/ui tokens + data-theme (no hardcoded
+   colors); re-point App.tsx routes to the five surfaces, mapping existing pages under new paths
+   (Home→/live, SessionsList/SessionDetail/TrashList→/meetings, VoicesLibrary→/speakers,
+   Settings/Account→/settings, new empty Automations scaffold at /automations); keep old routes as
+   redirects so nothing 404s. Do NOT restyle the surface internals yet (that's phases D-F) — this
+   slice is IA + nav only. Verify `pnpm --filter @lumen/desktop typecheck` + tests (add a nav render
+   test + a route-map test). Read desktop-ia-design.md first. If a surface's existing page is
+   entangled such that re-routing risks breakage, scaffold a thin wrapper route and note it.
 
 15. [AFTER 14] Vendor-routing EDITOR slice: edit mode on VendorRoutingPage (change primary/
    fallbacks/selectors per capability) → POST /admin/routing-policy/preview panel (show margin
