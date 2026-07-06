@@ -254,6 +254,12 @@ a schedule:
 ~/.agentic-dev-kit/plugins/devkit/runner/scheduler/install.sh uninstall  # stop + remove
 ```
 
+After a kit update that changes the scheduler itself, keep an installed one current
+with `/devkit:sync` (it reconciles automatically) or
+`~/.agentic-dev-kit/plugins/devkit/runner/scheduler/install.sh --project "$PWD" reconcile`
+— it removes the old job and reinstalls to the current spec, so nothing double-fires.
+(The *behavior* the scheduler runs already updates on the next fire via the shared clone.)
+
 It runs `loop-continuous.mjs --live` and is **green-only by design** (no
 `--allow-red-unattended`): it autonomously completes verifiable green tickets and only
 **gates** red product tickets for a human — with gate-notification dedup, so you get "approval
