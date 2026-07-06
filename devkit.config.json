@@ -15,8 +15,49 @@
     "priorities": ["P0", "P1", "P2", "P3"]
   },
   "risk": {
-    "greenKeywords": ["doc", "docs", "document", "documentation", "fixture", "fixtures", "harness", "board", "automation", "traceability", "research", "synthesis", "evidence", "summary", "metrics", "runbook", "checklist", "tests"],
-    "redKeywords": ["ui", "ux", "redesign", "theme", "schema", "migration", "billing", "payment", "paddle", "auth", "security", "privacy", "compliance", "vendor", "sync", "onboarding", "entitlement", "rls", "checkout", "subscription", "ai-loop"],
+    "greenKeywords": [
+      "doc",
+      "docs",
+      "document",
+      "documentation",
+      "fixture",
+      "fixtures",
+      "harness",
+      "board",
+      "automation",
+      "traceability",
+      "research",
+      "synthesis",
+      "evidence",
+      "summary",
+      "metrics",
+      "runbook",
+      "checklist",
+      "tests"
+    ],
+    "redKeywords": [
+      "ui",
+      "ux",
+      "redesign",
+      "theme",
+      "schema",
+      "migration",
+      "billing",
+      "payment",
+      "paddle",
+      "auth",
+      "security",
+      "privacy",
+      "compliance",
+      "vendor",
+      "sync",
+      "onboarding",
+      "entitlement",
+      "rls",
+      "checkout",
+      "subscription",
+      "ai-loop"
+    ],
     "fallback": "red"
   },
   "loop": {
@@ -36,7 +77,7 @@
     "trivial": "haiku",
     "standard": "sonnet",
     "complex": "opus",
-    "hardest": "opus",
+    "hardest": "fable",
     "stepDownThreshold": 0.15
   },
   "effort": {
@@ -52,7 +93,26 @@
     "design": "/design-review"
   },
   "decisions": {
-    "ownerKeywords": ["cost", "price", "billing", "payment", "credit", "subscription", "account", "credential", "secret", "legal", "license", "delete", "destroy", "irreversible", "spend", "purchase", "api key", "paddle"],
+    "ownerKeywords": [
+      "cost",
+      "price",
+      "billing",
+      "payment",
+      "credit",
+      "subscription",
+      "account",
+      "credential",
+      "secret",
+      "legal",
+      "license",
+      "delete",
+      "destroy",
+      "irreversible",
+      "spend",
+      "purchase",
+      "api key",
+      "paddle"
+    ],
     "reviewRoles": {
       "product": "/plan-ceo-review",
       "engineering": "/plan-eng-review",
