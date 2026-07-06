@@ -77,7 +77,9 @@
     "commonChannels": ["whatsapp"]
   },
   "github": {
-    "enabled": false,
+    "enabled": true,
+    "owner": "NumanIbnMazid",
+    "projectTitle": "Lumen Redesign",
     "projectNumber": 2,
     "tokenSecret": "LUMEN_PROJECT_TOKEN"
   }
