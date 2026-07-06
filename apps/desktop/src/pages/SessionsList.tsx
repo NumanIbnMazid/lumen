@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import DatePicker from 'react-datepicker';
 import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
+import { LanguageChip } from '../components/LanguageChip.js';
 import {
   type SessionRow,
   type SessionsFilter,
@@ -15,6 +16,11 @@ import { sessionAudioChip } from '../lib/deviceDisplay.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import 'react-datepicker/dist/react-datepicker.css';
 import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
+import {
+  availableLanguageCodes,
+  filterSessionsByLanguage,
+} from '../lib/sessionLanguageFilter.js';
+import { languageLabel } from '../lib/transcriptionLanguageOptions.js';
 
 function buildPageItems(currentPage: number, totalPages: number): Array<number | 'ellipsis'> {
   // Keep a stable 7-token model for large page sets:
@@ -68,11 +74,26 @@ export function SessionsList() {
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [deleting, setDeleting] = useState(false);
   const [page, setPage] = useState(1);
+  // Per-meeting language filter (LUM-0054). Client-side — `search_meetings` already returns the
+  // language columns, so narrowing the loaded page needs no extra query.
+  const [languageFilter, setLanguageFilter] = useState('');
+  const availableLanguages = useMemo(
+    () =>
+      availableLanguageCodes(sessions).sort((a, b) =>
+        languageLabel(a).localeCompare(languageLabel(b))
+      ),
+    [sessions]
+  );
+  const visibleSessions = useMemo(
+    () => filterSessionsByLanguage(sessions, languageFilter),
+    [sessions, languageFilter]
+  );
   const clearAllFilters = useCallback(() => {
     setSearchInput('');
     setQuery('');
     setFromDate('');
     setToDate('');
+    setLanguageFilter('');
     setPage(1);
   }, []);
   const applyDatePreset = useCallback((days: 0 | 7 | 30) => {
@@ -142,9 +163,9 @@ export function SessionsList() {
     reload();
   }, [bulkDeleteIds, deleteTarget, deleting, reload]);
 
-  const totalPages = Math.max(1, Math.ceil(sessions.length / pageSize));
+  const totalPages = Math.max(1, Math.ceil(visibleSessions.length / pageSize));
   const safePage = Math.min(page, totalPages);
-  const paginatedSessions = sessions.slice((safePage - 1) * pageSize, safePage * pageSize);
+  const paginatedSessions = visibleSessions.slice((safePage - 1) * pageSize, safePage * pageSize);
   const allCurrentPageSelected =
     paginatedSessions.length > 0 && paginatedSessions.every((s) => selectedIds.includes(s.id));
 
@@ -181,7 +202,9 @@ export function SessionsList() {
           </h1>
           <p className="mt-1 text-xs" style={{ color: 'var(--lumen-text-tertiary)' }}>
             Total sessions:{' '}
-            <span style={{ color: 'var(--lumen-text-secondary)' }}>{sessions.length}</span>
+            <span style={{ color: 'var(--lumen-text-secondary)' }}>
+              {languageFilter ? `${visibleSessions.length} of ${sessions.length}` : sessions.length}
+            </span>
           </p>
         </div>
 
@@ -276,27 +299,53 @@ export function SessionsList() {
                 </button>
               </div>
             </div>
-            <label
-              className="inline-flex items-center gap-2 text-xs"
-              style={{ color: 'var(--lumen-text-tertiary)' }}
-            >
-              Per page
-              <select
-                value={pageSize}
-                onChange={(e) => {
-                  setPageSize(Number(e.target.value));
-                  setPage(1);
-                }}
-                className="glass-input rounded-lg px-2 py-1 text-xs outline-none focus:glass-input-focus"
-                style={{ color: 'var(--lumen-text-primary)' }}
+            <div className="flex items-center gap-3">
+              {availableLanguages.length > 0 && (
+                <label
+                  className="inline-flex items-center gap-2 text-xs"
+                  style={{ color: 'var(--lumen-text-tertiary)' }}
+                >
+                  Language
+                  <select
+                    value={languageFilter}
+                    onChange={(e) => {
+                      setLanguageFilter(e.target.value);
+                      setPage(1);
+                    }}
+                    className="glass-input rounded-lg px-2 py-1 text-xs outline-none focus:glass-input-focus"
+                    style={{ color: 'var(--lumen-text-primary)' }}
+                  >
+                    <option value="">All languages</option>
+                    {availableLanguages.map((code) => (
+                      <option key={code} value={code}>
+                        {languageLabel(code)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              <label
+                className="inline-flex items-center gap-2 text-xs"
+                style={{ color: 'var(--lumen-text-tertiary)' }}
               >
-                {[7, 12, 20, 50].map((n) => (
-                  <option key={n} value={n}>
-                    {n}
-                  </option>
-                ))}
-              </select>
-            </label>
+                Per page
+                <select
+                  value={pageSize}
+                  onChange={(e) => {
+                    setPageSize(Number(e.target.value));
+                    setPage(1);
+                  }}
+                  className="glass-input rounded-lg px-2 py-1 text-xs outline-none focus:glass-input-focus"
+                  style={{ color: 'var(--lumen-text-primary)' }}
+                >
+                  {[7, 12, 20, 50].map((n) => (
+                    <option key={n} value={n}>
+                      {n}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
           </div>
         </div>
 
@@ -342,28 +391,38 @@ export function SessionsList() {
                 }}
               />
             )}
-            <div className="flex items-center justify-between px-1">
-              <label
-                className="inline-flex items-center gap-2 text-xs"
-                style={{ color: 'var(--lumen-text-tertiary)' }}
+            {visibleSessions.length === 0 && (
+              <div
+                className="glass rounded-2xl px-6 py-10 text-center text-sm"
+                style={{ color: 'var(--lumen-text-muted)' }}
               >
-                <input
-                  type="checkbox"
-                  checked={allCurrentPageSelected}
-                  onChange={(e) => {
-                    if (e.target.checked) {
-                      setSelectedIds((prev) =>
-                        Array.from(new Set([...prev, ...paginatedSessions.map((s) => s.id)]))
-                      );
-                    } else {
-                      const current = new Set(paginatedSessions.map((s) => s.id));
-                      setSelectedIds((prev) => prev.filter((id) => !current.has(id)));
-                    }
-                  }}
-                />
-                Select all on this page
-              </label>
-            </div>
+                No sessions match the {languageLabel(languageFilter)} filter.
+              </div>
+            )}
+            {visibleSessions.length > 0 && (
+              <div className="flex items-center justify-between px-1">
+                <label
+                  className="inline-flex items-center gap-2 text-xs"
+                  style={{ color: 'var(--lumen-text-tertiary)' }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={allCurrentPageSelected}
+                    onChange={(e) => {
+                      if (e.target.checked) {
+                        setSelectedIds((prev) =>
+                          Array.from(new Set([...prev, ...paginatedSessions.map((s) => s.id)]))
+                        );
+                      } else {
+                        const current = new Set(paginatedSessions.map((s) => s.id));
+                        setSelectedIds((prev) => prev.filter((id) => !current.has(id)));
+                      }
+                    }}
+                  />
+                  Select all on this page
+                </label>
+              </div>
+            )}
             {paginatedSessions.map((s) => (
               <SessionCard
                 key={s.id}
@@ -627,6 +686,12 @@ function SessionCard({
                 <span>{formatDuration(session.durationMs)}</span>
               </>
             )}
+            {session.declaredLanguage ? (
+              <LanguageChip
+                selected={session.declaredLanguage}
+                detected={session.detectedLanguage ?? null}
+              />
+            ) : null}
             {/* Segment count intentionally hidden per product decision.
                 Keep this block commented for quick restore if needed. */}
             {/*
