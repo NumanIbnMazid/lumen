@@ -41,7 +41,9 @@ CREATE TABLE IF NOT EXISTS meeting (
     user_id                 TEXT,
     updated_at              INTEGER,
     origin_device_id        TEXT,
-    row_version             INTEGER NOT NULL DEFAULT 1
+    row_version             INTEGER NOT NULL DEFAULT 1,
+    declared_language       TEXT,
+    detected_language       TEXT
 );
 
 CREATE TABLE IF NOT EXISTS recording (

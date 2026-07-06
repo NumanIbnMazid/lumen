@@ -198,7 +198,9 @@ CREATE TABLE IF NOT EXISTS meeting (
     user_id                 TEXT,
     updated_at              INTEGER,
     origin_device_id        TEXT,
-    row_version             INTEGER NOT NULL DEFAULT 1
+    row_version             INTEGER NOT NULL DEFAULT 1,
+    declared_language       TEXT,
+    detected_language       TEXT
 );
 
 CREATE TABLE IF NOT EXISTS recording (
@@ -1146,6 +1148,10 @@ impl DbHandle {
             // speaker table v2 (brief 0024): aliases the speaker engine
             // resolved to this cluster during the live session.
             "ALTER TABLE speaker ADD COLUMN aliases TEXT NOT NULL DEFAULT '[]'",
+            // Per-meeting language (LUM-0051/LUM-0054): what the user selected
+            // (a code or 'auto') and the auto-detected language when auto ran.
+            "ALTER TABLE meeting ADD COLUMN declared_language TEXT",
+            "ALTER TABLE meeting ADD COLUMN detected_language TEXT",
         ] {
             let _ = conn.execute(stmt, []);
         }
@@ -4004,6 +4010,45 @@ impl DbHandle {
         }
 
         Ok(count)
+    }
+
+    /// Set a meeting's language columns (LUM-0051/LUM-0054). `declared` is the
+    /// user's selection (a language code or `auto`); `detected` is the
+    /// auto-detected language when auto ran (or `None`). Either may be `None` to
+    /// leave that column unchanged is NOT supported here — pass the current value
+    /// to preserve it. No-op-safe: unknown meeting id updates 0 rows.
+    #[allow(dead_code)]
+    pub fn set_meeting_languages(
+        &self,
+        meeting_id: &str,
+        declared: Option<&str>,
+        detected: Option<&str>,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE meeting SET declared_language = ?2, detected_language = ?3, updated_at = ?4 \
+             WHERE id = ?1",
+            params![meeting_id, declared, detected, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// Read a meeting's `(declared_language, detected_language)`. Missing meeting
+    /// or NULL columns yield `(None, None)`.
+    #[allow(dead_code)]
+    pub fn meeting_languages(
+        &self,
+        meeting_id: &str,
+    ) -> Result<(Option<String>, Option<String>), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT declared_language, detected_language FROM meeting WHERE id = ?1",
+            params![meeting_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map(|opt| opt.unwrap_or((None, None)))
+        .map_err(DbError::from)
     }
 
     /// Auto-fill meeting title from the first transcript segment.
@@ -8222,6 +8267,31 @@ mod overlapping_schema_migration_tests {
     use rusqlite::{params, Connection, OptionalExtension};
 
     use super::{DbHandle, LUMEN_SCHEMA_VERSION, SCHEMA};
+
+    #[test]
+    fn meeting_languages_round_trip() {
+        // LUM-0054: per-meeting declared/detected language persists + reads back.
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-lang").unwrap();
+        // Fresh meeting has no language yet.
+        assert_eq!(db.meeting_languages("m-lang").unwrap(), (None, None));
+        // A manual selection persists; detected stays null.
+        db.set_meeting_languages("m-lang", Some("bn"), None)
+            .unwrap();
+        assert_eq!(
+            db.meeting_languages("m-lang").unwrap(),
+            (Some("bn".to_string()), None)
+        );
+        // An auto meeting records both declared=auto and the detected result.
+        db.set_meeting_languages("m-lang", Some("auto"), Some("hi"))
+            .unwrap();
+        assert_eq!(
+            db.meeting_languages("m-lang").unwrap(),
+            (Some("auto".to_string()), Some("hi".to_string()))
+        );
+        // Unknown meeting → (None, None), no error.
+        assert_eq!(db.meeting_languages("nope").unwrap(), (None, None));
+    }
 
     /// `open_in_memory` registers the install `device` row and enqueues it for cloud push; tests
     /// that assert pure `meeting`-only claim behaviour clear this first.
