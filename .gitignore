@@ -78,3 +78,4 @@ apps/website-docs/.vitepress/cache/
 # Test reports (generated artefacts)
 reports/
 !reports/.gitkeep
+devkit.config.json.bak
