@@ -73,6 +73,7 @@
 | [LUM-0051](./tickets/desktop-quality/LUM-0051-language-auto-detect-and-manual-selection.md) | Language auto-detect + manual selection (multilingual-first) | desktop-quality | P0 |
 | [LUM-0052](./tickets/dashboard-landing/LUM-0052-conversation-analytics.md) | Conversation analytics (talk-time, speaker stats) | dashboard-landing | P1 |
 | [LUM-0053](./tickets/dashboard-landing/LUM-0053-collaborative-annotations.md) | Collaborative annotations (comments, highlights, action items) | dashboard-landing | P1 |
+| [LUM-0054](./tickets/desktop-quality/LUM-0054-persist-per-meeting-language.md) | Persist per-meeting transcription + detected language | desktop-quality | P1 |
 
 ## Blocked
 
