@@ -660,20 +660,30 @@ capture dial (transcript/audio choice), pause widget, cap warnings, view-old-not
    collection, auto-sentinel/detected handling, case-insensitive matching). Typecheck + tests green.
    LUM-0054's feature surface is now fully built; ticket stays In Review pending live-QA only.
 
-36. [NEXT] Advance LUM-0034 phase E or F (the remaining five-surface IA surfaces). Pick one bounded
-   slice:
-   (a) **Phase E — Speaker Studio** (`/voices-library`): read `docs/project/redesign/desktop-ia-design.md`
-   + the competitive deep-dive's Speaker/voice sections, then take ONE bounded build slice — e.g. the
-   sound-clip naming affordance, the speaker-merge confirmation UX, or a voice-profile summary card.
-   Reuse existing `SpeakerManagementPanel` / `useSpeakers` where possible; this is re-IA, not a rewrite.
-   (b) **Phase F — Automations** (`Automations.tsx` currently an empty-state scaffold, test at
-   `Automations.test.tsx`): wire the first real automation card per the deep-dive's Adopt list (e.g. a
-   post-meeting auto-export or auto-share rule shell — UI + local persistence, no external calls). Keep
-   any external/webhook wiring out of scope (owner-gated integrations, LUM-0046).
-   Route: UI slice → token/theme parity check (midnight/eclipse/daybreak) + component test; feature →
-   /devkit:tdd. Verify `pnpm --filter @lumen/desktop typecheck` + tests. Non-owner-gated; decide via
-   /plan-design-review + /plan-eng-review lens. Owner-gated (do NOT auto-do): real Bengali/code-switch
-   benchmark audio, account/infra (Supabase/Paddle/Cloudflare), external integrations, visual-taste calls.
+36. [DONE via devkit loop 2026-07-06, commit 653976b] LUM-0034 phase F — first real Automations rule.
+   Turned `Automations.tsx` from an empty-state scaffold into a structured surface (Rules / Summary
+   templates / Integrations) and wired the first real Rule: an "auto-transcribe after a meeting" switch
+   backed by the existing `postMeetingBatchEnabled` setting (Speechmatics-cost caveat preserved in the
+   card). Split into a pure props-driven `AutomationsView` (token-themed accessible `role="switch"`,
+   renders without `SettingsProvider`) + a thin `AutomationsPage` wrapper wiring `useSettings`
+   (save merges the flag). Templates + Integrations sign-posted "Coming soon". Rewrote the test against
+   `AutomationsView` (4 tests: structure / state reflection / toggle callback / saving-disabled).
+   typecheck + tests green. Cost note: the toggle is user-operated (mirrors the existing Settings
+   control) — not flipped by the loop; default stays off.
+
+37. [NEXT] LUM-0034 phase E — Speaker Studio (`/voices-library`). Read
+   `docs/project/redesign/desktop-ia-design.md` + the competitive deep-dive's Speaker/voice sections,
+   then take ONE bounded build slice. Candidates: (a) a voice-profile summary/overview card for the
+   Speaker Studio surface (reuse `useSpeakers` — find the current `/voices-library` page/component and
+   the `SpeakerManagementPanel`); (b) a speaker-merge confirmation UX; (c) the sound-clip naming
+   affordance. Prefer (a) if a Speaker Studio page shell already exists but is thin — enrich it with a
+   real, data-backed card. Reuse existing hooks/components; this is re-IA, not a rewrite. Route: UI
+   slice → token/theme parity (midnight/eclipse/daybreak) + component test (extract pure logic to a lib
+   if the component is hook-heavy, per the SessionsList/Automations pattern). Verify `pnpm --filter
+   @lumen/desktop typecheck` + tests. Non-owner-gated; decide via /plan-design-review + /plan-eng-review
+   lens. Owner-gated (do NOT auto-do): real Bengali/code-switch audio, account/infra, external
+   integrations (LUM-0046), visual-taste calls. Also open: the LUM-0034 ticket's own phase checklist —
+   keep its "phases C–F build remain" note current as surfaces land.
 
 15. [AFTER 14] Vendor-routing EDITOR slice: edit mode on VendorRoutingPage (change primary/
    fallbacks/selectors per capability) → POST /admin/routing-policy/preview panel (show margin

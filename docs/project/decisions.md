@@ -105,3 +105,12 @@ SELECTs the language columns, so a server-side WHERE would add query surface + a
 zero UX gain at current scale. Extracted the filter/derivation to a pure lib (`sessionLanguageFilter`)
 so the logic is unit-tested without mounting the hook-heavy SessionsList. Revisit only if the library
 moves to server-side pagination. Commit 4001a17.
+
+## 2026-07-06 — LUM-0034 phase F: Automations mirrors an existing setting, no new backend (devkit loop)
+Decided (eng+design, auto): the first real Automations rule surfaces the EXISTING
+`postMeetingBatchEnabled` setting as an "auto-transcribe after a meeting" toggle rather than inventing
+a new automation store. Rationale: it's a genuine "set it and it happens" rule, already persisted and
+plumbed, so phase F ships something real with zero new backend/schema (keeping the slice green-adjacent
+and low-risk). The setting is cost-adjacent (batch transcription can incur Speechmatics cost), so the
+card preserves the existing cost caveat and the loop does NOT flip it — it's a user-operated control,
+default off. Templates/Integrations remain sign-posted for their own tickets. Commit 653976b.
