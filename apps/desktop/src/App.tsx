@@ -4,6 +4,7 @@ import { FirstRunWizard } from './components/FirstRunWizard.js';
 import { TranscriptOverlay } from './components/TranscriptOverlay.js';
 import { useSettings } from './hooks/useSettings.js';
 import { AccountProfilePage } from './pages/AccountProfilePage.js';
+import { AutomationsPage } from './pages/Automations.js';
 import { Home } from './pages/Home.js';
 import { SessionDetail } from './pages/SessionDetail.js';
 import { SessionsList } from './pages/SessionsList.js';
@@ -38,6 +39,13 @@ function GatedAppBody() {
       <Routes>
         <Route path="/" element={<Main />}>
           <Route index element={<Home />} />
+          {/* Five-surface IA (LUM-0034 phase C). New-IA aliases resolve to the
+              existing pages; legacy paths are kept so deep links + the
+              recording-stopped navigation keep working. */}
+          <Route path="live" element={<Home />} />
+          <Route path="meetings" element={<SessionsList />} />
+          <Route path="speakers" element={<VoicesLibraryPage />} />
+          <Route path="automations" element={<AutomationsPage />} />
           <Route path="sessions" element={<SessionsList />} />
           <Route path="trash" element={<TrashList />} />
           <Route path="sessions/:id" element={<SessionDetail />} />
