@@ -58,3 +58,12 @@ Decided (eng, auto): the meeting record carries no language field, so placing th
 correctly requires persisting per-meeting declared+detected language (new ticket LUM-0054, Rust
 DB + sync + TS). A global-setting proxy would mislabel historical meetings — rejected. This turn's
 clean slice was the contract-parity test guarding the sync/paid-path wire schemas. Commit 25978a9.
+
+## 2026-07-06 — LUM-0054 slice 1: schema-first, minimal blast radius (devkit loop)
+Decided (eng, auto): land the per-meeting language as an additive storage slice first — new nullable
+`declared_language` + `detected_language` columns on `meeting` (fresh SCHEMA + idempotent ALTER,
+mirrored in Turso per LUM-0033) plus DB accessors + a round-trip test — WITHOUT touching the 4
+`MeetingRow` SELECT sites or `SessionRow`. Rationale: nullable additive columns need no backfill and
+can't regress reads; deferring the read-model + write-site wiring to slice 2 keeps each turn
+independently verifiable and reviewable. Non-owner-gated (no cost/billing/data-loss surface).
+Commit 9ac2c99.

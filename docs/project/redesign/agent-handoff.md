@@ -607,17 +607,30 @@ capture dial (transcript/audio choice), pause widget, cap warnings, view-old-not
    /sync/named-speakers, /me/paid-path-status responses round-trip through the published zod
    schemas the desktop Rust client mirrors. 182 api tests pass.
 
-31. [NEXT] LUM-0054 first slice (unblocks the LanguageChip placement + a language filter): persist
-   the per-meeting language. Rust DB — add `declared_language TEXT` + `detected_language TEXT` to
-   the `meeting` table (idempotent DDL, mirror in the Turso schema per the LUM-0033 plane
-   decision), write `declared_language` at recording start from the transcription setting, and read
-   both into `SessionRow` (+ the Rust query). Add a Rust unit test (a meeting row round-trips its
-   language). Do NOT wire detected_language write yet (that needs the batch-response plumbing — a
-   follow-up); default null. Verify cargo test + `pnpm --filter @lumen/desktop typecheck`. THEN
-   (next turn) place `<LanguageChip selected={session.declaredLanguage} detected={session
-   .detectedLanguage} />` on SessionDetail. This is a red schema slice but non-owner-gated; decide
-   via /plan-eng-review lens. Alternatives if the Rust write-site is entangled: (b) Speaker Studio
-   sound-clip-naming affordance; (c) Meetings Library language-filter UI (also needs LUM-0054).
+31. [DONE via devkit loop 2026-07-06, commit 9ac2c99] LUM-0054 slice 1 — persisted the per-meeting
+   language at the storage layer. Added `declared_language TEXT` + `detected_language TEXT` to the
+   `meeting` table (fresh SCHEMA + idempotent `ALTER TABLE` migration) and mirrored them in the
+   Turso bootstrap schema per the LUM-0033 plane decision. Added `set_meeting_languages` /
+   `meeting_languages` DB accessors + a round-trip unit test (manual selection persists; auto+detected
+   both persist; unknown meeting → `(None, None)`). `cargo test` green; lefthook cargo-fmt + typecheck
+   + commitlint passed. **Blast radius kept minimal**: the 4 `MeetingRow` SELECT sites and `SessionRow`
+   were deliberately NOT touched — surfacing on the read model is slice 2. Decided via /plan-eng-review
+   lens (schema-additive, non-owner-gated, columns are nullable so no backfill needed).
+
+32. [NEXT] LUM-0054 slice 2 — wire the write sites + surface on the read model. (a) Write
+   `declared_language` at recording start from the active transcription setting (call
+   `set_meeting_languages(id, Some(setting), None)` at the meeting-insert / record-start site —
+   `insert_meeting()` is at db/mod.rs:3386). (b) Post-meeting, write `detected_language` from the
+   LUM-0051 batch response's `detectedLanguage` (needs the batch-response plumbing into the desktop
+   post-meeting path — `apps/desktop/src-tauri/src/post_meeting.rs`). (c) Add `declared_language` +
+   `detected_language` to `SessionRow` (struct at db/mod.rs:594) and the 4 SELECT sites
+   (4120/4205/4243/4320 pre-slice-1 line numbers — re-grep). Add a Rust test that a meeting inserted
+   with a language surfaces it on `list_meetings()`/`get_meeting()`. Verify cargo test + `pnpm
+   --filter @lumen/desktop typecheck`. THEN (slice 3) place `<LanguageChip
+   selected={session.declaredLanguage} detected={session.detectedLanguage} />` on SessionDetail +
+   optional Meetings Library language filter. Non-owner-gated; decide via /plan-eng-review lens.
+   Alternatives if a write-site is entangled: (b) Speaker Studio sound-clip-naming affordance;
+   (c) Meetings Library language-filter UI (also needs this slice's SessionRow fields).
 
 15. [AFTER 14] Vendor-routing EDITOR slice: edit mode on VendorRoutingPage (change primary/
    fallbacks/selectors per capability) → POST /admin/routing-policy/preview panel (show margin
