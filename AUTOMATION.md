@@ -3,9 +3,10 @@
 > **Now running on [agentic-dev-kit](https://github.com/numanibnmazid/agentic-dev-kit)
 > (2026-07-06).** Lumen's automation is the devkit plugin — there is no longer a
 > vendored `scripts/ai-loop/` (removed). Run the loop via `/devkit:loop`,
-> `/devkit:doctor`, `/devkit:configure`, `ai-loop --dry-run`, or the `pnpm loop*`
+> `/devkit:dashboard` (visual control panel for all config), `/devkit:doctor`,
+> `/devkit:configure`, `ai-loop --dry-run`, or the `pnpm loop*`
 > scripts (which call the installed runner through `scripts/devkit.mjs`). Config
-> lives in `devkit.config.json`, mapped to preserve Lumen's exact behavior
+> lives in `devkit.config.json` — edit it in the dashboard or by hand — mapped to preserve Lumen's exact behavior
 > (LUM- tickets, tracks, Ready/In-Progress queue, risk gating, 1.5M cap, Project
 > "Lumen Redesign"). The kit adds a decision engine, Reflexion retries,
 > learning→skillify, and a cross-platform scheduler (macOS/Linux/Windows).
@@ -389,6 +390,11 @@ Lumen Status → + add option) and the sync will use it.
 ---
 
 ## 11. Command reference
+
+**Skills (in a Claude session):** `/devkit:loop` (run a turn) · `/devkit:dashboard`
+(visual control panel — view/edit loop, models, risk, notifications, scheduler,
+skills, tickets, updates with live effect) · `/devkit:doctor` (health) ·
+`/devkit:configure` (guided setup wizard) · `/devkit:sync` (pull kit updates).
 
 ```
 ai-loop [flags]
