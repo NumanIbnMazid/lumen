@@ -22,44 +22,44 @@ How the Lumen AI Loop works and how to run it. The automation blends three tools
 
 ---
 
-## 0. Stop the scheduler
+## 0. Schedulers — the two automation models (and how to stop each)
 
-Two independent schedulers can be driving the loop. Stop the one(s) that are actually running —
-check both, since they're easy to confuse:
+There are **two** ways the loop advances. They differ in cost and in what they can do, so pick
+deliberately:
 
-**A. In-session heartbeat (Claude session cron, `CronCreate` — fires every ~25 min while this
-chat session is open).** This is what's been sending the `[Lumen autonomous loop heartbeat]`
-messages. Ask Claude to cancel it (it calls `CronDelete` on the job id), or just close/end this
-session — the job dies with it and does not persist across sessions or app restarts.
+| | **A. In-session heartbeat** | **B. devkit background scheduler** |
+|---|---|---|
+| Mechanism | Claude session cron (`CronCreate`, ~25 min) that re-prompts THIS open chat | `com.devkit.loop.<slug>` LaunchAgent (macOS) / systemd timer (Linux) / Task Scheduler (Windows) |
+| Executor | **You (the open session)** — no extra process | headless **`claude -p …`** (or `openclaw`/`codex` per `loop.executor`) |
+| Cost | No extra API billing beyond the session you're already in | **Bills API credits per executed turn** |
+| Can do red (product/UI) work? | Yes — supervised, since you drive it | **No** — green-only by design (never `--allow-red-unattended`) |
+| Survives closing the chat? | No (dies with the session) | Yes (runs on your machine unattended) |
 
-**B. Cross-session background loop (macOS LaunchAgent, `com.lumen.ailoop`) — survives closing
-this chat, runs on your Mac on a fixed interval via `launchctl` even with no session open.**
-Check if it's loaded:
+**Which to use for Lumen right now:** the redesign board is almost entirely **red** (ui / vendor /
+sync / migration / theme). The devkit scheduler is green-only, so on this board it would **gate on
+every fire and do no work** (near-zero cost, but no progress). The heartbeat (A) is what actually
+advances the redesign, because an interactive session can do supervised red work. Use B once there
+are green/machine-verifiable tickets, or if you explicitly opt into `claude -p` credit spend.
 
+### Stop A (in-session heartbeat)
+Ask Claude to cancel it (it calls `CronDelete` on the job id, e.g. `451d68d7`), or just close/end
+the session — it dies with the session and never persists across restarts.
+
+### Stop B (devkit background scheduler)
 ```bash
-launchctl list | grep com.lumen.ailoop
+launchctl list | grep com.devkit.loop            # macOS: is it loaded?
 ```
-
-If that prints a line, it's loaded (a `-` in the PID column just means it's idle between runs,
-not that it's off). Stop and remove it:
-
+Stop + remove it the devkit way (managed via `/devkit:configure`, checked via `/devkit:doctor`):
 ```bash
-~/.agentic-dev-kit/plugins/devkit/runner/scheduler/install.sh uninstall
+# macOS / Linux / Windows — cross-platform uninstall through the installed kit runner:
+"$(dirname "$(command -v claude)")/../plugins/.../runner/scheduler/install.sh" uninstall
+#   easier: run  /devkit:configure  and turn the scheduler off, or /devkit:doctor to locate it.
 ```
+(The runner lives inside the devkit plugin cache; `/devkit:configure`/`/devkit:doctor` resolve the
+exact path so you never hardcode the hashed plugin dir.)
 
-That unloads the job and deletes its plist — the loop will not run again until you
-re-run `~/.agentic-dev-kit/plugins/devkit/runner/scheduler/install.sh` (see §7b). To pause without uninstalling:
-
-```bash
-launchctl bootout "gui/$(id -u)/com.lumen.ailoop"   # stops it now; re-loads on next login/reboot
-```
-
-Uninstall (removes the plist) is the reliable stop; `bootout` alone can come back after a login
-or reboot if the plist is still on disk.
-
-**Neither scheduler force-quits an in-progress turn.** A turn already running to completion is
-by design (so it finishes its verification/commit cleanly instead of leaving a half-done edit);
-it simply won't be re-triggered afterward once you've stopped the scheduler(s) above.
+**Neither scheduler force-quits an in-progress turn** — a running turn finishes its verify/commit
+cleanly; it just won't be re-triggered once stopped.
 
 ---
 
