@@ -1,6 +1,6 @@
 # Lumen ticket status board
 
-**Updated:** 2026-07-06 (LUM-0054 → In Review — LanguageChip UI shipped, feature code-complete)
+**Updated:** 2026-07-06 (LUM-0054 feature fully built — Library filter + card chips landed)
 **Rule:** Update this board whenever a ticket status changes.
 
 ## Done
@@ -51,7 +51,7 @@
 | [LUM-0017](./tickets/desktop-quality/LUM-0017-speaker-identification-quality.md) | Speaker identification quality | desktop-quality | P0 | Named fixtures added for same-voice, label churn, false wire echo, manual correction, and cross-session recognition; targeted Rust checks pass. |
 | [LUM-0010](./tickets/desktop-quality/LUM-0010-first-run-cloud-onboarding.md) | First-run cloud onboarding | desktop-quality | P0 | Embedded sign-in, trial claim, entitlement/config refresh, and plan snapshot implemented; live environment smoke remains. |
 | [LUM-0044](./tickets/operations/LUM-0044-github-board-and-pr-automation.md) | GitHub board + PR automation | operations | P1 | GitHub mirror complete; PR status updater/workflow implemented. Needs first real PR-event verification or manual live status transition evidence. |
-| [LUM-0054](./tickets/desktop-quality/LUM-0054-persist-per-meeting-language.md) | Persist per-meeting transcription + detected language | desktop-quality | P1 | Full path shipped: columns+Turso (9ac2c99), read model (98bf28c), write sites (41b65f1), LanguageChip UI (789b8ff). All acceptance criteria met in code; live-QA (real audio, owner-gated) remains. Optional: Library language filter. |
+| [LUM-0054](./tickets/desktop-quality/LUM-0054-persist-per-meeting-language.md) | Persist per-meeting transcription + detected language | desktop-quality | P1 | Feature fully built: columns+Turso (9ac2c99), read model (98bf28c), write sites (41b65f1), SessionDetail chip (789b8ff), Library filter + card chips (4001a17). All acceptance criteria met in code; only live-QA (real audio, owner-gated) remains. |
 
 ## Todo
 

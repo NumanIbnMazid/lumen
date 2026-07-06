@@ -651,22 +651,29 @@ capture dial (transcript/audio choice), pause widget, cap warnings, view-old-not
    storage→read-model→write→UI path shipped; all 3 acceptance criteria met in code, only live-QA
    (real audio, owner-gated per LUM-0032) remains.
 
-35. [NEXT] Advance LUM-0034 phase D/E or the optional LUM-0054 Library filter — pick the highest-value
-   bounded slice. Candidates, in rough priority:
-   (a) **Meetings Library language filter** (finishes LUM-0054's optional follow-up + LUM-0034 phase-D
-   Library polish): the `SessionRow` now carries `declaredLanguage`/`detectedLanguage` and
-   `search_meetings` already SELECTs them. Add a language filter chip/dropdown to the Meetings Library
-   (`apps/desktop/src/pages/SessionsList.tsx`) that filters the rendered list client-side by language
-   (cheap — no new query), and show the `<LanguageChip>` on each session card for consistency with
-   SessionDetail. Component test + typecheck.
-   (b) **LUM-0034 phase E — Speaker Studio** surface (the five-surface IA's `/voices-library`):
-   review `docs/project/redesign/desktop-ia-design.md` + the competitive deep-dive's Speaker sections,
-   then take one bounded build slice (e.g. the sound-clip naming affordance, or the speaker-merge UX).
-   (c) **LUM-0034 phase F — Automations** surface: the `Automations.tsx` scaffold exists (empty
-   state) — wire the first real automation card per the deep-dive's Adopt list.
-   Route: UI → design-token parity check + component test; feature → /devkit:tdd. Non-owner-gated;
-   decide via /plan-design-review + /plan-eng-review lens. Owner-gated (do NOT auto-do): real
-   Bengali/code-switch benchmark audio, account/infra, LUM-0034 visual-taste calls.
+35. [DONE via devkit loop 2026-07-06, commit 4001a17] LUM-0054 optional follow-up — Meetings Library
+   language filter + card chips. Added a client-side "Language" dropdown to `SessionsList.tsx`
+   (populated from the languages actually present; "N of M" count; no-match note) that narrows the
+   list without a new query, plus the `<LanguageChip>` on each session card for SessionDetail parity.
+   Filter/derivation logic extracted to a pure `lib/sessionLanguageFilter.ts`
+   (`availableLanguageCodes` + `filterSessionsByLanguage`) with 7 unit tests (distinct-code
+   collection, auto-sentinel/detected handling, case-insensitive matching). Typecheck + tests green.
+   LUM-0054's feature surface is now fully built; ticket stays In Review pending live-QA only.
+
+36. [NEXT] Advance LUM-0034 phase E or F (the remaining five-surface IA surfaces). Pick one bounded
+   slice:
+   (a) **Phase E — Speaker Studio** (`/voices-library`): read `docs/project/redesign/desktop-ia-design.md`
+   + the competitive deep-dive's Speaker/voice sections, then take ONE bounded build slice — e.g. the
+   sound-clip naming affordance, the speaker-merge confirmation UX, or a voice-profile summary card.
+   Reuse existing `SpeakerManagementPanel` / `useSpeakers` where possible; this is re-IA, not a rewrite.
+   (b) **Phase F — Automations** (`Automations.tsx` currently an empty-state scaffold, test at
+   `Automations.test.tsx`): wire the first real automation card per the deep-dive's Adopt list (e.g. a
+   post-meeting auto-export or auto-share rule shell — UI + local persistence, no external calls). Keep
+   any external/webhook wiring out of scope (owner-gated integrations, LUM-0046).
+   Route: UI slice → token/theme parity check (midnight/eclipse/daybreak) + component test; feature →
+   /devkit:tdd. Verify `pnpm --filter @lumen/desktop typecheck` + tests. Non-owner-gated; decide via
+   /plan-design-review + /plan-eng-review lens. Owner-gated (do NOT auto-do): real Bengali/code-switch
+   benchmark audio, account/infra (Supabase/Paddle/Cloudflare), external integrations, visual-taste calls.
 
 15. [AFTER 14] Vendor-routing EDITOR slice: edit mode on VendorRoutingPage (change primary/
    fallbacks/selectors per capability) → POST /admin/routing-policy/preview panel (show margin

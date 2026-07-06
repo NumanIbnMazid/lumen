@@ -96,3 +96,12 @@ recorded meeting, which needs a live-QA pass with real audio — and real multil
 audio is owner-gated (LUM-0032). This matches the board convention (In Review = code complete, live
 evidence remains). The Meetings Library language filter is logged as an optional, non-blocking
 follow-up (search_meetings already carries the columns).
+
+## 2026-07-06 — LUM-0054 Library filter is client-side (devkit loop)
+Decided (eng, auto): implement the Meetings Library language filter client-side (filter the already
+-loaded `sessions` array) rather than adding a `language` param to the `search_meetings` SQL. The
+list page already loads the full result set for client pagination, and `search_meetings` already
+SELECTs the language columns, so a server-side WHERE would add query surface + a Rust round-trip for
+zero UX gain at current scale. Extracted the filter/derivation to a pure lib (`sessionLanguageFilter`)
+so the logic is unit-tested without mounting the hook-heavy SessionsList. Revisit only if the library
+moves to server-side pagination. Commit 4001a17.
