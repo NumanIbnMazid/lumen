@@ -92,3 +92,6 @@ None for planning. Any implementation ticket that changes data shapes must updat
   to Live/Meetings/Speakers/Automations/Settings (exported NAV_DESTINATIONS), existing route paths
   kept + new-IA aliases added + /automations scaffold with empty state. 361 desktop tests pass.
   Next: phase D Live Meeting surface (language chip first).
+- 2026-07-06 — Phase D (start, devkit loop, commit 5a4429b): LanguageChip built — languageLabel()
+  helper + read-only chip surfacing the detected language for auto ("Auto · Bengali"). 367 desktop
+  tests. Next: place it on session detail + thread detectedLanguage from the LUM-0051 batch response.
