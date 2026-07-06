@@ -629,20 +629,30 @@ capture dial (transcript/audio choice), pause widget, cap warnings, view-old-not
    all pass in isolation and with `--test-threads=1`, and one of them fails on committed HEAD too.
    Flagged as a separate task (task_b4d8fb37) — NOT a regression from this slice.
 
-33. [NEXT] LUM-0054 slice 2(a/b) — wire the WRITE sites (columns currently read null). (a) Write
-   `declared_language` at recording start from the active transcription setting: call
-   `set_meeting_languages(meeting_id, Some(setting_language), None)` right after the meeting is
-   created — `insert_meeting()` is at db/mod.rs:3386; find the command/handler that calls it at
-   record-start and thread the current transcription-language setting through. (b) Post-meeting,
-   write `detected_language` from the LUM-0051 batch response's `detectedLanguage` — plumb it into
-   the desktop post-meeting path (`apps/desktop/src-tauri/src/post_meeting.rs` /
-   `batch_transcript_persist.rs`) and call `set_meeting_languages(id, declared, Some(detected))`.
-   Add a Rust test that a recorded meeting surfaces its declared language via `get_meeting`. Verify
-   cargo test + `pnpm --filter @lumen/desktop typecheck`. THEN (slice 3) place `<LanguageChip
-   selected={session.declaredLanguage} detected={session.detectedLanguage} />` on SessionDetail +
-   optional Meetings Library language filter (the read-model fields now exist). Non-owner-gated;
-   decide via /plan-eng-review lens. Alternatives if a write-site is entangled: Speaker Studio
-   sound-clip-naming affordance; Meetings Library language-filter UI (now unblocked by slice 2(c)).
+33. [DONE via devkit loop 2026-07-06, commit 41b65f1] LUM-0054 slice 2(a/b) — wired the WRITE sites.
+   (a) `declared_language` persisted at record-start from `settings.transcription_language` in
+   `ipc/recording.rs::start_recording` (right after `insert_meeting`, warn-on-error so a language
+   write can't fail a recording). (b) `detected_language` persisted post-meeting in
+   `speechmatics_batch::transcribe_from_json_root` — reused the already-computed `meta_lang`
+   (`predominant_language_from_transcript_root`, populated only when the job ran `language:"auto"`),
+   reading the existing declared first so the write preserves the user's choice. Dropped the
+   `#[allow(dead_code)]` on both DB accessors (now used in prod). Added a Rust test locking the
+   preserve-declared behavior. cargo test 119/119 db (single-threaded) + `pnpm --filter @lumen/desktop
+   typecheck` green. The full storage→read-model→write path is now live; columns carry real data.
+
+34. [NEXT] LUM-0054 slice 3 — the UI (LanguageChip already built, commit 5a4429b). `MeetingRow`
+   now serializes `declaredLanguage` / `detectedLanguage` (camelCase, omitted when null). (a) On
+   SessionDetail (the meeting detail page — find the component rendering a single session's header;
+   likely `apps/desktop/src/pages/` SessionDetail/MeetingDetail), place `<LanguageChip
+   selected={session.declaredLanguage} detected={session.detectedLanguage} />` near the title/meta
+   row; render nothing when both are absent (legacy meetings). Use `languageLabel(code)` from
+   `apps/desktop/src/lib/transcriptionLanguageOptions.ts` for display; show "Auto · <detected>" when
+   declared==='auto' && detected. (b) OPTIONAL follow-up: a language filter in the Meetings Library
+   search bar (the read-model field + `search_meetings` now support it — a WHERE clause + a filter
+   chip). Add/extend a desktop component test. Verify `pnpm --filter @lumen/desktop typecheck` +
+   tests. This is a UI slice → do a design pass (tokens/theme parity across midnight/eclipse/
+   daybreak) before building. Non-owner-gated; decide via /plan-design-review + /plan-eng-review lens.
+   This CLOSES LUM-0054 and unblocks the LUM-0034 phase-D language surfacing.
 
 15. [AFTER 14] Vendor-routing EDITOR slice: edit mode on VendorRoutingPage (change primary/
    fallbacks/selectors per capability) → POST /admin/routing-policy/preview panel (show margin
