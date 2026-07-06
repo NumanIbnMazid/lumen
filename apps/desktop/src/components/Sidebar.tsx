@@ -19,59 +19,68 @@ interface NavItem {
   exact?: boolean;
 }
 
-const NAV_ITEMS: NavItem[] = [
-  {
-    to: '/',
-    label: 'Home',
-    exact: true,
-    icon: (
-      <svg viewBox="0 0 20 20" fill="currentColor" className="h-4.5 w-4.5" aria-hidden="true">
-        <path
-          fillRule="evenodd"
-          d="M9.293 2.293a1 1 0 011.414 0l7 7A1 1 0 0117 11h-1v6a1 1 0 01-1 1h-2a1 1 0 01-1-1v-3a1 1 0 00-1-1H9a1 1 0 00-1 1v3a1 1 0 01-1 1H5a1 1 0 01-1-1v-6H3a1 1 0 01-.707-1.707l7-7z"
-          clipRule="evenodd"
-        />
-      </svg>
-    ),
-  },
-  {
-    to: '/sessions',
-    label: 'Sessions',
-    icon: (
-      <svg viewBox="0 0 20 20" fill="currentColor" className="h-4.5 w-4.5" aria-hidden="true">
-        <path
-          fillRule="evenodd"
-          d="M2 4.75A.75.75 0 012.75 4h14.5a.75.75 0 010 1.5H2.75A.75.75 0 012 4.75zm0 10.5a.75.75 0 01.75-.75h7.5a.75.75 0 010 1.5h-7.5a.75.75 0 01-.75-.75zM2 10a.75.75 0 01.75-.75h14.5a.75.75 0 010 1.5H2.75A.75.75 0 012 10z"
-          clipRule="evenodd"
-        />
-      </svg>
-    ),
-  },
-  {
-    to: '/trash',
-    label: 'Trash',
-    icon: (
-      <svg viewBox="0 0 20 20" fill="currentColor" className="h-4.5 w-4.5" aria-hidden="true">
-        <g transform="translate(2 2)">
-          <path d="M2.5 1a1 1 0 0 0-1 1v1a1 1 0 0 0 1 1H3v9a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2V4h.5a1 1 0 0 0 1-1V2a1 1 0 0 0-1-1H10a1 1 0 0 0-1-1H7a1 1 0 0 0-1 1H2.5zm3 4a.5.5 0 0 1 .5.5v7a.5.5 0 0 1-1 0v-7a.5.5 0 0 1 .5-.5zM8 5a.5.5 0 0 1 .5.5v7a.5.5 0 0 1-1 0v-7A.5.5 0 0 1 8 5zm3 .5v7a.5.5 0 0 1-1 0v-7a.5.5 0 0 1 1 0z" />
-        </g>
-      </svg>
-    ),
-  },
-  {
-    to: '/settings',
-    label: 'Settings',
-    icon: (
-      <svg viewBox="0 0 20 20" fill="currentColor" className="h-4.5 w-4.5" aria-hidden="true">
-        <path
-          fillRule="evenodd"
-          d="M7.84 1.804A1 1 0 018.82 1h2.36a1 1 0 01.98.804l.331 1.652a6.993 6.993 0 011.929 1.115l1.598-.54a1 1 0 011.186.447l1.18 2.044a1 1 0 01-.205 1.251l-1.267 1.113a7.047 7.047 0 010 2.228l1.267 1.113a1 1 0 01.206 1.25l-1.18 2.045a1 1 0 01-1.187.447l-1.598-.54a6.993 6.993 0 01-1.929 1.115l-.33 1.652a1 1 0 01-.98.804H8.82a1 1 0 01-.98-.804l-.331-1.652a6.993 6.993 0 01-1.929-1.115l-1.598.54a1 1 0 01-1.186-.447l-1.18-2.044a1 1 0 01.205-1.251l1.267-1.114a7.05 7.05 0 010-2.227L1.821 7.773a1 1 0 01-.206-1.25l1.18-2.045a1 1 0 011.187-.447l1.598.54A6.993 6.993 0 017.51 3.456l.33-1.652zM10 13a3 3 0 100-6 3 3 0 000 6z"
-          clipRule="evenodd"
-        />
-      </svg>
-    ),
-  },
+/**
+ * The five-surface IA (LUM-0034 phase C, design: desktop-ia-design.md). Pure
+ * {to,label} pairs — exported so the IA is testable without rendering the whole
+ * Sidebar (which pulls in Tauri hooks). Existing route paths are kept (Live=`/`,
+ * Meetings=`/sessions`, Speakers=`/voices-library`) so deep links + the
+ * recording-stopped navigation keep working; new-IA aliases resolve in App.tsx.
+ */
+export const NAV_DESTINATIONS: { to: string; label: string; exact?: boolean }[] = [
+  { to: '/', label: 'Live', exact: true },
+  { to: '/sessions', label: 'Meetings' },
+  { to: '/voices-library', label: 'Speakers' },
+  { to: '/automations', label: 'Automations' },
+  { to: '/settings', label: 'Settings' },
 ];
+
+const NAV_ICONS: Record<string, React.ReactNode> = {
+  '/': (
+    <svg viewBox="0 0 20 20" fill="currentColor" className="h-4.5 w-4.5" aria-hidden="true">
+      <path d="M10 3a4 4 0 00-4 4v3a4 4 0 008 0V7a4 4 0 00-4-4z" />
+      <path d="M4 10a6 6 0 0012 0h-1.5a4.5 4.5 0 01-9 0H4zm5 6h2v2H9v-2z" />
+    </svg>
+  ),
+  '/sessions': (
+    <svg viewBox="0 0 20 20" fill="currentColor" className="h-4.5 w-4.5" aria-hidden="true">
+      <path
+        fillRule="evenodd"
+        d="M2 4.75A.75.75 0 012.75 4h14.5a.75.75 0 010 1.5H2.75A.75.75 0 012 4.75zm0 10.5a.75.75 0 01.75-.75h7.5a.75.75 0 010 1.5h-7.5a.75.75 0 01-.75-.75zM2 10a.75.75 0 01.75-.75h14.5a.75.75 0 010 1.5H2.75A.75.75 0 012 10z"
+        clipRule="evenodd"
+      />
+    </svg>
+  ),
+  '/voices-library': (
+    <svg viewBox="0 0 20 20" fill="currentColor" className="h-4.5 w-4.5" aria-hidden="true">
+      <path d="M7 4a3 3 0 116 0 3 3 0 01-6 0zm-3 12a6 6 0 0112 0v.5a.5.5 0 01-.5.5h-11a.5.5 0 01-.5-.5V16z" />
+    </svg>
+  ),
+  '/automations': (
+    <svg viewBox="0 0 20 20" fill="currentColor" className="h-4.5 w-4.5" aria-hidden="true">
+      <path
+        fillRule="evenodd"
+        d="M11.3 1.046a1 1 0 01.7 1.19l-1.06 4.264h3.56a1 1 0 01.78 1.626l-7 8.75a1 1 0 01-1.76-.86l1.06-4.264H4.02a1 1 0 01-.78-1.626l7-8.75a1 1 0 011.06-.32z"
+        clipRule="evenodd"
+      />
+    </svg>
+  ),
+  '/settings': (
+    <svg viewBox="0 0 20 20" fill="currentColor" className="h-4.5 w-4.5" aria-hidden="true">
+      <path
+        fillRule="evenodd"
+        d="M7.84 1.804A1 1 0 018.82 1h2.36a1 1 0 01.98.804l.331 1.652a6.993 6.993 0 011.929 1.115l1.598-.54a1 1 0 011.186.447l1.18 2.044a1 1 0 01-.205 1.251l-1.267 1.113a7.047 7.047 0 010 2.228l1.267 1.113a1 1 0 01.206 1.25l-1.18 2.045a1 1 0 01-1.187.447l-1.598-.54a6.993 6.993 0 01-1.929 1.115l-.33 1.652a1 1 0 01-.98.804H8.82a1 1 0 01-.98-.804l-.331-1.652a6.993 6.993 0 01-1.929-1.115l-1.598.54a1 1 0 01-1.186-.447l-1.18-2.044a1 1 0 01.205-1.251l1.267-1.114a7.05 7.05 0 010-2.227L1.821 7.773a1 1 0 01-.206-1.25l1.18-2.045a1 1 0 011.187-.447l1.598.54A6.993 6.993 0 017.51 3.456l.33-1.652zM10 13a3 3 0 100-6 3 3 0 000 6z"
+        clipRule="evenodd"
+      />
+    </svg>
+  ),
+};
+
+const NAV_ITEMS: NavItem[] = NAV_DESTINATIONS.map((d) => ({
+  to: d.to,
+  label: d.label,
+  icon: NAV_ICONS[d.to],
+  ...(d.exact ? { exact: true } : {}),
+}));
 
 const COLLAPSE_KEY = 'lumen:sidebar-collapsed';
 
