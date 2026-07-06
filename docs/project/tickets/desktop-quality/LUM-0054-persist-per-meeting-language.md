@@ -48,8 +48,12 @@ actually used, plus the auto-detected language when `auto` was selected.
 - 2026-07-06 — Created from LUM-0034 phase D scope discovery (meeting record lacks a language field).
 - 2026-07-06 — Slice 1 landed (9ac2c99): `declared_language` + `detected_language` columns on the
   `meeting` table (fresh SCHEMA + idempotent ALTER migration), mirrored in the Turso bootstrap
-  schema; `set_meeting_languages` / `meeting_languages` DB accessors + round-trip unit test. Blast
-  radius kept minimal — the 4 `MeetingRow` SELECT sites and `SessionRow` are untouched (follow-up
-  slice). **Next:** write `declared_language` at recording start (from settings), write
-  `detected_language` post-meeting from the LUM-0051 batch response, then surface both on
-  `SessionRow` and place the `LanguageChip` on session detail.
+  schema; `set_meeting_languages` / `meeting_languages` DB accessors + round-trip unit test.
+- 2026-07-06 — Slice 2(c) landed (98bf28c): both fields on `MeetingRow` (optional camelCase) threaded
+  through all 4 query sites (list/search/get/list_trashed); read-model test extended.
+- 2026-07-06 — Slice 2(a/b) landed (41b65f1): `declared_language` written at record-start from
+  `settings.transcription_language`; `detected_language` written post-meeting from the Speechmatics
+  language-identification metadata (preserving declared). The full storage→read-model→write path is
+  live; recorded meetings now carry real language data. **Remaining:** slice 3 — place the
+  `LanguageChip` on SessionDetail (+ optional Meetings Library language filter). Then acceptance
+  criteria 1 & 2 are UI-verifiable.

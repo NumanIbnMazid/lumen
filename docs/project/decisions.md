@@ -76,3 +76,14 @@ unblocks the LanguageChip UI + a language filter independently of the record-sta
 plumbing (which touches more entangled command handlers). Verified single-threaded (118/118 db);
 the parallel failures are a pre-existing test-isolation bug (task_b4d8fb37), not a regression.
 Commit 98bf28c.
+
+## 2026-07-06 — LUM-0054 slice 2(a/b): reuse existing detected-language extraction (devkit loop)
+Decided (eng, auto): for the post-meeting `detected_language` write, REUSE the already-computed
+`meta_lang` in `speechmatics_batch::transcribe_from_json_root` (via
+`predominant_language_from_transcript_root`, which reads Speechmatics' `language_identification`
+metadata) rather than plumbing a new detected-language field up from the API/LUM-0051 batch response.
+Rationale: the desktop batch path already extracts the detected language for per-segment tagging, and
+that metadata is only present when the job ran `language:"auto"` — so a present `meta_lang` is exactly
+"detection ran," which is the semantics `detected_language` needs. Record-start writes `declared_language`
+from `settings.transcription_language` (warn-on-error, never fails a recording). The post-meeting write
+reads declared first to preserve the user's choice. Commit 41b65f1.

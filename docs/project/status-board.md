@@ -1,6 +1,6 @@
 # Lumen ticket status board
 
-**Updated:** 2026-07-06 (LUM-0054 slice 2(c) — read model surfaced)
+**Updated:** 2026-07-06 (LUM-0054 write sites wired — data path complete)
 **Rule:** Update this board whenever a ticket status changes.
 
 ## Done
@@ -38,7 +38,7 @@
 | [LUM-0013](./tickets/dashboard-landing/LUM-0013-dashboard-performance-and-data-loading.md) | Dashboard performance and data loading | dashboard-landing | P1 | Cancellation/pagination baseline done; bulk summaries remain. |
 | [LUM-0019](./tickets/desktop-quality/LUM-0019-ui-ux-consistency-pass.md) | UI/UX consistency pass | desktop-quality | P1 | Token usage improving; full UX review remains. |
 | [LUM-0022](./tickets/operations/LUM-0022-observability-and-diagnostics.md) | Observability and diagnostics | operations | P1 | Partial diagnostics exist; cloud metrics/tracing remain. |
-| [LUM-0054](./tickets/desktop-quality/LUM-0054-persist-per-meeting-language.md) | Persist per-meeting transcription + detected language | desktop-quality | P1 | Slice 1: columns + DB api + Turso (9ac2c99). Slice 2(c): surfaced on MeetingRow read model, all 4 query sites (98bf28c). Next: wire write sites (record-start declared, post-meeting detected), then LanguageChip. |
+| [LUM-0054](./tickets/desktop-quality/LUM-0054-persist-per-meeting-language.md) | Persist per-meeting transcription + detected language | desktop-quality | P1 | Storage→read-model→write path complete: columns+DB api+Turso (9ac2c99), MeetingRow read model (98bf28c), record-start + post-meeting writes (41b65f1). Remaining: LanguageChip UI on SessionDetail (slice 3). |
 
 ## In Review
 
