@@ -1,6 +1,6 @@
 # Lumen ticket status board
 
-**Updated:** 2026-07-06 (LUM-0054 feature fully built — Library filter + card chips landed)
+**Updated:** 2026-07-06 (LUM-0034 phase F — first Automations rule; ticket moved to In Progress)
 **Rule:** Update this board whenever a ticket status changes.
 
 ## Done
@@ -37,6 +37,7 @@
 | [LUM-0040](./tickets/operations/LUM-0040-ai-loop-engineering-and-agent-automation.md) | AI Loop Engineering and agent automation | operations | P0 | Dry-run loop runner + budget/blocker/notify libs + tests landed; live executor gated. |
 | [LUM-0013](./tickets/dashboard-landing/LUM-0013-dashboard-performance-and-data-loading.md) | Dashboard performance and data loading | dashboard-landing | P1 | Cancellation/pagination baseline done; bulk summaries remain. |
 | [LUM-0019](./tickets/desktop-quality/LUM-0019-ui-ux-consistency-pass.md) | UI/UX consistency pass | desktop-quality | P1 | Token usage improving; full UX review remains. |
+| [LUM-0034](./tickets/desktop-quality/LUM-0034-desktop-ui-ux-redesign-and-theme-system.md) | Desktop UI/UX redesign and theme system | desktop-quality | P0 | Themes + 5-surface IA built; phases A–C done; phase D (language surfacing via LUM-0054) done; phase F Automations first real rule landed (653976b). Phase E Speaker Studio + remaining polish continue. |
 | [LUM-0022](./tickets/operations/LUM-0022-observability-and-diagnostics.md) | Observability and diagnostics | operations | P1 | Partial diagnostics exist; cloud metrics/tracing remain. |
 
 ## In Review
@@ -58,7 +59,6 @@
 | Ticket | Title | Track | Priority |
 |---|---|---|---|
 | [LUM-0033](./tickets/cloud-platform/LUM-0033-cloud-sync-data-platform-reset.md) | Cloud sync and data platform reset | cloud-platform | P0 |
-| [LUM-0034](./tickets/desktop-quality/LUM-0034-desktop-ui-ux-redesign-and-theme-system.md) | Desktop UI/UX redesign and theme system | desktop-quality | P0 |
 | [LUM-0035](./tickets/dashboard-landing/LUM-0035-meeting-calendar-and-app-integrations.md) | Meeting calendar and app integrations | dashboard-landing | P1 |
 | [LUM-0036](./tickets/desktop-quality/LUM-0036-mobile-tablet-and-cross-platform-strategy.md) | Mobile, tablet, iOS, and Android strategy | desktop-quality | P2 |
 | [LUM-0037](./tickets/dashboard-landing/LUM-0037-admin-dashboard-redesign-operator-console.md) | Admin dashboard redesign as operator console | dashboard-landing | P0 |
