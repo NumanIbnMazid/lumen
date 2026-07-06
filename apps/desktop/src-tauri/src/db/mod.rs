@@ -613,6 +613,13 @@ pub struct MeetingRow {
     pub audio_device_platform: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub audio_on_this_install: bool,
+    /// The language the user selected for this meeting — a BCP-47-ish code or `auto`. `None` for
+    /// meetings recorded before per-meeting language tracking (LUM-0054).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub declared_language: Option<String>,
+    /// The language auto-detection resolved to when `declared_language` was `auto`; `None` otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detected_language: Option<String>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -4153,7 +4160,8 @@ impl DbHandle {
                     m.started_at, m.ended_at, m.duration_ms,
                     COUNT(ts.id) as segment_count,
                     m.deleted_at,
-                    {audio}
+                    {audio},
+                    m.declared_language, m.detected_language
              FROM meeting m
              LEFT JOIN transcript_segment ts ON ts.meeting_id = m.id
              WHERE m.deleted_at IS NULL{MEETING_USER_SCOPE_SQL}
@@ -4176,6 +4184,8 @@ impl DbHandle {
                 audio_device_label: row.get(10)?,
                 audio_device_platform: row.get(11)?,
                 audio_on_this_install: row.get::<_, i64>(12)? != 0,
+                declared_language: row.get(13)?,
+                detected_language: row.get(14)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
@@ -4202,7 +4212,7 @@ impl DbHandle {
                 SELECT m.id, m.title, m.status, m.created_at,
                        m.started_at, m.ended_at, m.duration_ms,
                        COUNT(ts.id) as segment_count,
-                       m.deleted_at
+                       m.deleted_at, m.declared_language, m.detected_language
                 FROM meeting m
                 LEFT JOIN transcript_segment ts ON ts.meeting_id = m.id
                 WHERE m.deleted_at IS NULL
@@ -4237,7 +4247,8 @@ impl DbHandle {
              )
              SELECT f.id, f.title, f.status, f.created_at,
                     f.started_at, f.ended_at, f.duration_ms, f.segment_count, f.deleted_at,
-                    {audio_f}
+                    {audio_f},
+                    f.declared_language, f.detected_language
              FROM filtered f
              LEFT JOIN ranked r ON r.meeting_id = f.id
              WHERE (?3 IS NULL OR r.best_score IS NOT NULL)
@@ -4261,6 +4272,8 @@ impl DbHandle {
                     audio_device_label: row.get(10)?,
                     audio_device_platform: row.get(11)?,
                     audio_on_this_install: row.get::<_, i64>(12)? != 0,
+                    declared_language: row.get(13)?,
+                    detected_language: row.get(14)?,
                 })
             },
         )?;
@@ -4276,7 +4289,8 @@ impl DbHandle {
                     m.started_at, m.ended_at, m.duration_ms,
                     COUNT(ts.id) as segment_count,
                     m.deleted_at,
-                    {audio}
+                    {audio},
+                    m.declared_language, m.detected_language
              FROM meeting m
              LEFT JOIN transcript_segment ts ON ts.meeting_id = m.id
              WHERE m.id = ?1
@@ -4299,6 +4313,8 @@ impl DbHandle {
                 audio_device_label: row.get(10)?,
                 audio_device_platform: row.get(11)?,
                 audio_on_this_install: row.get::<_, i64>(12)? != 0,
+                declared_language: row.get(13)?,
+                detected_language: row.get(14)?,
             })
         })?;
         rows.next().transpose().map_err(DbError::from)
@@ -4353,7 +4369,8 @@ impl DbHandle {
                     m.started_at, m.ended_at, m.duration_ms,
                     COUNT(ts.id) as segment_count,
                     m.deleted_at,
-                    {audio}
+                    {audio},
+                    m.declared_language, m.detected_language
              FROM meeting m
              LEFT JOIN transcript_segment ts ON ts.meeting_id = m.id
              WHERE m.deleted_at IS NOT NULL{MEETING_USER_SCOPE_SQL}
@@ -4376,6 +4393,8 @@ impl DbHandle {
                 audio_device_label: row.get(10)?,
                 audio_device_platform: row.get(11)?,
                 audio_on_this_install: row.get::<_, i64>(12)? != 0,
+                declared_language: row.get(13)?,
+                detected_language: row.get(14)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
@@ -8291,6 +8310,15 @@ mod overlapping_schema_migration_tests {
         );
         // Unknown meeting → (None, None), no error.
         assert_eq!(db.meeting_languages("nope").unwrap(), (None, None));
+
+        // The read model (get_meeting / list_meetings) surfaces the persisted language.
+        let got = db.get_meeting("m-lang").unwrap().unwrap();
+        assert_eq!(got.declared_language.as_deref(), Some("auto"));
+        assert_eq!(got.detected_language.as_deref(), Some("hi"));
+        let listed = db.list_meetings().unwrap();
+        let row = listed.iter().find(|m| m.id == "m-lang").unwrap();
+        assert_eq!(row.declared_language.as_deref(), Some("auto"));
+        assert_eq!(row.detected_language.as_deref(), Some("hi"));
     }
 
     /// `open_in_memory` registers the install `device` row and enqueues it for cloud push; tests
