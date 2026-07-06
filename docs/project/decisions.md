@@ -87,3 +87,12 @@ that metadata is only present when the job ran `language:"auto"` — so a presen
 "detection ran," which is the semantics `detected_language` needs. Record-start writes `declared_language`
 from `settings.transcription_language` (warn-on-error, never fails a recording). The post-meeting write
 reads declared first to preserve the user's choice. Commit 41b65f1.
+
+## 2026-07-06 — LUM-0054 → In Review (not Done): live-QA gates closure (devkit loop)
+Decided (eng, auto): with slice 3 (LanguageChip on SessionDetail, commit 789b8ff) the whole
+storage→read-model→write→UI path is shipped and all three acceptance criteria are met in code. Move
+LUM-0054 to In Review rather than Done because criteria 1 & 2 assert observable UI behavior on a
+recorded meeting, which needs a live-QA pass with real audio — and real multilingual/code-switch
+audio is owner-gated (LUM-0032). This matches the board convention (In Review = code complete, live
+evidence remains). The Meetings Library language filter is logged as an optional, non-blocking
+follow-up (search_meetings already carries the columns).
