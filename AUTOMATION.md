@@ -29,7 +29,7 @@ deliberately:
 
 | | **A. In-session heartbeat** | **B. devkit background scheduler** |
 |---|---|---|
-| Mechanism | Claude session cron (`CronCreate`, ~25 min) that re-prompts THIS open chat | `com.devkit.loop.<slug>` LaunchAgent (macOS) / systemd timer (Linux) / Task Scheduler (Windows) |
+| Mechanism | Claude session cron (`CronCreate`, ~25 min) that re-prompts THIS open chat | `com.devkit.loop.<slug>-<pathhash>` LaunchAgent (macOS) / systemd timer (Linux) / Task Scheduler (Windows) |
 | Executor | **You (the open session)** — no extra process | headless **`claude -p …`** (or `openclaw`/`codex` per `loop.executor`) |
 | Cost | No extra API billing beyond the session you're already in | **Bills API credits per executed turn** |
 | Can do red (product/UI) work? | Yes — supervised, since you drive it | **No** — green-only by design (never `--allow-red-unattended`) |
@@ -264,6 +264,14 @@ Logs: `docs/project/redesign/loop-runs/launchd.{out,err}.log`.
 Red product work (UI, vendor, billing) is deliberately NOT run unattended: those tickets are
 complex and lack machine-checkable verification, so a human (or an interactive Claude session)
 drives them while the board + notifications track progress.
+
+**Running Lumen's loop alongside other devkit projects on the same machine is safe.** Each
+project has its own scheduler (label `com.devkit.loop.<slug>-<pathhash>`, so no collision with
+another repo — even a same-named one or a worktree), its own `.devkit/` state, and its own daily
+budget. The shared kit clone is refreshed under a mutex, so concurrent schedulers never race git.
+One caveat: the 1.5M daily cap is **per project**, so N projects can use up to N× that against the
+same API account — see the
+[Multiple Projects guide](https://github.com/numanibnmazid/agentic-dev-kit/blob/main/docs/guides/multiple-projects.md).
 
 ## 7c. In-session continuation (heartbeat cron — fixes the "loop looks stopped" gap)
 
