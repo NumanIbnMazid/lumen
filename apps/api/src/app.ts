@@ -7,6 +7,7 @@ import {
   summarizeRouting,
   validateRoutingPolicy,
 } from '@lumen/ai-providers';
+import type { LanguageDetector } from '@lumen/ai-providers';
 import {
   AI_CREDIT_USD,
   VENDOR_PRICING_REFERENCE,
@@ -131,6 +132,13 @@ export interface AppDeps {
    * resolved vendor. Absent → the legacy direct `batch` path (backward compatible).
    */
   routingPolicy?: VendorRoutingPolicy;
+  /**
+   * Optional language detector (LUM-0051). When a batch request declares
+   * `language: 'auto'`, this resolves the spoken language so routing selectors
+   * (e.g. the `bn` quality route) and attribution use the detected language.
+   * Absent → `auto` falls back to `fallbackLanguage`.
+   */
+  languageDetector?: LanguageDetector;
   paddleBilling?: PaddleBillingApi;
   /** Injectable clock for deterministic tests. */
   now?: () => number;
@@ -779,10 +787,28 @@ export function createApp(deps: AppDeps): Hono {
       // routed vendor falls back to the direct path. No policy → legacy direct path.
       let result: { jobId: string; transcript: unknown };
       let routedVendor = 'speechmatics';
+      // Language resolution (LUM-0051): `auto` triggers detection so the routing
+      // selectors + attribution use the DETECTED language; a manual language is
+      // honored as-is (detector not called). No detector wired → fall back.
+      const declaredLanguage = body.data.language;
+      let detectedLanguage: string | null = null;
+      let effectiveLanguage = declaredLanguage;
+      if (declaredLanguage === 'auto') {
+        if (deps.languageDetector) {
+          const det = await deps.languageDetector.detectLanguage({
+            audio: body.data.audio,
+            context: { userId: user.userId, meetingId: body.data.meetingId },
+          });
+          detectedLanguage = det.primaryLanguage;
+          effectiveLanguage = det.primaryLanguage;
+        } else {
+          effectiveLanguage = body.data.fallbackLanguage ?? 'en';
+        }
+      }
       const activePolicy = (await deps.store.getRoutingPolicy()) ?? deps.routingPolicy;
       const resolvedBatchVendor = activePolicy
         ? (resolveVendorChain(activePolicy, 'stt.batch', {
-            language: body.data.language,
+            language: effectiveLanguage,
             region: config.region.value,
           })[0] ?? null)
         : null;
@@ -794,13 +820,13 @@ export function createApp(deps: AppDeps): Hono {
         const cap = await adapter.transcribeBatch({
           audio: body.data.audio,
           durationSeconds: body.data.durationSeconds,
-          language: body.data.language,
+          language: effectiveLanguage,
           fallbackLanguage: body.data.fallbackLanguage ?? 'en',
           context: {
             userId: user.userId,
             meetingId: body.data.meetingId,
             region: config.region.value,
-            language: body.data.language,
+            language: effectiveLanguage,
           },
         });
         result = { jobId: cap.vendorJobId, transcript: cap.transcript };
@@ -810,7 +836,7 @@ export function createApp(deps: AppDeps): Hono {
           meetingId: body.data.meetingId,
           durationSeconds: body.data.durationSeconds,
           accuracy: config.batchAccuracy.value,
-          language: body.data.language,
+          language: effectiveLanguage,
           fallbackLanguage: body.data.fallbackLanguage ?? 'en',
           region: config.region.value,
           audio: body.data.audio,
@@ -831,7 +857,9 @@ export function createApp(deps: AppDeps): Hono {
         metadata: {
           region: config.region.value,
           accuracy: config.batchAccuracy.value,
-          language: body.data.language,
+          language: effectiveLanguage,
+          declaredLanguage,
+          ...(detectedLanguage ? { detectedLanguage } : {}),
           jobId: result.jobId,
           routedVendor,
         },
@@ -841,7 +869,12 @@ export function createApp(deps: AppDeps): Hono {
         meetingId: body.data.meetingId,
         durationSeconds: body.data.durationSeconds,
         accuracy: config.batchAccuracy.value,
-        language: body.data.language,
+        // `language` = the effective language used; `declaredLanguage` is what the
+        // client asked for ('auto' or a manual tag); `detectedLanguage` is set only
+        // when auto-detection ran (LUM-0051).
+        language: effectiveLanguage,
+        declaredLanguage,
+        detectedLanguage,
         jobId: result.jobId,
         transcript: result.transcript,
         mode: 'proxy',
