@@ -37,3 +37,10 @@ Historical decisions predating this log live in
 - **Not done live**: GitHub Project mutation was verified dry-run only; the first
   live `github-sync` / CI PR-status run mutates the real Project — left to run in
   Lumen's own CI on real PR events (owner-controlled), not triggered here.
+
+## 2026-07-06 — LUM-0051 language auto-detect first slice (devkit loop)
+Decided (eng, auto): resolve `auto` language BEFORE vendor routing in the batch handler so the
+detected language drives selectors + attribution, via the existing `LanguageDetector` capability
+seam (optional `deps.languageDetector`, `FakeLanguageDetector` for tests). Manual language never
+calls the detector; no detector → fallbackLanguage. Real Speechmatics language-ID adapter deferred
+to a follow-up (needs the vendor API shape — research before coding). Commit 3de5980.
