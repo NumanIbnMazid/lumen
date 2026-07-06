@@ -3,6 +3,7 @@ import { listen } from '@tauri-apps/api/event';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { ExportMenu } from '../components/ExportMenu.js';
+import { LanguageChip } from '../components/LanguageChip.js';
 import { LiveCaptionsQuotaBanner } from '../components/LiveCaptionsQuotaBanner.js';
 import { LiveTranscript } from '../components/LiveTranscript.js';
 import { SessionAssistant } from '../components/SessionAssistant.js';
@@ -478,6 +479,14 @@ export function SessionDetail() {
                 <span>{formatDuration(session.durationMs)}</span>
               </>
             )}
+            {/* Per-meeting spoken language (LUM-0054). Hidden for legacy meetings that
+                predate language tracking (declaredLanguage absent). */}
+            {session.declaredLanguage ? (
+              <LanguageChip
+                selected={session.declaredLanguage}
+                detected={session.detectedLanguage ?? null}
+              />
+            ) : null}
             {/* Segment count intentionally hidden per product decision.
                 Keep this block commented for quick restore if needed. */}
             {/*

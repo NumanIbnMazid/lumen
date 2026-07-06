@@ -19,6 +19,11 @@ export interface SessionRow {
   audioDevicePlatform?: string | null;
   /** True when `audioOriginDeviceId` matches this install (brief 0014 §E). */
   audioOnThisInstall?: boolean;
+  /** Language the user selected for this meeting — an ISO code or `auto`. Omitted for
+   * meetings recorded before per-meeting language tracking (LUM-0054). */
+  declaredLanguage?: string | null;
+  /** Language auto-detection resolved to when `declaredLanguage` was `auto`; omitted otherwise. */
+  detectedLanguage?: string | null;
 }
 
 interface UseSessionsReturn {
