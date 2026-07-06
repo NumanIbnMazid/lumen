@@ -88,3 +88,7 @@ None for planning. Any implementation ticket that changes data shapes must updat
   the phase C-F build sequence. Key call: re-IA reusing existing components under new routes (NOT a
   rewrite). Phase C = nav shell + five routes + surface scaffolds (first buildable slice). Status
   Ready → In Progress.
+- 2026-07-06 — Phase C DONE (devkit loop, commit 352e730): five-surface nav shell — Sidebar reshaped
+  to Live/Meetings/Speakers/Automations/Settings (exported NAV_DESTINATIONS), existing route paths
+  kept + new-IA aliases added + /automations scaffold with empty state. 361 desktop tests pass.
+  Next: phase D Live Meeting surface (language chip first).
