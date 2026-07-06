@@ -1,6 +1,6 @@
 # LUM-0051 — Language auto-detect + manual selection across live and batch
 
-**Status:** Ready  
+**Status:** In Progress  
 **Track:** desktop-quality  
 **Priority:** P0  
 **Owner:** Unassigned  
@@ -70,3 +70,12 @@ specific one). Today the pieces exist but are not wired end to end:
 - 2026-07-05 — Created from owner positioning correction: multilingual-first (popular languages,
   auto-detect + manual), Bengali required but not the identity, code-switching = any mixed
   languages in a session.
+- 2026-07-06 — Loop turn (devkit): first backend slice DONE (commit 3de5980). Batch `auto`
+  contract wired — `language: 'auto'` → `deps.languageDetector.detectLanguage()` → the detected
+  language drives `resolveVendorChain` (so detected `bn` hits the bn selector) + attribution;
+  manual language is honored and never calls the detector; no detector → `fallbackLanguage`.
+  Response exposes `declaredLanguage` + `detectedLanguage`. `FakeLanguageDetector` for tests. 3
+  new api tests (auto→bn routed, fallback, manual-not-detected), 179 api pass, typecheck clean.
+  REMAINING: real Speechmatics batch language-ID adapter (same `LanguageDetector` seam), live-path
+  contract, desktop Auto-vs-manual selection UI, shared-contracts meeting language fields, and a
+  second code-switch benchmark pair. Status Ready → In Progress.
