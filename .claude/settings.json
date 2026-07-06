@@ -1,0 +1,14 @@
+{
+  "extraKnownMarketplaces": {
+    "agentic-dev-kit": {
+      "source": {
+        "source": "github",
+        "repo": "numanibnmazid/agentic-dev-kit"
+      },
+      "autoUpdate": true
+    }
+  },
+  "enabledPlugins": {
+    "devkit@agentic-dev-kit": true
+  }
+}
