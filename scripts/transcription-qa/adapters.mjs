@@ -43,21 +43,93 @@ export class FakeVendorAdapter {
 // runner exercises them (the runner records which vendors actually ran). Keep
 // each one small and normalize into the shared shape above.
 
+/** Group per-token speaker labels into {speaker,startMs,endMs} turns. */
+export function tokensToTurns(tokens) {
+  const turns = [];
+  for (const t of tokens ?? []) {
+    const spk = t.speaker != null ? String(t.speaker) : null;
+    const startMs = t.start_ms ?? t.startMs;
+    const endMs = t.end_ms ?? t.endMs;
+    if (spk == null || startMs == null || endMs == null) continue;
+    const last = turns[turns.length - 1];
+    if (last && last.speaker === spk && startMs - last.endMs < 1000) {
+      last.endMs = endMs; // extend the current turn
+    } else {
+      turns.push({ speaker: spk, startMs, endMs });
+    }
+  }
+  return turns;
+}
+
+const SONIOX_BASE = 'https://api.soniox.com/v1';
+
 export class SonioxBatchAdapter {
-  constructor({ apiKey = process.env.LUMEN_SONIOX_API_KEY } = {}) {
+  constructor({
+    apiKey = process.env.LUMEN_SONIOX_API_KEY,
+    model = process.env.LUMEN_SONIOX_MODEL,
+  } = {}) {
     this.id = 'soniox';
     this.apiKey = apiKey;
+    this.model = model || 'stt-async-v5';
   }
   available() {
     return Boolean(this.apiKey);
   }
-  async transcribe(_clipPath, { language } = {}) {
+  async #req(path, opts = {}) {
+    const r = await fetch(`${SONIOX_BASE}${path}`, {
+      ...opts,
+      headers: { Authorization: `Bearer ${this.apiKey}`, ...(opts.headers ?? {}) },
+    });
+    if (!r.ok) throw new Error(`soniox ${path} → ${r.status} ${(await r.text()).slice(0, 200)}`);
+    return r.json();
+  }
+  async transcribe(clipPath, { language } = {}) {
     if (!this.available()) throw new Error('LUMEN_SONIOX_API_KEY not set');
-    // TODO(key): implement the Soniox async transcription upload + poll against
-    // https://api.soniox.com — return { transcript, turns (speaker-diarized),
-    // model:'stt-async-v3', costUsd, latencyMs }. Left unimplemented on purpose:
-    // wiring a real vendor HTTP call we cannot run yet would be untested code.
-    throw new Error(`soniox adapter not yet wired (language=${language ?? 'auto'})`);
+    const { readFile } = await import('node:fs/promises');
+    const { setTimeout: sleep } = await import('node:timers/promises');
+    const t0 = Date.now();
+
+    // 1. upload file (multipart field "file")
+    const form = new FormData();
+    form.append('file', new Blob([await readFile(clipPath)]), 'clip.wav');
+    const uploaded = await this.#req('/files', { method: 'POST', body: form });
+
+    // 2. create transcription — diarization + multilingual auto-detect on;
+    //    pass a language hint only when the owner labeled one.
+    const body = {
+      file_id: uploaded.id,
+      model: this.model,
+      enable_speaker_diarization: true,
+      enable_language_identification: true,
+    };
+    if (language && language !== 'auto') body.language_hints = language.split('+');
+    const created = await this.#req('/transcriptions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+    // 3. poll to completion
+    let obj = created;
+    for (let i = 0; i < 120 && !['completed', 'error', 'failed'].includes(obj.status); i += 1) {
+      await sleep(2000);
+      obj = await this.#req(`/transcriptions/${created.id}`);
+    }
+    if (obj.status !== 'completed') {
+      throw new Error(
+        `soniox transcription ${obj.status}: ${obj.error_message ?? obj.error ?? ''}`
+      );
+    }
+
+    // 4. fetch transcript → normalize
+    const result = await this.#req(`/transcriptions/${created.id}/transcript`);
+    return {
+      transcript: result.text ?? '',
+      turns: tokensToTurns(result.tokens),
+      model: this.model,
+      costUsd: null,
+      latencyMs: Date.now() - t0,
+    };
   }
 }
 

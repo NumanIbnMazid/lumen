@@ -73,6 +73,24 @@ function ffprobe(path) {
   }
 }
 
+// Detect near-silent / empty recordings (the owner flagged that some meetings
+// have no audio). ffmpeg volumedetect reports mean/max volume in dBFS; a mean
+// below ~-50 dB or a max below ~-35 dB is effectively silence.
+function probeLoudness(wav) {
+  const r = spawnSync(
+    'ffmpeg',
+    ['-v', 'info', '-hide_banner', '-i', wav, '-af', 'volumedetect', '-f', 'null', '-'],
+    { encoding: 'utf8' }
+  );
+  const text = `${r.stderr ?? ''}`;
+  const mean = text.match(/mean_volume:\s*(-?[\d.]+) dB/);
+  const max = text.match(/max_volume:\s*(-?[\d.]+) dB/);
+  const meanDb = mean ? Number(mean[1]) : null;
+  const maxDb = max ? Number(max[1]) : null;
+  const empty = meanDb == null || meanDb < -50 || (maxDb != null && maxDb < -35);
+  return { meanDb, maxDb, empty };
+}
+
 function sliceClip(srcWav, outWav, startSec, seconds) {
   // 16kHz mono is what every STT vendor wants; downmix + resample while slicing.
   const r = spawnSync(
@@ -148,6 +166,34 @@ function main() {
       continue;
     }
     const meta = ffprobe(decWav) || { durationSec: 0 };
+    const loud = probeLoudness(decWav);
+    const MIN_USABLE_SEC = 30;
+    const tooShort = meta.durationSec < MIN_USABLE_SEC;
+
+    if (loud.empty || tooShort) {
+      // No usable audio (silent or an aborted <30s session) — record why, but
+      // don't slice or send it to vendors.
+      const reason = loud.empty ? 'silent' : 'too-short';
+      clips.push({
+        meetingId,
+        clipPath: null,
+        sourceWav: decWav,
+        durationSec: 0,
+        sourceDurationSec: Math.round(meta.durationSec),
+        meanVolumeDb: loud.meanDb,
+        empty: true,
+        emptyReason: reason,
+        language: null,
+        speakerCount: null,
+        hasCodeSwitch: null,
+        noisy: null,
+        consent: false,
+      });
+      process.stderr.write(
+        `  EMPTY ${meetingId} (${Math.round(meta.durationSec)}s, mean ${loud.meanDb ?? '?'} dB, ${reason}) — skipped\n`
+      );
+      continue;
+    }
 
     let clipPath = decWav;
     let clipSeconds = meta.durationSec;
@@ -167,19 +213,22 @@ function main() {
       sourceWav: decWav,
       durationSec: Math.round(clipSeconds),
       sourceDurationSec: Math.round(meta.durationSec),
-      sampleRate: 16000,
-      channels: 1,
-      // Owner fills these before scoring:
-      language: null, // e.g. "en" | "bn" | "en+bn" (code-switch)
+      meanVolumeDb: loud.meanDb,
+      empty: false,
+      // Owner (or auto-detect / the vendor's own language tag) fills these:
+      language: null, // "en" | "bn" | "en+bn" (code-switch)
       speakerCount: null,
       hasCodeSwitch: null,
       noisy: null,
       consent: null, // true once cleared to send to vendors
     });
     process.stderr.write(
-      `  ok ${meetingId} (${Math.round(meta.durationSec)}s src → ${Math.round(clipSeconds)}s clip)\n`
+      `  ok ${meetingId} (${Math.round(meta.durationSec)}s src → ${Math.round(clipSeconds)}s clip, mean ${loud.meanDb ?? '?'} dB)\n`
     );
   }
+
+  const emptyN = clips.filter((c) => c.empty).length;
+  process.stderr.write(`\n${clips.length - emptyN} usable, ${emptyN} empty (no audio)\n`);
 
   const manifestPath = join(out, 'manifest.json');
   writeFileSync(
