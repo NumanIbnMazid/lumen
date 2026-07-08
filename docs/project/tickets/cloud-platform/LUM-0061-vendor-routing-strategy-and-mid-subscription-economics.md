@@ -76,7 +76,11 @@ Additive contracts: `MidSubscriptionImpactPreview` (cohort split, `lockedExposur
 
 ## Notes / updates
 
-- 2026-07-09 (later) — **A2 live-vendor switch shipped (BYO-key path) — owner can now live-test.** A real second live streamer + the dispatch seam that was previously missing:
+- 2026-07-09 (latest) — **ElevenLabs added + BYO reframed as a dashboard permission (owner directive).** Managed mode is now the explicit main model; own-key is a per-user permission, not env/key-presence.
+  - **ElevenLabs Scribe v2 Realtime** live streamer (`elevenlabs.rs`, ~150 ms, 90+ langs) added as a 3rd backend; shared streamer scaffolding extracted to `live_common.rs` (Soniox refactored onto it). Base64-JSON audio + VAD endpointing; no diarization. Selector + key field in Settings.
+  - **BYO = signed per-user permission:** `EntitlementSnapshot.byokEnabled` (default false, ed25519-signed → un-self-grantable); desktop `hideByokKeys = (managed) && !byokEnabled`; `apps/api` builder threads it. Everyone managed until an admin grants it.
+  - **Server/managed half split into [LUM-0062]** (issue #102): user-record BYOK column + dashboard admin toggle; managed live-vendor selection in `EffectiveManagedConfig` + cloud-issued vendor credentials so the managed path dispatches to the dashboard-chosen vendor (today managed = Speechmatics token only). Governing model in agent memory `project_managed_first_byok_permission`.
+- 2026-07-09 (earlier) — **A2 live-vendor switch shipped (BYO-key path) — owner can now live-test.** A real second live streamer + the dispatch seam that was previously missing:
   - `transcription/soniox.rs` — Soniox `stt-rt-v5` real-time WebSocket streamer (protocol verified against soniox.com docs). Mirrors the Speechmatics `run()` contract exactly: same ring drain + skip-to-live backpressure, same `push_final_segment` + `transcript-segment`/`transcript-partial` events (frontend unchanged), speaker/endpoint-driven segmentation so voices don't merge. Sets `active_backend = "soniox"` → lights up the in-app `VendorIndicator`.
   - `TranscriptionHandle::start_soniox`; live path dispatches on a new `live_transcription_backend` setting (default `speechmatics`), with `soniox_api_key` (local secret, not cloud-synced) and allowlist normalization so an unknown value can't wedge captions.
   - Desktop Settings → Transcription: "Live caption provider" dropdown + Soniox key field.
