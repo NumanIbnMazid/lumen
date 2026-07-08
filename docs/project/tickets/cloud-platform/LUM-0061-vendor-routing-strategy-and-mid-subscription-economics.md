@@ -76,6 +76,14 @@ Additive contracts: `MidSubscriptionImpactPreview` (cohort split, `lockedExposur
 
 ## Notes / updates
 
+- 2026-07-09 (later) — **A2 live-vendor switch shipped (BYO-key path) — owner can now live-test.** A real second live streamer + the dispatch seam that was previously missing:
+  - `transcription/soniox.rs` — Soniox `stt-rt-v5` real-time WebSocket streamer (protocol verified against soniox.com docs). Mirrors the Speechmatics `run()` contract exactly: same ring drain + skip-to-live backpressure, same `push_final_segment` + `transcript-segment`/`transcript-partial` events (frontend unchanged), speaker/endpoint-driven segmentation so voices don't merge. Sets `active_backend = "soniox"` → lights up the in-app `VendorIndicator`.
+  - `TranscriptionHandle::start_soniox`; live path dispatches on a new `live_transcription_backend` setting (default `speechmatics`), with `soniox_api_key` (local secret, not cloud-synced) and allowlist normalization so an unknown value can't wedge captions.
+  - Desktop Settings → Transcription: "Live caption provider" dropdown + Soniox key field.
+  - Tests: Soniox streamer 3, live-backend normalization (Rust) 2, settings normalize (TS) +1; `cargo check` clean, desktop typecheck clean.
+  - **Still pending:** (a) **live end-to-end verification** — owner's offered live-session test with a Soniox key; (b) the **managed-cloud** path still issues Speechmatics tokens server-side, so a *dashboard*-driven live switch needs a cloud-side Soniox token/proxy before it changes the live vendor (today the switch is the desktop Settings selector on the BYO-key path); (c) dashboard console UI for the cohort-split economics preview.
+
+
 - 2026-07-08 — Created from owner requirements + senior-architect/SaaS-economics design. Extends LUM-0043. Mid-session decision: pin one code-switch generalist per live session; per-language routing on batch only.
 - 2026-07-09 — **Pure-logic economics chain complete and tested** (dashboard UI + Rust live wiring still pending). Landed on `redesign/phase-2`:
   - `drift.ts` — vendor-aware `estimateRevisionCogsUsd(revision, rates, vendorFor)`; `RateLookup` widened to `(vendorId, sku)`; `VendorForCapability` type + exported `DEFAULT_VENDOR_FOR`.
