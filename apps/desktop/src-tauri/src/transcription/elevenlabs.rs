@@ -380,6 +380,9 @@ async fn receive_loop(
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     mut stop_signal: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
+    // Dedup state for the two committed-message variants (see commit_segment).
+    let mut last_final_norm = String::new();
+    let mut last_final_start = i64::MIN;
     loop {
         let msg = tokio::select! {
             biased;
@@ -430,7 +433,14 @@ async fn receive_loop(
                 }
             }
             "committed_transcript" | "committed_transcript_with_timestamps" => {
-                commit_segment(&app, &meeting_id, live_buffer.as_ref(), &v);
+                commit_segment(
+                    &app,
+                    &meeting_id,
+                    live_buffer.as_ref(),
+                    &v,
+                    &mut last_final_norm,
+                    &mut last_final_start,
+                );
             }
             "error" | "auth_error" | "quota_exceeded" | "rate_limited" => {
                 let m = v
@@ -447,11 +457,21 @@ async fn receive_loop(
 
 /// Push a committed ElevenLabs transcript as a final segment. Scribe realtime
 /// has no diarization, so there is no speaker label.
+/// Case/punctuation/whitespace-insensitive key for duplicate-final detection.
+fn normalize_for_dedup(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
 fn commit_segment(
     app: &tauri::AppHandle,
     meeting_id: &str,
     live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
     v: &Value,
+    last_norm: &mut String,
+    last_start: &mut i64,
 ) {
     let text = v.get("text").and_then(|t| t.as_str()).unwrap_or("").trim();
     if text.is_empty() {
@@ -476,6 +496,17 @@ fn commit_segment(
         .and_then(|s| s.as_f64())
         .map(|s| (s * 1000.0) as i64)
         .unwrap_or(start_ms);
+
+    // ElevenLabs sends both `committed_transcript` and (with include_timestamps)
+    // `committed_transcript_with_timestamps` for the SAME utterance — often with
+    // minor casing/punctuation differences. Commit only once: skip a near-
+    // identical segment at ~the same start.
+    let norm = normalize_for_dedup(text);
+    if norm == *last_norm && (start_ms - *last_start).abs() < 1500 {
+        return;
+    }
+    *last_norm = norm;
+    *last_start = start_ms;
 
     let Some(buf) = live_buffer else {
         return;
