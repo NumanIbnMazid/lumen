@@ -71,9 +71,11 @@ export interface Settings {
    * or `soniox`. Distinct from `transcriptionBackend` (post-session batch). The
    * BYO-key path dispatches on this; the managed-cloud path stays Speechmatics.
    */
-  liveTranscriptionBackend: 'speechmatics' | 'soniox';
+  liveTranscriptionBackend: 'speechmatics' | 'soniox' | 'elevenlabs';
   /** Soniox API key — live captions when `liveTranscriptionBackend = soniox`. */
   sonioxApiKey: string | null;
+  /** ElevenLabs API key — live captions when `liveTranscriptionBackend = elevenlabs`. */
+  elevenlabsApiKey: string | null;
   /**
    * Live caption mode → Speechmatics `operating_point`.
    *
@@ -234,11 +236,13 @@ export function normalizeSettingsInbound(s: Settings): Settings {
     typeof s.speechmaticsRegion === 'string' && s.speechmaticsRegion.trim()
       ? s.speechmaticsRegion.trim().toLowerCase()
       : 'eu1';
-  const liveTranscriptionBackend: 'speechmatics' | 'soniox' =
-    typeof s.liveTranscriptionBackend === 'string' &&
-    s.liveTranscriptionBackend.trim().toLowerCase() === 'soniox'
-      ? 'soniox'
-      : 'speechmatics';
+  const liveTranscriptionBackend: 'speechmatics' | 'soniox' | 'elevenlabs' = (() => {
+    const raw =
+      typeof s.liveTranscriptionBackend === 'string'
+        ? s.liveTranscriptionBackend.trim().toLowerCase()
+        : '';
+    return raw === 'soniox' || raw === 'elevenlabs' ? raw : 'speechmatics';
+  })();
   const liveCaptionMode: 'standard' | 'enhanced' =
     typeof s.liveCaptionMode === 'string' && s.liveCaptionMode.trim().toLowerCase() === 'standard'
       ? 'standard'
@@ -295,6 +299,7 @@ export function normalizeSettingsInbound(s: Settings): Settings {
     speechmaticsRegion: region,
     liveTranscriptionBackend,
     sonioxApiKey: s.sonioxApiKey ?? null,
+    elevenlabsApiKey: s.elevenlabsApiKey ?? null,
     liveCaptionMode,
     batchTranscriptionMode,
     postMeetingBatchEnabled: Boolean(s.postMeetingBatchEnabled),

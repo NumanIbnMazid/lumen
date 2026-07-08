@@ -597,16 +597,20 @@ export function SettingsPage() {
                           className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm outline-none focus:glass-input-focus"
                           style={{ color: 'var(--lumen-text-primary)' }}
                           value={form.liveTranscriptionBackend || 'speechmatics'}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            const v = e.target.value;
                             set(
                               'liveTranscriptionBackend',
-                              e.target.value === 'soniox' ? 'soniox' : 'speechmatics'
-                            )
-                          }
+                              v === 'soniox' || v === 'elevenlabs' ? v : 'speechmatics'
+                            );
+                          }}
                         >
                           <option value="speechmatics">Speechmatics — default, low-latency</option>
                           <option value="soniox">
                             Soniox — multilingual, real-time code-switching
+                          </option>
+                          <option value="elevenlabs">
+                            ElevenLabs — Scribe v2, ~150 ms, 90+ languages
                           </option>
                         </select>
                       </Field>
@@ -624,6 +628,23 @@ export function SettingsPage() {
                             placeholder="…"
                             value={form.sonioxApiKey ?? ''}
                             onChange={(e) => set('sonioxApiKey', e.target.value || null)}
+                          />
+                        </Field>
+                      )}
+
+                      {form.liveTranscriptionBackend === 'elevenlabs' && (
+                        <Field
+                          label="ElevenLabs API key"
+                          requirement="required"
+                          hint="Used only for live captions while ElevenLabs is the selected provider. Kept on this device — never synced to the cloud. Note: Scribe realtime has no speaker diarization."
+                        >
+                          <input
+                            type="password"
+                            className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-sm placeholder-white/30 outline-none focus:glass-input-focus"
+                            style={{ color: 'var(--lumen-text-primary)' }}
+                            placeholder="…"
+                            value={form.elevenlabsApiKey ?? ''}
+                            onChange={(e) => set('elevenlabsApiKey', e.target.value || null)}
                           />
                         </Field>
                       )}

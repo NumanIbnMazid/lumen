@@ -1,7 +1,10 @@
-//! Live streaming transcription — **Speechmatics** (default) and **Soniox**
-//! real-time WebSocket backends, selected by the `transcription_backend` setting.
+//! Live streaming transcription — **Speechmatics** (default), **Soniox**, and
+//! **ElevenLabs** real-time WebSocket backends, selected by the
+//! `live_transcription_backend` setting (managed cloud or per-user BYO).
 //! Post-meeting batch ASR + summarization lives in [`crate::speechmatics_batch`].
 
+pub mod elevenlabs;
+pub mod live_common;
 pub mod soniox;
 pub mod speechmatics;
 
@@ -175,6 +178,50 @@ impl TranscriptionHandle {
         let _ = app.emit("transcription-backend-changed", "soniox");
 
         let streamer = soniox::SonioxStreamer::new(api_key, uplink);
+        let handle = std::thread::spawn(move || {
+            streamer.run(
+                app,
+                meeting_id,
+                ring,
+                native_rate,
+                language,
+                db,
+                live_buffer,
+                rx,
+            );
+        });
+
+        *self.join.lock().unwrap() = Some(handle);
+        Ok(())
+    }
+
+    /// Starts the **ElevenLabs** Scribe v2 Realtime streamer. Same wiring as the
+    /// other backends; sets `active_backend = "elevenlabs"` for the indicator.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_elevenlabs(
+        &self,
+        app: tauri::AppHandle,
+        meeting_id: String,
+        ring: Arc<AudioRingBuffer>,
+        native_rate: u32,
+        language: Option<String>,
+        api_key: String,
+        uplink: LiveTranscriptUplinkSettings,
+        db: Arc<DbHandle>,
+        live_buffer: Option<Arc<LiveTranscriptBuffer>>,
+    ) -> Result<(), TranscriptionError> {
+        let mut tx_guard = self.stop_tx.lock().unwrap();
+        if tx_guard.is_some() {
+            return Err(TranscriptionError::AlreadyRunning);
+        }
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        *tx_guard = Some(tx);
+        drop(tx_guard);
+
+        *self.active_backend.lock().unwrap() = Some("elevenlabs".to_string());
+        let _ = app.emit("transcription-backend-changed", "elevenlabs");
+
+        let streamer = elevenlabs::ElevenLabsStreamer::new(api_key, uplink);
         let handle = std::thread::spawn(move || {
             streamer.run(
                 app,
