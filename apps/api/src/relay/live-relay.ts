@@ -248,9 +248,13 @@ function openSonioxUpstream(apiKey: string, hooks: RelayUpstreamHooks): RelayUps
       }
       const sp = tok.speaker != null && `${tok.speaker}` !== '' ? `${tok.speaker}` : undefined;
       if (tok.is_final) {
-        // Segment purely on endpoint (<end>) — NOT on speaker flicker, which
-        // fragments/duplicates when diarization wobbles. Keep the latest speaker
-        // as segment metadata.
+        // Close the current segment when the speaker changes, so distinct
+        // speakers become distinct lines (flush uses the OLD `speaker`, set
+        // below). The dedup guard in flush() prevents any double-emit; two
+        // speakers' segments differ in text so they are never deduped.
+        if (sp && speaker && sp !== speaker && text.trim().length > 0) {
+          flush();
+        }
         text += tokText;
         if (startMs === null && typeof tok.start_ms === 'number') startMs = tok.start_ms;
         if (typeof tok.end_ms === 'number') endMs = tok.end_ms;
