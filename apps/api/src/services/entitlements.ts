@@ -54,8 +54,16 @@ export async function buildEntitlement(
   const rollup = withEffectiveUsage(rawRollup, adjustments);
 
   // Per-user admin permission — sourced from the user record, delivered inside
-  // the signed entitlement so it cannot be self-granted.
-  const byokEnabled = (await store.getAppUser(userId))?.byokEnabled ?? false;
+  // the signed entitlement so it cannot be self-granted. This lookup must NEVER
+  // be able to fail entitlement building — entitlements gate live sessions, so a
+  // store hiccup here (e.g. a not-yet-migrated byok column) would otherwise 500
+  // /session/token and kill live transcription. Fail open to managed (false).
+  let byokEnabled = false;
+  try {
+    byokEnabled = (await store.getAppUser(userId))?.byokEnabled ?? false;
+  } catch (err) {
+    console.warn('[entitlements] byok lookup failed, defaulting to managed:', err);
+  }
 
   let revision: PlanRevision | undefined;
   let status: EntitlementSnapshot['status'] = 'canceled';
