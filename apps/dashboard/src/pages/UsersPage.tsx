@@ -21,7 +21,7 @@ import {
 } from '../components/users/UserConfigOverrideModal.js';
 import { useAdminData } from '../hooks/useAdminData.js';
 import type { AdminUserRow } from '../lib/admin-api.js';
-import { adjustUserUsage, setUserStatus } from '../lib/admin-api.js';
+import { adjustUserUsage, setUserByokEnabled, setUserStatus } from '../lib/admin-api.js';
 import { formatWhen } from '../lib/format.js';
 
 type UserAction = 'suspend' | 'delete' | 'reactivate';
@@ -151,6 +151,23 @@ export function UsersPage() {
     ],
     [checkedUserIds, toggleUserChecked]
   );
+
+  const toggleByok = async () => {
+    if (!selected) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const next = !selected.byokEnabled;
+      await setUserByokEnabled(selected.userId, next);
+      await reload();
+      // Reflect the change in the open drawer without waiting for a re-select.
+      setSelected({ ...selected, byokEnabled: next });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const runAction = async (action: UserAction) => {
     if (!selected) return;
@@ -299,6 +316,9 @@ export function UsersPage() {
               <Button variant="secondary" onClick={() => setConfigOpen(true)}>
                 Config override
               </Button>
+              <Button variant="secondary" disabled={busy} onClick={() => void toggleByok()}>
+                {u.byokEnabled ? 'Disable own-key mode' : 'Enable own-key mode'}
+              </Button>
               <Button variant="secondary" onClick={() => openAdjustModal('bonus')}>
                 Grant bonus
               </Button>
@@ -338,6 +358,10 @@ export function UsersPage() {
                   { label: 'Plan', value: u.plan?.displayName ?? 'Trial / none' },
                   { label: 'Email', value: u.email ?? '—' },
                   { label: 'Account status', value: u.status },
+                  {
+                    label: 'Vendor access',
+                    value: u.byokEnabled ? 'Own-key (BYOK) enabled' : 'Managed',
+                  },
                   {
                     label: 'Subscription status',
                     value: u.subscription?.status ?? 'trial',

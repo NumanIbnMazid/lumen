@@ -233,6 +233,10 @@ export class PostgresStore implements ControlPlaneStore {
         add column if not exists routing_policy jsonb
     `);
     await this.pool.query(`
+      alter table public.app_user
+        add column if not exists byok_enabled boolean not null default false
+    `);
+    await this.pool.query(`
       create table if not exists public.speaker_correction (
         user_id uuid not null references public.app_user (id) on delete cascade,
         id text not null,
@@ -401,6 +405,7 @@ export class PostgresStore implements ControlPlaneStore {
       email: r.email,
       status: r.status,
       createdAt: new Date(r.created_at).getTime(),
+      byokEnabled: Boolean(r.byok_enabled),
     }));
   }
 
@@ -414,21 +419,26 @@ export class PostgresStore implements ControlPlaneStore {
       email: r.email,
       status: r.status,
       createdAt: new Date(r.created_at).getTime(),
+      byokEnabled: Boolean(r.byok_enabled),
     };
   }
 
   async upsertAppUser(user: AppUser): Promise<void> {
     if (!isPersistableUserId(user.id)) return;
     await this.pool.query(
-      `insert into app_user (id, email, status, created_at)
-       values ($1,$2,$3,to_timestamp($4/1000.0))
+      `insert into app_user (id, email, status, created_at, byok_enabled)
+       values ($1,$2,$3,to_timestamp($4/1000.0),$5)
        on conflict (id) do update set email = excluded.email, status = excluded.status`,
-      [user.id, user.email, user.status, user.createdAt]
+      [user.id, user.email, user.status, user.createdAt, user.byokEnabled ?? false]
     );
   }
 
   async setAppUserStatus(userId: string, status: AppUser['status']): Promise<void> {
     await this.pool.query('update app_user set status = $2 where id = $1', [userId, status]);
+  }
+
+  async setAppUserByokEnabled(userId: string, enabled: boolean): Promise<void> {
+    await this.pool.query('update app_user set byok_enabled = $2 where id = $1', [userId, enabled]);
   }
 
   async getSubscriptionByUser(userId: string): Promise<Subscription | null> {

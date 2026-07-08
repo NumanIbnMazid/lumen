@@ -47,6 +47,7 @@ import {
   TrialClaimRequest,
   UpdateGlobalConfigRequest,
   UpdatePlanRevisionRequest,
+  UpdateUserByokRequest,
   UpdateUserStatusRequest,
   UsageIngestRequest,
   UserConfigOverrideRequest,
@@ -1331,6 +1332,7 @@ export function createApp(deps: AppDeps): Hono {
           userId,
           email: appUser?.email ?? null,
           status: appUser?.status ?? 'active',
+          byokEnabled: appUser?.byokEnabled ?? false,
           subscription,
           trial,
           usage,
@@ -1496,6 +1498,26 @@ export function createApp(deps: AppDeps): Hono {
       action: 'user.set_status',
       target: userId,
       detail: { status: body.data.status },
+    });
+    return c.json({ ok: true });
+  });
+
+  // Toggle a user's bring-your-own-key permission. Managed is the default; this
+  // is the only thing that unlocks own-key mode on the desktop, delivered via
+  // the signed entitlement (byokEnabled).
+  app.patch('/admin/users/:id/byok', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const userId = c.req.param('id');
+    const body = UpdateUserByokRequest.safeParse(await safeJson(c));
+    if (!body.success) return c.json({ error: 'bad_request' }, 400);
+    await deps.store.setAppUserByokEnabled(userId, body.data.enabled);
+    await recordAudit(deps.store, {
+      actorUserId: typeof auth === 'object' ? auth.userId : null,
+      action: 'user.set_byok',
+      target: userId,
+      detail: { enabled: body.data.enabled },
     });
     return c.json({ ok: true });
   });

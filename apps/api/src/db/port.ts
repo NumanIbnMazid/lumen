@@ -44,6 +44,7 @@ export interface ControlPlaneStore {
   getAppUser(userId: string): Promise<AppUser | null>;
   upsertAppUser(user: AppUser): Promise<void>;
   setAppUserStatus(userId: string, status: AppUser['status']): Promise<void>;
+  setAppUserByokEnabled(userId: string, enabled: boolean): Promise<void>;
 
   // Subscriptions / trial
   getSubscriptionByUser(userId: string): Promise<Subscription | null>;

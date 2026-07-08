@@ -6,6 +6,21 @@ const NOW = 1_700_000_000_000;
 const TTL = 7 * 86_400_000;
 
 describe('buildEntitlement', () => {
+  it('defaults byokEnabled to false and reflects the admin grant', async () => {
+    const store = new InMemoryStore();
+    await store.upsertAppUser({
+      id: 'user_byok',
+      email: 'byok@example.com',
+      status: 'active',
+      createdAt: NOW,
+      byokEnabled: false,
+    });
+    expect((await buildEntitlement(store, 'user_byok', NOW, TTL)).byokEnabled).toBe(false);
+
+    await store.setAppUserByokEnabled('user_byok', true);
+    expect((await buildEntitlement(store, 'user_byok', NOW, TTL)).byokEnabled).toBe(true);
+  });
+
   it('uses a trial grant when the only subscription is canceled', async () => {
     const store = new InMemoryStore();
     store.seedSubscription({

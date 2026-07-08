@@ -53,6 +53,10 @@ export async function buildEntitlement(
   );
   const rollup = withEffectiveUsage(rawRollup, adjustments);
 
+  // Per-user admin permission — sourced from the user record, delivered inside
+  // the signed entitlement so it cannot be self-granted.
+  const byokEnabled = (await store.getAppUser(userId))?.byokEnabled ?? false;
+
   let revision: PlanRevision | undefined;
   let status: EntitlementSnapshot['status'] = 'canceled';
   let periodEnd = nowMs;
@@ -84,6 +88,7 @@ export async function buildEntitlement(
         nowMs,
         snapshotTtlMs,
         adjustments,
+        byokEnabled,
       });
     }
   }
@@ -100,6 +105,7 @@ export async function buildEntitlement(
     nowMs,
     snapshotTtlMs,
     adjustments,
+    byokEnabled,
   });
 }
 

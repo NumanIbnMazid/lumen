@@ -140,6 +140,10 @@ export class InMemoryStore implements ControlPlaneStore {
     const user = this.appUsers.get(userId);
     if (user) this.appUsers.set(userId, { ...user, status });
   }
+  async setAppUserByokEnabled(userId: string, enabled: boolean): Promise<void> {
+    const user = this.appUsers.get(userId);
+    if (user) this.appUsers.set(userId, { ...user, byokEnabled: enabled });
+  }
 
   // --- subscriptions -----------------------------------------------------
   async getSubscriptionByUser(userId: string): Promise<Subscription | null> {
