@@ -62,6 +62,7 @@
 |---|---|---|---|
 | [LUM-0055](./tickets/desktop-quality/LUM-0055-speaker-embedding-space-unification.md) | Speaker embedding-space unification + match-confidence gate (fix merge/wrong-label) | desktop-quality | P0 |
 | [LUM-0056](./tickets/desktop-quality/LUM-0056-transcription-quality-scorer-and-bakeoff.md) | Transcription quality scorer (WER/CER/DER) + multilingual vendor bakeoff | desktop-quality | P0 |
+| [LUM-0057](./tickets/desktop-quality/LUM-0057-cross-device-voiceprint-sync-e2e.md) | Cross-device voiceprint sync (E2E-encrypted, zero-knowledge) — after LUM-0055 | desktop-quality | P1 |
 
 **Backlog:**
 
