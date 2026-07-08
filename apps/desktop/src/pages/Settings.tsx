@@ -585,6 +585,51 @@ export function SettingsPage() {
                 ) : (
                   <>
                     <Section
+                      title="Live caption provider"
+                      description="Which vendor streams your live captions. Speechmatics is the default; Soniox is a multilingual, code-switch-friendly alternative. Takes effect on the next recording — the active vendor is shown in the recording window."
+                    >
+                      <Field
+                        label="Provider"
+                        requirement="required"
+                        hint="Post-meeting batch transcription is configured separately below."
+                      >
+                        <select
+                          className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm outline-none focus:glass-input-focus"
+                          style={{ color: 'var(--lumen-text-primary)' }}
+                          value={form.liveTranscriptionBackend || 'speechmatics'}
+                          onChange={(e) =>
+                            set(
+                              'liveTranscriptionBackend',
+                              e.target.value === 'soniox' ? 'soniox' : 'speechmatics'
+                            )
+                          }
+                        >
+                          <option value="speechmatics">Speechmatics — default, low-latency</option>
+                          <option value="soniox">
+                            Soniox — multilingual, real-time code-switching
+                          </option>
+                        </select>
+                      </Field>
+
+                      {form.liveTranscriptionBackend === 'soniox' && (
+                        <Field
+                          label="Soniox API key"
+                          requirement="required"
+                          hint="Used only for live captions while Soniox is the selected provider. Kept on this device — never synced to the cloud."
+                        >
+                          <input
+                            type="password"
+                            className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono text-sm placeholder-white/30 outline-none focus:glass-input-focus"
+                            style={{ color: 'var(--lumen-text-primary)' }}
+                            placeholder="…"
+                            value={form.sonioxApiKey ?? ''}
+                            onChange={(e) => set('sonioxApiKey', e.target.value || null)}
+                          />
+                        </Field>
+                      )}
+                    </Section>
+
+                    <Section
                       title="Speechmatics"
                       description="Live WebSocket captions and Speechmatics batch jobs share this key. Regions are scoped to your Speechmatics portal."
                     >
