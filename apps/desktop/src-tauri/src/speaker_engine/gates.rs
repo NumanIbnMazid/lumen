@@ -191,6 +191,86 @@ pub fn wire_echo_trusted(user_confirmed: bool, stored_print_count: usize) -> boo
     stored_print_count >= MIN_STORED_PRINTS_FOR_WIRE_ONLY
 }
 
+// ── Acoustic speaker matching (LUM-0055) ─────────────────────────────────────
+//
+// The gates above match on opaque vendor identifier STRINGS (Jaccard set
+// overlap), which caps speaker quality at the vendor's label quality and is the
+// root cause of the merge (D-SPK-1) and wrong-library-label (D-SPK-2) defects.
+// These functions add a real acoustic authority: a local speaker embedding
+// (open pyannote.audio / ECAPA, computed in the Python sidecar) compared by
+// cosine similarity, with a precision-first confidence gate. The vendor-string
+// Jaccard match becomes a cheap prior; a below-threshold or thin-margin
+// acoustic match resolves to `Unknown` — never a guessed name.
+
+/// Minimum cosine similarity for two embeddings to be the same physical voice.
+/// PROVISIONAL — validated + tuned by the LUM-0056 bakeoff against the chosen
+/// embedding model. Same-speaker ECAPA/pyannote cosine typically sits well above
+/// this and different-speaker well below; the exact value is model-specific.
+pub const MIN_ACOUSTIC_COSINE_FOR_MATCH: f32 = 0.70;
+
+/// The best candidate must beat the runner-up by at least this cosine margin,
+/// else the match is ambiguous and resolves to `Unknown` (kills the "confidently
+/// wrong name" case where two enrolled voices are both plausible).
+pub const MIN_ACOUSTIC_RUNNER_UP_MARGIN: f32 = 0.05;
+
+/// Cosine similarity of two equal-length embeddings: -1.0 ..= 1.0.
+/// Returns 0.0 for a length mismatch or a zero-magnitude vector (no signal),
+/// which the confidence gate treats as "no match".
+pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+    if a.is_empty() || a.len() != b.len() {
+        return 0.0;
+    }
+    let mut dot = 0.0f32;
+    let mut norm_a = 0.0f32;
+    let mut norm_b = 0.0f32;
+    for i in 0..a.len() {
+        dot += a[i] * b[i];
+        norm_a += a[i] * a[i];
+        norm_b += b[i] * b[i];
+    }
+    if norm_a == 0.0 || norm_b == 0.0 {
+        return 0.0;
+    }
+    dot / (norm_a.sqrt() * norm_b.sqrt())
+}
+
+/// Verdict from the acoustic confidence gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcousticVerdict {
+    /// Confident single match — safe to attach the enrolled identity.
+    Match,
+    /// Below threshold or too close to the runner-up — stay `Unknown` rather
+    /// than guess a name. This is the D-SPK-2 defense.
+    Unknown,
+}
+
+/// Precision-first acoustic match, pure core. The caller computes the best and
+/// runner-up cosine similarity of the candidate turn against enrolled voices;
+/// this decides whether that is trustworthy. Match iff the best clears the
+/// threshold AND beats the runner-up by the margin.
+pub fn acoustic_match(
+    best_cosine: f32,
+    second_cosine: f32,
+    threshold: f32,
+    margin: f32,
+) -> AcousticVerdict {
+    if best_cosine < threshold {
+        return AcousticVerdict::Unknown;
+    }
+    if best_cosine - second_cosine < margin {
+        return AcousticVerdict::Unknown;
+    }
+    AcousticVerdict::Match
+}
+
+/// True when two embeddings are the same physical voice at the given threshold.
+/// Used by fork/merge so two clusters whose embeddings are far apart are NEVER
+/// merged even if their vendor identifier strings happen to overlap — the
+/// D-SPK-1 defense. The acoustic answer overrides the string prior.
+pub fn same_voice_acoustic(a: &[f32], b: &[f32], threshold: f32) -> bool {
+    cosine_similarity(a, b) >= threshold
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,5 +401,95 @@ mod tests {
         assert!(!wire_echo_trusted(true, 0));
         assert!(!wire_echo_trusted(false, 2));
         assert!(wire_echo_trusted(false, 3));
+    }
+
+    // ── Acoustic matching (LUM-0055) ─────────────────────────────────────────
+
+    #[test]
+    fn cosine_identical_orthogonal_opposite() {
+        let a = vec![1.0, 2.0, 3.0];
+        assert!((cosine_similarity(&a, &a) - 1.0).abs() < 1e-6);
+        // orthogonal → 0
+        assert!(cosine_similarity(&[1.0, 0.0], &[0.0, 1.0]).abs() < 1e-6);
+        // opposite → -1
+        assert!((cosine_similarity(&[1.0, 1.0], &[-1.0, -1.0]) + 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cosine_guards_bad_input() {
+        // length mismatch → 0 (no match), never a panic
+        assert_eq!(cosine_similarity(&[1.0, 2.0], &[1.0]), 0.0);
+        // zero vector → 0
+        assert_eq!(cosine_similarity(&[0.0, 0.0], &[1.0, 1.0]), 0.0);
+        assert_eq!(cosine_similarity(&[], &[]), 0.0);
+    }
+
+    #[test]
+    fn d_spk_2_weak_match_stays_unknown() {
+        // A similar-but-different voice scores below the threshold → Unknown,
+        // never the enrolled name. This is the wrong-library-label defense.
+        assert_eq!(
+            acoustic_match(
+                0.60,
+                0.10,
+                MIN_ACOUSTIC_COSINE_FOR_MATCH,
+                MIN_ACOUSTIC_RUNNER_UP_MARGIN
+            ),
+            AcousticVerdict::Unknown
+        );
+    }
+
+    #[test]
+    fn d_spk_2_ambiguous_between_two_enrolled_stays_unknown() {
+        // Best clears the threshold but two enrolled voices are near-tied →
+        // ambiguous → Unknown rather than confidently pick the wrong one.
+        assert_eq!(
+            acoustic_match(
+                0.74,
+                0.72,
+                MIN_ACOUSTIC_COSINE_FOR_MATCH,
+                MIN_ACOUSTIC_RUNNER_UP_MARGIN
+            ),
+            AcousticVerdict::Unknown
+        );
+    }
+
+    #[test]
+    fn acoustic_confident_single_match() {
+        // Clears threshold and clearly beats the runner-up → Match.
+        assert_eq!(
+            acoustic_match(
+                0.88,
+                0.30,
+                MIN_ACOUSTIC_COSINE_FOR_MATCH,
+                MIN_ACOUSTIC_RUNNER_UP_MARGIN
+            ),
+            AcousticVerdict::Match
+        );
+    }
+
+    #[test]
+    fn d_spk_1_distinct_voices_never_same() {
+        // Two distinct speakers' embeddings are far apart → not same voice,
+        // so fork/merge must not collapse them even if vendor strings overlap.
+        let alice = vec![0.9, 0.1, 0.0, 0.2];
+        let bob = vec![0.0, 0.2, 0.9, 0.1];
+        assert!(!same_voice_acoustic(
+            &alice,
+            &bob,
+            MIN_ACOUSTIC_COSINE_FOR_MATCH
+        ));
+    }
+
+    #[test]
+    fn same_voice_high_cosine_matches() {
+        // Two takes of the same voice sit close → same voice.
+        let take1 = vec![0.90, 0.10, 0.05, 0.20];
+        let take2 = vec![0.88, 0.12, 0.06, 0.19];
+        assert!(same_voice_acoustic(
+            &take1,
+            &take2,
+            MIN_ACOUSTIC_COSINE_FOR_MATCH
+        ));
     }
 }
