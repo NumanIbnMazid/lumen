@@ -54,15 +54,21 @@ Owner-reported, reproducible, no-compromise (2026-07-08). Speaker identity has t
 
 ## Implementation plan
 
-- Python sidecar — add a `/embed` (or equivalent) that returns a speaker embedding for an audio segment using the chosen open model + HF token.
-- `apps/desktop/src-tauri/src/speaker_engine/gates.rs` — `cosine_similarity` + `acoustic_match` pure functions + confidence gate + tests (this ticket's first, self-contained slice).
-- `apps/desktop/src-tauri/src/speaker_engine/mod.rs` — store an acoustic embedding per cluster; route match/fork/merge through the acoustic authority; Jaccard demoted to prior.
-- `apps/desktop/src-tauri/src/speaker_engine/tests.rs` — D-SPK-1 / D-SPK-2 regression fixtures over embeddings.
-- Wire the sidecar embedding into the live/batch speaker path (where prints are observed today).
+**Embedding runtime is ACCURACY-gated by the bakeoff — the model wins, the runtime follows (owner directive 2026-07-08: best accuracy first; Python is OK if needed).** History (brief 0017): the old pyannote Python sidecar was removed as **dead code** (nothing consumed it), not for accuracy/latency — so reviving local embeddings is sound. Rule:
+- LUM-0056 picks the embedding model on **measured speaker-separation accuracy** on real audio (candidates: pyannote embedding, ECAPA-TDNN, wespeaker, CAM++/3D-Speaker, NeMo TitaNet).
+- Runtime follows the winner: if the most accurate model exports cleanly to ONNX (ECAPA/wespeaker/CAM++ do), ship **Rust-native via `ort`** (accuracy parity, no Python packaging cost). If the materially-most-accurate model is pyannote/PyTorch-only, **bundle a Python sidecar** — accuracy beats packaging convenience, and the owner has authorized Python.
+- Packaging is a secondary optimization, never a reason to ship a less accurate model. (The prior "Rust-native, NOT Python" absolute is superseded.)
+
+- `apps/desktop/src-tauri/src/speaker_engine/gates.rs` — `cosine_similarity` + `acoustic_match` + `same_voice_acoustic` + confidence gate + tests. **DONE (first slice).**
+- Add `ort` + model loader (new `speaker_engine/embedder.rs` or a `pipeline/` module) that turns an audio turn (from the existing `audio` capture) into an embedding vector.
+- `apps/desktop/src-tauri/src/speaker_engine/mod.rs` — store an acoustic embedding per cluster; route match/fork/merge through the acoustic authority; Jaccard-over-vendor-strings demoted to a cheap prior.
+- `apps/desktop/src-tauri/src/speaker_engine/tests.rs` — D-SPK-1 / D-SPK-2 fixtures over embeddings.
+
+**Vendor-neutrality invariant (owner Q2, non-negotiable):** the identity of record is OUR own-model embedding + user name. Vendor speaker identifiers (Speechmatics `speaker_identifiers`, Soniox/Gladia labels) are EPHEMERAL session hints, NEVER persisted as identity. Switching the transcription vendor therefore never touches the voice library. The old "keep Speechmatics native enrollment as the fallback" idea is dropped — that is vendor lock-in.
 
 ## Data model / migrations
 
-Voiceprint/cluster records gain an acoustic `embedding` (vector) + `embedding_model` tag alongside the existing identifier strings. Migration: additive column(s); string-only records keep working (Jaccard prior) until an acoustic embedding is captured. Document rollback (drop the added columns; engine falls back to string matching).
+Voiceprint/cluster records gain an acoustic `embedding` (vector) + `embedding_model` tag alongside the existing identifier strings. Migration: additive column(s); string-only records keep working (Jaccard prior) until an acoustic embedding is captured. Cross-device sync of the embedding is **E2E-encrypted** (see LUM-0057). Document rollback (drop the added columns; engine falls back to string matching).
 
 ## Acceptance criteria
 
