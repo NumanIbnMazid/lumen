@@ -34,7 +34,6 @@
 |---|---|---|---|---|
 | [LUM-0032](./tickets/desktop-quality/LUM-0032-speech-vendor-benchmark-and-routing-decision.md) | Speech vendor benchmark and routing decision | desktop-quality | P0 | Vendor landscape captured; measured fixture benchmark remains. |
 | [LUM-0043](./tickets/cloud-platform/LUM-0043-vendor-abstraction-and-routing-platform.md) | Vendor abstraction, capability routing, hot-swap side effects | cloud-platform | P0 | Contracts-first implementation started; shared-contracts slice passing. |
-| [LUM-0040](./tickets/operations/LUM-0040-ai-loop-engineering-and-agent-automation.md) | AI Loop Engineering and agent automation | operations | P0 | Dry-run loop runner + budget/blocker/notify libs + tests landed; live executor gated. |
 | [LUM-0013](./tickets/dashboard-landing/LUM-0013-dashboard-performance-and-data-loading.md) | Dashboard performance and data loading | dashboard-landing | P1 | Cancellation/pagination baseline done; bulk summaries remain. |
 | [LUM-0019](./tickets/desktop-quality/LUM-0019-ui-ux-consistency-pass.md) | UI/UX consistency pass | desktop-quality | P1 | Token usage improving; full UX review remains. |
 | [LUM-0034](./tickets/desktop-quality/LUM-0034-desktop-ui-ux-redesign-and-theme-system.md) | Desktop UI/UX redesign and theme system | desktop-quality | P0 | Themes + 5-surface IA built; phases A–C done; phase D (language surfacing via LUM-0054) done; phase F Automations first real rule landed (653976b). Phase E Speaker Studio + remaining polish continue. |

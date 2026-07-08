@@ -38,16 +38,11 @@ desktop.ini
 .lumen/
 
 # AI loop generated artifacts (keep the dir + .gitkeep, ignore run outputs)
-docs/project/redesign/loop-runs/*
-!docs/project/redesign/loop-runs/.gitkeep
 
 # Claude Code internal files
 .claude/*
-# ...but track the shared plugin/marketplace config so teammates get devkit
 !.claude/settings.json
 
-# devkit AI Loop state (checkpoints, budget, learnings — machine-local)
-.devkit/
 
 # OpenClaw local workspace files (machine-local, may contain personal memory)
 /HEARTBEAT.md
@@ -78,7 +73,6 @@ apps/website-docs/.vitepress/cache/
 # Test reports (generated artefacts)
 reports/
 !reports/.gitkeep
-devkit.config.json.bak
 
 # Local transcription-qa fixtures: decrypted PRIVATE meeting audio + labels. Never commit.
 .qa-fixtures/

@@ -22,24 +22,17 @@ color/typography/spacing/layout, reviewing UI code). They inform the *build*;
 gstack's `/design-review` runs the *review* pass. Update with
 `npx ui-ux-pro-max-cli update`.
 
-## devkit
+## Process
 
-This repo runs on the [agentic-dev-kit](https://github.com/numanibnmazid/agentic-dev-kit).
-Loop config: `devkit.config.json`. Automation guide: `AUTOMATION.md`.
-Full kit docs (philosophy, guides, commands, config reference):
-[docs/index.md](https://github.com/numanibnmazid/agentic-dev-kit/blob/main/docs/index.md).
-- **Ticket-first**: every change needs a `LUM-####` ticket in `docs/project/tickets/`.
-  A ticket enters the loop's work queue only at status **Ready** or **In Progress**
-  (Todo is backlog — promote it to Ready to schedule it).
+- **Ticket-first**: every non-trivial change needs a `LUM-####` ticket in
+  `docs/project/tickets/`; keep `docs/project/status-board.md` (source of truth)
+  and the GitHub "Lumen Redesign" board in sync. New tickets get a self-contained
+  GitHub issue via `scripts/render-issue-body.mjs`.
 - **Sprint order**: /office-hours → /autoplan → implement → /review → /qa → /ship → /retro.
 - **Decide, don't pause**: take product/scope/tech decisions autonomously via
-  role-switch review (record in `docs/project/decisions.md`). Gate ONLY
+  role-switch review (record durable ones with `gstack-decision-log`). Gate ONLY
   owner-sensitive issues — cost, billing, Paddle/payment, credentials, legal,
   destructive/irreversible actions.
-- **Commands**: `/devkit:loop` (run the loop) · `/devkit:dashboard` (visual
-  control panel for all config) · `/devkit:doctor` (health) · `/devkit:configure`
-  (notifications/scheduler) · `/devkit:sync` (updates) · `ai-loop --dry-run`
-  (plan from shell).
 
 ## Skill routing
 
