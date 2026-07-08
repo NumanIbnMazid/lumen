@@ -94,6 +94,19 @@ None (harness + fixtures only).
 
 n=1, no ground truth — NOT a verdict, just proof the harness produces real, comparable output. The real bakeoff runs the stratified 21-clip set + labeling.
 
+## First-pass autonomous result (2026-07-08 — no human labels)
+
+Ran `scripts/transcription-qa/compare.mjs` on 10×90s real owner clips (2 more auto-flagged empty). Ranked by inter-vendor agreement (central WER) + objective axes. **Not a human-verified verdict** — agreement ≠ accuracy; small n; needs a human spot-check of transcripts (owner knows the content).
+
+| Vendor | central WER↓ | mean latency | mean speakers | est $/hr |
+|---|---|---|---|---|
+| Speechmatics | 12.4% | 13.6s | 3.2 | ~$1.04 |
+| Soniox | 13.3% | 23.8s | 3.0 | ~$0.12 |
+| Gladia | 13.9% | 26.1s | 2.9 | ~$0.25 |
+| ElevenLabs | 16.7% | 9.4s (fastest) | 3.2 | ~$0.22 |
+
+Signals: all four agree closely (no broken vendor); speaker counts consistent (~3, no gross merging at vendor level on these clips); **Soniox is the value winner** (8× cheaper than Speechmatics, competitive agreement) — supports the Soniox-primary plan. ElevenLabs' higher WER is partly paralinguistics (it transcribes sighs/sounds). Next: human spot-check + the full stratified 21-clip run before migrating the default.
+
 ## Notes / updates
 
 - 2026-07-08 — Created from phase-2 gate resolution. `.env.example` vendor keys added (owner's first blocker). The `packages/ai-providers` capability interfaces already exist on this branch, so adapters plug into them rather than defining new contracts.
