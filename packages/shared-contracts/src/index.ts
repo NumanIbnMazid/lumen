@@ -146,6 +146,7 @@ export {
   UpdatePlanRevisionRequest,
   UpdateGlobalConfigRequest,
   UpdateUserStatusRequest,
+  UpdateUserByokRequest,
   UserConfigOverrideRequest,
   BulkUserConfigOverrideRequest,
   BulkUserConfigOverrideResponse,

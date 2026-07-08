@@ -138,6 +138,12 @@ export const UpdateUserStatusRequest = z.object({
 });
 export type UpdateUserStatusRequest = z.infer<typeof UpdateUserStatusRequest>;
 
+/** Admin toggle for a user's bring-your-own-key permission. */
+export const UpdateUserByokRequest = z.object({
+  enabled: z.boolean(),
+});
+export type UpdateUserByokRequest = z.infer<typeof UpdateUserByokRequest>;
+
 export const UserConfigOverrideRequest = z.object({
   region: SpeechmaticsRegion.optional(),
   liveAccuracy: AccuracyMode.optional(),

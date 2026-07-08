@@ -155,6 +155,8 @@ export interface AdminUserRow {
   userId: string;
   email: string | null;
   status: 'active' | 'suspended' | 'deleted';
+  /** Admin-granted bring-your-own-key permission (own-key mode). Default false. */
+  byokEnabled: boolean;
   subscription: Subscription | null;
   trial: TrialGrant | null;
   usage: UsageRollup;
@@ -279,6 +281,10 @@ export function updatePlanRevision(
 
 export function setUserStatus(userId: string, status: 'active' | 'suspended' | 'deleted') {
   return adminPatch<{ ok: true }>(`/admin/users/${encodeURIComponent(userId)}/status`, { status });
+}
+
+export function setUserByokEnabled(userId: string, enabled: boolean) {
+  return adminPatch<{ ok: true }>(`/admin/users/${encodeURIComponent(userId)}/byok`, { enabled });
 }
 
 export function adjustUserUsage(userId: string, body: AdminUsageAdjustmentRequest) {

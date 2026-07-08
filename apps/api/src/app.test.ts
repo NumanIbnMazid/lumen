@@ -220,6 +220,7 @@ describe('/me/entitlements', () => {
       email: 'suspended@example.com',
       status: 'suspended',
       createdAt: NOW,
+      byokEnabled: false,
     });
     store.seedSubscription(starterSubscription(userId));
     const deps: AppDeps = {
@@ -1114,6 +1115,7 @@ describe('/admin', () => {
       email: 'viewer@example.com',
       status: 'active',
       createdAt: NOW,
+      byokEnabled: false,
     });
     const res = await createApp(deps).request('/admin/users', auth('tok-admin'));
     expect(res.status).toBe(200);

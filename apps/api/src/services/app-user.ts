@@ -23,5 +23,6 @@ export async function ensureAppUser(store: ControlPlaneStore, user: AuthedUser):
     email: resolveEmail(user),
     status: 'active',
     createdAt: Date.now(),
+    byokEnabled: false,
   });
 }
