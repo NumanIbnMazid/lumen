@@ -77,11 +77,22 @@ None (harness + fixtures only).
 ## Bakeoff methodology (from a senior-ML-engineer review, 2026-07-08)
 
 **Decision set:** 21 clips × 6 min, one per recording (avoids within-meeting correlation), **balanced 7/7/7** across English-dominant / Bengali-dominant / heavy-code-switch (balanced so per-language CIs are comparable; re-weight to the owner's real language mix for the composite). Spread speaker-count {2, 3–4, 5} and ~2–3 noisy clips within each 7. Clip start random in the **active middle** (drop first/last ~15%), snapped to VAD silence, fixed seed, committed manifest. **+12 reserve clips** labeled only if the top pair stays tied.
-**Ground truth (no anchoring bias):** never seed the reference from a bakeoff candidate. Seed from **Whisper large-v3 (a non-candidate)** then human-rewrite every clip (its residual bias is common-mode across candidates, so it barely moves the ranking). Single annotator OK but **double-label 3 clips** (one per language) to measure the **annotation floor** — any vendor gap smaller than the floor is uninterpretable. Turn boundaries at ~100 ms; mark non-speech + overlap; language-tag every reference token (en/bn/ambiguous).
+**Ground truth (no anchoring bias):** never seed the reference from a bakeoff candidate. **Owner directive: NO Whisper and nothing local** — so seed either fully manually or from a *hosted non-candidate* ASR (a cloud model outside the Soniox/Gladia/ElevenLabs/Speechmatics set), then human-rewrite every clip. Single annotator OK but **double-label 3 clips** (one per language) to measure the **annotation floor** — any vendor gap smaller than the floor is uninterpretable. Turn boundaries at ~100 ms; mark non-speech + overlap; language-tag every reference token (en/bn/ambiguous).
 **Stats:** cluster **bootstrap over clips** (10k), rank on **paired ΔWER/ΔCER** (same resampled clips), declare a winner only when the paired 95% CI excludes 0 AND the gap ≥ max(2 pts, floor); DER needs ≥3–5 pts. Always show the per-language table + CIs. **Bengali: CER primary, WER secondary** (word boundaries unstable).
 **Code-switch (measured, not folded into WER):** switch-point error rate, code-switched-segment WER/CER, script-consistency/transliteration error, language-ID accuracy.
 **Speaker, two tracks:** A) diarization — **decompose DER into miss/false-alarm/confusion** (the scorer already returns these), speaker-count error, merge rate, cluster purity (B-cubed/V-measure) → D-SPK-1; B) verification — enroll ~30 s/speaker, top-1 ID accuracy, EER, FAR/FRR, same-vs-different cosine distributions → D-SPK-2.
-**Order (minimize cost):** decrypt once → run all 4 ASR vendors on all 33 clips once, cache raw → run 5 embedding models locally → pre-filter labeling by inter-vendor WER disagreement (ROVER consensus for prioritization only, never to pick a winner) → label prioritized → score+bootstrap → label reserve only if close.
+**Order (minimize cost):** decrypt once → run all 4 ASR vendors on all clips once, cache raw → pre-filter labeling by inter-vendor WER disagreement (ROVER consensus for prioritization only, never to pick a winner) → label prioritized → score+bootstrap → label reserve only if close. (Speaker-embedding model track: LUM-0055 chooses the embedding model; kept local per privacy — that is embeddings, not transcription.)
+
+## Vendor verification status (2026-07-08 — all four verified live on a real clip)
+
+| Vendor | Adapter | Live-API status | On the 17s smoke clip |
+|---|---|---|---|
+| Soniox (stt-async-v5) | ✅ wired | ✅ works (account funded) | 4 turns, 7.4s |
+| ElevenLabs Scribe (scribe_v1) | ✅ wired | ✅ works | 6 turns, 3.2s (fastest; caught paralinguistics) |
+| Speechmatics (enhanced) | ✅ wired | ✅ works | 4 turns, 9.8s. Gotcha: self-serve key needs the **standard host** `asr.api.speechmatics.com` (region-prefixed host 401s), and `config` must be a **string** form field (Blob → 422). |
+| Gladia (Solaria) | ✅ wired | ✅ works | 1 turn, 42.8s (weak diarization + slow on this clip) |
+
+n=1, no ground truth — NOT a verdict, just proof the harness produces real, comparable output. The real bakeoff runs the stratified 21-clip set + labeling.
 
 ## Notes / updates
 
