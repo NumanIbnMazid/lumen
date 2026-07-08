@@ -1,0 +1,60 @@
+# LUM-0060 — Error handling, safe error reporting, and structured logging (app + dashboard + landing)
+
+**Status:** Todo
+**Track:** operations
+**Priority:** P0
+**Owner:** Unassigned
+**Created:** 2026-07-08
+**Related:** LUM-0022 (observability), LUM-0041 (privacy/compliance); `apps/desktop`, `apps/dashboard`, `apps/landing`, `apps/api`
+
+## Problem
+
+Owner directive (2026-07-08): the app needs proper error handling, a user-facing error-reporting feature, and proper logging/event tracking — across desktop app, dashboard, and landing. The hard requirement: user-facing errors and reports must **never expose sensitive data** (transcripts, names, audio, tokens, PII) yet must carry **enough context that a user can just hit "report" and we can investigate**.
+
+## Goals
+
+- Consistent error handling everywhere (no swallowed errors, no raw stack traces shown to users).
+- A one-click "Report a problem" flow that sends a **redacted** diagnostic bundle + a correlation ID; the user can see exactly what's sent before sending.
+- Structured logging + event tracking (recording start/stop, sync, vendor calls, auth, errors) for investigation.
+- Zero sensitive data in user-facing messages, telemetry, or logs.
+
+## Non-goals
+
+- Full APM/tracing waterfalls (later; start with error tracking + structured logs).
+- Shipping any third-party error SDK that phones home by default without redaction.
+
+## Design (research-grounded, 2026)
+
+- **Backend: self-hosted GlitchTip** (Sentry-wire-compatible, Django, cheap, private) as the error sink, behind our managed cloud — so we keep the mature Sentry SDKs but own the data. Keys never on clients; desktop/web report through our own DSN/proxy. (Sentry self-host is the fallback if we later need Session Replay/profiling.)
+- **Error taxonomy + stable codes:** every error carries a stable `code` + `category` (network, auth, vendor, sync, storage, internal). The **user-facing message is safe + actionable** ("Couldn't reach transcription service — retry, or report with code SYNC-402"); full detail stays server-side keyed by the correlation ID.
+- **Correlation/trace ID:** generated per session/operation, shown in the error UI. The user's report and our logs join on it — the user shares an ID, not their data.
+- **Redaction is client-side and default-deny:** a `beforeSend` scrubber strips transcripts, speaker names, audio, tokens, emails, file paths, and free-text before anything leaves the device; allowlist the safe fields (app version, OS, error code, breadcrumb types, timings). Never log secrets/PII. Short retention (30–60d).
+- **"Report a problem" UX:** bundles correlation ID + the redacted snapshot; **shows the user the exact payload** and requires explicit send (consent, and it proves we're not exfiltrating their meetings).
+- **Structured logging:** JSON logs with levels + breadcrumbs on all surfaces — desktop (Tauri logging plugin + Rust `tracing`, sentry-tauri for panics/native crashes), dashboard + landing (Sentry SDK → GlitchTip, `beforeSend` redaction). Key events tracked for investigation without payloads.
+
+## Scope
+
+- Error taxonomy + code registry in `shared-contracts`; a common result/error type each surface maps to.
+- Desktop: Rust `tracing` structured logs + Tauri logging plugin; panic/crash → sentry-tauri → GlitchTip; frontend error boundary + report flow.
+- Dashboard + landing: React error boundaries; Sentry SDK → GlitchTip with `beforeSend` redaction.
+- API: request-scoped correlation IDs, structured logs, redaction on log + response.
+- Self-hosted GlitchTip provisioning (documented, keys server-side); retention + data-scrubbing config.
+
+## Skills to apply
+
+engineering-advanced-skills:observability-designer (logging/error architecture) + engineering-skills:senior-security (redaction, no-secret-leak) + ra-qm-skills:gdpr-dsgvo-expert (retention/PII) + /spec then /plan-eng-review.
+
+## Acceptance criteria
+
+- [ ] A user-facing error shows a safe message + a correlation ID + a report button; no stack trace, no sensitive data.
+- [ ] The report payload is redacted (no transcript/name/audio/token/PII) and shown to the user before sending; verified by inspecting a real captured event.
+- [ ] Structured logs + tracked events exist on all three surfaces and join to a report by correlation ID.
+- [ ] GlitchTip (self-hosted) receives events; retention + scrubbing configured; no keys on clients.
+
+## Verification
+
+- [ ] /spec + /plan-eng-review pass; a forced error on each surface produces a safe user message + a redacted, correlation-joined server event.
+
+## Notes / updates
+
+- 2026-07-08 — Created from owner directive. Design-first. Research: GlitchTip self-host is the privacy-first, low-cost fit; redaction is client-side `beforeSend` default-deny. Sources: glitchtip.com; sentry PII scrubbing docs; Tauri logging plugin.
