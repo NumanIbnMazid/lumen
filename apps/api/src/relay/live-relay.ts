@@ -153,18 +153,33 @@ function openSonioxUpstream(apiKey: string, hooks: RelayUpstreamHooks): RelayUps
   let endMs: number | null = null;
   let speaker: string | undefined;
   let language: string | undefined;
+  // Last committed final — guards against a duplicate flush (two endpoint signals
+  // for one utterance) emitting the same segment twice.
+  let lastFinalText = '';
+  let lastFinalStart = -1;
 
   const flush = () => {
-    if (text.trim().length === 0) {
+    const trimmed = text.trim();
+    if (trimmed.length === 0) {
       text = '';
       startMs = endMs = null;
       return;
     }
+    const start = startMs ?? 0;
+    if (trimmed === lastFinalText && Math.abs(start - lastFinalStart) < 500) {
+      // Identical text at ~the same start = a duplicate endpoint flush. Skip it.
+      console.debug(`[relay:soniox] skipped duplicate final @${start}ms`);
+      text = '';
+      startMs = endMs = null;
+      return;
+    }
+    lastFinalText = trimmed;
+    lastFinalStart = start;
     hooks.onFrame({
       t: 'final',
-      text: text.trim(),
-      startMs: startMs ?? 0,
-      endMs: endMs ?? startMs ?? 0,
+      text: trimmed,
+      startMs: start,
+      endMs: endMs ?? start,
       ...(speaker ? { speaker } : {}),
       ...(language ? { language } : {}),
     });
@@ -225,7 +240,9 @@ function openSonioxUpstream(apiKey: string, hooks: RelayUpstreamHooks): RelayUps
       }
       const sp = tok.speaker != null && `${tok.speaker}` !== '' ? `${tok.speaker}` : undefined;
       if (tok.is_final) {
-        if (speaker && sp && speaker !== sp && text.trim().length > 0) flush();
+        // Segment purely on endpoint (<end>) — NOT on speaker flicker, which
+        // fragments/duplicates when diarization wobbles. Keep the latest speaker
+        // as segment metadata.
         text += tokText;
         if (startMs === null && typeof tok.start_ms === 'number') startMs = tok.start_ms;
         if (typeof tok.end_ms === 'number') endMs = tok.end_ms;
