@@ -15,8 +15,7 @@
       "target",
       "*.gen.ts",
       "apps/desktop/src-tauri",
-      ".changeset",
-      "devkit.config.json"
+      ".changeset"
     ]
   },
   "formatter": {
