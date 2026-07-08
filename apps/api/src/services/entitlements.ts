@@ -123,6 +123,8 @@ function finalize(args: {
   nowMs: number;
   snapshotTtlMs: number;
   adjustments: UsageAdjustmentTotals;
+  /** Admin-granted per-user BYO-key permission (from the user record). Default false. */
+  byokEnabled?: boolean;
 }): EntitlementSnapshot {
   const includedMinutes = effectiveIncludedMinutes(args.includedMinutes, args.adjustments);
   const aiCredits = effectiveIncludedCredits(args.aiCredits, args.adjustments);
@@ -139,6 +141,7 @@ function finalize(args: {
     aiCreditsRemaining: clampNonNeg(aiCredits - args.aiCreditsUsed),
     concurrencyLimit: args.revision?.concurrencyLimit ?? 1,
     features: args.revision?.features ?? NO_FEATURES,
+    byokEnabled: args.byokEnabled ?? false,
     periodEnd: args.periodEnd,
     issuedAt: args.nowMs,
     expiresAt: args.nowMs + args.snapshotTtlMs,

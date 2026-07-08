@@ -22,6 +22,15 @@ export const EntitlementSnapshot = z.object({
   aiCreditsRemaining: Count,
   concurrencyLimit: z.number().int().positive(),
   features: PlanFeatureFlags,
+  /**
+   * Admin-granted, per-user permission to use **bring-your-own-key** mode (own
+   * vendor API keys / local vendor config) instead of managed vendor access.
+   * Set from the dashboard for selected users; default `false` so the app is
+   * fully managed for everyone unless explicitly enabled. This is the ONLY
+   * thing that unlocks the own-key surfaces — never env/key presence. Because
+   * it rides inside the ed25519-signed entitlement, a user cannot self-grant it.
+   */
+  byokEnabled: z.boolean().default(false),
   /** End of the current paid/trial period. */
   periodEnd: EpochMs,
   issuedAt: EpochMs,

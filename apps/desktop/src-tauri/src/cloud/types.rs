@@ -36,6 +36,11 @@ pub struct EntitlementSnapshot {
     pub ai_credits_remaining: i64,
     pub concurrency_limit: i64,
     pub features: PlanFeatureFlags,
+    /// Admin-granted per-user permission to use bring-your-own-key mode. Default
+    /// false → fully managed. Set from the dashboard; rides in the signed
+    /// entitlement so it cannot be self-granted.
+    #[serde(default)]
+    pub byok_enabled: bool,
     pub period_end: i64,
     pub issued_at: i64,
     pub expires_at: i64,
