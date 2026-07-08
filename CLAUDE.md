@@ -59,3 +59,34 @@ Key routing rules:
 - Save progress → invoke /context-save
 - Resume context → invoke /context-restore
 - Author a backlog-ready spec/issue → invoke /spec
+
+## Multi-skill discipline (MANDATORY — applies to every session, no reminder needed)
+
+Do NOT solo-reason through work that a specialist skill/agent does better. **Switch
+skills by work phase within a single session** — think with one, design with another,
+code with another, decide/verify with another. Pick proactively and silently; only
+surface the choice if it changes cost/scope or is owner-gated. This is a standing rule,
+not a per-request instruction.
+
+Phase → skill (reach for these automatically):
+- **Product / scope / strategy** → /office-hours, /plan-ceo-review, product-skills:product-strategist.
+- **Architecture / system design** → /plan-eng-review, engineering-skills:senior-architect,
+  engineering-advanced-skills:{database-schema-designer, migration-architect, rag-architect}.
+- **Design / UI / UX** → ui-ux-pro-max (auto-triggered), /design-consultation, /design-review.
+- **Security / crypto / biometric / auth** → /cso, engineering-skills:senior-security,
+  ra-qm-skills:{gdpr-dsgvo-expert, soc2-compliance} BEFORE committing the design.
+- **ML / speech / eval** (vendor bakeoff, embeddings, DER) → engineering-skills:senior-ml-engineer,
+  senior-data-engineer.
+- **Economics / pricing / margin** → finance-skills:{financial-analyst, saas-metrics-coach},
+  marketing-skills:pricing-strategy; run margin side-effects through packages/billing-core.
+- **Backend / API / vendor integration** → engineering-skills:senior-backend, stripe-integration-expert.
+- **Observability / logging / error handling** → engineering-advanced-skills:observability-designer + senior-security.
+- **PM / tickets / board** → pm-skills:{senior-pm, jira-expert}; keep issues self-contained + labeled.
+- **Coding** → apply tdd-guide + code-reviewer discipline; **verify** with /review + /qa before /ship.
+- **Decisions** → log durable ones with `gstack-decision-log`; reverse with `--supersede`.
+- **Research first** → WebFetch/WebSearch or a research agent before building anything unfamiliar
+  (vendor APIs, best practices) — never guess an external contract.
+
+Standard loop stays: /office-hours → /autoplan → implement (specialist skills inform the build)
+→ /review → /qa → /ship → /retro; /investigate for bugs. If a skill fits and isn't used, that's a miss.
+See memory `feedback_use_skills_autonomously`.
