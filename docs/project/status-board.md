@@ -66,6 +66,7 @@
 | [LUM-0058](./tickets/cloud-platform/LUM-0058-cloud-sync-redesign-from-scratch.md) | Cloud sync + data platform: redesign from scratch (absorbs LUM-0033) | cloud-platform | P0 |
 | [LUM-0059](./tickets/dashboard-landing/LUM-0059-meeting-ai-live-and-post-redesign.md) | Meeting AI: live Q&A + post-meeting chat, redesigned (absorbs LUM-0045) | dashboard-landing | P1 |
 | [LUM-0060](./tickets/operations/LUM-0060-error-handling-reporting-logging.md) | Error handling + safe error reporting + structured logging (app/dashboard/landing) | operations | P0 |
+| [LUM-0061](./tickets/cloud-platform/LUM-0061-vendor-routing-strategy-and-mid-subscription-economics.md) | Vendor routing strategy (per-language + mid-session pin) + mid-subscription cost economics | cloud-platform | P0 |
 
 **Backlog:**
 
