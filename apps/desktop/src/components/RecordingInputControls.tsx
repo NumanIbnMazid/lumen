@@ -9,6 +9,7 @@ import {
 } from '../lib/transcriptionLanguageOptions.js';
 import { RecapTemplatePicker } from './RecapTemplatePicker.js';
 import { SummaryTemplateManagerModal } from './SummaryTemplateManagerModal.js';
+import { VendorIndicator } from './VendorIndicator.js';
 
 interface AudioDeviceRow {
   name: string;
@@ -116,6 +117,7 @@ export function RecordingInputControls({ className = '' }: { className?: string 
 
   return (
     <div className={`space-y-2 ${className}`.trim()}>
+      <VendorIndicator />
       <div className="space-y-1">
         <div className={labelCls} style={{ color: 'var(--lumen-text-tertiary)' }}>
           Microphone
