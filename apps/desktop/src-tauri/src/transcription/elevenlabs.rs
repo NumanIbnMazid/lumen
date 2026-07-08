@@ -55,14 +55,24 @@ const ELEVENLABS_WS_BASE: &str = "wss://api.elevenlabs.io/v1/speech-to-text/real
 const ELEVENLABS_MODEL: &str = "scribe_v2_realtime";
 const RECONNECT_MAX_ATTEMPTS: u32 = 6;
 
+/// How this session authenticates to ElevenLabs. BYO uses the raw account key in
+/// the `xi-api-key` header; managed uses a server-minted single-use token as the
+/// `?token=` query param (the account key never reaches the client).
+#[derive(Clone)]
+pub enum ElevenLabsAuth {
+    ApiKey(String),
+    Token(String),
+}
+
 pub struct ElevenLabsStreamer {
-    api_key: String,
+    auth: ElevenLabsAuth,
     uplink: LiveTranscriptUplinkSettings,
 }
 
 impl ElevenLabsStreamer {
-    pub fn new(api_key: String, uplink: LiveTranscriptUplinkSettings) -> Self {
-        Self { api_key, uplink }
+    /// BYO uses `ElevenLabsAuth::ApiKey`; managed uses `ElevenLabsAuth::Token`.
+    pub fn from_auth(auth: ElevenLabsAuth, uplink: LiveTranscriptUplinkSettings) -> Self {
+        Self { auth, uplink }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -84,7 +94,7 @@ impl ElevenLabsStreamer {
             .expect("elevenlabs tokio rt");
 
         if let Err(e) = rt.block_on(stream_with_reconnect(
-            self.api_key,
+            self.auth,
             app.clone(),
             meeting_id,
             ring,
@@ -112,7 +122,7 @@ fn build_url(language: Option<&str>) -> String {
 
 #[allow(clippy::too_many_arguments)]
 async fn stream_with_reconnect(
-    api_key: String,
+    auth: ElevenLabsAuth,
     app: tauri::AppHandle,
     meeting_id: String,
     ring: Arc<AudioRingBuffer>,
@@ -143,7 +153,7 @@ async fn stream_with_reconnect(
             break Ok(());
         }
         match stream_once(
-            api_key.clone(),
+            auth.clone(),
             app.clone(),
             meeting_id.clone(),
             ring.clone(),
@@ -200,7 +210,7 @@ enum StreamExit {
 
 #[allow(clippy::too_many_arguments)]
 async fn stream_once(
-    api_key: String,
+    auth: ElevenLabsAuth,
     app: tauri::AppHandle,
     meeting_id: String,
     ring: Arc<AudioRingBuffer>,
@@ -210,13 +220,21 @@ async fn stream_once(
     live_buffer: Option<Arc<LiveTranscriptBuffer>>,
     stop_signal: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<StreamExit, String> {
-    let mut request = build_url(language.as_deref())
+    // BYO key → xi-api-key header. Managed token → `?token=` query param (the
+    // account key never reaches the client).
+    let mut url = build_url(language.as_deref());
+    if let ElevenLabsAuth::Token(token) = &auth {
+        url.push_str(&format!("&token={token}"));
+    }
+    let mut request = url
         .into_client_request()
         .map_err(|e| format!("elevenlabs url: {e}"))?;
-    request.headers_mut().insert(
-        HeaderName::from_static("xi-api-key"),
-        HeaderValue::from_str(&api_key).map_err(|_| "invalid ElevenLabs api key".to_string())?,
-    );
+    if let ElevenLabsAuth::ApiKey(api_key) = &auth {
+        request.headers_mut().insert(
+            HeaderName::from_static("xi-api-key"),
+            HeaderValue::from_str(api_key).map_err(|_| "invalid ElevenLabs api key".to_string())?,
+        );
+    }
 
     let (ws, _resp) = connect_async_with_config(request, None, true)
         .await
