@@ -128,6 +128,11 @@ function openUpstream(
   return null;
 }
 
+/** Case/punctuation/whitespace-insensitive key for duplicate-final detection. */
+function normalizeForDedup(s: string): string {
+  return s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+}
+
 const SONIOX_WS_URL = 'wss://stt-rt.soniox.com/transcribe-websocket';
 const SONIOX_MODEL = 'stt-rt-v5';
 const ENDPOINT_TOKEN = '<end>';
@@ -166,14 +171,17 @@ function openSonioxUpstream(apiKey: string, hooks: RelayUpstreamHooks): RelayUps
       return;
     }
     const start = startMs ?? 0;
-    if (trimmed === lastFinalText && Math.abs(start - lastFinalStart) < 500) {
-      // Identical text at ~the same start = a duplicate endpoint flush. Skip it.
-      console.debug(`[relay:soniox] skipped duplicate final @${start}ms`);
+    const norm = normalizeForDedup(trimmed);
+    // Same near-identical content at ~the same start = a duplicate flush (e.g. a
+    // second endpoint signal, or an incremental vs endpoint-capitalized copy).
+    // Compare case/punctuation-insensitively so "Feeling..." vs "feeling..." dedup.
+    if (norm === lastFinalText && Math.abs(start - lastFinalStart) < 1500) {
+      console.debug(`[relay:soniox] skipped duplicate final @${start}ms: ${trimmed.slice(0, 40)}`);
       text = '';
       startMs = endMs = null;
       return;
     }
-    lastFinalText = trimmed;
+    lastFinalText = norm;
     lastFinalStart = start;
     hooks.onFrame({
       t: 'final',
