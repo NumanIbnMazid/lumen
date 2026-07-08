@@ -207,6 +207,17 @@ pub struct Settings {
     /// (`*.rt.*`) services must match the region where the API key was issued — otherwise HTTP 401.
     #[serde(default = "default_speechmatics_region")]
     pub speechmatics_region: String,
+    /// Live streaming STT backend for **live captions**: `speechmatics` (default)
+    /// or `soniox`. Distinct from `transcription_backend` (post-session batch).
+    /// The BYO-key local path dispatches on this; the managed-cloud path still
+    /// uses Speechmatics tokens issued server-side (LUM-0061 A2).
+    #[serde(default = "default_live_transcription_backend")]
+    pub live_transcription_backend: String,
+    /// Soniox API key — live captions when `live_transcription_backend = soniox`.
+    /// A secret: kept local (never in the cloud-synced payload), like the
+    /// Speechmatics key.
+    #[serde(default)]
+    pub soniox_api_key: Option<String>,
     /// Live caption mode → Speechmatics `operating_point`.
     ///
     /// - `enhanced` (default): Lumen's long-standing value and what the post-meeting batch job
@@ -703,6 +714,23 @@ fn default_transcription_language() -> String {
 fn default_transcription_backend() -> String {
     "speechmatics".to_string()
 }
+fn default_live_transcription_backend() -> String {
+    "speechmatics".to_string()
+}
+/// Live STT backends whose real-time streamer is implemented. Anything else
+/// falls back to the default so a stale/unknown value can't wedge live captions.
+const SUPPORTED_LIVE_BACKENDS: [&str; 2] = ["speechmatics", "soniox"];
+
+/// Normalize the live backend to a supported, lowercased id; unknown/stale
+/// values fall back to the default so live captions never wedge on a bad config.
+fn normalize_live_transcription_backend(raw: &str) -> String {
+    let lb = raw.trim().to_ascii_lowercase();
+    if SUPPORTED_LIVE_BACKENDS.contains(&lb.as_str()) {
+        lb
+    } else {
+        default_live_transcription_backend()
+    }
+}
 
 fn default_assembly_ai_llm_gateway_model() -> String {
     "gpt-5-nano".to_string()
@@ -858,6 +886,8 @@ impl Default for Settings {
             assembly_ai_llm_gateway_region: default_assembly_ai_llm_gateway_region(),
             speechmatics_api_key: None,
             speechmatics_region: default_speechmatics_region(),
+            live_transcription_backend: default_live_transcription_backend(),
+            soniox_api_key: None,
             live_caption_mode: default_live_caption_mode(),
             batch_transcription_mode: default_batch_transcription_mode(),
             post_meeting_batch_enabled: false,
@@ -1081,6 +1111,8 @@ pub fn save_settings_inner(
     } else {
         default_transcription_backend()
     };
+    settings.live_transcription_backend =
+        normalize_live_transcription_backend(&settings.live_transcription_backend);
     let rg = settings
         .assembly_ai_llm_gateway_region
         .trim()
@@ -1252,6 +1284,31 @@ mod live_caption_mode_tests {
     fn default_is_enhanced_for_live_captions() {
         assert_eq!(default_live_caption_mode(), "enhanced");
         assert_eq!(Settings::default().live_caption_mode, "enhanced");
+    }
+
+    #[test]
+    fn live_backend_defaults_to_speechmatics() {
+        assert_eq!(default_live_transcription_backend(), "speechmatics");
+        assert_eq!(
+            Settings::default().live_transcription_backend,
+            "speechmatics"
+        );
+    }
+
+    #[test]
+    fn live_backend_normalizes_supported_and_falls_back() {
+        assert_eq!(normalize_live_transcription_backend("soniox"), "soniox");
+        assert_eq!(
+            normalize_live_transcription_backend("  Speechmatics "),
+            "speechmatics"
+        );
+        assert_eq!(normalize_live_transcription_backend("SONIOX"), "soniox");
+        // Unknown / stale / empty → default (never wedges live captions).
+        assert_eq!(
+            normalize_live_transcription_backend("deepgram"),
+            "speechmatics"
+        );
+        assert_eq!(normalize_live_transcription_backend(""), "speechmatics");
     }
 
     #[test]

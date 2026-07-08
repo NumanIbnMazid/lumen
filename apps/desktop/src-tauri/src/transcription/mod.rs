@@ -1,6 +1,8 @@
-//! Live streaming transcription — **Speechmatics** real-time WebSocket.
+//! Live streaming transcription — **Speechmatics** (default) and **Soniox**
+//! real-time WebSocket backends, selected by the `transcription_backend` setting.
 //! Post-meeting batch ASR + summarization lives in [`crate::speechmatics_batch`].
 
+pub mod soniox;
 pub mod speechmatics;
 
 use std::{
@@ -127,6 +129,52 @@ impl TranscriptionHandle {
             max_speakers,
             uplink,
         );
+        let handle = std::thread::spawn(move || {
+            streamer.run(
+                app,
+                meeting_id,
+                ring,
+                native_rate,
+                language,
+                db,
+                live_buffer,
+                rx,
+            );
+        });
+
+        *self.join.lock().unwrap() = Some(handle);
+        Ok(())
+    }
+
+    /// Starts the **Soniox** real-time streamer on a worker thread. Mirrors
+    /// `start_speechmatics`: same ring/live-buffer wiring, so the frontend
+    /// renders a Soniox session identically. Soniox needs no region/token —
+    /// just the BYO API key — so it takes a slimmer parameter set.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_soniox(
+        &self,
+        app: tauri::AppHandle,
+        meeting_id: String,
+        ring: Arc<AudioRingBuffer>,
+        native_rate: u32,
+        language: Option<String>,
+        api_key: String,
+        uplink: LiveTranscriptUplinkSettings,
+        db: Arc<DbHandle>,
+        live_buffer: Option<Arc<LiveTranscriptBuffer>>,
+    ) -> Result<(), TranscriptionError> {
+        let mut tx_guard = self.stop_tx.lock().unwrap();
+        if tx_guard.is_some() {
+            return Err(TranscriptionError::AlreadyRunning);
+        }
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        *tx_guard = Some(tx);
+        drop(tx_guard);
+
+        *self.active_backend.lock().unwrap() = Some("soniox".to_string());
+        let _ = app.emit("transcription-backend-changed", "soniox");
+
+        let streamer = soniox::SonioxStreamer::new(api_key, uplink);
         let handle = std::thread::spawn(move || {
             streamer.run(
                 app,
