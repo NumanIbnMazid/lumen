@@ -29,7 +29,6 @@ use futures_util::{
     stream::{SplitSink, SplitStream},
     SinkExt, StreamExt,
 };
-use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::Emitter;
 use tokio::net::TcpStream;
@@ -37,6 +36,10 @@ use tokio_tungstenite::{
     connect_async_with_config, tungstenite::Message, MaybeTlsStream, WebSocketStream,
 };
 
+use super::live_common::{
+    duration_ms_to_frames, emit_nonblocking, pcm16le_bytes, reconnect_backoff_ms,
+    seconds_to_frames, wall_clock_ms, PartialEvent, SegmentEvent, FRAME_MS, SAFETY_WAKE_MS,
+};
 use crate::{
     audio::AudioRingBuffer, db::DbHandle, ipc::settings::LiveTranscriptUplinkSettings,
     live_transcript_buffer::LiveTranscriptBuffer,
@@ -47,89 +50,9 @@ type WsSource = SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>;
 
 const SONIOX_WS_URL: &str = "wss://stt-rt.soniox.com/transcribe-websocket";
 const SONIOX_MODEL: &str = "stt-rt-v5";
-const FRAME_MS: u64 = 20;
-const SAFETY_WAKE_MS: u64 = 200;
 const RECONNECT_MAX_ATTEMPTS: u32 = 6;
 /// The endpoint-detection sentinel Soniox emits to close a segment.
 const ENDPOINT_TOKEN: &str = "<end>";
-
-// ---------------------------------------------------------------------------
-// Event payloads — identical JSON shape to the Speechmatics streamer's so the
-// frontend `transcript-segment` / `transcript-partial` listeners are reused.
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Serialize)]
-struct SegmentEvent {
-    id: String,
-    meeting_id: String,
-    start_ms: i64,
-    end_ms: i64,
-    text: String,
-    language: String,
-    speaker_id: Option<String>,
-    server_emitted_at_ms: i64,
-}
-
-#[derive(Clone, Serialize)]
-struct PartialEvent {
-    meeting_id: String,
-    start_ms: i64,
-    end_ms: i64,
-    text: String,
-    language: String,
-    speaker_id: Option<String>,
-    server_emitted_at_ms: i64,
-}
-
-fn wall_clock_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
-
-/// Emit off the async runtime so a stop-time join can never deadlock the
-/// WebView (same guard the Speechmatics streamer uses).
-fn emit_nonblocking<S: Serialize + Send + 'static + Clone>(
-    app: &tauri::AppHandle,
-    event: &'static str,
-    payload: S,
-) {
-    let app = app.clone();
-    std::thread::spawn(move || {
-        let _ = app.emit(event, payload);
-    });
-}
-
-fn seconds_to_frames(seconds: f64) -> usize {
-    ((seconds * 1000.0) / FRAME_MS as f64).ceil().max(1.0) as usize
-}
-
-fn duration_ms_to_frames(ms: f64) -> usize {
-    (ms / FRAME_MS as f64).ceil().max(1.0) as usize
-}
-
-/// Bounded exponential backoff, capped at 8 s (matches Speechmatics).
-fn reconnect_backoff_ms(attempt: u32) -> u64 {
-    let base = 500u64;
-    base.saturating_mul(1 << (attempt.saturating_sub(1)).min(4))
-        .min(8_000)
-}
-
-/// Resample native-rate i16 PCM to 16 kHz mono and encode as little-endian
-/// i16 bytes — Soniox `s16le`. 16 kHz audio passes straight through.
-fn encode_frame_bytes(samples: &[i16], native_rate: u32) -> Vec<u8> {
-    if native_rate == 16_000 {
-        return samples.iter().flat_map(|s| s.to_le_bytes()).collect();
-    }
-    crate::audio::resample_to_16k(samples, native_rate)
-        .iter()
-        .flat_map(|&s| {
-            let i = (s * 32767.0).clamp(-32768.0, 32767.0) as i16;
-            i.to_le_bytes()
-        })
-        .collect()
-}
 
 // ---------------------------------------------------------------------------
 // Streamer
@@ -380,7 +303,7 @@ async fn send_audio_loop(
             if frame_samples > 0 {
                 while let Some(samples) = ring.try_drain_chunk(frame_samples) {
                     let _ = ws_tx
-                        .send(Message::Binary(encode_frame_bytes(&samples, native_rate)))
+                        .send(Message::Binary(pcm16le_bytes(&samples, native_rate)))
                         .await;
                 }
             }
@@ -411,7 +334,7 @@ async fn send_audio_loop(
                     break;
                 };
                 ws_tx
-                    .send(Message::Binary(encode_frame_bytes(&samples, native_rate)))
+                    .send(Message::Binary(pcm16le_bytes(&samples, native_rate)))
                     .await
                     .map_err(|e| e.to_string())?;
             }
@@ -426,7 +349,7 @@ async fn send_audio_loop(
                     if frame_samples > 0 {
                         while let Some(samples) = ring.try_drain_chunk(frame_samples) {
                             let _ = ws_tx
-                                .send(Message::Binary(encode_frame_bytes(&samples, native_rate)))
+                                .send(Message::Binary(pcm16le_bytes(&samples, native_rate)))
                                 .await;
                         }
                     }
@@ -650,30 +573,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reconnect_backoff_is_bounded_exponential() {
-        assert_eq!(reconnect_backoff_ms(1), 500);
-        assert_eq!(reconnect_backoff_ms(2), 1_000);
-        assert_eq!(reconnect_backoff_ms(3), 2_000);
-        assert_eq!(reconnect_backoff_ms(4), 4_000);
-        assert_eq!(reconnect_backoff_ms(5), 8_000);
-        assert_eq!(reconnect_backoff_ms(9), 8_000);
-    }
-
-    #[test]
     fn auth_errors_are_non_retryable() {
         assert!(is_non_retryable_error(
             "soniox connect: HTTP 401 Unauthorized"
         ));
         assert!(is_non_retryable_error("invalid api key"));
         assert!(!is_non_retryable_error("soniox recv: connection reset"));
-    }
-
-    #[test]
-    fn frame_encoding_passes_through_16k() {
-        let samples = [0i16, 256, -256, 32767, -32768];
-        let bytes = encode_frame_bytes(&samples, 16_000);
-        assert_eq!(bytes.len(), samples.len() * 2);
-        assert_eq!(&bytes[0..2], &0i16.to_le_bytes());
-        assert_eq!(&bytes[6..8], &32767i16.to_le_bytes());
     }
 }

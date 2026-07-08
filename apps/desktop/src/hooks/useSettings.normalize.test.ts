@@ -22,6 +22,7 @@ function baseSettings(overrides: Partial<Settings> = {}): Settings {
     speechmaticsRegion: 'eu1',
     liveTranscriptionBackend: 'speechmatics',
     sonioxApiKey: null,
+    elevenlabsApiKey: null,
     liveCaptionMode: 'enhanced',
     batchTranscriptionMode: 'enhanced',
     postMeetingBatchEnabled: false,
@@ -64,11 +65,15 @@ describe('normalizeSettingsInbound', () => {
     expect(n.assemblyAiLlmGatewayModel).toBe('gpt-5-nano');
   });
 
-  it('keeps soniox as the live backend but defaults unknown values to speechmatics', () => {
+  it('keeps soniox/elevenlabs as the live backend but defaults unknown values to speechmatics', () => {
     expect(
       normalizeSettingsInbound(baseSettings({ liveTranscriptionBackend: 'soniox' }))
         .liveTranscriptionBackend
     ).toBe('soniox');
+    expect(
+      normalizeSettingsInbound(baseSettings({ liveTranscriptionBackend: 'elevenlabs' }))
+        .liveTranscriptionBackend
+    ).toBe('elevenlabs');
     expect(
       normalizeSettingsInbound(
         baseSettings({

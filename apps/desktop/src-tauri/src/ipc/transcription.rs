@@ -207,6 +207,34 @@ pub(crate) fn kick_off_speechmatics(
         return Ok(Some(()));
     }
 
+    if settings
+        .live_transcription_backend
+        .trim()
+        .eq_ignore_ascii_case("elevenlabs")
+    {
+        let Some(key) = settings
+            .elevenlabs_api_key
+            .clone()
+            .filter(|k| !k.trim().is_empty())
+        else {
+            return Ok(None);
+        };
+        transcription
+            .start_elevenlabs(
+                app,
+                meeting_id,
+                ring,
+                native_rate,
+                configured_language,
+                key,
+                uplink,
+                Arc::clone(db),
+                Some(live_buffer),
+            )
+            .map_err(|e| e.to_string())?;
+        return Ok(Some(()));
+    }
+
     let Some(key) = settings
         .speechmatics_api_key
         .filter(|k| !k.trim().is_empty())

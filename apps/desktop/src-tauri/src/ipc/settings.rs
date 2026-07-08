@@ -218,6 +218,10 @@ pub struct Settings {
     /// Speechmatics key.
     #[serde(default)]
     pub soniox_api_key: Option<String>,
+    /// ElevenLabs API key — live captions when `live_transcription_backend =
+    /// elevenlabs`. Secret; kept local, never cloud-synced.
+    #[serde(default)]
+    pub elevenlabs_api_key: Option<String>,
     /// Live caption mode → Speechmatics `operating_point`.
     ///
     /// - `enhanced` (default): Lumen's long-standing value and what the post-meeting batch job
@@ -719,7 +723,7 @@ fn default_live_transcription_backend() -> String {
 }
 /// Live STT backends whose real-time streamer is implemented. Anything else
 /// falls back to the default so a stale/unknown value can't wedge live captions.
-const SUPPORTED_LIVE_BACKENDS: [&str; 2] = ["speechmatics", "soniox"];
+const SUPPORTED_LIVE_BACKENDS: [&str; 3] = ["speechmatics", "soniox", "elevenlabs"];
 
 /// Normalize the live backend to a supported, lowercased id; unknown/stale
 /// values fall back to the default so live captions never wedge on a bad config.
@@ -888,6 +892,7 @@ impl Default for Settings {
             speechmatics_region: default_speechmatics_region(),
             live_transcription_backend: default_live_transcription_backend(),
             soniox_api_key: None,
+            elevenlabs_api_key: None,
             live_caption_mode: default_live_caption_mode(),
             batch_transcription_mode: default_batch_transcription_mode(),
             post_meeting_batch_enabled: false,
