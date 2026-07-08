@@ -64,7 +64,7 @@ export type RateLookup = (vendorId: VendorId, sku: string) => number;
  * (LUM-0061).
  */
 export type VendorForCapability = (capability: Capability) => VendorId;
-const DEFAULT_VENDOR_FOR: VendorForCapability = () => 'speechmatics';
+export const DEFAULT_VENDOR_FOR: VendorForCapability = () => 'speechmatics';
 
 export function liveSkuForAccuracy(accuracy: AccuracyMode): string {
   return accuracy === 'enhanced' ? 'rt_enhanced' : 'rt_standard';

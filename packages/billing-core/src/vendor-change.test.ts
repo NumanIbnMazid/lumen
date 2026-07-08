@@ -89,4 +89,34 @@ describe('previewVendorChangeSideEffects', () => {
     expect(preview.requiresPricingVerification).toBe(false);
     expect(preview.missingRateCardSkus).toEqual([]);
   });
+
+  it('reports a negative margin delta when the incoming vendor is fully priced and costlier', () => {
+    // Clone Speechmatics live cards onto soniox at 3x cost so the incoming vendor
+    // has every accuracy SKU the revision uses (rt_enhanced) — the swap should
+    // actually move the margin down, not degrade to 0.
+    const sonioxCards: ProviderRateCard[] = SEED_RATE_CARDS.filter(
+      (c) => c.provider === 'speechmatics' && c.sku.startsWith('rt_')
+    ).map((c) => ({
+      ...c,
+      id: `${c.id}_soniox`,
+      provider: 'soniox',
+      unitCostUsd: c.unitCostUsd * 3,
+    }));
+
+    const preview = previewVendorChangeSideEffects({
+      capability: 'stt.live',
+      fromVendorId: 'speechmatics',
+      toVendorId: 'soniox',
+      requiredSkus: ['rt_enhanced'],
+      rateCards: [...SEED_RATE_CARDS, ...sonioxCards],
+      revisions: [revision],
+      targetGrossMarginFraction: 0.4,
+    });
+
+    expect(preview.rateCardsResolved).toBe(true);
+    expect(preview.requiresPricingVerification).toBe(false);
+    // Costlier live vendor → lower gross margin → negative delta.
+    expect(preview.marginDeltaP50).toBeLessThan(0);
+    expect(preview.marginDeltaP95).toBeLessThan(0);
+  });
 });
