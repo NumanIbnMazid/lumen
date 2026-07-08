@@ -63,6 +63,18 @@ export function defaultRoutingPolicy(now: number): VendorRoutingPolicy {
   };
 }
 
+/**
+ * Selector precedence by KIND (LUM-0061). Resolution honours this order so a
+ * more specific selector (language) always beats a broader one (plan/region),
+ * independent of the operator's array order. Within a kind, first-declared wins.
+ */
+export const SELECTOR_KIND_PRECEDENCE: Record<string, number> = {
+  language: 0,
+  region: 1,
+  planSlug: 2,
+  experiment: 3,
+};
+
 /** Does a selector match the request context? Language also matches by base tag. */
 function selectorMatches(kind: string, match: string, ctx: RoutingContext): boolean {
   switch (kind) {
@@ -94,8 +106,9 @@ export function routeFor(
 
 /**
  * Ordered, de-duplicated vendor chain to try for a capability + context.
- * Order: matching selectors (first-match-first, in declared order) → primary →
- * fallbacks. Returns [] when the capability has no enabled route.
+ * Order: matching selectors by KIND precedence (language > region > planSlug >
+ * experiment; first-declared within a kind) → primary → fallbacks. Returns []
+ * when the capability has no enabled route.
  */
 export function resolveVendorChain(
   policy: VendorRoutingPolicy,
@@ -105,7 +118,13 @@ export function resolveVendorChain(
   const route = routeFor(policy, capability);
   if (!route) return [];
   const ordered: VendorId[] = [];
-  for (const sel of route.selectors) {
+  // Stable sort by kind precedence so "Bengali → X" wins over "plan → Y"
+  // regardless of the order the operator declared the selectors in.
+  const selectors = [...route.selectors].sort(
+    (a, b) =>
+      (SELECTOR_KIND_PRECEDENCE[a.kind] ?? 99) - (SELECTOR_KIND_PRECEDENCE[b.kind] ?? 99)
+  );
+  for (const sel of selectors) {
     if (selectorMatches(sel.kind, sel.match, ctx)) ordered.push(sel.vendorId);
   }
   ordered.push(route.primaryVendorId, ...route.fallbackVendorIds);

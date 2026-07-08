@@ -53,6 +53,22 @@ describe('resolveVendorChain', () => {
     expect(resolveVendorChain(policy(), 'llm.chat')).toEqual([]);
     expect(resolveVendorChain(policy({ enabled: false }), 'stt.batch')).toEqual([]);
   });
+
+  it('language selector beats plan selector regardless of declared order (LUM-0061 precedence)', () => {
+    // plan selector declared FIRST, language selector SECOND — language must still win.
+    const p = policy({
+      primaryVendorId: 'assemblyai',
+      fallbackVendorIds: [],
+      selectors: [
+        { kind: 'planSlug', match: 'pro', vendorId: 'gladia' },
+        { kind: 'language', match: 'bn', vendorId: 'soniox' },
+      ],
+    });
+    const chain = resolveVendorChain(p, 'stt.batch', { language: 'bn', planSlug: 'pro' });
+    // language (soniox) resolves ahead of plan (gladia) despite being declared later.
+    expect(chain[0]).toBe('soniox');
+    expect(chain.indexOf('soniox')).toBeLessThan(chain.indexOf('gladia'));
+  });
 });
 
 describe('defaultRoutingPolicy', () => {
