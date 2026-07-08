@@ -15,7 +15,9 @@ Owner-reported, reproducible, no-compromise (2026-07-08). Speaker identity has t
 - **D-SPK-1 — under-clustering**: two or more *distinct* speakers are assigned the same label/identity (merged into one).
 - **D-SPK-2 — wrong library match**: the wrong name is pulled from the voice library for a turn.
 
-Root cause (grounded review): speaker reconciliation crosses **incompatible embedding spaces** (the local Rust `speaker_engine`, Speechmatics live-diarization labels, and any hosted diarizer), which are not cosine-comparable; there is **no match-confidence gate** (a weak match still emits a name instead of "unknown"); and the clustering threshold is too loose. Speaker identity is a core feature and must be stable.
+**Actual root cause (grounded in `apps/desktop/src-tauri/src/speaker_engine/gates.rs`, 2026-07-08):** the engine has **NO acoustic voice embeddings**. Its "voice-prints" are opaque **Speechmatics `speaker_identifiers` strings**, matched by **Jaccard set-overlap** (`jaccard_similarity`, `MIN_JACCARD_SIMILARITY_FOR_SAME_VOICE = 0.5`, `MIN_PROFILE_JACCARD = 0.35`) plus a "wire echo" path that trusts Speechmatics' own biometric matcher (`wire_echo_trusted`). Because the engine never compares the actual audio, speaker quality is **hard-capped by the vendor's labels**: when Speechmatics gives two distinct voices overlapping identifiers, they merge (D-SPK-1); when incoming identifier strings coincide with a stored enrollment's strings (or the wire matcher fires), the wrong name is pulled (D-SPK-2). Local threshold-tuning cannot exceed the vendor's identifier quality.
+
+**Fix direction:** give the engine its own **local acoustic speaker embeddings** (open-source pyannote.audio embedding model / SpeechBrain ECAPA-TDNN / wespeaker) computed in the existing Python sidecar, compared by **cosine similarity** — a voice fingerprint independent of the transcription vendor. This becomes the canonical space; the Jaccard-over-vendor-strings logic is demoted to a fast prior, with the acoustic cosine match as the authority. Add a real **confidence gate**: below the cosine threshold → "unknown", never a guessed library name. Embeddings stay **device-local** (biometric). Hosted pyannoteAI is NOT used (work-email-gated + sends biometric data off-device); open models need only a free HuggingFace token.
 
 ## Goals
 
@@ -37,28 +39,30 @@ Root cause (grounded review): speaker reconciliation crosses **incompatible embe
 
 ### In scope
 
-- Choose ONE canonical embedding space for enrollment + clustering + matching (the Pass-2 diarization winner from LUM-0032; until then, the current local `speaker_engine` space).
-- Add a **match-confidence gate** in the voiceprint-match path: below threshold → "unknown", never a library name.
-- Re-tune the clustering threshold with a validated value; add hysteresis so a single ambiguous frame can't merge two established clusters.
-- One-time re-enroll path for existing speakers when the canonical space changes (prior enrollments in another model's space are invalidated, not silently reused).
-- Regression fixtures: D-SPK-1 (2+ known-distinct speakers must not collapse) and D-SPK-2 (enrolled speaker + similar-but-different speaker must not mislabel; weak match → unknown).
+- **Local acoustic embedding capability** in the Python sidecar: an open-source speaker-embedding model (pyannote.audio embedding / ECAPA-TDNN / wespeaker; model choice validated by LUM-0056's bakeoff) that turns an audio turn into a fixed-length vector. Downloads via a free HuggingFace token; no hosted API.
+- **Cosine match core** in `gates.rs`: pure functions `cosine_similarity(&[f32], &[f32])` + `acoustic_match(candidate, enrolled, threshold) -> Match | Unknown`, with a confidence gate (below threshold → Unknown, never a name) and a runner-up margin (best must beat 2nd by a margin, else Unknown).
+- Make the acoustic cosine match the **authority** for enrollment + cluster identity; keep the existing Jaccard-over-vendor-strings as a cheap prior only.
+- Re-tune fork/merge so two clusters with distant embeddings never merge even if their vendor identifier strings overlap (kills D-SPK-1 at the acoustic level).
+- One-time re-enroll: existing string-only enrollments gain an acoustic embedding on next encounter; old string-only matches never override an acoustic mismatch.
+- Regression fixtures: D-SPK-1 (distinct-embedding speakers never merge) and D-SPK-2 (a similar-but-different embedding never takes an enrolled name; sub-threshold cosine → Unknown).
 
 ### Out of scope
 
-- Cross-device sync of embeddings.
-- The two-pass live→batch reconciliation UI (LUM-0056 / A3 surfaces).
+- Cross-device sync of embeddings (device-local in phase 2).
+- The two-pass live→batch reconciliation UI (A3 surfaces).
+- Hosted pyannoteAI (benchmark-only, LUM-0056).
 
 ## Implementation plan
 
-- `apps/desktop/src-tauri/src/speaker_engine/mod.rs` — canonical-space enforcement; clustering threshold + hysteresis.
-- `apps/desktop/src-tauri/src/speaker_engine/gates.rs` — add/adjust the match-confidence gate (weak → unknown).
-- `apps/desktop/src-tauri/src/speaker_engine/tests.rs` — D-SPK-1 / D-SPK-2 regression fixtures.
-- Voiceprint-library match call sites (verify: wherever a stored voiceprint is matched to a live/batch turn) — route all through the single canonical-space matcher.
-- Re-enroll migration for existing voiceprints on space change.
+- Python sidecar — add a `/embed` (or equivalent) that returns a speaker embedding for an audio segment using the chosen open model + HF token.
+- `apps/desktop/src-tauri/src/speaker_engine/gates.rs` — `cosine_similarity` + `acoustic_match` pure functions + confidence gate + tests (this ticket's first, self-contained slice).
+- `apps/desktop/src-tauri/src/speaker_engine/mod.rs` — store an acoustic embedding per cluster; route match/fork/merge through the acoustic authority; Jaccard demoted to prior.
+- `apps/desktop/src-tauri/src/speaker_engine/tests.rs` — D-SPK-1 / D-SPK-2 regression fixtures over embeddings.
+- Wire the sidecar embedding into the live/batch speaker path (where prints are observed today).
 
 ## Data model / migrations
 
-Voiceprint records gain (or assert) an `embedding_space`/model-version tag so a mismatched-space embedding is never cosine-compared. Migration: mark existing embeddings with their origin space; invalidate + queue re-enroll if it differs from the chosen canonical space. Document rollback.
+Voiceprint/cluster records gain an acoustic `embedding` (vector) + `embedding_model` tag alongside the existing identifier strings. Migration: additive column(s); string-only records keep working (Jaccard prior) until an acoustic embedding is captured. Document rollback (drop the added columns; engine falls back to string matching).
 
 ## Acceptance criteria
 
@@ -80,4 +84,6 @@ Voiceprint records gain (or assert) an `embedding_space`/model-version tag so a 
 
 ## Notes / updates
 
-- 2026-07-08 — Created from phase-2 gate resolution. Canonical space is decided by the LUM-0032 Pass-2 winner; this ticket can start on the current local space and swap the space constant once G1 lands.
+- 2026-07-08 — Created from phase-2 gate resolution.
+- 2026-07-08 — **Root cause corrected after reading the code**: the engine has NO acoustic embeddings; it matches Speechmatics identifier strings by Jaccard. Ticket rewritten around local acoustic embeddings (sidecar) as the authority. Hosted pyannoteAI dropped (owner work-email blocker + off-device biometric) → local open models + free HF token.
+- 2026-07-08 — **First slice landed + verified**: added the acoustic-match contract to `gates.rs` — `cosine_similarity`, `acoustic_match` (confidence gate: below-threshold/thin-margin → `Unknown`), `same_voice_acoustic` (D-SPK-1 fork authority), + 6 regression tests encoding D-SPK-1 (distinct voices never merge) and D-SPK-2 (weak/ambiguous match → Unknown, never a name). `cargo test --bin lumen speaker_engine::gates` = 18 passed. **Remaining (next slices):** sidecar embedding endpoint (open model + HF token); store an embedding per cluster in `mod.rs` and route match/fork/merge through the acoustic authority; wire the sidecar into the live/batch speaker path; DB migration for the embedding column; embedding-model choice validated by LUM-0056.
