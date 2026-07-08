@@ -1,6 +1,6 @@
 import type { PlanRevision, ProviderRateCard } from '@lumen/shared-contracts';
 import { makeRateLookup } from './catalog.js';
-import { estimateRevisionCogsUsd } from './drift.js';
+import { type VendorForCapability, estimateRevisionCogsUsd } from './drift.js';
 import { PADDLE_FEE, type PaymentFee, computeMargin } from './margin.js';
 
 export const DEFAULT_UTILIZATION_FRACTIONS = [0.5, 0.95, 1] as const;
@@ -36,10 +36,11 @@ function scaledRevision(revision: PlanRevision, utilizationFraction: number): Pl
 export function estimateRevisionCogsAtUtilization(
   revision: PlanRevision,
   utilizationFraction: number,
-  rateCards: readonly ProviderRateCard[]
+  rateCards: readonly ProviderRateCard[],
+  vendorFor?: VendorForCapability
 ): number {
   const rates = makeRateLookup(rateCards);
-  return estimateRevisionCogsUsd(scaledRevision(revision, utilizationFraction), rates);
+  return estimateRevisionCogsUsd(scaledRevision(revision, utilizationFraction), rates, vendorFor);
 }
 
 export function buildUtilizationMarginRows(
