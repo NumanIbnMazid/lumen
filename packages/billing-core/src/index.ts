@@ -62,7 +62,16 @@ export {
   type DriftInput,
   type RateLookup,
   type RevisionMarginImpact,
+  type VendorForCapability,
 } from './drift.js';
+
+export {
+  previewMidSubscriptionImpact,
+  type BillingInterval,
+  type GrandfatheredSub,
+  type MidSubscriptionImpactInput,
+  type MidSubscriptionImpactPreview,
+} from './mid-subscription.js';
 
 export { mergeTechnicalProfile } from './technical-profile.js';
 
