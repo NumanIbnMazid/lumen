@@ -1,6 +1,6 @@
 # LUM-0062 — Managed-mode vendor selection (dashboard-driven) + BYO-key permission (server side)
 
-**Status:** Todo
+**Status:** In Progress
 **Track:** cloud-platform
 **Priority:** P0
 **Owner:** Unassigned
@@ -63,3 +63,12 @@ The desktop + contract halves of (2) are DONE (see LUM-0061 / below). What remai
 ## Notes / updates
 
 - 2026-07-09 — Created from owner directive splitting LUM-0061's server/managed half out. Governing model recorded in agent memory `project_managed_first_byok_permission`. Desktop + contract for BYO permission already landed; this ticket is the server + managed-vendor-credential work.
+- 2026-07-09 (later) — **Managed multi-vendor live provisioning built end-to-end** (owner chose full build; design reviewed via /plan-eng-review → `docs/project/redesign/2026-lum-0062-live-provisioning-architecture.md`; decision logged). Commit trail `0cfcf06..a108324`:
+  - **Seam:** `apps/api/src/providers/live-provisioning.ts` `provisionLive()` dispatches on registry `authMode` → discriminated `LiveGrant` (`shared-contracts/live-provisioning.ts`). `/session/token` returns the grant; no hardcoded Speechmatics.
+  - **Temp-token (direct):** Speechmatics (existing minter, 60s) + ElevenLabs (`POST /v1/single-use-token/realtime_scribe`, 15-min single-use; key server-side). Client connects direct with a short-lived scoped token.
+  - **Relay (server-proxy):** `apps/api/src/relay/live-relay.ts` — `/live-relay` WS verifies a 30s single-use ed25519 ticket (JtiGuard replay-refusal), holds `LUMEN_SONIOX_API_KEY`, forwards PCM to Soniox, does vendor-specific segmentation, streams normalized `{t:partial|final|error}` frames back. Pluggable via `openUpstream`. Pre-open PCM buffer bounded (drop-oldest).
+  - **Desktop:** `mint_session_token` carries the grant; managed path dispatches → `start_relay` (new vendor-agnostic `relay.rs`) / `start_elevenlabs` (token mode, `ElevenLabsAuth::Token`) / `start_speechmatics` (unchanged). `active_backend` = real vendor → VendorIndicator shows it.
+  - **Security (/cso lens):** vendor master key never reaches the client in either arm; ticket is signed + 30s + single-use + bound to userId/sessionId/vendor; client can't choose mode/vendor. Verified.
+  - Tests: api 189 (28 files) + shared-contracts 24 + desktop 45 transcription pass; typechecks/`cargo check` clean.
+  - **AC status:** [x] BYO grant/revoke from dashboard (done, 70b4e81) · [x] managed users never receive vendor keys (server-issued token / relay ticket) · [~] managed user runs routed vendor — **code complete, pending owner live test** (real Soniox/ElevenLabs session; relay can't be verified without live audio) · [~] per-vendor minute attribution — `api_call_log.provider` = routed vendor; full minute/cost rollup for relay TBD.
+  - **Remaining:** owner live test; managed live-minute cost rollup per vendor (feeds LUM-0061); optional `EffectiveManagedConfig.liveTranscriptionBackend` surfacing (routing policy already drives selection). A full `/review` before merge to main is advisable.
