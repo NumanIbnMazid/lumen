@@ -1,6 +1,6 @@
 # LUM-0060 — Error handling, safe error reporting, and structured logging (app + dashboard + landing)
 
-**Status:** Todo
+**Status:** In Progress
 **Track:** operations
 **Priority:** P0
 **Owner:** Unassigned
