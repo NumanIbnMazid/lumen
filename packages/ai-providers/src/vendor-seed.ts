@@ -57,14 +57,15 @@ const SEED: SeedVendor[] = [
   {
     id: 'soniox',
     displayName: 'Soniox',
-    status: 'benchmark-only',
+    status: 'active',
     capabilities: ['stt.live', 'stt.batch', 'language.detect'],
     regions: [],
-    languages: [],
-    supportsBengali: false,
-    supportsCodeSwitching: false,
+    languages: ['en', 'bn', 'hi', 'ur', 'ar', 'es', 'fr', 'de'],
+    supportsBengali: true,
+    supportsCodeSwitching: true,
     authMode: 'server-proxy',
-    notes: 'Candidate (strong multilingual claims). Unverified — pending LUM-0032.',
+    notes:
+      'Live adapter implemented (stt-rt-v5, real-time WebSocket, multilingual code-switch). Bengali/DER accuracy still pending the LUM-0056 bakeoff.',
   },
   {
     id: 'gladia',
@@ -117,14 +118,15 @@ const SEED: SeedVendor[] = [
   {
     id: 'elevenlabs',
     displayName: 'ElevenLabs',
-    status: 'benchmark-only',
-    capabilities: ['stt.batch'],
+    status: 'active',
+    capabilities: ['stt.live', 'stt.batch'],
     regions: [],
     languages: [],
     supportsBengali: false,
     supportsCodeSwitching: false,
     authMode: 'server-proxy',
-    notes: 'Candidate (Scribe STT). Unverified — pending LUM-0032.',
+    notes:
+      'Live adapter implemented (Scribe v2 Realtime, ~150 ms, 90+ languages). No diarization on realtime. Bengali accuracy pending the LUM-0056 bakeoff.',
   },
 ];
 
