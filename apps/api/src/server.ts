@@ -1,3 +1,4 @@
+import type { Server as HttpServer } from 'node:http';
 import { serve } from '@hono/node-server';
 import { defaultRoutingPolicy } from '@lumen/ai-providers';
 import { createApp } from './app.js';
@@ -9,6 +10,7 @@ import { loadEnv } from './env.js';
 import { FakeBatchTranscriber, HttpSpeechmaticsBatchTranscriber } from './providers/batch.js';
 import { FakeLlmGateway, HttpLlmGateway } from './providers/llm.js';
 import { FakeSpeechmaticsMinter, HttpSpeechmaticsMinter } from './providers/speechmatics.js';
+import { attachLiveRelay } from './relay/live-relay.js';
 import { startPricingMonitorScheduler } from './services/pricing-monitor.js';
 import { ensureDefaultRoutingPolicy } from './services/seed-routing-policy.js';
 
@@ -72,7 +74,13 @@ async function main() {
   const app = createApp(deps);
   const now = () => Date.now();
   const stopMonitor = startPricingMonitorScheduler(deps.store, now);
-  serve({ fetch: app.fetch, port: deps.env.port });
+  const server = serve({ fetch: app.fetch, port: deps.env.port }) as unknown as HttpServer;
+  // Audio relay for server-proxy vendors (Soniox): holds the vendor key, forwards
+  // desktop PCM, streams normalized transcript frames back (LUM-0062).
+  attachLiveRelay(server, {
+    sonioxApiKey: deps.env.sonioxApiKey,
+    signingPublicKey: deps.signer.publicKey,
+  });
   console.log(`[lumen-api] listening on :${deps.env.port} (store=${deps.backend})`);
   if (!deps.env.speechmaticsApiKey) {
     console.warn(
