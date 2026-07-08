@@ -79,7 +79,15 @@ export class ApiCallRecorder {
     if (entry.userId && !isPersistableUserId(entry.userId)) {
       return entry;
     }
-    await this.deps.store.appendApiCallLog(entry);
+    // Observability must NEVER break the request it is observing. A failed audit
+    // insert (e.g. a schema drift like an over-tight provider CHECK) is logged
+    // and swallowed — otherwise logging a *successful* API call would turn it
+    // into a 500 for the user.
+    try {
+      await this.deps.store.appendApiCallLog(entry);
+    } catch (err) {
+      console.error('[observability] appendApiCallLog failed (non-fatal):', err);
+    }
     return entry;
   }
 }

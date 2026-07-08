@@ -236,6 +236,15 @@ export class PostgresStore implements ControlPlaneStore {
       alter table public.app_user
         add column if not exists byok_enabled boolean not null default false
     `);
+    // Drop the stale provider CHECK (in ('speechmatics','assemblyai')). The
+    // vendor registry now routes to soniox/elevenlabs/etc, and the provider
+    // value is app-controlled from that registry — a hardcoded CHECK just
+    // rejected valid rows and 500'd live sessions once soniox was routable.
+    await this.pool.query(`
+      alter table public.api_call_log drop constraint if exists api_call_log_provider_check;
+      alter table public.provider_rate_card drop constraint if exists provider_rate_card_provider_check;
+      alter table public.vendor_billing_snapshot drop constraint if exists vendor_billing_snapshot_provider_check;
+    `);
     await this.pool.query(`
       create table if not exists public.speaker_correction (
         user_id uuid not null references public.app_user (id) on delete cascade,
