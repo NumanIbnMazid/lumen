@@ -20,6 +20,8 @@ function baseSettings(overrides: Partial<Settings> = {}): Settings {
     assemblyAiLlmGatewayRegion: 'us',
     speechmaticsApiKey: 'k',
     speechmaticsRegion: 'eu1',
+    liveTranscriptionBackend: 'speechmatics',
+    sonioxApiKey: null,
     liveCaptionMode: 'enhanced',
     batchTranscriptionMode: 'enhanced',
     postMeetingBatchEnabled: false,
@@ -60,6 +62,20 @@ describe('normalizeSettingsInbound', () => {
   it('defaults empty gateway model', () => {
     const n = normalizeSettingsInbound(baseSettings({ assemblyAiLlmGatewayModel: '  ' }));
     expect(n.assemblyAiLlmGatewayModel).toBe('gpt-5-nano');
+  });
+
+  it('keeps soniox as the live backend but defaults unknown values to speechmatics', () => {
+    expect(
+      normalizeSettingsInbound(baseSettings({ liveTranscriptionBackend: 'soniox' }))
+        .liveTranscriptionBackend
+    ).toBe('soniox');
+    expect(
+      normalizeSettingsInbound(
+        baseSettings({
+          liveTranscriptionBackend: 'deepgram' as Settings['liveTranscriptionBackend'],
+        })
+      ).liveTranscriptionBackend
+    ).toBe('speechmatics');
   });
 
   it('normalizes gateway region to us or eu', () => {

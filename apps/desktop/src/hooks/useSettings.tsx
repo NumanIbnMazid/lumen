@@ -67,6 +67,14 @@ export interface Settings {
   /** Portal region slug (eu2, eu1, us1, …). Must match where the API key was issued. */
   speechmaticsRegion: string;
   /**
+   * Live streaming STT backend for **live captions**: `speechmatics` (default)
+   * or `soniox`. Distinct from `transcriptionBackend` (post-session batch). The
+   * BYO-key path dispatches on this; the managed-cloud path stays Speechmatics.
+   */
+  liveTranscriptionBackend: 'speechmatics' | 'soniox';
+  /** Soniox API key — live captions when `liveTranscriptionBackend = soniox`. */
+  sonioxApiKey: string | null;
+  /**
    * Live caption mode → Speechmatics `operating_point`.
    *
    * - `enhanced` (default): Lumen's long-standing value. Produces stable, well-segmented
@@ -226,6 +234,11 @@ export function normalizeSettingsInbound(s: Settings): Settings {
     typeof s.speechmaticsRegion === 'string' && s.speechmaticsRegion.trim()
       ? s.speechmaticsRegion.trim().toLowerCase()
       : 'eu1';
+  const liveTranscriptionBackend: 'speechmatics' | 'soniox' =
+    typeof s.liveTranscriptionBackend === 'string' &&
+    s.liveTranscriptionBackend.trim().toLowerCase() === 'soniox'
+      ? 'soniox'
+      : 'speechmatics';
   const liveCaptionMode: 'standard' | 'enhanced' =
     typeof s.liveCaptionMode === 'string' && s.liveCaptionMode.trim().toLowerCase() === 'standard'
       ? 'standard'
@@ -280,6 +293,8 @@ export function normalizeSettingsInbound(s: Settings): Settings {
       s.meetingMutePrivacyEnabled !== undefined ? Boolean(s.meetingMutePrivacyEnabled) : true,
     summaryTemplate: normalizeRecapTemplateId(s.summaryTemplate ?? 'meeting'),
     speechmaticsRegion: region,
+    liveTranscriptionBackend,
+    sonioxApiKey: s.sonioxApiKey ?? null,
     liveCaptionMode,
     batchTranscriptionMode,
     postMeetingBatchEnabled: Boolean(s.postMeetingBatchEnabled),
