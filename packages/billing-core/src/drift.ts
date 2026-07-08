@@ -1,4 +1,10 @@
-import type { AccuracyMode, PlanRevision, ProviderRateCard } from '@lumen/shared-contracts';
+import type {
+  AccuracyMode,
+  Capability,
+  PlanRevision,
+  ProviderRateCard,
+  VendorId,
+} from '@lumen/shared-contracts';
 import { makeRateLookup } from './catalog.js';
 import { sttCostUsd } from './cogs.js';
 import { AI_CREDIT_USD } from './credits.js';
@@ -46,8 +52,19 @@ export function detectDrift(input: DriftInput): DetectedDrift | null {
   };
 }
 
-/** Lookup of vendor unit cost by (provider, sku). */
-export type RateLookup = (provider: 'speechmatics' | 'assemblyai', sku: string) => number;
+/** Lookup of vendor unit cost by (vendorId, sku). `VendorId` is an open slug,
+ *  so this now costs ANY routed vendor, not just the legacy speechmatics pair. */
+export type RateLookup = (vendorId: VendorId, sku: string) => number;
+
+/**
+ * Resolves which vendor serves a capability for COGS costing. Supply one built
+ * from the active `VendorRoutingPolicy` (via ai-providers `resolveVendorChain`)
+ * so a revision is costed at the ACTUAL routed vendor's rate. Defaults to
+ * `speechmatics` to preserve prior behavior when no policy is threaded through
+ * (LUM-0061).
+ */
+export type VendorForCapability = (capability: Capability) => VendorId;
+const DEFAULT_VENDOR_FOR: VendorForCapability = () => 'speechmatics';
 
 export function liveSkuForAccuracy(accuracy: AccuracyMode): string {
   return accuracy === 'enhanced' ? 'rt_enhanced' : 'rt_standard';
@@ -60,14 +77,21 @@ export function batchSkuForAccuracy(accuracy: AccuracyMode): string {
 /**
  * Estimated variable COGS when a subscriber FULLY consumes a revision's
  * included minutes (at the plan's live accuracy, plus batch when enabled)
- * plus its entire AI-credit budget.
+ * plus its entire AI-credit budget. `vendorFor` costs each capability at its
+ * routed vendor; omit it to cost everything at Speechmatics (legacy behavior).
  */
-export function estimateRevisionCogsUsd(revision: PlanRevision, rates: RateLookup): number {
-  const liveRate = rates('speechmatics', liveSkuForAccuracy(revision.technical.liveAccuracy.value));
+export function estimateRevisionCogsUsd(
+  revision: PlanRevision,
+  rates: RateLookup,
+  vendorFor: VendorForCapability = DEFAULT_VENDOR_FOR
+): number {
+  const liveVendor = vendorFor('stt.live');
+  const liveRate = rates(liveVendor, liveSkuForAccuracy(revision.technical.liveAccuracy.value));
   let sttUsd = sttCostUsd(revision.includedMinutes * 60, liveRate);
   if (revision.technical.postMeetingBatchEnabled) {
+    const batchVendor = vendorFor('stt.batch');
     const batchRate = rates(
-      'speechmatics',
+      batchVendor,
       batchSkuForAccuracy(revision.technical.batchAccuracy.value)
     );
     sttUsd += sttCostUsd(revision.includedMinutes * 60, batchRate);

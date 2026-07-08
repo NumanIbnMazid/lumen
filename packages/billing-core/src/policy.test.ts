@@ -225,6 +225,25 @@ describe('provider drift + margin impact', () => {
       estimateRevisionCogsUsd(pro, before)
     );
   });
+
+  it('costs the ROUTED vendor when vendorFor is supplied (LUM-0061 vendor-aware COGS)', () => {
+    const pro = must(DEFAULT_PLAN_REVISIONS.find((r) => r.planSlug === 'pro'));
+    // A rate table with a cheaper 'soniox' vendor alongside the seeded speechmatics cards.
+    const withSoniox: ProviderRateCard[] = [
+      ...SEED_RATE_CARDS,
+      ...SEED_RATE_CARDS.filter((c) => c.provider === 'speechmatics').map((c) => ({
+        ...c,
+        provider: 'soniox' as const,
+        unitCostUsd: c.unitCostUsd * 0.5, // half the speechmatics rate
+      })),
+    ];
+    const rates = makeRateLookup(withSoniox);
+    const atSpeechmatics = estimateRevisionCogsUsd(pro, rates); // default vendor
+    const atSoniox = estimateRevisionCogsUsd(pro, rates, () => 'soniox');
+    // Routing to the cheaper vendor lowers COGS — proves it costs the routed vendor,
+    // not the hardcoded 'speechmatics'.
+    expect(atSoniox).toBeLessThan(atSpeechmatics);
+  });
 });
 
 describe('config merge', () => {
