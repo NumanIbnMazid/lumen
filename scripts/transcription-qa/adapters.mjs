@@ -133,8 +133,19 @@ export class SonioxBatchAdapter {
   }
 }
 
-// Same skeleton pattern for the rest; the runner treats an unavailable/throwing
-// adapter as "skipped", so these are safe to register before they are wired.
+/** Turn a list of {speaker, startMs, endMs} word-spans into merged turns. */
+function spansToTurns(spans) {
+  const turns = [];
+  for (const s of spans) {
+    if (s.speaker == null || s.startMs == null || s.endMs == null) continue;
+    const last = turns[turns.length - 1];
+    if (last && last.speaker === s.speaker && s.startMs - last.endMs < 1000) last.endMs = s.endMs;
+    else turns.push({ speaker: String(s.speaker), startMs: s.startMs, endMs: s.endMs });
+  }
+  return turns;
+}
+
+// Gladia v2: upload → pre-recorded (diarization + auto language) → poll result.
 export class GladiaAdapter {
   constructor({ apiKey = process.env.LUMEN_GLADIA_API_KEY } = {}) {
     this.id = 'gladia';
@@ -143,34 +154,201 @@ export class GladiaAdapter {
   available() {
     return Boolean(this.apiKey);
   }
-  async transcribe() {
-    throw new Error('gladia adapter not yet wired');
+  async transcribe(clipPath, { language } = {}) {
+    if (!this.available()) throw new Error('LUMEN_GLADIA_API_KEY not set');
+    const { readFile } = await import('node:fs/promises');
+    const { setTimeout: sleep } = await import('node:timers/promises');
+    const H = { 'x-gladia-key': this.apiKey };
+    const t0 = Date.now();
+
+    const form = new FormData();
+    form.append('audio', new Blob([await readFile(clipPath)]), 'clip.wav');
+    const up = await fetch('https://api.gladia.io/v2/upload', {
+      method: 'POST',
+      headers: H,
+      body: form,
+    });
+    if (!up.ok) throw new Error(`gladia upload ${up.status} ${(await up.text()).slice(0, 200)}`);
+    const { audio_url } = await up.json();
+
+    const body = {
+      audio_url,
+      diarization: true,
+      language_config: { languages: language && language !== 'auto' ? language.split('+') : [] },
+    };
+    const init = await fetch('https://api.gladia.io/v2/pre-recorded', {
+      method: 'POST',
+      headers: { ...H, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (!init.ok)
+      throw new Error(`gladia init ${init.status} ${(await init.text()).slice(0, 200)}`);
+    const { result_url } = await init.json();
+
+    let data = null;
+    for (let i = 0; i < 120; i += 1) {
+      await sleep(2000);
+      const r = await fetch(result_url, { headers: H });
+      data = await r.json();
+      if (data.status === 'done' || data.status === 'error') break;
+    }
+    if (data?.status !== 'done') throw new Error(`gladia status ${data?.status}`);
+
+    const tr = data.result?.transcription ?? {};
+    const turns = spansToTurns(
+      (tr.utterances ?? []).map((u) => ({
+        speaker: u.speaker,
+        startMs: Math.round((u.start ?? 0) * 1000),
+        endMs: Math.round((u.end ?? 0) * 1000),
+      }))
+    );
+    return {
+      transcript: tr.full_transcript ?? '',
+      turns,
+      model: 'solaria-1',
+      costUsd: null,
+      latencyMs: Date.now() - t0,
+    };
   }
 }
 
-export class SpeechmaticsAdapter {
-  constructor({ apiKey = process.env.LUMEN_SPEECHMATICS_API_KEY } = {}) {
-    this.id = 'speechmatics';
-    this.apiKey = apiKey;
-  }
-  available() {
-    return Boolean(this.apiKey);
-  }
-  async transcribe() {
-    throw new Error('speechmatics adapter not yet wired');
-  }
-}
-
+// ElevenLabs Scribe: single synchronous multipart call (no polling).
 export class ElevenLabsScribeAdapter {
-  constructor({ apiKey = process.env.LUMEN_ELEVENLABS_API_KEY } = {}) {
+  constructor({
+    apiKey = process.env.LUMEN_ELEVENLABS_API_KEY,
+    model = process.env.LUMEN_ELEVENLABS_MODEL,
+  } = {}) {
     this.id = 'elevenlabs';
     this.apiKey = apiKey;
+    this.model = model || 'scribe_v1';
   }
   available() {
     return Boolean(this.apiKey);
   }
-  async transcribe() {
-    throw new Error('elevenlabs adapter not yet wired');
+  async transcribe(clipPath, { language } = {}) {
+    if (!this.available()) throw new Error('LUMEN_ELEVENLABS_API_KEY not set');
+    const { readFile } = await import('node:fs/promises');
+    const t0 = Date.now();
+    const form = new FormData();
+    form.append('file', new Blob([await readFile(clipPath)]), 'clip.wav');
+    form.append('model_id', this.model);
+    form.append('diarize', 'true');
+    if (language && language !== 'auto' && !language.includes('+'))
+      form.append('language_code', language);
+    const r = await fetch('https://api.elevenlabs.io/v1/speech-to-text', {
+      method: 'POST',
+      headers: { 'xi-api-key': this.apiKey },
+      body: form,
+    });
+    if (!r.ok) throw new Error(`elevenlabs ${r.status} ${(await r.text()).slice(0, 200)}`);
+    const j = await r.json();
+    const turns = spansToTurns(
+      (j.words ?? []).map((w) => ({
+        speaker: w.speaker_id,
+        startMs: Math.round((w.start ?? 0) * 1000),
+        endMs: Math.round((w.end ?? 0) * 1000),
+      }))
+    );
+    return {
+      transcript: j.text ?? '',
+      turns,
+      model: this.model,
+      costUsd: null,
+      latencyMs: Date.now() - t0,
+    };
+  }
+}
+
+// Speechmatics batch jobs API (config mirrors the app's apps/api batch adapter).
+export class SpeechmaticsAdapter {
+  constructor({
+    apiKey = process.env.LUMEN_SPEECHMATICS_API_KEY,
+    region = process.env.LUMEN_SPEECHMATICS_REGION,
+  } = {}) {
+    this.id = 'speechmatics';
+    this.apiKey = apiKey;
+    // Self-serve keys use the standard host; a region prefix (eu2/us) is only
+    // for specific/enterprise deployments. Default to standard, override via env.
+    this.base = region
+      ? `https://${region}.asr.api.speechmatics.com/v2`
+      : 'https://asr.api.speechmatics.com/v2';
+  }
+  available() {
+    return Boolean(this.apiKey);
+  }
+  async transcribe(clipPath, { language } = {}) {
+    if (!this.available()) throw new Error('LUMEN_SPEECHMATICS_API_KEY not set');
+    const { readFile } = await import('node:fs/promises');
+    const { setTimeout: sleep } = await import('node:timers/promises');
+    const H = { Authorization: `Bearer ${this.apiKey}` };
+    const t0 = Date.now();
+
+    const langOne = language && language !== 'auto' && !language.includes('+') ? language : null;
+    const config = langOne
+      ? {
+          type: 'transcription',
+          transcription_config: {
+            language: langOne,
+            operating_point: 'enhanced',
+            diarization: 'speaker',
+          },
+        }
+      : {
+          type: 'transcription',
+          transcription_config: {
+            language: 'auto',
+            operating_point: 'enhanced',
+            diarization: 'speaker',
+          },
+          language_identification_config: {
+            low_confidence_action: 'allow',
+            default_language: 'en',
+          },
+        };
+    const form = new FormData();
+    form.append('config', JSON.stringify(config));
+    form.append(
+      'data_file',
+      new Blob([await readFile(clipPath)], { type: 'audio/wav' }),
+      'clip.wav'
+    );
+    const submit = await fetch(`${this.base}/jobs`, { method: 'POST', headers: H, body: form });
+    if (!submit.ok)
+      throw new Error(
+        `speechmatics submit ${submit.status} ${(await submit.text()).slice(0, 200)}`
+      );
+    const jobId = (await submit.json()).id;
+
+    let status = 'running';
+    for (let i = 0; i < 120 && status === 'running'; i += 1) {
+      await sleep(2000);
+      const j = await (await fetch(`${this.base}/jobs/${jobId}`, { headers: H })).json();
+      status = j.job?.status ?? 'running';
+    }
+    if (status !== 'done') throw new Error(`speechmatics job ${status}`);
+
+    const t = await (
+      await fetch(`${this.base}/jobs/${jobId}/transcript?format=json-v2`, { headers: H })
+    ).json();
+    const words = (t.results ?? []).filter((r) => r.type === 'word');
+    const transcript = words
+      .map((w) => w.alternatives?.[0]?.content ?? '')
+      .join(' ')
+      .replace(/\s+([.,!?])/g, '$1');
+    const turns = spansToTurns(
+      words.map((w) => ({
+        speaker: w.alternatives?.[0]?.speaker ?? 'S1',
+        startMs: Math.round((w.start_time ?? 0) * 1000),
+        endMs: Math.round((w.end_time ?? 0) * 1000),
+      }))
+    );
+    return {
+      transcript,
+      turns,
+      model: 'speechmatics-enhanced',
+      costUsd: null,
+      latencyMs: Date.now() - t0,
+    };
   }
 }
 
