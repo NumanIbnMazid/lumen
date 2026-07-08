@@ -121,8 +121,7 @@ export function resolveVendorChain(
   // Stable sort by kind precedence so "Bengali → X" wins over "plan → Y"
   // regardless of the order the operator declared the selectors in.
   const selectors = [...route.selectors].sort(
-    (a, b) =>
-      (SELECTOR_KIND_PRECEDENCE[a.kind] ?? 99) - (SELECTOR_KIND_PRECEDENCE[b.kind] ?? 99)
+    (a, b) => (SELECTOR_KIND_PRECEDENCE[a.kind] ?? 99) - (SELECTOR_KIND_PRECEDENCE[b.kind] ?? 99)
   );
   for (const sel of selectors) {
     if (selectorMatches(sel.kind, sel.match, ctx)) ordered.push(sel.vendorId);
