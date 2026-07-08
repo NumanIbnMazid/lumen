@@ -17,6 +17,12 @@ export interface ApiEnv {
   speechmaticsApiKey: string | null;
   /** Speechmatics API region for usage reporting (default eu1). */
   speechmaticsRegion: string;
+  /** ElevenLabs key — mints single-use realtime tokens (temp-token vendor). */
+  elevenLabsApiKey: string | null;
+  /** Soniox key — SERVER ONLY, used by the audio relay; never sent to a client. */
+  sonioxApiKey: string | null;
+  /** Public base WSS URL the desktop uses to reach Lumen's audio relay. */
+  relayWssBaseUrl: string;
   /** AssemblyAI key used to proxy recap + chat. */
   assemblyAiApiKey: string | null;
   /** Paddle webhook signing secret for signature verification. */
@@ -71,6 +77,9 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): ApiEnv {
     snapshotTtlMs: int(source.LUMEN_SNAPSHOT_TTL_MS, 7 * DAY_MS),
     speechmaticsApiKey: source.LUMEN_SPEECHMATICS_API_KEY ?? null,
     speechmaticsRegion: source.LUMEN_SPEECHMATICS_REGION ?? 'eu1',
+    elevenLabsApiKey: source.LUMEN_ELEVENLABS_API_KEY ?? null,
+    sonioxApiKey: source.LUMEN_SONIOX_API_KEY ?? null,
+    relayWssBaseUrl: source.LUMEN_RELAY_WSS_URL?.trim() || 'ws://127.0.0.1:8787/live-relay',
     assemblyAiApiKey: source.LUMEN_ASSEMBLYAI_API_KEY ?? null,
     paddleWebhookSecret: source.LUMEN_PADDLE_WEBHOOK_SECRET ?? null,
     paddleApiKey: source.LUMEN_PADDLE_API_KEY?.trim() || null,

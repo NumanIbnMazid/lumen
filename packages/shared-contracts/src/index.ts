@@ -137,6 +137,7 @@ export {
   RevenueUsageSupportSummary,
 } from './finance-report.js';
 export { APP_USER_STATUSES, AppUser, AppUserStatus } from './app-user.js';
+export { LiveGrant } from './live-provisioning.js';
 export {
   CheckoutConfigResponse,
   CreatePlanRevisionRequest,

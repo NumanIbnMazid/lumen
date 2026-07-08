@@ -53,11 +53,13 @@ import {
   UserConfigOverrideRequest,
 } from '@lumen/shared-contracts';
 import {
+  type LiveGrant,
   NamedSpeakerSyncRequest,
   SpeakerCorrectionSyncRequest,
   VendorRoutingPolicy,
 } from '@lumen/shared-contracts';
 import { Hono } from 'hono';
+import { provisionLive } from './providers/live-provisioning.js';
 import { cors } from 'hono/cors';
 import { z } from 'zod';
 import { type AuthVerifier, type AuthedUser, bearerFromHeader } from './auth/verifier.js';
@@ -77,7 +79,7 @@ import {
 import { ApiCallRecorder } from './observability/recorder.js';
 import type { BatchTranscriber } from './providers/batch.js';
 import type { LlmChatRequest, LlmGateway, LlmMessage } from './providers/llm.js';
-import { SpeechmaticsBatchAdapter, SpeechmaticsLiveProvisioner } from './providers/registry.js';
+import { SpeechmaticsBatchAdapter } from './providers/registry.js';
 import type { SpeechmaticsTokenMinter } from './providers/speechmatics.js';
 import { buildAccountSummary, createBillingPortalUrl } from './services/account.js';
 import {
@@ -147,7 +149,6 @@ export interface AppDeps {
   apiCalls?: import('./observability/recorder.js').ApiCallRecorder;
 }
 
-const SESSION_TOKEN_TTL_SECONDS = 60;
 const BATCH_TOKEN_TTL_SECONDS = 900;
 const RECAP_MAX_TOKENS = 16_384;
 const CHAT_MAX_TOKENS = 1_024;
@@ -513,23 +514,30 @@ export function createApp(deps: AppDeps): Hono {
 
     const config = await buildEffectiveConfig(deps.store, user.userId);
     const channel = speechmaticsChannel('live', config.liveAccuracy.value);
-    let token: Awaited<ReturnType<AppDeps['speechmatics']['mintRealtimeToken']>>;
+    // Provision via the authMode-driven seam (LUM-0062): temp-token vendors mint a
+    // short-lived token for a direct client connection; server-proxy vendors get a
+    // relay ticket and the desktop streams through Lumen. The vendor master key
+    // never reaches the client.
+    const at = deps.now?.() ?? Date.now();
+    const authMode =
+      defaultVendorSeed(at).find((v) => v.id === liveVendor)?.authMode ?? 'temp-token';
+    let grant: LiveGrant;
     try {
-      if (liveVendor === 'speechmatics') {
-        // Grant access through the stt.live capability seam.
-        const grant = await new SpeechmaticsLiveProvisioner(deps.speechmatics).provisionLiveAccess({
+      grant = await provisionLive(
+        {
+          speechmatics: deps.speechmatics,
+          elevenLabsApiKey: deps.env.elevenLabsApiKey,
+          relayWssBaseUrl: deps.env.relayWssBaseUrl,
+          signingPrivateKey: deps.signer.privateKey,
+        },
+        {
+          vendor: liveVendor,
+          authMode,
           region: config.region.value,
-          ttlSeconds: SESSION_TOKEN_TTL_SECONDS,
-          context: { userId: user.userId },
-        });
-        token = { token: grant.token, expiresAtMs: grant.expiresAtMs, wssUrl: grant.wssUrl ?? '' };
-      } else {
-        // Routed vendor has no live provisioner yet — direct minter fallback.
-        token = await deps.speechmatics.mintRealtimeToken({
-          region: config.region.value,
-          ttlSeconds: SESSION_TOKEN_TTL_SECONDS,
-        });
-      }
+          userId: user.userId,
+          sessionId: body.data.sessionId,
+        }
+      );
     } catch (err) {
       await deps.store.closeSession(user.userId, body.data.sessionId);
       await finishApiCall(apiCalls, apiCtx, {
@@ -557,11 +565,14 @@ export function createApp(deps: AppDeps): Hono {
       httpStatus: 200,
       metadata: { region: config.region.value, accuracy: config.liveAccuracy.value },
     });
+    // `grant` is the source of truth. Flat token/wssUrl are kept for older desktop
+    // builds and only populated for the direct (temp-token) arm.
     return c.json({
       sessionId: body.data.sessionId,
-      token: token.token,
-      wssUrl: token.wssUrl,
-      expiresAtMs: token.expiresAtMs,
+      grant,
+      token: grant.mode === 'direct' ? grant.token : '',
+      wssUrl: grant.mode === 'direct' ? grant.wssUrl : '',
+      expiresAtMs: grant.expiresAtMs,
       region: config.region.value,
       minutesRemaining: entitlement.minutesRemaining,
       warn: decision.level === 'warn',
