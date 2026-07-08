@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { generateSignerKeys } from '../crypto/signing.js';
-import { FakeSpeechmaticsMinter } from './speechmatics.js';
 import {
   type LiveProvisionDeps,
   provisionLive,
   signRelayTicket,
   verifyRelayTicket,
 } from './live-provisioning.js';
+import { FakeSpeechmaticsMinter } from './speechmatics.js';
 
 function deps(): LiveProvisionDeps {
   return {

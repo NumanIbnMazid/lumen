@@ -59,7 +59,6 @@ import {
   VendorRoutingPolicy,
 } from '@lumen/shared-contracts';
 import { Hono } from 'hono';
-import { provisionLive } from './providers/live-provisioning.js';
 import { cors } from 'hono/cors';
 import { z } from 'zod';
 import { type AuthVerifier, type AuthedUser, bearerFromHeader } from './auth/verifier.js';
@@ -78,6 +77,7 @@ import {
 } from './observability/helpers.js';
 import { ApiCallRecorder } from './observability/recorder.js';
 import type { BatchTranscriber } from './providers/batch.js';
+import { provisionLive } from './providers/live-provisioning.js';
 import type { LlmChatRequest, LlmGateway, LlmMessage } from './providers/llm.js';
 import { SpeechmaticsBatchAdapter } from './providers/registry.js';
 import type { SpeechmaticsTokenMinter } from './providers/speechmatics.js';
