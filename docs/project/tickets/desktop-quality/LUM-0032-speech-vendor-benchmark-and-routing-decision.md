@@ -1,6 +1,8 @@
 # LUM-0032 — Speech vendor benchmark and routing decision
 
-**Status:** Blocked (harness built; needs owner-provided real Bengali/code-switch audio)  
+> **SUPERSEDED (2026-07-08)** by LUM-0056 (real bakeoff harness with verified vendors). GitHub issue closed. Kept for history.
+
+**Status:** Deferred (superseded by LUM-0056 (real bakeoff harness with verified vendors), 2026-07-08)
 **Track:** desktop-quality  
 **Priority:** P0  
 **Owner:** Unassigned  

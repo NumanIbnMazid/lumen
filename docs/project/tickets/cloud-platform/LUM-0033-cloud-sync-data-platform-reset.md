@@ -1,6 +1,8 @@
 # LUM-0033 — Cloud sync and data platform reset
 
-**Status:** Ready (source-of-truth boundary decided 2026-07-05 — see Decision section)  
+> **SUPERSEDED (2026-07-08)** by LUM-0058 (cloud sync redesign from scratch). GitHub issue closed. Kept for history.
+
+**Status:** Deferred (superseded by LUM-0058 (cloud sync redesign from scratch), 2026-07-08)
 **Track:** cloud-platform  
 **Priority:** P0  
 **Owner:** Unassigned  

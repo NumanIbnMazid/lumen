@@ -1,6 +1,8 @@
 # LUM-0045 — Multi-meeting AI chat and semantic search
 
-**Status:** Todo  
+> **SUPERSEDED (2026-07-08)** by LUM-0059 (meeting AI redesign). GitHub issue closed. Kept for history.
+
+**Status:** Deferred (superseded by LUM-0059 (meeting AI redesign), 2026-07-08)
 **Track:** dashboard-landing  
 **Priority:** P1  
 **Owner:** Unassigned  
