@@ -1,0 +1,195 @@
+#!/usr/bin/env node
+// LUM-0056 — ingest the owner's encrypted recordings into bakeoff fixtures.
+//
+// Decrypts .wav.enc meeting recordings, probes them, optionally slices a short
+// representative clip (long meetings are expensive to run through vendors and to
+// label), and writes a manifest the bakeoff runner consumes. Decrypted audio is
+// PRIVATE meeting data — it is written under a gitignored output dir and must
+// never be committed.
+//
+// Usage:
+//   node scripts/transcription-qa/ingest-recordings.mjs \
+//     --src /Users/you/Workspace/Lumen-Recordings \
+//     --out .qa-fixtures \
+//     [--limit N] [--clip-seconds 180] [--clip-from middle|start] [--full]
+//
+// Then the owner fills language/speakerCount/consent per clip in the manifest,
+// and labels ground truth (separate step).
+
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { basename, join, resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { decryptFile, loadKey } from './lib/decrypt.mjs';
+
+function parseArgs(argv) {
+  // 6-minute clips per the bakeoff methodology: long enough to exercise the
+  // diarization merge defect, short enough to keep labeling cost sane.
+  const args = { limit: Infinity, clipSeconds: 360, clipFrom: 'middle', full: false };
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (a === '--src') args.src = argv[++i];
+    else if (a === '--out') args.out = argv[++i];
+    else if (a === '--limit') args.limit = Number(argv[++i]);
+    else if (a === '--clip-seconds') args.clipSeconds = Number(argv[++i]);
+    else if (a === '--clip-from') args.clipFrom = argv[++i];
+    else if (a === '--full') args.full = true;
+  }
+  return args;
+}
+
+function expandHome(p) {
+  return p?.startsWith('~') ? resolve(homedir(), p.slice(1).replace(/^\//, '')) : resolve(p);
+}
+
+function ffprobe(path) {
+  const r = spawnSync(
+    'ffprobe',
+    [
+      '-v',
+      'error',
+      '-show_entries',
+      'format=duration',
+      '-show_entries',
+      'stream=codec_name,sample_rate,channels',
+      '-of',
+      'json',
+      path,
+    ],
+    { encoding: 'utf8' }
+  );
+  if (r.status !== 0) return null;
+  try {
+    const j = JSON.parse(r.stdout);
+    const s = (j.streams || [])[0] || {};
+    return {
+      durationSec: Number(j.format?.duration ?? 0),
+      codec: s.codec_name ?? null,
+      sampleRate: Number(s.sample_rate ?? 0),
+      channels: Number(s.channels ?? 0),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function sliceClip(srcWav, outWav, startSec, seconds) {
+  // 16kHz mono is what every STT vendor wants; downmix + resample while slicing.
+  const r = spawnSync(
+    'ffmpeg',
+    [
+      '-v',
+      'error',
+      '-y',
+      '-ss',
+      String(startSec),
+      '-t',
+      String(seconds),
+      '-i',
+      srcWav,
+      '-ac',
+      '1',
+      '-ar',
+      '16000',
+      outWav,
+    ],
+    { encoding: 'utf8' }
+  );
+  return r.status === 0;
+}
+
+function findEnc(dir) {
+  const stack = [dir];
+  const out = [];
+  while (stack.length) {
+    const d = stack.pop();
+    for (const name of readdirSync(d)) {
+      const p = join(d, name);
+      const st = statSync(p);
+      if (st.isDirectory()) stack.push(p);
+      else if (name.endsWith('.wav.enc')) out.push(p);
+    }
+  }
+  return out;
+}
+
+function main() {
+  const args = parseArgs(process.argv.slice(2));
+  if (!args.src || !args.out) {
+    process.stderr.write(
+      'usage: ingest-recordings.mjs --src <dir> --out <dir> [--limit N] [--clip-seconds S] [--full]\n'
+    );
+    process.exit(1);
+  }
+  const src = expandHome(args.src);
+  const out = expandHome(args.out);
+  mkdirSync(out, { recursive: true });
+  const rawDir = join(out, 'audio');
+  mkdirSync(rawDir, { recursive: true });
+
+  const key = loadKey();
+  const encFiles = findEnc(src).sort();
+  const selected = encFiles.slice(0, args.limit);
+  process.stderr.write(
+    `found ${encFiles.length} encrypted recordings; ingesting ${selected.length}\n`
+  );
+
+  const clips = [];
+  for (const enc of selected) {
+    const meetingId = basename(enc).replace(/\.wav\.enc$/, '');
+    const decWav = join(rawDir, `${meetingId}.wav`);
+    try {
+      if (!existsSync(decWav)) {
+        const plain = decryptFile(enc, key);
+        writeFileSync(decWav, plain);
+      }
+    } catch (e) {
+      process.stderr.write(`  skip ${meetingId}: decrypt failed (${e.message})\n`);
+      continue;
+    }
+    const meta = ffprobe(decWav) || { durationSec: 0 };
+
+    let clipPath = decWav;
+    let clipSeconds = meta.durationSec;
+    if (!args.full && meta.durationSec > args.clipSeconds) {
+      const start =
+        args.clipFrom === 'start' ? 0 : Math.max(0, meta.durationSec / 2 - args.clipSeconds / 2);
+      const sliced = join(rawDir, `${meetingId}.clip.wav`);
+      if (sliceClip(decWav, sliced, start, args.clipSeconds)) {
+        clipPath = sliced;
+        clipSeconds = args.clipSeconds;
+      }
+    }
+
+    clips.push({
+      meetingId,
+      clipPath,
+      sourceWav: decWav,
+      durationSec: Math.round(clipSeconds),
+      sourceDurationSec: Math.round(meta.durationSec),
+      sampleRate: 16000,
+      channels: 1,
+      // Owner fills these before scoring:
+      language: null, // e.g. "en" | "bn" | "en+bn" (code-switch)
+      speakerCount: null,
+      hasCodeSwitch: null,
+      noisy: null,
+      consent: null, // true once cleared to send to vendors
+    });
+    process.stderr.write(
+      `  ok ${meetingId} (${Math.round(meta.durationSec)}s src → ${Math.round(clipSeconds)}s clip)\n`
+    );
+  }
+
+  const manifestPath = join(out, 'manifest.json');
+  writeFileSync(
+    manifestPath,
+    `${JSON.stringify({ generatedFrom: src, clipSeconds: args.clipSeconds, clips }, null, 2)}\n`
+  );
+  process.stderr.write(`\nwrote ${clips.length} clips → ${manifestPath}\n`);
+  process.stderr.write(
+    'NEXT: fill language/speakerCount/consent per clip, then run the bakeoff.\n'
+  );
+}
+
+main();

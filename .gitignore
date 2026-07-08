@@ -79,3 +79,6 @@ apps/website-docs/.vitepress/cache/
 reports/
 !reports/.gitkeep
 devkit.config.json.bak
+
+# Local transcription-qa fixtures: decrypted PRIVATE meeting audio + labels. Never commit.
+.qa-fixtures/
