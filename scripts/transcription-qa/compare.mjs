@@ -19,8 +19,12 @@ import { wordErrorRate } from './metrics.mjs';
 import { normalizeMultilingual } from './scorer.mjs';
 import { realAdapters } from './adapters.mjs';
 
-// rough $/audio-hour for the recommended path (verify against invoices)
-const RATE = { soniox: 0.12, gladia: 0.25, elevenlabs: 0.22, speechmatics: 1.04 };
+// Rough $/audio-hour — VERIFY against real invoices; vendor pricing pages are
+// dynamic and tier-dependent. Speechmatics Pro is "from $0.129/hr" (+50 free
+// hrs/mo, 20% volume discount >500hr); the real-time-enhanced+diarization rate
+// may be a bit higher but is nowhere near the old ~$1.04 tracker figure — so
+// cost is NOT a big differentiator between these vendors.
+const RATE = { soniox: 0.12, gladia: 0.25, elevenlabs: 0.22, speechmatics: 0.13 };
 
 function costUsd(vendor, seconds) {
   const r = RATE[vendor];
