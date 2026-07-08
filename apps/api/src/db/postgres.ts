@@ -425,11 +425,15 @@ export class PostgresStore implements ControlPlaneStore {
 
   async upsertAppUser(user: AppUser): Promise<void> {
     if (!isPersistableUserId(user.id)) return;
+    // Deliberately does NOT write byok_enabled: it defaults false at the column
+    // and is only ever set by the admin toggle. Keeping it out of the hot
+    // auth-path insert means a DB that hasn't run the byok migration yet still
+    // provisions users (and serves /session/token) instead of 500-ing.
     await this.pool.query(
-      `insert into app_user (id, email, status, created_at, byok_enabled)
-       values ($1,$2,$3,to_timestamp($4/1000.0),$5)
+      `insert into app_user (id, email, status, created_at)
+       values ($1,$2,$3,to_timestamp($4/1000.0))
        on conflict (id) do update set email = excluded.email, status = excluded.status`,
-      [user.id, user.email, user.status, user.createdAt, user.byokEnabled ?? false]
+      [user.id, user.email, user.status, user.createdAt]
     );
   }
 
