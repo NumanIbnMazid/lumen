@@ -98,14 +98,14 @@ n=1, no ground truth — NOT a verdict, just proof the harness produces real, co
 
 Ran `scripts/transcription-qa/compare.mjs` on 10×90s real owner clips (2 more auto-flagged empty). Ranked by inter-vendor agreement (central WER) + objective axes. **Not a human-verified verdict** — agreement ≠ accuracy; small n; needs a human spot-check of transcripts (owner knows the content).
 
-| Vendor | central WER↓ | mean latency | mean speakers | est $/hr |
+| Vendor | central WER↓ | mean latency | mean speakers | ~$/hr |
 |---|---|---|---|---|
-| Speechmatics | 12.4% | 13.6s | 3.2 | ~$1.04 |
+| Speechmatics | 12.4% | 13.6s | 3.2 | ~$0.13 (Pro "from $0.129/hr" + 50 free hrs/mo) |
 | Soniox | 13.3% | 23.8s | 3.0 | ~$0.12 |
 | Gladia | 13.9% | 26.1s | 2.9 | ~$0.25 |
 | ElevenLabs | 16.7% | 9.4s (fastest) | 3.2 | ~$0.22 |
 
-Signals: all four agree closely (no broken vendor); speaker counts consistent (~3, no gross merging at vendor level on these clips); **Soniox is the value winner** (8× cheaper than Speechmatics, competitive agreement) — supports the Soniox-primary plan. ElevenLabs' higher WER is partly paralinguistics (it transcribes sighs/sounds). Next: human spot-check + the full stratified 21-clip run before migrating the default.
+**COST CORRECTION (2026-07-08):** the earlier ~$1.04/hr for Speechmatics was a stale third-party tracker figure. The current page shows Pro **from $0.129/hr** (+ 50 free hrs/month, 20% volume discount >500hr). So **cost is NOT a big differentiator** — Speechmatics ≈ Soniox on price. Retract the "Soniox 8× cheaper / vendor switch is the margin story / Speechmatics can't sustain a $12 tier" claims. The vendor decision rests on **quality, latency, multilingual/code-switch, diarization** — not cost. Speechmatics was most central here and has a free tier, so it stays a serious contender. (Exact real-time-enhanced+diarization rate is on a dynamic table — verify on the invoice.) Next: human spot-check + full stratified run.
 
 ## Notes / updates
 
