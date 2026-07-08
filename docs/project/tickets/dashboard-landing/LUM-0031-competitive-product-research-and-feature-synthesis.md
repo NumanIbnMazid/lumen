@@ -1,6 +1,8 @@
 # LUM-0031 — Competitive product research and feature synthesis
 
-**Status:** In Review
+> **SUPERSEDED (2026-07-08)** by LUM-0056 + competitive-feature-deep-dive.md (research delivered). GitHub issue closed. Kept for history.
+
+**Status:** Deferred (superseded by LUM-0056 + competitive-feature-deep-dive.md (research delivered), 2026-07-08)
 **Track:** dashboard-landing  
 **Priority:** P0  
 **Owner:** Unassigned  
