@@ -164,13 +164,6 @@ pub(crate) fn kick_off_speechmatics(
         crate::ipc::settings::normalize_live_transcript_mode(&settings.live_transcript_mode);
     let (live_transcript_max_delay, _max_delay_mode) =
         crate::ipc::settings::live_transcript_mode_to_streamer_params(&transcript_mode);
-    let Some(key) = settings
-        .speechmatics_api_key
-        .filter(|k| !k.trim().is_empty())
-    else {
-        return Ok(None);
-    };
-
     let configured_language = settings.transcription_language.trim().to_string();
     let configured_language = if configured_language.is_empty() || configured_language == "auto" {
         None
@@ -180,15 +173,52 @@ pub(crate) fn kick_off_speechmatics(
 
     let ring = audio.ring_buffer_arc();
     let native_rate = audio.sample_rate();
+    let live_buffer = audio
+        .live_transcript_buffer()
+        .ok_or_else(|| "Start recording before live captions.".to_string())?;
+
+    // Live backend dispatch (BYO-key / non-managed path). `sanitize_settings`
+    // guarantees the value is one of SUPPORTED_LIVE_BACKENDS.
+    if settings
+        .live_transcription_backend
+        .trim()
+        .eq_ignore_ascii_case("soniox")
+    {
+        let Some(key) = settings
+            .soniox_api_key
+            .clone()
+            .filter(|k| !k.trim().is_empty())
+        else {
+            return Ok(None);
+        };
+        transcription
+            .start_soniox(
+                app,
+                meeting_id,
+                ring,
+                native_rate,
+                configured_language,
+                key,
+                uplink,
+                Arc::clone(db),
+                Some(live_buffer),
+            )
+            .map_err(|e| e.to_string())?;
+        return Ok(Some(()));
+    }
+
+    let Some(key) = settings
+        .speechmatics_api_key
+        .filter(|k| !k.trim().is_empty())
+    else {
+        return Ok(None);
+    };
 
     let mut region = settings.speechmatics_region.trim().to_ascii_lowercase();
     if region.is_empty() {
         region = "eu1".to_string();
     }
 
-    let live_buffer = audio
-        .live_transcript_buffer()
-        .ok_or_else(|| "Start recording before live captions.".to_string())?;
     transcription
         .start_speechmatics(
             app,
