@@ -7,6 +7,7 @@ import {
   diffRoutingPolicies,
   resolveAdapter,
   resolveVendorChain,
+  resolveVendorForCapability,
   routeFor,
   summarizeRouting,
 } from './routing.js';
@@ -79,6 +80,29 @@ describe('defaultRoutingPolicy', () => {
     expect(resolveVendorChain(p, 'stt.batch', { language: 'bn' })[0]).toBe('speechmatics');
     // Recap/chat go to AssemblyAI.
     expect(resolveVendorChain(p, 'llm.recap')).toEqual(['assemblyai']);
+  });
+});
+
+describe('resolveVendorForCapability', () => {
+  it('returns the routed chain head for a capability, honoring context selectors', () => {
+    const vendorFor = resolveVendorForCapability(policy(), { language: 'bn' });
+    // bn selector → speechmatics leads the batch chain.
+    expect(vendorFor('stt.batch')).toBe('speechmatics');
+  });
+
+  it('without a matching selector, returns the primary vendor', () => {
+    const vendorFor = resolveVendorForCapability(policy(), { language: 'en' });
+    expect(vendorFor('stt.batch')).toBe('assemblyai');
+  });
+
+  it('falls back for an unrouted capability (default speechmatics)', () => {
+    const vendorFor = resolveVendorForCapability(policy());
+    expect(vendorFor('llm.chat')).toBe('speechmatics');
+  });
+
+  it('honors a custom fallback for unrouted capabilities', () => {
+    const vendorFor = resolveVendorForCapability(policy(), {}, 'deepgram');
+    expect(vendorFor('llm.chat')).toBe('deepgram');
   });
 });
 

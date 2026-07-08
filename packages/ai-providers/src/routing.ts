@@ -131,6 +131,26 @@ export function resolveVendorChain(
 }
 
 /**
+ * Build the `(capability) => VendorId` resolver that billing-core's COGS math
+ * consumes (its `VendorForCapability`). Returns the head of the routed chain for
+ * each capability so a plan is costed at the vendor that would actually serve it;
+ * falls back to `fallbackVendorId` when the capability has no enabled route.
+ *
+ * This is the seam between routing and pricing: the dashboard/API builds one of
+ * these from the active policy and passes it to `estimateRevisionCogsUsd`,
+ * `previewMidSubscriptionImpact`, and `previewVendorChangeSideEffects` so a vendor
+ * switch's margin + mid-subscription exposure reflect the real routed cost
+ * (LUM-0061). billing-core never imports this package; the function is threaded in.
+ */
+export function resolveVendorForCapability(
+  policy: VendorRoutingPolicy,
+  ctx: RoutingContext = {},
+  fallbackVendorId: VendorId = 'speechmatics'
+): (capability: Capability) => VendorId {
+  return (capability) => resolveVendorChain(policy, capability, ctx)[0] ?? fallbackVendorId;
+}
+
+/**
  * Resolve a concrete adapter for a capability + context: the first vendor in the
  * chain that has an adapter registered for this capability. Throws when the
  * capability is unrouted or no vendor in the chain is registered.
