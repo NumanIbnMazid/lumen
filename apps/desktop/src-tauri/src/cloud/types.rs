@@ -73,6 +73,31 @@ pub struct EffectiveManagedConfig {
 pub type SignedEntitlement = SignedEnvelope<EntitlementSnapshot>;
 pub type SignedConfig = SignedEnvelope<EffectiveManagedConfig>;
 
+/// How to connect the live session, decided server-side from the routed vendor
+/// (LUM-0062). `direct` carries a short-lived vendor token; `relay` carries a
+/// single-use ticket for Lumen's own audio relay (the vendor key stays server-side).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "lowercase")]
+pub enum LiveGrant {
+    Direct {
+        vendor: String,
+        token: String,
+        #[serde(rename = "wssUrl")]
+        wss_url: String,
+        #[serde(rename = "expiresAtMs")]
+        expires_at_ms: i64,
+    },
+    Relay {
+        vendor: String,
+        #[serde(rename = "relayWssUrl")]
+        relay_wss_url: String,
+        #[serde(rename = "relayTicket")]
+        relay_ticket: String,
+        #[serde(rename = "expiresAtMs")]
+        expires_at_ms: i64,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionTokenResponse {
@@ -83,6 +108,10 @@ pub struct SessionTokenResponse {
     pub region: String,
     pub minutes_remaining: i64,
     pub warn: bool,
+    /// Source of truth for how to connect. Absent from older API builds → the
+    /// flat token/wss_url (Speechmatics direct) is used as fallback.
+    #[serde(default)]
+    pub grant: Option<LiveGrant>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

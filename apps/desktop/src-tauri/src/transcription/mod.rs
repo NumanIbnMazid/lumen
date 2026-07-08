@@ -5,6 +5,7 @@
 
 pub mod elevenlabs;
 pub mod live_common;
+pub mod relay;
 pub mod soniox;
 pub mod speechmatics;
 
@@ -205,7 +206,7 @@ impl TranscriptionHandle {
         ring: Arc<AudioRingBuffer>,
         native_rate: u32,
         language: Option<String>,
-        api_key: String,
+        auth: elevenlabs::ElevenLabsAuth,
         uplink: LiveTranscriptUplinkSettings,
         db: Arc<DbHandle>,
         live_buffer: Option<Arc<LiveTranscriptBuffer>>,
@@ -221,7 +222,7 @@ impl TranscriptionHandle {
         *self.active_backend.lock().unwrap() = Some("elevenlabs".to_string());
         let _ = app.emit("transcription-backend-changed", "elevenlabs");
 
-        let streamer = elevenlabs::ElevenLabsStreamer::new(api_key, uplink);
+        let streamer = elevenlabs::ElevenLabsStreamer::from_auth(auth, uplink);
         let handle = std::thread::spawn(move || {
             streamer.run(
                 app,
@@ -235,6 +236,42 @@ impl TranscriptionHandle {
             );
         });
 
+        *self.join.lock().unwrap() = Some(handle);
+        Ok(())
+    }
+
+    /// Starts the **Lumen relay** client (managed server-proxy vendors, e.g.
+    /// Soniox). The desktop holds no vendor key — only the single-use relay
+    /// ticket. `active_backend` is set to the actual vendor for the indicator.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_relay(
+        &self,
+        app: tauri::AppHandle,
+        meeting_id: String,
+        ring: Arc<AudioRingBuffer>,
+        native_rate: u32,
+        relay_wss_url: String,
+        relay_ticket: String,
+        vendor: String,
+        uplink: LiveTranscriptUplinkSettings,
+        db: Arc<DbHandle>,
+        live_buffer: Option<Arc<LiveTranscriptBuffer>>,
+    ) -> Result<(), TranscriptionError> {
+        let mut tx_guard = self.stop_tx.lock().unwrap();
+        if tx_guard.is_some() {
+            return Err(TranscriptionError::AlreadyRunning);
+        }
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        *tx_guard = Some(tx);
+        drop(tx_guard);
+
+        *self.active_backend.lock().unwrap() = Some(vendor.clone());
+        let _ = app.emit("transcription-backend-changed", vendor.clone());
+
+        let streamer = relay::RelayStreamer::new(relay_wss_url, relay_ticket, vendor, uplink);
+        let handle = std::thread::spawn(move || {
+            streamer.run(app, meeting_id, ring, native_rate, db, live_buffer, rx);
+        });
         *self.join.lock().unwrap() = Some(handle);
         Ok(())
     }

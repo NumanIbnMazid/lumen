@@ -122,25 +122,75 @@ pub(crate) fn kick_off_speechmatics(
         let live_buffer = audio
             .live_transcript_buffer()
             .ok_or_else(|| "Start recording before live captions.".to_string())?;
-        transcription
-            .start_speechmatics(
-                app,
-                meeting_id,
-                ring,
-                native_rate,
-                configured_language,
-                token_resp.token,
-                region,
-                live_caption_mode,
-                live_transcript_max_delay,
-                transcript_mode,
-                speaker_match_threshold,
-                max_speakers,
-                uplink,
-                Arc::clone(db),
-                Some(live_buffer),
-            )
-            .map_err(|e| e.to_string())?;
+        // Dispatch on the server's LiveGrant (LUM-0062). Relay vendors stream
+        // through Lumen with a ticket (no vendor key on the client); direct
+        // vendors connect with a short-lived token. Absent grant / Speechmatics
+        // → the existing direct Speechmatics path (unchanged).
+        use crate::cloud::types::LiveGrant;
+        match token_resp.grant.clone() {
+            Some(LiveGrant::Relay {
+                vendor,
+                relay_wss_url,
+                relay_ticket,
+                ..
+            }) => {
+                transcription
+                    .start_relay(
+                        app,
+                        meeting_id,
+                        ring,
+                        native_rate,
+                        relay_wss_url,
+                        relay_ticket,
+                        vendor,
+                        uplink,
+                        Arc::clone(db),
+                        Some(live_buffer),
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+            Some(LiveGrant::Direct { vendor, token, .. }) if vendor == "elevenlabs" => {
+                transcription
+                    .start_elevenlabs(
+                        app,
+                        meeting_id,
+                        ring,
+                        native_rate,
+                        configured_language,
+                        crate::transcription::elevenlabs::ElevenLabsAuth::Token(token),
+                        uplink,
+                        Arc::clone(db),
+                        Some(live_buffer),
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+            _ => {
+                // Direct Speechmatics (or older API without a grant).
+                let token = match token_resp.grant.clone() {
+                    Some(LiveGrant::Direct { token, .. }) => token,
+                    _ => token_resp.token,
+                };
+                transcription
+                    .start_speechmatics(
+                        app,
+                        meeting_id,
+                        ring,
+                        native_rate,
+                        configured_language,
+                        token,
+                        region,
+                        live_caption_mode,
+                        live_transcript_max_delay,
+                        transcript_mode,
+                        speaker_match_threshold,
+                        max_speakers,
+                        uplink,
+                        Arc::clone(db),
+                        Some(live_buffer),
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+        }
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
@@ -226,7 +276,7 @@ pub(crate) fn kick_off_speechmatics(
                 ring,
                 native_rate,
                 configured_language,
-                key,
+                crate::transcription::elevenlabs::ElevenLabsAuth::ApiKey(key),
                 uplink,
                 Arc::clone(db),
                 Some(live_buffer),
