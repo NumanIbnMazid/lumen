@@ -1,6 +1,6 @@
 # Lumen ticket status board
 
-**Updated:** 2026-07-06 (LUM-0034 phase F — first Automations rule; ticket moved to In Progress)
+**Updated:** 2026-07-08 (phase-2 branch `redesign/phase-2` opened; LUM-0055 speaker-fix + LUM-0056 quality-scorer added as lead Todo)
 **Rule:** Update this board whenever a ticket status changes.
 
 ## Done
@@ -55,6 +55,15 @@
 | [LUM-0054](./tickets/desktop-quality/LUM-0054-persist-per-meeting-language.md) | Persist per-meeting transcription + detected language | desktop-quality | P1 | Feature fully built: columns+Turso (9ac2c99), read model (98bf28c), write sites (41b65f1), SessionDetail chip (789b8ff), Library filter + card chips (4001a17). All acceptance criteria met in code; only live-QA (real audio, owner-gated) remains. |
 
 ## Todo
+
+**Phase 2 (branch `redesign/phase-2`) — quality-first lead tickets, start here:**
+
+| Ticket | Title | Track | Priority |
+|---|---|---|---|
+| [LUM-0055](./tickets/desktop-quality/LUM-0055-speaker-embedding-space-unification.md) | Speaker embedding-space unification + match-confidence gate (fix merge/wrong-label) | desktop-quality | P0 |
+| [LUM-0056](./tickets/desktop-quality/LUM-0056-transcription-quality-scorer-and-bakeoff.md) | Transcription quality scorer (WER/CER/DER) + multilingual vendor bakeoff | desktop-quality | P0 |
+
+**Backlog:**
 
 | Ticket | Title | Track | Priority |
 |---|---|---|---|
