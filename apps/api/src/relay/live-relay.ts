@@ -137,6 +137,10 @@ const ENDPOINT_TOKEN = '<end>';
  * segmentation (accumulate final tokens; flush on an `<end>` endpoint token or a
  * speaker change) so the desktop receives clean partial/final frames.
  */
+// Cap pre-open buffering at ~10s of 20ms frames so a slow/failed upstream open
+// can't grow per-connection memory unbounded; drop-oldest keeps us near-live.
+const MAX_PENDING_FRAMES = 500;
+
 function openSonioxUpstream(apiKey: string, hooks: RelayUpstreamHooks): RelayUpstream {
   const up = new WebSocket(SONIOX_WS_URL);
   const pending: Buffer[] = [];
@@ -261,8 +265,12 @@ function openSonioxUpstream(apiKey: string, hooks: RelayUpstreamHooks): RelayUps
   return {
     pushPcm(frame: Buffer) {
       if (closed) return;
-      if (ready && up.readyState === WebSocket.OPEN) up.send(frame);
-      else pending.push(frame);
+      if (ready && up.readyState === WebSocket.OPEN) {
+        up.send(frame);
+      } else {
+        pending.push(frame);
+        if (pending.length > MAX_PENDING_FRAMES) pending.shift();
+      }
     },
     close() {
       closed = true;
