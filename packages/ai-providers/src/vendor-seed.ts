@@ -124,7 +124,9 @@ const SEED: SeedVendor[] = [
     languages: [],
     supportsBengali: false,
     supportsCodeSwitching: false,
-    authMode: 'server-proxy',
+    // Realtime has a client-safe single-use token → direct connect (temp-token),
+    // NOT the audio relay. server-proxy would (wrongly) route it through /live-relay.
+    authMode: 'temp-token',
     notes:
       'Live adapter implemented (Scribe v2 Realtime, ~150 ms, 90+ languages). No diarization on realtime. Bengali accuracy pending the LUM-0056 bakeoff.',
   },
