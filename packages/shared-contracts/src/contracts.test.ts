@@ -293,6 +293,7 @@ describe('signed entitlement envelope', () => {
     aiCreditsRemaining: 5990,
     concurrencyLimit: 2,
     features: planRevision.features,
+    byokEnabled: false,
     periodEnd: 1_800_000_000_000,
     issuedAt: 1_700_000_000_000,
     expiresAt: 1_700_600_000_000,

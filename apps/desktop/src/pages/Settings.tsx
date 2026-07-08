@@ -150,7 +150,13 @@ export function SettingsPage() {
   const managedRelease =
     import.meta.env.VITE_LUMEN_MANAGED_RELEASE === 'true' ||
     import.meta.env.VITE_LUMEN_MANAGED_RELEASE === '1';
-  const hideByokKeys = cloudConfigured || managedRelease;
+  // Managed is the default model. In a managed/cloud context the own-key
+  // surfaces appear ONLY when the user's entitlement grants bring-your-own-key
+  // (a per-user permission set from the dashboard) — never because a key happens
+  // to be present. A non-managed dev/self-host build with no cloud still shows
+  // them, since local keys are the only transcription path there.
+  const byokPermitted = Boolean(cloudStatus.entitlement?.byokEnabled);
+  const hideByokKeys = (cloudConfigured || managedRelease) && !byokPermitted;
   const [form, setForm] = useState<Settings | null>(null);
   const [activeTab, setActiveTab] = useState<SettingsTabId>('general');
   const [activeTranscriptionBackend, setActiveTranscriptionBackend] = useState<string | null>(null);
