@@ -1,6 +1,6 @@
 # LUM-0061 — Vendor routing strategy (per-language + mid-session) + mid-subscription cost economics
 
-**Status:** Todo
+**Status:** In Progress
 **Track:** cloud-platform
 **Priority:** P0
 **Owner:** Unassigned

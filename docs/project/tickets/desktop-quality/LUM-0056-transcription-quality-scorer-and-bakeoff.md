@@ -1,6 +1,6 @@
 # LUM-0056 — Transcription quality scorer (WER/CER/DER) + multilingual vendor bakeoff harness
 
-**Status:** Todo
+**Status:** In Progress
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned

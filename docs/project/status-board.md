@@ -1,6 +1,6 @@
 # Lumen ticket status board
 
-**Updated:** 2026-07-08 (phase-2 branch `redesign/phase-2` opened; LUM-0055 speaker-fix + LUM-0056 quality-scorer added as lead Todo)
+**Updated:** 2026-07-09 (phase-2: LUM-0061 economics chain + LUM-0060 redaction foundation + LUM-0056 scorer/adapters moved Todo → In Progress; LUM-0055 speaker biometric still Todo — no acoustic engine implemented yet)
 **Rule:** Update this board whenever a ticket status changes.
 
 ## Done
@@ -38,6 +38,9 @@
 | [LUM-0019](./tickets/desktop-quality/LUM-0019-ui-ux-consistency-pass.md) | UI/UX consistency pass | desktop-quality | P1 | Token usage improving; full UX review remains. |
 | [LUM-0034](./tickets/desktop-quality/LUM-0034-desktop-ui-ux-redesign-and-theme-system.md) | Desktop UI/UX redesign and theme system | desktop-quality | P0 | Themes + 5-surface IA built; phases A–C done; phase D (language surfacing via LUM-0054) done; phase F Automations first real rule landed (653976b). Phase E Speaker Studio + remaining polish continue. |
 | [LUM-0022](./tickets/operations/LUM-0022-observability-and-diagnostics.md) | Observability and diagnostics | operations | P1 | Partial diagnostics exist; cloud metrics/tracing remain. |
+| [LUM-0061](./tickets/cloud-platform/LUM-0061-vendor-routing-strategy-and-mid-subscription-economics.md) | Vendor routing strategy (per-language + mid-session pin) + mid-subscription cost economics | cloud-platform | P0 | Pure-logic economics chain done + tested (billing-core 73, ai-providers 49): vendor-aware COGS, real vendor-change delta (zero-delta bug fixed), mid-subscription two-cohort preview + guardrails, `resolveVendorForCapability` routing→pricing seam, selector precedence. **Remaining:** dashboard console UI + **A2 Rust live wiring** (live path still hardcodes `active_backend="speechmatics"` and has only a Speechmatics streamer — needs a verified 2nd live streamer + owner live-test). |
+| [LUM-0060](./tickets/operations/LUM-0060-error-handling-reporting-logging.md) | Error handling + safe error reporting + structured logging (app/dashboard/landing) | operations | P0 | Redaction foundation hardened: closed a real transcript/PII leak in `observability-core` `redactMetadata` (key+value default-deny, deep-walk; 15 tests). **Remaining (design-gated /spec + /plan-eng-review):** error taxonomy/codes in shared-contracts, one-click report flow, per-surface boundaries + structured logs, self-hosted GlitchTip. |
+| [LUM-0056](./tickets/desktop-quality/LUM-0056-transcription-quality-scorer-and-bakeoff.md) | Transcription quality scorer (WER/CER/DER) + multilingual vendor bakeoff | desktop-quality | P0 | Scorer + 4 verified vendor adapters + recording-ingest + autonomous compare harness landed (multilingual normalize keeps Bengali matras; DER frame-grid). **Remaining:** run the full stratified 21-clip bakeoff on real recordings + human spot-check before any routing-default migration. |
 
 ## In Review
 
@@ -60,12 +63,9 @@
 | Ticket | Title | Track | Priority |
 |---|---|---|---|
 | [LUM-0055](./tickets/desktop-quality/LUM-0055-speaker-embedding-space-unification.md) | Speaker embedding-space unification + match-confidence gate (fix merge/wrong-label) | desktop-quality | P0 |
-| [LUM-0056](./tickets/desktop-quality/LUM-0056-transcription-quality-scorer-and-bakeoff.md) | Transcription quality scorer (WER/CER/DER) + multilingual vendor bakeoff | desktop-quality | P0 |
 | [LUM-0057](./tickets/desktop-quality/LUM-0057-cross-device-voiceprint-sync-e2e.md) | Cross-device voiceprint sync (E2E-encrypted, zero-knowledge) — after LUM-0055 | desktop-quality | P1 |
 | [LUM-0058](./tickets/cloud-platform/LUM-0058-cloud-sync-redesign-from-scratch.md) | Cloud sync + data platform: redesign from scratch (absorbs LUM-0033) | cloud-platform | P0 |
 | [LUM-0059](./tickets/dashboard-landing/LUM-0059-meeting-ai-live-and-post-redesign.md) | Meeting AI: live Q&A + post-meeting chat, redesigned (absorbs LUM-0045) | dashboard-landing | P1 |
-| [LUM-0060](./tickets/operations/LUM-0060-error-handling-reporting-logging.md) | Error handling + safe error reporting + structured logging (app/dashboard/landing) | operations | P0 |
-| [LUM-0061](./tickets/cloud-platform/LUM-0061-vendor-routing-strategy-and-mid-subscription-economics.md) | Vendor routing strategy (per-language + mid-session pin) + mid-subscription cost economics | cloud-platform | P0 |
 
 **Backlog:**
 
