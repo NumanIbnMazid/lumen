@@ -46,6 +46,12 @@ export const EffectiveManagedConfig = z.object({
   maxSpeakers: z.number().int().min(2).max(20),
   speakerThreshold: z.number().min(0.6).max(0.95),
   /**
+   * Local acoustic-clustering cosine cutoff for the on-device speaker engine.
+   * Distinct from the vendor speakerThreshold. Lower = fewer speakers (more
+   * merging); higher = more speakers (more splitting).
+   */
+  acousticMatchThreshold: z.number().min(0.35).max(0.9),
+  /**
    * Whether Lumen runs automatic post-meeting batch transcription after a
    * recording stops. Default OFF: the live transcript is the final transcript
    * and no extra batch STT cost is incurred. Admin-enable per deployment.

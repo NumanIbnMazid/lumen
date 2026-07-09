@@ -26,6 +26,7 @@ const config: EffectiveManagedConfig = {
   chatModel: 'gemini-2.5-flash-lite',
   maxSpeakers: 10,
   speakerThreshold: 0.82,
+  acousticMatchThreshold: 0.7,
   postMeetingBatchEnabled: false,
 };
 

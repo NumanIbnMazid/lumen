@@ -43,6 +43,7 @@ export function mergeTechnicalProfile(
     chatModel: patch.chatModel ?? base.chatModel,
     maxSpeakers: patch.maxSpeakers ?? base.maxSpeakers,
     speakerThreshold: patch.speakerThreshold ?? base.speakerThreshold,
+    acousticMatchThreshold: patch.acousticMatchThreshold ?? base.acousticMatchThreshold,
     postMeetingBatchEnabled: patch.postMeetingBatchEnabled ?? base.postMeetingBatchEnabled,
   };
 }

@@ -113,6 +113,7 @@ export function PlanDetailContent({
             { label: 'Chat model', value: plan.technical.chatModel },
             { label: 'Max speakers', value: plan.technical.maxSpeakers },
             { label: 'Speaker threshold', value: plan.technical.speakerThreshold },
+            { label: 'Acoustic match threshold', value: plan.technical.acousticMatchThreshold },
             { label: 'Region', value: plan.technical.region.value },
             {
               label: 'Post-meeting batch',
