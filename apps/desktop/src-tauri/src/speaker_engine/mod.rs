@@ -241,11 +241,44 @@ struct EngineState {
     /// Correction-time negatives awaiting persistence — drained by the
     /// caller (pipeline) which owns DB I/O.
     pending_negative_persist: Vec<(String, Vec<f32>)>,
+    /// `(cluster_id, profile_id)` pairs already folded into the persisted
+    /// voice-library centroid this session. Enrollment (rename → link, or
+    /// repeat link) can fire more than once for the same cluster/profile; the
+    /// DB save is a count-weighted MERGE, so re-persisting the same session
+    /// centroid would count its observations twice and drag the stored
+    /// centroid toward this one session with ever-growing weight. This gates
+    /// the acoustic save to once per pair per session.
+    acoustic_enrolled: HashSet<(String, String)>,
 }
 
 /// Cap on stored negative examples per profile — oldest are dropped. Keeps
 /// the match loop cheap and bounds the effect of ancient corrections.
 const MAX_NEGATIVES_PER_PROFILE: usize = 16;
+
+/// Two negative examples this close in cosine are treated as the SAME
+/// correction — a re-seed (session restart, streamer reconnect) or a repeat
+/// correction of the same voice must not stack duplicate negatives, which
+/// would silently over-bias the profile toward `Unknown`.
+const NEGATIVE_DEDUP_COSINE: f32 = 0.999;
+
+/// Push a (normalized) negative example into a bucket, skipping near-duplicates
+/// and evicting the oldest past the cap. Shared by the DB seed path and
+/// correction-time recording so neither can inflate the bucket. Returns `true`
+/// when the example was genuinely new (not a near-duplicate).
+fn push_negative_dedup(bucket: &mut Vec<Vec<f32>>, emb: Vec<f32>) -> bool {
+    if bucket
+        .iter()
+        .any(|existing| gates::cosine_similarity(existing, &emb) >= NEGATIVE_DEDUP_COSINE)
+    {
+        return false;
+    }
+    bucket.push(emb);
+    let overflow = bucket.len().saturating_sub(MAX_NEGATIVES_PER_PROFILE);
+    if overflow > 0 {
+        bucket.drain(0..overflow);
+    }
+    true
+}
 
 /// L2-normalize in place; leaves an all-zero vector untouched.
 fn l2_normalize(v: &mut [f32]) {
@@ -277,6 +310,7 @@ impl SpeakerEngine {
                 profile_embeddings: HashMap::new(),
                 profile_negatives: HashMap::new(),
                 pending_negative_persist: Vec::new(),
+                acoustic_enrolled: HashSet::new(),
             }),
         }
     }
@@ -719,11 +753,7 @@ impl SpeakerEngine {
             }
             l2_normalize(&mut emb);
             let bucket = st.profile_negatives.entry(profile_id).or_default();
-            bucket.push(emb);
-            let overflow = bucket.len().saturating_sub(MAX_NEGATIVES_PER_PROFILE);
-            if overflow > 0 {
-                bucket.drain(0..overflow);
-            }
+            push_negative_dedup(bucket, emb);
         }
     }
 
@@ -744,14 +774,18 @@ impl SpeakerEngine {
         else {
             return false;
         };
+        let mut normalized = centroid.clone();
+        l2_normalize(&mut normalized);
         let bucket = st
             .profile_negatives
             .entry(wrong_profile_id.to_string())
             .or_default();
-        bucket.push(centroid.clone());
-        let overflow = bucket.len().saturating_sub(MAX_NEGATIVES_PER_PROFILE);
-        if overflow > 0 {
-            bucket.drain(0..overflow);
+        if !push_negative_dedup(bucket, normalized) {
+            // Already knew this correction — don't re-queue a persist either.
+            log::debug!(
+                "[speaker-engine] negative for profile {wrong_profile_id} already recorded — skipping",
+            );
+            return true;
         }
         st.pending_negative_persist
             .push((wrong_profile_id.to_string(), centroid));
@@ -765,6 +799,23 @@ impl SpeakerEngine {
     /// Correction-time negatives awaiting DB persistence (drained).
     pub fn drain_pending_negative_examples(&self) -> Vec<(String, Vec<f32>)> {
         std::mem::take(&mut self.write().pending_negative_persist)
+    }
+
+    /// Claim the (one-time, this-session) right to fold `cluster_id`'s acoustic
+    /// centroid into `profile_id`'s persisted voice-library embedding. Returns
+    /// `true` the FIRST time a given `(cluster, profile)` pair is enrolled and
+    /// `false` on every repeat — the DB save is a count-weighted merge, so the
+    /// caller must skip the acoustic persist when this returns `false` to avoid
+    /// double-counting the same session's observations (DOUBLE-COUNT).
+    pub fn claim_acoustic_enrollment(&self, cluster_id: &str, profile_id: &str) -> bool {
+        let cluster_id = cluster_id.trim();
+        let profile_id = profile_id.trim();
+        if cluster_id.is_empty() || profile_id.is_empty() {
+            return false;
+        }
+        self.write()
+            .acoustic_enrolled
+            .insert((cluster_id.to_string(), profile_id.to_string()))
     }
 
     fn centroid_evidence(c: &Cluster) -> Option<gates::CentroidEvidence<'_>> {
@@ -1412,6 +1463,16 @@ impl SpeakerEngine {
             .clusters
             .get(&id)
             .and_then(|c| c.identity.profile_id().map(str::to_string))
+    }
+
+    /// Number of stored negative examples for a profile (test introspection).
+    #[cfg(test)]
+    pub fn negative_count_for_test(&self, profile_id: &str) -> usize {
+        self.read()
+            .profile_negatives
+            .get(profile_id)
+            .map(Vec::len)
+            .unwrap_or(0)
     }
 
     /// True when a cluster other than `label`'s carries `profile_id` —

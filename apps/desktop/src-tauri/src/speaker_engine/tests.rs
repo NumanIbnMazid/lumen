@@ -1210,3 +1210,64 @@ fn d_spk_2_recognition_vetoed_when_audio_contradicts_enrollment() {
         RecognitionOutcome::Applied { .. }
     ));
 }
+
+#[test]
+fn reseed_negatives_does_not_stack_duplicates() {
+    // REKICK-NEG: a streamer reconnect / second kickoff re-runs the DB seed.
+    // load_profile_negatives appends, so a naive re-seed would double the
+    // bucket and silently over-bias the profile toward Unknown. Dedup must
+    // collapse the identical re-seed to a no-op.
+    let e = engine();
+    let r = e.resolve_label("S1").expect("r");
+    let _ = e.observe_turn_embedding("S1", &voice_a());
+    let _ = e.observe_turn_embedding("S1", &voice_a_take2());
+    assert!(e.record_correction_negative(&r.cluster_id, "vp-alice"));
+    let drained = e.drain_pending_negative_examples();
+    assert_eq!(drained.len(), 1);
+
+    let e2 = engine();
+    e2.load_profile_negatives(drained.clone());
+    // Re-seed the SAME negatives (reconnect) — must not stack.
+    e2.load_profile_negatives(drained);
+    let r2 = e2.resolve_label("S1").expect("r2");
+    let _ = e2.observe_turn_embedding("S1", &voice_a());
+    let _ = e2.observe_turn_embedding("S1", &voice_a_take2());
+    // Still blocked (the correction still teaches), and the bucket did not grow.
+    assert_eq!(
+        e2.acoustic_library_match(&r2.cluster_id, &[("vp-alice".into(), voice_a())]),
+        LibraryMatchVerdict::Unknown
+    );
+    assert_eq!(e2.negative_count_for_test("vp-alice"), 1);
+}
+
+#[test]
+fn recording_same_correction_twice_is_idempotent() {
+    // A repeated correction of the same voice/profile must not queue a second
+    // persist nor grow the in-memory bucket.
+    let e = engine();
+    let r = e.resolve_label("S1").expect("r");
+    let _ = e.observe_turn_embedding("S1", &voice_a());
+    let _ = e.observe_turn_embedding("S1", &voice_a_take2());
+    assert!(e.record_correction_negative(&r.cluster_id, "vp-alice"));
+    // Same cluster, same profile again — recorded as success but not re-queued.
+    assert!(e.record_correction_negative(&r.cluster_id, "vp-alice"));
+    assert_eq!(e.drain_pending_negative_examples().len(), 1);
+    assert_eq!(e.negative_count_for_test("vp-alice"), 1);
+}
+
+#[test]
+fn acoustic_enrollment_claim_is_once_per_pair_per_session() {
+    // DOUBLE-COUNT: rename then link (or repeat link) both call enrollment,
+    // whose DB save is a count-weighted merge. Only the first claim per
+    // (cluster, profile) may persist; repeats must be skipped.
+    let e = engine();
+    let r = e.resolve_label("S1").expect("r");
+    assert!(e.claim_acoustic_enrollment(&r.cluster_id, "vp-alice"));
+    // Repeat for the same pair — skipped.
+    assert!(!e.claim_acoustic_enrollment(&r.cluster_id, "vp-alice"));
+    // A DIFFERENT profile for the same cluster is a genuine new enrollment.
+    assert!(e.claim_acoustic_enrollment(&r.cluster_id, "vp-bob"));
+    // Empty ids never claim.
+    assert!(!e.claim_acoustic_enrollment("", "vp-alice"));
+    assert!(!e.claim_acoustic_enrollment(&r.cluster_id, "  "));
+}
