@@ -6,14 +6,18 @@
 //! speaker identity for Lumen — vendor diarization labels are ephemeral
 //! session hints only, never identity (owner directive, LUM-0055).
 //!
-//! Model: 3D-Speaker CAM++ zh/en "advanced" speaker-verification export
-//! published by the sherpa-onnx project (Apache-2.0), chosen because it is
-//! multilingual (matches Lumen's Bengali/English meetings better than
-//! voxceleb-English-only exports), small (~28 MB), and needs NO HuggingFace
-//! token — a plain GitHub release download. The embedding-model choice is
-//! ACCURACY-gated by the LUM-0056 bakeoff; swapping models later only means
-//! replacing the file + bumping `EMBEDDING_MODEL_TAG` (old embeddings are
-//! invalidated by tag mismatch, never silently cross-compared).
+//! Model: WeSpeaker `voxceleb_resnet34_LM` speaker-verification export (256-d)
+//! published by the sherpa-onnx project (CC-BY-4.0), chosen by the LUM-0056 DER
+//! bakeoff (`docs/audits/speaker-diarization-der-findings-2026-07-10.md`): it
+//! gave the best cluster PURITY per compute among commercially-usable models
+//! (avg B-cubed F1 0.934 vs CAM++ zh-en 0.896; Bengali 1.000), is trained on
+//! VoxCeleb2 (145 nationalities → far better multilingual than CAM++'s
+//! Mandarin+English), small (~25 MB), fast, and needs NO HuggingFace token — a
+//! plain GitHub release download. It uses the SAME 80-mel kaldi fbank front end
+//! ([`super::fbank`]) as the previous CAM++ model, so only the file/URL/dim/tag
+//! change. Swapping models later means replacing the file + bumping
+//! `EMBEDDING_MODEL_TAG` (old embeddings are invalidated by tag mismatch, never
+//! silently cross-compared).
 //!
 //! All inference is on-device; embeddings never leave the machine
 //! un-encrypted (cross-device sync is LUM-0057, E2E-encrypted).
@@ -27,14 +31,16 @@ use ort::value::Tensor;
 use super::fbank::{apply_cmn, FbankComputer, NUM_BINS};
 
 /// Where the model lives on disk.
-pub const EMBEDDING_MODEL_FILE: &str = "speaker-embedding-campplus-zh-en-advanced.onnx";
+pub const EMBEDDING_MODEL_FILE: &str = "speaker-embedding-wespeaker-resnet34-lm.onnx";
 /// Public, token-free download source (sherpa-onnx model zoo release).
-pub const EMBEDDING_MODEL_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx";
+pub const EMBEDDING_MODEL_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx";
 /// Persisted next to every stored embedding; embeddings with a different tag
 /// are never cosine-compared (one canonical space — LUM-0055 acceptance).
-pub const EMBEDDING_MODEL_TAG: &str = "campplus-zh-en-advanced-v1";
-/// Expected embedding dimension for the CAM++ export.
-pub const EMBEDDING_DIM: usize = 192;
+/// Bumped from `campplus-zh-en-advanced-v1` (LUM-0067) — old 192-d centroids
+/// are invalidated and re-derived on next session.
+pub const EMBEDDING_MODEL_TAG: &str = "wespeaker-resnet34-lm-v1";
+/// Expected embedding dimension for the WeSpeaker ResNet34-LM export.
+pub const EMBEDDING_DIM: usize = 256;
 
 /// Shortest turn worth embedding, in samples @ 16 kHz (1.2 s). Mirrors
 /// `gates::MIN_TURN_SECONDS_FOR_EMBEDDING`.

@@ -1281,7 +1281,7 @@ fn threshold_eval() {
             segs.len()
         );
         evaluate_rttm(
-            "CAM++ (192d)",
+            &format!("PRODUCTION ({})", embedder::EMBEDDING_MODEL_TAG),
             &|s| embedder.embed_turn_16k(s).ok().flatten(),
             &pcm,
             &segs,
