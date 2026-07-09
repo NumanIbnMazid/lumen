@@ -55,6 +55,7 @@ use ort::value::Tensor;
 
 use super::embedder::{self, SpeakerEmbedder, MAX_EMBED_SAMPLES, MIN_EMBED_SAMPLES};
 use super::fbank::{apply_cmn, FbankComputer, NUM_BINS};
+use super::segmentation::{self, PyannoteSegmenter};
 use super::vad::{self, SileroVad, SpeechOpts};
 use super::{gates, SpeakerEngine};
 use crate::audio::resample_to_16k;
@@ -712,6 +713,7 @@ fn evaluate_file(
     cohort: &[Vec<f32>],
     vad: Option<&SileroVad>,
     alt: Option<&AltEmbedder>,
+    seg: Option<&PyannoteSegmenter>,
 ) {
     println!("\n============================================================");
     println!("FILE: {}", path.display());
@@ -741,6 +743,30 @@ fn evaluate_file(
                 win_secs, hop_secs
             );
             segments_fixed(&pcm, win_secs, hop_secs)
+        }
+        "pyannote" => {
+            let Some(s) = seg else {
+                println!("  SKIP — pyannote seg requested but segmenter not loaded");
+                return;
+            };
+            let t = match s.speaker_turns(&pcm) {
+                Ok(t) => t,
+                Err(e) => {
+                    println!("  SKIP — pyannote segmentation failed: {e}");
+                    return;
+                }
+            };
+            let avg = if t.is_empty() {
+                0.0
+            } else {
+                t.iter().map(|(a, b)| (b - a) as f32).sum::<f32>() / t.len() as f32 / 16_000.0
+            };
+            println!(
+                "  segmentation: pyannote-segmentation-3.0 — {} single-speaker turns, avg {:.1}s",
+                t.len(),
+                avg
+            );
+            t
         }
         "silero" => {
             let Some(v) = vad else {
@@ -1141,6 +1167,88 @@ fn purity(ours: &[usize], refs: &[usize]) -> f32 {
     correct as f32 / n as f32
 }
 
+/// Reference speaker label active at absolute time `t_sec` (first covering
+/// segment). None if `t` falls in a reference gap.
+fn ref_label_at(segs: &[RefSeg], t_sec: f64) -> Option<&str> {
+    segs.iter()
+        .find(|s| t_sec >= s.start && t_sec < s.end)
+        .map(|s| s.speaker.as_str())
+}
+
+/// FULL-PIPELINE DER: OUR pyannote-seg turns → embed → cluster, each turn
+/// labelled by the reference speaker at its midpoint, then B3 + purity. Unlike
+/// `evaluate_rttm` (which uses the reference's own segments), this scores the
+/// segmentation we would actually ship.
+fn evaluate_pipeline_der(
+    label: &str,
+    segmenter: &PyannoteSegmenter,
+    embed: &dyn Fn(&[f32]) -> Option<Vec<f32>>,
+    pcm: &[f32],
+    ref_segs: &[RefSeg],
+) {
+    use std::collections::HashMap;
+    let turns = match segmenter.speaker_turns(pcm) {
+        Ok(t) => t,
+        Err(e) => {
+            println!("  [{label}] SKIP — segmentation failed: {e}");
+            return;
+        }
+    };
+    let mut ref_ids: HashMap<String, usize> = HashMap::new();
+    let mut embeddings: Vec<Vec<f32>> = Vec::new();
+    let mut refs: Vec<usize> = Vec::new();
+    let mut unlabelled = 0usize;
+    for &(a, b) in &turns {
+        let b = b.min(pcm.len());
+        if b <= a {
+            continue;
+        }
+        let mid = (a + b) as f64 / 2.0 / 16_000.0;
+        let Some(spk) = ref_label_at(ref_segs, mid) else {
+            unlabelled += 1;
+            continue;
+        };
+        if let Some(e) = embed(&pcm[a..b]) {
+            let next = ref_ids.len();
+            let id = *ref_ids.entry(spk.to_string()).or_insert(next);
+            embeddings.push(e);
+            refs.push(id);
+        }
+    }
+    println!(
+        "\n  [{label}] full pipeline: {} turns → {} embedded, {} ref speakers ({} turns in ref gaps)",
+        turns.len(),
+        embeddings.len(),
+        ref_ids.len(),
+        unlabelled
+    );
+    if embeddings.len() < 2 {
+        println!("  too few — skip");
+        return;
+    }
+    println!(
+        "  {:>6}  {:>8}  {:>6}  {:>7}",
+        "thresh", "clusters", "B3-F1", "purity"
+    );
+    let mut best: Option<(f32, f32)> = None;
+    for &t in SWEEP {
+        let (_c, labels) = cluster(&embeddings, t);
+        let (_p, _r, f1) = bcubed(&labels, &refs);
+        let pur = purity(&labels, &refs);
+        let ncl = labels
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        if best.is_none_or(|(b, _)| f1 > b) {
+            best = Some((f1, t));
+        }
+        println!("  {:>6.2}  {:>8}  {:>6.3}  {:>7.3}", t, ncl, f1, pur);
+    }
+    if let Some((f1, t)) = best {
+        println!("  => best pipeline B3-F1 {:.3} @ thresh {:.2}", f1, t);
+    }
+}
+
 /// Score one embedder against a pyannote reference: sweep the assign threshold,
 /// report B3-F1 + purity + our cluster count vs the reference speaker count.
 fn evaluate_rttm(
@@ -1289,6 +1397,22 @@ fn threshold_eval() {
         if let Some(a) = &alt {
             evaluate_rttm("ALT", &|s| a.embed(s).ok().flatten(), &pcm, &segs);
         }
+        // Full-pipeline DER: score OUR shippable pyannote-seg segmentation (not
+        // the reference's segments) when seg=pyannote.
+        if seg_mode == "pyannote" {
+            let mp = segmentation::segmentation_model_path().expect("seg model path");
+            let sg = PyannoteSegmenter::load(&mp).expect("load pyannote segmentation");
+            evaluate_pipeline_der(
+                &format!(
+                    "PIPELINE seg=pyannote emb={}",
+                    embedder::EMBEDDING_MODEL_TAG
+                ),
+                &sg,
+                &|s| embedder.embed_turn_16k(s).ok().flatten(),
+                &pcm,
+                &segs,
+            );
+        }
         println!("\n### done — DER/purity ###");
         return;
     }
@@ -1337,6 +1461,19 @@ fn threshold_eval() {
         None
     };
 
+    // Load pyannote segmenter only when that segmentation mode is requested.
+    let segmenter = if seg_mode == "pyannote" {
+        let mp = segmentation::segmentation_model_path().expect("seg model path");
+        let s = PyannoteSegmenter::load(&mp).expect("load pyannote segmentation");
+        println!(
+            "### pyannote-segmentation-3.0 loaded ({}) ###",
+            mp.display()
+        );
+        Some(s)
+    } else {
+        None
+    };
+
     println!("### segmentation={seg_mode}  truth={truth:?} ###");
     for f in &files {
         evaluate_file(
@@ -1349,6 +1486,7 @@ fn threshold_eval() {
             &cohort,
             silero.as_ref(),
             alt.as_ref(),
+            segmenter.as_ref(),
         );
     }
     println!("\n### done — {} file(s) ###", files.len());
