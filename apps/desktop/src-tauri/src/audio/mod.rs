@@ -187,15 +187,18 @@ impl RecordingHandle {
 
         let live_transcript = Arc::new(LiveTranscriptBuffer::new(meeting_id.clone()));
 
-        // Acoustic speaker engine (LUM-0055): tap the mixed stream and spawn
-        // the per-session embedding worker. Strictly additive — when the
-        // embedding model is unavailable the worker exits and the session
-        // runs exactly as before.
+        // Acoustic speaker engine (LUM-0055): tap the STT stream and spawn the
+        // per-session embedding worker. Strictly additive — when the embedding
+        // model is unavailable the worker exits and the session runs as before.
         let turn_tap = Arc::new(crate::speaker_engine::turn_audio::TurnAudioTap::new(
             mixer::MIXED_RATE,
             crate::speaker_engine::turn_audio::DEFAULT_WINDOW_SECS,
         ));
-        mixer.set_turn_tap(Arc::clone(&turn_tap));
+        // Feed the tap from the STT ring at DRAIN time (LUM-0063), not from the
+        // mixer's every-tick emit: the tap must see exactly the samples sent to
+        // the vendor so its clock matches the vendor segment timestamps. Backlog
+        // drops (skip_to_live / trim) bypass the drain and so never desync it.
+        self.ring.set_turn_tap(Arc::clone(&turn_tap));
         let embedding_sender = crate::speaker_engine::embedding_worker::spawn_embedding_worker(
             Arc::downgrade(&live_transcript),
             turn_tap,

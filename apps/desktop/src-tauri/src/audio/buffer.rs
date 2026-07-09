@@ -1,6 +1,8 @@
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use tokio::sync::Notify;
+
+use crate::speaker_engine::turn_audio::TurnAudioTap;
 
 /// Lock-based ring buffer that accumulates i16 mono PCM samples from the mic
 /// thread and exposes chunk-drain for the transcription background thread.
@@ -13,6 +15,13 @@ pub struct AudioRingBuffer {
     /// `notify_one` calls coalesce into one wake; the consumer drains
     /// everything available in that wake.
     notify: Notify,
+    /// Optional rolling PCM tap for per-turn speaker embeddings (LUM-0055).
+    /// Fed the SAME samples the STT streamer consumes, at drain time — NOT
+    /// every produced tick — so the tap's clock matches the vendor segment
+    /// clock exactly. `skip_to_live` / `trim_to_max_samples` drop samples that
+    /// are never drained and so never reach the tap, keeping the two clocks
+    /// aligned across backlog management (LUM-0063).
+    turn_tap: Mutex<Option<Arc<TurnAudioTap>>>,
 }
 
 impl AudioRingBuffer {
@@ -20,6 +29,20 @@ impl AudioRingBuffer {
         Self {
             samples: Mutex::new(Vec::new()),
             notify: Notify::new(),
+            turn_tap: Mutex::new(None),
+        }
+    }
+
+    /// Attach the per-turn embedding tap. The tap now mirrors exactly what is
+    /// sent to the vendor (fed on drain), so vendor `[start_ms, end_ms]` and
+    /// `TurnAudioTap::extract_range_ms` share one clock.
+    pub fn set_turn_tap(&self, tap: Arc<TurnAudioTap>) {
+        *self.turn_tap.lock().unwrap() = Some(tap);
+    }
+
+    fn feed_tap(&self, chunk: &[i16]) {
+        if let Some(tap) = self.turn_tap.lock().unwrap().as_ref() {
+            tap.push(chunk);
         }
     }
 
@@ -38,18 +61,28 @@ impl AudioRingBuffer {
     }
 
     /// Drain exactly `chunk_samples` samples if enough have accumulated.
+    /// The drained chunk is mirrored to the embedding tap (this is the audio
+    /// actually sent to the vendor, so the tap and vendor clocks agree).
     pub fn try_drain_chunk(&self, chunk_samples: usize) -> Option<Vec<i16>> {
-        let mut buf = self.samples.lock().unwrap();
-        if buf.len() >= chunk_samples {
-            Some(buf.drain(..chunk_samples).collect())
-        } else {
-            None
+        let chunk = {
+            let mut buf = self.samples.lock().unwrap();
+            if buf.len() >= chunk_samples {
+                Some(buf.drain(..chunk_samples).collect::<Vec<i16>>())
+            } else {
+                None
+            }
+        };
+        if let Some(chunk) = &chunk {
+            self.feed_tap(chunk);
         }
+        chunk
     }
 
     /// Drain all remaining samples (called on recording stop).
     pub fn drain_all(&self) -> Vec<i16> {
-        std::mem::take(&mut self.samples.lock().unwrap())
+        let chunk = std::mem::take(&mut *self.samples.lock().unwrap());
+        self.feed_tap(&chunk);
+        chunk
     }
 
     #[allow(dead_code)]
@@ -104,5 +137,37 @@ mod tests {
         assert_eq!(ring.skip_to_live(4), 6);
         assert_eq!(ring.len(), 4);
         assert_eq!(ring.try_drain_chunk(4), Some(vec![6, 7, 8, 9]));
+    }
+
+    #[test]
+    fn tap_clock_tracks_the_vendor_stream_across_skip_to_live() {
+        // LUM-0063: the tap must see EXACTLY the samples handed to the vendor
+        // (fed on drain), so `skip_to_live` drops — which the vendor never
+        // receives — must not appear in the tap, and the tap's sample index
+        // must stay equal to the vendor's stream position.
+        use std::sync::Arc;
+
+        use crate::speaker_engine::turn_audio::TurnAudioTap;
+
+        // 1 kHz rate: 1 sample per ms. Sample VALUE == its original position,
+        // so we can assert exactly which audio the tap sliced.
+        let ring = AudioRingBuffer::new();
+        let tap = Arc::new(TurnAudioTap::new(1000, 10));
+        ring.set_turn_tap(Arc::clone(&tap));
+
+        // Produce 1000 samples (values 0..999); the streamer sends the first 500.
+        ring.push(&(0..1000).map(|i| i as i16).collect::<Vec<i16>>());
+        assert_eq!(ring.try_drain_chunk(500).map(|c| c.len()), Some(500));
+
+        // Backlog management drops the next 400 (values 500..899) — the vendor
+        // never sees them. Keep only the trailing 100 (values 900..999).
+        assert_eq!(ring.skip_to_live(100), 400);
+        assert_eq!(ring.try_drain_chunk(100).map(|c| c.len()), Some(100));
+
+        // The vendor's stream position 500..509 corresponds to VALUES 900..909
+        // (it skipped 500..899). The tap, sliced on the vendor clock, must
+        // return exactly those — proving no desync from the drop.
+        let got = tap.extract_range_ms(500, 510).expect("range present");
+        assert_eq!(got, (900..910).map(|v| v as i16).collect::<Vec<i16>>());
     }
 }
