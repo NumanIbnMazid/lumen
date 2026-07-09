@@ -925,3 +925,288 @@ fn named_regression_fixtures_hold_speaker_quality_invariants() {
         run_named_fixture(*fixture);
     }
 }
+
+// ---------------------------------------------------------------------
+// Acoustic authority (LUM-0055) — embeddings outrank vendor strings
+// ---------------------------------------------------------------------
+
+/// Distinct unit vectors: cosine 0.0 — confidently different voices.
+fn voice_a() -> Vec<f32> {
+    vec![1.0, 0.0, 0.0, 0.0]
+}
+fn voice_b() -> Vec<f32> {
+    vec![0.0, 1.0, 0.0, 0.0]
+}
+/// A second take of voice A: cosine ≈ 0.99.
+fn voice_a_take2() -> Vec<f32> {
+    vec![0.98, 0.05, 0.1, 0.05]
+}
+
+#[test]
+fn turn_embedding_builds_centroid_never_creates_cluster() {
+    let e = engine();
+    // Unseen label: embeddings trail finals, so nothing is created.
+    assert!(e.observe_turn_embedding("S1", &voice_a()).is_none());
+    assert!(e.snapshot_rows().is_empty());
+
+    let r = e.resolve_label("S1").expect("resolved");
+    let o1 = e.observe_turn_embedding("S1", &voice_a()).expect("o1");
+    assert_eq!(o1.cluster_id, r.cluster_id);
+    assert!(!o1.forked);
+    let (centroid, count) = e.embedding_for_cluster(&r.cluster_id).expect("centroid");
+    assert_eq!(count, 1);
+    assert_eq!(centroid.len(), 4);
+
+    let o2 = e
+        .observe_turn_embedding("S1", &voice_a_take2())
+        .expect("o2");
+    assert!(!o2.forked);
+    let (_, count) = e.embedding_for_cluster(&r.cluster_id).expect("centroid");
+    assert_eq!(count, 2);
+}
+
+#[test]
+fn d_spk_1_live_two_voices_under_one_label_fork_acoustically() {
+    // Vendor keeps writing both people as S1. After the centroid earns
+    // authority (2 turns of voice A), a confidently-different turn (voice B)
+    // must fork a fresh cluster instead of polluting A's centroid.
+    let e = engine();
+    let r = e.resolve_label("S1").expect("resolved");
+    let _ = e.observe_turn_embedding("S1", &voice_a());
+    let _ = e.observe_turn_embedding("S1", &voice_a_take2());
+    let o = e.observe_turn_embedding("S1", &voice_b()).expect("fork");
+    assert!(o.forked);
+    assert_ne!(o.cluster_id, r.cluster_id);
+    assert_eq!(e.snapshot_rows().len(), 2);
+    // Future S1 words now resolve to the forked cluster.
+    assert_eq!(e.cluster_id_for_label("S1"), Some(o.cluster_id.clone()));
+    // Original centroid untouched (still 2 observations of voice A).
+    let (_, count) = e.embedding_for_cluster(&r.cluster_id).expect("kept");
+    assert_eq!(count, 2);
+}
+
+#[test]
+fn single_turn_centroid_has_no_fork_authority() {
+    // One noisy turn (cough/cross-talk) must not fork on the next turn.
+    let e = engine();
+    let _ = e.resolve_label("S1");
+    let _ = e.observe_turn_embedding("S1", &voice_a());
+    let o = e.observe_turn_embedding("S1", &voice_b()).expect("no fork");
+    assert!(!o.forked);
+    assert_eq!(e.snapshot_rows().len(), 1);
+}
+
+#[test]
+fn routed_labels_never_fork_acoustically() {
+    // The user asserted where this label belongs; the acoustic layer folds
+    // instead of forking (matches the print-fork rule for routed labels).
+    let e = engine();
+    let r1 = e.resolve_label("S1").expect("r1");
+    let r2 = e.resolve_label("S2").expect("r2");
+    let _ = e.observe_turn_embedding("S2", &voice_a());
+    let _ = e.observe_turn_embedding("S2", &voice_a_take2());
+    assert!(e.route_label_to_cluster("S2", &r1.cluster_id));
+    let o = e.observe_turn_embedding("S2", &voice_b()).expect("routed");
+    assert!(!o.forked);
+    assert_eq!(o.cluster_id, r1.cluster_id);
+    let _ = r2;
+}
+
+#[test]
+fn d_spk_1_recognition_collision_merge_vetoed_by_acoustics() {
+    // Alice enrolled; the vendor's biometric matcher (wire echo) claims S2 is
+    // also Alice — but the audio says S1 and S2 are two different people.
+    // Without acoustics this merged two humans; the veto must refuse.
+    let e = engine();
+    let r1 = e.resolve_label("S1").expect("r1");
+    let _ = e.observe_turn_embedding("S1", &voice_a());
+    let _ = e.observe_turn_embedding("S1", &voice_a_take2());
+    assert!(matches!(
+        e.recognize("S1", "vp-alice", "Alice", RecognitionSource::WireEcho),
+        RecognitionOutcome::Applied { .. }
+    ));
+    let r2 = e.resolve_label("S2").expect("r2");
+    let _ = e.observe_turn_embedding("S2", &voice_b());
+    let _ = e.observe_turn_embedding("S2", &[0.05, 0.97, 0.1, 0.0]);
+    assert_eq!(
+        e.recognize("S2", "vp-alice", "Alice", RecognitionSource::WireEcho),
+        RecognitionOutcome::Refused
+    );
+    // Both clusters survive as two people.
+    assert_eq!(e.snapshot_rows().len(), 2);
+    assert!(e.contains_cluster(&r1.cluster_id));
+    assert!(e.contains_cluster(&r2.cluster_id));
+}
+
+#[test]
+fn collision_merge_still_allowed_when_acoustics_agree() {
+    // Same person under a churned label: centroids close → merge proceeds.
+    let e = engine();
+    let r1 = e.resolve_label("S1").expect("r1");
+    let _ = e.observe_turn_embedding("S1", &voice_a());
+    let _ = e.observe_turn_embedding("S1", &voice_a_take2());
+    assert!(matches!(
+        e.recognize("S1", "vp-alice", "Alice", RecognitionSource::WireEcho),
+        RecognitionOutcome::Applied { .. }
+    ));
+    let _ = e.resolve_label("S4");
+    let _ = e.observe_turn_embedding("S4", &voice_a_take2());
+    let _ = e.observe_turn_embedding("S4", &voice_a());
+    match e.recognize("S4", "vp-alice", "Alice", RecognitionSource::WireEcho) {
+        RecognitionOutcome::Merged(effect) => {
+            assert_eq!(effect.canonical_id, r1.cluster_id);
+            // Acoustic evidence traveled with the merge (2 + 2 turns).
+            let (_, count) = e.embedding_for_cluster(&r1.cluster_id).expect("fold");
+            assert_eq!(count, 4);
+        }
+        other => panic!("expected merge, got {other:?}"),
+    }
+    assert_eq!(e.snapshot_rows().len(), 1);
+}
+
+#[test]
+fn d_spk_1_consolidation_vetoed_when_centroids_distinct() {
+    // Print containment (the label-churn shape) would consolidate these two,
+    // but the audio says they are different people — must stay two.
+    let e = engine();
+    let _ = e.resolve_label("S1");
+    let _ = e.observe_prints("S1", &prints(&["p1", "p2"]));
+    let _ = e.observe_turn_embedding("S1", &voice_a());
+    let _ = e.observe_turn_embedding("S1", &voice_a_take2());
+    let _ = e.resolve_label("S2");
+    let _ = e.observe_prints("S2", &prints(&["p1", "p2", "p3", "p4"]));
+    let _ = e.observe_turn_embedding("S2", &voice_b());
+    let _ = e.observe_turn_embedding("S2", &[0.05, 0.97, 0.1, 0.0]);
+    assert!(e.consolidate().is_empty());
+    assert_eq!(e.snapshot_rows().len(), 2);
+}
+
+#[test]
+fn consolidation_proceeds_when_acoustics_agree_or_are_silent() {
+    let e = engine();
+    let _ = e.resolve_label("S1");
+    let _ = e.observe_prints("S1", &prints(&["p1", "p2"]));
+    let _ = e.resolve_label("S2");
+    let _ = e.observe_prints("S2", &prints(&["p1", "p2", "p3", "p4"]));
+    // No embeddings anywhere → acoustic layer silent → prints decide.
+    assert_eq!(e.consolidate().len(), 1);
+    assert_eq!(e.snapshot_rows().len(), 1);
+}
+
+#[test]
+fn d_spk_2_library_match_confidence_gate() {
+    let e = engine();
+    let r = e.resolve_label("S1").expect("r");
+    // No centroid yet → NoEvidence (never a guessed name).
+    assert_eq!(
+        e.acoustic_library_match(&r.cluster_id, &[("vp-a".into(), voice_a())]),
+        LibraryMatchVerdict::NoEvidence
+    );
+    let _ = e.observe_turn_embedding("S1", &voice_a());
+    let _ = e.observe_turn_embedding("S1", &voice_a_take2());
+    // Confident single match.
+    match e.acoustic_library_match(
+        &r.cluster_id,
+        &[("vp-a".into(), voice_a()), ("vp-b".into(), voice_b())],
+    ) {
+        LibraryMatchVerdict::Match { profile_id, cosine } => {
+            assert_eq!(profile_id, "vp-a");
+            assert!(cosine > 0.9);
+        }
+        other => panic!("expected match, got {other:?}"),
+    }
+    // A different voice's library entry only → below threshold → Unknown.
+    assert_eq!(
+        e.acoustic_library_match(&r.cluster_id, &[("vp-b".into(), voice_b())]),
+        LibraryMatchVerdict::Unknown
+    );
+    // Two near-tied enrolled voices → ambiguous → Unknown.
+    assert_eq!(
+        e.acoustic_library_match(
+            &r.cluster_id,
+            &[
+                ("vp-a".into(), voice_a()),
+                ("vp-a2".into(), voice_a_take2()),
+            ],
+        ),
+        LibraryMatchVerdict::Unknown
+    );
+}
+
+#[test]
+fn lum_0025_correction_negative_blocks_repeat_mistake() {
+    // Session 1 shape: the engine wrongly matched this voice to vp-alice and
+    // the user corrected it. The correction must teach: the same voice can
+    // never re-match vp-alice, in this session or (via persistence) later.
+    let e = engine();
+    let r = e.resolve_label("S1").expect("r");
+    let _ = e.observe_turn_embedding("S1", &voice_a());
+    let _ = e.observe_turn_embedding("S1", &voice_a_take2());
+    assert!(e.record_correction_negative(&r.cluster_id, "vp-alice"));
+    assert_eq!(
+        e.acoustic_library_match(&r.cluster_id, &[("vp-alice".into(), voice_a())]),
+        LibraryMatchVerdict::Unknown
+    );
+    // The pending negative is queued for persistence exactly once.
+    let drained = e.drain_pending_negative_examples();
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].0, "vp-alice");
+    assert!(e.drain_pending_negative_examples().is_empty());
+
+    // Session 2 shape: negatives seeded from the DB block the same mistake.
+    let e2 = engine();
+    let r2 = e2.resolve_label("S1").expect("r2");
+    let _ = e2.observe_turn_embedding("S1", &voice_a());
+    let _ = e2.observe_turn_embedding("S1", &voice_a_take2());
+    e2.load_profile_negatives(drained);
+    assert_eq!(
+        e2.acoustic_library_match(&r2.cluster_id, &[("vp-alice".into(), voice_a())]),
+        LibraryMatchVerdict::Unknown
+    );
+    // A genuinely different profile is unaffected by Alice's negatives.
+    assert_eq!(
+        e2.acoustic_library_match(&r2.cluster_id, &[("vp-a-real".into(), voice_a())]),
+        LibraryMatchVerdict::Match {
+            profile_id: "vp-a-real".into(),
+            cosine: e2
+                .embedding_for_cluster(&r2.cluster_id)
+                .map(|(c, _)| gates::cosine_similarity(&c, &voice_a()))
+                .unwrap_or(0.0)
+        }
+    );
+}
+
+#[test]
+fn d_spk_2_recognition_vetoed_when_audio_contradicts_enrollment() {
+    // Speechmatics' wire echo claims S1 is Alice, but Alice's enrolled
+    // acoustic embedding is a different voice than what we actually heard.
+    // The name must not attach — unknown beats confidently wrong.
+    let e = engine();
+    e.load_profile_embeddings(vec![("vp-alice".into(), voice_b())]);
+    let _ = e.resolve_label("S1");
+    let _ = e.observe_turn_embedding("S1", &voice_a());
+    let _ = e.observe_turn_embedding("S1", &voice_a_take2());
+    assert_eq!(
+        e.recognize("S1", "vp-alice", "Alice", RecognitionSource::WireEcho),
+        RecognitionOutcome::Refused
+    );
+    // When the audio AGREES with the enrollment, recognition proceeds.
+    let e2 = engine();
+    e2.load_profile_embeddings(vec![("vp-alice".into(), voice_a())]);
+    let _ = e2.resolve_label("S1");
+    let _ = e2.observe_turn_embedding("S1", &voice_a());
+    let _ = e2.observe_turn_embedding("S1", &voice_a_take2());
+    assert!(matches!(
+        e2.recognize("S1", "vp-alice", "Alice", RecognitionSource::WireEcho),
+        RecognitionOutcome::Applied { .. }
+    ));
+    // A single-turn centroid has no veto authority — recognition proceeds.
+    let e3 = engine();
+    e3.load_profile_embeddings(vec![("vp-alice".into(), voice_b())]);
+    let _ = e3.resolve_label("S1");
+    let _ = e3.observe_turn_embedding("S1", &voice_a());
+    assert!(matches!(
+        e3.recognize("S1", "vp-alice", "Alice", RecognitionSource::WireEcho),
+        RecognitionOutcome::Applied { .. }
+    ));
+}

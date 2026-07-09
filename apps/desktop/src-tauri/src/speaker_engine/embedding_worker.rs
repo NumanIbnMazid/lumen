@@ -1,0 +1,135 @@
+//! Background embedding worker (LUM-0055 live wiring).
+//!
+//! Providers commit finals on the websocket receive loop — embedding there
+//! would add 30-80 ms of CPU inference to the hot path. Instead
+//! `LiveTranscriptBuffer::push_final_segment` enqueues a [`TurnJob`] on a
+//! bounded channel and this worker (one std thread per recording session)
+//! slices the turn's PCM out of the [`TurnAudioTap`], embeds it, and feeds
+//! [`SpeakerEngine::observe_turn_embedding`] — which folds centroids, forks
+//! vendor-merged labels (D-SPK-1), and powers the library confidence gate
+//! (D-SPK-2) plus correction negatives (LUM-0025).
+//!
+//! Failure posture: this feature is strictly additive. Missing model, failed
+//! download, evicted audio, short/quiet turns — all degrade to "no acoustic
+//! evidence", never to a blocked transcript path.
+
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Weak};
+
+use crate::live_transcript_buffer::LiveTranscriptBuffer;
+
+use super::embedder::{ensure_embedding_model_available, SpeakerEmbedder};
+use super::turn_audio::TurnAudioTap;
+
+/// One committed final segment to embed.
+#[derive(Debug, Clone)]
+pub struct TurnJob {
+    pub label: String,
+    pub start_ms: i64,
+    pub end_ms: i64,
+}
+
+/// Bounded queue: a burst beyond this simply drops the oldest evidence
+/// opportunity (turns keep arriving; centroids converge regardless).
+const JOB_QUEUE_CAP: usize = 64;
+
+/// Handle stored on the live buffer; `try_send` so the transcript hot path
+/// can never block on embedding backpressure.
+#[derive(Clone)]
+pub struct EmbeddingJobSender {
+    tx: SyncSender<TurnJob>,
+}
+
+impl EmbeddingJobSender {
+    pub fn enqueue(&self, job: TurnJob) {
+        match self.tx.try_send(job) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                log::debug!("[speaker-embedder] job queue full — dropping turn");
+            }
+            Err(TrySendError::Disconnected(_)) => {}
+        }
+    }
+}
+
+/// Spawn the embedding worker for one recording session. Returns the job
+/// sender to attach to the live buffer. The worker exits when the sender
+/// side disconnects or the live buffer is dropped.
+pub fn spawn_embedding_worker(
+    buffer: Weak<LiveTranscriptBuffer>,
+    tap: Arc<TurnAudioTap>,
+) -> EmbeddingJobSender {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<TurnJob>(JOB_QUEUE_CAP);
+    let handle = EmbeddingJobSender { tx };
+    std::thread::Builder::new()
+        .name("lumen-speaker-embedder".into())
+        .spawn(move || worker_loop(buffer, tap, rx))
+        .map(|_| ())
+        .unwrap_or_else(|e| {
+            log::warn!("[speaker-embedder] failed to spawn worker thread: {e}");
+        });
+    handle
+}
+
+fn worker_loop(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>, rx: Receiver<TurnJob>) {
+    // Model acquisition happens here, off every hot path. When it fails the
+    // worker exits and the session simply runs without acoustic evidence.
+    let model_path = match ensure_embedding_model_available() {
+        Ok(p) => p,
+        Err(e) => {
+            log::warn!(
+                "[speaker-embedder] embedding model unavailable — session continues \
+                 without acoustic speaker evidence: {e}"
+            );
+            return;
+        }
+    };
+    let embedder = match SpeakerEmbedder::load(&model_path) {
+        Ok(e) => e,
+        Err(e) => {
+            log::warn!("[speaker-embedder] failed to load embedding model: {e}");
+            return;
+        }
+    };
+    log::info!("[speaker-embedder] acoustic speaker engine active");
+
+    let mut consecutive_errors = 0u32;
+    while let Ok(job) = rx.recv() {
+        let Some(buf) = buffer.upgrade() else {
+            break; // session torn down
+        };
+        let Some(pcm) = tap.extract_range_ms(job.start_ms, job.end_ms) else {
+            continue; // evicted or ahead of stream — evidence lost, not fatal
+        };
+        let pcm_16k = crate::audio::resample_to_16k(&pcm, tap.sample_rate());
+        match embedder.embed_turn_16k(&pcm_16k) {
+            Ok(Some(embedding)) => {
+                consecutive_errors = 0;
+                if let Some(outcome) = buf.observe_turn_embedding_for_label(&job.label, &embedding)
+                {
+                    if outcome.forked {
+                        log::info!(
+                            "[speaker-embedder] label '{}' forked acoustically at {}ms",
+                            job.label,
+                            job.start_ms
+                        );
+                    }
+                }
+            }
+            Ok(None) => {} // too short / too quiet — by design
+            Err(e) => {
+                consecutive_errors += 1;
+                if consecutive_errors <= 3 {
+                    log::warn!("[speaker-embedder] embedding failed: {e}");
+                }
+                if consecutive_errors == 20 {
+                    log::error!(
+                        "[speaker-embedder] 20 consecutive embedding failures — \
+                         disabling acoustic evidence for this session"
+                    );
+                    return;
+                }
+            }
+        }
+    }
+}

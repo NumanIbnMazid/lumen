@@ -36,6 +36,27 @@ fn voice_library_stamp_user_id() -> Option<String> {
     }
 }
 
+/// f32 slice → little-endian byte blob for acoustic embedding storage
+/// (LUM-0055). Fixed layout so blobs round-trip across platforms.
+fn embedding_to_blob(embedding: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(embedding.len() * 4);
+    for v in embedding {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+/// Inverse of [`embedding_to_blob`]. Truncated/corrupt blobs yield an empty
+/// vector (callers treat that as "no embedding", never an error).
+fn blob_to_embedding(blob: &[u8]) -> Vec<f32> {
+    if blob.is_empty() || blob.len() % 4 != 0 {
+        return Vec::new();
+    }
+    blob.chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
 /// When cloud-signed-in, only list meetings owned by this account or not yet stamped.
 fn meeting_list_scope_user_id() -> String {
     crate::sync::supabase_auth::session_user_id()
@@ -255,8 +276,28 @@ CREATE TABLE IF NOT EXISTS speaker (
 );
 
 CREATE TABLE IF NOT EXISTS voice_profile (
+    id                          TEXT PRIMARY KEY,
+    name                        TEXT NOT NULL,
+    created_at                  INTEGER NOT NULL,
+    user_id                     TEXT,
+    updated_at                  INTEGER,
+    deleted_at                  INTEGER,
+    origin_device_id            TEXT,
+    row_version                 INTEGER NOT NULL DEFAULT 1,
+    acoustic_embedding          BLOB,
+    acoustic_embedding_model    TEXT,
+    acoustic_embedding_count    INTEGER NOT NULL DEFAULT 0
+);
+
+-- Negative acoustic examples (LUM-0025 continuous learning / LUM-0055):
+-- embeddings the user asserted are NOT this profile's voice. Device-local
+-- biometric data — intentionally NOT wired into cloud sync (LUM-0057 gates
+-- any cross-device movement behind E2E encryption + consent).
+CREATE TABLE IF NOT EXISTS voice_profile_negative_embedding (
     id                  TEXT PRIMARY KEY,
-    name                TEXT NOT NULL,
+    voice_profile_id    TEXT NOT NULL REFERENCES voice_profile(id),
+    embedding           BLOB NOT NULL,
+    embedding_model     TEXT NOT NULL,
     created_at          INTEGER NOT NULL,
     user_id             TEXT,
     updated_at          INTEGER,
@@ -1159,6 +1200,11 @@ impl DbHandle {
             // (a code or 'auto') and the auto-detected language when auto ran.
             "ALTER TABLE meeting ADD COLUMN declared_language TEXT",
             "ALTER TABLE meeting ADD COLUMN detected_language TEXT",
+            // Canonical acoustic voiceprint per profile (LUM-0055): f32-LE
+            // blob + model tag (embeddings across model tags never compare).
+            "ALTER TABLE voice_profile ADD COLUMN acoustic_embedding BLOB",
+            "ALTER TABLE voice_profile ADD COLUMN acoustic_embedding_model TEXT",
+            "ALTER TABLE voice_profile ADD COLUMN acoustic_embedding_count INTEGER NOT NULL DEFAULT 0",
         ] {
             let _ = conn.execute(stmt, []);
         }
@@ -6598,6 +6644,161 @@ impl DbHandle {
                 profile_name,
                 identifiers,
             })
+            .collect())
+    }
+
+    // ------------------------------------------------------------------
+    // Acoustic voiceprints (LUM-0055) + negative examples (LUM-0025)
+    // ------------------------------------------------------------------
+
+    /// Persist a profile's canonical acoustic embedding. Count-weighted merge
+    /// with any stored embedding of the SAME model tag; a different model tag
+    /// overwrites (spaces are never mixed — LUM-0055 acceptance criterion).
+    pub fn save_voice_profile_acoustic_embedding(
+        &self,
+        profile_id: &str,
+        embedding: &[f32],
+        model_tag: &str,
+        observation_count: u32,
+    ) -> Result<(), DbError> {
+        if embedding.is_empty() || observation_count == 0 {
+            return Ok(());
+        }
+        let conn = self.conn.lock().unwrap();
+        let existing: Option<(Vec<u8>, Option<String>, i64)> = conn
+            .query_row(
+                "SELECT acoustic_embedding, acoustic_embedding_model, acoustic_embedding_count \
+                 FROM voice_profile WHERE id = ?1 AND deleted_at IS NULL",
+                params![profile_id],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<Vec<u8>>>(0)?.unwrap_or_default(),
+                        r.get(1)?,
+                        r.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((old_blob, old_model, old_count)) = existing else {
+            return Ok(()); // profile gone — nothing to attach to
+        };
+
+        let mut merged = embedding.to_vec();
+        let mut merged_count = i64::from(observation_count);
+        if old_model.as_deref() == Some(model_tag) && !old_blob.is_empty() && old_count > 0 {
+            let old = blob_to_embedding(&old_blob);
+            if old.len() == merged.len() {
+                let (na, nb) = (old_count as f32, observation_count as f32);
+                for (m, o) in merged.iter_mut().zip(old.iter()) {
+                    *m = (*o * na + *m * nb) / (na + nb);
+                }
+                merged_count = old_count.saturating_add(i64::from(observation_count));
+            }
+        }
+        // Re-normalize so cosine math stays valid after the weighted merge.
+        let norm = merged.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if norm > 0.0 {
+            for x in merged.iter_mut() {
+                *x /= norm;
+            }
+        }
+        conn.execute(
+            "UPDATE voice_profile SET acoustic_embedding = ?1, \
+             acoustic_embedding_model = ?2, acoustic_embedding_count = ?3, \
+             updated_at = ?4 WHERE id = ?5",
+            params![
+                embedding_to_blob(&merged),
+                model_tag,
+                merged_count,
+                now_ms(),
+                profile_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Every live profile's canonical embedding for the given model tag:
+    /// `(profile_id, name, embedding)`. Seeds the speaker engine at session
+    /// start; embeddings from other model tags are excluded by design.
+    pub fn get_voice_profile_acoustic_embeddings(
+        &self,
+        model_tag: &str,
+    ) -> Result<Vec<(String, String, Vec<f32>)>, DbError> {
+        let scope = voice_library_stamp_user_id();
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, acoustic_embedding FROM voice_profile \
+             WHERE deleted_at IS NULL AND acoustic_embedding IS NOT NULL \
+               AND acoustic_embedding_model = ?1 \
+               AND (?2 IS NULL OR user_id IS NULL OR user_id = ?2)",
+        )?;
+        let rows = stmt
+            .query_map(params![model_tag, scope], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, name, blob)| (id, name, blob_to_embedding(&blob)))
+            .filter(|(_, _, emb)| !emb.is_empty())
+            .collect())
+    }
+
+    /// Store a correction-time negative example: this embedding is NOT the
+    /// profile's voice (LUM-0025). Device-local; never synced un-encrypted.
+    pub fn insert_voice_profile_negative_embedding(
+        &self,
+        profile_id: &str,
+        embedding: &[f32],
+        model_tag: &str,
+    ) -> Result<(), DbError> {
+        if embedding.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO voice_profile_negative_embedding \
+             (id, voice_profile_id, embedding, embedding_model, created_at, user_id, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?5)",
+            params![
+                uuid::Uuid::new_v4().to_string(),
+                profile_id,
+                embedding_to_blob(embedding),
+                model_tag,
+                now_ms(),
+                voice_library_stamp_user_id(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// All live negative examples for the given model tag, newest first,
+    /// as `(profile_id, embedding)` — seeds the engine at session start.
+    pub fn list_voice_profile_negative_embeddings(
+        &self,
+        model_tag: &str,
+    ) -> Result<Vec<(String, Vec<f32>)>, DbError> {
+        let scope = voice_library_stamp_user_id();
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT voice_profile_id, embedding FROM voice_profile_negative_embedding \
+             WHERE deleted_at IS NULL AND embedding_model = ?1 \
+               AND (?2 IS NULL OR user_id IS NULL OR user_id = ?2) \
+             ORDER BY created_at DESC LIMIT 256",
+        )?;
+        let rows = stmt
+            .query_map(params![model_tag, scope], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows
+            .into_iter()
+            .map(|(pid, blob)| (pid, blob_to_embedding(&blob)))
+            .filter(|(_, emb)| !emb.is_empty())
             .collect())
     }
 

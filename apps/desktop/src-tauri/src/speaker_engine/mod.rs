@@ -25,7 +25,11 @@
 //! (`LiveTranscriptBuffer`) applies to its segment store; recognition
 //! thresholds live in [`gates`] as pure functions.
 
+pub mod embedder;
+pub mod embedding_worker;
+pub mod fbank;
 pub mod gates;
+pub mod turn_audio;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
@@ -113,8 +117,16 @@ pub struct Cluster {
     /// and "Speaker N" ordering. Aliases may differ from this.
     pub label: String,
     pub identity: Identity,
-    /// Accumulated Speechmatics voice-prints awaiting enrollment.
+    /// Accumulated vendor voice-prints awaiting enrollment. EPHEMERAL session
+    /// hints only (LUM-0055 vendor-neutrality invariant) — never identity.
     pub prints: Vec<String>,
+    /// Acoustic voiceprint: running L2-normalized centroid of this cluster's
+    /// turn embeddings from OUR local embedding model (LUM-0055). This is the
+    /// canonical identity space; `prints` is only a cheap prior.
+    pub embedding: Option<Vec<f32>>,
+    /// How many turn embeddings were folded into `embedding`. Authority
+    /// requires `gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY`.
+    pub embedding_count: u32,
     pub created_at: i64,
     pub updated_at: Option<i64>,
 }
@@ -141,6 +153,31 @@ pub struct MergeEffect {
     pub orphan_id: String,
     pub canonical_id: String,
     pub reason: String,
+}
+
+/// Outcome of feeding a turn embedding to a label (LUM-0055).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnEmbeddingOutcome {
+    /// Cluster that absorbed the embedding (the fork when one happened).
+    pub cluster_id: String,
+    /// A fresh cluster was forked: the audio says this label now carries a
+    /// different physical voice than the cluster's established centroid.
+    pub forked: bool,
+}
+
+/// Verdict of an acoustic voice-library match for a cluster (LUM-0055
+/// D-SPK-2 core). `Unknown` is a real answer: below-threshold or ambiguous
+/// evidence must surface as "unknown speaker", never a guessed name.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LibraryMatchVerdict {
+    /// Confident, unambiguous acoustic match against one enrolled profile.
+    Match { profile_id: String, cosine: f32 },
+    /// Candidates exist but none clears the confidence gate (or the best is
+    /// blocked by negative evidence / too close to the runner-up).
+    Unknown,
+    /// The cluster has no authority-grade centroid yet — acoustic layer
+    /// cannot answer either way.
+    NoEvidence,
 }
 
 /// Outcome of feeding a SpeakersResult print batch to a label.
@@ -193,6 +230,31 @@ struct EngineState {
     active_partial: Option<String>,
     /// Next ordinal for engine-allocated wire-label clusters (`L{n}`).
     next_wire_ordinal: u32,
+    /// Canonical acoustic embedding per enrolled voice profile (LUM-0055),
+    /// seeded from the voice library at session start. Lets `recognize`
+    /// veto a string/wire match whose audio contradicts the enrollment.
+    profile_embeddings: HashMap<String, Vec<f32>>,
+    /// Negative acoustic examples per voice profile (LUM-0025 continuous
+    /// learning): embeddings the user asserted are NOT this profile's voice.
+    /// Seeded from the DB at session start; grown by corrections.
+    profile_negatives: HashMap<String, Vec<Vec<f32>>>,
+    /// Correction-time negatives awaiting persistence — drained by the
+    /// caller (pipeline) which owns DB I/O.
+    pending_negative_persist: Vec<(String, Vec<f32>)>,
+}
+
+/// Cap on stored negative examples per profile — oldest are dropped. Keeps
+/// the match loop cheap and bounds the effect of ancient corrections.
+const MAX_NEGATIVES_PER_PROFILE: usize = 16;
+
+/// L2-normalize in place; leaves an all-zero vector untouched.
+fn l2_normalize(v: &mut [f32]) {
+    let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if norm > 0.0 {
+        for x in v.iter_mut() {
+            *x /= norm;
+        }
+    }
 }
 
 /// Single source of truth for speaker identity during a live session.
@@ -212,6 +274,9 @@ impl SpeakerEngine {
                 correction_detached: HashSet::new(),
                 active_partial: None,
                 next_wire_ordinal: 0,
+                profile_embeddings: HashMap::new(),
+                profile_negatives: HashMap::new(),
+                pending_negative_persist: Vec::new(),
             }),
         }
     }
@@ -300,6 +365,8 @@ impl SpeakerEngine {
                 label: label.to_string(),
                 identity,
                 prints: Vec::new(),
+                embedding: None,
+                embedding_count: 0,
                 created_at: now_ms(),
                 updated_at: None,
             },
@@ -451,6 +518,265 @@ impl SpeakerEngine {
     }
 
     // ------------------------------------------------------------------
+    // Acoustic authority (LUM-0055)
+    // ------------------------------------------------------------------
+
+    /// Feed a turn's acoustic embedding for `label`. The embedding is
+    /// L2-normalized and folded into the label's cluster centroid — unless
+    /// the cluster already carries an authority-grade centroid and the turn
+    /// is confidently a DIFFERENT voice, in which case the label forks onto
+    /// a fresh cluster seeded with this embedding (the vendor is writing two
+    /// people under one label — live D-SPK-1). Labels re-pointed by a
+    /// correction or merge never fork; a human already asserted the voice.
+    ///
+    /// Never creates a cluster for an unseen label: embeddings trail finals,
+    /// so a missing label means the turn was already superseded.
+    pub fn observe_turn_embedding(
+        &self,
+        label: &str,
+        embedding: &[f32],
+    ) -> Option<TurnEmbeddingOutcome> {
+        if embedding.is_empty() || embedding.iter().all(|x| *x == 0.0) {
+            return None;
+        }
+        let cluster_id = self.cluster_id_for_label(label)?;
+        let mut incoming = embedding.to_vec();
+        l2_normalize(&mut incoming);
+
+        let mut st = self.write();
+        let label_key = label.trim().to_string();
+        let should_fork = !st.routed_labels.contains(&label_key)
+            && st.clusters.get(&cluster_id).is_some_and(|c| {
+                c.embedding.as_deref().is_some_and(|centroid| {
+                    gates::should_fork_on_embedding(
+                        gates::CentroidEvidence {
+                            centroid,
+                            count: c.embedding_count,
+                        },
+                        &incoming,
+                    )
+                })
+            });
+
+        if should_fork {
+            let fork_label = Self::next_fork_label(&st);
+            let fork_id = Self::insert_cluster(&mut st, &fork_label, Identity::Anonymous);
+            if let Some(c) = st.clusters.get_mut(&fork_id) {
+                c.embedding = Some(incoming);
+                c.embedding_count = 1;
+            }
+            st.alias_index.insert(label_key, fork_id.clone());
+            log::info!(
+                "[speaker-engine] acoustic fork: label '{label}' re-pointed to fresh \
+                 cluster '{fork_label}' (turn embedding confidently distinct from the \
+                 cluster centroid — vendor writing two voices under one label)",
+            );
+            return Some(TurnEmbeddingOutcome {
+                cluster_id: fork_id,
+                forked: true,
+            });
+        }
+
+        let c = st.clusters.get_mut(&cluster_id)?;
+        match c.embedding.as_mut() {
+            None => {
+                c.embedding = Some(incoming);
+                c.embedding_count = 1;
+            }
+            Some(centroid) if centroid.len() == incoming.len() => {
+                let n = c.embedding_count as f32;
+                for (acc, x) in centroid.iter_mut().zip(incoming.iter()) {
+                    *acc = (*acc * n + *x) / (n + 1.0);
+                }
+                l2_normalize(centroid);
+                c.embedding_count = c.embedding_count.saturating_add(1);
+            }
+            Some(_) => {
+                // Dimension mismatch — embedding-model change mid-session.
+                // The turn wins nothing; keep the established centroid.
+                log::warn!(
+                    "[speaker-engine] dropping turn embedding for '{label}': dimension \
+                     mismatch with the cluster centroid (embedding model changed?)",
+                );
+                return None;
+            }
+        }
+        Some(TurnEmbeddingOutcome {
+            cluster_id,
+            forked: false,
+        })
+    }
+
+    /// The cluster's acoustic centroid and observation count, when present.
+    pub fn embedding_for_cluster(&self, cluster_id: &str) -> Option<(Vec<f32>, u32)> {
+        let st = self.read();
+        let c = st.clusters.get(cluster_id)?;
+        c.embedding.as_ref().map(|e| (e.clone(), c.embedding_count))
+    }
+
+    /// Acoustic voice-library match for a cluster (D-SPK-2 decision point).
+    /// `candidates` are `(profile_id, stored_embedding)` pairs the caller
+    /// loaded from the voice library. Precision-first: the best candidate
+    /// must clear [`gates::MIN_ACOUSTIC_COSINE_FOR_MATCH`], beat the
+    /// runner-up by [`gates::MIN_ACOUSTIC_RUNNER_UP_MARGIN`], and not sit in
+    /// negative-example territory for that profile — otherwise `Unknown`.
+    pub fn acoustic_library_match(
+        &self,
+        cluster_id: &str,
+        candidates: &[(String, Vec<f32>)],
+    ) -> LibraryMatchVerdict {
+        let st = self.read();
+        let Some(c) = st.clusters.get(cluster_id) else {
+            return LibraryMatchVerdict::NoEvidence;
+        };
+        let Some(centroid) = c.embedding.as_deref() else {
+            return LibraryMatchVerdict::NoEvidence;
+        };
+        if c.embedding_count < gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY {
+            return LibraryMatchVerdict::NoEvidence;
+        }
+        if candidates.is_empty() {
+            return LibraryMatchVerdict::NoEvidence;
+        }
+
+        let mut best: Option<(f32, &str)> = None;
+        let mut second: f32 = -1.0;
+        for (profile_id, stored) in candidates {
+            let cos = gates::cosine_similarity(centroid, stored);
+            match best {
+                Some((b, _)) if cos > b => {
+                    second = b;
+                    best = Some((cos, profile_id.as_str()));
+                }
+                Some(_) => {
+                    if cos > second {
+                        second = cos;
+                    }
+                }
+                None => best = Some((cos, profile_id.as_str())),
+            }
+        }
+        let Some((best_cos, best_profile)) = best else {
+            return LibraryMatchVerdict::NoEvidence;
+        };
+
+        // Continuous learning (LUM-0025): a past correction saying "this
+        // voice is NOT that profile" blocks a repeat of the same mistake.
+        if let Some(negatives) = st.profile_negatives.get(best_profile) {
+            if gates::negative_evidence_blocks_match(centroid, negatives) {
+                log::info!(
+                    "[speaker-engine] acoustic library match for cluster {cluster_id} \
+                     blocked by negative evidence on profile {best_profile} — staying unknown",
+                );
+                return LibraryMatchVerdict::Unknown;
+            }
+        }
+
+        match gates::acoustic_match(
+            best_cos,
+            second,
+            gates::MIN_ACOUSTIC_COSINE_FOR_MATCH,
+            gates::MIN_ACOUSTIC_RUNNER_UP_MARGIN,
+        ) {
+            gates::AcousticVerdict::Match => LibraryMatchVerdict::Match {
+                profile_id: best_profile.to_string(),
+                cosine: best_cos,
+            },
+            gates::AcousticVerdict::Unknown => LibraryMatchVerdict::Unknown,
+        }
+    }
+
+    /// Seed the canonical voice-library embeddings (one per profile) from
+    /// the DB at session start. These power the D-SPK-2 veto in `recognize`
+    /// and are the candidate set for [`Self::acoustic_library_match`].
+    pub fn load_profile_embeddings(&self, embeddings: Vec<(String, Vec<f32>)>) {
+        let mut st = self.write();
+        for (profile_id, mut emb) in embeddings {
+            if emb.is_empty() {
+                continue;
+            }
+            l2_normalize(&mut emb);
+            st.profile_embeddings.insert(profile_id, emb);
+        }
+    }
+
+    /// `(profile_id, embedding)` candidate list for acoustic library
+    /// matching, from the seeded voice-library embeddings.
+    pub fn profile_embedding_candidates(&self) -> Vec<(String, Vec<f32>)> {
+        self.read()
+            .profile_embeddings
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    /// Seed negative acoustic examples persisted from earlier sessions.
+    pub fn load_profile_negatives(&self, negatives: Vec<(String, Vec<f32>)>) {
+        let mut st = self.write();
+        for (profile_id, mut emb) in negatives {
+            if emb.is_empty() {
+                continue;
+            }
+            l2_normalize(&mut emb);
+            let bucket = st.profile_negatives.entry(profile_id).or_default();
+            bucket.push(emb);
+            let overflow = bucket.len().saturating_sub(MAX_NEGATIVES_PER_PROFILE);
+            if overflow > 0 {
+                bucket.drain(0..overflow);
+            }
+        }
+    }
+
+    /// Record that `cluster_id`'s voice is NOT `wrong_profile_id` (the user
+    /// corrected an auto-attachment). The cluster's centroid becomes a
+    /// negative example for that profile — in memory immediately, and queued
+    /// for the caller to persist.
+    pub fn record_correction_negative(&self, cluster_id: &str, wrong_profile_id: &str) -> bool {
+        let wrong_profile_id = wrong_profile_id.trim();
+        if wrong_profile_id.is_empty() {
+            return false;
+        }
+        let mut st = self.write();
+        let Some(centroid) = st
+            .clusters
+            .get(cluster_id)
+            .and_then(|c| c.embedding.clone())
+        else {
+            return false;
+        };
+        let bucket = st
+            .profile_negatives
+            .entry(wrong_profile_id.to_string())
+            .or_default();
+        bucket.push(centroid.clone());
+        let overflow = bucket.len().saturating_sub(MAX_NEGATIVES_PER_PROFILE);
+        if overflow > 0 {
+            bucket.drain(0..overflow);
+        }
+        st.pending_negative_persist
+            .push((wrong_profile_id.to_string(), centroid));
+        log::info!(
+            "[speaker-engine] recorded negative example: cluster {cluster_id} is NOT \
+             profile {wrong_profile_id}",
+        );
+        true
+    }
+
+    /// Correction-time negatives awaiting DB persistence (drained).
+    pub fn drain_pending_negative_examples(&self) -> Vec<(String, Vec<f32>)> {
+        std::mem::take(&mut self.write().pending_negative_persist)
+    }
+
+    fn centroid_evidence(c: &Cluster) -> Option<gates::CentroidEvidence<'_>> {
+        c.embedding
+            .as_deref()
+            .map(|centroid| gates::CentroidEvidence {
+                centroid,
+                count: c.embedding_count,
+            })
+    }
+
+    // ------------------------------------------------------------------
     // Recognition (single decision point)
     // ------------------------------------------------------------------
 
@@ -478,6 +804,28 @@ impl SpeakerEngine {
         let Some(cluster) = st.clusters.get(&cluster_id) else {
             return RecognitionOutcome::Refused;
         };
+
+        // Acoustic D-SPK-2 veto: the vendor's strings/biometric matcher claim
+        // this cluster IS `profile_id`, but when the cluster's own acoustic
+        // centroid confidently contradicts the profile's enrolled embedding,
+        // the name must NOT be attached — a wrong name is strictly worse
+        // than "unknown". Silent when either side lacks acoustic evidence.
+        if let (Some(centroid_ev), Some(profile_emb)) = (
+            Self::centroid_evidence(cluster),
+            st.profile_embeddings.get(profile_id),
+        ) {
+            if centroid_ev.count >= gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY
+                && gates::cosine_similarity(centroid_ev.centroid, profile_emb)
+                    < gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT
+            {
+                log::warn!(
+                    "[speaker-engine] recognition refused for label '{label}': cluster \
+                     audio confidently contradicts profile {profile_id}'s enrolled \
+                     voice — keeping the speaker unknown instead of guessing a name",
+                );
+                return RecognitionOutcome::Refused;
+            }
+        }
 
         // Lattice: manual identity is terminal. The only permitted automatic
         // upgrade is attaching the profile to a manually-named cluster whose
@@ -530,6 +878,26 @@ impl SpeakerEngine {
             .find(|c| c.id != cluster_id && c.identity.profile_id() == Some(profile_id))
             .map(|c| (c.id.clone(), c.prints.clone()));
         if let Some((canonical_id, canonical_prints)) = canonical {
+            // Acoustic authority (LUM-0055): when both clusters carry
+            // authority-grade centroids that are confidently DIFFERENT
+            // voices, the merge is refused no matter what the vendor's
+            // strings or biometric matcher claim — the audio outranks them.
+            let acoustic_veto = gates::acoustic_veto_on_merge(
+                st.clusters
+                    .get(&cluster_id)
+                    .and_then(Self::centroid_evidence),
+                st.clusters
+                    .get(&canonical_id)
+                    .and_then(Self::centroid_evidence),
+            );
+            if acoustic_veto {
+                log::warn!(
+                    "[speaker-engine] recognition merge refused for label '{label}': \
+                     acoustic centroids say these are two different people even though \
+                     profile {profile_id} matched both — leaving this cluster anonymous",
+                );
+                return RecognitionOutcome::Refused;
+            }
             let dup_prints = st
                 .clusters
                 .get(&cluster_id)
@@ -687,6 +1055,8 @@ impl SpeakerEngine {
                         label: label.to_string(),
                         identity,
                         prints: Vec::new(),
+                        embedding: None,
+                        embedding_count: 0,
                         created_at: now_ms(),
                         updated_at: None,
                     },
@@ -789,12 +1159,38 @@ impl SpeakerEngine {
         }
         let orphan_prints = orphan.prints.clone();
         let orphan_label = orphan.label.clone();
+        let orphan_embedding = orphan.embedding.clone();
+        let orphan_embedding_count = orphan.embedding_count;
 
         st.clusters.remove(from_id);
         if let Some(c) = st.clusters.get_mut(into_id) {
             for p in orphan_prints {
                 if !c.prints.iter().any(|e| e == &p) {
                     c.prints.push(p);
+                }
+            }
+            // The merged person's acoustic evidence travels with the merge:
+            // count-weighted centroid fold (or adoption when the canonical
+            // side had none). Dimension mismatch keeps the canonical side.
+            if let Some(orphan_emb) = orphan_embedding {
+                match c.embedding.as_mut() {
+                    None => {
+                        c.embedding = Some(orphan_emb);
+                        c.embedding_count = orphan_embedding_count;
+                    }
+                    Some(centroid) if centroid.len() == orphan_emb.len() => {
+                        let n_a = c.embedding_count as f32;
+                        let n_b = orphan_embedding_count as f32;
+                        if n_a + n_b > 0.0 {
+                            for (acc, x) in centroid.iter_mut().zip(orphan_emb.iter()) {
+                                *acc = (*acc * n_a + *x * n_b) / (n_a + n_b);
+                            }
+                            l2_normalize(centroid);
+                            c.embedding_count =
+                                c.embedding_count.saturating_add(orphan_embedding_count);
+                        }
+                    }
+                    Some(_) => {}
                 }
             }
             c.updated_at = Some(now_ms());
@@ -890,6 +1286,14 @@ impl SpeakerEngine {
                 }
                 // Don't second-guess two explicit user actions.
                 if a.identity.is_manual() && b.identity.is_manual() {
+                    continue;
+                }
+                // Acoustic authority (LUM-0055): confidently distinct
+                // centroids can never consolidate, whatever the prints say.
+                if gates::acoustic_veto_on_merge(
+                    Self::centroid_evidence(a),
+                    Self::centroid_evidence(b),
+                ) {
                     continue;
                 }
                 if !gates::prints_suggest_same_cluster(&a.prints, &b.prints) {

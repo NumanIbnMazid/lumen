@@ -9,6 +9,7 @@ import {
 } from 'react';
 import type { HtmlMediaClockMs } from '../hooks/useHtmlMediaClock.js';
 import { useSpeakers } from '../hooks/useSpeakers.js';
+import { useStickySpeakerNumbering } from '../hooks/useStickySpeakerNumbering.js';
 import { useTranscriptFinals, useTranscriptPartial } from '../hooks/useTranscript.js';
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import {
@@ -360,10 +361,13 @@ export function LiveTranscript({
   // on their first line, even before the debounced speaker-strip refresh lands.
   const livePartialSpeakerId =
     livePartialSegment?.speakerId ?? livePartialSegment?.speaker_id ?? null;
-  const order = useMemo(
+  const snapshotOrder = useMemo(
     () => speakerNumberingOrder(speakers, [...speakerOrder(finalSentences), livePartialSpeakerId]),
     [speakers, finalSentences, livePartialSpeakerId]
   );
+  // Session-sticky: once numbered, a speaker keeps their "Speaker N" even when
+  // a backend fork/merge/evidence-filter reshuffles the snapshot (LUM-0055).
+  const order = useStickySpeakerNumbering(meetingId, snapshotOrder);
 
   // `transcriptTailMs` is used for playback timeline math. Partials extend the
   // tail by at most a few hundred ms — well within the rounding playback uses —

@@ -357,6 +357,24 @@ fn enroll_speaker_voice_prints(
     profile_id: &str,
     live_buf: Option<&crate::live_transcript_buffer::LiveTranscriptBuffer>,
 ) {
+    // Acoustic enrollment (LUM-0055): a rename/link is a user assertion that
+    // this cluster IS this person — the cluster's acoustic centroid becomes
+    // (or reinforces) the profile's canonical voiceprint. This is the
+    // vendor-neutral identity of record; the vendor prints below are only a
+    // cheap prior.
+    if let Some(buf) = live_buf {
+        if let Some((embedding, count)) = buf.embedding_for_speaker(speaker_id) {
+            if let Err(e) = db.save_voice_profile_acoustic_embedding(
+                profile_id,
+                &embedding,
+                crate::speaker_engine::embedder::EMBEDDING_MODEL_TAG,
+                count,
+            ) {
+                log::warn!("[lumen] saving acoustic voiceprint on enrollment failed: {e}");
+            }
+        }
+    }
+
     let mut identifiers = db
         .get_pending_speechmatics_identifiers_for_speaker(speaker_id)
         .unwrap_or_default();
@@ -1042,6 +1060,22 @@ fn reassign_meeting_speaker_impl(
 
     apply_live_and_disk_speaker_merge(meeting_id, &from_speaker_id, &target, db, audio, REASON)?;
 
+    // Continuous learning (LUM-0025, acoustic form): the live redirect above
+    // may have recorded "this voice is NOT profile X" negatives when it
+    // folded away a wrongly auto-matched cluster. Persist them so the same
+    // mistake is blocked in every future session, not just this one.
+    if let Some(buf) = audio.live_transcript_if_matches(meeting_id) {
+        for (wrong_profile_id, embedding) in buf.drain_pending_negative_examples() {
+            if let Err(e) = db.insert_voice_profile_negative_embedding(
+                &wrong_profile_id,
+                &embedding,
+                crate::speaker_engine::embedder::EMBEDDING_MODEL_TAG,
+            ) {
+                log::warn!("[lumen] persisting speaker negative example failed: {e}");
+            }
+        }
+    }
+
     db.set_speaker_match_source(&target.id, "manual")
         .map_err(|e| e.to_string())?;
 
@@ -1054,6 +1088,19 @@ fn reassign_meeting_speaker_impl(
         // mid-session is blocked (or merged) immediately.
         if let Some(buf) = audio.live_transcript_if_matches(meeting_id) {
             buf.apply_voice_profile_link_in_buffer(&target.id, vp_id);
+            // Acoustic enrollment (LUM-0055): the user just asserted this
+            // cluster IS this person — the cluster's centroid becomes (or
+            // reinforces) the profile's canonical voiceprint.
+            if let Some((embedding, count)) = buf.embedding_for_speaker(&target.id) {
+                if let Err(e) = db.save_voice_profile_acoustic_embedding(
+                    vp_id,
+                    &embedding,
+                    crate::speaker_engine::embedder::EMBEDDING_MODEL_TAG,
+                    count,
+                ) {
+                    log::warn!("[lumen] saving acoustic voiceprint failed: {e}");
+                }
+            }
         }
         // Corrective move (LUM-0025): a whole-cluster merge / assign-to-voice is
         // a user assertion. Repoint the drained prints onto the chosen profile

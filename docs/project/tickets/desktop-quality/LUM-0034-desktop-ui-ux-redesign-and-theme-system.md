@@ -95,3 +95,29 @@ None for planning. Any implementation ticket that changes data shapes must updat
 - 2026-07-06 — Phase D (start, devkit loop, commit 5a4429b): LanguageChip built — languageLabel()
   helper + read-only chip surfacing the detected language for auto ("Auto · Bengali"). 367 desktop
   tests. Next: place it on session detail + thread detectedLanguage from the LUM-0051 batch response.
+- 2026-07-09 — **Phase E (start): Speaker Studio identity surfacing.** With the
+  LUM-0055 acoustic engine now producing a real **Unknown** state (below-threshold voices are never
+  guessed), the `/speakers` surface was renamed "Voices Library" → **Speaker Studio** (matches IA
+  doc §3) and given a token-driven `SpeakerIdentityLegend` component that surfaces the engine's three
+  identity states to users — Recognised (auto acoustic match) / Confirmed (user-named, engine trains
+  against it) / Unidentified (confidence gate declined to guess). Reuses the existing
+  `matchStatusLabel` vocabulary (`speakerDisplay.ts`) so the strip, transcript chips, and Studio all
+  speak one language. Pure presentational (renders in tests) + `SpeakerIdentityLegend.test.tsx`
+  mirroring the Automations view-test pattern. Per D2 this is re-skin + surfacing, not a rewrite —
+  `VoicesLibraryPage` logic untouched. **Verification pending (owner machine):** the Cowork sandbox
+  shell is disk-wedged this session so vitest/tsc could not run; the new test rides
+  `scripts/verify-speaker-acoustic.sh` / `pnpm --filter @lumen/desktop typecheck`. **Remaining phase E:**
+  the low-confidence **repair queue** (needs a new IPC surfacing per-attribution confidence + a
+  per-speaker audio-snippet command — today only whole-meeting WAV playback exists) and the
+  sound-clip one-click naming UX.
+- 2026-07-09 — **Phase E cont'd: Speaker Studio first-run empty state.** Implements the
+  "empty states are features" design principle (desktop-ia-design.md §Cross-cutting):
+  `SpeakerStudioEmptyState` renders only when the library is genuinely empty (0 profiles, not a
+  search miss) with a record → name → recognise onboarding that explains how the acoustic engine
+  builds the library, plus an optional "Go to Live meeting" CTA. Gated the master/detail grid behind
+  it in `VoicesLibrary.tsx`; the existing "No matching profiles" copy now correctly means only a
+  search miss. Pure presentational + `SpeakerStudioEmptyState.test.tsx`. Still owner-verify-pending
+  (**the acoustic-engine + Speaker
+  Studio work remains UNCOMMITTED on `redesign/phase-2` and the GitHub board is NOT yet updated**
+  because git/gh need the shell). First action next working session: commit + push, then mirror to
+  the GitHub "Lumen Redesign" board.

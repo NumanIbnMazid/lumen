@@ -17,7 +17,14 @@
 // and labels ground truth (separate step).
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { decryptFile, loadKey } from './lib/decrypt.mjs';
@@ -152,10 +159,34 @@ function main() {
     `found ${encFiles.length} encrypted recordings; ingesting ${selected.length}\n`
   );
 
+  // Resume support: decrypt + ffprobe + volumedetect are expensive on 70+
+  // meetings, and an interrupted run previously lost all progress (the
+  // manifest is only written at the end). Cache each meeting's probe result
+  // incrementally and reuse it when the decrypted audio is already on disk.
+  const cachePath = join(out, 'probe-cache.json');
+  let probeCache = {};
+  try {
+    if (existsSync(cachePath)) probeCache = JSON.parse(readFileSync(cachePath, 'utf8'));
+  } catch {
+    probeCache = {};
+  }
+  const saveCache = () =>
+    writeFileSync(cachePath, `${JSON.stringify(probeCache, null, 2)}\n`);
+
   const clips = [];
   for (const enc of selected) {
     const meetingId = basename(enc).replace(/\.wav\.enc$/, '');
     const decWav = join(rawDir, `${meetingId}.wav`);
+    const cached = probeCache[meetingId];
+    if (
+      cached &&
+      existsSync(decWav) &&
+      (cached.clipPath == null || existsSync(cached.clipPath))
+    ) {
+      clips.push(cached);
+      process.stderr.write(`  cached ${meetingId}\n`);
+      continue;
+    }
     try {
       if (!existsSync(decWav)) {
         const plain = decryptFile(enc, key);
@@ -174,7 +205,7 @@ function main() {
       // No usable audio (silent or an aborted <30s session) — record why, but
       // don't slice or send it to vendors.
       const reason = loud.empty ? 'silent' : 'too-short';
-      clips.push({
+      const entry = {
         meetingId,
         clipPath: null,
         sourceWav: decWav,
@@ -188,7 +219,10 @@ function main() {
         hasCodeSwitch: null,
         noisy: null,
         consent: false,
-      });
+      };
+      clips.push(entry);
+      probeCache[meetingId] = entry;
+      saveCache();
       process.stderr.write(
         `  EMPTY ${meetingId} (${Math.round(meta.durationSec)}s, mean ${loud.meanDb ?? '?'} dB, ${reason}) — skipped\n`
       );
@@ -207,7 +241,7 @@ function main() {
       }
     }
 
-    clips.push({
+    const entry = {
       meetingId,
       clipPath,
       sourceWav: decWav,
@@ -221,7 +255,10 @@ function main() {
       hasCodeSwitch: null,
       noisy: null,
       consent: null, // true once cleared to send to vendors
-    });
+    };
+    clips.push(entry);
+    probeCache[meetingId] = entry;
+    saveCache();
     process.stderr.write(
       `  ok ${meetingId} (${Math.round(meta.durationSec)}s src → ${Math.round(clipSeconds)}s clip, mean ${loud.meanDb ?? '?'} dB)\n`
     );

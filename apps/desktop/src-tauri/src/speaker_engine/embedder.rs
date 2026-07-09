@@ -1,0 +1,159 @@
+//! Local acoustic speaker-embedding model (LUM-0055).
+//!
+//! Turns a speech turn (16 kHz mono f32 PCM) into a fixed-length,
+//! L2-normalized voice embedding using an ONNX speaker-verification model
+//! executed by `ort` (ONNX Runtime). This embedding space is the CANONICAL
+//! speaker identity for Lumen — vendor diarization labels are ephemeral
+//! session hints only, never identity (owner directive, LUM-0055).
+//!
+//! Model: 3D-Speaker CAM++ zh/en "advanced" speaker-verification export
+//! published by the sherpa-onnx project (Apache-2.0), chosen because it is
+//! multilingual (matches Lumen's Bengali/English meetings better than
+//! voxceleb-English-only exports), small (~28 MB), and needs NO HuggingFace
+//! token — a plain GitHub release download. The embedding-model choice is
+//! ACCURACY-gated by the LUM-0056 bakeoff; swapping models later only means
+//! replacing the file + bumping `EMBEDDING_MODEL_TAG` (old embeddings are
+//! invalidated by tag mismatch, never silently cross-compared).
+//!
+//! All inference is on-device; embeddings never leave the machine
+//! un-encrypted (cross-device sync is LUM-0057, E2E-encrypted).
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use ort::session::Session;
+use ort::value::Tensor;
+
+use super::fbank::{apply_cmn, FbankComputer, NUM_BINS};
+
+/// Where the model lives on disk.
+pub const EMBEDDING_MODEL_FILE: &str = "speaker-embedding-campplus-zh-en-advanced.onnx";
+/// Public, token-free download source (sherpa-onnx model zoo release).
+pub const EMBEDDING_MODEL_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx";
+/// Persisted next to every stored embedding; embeddings with a different tag
+/// are never cosine-compared (one canonical space — LUM-0055 acceptance).
+pub const EMBEDDING_MODEL_TAG: &str = "campplus-zh-en-advanced-v1";
+/// Expected embedding dimension for the CAM++ export.
+pub const EMBEDDING_DIM: usize = 192;
+
+/// Shortest turn worth embedding, in samples @ 16 kHz (1.2 s). Mirrors
+/// `gates::MIN_TURN_SECONDS_FOR_EMBEDDING`.
+pub const MIN_EMBED_SAMPLES: usize = 19_200;
+/// Longest slice fed to the model (12 s @ 16 kHz) — longer turns are
+/// truncated from the front; CAM++ accuracy saturates well before this.
+pub const MAX_EMBED_SAMPLES: usize = 192_000;
+
+/// `~/.lumen/models/<EMBEDDING_MODEL_FILE>`
+pub fn embedding_model_path() -> Option<PathBuf> {
+    dirs::home_dir().map(|h| h.join(".lumen").join("models").join(EMBEDDING_MODEL_FILE))
+}
+
+/// Download the model if it is not on disk yet (blocking; call from a worker
+/// thread). Atomic: downloads to a `.part` file, verifies non-trivial size,
+/// then renames into place.
+pub fn ensure_embedding_model_available() -> Result<PathBuf, String> {
+    let path = embedding_model_path().ok_or_else(|| "no home directory".to_string())?;
+    if path.is_file() {
+        return Ok(path);
+    }
+    let dir = path
+        .parent()
+        .ok_or_else(|| "model path has no parent".to_string())?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("create models dir: {e}"))?;
+    log::info!("[speaker-embedder] downloading embedding model ({EMBEDDING_MODEL_URL})");
+    let resp = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(600))
+        .build()
+        .map_err(|e| format!("http client: {e}"))?
+        .get(EMBEDDING_MODEL_URL)
+        .send()
+        .map_err(|e| format!("model download failed: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("model download failed: {e}"))?;
+    let bytes = resp
+        .bytes()
+        .map_err(|e| format!("model download read: {e}"))?;
+    if bytes.len() < 1_000_000 {
+        return Err(format!(
+            "model download suspiciously small ({} bytes) — refusing to install",
+            bytes.len()
+        ));
+    }
+    let part = path.with_extension("onnx.part");
+    std::fs::write(&part, &bytes).map_err(|e| format!("write model: {e}"))?;
+    std::fs::rename(&part, &path).map_err(|e| format!("install model: {e}"))?;
+    log::info!(
+        "[speaker-embedder] embedding model installed ({} MB)",
+        bytes.len() / (1024 * 1024)
+    );
+    Ok(path)
+}
+
+/// ONNX speaker-embedding model + fbank front end. `Session::run` needs
+/// `&mut`, so the session sits behind a `Mutex`; turns are embedded one at a
+/// time on the embedding worker thread anyway.
+pub struct SpeakerEmbedder {
+    session: Mutex<Session>,
+    fbank: FbankComputer,
+}
+
+impl SpeakerEmbedder {
+    pub fn load(model_path: &Path) -> Result<Self, String> {
+        let session = Session::builder()
+            .map_err(|e| format!("ort session builder: {e}"))?
+            .commit_from_file(model_path)
+            .map_err(|e| format!("load embedding model {}: {e}", model_path.display()))?;
+        Ok(Self {
+            session: Mutex::new(session),
+            fbank: FbankComputer::new(),
+        })
+    }
+
+    /// Embed one speech turn (16 kHz mono, samples in [-1, 1]).
+    /// Returns an L2-normalized `EMBEDDING_DIM` vector, or `None` when the
+    /// turn is too short / too quiet to carry a reliable voice signature.
+    pub fn embed_turn_16k(&self, samples: &[f32]) -> Result<Option<Vec<f32>>, String> {
+        if samples.len() < MIN_EMBED_SAMPLES {
+            return Ok(None);
+        }
+        let samples = if samples.len() > MAX_EMBED_SAMPLES {
+            &samples[samples.len() - MAX_EMBED_SAMPLES..]
+        } else {
+            samples
+        };
+        // Silence gate: RMS below -55 dBFS carries no voice.
+        let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt();
+        if rms < 0.0018 {
+            return Ok(None);
+        }
+
+        let mut feats = self.fbank.compute(samples);
+        let frames = feats.len() / NUM_BINS;
+        if frames < 25 {
+            return Ok(None);
+        }
+        apply_cmn(&mut feats);
+
+        let input = Tensor::from_array(([1usize, frames, NUM_BINS], feats))
+            .map_err(|e| format!("build input tensor: {e}"))?;
+        let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        let outputs = session
+            .run(ort::inputs![input])
+            .map_err(|e| format!("embedding inference: {e}"))?;
+        let (_, data) = outputs[0]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| format!("read embedding output: {e}"))?;
+        if data.is_empty() {
+            return Err("embedding model returned an empty tensor".into());
+        }
+        let mut emb = data.to_vec();
+        let norm = emb.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if norm <= 0.0 {
+            return Ok(None);
+        }
+        for x in emb.iter_mut() {
+            *x /= norm;
+        }
+        Ok(Some(emb))
+    }
+}

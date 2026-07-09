@@ -1,6 +1,7 @@
 import { type ReactNode, type RefObject, memo, useCallback, useMemo } from 'react';
 import { useIncrementalGroupedSentences } from '../hooks/useIncrementalGroupedSentences.js';
 import { useSpeakers } from '../hooks/useSpeakers.js';
+import { useStickySpeakerNumbering } from '../hooks/useStickySpeakerNumbering.js';
 import { useTranscriptFinals, useTranscriptPartial } from '../hooks/useTranscript.js';
 import { speakerCaptionName, speakerNumberingOrder } from '../lib/speakerDisplay.js';
 import {
@@ -79,12 +80,15 @@ export const LiveTranscriptCaptionCore = memo(function LiveTranscriptCaptionCore
   // in-flight partial) so a freshly-heard speaker is numbered on their first
   // line, even before the debounced speaker-strip refresh lands.
   const partialSpeakerId = partialStructure?.speakerId ?? partialStructure?.speaker_id ?? null;
-  const order = useMemo(() => {
+  const snapshotOrder = useMemo(() => {
     return speakerNumberingOrder(liveSpeakers.speakers, [
       ...speakerOrder(finalSentences),
       partialSpeakerId,
     ]);
   }, [finalSentences, liveSpeakers.speakers, partialSpeakerId]);
+  // Session-sticky: once numbered, a speaker keeps their "Speaker N" even when
+  // a backend fork/merge/evidence-filter reshuffles the snapshot (LUM-0055).
+  const order = useStickySpeakerNumbering(meetingId, snapshotOrder);
 
   const speakerLabelsRevision = useMemo(
     () => speakerLabelsFingerprint(liveSpeakers.speakers),

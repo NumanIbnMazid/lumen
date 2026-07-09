@@ -38,6 +38,13 @@ uuid = { version = "1", features = ["v4"] }
 # Cross-platform user home (~/.lumen vs %USERPROFILE%\.lumen)
 dirs = "5"
 
+# Local speaker-embedding inference (LUM-0055) — ONNX Runtime bindings.
+# Pinned to an exact rc: the 2.0 API surface shifts between rcs and the
+# embedder is written against rc.10 (Session::builder / commit_from_file,
+# ort::inputs!, Value::try_extract_tensor). Default features pull a prebuilt
+# onnxruntime at build time.
+ort = { version = "=2.0.0-rc.10" }
+
 # Optional `.env` for local dev (see repo `.env.example`)
 dotenvy = "0.15"
 

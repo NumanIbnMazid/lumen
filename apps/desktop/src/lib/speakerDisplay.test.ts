@@ -8,6 +8,7 @@ import {
   speakerMatchStatus,
   speakerNumberingOrder,
   stableSpeakerOrder,
+  stickyNumberingOrder,
 } from './speakerDisplay.js';
 
 function speaker(overrides: Partial<Speaker> = {}): Speaker {
@@ -114,5 +115,30 @@ describe('speakerDisplay', () => {
       expect(order).toEqual(['sp-x', 'sp-y']);
       expect(speakerCaptionName('sp-y', new Map(), order)).toBe('Speaker 2');
     });
+  });
+});
+
+describe('stickyNumberingOrder (LUM-0055 label-churn fix)', () => {
+  it('keeps later speakers numbered when an earlier id disappears (merge)', () => {
+    const first = stickyNumberingOrder([], ['sp-a', 'sp-b', 'sp-c']);
+    expect(speakerCaptionName('sp-c', new Map(), first)).toBe('Speaker 3');
+    // sp-a merges away — snapshot now omits it. Without stickiness sp-c
+    // would become "Speaker 2"; with it, numbers never shift.
+    const second = stickyNumberingOrder(first, ['sp-b', 'sp-c']);
+    expect(speakerCaptionName('sp-b', new Map(), second)).toBe('Speaker 2');
+    expect(speakerCaptionName('sp-c', new Map(), second)).toBe('Speaker 3');
+  });
+
+  it('never reorders on created_at churn, appends genuinely new ids', () => {
+    const first = stickyNumberingOrder([], ['sp-a', 'sp-b']);
+    // Backend reshuffle (fork replaced sp-a's cluster ordering) + newcomer.
+    const second = stickyNumberingOrder(first, ['sp-b', 'sp-a', 'sp-new']);
+    expect(second).toEqual(['sp-a', 'sp-b', 'sp-new']);
+    expect(speakerCaptionName('sp-new', new Map(), second)).toBe('Speaker 3');
+  });
+
+  it('passes incoming through on first call and ignores empty ids', () => {
+    expect(stickyNumberingOrder([], ['sp-1'])).toEqual(['sp-1']);
+    expect(stickyNumberingOrder(['sp-1'], ['', 'sp-1', 'sp-2'])).toEqual(['sp-1', 'sp-2']);
   });
 });
