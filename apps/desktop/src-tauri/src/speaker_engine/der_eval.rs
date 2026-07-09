@@ -394,6 +394,56 @@ fn agglomerative_count(embeddings: &[Vec<f32>], threshold: f32) -> usize {
     cents.len()
 }
 
+/// Proposed production clustering: online greedy assignment at `t_assign`
+/// (easy to grow a voice) followed by an authority-gated centroid merge-pass at
+/// `t_merge >= t_assign` (hard to fuse two ESTABLISHED voices). The asymmetry is
+/// the fix for both failure modes seen in the eval: a low `t_assign` stops a
+/// single voice fragmenting, while a conservative `t_merge` + the `min_obs`
+/// authority gate stops the centroid-linkage chaining that collapsed distinct
+/// speakers in the naive agglomerative prototype (Bengali→1, Eng-short→3).
+/// Returns (cluster_count, merges_applied).
+fn cluster_assign_then_merge(
+    embeddings: &[Vec<f32>],
+    t_assign: f32,
+    t_merge: f32,
+    min_obs: u32,
+) -> (usize, usize) {
+    // Phase 1 — online greedy assignment (identical to production `cluster`).
+    let (mut clusters, _labels) = cluster(embeddings, t_assign);
+
+    // Phase 2 — iterative merge-pass. Repeatedly fuse the two most-similar
+    // clusters that are BOTH authority-grade and whose centroids clear
+    // `t_merge`. Singletons/noise (count < min_obs) can't trigger a merge.
+    let mut merges = 0usize;
+    loop {
+        let mut best: Option<(f32, usize, usize)> = None;
+        for i in 0..clusters.len() {
+            for j in (i + 1)..clusters.len() {
+                if clusters[i].count < min_obs || clusters[j].count < min_obs {
+                    continue;
+                }
+                let c = gates::cosine_similarity(&clusters[i].centroid, &clusters[j].centroid);
+                if c >= t_merge && best.is_none_or(|(b, _, _)| c > b) {
+                    best = Some((c, i, j));
+                }
+            }
+        }
+        let Some((_, i, j)) = best else { break };
+        // Weighted-mean merge (same fold math as the engine), then renormalize.
+        let (ci, ni) = (clusters[j].centroid.clone(), clusters[j].count);
+        let a = clusters[i].count as f32;
+        let b = ni as f32;
+        for (x, y) in clusters[i].centroid.iter_mut().zip(ci.iter()) {
+            *x = (*x * a + *y * b) / (a + b);
+        }
+        l2_normalize(&mut clusters[i].centroid);
+        clusters[i].count += ni;
+        clusters.remove(j);
+        merges += 1;
+    }
+    (clusters.len(), merges)
+}
+
 // ---------------------------------------------------------------------------
 // AS-Norm (adaptive symmetric score normalization) prototype — leverage #1.
 // Raw cosine needs a different cutoff per language/speaker (Bengali wants a
@@ -755,6 +805,47 @@ fn evaluate_file(
         println!(
             "  => closest-to-{t}: online greedy @thresh {:.2}, agglomerative(merge-pass) @thresh {:.2}",
             bo, ba
+        );
+    }
+
+    // ---- Assign + authority-gated merge-pass grid (the proposed algorithm) ----
+    // Rows = t_assign (grow), cols = t_merge (fuse established voices).
+    let t_assigns = [0.45f32, 0.50, 0.55];
+    let t_merges = [0.55f32, 0.60, 0.65, 0.70, 0.75];
+    let min_obs = env_usize("LUMEN_EVAL_MERGE_MINOBS", 2) as u32;
+    println!(
+        "\n  -- assign+merge grid (min_obs={min_obs}): clusters @ (t_assign row × t_merge col) --"
+    );
+    print!("  {:>8}", "assign\\merge");
+    for tm in t_merges {
+        print!("  {:>5.2}", tm);
+    }
+    println!();
+    let mut best_cell: Option<(f32, f32, usize)> = None; // (t_assign,t_merge,|diff|)
+    for ta in t_assigns {
+        print!("  {:>8.2}", ta);
+        for tm in t_merges {
+            if tm < ta {
+                print!("  {:>5}", "-");
+                continue;
+            }
+            let (n, _m) = cluster_assign_then_merge(&embeddings, ta, tm, min_obs);
+            if let Some(tr) = truth {
+                let d = n.abs_diff(tr);
+                if best_cell.is_none_or(|(_, _, b)| d < b) {
+                    best_cell = Some((ta, tm, d));
+                }
+                print!("  {:>2}({}) ", n, d);
+            } else {
+                print!("  {:>5}", n);
+            }
+        }
+        println!();
+    }
+    if let (Some(tr), Some((ba, bm, d))) = (truth, best_cell) {
+        println!(
+            "  => closest-to-{tr}: assign {:.2} + merge {:.2} → off by {d}",
+            ba, bm
         );
     }
 
