@@ -4,6 +4,8 @@ import { useNavigate } from 'react-router-dom';
 import { formatDuration, formatSessionDate } from '../hooks/useSessions.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
+import { SpeakerIdentityLegend } from '../components/SpeakerIdentityLegend.js';
+import { SpeakerStudioEmptyState } from '../components/SpeakerStudioEmptyState.js';
 
 interface VoiceLibraryProfile {
   id: string;
@@ -354,10 +356,10 @@ export function VoicesLibraryPage() {
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="min-w-0">
               <h1 className="text-xl font-semibold" style={{ color: 'var(--lumen-text-primary)' }}>
-                Voices Library
+                Speaker Studio
               </h1>
               <p className="mt-1 text-sm" style={{ color: 'var(--lumen-text-secondary)' }}>
-                Global speaker memory across sessions, with merge/split tools for cleanup.
+                Your voice library across every meeting — name, merge, and repair who said what.
               </p>
             </div>
             <button
@@ -426,6 +428,11 @@ export function VoicesLibraryPage() {
           )}
         </div>
 
+        <SpeakerIdentityLegend />
+
+        {!loading && profiles.length === 0 ? (
+          <SpeakerStudioEmptyState onGoToLive={() => navigate('/')} />
+        ) : (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-[280px_minmax(0,1fr)]">
           <div className="glass rounded-2xl p-3">
             <input
@@ -708,6 +715,7 @@ export function VoicesLibraryPage() {
             )}
           </div>
         </div>
+        )}
       </div>
       {showDeleteConfirm && selected && (
         <dialog

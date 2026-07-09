@@ -30,6 +30,36 @@ fn emit_live_captions_kickoff_failure(app: &tauri::AppHandle, meeting_id: &str, 
     }
 }
 
+/// Seed the live speaker engine with the acoustic voice library (LUM-0055):
+/// each profile's canonical embedding (powers the D-SPK-2 recognition veto +
+/// acoustic library matching) and the correction negatives (LUM-0025 —
+/// "this voice is NOT profile X" examples from past user corrections).
+/// Failures degrade to "no acoustic evidence"; they never block captions.
+fn seed_acoustic_voice_library(
+    db: &Arc<DbHandle>,
+    live_buffer: &Arc<crate::live_transcript_buffer::LiveTranscriptBuffer>,
+) {
+    let tag = crate::speaker_engine::embedder::EMBEDDING_MODEL_TAG;
+    match db.get_voice_profile_acoustic_embeddings(tag) {
+        Ok(rows) => {
+            if !rows.is_empty() {
+                log::info!(
+                    "[speaker-engine] seeded {} acoustic voice-library embedding(s)",
+                    rows.len()
+                );
+            }
+            live_buffer.load_profile_embeddings(
+                rows.into_iter().map(|(pid, _, emb)| (pid, emb)).collect(),
+            );
+        }
+        Err(e) => log::warn!("[speaker-engine] loading acoustic voice library failed: {e}"),
+    }
+    match db.list_voice_profile_negative_embeddings(tag) {
+        Ok(negatives) => live_buffer.load_profile_negative_examples(negatives),
+        Err(e) => log::warn!("[speaker-engine] loading negative examples failed: {e}"),
+    }
+}
+
 /// Spawns the Speechmatics streamer for the active recording.
 ///
 /// Network-heavy work (Supabase refresh, Lumen API session token mint) runs on a
@@ -122,6 +152,7 @@ pub(crate) fn kick_off_speechmatics(
         let live_buffer = audio
             .live_transcript_buffer()
             .ok_or_else(|| "Start recording before live captions.".to_string())?;
+        seed_acoustic_voice_library(db, &live_buffer);
         // Dispatch on the server's LiveGrant (LUM-0062). Relay vendors stream
         // through Lumen with a ticket (no vendor key on the client); direct
         // vendors connect with a short-lived token. Absent grant / Speechmatics
@@ -226,6 +257,7 @@ pub(crate) fn kick_off_speechmatics(
     let live_buffer = audio
         .live_transcript_buffer()
         .ok_or_else(|| "Start recording before live captions.".to_string())?;
+    seed_acoustic_voice_library(db, &live_buffer);
 
     // Live backend dispatch (BYO-key / non-managed path). `sanitize_settings`
     // guarantees the value is one of SUPPORTED_LIVE_BACKENDS.

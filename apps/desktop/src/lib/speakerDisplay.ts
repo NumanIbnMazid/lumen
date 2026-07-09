@@ -49,6 +49,31 @@ export function speakerNumberingOrder(
   return order;
 }
 
+/**
+ * Session-sticky numbering order (LUM-0055 label-churn fix).
+ *
+ * Positional numbering over a created_at-sorted list renumbers people
+ * mid-meeting: when a fork/merge/evidence-filter removes or reorders an
+ * earlier cluster, every later "Speaker N" shifts — the reported
+ * "Speaker 1 … then it becomes Speaker 2" churn. This folds each new
+ * snapshot into the previous order WITHOUT ever moving or removing an id:
+ * ids keep their first-seen position forever (merged-away ids leave a hole,
+ * which is exactly what keeps everyone else's number stable), and unseen
+ * ids append at the end.
+ *
+ * Use for LIVE views only; post-meeting views renumber compactly from the
+ * persisted first-appearance order, which is stable across reloads.
+ */
+export function stickyNumberingOrder(previous: string[], incoming: string[]): string[] {
+  if (previous.length === 0) return incoming;
+  const seen = new Set(previous);
+  const appended = incoming.filter((id) => id && !seen.has(id));
+  // Referential stability: callers key useMemo/useCallback chains on the order,
+  // so an unchanged order must return the SAME array, not a fresh copy.
+  if (appended.length === 0) return previous;
+  return [...previous, ...appended];
+}
+
 export function speakerMatchStatus(speaker: Speaker): SpeakerMatchStatus {
   const raw = (speaker.matchSource ?? speaker.match_source ?? 'unknown').toLowerCase();
   if (raw === 'auto' || raw === 'voice_library') return 'auto';
@@ -111,5 +136,21 @@ export function matchStatusPillClass(status: SpeakerMatchStatus): string {
       return 'lumen-pill lumen-pill-success';
     default:
       return 'lumen-pill lumen-pill-neutral';
+  }
+}
+
+/**
+ * CSS variable for a match status — the SAME semantic vocabulary as
+ * {@link matchStatusPillClass} (auto→info, manual→success, unknown→neutral),
+ * for surfaces that render raw colors (legend dots) instead of pills.
+ */
+export function matchStatusColorVar(status: SpeakerMatchStatus): string {
+  switch (status) {
+    case 'auto':
+      return 'var(--lumen-status-info-text)';
+    case 'manual':
+      return 'var(--lumen-status-success-text)';
+    default:
+      return 'var(--lumen-text-muted)';
   }
 }

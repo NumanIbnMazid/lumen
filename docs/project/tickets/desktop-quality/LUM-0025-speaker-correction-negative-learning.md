@@ -142,6 +142,8 @@ table already registered for `VoiceProfileIdentifier`.
 
 ## Notes / updates
 
+- 2026-07-09 — **Acoustic negative learning landed (with LUM-0055).** The DB-level print-reassign correction now has a true acoustic counterpart: when the user reassigns a wrongly auto-matched cluster (`redirect_diarization_label_to_speaker`), the cluster's acoustic centroid is recorded as a negative example for the wrong profile — in-engine immediately (`record_correction_negative`) and persisted to the new `voice_profile_negative_embedding` table (`reassign_meeting_speaker_impl` drains + inserts). Sessions seed negatives at start; `acoustic_library_match` and the recognition gate refuse any candidate whose voice sits in negative territory for that profile (`gates::negative_evidence_blocks_match`), so the same wrong match cannot recur — this session or later ones. Regression tests: `lum_0025_correction_negative_blocks_repeat_mistake` (two-session shape) + gates negative tests. Verification rides `scripts/verify-speaker-acoustic.sh`.
+
 - 2026-07-05 — Manual QA protocol added and ticket moved to `In Review`. Automated negative-learning checks are green; live wrong-match correction evidence remains before `Done`.
 
 - 2026-07-05 — Loop checkpoint:

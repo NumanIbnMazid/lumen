@@ -34,11 +34,18 @@ struct LiveTranscriptSegment {
     created_at: i64,
 }
 
+/// Shortest final worth embedding acoustically (mirrors
+/// `gates::MIN_TURN_SECONDS_FOR_EMBEDDING`).
+const MIN_EMBED_TURN_MS: i64 = 1_200;
+
 /// Live-capture transcript held in RAM until recording stop finalizes.
 pub struct LiveTranscriptBuffer {
     meeting_id: String,
     engine: SpeakerEngine,
     segments: RwLock<VecDeque<LiveTranscriptSegment>>,
+    /// Optional handle to the acoustic embedding worker (LUM-0055). When
+    /// attached, every sufficiently long final is enqueued for embedding.
+    embedding_jobs: RwLock<Option<crate::speaker_engine::embedding_worker::EmbeddingJobSender>>,
 }
 
 impl LiveTranscriptBuffer {
@@ -47,7 +54,19 @@ impl LiveTranscriptBuffer {
             engine: SpeakerEngine::new(meeting_id.clone()),
             meeting_id,
             segments: RwLock::new(VecDeque::new()),
+            embedding_jobs: RwLock::new(None),
         }
+    }
+
+    /// Attach the acoustic embedding pipeline (called once at session start).
+    pub fn attach_embedding_pipeline(
+        &self,
+        sender: crate::speaker_engine::embedding_worker::EmbeddingJobSender,
+    ) {
+        *self
+            .embedding_jobs
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(sender);
     }
 
     pub fn meeting_id(&self) -> &str {
@@ -92,6 +111,24 @@ impl LiveTranscriptBuffer {
             row.speaker_id = Some(resolved.cluster_id);
             row.speaker_updated_at = Some(now);
             row.speaker_update_reason = Some("speechmatics_live".to_string());
+            // Acoustic evidence (LUM-0055): hand the turn to the embedding
+            // worker. Non-blocking; short turns carry no voice signature.
+            if end_ms.saturating_sub(start_ms) >= MIN_EMBED_TURN_MS {
+                if let Some(label) = speaker_label {
+                    if let Some(sender) = self
+                        .embedding_jobs
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                    {
+                        sender.enqueue(crate::speaker_engine::embedding_worker::TurnJob {
+                            label: label.trim().to_string(),
+                            start_ms,
+                            end_ms,
+                        });
+                    }
+                }
+            }
         }
 
         let mut segments = self.segments.write().expect("segments lock poisoned");
@@ -393,6 +430,56 @@ impl LiveTranscriptBuffer {
     }
 
     // ------------------------------------------------------------------
+    // Acoustic authority (LUM-0055 delegates)
+    // ------------------------------------------------------------------
+
+    /// Feed a turn's acoustic embedding for a diarization label. May fork
+    /// the label onto a fresh cluster when the audio says the vendor is
+    /// writing two different voices under one label (D-SPK-1 live defense).
+    pub fn observe_turn_embedding_for_label(
+        &self,
+        label: &str,
+        embedding: &[f32],
+    ) -> Option<crate::speaker_engine::TurnEmbeddingOutcome> {
+        self.engine.observe_turn_embedding(label, embedding)
+    }
+
+    /// Acoustic centroid + observation count for a speaker (persistence /
+    /// enrollment path).
+    pub fn embedding_for_speaker(&self, speaker_id: &str) -> Option<(Vec<f32>, u32)> {
+        self.engine.embedding_for_cluster(speaker_id)
+    }
+
+    /// Acoustic voice-library match for the cluster behind `label` —
+    /// `Unknown` is an answer, never a guessed name (D-SPK-2).
+    pub fn acoustic_library_match_for_label(
+        &self,
+        label: &str,
+        candidates: &[(String, Vec<f32>)],
+    ) -> crate::speaker_engine::LibraryMatchVerdict {
+        match self.engine.cluster_id_for_label(label) {
+            Some(id) => self.engine.acoustic_library_match(&id, candidates),
+            None => crate::speaker_engine::LibraryMatchVerdict::NoEvidence,
+        }
+    }
+
+    /// Seed persisted negative examples ("this voice is NOT profile X").
+    pub fn load_profile_negative_examples(&self, negatives: Vec<(String, Vec<f32>)>) {
+        self.engine.load_profile_negatives(negatives)
+    }
+
+    /// Seed the canonical voice-library embeddings (one per profile) —
+    /// powers the D-SPK-2 recognition veto and acoustic library matching.
+    pub fn load_profile_embeddings(&self, embeddings: Vec<(String, Vec<f32>)>) {
+        self.engine.load_profile_embeddings(embeddings)
+    }
+
+    /// Correction-time negatives awaiting DB persistence (drained).
+    pub fn drain_pending_negative_examples(&self) -> Vec<(String, Vec<f32>)> {
+        self.engine.drain_pending_negative_examples()
+    }
+
+    // ------------------------------------------------------------------
     // Recognition + consolidation (delegates with segment side effects)
     // ------------------------------------------------------------------
 
@@ -520,6 +607,20 @@ impl LiveTranscriptBuffer {
         }
         match old_id {
             Some(old) if old != target.id => {
+                // Continuous learning (LUM-0025): the user is asserting this
+                // voice is `target`, so an auto-attached library profile on
+                // the old cluster was a WRONG match — capture the cluster's
+                // acoustic centroid as a negative example for that profile
+                // before the merge folds it away.
+                if let Some(row) = self.engine.row_for_cluster(&old) {
+                    if row.match_source == "voice_library" {
+                        if let Some(wrong_pid) = row.voice_profile_id.as_deref() {
+                            if target.voice_profile_id.as_deref() != Some(wrong_pid) {
+                                let _ = self.engine.record_correction_negative(&old, wrong_pid);
+                            }
+                        }
+                    }
+                }
                 if let Some(effect) = self.engine.merge_clusters(&old, &target.id, reason) {
                     self.apply_merge_effect(&effect);
                     true

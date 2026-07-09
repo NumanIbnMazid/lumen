@@ -187,6 +187,21 @@ impl RecordingHandle {
 
         let live_transcript = Arc::new(LiveTranscriptBuffer::new(meeting_id.clone()));
 
+        // Acoustic speaker engine (LUM-0055): tap the mixed stream and spawn
+        // the per-session embedding worker. Strictly additive — when the
+        // embedding model is unavailable the worker exits and the session
+        // runs exactly as before.
+        let turn_tap = Arc::new(crate::speaker_engine::turn_audio::TurnAudioTap::new(
+            mixer::MIXED_RATE,
+            crate::speaker_engine::turn_audio::DEFAULT_WINDOW_SECS,
+        ));
+        mixer.set_turn_tap(Arc::clone(&turn_tap));
+        let embedding_sender = crate::speaker_engine::embedding_worker::spawn_embedding_worker(
+            Arc::downgrade(&live_transcript),
+            turn_tap,
+        );
+        live_transcript.attach_embedding_pipeline(embedding_sender);
+
         *guard = Some(ActiveRecording {
             meeting_id,
             wav_path,

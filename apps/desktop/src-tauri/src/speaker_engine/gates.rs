@@ -271,6 +271,80 @@ pub fn same_voice_acoustic(a: &[f32], b: &[f32], threshold: f32) -> bool {
     cosine_similarity(a, b) >= threshold
 }
 
+/// Minimum turn embeddings folded into a cluster centroid before that centroid
+/// carries AUTHORITY (may veto a merge or fork a label). One turn can be
+/// noisy (cough, cross-talk, far-field); two agreeing turns are already a
+/// strong voice signature. Below this the centroid is advisory only.
+pub const MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY: u32 = 2;
+
+/// Below this cosine two authority-grade centroids are confidently DIFFERENT
+/// physical voices. Deliberately far below [`MIN_ACOUSTIC_COSINE_FOR_MATCH`]:
+/// the band between them is the "unsure" zone where the acoustic layer stays
+/// silent and the string prior may still act. PROVISIONAL — tuned by the
+/// LUM-0056 bakeoff for the shipped embedding model.
+pub const MAX_ACOUSTIC_COSINE_FOR_DISTINCT: f32 = 0.45;
+
+/// Minimum seconds of speech in a turn before it is worth embedding at all.
+/// Sub-second turns ("yeah", "mm") carry too little speaker information and
+/// pollute centroids.
+pub const MIN_TURN_SECONDS_FOR_EMBEDDING: f32 = 1.2;
+
+/// Acoustic authority state of a cluster centroid, as seen by the gates.
+/// `count` is how many turn embeddings were folded into `centroid`.
+#[derive(Debug, Clone, Copy)]
+pub struct CentroidEvidence<'a> {
+    pub centroid: &'a [f32],
+    pub count: u32,
+}
+
+impl CentroidEvidence<'_> {
+    fn authoritative(&self) -> bool {
+        self.count >= MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY && !self.centroid.is_empty()
+    }
+}
+
+/// D-SPK-1 merge veto: true when BOTH clusters carry authority-grade acoustic
+/// centroids and those centroids are confidently distinct voices. An
+/// automatic merge (recognition collision, print consolidation, wire echo)
+/// must be refused in that case — vendor identifier strings can lie, the
+/// audio cannot. Returns false when either side lacks acoustic evidence
+/// (the acoustic layer stays silent; string gates decide).
+pub fn acoustic_veto_on_merge(
+    a: Option<CentroidEvidence<'_>>,
+    b: Option<CentroidEvidence<'_>>,
+) -> bool {
+    let (Some(a), Some(b)) = (a, b) else {
+        return false;
+    };
+    if !a.authoritative() || !b.authoritative() {
+        return false;
+    }
+    cosine_similarity(a.centroid, b.centroid) < MAX_ACOUSTIC_COSINE_FOR_DISTINCT
+}
+
+/// Should an incoming turn embedding FORK the label away from its current
+/// cluster? True when the cluster's centroid is authority-grade and the turn
+/// is confidently a different voice — the vendor is writing two people under
+/// one label (the live D-SPK-1 shape). Precision-first: an unsure cosine
+/// (between distinct-floor and match-threshold) never forks.
+pub fn should_fork_on_embedding(cluster: CentroidEvidence<'_>, incoming: &[f32]) -> bool {
+    if !cluster.authoritative() || incoming.is_empty() {
+        return false;
+    }
+    cosine_similarity(cluster.centroid, incoming) < MAX_ACOUSTIC_COSINE_FOR_DISTINCT
+}
+
+/// Negative-learning gate (LUM-0025, acoustic form): the user has previously
+/// asserted "this profile is NOT this voice" and we stored that turn's
+/// embedding as a negative example. A library match for that profile is
+/// blocked when the candidate sits as close to a negative example as a
+/// genuine match would — the correction must actually teach.
+pub fn negative_evidence_blocks_match(candidate: &[f32], negatives: &[Vec<f32>]) -> bool {
+    negatives
+        .iter()
+        .any(|n| cosine_similarity(candidate, n) >= MIN_ACOUSTIC_COSINE_FOR_MATCH)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -491,5 +565,76 @@ mod tests {
             &take2,
             MIN_ACOUSTIC_COSINE_FOR_MATCH
         ));
+    }
+
+    // ── Acoustic authority: merge veto / embedding fork / negative learning ──
+
+    fn ev(centroid: &[f32], count: u32) -> CentroidEvidence<'_> {
+        CentroidEvidence { centroid, count }
+    }
+
+    #[test]
+    fn merge_veto_fires_only_with_authority_on_both_sides() {
+        let alice = vec![1.0, 0.0, 0.0, 0.1];
+        let bob = vec![0.0, 1.0, 0.1, 0.0];
+        // Distinct voices, both authoritative → veto.
+        assert!(acoustic_veto_on_merge(
+            Some(ev(&alice, 3)),
+            Some(ev(&bob, 2))
+        ));
+        // One side thin (single observation) → acoustic layer stays silent.
+        assert!(!acoustic_veto_on_merge(
+            Some(ev(&alice, 1)),
+            Some(ev(&bob, 5))
+        ));
+        // Missing evidence on either side → no veto.
+        assert!(!acoustic_veto_on_merge(None, Some(ev(&bob, 5))));
+        assert!(!acoustic_veto_on_merge(Some(ev(&alice, 5)), None));
+    }
+
+    #[test]
+    fn merge_veto_never_fires_for_same_voice() {
+        let take1 = vec![0.90, 0.10, 0.05, 0.20];
+        let take2 = vec![0.88, 0.12, 0.06, 0.19];
+        assert!(!acoustic_veto_on_merge(
+            Some(ev(&take1, 4)),
+            Some(ev(&take2, 4))
+        ));
+    }
+
+    #[test]
+    fn merge_veto_silent_in_the_unsure_band() {
+        // Cosine between DISTINCT floor and MATCH threshold: neither a veto
+        // nor a match — the string prior decides. Construct ~0.6 cosine.
+        let a = vec![1.0, 0.0];
+        let b = vec![0.6, 0.8]; // cos = 0.6
+        let c = cosine_similarity(&a, &b);
+        assert!(c > MAX_ACOUSTIC_COSINE_FOR_DISTINCT && c < MIN_ACOUSTIC_COSINE_FOR_MATCH);
+        assert!(!acoustic_veto_on_merge(Some(ev(&a, 3)), Some(ev(&b, 3))));
+    }
+
+    #[test]
+    fn embedding_fork_requires_authority_and_confident_distinctness() {
+        let cluster = vec![1.0, 0.0, 0.0, 0.1];
+        let other_voice = vec![0.0, 1.0, 0.1, 0.0];
+        let same_voice = vec![0.95, 0.05, 0.02, 0.12];
+        assert!(should_fork_on_embedding(ev(&cluster, 2), &other_voice));
+        assert!(!should_fork_on_embedding(ev(&cluster, 1), &other_voice));
+        assert!(!should_fork_on_embedding(ev(&cluster, 5), &same_voice));
+        assert!(!should_fork_on_embedding(ev(&cluster, 5), &[]));
+    }
+
+    #[test]
+    fn negative_example_blocks_lookalike_match() {
+        // The user said "that voice is NOT Alice"; a new candidate nearly
+        // identical to the corrected turn must not match Alice again.
+        let corrected_turn = vec![0.9, 0.1, 0.0, 0.2];
+        let negatives = vec![corrected_turn.clone()];
+        let lookalike = vec![0.88, 0.12, 0.01, 0.21];
+        assert!(negative_evidence_blocks_match(&lookalike, &negatives));
+        // A genuinely different candidate is unaffected.
+        let different = vec![0.0, 0.2, 0.9, 0.1];
+        assert!(!negative_evidence_blocks_match(&different, &negatives));
+        assert!(!negative_evidence_blocks_match(&lookalike, &[]));
     }
 }
