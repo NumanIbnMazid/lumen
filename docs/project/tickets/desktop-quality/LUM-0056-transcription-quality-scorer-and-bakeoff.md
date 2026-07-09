@@ -5,7 +5,17 @@
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-08
-**Updated:** 2026-07-08
+**Updated:** 2026-07-10
+
+> **Update 2026-07-10 — DER scorer + diarization bakeoff DELIVERED (WER/CER vendor bakeoff still open).**
+> Built `speaker_engine/der_eval.rs`: offline harness driving the exact production embedder + clustering,
+> parity-asserted vs the live engine, with threshold sweeps, Silero VAD / pyannote-RTTM segmentation, an
+> assign+merge grid, and **B-cubed F1 + purity vs a pyannote reference**. Findings + decisions:
+> `docs/audits/speaker-diarization-der-findings-2026-07-10.md`. Outcome: 0.70 over-splits → made
+> `acousticMatchThreshold` configurable (desktop + dashboard/API/DB, migration 0013); **segmentation is the
+> #1 lever** (→ LUM-0068); **ship WeSpeaker ResNet34-LM** (→ LUM-0067). **Remaining under LUM-0056:** the
+> transcription WER/CER **vendor** bakeoff (Speechmatics/Soniox/ElevenLabs-Scribe-v2 on labelled Bengali/
+> multilingual audio) — permission granted, harness pattern reusable.
 **Related:** LUM-0032 (vendor benchmark decision), LUM-0018 (transcription QA harness), LUM-0043 (routing); design doc `numanibnmazid-redesign-phase-2-design-20260708-104500.md` (WS-A1)
 
 ## Problem

@@ -1,0 +1,74 @@
+# LUM-0068 — Speaker-aware segmentation front-end + vendor-independent live diarization
+
+**Status:** Todo
+**Track:** desktop-quality
+**Priority:** P0
+**Owner:** Unassigned
+**Created:** 2026-07-10
+**Updated:** 2026-07-10
+**Related:** LUM-0055, LUM-0056 (DER), LUM-0066 (acoustic clustering), LUM-0067 (embedder — co-ships), LUM-0063/0064
+
+## Problem
+
+DER measurement (`docs/audits/speaker-diarization-der-findings-2026-07-10.md`) proves **segmentation is the
+#1 quality lever**. With clean single-speaker segments every embedder scores 0.81–1.00 B-cubed F1; with
+speech-only VAD / vendor turn boundaries the same meetings shatter into 13–133 clusters. Today the engine has
+**no speaker-aware segmentation** — it embeds whatever the vendor calls a "turn" (Speechmatics ok, Soniox
+weak, ElevenLabs none). A segment that spans a turn exchange blends two voices into one embedding that no
+threshold or clustering can rescue. This is the root cause of the owner-reported poor quality on Soniox/EL.
+
+## Goal
+
+Originate speaker-aware turn/overlap boundaries locally so identity quality is vendor-independent and matches
+the clean-segment DER regime — good even when the vendor gives no/poor diarization.
+
+## Fix direction
+
+Build a Rust `ort` diarization front-end (no Python; pyannote is eval-only — see findings "Why not ship
+pyannote"), run pseudo-online on a trailing buffer:
+
+1. **Silero VAD v5** (already built: `speaker_engine/vad.rs`, MIT ONNX) as the speech gate.
+2. **`pyannote-segmentation-3.0` ONNX** (token-free via the sherpa-onnx export, ~6 MB, MIT) for
+   speaker-change + overlap boundaries within speech regions. New module `speaker_engine/segmentation.rs`
+   mirroring the `SpeakerEmbedder` load/download pattern; confirm the exact ONNX I/O + powerset decoding.
+3. Emit single-speaker turns → embed each (LUM-0067 ResNet34) → cluster via `assign_turn_acoustically` at the
+   managed `acousticMatchThreshold` (~0.45).
+4. **Wire into the live pipeline**: `audio/mod.rs` → `live_transcript_buffer` / `turn_audio` use these turns
+   as the segmentation source instead of (or reconciled with) vendor turn boundaries. Keep late-binding /
+   re-point machinery (LUM-0066) for turns committed before their embedding lands.
+
+### In scope
+- `segmentation.rs` (pyannote-seg ONNX) + Silero VAD gate; pseudo-online sliding-window driver.
+- Live-path integration; ElevenLabs (label-less) and Soniox routed through local segmentation.
+- DER regression fixture (der_eval RTTM + a live-path capture) proving ≥ clean-segment purity.
+
+### Out of scope
+- Embedder swap (LUM-0067, co-ships) and threshold value (managed config, shipped).
+- Full streaming Sortformer / end-to-end diarizer (watch item; ONNX export not viable in 2026).
+
+## Acceptance
+
+- On ElevenLabs, a 2–3 person meeting shows distinct speakers (not one blob); on Soniox, local segmentation
+  corrects obvious vendor over/under-merges.
+- DER harness: live-path (VAD → pyannote-seg → ResNet34 → cluster) reaches B-cubed F1 within ~0.05 of the
+  clean pyannote-reference numbers on the 3 labelled files.
+- Real-time: added per-turn latency stays within the live budget on-device (measure; segmentation model is
+  ~6 MB, CPU).
+- `verify-speaker-acoustic.sh` green incl. new segmentation tests.
+
+## Verification
+
+`cargo test -p lumen speaker_engine` green; `der_eval` live-path mode vs pyannote reference; on-device live
+smoke on ElevenLabs + Soniox with a real 2–3 person meeting; latency measured.
+
+## Rollout / migration
+
+Additive front-end; when the segmentation model is unavailable, fall back to today's vendor-turn behaviour
+(no regression). Co-ships with LUM-0067 (embedder) as **one PR** — the owner wants a single ship with the
+best result.
+
+## Risk
+
+Largest speaker slice — changes how turns are formed on the live path. Land behind the DER fixture; precision-
+first (prefer "Speaker N" over a wrong split/merge). Confirm the pyannote-seg ONNX asset + overlap decoding
+before wiring live.
