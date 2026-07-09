@@ -447,7 +447,10 @@ export function VoicesLibraryPage() {
               type="button"
               onClick={() => void reloadProfiles()}
               className="mt-3 rounded-lg px-3 py-2 text-sm lumen-interactive-hover"
-              style={{ background: 'var(--lumen-glass-fill-strong)', color: 'var(--lumen-text-primary)' }}
+              style={{
+                background: 'var(--lumen-glass-fill-strong)',
+                color: 'var(--lumen-text-primary)',
+              }}
             >
               Retry
             </button>
