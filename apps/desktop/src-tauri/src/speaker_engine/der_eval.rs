@@ -48,10 +48,82 @@
 
 use std::path::{Path, PathBuf};
 
+use std::sync::Mutex;
+
+use ort::session::Session;
+use ort::value::Tensor;
+
 use super::embedder::{self, SpeakerEmbedder, MAX_EMBED_SAMPLES, MIN_EMBED_SAMPLES};
+use super::fbank::{apply_cmn, FbankComputer, NUM_BINS};
 use super::vad::{self, SileroVad, SpeechOpts};
 use super::{gates, SpeakerEngine};
 use crate::audio::resample_to_16k;
+
+/// Drop-in alternative embedder for the model-swap experiment (leverage #2).
+/// Reuses the exact 80-mel kaldi front-end + CMN (byte-for-byte the same as the
+/// production `SpeakerEmbedder`) but does NOT assert the 192-d output, so a
+/// different sherpa-onnx/WeSpeaker model (e.g. ResNet293-LM, 256-d) can be run
+/// against the SAME recordings + clustering to compare intra-speaker tightness.
+struct AltEmbedder {
+    session: Mutex<Session>,
+    fbank: FbankComputer,
+}
+
+impl AltEmbedder {
+    fn load(model_path: &Path) -> Result<Self, String> {
+        let session = Session::builder()
+            .map_err(|e| format!("ort builder: {e}"))?
+            .commit_from_file(model_path)
+            .map_err(|e| format!("load alt model {}: {e}", model_path.display()))?;
+        Ok(Self {
+            session: Mutex::new(session),
+            fbank: FbankComputer::new(),
+        })
+    }
+
+    /// Mirror of `SpeakerEmbedder::embed_turn_16k` minus the fixed-dim assert.
+    fn embed(&self, samples: &[f32]) -> Result<Option<Vec<f32>>, String> {
+        if samples.len() < MIN_EMBED_SAMPLES {
+            return Ok(None);
+        }
+        let samples = if samples.len() > MAX_EMBED_SAMPLES {
+            &samples[samples.len() - MAX_EMBED_SAMPLES..]
+        } else {
+            samples
+        };
+        let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt();
+        if rms < 0.0018 {
+            return Ok(None);
+        }
+        let mut feats = self.fbank.compute(samples);
+        let frames = feats.len() / NUM_BINS;
+        if frames < 25 {
+            return Ok(None);
+        }
+        apply_cmn(&mut feats);
+        let input = Tensor::from_array(([1usize, frames, NUM_BINS], feats))
+            .map_err(|e| format!("alt input tensor: {e}"))?;
+        let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        let outputs = session
+            .run(ort::inputs![input])
+            .map_err(|e| format!("alt inference: {e}"))?;
+        let (_, data) = outputs[0]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| format!("read alt output: {e}"))?;
+        if data.is_empty() {
+            return Ok(None);
+        }
+        let mut emb = data.to_vec();
+        let norm = emb.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if norm <= 0.0 {
+            return Ok(None);
+        }
+        for x in emb.iter_mut() {
+            *x /= norm;
+        }
+        Ok(Some(emb))
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Config (env-driven so the same test body serves single-file and dir runs)
@@ -639,6 +711,7 @@ fn evaluate_file(
     truth: Option<usize>,
     cohort: &[Vec<f32>],
     vad: Option<&SileroVad>,
+    alt: Option<&AltEmbedder>,
 ) {
     println!("\n============================================================");
     println!("FILE: {}", path.display());
@@ -712,13 +785,45 @@ fn evaluate_file(
         }
     };
 
-    let embeddings = match embed_segments(embedder, &pcm, &segs) {
-        Ok(e) => e,
-        Err(e) => {
-            println!("  SKIP — embedding failed: {e}");
-            return;
+    let embeddings = {
+        let r = if let Some(a) = alt {
+            let mut out = Vec::new();
+            let mut err = None;
+            for &(s, e) in &segs {
+                let e = e.min(pcm.len());
+                if e <= s {
+                    continue;
+                }
+                match a.embed(&pcm[s..e]) {
+                    Ok(Some(emb)) => out.push(emb),
+                    Ok(None) => {}
+                    Err(msg) => {
+                        err = Some(msg);
+                        break;
+                    }
+                }
+            }
+            match err {
+                Some(m) => Err(m),
+                None => Ok(out),
+            }
+        } else {
+            embed_segments(embedder, &pcm, &segs)
+        };
+        match r {
+            Ok(e) => e,
+            Err(e) => {
+                println!("  SKIP — embedding failed: {e}");
+                return;
+            }
         }
     };
+    if let Some(_a) = alt {
+        println!(
+            "  embedder: ALT ({} dims)",
+            embeddings.first().map(|e| e.len()).unwrap_or(0)
+        );
+    }
     println!(
         "  embeddings: {} voiced turns survived the length/RMS gate",
         embeddings.len()
@@ -1019,6 +1124,16 @@ fn threshold_eval() {
     );
     let embedder = SpeakerEmbedder::load(&model).expect("load embedding model");
 
+    // Optional alternative embedder (leverage #2 model swap). Same 80-mel
+    // front-end, any output dim. When set, replaces CAM++ for this run.
+    let alt = if let Ok(p) = std::env::var("LUMEN_EVAL_EMBED_MODEL") {
+        let a = AltEmbedder::load(Path::new(&p)).expect("load alt embed model");
+        println!("### ALT embedder: {p} ###");
+        Some(a)
+    } else {
+        None
+    };
+
     let files: Vec<PathBuf> = if let Ok(one) = std::env::var("LUMEN_EVAL_WAV") {
         vec![PathBuf::from(one)]
     } else if let Ok(dir) = std::env::var("LUMEN_EVAL_DIR") {
@@ -1038,7 +1153,8 @@ fn threshold_eval() {
     );
     // Optional AS-Norm imposter cohort (leverage #1): sampled from a recordings
     // dir distinct from the file(s) under test. Absent → AS-Norm sweep skipped.
-    let cohort = if let Ok(cdir) = std::env::var("LUMEN_EVAL_COHORT_DIR") {
+    let cohort = if alt.is_none() && std::env::var("LUMEN_EVAL_COHORT_DIR").is_ok() {
+        let cdir = std::env::var("LUMEN_EVAL_COHORT_DIR").unwrap();
         let n = env_usize("LUMEN_EVAL_COHORT_N", 6);
         let cap = env_usize("LUMEN_EVAL_COHORT_CAP", 40);
         let c = build_cohort(&embedder, Path::new(&cdir), n, cap);
@@ -1073,6 +1189,7 @@ fn threshold_eval() {
             truth,
             &cohort,
             silero.as_ref(),
+            alt.as_ref(),
         );
     }
     println!("\n### done — {} file(s) ###", files.len());
