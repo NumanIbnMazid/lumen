@@ -240,6 +240,9 @@ struct EngineState {
     active_partial: Option<String>,
     /// Next ordinal for engine-allocated wire-label clusters (`L{n}`).
     next_wire_ordinal: u32,
+    /// Next ordinal for acoustic-only clusters (`A{n}`) originated by the
+    /// engine when the vendor gives no diarization label (LUM-0066).
+    next_acoustic_ordinal: u32,
     /// Canonical acoustic embedding per enrolled voice profile (LUM-0055),
     /// seeded from the voice library at session start. Lets `recognize`
     /// veto a string/wire match whose audio contradicts the enrollment, and
@@ -321,6 +324,7 @@ impl SpeakerEngine {
                 correction_detached: HashSet::new(),
                 active_partial: None,
                 next_wire_ordinal: 0,
+                next_acoustic_ordinal: 0,
                 profile_embeddings: HashMap::new(),
                 profile_names: HashMap::new(),
                 profile_negatives: HashMap::new(),
@@ -654,6 +658,75 @@ impl SpeakerEngine {
             cluster_id,
             forked: false,
         })
+    }
+
+    /// Acoustic-first assignment (LUM-0066) for a turn that has NO usable
+    /// vendor label — the vendor gave no diarization (ElevenLabs) so identity
+    /// must be originated by our own model. Folds the embedding into the
+    /// nearest existing cluster whose centroid is the same voice (cosine >=
+    /// [`gates::MIN_ACOUSTIC_COSINE_FOR_MATCH`]), else creates a fresh acoustic
+    /// cluster (`A{n}`). Returns the owning cluster id.
+    ///
+    /// Unlike [`Self::observe_turn_embedding`] this MAY create a cluster: with
+    /// no vendor label there is nothing else to seed identity from. Short /
+    /// quiet turns are already filtered upstream (the embedder returns `None`),
+    /// so this only ever sees turns that carry a real voice signature.
+    pub fn assign_turn_acoustically(&self, embedding: &[f32]) -> Option<String> {
+        if embedding.is_empty() || embedding.iter().all(|x| *x == 0.0) {
+            return None;
+        }
+        let mut incoming = embedding.to_vec();
+        l2_normalize(&mut incoming);
+
+        let mut st = self.write();
+        // Nearest existing cluster by centroid cosine.
+        let mut best: Option<(f32, String)> = None;
+        for c in st.clusters.values() {
+            let Some(centroid) = c.embedding.as_deref() else {
+                continue;
+            };
+            if centroid.len() != incoming.len() {
+                continue;
+            }
+            let cos = gates::cosine_similarity(centroid, &incoming);
+            if best.as_ref().is_none_or(|(b, _)| cos > *b) {
+                best = Some((cos, c.id.clone()));
+            }
+        }
+
+        if let Some((cos, id)) = best {
+            if cos >= gates::MIN_ACOUSTIC_COSINE_FOR_MATCH {
+                if let Some(c) = st.clusters.get_mut(&id) {
+                    match c.embedding.as_mut() {
+                        Some(centroid) if centroid.len() == incoming.len() => {
+                            let n = c.embedding_count as f32;
+                            for (acc, x) in centroid.iter_mut().zip(incoming.iter()) {
+                                *acc = (*acc * n + *x) / (n + 1.0);
+                            }
+                            l2_normalize(centroid);
+                            c.embedding_count = c.embedding_count.saturating_add(1);
+                        }
+                        _ => {
+                            c.embedding = Some(incoming);
+                            c.embedding_count = 1;
+                        }
+                    }
+                    c.updated_at = Some(now_ms());
+                }
+                return Some(id);
+            }
+        }
+
+        // No same-voice cluster — originate a new acoustic identity.
+        st.next_acoustic_ordinal += 1;
+        let label = format!("A{}", st.next_acoustic_ordinal);
+        let id = Self::insert_cluster(&mut st, &label, Identity::Anonymous);
+        if let Some(c) = st.clusters.get_mut(&id) {
+            c.embedding = Some(incoming);
+            c.embedding_count = 1;
+        }
+        log::info!("[speaker-engine] acoustic-first cluster '{label}' created (label-less vendor)");
+        Some(id)
     }
 
     /// The cluster's acoustic centroid and observation count, when present.

@@ -111,23 +111,28 @@ impl LiveTranscriptBuffer {
             row.speaker_id = Some(resolved.cluster_id);
             row.speaker_updated_at = Some(now);
             row.speaker_update_reason = Some("speechmatics_live".to_string());
-            // Acoustic evidence (LUM-0055): hand the turn to the embedding
-            // worker. Non-blocking; short turns carry no voice signature.
-            if end_ms.saturating_sub(start_ms) >= MIN_EMBED_TURN_MS {
-                if let Some(label) = speaker_label {
-                    if let Some(sender) = self
-                        .embedding_jobs
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .as_ref()
-                    {
-                        sender.enqueue(crate::speaker_engine::embedding_worker::TurnJob {
-                            label: label.trim().to_string(),
-                            start_ms,
-                            end_ms,
-                        });
-                    }
-                }
+        }
+
+        // Acoustic evidence (LUM-0055/0066): hand every long-enough turn to the
+        // embedding worker. With a vendor label the turn refines that label's
+        // cluster; WITHOUT one (ElevenLabs has no diarization) the worker
+        // clusters it acoustically and binds the result back to this segment by
+        // id. Non-blocking; short turns carry no voice signature.
+        if end_ms.saturating_sub(start_ms) >= MIN_EMBED_TURN_MS {
+            if let Some(sender) = self
+                .embedding_jobs
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            {
+                sender.enqueue(crate::speaker_engine::embedding_worker::TurnJob {
+                    label: speaker_label
+                        .map(|l| l.trim().to_string())
+                        .unwrap_or_default(),
+                    segment_id: row.id.clone(),
+                    start_ms,
+                    end_ms,
+                });
             }
         }
 
@@ -153,6 +158,33 @@ impl LiveTranscriptBuffer {
             })
             .map(|row| self.snapshot_row(row))
             .collect()
+    }
+
+    /// Acoustic-first assignment for a label-less turn (LUM-0066): fold the
+    /// embedding into the nearest same-voice cluster or originate a new one,
+    /// returning the owning cluster id.
+    pub fn assign_turn_acoustically(&self, embedding: &[f32]) -> Option<String> {
+        self.engine.assign_turn_acoustically(embedding)
+    }
+
+    /// Point one committed segment at `speaker_id` (LUM-0066 late binding: a
+    /// label-less segment commits with no speaker, then its embedding lands and
+    /// names the acoustic cluster it belongs to). Returns true when it applied.
+    pub fn assign_segment_speaker(&self, segment_id: &str, speaker_id: &str, reason: &str) -> bool {
+        let now = now_ms();
+        let mut segments = self.segments.write().expect("segments lock poisoned");
+        for row in segments.iter_mut() {
+            if row.id == segment_id {
+                if row.speaker_id.as_deref() == Some(speaker_id) {
+                    return false;
+                }
+                row.speaker_id = Some(speaker_id.to_string());
+                row.speaker_updated_at = Some(now);
+                row.speaker_update_reason = Some(reason.to_string());
+                return true;
+            }
+        }
+        false
     }
 
     /// Reassign every segment from one speaker UUID to another.
@@ -489,6 +521,14 @@ impl LiveTranscriptBuffer {
     ) -> Option<crate::speaker_engine::AcousticRecognition> {
         let cluster_id = self.engine.cluster_id_for_label(label)?;
         self.engine.apply_acoustic_recognition(&cluster_id)
+    }
+
+    /// Acoustic recognition addressed by cluster id (LUM-0066 label-less path).
+    pub fn try_acoustic_recognition_for_cluster(
+        &self,
+        cluster_id: &str,
+    ) -> Option<crate::speaker_engine::AcousticRecognition> {
+        self.engine.apply_acoustic_recognition(cluster_id)
     }
 
     /// Correction-time negatives awaiting DB persistence (drained).

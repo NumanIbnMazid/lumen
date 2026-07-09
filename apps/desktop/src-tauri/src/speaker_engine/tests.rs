@@ -1256,6 +1256,50 @@ fn recording_same_correction_twice_is_idempotent() {
 }
 
 #[test]
+fn acoustic_first_clustering_separates_two_label_less_voices() {
+    // LUM-0066: a vendor with NO diarization (ElevenLabs). The engine must
+    // originate identity from embeddings alone — two voices become two stable
+    // clusters, the same voice folds back, and a third voice makes a third.
+    let e = engine();
+    let a1 = e.assign_turn_acoustically(&voice_a()).expect("cluster a");
+    // Same voice, second take → folds into the same cluster.
+    let a1b = e
+        .assign_turn_acoustically(&voice_a_take2())
+        .expect("cluster a2");
+    assert_eq!(a1, a1b);
+    // Different voice → new cluster.
+    let b1 = e.assign_turn_acoustically(&voice_b()).expect("cluster b");
+    assert_ne!(a1, b1);
+    // Back to the first voice → original cluster, no new one.
+    let a1c = e.assign_turn_acoustically(&voice_a()).expect("cluster a3");
+    assert_eq!(a1, a1c);
+    assert_eq!(e.snapshot_rows().len(), 2, "exactly two acoustic speakers");
+    // Labels are the acoustic `A{n}` series.
+    let labels: std::collections::HashSet<String> =
+        e.snapshot_rows().into_iter().map(|r| r.label).collect();
+    assert!(labels.contains("A1") && labels.contains("A2"));
+}
+
+#[test]
+fn acoustic_first_clustering_rejects_empty_embeddings() {
+    let e = engine();
+    assert!(e.assign_turn_acoustically(&[]).is_none());
+    assert!(e.assign_turn_acoustically(&[0.0, 0.0, 0.0, 0.0]).is_none());
+}
+
+#[test]
+fn acoustic_first_cluster_can_be_named_by_the_library() {
+    // A label-less acoustic cluster is still eligible for library naming.
+    let e = engine();
+    e.load_profile_embeddings(vec![("vp-a".into(), voice_a())]);
+    e.load_profile_names(vec![("vp-a".into(), "Alice".into())]);
+    let a1 = e.assign_turn_acoustically(&voice_a()).expect("cluster");
+    let _ = e.assign_turn_acoustically(&voice_a_take2()); // reach authority count
+    let rec = e.apply_acoustic_recognition(&a1).expect("named");
+    assert_eq!(rec.name, "Alice");
+}
+
+#[test]
 fn acoustic_recognition_names_an_anonymous_cluster_vendor_agnostically() {
     // LUM-0064: on a vendor with no wire-echo (Soniox/EL), an anonymous cluster
     // whose centroid matches an enrolled voice is named from the acoustic model.
