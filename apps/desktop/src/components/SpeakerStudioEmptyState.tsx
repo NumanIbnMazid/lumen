@@ -39,10 +39,7 @@ function Step({ index, title, body }: { index: number; title: string; body: stri
 
 export function SpeakerStudioEmptyState({ onGoToLive }: { onGoToLive?: () => void }) {
   return (
-    <div
-      className="glass rounded-2xl p-6"
-      aria-label="Speaker Studio is empty"
-    >
+    <div className="glass rounded-2xl p-6" aria-label="Speaker Studio is empty">
       <h2 className="text-base font-semibold" style={{ color: 'var(--lumen-text-primary)' }}>
         No voices yet
       </h2>

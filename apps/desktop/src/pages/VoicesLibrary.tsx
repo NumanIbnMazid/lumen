@@ -1,11 +1,11 @@
 import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { SpeakerIdentityLegend } from '../components/SpeakerIdentityLegend.js';
+import { SpeakerStudioEmptyState } from '../components/SpeakerStudioEmptyState.js';
 import { formatDuration, formatSessionDate } from '../hooks/useSessions.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
-import { SpeakerIdentityLegend } from '../components/SpeakerIdentityLegend.js';
-import { SpeakerStudioEmptyState } from '../components/SpeakerStudioEmptyState.js';
 
 interface VoiceLibraryProfile {
   id: string;
@@ -46,6 +46,7 @@ export function VoicesLibraryPage() {
   const [sessions, setSessions] = useState<VoiceProfileSession[]>([]);
   const [speakers, setSpeakers] = useState<VoiceProfileSpeaker[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [loadingSessions, setLoadingSessions] = useState(false);
   const [loadingSpeakers, setLoadingSpeakers] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -159,12 +160,16 @@ export function VoicesLibraryPage() {
     const r = await invokeWithFeedback<VoiceLibraryProfile[]>('list_voice_library_profiles');
     if (r.ok) {
       const rows = r.data;
+      setLoadFailed(false);
       setProfiles(rows);
       setSelectedId((prev) =>
         prev && rows.some((row) => row.id === prev) ? prev : (rows[0]?.id ?? null)
       );
     } else {
-      setProfiles([]);
+      // A load failure must NOT masquerade as an empty library (which would show
+      // first-run onboarding and hide an existing library behind a transient
+      // error). Keep the last profiles and flag the error instead.
+      setLoadFailed(true);
     }
     setLoading(false);
   }, []);
@@ -430,217 +435,127 @@ export function VoicesLibraryPage() {
 
         <SpeakerIdentityLegend />
 
-        {!loading && profiles.length === 0 ? (
+        {loadFailed ? (
+          <div className="glass rounded-2xl p-6 text-center">
+            <p className="text-sm" style={{ color: 'var(--lumen-text-primary)' }}>
+              Couldn’t load your voice library.
+            </p>
+            <p className="mt-1 text-xs" style={{ color: 'var(--lumen-text-secondary)' }}>
+              This is usually temporary. Your saved voices are safe.
+            </p>
+            <button
+              type="button"
+              onClick={() => void reloadProfiles()}
+              className="mt-3 rounded-lg px-3 py-2 text-sm lumen-interactive-hover"
+              style={{ background: 'var(--lumen-glass-fill-strong)', color: 'var(--lumen-text-primary)' }}
+            >
+              Retry
+            </button>
+          </div>
+        ) : !loading && profiles.length === 0 ? (
           <SpeakerStudioEmptyState onGoToLive={() => navigate('/')} />
         ) : (
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-[280px_minmax(0,1fr)]">
-          <div className="glass rounded-2xl p-3">
-            <input
-              value={query}
-              onChange={(e) => {
-                setQuery(e.target.value);
-                setProfilesPage(1);
-              }}
-              placeholder="Search speakers..."
-              className="mb-2 w-full rounded-lg border border-[var(--lumen-glass-border-strong)] bg-transparent px-3 py-2 text-sm outline-none"
-              style={{ color: 'var(--lumen-text-primary)' }}
-            />
-            {loading ? (
-              <p className="text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
-                Loading profiles…
-              </p>
-            ) : filteredProfiles.length === 0 ? (
-              <p className="text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
-                No matching profiles.
-              </p>
-            ) : (
-              <div className="max-h-[60vh] space-y-1 overflow-y-auto pr-1">
-                {pagedProfiles.rows.map((p) => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    onClick={() => setSelectedId(p.id)}
-                    className="w-full rounded-lg px-3 py-2 text-left lumen-interactive-hover"
-                    style={{
-                      background:
-                        selectedId === p.id ? 'var(--lumen-glass-fill-strong)' : 'transparent',
-                    }}
-                  >
-                    <p className="truncate text-sm" style={{ color: 'var(--lumen-text-primary)' }}>
-                      {p.name}
-                    </p>
-                    <p className="text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
-                      {p.sessionsAttended} sessions · {formatDuration(p.totalSpeakingMs)}
-                    </p>
-                  </button>
-                ))}
-              </div>
-            )}
-            {!loading && (
-              <Pager
-                page={pagedProfiles.page}
-                totalPages={pagedProfiles.totalPages}
-                pageSize={profilesPageSize}
-                onPageSizeChange={setProfilesPageSize}
-                onPrev={() => setProfilesPage((p) => Math.max(1, p - 1))}
-                onNext={() => setProfilesPage((p) => Math.min(pagedProfiles.totalPages, p + 1))}
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-[280px_minmax(0,1fr)]">
+            <div className="glass rounded-2xl p-3">
+              <input
+                value={query}
+                onChange={(e) => {
+                  setQuery(e.target.value);
+                  setProfilesPage(1);
+                }}
+                placeholder="Search speakers..."
+                className="mb-2 w-full rounded-lg border border-[var(--lumen-glass-border-strong)] bg-transparent px-3 py-2 text-sm outline-none"
+                style={{ color: 'var(--lumen-text-primary)' }}
               />
-            )}
-          </div>
-
-          <div className="glass rounded-2xl p-4">
-            {!selected ? (
-              <p className="text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
-                Select a speaker profile to view details.
-              </p>
-            ) : (
-              <div className="space-y-4">
-                <div className="flex flex-wrap items-center gap-2">
-                  <input
-                    value={draftName}
-                    onChange={(e) => setDraftName(e.target.value)}
-                    className="min-w-[200px] flex-1 rounded-lg border border-[var(--lumen-glass-border-strong)] bg-transparent px-3 py-2 text-sm outline-none"
-                    style={{ color: 'var(--lumen-text-primary)' }}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => void renameSelected()}
-                    disabled={
-                      renaming || draftName.trim() === '' || draftName.trim() === selected.name
-                    }
-                    className="rounded-lg px-3 py-2 text-xs lumen-interactive-hover disabled:opacity-50"
-                    style={{ color: 'var(--lumen-text-tertiary)' }}
-                  >
-                    {renaming ? 'Saving…' : 'Rename'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setShowDeleteConfirm(true)}
-                    disabled={deleting}
-                    className="lumen-btn-danger rounded-lg px-3 py-2 text-xs disabled:opacity-50"
-                  >
-                    {deleting ? 'Deleting…' : 'Delete'}
-                  </button>
+              {loading ? (
+                <p className="text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
+                  Loading profiles…
+                </p>
+              ) : filteredProfiles.length === 0 ? (
+                <p className="text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
+                  No matching profiles.
+                </p>
+              ) : (
+                <div className="max-h-[60vh] space-y-1 overflow-y-auto pr-1">
+                  {pagedProfiles.rows.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => setSelectedId(p.id)}
+                      className="w-full rounded-lg px-3 py-2 text-left lumen-interactive-hover"
+                      style={{
+                        background:
+                          selectedId === p.id ? 'var(--lumen-glass-fill-strong)' : 'transparent',
+                      }}
+                    >
+                      <p
+                        className="truncate text-sm"
+                        style={{ color: 'var(--lumen-text-primary)' }}
+                      >
+                        {p.name}
+                      </p>
+                      <p className="text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
+                        {p.sessionsAttended} sessions · {formatDuration(p.totalSpeakingMs)}
+                      </p>
+                    </button>
+                  ))}
                 </div>
+              )}
+              {!loading && (
+                <Pager
+                  page={pagedProfiles.page}
+                  totalPages={pagedProfiles.totalPages}
+                  pageSize={profilesPageSize}
+                  onPageSizeChange={setProfilesPageSize}
+                  onPrev={() => setProfilesPage((p) => Math.max(1, p - 1))}
+                  onNext={() => setProfilesPage((p) => Math.min(pagedProfiles.totalPages, p + 1))}
+                />
+              )}
+            </div>
 
-                <div className="grid grid-cols-2 gap-2 text-[11px] md:grid-cols-4">
-                  <Stat label="Total sessions" value={String(selected.sessionsAttended)} />
-                  <Stat label="Total segments" value={String(selected.totalSegments)} />
-                  <Stat label="Speaking time" value={formatDuration(selected.totalSpeakingMs)} />
-                  <Stat
-                    label="Last seen"
-                    value={selected.lastSeenAt ? formatSessionDate(selected.lastSeenAt) : '—'}
-                  />
-                </div>
-
-                <div className="rounded-xl border border-[var(--lumen-glass-border)] p-3">
-                  <p
-                    className="mb-2 text-xs font-medium"
-                    style={{ color: 'var(--lumen-text-tertiary)' }}
-                  >
-                    Cleanup duplicates
-                  </p>
-                  <div className="space-y-2">
+            <div className="glass rounded-2xl p-4">
+              {!selected ? (
+                <p className="text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
+                  Select a speaker profile to view details.
+                </p>
+              ) : (
+                <div className="space-y-4">
+                  <div className="flex flex-wrap items-center gap-2">
                     <input
-                      value={mergeQuery}
-                      onChange={(e) => setMergeQuery(e.target.value)}
-                      placeholder="Search target speaker..."
-                      className="w-full rounded-md border border-[var(--lumen-glass-border-strong)] bg-transparent px-2 py-2 text-xs outline-none"
+                      value={draftName}
+                      onChange={(e) => setDraftName(e.target.value)}
+                      className="min-w-[200px] flex-1 rounded-lg border border-[var(--lumen-glass-border-strong)] bg-transparent px-3 py-2 text-sm outline-none"
                       style={{ color: 'var(--lumen-text-primary)' }}
-                      disabled={merging || profiles.length < 2}
                     />
-                    <div className="max-h-28 space-y-1 overflow-y-auto pr-1">
-                      {mergeCandidates.map((p) => (
-                        <button
-                          key={p.id}
-                          type="button"
-                          onClick={() => setMergeTargetId(p.id)}
-                          className="flex w-full items-center justify-between rounded px-2 py-1 text-left text-xs lumen-interactive-hover"
-                          style={{
-                            color: 'var(--lumen-text-secondary)',
-                            background:
-                              mergeTargetId === p.id
-                                ? 'var(--lumen-glass-fill-strong)'
-                                : 'transparent',
-                          }}
-                        >
-                          <span className="truncate">{p.name}</span>
-                          {mergeTargetId === p.id && <span>Selected</span>}
-                        </button>
-                      ))}
-                      {mergeCandidates.length === 0 && (
-                        <p className="text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
-                          No matching target profiles.
-                        </p>
-                      )}
-                    </div>
-                  </div>
-                  <div className="mt-2 flex items-center justify-end gap-2">
                     <button
                       type="button"
-                      onClick={() => setShowMergeConfirm(true)}
-                      disabled={merging || !mergeTargetId || profiles.length < 2}
-                      className="rounded-md px-3 py-2 text-xs lumen-interactive-hover disabled:opacity-50"
+                      onClick={() => void renameSelected()}
+                      disabled={
+                        renaming || draftName.trim() === '' || draftName.trim() === selected.name
+                      }
+                      className="rounded-lg px-3 py-2 text-xs lumen-interactive-hover disabled:opacity-50"
                       style={{ color: 'var(--lumen-text-tertiary)' }}
                     >
-                      {merging ? 'Merging…' : 'Merge'}
+                      {renaming ? 'Saving…' : 'Rename'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowDeleteConfirm(true)}
+                      disabled={deleting}
+                      className="lumen-btn-danger rounded-lg px-3 py-2 text-xs disabled:opacity-50"
+                    >
+                      {deleting ? 'Deleting…' : 'Delete'}
                     </button>
                   </div>
-                </div>
 
-                <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
-                  <div className="rounded-xl border border-[var(--lumen-glass-border)] p-3">
-                    <p
-                      className="mb-2 text-xs font-medium"
-                      style={{ color: 'var(--lumen-text-tertiary)' }}
-                    >
-                      Associated sessions
-                    </p>
-                    {loadingSessions ? (
-                      <p className="text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
-                        Loading sessions…
-                      </p>
-                    ) : sessions.length === 0 ? (
-                      <p className="text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
-                        No associated sessions.
-                      </p>
-                    ) : (
-                      <div className="max-h-72 space-y-1 overflow-y-auto pr-1">
-                        {pagedSessions.rows.map((s) => (
-                          <button
-                            key={s.meetingId}
-                            type="button"
-                            onClick={() => navigate(`/sessions/${s.meetingId}`)}
-                            className="flex w-full items-center justify-between rounded px-2 py-1.5 text-left lumen-interactive-hover"
-                          >
-                            <span
-                              className="truncate text-xs"
-                              style={{ color: 'var(--lumen-text-secondary)' }}
-                            >
-                              {s.title ?? fallbackMeetingTitle(s.meetingId)}
-                            </span>
-                            <span
-                              className="text-[10px]"
-                              style={{ color: 'var(--lumen-text-muted)' }}
-                            >
-                              {formatSessionDate(s.createdAt)}
-                            </span>
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                    {sessions.length > 0 && (
-                      <Pager
-                        page={pagedSessions.page}
-                        totalPages={pagedSessions.totalPages}
-                        pageSize={sessionsPageSize}
-                        onPageSizeChange={setSessionsPageSize}
-                        onPrev={() => setSessionsPage((p) => Math.max(1, p - 1))}
-                        onNext={() =>
-                          setSessionsPage((p) => Math.min(pagedSessions.totalPages, p + 1))
-                        }
-                      />
-                    )}
+                  <div className="grid grid-cols-2 gap-2 text-[11px] md:grid-cols-4">
+                    <Stat label="Total sessions" value={String(selected.sessionsAttended)} />
+                    <Stat label="Total segments" value={String(selected.totalSegments)} />
+                    <Stat label="Speaking time" value={formatDuration(selected.totalSpeakingMs)} />
+                    <Stat
+                      label="Last seen"
+                      value={selected.lastSeenAt ? formatSessionDate(selected.lastSeenAt) : '—'}
+                    />
                   </div>
 
                   <div className="rounded-xl border border-[var(--lumen-glass-border)] p-3">
@@ -648,73 +563,183 @@ export function VoicesLibraryPage() {
                       className="mb-2 text-xs font-medium"
                       style={{ color: 'var(--lumen-text-tertiary)' }}
                     >
-                      Session speaker links
+                      Cleanup duplicates
                     </p>
-                    {loadingSpeakers ? (
-                      <p className="text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
-                        Loading speaker links…
-                      </p>
-                    ) : speakers.length === 0 ? (
-                      <p className="text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
-                        No speaker links for this profile.
-                      </p>
-                    ) : (
-                      <div className="max-h-72 space-y-1 overflow-y-auto pr-1">
-                        {pagedSpeakers.rows.map((sp) => (
-                          <div
-                            key={sp.speakerId}
-                            className="flex items-center justify-between rounded px-2 py-1.5 lumen-interactive-hover"
+                    <div className="space-y-2">
+                      <input
+                        value={mergeQuery}
+                        onChange={(e) => setMergeQuery(e.target.value)}
+                        placeholder="Search target speaker..."
+                        className="w-full rounded-md border border-[var(--lumen-glass-border-strong)] bg-transparent px-2 py-2 text-xs outline-none"
+                        style={{ color: 'var(--lumen-text-primary)' }}
+                        disabled={merging || profiles.length < 2}
+                      />
+                      <div className="max-h-28 space-y-1 overflow-y-auto pr-1">
+                        {mergeCandidates.map((p) => (
+                          <button
+                            key={p.id}
+                            type="button"
+                            onClick={() => setMergeTargetId(p.id)}
+                            className="flex w-full items-center justify-between rounded px-2 py-1 text-left text-xs lumen-interactive-hover"
+                            style={{
+                              color: 'var(--lumen-text-secondary)',
+                              background:
+                                mergeTargetId === p.id
+                                  ? 'var(--lumen-glass-fill-strong)'
+                                  : 'transparent',
+                            }}
                           >
+                            <span className="truncate">{p.name}</span>
+                            {mergeTargetId === p.id && <span>Selected</span>}
+                          </button>
+                        ))}
+                        {mergeCandidates.length === 0 && (
+                          <p className="text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
+                            No matching target profiles.
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                    <div className="mt-2 flex items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowMergeConfirm(true)}
+                        disabled={merging || !mergeTargetId || profiles.length < 2}
+                        className="rounded-md px-3 py-2 text-xs lumen-interactive-hover disabled:opacity-50"
+                        style={{ color: 'var(--lumen-text-tertiary)' }}
+                      >
+                        {merging ? 'Merging…' : 'Merge'}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
+                    <div className="rounded-xl border border-[var(--lumen-glass-border)] p-3">
+                      <p
+                        className="mb-2 text-xs font-medium"
+                        style={{ color: 'var(--lumen-text-tertiary)' }}
+                      >
+                        Associated sessions
+                      </p>
+                      {loadingSessions ? (
+                        <p className="text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
+                          Loading sessions…
+                        </p>
+                      ) : sessions.length === 0 ? (
+                        <p className="text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
+                          No associated sessions.
+                        </p>
+                      ) : (
+                        <div className="max-h-72 space-y-1 overflow-y-auto pr-1">
+                          {pagedSessions.rows.map((s) => (
                             <button
+                              key={s.meetingId}
                               type="button"
-                              onClick={() => navigate(`/sessions/${sp.meetingId}`)}
-                              className="min-w-0 flex-1 text-left"
+                              onClick={() => navigate(`/sessions/${s.meetingId}`)}
+                              className="flex w-full items-center justify-between rounded px-2 py-1.5 text-left lumen-interactive-hover"
                             >
-                              <p
+                              <span
                                 className="truncate text-xs"
                                 style={{ color: 'var(--lumen-text-secondary)' }}
                               >
-                                {sp.speakerName ?? sp.speakerLabel}
-                              </p>
-                              <p
-                                className="truncate text-[10px]"
+                                {s.title ?? fallbackMeetingTitle(s.meetingId)}
+                              </span>
+                              <span
+                                className="text-[10px]"
                                 style={{ color: 'var(--lumen-text-muted)' }}
                               >
-                                {sp.title ?? fallbackMeetingTitle(sp.meetingId)} ·{' '}
-                                {formatDuration(sp.speakingMs)}
-                              </p>
+                                {formatSessionDate(s.createdAt)}
+                              </span>
                             </button>
-                            <button
-                              type="button"
-                              onClick={() => void unlinkSpeaker(sp)}
-                              disabled={unlikingSpeakerId === sp.speakerId}
-                              className="lumen-interactive-hover ml-2 rounded px-2 py-1 text-[10px] disabled:opacity-50"
-                              style={{ color: 'var(--lumen-text-tertiary)' }}
+                          ))}
+                        </div>
+                      )}
+                      {sessions.length > 0 && (
+                        <Pager
+                          page={pagedSessions.page}
+                          totalPages={pagedSessions.totalPages}
+                          pageSize={sessionsPageSize}
+                          onPageSizeChange={setSessionsPageSize}
+                          onPrev={() => setSessionsPage((p) => Math.max(1, p - 1))}
+                          onNext={() =>
+                            setSessionsPage((p) => Math.min(pagedSessions.totalPages, p + 1))
+                          }
+                        />
+                      )}
+                    </div>
+
+                    <div className="rounded-xl border border-[var(--lumen-glass-border)] p-3">
+                      <p
+                        className="mb-2 text-xs font-medium"
+                        style={{ color: 'var(--lumen-text-tertiary)' }}
+                      >
+                        Session speaker links
+                      </p>
+                      {loadingSpeakers ? (
+                        <p className="text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
+                          Loading speaker links…
+                        </p>
+                      ) : speakers.length === 0 ? (
+                        <p className="text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
+                          No speaker links for this profile.
+                        </p>
+                      ) : (
+                        <div className="max-h-72 space-y-1 overflow-y-auto pr-1">
+                          {pagedSpeakers.rows.map((sp) => (
+                            <div
+                              key={sp.speakerId}
+                              className="flex items-center justify-between rounded px-2 py-1.5 lumen-interactive-hover"
                             >
-                              {unlikingSpeakerId === sp.speakerId ? 'Removing…' : 'Unlink'}
-                            </button>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                    {speakers.length > 0 && (
-                      <Pager
-                        page={pagedSpeakers.page}
-                        totalPages={pagedSpeakers.totalPages}
-                        pageSize={speakersPageSize}
-                        onPageSizeChange={setSpeakersPageSize}
-                        onPrev={() => setSpeakersPage((p) => Math.max(1, p - 1))}
-                        onNext={() =>
-                          setSpeakersPage((p) => Math.min(pagedSpeakers.totalPages, p + 1))
-                        }
-                      />
-                    )}
+                              <button
+                                type="button"
+                                onClick={() => navigate(`/sessions/${sp.meetingId}`)}
+                                className="min-w-0 flex-1 text-left"
+                              >
+                                <p
+                                  className="truncate text-xs"
+                                  style={{ color: 'var(--lumen-text-secondary)' }}
+                                >
+                                  {sp.speakerName ?? sp.speakerLabel}
+                                </p>
+                                <p
+                                  className="truncate text-[10px]"
+                                  style={{ color: 'var(--lumen-text-muted)' }}
+                                >
+                                  {sp.title ?? fallbackMeetingTitle(sp.meetingId)} ·{' '}
+                                  {formatDuration(sp.speakingMs)}
+                                </p>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void unlinkSpeaker(sp)}
+                                disabled={unlikingSpeakerId === sp.speakerId}
+                                className="lumen-interactive-hover ml-2 rounded px-2 py-1 text-[10px] disabled:opacity-50"
+                                style={{ color: 'var(--lumen-text-tertiary)' }}
+                              >
+                                {unlikingSpeakerId === sp.speakerId ? 'Removing…' : 'Unlink'}
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      {speakers.length > 0 && (
+                        <Pager
+                          page={pagedSpeakers.page}
+                          totalPages={pagedSpeakers.totalPages}
+                          pageSize={speakersPageSize}
+                          onPageSizeChange={setSpeakersPageSize}
+                          onPrev={() => setSpeakersPage((p) => Math.max(1, p - 1))}
+                          onNext={() =>
+                            setSpeakersPage((p) => Math.min(pagedSpeakers.totalPages, p + 1))
+                          }
+                        />
+                      )}
+                    </div>
                   </div>
                 </div>
-              </div>
-            )}
+              )}
+            </div>
           </div>
-        </div>
         )}
       </div>
       {showDeleteConfirm && selected && (

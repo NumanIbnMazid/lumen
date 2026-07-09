@@ -146,6 +146,15 @@ impl SpeakerEmbedder {
         if data.is_empty() {
             return Err("embedding model returned an empty tensor".into());
         }
+        // A model swap that changes the output dimension must fail loudly here,
+        // not silently poison the voice library with vectors that can never be
+        // cosine-compared against the stored 192-d centroids.
+        if data.len() != EMBEDDING_DIM {
+            return Err(format!(
+                "embedding model returned {} dims, expected {EMBEDDING_DIM} — wrong model?",
+                data.len()
+            ));
+        }
         let mut emb = data.to_vec();
         let norm = emb.iter().map(|x| x * x).sum::<f32>().sqrt();
         if norm <= 0.0 {

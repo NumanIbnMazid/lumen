@@ -3614,9 +3614,20 @@ impl DbHandle {
         conn: &Connection,
         row: &crate::sync::VoiceProfilePushRow,
     ) -> Result<(), DbError> {
+        // Upsert, NOT `INSERT OR REPLACE`: REPLACE deletes + reinserts the row,
+        // which silently NULLed the device-local acoustic voiceprint columns
+        // (acoustic_embedding / _model / _count — biometric, never synced) on
+        // every cloud pull. The DO UPDATE form only touches the synced columns
+        // and leaves the local acoustic identity intact.
         conn.execute(
-            "INSERT OR REPLACE INTO voice_profile (id, name, created_at, user_id, updated_at, deleted_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO voice_profile (id, name, created_at, user_id, updated_at, deleted_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+             ON CONFLICT(id) DO UPDATE SET \
+               name = excluded.name, \
+               created_at = excluded.created_at, \
+               user_id = excluded.user_id, \
+               updated_at = excluded.updated_at, \
+               deleted_at = excluded.deleted_at",
             params![
                 row.id,
                 row.name,
@@ -6784,11 +6795,19 @@ impl DbHandle {
     ) -> Result<Vec<(String, Vec<f32>)>, DbError> {
         let scope = voice_library_stamp_user_id();
         let conn = self.conn.lock().unwrap();
+        // Take the NEWEST 256, but hand them back oldest-first so the seed loop's
+        // overflow drain (which drops from the front) discards the oldest — the
+        // same ordering the in-session append path uses. Returning DESC here made
+        // the seed keep the 16 OLDEST negatives and drop the user's most recent
+        // corrections.
         let mut stmt = conn.prepare(
-            "SELECT voice_profile_id, embedding FROM voice_profile_negative_embedding \
-             WHERE deleted_at IS NULL AND embedding_model = ?1 \
-               AND (?2 IS NULL OR user_id IS NULL OR user_id = ?2) \
-             ORDER BY created_at DESC LIMIT 256",
+            "SELECT voice_profile_id, embedding FROM ( \
+               SELECT voice_profile_id, embedding, created_at \
+               FROM voice_profile_negative_embedding \
+               WHERE deleted_at IS NULL AND embedding_model = ?1 \
+                 AND (?2 IS NULL OR user_id IS NULL OR user_id = ?2) \
+               ORDER BY created_at DESC LIMIT 256 \
+             ) ORDER BY created_at ASC",
         )?;
         let rows = stmt
             .query_map(params![model_tag, scope], |row| {
