@@ -1,6 +1,6 @@
 # Lumen ticket status board
 
-**Updated:** 2026-07-09 (phase-2: LUM-0055 moved Todo → In Progress — full acoustic speaker engine implemented end-to-end: Rust fbank (numerically verified vs kaldi-native-fbank) + ort/ONNX CAM++ embedder + mixer PCM tap + embedding worker + engine acoustic authority (fork / merge-veto / recognition-veto / library confidence gate → Unknown) + LUM-0025 acoustic negative learning persisted + session-sticky "Speaker N" numbering fix (vitest 14/14, tsc clean); owner-machine Rust verification pending via `scripts/verify-speaker-acoustic.sh`)
+**Updated:** 2026-07-10 (phase-2: LUM-0056 DER scorer + diarization bakeoff delivered — offline `der_eval.rs` harness, configurable `acousticMatchThreshold` shipped desktop+dashboard, findings `docs/audits/speaker-diarization-der-findings-2026-07-10.md`. New Todo lead tickets **LUM-0067** (embedder → WeSpeaker ResNet34-LM) + **LUM-0068** (speaker-aware segmentation) co-ship as one PR — DER proved segmentation is the #1 lever. Prior: LUM-0055 moved Todo → In Progress — full acoustic speaker engine implemented end-to-end: Rust fbank (numerically verified vs kaldi-native-fbank) + ort/ONNX CAM++ embedder + mixer PCM tap + embedding worker + engine acoustic authority (fork / merge-veto / recognition-veto / library confidence gate → Unknown) + LUM-0025 acoustic negative learning persisted + session-sticky "Speaker N" numbering fix (vitest 14/14, tsc clean); owner-machine Rust verification pending via `scripts/verify-speaker-acoustic.sh`)
 **Rule:** Update this board whenever a ticket status changes.
 
 ## Done
@@ -64,6 +64,8 @@
 
 | Ticket | Title | Track | Priority |
 |---|---|---|---|
+| [LUM-0067](./tickets/desktop-quality/LUM-0067-embedder-swap-wespeaker-resnet34.md) | Swap embedder CAM++ → WeSpeaker ResNet34-LM (DER-validated drop-in) — **co-ships with LUM-0068** | desktop-quality | P0 |
+| [LUM-0068](./tickets/desktop-quality/LUM-0068-speaker-aware-segmentation-live-pipeline.md) | Speaker-aware segmentation (pyannote-seg ONNX + Silero VAD) + vendor-independent live diarization — **#1 lever per DER** | desktop-quality | P0 |
 | [LUM-0057](./tickets/desktop-quality/LUM-0057-cross-device-voiceprint-sync-e2e.md) | Cross-device voiceprint sync (E2E-encrypted, zero-knowledge) — after LUM-0055 | desktop-quality | P1 |
 | [LUM-0058](./tickets/cloud-platform/LUM-0058-cloud-sync-redesign-from-scratch.md) | Cloud sync + data platform: redesign from scratch (absorbs LUM-0033) | cloud-platform | P0 |
 | [LUM-0059](./tickets/dashboard-landing/LUM-0059-meeting-ai-live-and-post-redesign.md) | Meeting AI: live Q&A + post-meeting chat, redesigned (absorbs LUM-0045) | dashboard-landing | P1 |
