@@ -1,0 +1,67 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { InMemoryStore } from './memory.js';
+import { STALE_LIVE_SESSION_TTL_MS } from './port.js';
+
+// Live-session concurrency slots must self-heal: an ungraceful desktop exit
+// (crash / force-quit / dropped network) never sends /session/close, so a slot
+// held by a dead session would otherwise block the account forever with
+// `concurrency_limit`. Liveness is tracked by a heartbeat; a session with no
+// heartbeat within the TTL is reaped before the count is enforced.
+describe('live-session staleness reaping (InMemoryStore)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-07-09T00:00:00Z'));
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('drops a session with no heartbeat past the TTL from the active count', async () => {
+    const store = new InMemoryStore();
+    await store.openSession('u1', 's1');
+    expect(await store.getActiveSessionCount('u1')).toBe(1);
+    vi.advanceTimersByTime(STALE_LIVE_SESSION_TTL_MS + 1);
+    expect(await store.getActiveSessionCount('u1')).toBe(0);
+  });
+
+  it('unblocks a limit-1 account once the orphaned session goes stale', async () => {
+    const store = new InMemoryStore();
+    // A dead session holds the only slot.
+    await store.openSession('u1', 'orphan');
+    expect(await store.tryOpenSession('u1', 'fresh', 1)).toBe(false);
+    // No heartbeat arrives; the orphan expires and the new session gets in.
+    vi.advanceTimersByTime(STALE_LIVE_SESSION_TTL_MS + 1);
+    expect(await store.tryOpenSession('u1', 'fresh', 1)).toBe(true);
+    // And the orphan is gone — the account is not double-counted.
+    expect(await store.getActiveSessionCount('u1')).toBe(1);
+  });
+
+  it('keeps a heartbeating session alive across the TTL', async () => {
+    const store = new InMemoryStore();
+    await store.openSession('u1', 's1');
+    // Beat every half-TTL — the session must never be reaped.
+    for (let i = 0; i < 5; i += 1) {
+      vi.advanceTimersByTime(STALE_LIVE_SESSION_TTL_MS / 2);
+      await store.bumpSession('u1', 's1');
+    }
+    expect(await store.getActiveSessionCount('u1')).toBe(1);
+    // A second session is still correctly blocked at limit 1.
+    expect(await store.tryOpenSession('u1', 's2', 1)).toBe(false);
+  });
+
+  it('treats a re-mint for the same session as a heartbeat (reconnect)', async () => {
+    const store = new InMemoryStore();
+    expect(await store.tryOpenSession('u1', 's1', 1)).toBe(true);
+    vi.advanceTimersByTime(STALE_LIVE_SESSION_TTL_MS - 1);
+    // Reconnect re-mints the same sessionId: idempotent AND refreshes liveness.
+    expect(await store.tryOpenSession('u1', 's1', 1)).toBe(true);
+    vi.advanceTimersByTime(STALE_LIVE_SESSION_TTL_MS - 1);
+    expect(await store.getActiveSessionCount('u1')).toBe(1);
+  });
+
+  it('bumpSession is a no-op for an unknown or closed session', async () => {
+    const store = new InMemoryStore();
+    await store.bumpSession('u1', 'nope'); // must not create a slot
+    expect(await store.getActiveSessionCount('u1')).toBe(0);
+  });
+});

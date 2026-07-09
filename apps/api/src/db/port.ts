@@ -1,4 +1,15 @@
 import type { GlobalConfigDefaults, UserConfigOverride } from '@lumen/billing-core';
+
+/**
+ * A live session with no heartbeat for this long is treated as dead and reaped
+ * before the concurrency count is enforced. The desktop heartbeats every ~30 s
+ * while a live session is active; this tolerates ~4 missed beats (reconnect
+ * backoff, brief network loss) before freeing the slot. Without this, an
+ * ungraceful desktop exit (crash, force-quit, dropped network) that never sends
+ * `/session/close` would orphan the slot forever and permanently block the
+ * account with `concurrency_limit`.
+ */
+export const STALE_LIVE_SESSION_TTL_MS = 120_000;
 import type {
   ApiCallLogEntry,
   ApiCallLogListResponse,
@@ -98,6 +109,12 @@ export interface ControlPlaneStore {
 
   // Concurrency (per-tenant live session caps below vendor limits)
   getActiveSessionCount(userId: string): Promise<number>;
+  /**
+   * Bump the liveness clock of an open session (desktop heartbeat). No-op when
+   * the session is unknown/closed. Keeps a long live meeting from being reaped
+   * by {@link STALE_LIVE_SESSION_TTL_MS}.
+   */
+  bumpSession(userId: string, sessionId: string): Promise<void>;
   openSession(userId: string, sessionId: string): Promise<void>;
   closeSession(userId: string, sessionId: string): Promise<void>;
   /**

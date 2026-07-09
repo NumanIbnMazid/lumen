@@ -588,6 +588,18 @@ export function createApp(deps: AppDeps): Hono {
     return c.json({ ok: true });
   });
 
+  // Liveness heartbeat: the desktop pings this every ~30 s while a live session
+  // is active so a long meeting is never reaped as stale. An ungraceful exit
+  // simply stops heartbeating and the slot frees itself within the TTL.
+  app.post('/session/heartbeat', async (c) => {
+    const user = await authed(c.req.header('authorization'), deps);
+    if (!user) return c.json({ error: 'unauthorized' }, 401);
+    const body = SessionCloseRequest.safeParse(await safeJson(c));
+    if (!body.success) return c.json({ error: 'bad_request' }, 400);
+    await deps.store.bumpSession(user.userId, body.data.sessionId);
+    return c.json({ ok: true });
+  });
+
   // Speaker-correction sync (LUM-0025 → paid-path correction leg). Corrections
   // survive reinstalls and flow across devices. OCC per row: non-conflicting
   // writes apply (partial success); conflicts return the server state with 409.

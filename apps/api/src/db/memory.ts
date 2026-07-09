@@ -31,7 +31,7 @@ import type {
 } from '@lumen/shared-contracts';
 import { billingTransactionFromSubscription } from '../billing/transaction-map.js';
 import { usageDeltasFromEvent } from '../services/usage-rollup.js';
-import type { ControlPlaneStore } from './port.js';
+import { type ControlPlaneStore, STALE_LIVE_SESSION_TTL_MS } from './port.js';
 
 interface UserUsage {
   minutesUsed: number;
@@ -50,7 +50,8 @@ export class InMemoryStore implements ControlPlaneStore {
   private subscriptions = new Map<string, Subscription>();
   private trials = new Map<string, TrialGrant>();
   private usage = new Map<string, UserUsage>();
-  private sessions = new Map<string, Set<string>>();
+  /** userId → (sessionId → last-heartbeat epoch ms). */
+  private sessions = new Map<string, Map<string, number>>();
   private overrides = new Map<string, UserConfigOverride>();
   private rateCards: ProviderRateCard[] = [...SEED_RATE_CARDS];
   private pricingAlerts = new Map<string, PricingAlert>();
@@ -295,13 +296,25 @@ export class InMemoryStore implements ControlPlaneStore {
   }
 
   // --- concurrency -------------------------------------------------------
+  /** Drop sessions with no heartbeat within the TTL; return the live map. */
+  private liveSessions(userId: string): Map<string, number> {
+    const map = this.sessions.get(userId) ?? new Map<string, number>();
+    const cutoff = Date.now() - STALE_LIVE_SESSION_TTL_MS;
+    for (const [sid, lastSeen] of map) {
+      if (lastSeen < cutoff) map.delete(sid);
+    }
+    this.sessions.set(userId, map);
+    return map;
+  }
   async getActiveSessionCount(userId: string): Promise<number> {
-    return this.sessions.get(userId)?.size ?? 0;
+    return this.liveSessions(userId).size;
   }
   async openSession(userId: string, sessionId: string): Promise<void> {
-    const set = this.sessions.get(userId) ?? new Set<string>();
-    set.add(sessionId);
-    this.sessions.set(userId, set);
+    this.liveSessions(userId).set(sessionId, Date.now());
+  }
+  async bumpSession(userId: string, sessionId: string): Promise<void> {
+    const map = this.sessions.get(userId);
+    if (map?.has(sessionId)) map.set(sessionId, Date.now());
   }
   async tryOpenSession(
     userId: string,
@@ -309,14 +322,15 @@ export class InMemoryStore implements ControlPlaneStore {
     concurrencyLimit: number
   ): Promise<boolean> {
     const limit = Math.max(0, Math.floor(concurrencyLimit));
-    const set = this.sessions.get(userId) ?? new Set<string>();
-    if (set.has(sessionId)) {
-      this.sessions.set(userId, set);
+    if (limit <= 0) return false;
+    // Reap dead sessions first so an orphaned slot can't block the account.
+    const map = this.liveSessions(userId);
+    if (map.has(sessionId)) {
+      map.set(sessionId, Date.now()); // reconnect: refresh liveness
       return true;
     }
-    if (set.size >= limit) return false;
-    set.add(sessionId);
-    this.sessions.set(userId, set);
+    if (map.size >= limit) return false;
+    map.set(sessionId, Date.now());
     return true;
   }
   async closeSession(userId: string, sessionId: string): Promise<void> {

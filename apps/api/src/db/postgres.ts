@@ -32,7 +32,7 @@ import type {
 import pg from 'pg';
 import { emptyRollup, resolveUsagePeriod, usageDeltasFromEvent } from '../services/usage-rollup.js';
 import { parsePostgresPoolConfig } from './connection-url.js';
-import type { ControlPlaneStore } from './port.js';
+import { type ControlPlaneStore, STALE_LIVE_SESSION_TTL_MS } from './port.js';
 import { isPersistableUserId } from './user-id.js';
 
 const { Pool } = pg;
@@ -223,6 +223,20 @@ export class PostgresStore implements ControlPlaneStore {
       create index if not exists live_session_active_user_idx
         on public.live_session (user_id, opened_at desc)
         where closed_at is null
+    `);
+    // Liveness heartbeat (added later): a session with no recent heartbeat is
+    // reaped before the concurrency count is enforced, so an ungraceful desktop
+    // exit can't orphan the slot forever. Backfill existing rows to opened_at
+    // so any currently-orphaned session becomes immediately stale (self-heals
+    // accounts stuck on concurrency_limit on the first deploy).
+    await this.pool.query(`
+      alter table public.live_session
+        add column if not exists last_seen_at timestamptz
+    `);
+    await this.pool.query(`
+      update public.live_session
+        set last_seen_at = coalesce(last_seen_at, opened_at)
+        where last_seen_at is null
     `);
     await this.pool.query(`
       alter table public.app_config
@@ -915,23 +929,36 @@ export class PostgresStore implements ControlPlaneStore {
 
   async getActiveSessionCount(userId: string): Promise<number> {
     if (!isPersistableUserId(userId)) return 0;
+    // A session with no heartbeat within the TTL is dead — never count it as
+    // active (an orphaned slot must not show the user as "already streaming").
     const { rows } = await this.pool.query(
       `select count(*)::int as n
        from live_session
        where user_id = $1
-         and closed_at is null`,
-      [userId]
+         and closed_at is null
+         and coalesce(last_seen_at, opened_at) >= now() - make_interval(secs => $2::double precision)`,
+      [userId, STALE_LIVE_SESSION_TTL_MS / 1000]
     );
     return Number(rows[0]?.n ?? 0);
+  }
+
+  async bumpSession(userId: string, sessionId: string): Promise<void> {
+    if (!isPersistableUserId(userId)) return;
+    await this.pool.query(
+      `update live_session set last_seen_at = now()
+       where user_id = $1 and session_id = $2 and closed_at is null`,
+      [userId, sessionId]
+    );
   }
 
   async openSession(userId: string, sessionId: string): Promise<void> {
     if (!isPersistableUserId(userId)) return;
     await this.pool.query(
-      `insert into live_session (user_id, session_id, opened_at, closed_at)
-       values ($1, $2, now(), null)
+      `insert into live_session (user_id, session_id, opened_at, last_seen_at, closed_at)
+       values ($1, $2, now(), now(), null)
        on conflict (user_id, session_id) do update set
          opened_at = excluded.opened_at,
+         last_seen_at = now(),
          closed_at = null`,
       [userId, sessionId]
     );
@@ -954,12 +981,28 @@ export class PostgresStore implements ControlPlaneStore {
       await client.query('select pg_advisory_xact_lock(hashtextextended($1, 0))', [
         `live_session:${userId}`,
       ]);
+      const staleSecs = STALE_LIVE_SESSION_TTL_MS / 1000;
+      // Reap this user's dead sessions (no heartbeat within the TTL) before
+      // counting, so an ungraceful exit that skipped /session/close can't hold
+      // the slot forever. The reservation for THIS session heartbeats it below.
+      await client.query(
+        `update live_session set closed_at = now()
+         where user_id = $1 and closed_at is null and session_id <> $2
+           and coalesce(last_seen_at, opened_at) < now() - make_interval(secs => $3::double precision)`,
+        [userId, sessionId, staleSecs]
+      );
       const existing = await client.query(
         `select 1 from live_session
          where user_id = $1 and session_id = $2 and closed_at is null`,
         [userId, sessionId]
       );
       if (existing.rowCount && existing.rowCount > 0) {
+        // Re-mint for the same session (reconnect): refresh liveness, stay open.
+        await client.query(
+          `update live_session set last_seen_at = now()
+           where user_id = $1 and session_id = $2 and closed_at is null`,
+          [userId, sessionId]
+        );
         await client.query('commit');
         return true;
       }
@@ -975,10 +1018,11 @@ export class PostgresStore implements ControlPlaneStore {
         return false;
       }
       await client.query(
-        `insert into live_session (user_id, session_id, opened_at, closed_at)
-         values ($1, $2, now(), null)
+        `insert into live_session (user_id, session_id, opened_at, last_seen_at, closed_at)
+         values ($1, $2, now(), now(), null)
          on conflict (user_id, session_id) do update set
            opened_at = excluded.opened_at,
+           last_seen_at = now(),
            closed_at = null`,
         [userId, sessionId]
       );
