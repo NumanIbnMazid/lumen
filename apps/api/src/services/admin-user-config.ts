@@ -61,6 +61,9 @@ export function mergeUserConfigOverridePatch(
   if (patch.chatModel !== undefined) out.chatModel = patch.chatModel;
   if (patch.maxSpeakers !== undefined) out.maxSpeakers = patch.maxSpeakers;
   if (patch.speakerThreshold !== undefined) out.speakerThreshold = patch.speakerThreshold;
+  if (patch.acousticMatchThreshold !== undefined) {
+    out.acousticMatchThreshold = patch.acousticMatchThreshold;
+  }
   if (patch.postMeetingBatchEnabled !== undefined) {
     out.postMeetingBatchEnabled = patch.postMeetingBatchEnabled;
   }

@@ -31,6 +31,7 @@ function gridFromConfig(config: EffectiveManagedConfig) {
     { label: 'Chat model', value: config.chatModel },
     { label: 'Max speakers', value: String(config.maxSpeakers) },
     { label: 'Speaker threshold', value: config.speakerThreshold.toFixed(2) },
+    { label: 'Acoustic match threshold', value: config.acousticMatchThreshold.toFixed(2) },
     {
       label: 'Post-meeting batch',
       value: config.postMeetingBatchEnabled ? 'Enabled' : 'Off',

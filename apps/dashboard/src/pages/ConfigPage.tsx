@@ -42,6 +42,9 @@ export function ConfigPage() {
         ...(val('chatModel') ? { chatModel: val('chatModel') } : {}),
         ...(val('maxSpeakers') ? { maxSpeakers: Number(val('maxSpeakers')) } : {}),
         ...(val('speakerThreshold') ? { speakerThreshold: Number(val('speakerThreshold')) } : {}),
+        ...(val('acousticMatchThreshold')
+          ? { acousticMatchThreshold: Number(val('acousticMatchThreshold')) }
+          : {}),
         postMeetingBatchEnabled: boolVal('postMeetingBatchEnabled', false),
       });
       await reload();
@@ -161,6 +164,20 @@ export function ConfigPage() {
               placeholder="0.85"
               value={val('speakerThreshold')}
               onChange={(e) => setDraft((d) => ({ ...d, speakerThreshold: e.target.value }))}
+            />
+          </FormField>
+          <FormField
+            label="Acoustic match threshold (local speaker clustering)"
+            hint="Cosine cutoff for merging turns into the same on-device voice (0.35–0.90). Lower = fewer speakers (more merging); higher = more speakers (more splitting). Distinct from the vendor speaker threshold."
+          >
+            <Input
+              type="number"
+              min={0.35}
+              max={0.9}
+              step={0.01}
+              placeholder="0.70"
+              value={val('acousticMatchThreshold')}
+              onChange={(e) => setDraft((d) => ({ ...d, acousticMatchThreshold: e.target.value }))}
             />
           </FormField>
           <FormField

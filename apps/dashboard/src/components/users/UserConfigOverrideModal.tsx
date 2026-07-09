@@ -32,6 +32,7 @@ type Draft = {
   chatModel: string;
   maxSpeakers: string;
   speakerThreshold: string;
+  acousticMatchThreshold: string;
   postMeetingBatchEnabled: boolean;
 };
 
@@ -44,6 +45,7 @@ const emptyDraft = (): Draft => ({
   chatModel: '',
   maxSpeakers: '',
   speakerThreshold: '',
+  acousticMatchThreshold: '',
   postMeetingBatchEnabled: false,
 });
 
@@ -58,6 +60,8 @@ function draftToOverride(draft: Draft): UserConfigOverrideRequest {
   if (draft.chatModel.trim()) out.chatModel = draft.chatModel.trim();
   if (draft.maxSpeakers.trim()) out.maxSpeakers = Number(draft.maxSpeakers);
   if (draft.speakerThreshold.trim()) out.speakerThreshold = Number(draft.speakerThreshold);
+  if (draft.acousticMatchThreshold.trim())
+    out.acousticMatchThreshold = Number(draft.acousticMatchThreshold);
   if (draft.postMeetingBatchEnabled) out.postMeetingBatchEnabled = true;
   return out;
 }
@@ -156,6 +160,19 @@ function ConfigFields({
           onChange={(e) => set({ speakerThreshold: e.target.value })}
         />
       </FormField>
+      <FormField
+        label="Acoustic match threshold (local speaker clustering)"
+        hint="Cosine cutoff for merging turns into the same on-device voice (0.35–0.90). Lower = fewer speakers (more merging); higher = more speakers (more splitting). Distinct from the vendor speaker threshold."
+      >
+        <Input
+          type="number"
+          min={0.35}
+          max={0.9}
+          step={0.01}
+          value={draft.acousticMatchThreshold}
+          onChange={(e) => set({ acousticMatchThreshold: e.target.value })}
+        />
+      </FormField>
       <div className="sm:col-span-2">
         <Checkbox
           label="Enable post-meeting batch STT"
@@ -203,6 +220,10 @@ export function UserConfigOverrideModal({
           maxSpeakers: override.maxSpeakers !== undefined ? String(override.maxSpeakers) : '',
           speakerThreshold:
             override.speakerThreshold !== undefined ? String(override.speakerThreshold) : '',
+          acousticMatchThreshold:
+            override.acousticMatchThreshold !== undefined
+              ? String(override.acousticMatchThreshold)
+              : '',
           postMeetingBatchEnabled: override.postMeetingBatchEnabled ?? false,
         });
       })

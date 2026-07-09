@@ -25,6 +25,7 @@ export interface GlobalConfigDefaults {
   chatModel?: string;
   maxSpeakers?: number;
   speakerThreshold?: number;
+  acousticMatchThreshold?: number;
   postMeetingBatchEnabled?: boolean;
 }
 
@@ -38,6 +39,7 @@ export interface UserConfigOverride {
   chatModel?: string;
   maxSpeakers?: number;
   speakerThreshold?: number;
+  acousticMatchThreshold?: number;
   postMeetingBatchEnabled?: boolean;
 }
 
@@ -82,6 +84,11 @@ export function mergeEffectiveConfig(args: {
     chatModel: override.chatModel ?? global.chatModel ?? plan.chatModel,
     maxSpeakers: override.maxSpeakers ?? global.maxSpeakers ?? plan.maxSpeakers,
     speakerThreshold: override.speakerThreshold ?? global.speakerThreshold ?? plan.speakerThreshold,
+    acousticMatchThreshold:
+      override.acousticMatchThreshold ??
+      global.acousticMatchThreshold ??
+      plan.acousticMatchThreshold ??
+      0.7,
     postMeetingBatchEnabled:
       override.postMeetingBatchEnabled ??
       global.postMeetingBatchEnabled ??

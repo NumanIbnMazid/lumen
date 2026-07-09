@@ -42,6 +42,7 @@ export interface GlobalConfigDefaults {
   chatModel?: string;
   maxSpeakers?: number;
   speakerThreshold?: number;
+  acousticMatchThreshold?: number;
   postMeetingBatchEnabled?: boolean;
 }
 
