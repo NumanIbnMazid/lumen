@@ -49,6 +49,7 @@
 use std::path::{Path, PathBuf};
 
 use super::embedder::{self, SpeakerEmbedder, MAX_EMBED_SAMPLES, MIN_EMBED_SAMPLES};
+use super::vad::{self, SileroVad, SpeechOpts};
 use super::{gates, SpeakerEngine};
 use crate::audio::resample_to_16k;
 
@@ -587,6 +588,7 @@ fn evaluate_file(
     hop_secs: f32,
     truth: Option<usize>,
     cohort: &[Vec<f32>],
+    vad: Option<&SileroVad>,
 ) {
     println!("\n============================================================");
     println!("FILE: {}", path.display());
@@ -616,6 +618,33 @@ fn evaluate_file(
                 win_secs, hop_secs
             );
             segments_fixed(&pcm, win_secs, hop_secs)
+        }
+        "silero" => {
+            let Some(v) = vad else {
+                println!("  SKIP — silero seg requested but VAD not loaded");
+                return;
+            };
+            let s = match v.speech_timestamps(&pcm, SpeechOpts::default()) {
+                Ok(s) => s,
+                Err(e) => {
+                    println!("  SKIP — silero VAD failed: {e}");
+                    return;
+                }
+            };
+            let avg = if s.is_empty() {
+                0.0
+            } else {
+                s.iter().map(|(a, b)| (b - a) as f32).sum::<f32>() / s.len() as f32 / 16_000.0
+            };
+            let voiced: f32 = s.iter().map(|(a, b)| (b - a) as f32).sum::<f32>() / 16_000.0;
+            println!(
+                "  segmentation: Silero VAD v5 — {} turns, avg {:.1}s, {:.0}s voiced / {:.0}s total",
+                s.len(),
+                avg,
+                voiced,
+                dur
+            );
+            s
         }
         _ => {
             let s = segments_vad(&pcm);
@@ -932,9 +961,28 @@ fn threshold_eval() {
         Vec::new()
     };
 
+    // Load Silero VAD only when that segmentation mode is requested.
+    let silero = if seg_mode == "silero" {
+        let mp = vad::ensure_vad_model_available().expect("ensure silero vad model");
+        let v = SileroVad::load(&mp).expect("load silero vad");
+        println!("### Silero VAD loaded ({}) ###", mp.display());
+        Some(v)
+    } else {
+        None
+    };
+
     println!("### segmentation={seg_mode}  truth={truth:?} ###");
     for f in &files {
-        evaluate_file(&embedder, f, &seg_mode, win, hop, truth, &cohort);
+        evaluate_file(
+            &embedder,
+            f,
+            &seg_mode,
+            win,
+            hop,
+            truth,
+            &cohort,
+            silero.as_ref(),
+        );
     }
     println!("\n### done — {} file(s) ###", files.len());
 }

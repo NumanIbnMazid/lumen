@@ -30,6 +30,7 @@ pub mod embedding_worker;
 pub mod fbank;
 pub mod gates;
 pub mod turn_audio;
+pub mod vad;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
