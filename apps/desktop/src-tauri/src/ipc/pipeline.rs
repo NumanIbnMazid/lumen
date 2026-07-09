@@ -363,14 +363,20 @@ fn enroll_speaker_voice_prints(
     // vendor-neutral identity of record; the vendor prints below are only a
     // cheap prior.
     if let Some(buf) = live_buf {
-        if let Some((embedding, count)) = buf.embedding_for_speaker(speaker_id) {
-            if let Err(e) = db.save_voice_profile_acoustic_embedding(
-                profile_id,
-                &embedding,
-                crate::speaker_engine::embedder::EMBEDDING_MODEL_TAG,
-                count,
-            ) {
-                log::warn!("[lumen] saving acoustic voiceprint on enrollment failed: {e}");
+        // Once per (cluster, profile) per session: the DB save is a
+        // count-weighted merge, so re-enrolling the same live cluster (rename
+        // then link, or a repeat link) would fold its observations in twice and
+        // over-weight this one session. The claim returns false on repeats.
+        if buf.claim_acoustic_enrollment(speaker_id, profile_id) {
+            if let Some((embedding, count)) = buf.embedding_for_speaker(speaker_id) {
+                if let Err(e) = db.save_voice_profile_acoustic_embedding(
+                    profile_id,
+                    &embedding,
+                    crate::speaker_engine::embedder::EMBEDDING_MODEL_TAG,
+                    count,
+                ) {
+                    log::warn!("[lumen] saving acoustic voiceprint on enrollment failed: {e}");
+                }
             }
         }
     }

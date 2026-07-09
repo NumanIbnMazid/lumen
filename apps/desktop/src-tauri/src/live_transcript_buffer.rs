@@ -479,6 +479,14 @@ impl LiveTranscriptBuffer {
         self.engine.drain_pending_negative_examples()
     }
 
+    /// One-time-per-session claim to persist a cluster's acoustic centroid into
+    /// a profile — `false` means it was already enrolled and the caller must
+    /// skip the count-weighted DB merge (avoids DOUBLE-COUNT).
+    pub fn claim_acoustic_enrollment(&self, speaker_id: &str, profile_id: &str) -> bool {
+        self.engine
+            .claim_acoustic_enrollment(speaker_id, profile_id)
+    }
+
     // ------------------------------------------------------------------
     // Recognition + consolidation (delegates with segment side effects)
     // ------------------------------------------------------------------
