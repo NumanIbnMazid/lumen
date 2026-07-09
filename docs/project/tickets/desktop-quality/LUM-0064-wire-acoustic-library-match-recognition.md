@@ -1,6 +1,6 @@
 # LUM-0064 — Wire acoustic library-match into recognition (vendor-agnostic voice recognition)
 
-**Status:** Todo
+**Status:** In Progress (code landed + verified; awaiting on-device DER validation)
 **Track:** desktop-quality
 **Priority:** P1
 **Owner:** Unassigned

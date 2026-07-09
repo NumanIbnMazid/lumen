@@ -1,6 +1,6 @@
 # LUM-0063 — Acoustic tap ↔ vendor clock alignment (fix wrong-window turn embeddings)
 
-**Status:** Todo
+**Status:** In Progress (code landed + verified; awaiting on-device DER validation)
 **Track:** desktop-quality
 **Priority:** P1
 **Owner:** Unassigned

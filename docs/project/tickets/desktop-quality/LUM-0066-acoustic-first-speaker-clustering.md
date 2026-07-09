@@ -1,6 +1,6 @@
 # LUM-0066 — Acoustic-first speaker clustering (originate identity, not just refine vendor labels)
 
-**Status:** Todo
+**Status:** In Progress (code landed + verified; awaiting on-device DER validation)
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
