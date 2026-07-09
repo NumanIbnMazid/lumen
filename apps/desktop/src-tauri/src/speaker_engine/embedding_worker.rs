@@ -14,12 +14,30 @@
 //! evidence", never to a blocked transcript path.
 
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
+
+use tauri::{AppHandle, Emitter};
 
 use crate::live_transcript_buffer::LiveTranscriptBuffer;
 
 use super::embedder::{ensure_embedding_model_available, SpeakerEmbedder};
 use super::turn_audio::TurnAudioTap;
+
+/// App handle used to refresh the speaker strip when acoustic recognition
+/// (LUM-0064) names a cluster off the embedding worker thread (which has no
+/// streamer `AppHandle` of its own). Registered once at startup.
+static SPEAKER_EVENT_APP: OnceLock<AppHandle> = OnceLock::new();
+
+/// Register the app handle for worker-side `speaker-updated` events.
+pub fn register_speaker_event_emitter(app: AppHandle) {
+    let _ = SPEAKER_EVENT_APP.set(app);
+}
+
+fn emit_speaker_updated(meeting_id: &str) {
+    if let Some(app) = SPEAKER_EVENT_APP.get() {
+        let _ = app.emit("speaker-updated", meeting_id.to_string());
+    }
+}
 
 /// One committed final segment to embed.
 #[derive(Debug, Clone)]
@@ -114,6 +132,20 @@ fn worker_loop(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>, rx: R
                             job.start_ms
                         );
                     }
+                }
+                // Vendor-agnostic acoustic recognition (LUM-0064): now that this
+                // turn's embedding is folded, see if the cluster's centroid
+                // confidently matches an enrolled voice and name it. This is the
+                // only recognition path on Soniox / ElevenLabs / relay (they have
+                // no wire-echo). Fires once per cluster (anonymous → named).
+                if let Some(rec) = buf.try_acoustic_recognition_for_label(&job.label) {
+                    log::info!(
+                        "[speaker-embedder] acoustically recognized '{}' for label '{}' (cos {:.3})",
+                        rec.name,
+                        job.label,
+                        rec.cosine
+                    );
+                    emit_speaker_updated(buf.meeting_id());
                 }
             }
             Ok(None) => {} // too short / too quiet — by design

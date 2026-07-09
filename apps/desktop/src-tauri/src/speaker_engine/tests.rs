@@ -1256,6 +1256,89 @@ fn recording_same_correction_twice_is_idempotent() {
 }
 
 #[test]
+fn acoustic_recognition_names_an_anonymous_cluster_vendor_agnostically() {
+    // LUM-0064: on a vendor with no wire-echo (Soniox/EL), an anonymous cluster
+    // whose centroid matches an enrolled voice is named from the acoustic model.
+    let e = engine();
+    e.load_profile_embeddings(vec![("vp-a".into(), voice_a())]);
+    e.load_profile_names(vec![("vp-a".into(), "Alice".into())]);
+    let r = e.resolve_label("S1").expect("r");
+    let _ = e.observe_turn_embedding("S1", &voice_a());
+    let _ = e.observe_turn_embedding("S1", &voice_a_take2());
+
+    let rec = e
+        .apply_acoustic_recognition(&r.cluster_id)
+        .expect("recognized");
+    assert_eq!(rec.name, "Alice");
+    assert_eq!(rec.profile_id, "vp-a");
+    let row = e.row_for_cluster(&r.cluster_id).expect("row");
+    assert_eq!(row.name.as_deref(), Some("Alice"));
+    assert_eq!(row.voice_profile_id.as_deref(), Some("vp-a"));
+    assert_eq!(row.match_source, "voice_library");
+
+    // Idempotent: a second attempt does not re-fire (already named).
+    assert!(e.apply_acoustic_recognition(&r.cluster_id).is_none());
+}
+
+#[test]
+fn acoustic_recognition_needs_a_seeded_name() {
+    // A match with no display name can't be shown — stay anonymous.
+    let e = engine();
+    e.load_profile_embeddings(vec![("vp-a".into(), voice_a())]);
+    let r = e.resolve_label("S1").expect("r");
+    let _ = e.observe_turn_embedding("S1", &voice_a());
+    let _ = e.observe_turn_embedding("S1", &voice_a_take2());
+    assert!(e.apply_acoustic_recognition(&r.cluster_id).is_none());
+}
+
+#[test]
+fn acoustic_recognition_stays_unknown_for_a_different_voice() {
+    // A similar-but-different voice must NOT be given the enrolled name.
+    let e = engine();
+    e.load_profile_embeddings(vec![("vp-a".into(), voice_b())]);
+    e.load_profile_names(vec![("vp-a".into(), "Bob".into())]);
+    let r = e.resolve_label("S1").expect("r");
+    let _ = e.observe_turn_embedding("S1", &voice_a());
+    let _ = e.observe_turn_embedding("S1", &voice_a_take2());
+    assert!(e.apply_acoustic_recognition(&r.cluster_id).is_none());
+}
+
+#[test]
+fn acoustic_recognition_never_overrides_a_manual_cluster() {
+    // The user renamed this speaker; acoustic recognition must not touch it.
+    let e = engine();
+    e.load_profile_embeddings(vec![("vp-a".into(), voice_a())]);
+    e.load_profile_names(vec![("vp-a".into(), "Alice".into())]);
+    let r = e.resolve_label("S1").expect("r");
+    let _ = e.observe_turn_embedding("S1", &voice_a());
+    let _ = e.observe_turn_embedding("S1", &voice_a_take2());
+    assert!(e.rename(&r.cluster_id, "Carol"));
+    assert!(e.apply_acoustic_recognition(&r.cluster_id).is_none());
+    assert_eq!(
+        e.row_for_cluster(&r.cluster_id).and_then(|r| r.name),
+        Some("Carol".to_string())
+    );
+}
+
+#[test]
+fn acoustic_recognition_respects_one_profile_one_cluster() {
+    // vp-a already lives on S1; S2 (also acoustically vp-a) must not take the
+    // same profile — that would be two visible clusters for one person.
+    let e = engine();
+    e.load_profile_embeddings(vec![("vp-a".into(), voice_a())]);
+    e.load_profile_names(vec![("vp-a".into(), "Alice".into())]);
+    let r1 = e.resolve_label("S1").expect("r1");
+    let _ = e.observe_turn_embedding("S1", &voice_a());
+    let _ = e.observe_turn_embedding("S1", &voice_a_take2());
+    assert!(e.apply_acoustic_recognition(&r1.cluster_id).is_some());
+
+    let r2 = e.resolve_label("S2").expect("r2");
+    let _ = e.observe_turn_embedding("S2", &voice_a());
+    let _ = e.observe_turn_embedding("S2", &voice_a_take2());
+    assert!(e.apply_acoustic_recognition(&r2.cluster_id).is_none());
+}
+
+#[test]
 fn acoustic_enrollment_claim_is_once_per_pair_per_session() {
     // DOUBLE-COUNT: rename then link (or repeat link) both call enrollment,
     // whose DB save is a count-weighted merge. Only the first claim per

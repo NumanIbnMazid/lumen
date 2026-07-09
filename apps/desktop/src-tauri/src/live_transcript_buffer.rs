@@ -474,6 +474,23 @@ impl LiveTranscriptBuffer {
         self.engine.load_profile_embeddings(embeddings)
     }
 
+    /// Seed the display name per enrolled profile (LUM-0064 acoustic naming).
+    pub fn load_profile_names(&self, names: Vec<(String, String)>) {
+        self.engine.load_profile_names(names)
+    }
+
+    /// Vendor-agnostic acoustic recognition for the cluster behind `label`
+    /// (LUM-0064): attach an enrolled name when the cluster's acoustic centroid
+    /// confidently matches one profile. Returns the attached identity when it
+    /// fired so the caller can refresh the UI.
+    pub fn try_acoustic_recognition_for_label(
+        &self,
+        label: &str,
+    ) -> Option<crate::speaker_engine::AcousticRecognition> {
+        let cluster_id = self.engine.cluster_id_for_label(label)?;
+        self.engine.apply_acoustic_recognition(&cluster_id)
+    }
+
     /// Correction-time negatives awaiting DB persistence (drained).
     pub fn drain_pending_negative_examples(&self) -> Vec<(String, Vec<f32>)> {
         self.engine.drain_pending_negative_examples()
