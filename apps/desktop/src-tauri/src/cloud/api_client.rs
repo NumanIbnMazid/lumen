@@ -217,6 +217,24 @@ pub fn close_session(session_id: &str) {
     }
 }
 
+/// Refresh the server-side liveness clock for an active live session. The
+/// desktop calls this on a timer so a long meeting is never reaped as a stale
+/// (orphaned) session; an ungraceful exit simply stops calling it and the slot
+/// frees itself within the server TTL. Fire-and-forget, like `close_session`.
+pub fn heartbeat_session(session_id: &str) {
+    if let (Some(base), Ok(token)) = (api_base_url(), bearer_token()) {
+        let url = format!("{}/session/heartbeat", base.trim_end_matches('/'));
+        if let Ok(c) = client(DEFAULT_TIMEOUT_SECS) {
+            let _ = c
+                .post(&url)
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Content-Type", "application/json")
+                .json(&json!({ "sessionId": session_id }))
+                .send();
+        }
+    }
+}
+
 pub fn cloud_vendor_unconfigured_message() -> String {
     "Cloud transcription is not configured on the Lumen API server. The operator must set LUMEN_SPEECHMATICS_API_KEY on apps/api (Speechmatics portal → API keys) and restart the API, then try again.".to_string()
 }

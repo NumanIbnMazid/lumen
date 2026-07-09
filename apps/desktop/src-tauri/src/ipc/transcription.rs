@@ -60,6 +60,36 @@ fn seed_acoustic_voice_library(
     }
 }
 
+/// Interval between live-session heartbeats. Must stay well under the server's
+/// `STALE_LIVE_SESSION_TTL_MS` (120 s) so a few missed beats (reconnect backoff,
+/// brief network loss) don't free the slot mid-meeting.
+const SESSION_HEARTBEAT_INTERVAL_SECS: u64 = 30;
+
+/// Keep the managed live-session slot alive for the duration of the recording.
+/// Polls the recording's own lifecycle: the moment capture is no longer active
+/// (stop / finalize / crash-unwind) the loop exits, and `close_session` (on
+/// graceful stop) or the server TTL (on an ungraceful exit) frees the slot.
+fn spawn_session_heartbeat(audio: Arc<RecordingHandle>, meeting_id: String) {
+    std::thread::Builder::new()
+        .name("lumen-session-heartbeat".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(
+                    SESSION_HEARTBEAT_INTERVAL_SECS,
+                ));
+                // Stop as soon as this meeting is no longer the active capture.
+                if !audio.is_active() || audio.active_meeting_id().as_deref() != Some(&meeting_id) {
+                    break;
+                }
+                crate::cloud::api_client::heartbeat_session(&meeting_id);
+            }
+        })
+        .map(|_| ())
+        .unwrap_or_else(|e| {
+            log::warn!("[lumen] failed to spawn session heartbeat thread: {e}");
+        });
+}
+
 /// Spawns the Speechmatics streamer for the active recording.
 ///
 /// Network-heavy work (Supabase refresh, Lumen API session token mint) runs on a
@@ -115,6 +145,9 @@ pub(crate) fn kick_off_speechmatics(
             return Err(crate::cloud::quota::quota_blocked_err(&reason));
         }
         let token_resp = crate::cloud::api_client::mint_session_token(&meeting_id)?;
+        // Slot reserved server-side: keep it alive with heartbeats so a long
+        // meeting is never reaped, and so an ungraceful exit self-heals.
+        spawn_session_heartbeat(Arc::clone(audio), meeting_id.clone());
         let uplink = crate::ipc::settings::LiveTranscriptUplinkSettings::from_settings(&settings);
         let managed = crate::cloud::entitlements::trusted_config();
         let live_caption_mode = managed
