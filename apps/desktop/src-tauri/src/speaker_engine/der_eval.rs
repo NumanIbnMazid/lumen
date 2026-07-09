@@ -1073,6 +1073,141 @@ fn evaluate_file(
 }
 
 // ---------------------------------------------------------------------------
+// DER / purity vs a pyannote reference (leverage: the metric count can't give).
+// Uses pyannote's diarization as ground-truth SEGMENTS + LABELS: embed those
+// exact segments with a chosen model, cluster, and score agreement with the
+// reference labels. Isolates embedder quality with segmentation held fixed.
+// ---------------------------------------------------------------------------
+
+#[derive(serde::Deserialize)]
+struct RefSeg {
+    start: f64,
+    end: f64,
+    speaker: String,
+}
+
+/// B-cubed precision/recall/F1 between our cluster ids `ours` and reference
+/// labels `refs` (same length, element-aligned). The standard diarization-
+/// friendly clustering metric: F1 near 1 = same-speaker segments share a
+/// cluster AND clusters don't mix speakers.
+fn bcubed(ours: &[usize], refs: &[usize]) -> (f32, f32, f32) {
+    let n = ours.len();
+    if n == 0 {
+        return (0.0, 0.0, 0.0);
+    }
+    let mut prec = 0.0f64;
+    let mut rec = 0.0f64;
+    for i in 0..n {
+        let (mut same_c, mut same_r, mut both) = (0usize, 0usize, 0usize);
+        for j in 0..n {
+            let c = ours[i] == ours[j];
+            let r = refs[i] == refs[j];
+            if c {
+                same_c += 1;
+            }
+            if r {
+                same_r += 1;
+            }
+            if c && r {
+                both += 1;
+            }
+        }
+        prec += both as f64 / same_c as f64;
+        rec += both as f64 / same_r as f64;
+    }
+    prec /= n as f64;
+    rec /= n as f64;
+    let f1 = if prec + rec > 0.0 {
+        2.0 * prec * rec / (prec + rec)
+    } else {
+        0.0
+    };
+    (prec as f32, rec as f32, f1 as f32)
+}
+
+/// Cluster purity: weighted fraction of each of our clusters that is its
+/// majority reference speaker (are our clusters clean?).
+fn purity(ours: &[usize], refs: &[usize]) -> f32 {
+    use std::collections::HashMap;
+    let mut by_cluster: HashMap<usize, HashMap<usize, usize>> = HashMap::new();
+    for (&o, &r) in ours.iter().zip(refs.iter()) {
+        *by_cluster.entry(o).or_default().entry(r).or_insert(0) += 1;
+    }
+    let n = ours.len().max(1);
+    let correct: usize = by_cluster
+        .values()
+        .map(|m| m.values().copied().max().unwrap_or(0))
+        .sum();
+    correct as f32 / n as f32
+}
+
+/// Score one embedder against a pyannote reference: sweep the assign threshold,
+/// report B3-F1 + purity + our cluster count vs the reference speaker count.
+fn evaluate_rttm(
+    label: &str,
+    embed: &dyn Fn(&[f32]) -> Option<Vec<f32>>,
+    pcm: &[f32],
+    segs: &[RefSeg],
+) {
+    // Map reference speaker strings → ids; embed each reference segment.
+    use std::collections::HashMap;
+    let mut ref_ids: HashMap<String, usize> = HashMap::new();
+    let mut embeddings: Vec<Vec<f32>> = Vec::new();
+    let mut refs: Vec<usize> = Vec::new();
+    for s in segs {
+        let a = (s.start * 16_000.0) as usize;
+        let b = ((s.end * 16_000.0) as usize).min(pcm.len());
+        if b <= a {
+            continue;
+        }
+        if let Some(e) = embed(&pcm[a..b]) {
+            let next = ref_ids.len();
+            let id = *ref_ids.entry(s.speaker.clone()).or_insert(next);
+            embeddings.push(e);
+            refs.push(id);
+        }
+    }
+    let ref_spk = ref_ids.len();
+    println!(
+        "\n  [{label}] {} ref segments embedded, {} reference speakers",
+        embeddings.len(),
+        ref_spk
+    );
+    if embeddings.len() < 2 {
+        println!("  too few — skip");
+        return;
+    }
+    println!(
+        "  {:>6}  {:>8}  {:>6}  {:>6}  {:>6}  {:>7}",
+        "thresh", "clusters", "B3-P", "B3-R", "B3-F1", "purity"
+    );
+    let mut best: Option<(f32, f32)> = None; // (f1, thresh)
+    for &t in SWEEP {
+        let (_c, labels) = cluster(&embeddings, t);
+        // filter usize::MAX (empty guard) — none here since embed returns valid.
+        let (p, r, f1) = bcubed(&labels, &refs);
+        let pur = purity(&labels, &refs);
+        let ncl = labels
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        if best.is_none_or(|(b, _)| f1 > b) {
+            best = Some((f1, t));
+        }
+        println!(
+            "  {:>6.2}  {:>8}  {:>6.3}  {:>6.3}  {:>6.3}  {:>7.3}",
+            t, ncl, p, r, f1, pur
+        );
+    }
+    if let Some((f1, t)) = best {
+        println!(
+            "  => best B3-F1 {:.3} @ thresh {:.2}  (ref speakers={ref_spk})",
+            f1, t
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Discovery + entrypoint
 // ---------------------------------------------------------------------------
 
@@ -1133,6 +1268,30 @@ fn threshold_eval() {
     } else {
         None
     };
+
+    // DER/purity mode: score embedders against a pyannote reference segments
+    // JSON. LUMEN_EVAL_WAV = audio, LUMEN_EVAL_RTTM = pyannote segments.json.
+    if let Ok(rttm) = std::env::var("LUMEN_EVAL_RTTM") {
+        let wav = std::env::var("LUMEN_EVAL_WAV").expect("LUMEN_EVAL_WAV required with RTTM");
+        let pcm = load_16k(Path::new(&wav)).expect("load audio");
+        let raw = std::fs::read_to_string(&rttm).expect("read rttm json");
+        let segs: Vec<RefSeg> = serde_json::from_str(&raw).expect("parse rttm json");
+        println!(
+            "\n### DER/purity vs pyannote reference: {wav} ({} ref segments) ###",
+            segs.len()
+        );
+        evaluate_rttm(
+            "CAM++ (192d)",
+            &|s| embedder.embed_turn_16k(s).ok().flatten(),
+            &pcm,
+            &segs,
+        );
+        if let Some(a) = &alt {
+            evaluate_rttm("ALT", &|s| a.embed(s).ok().flatten(), &pcm, &segs);
+        }
+        println!("\n### done — DER/purity ###");
+        return;
+    }
 
     let files: Vec<PathBuf> = if let Ok(one) = std::env::var("LUMEN_EVAL_WAV") {
         vec![PathBuf::from(one)]
