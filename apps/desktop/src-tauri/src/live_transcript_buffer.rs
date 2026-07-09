@@ -50,8 +50,18 @@ pub struct LiveTranscriptBuffer {
 
 impl LiveTranscriptBuffer {
     pub fn new(meeting_id: String) -> Self {
+        Self::with_threshold(
+            meeting_id,
+            crate::speaker_engine::gates::MIN_ACOUSTIC_COSINE_FOR_MATCH,
+        )
+    }
+
+    /// Construct with an explicit acoustic match threshold from managed config
+    /// (LUM-0056). The live path resolves the value once at session start; tests
+    /// and other callers use [`Self::new`] for the compiled default.
+    pub fn with_threshold(meeting_id: String, match_threshold: f32) -> Self {
         Self {
-            engine: SpeakerEngine::new(meeting_id.clone()),
+            engine: SpeakerEngine::with_threshold(meeting_id.clone(), match_threshold),
             meeting_id,
             segments: RwLock::new(VecDeque::new()),
             embedding_jobs: RwLock::new(None),

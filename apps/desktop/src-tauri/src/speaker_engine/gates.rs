@@ -339,10 +339,14 @@ pub fn should_fork_on_embedding(cluster: CentroidEvidence<'_>, incoming: &[f32])
 /// embedding as a negative example. A library match for that profile is
 /// blocked when the candidate sits as close to a negative example as a
 /// genuine match would — the correction must actually teach.
-pub fn negative_evidence_blocks_match(candidate: &[f32], negatives: &[Vec<f32>]) -> bool {
+pub fn negative_evidence_blocks_match(
+    candidate: &[f32],
+    negatives: &[Vec<f32>],
+    threshold: f32,
+) -> bool {
     negatives
         .iter()
-        .any(|n| cosine_similarity(candidate, n) >= MIN_ACOUSTIC_COSINE_FOR_MATCH)
+        .any(|n| cosine_similarity(candidate, n) >= threshold)
 }
 
 #[cfg(test)]
@@ -631,10 +635,22 @@ mod tests {
         let corrected_turn = vec![0.9, 0.1, 0.0, 0.2];
         let negatives = vec![corrected_turn.clone()];
         let lookalike = vec![0.88, 0.12, 0.01, 0.21];
-        assert!(negative_evidence_blocks_match(&lookalike, &negatives));
+        assert!(negative_evidence_blocks_match(
+            &lookalike,
+            &negatives,
+            MIN_ACOUSTIC_COSINE_FOR_MATCH
+        ));
         // A genuinely different candidate is unaffected.
         let different = vec![0.0, 0.2, 0.9, 0.1];
-        assert!(!negative_evidence_blocks_match(&different, &negatives));
-        assert!(!negative_evidence_blocks_match(&lookalike, &[]));
+        assert!(!negative_evidence_blocks_match(
+            &different,
+            &negatives,
+            MIN_ACOUSTIC_COSINE_FOR_MATCH
+        ));
+        assert!(!negative_evidence_blocks_match(
+            &lookalike,
+            &[],
+            MIN_ACOUSTIC_COSINE_FOR_MATCH
+        ));
     }
 }

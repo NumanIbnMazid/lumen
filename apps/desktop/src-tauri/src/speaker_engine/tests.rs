@@ -1281,6 +1281,53 @@ fn acoustic_first_clustering_separates_two_label_less_voices() {
 }
 
 #[test]
+fn configurable_match_threshold_controls_fold_vs_split() {
+    // LUM-0056: the acoustic match cutoff is server/dashboard-tunable. Two
+    // turns at cosine ~0.65 must FOLD into one cluster under a low threshold and
+    // SPLIT into two under a high one — proving the managed value actually
+    // reaches `assign_turn_acoustically` (not the compiled const).
+    let a = vec![1.0f32, 0.0, 0.0, 0.0];
+    let b = vec![0.65f32, 0.76, 0.0, 0.0]; // cosine(a,b) ≈ 0.65
+
+    let low = SpeakerEngine::with_threshold("m-thr-low".into(), 0.50);
+    let id_a = low.assign_turn_acoustically(&a).expect("a");
+    let id_b = low.assign_turn_acoustically(&b).expect("b");
+    assert_eq!(id_a, id_b, "0.65 >= 0.50 → same voice, one cluster");
+    assert_eq!(low.snapshot_rows().len(), 1);
+
+    let high = SpeakerEngine::with_threshold("m-thr-high".into(), 0.80);
+    let id_a = high.assign_turn_acoustically(&a).expect("a");
+    let id_b = high.assign_turn_acoustically(&b).expect("b");
+    assert_ne!(id_a, id_b, "0.65 < 0.80 → distinct voices, two clusters");
+    assert_eq!(high.snapshot_rows().len(), 2);
+}
+
+#[test]
+fn match_threshold_is_clamped_to_sane_band() {
+    // A bad managed value can't disable clustering. Below-floor and above-ceil
+    // both clamp into [0.35, 0.90].
+    let lo = SpeakerEngine::with_threshold("m-clamp-lo".into(), -1.0);
+    let hi = SpeakerEngine::with_threshold("m-clamp-hi".into(), 9.0);
+    // Two near-identical turns still fold even at the clamped ceiling.
+    let a = vec![1.0f32, 0.0, 0.0, 0.0];
+    let a2 = vec![0.99f32, 0.14, 0.0, 0.0]; // cosine ≈ 0.99
+    assert_eq!(
+        hi.assign_turn_acoustically(&a),
+        hi.assign_turn_acoustically(&a2),
+        "cosine 0.99 folds even at the 0.90 clamp ceiling",
+    );
+    // Orthogonal turns never fold even at the clamped floor.
+    let x = vec![1.0f32, 0.0, 0.0, 0.0];
+    let y = vec![0.0f32, 1.0, 0.0, 0.0];
+    let ix = lo.assign_turn_acoustically(&x).expect("x");
+    let iy = lo.assign_turn_acoustically(&y).expect("y");
+    assert_ne!(
+        ix, iy,
+        "orthogonal turns stay distinct even at the 0.35 floor"
+    );
+}
+
+#[test]
 fn acoustic_first_clustering_rejects_empty_embeddings() {
     let e = engine();
     assert!(e.assign_turn_acoustically(&[]).is_none());

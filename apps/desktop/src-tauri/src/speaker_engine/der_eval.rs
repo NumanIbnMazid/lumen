@@ -1,0 +1,940 @@
+//! Offline speaker-clustering evaluation harness (LUM-0056 DER gate).
+//!
+//! The acoustic split/merge threshold `gates::MIN_ACOUSTIC_COSINE_FOR_MATCH`
+//! (0.70) ships PROVISIONAL — it was never validated against real recordings
+//! because the LUM-0056 bakeoff was never implemented and there is no live way
+//! to measure it (identity needs "real audio through ears"). This harness
+//! closes that gap WITHOUT a live session or human ears: it drives the *exact*
+//! production embedder ([`SpeakerEmbedder`]) and the *exact* production
+//! clustering ([`SpeakerEngine::assign_turn_acoustically`]) over pre-recorded
+//! meetings, then reports the numbers that actually diagnose the threshold.
+//!
+//! It is `#[ignore]`d so it never runs in CI (it needs the on-disk ONNX model,
+//! the machine-bound `~/.lumen/dev.key` to decrypt `*.wav.enc`, and real
+//! recordings). Run it explicitly:
+//!
+//! ```text
+//! # one file (plain .wav or machine-encrypted .wav.enc):
+//! LUMEN_EVAL_WAV=/path/to/meeting.wav \
+//!   cargo test -p lumen speaker_engine::der_eval -- --ignored --nocapture
+//!
+//! # a Lumen-Recordings directory (scans <dir>/*/<epoch>.wav[.enc]):
+//! LUMEN_EVAL_DIR="$HOME/Workspace/Lumen-Recordings" LUMEN_EVAL_MAX_FILES=4 \
+//!   cargo test -p lumen speaker_engine::der_eval -- --ignored --nocapture
+//! ```
+//!
+//! ## What it can and cannot tell you
+//!
+//! It CANNOT compute true DER — these recordings carry no ground-truth "who
+//! spoke when" labels. What it CAN do is the label-free signal that pins the
+//! threshold: the **pairwise cosine distribution** of a real multi-speaker
+//! meeting is bimodal (a high mode = same speaker, a low mode = different
+//! speakers). The right threshold sits in the valley between them. Where 0.70
+//! lands on that histogram — plus the cluster-count sweep read against the
+//! true speaker count the human supplies — says which way 0.70 errs:
+//!   * 0.70 above the same-speaker mode  → one voice splits into many `A{n}`.
+//!   * 0.70 below the different-speaker mode → distinct voices merge into one.
+//!
+//! ## Segmentation caveat
+//!
+//! The live app gets turn boundaries from the vendor stream; offline there are
+//! none, so this slices fixed windows (default 3 s, non-overlapping) gated by
+//! the embedder's own length/RMS filters. Windows straddling a real speaker
+//! change are mixed-voice and slightly depress same-speaker cohesion — a known
+//! floor on the numbers, not a bug. It is sufficient to read threshold
+//! *direction*; a VAD/RTTM front-end would tighten absolute values later.
+
+#![cfg(test)]
+
+use std::path::{Path, PathBuf};
+
+use super::embedder::{self, SpeakerEmbedder, MAX_EMBED_SAMPLES, MIN_EMBED_SAMPLES};
+use super::{gates, SpeakerEngine};
+use crate::audio::resample_to_16k;
+
+// ---------------------------------------------------------------------------
+// Config (env-driven so the same test body serves single-file and dir runs)
+// ---------------------------------------------------------------------------
+
+fn env_f32(key: &str, default: f32) -> f32 {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+fn env_usize(key: &str, default: usize) -> usize {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+/// Thresholds swept for the cluster-count curve. 0.70 is the shipped const.
+const SWEEP: &[f32] = &[
+    0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90,
+];
+
+// ---------------------------------------------------------------------------
+// Faithful copy of the production assign loop, parameterized on `threshold`.
+// Mirrors `SpeakerEngine::assign_turn_acoustically` (mod.rs) EXACTLY: L2-
+// normalize the incoming vector, fold into the nearest centroid whose cosine
+// >= threshold via running mean + renormalize, else originate a new cluster.
+// A parity assert below proves this reproduces the real engine at 0.70.
+// ---------------------------------------------------------------------------
+
+struct SweepCluster {
+    centroid: Vec<f32>,
+    count: u32,
+}
+
+/// Same as `speaker_engine::l2_normalize` (that fn is private to mod.rs).
+fn l2_normalize(v: &mut [f32]) {
+    let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if norm > 0.0 {
+        for x in v.iter_mut() {
+            *x /= norm;
+        }
+    }
+}
+
+/// Cluster `embeddings` at `threshold`, returning the clusters and, for each
+/// input embedding, the index of the cluster it landed in (chronological /
+/// online order — the same order the live engine sees turns).
+fn cluster(embeddings: &[Vec<f32>], threshold: f32) -> (Vec<SweepCluster>, Vec<usize>) {
+    let mut clusters: Vec<SweepCluster> = Vec::new();
+    let mut labels: Vec<usize> = Vec::with_capacity(embeddings.len());
+
+    for emb in embeddings {
+        // Production guard: empty / all-zero never forms identity.
+        if emb.is_empty() || emb.iter().all(|x| *x == 0.0) {
+            labels.push(usize::MAX);
+            continue;
+        }
+        let mut incoming = emb.clone();
+        l2_normalize(&mut incoming);
+
+        let mut best: Option<(f32, usize)> = None;
+        for (i, c) in clusters.iter().enumerate() {
+            if c.centroid.len() != incoming.len() {
+                continue;
+            }
+            let cos = gates::cosine_similarity(&c.centroid, &incoming);
+            if best.is_none_or(|(b, _)| cos > b) {
+                best = Some((cos, i));
+            }
+        }
+
+        if let Some((cos, i)) = best {
+            if cos >= threshold {
+                let c = &mut clusters[i];
+                let n = c.count as f32;
+                for (acc, x) in c.centroid.iter_mut().zip(incoming.iter()) {
+                    *acc = (*acc * n + *x) / (n + 1.0);
+                }
+                l2_normalize(&mut c.centroid);
+                c.count = c.count.saturating_add(1);
+                labels.push(i);
+                continue;
+            }
+        }
+        labels.push(clusters.len());
+        clusters.push(SweepCluster {
+            centroid: incoming,
+            count: 1,
+        });
+    }
+    (clusters, labels)
+}
+
+// ---------------------------------------------------------------------------
+// Audio load → 16 kHz → fixed-window embeddings
+// ---------------------------------------------------------------------------
+
+/// Resolve a recording path to 16 kHz mono f32 PCM, decrypting `*.wav.enc`
+/// through the production crypto path (machine-bound `~/.lumen/dev.key`).
+fn load_16k(path: &Path) -> Result<Vec<f32>, String> {
+    let is_enc = path.extension().is_some_and(|e| e == "enc");
+    let mut _tmp_guard: Option<TmpFile> = None;
+    let wav_path: PathBuf = if is_enc {
+        let tmp = std::env::temp_dir().join(format!(
+            "lumen_eval_{}.wav",
+            path.file_stem().and_then(|s| s.to_str()).unwrap_or("dec")
+        ));
+        crate::crypto::decrypt_file(path, &tmp)
+            .map_err(|e| format!("decrypt {}: {e}", path.display()))?;
+        _tmp_guard = Some(TmpFile(tmp.clone()));
+        tmp
+    } else {
+        path.to_path_buf()
+    };
+
+    let (mut samples, native_rate, channels) = read_wav_pcm16_tolerant(&wav_path)?;
+
+    // Downmix to mono if needed (recordings are mono; be defensive).
+    if channels > 1 {
+        samples = samples
+            .chunks(channels)
+            .map(|f| (f.iter().map(|&s| s as i32).sum::<i32>() / channels as i32) as i16)
+            .collect();
+    }
+    Ok(resample_to_16k(&samples, native_rate))
+}
+
+/// Tolerant PCM-16 WAV reader. Lumen's recorder writes the RIFF/`data` chunk
+/// SIZE fields as 0 and never back-patches them on close (crash-safe streaming
+/// write), so a spec-compliant reader (hound, Python `wave`) sees an empty
+/// file. We parse `fmt ` for the format, then read the `data` payload to EOF
+/// regardless of its declared size. Returns (i16 samples, sample_rate, channels).
+fn read_wav_pcm16_tolerant(path: &Path) -> Result<(Vec<i16>, u32, usize), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("read wav bytes: {e}"))?;
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("not a RIFF/WAVE file".into());
+    }
+    let u16le = |o: usize| u16::from_le_bytes([bytes[o], bytes[o + 1]]);
+    let u32le = |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+
+    // Walk chunks from offset 12 to locate `fmt ` and `data`.
+    let (mut fmt_off, mut data_off, mut data_len) = (None, None, 0usize);
+    let mut pos = 12usize;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let sz = u32le(pos + 4) as usize;
+        let body = pos + 8;
+        if id == b"fmt " {
+            fmt_off = Some(body);
+        } else if id == b"data" {
+            data_off = Some(body);
+            // Trust the declared size only if it's sane; else read to EOF.
+            data_len = if sz == 0 || body + sz > bytes.len() {
+                bytes.len() - body
+            } else {
+                sz
+            };
+            break; // audio follows; stop walking
+        }
+        // Chunks are word-aligned; a 0-size non-data chunk would loop forever.
+        let advance = if sz == 0 { 0 } else { sz + (sz & 1) };
+        if advance == 0 {
+            break;
+        }
+        pos = body + advance;
+    }
+    let fmt = fmt_off.ok_or("no fmt chunk")?;
+    let data = data_off.ok_or("no data chunk")?;
+    let audio_fmt = u16le(fmt);
+    let channels = u16le(fmt + 2).max(1) as usize;
+    let sample_rate = u32le(fmt + 4);
+    let bits = u16le(fmt + 14);
+    if audio_fmt != 1 || bits != 16 {
+        return Err(format!(
+            "unsupported WAV (fmt={audio_fmt}, bits={bits}); expected PCM s16"
+        ));
+    }
+    let usable = data_len - (data_len % 2);
+    let mut samples = Vec::with_capacity(usable / 2);
+    let mut i = data;
+    let end = data + usable;
+    while i + 2 <= end {
+        samples.push(i16::from_le_bytes([bytes[i], bytes[i + 1]]));
+        i += 2;
+    }
+    Ok((samples, sample_rate, channels))
+}
+
+struct TmpFile(PathBuf);
+impl Drop for TmpFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Fixed non-overlapping (or hopped) windows over `pcm16k`.
+fn segments_fixed(pcm16k: &[f32], win_secs: f32, hop_secs: f32) -> Vec<(usize, usize)> {
+    let win = ((win_secs * 16_000.0) as usize).max(MIN_EMBED_SAMPLES);
+    let hop = ((hop_secs * 16_000.0) as usize).max(1);
+    let mut segs = Vec::new();
+    let mut start = 0usize;
+    while start + win <= pcm16k.len() {
+        segs.push((start, start + win));
+        start += hop;
+    }
+    segs
+}
+
+/// Energy-VAD segmentation: utterance-like turns split on silence. Far closer
+/// to what a vendor emits than fixed windows, so it removes the "a 3 s window
+/// straddling one speaker gets fragmented" artifact. Frames of 25 ms; a run of
+/// speech frames becomes a turn, broken by >= `min_sil` of silence; turns are
+/// clamped to [MIN_EMBED_SAMPLES, MAX_EMBED_SAMPLES] (long turns chopped).
+fn segments_vad(pcm16k: &[f32]) -> Vec<(usize, usize)> {
+    const FRAME: usize = 400; // 25 ms @16k
+    let min_sil_frames = (0.40 * 16_000.0 / FRAME as f32) as usize; // 0.40 s gap ends a turn
+    let min_len = MIN_EMBED_SAMPLES;
+    let max_len = MAX_EMBED_SAMPLES;
+
+    // Per-frame RMS, then an adaptive floor: max(abs silence floor, 0.35 * median voiced).
+    let nframes = pcm16k.len() / FRAME;
+    let mut rms = Vec::with_capacity(nframes);
+    for f in 0..nframes {
+        let s = &pcm16k[f * FRAME..(f + 1) * FRAME];
+        rms.push((s.iter().map(|x| x * x).sum::<f32>() / FRAME as f32).sqrt());
+    }
+    let mut sorted = rms.clone();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let median = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);
+    let floor = (0.35 * median).max(0.0018);
+
+    let mut segs = Vec::new();
+    let mut in_speech = false;
+    let mut seg_start = 0usize;
+    let mut sil_run = 0usize;
+    for f in 0..nframes {
+        let voiced = rms[f] >= floor;
+        if voiced {
+            if !in_speech {
+                in_speech = true;
+                seg_start = f * FRAME;
+            }
+            sil_run = 0;
+        } else if in_speech {
+            sil_run += 1;
+            if sil_run >= min_sil_frames {
+                let seg_end = (f - sil_run + 1) * FRAME;
+                push_clamped(&mut segs, seg_start, seg_end, min_len, max_len);
+                in_speech = false;
+            }
+        }
+    }
+    if in_speech {
+        push_clamped(&mut segs, seg_start, nframes * FRAME, min_len, max_len);
+    }
+    segs
+}
+
+/// Push [start,end), dropping sub-min turns and chopping over-max turns into
+/// <= max_len pieces (each still >= min_len).
+fn push_clamped(
+    segs: &mut Vec<(usize, usize)>,
+    start: usize,
+    end: usize,
+    min_len: usize,
+    max_len: usize,
+) {
+    let mut s = start;
+    while end - s > max_len {
+        segs.push((s, s + max_len));
+        s += max_len;
+    }
+    if end - s >= min_len {
+        segs.push((s, end));
+    }
+}
+
+/// Embed each segment with the production embedder (short/quiet drop to `None`).
+fn embed_segments(
+    embedder: &SpeakerEmbedder,
+    pcm16k: &[f32],
+    segs: &[(usize, usize)],
+) -> Result<Vec<Vec<f32>>, String> {
+    let mut out = Vec::new();
+    for &(a, b) in segs {
+        let b = b.min(pcm16k.len());
+        if b <= a {
+            continue;
+        }
+        if let Some(emb) = embedder.embed_turn_16k(&pcm16k[a..b])? {
+            out.push(emb);
+        }
+    }
+    Ok(out)
+}
+
+/// Order-independent centroid-linkage agglomerative clustering — the reference
+/// for what an end-of-turn merge pass would achieve. Repeatedly merges the two
+/// clusters whose centroids are most similar while that similarity >= threshold
+/// (weighted-mean centroid, L2-renormalized — same fold math as the engine).
+/// Returns the final cluster count.
+fn agglomerative_count(embeddings: &[Vec<f32>], threshold: f32) -> usize {
+    let mut cents: Vec<(Vec<f32>, u32)> = embeddings
+        .iter()
+        .filter(|e| !e.is_empty() && e.iter().any(|x| *x != 0.0))
+        .map(|e| {
+            let mut v = e.clone();
+            l2_normalize(&mut v);
+            (v, 1u32)
+        })
+        .collect();
+    loop {
+        let (mut bi, mut bj, mut best) = (0usize, 0usize, threshold);
+        let mut found = false;
+        for i in 0..cents.len() {
+            for j in (i + 1)..cents.len() {
+                let c = gates::cosine_similarity(&cents[i].0, &cents[j].0);
+                if c >= best {
+                    best = c;
+                    bi = i;
+                    bj = j;
+                    found = true;
+                }
+            }
+        }
+        if !found {
+            break;
+        }
+        let (cj, nj) = cents.remove(bj);
+        let (ci, ni) = &mut cents[bi];
+        let (a, b) = (*ni as f32, nj as f32);
+        for (x, y) in ci.iter_mut().zip(cj.iter()) {
+            *x = (*x * a + *y * b) / (a + b);
+        }
+        l2_normalize(ci);
+        *ni += nj;
+    }
+    cents.len()
+}
+
+// ---------------------------------------------------------------------------
+// AS-Norm (adaptive symmetric score normalization) prototype — leverage #1.
+// Raw cosine needs a different cutoff per language/speaker (Bengali wants a
+// different value than English), which is why a single fixed 0.70 can't win.
+// AS-Norm rescales each score against an imposter COHORT so one threshold is
+// stable across conditions. Score(x,c) = 0.5*[(cos-μx)/σx + (cos-μc)/σc], where
+// (μ,σ) are the top-N cohort-cosine mean/std of x and of the centroid c.
+// ---------------------------------------------------------------------------
+
+/// Build an imposter cohort: pooled VAD-turn embeddings sampled across several
+/// recordings (diverse real speakers). Production would bundle a fixed cohort;
+/// here we sample the owner's own corpus.
+fn build_cohort(
+    embedder: &SpeakerEmbedder,
+    dir: &Path,
+    n_files: usize,
+    per_file_cap: usize,
+) -> Vec<Vec<f32>> {
+    let files = discover_recordings(dir, n_files);
+    let mut cohort = Vec::new();
+    for f in &files {
+        let Ok(pcm) = load_16k(f) else { continue };
+        let segs = segments_vad(&pcm);
+        if let Ok(mut embs) = embed_segments(embedder, &pcm, &segs) {
+            embs.truncate(per_file_cap);
+            for mut e in embs {
+                l2_normalize(&mut e);
+                cohort.push(e);
+            }
+        }
+    }
+    cohort
+}
+
+/// Top-N cohort-cosine (mean, std) for an embedding.
+fn cohort_stats(x: &[f32], cohort: &[Vec<f32>], topn: usize) -> (f32, f32) {
+    let mut sims: Vec<f32> = cohort
+        .iter()
+        .map(|c| gates::cosine_similarity(x, c))
+        .collect();
+    sims.sort_by(|a, b| b.partial_cmp(a).unwrap()); // descending
+    let k = topn.min(sims.len()).max(1);
+    let top = &sims[..k];
+    let mean = top.iter().sum::<f32>() / k as f32;
+    let var = top.iter().map(|s| (s - mean) * (s - mean)).sum::<f32>() / k as f32;
+    (mean, var.sqrt().max(1e-6))
+}
+
+fn asnorm_score(cos: f32, sx: (f32, f32), sc: (f32, f32)) -> f32 {
+    0.5 * ((cos - sx.0) / sx.1 + (cos - sc.0) / sc.1)
+}
+
+/// Online greedy clustering in the AS-Norm score domain. Returns cluster count.
+fn cluster_asnorm(
+    embeddings: &[Vec<f32>],
+    cohort: &[Vec<f32>],
+    threshold: f32,
+    topn: usize,
+) -> usize {
+    struct C {
+        centroid: Vec<f32>,
+        count: u32,
+    }
+    let mut clusters: Vec<C> = Vec::new();
+    let mut cent_stats: Vec<(f32, f32)> = Vec::new();
+    for emb in embeddings {
+        if emb.is_empty() || emb.iter().all(|x| *x == 0.0) {
+            continue;
+        }
+        let mut incoming = emb.clone();
+        l2_normalize(&mut incoming);
+        let sx = cohort_stats(&incoming, cohort, topn);
+        let mut best: Option<(f32, usize)> = None;
+        for (i, c) in clusters.iter().enumerate() {
+            let cos = gates::cosine_similarity(&c.centroid, &incoming);
+            let s = asnorm_score(cos, sx, cent_stats[i]);
+            if best.is_none_or(|(b, _)| s > b) {
+                best = Some((s, i));
+            }
+        }
+        if let Some((s, i)) = best {
+            if s >= threshold {
+                let c = &mut clusters[i];
+                let n = c.count as f32;
+                for (acc, x) in c.centroid.iter_mut().zip(incoming.iter()) {
+                    *acc = (*acc * n + *x) / (n + 1.0);
+                }
+                l2_normalize(&mut c.centroid);
+                c.count += 1;
+                cent_stats[i] = cohort_stats(&c.centroid, cohort, topn);
+                continue;
+            }
+        }
+        cent_stats.push(cohort_stats(&incoming, cohort, topn));
+        clusters.push(C {
+            centroid: incoming,
+            count: 1,
+        });
+    }
+    clusters.len()
+}
+
+/// AS-Norm normalized-threshold sweep (leverage #1 test). Thresholds are in the
+/// normalized score domain (roughly z-score units), not cosine.
+const ASNORM_SWEEP: &[f32] = &[-0.5, 0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0];
+
+// ---------------------------------------------------------------------------
+// Metrics
+// ---------------------------------------------------------------------------
+
+/// All i<j pairwise centroid-space cosines across the window embeddings.
+fn pairwise_cosines(embeddings: &[Vec<f32>]) -> Vec<f32> {
+    let mut v = Vec::with_capacity(embeddings.len().saturating_mul(embeddings.len()) / 2);
+    for i in 0..embeddings.len() {
+        for j in (i + 1)..embeddings.len() {
+            v.push(gates::cosine_similarity(&embeddings[i], &embeddings[j]));
+        }
+    }
+    v
+}
+
+fn percentile(sorted: &[f32], p: f32) -> f32 {
+    if sorted.is_empty() {
+        return f32::NAN;
+    }
+    let idx = ((p / 100.0) * (sorted.len() - 1) as f32).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+/// ASCII histogram of pairwise cosines in 0.05 bins over [-0.1, 1.0], with a
+/// `<= 0.70 marker` on the bin the threshold falls in.
+fn print_cosine_histogram(pairwise: &[f32]) {
+    const LO: f32 = -0.1;
+    const HI: f32 = 1.0;
+    const STEP: f32 = 0.05;
+    let nbins = (((HI - LO) / STEP).round()) as usize;
+    let mut bins = vec![0usize; nbins];
+    for &c in pairwise {
+        let mut b = ((c - LO) / STEP).floor() as isize;
+        if b < 0 {
+            b = 0;
+        }
+        if b as usize >= nbins {
+            b = nbins as isize - 1;
+        }
+        bins[b as usize] += 1;
+    }
+    let max = bins.iter().copied().max().unwrap_or(1).max(1);
+    let total = pairwise.len().max(1);
+    println!("  pairwise cosine histogram ({} pairs):", pairwise.len());
+    for (i, &count) in bins.iter().enumerate() {
+        let lo = LO + i as f32 * STEP;
+        let hi = lo + STEP;
+        let bar_len = (count * 40 / max).min(40);
+        let bar: String = "#".repeat(bar_len);
+        let pct = 100.0 * count as f32 / total as f32;
+        let mark = if lo <= 0.70 && 0.70 < hi {
+            "  <- 0.70 threshold"
+        } else {
+            ""
+        };
+        println!(
+            "   [{:+.2},{:+.2}) {:>6} {:>5.1}% {}{}",
+            lo, hi, count, pct, bar, mark
+        );
+    }
+}
+
+/// Fraction of pairwise cosines in [MAX_DISTINCT, MATCH) — the "unsure" band
+/// between "confidently different" (0.45) and "same voice" (0.70). A heavy
+/// mass here means the threshold is slicing through pairs it cannot confidently
+/// call, the zone where over-split / under-merge trade off.
+fn unsure_band_fraction(pairwise: &[f32]) -> f32 {
+    if pairwise.is_empty() {
+        return f32::NAN;
+    }
+    let lo = gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT;
+    let hi = gates::MIN_ACOUSTIC_COSINE_FOR_MATCH;
+    let n = pairwise.iter().filter(|&&c| c >= lo && c < hi).count();
+    n as f32 / pairwise.len() as f32
+}
+
+// ---------------------------------------------------------------------------
+// Per-file evaluation
+// ---------------------------------------------------------------------------
+
+fn evaluate_file(
+    embedder: &SpeakerEmbedder,
+    path: &Path,
+    seg_mode: &str,
+    win_secs: f32,
+    hop_secs: f32,
+    truth: Option<usize>,
+    cohort: &[Vec<f32>],
+) {
+    println!("\n============================================================");
+    println!("FILE: {}", path.display());
+    if let Some(t) = truth {
+        println!("GROUND TRUTH: {t} speakers");
+    }
+    println!("============================================================");
+
+    let pcm = match load_16k(path) {
+        Ok(p) => p,
+        Err(e) => {
+            println!("  SKIP — {e}");
+            return;
+        }
+    };
+    let dur = pcm.len() as f32 / 16_000.0;
+    println!(
+        "  duration: {:.1}s  ({:.1} min) @16kHz mono",
+        dur,
+        dur / 60.0
+    );
+
+    let segs = match seg_mode {
+        "fixed" => {
+            println!(
+                "  segmentation: fixed {:.1}s window / {:.1}s hop",
+                win_secs, hop_secs
+            );
+            segments_fixed(&pcm, win_secs, hop_secs)
+        }
+        _ => {
+            let s = segments_vad(&pcm);
+            let avg = if s.is_empty() {
+                0.0
+            } else {
+                s.iter().map(|(a, b)| (b - a) as f32).sum::<f32>() / s.len() as f32 / 16_000.0
+            };
+            println!(
+                "  segmentation: energy-VAD — {} turns, avg {:.1}s",
+                s.len(),
+                avg
+            );
+            s
+        }
+    };
+
+    let embeddings = match embed_segments(embedder, &pcm, &segs) {
+        Ok(e) => e,
+        Err(e) => {
+            println!("  SKIP — embedding failed: {e}");
+            return;
+        }
+    };
+    println!(
+        "  embeddings: {} voiced turns survived the length/RMS gate",
+        embeddings.len()
+    );
+    if embeddings.len() < 2 {
+        println!("  too few embeddings to cluster — likely near-silent or very short.");
+        return;
+    }
+
+    // ---- Pairwise cosine distribution (the label-free threshold signal) ----
+    let mut pw = pairwise_cosines(&embeddings);
+    pw.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!("\n  -- pairwise cosine distribution --");
+    println!(
+        "  min {:.3} | p10 {:.3} | p25 {:.3} | median {:.3} | p75 {:.3} | p90 {:.3} | max {:.3}",
+        pw.first().copied().unwrap_or(f32::NAN),
+        percentile(&pw, 10.0),
+        percentile(&pw, 25.0),
+        percentile(&pw, 50.0),
+        percentile(&pw, 75.0),
+        percentile(&pw, 90.0),
+        pw.last().copied().unwrap_or(f32::NAN),
+    );
+    print_cosine_histogram(&pw);
+    println!(
+        "  unsure-band [0.45,0.70) share: {:.1}%  (heavy => 0.70 cuts through ambiguous pairs)",
+        100.0 * unsure_band_fraction(&pw)
+    );
+
+    // ---- Threshold sweep: cluster count vs cutoff ----
+    // `online` = production greedy (SpeakerEngine). `agglo` = order-independent
+    // centroid-merge reference = what an end-of-turn merge pass would yield.
+    println!("\n  -- threshold sweep --");
+    println!(
+        "  {:>6}  {:>8}  {:>8}  {:>10}  {:>10}{}",
+        "thresh",
+        "online",
+        "agglo",
+        "largest%",
+        "singletons",
+        truth
+            .map(|_| "  |online-truth| / |agglo-truth|")
+            .unwrap_or("")
+    );
+    let mut best_online: Option<(f32, usize)> = None; // (thresh, |online-truth|)
+    let mut best_agglo: Option<(f32, usize)> = None;
+    for &t in SWEEP {
+        let (clusters, _labels) = cluster(&embeddings, t);
+        let agglo = agglomerative_count(&embeddings, t);
+        let total: u32 = clusters.iter().map(|c| c.count).sum();
+        let largest = clusters.iter().map(|c| c.count).max().unwrap_or(0);
+        let singletons = clusters.iter().filter(|c| c.count == 1).count();
+        let largest_pct = 100.0 * largest as f32 / total.max(1) as f32;
+        let star = if (t - gates::MIN_ACOUSTIC_COSINE_FOR_MATCH).abs() < 1e-6 {
+            " *shipped"
+        } else {
+            ""
+        };
+        let truth_col = if let Some(tr) = truth {
+            let do_ = clusters.len().abs_diff(tr);
+            let da = agglo.abs_diff(tr);
+            if best_online.is_none_or(|(_, b)| do_ < b) {
+                best_online = Some((t, do_));
+            }
+            if best_agglo.is_none_or(|(_, b)| da < b) {
+                best_agglo = Some((t, da));
+            }
+            format!("      {do_} / {da}")
+        } else {
+            String::new()
+        };
+        println!(
+            "  {:>6.2}  {:>8}  {:>8}  {:>9.1}%  {:>10}{}{}",
+            t,
+            clusters.len(),
+            agglo,
+            largest_pct,
+            singletons,
+            truth_col,
+            star
+        );
+    }
+    if let (Some(t), Some((bo, _)), Some((ba, _))) = (truth, best_online, best_agglo) {
+        println!(
+            "  => closest-to-{t}: online greedy @thresh {:.2}, agglomerative(merge-pass) @thresh {:.2}",
+            bo, ba
+        );
+    }
+
+    // ---- AS-Norm sweep (leverage #1): does a normalized cutoff generalize? ----
+    if !cohort.is_empty() {
+        let topn = env_usize("LUMEN_EVAL_ASNORM_TOPN", 100);
+        println!(
+            "\n  -- AS-Norm sweep (cohort={} embeddings, top-{}) --",
+            cohort.len(),
+            topn
+        );
+        println!(
+            "  {:>7}  {:>8}{}",
+            "z-thresh",
+            "clusters",
+            truth.map(|_| "   |clusters-truth|").unwrap_or("")
+        );
+        let mut best: Option<(f32, usize)> = None;
+        for &t in ASNORM_SWEEP {
+            let n = cluster_asnorm(&embeddings, cohort, t, topn);
+            let truth_col = if let Some(tr) = truth {
+                let d = n.abs_diff(tr);
+                if best.is_none_or(|(_, b)| d < b) {
+                    best = Some((t, d));
+                }
+                format!("        {d}")
+            } else {
+                String::new()
+            };
+            println!("  {:>7.2}  {:>8}{}", t, n, truth_col);
+        }
+        if let (Some(tr), Some((bt, _))) = (truth, best) {
+            println!("  => closest-to-{tr}: AS-Norm @z-thresh {:.2}", bt);
+        }
+    }
+
+    // ---- Detail at the shipped 0.70, with parity check vs the real engine ----
+    let shipped = gates::MIN_ACOUSTIC_COSINE_FOR_MATCH;
+    let (clusters70, labels70) = cluster(&embeddings, shipped);
+
+    // Parity: drive the ACTUAL production engine over the same embeddings in
+    // the same order and assert it yields the same cluster count. This proves
+    // the parameterized sweep above faithfully reproduces production at 0.70.
+    let engine = SpeakerEngine::new(format!(
+        "eval-{}",
+        path.file_stem().and_then(|s| s.to_str()).unwrap_or("x")
+    ));
+    let mut engine_ids = std::collections::BTreeSet::new();
+    for emb in &embeddings {
+        if let Some(id) = engine.assign_turn_acoustically(emb) {
+            engine_ids.insert(id);
+        }
+    }
+    println!("\n  -- detail @ 0.70 (shipped) --");
+    println!(
+        "  clusters: sweep-copy={}  production-engine={}  (parity {})",
+        clusters70.len(),
+        engine_ids.len(),
+        if clusters70.len() == engine_ids.len() {
+            "OK"
+        } else {
+            "MISMATCH!"
+        }
+    );
+    assert_eq!(
+        clusters70.len(),
+        engine_ids.len(),
+        "sweep reimplementation diverged from production assign_turn_acoustically at 0.70"
+    );
+
+    // Within-cluster cohesion (mean cosine of each window to its final centroid)
+    // and worst between-centroid cosine (closest two clusters — merge pressure).
+    let mut cohesion_sum = 0.0f32;
+    let mut cohesion_n = 0usize;
+    for (emb, &lab) in embeddings.iter().zip(labels70.iter()) {
+        if lab == usize::MAX {
+            continue;
+        }
+        cohesion_sum += gates::cosine_similarity(emb, &clusters70[lab].centroid);
+        cohesion_n += 1;
+    }
+    let mut worst_between = -1.0f32;
+    for i in 0..clusters70.len() {
+        for j in (i + 1)..clusters70.len() {
+            let c = gates::cosine_similarity(&clusters70[i].centroid, &clusters70[j].centroid);
+            if c > worst_between {
+                worst_between = c;
+            }
+        }
+    }
+    println!(
+        "  within-cluster cohesion (mean cos to centroid): {:.3}",
+        if cohesion_n > 0 {
+            cohesion_sum / cohesion_n as f32
+        } else {
+            f32::NAN
+        }
+    );
+    println!(
+        "  closest two centroids (cos): {:.3}  {}",
+        worst_between,
+        if worst_between >= shipped {
+            "<- >=0.70: two clusters this close would have merged; borderline split"
+        } else if worst_between >= gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT {
+            "<- in unsure band [0.45,0.70)"
+        } else {
+            "<- confidently distinct (<0.45)"
+        }
+    );
+    println!("  cluster sizes: {:?}", {
+        let mut sizes: Vec<u32> = clusters70.iter().map(|c| c.count).collect();
+        sizes.sort_unstable_by(|a, b| b.cmp(a));
+        sizes
+    });
+    println!(
+        "  READ-ME: compare 'clusters @0.70' above to the TRUE number of people in this meeting.\n\
+         \x20          more clusters than people => 0.70 OVER-SPLITS (lower it toward the sweep value\n\
+         \x20          that matches). one cluster for many people => 0.70 OVER-MERGES (raise it)."
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Discovery + entrypoint
+// ---------------------------------------------------------------------------
+
+/// Collect `<dir>/*/<name>.wav` and `.wav.enc` recording files, newest-mtime
+/// first, capped at `max`.
+fn discover_recordings(dir: &Path, max: usize) -> Vec<PathBuf> {
+    let mut found: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    for e in entries.flatten() {
+        let sub = e.path();
+        if !sub.is_dir() {
+            continue;
+        }
+        let Ok(inner) = std::fs::read_dir(&sub) else {
+            continue;
+        };
+        for f in inner.flatten() {
+            let p = f.path();
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if name.ends_with(".wav") || name.ends_with(".wav.enc") {
+                let mtime = f.metadata().and_then(|m| m.modified()).ok();
+                if let Some(mt) = mtime {
+                    found.push((mt, p));
+                }
+            }
+        }
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.into_iter().take(max).map(|(_, p)| p).collect()
+}
+
+#[test]
+#[ignore = "offline eval harness — needs on-disk ONNX model, dev.key, and real recordings; run with --ignored"]
+fn threshold_eval() {
+    let win = env_f32("LUMEN_EVAL_WINDOW_SECS", 3.0);
+    let hop = env_f32("LUMEN_EVAL_HOP_SECS", win); // non-overlapping by default
+    let seg_mode = std::env::var("LUMEN_EVAL_SEG").unwrap_or_else(|_| "vad".into());
+    let truth = std::env::var("LUMEN_EVAL_TRUTH")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok());
+
+    let model = embedder::embedding_model_path().expect("no home dir for model path");
+    assert!(
+        model.is_file(),
+        "embedding model missing at {} — run the desktop app once so it downloads, then retry",
+        model.display()
+    );
+    let embedder = SpeakerEmbedder::load(&model).expect("load embedding model");
+
+    let files: Vec<PathBuf> = if let Ok(one) = std::env::var("LUMEN_EVAL_WAV") {
+        vec![PathBuf::from(one)]
+    } else if let Ok(dir) = std::env::var("LUMEN_EVAL_DIR") {
+        let max = env_usize("LUMEN_EVAL_MAX_FILES", 4);
+        let list = discover_recordings(Path::new(&dir), max);
+        assert!(!list.is_empty(), "no .wav/.wav.enc recordings under {dir}");
+        list
+    } else {
+        panic!("set LUMEN_EVAL_WAV=<file> or LUMEN_EVAL_DIR=<recordings dir>");
+    };
+
+    println!(
+        "\n### LUM-0056 offline threshold eval — model={} | shipped MATCH={:.2} DISTINCT={:.2} ###",
+        embedder::EMBEDDING_MODEL_TAG,
+        gates::MIN_ACOUSTIC_COSINE_FOR_MATCH,
+        gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT,
+    );
+    // Optional AS-Norm imposter cohort (leverage #1): sampled from a recordings
+    // dir distinct from the file(s) under test. Absent → AS-Norm sweep skipped.
+    let cohort = if let Ok(cdir) = std::env::var("LUMEN_EVAL_COHORT_DIR") {
+        let n = env_usize("LUMEN_EVAL_COHORT_N", 6);
+        let cap = env_usize("LUMEN_EVAL_COHORT_CAP", 40);
+        let c = build_cohort(&embedder, Path::new(&cdir), n, cap);
+        println!(
+            "### AS-Norm cohort: {} embeddings from up to {} files in {cdir} ###",
+            c.len(),
+            n
+        );
+        c
+    } else {
+        Vec::new()
+    };
+
+    println!("### segmentation={seg_mode}  truth={truth:?} ###");
+    for f in &files {
+        evaluate_file(&embedder, f, &seg_mode, win, hop, truth, &cohort);
+    }
+    println!("\n### done — {} file(s) ###", files.len());
+}

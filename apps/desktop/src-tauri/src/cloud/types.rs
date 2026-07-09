@@ -66,6 +66,13 @@ pub struct EffectiveManagedConfig {
     pub chat_model: String,
     pub max_speakers: i64,
     pub speaker_threshold: f64,
+    /// Local acoustic-engine match cutoff (LUM-0056), distinct from
+    /// `speaker_threshold` (a Speechmatics vendor-diarization knob, range
+    /// 0.6–0.95). This is the cosine cutoff `SpeakerEngine` folds a turn into an
+    /// existing voice at; its useful range is lower (~0.4–0.7 for CAM++). Absent
+    /// until the server serves it → engine falls back to the compiled default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acoustic_match_threshold: Option<f64>,
     #[serde(default)]
     pub post_meeting_batch_enabled: bool,
 }
