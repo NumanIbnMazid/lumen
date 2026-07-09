@@ -310,13 +310,26 @@ fn l2_normalize(v: &mut [f32]) {
 /// Single source of truth for speaker identity during a live session.
 pub struct SpeakerEngine {
     meeting_id: String,
+    /// Cosine cutoff for folding a turn into an existing acoustic voice
+    /// (LUM-0056). Server/dashboard-tunable; defaults to
+    /// [`gates::MIN_ACOUSTIC_COSINE_FOR_MATCH`] when config is unset.
+    match_threshold: f32,
     state: RwLock<EngineState>,
 }
 
 impl SpeakerEngine {
     pub fn new(meeting_id: String) -> Self {
+        Self::with_threshold(meeting_id, gates::MIN_ACOUSTIC_COSINE_FOR_MATCH)
+    }
+
+    /// Construct with an explicit acoustic match threshold (from managed
+    /// config). Clamped to a sane band so a bad config value can't disable
+    /// clustering (too high → everything splits) or collapse it (too low →
+    /// everyone merges).
+    pub fn with_threshold(meeting_id: String, match_threshold: f32) -> Self {
         Self {
             meeting_id,
+            match_threshold: match_threshold.clamp(0.35, 0.90),
             state: RwLock::new(EngineState {
                 clusters: HashMap::new(),
                 alias_index: HashMap::new(),
@@ -695,7 +708,7 @@ impl SpeakerEngine {
         }
 
         if let Some((cos, id)) = best {
-            if cos >= gates::MIN_ACOUSTIC_COSINE_FOR_MATCH {
+            if cos >= self.match_threshold {
                 if let Some(c) = st.clusters.get_mut(&id) {
                     match c.embedding.as_mut() {
                         Some(centroid) if centroid.len() == incoming.len() => {
@@ -785,7 +798,7 @@ impl SpeakerEngine {
         // Continuous learning (LUM-0025): a past correction saying "this
         // voice is NOT that profile" blocks a repeat of the same mistake.
         if let Some(negatives) = st.profile_negatives.get(best_profile) {
-            if gates::negative_evidence_blocks_match(centroid, negatives) {
+            if gates::negative_evidence_blocks_match(centroid, negatives, self.match_threshold) {
                 log::info!(
                     "[speaker-engine] acoustic library match for cluster {cluster_id} \
                      blocked by negative evidence on profile {best_profile} — staying unknown",
@@ -797,7 +810,7 @@ impl SpeakerEngine {
         match gates::acoustic_match(
             best_cos,
             second,
-            gates::MIN_ACOUSTIC_COSINE_FOR_MATCH,
+            self.match_threshold,
             gates::MIN_ACOUSTIC_RUNNER_UP_MARGIN,
         ) {
             gates::AcousticVerdict::Match => LibraryMatchVerdict::Match {
@@ -1656,3 +1669,6 @@ impl SpeakerEngine {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod der_eval;

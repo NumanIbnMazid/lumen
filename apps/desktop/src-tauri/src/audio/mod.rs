@@ -185,7 +185,18 @@ impl RecordingHandle {
             (None, None)
         };
 
-        let live_transcript = Arc::new(LiveTranscriptBuffer::new(meeting_id.clone()));
+        // Acoustic match threshold (LUM-0056): server/dashboard-tunable via
+        // managed config (mirrors vendor selection / speaker_threshold). Falls
+        // back to the compiled default when the field is absent; SpeakerEngine
+        // re-clamps to a sane band. Resolved once at session start.
+        let acoustic_match_threshold = crate::cloud::entitlements::trusted_config()
+            .and_then(|c| c.acoustic_match_threshold)
+            .map(|t| t as f32)
+            .unwrap_or(crate::speaker_engine::gates::MIN_ACOUSTIC_COSINE_FOR_MATCH);
+        let live_transcript = Arc::new(LiveTranscriptBuffer::with_threshold(
+            meeting_id.clone(),
+            acoustic_match_threshold,
+        ));
 
         // Acoustic speaker engine (LUM-0055): tap the STT stream and spawn the
         // per-session embedding worker. Strictly additive — when the embedding
