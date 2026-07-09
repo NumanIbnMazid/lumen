@@ -2241,6 +2241,7 @@ async function proxyAi(
   try {
     result = await deps.llm.chat(llmRequest);
   } catch (err) {
+    const message = err instanceof Error ? err.message : 'llm_failed';
     await finishApiCall(apiCalls, apiCtx, {
       provider: llmVendor,
       operation,
@@ -2250,10 +2251,13 @@ async function proxyAi(
       channel,
       status: 'error',
       httpStatus: 502,
-      errorCode: err instanceof Error ? err.message : 'llm_failed',
+      errorCode: message,
       metadata: { model },
     });
-    throw err;
+    // Return a clean upstream-error response instead of letting the request
+    // crash with an unhandled TypeError (the AI upstream stalling must not take
+    // down the API request handler). The desktop maps this to a retry prompt.
+    return c.json({ error: 'llm_upstream_failed', reason: message }, 502);
   }
 
   let costUsd = llmCostUsd(result.inTokens, result.outTokens, inRate, outRate);
