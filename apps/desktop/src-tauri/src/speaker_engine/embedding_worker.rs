@@ -42,7 +42,11 @@ fn emit_speaker_updated(meeting_id: &str) {
 /// One committed final segment to embed.
 #[derive(Debug, Clone)]
 pub struct TurnJob {
+    /// Vendor diarization label, or empty when the vendor gave none (the turn
+    /// is then clustered acoustically and bound back by `segment_id`).
     pub label: String,
+    /// The committed segment this turn belongs to (for label-less late binding).
+    pub segment_id: String,
     pub start_ms: i64,
     pub end_ms: i64,
 }
@@ -123,26 +127,46 @@ fn worker_loop(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>, rx: R
         match embedder.embed_turn_16k(&pcm_16k) {
             Ok(Some(embedding)) => {
                 consecutive_errors = 0;
-                if let Some(outcome) = buf.observe_turn_embedding_for_label(&job.label, &embedding)
-                {
-                    if outcome.forked {
-                        log::info!(
-                            "[speaker-embedder] label '{}' forked acoustically at {}ms",
-                            job.label,
-                            job.start_ms
-                        );
+                let recognized = if job.label.is_empty() {
+                    // Label-less vendor (ElevenLabs): the engine originates
+                    // identity from the embedding, then we bind the resulting
+                    // cluster back onto this segment (LUM-0066 late binding).
+                    if let Some(cluster_id) = buf.assign_turn_acoustically(&embedding) {
+                        if buf.assign_segment_speaker(
+                            &job.segment_id,
+                            &cluster_id,
+                            "acoustic_cluster",
+                        ) {
+                            emit_speaker_updated(buf.meeting_id());
+                        }
+                        buf.try_acoustic_recognition_for_cluster(&cluster_id)
+                    } else {
+                        None
                     }
-                }
-                // Vendor-agnostic acoustic recognition (LUM-0064): now that this
-                // turn's embedding is folded, see if the cluster's centroid
-                // confidently matches an enrolled voice and name it. This is the
-                // only recognition path on Soniox / ElevenLabs / relay (they have
-                // no wire-echo). Fires once per cluster (anonymous → named).
-                if let Some(rec) = buf.try_acoustic_recognition_for_label(&job.label) {
+                } else {
+                    // Vendor label present (Soniox/Speechmatics): refine that
+                    // label's cluster (fold / acoustic fork).
+                    if let Some(outcome) =
+                        buf.observe_turn_embedding_for_label(&job.label, &embedding)
+                    {
+                        if outcome.forked {
+                            log::info!(
+                                "[speaker-embedder] label '{}' forked acoustically at {}ms",
+                                job.label,
+                                job.start_ms
+                            );
+                        }
+                    }
+                    buf.try_acoustic_recognition_for_label(&job.label)
+                };
+                // Vendor-agnostic acoustic recognition (LUM-0064): name the
+                // cluster when its centroid confidently matches an enrolled
+                // voice. The only recognition path on Soniox / ElevenLabs /
+                // relay. Fires once per cluster (anonymous → named).
+                if let Some(rec) = recognized {
                     log::info!(
-                        "[speaker-embedder] acoustically recognized '{}' for label '{}' (cos {:.3})",
+                        "[speaker-embedder] acoustically recognized '{}' (cos {:.3})",
                         rec.name,
-                        job.label,
                         rec.cosine
                     );
                     emit_speaker_updated(buf.meeting_id());
