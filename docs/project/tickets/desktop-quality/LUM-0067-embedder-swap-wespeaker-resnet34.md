@@ -1,11 +1,16 @@
 # LUM-0067 — Swap speaker embedder CAM++ zh-en → WeSpeaker ResNet34-LM (DER-validated)
 
-**Status:** Todo
+**Status:** In Progress
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-10
 **Updated:** 2026-07-10
+
+> **2026-07-10 — code landed (75a399b).** embedder.rs swapped to WeSpeaker ResNet34-LM (256-d), same 80-mel
+> front end; EMBEDDING_DIM 192→256, URL/FILE, tag `wespeaker-resnet34-lm-v1`. Production DER on the pyannote
+> Bengali reference: B3-F1 1.000. speaker_engine suite 66 green. **Remaining:** co-ship with LUM-0068 in one
+> PR; on-device live verify; regression fixture.
 **Related:** LUM-0055 (embedding space), LUM-0056 (DER scorer), LUM-0066 (acoustic clustering), LUM-0068 (segmentation — co-ships)
 
 ## Problem

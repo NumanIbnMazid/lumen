@@ -32,6 +32,8 @@
 
 | Ticket | Title | Track | Priority | Notes |
 |---|---|---|---|---|
+| [LUM-0067](./tickets/desktop-quality/LUM-0067-embedder-swap-wespeaker-resnet34.md) | Swap embedder → WeSpeaker ResNet34-LM (DER drop-in) | desktop-quality | P0 | **Code landed (75a399b).** 256-d, same front end; production DER B3-F1 1.000 on Bengali ref. Co-ships with LUM-0068; on-device verify remains. |
+| [LUM-0068](./tickets/desktop-quality/LUM-0068-speaker-aware-segmentation-live-pipeline.md) | Speaker-aware segmentation + vendor-independent live diarization | desktop-quality | P0 | **Segmentation built + offline-validated (7857715):** pyannote-seg ONNX → single-speaker turns; full pipeline B3-F1 0.855–1.000 (matches/beats reference ceiling). **Remaining:** live-path wiring + prod model download/extract + on-device verify. |
 | [LUM-0032](./tickets/desktop-quality/LUM-0032-speech-vendor-benchmark-and-routing-decision.md) | Speech vendor benchmark and routing decision | desktop-quality | P0 | Vendor landscape captured; measured fixture benchmark remains. |
 | [LUM-0043](./tickets/cloud-platform/LUM-0043-vendor-abstraction-and-routing-platform.md) | Vendor abstraction, capability routing, hot-swap side effects | cloud-platform | P0 | Contracts-first implementation started; shared-contracts slice passing. |
 | [LUM-0013](./tickets/dashboard-landing/LUM-0013-dashboard-performance-and-data-loading.md) | Dashboard performance and data loading | dashboard-landing | P1 | Cancellation/pagination baseline done; bulk summaries remain. |
@@ -64,8 +66,6 @@
 
 | Ticket | Title | Track | Priority |
 |---|---|---|---|
-| [LUM-0067](./tickets/desktop-quality/LUM-0067-embedder-swap-wespeaker-resnet34.md) | Swap embedder CAM++ → WeSpeaker ResNet34-LM (DER-validated drop-in) — **co-ships with LUM-0068** | desktop-quality | P0 |
-| [LUM-0068](./tickets/desktop-quality/LUM-0068-speaker-aware-segmentation-live-pipeline.md) | Speaker-aware segmentation (pyannote-seg ONNX + Silero VAD) + vendor-independent live diarization — **#1 lever per DER** | desktop-quality | P0 |
 | [LUM-0057](./tickets/desktop-quality/LUM-0057-cross-device-voiceprint-sync-e2e.md) | Cross-device voiceprint sync (E2E-encrypted, zero-knowledge) — after LUM-0055 | desktop-quality | P1 |
 | [LUM-0058](./tickets/cloud-platform/LUM-0058-cloud-sync-redesign-from-scratch.md) | Cloud sync + data platform: redesign from scratch (absorbs LUM-0033) | cloud-platform | P0 |
 | [LUM-0059](./tickets/dashboard-landing/LUM-0059-meeting-ai-live-and-post-redesign.md) | Meeting AI: live Q&A + post-meeting chat, redesigned (absorbs LUM-0045) | dashboard-landing | P1 |
