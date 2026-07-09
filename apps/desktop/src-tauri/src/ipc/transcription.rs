@@ -48,6 +48,13 @@ fn seed_acoustic_voice_library(
                     rows.len()
                 );
             }
+            // Names seed the acoustic-recognition path (LUM-0064); embeddings
+            // power the veto + match. Keep both from the same rows.
+            live_buffer.load_profile_names(
+                rows.iter()
+                    .map(|(pid, name, _)| (pid.clone(), name.clone()))
+                    .collect(),
+            );
             live_buffer.load_profile_embeddings(
                 rows.into_iter().map(|(pid, _, emb)| (pid, emb)).collect(),
             );

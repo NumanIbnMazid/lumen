@@ -180,6 +180,16 @@ pub enum LibraryMatchVerdict {
     NoEvidence,
 }
 
+/// A vendor-agnostic acoustic recognition that attached a name to a cluster
+/// (LUM-0064). Returned so the caller can persist / refresh the UI.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AcousticRecognition {
+    pub cluster_id: String,
+    pub profile_id: String,
+    pub name: String,
+    pub cosine: f32,
+}
+
 /// Outcome of feeding a SpeakersResult print batch to a label.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrintsOutcome {
@@ -232,8 +242,12 @@ struct EngineState {
     next_wire_ordinal: u32,
     /// Canonical acoustic embedding per enrolled voice profile (LUM-0055),
     /// seeded from the voice library at session start. Lets `recognize`
-    /// veto a string/wire match whose audio contradicts the enrollment.
+    /// veto a string/wire match whose audio contradicts the enrollment, and
+    /// powers vendor-agnostic acoustic recognition (LUM-0064).
     profile_embeddings: HashMap<String, Vec<f32>>,
+    /// Display name per enrolled voice profile, seeded alongside the
+    /// embeddings — the name attached when acoustic recognition fires.
+    profile_names: HashMap<String, String>,
     /// Negative acoustic examples per voice profile (LUM-0025 continuous
     /// learning): embeddings the user asserted are NOT this profile's voice.
     /// Seeded from the DB at session start; grown by corrections.
@@ -308,6 +322,7 @@ impl SpeakerEngine {
                 active_partial: None,
                 next_wire_ordinal: 0,
                 profile_embeddings: HashMap::new(),
+                profile_names: HashMap::new(),
                 profile_negatives: HashMap::new(),
                 pending_negative_persist: Vec::new(),
                 acoustic_enrolled: HashSet::new(),
@@ -742,6 +757,87 @@ impl SpeakerEngine {
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
+    }
+
+    /// Seed the display name for each enrolled profile (LUM-0064), so an
+    /// acoustic match can attach the right name.
+    pub fn load_profile_names(&self, names: Vec<(String, String)>) {
+        let mut st = self.write();
+        for (profile_id, name) in names {
+            let name = name.trim();
+            if profile_id.trim().is_empty() || name.is_empty() {
+                continue;
+            }
+            st.profile_names
+                .insert(profile_id.trim().to_string(), name.to_string());
+        }
+    }
+
+    /// Vendor-agnostic acoustic recognition (LUM-0064): when a cluster's own
+    /// acoustic centroid confidently matches ONE enrolled profile, attach that
+    /// profile's name — regardless of vendor. This is what gives Soniox /
+    /// ElevenLabs / relay (which have no wire-echo recognition path) a way to
+    /// name known voices at all. Precision-first, and deliberately conservative:
+    ///
+    /// - only upgrades an **Anonymous** cluster (never overrides an Auto name
+    ///   or a Manual/user assertion);
+    /// - only when the acoustic gate returns a confident `Match` (clears the
+    ///   cosine threshold, beats the runner-up, not blocked by negatives);
+    /// - respects one-profile-one-cluster (skips if the profile already lives
+    ///   on another cluster).
+    ///
+    /// Returns the attached identity when it fired (so the caller can refresh
+    /// the UI), else `None`.
+    pub fn apply_acoustic_recognition(&self, cluster_id: &str) -> Option<AcousticRecognition> {
+        // Cheap pre-check: only anonymous clusters are eligible.
+        if !self
+            .read()
+            .clusters
+            .get(cluster_id)
+            .is_some_and(|c| matches!(c.identity, Identity::Anonymous))
+        {
+            return None;
+        }
+        let candidates = self.profile_embedding_candidates();
+        let (profile_id, cosine) = match self.acoustic_library_match(cluster_id, &candidates) {
+            LibraryMatchVerdict::Match { profile_id, cosine } => (profile_id, cosine),
+            _ => return None,
+        };
+        let mut st = self.write();
+        // A name is required to display the recognition.
+        let name = st.profile_names.get(&profile_id)?.clone();
+        // Re-verify under the write lock (the cluster may have been named or
+        // the profile may have landed on another cluster since the read).
+        if !st
+            .clusters
+            .get(cluster_id)
+            .is_some_and(|c| matches!(c.identity, Identity::Anonymous))
+        {
+            return None;
+        }
+        let elsewhere = st
+            .clusters
+            .values()
+            .any(|c| c.id != cluster_id && c.identity.profile_id() == Some(profile_id.as_str()));
+        if elsewhere {
+            return None;
+        }
+        let c = st.clusters.get_mut(cluster_id)?;
+        c.identity = Identity::Auto {
+            profile_id: profile_id.clone(),
+            name: name.clone(),
+        };
+        c.updated_at = Some(now_ms());
+        log::info!(
+            "[speaker-engine] acoustic recognition: cluster {cluster_id} named '{name}' \
+             (profile {profile_id}, cosine {cosine:.3}) — vendor-agnostic",
+        );
+        Some(AcousticRecognition {
+            cluster_id: cluster_id.to_string(),
+            profile_id,
+            name,
+            cosine,
+        })
     }
 
     /// Seed negative acoustic examples persisted from earlier sessions.

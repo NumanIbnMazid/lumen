@@ -326,6 +326,9 @@ fn main() {
             crate::ipc::settings::register_settings_sync_emitter(app.handle().clone());
             crate::sync::register_cloud_sync_emitter(app.handle().clone());
             crate::cloud::usage::register_usage_emitter(app.handle().clone());
+            crate::speaker_engine::embedding_worker::register_speaker_event_emitter(
+                app.handle().clone(),
+            );
 
             if crate::sync::supabase_auth::is_supabase_env_configured()
                 && crate::sync::supabase_auth::session_user_id().is_some()
