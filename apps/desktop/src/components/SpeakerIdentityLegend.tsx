@@ -51,10 +51,7 @@ function StatusDot({ status }: { status: SpeakerMatchStatus }) {
 
 export function SpeakerIdentityLegend() {
   return (
-    <section
-      className="glass rounded-2xl p-4"
-      aria-label="How Lumen identifies speakers"
-    >
+    <section className="glass rounded-2xl p-4" aria-label="How Lumen identifies speakers">
       <h2 className="text-sm font-semibold" style={{ color: 'var(--lumen-text-primary)' }}>
         How Lumen identifies voices
       </h2>
