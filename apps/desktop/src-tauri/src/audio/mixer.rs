@@ -112,10 +112,6 @@ struct MixerState {
     deecho_gain: Mutex<f32>,
     mic_rms_out: Mutex<f32>,
     sys_rms_out: Mutex<f32>,
-    /// Optional rolling PCM tap for per-turn speaker embeddings (LUM-0055).
-    /// Fed the identical mixed stream as the WAV writer + STT ring so stream
-    /// time stays one clock across all three consumers.
-    turn_tap: Mutex<Option<Arc<crate::speaker_engine::turn_audio::TurnAudioTap>>>,
 }
 
 impl Mixer {
@@ -140,7 +136,6 @@ impl Mixer {
             deecho_gain: Mutex::new(1.0),
             mic_rms_out: Mutex::new(0.0),
             sys_rms_out: Mutex::new(0.0),
-            turn_tap: Mutex::new(None),
         });
         let join_state = Arc::clone(&state);
         let join = std::thread::Builder::new()
@@ -174,13 +169,6 @@ impl Mixer {
 
     pub fn set_mic_muted(&self, muted: bool) {
         self.state.mic_muted.store(muted, Ordering::SeqCst);
-    }
-
-    /// Attach the rolling PCM tap for per-turn speaker embeddings
-    /// (LUM-0055). Every emitted tick — audio and silence alike, so stream
-    /// time stays sample-accurate — is pushed to the tap.
-    pub fn set_turn_tap(&self, tap: Arc<crate::speaker_engine::turn_audio::TurnAudioTap>) {
-        *self.state.turn_tap.lock().unwrap() = Some(tap);
     }
 
     /// Enable / disable fold-in of system-audio samples (loopback). When false,
@@ -396,9 +384,6 @@ fn drain_one_chunk(
     }
 
     state.output_ring.push(i16_mixed);
-    if let Some(tap) = state.turn_tap.lock().unwrap().as_ref() {
-        tap.push(i16_mixed);
-    }
     true
 }
 
@@ -415,9 +400,6 @@ fn write_silence_tick(state: &MixerState, i16_mixed: &mut Vec<i16>) {
         }
     }
     state.output_ring.push(i16_mixed);
-    if let Some(tap) = state.turn_tap.lock().unwrap().as_ref() {
-        tap.push(i16_mixed);
-    }
 }
 
 /// When mic and system chunks carry strongly similar content (common when

@@ -1,10 +1,13 @@
 //! Rolling PCM tap for per-turn speaker embeddings (LUM-0055).
 //!
-//! The mixer pushes every emitted tick here (the same 48 kHz mono i16 stream
-//! that feeds the WAV writer and the STT ring), so stream time here and the
-//! vendors' segment timestamps share one clock: sample 0 == stream t=0.
-//! When a final transcript segment arrives with `[start_ms, end_ms]`, the
-//! embedding worker slices that window out of this buffer and embeds it.
+//! The STT ring feeds this tap the exact samples it hands to the vendor, at
+//! drain time (`AudioRingBuffer::try_drain_chunk` / `drain_all`) — NOT every
+//! mixer tick. That is what makes stream time here and the vendors' segment
+//! timestamps share one clock: sample 0 == the first sample sent to the vendor,
+//! and backlog drops (`skip_to_live` / `trim_to_max_samples`) bypass the drain
+//! so they never reach the tap or desync it (LUM-0063). When a final transcript
+//! segment arrives with `[start_ms, end_ms]`, the embedding worker slices that
+//! window out of this buffer and embeds it.
 //!
 //! Bounded: keeps the most recent `window_secs` of audio (default 120 s —
 //! finals always refer to the recent past). `extract_range_ms` returns
