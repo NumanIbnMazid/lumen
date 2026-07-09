@@ -17,22 +17,20 @@
 // and labels ground truth (separate step).
 
 import { spawnSync } from 'node:child_process';
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  readdirSync,
-  statSync,
-  writeFileSync,
-} from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
+import { basename, join, resolve } from 'node:path';
 import { decryptFile, loadKey } from './lib/decrypt.mjs';
 
 function parseArgs(argv) {
   // 6-minute clips per the bakeoff methodology: long enough to exercise the
   // diarization merge defect, short enough to keep labeling cost sane.
-  const args = { limit: Infinity, clipSeconds: 360, clipFrom: 'middle', full: false };
+  const args = {
+    limit: Number.POSITIVE_INFINITY,
+    clipSeconds: 360,
+    clipFrom: 'middle',
+    full: false,
+  };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--src') args.src = argv[++i];
@@ -170,19 +168,14 @@ function main() {
   } catch {
     probeCache = {};
   }
-  const saveCache = () =>
-    writeFileSync(cachePath, `${JSON.stringify(probeCache, null, 2)}\n`);
+  const saveCache = () => writeFileSync(cachePath, `${JSON.stringify(probeCache, null, 2)}\n`);
 
   const clips = [];
   for (const enc of selected) {
     const meetingId = basename(enc).replace(/\.wav\.enc$/, '');
     const decWav = join(rawDir, `${meetingId}.wav`);
     const cached = probeCache[meetingId];
-    if (
-      cached &&
-      existsSync(decWav) &&
-      (cached.clipPath == null || existsSync(cached.clipPath))
-    ) {
+    if (cached && existsSync(decWav) && (cached.clipPath == null || existsSync(cached.clipPath))) {
       clips.push(cached);
       process.stderr.write(`  cached ${meetingId}\n`);
       continue;
