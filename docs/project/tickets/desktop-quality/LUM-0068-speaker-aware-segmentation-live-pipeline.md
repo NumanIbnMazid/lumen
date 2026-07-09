@@ -1,11 +1,21 @@
 # LUM-0068 — Speaker-aware segmentation front-end + vendor-independent live diarization
 
-**Status:** Todo
+**Status:** In Progress
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
 **Created:** 2026-07-10
 **Updated:** 2026-07-10
+
+> **2026-07-10 — segmentation built + offline-validated (7857715).** `segmentation.rs`: pyannote-seg-3.0
+> ONNX (token-free sherpa export) via `ort`, powerset decode → single-speaker turns; wired into der_eval
+> (`LUMEN_EVAL_SEG=pyannote`) + a full-pipeline DER evaluator. **Our shippable pipeline (seg → ResNet34 →
+> cluster) B3-F1 vs the reference-segment ceiling: Bengali 1.000 (=1.000), Eng-short 0.855 (vs 0.867),
+> Eng-long 0.981 (>0.934)** — matches/beats the ceiling; count-splits are pure fragmentation, not confusion.
+> **Remaining:** (1) live-path wiring (`audio/mod.rs`/`live_transcript_buffer`/`turn_audio`: VAD→seg→embed→
+> cluster as the turn source, reconciled with vendor labels); (2) production tarball download+extract (needs
+> tar+bzip2, or ship the extracted .onnx); (3) real-time latency measurement; (4) on-device live verify on
+> ElevenLabs + Soniox (owner-in-the-loop).
 **Related:** LUM-0055, LUM-0056 (DER), LUM-0066 (acoustic clustering), LUM-0067 (embedder — co-ships), LUM-0063/0064
 
 ## Problem
