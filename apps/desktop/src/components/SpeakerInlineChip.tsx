@@ -8,6 +8,7 @@ import {
   speakerIsUnidentified,
 } from '../lib/speakerDisplay.js';
 import type { SpeakerChrome } from '../lib/transcript.js';
+import { SpeakerAvatar } from './SpeakerAvatar.js';
 import { SpeakerQuickPicker } from './SpeakerQuickPicker.js';
 
 interface SpeakerInlineChipProps {
@@ -125,7 +126,7 @@ export function SpeakerInlineChip({
             setEditing(true);
           }}
         >
-          <span className="lumen-speaker-inline-dot" style={{ background: accent }} aria-hidden />
+          <SpeakerAvatar name={label} speakerId={speaker.id} order={speakerOrder} size={18} />
           <span
             className={`truncate font-semibold ${unidentified ? 'text-xs' : 'text-sm'}`}
             style={{ color: accent }}
