@@ -228,6 +228,8 @@ function mockInvoke(cmd: string): Promise<unknown> {
   // Full transcript for design QA; the incremental "since" poll has nothing new.
   if (cmd === 'get_transcript_segments') return Promise.resolve(MOCK_TRANSCRIPT);
   if (cmd === 'get_transcript_segments_since') return Promise.resolve([]);
+  // Acoustic diagnostics: idle in the browser (no live recording).
+  if (cmd === 'get_acoustic_diagnostics') return Promise.resolve(null);
 
   // Anything else that yields a collection → empty; scalars → null. Pages
   // then render their empty states rather than crashing on undefined.

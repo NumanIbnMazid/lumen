@@ -1,6 +1,7 @@
 import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { AcousticEngineDiagnostics } from '../components/AcousticEngineDiagnostics.js';
 import { SpeakerAvatar } from '../components/SpeakerAvatar.js';
 import { SpeakerIdentityLegend } from '../components/SpeakerIdentityLegend.js';
 import { SpeakerStudioEmptyState } from '../components/SpeakerStudioEmptyState.js';
@@ -386,6 +387,7 @@ export function VoicesLibraryPage() {
             <Stat label="Segments linked" value={String(overallStats.segments)} />
             <Stat label="Total speaking" value={formatDuration(overallStats.speakingMs)} />
           </div>
+          <AcousticEngineDiagnostics />
           {actionMessage && (
             <p className="mt-2 text-xs" style={{ color: 'var(--lumen-text-secondary)' }}>
               {actionMessage}

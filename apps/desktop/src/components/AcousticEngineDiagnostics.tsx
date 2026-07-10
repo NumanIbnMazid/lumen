@@ -1,0 +1,81 @@
+import { invoke } from '@tauri-apps/api/core';
+import { useEffect, useState } from 'react';
+
+/** Mirror of Rust `AcousticDiagnostics` (LUM-0073c). */
+interface AcousticDiagnostics {
+  workerStarted: boolean;
+  embedderLoaded: boolean;
+  segmenterLoaded: boolean;
+  turnsEmbedded: number;
+  voicesLoaded: number;
+}
+
+/**
+ * Live readout of whether on-device speaker identification is actually running.
+ * Answers "why aren't speakers detected?" without reading logs: if the embedder
+ * never loads here, no threshold or logic fix can help — the model isn't alive.
+ * `get_acoustic_diagnostics` returns null when nothing is recording.
+ */
+export function AcousticEngineDiagnostics() {
+  const [diag, setDiag] = useState<AcousticDiagnostics | null | undefined>(undefined);
+
+  useEffect(() => {
+    let alive = true;
+    const poll = () =>
+      invoke<AcousticDiagnostics | null>('get_acoustic_diagnostics')
+        .then((d) => alive && setDiag(d))
+        .catch(() => alive && setDiag(null));
+    poll();
+    const id = setInterval(poll, 2000);
+    return () => {
+      alive = false;
+      clearInterval(id);
+    };
+  }, []);
+
+  if (diag === undefined) return null;
+
+  if (diag === null) {
+    return (
+      <p className="mt-3 text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
+        Acoustic engine: idle — start a recording to see live speaker-ID status.
+      </p>
+    );
+  }
+
+  const active = diag.embedderLoaded;
+  return (
+    <div className="mt-3 flex flex-wrap items-center gap-1.5">
+      <span
+        className="text-[10px] font-semibold uppercase tracking-wider"
+        style={{ color: 'var(--lumen-text-muted)' }}
+      >
+        Acoustic engine
+      </span>
+      <span
+        className={`lumen-pill px-2 py-0.5 text-[10px] ${active ? 'lumen-pill-success' : 'lumen-pill-warn'}`}
+      >
+        {active ? 'Active' : diag.workerStarted ? 'Model not loaded' : 'Not started'}
+      </span>
+      {active ? (
+        <>
+          <span className="lumen-pill lumen-pill-neutral px-2 py-0.5 text-[10px]">
+            {diag.segmenterLoaded ? 'Segmentation on' : 'Whole-turn (no seg)'}
+          </span>
+          <span
+            className="lumen-pill lumen-pill-neutral px-2 py-0.5 text-[10px] lumen-tabular-nums"
+            title="Turns successfully embedded this session"
+          >
+            {diag.turnsEmbedded} embedded
+          </span>
+        </>
+      ) : null}
+      <span
+        className="lumen-pill lumen-pill-neutral px-2 py-0.5 text-[10px] lumen-tabular-nums"
+        title="Enrolled voices loaded for cross-session recognition"
+      >
+        {diag.voicesLoaded} {diag.voicesLoaded === 1 ? 'voice' : 'voices'} loaded
+      </span>
+    </div>
+  );
+}
