@@ -611,16 +611,26 @@ export function SessionDetail() {
               }
               aria-hidden={activeTab !== 'summary'}
             >
-              {recapMountedForId === id ? (
-                <SessionRecapTab key={id} meetingId={id} isLive={isLive} onReloadSession={reload} />
-              ) : (
-                <div
-                  className="glass rounded-2xl p-4 text-sm"
-                  style={{ color: 'var(--lumen-text-muted)' }}
-                >
-                  Preparing recap…
-                </div>
-              )}
+              {/* Recap reads as a document — constrain to a comfortable column
+                  (no full-bleed body text) so line length stays legible on wide
+                  screens instead of sprawling edge-to-edge. */}
+              <div className="mx-auto w-full max-w-3xl">
+                {recapMountedForId === id ? (
+                  <SessionRecapTab
+                    key={id}
+                    meetingId={id}
+                    isLive={isLive}
+                    onReloadSession={reload}
+                  />
+                ) : (
+                  <div
+                    className="glass rounded-2xl p-4 text-sm"
+                    style={{ color: 'var(--lumen-text-muted)' }}
+                  >
+                    Preparing recap…
+                  </div>
+                )}
+              </div>
             </div>
           )}
           {activeTab === 'transcript' && (
@@ -635,7 +645,10 @@ export function SessionDetail() {
           )}
           {activeTab === 'notes' && (
             <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
-              <MarginsTab meetingId={id ?? null} isLive={isLive} />
+              {/* Notes are a document too — same reading-column constraint. */}
+              <div className="mx-auto w-full max-w-3xl">
+                <MarginsTab meetingId={id ?? null} isLive={isLive} />
+              </div>
             </div>
           )}
           {activeTab === 'audioPlayback' && (
