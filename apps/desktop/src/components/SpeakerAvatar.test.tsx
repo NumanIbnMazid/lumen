@@ -44,4 +44,21 @@ describe('SpeakerAvatar', () => {
     const el = container?.querySelector('.lumen-speaker-avatar');
     expect(el).not.toBeNull();
   });
+
+  it('omits the identity dot when no status is given', () => {
+    act(() => root?.render(<SpeakerAvatar name="Rashid Khan" speakerId="a" order={['a']} />));
+    expect(container?.querySelector('[data-identity-status]')).toBeNull();
+  });
+
+  it('surfaces the identity status as a labelled corner dot', () => {
+    act(() =>
+      root?.render(<SpeakerAvatar name="Speaker 2" speakerId="a" order={['a']} status="auto" />)
+    );
+    const wrap = container?.querySelector('[data-identity-status]');
+    expect(wrap?.getAttribute('data-identity-status')).toBe('auto');
+    // Recognised = auto; hover title mirrors the legend vocabulary.
+    expect(wrap?.getAttribute('title')).toBe('Recognised');
+    // Avatar text is preserved; the dot is decorative (aria-hidden).
+    expect(container?.textContent).toBe('2');
+  });
 });
