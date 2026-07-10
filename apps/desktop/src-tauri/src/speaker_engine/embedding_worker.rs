@@ -155,6 +155,19 @@ fn worker_loop(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>, rx: R
             },
             None => vec![(0, pcm_16k.len())],
         };
+        // For a LABELLED vendor turn, only the dominant sub-turn may speak for
+        // the label. When the segmenter finds several sub-turns it has, by
+        // definition, found voices that are NOT the label's dominant talker
+        // (an interjection, cross-talk); feeding those under the label
+        // guaranteed a fork the moment segmentation worked correctly
+        // (2026-07-10 field regression: a named speaker was re-pointed to
+        // "Speaker N" mid-meeting). Label-less turns keep all sub-turns —
+        // each is clustered acoustically on its own.
+        let ranges: Vec<(usize, usize)> = if !job.label.is_empty() && ranges.len() > 1 {
+            dominant_range(&ranges).into_iter().collect()
+        } else {
+            ranges
+        };
 
         // Embed each sub-turn and feed the engine. For a label-less vendor we
         // track the dominant (longest) sub-turn's cluster to bind onto the
@@ -240,5 +253,42 @@ fn worker_loop(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>, rx: R
             );
             emit_speaker_updated(buf.meeting_id());
         }
+    }
+}
+
+/// Longest sub-turn — the segment that carries the labelled talker's voice.
+/// Ties break toward the earlier range (stable, deterministic).
+pub(crate) fn dominant_range(ranges: &[(usize, usize)]) -> Option<(usize, usize)> {
+    // `max_by` keeps the LAST maximum on ties; reverse first so an equal-length
+    // tie resolves to the EARLIER range.
+    ranges
+        .iter()
+        .copied()
+        .rev()
+        .max_by(|a, b| (a.1.saturating_sub(a.0)).cmp(&(b.1.saturating_sub(b.0))))
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::dominant_range;
+
+    #[test]
+    fn dominant_range_picks_longest_sub_turn() {
+        // Host speaks 5 s, an interjection covers 1 s: the label must be
+        // represented by the 5 s range only.
+        let ranges = [(0usize, 80_000usize), (80_000, 96_000)];
+        assert_eq!(dominant_range(&ranges), Some((0, 80_000)));
+        let ranges = [(0usize, 16_000usize), (16_000, 96_000)];
+        assert_eq!(dominant_range(&ranges), Some((16_000, 96_000)));
+    }
+
+    #[test]
+    fn dominant_range_tie_breaks_to_earlier_and_handles_empty() {
+        assert_eq!(
+            dominant_range(&[(0, 100), (200, 300)]),
+            Some((0, 100)),
+            "equal lengths keep the earlier range"
+        );
+        assert_eq!(dominant_range(&[]), None);
     }
 }

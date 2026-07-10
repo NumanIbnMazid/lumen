@@ -240,6 +240,12 @@ struct EngineState {
     correction_detached: HashSet<String>,
     /// Cluster of the in-flight partial, if any (counts as UI evidence).
     active_partial: Option<String>,
+    /// Consecutive confidently-divergent turn embeddings per label. A label
+    /// forks only when the streak reaches
+    /// [`gates::MIN_CONSECUTIVE_DIVERGENT_TURNS_FOR_FORK`]; any same-voice
+    /// turn resets it. Guards named speakers against one noisy sub-turn
+    /// stealing their label (2026-07-10 over-splitting regression).
+    fork_divergence_streak: HashMap<String, u32>,
     /// Next ordinal for engine-allocated wire-label clusters (`L{n}`).
     next_wire_ordinal: u32,
     /// Next ordinal for acoustic-only clusters (`A{n}`) originated by the
@@ -338,6 +344,7 @@ impl SpeakerEngine {
                 routed_labels: HashSet::new(),
                 correction_detached: HashSet::new(),
                 active_partial: None,
+                fork_divergence_streak: HashMap::new(),
                 next_wire_ordinal: 0,
                 next_acoustic_ordinal: 0,
                 profile_embeddings: HashMap::new(),
@@ -613,7 +620,7 @@ impl SpeakerEngine {
 
         let mut st = self.write();
         let label_key = label.trim().to_string();
-        let should_fork = !st.routed_labels.contains(&label_key)
+        let divergent = !st.routed_labels.contains(&label_key)
             && st.clusters.get(&cluster_id).is_some_and(|c| {
                 c.embedding.as_deref().is_some_and(|centroid| {
                     gates::should_fork_on_embedding(
@@ -626,7 +633,29 @@ impl SpeakerEngine {
                 })
             });
 
-        if should_fork {
+        if divergent {
+            // Hysteresis (2026-07-10 over-splitting fix): one divergent turn
+            // can be noise or a segmenter-attributed interjection — it must
+            // not steal a (possibly named) label. Withhold the fork until the
+            // divergence persists, and do NOT fold the divergent embedding
+            // into the centroid meanwhile (it is confidently another voice).
+            let streak = st
+                .fork_divergence_streak
+                .entry(label_key.clone())
+                .or_insert(0);
+            *streak = streak.saturating_add(1);
+            if *streak < gates::MIN_CONSECUTIVE_DIVERGENT_TURNS_FOR_FORK {
+                log::info!(
+                    "[speaker-engine] divergent turn for label '{label}' withheld \
+                     (streak {streak} < {}); centroid untouched",
+                    gates::MIN_CONSECUTIVE_DIVERGENT_TURNS_FOR_FORK,
+                );
+                return Some(TurnEmbeddingOutcome {
+                    cluster_id,
+                    forked: false,
+                });
+            }
+            st.fork_divergence_streak.remove(&label_key);
             let fork_label = Self::next_fork_label(&st);
             let fork_id = Self::insert_cluster(&mut st, &fork_label, Identity::Anonymous);
             if let Some(c) = st.clusters.get_mut(&fork_id) {
@@ -636,14 +665,17 @@ impl SpeakerEngine {
             st.alias_index.insert(label_key, fork_id.clone());
             log::info!(
                 "[speaker-engine] acoustic fork: label '{label}' re-pointed to fresh \
-                 cluster '{fork_label}' (turn embedding confidently distinct from the \
-                 cluster centroid — vendor writing two voices under one label)",
+                 cluster '{fork_label}' (consecutive turn embeddings confidently \
+                 distinct from the cluster centroid — vendor writing two voices \
+                 under one label)",
             );
             return Some(TurnEmbeddingOutcome {
                 cluster_id: fork_id,
                 forked: true,
             });
         }
+        // Same-voice (or unsure) turn: any divergence streak is broken.
+        st.fork_divergence_streak.remove(&label_key);
 
         let c = st.clusters.get_mut(&cluster_id)?;
         match c.embedding.as_mut() {

@@ -289,6 +289,16 @@ pub const MAX_ACOUSTIC_COSINE_FOR_DISTINCT: f32 = 0.45;
 /// pollute centroids.
 pub const MIN_TURN_SECONDS_FOR_EMBEDDING: f32 = 1.2;
 
+/// Consecutive confidently-divergent turn embeddings required before a label
+/// FORKS away from its cluster. One divergent turn can be noise: a short
+/// sub-turn, far-field audio, or an interjection the segmenter attributed to
+/// the label (field regression 2026-07-10: a single sub-turn below the
+/// distinct floor permanently re-pointed a named speaker to "Speaker N" —
+/// one real voice became three identities). Two consecutive divergent turns
+/// are a persistent voice change — the true live D-SPK-1 shape — so the
+/// vendor-mislabel defense still fires, at most one turn later.
+pub const MIN_CONSECUTIVE_DIVERGENT_TURNS_FOR_FORK: u32 = 2;
+
 /// Acoustic authority state of a cluster centroid, as seen by the gates.
 /// `count` is how many turn embeddings were folded into `centroid`.
 #[derive(Debug, Clone, Copy)]

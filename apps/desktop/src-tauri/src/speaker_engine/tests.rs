@@ -968,21 +968,61 @@ fn turn_embedding_builds_centroid_never_creates_cluster() {
 #[test]
 fn d_spk_1_live_two_voices_under_one_label_fork_acoustically() {
     // Vendor keeps writing both people as S1. After the centroid earns
-    // authority (2 turns of voice A), a confidently-different turn (voice B)
-    // must fork a fresh cluster instead of polluting A's centroid.
+    // authority (2 turns of voice A), PERSISTENT confidently-different turns
+    // (voice B twice in a row) must fork a fresh cluster instead of polluting
+    // A's centroid. A single divergent turn is withheld (hysteresis) — see
+    // `single_divergent_turn_never_steals_a_label`.
     let e = engine();
     let r = e.resolve_label("S1").expect("resolved");
     let _ = e.observe_turn_embedding("S1", &voice_a());
     let _ = e.observe_turn_embedding("S1", &voice_a_take2());
+    let first = e.observe_turn_embedding("S1", &voice_b()).expect("held");
+    assert!(!first.forked, "one divergent turn is withheld, not a fork");
+    assert_eq!(first.cluster_id, r.cluster_id);
     let o = e.observe_turn_embedding("S1", &voice_b()).expect("fork");
-    assert!(o.forked);
+    assert!(o.forked, "second consecutive divergent turn forks");
     assert_ne!(o.cluster_id, r.cluster_id);
     assert_eq!(e.snapshot_rows().len(), 2);
     // Future S1 words now resolve to the forked cluster.
     assert_eq!(e.cluster_id_for_label("S1"), Some(o.cluster_id.clone()));
-    // Original centroid untouched (still 2 observations of voice A).
+    // Original centroid untouched (still 2 observations of voice A — the
+    // withheld divergent turn must not have been folded in).
     let (_, count) = e.embedding_for_cluster(&r.cluster_id).expect("kept");
     assert_eq!(count, 2);
+}
+
+#[test]
+fn single_divergent_turn_never_steals_a_label() {
+    // 2026-07-10 field regression: a real 2-speaker meeting produced 4
+    // identities — one interjection sub-turn (or a noisy short sub-turn)
+    // below the distinct floor forked the HOST's named label to "Speaker 3",
+    // and every later turn followed the fork. The interjection shape is
+    // divergent-then-same-voice: it must leave the label, the cluster, and
+    // the centroid exactly as they were.
+    let e = engine();
+    let r = e.resolve_label("S1").expect("resolved");
+    let _ = e.observe_turn_embedding("S1", &voice_a());
+    let _ = e.observe_turn_embedding("S1", &voice_a_take2());
+
+    // Interjection: one confidently-different turn under the host's label.
+    let o = e.observe_turn_embedding("S1", &voice_b()).expect("held");
+    assert!(!o.forked);
+    assert_eq!(o.cluster_id, r.cluster_id, "label stays on the host");
+    assert_eq!(e.snapshot_rows().len(), 1, "no Speaker-N ghost row");
+    let (_, count) = e.embedding_for_cluster(&r.cluster_id).expect("kept");
+    assert_eq!(count, 2, "divergent turn must not pollute the centroid");
+
+    // Host speaks again: folds normally AND resets the divergence streak.
+    let o = e.observe_turn_embedding("S1", &voice_a()).expect("fold");
+    assert!(!o.forked);
+    let (_, count) = e.embedding_for_cluster(&r.cluster_id).expect("kept");
+    assert_eq!(count, 3);
+
+    // A later single divergent turn (streak was reset) is again withheld.
+    let o = e.observe_turn_embedding("S1", &voice_b()).expect("held");
+    assert!(!o.forked, "non-consecutive divergence never accumulates");
+    assert_eq!(e.cluster_id_for_label("S1"), Some(r.cluster_id.clone()));
+    assert_eq!(e.snapshot_rows().len(), 1);
 }
 
 #[test]
