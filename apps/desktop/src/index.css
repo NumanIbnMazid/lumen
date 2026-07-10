@@ -205,6 +205,47 @@ button:disabled,
   background-color: var(--lumen-active-surface);
 }
 
+/* Interactive glass card (shared UI kit `GlassCard interactive`): a subtle
+   lift on hover — transform + shadow only, so there is no layout shift. Gated
+   by prefers-reduced-motion (the transform is neutralized, hover wash stays). */
+.lumen-card-interactive {
+  transition: transform var(--lumen-motion-fast) var(--lumen-ease-out), box-shadow
+    var(--lumen-motion-fast) var(--lumen-ease-out), border-color var(--lumen-motion-fast)
+    var(--lumen-ease-out);
+  will-change: transform;
+}
+.lumen-card-interactive:hover:not(:disabled) {
+  transform: translateY(-2px);
+  box-shadow: var(--lumen-glass-shadow-strong);
+  border-color: var(--lumen-glass-border-strong);
+}
+.lumen-card-interactive:active:not(:disabled) {
+  transform: translateY(0);
+}
+@media (prefers-reduced-motion: reduce) {
+  .lumen-card-interactive:hover:not(:disabled) {
+    transform: none;
+  }
+}
+
+/* Primary accent-gradient button (shared UI kit `Button variant="primary"`):
+   brighten slightly on hover, press-scale for tactile feedback. */
+.lumen-btn-primary {
+  transition: filter var(--lumen-motion-fast) var(--lumen-ease-out), transform
+    var(--lumen-motion-fast) var(--lumen-ease-spring);
+}
+.lumen-btn-primary:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+.lumen-btn-primary:active:not(:disabled) {
+  transform: scale(0.98);
+}
+@media (prefers-reduced-motion: reduce) {
+  .lumen-btn-primary:active:not(:disabled) {
+    transform: none;
+  }
+}
+
 /* Tab strips (SessionDetail "pill" tabs; Settings "underline" tabs).
  *
  * The styling is intentionally driven by `data-active="true"` instead of inline
