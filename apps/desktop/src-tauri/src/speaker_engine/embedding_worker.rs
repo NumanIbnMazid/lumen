@@ -240,18 +240,32 @@ fn worker_loop(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>, rx: R
                 Ok(Some(embedding)) => {
                     consecutive_errors = 0;
                     had_embedding = true;
-                    if job.label.is_empty() {
-                        if let Some(cluster_id) = buf.assign_turn_acoustically(&embedding) {
+                    let sub_cluster = if job.label.is_empty() {
+                        buf.assign_turn_acoustically(&embedding)
+                    } else {
+                        buf.observe_turn_embedding_for_label(&job.label, &embedding)
+                            .map(|o| {
+                                if o.forked {
+                                    label_forked = true;
+                                }
+                                o.cluster_id
+                            })
+                    };
+                    if let Some(cluster_id) = sub_cluster {
+                        // Record this single-speaker sub-turn on the local speaker
+                        // timeline (LUM-0073a1) — the source of truth for
+                        // local-first attribution (Track A). pcm_16k is 16 kHz, so
+                        // sample_index / 16 = ms; offset by the job's absolute start.
+                        buf.record_local_speaker_segment(
+                            job.start_ms + (a as i64) / 16,
+                            job.start_ms + (b as i64) / 16,
+                            cluster_id.clone(),
+                        );
+                        if job.label.is_empty() {
                             let len = b - a;
                             if dominant.as_ref().is_none_or(|(l, _)| len > *l) {
                                 dominant = Some((len, cluster_id));
                             }
-                        }
-                    } else if let Some(outcome) =
-                        buf.observe_turn_embedding_for_label(&job.label, &embedding)
-                    {
-                        if outcome.forked {
-                            label_forked = true;
                         }
                     }
                 }
