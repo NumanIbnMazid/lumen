@@ -32,6 +32,12 @@ hound = "3"
 ring = "0.17"
 rand = "0.8"
 
+# Voiceprint cross-device sync escrow (LUM-0073b): Argon2id KDF for the
+# recovery-passphrase key-encryption key, and zeroize to wipe DEK/KEK material
+# from memory after use (biometric key hygiene).
+argon2 = "0.5"
+zeroize = { version = "1", features = ["derive"] }
+
 # IDs
 uuid = { version = "1", features = ["v4"] }
 
