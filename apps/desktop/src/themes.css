@@ -17,6 +17,45 @@
   --lumen-ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1); /* press / pop */
   /* Tabular + lining figures for timers, durations, and counts (no shift). */
   --lumen-text-tabular: "tnum" 1, "lnum" 1;
+
+  /* ─── Typography (Modern Dark Cinema / Inter-system — LUM-0034) ─────────────
+     One family, precision tracking. The stack stays system-native (offline-safe,
+     premium — Linear/Vercel precedent); centralised here so a bundled Inter can
+     later be dropped in as one edit without touching components. */
+  --lumen-font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text",
+    "Segoe UI", system-ui, sans-serif;
+  /* Optical tracking by role (tighter as size grows; open on small caps). */
+  --lumen-tracking-display: -0.021em; /* hero / display */
+  --lumen-tracking-heading: -0.013em; /* h1 / h2 */
+  --lumen-tracking-body: 0em;
+  --lumen-tracking-label: 0.06em; /* uppercase eyebrows / section labels */
+
+  /* ─── Spacing rhythm (4/8 scale) — one vertical language across surfaces. */
+  --lumen-space-1: 0.25rem;
+  --lumen-space-2: 0.5rem;
+  --lumen-space-3: 0.75rem;
+  --lumen-space-4: 1rem;
+  --lumen-space-6: 1.5rem;
+  --lumen-space-8: 2rem;
+  --lumen-space-12: 3rem;
+}
+
+/* Premium heading + eyebrow utilities the surfaces adopt for a cohesive
+   hierarchy (weight + optical tracking), token-driven so themes stay in sync. */
+.lumen-display {
+  letter-spacing: var(--lumen-tracking-display);
+  font-weight: 700;
+}
+.lumen-heading {
+  letter-spacing: var(--lumen-tracking-heading);
+  font-weight: 600;
+}
+.lumen-eyebrow {
+  text-transform: uppercase;
+  letter-spacing: var(--lumen-tracking-label);
+  font-weight: 600;
+  font-size: 0.6875rem; /* 11px */
+  color: var(--lumen-text-tertiary);
 }
 
 /* Utility: opt a numeric element into tabular figures (e.g. the live timer). */
