@@ -746,6 +746,14 @@ function SessionCard({
                 <span className="lumen-tabular-nums">{formatDuration(session.durationMs)}</span>
               </>
             )}
+            {session.speakerCount != null && session.speakerCount > 0 && (
+              <>
+                <span>·</span>
+                <span className="lumen-tabular-nums">
+                  {session.speakerCount} {session.speakerCount === 1 ? 'voice' : 'voices'}
+                </span>
+              </>
+            )}
             {session.declaredLanguage ? (
               <LanguageChip
                 selected={session.declaredLanguage}

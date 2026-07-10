@@ -11,6 +11,9 @@ export interface SessionRow {
   endedAt: number | null;
   durationMs: number | null;
   segmentCount: number;
+  /** Distinct diarized voices in this meeting, including unnamed "Speaker N"
+   * clusters (LUM-0034). 0 for meetings with no speaker rows yet. */
+  speakerCount?: number;
   /** Unix ms when moved to trash; omitted or null when active. */
   deletedAt?: number | null;
   /** Latest recording `origin_device_id`, when set. */
