@@ -85,9 +85,9 @@
 
   /* Backdrop */
   --lumen-bg-deep: #07070b;
-  --lumen-bg-aura-1: rgba(99, 102, 241, 0.18);
-  --lumen-bg-aura-2: rgba(168, 85, 247, 0.12);
-  --lumen-bg-aura-3: rgba(56, 189, 248, 0.1);
+  --lumen-bg-aura-1: rgba(99, 102, 241, 0.3);
+  --lumen-bg-aura-2: rgba(168, 85, 247, 0.22);
+  --lumen-bg-aura-3: rgba(56, 189, 248, 0.16);
   --lumen-noise-opacity: 0.4;
 
   /* Glass surfaces (fill alpha scales with the user transparency slider) */
@@ -114,6 +114,11 @@
   /* Sidebar */
   --lumen-side-fill: rgb(255 255 255 / calc(0.025 * var(--lumen-glass-alpha-mult)));
   --lumen-side-border: rgb(255 255 255 / 0.06);
+  /* Floating content canvas (shell) — calm, mostly-opaque so nested glass
+     cards read cleanly; the vivid aura shows in the surrounding gutter. */
+  --lumen-canvas-fill: rgb(10 10 16 / 0.72);
+  --lumen-canvas-border: rgb(255 255 255 / 0.08);
+  --lumen-canvas-shadow: 0 24px 60px -24px rgb(0 0 0 / 0.7), inset 0 1px 0 0 rgb(255 255 255 / 0.04);
 
   /* Text */
   --lumen-text-primary: rgb(255 255 255 / 0.92);
@@ -297,6 +302,9 @@
 
   --lumen-side-fill: rgb(255 255 255 / calc(0.03 * var(--lumen-glass-alpha-mult)));
   --lumen-side-border: rgb(255 255 255 / 0.1);
+  --lumen-canvas-fill: rgb(8 8 10 / 0.82);
+  --lumen-canvas-border: rgb(255 255 255 / 0.1);
+  --lumen-canvas-shadow: 0 24px 60px -24px rgb(0 0 0 / 0.85), inset 0 1px 0 0 rgb(255 255 255 / 0.05);
 
   --lumen-text-primary: rgb(255 255 255 / 0.95);
   --lumen-text-secondary: rgb(255 255 255 / 0.7);
@@ -444,6 +452,9 @@
 
   --lumen-side-fill: rgb(255 255 255 / calc(0.45 * var(--lumen-glass-alpha-mult)));
   --lumen-side-border: rgb(0 0 0 / 0.05);
+  --lumen-canvas-fill: rgb(255 255 255 / 0.78);
+  --lumen-canvas-border: rgb(20 18 15 / 0.08);
+  --lumen-canvas-shadow: 0 24px 60px -24px rgb(15 23 42 / 0.16), inset 0 1px 0 0 rgb(255 255 255 / 0.6);
 
   --lumen-text-primary: rgb(15 23 42 / 0.92);
   --lumen-text-secondary: rgb(15 23 42 / 0.62);
@@ -588,9 +599,9 @@
 
   /* Backdrop */
   --lumen-bg-deep: #050b14;
-  --lumen-bg-aura-1: rgba(34, 211, 238, 0.14);
-  --lumen-bg-aura-2: rgba(59, 130, 246, 0.12);
-  --lumen-bg-aura-3: rgba(129, 140, 248, 0.1);
+  --lumen-bg-aura-1: rgba(34, 211, 238, 0.24);
+  --lumen-bg-aura-2: rgba(59, 130, 246, 0.2);
+  --lumen-bg-aura-3: rgba(129, 140, 248, 0.16);
   --lumen-noise-opacity: 0.35;
 
   /* Glass surfaces */
@@ -615,6 +626,9 @@
   /* Sidebar */
   --lumen-side-fill: rgb(255 255 255 / calc(0.03 * var(--lumen-glass-alpha-mult)));
   --lumen-side-border: rgb(255 255 255 / 0.07);
+  --lumen-canvas-fill: rgb(8 16 26 / 0.72);
+  --lumen-canvas-border: rgb(255 255 255 / 0.09);
+  --lumen-canvas-shadow: 0 24px 60px -24px rgb(0 6 15 / 0.7), inset 0 1px 0 0 rgb(255 255 255 / 0.05);
 
   /* Text */
   --lumen-text-primary: rgb(240 249 255 / 0.93);
