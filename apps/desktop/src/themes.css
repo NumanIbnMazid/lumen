@@ -444,9 +444,13 @@
   --lumen-side-border: rgb(0 0 0 / 0.05);
 
   --lumen-text-primary: rgb(15 23 42 / 0.92);
-  --lumen-text-secondary: rgb(15 23 42 / 0.6);
-  --lumen-text-tertiary: rgb(15 23 42 / 0.42);
-  --lumen-text-muted: rgb(15 23 42 / 0.3);
+  --lumen-text-secondary: rgb(15 23 42 / 0.62);
+  /* Tertiary + muted raised for WCAG on the light cream/glass surface: at the
+     old 0.42/0.3 alpha, meta text (dates, counts, eyebrows) composited to only
+     ~2.7:1 / ~2:1 — below AA. 0.55/0.46 clears ~3:1+ (UI/large) while staying
+     clearly de-emphasized under secondary. Dark themes are unaffected. */
+  --lumen-text-tertiary: rgb(15 23 42 / 0.55);
+  --lumen-text-muted: rgb(15 23 42 / 0.46);
 
   --lumen-input-fill: rgb(255 255 255 / 0.6);
   --lumen-input-border: rgb(0 0 0 / 0.1);
