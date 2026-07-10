@@ -366,7 +366,10 @@ export function VoicesLibraryPage() {
         <div className="glass rounded-2xl p-4">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="min-w-0">
-              <h1 className="text-xl font-semibold" style={{ color: 'var(--lumen-text-primary)' }}>
+              <h1
+                className="text-2xl font-bold tracking-tight"
+                style={{ color: 'var(--lumen-text-primary)' }}
+              >
                 Speaker Studio
               </h1>
               <p className="mt-1 text-sm" style={{ color: 'var(--lumen-text-secondary)' }}>
