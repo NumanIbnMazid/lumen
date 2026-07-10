@@ -13,12 +13,53 @@
 //! download, evicted audio, short/quiet turns — all degrade to "no acoustic
 //! evidence", never to a blocked transcript path.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, OnceLock, Weak};
 
 use tauri::{AppHandle, Emitter};
 
 use crate::live_transcript_buffer::LiveTranscriptBuffer;
+
+/// Liveness telemetry for the acoustic engine (LUM-0073c), shared between the
+/// worker thread and the buffer so the UI can show whether the pipeline is
+/// actually running on-device — the answer to "is speaker ID even active here?".
+/// All fields are written by the worker thread; readers take a snapshot.
+#[derive(Default)]
+pub struct AcousticEngineStatus {
+    pub worker_started: AtomicBool,
+    pub embedder_loaded: AtomicBool,
+    pub segmenter_loaded: AtomicBool,
+    pub turns_embedded: AtomicU64,
+}
+
+/// Point-in-time view of [`AcousticEngineStatus`] for IPC / UI.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcousticDiagnostics {
+    /// The embedding worker thread started (false = never spawned).
+    pub worker_started: bool,
+    /// The ResNet34 embedding model loaded successfully.
+    pub embedder_loaded: bool,
+    /// The pyannote segmentation model loaded (degrades to whole-turn if false).
+    pub segmenter_loaded: bool,
+    /// Turns successfully embedded so far this session.
+    pub turns_embedded: u64,
+    /// Enrolled voice-library profiles loaded into the engine at session start.
+    pub voices_loaded: usize,
+}
+
+impl AcousticEngineStatus {
+    pub fn snapshot(&self, voices_loaded: usize) -> AcousticDiagnostics {
+        AcousticDiagnostics {
+            worker_started: self.worker_started.load(Ordering::Relaxed),
+            embedder_loaded: self.embedder_loaded.load(Ordering::Relaxed),
+            segmenter_loaded: self.segmenter_loaded.load(Ordering::Relaxed),
+            turns_embedded: self.turns_embedded.load(Ordering::Relaxed),
+            voices_loaded,
+        }
+    }
+}
 
 use super::embedder::{ensure_embedding_model_available, SpeakerEmbedder};
 use super::segmentation::{self, PyannoteSegmenter};
@@ -95,6 +136,14 @@ pub fn spawn_embedding_worker(
 }
 
 fn worker_loop(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>, rx: Receiver<TurnJob>) {
+    // Liveness telemetry (LUM-0073c): grab the shared status once at start so
+    // the UI can tell "acoustic engine active" from "never loaded" even when
+    // model acquisition fails below and the worker exits early.
+    let status = buffer.upgrade().map(|b| b.acoustic_status_arc());
+    if let Some(s) = &status {
+        s.worker_started.store(true, Ordering::Relaxed);
+    }
+
     // Model acquisition happens here, off every hot path. When it fails the
     // worker exits and the session simply runs without acoustic evidence.
     let model_path = match ensure_embedding_model_available() {
@@ -114,6 +163,9 @@ fn worker_loop(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>, rx: R
             return;
         }
     };
+    if let Some(s) = &status {
+        s.embedder_loaded.store(true, Ordering::Relaxed);
+    }
     log::info!("[speaker-embedder] acoustic speaker engine active");
 
     // Speaker-aware segmentation (LUM-0068): split each vendor turn into
@@ -125,6 +177,9 @@ fn worker_loop(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>, rx: R
     {
         Ok(s) => {
             log::info!("[speaker-embedder] speaker-aware segmentation active");
+            if let Some(st) = &status {
+                st.segmenter_loaded.store(true, Ordering::Relaxed);
+            }
             Some(s)
         }
         Err(e) => {
@@ -219,6 +274,9 @@ fn worker_loop(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>, rx: R
 
         if !had_embedding {
             continue;
+        }
+        if let Some(s) = &status {
+            s.turns_embedded.fetch_add(1, Ordering::Relaxed);
         }
 
         // Bind + recognize once per job (LUM-0066 late binding preserved).

@@ -883,6 +883,12 @@ impl SpeakerEngine {
             .collect()
     }
 
+    /// Number of enrolled voice-library profiles seeded into the engine — the
+    /// candidate pool for acoustic recognition (LUM-0073c diagnostic).
+    pub fn profile_count(&self) -> usize {
+        self.read().profile_embeddings.len()
+    }
+
     /// Seed the display name for each enrolled profile (LUM-0064), so an
     /// acoustic match can attach the right name.
     pub fn load_profile_names(&self, names: Vec<(String, String)>) {

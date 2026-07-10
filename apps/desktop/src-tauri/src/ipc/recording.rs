@@ -119,6 +119,17 @@ pub fn is_recording_active(handle: State<'_, Arc<RecordingHandle>>) -> bool {
     handle.is_active()
 }
 
+/// Acoustic-engine liveness for the active recording (LUM-0073c). Lets the UI
+/// show whether on-device speaker ID is actually running here — the answer to
+/// "why aren't speakers detected?" without reading Rust logs. None = not
+/// recording.
+#[tauri::command]
+pub fn get_acoustic_diagnostics(
+    handle: State<'_, Arc<RecordingHandle>>,
+) -> Option<crate::speaker_engine::embedding_worker::AcousticDiagnostics> {
+    handle.acoustic_diagnostics()
+}
+
 #[tauri::command]
 pub fn start_recording(
     app: tauri::AppHandle,

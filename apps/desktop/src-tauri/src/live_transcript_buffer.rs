@@ -46,6 +46,9 @@ pub struct LiveTranscriptBuffer {
     /// Optional handle to the acoustic embedding worker (LUM-0055). When
     /// attached, every sufficiently long final is enqueued for embedding.
     embedding_jobs: RwLock<Option<crate::speaker_engine::embedding_worker::EmbeddingJobSender>>,
+    /// Acoustic engine liveness telemetry (LUM-0073c), written by the embedding
+    /// worker thread and read by the diagnostic IPC.
+    acoustic_status: Arc<crate::speaker_engine::embedding_worker::AcousticEngineStatus>,
 }
 
 impl LiveTranscriptBuffer {
@@ -65,7 +68,26 @@ impl LiveTranscriptBuffer {
             meeting_id,
             segments: RwLock::new(VecDeque::new()),
             embedding_jobs: RwLock::new(None),
+            acoustic_status: Arc::new(
+                crate::speaker_engine::embedding_worker::AcousticEngineStatus::default(),
+            ),
         }
+    }
+
+    /// Shared acoustic-engine status handle for the embedding worker (LUM-0073c).
+    pub fn acoustic_status_arc(
+        &self,
+    ) -> Arc<crate::speaker_engine::embedding_worker::AcousticEngineStatus> {
+        Arc::clone(&self.acoustic_status)
+    }
+
+    /// Snapshot of acoustic-engine liveness for the diagnostic surface: is the
+    /// pipeline actually running on this device, how many turns has it embedded,
+    /// and how many enrolled voices are loaded.
+    pub fn acoustic_diagnostics(
+        &self,
+    ) -> crate::speaker_engine::embedding_worker::AcousticDiagnostics {
+        self.acoustic_status.snapshot(self.engine.profile_count())
     }
 
     /// Attach the acoustic embedding pipeline (called once at session start).
