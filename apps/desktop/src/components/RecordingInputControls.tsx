@@ -369,7 +369,7 @@ export function RecordingInputControls({ className = '' }: { className?: string 
           checked={settings?.captureSystemAudio ?? false}
           onChange={(e) => void patch({ captureSystemAudio: e.target.checked })}
           disabled={!settings || saving}
-          className="h-4 w-4 shrink-0 cursor-pointer accent-indigo-400 disabled:cursor-not-allowed disabled:opacity-40"
+          className="h-4 w-4 shrink-0 cursor-pointer accent-[color:var(--lumen-accent-from)] disabled:cursor-not-allowed disabled:opacity-40"
         />
         <span className="text-[11px]" style={{ color: 'var(--lumen-text-primary)' }}>
           Capture system audio
@@ -386,7 +386,7 @@ export function RecordingInputControls({ className = '' }: { className?: string 
             checked={settings.meetingMutePrivacyEnabled}
             onChange={(e) => void patch({ meetingMutePrivacyEnabled: e.target.checked })}
             disabled={!settings || saving}
-            className="mt-0.5 h-4 w-4 shrink-0 cursor-pointer accent-indigo-400 disabled:cursor-not-allowed disabled:opacity-40"
+            className="mt-0.5 h-4 w-4 shrink-0 cursor-pointer accent-[color:var(--lumen-accent-from)] disabled:cursor-not-allowed disabled:opacity-40"
           />
           <span
             className="text-[10px] leading-snug"

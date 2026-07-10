@@ -550,9 +550,7 @@ export function SessionsList() {
                           onClick={() => setPage(item)}
                           className={[
                             'min-w-8 rounded-md px-2 py-1 text-xs font-medium transition-all',
-                            item === safePage
-                              ? 'bg-gradient-to-r from-indigo-500/30 to-fuchsia-500/20'
-                              : 'lumen-interactive-hover',
+                            item === safePage ? 'lumen-page-active' : 'lumen-interactive-hover',
                           ].join(' ')}
                           style={{
                             color:

@@ -499,7 +499,7 @@ export function Pulse() {
                           ? 'var(--lumen-text-tertiary)'
                           : isStopping || isIdle
                             ? 'var(--lumen-text-muted)'
-                            : 'linear-gradient(to top, #6366f1, #a855f7, #d946ef)',
+                            : 'linear-gradient(to top, var(--lumen-accent-from), var(--lumen-accent-via), var(--lumen-accent-to))',
                     }}
                   />
                 ))}
@@ -617,7 +617,7 @@ export function Pulse() {
                       checked={settings?.captureSystemAudio ?? false}
                       onChange={(e) => void setCaptureSystemAudio(e.target.checked)}
                       disabled={!settings || saving}
-                      className="h-4 w-4 cursor-pointer accent-indigo-400 disabled:cursor-not-allowed disabled:opacity-40"
+                      className="h-4 w-4 cursor-pointer accent-[color:var(--lumen-accent-from)] disabled:cursor-not-allowed disabled:opacity-40"
                       aria-label="Capture system audio"
                     />
                   </dd>
@@ -636,7 +636,7 @@ export function Pulse() {
                         checked={settings.meetingMutePrivacyEnabled}
                         onChange={(e) => void setMeetingMutePrivacy(e.target.checked)}
                         disabled={!settings || saving}
-                        className="h-4 w-4 cursor-pointer accent-indigo-400 disabled:cursor-not-allowed disabled:opacity-40"
+                        className="h-4 w-4 cursor-pointer accent-[color:var(--lumen-accent-from)] disabled:cursor-not-allowed disabled:opacity-40"
                         aria-label="Start Lumen mic muted when capturing system audio"
                       />
                     </dd>
@@ -739,7 +739,7 @@ export function Pulse() {
                 checked={settings?.captureSystemAudio ?? false}
                 onChange={(e) => void setCaptureSystemAudio(e.target.checked)}
                 disabled={!settings || saving}
-                className="h-4 w-4 shrink-0 cursor-pointer accent-indigo-400 disabled:cursor-not-allowed disabled:opacity-40"
+                className="h-4 w-4 shrink-0 cursor-pointer accent-[color:var(--lumen-accent-from)] disabled:cursor-not-allowed disabled:opacity-40"
               />
               <span style={{ color: 'var(--lumen-text-primary)' }}>Capture system audio</span>
             </label>
@@ -750,7 +750,7 @@ export function Pulse() {
                   checked={settings.meetingMutePrivacyEnabled}
                   onChange={(e) => void setMeetingMutePrivacy(e.target.checked)}
                   disabled={!settings || saving}
-                  className="mt-0.5 h-4 w-4 shrink-0 cursor-pointer accent-indigo-400 disabled:cursor-not-allowed disabled:opacity-40"
+                  className="mt-0.5 h-4 w-4 shrink-0 cursor-pointer accent-[color:var(--lumen-accent-from)] disabled:cursor-not-allowed disabled:opacity-40"
                 />
                 <span className="leading-snug" style={{ color: 'var(--lumen-text-secondary)' }}>
                   Start Lumen mic muted while recording system audio.
