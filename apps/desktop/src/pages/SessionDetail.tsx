@@ -476,7 +476,7 @@ export function SessionDetail() {
             {session.durationMs != null && (
               <>
                 <span>·</span>
-                <span>{formatDuration(session.durationMs)}</span>
+                <span className="lumen-tabular-nums">{formatDuration(session.durationMs)}</span>
               </>
             )}
             {/* Per-meeting spoken language (LUM-0054). Hidden for legacy meetings that
