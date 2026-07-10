@@ -4,6 +4,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { ExportMenu } from '../components/ExportMenu.js';
 import { LanguageChip } from '../components/LanguageChip.js';
+import { LiveActiveSpeaker } from '../components/LiveActiveSpeaker.js';
 import { LiveCaptionsQuotaBanner } from '../components/LiveCaptionsQuotaBanner.js';
 import { LiveTranscript } from '../components/LiveTranscript.js';
 import { SessionAssistant } from '../components/SessionAssistant.js';
@@ -723,7 +724,12 @@ function EchoTab({
         </div>
       ) : null}
       {meetingId && speakers.length > 0 ? (
-        <section className="shrink-0" aria-label="Transcript header">
+        <section className="shrink-0 space-y-2" aria-label="Transcript header">
+          {isLive ? (
+            <div className="px-1">
+              <LiveActiveSpeaker meetingId={meetingId} speakers={speakers} isLive={isLive} />
+            </div>
+          ) : null}
           <SpeakerManagementPanel meetingId={meetingId} speakers={speakers} />
         </section>
       ) : null}
