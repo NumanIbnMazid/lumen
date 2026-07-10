@@ -203,10 +203,18 @@ pub fn wire_echo_trusted(user_confirmed: bool, stored_print_count: usize) -> boo
 // acoustic match resolves to `Unknown` — never a guessed name.
 
 /// Minimum cosine similarity for two embeddings to be the same physical voice.
-/// PROVISIONAL — validated + tuned by the LUM-0056 bakeoff against the chosen
-/// embedding model. Same-speaker ECAPA/pyannote cosine typically sits well above
-/// this and different-speaker well below; the exact value is model-specific.
-pub const MIN_ACOUSTIC_COSINE_FOR_MATCH: f32 = 0.70;
+/// Calibrated for the shipped **WeSpeaker ResNet34-LM** embedder (LUM-0067):
+/// its same-speaker cosine sits ~0.45–0.55 and drifts lower on short turns, so
+/// the DER bakeoff (`docs/audits/speaker-diarization-der-findings-2026-07-10.md`,
+/// LUM-0056) measured the label-free optimum at ~0.45–0.50 and recommended 0.45
+/// as the default. The prior 0.70 was tuned for the old CAM++ model and, after
+/// the ResNet34 swap, gated the ENTIRE acoustic layer off — assignment,
+/// recognition, consolidation, and the vendor-relabel heal all silently no-op'd
+/// on real audio (field regressions LUM-0069/0070: one voice never re-matched
+/// itself, so every vendor re-label became a permanent new "Speaker N").
+/// Server/dashboard-tunable per plan via `acousticMatchThreshold`; this is the
+/// fallback when managed config is unset.
+pub const MIN_ACOUSTIC_COSINE_FOR_MATCH: f32 = 0.45;
 
 /// The best candidate must beat the runner-up by at least this cosine margin,
 /// else the match is ambiguous and resolves to `Unknown` (kills the "confidently
@@ -278,27 +286,18 @@ pub fn same_voice_acoustic(a: &[f32], b: &[f32], threshold: f32) -> bool {
 pub const MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY: u32 = 2;
 
 /// Below this cosine two authority-grade centroids are confidently DIFFERENT
-/// physical voices. Deliberately far below [`MIN_ACOUSTIC_COSINE_FOR_MATCH`]:
-/// the band between them is the "unsure" zone where the acoustic layer stays
-/// silent and the string prior may still act. PROVISIONAL — tuned by the
-/// LUM-0056 bakeoff for the shipped embedding model.
-pub const MAX_ACOUSTIC_COSINE_FOR_DISTINCT: f32 = 0.45;
+/// physical voices. Deliberately below [`MIN_ACOUSTIC_COSINE_FOR_MATCH`]: the
+/// band between them (0.30–0.45 for ResNet34) is the "unsure" zone where the
+/// acoustic layer stays silent and the string prior may still act. Recalibrated
+/// from 0.45 alongside the match-floor drop to 0.45 (LUM-0071) so a real unsure
+/// band survives — otherwise the veto/fork boundary would collapse onto the
+/// match boundary and a same-voice turn dipping to ~0.44 could read as distinct.
+pub const MAX_ACOUSTIC_COSINE_FOR_DISTINCT: f32 = 0.30;
 
 /// Minimum seconds of speech in a turn before it is worth embedding at all.
 /// Sub-second turns ("yeah", "mm") carry too little speaker information and
 /// pollute centroids.
 pub const MIN_TURN_SECONDS_FOR_EMBEDDING: f32 = 1.2;
-
-/// Minimum centroid-to-centroid cosine for an AUTOMATIC merge of two clusters
-/// on acoustic evidence alone (no prints, no user action). Vendors re-label
-/// one voice mid-meeting (field regression 2026-07-11: Speechmatics moved the
-/// host S1 → S2 → S4 around an interjection and never returned); when two
-/// authority-grade centroids agree this strongly they are one physical voice
-/// and the split must heal. Deliberately a fixed floor at the strict
-/// [`MIN_ACOUSTIC_COSINE_FOR_MATCH`] — never the managed (possibly looser)
-/// assignment threshold — because an auto-merge that collapses two real
-/// people is the D-SPK-1 no-compromise failure.
-pub const MIN_CENTROID_COSINE_FOR_AUTO_MERGE: f32 = MIN_ACOUSTIC_COSINE_FOR_MATCH;
 
 /// Consecutive confidently-divergent turn embeddings required before a label
 /// FORKS away from its cluster. One divergent turn can be noise: a short
@@ -527,10 +526,11 @@ mod tests {
     fn d_spk_2_weak_match_stays_unknown() {
         // A similar-but-different voice scores below the threshold → Unknown,
         // never the enrolled name. This is the wrong-library-label defense.
+        // 0.40 is below the recalibrated 0.45 match floor (LUM-0071).
         assert_eq!(
             acoustic_match(
-                0.60,
-                0.10,
+                0.40,
+                0.05,
                 MIN_ACOUSTIC_COSINE_FOR_MATCH,
                 MIN_ACOUSTIC_RUNNER_UP_MARGIN
             ),
@@ -629,10 +629,11 @@ mod tests {
 
     #[test]
     fn merge_veto_silent_in_the_unsure_band() {
-        // Cosine between DISTINCT floor and MATCH threshold: neither a veto
-        // nor a match — the string prior decides. Construct ~0.6 cosine.
+        // Cosine between DISTINCT floor (0.30) and MATCH threshold (0.45):
+        // neither a veto nor a match — the string prior decides. Construct
+        // ~0.38 cosine.
         let a = vec![1.0, 0.0];
-        let b = vec![0.6, 0.8]; // cos = 0.6
+        let b = vec![0.38, 0.92496]; // cos = 0.38 (b is unit-norm)
         let c = cosine_similarity(&a, &b);
         assert!(c > MAX_ACOUSTIC_COSINE_FOR_DISTINCT && c < MIN_ACOUSTIC_COSINE_FOR_MATCH);
         assert!(!acoustic_veto_on_merge(Some(ev(&a, 3)), Some(ev(&b, 3))));
