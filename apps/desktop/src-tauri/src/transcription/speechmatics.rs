@@ -1342,6 +1342,12 @@ fn emit_segment(
     if text.is_empty() {
         return;
     }
+    // Punctuation-only finals (no `type == "word"` results) carry no
+    // diarization label and would render as a speaker-less "Speaker" row
+    // containing just "." — transcript noise. Drop them.
+    if !final_has_word_results(v) {
+        return;
+    }
 
     // With language_identification_config enabled, each word alternative
     // carries its own "language" tag. Use the first word's tag as a proxy
@@ -1468,6 +1474,15 @@ fn diarization_label_from_partial(v: &Value) -> Option<String> {
 
 fn diarization_label_from_final(v: &Value) -> Option<String> {
     dominant_diarization_label(v).or_else(|| diarization_label_from_partial(v))
+}
+
+/// True when the final carries at least one `type == "word"` result. A final
+/// with only punctuation results has no speech and no diarization label.
+fn final_has_word_results(v: &Value) -> bool {
+    v["results"].as_array().is_some_and(|r| {
+        r.iter()
+            .any(|w| w.get("type").and_then(|t| t.as_str()) == Some("word"))
+    })
 }
 
 fn dominant_diarization_label(v: &Value) -> Option<String> {
