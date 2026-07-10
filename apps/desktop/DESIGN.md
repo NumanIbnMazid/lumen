@@ -87,8 +87,10 @@ Supporting CSS utilities: `.glass` / `.glass-strong` (Liquid Glass material),
 1. **No hardcoded brand colors.** Read `--lumen-accent-*` (and status/speaker
    tokens). A repo grep for `from-indigo` / `accent-indigo` / `#6366f1` etc. in
    app code must return zero.
-2. **`PageHeader` on every page** (contextual card titles in sign-in/first-run
-   are the only exception).
+2. **`PageHeader` on every page** — the exceptions are contextual card titles in
+   sign-in / first-run, and the **Live landing**, whose hero is a dominant bento
+   tile (a "cockpit" poster, not a titled document) carrying the display title +
+   the one primary Record action inline.
 3. **One primary action per surface** — the accent-gradient `Button variant="primary"`.
 4. **Motion conveys meaning, never decorates**; transform/opacity only;
    `prefers-reduced-motion` respected.
