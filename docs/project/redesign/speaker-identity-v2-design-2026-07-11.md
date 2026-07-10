@@ -126,7 +126,7 @@ OAuth/PKCE); an OS keychain (`keyring` v3) is already wired.
 **D5 (new, owner escalation — the one real tradeoff).** Server-never-holds-the-key + OAuth means the
 user is the sole key custodian: **lose the recovery code → cross-device embeddings are permanently
 unrecoverable (must re-enroll), and we cannot assist by design.** The only alternative
-(server-escrowed key) violates the D1 constraint. Confirm we accept irrecoverable-loss UX before build.
+(server-escrowed key) violates the D1 constraint. RESOLVED (owner, 2026-07-11): accept irrecoverable loss. Server holds no decryption-capable key; a lost recovery code means the user re-enrolls voices on the new device.
 
 ## Immediate, ungated companion (LUM-0073c) — SHIPPED 2026-07-11
 
