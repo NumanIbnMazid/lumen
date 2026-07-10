@@ -133,11 +133,14 @@ export function SparkButton({ collapsed = false }: Props) {
       aria-label="Start recording"
       onClick={() => void resumeOrStart()}
       className={[
-        'group relative overflow-hidden rounded-xl px-3 py-2.5 text-sm font-semibold text-white',
-        'bg-gradient-to-r from-indigo-500 via-violet-500 to-fuchsia-500',
-        'shadow-lg shadow-indigo-500/30 transition-all hover:shadow-xl active:scale-[0.98]',
+        'lumen-btn-primary group relative overflow-hidden rounded-xl px-3 py-2.5 text-sm font-semibold text-white',
         collapsed ? 'h-10 w-10 p-0 flex items-center justify-center rounded-full' : 'w-full',
       ].join(' ')}
+      style={{
+        background:
+          'linear-gradient(135deg, var(--lumen-accent-from), var(--lumen-accent-via) 52%, var(--lumen-accent-to))',
+        boxShadow: '0 10px 24px -12px var(--lumen-accent-glow)',
+      }}
     >
       <span className="relative z-10 flex items-center justify-center gap-2">
         {/* Universal “record” glyph — solid circle (same metaphor as voice memo / camera REC). */}

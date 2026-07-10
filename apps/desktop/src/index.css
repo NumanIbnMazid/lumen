@@ -228,6 +228,16 @@ button:disabled,
   }
 }
 
+/* Active pagination / selected chip — a faint accent wash (follows the
+   configurable accent instead of a hardcoded indigo→fuchsia gradient). */
+.lumen-page-active {
+  background: linear-gradient(
+    to right,
+    color-mix(in srgb, var(--lumen-accent-from) 28%, transparent),
+    color-mix(in srgb, var(--lumen-accent-to) 18%, transparent)
+  );
+}
+
 /* Primary accent-gradient button (shared UI kit `Button variant="primary"`):
    brighten slightly on hover, press-scale for tactile feedback. */
 .lumen-btn-primary {

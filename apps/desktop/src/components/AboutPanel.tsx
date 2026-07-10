@@ -100,8 +100,12 @@ export function AboutPanel() {
         <button
           type="button"
           onClick={() => openUrl(`${REPOSITORY_URL}/releases`)}
-          className="rounded-xl bg-gradient-to-r from-indigo-500/30 to-fuchsia-500/20 px-4 py-2.5 text-sm font-medium"
-          style={{ color: 'var(--lumen-text-primary)' }}
+          className="lumen-interactive-hover rounded-xl px-4 py-2.5 text-sm font-medium"
+          style={{
+            color: 'var(--lumen-text-primary)',
+            background:
+              'linear-gradient(to right, color-mix(in srgb, var(--lumen-accent-from) 28%, transparent), color-mix(in srgb, var(--lumen-accent-to) 18%, transparent))',
+          }}
         >
           Downloads & release notes
         </button>
