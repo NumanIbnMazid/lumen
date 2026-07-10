@@ -1,0 +1,87 @@
+# Lumen Desktop — Redesign Direction (2026-07-10)
+
+**Ticket:** LUM-0034 (phase F+) · **Skill:** ui-ux-pro-max (AI-Native UI) · **Inspiration cohort:**
+Granola, Otter, Fathom, Fireflies, tl;dv, Krisp, Jamie (see `competitive-feature-deep-dive.md`).
+
+> Goal: elevate the already-strong `--lumen-*` glass system + 5-surface IA to best-in-class, premium
+> product quality. **Re-skin + elevate, not rewrite** (decision 2b87adaf) — reuse components/tokens.
+
+## 1. Design language (validated by ui-ux-pro-max)
+
+The recommended style for a live-transcription AI product is **AI-Native UI**: *streaming text, typing
+indicators, ambient minimal chrome, pulse/reveal motion, conversational surfaces.* This **confirms Lumen's
+existing direction** — the glass aesthetic + indigo→violet→fuchsia accent (`--lumen-accent-from #818cf8 →
+via #a855f7 → to #d946ef`) already matches the recommended "AI purple + generation pink." So the redesign is
+**refinement, not re-palette**:
+
+- **Chrome recedes, content leads.** Reduce competing surfaces; let the live transcript + AI notes be the
+  hero (Granola's signature move — near-chromeless notes canvas). Glass panels stay for structure, not
+  decoration (anti-pattern: *excessive decoration*).
+- **One primary action per surface** (`primary-action`). Live = the record/stop control; Library = new/open.
+- **Motion conveys meaning, never decorates.** Streaming reveal for transcript, speaking-pulse for the active
+  speaker, crossfade for partial→final, directional slide for route changes. All `prefers-reduced-motion`-gated.
+- **Tabular numerals everywhere numbers change** (timers, durations, speaker counts) to stop layout shift.
+
+## 2. Token additions (the verifiable foundation this ships)
+
+A shared motion + rhythm vocabulary so every surface animates on the same rhythm (`motion-consistency`):
+
+```css
+/* Motion — one global rhythm (added to :root in themes.css) */
+--lumen-motion-fast: 160ms;      /* micro-interactions: hover, press */
+--lumen-motion-base: 240ms;      /* state changes: expand, reveal */
+--lumen-motion-slow: 400ms;      /* route / hero transitions */
+--lumen-ease-out: cubic-bezier(0.22, 1, 0.36, 1);   /* entering */
+--lumen-ease-in:  cubic-bezier(0.4, 0, 1, 1);        /* exiting (≈65% of enter) */
+--lumen-ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1); /* press/pop */
+```
+Rules: enter `ease-out`, exit `ease-in` at ~65% duration (`exit-faster-than-enter`); transform/opacity only
+(`transform-performance`); everything wrapped in `@media (prefers-reduced-motion: reduce) { … 0ms }`.
+
+Typography: keep the system stack (premium, offline-safe — Linear/Things precedent), but formalize the scale
+and add tabular figures for data:
+```css
+--lumen-text-tabular: "tnum" 1, "lnum" 1;   /* apply to timers/counts via font-feature-settings */
+```
+
+## 3. Per-surface elevation (mapped to the cohort)
+
+### Live Meeting — the core moment (highest priority)
+Borrow from **Granola** (chromeless, notes-forward), **Otter** (live speaker-labelled stream), **Krisp**
+(calm audio status). Concretely:
+- **Streaming transcript**: token/word reveal on final (`AI Interaction · Streaming`), partial tail
+  crossfades to final (already partially done — `LiveTranscriptPartialLayer`); no spinner ever.
+- **Active-speaker pulse**: the currently-speaking chip gets a subtle ambient pulse (opacity/scale ≤1.03,
+  `--lumen-motion-base`), tied to the LUM-0068 acoustic turns — the identity work now feeds the UI.
+- **Speaker identity states** surfaced inline (Recognised / Confirmed / Unidentified — `SpeakerIdentityLegend`
+  already exists; make transcript chips share that vocabulary).
+- **Recording status**: one calm, unmistakable state (rec dot uses `--lumen-rec`, tabular timer). Remove
+  competing CTAs; stop/pause is the single primary control.
+- **Notes-forward option**: a Granola-style "AI notes" pane that can take focus while the transcript recedes
+  to a secondary column.
+
+### Meetings Library — Otter/Fathom archive polish
+- Card grid with meeting title, participants (speaker avatars), duration (tabular), language chip, and a
+  1-line AI summary preview. Hover lifts via shadow token (no layout shift). Empty state is a feature.
+
+### Speaker Studio — already elevated (phase E)
+- Keep `SpeakerIdentityLegend` + first-run onboarding; add per-speaker voice-sample chips once the LUM-0068
+  repair-queue IPC lands. This is where the diarization quality becomes visible to users.
+
+### Automations — Zapier-lite clarity
+- Rule cards (trigger → action) with clear state; borrow Fathom/tl;dv "share to CRM/Slack" affordances.
+
+### Settings — progressive disclosure
+- Group (Account · Capture · Language · Speakers · Privacy · Themes); privacy section echoes **Jamie**'s
+  local-first framing (on-device acoustic identity, encrypted at rest — real differentiator to surface).
+
+## 4. What ships in this pass vs. what follows
+
+- **This pass (verifiable):** the motion/rhythm/tabular token layer (§2) + this direction doc + LUM-0034
+  phase-F ticket scoping. Token changes are typecheck-/token-test-verifiable.
+- **Follows (needs the running app for visual QA — owner-in-loop):** the per-surface component elevations
+  (§3), driven surface-by-surface with `/design-review` screenshots, exactly as the IA phases C–E were.
+
+## 5. Non-negotiables (ui-ux-pro-max pre-delivery)
+No emoji icons (SVG/Phosphor/Lucide); focus rings preserved; contrast ≥4.5:1 in all three themes; hover/press
+150–300ms; `prefers-reduced-motion` respected; one icon family + stroke width; tabular numerals for data.
