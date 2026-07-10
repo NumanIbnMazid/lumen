@@ -992,6 +992,115 @@ fn d_spk_1_live_two_voices_under_one_label_fork_acoustically() {
 }
 
 #[test]
+fn vendor_relabel_same_voice_consolidates_acoustically() {
+    // 2026-07-11 field regression: Speechmatics re-labelled the host
+    // S1 → S2 mid-meeting (around an interjection) and never went back.
+    // Prints did not arrive for S2, so nothing healed the split and one
+    // person showed as "Speaker N" rows forever. With acoustic
+    // consolidation, once both centroids carry authority and agree they
+    // are one voice, the newer cluster folds into the older one.
+    let e = engine();
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+    let _ = e.observe_turn_embedding("S1", &voice_a());
+    let _ = e.observe_turn_embedding("S1", &voice_a_take2());
+
+    // Vendor switches the SAME voice to a fresh label.
+    let s2 = e.observe_final("S2").unwrap().cluster_id;
+    assert_ne!(s1, s2);
+    let _ = e.observe_turn_embedding("S2", &voice_a());
+    let _ = e.observe_turn_embedding("S2", &voice_a_take2());
+
+    let effects = e.consolidate();
+    assert_eq!(effects.len(), 1, "same-voice centroids must consolidate");
+    assert_eq!(effects[0].orphan_id, s2);
+    assert_eq!(effects[0].canonical_id, s1);
+    // Future S2 words follow the heal; one row remains.
+    assert_eq!(e.observe_final("S2").unwrap().cluster_id, s1);
+    assert_eq!(e.snapshot_rows().len(), 1);
+}
+
+#[test]
+fn acoustic_consolidation_never_merges_distinct_voices() {
+    // D-SPK-1 no-compromise: two real people with confident centroids must
+    // survive consolidation even with zero prints on either side.
+    let e = engine();
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+    let _ = e.observe_turn_embedding("S1", &voice_a());
+    let _ = e.observe_turn_embedding("S1", &voice_a_take2());
+    let s2 = e.observe_final("S2").unwrap().cluster_id;
+    let _ = e.observe_turn_embedding("S2", &voice_b());
+    let _ = e.observe_turn_embedding("S2", &voice_b());
+
+    assert!(e.consolidate().is_empty(), "distinct voices must not merge");
+    assert!(e.contains_cluster(&s1));
+    assert!(e.contains_cluster(&s2));
+}
+
+#[test]
+fn recognition_heals_vendor_relabel_into_profile_holder() {
+    // The enrolled-voice variant of the same field regression: the host is
+    // recognized ("Gitlab Host") on S1; the vendor re-labels the host S2.
+    // S2's centroid confidently matches the enrolled profile — but the
+    // profile already lives on S1. Refusing (the old one-profile-one-cluster
+    // behavior) froze the split; the heal merges S2 into S1 instead.
+    let e = engine();
+    e.load_profile_embeddings(vec![("vp-host".into(), voice_a())]);
+    e.load_profile_names(vec![("vp-host".into(), "Gitlab Host".into())]);
+
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+    let _ = e.observe_turn_embedding("S1", &voice_a());
+    let _ = e.observe_turn_embedding("S1", &voice_a_take2());
+    let rec = e.apply_acoustic_recognition(&s1).expect("named");
+    assert_eq!(rec.name, "Gitlab Host");
+    assert!(rec.merged.is_none());
+
+    // Vendor re-label: same voice arrives as S2.
+    let s2 = e.observe_final("S2").unwrap().cluster_id;
+    let _ = e.observe_turn_embedding("S2", &voice_a());
+    let _ = e.observe_turn_embedding("S2", &voice_a_take2());
+    let rec = e.apply_acoustic_recognition(&s2).expect("healed");
+    assert_eq!(rec.cluster_id, s1, "recognition lands on the holder");
+    let effect = rec.merged.expect("merge effect for the segment store");
+    assert_eq!(effect.orphan_id, s2);
+    assert_eq!(effect.canonical_id, s1);
+    // Future S2 words follow; one named row remains.
+    assert_eq!(e.observe_final("S2").unwrap().cluster_id, s1);
+    assert_eq!(e.snapshot_rows().len(), 1);
+    assert_eq!(
+        e.row_for_cluster(&s1).unwrap().name.as_deref(),
+        Some("Gitlab Host")
+    );
+}
+
+#[test]
+fn recognition_refuses_heal_when_user_separated_the_clusters() {
+    // A per-line correction detached the cluster — the user asserted these
+    // are different attributions. The heal must never override that.
+    let e = engine();
+    e.load_profile_embeddings(vec![("vp-host".into(), voice_a())]);
+    e.load_profile_names(vec![("vp-host".into(), "Gitlab Host".into())]);
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+    let _ = e.observe_turn_embedding("S1", &voice_a());
+    let _ = e.observe_turn_embedding("S1", &voice_a_take2());
+    let _ = e.apply_acoustic_recognition(&s1).expect("named");
+
+    let s2 = e.observe_final("S2").unwrap().cluster_id;
+    let _ = e.observe_turn_embedding("S2", &voice_a());
+    let _ = e.observe_turn_embedding("S2", &voice_a_take2());
+    // User separates S2 (register a manual row + route S2's label to it —
+    // the correction path marks the source cluster detached).
+    assert!(e.register_manual_cluster("sp-x", "M1", Some("Someone Else"), None));
+    assert!(e.route_label_to_cluster("S2", "sp-x"));
+    // The detached remainder must not be healed into the profile holder.
+    let rec = e.apply_acoustic_recognition(&s2);
+    assert!(
+        rec.is_none() || rec.as_ref().is_some_and(|r| r.merged.is_none()),
+        "correction-detached clusters are never auto-merged"
+    );
+    assert!(e.contains_cluster(&s2));
+}
+
+#[test]
 fn single_divergent_turn_never_steals_a_label() {
     // 2026-07-10 field regression: a real 2-speaker meeting produced 4
     // identities — one interjection sub-turn (or a noisy short sub-turn)
@@ -1453,8 +1562,11 @@ fn acoustic_recognition_never_overrides_a_manual_cluster() {
 
 #[test]
 fn acoustic_recognition_respects_one_profile_one_cluster() {
-    // vp-a already lives on S1; S2 (also acoustically vp-a) must not take the
-    // same profile — that would be two visible clusters for one person.
+    // vp-a already lives on S1; S2 (also acoustically vp-a) must not become
+    // a SECOND visible cluster for the same person. Originally this refused
+    // the recognition — which froze vendor re-label splits (LUM-0070). Now
+    // it heals: S2 merges into S1, and the invariant (one profile, one
+    // cluster) still holds — via one cluster, not two.
     let e = engine();
     e.load_profile_embeddings(vec![("vp-a".into(), voice_a())]);
     e.load_profile_names(vec![("vp-a".into(), "Alice".into())]);
@@ -1466,7 +1578,18 @@ fn acoustic_recognition_respects_one_profile_one_cluster() {
     let r2 = e.resolve_label("S2").expect("r2");
     let _ = e.observe_turn_embedding("S2", &voice_a());
     let _ = e.observe_turn_embedding("S2", &voice_a_take2());
-    assert!(e.apply_acoustic_recognition(&r2.cluster_id).is_none());
+    let rec = e.apply_acoustic_recognition(&r2.cluster_id).expect("heals");
+    assert_eq!(rec.cluster_id, r1.cluster_id);
+    assert!(rec.merged.is_some());
+    // The invariant: exactly one cluster carries vp-a.
+    assert_eq!(e.snapshot_rows().len(), 1);
+    assert_eq!(
+        e.row_for_cluster(&r1.cluster_id)
+            .unwrap()
+            .voice_profile_id
+            .as_deref(),
+        Some("vp-a")
+    );
 }
 
 #[test]

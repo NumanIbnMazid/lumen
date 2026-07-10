@@ -289,6 +289,17 @@ pub const MAX_ACOUSTIC_COSINE_FOR_DISTINCT: f32 = 0.45;
 /// pollute centroids.
 pub const MIN_TURN_SECONDS_FOR_EMBEDDING: f32 = 1.2;
 
+/// Minimum centroid-to-centroid cosine for an AUTOMATIC merge of two clusters
+/// on acoustic evidence alone (no prints, no user action). Vendors re-label
+/// one voice mid-meeting (field regression 2026-07-11: Speechmatics moved the
+/// host S1 → S2 → S4 around an interjection and never returned); when two
+/// authority-grade centroids agree this strongly they are one physical voice
+/// and the split must heal. Deliberately a fixed floor at the strict
+/// [`MIN_ACOUSTIC_COSINE_FOR_MATCH`] — never the managed (possibly looser)
+/// assignment threshold — because an auto-merge that collapses two real
+/// people is the D-SPK-1 no-compromise failure.
+pub const MIN_CENTROID_COSINE_FOR_AUTO_MERGE: f32 = MIN_ACOUSTIC_COSINE_FOR_MATCH;
+
 /// Consecutive confidently-divergent turn embeddings required before a label
 /// FORKS away from its cluster. One divergent turn can be noise: a short
 /// sub-turn, far-field audio, or an interjection the segmenter attributed to

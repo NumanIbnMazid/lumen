@@ -247,10 +247,24 @@ fn worker_loop(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>, rx: R
         // its centroid confidently matches an enrolled voice.
         if let Some(rec) = recognized {
             log::info!(
-                "[speaker-embedder] acoustically recognized '{}' (cos {:.3})",
+                "[speaker-embedder] acoustically recognized '{}' (cos {:.3}){}",
                 rec.name,
-                rec.cosine
+                rec.cosine,
+                if rec.merged.is_some() {
+                    " — healed a vendor re-label"
+                } else {
+                    ""
+                }
             );
+            emit_speaker_updated(buf.meeting_id());
+        }
+
+        // Acoustic consolidation (LUM-0070): vendors re-label one voice
+        // mid-meeting (S1 → S2 → S4 around an interjection) and prints rarely
+        // arrive for the new label. Now that this turn's embedding is folded,
+        // fold together any clusters whose authority-grade centroids agree
+        // they are one physical voice — the split heals as evidence lands.
+        if buf.consolidate_speaker_clusters() {
             emit_speaker_updated(buf.meeting_id());
         }
     }
