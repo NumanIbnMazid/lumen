@@ -530,15 +530,22 @@ impl LiveTranscriptBuffer {
         label: &str,
     ) -> Option<crate::speaker_engine::AcousticRecognition> {
         let cluster_id = self.engine.cluster_id_for_label(label)?;
-        self.engine.apply_acoustic_recognition(&cluster_id)
+        self.try_acoustic_recognition_for_cluster(&cluster_id)
     }
 
     /// Acoustic recognition addressed by cluster id (LUM-0066 label-less path).
+    /// When the recognition healed a vendor re-label (merged this cluster into
+    /// the profile's existing holder — LUM-0070), the orphan's segments are
+    /// re-pointed here so the transcript follows the heal.
     pub fn try_acoustic_recognition_for_cluster(
         &self,
         cluster_id: &str,
     ) -> Option<crate::speaker_engine::AcousticRecognition> {
-        self.engine.apply_acoustic_recognition(cluster_id)
+        let rec = self.engine.apply_acoustic_recognition(cluster_id)?;
+        if let Some(effect) = &rec.merged {
+            self.apply_merge_effect(effect);
+        }
+        Some(rec)
     }
 
     /// Correction-time negatives awaiting DB persistence (drained).

@@ -190,6 +190,10 @@ pub struct AcousticRecognition {
     pub profile_id: String,
     pub name: String,
     pub cosine: f32,
+    /// Set when the recognition healed a vendor re-label: the anonymous
+    /// cluster was MERGED into the cluster already holding this profile
+    /// (LUM-0070). The caller must apply the effect to the segment store.
+    pub merged: Option<MergeEffect>,
 }
 
 /// Outcome of feeding a SpeakersResult print batch to a label.
@@ -938,9 +942,51 @@ impl SpeakerEngine {
         let elsewhere = st
             .clusters
             .values()
-            .any(|c| c.id != cluster_id && c.identity.profile_id() == Some(profile_id.as_str()));
-        if elsewhere {
-            return None;
+            .find(|c| c.id != cluster_id && c.identity.profile_id() == Some(profile_id.as_str()))
+            .map(|c| c.id.clone());
+        if let Some(holder_id) = elsewhere {
+            // The profile already lives on another cluster — the classic
+            // vendor re-label split (LUM-0070): Speechmatics moved this voice
+            // to a fresh label mid-meeting, and the audio now proves the new
+            // cluster is the SAME enrolled person. Heal by merging this
+            // anonymous cluster into the holder instead of refusing — unless
+            // the user separated them (correction) or the two centroids are
+            // confidently distinct voices (D-SPK-1 veto: the profile match
+            // would then be the wrong-label case, not a re-label).
+            if st.correction_detached.contains(cluster_id)
+                || st.correction_detached.contains(&holder_id)
+            {
+                return None;
+            }
+            let veto = gates::acoustic_veto_on_merge(
+                st.clusters
+                    .get(cluster_id)
+                    .and_then(Self::centroid_evidence),
+                st.clusters
+                    .get(&holder_id)
+                    .and_then(Self::centroid_evidence),
+            );
+            if veto {
+                return None;
+            }
+            let effect = Self::merge_inner(
+                &mut st,
+                cluster_id,
+                &holder_id,
+                "acoustic_relabel_heal",
+                false,
+            )?;
+            log::info!(
+                "[speaker-engine] acoustic recognition healed a vendor re-label: cluster \
+                 {cluster_id} merged into {holder_id} (profile {profile_id}, cosine {cosine:.3})",
+            );
+            return Some(AcousticRecognition {
+                cluster_id: holder_id,
+                profile_id,
+                name,
+                cosine,
+                merged: Some(effect),
+            });
         }
         let c = st.clusters.get_mut(cluster_id)?;
         c.identity = Identity::Auto {
@@ -957,6 +1003,7 @@ impl SpeakerEngine {
             profile_id,
             name,
             cosine,
+            merged: None,
         })
     }
 
@@ -1563,7 +1610,25 @@ impl SpeakerEngine {
                 ) {
                     continue;
                 }
-                if !gates::prints_suggest_same_cluster(&a.prints, &b.prints) {
+                // Same-voice evidence: voice-prints (Speechmatics identifier
+                // overlap) OR — LUM-0070 — the acoustic centroids themselves.
+                // Vendors re-label one voice mid-meeting (S1 → S2 → S4 around
+                // an interjection); prints rarely arrive for the new label, so
+                // without the acoustic path the split never healed and one
+                // person showed as several "Speaker N" rows forever.
+                let same_voice_prints = gates::prints_suggest_same_cluster(&a.prints, &b.prints);
+                let same_voice_acoustic =
+                    match (Self::centroid_evidence(a), Self::centroid_evidence(b)) {
+                        (Some(ea), Some(eb)) => {
+                            ea.count >= gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY
+                                && eb.count >= gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY
+                                && ea.centroid.len() == eb.centroid.len()
+                                && gates::cosine_similarity(ea.centroid, eb.centroid)
+                                    >= gates::MIN_CENTROID_COSINE_FOR_AUTO_MERGE
+                        }
+                        _ => false,
+                    };
+                if !same_voice_prints && !same_voice_acoustic {
                     continue;
                 }
                 // Canonical side: manual beats auto beats anonymous; ties go
