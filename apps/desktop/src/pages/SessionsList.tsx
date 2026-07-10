@@ -20,6 +20,7 @@ import { availableLanguageCodes, filterSessionsByLanguage } from '../lib/session
 import {
   SESSION_SORT_OPTIONS,
   type SessionSortMode,
+  formatVoiceCount,
   sessionDateBucket,
   sortIsChronological,
   sortSessions,
@@ -746,12 +747,10 @@ function SessionCard({
                 <span className="lumen-tabular-nums">{formatDuration(session.durationMs)}</span>
               </>
             )}
-            {session.speakerCount != null && session.speakerCount > 0 && (
+            {formatVoiceCount(session.speakerCount) && (
               <>
                 <span>·</span>
-                <span className="lumen-tabular-nums">
-                  {session.speakerCount} {session.speakerCount === 1 ? 'voice' : 'voices'}
-                </span>
+                <span className="lumen-tabular-nums">{formatVoiceCount(session.speakerCount)}</span>
               </>
             )}
             {session.declaredLanguage ? (

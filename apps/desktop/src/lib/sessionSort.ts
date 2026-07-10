@@ -51,6 +51,17 @@ export function sortSessions(sessions: SessionRow[], mode: SessionSortMode): Ses
 export { formatDuration };
 
 /**
+ * Participant-count label for enriched library rows (LUM-0034). "1 voice" /
+ * "N voices"; returns null for 0 / null / undefined so callers omit the chip
+ * entirely (e.g. legacy meetings with no persisted speaker rows) rather than
+ * render a meaningless "0 voices".
+ */
+export function formatVoiceCount(count: number | null | undefined): string | null {
+  if (count == null || count <= 0) return null;
+  return `${count} ${count === 1 ? 'voice' : 'voices'}`;
+}
+
+/**
  * Human date bucket for library grouping (Today / Yesterday / This week /
  * This month / Earlier). Pure — `nowMs` is injected for testability. Buckets
  * are computed on local calendar boundaries, not rolling 24h windows.
