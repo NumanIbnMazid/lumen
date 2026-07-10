@@ -17,6 +17,7 @@ import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import 'react-datepicker/dist/react-datepicker.css';
 import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
 import { availableLanguageCodes, filterSessionsByLanguage } from '../lib/sessionLanguageFilter.js';
+import { SESSION_SORT_OPTIONS, type SessionSortMode, sortSessions } from '../lib/sessionSort.js';
 import { languageLabel } from '../lib/transcriptionLanguageOptions.js';
 
 function buildPageItems(currentPage: number, totalPages: number): Array<number | 'ellipsis'> {
@@ -57,6 +58,10 @@ export function SessionsList() {
     const n = raw ? Number(raw) : 7;
     return [7, 12, 20, 50].includes(n) ? n : 7;
   });
+  const [sortMode, setSortMode] = useState<SessionSortMode>(() => {
+    const raw = localStorage.getItem('lumen:sessions-sort');
+    return SESSION_SORT_OPTIONS.some((o) => o.value === raw) ? (raw as SessionSortMode) : 'newest';
+  });
   const filters: SessionsFilter = {
     query,
     fromMs: fromDate ? startOfDayMs(fromDate) : null,
@@ -84,6 +89,10 @@ export function SessionsList() {
   const visibleSessions = useMemo(
     () => filterSessionsByLanguage(sessions, languageFilter),
     [sessions, languageFilter]
+  );
+  const sortedSessions = useMemo(
+    () => sortSessions(visibleSessions, sortMode),
+    [visibleSessions, sortMode]
   );
   const clearAllFilters = useCallback(() => {
     setSearchInput('');
@@ -160,9 +169,9 @@ export function SessionsList() {
     reload();
   }, [bulkDeleteIds, deleteTarget, deleting, reload]);
 
-  const totalPages = Math.max(1, Math.ceil(visibleSessions.length / pageSize));
+  const totalPages = Math.max(1, Math.ceil(sortedSessions.length / pageSize));
   const safePage = Math.min(page, totalPages);
-  const paginatedSessions = visibleSessions.slice((safePage - 1) * pageSize, safePage * pageSize);
+  const paginatedSessions = sortedSessions.slice((safePage - 1) * pageSize, safePage * pageSize);
   const allCurrentPageSelected =
     paginatedSessions.length > 0 && paginatedSessions.every((s) => selectedIds.includes(s.id));
 
@@ -180,6 +189,10 @@ export function SessionsList() {
   useEffect(() => {
     localStorage.setItem('lumen:sessions-page-size', String(pageSize));
   }, [pageSize]);
+
+  useEffect(() => {
+    localStorage.setItem('lumen:sessions-sort', sortMode);
+  }, [sortMode]);
 
   useEffect(() => {
     const valid = new Set(sessions.map((s) => s.id));
@@ -321,6 +334,27 @@ export function SessionsList() {
                   </select>
                 </label>
               )}
+              <label
+                className="inline-flex items-center gap-2 text-xs"
+                style={{ color: 'var(--lumen-text-tertiary)' }}
+              >
+                Sort
+                <select
+                  value={sortMode}
+                  onChange={(e) => {
+                    setSortMode(e.target.value as SessionSortMode);
+                    setPage(1);
+                  }}
+                  className="glass-input rounded-lg px-2 py-1 text-xs outline-none focus:glass-input-focus"
+                  style={{ color: 'var(--lumen-text-primary)' }}
+                >
+                  {SESSION_SORT_OPTIONS.map((o) => (
+                    <option key={o.value} value={o.value}>
+                      {o.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
               <label
                 className="inline-flex items-center gap-2 text-xs"
                 style={{ color: 'var(--lumen-text-tertiary)' }}
