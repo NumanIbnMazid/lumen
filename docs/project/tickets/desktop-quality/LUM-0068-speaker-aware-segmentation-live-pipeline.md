@@ -23,6 +23,12 @@
 > turn — async, but measure); (2) on-device live verify on ElevenLabs + Soniox (owner-in-the-loop);
 > (3) optional: transcript-row split per sub-turn for full display fidelity (currently dominant-cluster
 > binding preserves the segment model).
+> **2026-07-11 — first owner live verify FAILED (over-splitting) → LUM-0069.** A 2-speaker meeting
+> produced 4 identities: the live wiring fed every pyannote sub-turn under the vendor label, so a
+> correctly-detected interjection tripped the single-turn fork gate and re-pointed the named label to
+> "Speaker 3"/"Speaker 4". Fixed in LUM-0069 (dominant-sub-turn-only feeding + 2-consecutive-divergent
+> fork hysteresis + punctuation-only finals dropped; commits 1c72336/1dbc0ed, regression-tested).
+> Re-verify on-device before closing.
 **Related:** LUM-0055, LUM-0056 (DER), LUM-0066 (acoustic clustering), LUM-0067 (embedder — co-ships), LUM-0063/0064
 
 ## Problem
