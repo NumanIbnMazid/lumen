@@ -116,23 +116,23 @@ impl LiveTranscriptBuffer {
 
     /// Re-point a committed text final onto the local speaker timeline
     /// (LUM-0073a2): attribute it to the local cluster with max time-overlap of
-    /// its span, independent of the vendor's diarization label. No-op (returns
-    /// false) when local-first is off or no local segment overlaps yet — the
-    /// segment keeps its provisional vendor-label attribution. Returns true when
-    /// the segment's speaker actually changed.
+    /// its span, independent of the vendor's diarization label. Returns that
+    /// local cluster id (so the caller can run acoustic recognition on it to
+    /// NAME an enrolled voice), or `None` when local-first is off or no local
+    /// segment overlaps yet — in which case the segment keeps its provisional
+    /// vendor-label attribution and the caller falls back to the vendor path.
     pub fn attribute_segment_to_local_speaker(
         &self,
         segment_id: &str,
         start_ms: i64,
         end_ms: i64,
-    ) -> bool {
+    ) -> Option<String> {
         if !self.local_first() {
-            return false;
+            return None;
         }
-        match self.local_speaker_at(start_ms, end_ms) {
-            Some(cluster_id) => self.assign_segment_speaker(segment_id, &cluster_id, "local_first"),
-            None => false,
-        }
+        let cluster_id = self.local_speaker_at(start_ms, end_ms)?;
+        self.assign_segment_speaker(segment_id, &cluster_id, "local_first");
+        Some(cluster_id)
     }
 
     /// Record one locally-derived single-speaker segment (LUM-0073a1). Called by
@@ -898,13 +898,20 @@ mod tests {
         b.record_local_speaker_segment(0, 5000, "cA".into());
 
         // OFF (default): no re-point.
-        assert!(!b.attribute_segment_to_local_speaker(&seg_id, 1000, 4000));
+        assert_eq!(
+            b.attribute_segment_to_local_speaker(&seg_id, 1000, 4000),
+            None
+        );
         let seg = b.snapshot_segments().into_iter().find(|s| s.id == seg_id);
         assert_eq!(seg.and_then(|s| s.speaker_id), vendor_speaker);
 
-        // ON: re-point to the local cluster cA.
+        // ON: re-point to the local cluster cA and return it (for recognition).
         b.set_local_first(true);
-        assert!(b.attribute_segment_to_local_speaker(&seg_id, 1000, 4000));
+        assert_eq!(
+            b.attribute_segment_to_local_speaker(&seg_id, 1000, 4000)
+                .as_deref(),
+            Some("cA")
+        );
         let seg = b
             .snapshot_segments()
             .into_iter()
@@ -913,9 +920,17 @@ mod tests {
         assert_eq!(seg.speaker_id.as_deref(), Some("cA"));
         assert_ne!(seg.speaker_id, vendor_speaker);
 
-        // Idempotent, and no local overlap keeps the current attribution.
-        assert!(!b.attribute_segment_to_local_speaker(&seg_id, 1000, 4000));
-        assert!(!b.attribute_segment_to_local_speaker(&seg_id, 20000, 21000));
+        // Still resolves the cluster on a repeat (so recognition can retry), and
+        // no local overlap yields None (caller keeps the vendor fallback).
+        assert_eq!(
+            b.attribute_segment_to_local_speaker(&seg_id, 1000, 4000)
+                .as_deref(),
+            Some("cA")
+        );
+        assert_eq!(
+            b.attribute_segment_to_local_speaker(&seg_id, 20000, 21000),
+            None
+        );
     }
 
     #[test]
