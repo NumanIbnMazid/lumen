@@ -661,6 +661,9 @@ pub struct MeetingRow {
     /// The language auto-detection resolved to when `declared_language` was `auto`; `None` otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detected_language: Option<String>,
+    /// Distinct diarized voices seen in this meeting (LUM-0034: participant count
+    /// on library cards). Includes still-unnamed "Speaker N" clusters.
+    pub speaker_count: i64,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -4216,7 +4219,8 @@ impl DbHandle {
                     COUNT(ts.id) as segment_count,
                     m.deleted_at,
                     {audio},
-                    m.declared_language, m.detected_language
+                    m.declared_language, m.detected_language,
+                    (SELECT COUNT(*) FROM speaker s WHERE s.meeting_id = m.id) as speaker_count
              FROM meeting m
              LEFT JOIN transcript_segment ts ON ts.meeting_id = m.id
              WHERE m.deleted_at IS NULL{MEETING_USER_SCOPE_SQL}
@@ -4241,6 +4245,7 @@ impl DbHandle {
                 audio_on_this_install: row.get::<_, i64>(12)? != 0,
                 declared_language: row.get(13)?,
                 detected_language: row.get(14)?,
+                speaker_count: row.get(15)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
@@ -4303,7 +4308,8 @@ impl DbHandle {
              SELECT f.id, f.title, f.status, f.created_at,
                     f.started_at, f.ended_at, f.duration_ms, f.segment_count, f.deleted_at,
                     {audio_f},
-                    f.declared_language, f.detected_language
+                    f.declared_language, f.detected_language,
+                    (SELECT COUNT(*) FROM speaker s WHERE s.meeting_id = f.id) as speaker_count
              FROM filtered f
              LEFT JOIN ranked r ON r.meeting_id = f.id
              WHERE (?3 IS NULL OR r.best_score IS NOT NULL)
@@ -4329,6 +4335,7 @@ impl DbHandle {
                     audio_on_this_install: row.get::<_, i64>(12)? != 0,
                     declared_language: row.get(13)?,
                     detected_language: row.get(14)?,
+                    speaker_count: row.get(15)?,
                 })
             },
         )?;
@@ -4345,7 +4352,8 @@ impl DbHandle {
                     COUNT(ts.id) as segment_count,
                     m.deleted_at,
                     {audio},
-                    m.declared_language, m.detected_language
+                    m.declared_language, m.detected_language,
+                    (SELECT COUNT(*) FROM speaker s WHERE s.meeting_id = m.id) as speaker_count
              FROM meeting m
              LEFT JOIN transcript_segment ts ON ts.meeting_id = m.id
              WHERE m.id = ?1
@@ -4370,6 +4378,7 @@ impl DbHandle {
                 audio_on_this_install: row.get::<_, i64>(12)? != 0,
                 declared_language: row.get(13)?,
                 detected_language: row.get(14)?,
+                speaker_count: row.get(15)?,
             })
         })?;
         rows.next().transpose().map_err(DbError::from)
@@ -4425,7 +4434,8 @@ impl DbHandle {
                     COUNT(ts.id) as segment_count,
                     m.deleted_at,
                     {audio},
-                    m.declared_language, m.detected_language
+                    m.declared_language, m.detected_language,
+                    (SELECT COUNT(*) FROM speaker s WHERE s.meeting_id = m.id) as speaker_count
              FROM meeting m
              LEFT JOIN transcript_segment ts ON ts.meeting_id = m.id
              WHERE m.deleted_at IS NOT NULL{MEETING_USER_SCOPE_SQL}
@@ -4450,6 +4460,7 @@ impl DbHandle {
                 audio_on_this_install: row.get::<_, i64>(12)? != 0,
                 declared_language: row.get(13)?,
                 detected_language: row.get(14)?,
+                speaker_count: row.get(15)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)

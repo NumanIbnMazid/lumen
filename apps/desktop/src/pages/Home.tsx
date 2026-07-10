@@ -179,7 +179,14 @@ function RecentSessions({ onNavigate }: { onNavigate: () => void }) {
                     className="flex shrink-0 items-center gap-2.5"
                     style={{ color: 'var(--lumen-text-tertiary)' }}
                   >
-                    {s.durationMs != null && <span>{formatDuration(s.durationMs)}</span>}
+                    {s.speakerCount != null && s.speakerCount > 0 && (
+                      <span className="lumen-tabular-nums">
+                        {s.speakerCount} {s.speakerCount === 1 ? 'voice' : 'voices'}
+                      </span>
+                    )}
+                    {s.durationMs != null && (
+                      <span className="lumen-tabular-nums">{formatDuration(s.durationMs)}</span>
+                    )}
                     <span>{formatSessionDate(s.createdAt)}</span>
                   </div>
                 </div>
