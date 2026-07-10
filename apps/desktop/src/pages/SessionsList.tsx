@@ -3,6 +3,7 @@ import DatePicker from 'react-datepicker';
 import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
 import { LanguageChip } from '../components/LanguageChip.js';
+import { ParticipantAvatars } from '../components/ParticipantAvatars.js';
 import { PageHeader } from '../components/ui/index.js';
 import {
   type SessionRow,
@@ -21,7 +22,6 @@ import { availableLanguageCodes, filterSessionsByLanguage } from '../lib/session
 import {
   SESSION_SORT_OPTIONS,
   type SessionSortMode,
-  formatVoiceCount,
   hasActiveSessionFilter,
   sessionDateBucket,
   sortIsChronological,
@@ -761,12 +761,9 @@ function SessionCard({
                 <span className="lumen-tabular-nums">{formatDuration(session.durationMs)}</span>
               </>
             )}
-            {formatVoiceCount(session.speakerCount) && (
-              <>
-                <span>·</span>
-                <span className="lumen-tabular-nums">{formatVoiceCount(session.speakerCount)}</span>
-              </>
-            )}
+            {(session.speakerCount ?? 0) > 0 ? (
+              <ParticipantAvatars meetingId={session.id} limit={4} size={20} />
+            ) : null}
             {session.declaredLanguage ? (
               <LanguageChip
                 selected={session.declaredLanguage}
