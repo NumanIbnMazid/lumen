@@ -293,12 +293,28 @@ fn worker_loop(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>, rx: R
             s.turns_embedded.fetch_add(1, Ordering::Relaxed);
         }
 
-        // Local-first attribution (LUM-0073a2, managed flag, default off): now
-        // that this job's sub-turns are on the local timeline, re-point the text
-        // final onto the local speaker with max time-overlap of its span,
-        // ignoring the vendor's diarization label. No-op when the flag is off.
-        if buf.attribute_segment_to_local_speaker(&job.segment_id, job.start_ms, job.end_ms) {
+        // Local-first attribution (LUM-0073a2, managed flag, default off): the
+        // local speaker timeline OWNS identity. Re-point the text final onto the
+        // local cluster with max time-overlap, name it if it matches an enrolled
+        // voice, consolidate, and skip the vendor-label path entirely — the
+        // vendor's diarization label never touches identity. Falls through to the
+        // vendor path only when no local segment overlaps yet (first ~1s).
+        if let Some(local_cluster) =
+            buf.attribute_segment_to_local_speaker(&job.segment_id, job.start_ms, job.end_ms)
+        {
             emit_speaker_updated(buf.meeting_id());
+            if let Some(rec) = buf.try_acoustic_recognition_for_cluster(&local_cluster) {
+                log::info!(
+                    "[speaker-embedder] acoustically recognized '{}' (cos {:.3}, local-first)",
+                    rec.name,
+                    rec.cosine
+                );
+                emit_speaker_updated(buf.meeting_id());
+            }
+            if buf.consolidate_speaker_clusters() {
+                emit_speaker_updated(buf.meeting_id());
+            }
+            continue;
         }
 
         // Bind + recognize once per job (LUM-0066 late binding preserved).
