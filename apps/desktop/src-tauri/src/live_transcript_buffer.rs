@@ -38,6 +38,23 @@ struct LiveTranscriptSegment {
 /// `gates::MIN_TURN_SECONDS_FOR_EMBEDDING`).
 const MIN_EMBED_TURN_MS: i64 = 1_200;
 
+/// Cap on the local speaker timeline (LUM-0073a1). One entry per embedded
+/// single-speaker sub-turn; a 2-hour meeting at ~1 turn/1.5s is well under this,
+/// and the oldest entries are pruned first (attribution only queries recent
+/// finals, which sit at the tail).
+const LOCAL_TIMELINE_CAP: usize = 8_192;
+
+/// One locally-derived single-speaker segment: an absolute meeting time span and
+/// the LOCAL acoustic cluster that owns it (LUM-0073a1). Built by the embedding
+/// worker from pyannote-seg sub-turns so text finals can be attributed to the
+/// local speaker timeline (Track A) instead of the vendor's diarization label.
+#[derive(Clone)]
+struct LocalSpeakerSegment {
+    start_ms: i64,
+    end_ms: i64,
+    cluster_id: String,
+}
+
 /// Live-capture transcript held in RAM until recording stop finalizes.
 pub struct LiveTranscriptBuffer {
     meeting_id: String,
@@ -49,6 +66,9 @@ pub struct LiveTranscriptBuffer {
     /// Acoustic engine liveness telemetry (LUM-0073c), written by the embedding
     /// worker thread and read by the diagnostic IPC.
     acoustic_status: Arc<crate::speaker_engine::embedding_worker::AcousticEngineStatus>,
+    /// Locally-derived speaker timeline (LUM-0073a1): time span -> local cluster,
+    /// one per embedded sub-turn. The foundation for local-first attribution.
+    local_timeline: RwLock<VecDeque<LocalSpeakerSegment>>,
 }
 
 impl LiveTranscriptBuffer {
@@ -71,7 +91,48 @@ impl LiveTranscriptBuffer {
             acoustic_status: Arc::new(
                 crate::speaker_engine::embedding_worker::AcousticEngineStatus::default(),
             ),
+            local_timeline: RwLock::new(VecDeque::new()),
         }
+    }
+
+    /// Record one locally-derived single-speaker segment (LUM-0073a1). Called by
+    /// the embedding worker for each embedded sub-turn; no-op for empty spans.
+    pub fn record_local_speaker_segment(&self, start_ms: i64, end_ms: i64, cluster_id: String) {
+        if end_ms <= start_ms || cluster_id.is_empty() {
+            return;
+        }
+        let mut t = self
+            .local_timeline
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        t.push_back(LocalSpeakerSegment {
+            start_ms,
+            end_ms,
+            cluster_id,
+        });
+        while t.len() > LOCAL_TIMELINE_CAP {
+            t.pop_front();
+        }
+    }
+
+    /// The LOCAL acoustic cluster with the greatest time-overlap of
+    /// `[start_ms, end_ms]` (LUM-0073a1) — the basis for attributing a vendor
+    /// text final to who actually spoke, independent of the vendor's label.
+    /// `None` when no local segment overlaps (silence, or before the first
+    /// embedding lands): callers fall back to the vendor label.
+    pub fn local_speaker_at(&self, start_ms: i64, end_ms: i64) -> Option<String> {
+        let t = self
+            .local_timeline
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut best: Option<(i64, &str)> = None;
+        for seg in t.iter() {
+            let overlap = (end_ms.min(seg.end_ms) - start_ms.max(seg.start_ms)).max(0);
+            if overlap > 0 && best.as_ref().is_none_or(|(b, _)| overlap > *b) {
+                best = Some((overlap, seg.cluster_id.as_str()));
+            }
+        }
+        best.map(|(_, id)| id.to_string())
     }
 
     /// Shared acoustic-engine status handle for the embedding worker (LUM-0073c).
@@ -755,6 +816,33 @@ mod tests {
         assert!(!new_spk);
         assert!(row.speaker_id.is_none());
         assert_eq!(b.snapshot_segments().len(), 1);
+    }
+
+    #[test]
+    fn local_speaker_timeline_attributes_by_max_overlap() {
+        // LUM-0073a1: the foundation of local-first attribution. A text final's
+        // speaker is the local cluster whose single-speaker segments cover most
+        // of the final's time span — the vendor's own label is not consulted.
+        let b = LiveTranscriptBuffer::new("m-timeline".into());
+        // Host speaks 0-5000, an interjection by cB covers 5000-6000.
+        b.record_local_speaker_segment(0, 5000, "cA".into());
+        b.record_local_speaker_segment(5000, 6000, "cB".into());
+
+        // A text final over 1000-4000 sits entirely inside cA.
+        assert_eq!(b.local_speaker_at(1000, 4000).as_deref(), Some("cA"));
+        // A final straddling the boundary but mostly cA -> cA (4.5s vs 0.5s).
+        assert_eq!(b.local_speaker_at(500, 5500).as_deref(), Some("cA"));
+        // A final mostly inside the interjection -> cB.
+        assert_eq!(b.local_speaker_at(5100, 5900).as_deref(), Some("cB"));
+        // Silence beyond any segment -> None (caller falls back to vendor label).
+        assert_eq!(b.local_speaker_at(8000, 9000), None);
+
+        // Guards on a fresh buffer: a zero-width span and an empty cluster id
+        // are both ignored, so nothing is recorded.
+        let g = LiveTranscriptBuffer::new("m-guard".into());
+        g.record_local_speaker_segment(100, 100, "cX".into());
+        g.record_local_speaker_segment(0, 100, "".into());
+        assert_eq!(g.local_speaker_at(0, 200), None);
     }
 
     #[test]
