@@ -21,14 +21,14 @@ export function currentLiveSpeaker(
   speakers: Speaker[],
   isLive: boolean,
   order: string[]
-): { name: string; status: SpeakerMatchStatus } | null {
+): { name: string; status: SpeakerMatchStatus; speakerId: string } | null {
   if (!isLive || speakers.length === 0) return null;
   const last = finalSegments.at(-1);
   const sid = last?.speaker_id ?? last?.speakerId ?? null;
   if (!sid) return null;
   const spk = speakers.find((s) => s.id === sid);
   if (!spk) return null;
-  return { name: speakerChipLabel(spk, order), status: speakerMatchStatus(spk) };
+  return { name: speakerChipLabel(spk, order), status: speakerMatchStatus(spk), speakerId: sid };
 }
 
 /**
@@ -59,5 +59,13 @@ export function LiveActiveSpeaker({
   );
 
   if (!current) return null;
-  return <ActiveSpeakerIndicator name={current.name} status={current.status} speaking={isLive} />;
+  return (
+    <ActiveSpeakerIndicator
+      name={current.name}
+      status={current.status}
+      speaking={isLive}
+      speakerId={current.speakerId}
+      order={order}
+    />
+  );
 }

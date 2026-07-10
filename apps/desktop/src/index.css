@@ -1896,3 +1896,26 @@ button.lumen-transcript-time--clickable:hover {
     inset: -2px;
   }
 }
+
+/* Speaking pulse for the colour avatar (LUM-0034/0068) — a soft accent ring
+   while the person is talking; reduced-motion → static. */
+.lumen-avatar-speaking {
+  animation: lumen-avatar-pulse 1.8s var(--lumen-ease-out, ease-out) infinite;
+  border-radius: 9999px;
+}
+@keyframes lumen-avatar-pulse {
+  0% {
+    box-shadow: 0 0 0 0 var(--lumen-accent-glow);
+  }
+  70% {
+    box-shadow: 0 0 0 6px transparent;
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .lumen-avatar-speaking {
+    animation: none;
+  }
+}
