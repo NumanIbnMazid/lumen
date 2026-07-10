@@ -59,6 +59,10 @@ base64 = "0.22"
 sha2 = "0.10"
 # gzip compression for transcript_document blobs (no zlib system dependency)
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# Pure-Rust tar + bzip2 decode for the pyannote-segmentation model tarball
+# (LUM-0068) — no libbz2 system dependency.
+tar = "0.4"
+bzip2-rs = "0.1"
 # URL-safe encoding for Turso/libsql statement parameters
 urlencoding = "2"
 tauri-plugin-log = { version = "2", features = ["colored"] }

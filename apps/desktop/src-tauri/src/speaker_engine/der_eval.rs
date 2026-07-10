@@ -1400,7 +1400,7 @@ fn threshold_eval() {
         // Full-pipeline DER: score OUR shippable pyannote-seg segmentation (not
         // the reference's segments) when seg=pyannote.
         if seg_mode == "pyannote" {
-            let mp = segmentation::segmentation_model_path().expect("seg model path");
+            let mp = segmentation::ensure_segmentation_model_available().expect("ensure seg model");
             let sg = PyannoteSegmenter::load(&mp).expect("load pyannote segmentation");
             evaluate_pipeline_der(
                 &format!(
@@ -1463,7 +1463,7 @@ fn threshold_eval() {
 
     // Load pyannote segmenter only when that segmentation mode is requested.
     let segmenter = if seg_mode == "pyannote" {
-        let mp = segmentation::segmentation_model_path().expect("seg model path");
+        let mp = segmentation::ensure_segmentation_model_available().expect("ensure seg model");
         let s = PyannoteSegmenter::load(&mp).expect("load pyannote segmentation");
         println!(
             "### pyannote-segmentation-3.0 loaded ({}) ###",
