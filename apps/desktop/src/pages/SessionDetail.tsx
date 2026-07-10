@@ -97,7 +97,11 @@ const SessionDetailTabs = memo(function SessionDetailTabs({
   onSelect: (tab: Tab) => void;
 }) {
   return (
-    <div className="flex gap-1 rounded-xl p-1 glass w-fit">
+    <div
+      className="flex gap-1 rounded-xl p-1 glass w-fit"
+      role="tablist"
+      aria-label="Session views"
+    >
       {TAB_DEFINITIONS.map((tab) => (
         <button
           key={tab.id}
