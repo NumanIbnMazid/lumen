@@ -21,6 +21,7 @@ use tauri::{AppHandle, Emitter};
 use crate::live_transcript_buffer::LiveTranscriptBuffer;
 
 use super::embedder::{ensure_embedding_model_available, SpeakerEmbedder};
+use super::segmentation::{self, PyannoteSegmenter};
 use super::turn_audio::TurnAudioTap;
 
 /// App handle used to refresh the speaker strip when acoustic recognition
@@ -115,6 +116,26 @@ fn worker_loop(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>, rx: R
     };
     log::info!("[speaker-embedder] acoustic speaker engine active");
 
+    // Speaker-aware segmentation (LUM-0068): split each vendor turn into
+    // single-speaker sub-turns so every embedding is one voice (no speaker-change
+    // blending — the #1 DER lever). Degrade-not-fail: if the model is
+    // unavailable the worker embeds whole vendor turns exactly as before.
+    let segmenter = match segmentation::ensure_segmentation_model_available()
+        .and_then(|p| PyannoteSegmenter::load(&p))
+    {
+        Ok(s) => {
+            log::info!("[speaker-embedder] speaker-aware segmentation active");
+            Some(s)
+        }
+        Err(e) => {
+            log::warn!(
+                "[speaker-embedder] segmentation unavailable — embedding whole vendor \
+                 turns (vendor-boundary fallback): {e}"
+            );
+            None
+        }
+    };
+
     let mut consecutive_errors = 0u32;
     while let Ok(job) = rx.recv() {
         let Some(buf) = buffer.upgrade() else {
@@ -124,68 +145,100 @@ fn worker_loop(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>, rx: R
             continue; // evicted or ahead of stream — evidence lost, not fatal
         };
         let pcm_16k = crate::audio::resample_to_16k(&pcm, tap.sample_rate());
-        match embedder.embed_turn_16k(&pcm_16k) {
-            Ok(Some(embedding)) => {
-                consecutive_errors = 0;
-                let recognized = if job.label.is_empty() {
-                    // Label-less vendor (ElevenLabs): the engine originates
-                    // identity from the embedding, then we bind the resulting
-                    // cluster back onto this segment (LUM-0066 late binding).
-                    if let Some(cluster_id) = buf.assign_turn_acoustically(&embedding) {
-                        if buf.assign_segment_speaker(
-                            &job.segment_id,
-                            &cluster_id,
-                            "acoustic_cluster",
-                        ) {
-                            emit_speaker_updated(buf.meeting_id());
+
+        // Split the vendor turn into single-speaker sub-turns (LUM-0068). When
+        // segmentation is off/empty, fall back to the whole turn = prior behavior.
+        let ranges: Vec<(usize, usize)> = match &segmenter {
+            Some(seg) => match seg.speaker_turns(&pcm_16k) {
+                Ok(t) if !t.is_empty() => t,
+                _ => vec![(0, pcm_16k.len())],
+            },
+            None => vec![(0, pcm_16k.len())],
+        };
+
+        // Embed each sub-turn and feed the engine. For a label-less vendor we
+        // track the dominant (longest) sub-turn's cluster to bind onto the
+        // transcript segment; for a labelled vendor each sub-turn refines the
+        // label's cluster. Recognition + segment binding run once per job.
+        let mut dominant: Option<(usize, String)> = None; // (samples, cluster_id)
+        let mut label_forked = false;
+        let mut had_embedding = false;
+        for &(a, b) in &ranges {
+            let b = b.min(pcm_16k.len());
+            if b <= a {
+                continue;
+            }
+            match embedder.embed_turn_16k(&pcm_16k[a..b]) {
+                Ok(Some(embedding)) => {
+                    consecutive_errors = 0;
+                    had_embedding = true;
+                    if job.label.is_empty() {
+                        if let Some(cluster_id) = buf.assign_turn_acoustically(&embedding) {
+                            let len = b - a;
+                            if dominant.as_ref().is_none_or(|(l, _)| len > *l) {
+                                dominant = Some((len, cluster_id));
+                            }
                         }
-                        buf.try_acoustic_recognition_for_cluster(&cluster_id)
-                    } else {
-                        None
-                    }
-                } else {
-                    // Vendor label present (Soniox/Speechmatics): refine that
-                    // label's cluster (fold / acoustic fork).
-                    if let Some(outcome) =
+                    } else if let Some(outcome) =
                         buf.observe_turn_embedding_for_label(&job.label, &embedding)
                     {
                         if outcome.forked {
-                            log::info!(
-                                "[speaker-embedder] label '{}' forked acoustically at {}ms",
-                                job.label,
-                                job.start_ms
-                            );
+                            label_forked = true;
                         }
                     }
-                    buf.try_acoustic_recognition_for_label(&job.label)
-                };
-                // Vendor-agnostic acoustic recognition (LUM-0064): name the
-                // cluster when its centroid confidently matches an enrolled
-                // voice. The only recognition path on Soniox / ElevenLabs /
-                // relay. Fires once per cluster (anonymous → named).
-                if let Some(rec) = recognized {
-                    log::info!(
-                        "[speaker-embedder] acoustically recognized '{}' (cos {:.3})",
-                        rec.name,
-                        rec.cosine
-                    );
+                }
+                Ok(None) => {} // too short / too quiet — by design
+                Err(e) => {
+                    consecutive_errors += 1;
+                    if consecutive_errors <= 3 {
+                        log::warn!("[speaker-embedder] embedding failed: {e}");
+                    }
+                    if consecutive_errors == 20 {
+                        log::error!(
+                            "[speaker-embedder] 20 consecutive embedding failures — \
+                             disabling acoustic evidence for this session"
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+
+        if !had_embedding {
+            continue;
+        }
+
+        // Bind + recognize once per job (LUM-0066 late binding preserved).
+        let recognized = if job.label.is_empty() {
+            // Label-less vendor (ElevenLabs): bind the dominant sub-turn's
+            // acoustic cluster onto this transcript segment.
+            if let Some((_, cluster_id)) = &dominant {
+                if buf.assign_segment_speaker(&job.segment_id, cluster_id, "acoustic_cluster") {
                     emit_speaker_updated(buf.meeting_id());
                 }
+                buf.try_acoustic_recognition_for_cluster(cluster_id)
+            } else {
+                None
             }
-            Ok(None) => {} // too short / too quiet — by design
-            Err(e) => {
-                consecutive_errors += 1;
-                if consecutive_errors <= 3 {
-                    log::warn!("[speaker-embedder] embedding failed: {e}");
-                }
-                if consecutive_errors == 20 {
-                    log::error!(
-                        "[speaker-embedder] 20 consecutive embedding failures — \
-                         disabling acoustic evidence for this session"
-                    );
-                    return;
-                }
+        } else {
+            if label_forked {
+                log::info!(
+                    "[speaker-embedder] label '{}' forked acoustically at {}ms",
+                    job.label,
+                    job.start_ms
+                );
             }
+            buf.try_acoustic_recognition_for_label(&job.label)
+        };
+        // Vendor-agnostic acoustic recognition (LUM-0064): name the cluster when
+        // its centroid confidently matches an enrolled voice.
+        if let Some(rec) = recognized {
+            log::info!(
+                "[speaker-embedder] acoustically recognized '{}' (cos {:.3})",
+                rec.name,
+                rec.cosine
+            );
+            emit_speaker_updated(buf.meeting_id());
         }
     }
 }

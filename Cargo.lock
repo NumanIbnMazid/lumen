@@ -560,6 +560,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bzip2-rs"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "beeb59e7e4c811ab37cc73680c798c7a5da77fc9989c62b09138e31ee740f735"
+dependencies = [
+ "crc32fast",
+ "tinyvec",
+]
+
+[[package]]
 name = "cairo-rs"
 version = "0.18.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2909,6 +2919,7 @@ name = "lumen"
 version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
+ "bzip2-rs",
  "cpal",
  "dirs 5.0.1",
  "dotenvy",
@@ -2930,6 +2941,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "socket2 0.5.10",
+ "tar",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",

@@ -54,6 +54,73 @@ pub fn segmentation_model_path() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".lumen").join("models").join(SEG_MODEL_FILE))
 }
 
+/// Download + extract the segmentation model if absent (blocking; call from a
+/// worker thread). The sherpa asset is a `.tar.bz2`; we decompress (pure-Rust
+/// bzip2) and untar `model.onnx` into place atomically. Mirrors the embedder's
+/// download story but with an extract step.
+pub fn ensure_segmentation_model_available() -> Result<PathBuf, String> {
+    use std::io::Read as _;
+
+    let path = segmentation_model_path().ok_or_else(|| "no home directory".to_string())?;
+    if path.is_file() {
+        return Ok(path);
+    }
+    let dir = path
+        .parent()
+        .ok_or_else(|| "model path has no parent".to_string())?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("create models dir: {e}"))?;
+    log::info!("[pyannote-seg] downloading segmentation model ({SEG_MODEL_URL})");
+    let resp = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(300))
+        .build()
+        .map_err(|e| format!("http client: {e}"))?
+        .get(SEG_MODEL_URL)
+        .send()
+        .map_err(|e| format!("seg model download failed: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("seg model download failed: {e}"))?;
+    let bytes = resp.bytes().map_err(|e| format!("seg model read: {e}"))?;
+
+    // .tar.bz2 → bzip2 decode → tar → find model.onnx.
+    let mut decoder = bzip2_rs::DecoderReader::new(std::io::Cursor::new(&bytes[..]));
+    let mut tar_bytes = Vec::new();
+    decoder
+        .read_to_end(&mut tar_bytes)
+        .map_err(|e| format!("bzip2 decode: {e}"))?;
+    let mut archive = tar::Archive::new(std::io::Cursor::new(tar_bytes));
+    let mut model: Option<Vec<u8>> = None;
+    for entry in archive.entries().map_err(|e| format!("tar entries: {e}"))? {
+        let mut entry = entry.map_err(|e| format!("tar entry: {e}"))?;
+        let is_model = entry
+            .path()
+            .map(|p| p.file_name().is_some_and(|n| n == "model.onnx"))
+            .unwrap_or(false);
+        if is_model {
+            let mut buf = Vec::new();
+            entry
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("read model.onnx from tar: {e}"))?;
+            model = Some(buf);
+            break;
+        }
+    }
+    let model = model.ok_or("model.onnx not found in segmentation tarball")?;
+    if model.len() < 1_000_000 {
+        return Err(format!(
+            "extracted segmentation model suspiciously small ({} bytes)",
+            model.len()
+        ));
+    }
+    let part = path.with_extension("onnx.part");
+    std::fs::write(&part, &model).map_err(|e| format!("write seg model: {e}"))?;
+    std::fs::rename(&part, &path).map_err(|e| format!("install seg model: {e}"))?;
+    log::info!(
+        "[pyannote-seg] segmentation model installed ({} MB)",
+        model.len() / (1024 * 1024)
+    );
+    Ok(path)
+}
+
 /// pyannote segmentation session (behind a `Mutex`; `Session::run` needs `&mut`).
 pub struct PyannoteSegmenter {
     session: Mutex<Session>,
