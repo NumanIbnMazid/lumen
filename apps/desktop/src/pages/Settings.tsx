@@ -27,6 +27,7 @@ import { PlanUsagePanel } from '../components/PlanUsagePanel.js';
 import { RecapTemplatePicker } from '../components/RecapTemplatePicker.js';
 import { SummaryTemplateManagerModal } from '../components/SummaryTemplateManagerModal.js';
 import { ThemePicker } from '../components/ThemePicker.js';
+import { PageHeader } from '../components/ui/index.js';
 import { useCloudEntitlements } from '../hooks/useCloudEntitlements.js';
 import { type Settings, normalizeSettingsInbound, useSettings } from '../hooks/useSettings.js';
 import type { ThemeKey } from '../hooks/useTheme.js';
@@ -331,17 +332,9 @@ export function SettingsPage() {
       <div className="flex min-h-0 w-full flex-1 flex-col overflow-y-auto px-8 py-8">
         <div className="fade-up mx-auto max-w-xl space-y-8">
           <div>
-            <h1
-              className="text-2xl font-bold tracking-tight"
-              style={{ color: 'var(--lumen-text-primary)' }}
-            >
-              Settings
-            </h1>
-            <p className="mt-1 text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
-              Stored at ~/.lumen/config.json
-            </p>
+            <PageHeader title="Settings" subtitle="Stored at ~/.lumen/config.json" />
             <p
-              className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-2 text-[10px] leading-snug"
+              className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2 text-[10px] leading-snug"
               style={{ color: 'var(--lumen-text-muted)' }}
             >
               <span className="inline-flex items-center gap-1.5">

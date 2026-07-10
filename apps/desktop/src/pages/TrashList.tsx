@@ -1,5 +1,6 @@
 import { useCallback, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { PageHeader } from '../components/ui/index.js';
 import {
   type SessionRow,
   formatDuration,
@@ -72,18 +73,10 @@ export function TrashList() {
   return (
     <div className="flex min-h-0 w-full flex-1 flex-col overflow-y-auto px-8 py-8">
       <div className="fade-up mx-auto w-full max-w-2xl space-y-6">
-        <div>
-          <h1
-            className="text-2xl font-bold tracking-tight"
-            style={{ color: 'var(--lumen-text-primary)' }}
-          >
-            Trash
-          </h1>
-          <p className="mt-1 text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
-            Sessions stay here for 30 days, then are removed automatically. You can restore them to
-            your library anytime before then.
-          </p>
-        </div>
+        <PageHeader
+          title="Trash"
+          subtitle="Sessions stay here for 30 days, then are removed automatically. You can restore them to your library anytime before then."
+        />
 
         {sessions.length > 0 && (
           <div className="flex justify-end">
