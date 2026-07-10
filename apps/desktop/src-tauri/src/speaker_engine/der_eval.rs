@@ -1,9 +1,9 @@
 //! Offline speaker-clustering evaluation harness (LUM-0056 DER gate).
 //!
 //! The acoustic split/merge threshold `gates::MIN_ACOUSTIC_COSINE_FOR_MATCH`
-//! (0.70) ships PROVISIONAL — it was never validated against real recordings
-//! because the LUM-0056 bakeoff was never implemented and there is no live way
-//! to measure it (identity needs "real audio through ears"). This harness
+//! ships at 0.45, recalibrated for the ResNet34-LM embedder (LUM-0071) from the
+//! CAM++-era 0.70 that this harness measured as 2-15x too high (it needs "real
+//! audio through ears" to validate live). This harness
 //! closes that gap WITHOUT a live session or human ears: it drives the *exact*
 //! production embedder ([`SpeakerEmbedder`]) and the *exact* production
 //! clustering ([`SpeakerEngine::assign_turn_acoustically`]) over pre-recorded
@@ -143,7 +143,7 @@ fn env_usize(key: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
-/// Thresholds swept for the cluster-count curve. 0.70 is the shipped const.
+/// Thresholds swept for the cluster-count curve. 0.45 is the shipped const.
 const SWEEP: &[f32] = &[
     0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90,
 ];
@@ -153,7 +153,7 @@ const SWEEP: &[f32] = &[
 // Mirrors `SpeakerEngine::assign_turn_acoustically` (mod.rs) EXACTLY: L2-
 // normalize the incoming vector, fold into the nearest centroid whose cosine
 // >= threshold via running mean + renormalize, else originate a new cluster.
-// A parity assert below proves this reproduces the real engine at 0.70.
+// A parity assert below proves this reproduces the real engine at its const.
 // ---------------------------------------------------------------------------
 
 struct SweepCluster {

@@ -1548,7 +1548,9 @@ impl SpeakerEngine {
         let mut effects = Vec::new();
         loop {
             let mut st = self.write();
-            let Some((dup_id, canonical_id)) = Self::find_consolidation_candidate(&st) else {
+            let Some((dup_id, canonical_id)) =
+                Self::find_consolidation_candidate(&st, self.match_threshold)
+            else {
                 break;
             };
             let allow_manual = st
@@ -1571,7 +1573,10 @@ impl SpeakerEngine {
         effects
     }
 
-    fn find_consolidation_candidate(st: &EngineState) -> Option<(String, String)> {
+    fn find_consolidation_candidate(
+        st: &EngineState,
+        merge_threshold: f32,
+    ) -> Option<(String, String)> {
         let mut rows: Vec<&Cluster> = st
             .clusters
             .values()
@@ -1617,6 +1622,14 @@ impl SpeakerEngine {
                 // without the acoustic path the split never healed and one
                 // person showed as several "Speaker N" rows forever.
                 let same_voice_prints = gates::prints_suggest_same_cluster(&a.prints, &b.prints);
+                // Auto-merge on the MANAGED, calibrated match threshold — the
+                // same value that separates same/different voices for
+                // assignment. Both centroids must be authority-grade (averaged
+                // over >=2 turns, cleaner than a single turn); the D-SPK-1 veto
+                // above still blocks confidently-distinct pairs. Using the
+                // managed threshold (not a fixed 0.70) is what makes the heal
+                // actually fire for ResNet34, whose same-voice cosine is ~0.45
+                // (LUM-0071).
                 let same_voice_acoustic =
                     match (Self::centroid_evidence(a), Self::centroid_evidence(b)) {
                         (Some(ea), Some(eb)) => {
@@ -1624,7 +1637,7 @@ impl SpeakerEngine {
                                 && eb.count >= gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY
                                 && ea.centroid.len() == eb.centroid.len()
                                 && gates::cosine_similarity(ea.centroid, eb.centroid)
-                                    >= gates::MIN_CENTROID_COSINE_FOR_AUTO_MERGE
+                                    >= merge_threshold
                         }
                         _ => false,
                     };

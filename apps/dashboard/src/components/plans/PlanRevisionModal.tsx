@@ -51,7 +51,7 @@ const emptyTechnicalDraft = (): PlanTechnicalDraft => ({
   chatModel: 'gemini-2.5-flash-lite',
   maxSpeakers: '8',
   speakerThreshold: '0.82',
-  acousticMatchThreshold: '0.70',
+  acousticMatchThreshold: '0.45',
   postMeetingBatchEnabled: false,
 });
 

@@ -84,7 +84,10 @@ function profile(opts: {
     chatModel: opts.chatModel ?? 'gemini-2.5-flash-lite',
     maxSpeakers: opts.maxSpeakers,
     speakerThreshold: 0.82,
-    acousticMatchThreshold: 0.7,
+    // Calibrated for the ResNet34-LM embedder (LUM-0071): same-speaker cosine
+    // ~0.45-0.55, so 0.70 gated the acoustic identity layer off. DER-measured
+    // optimum ~0.45 (docs/audits/speaker-diarization-der-findings-2026-07-10.md).
+    acousticMatchThreshold: 0.45,
     postMeetingBatchEnabled: false,
   };
 }
