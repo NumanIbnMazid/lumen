@@ -254,6 +254,17 @@ impl RecordingHandle {
         }
     }
 
+    /// Acoustic-engine liveness for the active recording (LUM-0073c), or None
+    /// when nothing is recording.
+    pub fn acoustic_diagnostics(
+        &self,
+    ) -> Option<crate::speaker_engine::embedding_worker::AcousticDiagnostics> {
+        let guard = self.inner.lock().unwrap();
+        guard
+            .as_ref()
+            .map(|a| a.live_transcript.acoustic_diagnostics())
+    }
+
     /// True if system audio capture is currently active for the recording.
     pub fn system_audio_active(&self) -> bool {
         let guard = self.inner.lock().unwrap();
