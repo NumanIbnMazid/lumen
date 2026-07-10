@@ -189,10 +189,27 @@ impl RecordingHandle {
         // managed config (mirrors vendor selection / speaker_threshold). Falls
         // back to the compiled default when the field is absent; SpeakerEngine
         // re-clamps to a sane band. Resolved once at session start.
-        let acoustic_match_threshold = crate::cloud::entitlements::trusted_config()
-            .and_then(|c| c.acoustic_match_threshold)
-            .map(|t| t as f32)
+        //
+        // Env override (LUM-0073): `LUMEN_ACOUSTIC_MATCH_THRESHOLD` wins over the
+        // managed config so a device can A/B the cosine floor WITHOUT a server
+        // deploy. This exists because the field regression on 2026-07-11 showed
+        // the server still serving the CAM++-era 0.70 long after LUM-0071 dropped
+        // the catalog default to 0.45 — the recalibration never reached the
+        // device. Set it in `~/.lumen/.env` (e.g. `=0.45`) to test the new floor.
+        let acoustic_match_threshold = std::env::var("LUMEN_ACOUSTIC_MATCH_THRESHOLD")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .or_else(|| {
+                crate::cloud::entitlements::trusted_config()
+                    .and_then(|c| c.acoustic_match_threshold)
+                    .map(|t| t as f32)
+            })
             .unwrap_or(crate::speaker_engine::gates::MIN_ACOUSTIC_COSINE_FOR_MATCH);
+        log::info!(
+            "[lumen] acoustic match floor: {acoustic_match_threshold:.2} \
+             (env override > managed config > compiled {:.2})",
+            crate::speaker_engine::gates::MIN_ACOUSTIC_COSINE_FOR_MATCH,
+        );
         let live_transcript = Arc::new(LiveTranscriptBuffer::with_threshold(
             meeting_id.clone(),
             acoustic_match_threshold,
