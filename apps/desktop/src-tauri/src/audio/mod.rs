@@ -197,12 +197,19 @@ impl RecordingHandle {
             meeting_id.clone(),
             acoustic_match_threshold,
         ));
-        // Local-first attribution (LUM-0073a2): when the managed config selects
-        // "local", the worker attributes text to the local speaker timeline
-        // instead of vendor labels. Resolved once at session start; default off.
-        let local_first = crate::cloud::entitlements::trusted_config()
-            .and_then(|c| c.speaker_identity_source)
-            .map(|s| s.eq_ignore_ascii_case("local"))
+        // Local-first attribution (LUM-0073a2): when selected, the worker
+        // attributes text to the local speaker timeline instead of vendor
+        // labels. Resolved once at session start; default off. An env override
+        // (`LUMEN_SPEAKER_IDENTITY_SOURCE=local`, settable in `~/.lumen/.env`)
+        // lets a device opt in for testing before the managed default flips.
+        let local_first = std::env::var("LUMEN_SPEAKER_IDENTITY_SOURCE")
+            .ok()
+            .map(|s| s.trim().eq_ignore_ascii_case("local"))
+            .or_else(|| {
+                crate::cloud::entitlements::trusted_config()
+                    .and_then(|c| c.speaker_identity_source)
+                    .map(|s| s.eq_ignore_ascii_case("local"))
+            })
             .unwrap_or(false);
         live_transcript.set_local_first(local_first);
         if local_first {
