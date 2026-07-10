@@ -34,7 +34,7 @@ describe('currentLiveSpeaker (LUM-0034 phase F wiring)', () => {
 
   it('maps the latest turn to a named, recognised speaker', () => {
     const r = currentLiveSpeaker([seg('b'), seg('a')], speakers, true, order);
-    expect(r).toEqual({ name: 'Rashid', status: 'auto' });
+    expect(r).toEqual({ name: 'Rashid', status: 'auto', speakerId: 'a' });
   });
 
   it('shows "Speaker N" + Unidentified for an unnamed cluster', () => {

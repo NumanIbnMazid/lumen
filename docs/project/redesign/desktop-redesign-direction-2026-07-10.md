@@ -82,6 +82,38 @@ Borrow from **Granola** (chromeless, notes-forward), **Otter** (live speaker-lab
 - **Follows (needs the running app for visual QA — owner-in-loop):** the per-surface component elevations
   (§3), driven surface-by-surface with `/design-review` screenshots, exactly as the IA phases C–E were.
 
+## 4b. Competitor teardown synthesis (Granola/Otter/Fathom/Fireflies/tl;dv/Krisp/Jamie)
+
+Full teardown researched 2026-07-10 (product pages, docs, 2025-26 reviews). **Strategic finding: six of
+seven are light-mode-first; only Krisp (Feb 2026, admitted tech-debt) and Jamie ("awkward" contrast) attempt
+dark. The unoccupied quadrant is MINIMAL + EDITORIAL + DARK-GLASS + CINEMATIC — "premium, calm, dark, crafted."
+Lumen is already dark-glass; that register IS the differentiation.** And every rival's weakness is the same:
+**degrading speaker labels** (Otter flips names↔"Speaker N"; Fireflies collapses to "Speaker 1/2" on system
+audio). **Stable speaker identity is Lumen's wedge — exactly the LUM-0068 work now in production.**
+
+Top patterns to borrow (ranked): (1) transcript-as-navigation, click-to-seek + active-line glow; (2) one-widget
+two-states floating recorder (Jamie/Granola/Krisp — Lumen's Pulse window); (3) summary-first live surface, not a
+caption firehose (Fathom); (4) two-tone authorship — user text bright, AI muted, one doc (Granola); (5) private
+scratchpad separate from AI notes; (6) sectioned typed summaries with owners/deadlines + click-to-timestamp
+(tl;dv/Fathom); (7) two-tier live UX = lean widget + rich main window (Krisp); (8) template picker w/ Auto
+default, free re-view / paid regenerate (Fireflies — fits managed margin); (9) conversational cited search +
+library-as-analytics (Fathom/tl;dv); (10) entity-organized library + rich filter bar + per-speaker
+color+avatars (Granola/Krisp — fix the flat-label weakness).
+
+Avoid: split Notes/Transcript tabs; degrading speaker labels; transcript in a separate window; weak library
+(no sort/filter); wall-of-text summaries; sidebar bloat (≤5–6); buried export; dark mode as a bolt-on;
+speaker-color competing with highlight/annotation color.
+
+Visual system: near-black frosted base (Lumen midnight #07070b ✓); ONE high-chroma accent for all signaling +
+a SEPARATE constrained speaker palette (Lumen has `--lumen-speaker-*` ✓); characterful display + neutral UI
+sans (Granola's Quadrant/Melange logic); low, cinematic motion (streaming text, soft seek glow) — and it only
+reads calm if it's actually snappy (a Tauri/Rust advantage). *Hex/type specs are directional — re-verify
+against a live login before committing palette changes.*
+
+**First implementation off this synthesis (committed):** per-speaker **`SpeakerAvatar`** (colour-coded
+initials, reuses `--lumen-speaker-*`) shown in the live active-speaker chip — directly fixing the category's
+#1 weakness with Lumen's identity wedge.
+
 ## 5. Non-negotiables (ui-ux-pro-max pre-delivery)
 No emoji icons (SVG/Phosphor/Lucide); focus rings preserved; contrast ≥4.5:1 in all three themes; hover/press
 150–300ms; `prefers-reduced-motion` respected; one icon family + stroke width; tabular numerals for data.

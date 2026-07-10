@@ -1,6 +1,7 @@
 import type { CSSProperties } from 'react';
 import type { SpeakerMatchStatus } from '../lib/speakerDisplay.js';
 import { matchStatusColorVar, matchStatusLabel } from '../lib/speakerDisplay.js';
+import { SpeakerAvatar } from './SpeakerAvatar.js';
 
 export interface ActiveSpeakerIndicatorProps {
   /** Display name or "Speaker N". */
@@ -9,6 +10,10 @@ export interface ActiveSpeakerIndicatorProps {
   status: SpeakerMatchStatus;
   /** True while this person is currently talking — drives the ambient pulse. */
   speaking?: boolean;
+  /** Diarization cluster id — when given with `order`, shows a colour avatar. */
+  speakerId?: string | null;
+  /** Stable speaker order for the avatar colour + numbering. */
+  order?: string[];
   className?: string;
 }
 
@@ -27,9 +32,30 @@ export function ActiveSpeakerIndicator({
   name,
   status,
   speaking = false,
+  speakerId = null,
+  order,
   className = '',
 }: ActiveSpeakerIndicatorProps) {
   const color = matchStatusColorVar(status);
+  // Colour avatar when we have speaker order (Live Meeting); otherwise a token
+  // identity dot. Either leads the chip and pulses while the person is talking.
+  const leading = order ? (
+    <span
+      className={['inline-flex rounded-full', speaking ? 'lumen-avatar-speaking' : '']
+        .join(' ')
+        .trim()}
+    >
+      <SpeakerAvatar name={name} speakerId={speakerId} order={order} size={22} />
+    </span>
+  ) : (
+    <span
+      className={['lumen-speaking-dot', speaking ? 'lumen-speaking-dot--live' : '']
+        .join(' ')
+        .trim()}
+      style={{ '--dot': color } as CSSProperties}
+      aria-hidden="true"
+    />
+  );
   return (
     // <output> carries an implicit role="status" + aria-live="polite" (semantic
     // element preferred over role="status" — biome useSemanticElements).
@@ -43,13 +69,7 @@ export function ActiveSpeakerIndicator({
       aria-live="polite"
       aria-label={`Speaking: ${name} — ${matchStatusLabel(status)}`}
     >
-      <span
-        className={['lumen-speaking-dot', speaking ? 'lumen-speaking-dot--live' : '']
-          .join(' ')
-          .trim()}
-        style={{ '--dot': color } as CSSProperties}
-        aria-hidden="true"
-      />
+      {leading}
       <span className="truncate text-sm font-medium" style={{ color: 'var(--lumen-text-primary)' }}>
         {name}
       </span>
