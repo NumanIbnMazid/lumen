@@ -197,6 +197,17 @@ impl RecordingHandle {
             meeting_id.clone(),
             acoustic_match_threshold,
         ));
+        // Local-first attribution (LUM-0073a2): when the managed config selects
+        // "local", the worker attributes text to the local speaker timeline
+        // instead of vendor labels. Resolved once at session start; default off.
+        let local_first = crate::cloud::entitlements::trusted_config()
+            .and_then(|c| c.speaker_identity_source)
+            .map(|s| s.eq_ignore_ascii_case("local"))
+            .unwrap_or(false);
+        live_transcript.set_local_first(local_first);
+        if local_first {
+            log::info!("[lumen] speaker identity source: LOCAL (vendor labels ignored)");
+        }
 
         // Acoustic speaker engine (LUM-0055): tap the STT stream and spawn the
         // per-session embedding worker. Strictly additive — when the embedding

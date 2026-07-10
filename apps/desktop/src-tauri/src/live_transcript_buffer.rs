@@ -8,7 +8,10 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::{Arc, RwLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, RwLock,
+    },
 };
 
 use uuid::Uuid;
@@ -69,6 +72,10 @@ pub struct LiveTranscriptBuffer {
     /// Locally-derived speaker timeline (LUM-0073a1): time span -> local cluster,
     /// one per embedded sub-turn. The foundation for local-first attribution.
     local_timeline: RwLock<VecDeque<LocalSpeakerSegment>>,
+    /// When true (managed `speaker_identity_source = "local"`, LUM-0073a2), the
+    /// worker re-points each text final onto the local speaker timeline instead
+    /// of the vendor's diarization label. Default off = legacy vendor labels.
+    local_first: AtomicBool,
 }
 
 impl LiveTranscriptBuffer {
@@ -92,6 +99,39 @@ impl LiveTranscriptBuffer {
                 crate::speaker_engine::embedding_worker::AcousticEngineStatus::default(),
             ),
             local_timeline: RwLock::new(VecDeque::new()),
+            local_first: AtomicBool::new(false),
+        }
+    }
+
+    /// Enable/disable local-first attribution (LUM-0073a2), resolved once at
+    /// session start from managed config. Set before the worker processes turns.
+    pub fn set_local_first(&self, on: bool) {
+        self.local_first.store(on, Ordering::Relaxed);
+    }
+
+    /// Whether local-first attribution is active this session.
+    pub fn local_first(&self) -> bool {
+        self.local_first.load(Ordering::Relaxed)
+    }
+
+    /// Re-point a committed text final onto the local speaker timeline
+    /// (LUM-0073a2): attribute it to the local cluster with max time-overlap of
+    /// its span, independent of the vendor's diarization label. No-op (returns
+    /// false) when local-first is off or no local segment overlaps yet — the
+    /// segment keeps its provisional vendor-label attribution. Returns true when
+    /// the segment's speaker actually changed.
+    pub fn attribute_segment_to_local_speaker(
+        &self,
+        segment_id: &str,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> bool {
+        if !self.local_first() {
+            return false;
+        }
+        match self.local_speaker_at(start_ms, end_ms) {
+            Some(cluster_id) => self.assign_segment_speaker(segment_id, &cluster_id, "local_first"),
+            None => false,
         }
     }
 
@@ -843,6 +883,39 @@ mod tests {
         g.record_local_speaker_segment(100, 100, "cX".into());
         g.record_local_speaker_segment(0, 100, "".into());
         assert_eq!(g.local_speaker_at(0, 200), None);
+    }
+
+    #[test]
+    fn local_first_reattributes_only_when_enabled() {
+        // LUM-0073a2: the flag defaults OFF (vendor labels win). When ON, a
+        // committed final is re-pointed onto the local cluster that overlaps it,
+        // ignoring the vendor's label — the core of local-first identity.
+        let b = LiveTranscriptBuffer::new("m-lf".into());
+        let (row, _) = b.push_final_segment(1000, 4000, "hi".into(), None, None, Some("S1"));
+        let seg_id = row.id;
+        let vendor_speaker = row.speaker_id.clone();
+        assert!(vendor_speaker.is_some(), "vendor label seeds a cluster");
+        b.record_local_speaker_segment(0, 5000, "cA".into());
+
+        // OFF (default): no re-point.
+        assert!(!b.attribute_segment_to_local_speaker(&seg_id, 1000, 4000));
+        let seg = b.snapshot_segments().into_iter().find(|s| s.id == seg_id);
+        assert_eq!(seg.and_then(|s| s.speaker_id), vendor_speaker);
+
+        // ON: re-point to the local cluster cA.
+        b.set_local_first(true);
+        assert!(b.attribute_segment_to_local_speaker(&seg_id, 1000, 4000));
+        let seg = b
+            .snapshot_segments()
+            .into_iter()
+            .find(|s| s.id == seg_id)
+            .unwrap();
+        assert_eq!(seg.speaker_id.as_deref(), Some("cA"));
+        assert_ne!(seg.speaker_id, vendor_speaker);
+
+        // Idempotent, and no local overlap keeps the current attribution.
+        assert!(!b.attribute_segment_to_local_speaker(&seg_id, 1000, 4000));
+        assert!(!b.attribute_segment_to_local_speaker(&seg_id, 20000, 21000));
     }
 
     #[test]
