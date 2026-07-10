@@ -20,10 +20,6 @@
 //! clustering re-join a speaker's sub-turns). Identity is decided downstream,
 //! never from these local indices.
 
-// Transitional: the offline eval harness (der_eval) is the first consumer; the
-// live turn path is wired next within LUM-0068. Remove once that lands.
-#![allow(dead_code)]
-
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -36,11 +32,15 @@ pub const SEG_MODEL_FILE: &str = "pyannote-segmentation-3.0.onnx";
 /// extracted file. MIT-licensed.
 pub const SEG_MODEL_URL: &str =
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2";
+/// Model version tag (parallels the embedder's — for future cache invalidation).
+#[allow(dead_code)]
 pub const SEG_MODEL_TAG: &str = "pyannote-segmentation-3.0";
 
 /// 10 s @ 16 kHz — the fixed window the model expects.
 const WINDOW_SAMPLES: usize = 160_000;
 /// Per-window frame count for the 160000-sample window (conv receptive field).
+/// Documents the contract + asserted in tests.
+#[allow(dead_code)]
 const FRAMES_PER_WINDOW: usize = 589;
 /// Frame hop in samples (270 @ 16 kHz = 16.875 ms).
 const FRAME_SHIFT: usize = 270;

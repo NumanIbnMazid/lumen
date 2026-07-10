@@ -12,10 +12,17 @@
 > (`LUMEN_EVAL_SEG=pyannote`) + a full-pipeline DER evaluator. **Our shippable pipeline (seg → ResNet34 →
 > cluster) B3-F1 vs the reference-segment ceiling: Bengali 1.000 (=1.000), Eng-short 0.855 (vs 0.867),
 > Eng-long 0.981 (>0.934)** — matches/beats the ceiling; count-splits are pure fragmentation, not confusion.
-> **Remaining:** (1) live-path wiring (`audio/mod.rs`/`live_transcript_buffer`/`turn_audio`: VAD→seg→embed→
-> cluster as the turn source, reconciled with vendor labels); (2) production tarball download+extract (needs
-> tar+bzip2, or ship the extracted .onnx); (3) real-time latency measurement; (4) on-device live verify on
-> ElevenLabs + Soniox (owner-in-the-loop).
+> **2026-07-10 — live wiring + production fetch LANDED (248ee04).** The embedding worker
+> (`embedding_worker.rs`) now segments each vendor turn's PCM into single-speaker sub-turns
+> (pyannote-seg) and embeds each with ResNet34, feeding the engine per sub-turn; label-less vendors bind the
+> segment to the dominant sub-turn's cluster; degrade-not-fail to whole-turn. Added
+> `ensure_segmentation_model_available()` — downloads the sherpa `.tar.bz2` + extracts via pure-Rust
+> bzip2+tar (verified: removed model → auto fetch+extract → identical result). Production build clean,
+> speaker_engine suite green.
+> **Remaining:** (1) real-time latency measurement on-device (segmenter runs a 10 s-window inference per
+> turn — async, but measure); (2) on-device live verify on ElevenLabs + Soniox (owner-in-the-loop);
+> (3) optional: transcript-row split per sub-turn for full display fidelity (currently dominant-cluster
+> binding preserves the segment model).
 **Related:** LUM-0055, LUM-0056 (DER), LUM-0066 (acoustic clustering), LUM-0067 (embedder — co-ships), LUM-0063/0064
 
 ## Problem
