@@ -91,6 +91,56 @@ const MOCK_SPEAKERS = [
   { id: 'sp-4', meeting_id: 'mock-1', label: 'S4', name: 'Kai', match_source: 'auto' },
 ];
 
+// A short diarized conversation so the transcript surface renders populated for
+// design QA (speaker turns, colour rails, an unnamed "Speaker N"). Wire format
+// is snake_case; speaker_id links to MOCK_SPEAKERS. Not real data.
+const MOCK_TRANSCRIPT = [
+  [
+    'sp-1',
+    0,
+    4200,
+    "Alright, thanks everyone for joining the weekly sync. Let's start with the release.",
+  ],
+  [
+    'sp-2',
+    4500,
+    9000,
+    'The Liquid Glass appearance work landed — themes, glass levels, and the transparency slider are all shipping.',
+  ],
+  ['sp-4', 9200, 13000, 'Nice. Did we get the contrast issues on the light theme sorted?'],
+  [
+    'sp-2',
+    13200,
+    18000,
+    'Yes — daybreak muted text now clears the WCAG floor. I re-checked all four themes.',
+  ],
+  ['sp-1', 18200, 22000, 'Great. And where are we on diarization accuracy?'],
+  [
+    'sp-3',
+    22200,
+    28000,
+    "We're at 0.86 to 1.0 DER on the benchmark set offline. Segmentation was the biggest lever.",
+  ],
+  ['sp-4', 28200, 33000, 'The speaker avatars on the meetings list look really sharp, by the way.'],
+  [
+    'sp-1',
+    33200,
+    38000,
+    "Agreed. Let's make sure the overview bar ships alongside it. Anything blocking?",
+  ],
+  ['sp-2', 38200, 43000, "Just the transcript tab polish — I'll pick that up this week."],
+  ['sp-1', 43200, 47000, "Perfect. Let's wrap there. Thanks, all."],
+].map(([speaker_id, start_ms, end_ms, text], i) => ({
+  id: `seg-${i + 1}`,
+  meeting_id: 'mock-1',
+  start_ms,
+  end_ms,
+  text,
+  language: 'en',
+  speaker_id,
+  created_at: BASE + (start_ms as number),
+}));
+
 function mockInvoke(cmd: string): Promise<unknown> {
   // Event plugin: listen must resolve to a handler id; the rest are inert.
   if (cmd === 'plugin:event|listen') return Promise.resolve(0);
@@ -114,6 +164,9 @@ function mockInvoke(cmd: string): Promise<unknown> {
   if (cmd === 'search_meetings') return Promise.resolve(MOCK_SESSIONS);
   if (cmd === 'get_meeting') return Promise.resolve(MOCK_SESSIONS[0]);
   if (cmd === 'speakers_list') return Promise.resolve(MOCK_SPEAKERS);
+  // Full transcript for design QA; the incremental "since" poll has nothing new.
+  if (cmd === 'get_transcript_segments') return Promise.resolve(MOCK_TRANSCRIPT);
+  if (cmd === 'get_transcript_segments_since') return Promise.resolve([]);
 
   // Anything else that yields a collection → empty; scalars → null. Pages
   // then render their empty states rather than crashing on undefined.

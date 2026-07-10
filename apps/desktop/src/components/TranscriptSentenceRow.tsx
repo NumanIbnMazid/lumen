@@ -8,6 +8,7 @@ import {
   resolveTailViewState,
   tailPrefixCount,
 } from '../lib/transcriptTailView.js';
+import { SpeakerAvatar } from './SpeakerAvatar.js';
 import {
   TranscriptSpeakerCorrectionBadge,
   type TranscriptSpeakerCorrectionUi,
@@ -17,6 +18,8 @@ export interface TranscriptSentenceRowProps {
   sentence: Sentence;
   speakerName: string;
   color: SpeakerChrome;
+  /** Stable speaker ordering — drives the avatar's palette slot. */
+  order?: string[];
   displayMs: number;
   formatTime: (ms: number) => string;
   isLatest: boolean;
@@ -39,6 +42,7 @@ function TranscriptSentenceRowInner({
   sentence,
   speakerName,
   color,
+  order,
   displayMs,
   formatTime,
   isLatest,
@@ -127,11 +131,20 @@ function TranscriptSentenceRowInner({
     <article ref={activeLineRef} className={rowClass}>
       <header className="lumen-transcript-turn-meta">
         {timeEl}
-        <span
-          className="lumen-transcript-turn-dot"
-          style={{ background: accentColor }}
-          aria-hidden
-        />
+        {sentence.speakerId && order ? (
+          <SpeakerAvatar
+            name={speakerName}
+            speakerId={sentence.speakerId}
+            order={order}
+            size={18}
+          />
+        ) : (
+          <span
+            className="lumen-transcript-turn-dot"
+            style={{ background: accentColor }}
+            aria-hidden
+          />
+        )}
         {speakerControl}
         <span className="lumen-transcript-turn-colon" style={{ color: accentColor }}>
           :
@@ -153,6 +166,7 @@ export const TranscriptSentenceRow = memo(TranscriptSentenceRowInner, (prev, nex
     prev.sentence.text === next.sentence.text &&
     prev.sentence.isComplete === next.sentence.isComplete &&
     prev.speakerName === next.speakerName &&
+    prev.order === next.order &&
     prev.isLatest === next.isLatest &&
     prev.isSpeakingNow === next.isSpeakingNow &&
     prev.isPlaybackHighlight === next.isPlaybackHighlight &&
@@ -211,6 +225,7 @@ export function LiveTranscriptRowList({
           sentence={s}
           speakerName={speakerCaptionName(s.speakerId, speakerMap, order)}
           color={speakerColor(s.speakerId, order)}
+          order={order}
           displayMs={s.startMs}
           formatTime={formatTime}
           isLatest={false}
@@ -226,6 +241,7 @@ export function LiveTranscriptRowList({
           sentence={tail.sentence}
           speakerName={speakerCaptionName(tail.sentence.speakerId, speakerMap, order)}
           color={speakerColor(tail.sentence.speakerId, order)}
+          order={order}
           displayMs={tail.sentence.startMs}
           formatTime={formatTime}
           isLatest
