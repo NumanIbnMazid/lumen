@@ -216,6 +216,18 @@ button:disabled,
   background-color: var(--lumen-active-surface);
 }
 
+/* Shared keyboard focus indicator (DESIGN.md §6). These refreshed utilities
+   previously had hover/active states only — one accent outline gives every
+   tab, ghost button, primary CTA, and danger button a visible focus ring
+   without disturbing their transforms or shadows. */
+.lumen-interactive-hover:focus-visible,
+.lumen-tab-pill:focus-visible,
+.lumen-btn-primary:focus-visible,
+.lumen-btn-danger:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--lumen-accent-from) 55%, transparent);
+  outline-offset: 2px;
+}
+
 /* Interactive glass card (shared UI kit `GlassCard interactive`): a subtle
    lift on hover — transform + shadow only, so there is no layout shift. Gated
    by prefers-reduced-motion (the transform is neutralized, hover wash stays). */
@@ -232,6 +244,14 @@ button:disabled,
 }
 .lumen-card-interactive:active:not(:disabled) {
   transform: translateY(0);
+}
+/* Keyboard focus indicator (DESIGN.md §6) — every interactive card is a
+   <button>; without this the accent ring never appears on tab focus. */
+.lumen-card-interactive:focus-visible {
+  outline: none;
+  box-shadow: var(--lumen-glass-shadow-strong), 0 0 0 2px
+    color-mix(in srgb, var(--lumen-accent-from) 55%, transparent);
+  border-color: color-mix(in srgb, var(--lumen-accent-from) 55%, transparent);
 }
 @media (prefers-reduced-motion: reduce) {
   .lumen-card-interactive:hover:not(:disabled) {
