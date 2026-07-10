@@ -1853,3 +1853,47 @@ button.lumen-transcript-time--clickable:hover {
 .react-datepicker__input-container input {
   color: var(--lumen-text-primary);
 }
+
+/* ─── Active-speaker indicator (LUM-0034 phase F / LUM-0068) ──────────────────
+   Ambient pulse on the identity dot while the person is talking. The dot colour
+   comes from the caller via the --dot custom property (the match-status vocab).
+   Reduced-motion → a calm static ring, never animated. */
+.lumen-speaking-dot {
+  position: relative;
+  display: inline-block;
+  height: 8px;
+  width: 8px;
+  flex-shrink: 0;
+  border-radius: 9999px;
+  background: var(--dot, var(--lumen-text-secondary));
+}
+.lumen-speaking-dot--live::after {
+  content: "";
+  position: absolute;
+  inset: -3px;
+  border-radius: 9999px;
+  background: var(--dot, var(--lumen-text-secondary));
+  opacity: 0.35;
+  animation: lumen-speaking-pulse 1.6s var(--lumen-ease-out, ease-out) infinite;
+}
+@keyframes lumen-speaking-pulse {
+  0% {
+    transform: scale(0.8);
+    opacity: 0.5;
+  }
+  70% {
+    transform: scale(1.9);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(0.8);
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .lumen-speaking-dot--live::after {
+    animation: none;
+    opacity: 0.22;
+    inset: -2px;
+  }
+}
