@@ -7,6 +7,7 @@ interface AcousticDiagnostics {
   embedderLoaded: boolean;
   segmenterLoaded: boolean;
   turnsEmbedded: number;
+  extractMisses: number;
   voicesLoaded: number;
 }
 
@@ -68,6 +69,14 @@ export function AcousticEngineDiagnostics() {
           >
             {diag.turnsEmbedded} embedded
           </span>
+          {diag.extractMisses > 0 ? (
+            <span
+              className="lumen-pill lumen-pill-warn px-2 py-0.5 text-[10px] lumen-tabular-nums"
+              title="Turns the engine could not embed because the tap had no audio for the vendor's timestamps. High vs embedded = the engine is starved (tap/vendor clock mismatch) and identity falls back to vendor labels."
+            >
+              {diag.extractMisses} missed
+            </span>
+          ) : null}
         </>
       ) : null}
       <span
