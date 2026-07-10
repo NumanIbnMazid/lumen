@@ -141,3 +141,11 @@ None for planning. Any implementation ticket that changes data shapes must updat
   (build → wire during QA). typecheck + biome + tests green; pushed. **Remaining phase F:** wire
   ActiveSpeakerIndicator above the Live Meeting transcript + the layout/hierarchy elevations that need the
   running app for visual iteration.
+- 2026-07-10 — **ActiveSpeakerIndicator WIRED into Live Meeting (b5cff03).** New `LiveActiveSpeaker` wrapper
+  renders the "who's speaking now" chip in the transcript header while recording, deriving the current
+  speaker (name + identity state) from the stable `finalSegments` via a pure, tested `currentLiveSpeaker()`
+  helper (5 tests). Subscribes to the transcript store in isolation so it re-renders only the chip, never
+  the perf-sensitive transcript tab. **Full desktop suite 399 green** (no regression), typecheck + biome
+  clean, pushed. This closes the diarization → UI loop end-to-end. **Remaining phase F:** visual placement
+  QA of the chip on the running app + the broader layout/hierarchy elevations (Library grid, Automations
+  cards, Settings groups) that need visual iteration.
