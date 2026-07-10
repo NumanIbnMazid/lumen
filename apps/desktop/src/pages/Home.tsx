@@ -14,54 +14,75 @@ export function Home() {
   const { error, dismissError } = useRecordingStable();
 
   return (
-    <div className="flex h-full flex-col items-center overflow-y-auto px-8 pb-14 pt-16">
-      <div className="fade-up w-full max-w-2xl space-y-10">
+    <div className="flex h-full flex-col overflow-y-auto px-8 pb-14 pt-12">
+      <div className="fade-up mx-auto w-full max-w-5xl space-y-4">
         {error && <ErrorBanner error={error} onDismiss={dismissError} />}
 
-        {/* Hero — one calm surface with the single primary action. */}
-        <div className="flex flex-col items-center gap-6 text-center">
-          <div
-            className="flex h-16 w-16 items-center justify-center rounded-[1.35rem]"
-            style={{
-              background:
-                'linear-gradient(135deg, var(--lumen-accent-from), var(--lumen-accent-via) 52%, var(--lumen-accent-to))',
-              boxShadow: '0 20px 44px -16px var(--lumen-accent-glow)',
-            }}
-          >
-            <svg
-              viewBox="0 0 24 24"
-              fill="none"
-              className="h-8 w-8"
-              style={{ color: 'white' }}
-              aria-hidden="true"
-            >
-              <path
-                d="M12 3v2m0 14v2m9-9h-2M5 12H3m15.364-6.364l-1.414 1.414M6.05 17.95l-1.414 1.414m0-13.728l1.414 1.414m11.314 11.314l1.414 1.414"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-              />
-            </svg>
-          </div>
-          <div className="space-y-1.5">
-            <h1 className="lumen-display text-3xl" style={{ color: 'var(--lumen-text-primary)' }}>
-              {APP_NAME}
-            </h1>
-            <p className="text-base" style={{ color: 'var(--lumen-text-secondary)' }}>
-              See every meeting clearly.
-            </p>
-          </div>
-          <HomeRecordCta />
-        </div>
+        {/* Bento cockpit — an asymmetric grid that puts the one primary action
+            in the dominant tile and surrounds it with at-a-glance context. */}
+        <div className="grid gap-4 lg:grid-cols-3">
+          {/* Hero tile: greeting + the single primary action. */}
+          <GlassCard strong className="lg:col-span-2">
+            <div className="flex h-full flex-col justify-between gap-9 p-7">
+              <div className="flex items-start gap-4">
+                <div
+                  className="flex h-14 w-14 shrink-0 items-center justify-center rounded-[1.2rem]"
+                  style={{
+                    background:
+                      'linear-gradient(135deg, var(--lumen-accent-from), var(--lumen-accent-via) 52%, var(--lumen-accent-to))',
+                    boxShadow: '0 20px 44px -16px var(--lumen-accent-glow)',
+                  }}
+                >
+                  <svg
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    className="h-7 w-7"
+                    style={{ color: 'white' }}
+                    aria-hidden="true"
+                  >
+                    <path
+                      d="M12 3v2m0 14v2m9-9h-2M5 12H3m15.364-6.364l-1.414 1.414M6.05 17.95l-1.414 1.414m0-13.728l1.414 1.414m11.314 11.314l1.414 1.414"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                    />
+                  </svg>
+                </div>
+                <div className="max-w-md space-y-1.5 pt-0.5">
+                  <h1
+                    className="lumen-display text-3xl"
+                    style={{ color: 'var(--lumen-text-primary)' }}
+                  >
+                    {APP_NAME}
+                  </h1>
+                  <p
+                    className="text-[15px] leading-relaxed"
+                    style={{ color: 'var(--lumen-text-secondary)' }}
+                  >
+                    See every meeting clearly. Start a recording and Lumen captures, transcribes,
+                    and recaps it — entirely on this device.
+                  </p>
+                </div>
+              </div>
+              <div>
+                <HomeRecordCta />
+              </div>
+            </div>
+          </GlassCard>
 
-        <RecentSessions onNavigate={() => navigate('/sessions')} />
+          {/* Speaker library stats. */}
+          <VoicesLibraryOverviewCard />
 
-        <div className="grid grid-cols-2 gap-4">
+          {/* Recent sessions — wide supporting tile. */}
+          <div className="lg:col-span-2">
+            <RecentSessions onNavigate={() => navigate('/sessions')} />
+          </div>
+
+          {/* Insights — forthcoming. */}
           <ComingSoonCard
             title="Insights"
             description="Meeting analytics and trends across your sessions."
           />
-          <VoicesLibraryOverviewCard />
         </div>
       </div>
     </div>
