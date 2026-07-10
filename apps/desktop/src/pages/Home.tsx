@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { useRecordingStable } from '../hooks/useRecording.js';
+import { GlassCard, Section, Stat } from '../components/ui/index.js';
+import { useRecording, useRecordingStable } from '../hooks/useRecording.js';
 import { formatDuration, formatSessionDate, useSessions } from '../hooks/useSessions.js';
 import { APP_NAME } from '../lib/brand.js';
 import { sessionAudioChip } from '../lib/deviceDisplay.js';
@@ -13,58 +14,18 @@ export function Home() {
   const { error, dismissError } = useRecordingStable();
 
   return (
-    <div className="flex h-full flex-col items-center justify-center px-8 pb-12 overflow-y-auto">
+    <div className="flex h-full flex-col items-center overflow-y-auto px-8 pb-14 pt-16">
       <div className="fade-up w-full max-w-2xl space-y-10">
-        {/* Error banner */}
-        {error && (
-          <div
-            className="flex items-start gap-3 rounded-xl border px-4 py-3 text-sm"
-            style={{
-              background: 'var(--lumen-status-live-bg)',
-              borderColor: 'var(--lumen-status-live-border)',
-              color: 'var(--lumen-status-live-text)',
-            }}
-          >
-            <svg
-              viewBox="0 0 20 20"
-              fill="currentColor"
-              className="h-4 w-4 shrink-0 mt-0.5"
-              aria-hidden="true"
-            >
-              <path
-                fillRule="evenodd"
-                d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-8-5a.75.75 0 01.75.75v4.5a.75.75 0 01-1.5 0v-4.5A.75.75 0 0110 5zm0 10a1 1 0 100-2 1 1 0 000 2z"
-                clipRule="evenodd"
-              />
-            </svg>
-            <span className="flex-1 leading-relaxed">{error}</span>
-            <button
-              type="button"
-              onClick={dismissError}
-              className="shrink-0 opacity-60 hover:opacity-100 transition-opacity lumen-interactive-hover rounded-md"
-              style={{ color: 'var(--lumen-status-live-text)' }}
-              aria-label="Dismiss"
-            >
-              <svg
-                viewBox="0 0 16 16"
-                fill="currentColor"
-                className="h-3.5 w-3.5"
-                aria-hidden="true"
-              >
-                <path d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06z" />
-              </svg>
-            </button>
-          </div>
-        )}
+        {error && <ErrorBanner error={error} onDismiss={dismissError} />}
 
-        {/* Hero */}
-        <div className="text-center space-y-4">
+        {/* Hero — one calm surface with the single primary action. */}
+        <div className="flex flex-col items-center gap-6 text-center">
           <div
-            className="mx-auto flex h-16 w-16 items-center justify-center rounded-2xl"
+            className="flex h-16 w-16 items-center justify-center rounded-[1.35rem]"
             style={{
               background:
                 'linear-gradient(135deg, var(--lumen-accent-from), var(--lumen-accent-via) 52%, var(--lumen-accent-to))',
-              boxShadow: '0 18px 38px -14px var(--lumen-accent-glow)',
+              boxShadow: '0 20px 44px -16px var(--lumen-accent-glow)',
             }}
           >
             <svg
@@ -82,23 +43,19 @@ export function Home() {
               />
             </svg>
           </div>
-          <div>
-            <h1
-              className="text-3xl font-bold tracking-tight"
-              style={{ color: 'var(--lumen-text-primary)' }}
-            >
+          <div className="space-y-1.5">
+            <h1 className="lumen-display text-3xl" style={{ color: 'var(--lumen-text-primary)' }}>
               {APP_NAME}
             </h1>
-            <p className="mt-2 text-base" style={{ color: 'var(--lumen-text-secondary)' }}>
+            <p className="text-base" style={{ color: 'var(--lumen-text-secondary)' }}>
               See every meeting clearly.
             </p>
           </div>
+          <HomeRecordCta />
         </div>
 
-        {/* Recent recordings strip */}
         <RecentSessions onNavigate={() => navigate('/sessions')} />
 
-        {/* Coming-soon cards */}
         <div className="grid grid-cols-2 gap-4">
           <ComingSoonCard
             title="Insights"
@@ -111,21 +68,138 @@ export function Home() {
   );
 }
 
+/** The single primary action on the landing (research: one primary per surface). */
+function HomeRecordCta() {
+  const { status, elapsedMs, meetingId, start } = useRecording();
+
+  const openPulse = (id: string) =>
+    void invokeWithFeedback<void>('open_pulse_window', { meeting_id: id, meetingId: id });
+
+  const resumeOrStart = async () => {
+    const mid = await invokeWithFeedback<string | null>('get_active_meeting_id');
+    const activeId = mid.ok ? mid.data : null;
+    if (activeId) {
+      openPulse(activeId);
+      return;
+    }
+    await start();
+  };
+
+  const mins = Math.floor(elapsedMs / 60000)
+    .toString()
+    .padStart(2, '0');
+  const secs = Math.floor((elapsedMs % 60000) / 1000)
+    .toString()
+    .padStart(2, '0');
+
+  if (status === 'recording' || status === 'paused') {
+    const live = status === 'recording';
+    return (
+      <button
+        type="button"
+        onClick={() => openPulse(meetingId ?? '')}
+        className="lumen-btn-primary group flex items-center gap-3 rounded-2xl px-5 py-3 text-sm font-semibold transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[color-mix(in_srgb,var(--lumen-accent-from)_55%,transparent)]"
+        style={{
+          color: live ? 'var(--lumen-status-live-text)' : 'var(--lumen-status-warn-text)',
+          backgroundColor: live ? 'var(--lumen-status-live-bg)' : 'var(--lumen-status-warn-bg)',
+          border: `1px solid ${live ? 'var(--lumen-status-live-border)' : 'var(--lumen-status-warn-border)'}`,
+        }}
+      >
+        <span className="relative flex h-2.5 w-2.5 shrink-0">
+          {live && (
+            <span
+              className="absolute inset-0 animate-ping rounded-full opacity-75"
+              style={{ backgroundColor: 'var(--lumen-status-live-text)' }}
+            />
+          )}
+          <span
+            className="relative h-2.5 w-2.5 rounded-full"
+            style={{
+              backgroundColor: live
+                ? 'var(--lumen-status-live-text)'
+                : 'var(--lumen-status-warn-text)',
+            }}
+          />
+        </span>
+        {live ? 'Recording' : 'Paused'} ·{' '}
+        <span className="lumen-tabular-nums">
+          {mins}:{secs}
+        </span>
+        <span style={{ color: 'var(--lumen-text-tertiary)' }}>· Open live</span>
+      </button>
+    );
+  }
+
+  const busy = status === 'stopping';
+  return (
+    <button
+      type="button"
+      disabled={busy}
+      onClick={() => void resumeOrStart()}
+      title="Start a new recording (⌘N)"
+      className="lumen-btn-primary flex items-center gap-2.5 rounded-2xl px-6 py-3.5 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[color-mix(in_srgb,var(--lumen-accent-from)_55%,transparent)]"
+      style={{
+        background:
+          'linear-gradient(135deg, var(--lumen-accent-from), var(--lumen-accent-via) 52%, var(--lumen-accent-to))',
+        boxShadow: '0 16px 34px -14px var(--lumen-accent-glow)',
+      }}
+    >
+      <svg viewBox="0 0 24 24" fill="currentColor" className="h-4 w-4 shrink-0" aria-hidden="true">
+        <circle cx="12" cy="12" r="9" />
+      </svg>
+      {busy ? 'Please wait…' : 'Start recording'}
+    </button>
+  );
+}
+
+function ErrorBanner({ error, onDismiss }: { error: string; onDismiss: () => void }) {
+  return (
+    <div
+      className="flex items-start gap-3 rounded-xl border px-4 py-3 text-sm"
+      style={{
+        background: 'var(--lumen-status-live-bg)',
+        borderColor: 'var(--lumen-status-live-border)',
+        color: 'var(--lumen-status-live-text)',
+      }}
+    >
+      <svg
+        viewBox="0 0 20 20"
+        fill="currentColor"
+        className="mt-0.5 h-4 w-4 shrink-0"
+        aria-hidden="true"
+      >
+        <path
+          fillRule="evenodd"
+          d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-8-5a.75.75 0 01.75.75v4.5a.75.75 0 01-1.5 0v-4.5A.75.75 0 0110 5zm0 10a1 1 0 100-2 1 1 0 000 2z"
+          clipRule="evenodd"
+        />
+      </svg>
+      <span className="flex-1 leading-relaxed">{error}</span>
+      <button
+        type="button"
+        onClick={onDismiss}
+        className="lumen-interactive-hover shrink-0 rounded-md opacity-60 transition-opacity hover:opacity-100"
+        style={{ color: 'var(--lumen-status-live-text)' }}
+        aria-label="Dismiss"
+      >
+        <svg viewBox="0 0 16 16" fill="currentColor" className="h-3.5 w-3.5" aria-hidden="true">
+          <path d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06z" />
+        </svg>
+      </button>
+    </div>
+  );
+}
+
 function RecentSessions({ onNavigate }: { onNavigate: () => void }) {
   const { sessions, loading } = useSessions();
   const navigate = useNavigate();
   const recent = sessions.slice(0, 5);
 
   return (
-    <div className="space-y-3">
-      <div className="flex items-center justify-between">
-        <h2
-          className="text-sm font-semibold uppercase tracking-wider"
-          style={{ color: 'var(--lumen-text-tertiary)' }}
-        >
-          Recent Sessions
-        </h2>
-        {sessions.length > 0 && (
+    <Section
+      title="Recent sessions"
+      actions={
+        sessions.length > 0 ? (
           <button
             type="button"
             onClick={onNavigate}
@@ -134,86 +208,94 @@ function RecentSessions({ onNavigate }: { onNavigate: () => void }) {
           >
             View all →
           </button>
-        )}
-      </div>
-
+        ) : null
+      }
+    >
       {loading ? (
-        <div className="glass rounded-2xl px-5 py-8 animate-pulse">
-          <div
-            className="h-4 w-36 rounded-md"
-            style={{ backgroundColor: 'var(--lumen-hover-surface)' }}
-          />
-        </div>
+        <GlassCard>
+          <div className="animate-pulse px-5 py-8">
+            <div
+              className="h-4 w-36 rounded-md"
+              style={{ backgroundColor: 'var(--lumen-hover-surface)' }}
+            />
+          </div>
+        </GlassCard>
       ) : recent.length === 0 ? (
-        <div className="glass rounded-2xl px-5 py-8 text-center">
-          <p className="text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
-            Your first recording is one click away.
+        <GlassCard>
+          <p className="px-5 py-8 text-center text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
+            Your recordings will appear here.
           </p>
-        </div>
+        </GlassCard>
       ) : (
-        <div className="glass rounded-2xl divide-y divide-[color:var(--lumen-glass-border)]">
-          {recent.map((s) => {
-            const chip = sessionAudioChip(s);
-            return (
-              <button
-                key={s.id}
-                type="button"
-                onClick={() => navigate(`/sessions/${s.id}`, { state: { session: s } })}
-                className="flex w-full items-center justify-between gap-3 px-5 py-3.5 text-left transition-colors lumen-interactive-hover first:rounded-t-2xl last:rounded-b-2xl"
-              >
-                <span
-                  className="min-w-0 flex-1 truncate text-sm font-medium"
-                  style={{ color: 'var(--lumen-text-primary)' }}
+        <GlassCard>
+          <div className="divide-y divide-[color:var(--lumen-glass-border)]">
+            {recent.map((s) => {
+              const chip = sessionAudioChip(s);
+              return (
+                <button
+                  key={s.id}
+                  type="button"
+                  onClick={() => navigate(`/sessions/${s.id}`, { state: { session: s } })}
+                  className="lumen-interactive-hover flex w-full items-center justify-between gap-3 px-5 py-3.5 text-left transition-colors first:rounded-t-2xl last:rounded-b-2xl"
                 >
-                  {s.title ?? fallbackMeetingTitle(s.id)}
-                </span>
-                <div className="flex shrink-0 items-center gap-2 text-xs">
-                  {chip ? (
-                    <span
-                      className="lumen-pill lumen-pill-info max-w-[7rem] truncate px-2 py-0.5 text-[10px]"
-                      title={chip.title}
-                    >
-                      {chip.short}
-                    </span>
-                  ) : null}
-                  <div
-                    className="flex shrink-0 items-center gap-2.5"
-                    style={{ color: 'var(--lumen-text-tertiary)' }}
+                  <span
+                    className="min-w-0 flex-1 truncate text-sm font-medium"
+                    style={{ color: 'var(--lumen-text-primary)' }}
                   >
-                    {formatVoiceCount(s.speakerCount) && (
-                      <span className="lumen-tabular-nums">{formatVoiceCount(s.speakerCount)}</span>
-                    )}
-                    {s.durationMs != null && (
-                      <span className="lumen-tabular-nums">{formatDuration(s.durationMs)}</span>
-                    )}
-                    <span>{formatSessionDate(s.createdAt)}</span>
+                    {s.title ?? fallbackMeetingTitle(s.id)}
+                  </span>
+                  <div className="flex shrink-0 items-center gap-2 text-xs">
+                    {chip ? (
+                      <span
+                        className="lumen-pill lumen-pill-info max-w-[7rem] truncate px-2 py-0.5 text-[10px]"
+                        title={chip.title}
+                      >
+                        {chip.short}
+                      </span>
+                    ) : null}
+                    <div
+                      className="flex shrink-0 items-center gap-2.5"
+                      style={{ color: 'var(--lumen-text-tertiary)' }}
+                    >
+                      {formatVoiceCount(s.speakerCount) && (
+                        <span className="lumen-tabular-nums">
+                          {formatVoiceCount(s.speakerCount)}
+                        </span>
+                      )}
+                      {s.durationMs != null && (
+                        <span className="lumen-tabular-nums">{formatDuration(s.durationMs)}</span>
+                      )}
+                      <span>{formatSessionDate(s.createdAt)}</span>
+                    </div>
                   </div>
-                </div>
-              </button>
-            );
-          })}
-        </div>
+                </button>
+              );
+            })}
+          </div>
+        </GlassCard>
       )}
-    </div>
+    </Section>
   );
 }
 
 function ComingSoonCard({ title, description }: { title: string; description: string }) {
   return (
-    <div className="glass rounded-2xl p-5 space-y-2">
-      <p
-        className="text-[10px] font-semibold uppercase tracking-widest"
-        style={{ color: 'var(--lumen-text-muted)' }}
-      >
-        Coming soon
-      </p>
-      <h3 className="text-sm font-semibold" style={{ color: 'var(--lumen-text-primary)' }}>
-        {title}
-      </h3>
-      <p className="text-xs leading-relaxed" style={{ color: 'var(--lumen-text-secondary)' }}>
-        {description}
-      </p>
-    </div>
+    <GlassCard>
+      <div className="space-y-2 p-5">
+        <p
+          className="text-[10px] font-semibold uppercase tracking-widest"
+          style={{ color: 'var(--lumen-text-muted)' }}
+        >
+          Coming soon
+        </p>
+        <h3 className="text-sm font-semibold" style={{ color: 'var(--lumen-text-primary)' }}>
+          {title}
+        </h3>
+        <p className="text-xs leading-relaxed" style={{ color: 'var(--lumen-text-secondary)' }}>
+          {description}
+        </p>
+      </div>
+    </GlassCard>
   );
 }
 
@@ -258,51 +340,37 @@ function VoicesLibraryOverviewCard() {
   );
 
   return (
-    <button
-      type="button"
+    <GlassCard
+      interactive
       onClick={() => navigate('/voices-library')}
-      className="glass w-full rounded-2xl p-5 text-left transition-colors lumen-interactive-hover"
+      ariaLabel="Open Voices Library"
     >
-      <div className="flex items-center justify-between">
-        <h3 className="text-sm font-semibold" style={{ color: 'var(--lumen-text-primary)' }}>
-          Voices Library
-        </h3>
-        <span className="text-[11px]" style={{ color: 'var(--lumen-text-tertiary)' }}>
-          Open →
-        </span>
-      </div>
-      {loading ? (
-        <p className="mt-2 text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
-          Loading voices stats…
-        </p>
-      ) : profiles.length === 0 ? (
-        <p className="mt-2 text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
-          No speaker profiles yet. Rename speakers in transcripts to build this library.
-        </p>
-      ) : (
-        <div className="mt-2 grid grid-cols-2 gap-2 text-[11px]">
-          <Stat label="Profiles" value={String(stats.profiles)} />
-          <Stat label="Sessions linked" value={String(stats.sessions)} />
-          <Stat label="Segments linked" value={String(stats.segments)} />
-          <Stat label="Total speaking" value={formatDuration(stats.speakingMs)} />
+      <div className="p-5">
+        <div className="flex items-center justify-between">
+          <h3 className="text-sm font-semibold" style={{ color: 'var(--lumen-text-primary)' }}>
+            Voices Library
+          </h3>
+          <span className="text-[11px]" style={{ color: 'var(--lumen-text-tertiary)' }}>
+            Open →
+          </span>
         </div>
-      )}
-    </button>
-  );
-}
-
-function Stat({ label, value }: { label: string; value: string }) {
-  return (
-    <div
-      className="rounded-md px-2 py-1.5"
-      style={{ background: 'var(--lumen-glass-fill-strong)' }}
-    >
-      <p className="text-[10px]" style={{ color: 'var(--lumen-text-tertiary)' }}>
-        {label}
-      </p>
-      <p className="text-[11px] font-medium" style={{ color: 'var(--lumen-text-primary)' }}>
-        {value}
-      </p>
-    </div>
+        {loading ? (
+          <p className="mt-2 text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
+            Loading voices stats…
+          </p>
+        ) : profiles.length === 0 ? (
+          <p className="mt-2 text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
+            No speaker profiles yet. Rename speakers in transcripts to build this library.
+          </p>
+        ) : (
+          <div className="mt-3 grid grid-cols-2 gap-2">
+            <Stat label="Profiles" value={String(stats.profiles)} />
+            <Stat label="Sessions" value={String(stats.sessions)} />
+            <Stat label="Segments" value={String(stats.segments)} />
+            <Stat label="Speaking" value={formatDuration(stats.speakingMs)} />
+          </div>
+        )}
+      </div>
+    </GlassCard>
   );
 }
