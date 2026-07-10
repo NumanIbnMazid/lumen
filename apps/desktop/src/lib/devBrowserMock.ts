@@ -39,6 +39,58 @@ const MOCK_SETTINGS = {
   accent: 'iris',
 };
 
+// A tiny fixture so the design-QA harness shows POPULATED states (meeting rows,
+// participant avatars, speaker strips) — not only empty states. Not real data.
+const DAY = 86_400_000;
+const BASE = 1_760_000_000_000; // fixed epoch so renders are deterministic
+const MOCK_SESSIONS = [
+  {
+    id: 'mock-1',
+    title: 'Weekly product sync',
+    status: 'complete',
+    createdAt: BASE,
+    startedAt: BASE,
+    endedAt: BASE + 1_920_000,
+    durationMs: 1_920_000,
+    segmentCount: 214,
+    speakerCount: 4,
+    declaredLanguage: 'en',
+    detectedLanguage: 'en',
+  },
+  {
+    id: 'mock-2',
+    title: 'Design review — Liquid Glass',
+    status: 'complete',
+    createdAt: BASE - DAY,
+    startedAt: BASE - DAY,
+    endedAt: BASE - DAY + 2_640_000,
+    durationMs: 2_640_000,
+    segmentCount: 302,
+    speakerCount: 3,
+    declaredLanguage: 'en',
+    detectedLanguage: 'en',
+  },
+  {
+    id: 'mock-3',
+    title: 'Customer call — Acme',
+    status: 'interrupted',
+    createdAt: BASE - 5 * DAY,
+    startedAt: BASE - 5 * DAY,
+    endedAt: BASE - 5 * DAY + 1_080_000,
+    durationMs: 1_080_000,
+    segmentCount: 96,
+    speakerCount: 2,
+    declaredLanguage: 'auto',
+    detectedLanguage: 'es',
+  },
+];
+const MOCK_SPEAKERS = [
+  { id: 'sp-1', meeting_id: 'mock-1', label: 'S1', name: 'Rashid Khan', match_source: 'manual' },
+  { id: 'sp-2', meeting_id: 'mock-1', label: 'S2', name: 'Ada Lovelace', match_source: 'auto' },
+  { id: 'sp-3', meeting_id: 'mock-1', label: 'S3', name: null, match_source: 'unknown' },
+  { id: 'sp-4', meeting_id: 'mock-1', label: 'S4', name: 'Kai', match_source: 'auto' },
+];
+
 function mockInvoke(cmd: string): Promise<unknown> {
   // Event plugin: listen must resolve to a handler id; the rest are inert.
   if (cmd === 'plugin:event|listen') return Promise.resolve(0);
@@ -57,7 +109,13 @@ function mockInvoke(cmd: string): Promise<unknown> {
       supabaseUrlConfigured: true,
     });
   }
-  // Anything that yields a collection → empty; anything else → null. Pages
+  // Sample fixtures so populated states (meeting rows, participant avatars,
+  // speaker strips) are visible for design QA.
+  if (cmd === 'search_meetings') return Promise.resolve(MOCK_SESSIONS);
+  if (cmd === 'get_meeting') return Promise.resolve(MOCK_SESSIONS[0]);
+  if (cmd === 'speakers_list') return Promise.resolve(MOCK_SPEAKERS);
+
+  // Anything else that yields a collection → empty; scalars → null. Pages
   // then render their empty states rather than crashing on undefined.
   if (/^(list_|get_.*(s|list)$)|sessions|meetings|voices|profiles|templates/.test(cmd)) {
     return Promise.resolve([]);
