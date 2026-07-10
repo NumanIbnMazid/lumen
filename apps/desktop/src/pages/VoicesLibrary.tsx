@@ -4,6 +4,7 @@ import { useNavigate } from 'react-router-dom';
 import { SpeakerAvatar } from '../components/SpeakerAvatar.js';
 import { SpeakerIdentityLegend } from '../components/SpeakerIdentityLegend.js';
 import { SpeakerStudioEmptyState } from '../components/SpeakerStudioEmptyState.js';
+import { PageHeader } from '../components/ui/index.js';
 import { formatDuration, formatSessionDate } from '../hooks/useSessions.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
@@ -364,28 +365,21 @@ export function VoicesLibraryPage() {
     <div className="h-full overflow-y-auto px-6 py-5">
       <div className="mx-auto max-w-6xl space-y-4">
         <div className="glass rounded-2xl p-4">
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div className="min-w-0">
-              <h1
-                className="text-2xl font-bold tracking-tight"
-                style={{ color: 'var(--lumen-text-primary)' }}
+          <PageHeader
+            title="Speaker Studio"
+            subtitle="Your voice library across every meeting — name, merge, and repair who said what."
+            actions={
+              <button
+                type="button"
+                onClick={() => setShowWipeConfirm(true)}
+                disabled={wiping}
+                className="lumen-btn-danger rounded-lg px-3 py-2 text-xs disabled:opacity-50"
+                title="Delete every voice profile and disconnect all speakers — local and cloud."
               >
-                Speaker Studio
-              </h1>
-              <p className="mt-1 text-sm" style={{ color: 'var(--lumen-text-secondary)' }}>
-                Your voice library across every meeting — name, merge, and repair who said what.
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => setShowWipeConfirm(true)}
-              disabled={wiping}
-              className="lumen-btn-danger rounded-lg px-3 py-2 text-xs disabled:opacity-50"
-              title="Delete every voice profile and disconnect all speakers — local and cloud."
-            >
-              {wiping ? 'Wiping…' : 'Reset all voice data'}
-            </button>
-          </div>
+                {wiping ? 'Wiping…' : 'Reset all voice data'}
+              </button>
+            }
+          />
           <div className="mt-3 grid grid-cols-2 gap-2 md:grid-cols-4">
             <Stat label="Profiles" value={String(overallStats.profiles)} />
             <Stat label="Sessions linked" value={String(overallStats.sessions)} />

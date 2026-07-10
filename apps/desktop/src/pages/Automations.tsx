@@ -1,3 +1,4 @@
+import { PageHeader } from '../components/ui/index.js';
 import { useSettings } from '../hooks/useSettings.js';
 
 /**
@@ -103,16 +104,10 @@ export function AutomationsView({
   return (
     <div className="mx-auto flex min-h-full w-full max-w-3xl flex-col px-6 py-8">
       <header className="mb-6">
-        <h1
-          className="text-2xl font-bold tracking-tight"
-          style={{ color: 'var(--lumen-text-primary)' }}
-        >
-          Automations
-        </h1>
-        <p className="mt-1 text-sm" style={{ color: 'var(--lumen-text-secondary)' }}>
-          Capture rules, summary templates, and integrations — set them once and let Lumen do the
-          rest.
-        </p>
+        <PageHeader
+          title="Automations"
+          subtitle="Capture rules, summary templates, and integrations — set them once and let Lumen do the rest."
+        />
       </header>
 
       {/* Rules */}
