@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
 import DatePicker from 'react-datepicker';
 import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
@@ -17,7 +17,13 @@ import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import 'react-datepicker/dist/react-datepicker.css';
 import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
 import { availableLanguageCodes, filterSessionsByLanguage } from '../lib/sessionLanguageFilter.js';
-import { SESSION_SORT_OPTIONS, type SessionSortMode, sortSessions } from '../lib/sessionSort.js';
+import {
+  SESSION_SORT_OPTIONS,
+  type SessionSortMode,
+  sessionDateBucket,
+  sortIsChronological,
+  sortSessions,
+} from '../lib/sessionSort.js';
 import { languageLabel } from '../lib/transcriptionLanguageOptions.js';
 
 function buildPageItems(currentPage: number, totalPages: number): Array<number | 'ellipsis'> {
@@ -454,19 +460,35 @@ export function SessionsList() {
                 </label>
               </div>
             )}
-            {paginatedSessions.map((s) => (
-              <SessionCard
-                key={s.id}
-                session={s}
-                isActive={s.id === activeMeetingId}
-                hasSyncConflict={conflictMeetingIds.has(s.id)}
-                selected={selectedIds.includes(s.id)}
-                onToggleSelect={toggleSelect}
-                onClick={() => navigate(`/sessions/${s.id}`, { state: { session: s } })}
-                onRename={reload}
-                onRequestDelete={requestDelete}
-              />
-            ))}
+            {(() => {
+              // Date-group headers (Today / Yesterday / …) when sorted
+              // chronologically — a competitor table-stakes the teardown flagged.
+              const chrono = sortIsChronological(sortMode);
+              const nowMs = Date.now();
+              let prevBucket: string | null = null;
+              return paginatedSessions.map((s) => {
+                const bucket = chrono ? sessionDateBucket(s.createdAt, nowMs) : null;
+                const showHeader = bucket !== null && bucket !== prevBucket;
+                prevBucket = bucket;
+                return (
+                  <Fragment key={s.id}>
+                    {showHeader ? (
+                      <div className="lumen-eyebrow px-1 pt-2 first:pt-0">{bucket}</div>
+                    ) : null}
+                    <SessionCard
+                      session={s}
+                      isActive={s.id === activeMeetingId}
+                      hasSyncConflict={conflictMeetingIds.has(s.id)}
+                      selected={selectedIds.includes(s.id)}
+                      onToggleSelect={toggleSelect}
+                      onClick={() => navigate(`/sessions/${s.id}`, { state: { session: s } })}
+                      onRename={reload}
+                      onRequestDelete={requestDelete}
+                    />
+                  </Fragment>
+                );
+              });
+            })()}
             {totalPages > 1 && (
               <div className="glass rounded-2xl px-4 py-3">
                 <div

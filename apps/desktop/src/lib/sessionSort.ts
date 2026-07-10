@@ -49,3 +49,34 @@ export function sortSessions(sessions: SessionRow[], mode: SessionSortMode): Ses
 
 /** Re-exported for callers that render duration next to a sorted row. */
 export { formatDuration };
+
+/**
+ * Human date bucket for library grouping (Today / Yesterday / This week /
+ * This month / Earlier). Pure — `nowMs` is injected for testability. Buckets
+ * are computed on local calendar boundaries, not rolling 24h windows.
+ */
+export function sessionDateBucket(createdAtMs: number, nowMs: number): string {
+  const startOfDay = (ms: number) => {
+    const d = new Date(ms);
+    d.setHours(0, 0, 0, 0);
+    return d.getTime();
+  };
+  const today = startOfDay(nowMs);
+  const created = startOfDay(createdAtMs);
+  const dayMs = 86_400_000;
+  if (created >= today) return 'Today';
+  if (created >= today - dayMs) return 'Yesterday';
+  if (created >= today - 6 * dayMs) return 'This week';
+  // Same calendar month as today.
+  const now = new Date(nowMs);
+  const c = new Date(createdAtMs);
+  if (c.getFullYear() === now.getFullYear() && c.getMonth() === now.getMonth()) {
+    return 'This month';
+  }
+  return 'Earlier';
+}
+
+/** Date grouping only makes sense for the chronological sort modes. */
+export function sortIsChronological(mode: SessionSortMode): boolean {
+  return mode === 'newest' || mode === 'oldest';
+}

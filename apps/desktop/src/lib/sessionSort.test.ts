@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { SessionRow } from '../hooks/useSessions.js';
-import { type SessionSortMode, sortSessions } from './sessionSort.js';
+import { type SessionSortMode, sessionDateBucket, sortSessions } from './sessionSort.js';
 
 const row = (over: Partial<SessionRow> & Pick<SessionRow, 'id' | 'createdAt'>): SessionRow =>
   ({
@@ -38,5 +38,19 @@ describe('sortSessions', () => {
     const before = rows.map((r) => r.id);
     sortSessions(rows, 'name');
     expect(rows.map((r) => r.id)).toEqual(before);
+  });
+});
+
+describe('sessionDateBucket', () => {
+  const now = new Date(2026, 6, 10, 15, 0, 0).getTime(); // Fri 2026-07-10 15:00 local
+  const at = (y: number, m: number, d: number, h = 10) => new Date(y, m, d, h).getTime();
+
+  it('buckets by local calendar boundaries', () => {
+    expect(sessionDateBucket(at(2026, 6, 10, 9), now)).toBe('Today');
+    expect(sessionDateBucket(at(2026, 6, 9), now)).toBe('Yesterday');
+    expect(sessionDateBucket(at(2026, 6, 6), now)).toBe('This week'); // 4 days ago
+    expect(sessionDateBucket(at(2026, 6, 1), now)).toBe('This month'); // same month, >6d
+    expect(sessionDateBucket(at(2026, 5, 15), now)).toBe('Earlier'); // June
+    expect(sessionDateBucket(at(2025, 6, 10), now)).toBe('Earlier'); // last year
   });
 });
