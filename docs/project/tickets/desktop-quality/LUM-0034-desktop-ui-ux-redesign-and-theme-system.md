@@ -132,3 +132,12 @@ None for planning. Any implementation ticket that changes data shapes must updat
   (phase F build):** surface-by-surface component elevation per the direction doc — Live Meeting
   (streaming reveal + active-speaker pulse tied to LUM-0068 acoustic turns), Library cards, Automations,
   Settings — each driven with `/design-review` screenshots on the running app (owner-in-loop visual QA).
+- 2026-07-10 — **Phase F build (start): first surface elevations (133956f, e7656af).** Meetings Library
+  `SessionCard` now adopts the motion tokens (`--lumen-motion-fast` + `--lumen-ease-out`) and tabular
+  numerals on its duration (SessionDetail header matches). Added **`ActiveSpeakerIndicator`** — the visible
+  payoff of the LUM-0068 diarization work: a token-driven "who's speaking now" chip using the shared
+  match-status vocabulary (Recognised/Confirmed/Unidentified) + an ambient speaking pulse (reduced-motion
+  safe) + semantic `<output>` aria-live; pure-presentational + 4 unit tests, built to the phase-E pattern
+  (build → wire during QA). typecheck + biome + tests green; pushed. **Remaining phase F:** wire
+  ActiveSpeakerIndicator above the Live Meeting transcript + the layout/hierarchy elevations that need the
+  running app for visual iteration.
