@@ -21,6 +21,7 @@ import {
   SESSION_SORT_OPTIONS,
   type SessionSortMode,
   formatVoiceCount,
+  hasActiveSessionFilter,
   sessionDateBucket,
   sortIsChronological,
   sortSessions,
@@ -391,7 +392,14 @@ export function SessionsList() {
         {loading ? (
           <SessionsSkeleton />
         ) : sessions.length === 0 ? (
-          <EmptyState />
+          // A search/date filter that matches nothing is NOT first-run: show a
+          // distinct "no results" state with a way out, so an existing library
+          // never masquerades as an empty one (competitor teardown gap).
+          hasActiveSessionFilter(query, fromDate, toDate) ? (
+            <NoResultsState onClear={clearAllFilters} />
+          ) : (
+            <EmptyState />
+          )
         ) : (
           <div className="space-y-4">
             {selectedIds.length > 0 && (
@@ -931,6 +939,55 @@ function EmptyState() {
           Start a new recording to get started.
         </p>
       </div>
+    </div>
+  );
+}
+
+/**
+ * Shown when a search or date filter matches no sessions (distinct from the
+ * first-run {@link EmptyState}). Offers a one-tap escape back to the full list
+ * so a filtered-to-empty library never reads as "no recordings yet".
+ */
+function NoResultsState({ onClear }: { onClear: () => void }) {
+  return (
+    <div className="glass rounded-2xl px-8 py-16 text-center space-y-4">
+      <div
+        className="mx-auto flex h-12 w-12 items-center justify-center rounded-full"
+        style={{ backgroundColor: 'var(--lumen-hover-surface)' }}
+      >
+        <svg
+          viewBox="0 0 20 20"
+          fill="currentColor"
+          className="h-5 w-5"
+          style={{ color: 'var(--lumen-text-tertiary)' }}
+          aria-hidden="true"
+        >
+          <path
+            fillRule="evenodd"
+            d="M9 3.5a5.5 5.5 0 100 11 5.5 5.5 0 000-11zM2 9a7 7 0 1112.452 4.391l3.328 3.329a.75.75 0 11-1.06 1.06l-3.329-3.328A7 7 0 012 9z"
+            clipRule="evenodd"
+          />
+        </svg>
+      </div>
+      <div>
+        <p className="text-sm font-medium" style={{ color: 'var(--lumen-text-primary)' }}>
+          No sessions match your search
+        </p>
+        <p className="mt-1 text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
+          Try a different term or widen the date range.
+        </p>
+      </div>
+      <button
+        type="button"
+        onClick={onClear}
+        className="lumen-interactive-hover rounded-lg px-3 py-1.5 text-xs font-medium"
+        style={{
+          color: 'var(--lumen-text-secondary)',
+          border: '1px solid var(--lumen-glass-border)',
+        }}
+      >
+        Clear search &amp; filters
+      </button>
     </div>
   );
 }

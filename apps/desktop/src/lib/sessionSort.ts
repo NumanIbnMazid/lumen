@@ -91,3 +91,13 @@ export function sessionDateBucket(createdAtMs: number, nowMs: number): string {
 export function sortIsChronological(mode: SessionSortMode): boolean {
   return mode === 'newest' || mode === 'oldest';
 }
+
+/**
+ * True when any search/date filter is active. Drives the empty-state choice: a
+ * filtered-to-empty library must show a "no results" state (with a way out),
+ * NOT the first-run onboarding, so an existing library never reads as empty.
+ * `query` is trimmed; blank date strings count as no filter.
+ */
+export function hasActiveSessionFilter(query: string, fromDate: string, toDate: string): boolean {
+  return query.trim() !== '' || fromDate !== '' || toDate !== '';
+}
