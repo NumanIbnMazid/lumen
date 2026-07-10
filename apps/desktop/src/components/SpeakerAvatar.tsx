@@ -1,4 +1,9 @@
 import type { CSSProperties } from 'react';
+import {
+  type SpeakerMatchStatus,
+  matchStatusColorVar,
+  matchStatusLabel,
+} from '../lib/speakerDisplay.js';
 import { type SpeakerChrome, speakerColor } from '../lib/transcript.js';
 
 /**
@@ -24,6 +29,14 @@ export interface SpeakerAvatarProps {
   /** Pixel diameter (default 24). */
   size?: number;
   className?: string;
+  /**
+   * Optional acoustic-identity state (LUM-0034 Live-Meeting elevation). When
+   * set, a small corner dot surfaces Recognised / Confirmed / Unidentified
+   * inline — the same vocabulary as {@link SpeakerIdentityLegend} — so the
+   * on-device identity engine's confidence is visible right on the transcript,
+   * not only in Speaker Studio. Omit to render a plain avatar (no dot).
+   */
+  status?: SpeakerMatchStatus;
 }
 
 /**
@@ -40,17 +53,18 @@ export function SpeakerAvatar({
   order,
   size = 24,
   className = '',
+  status,
 }: SpeakerAvatarProps) {
   const chrome: SpeakerChrome = speakerColor(speakerId, order);
   const color =
     typeof chrome.labelStyle.color === 'string'
       ? chrome.labelStyle.color
       : 'var(--lumen-text-secondary)';
-  return (
+  const avatar = (
     <span
       className={[
         'lumen-speaker-avatar inline-flex items-center justify-center rounded-full',
-        className,
+        status ? '' : className,
       ]
         .join(' ')
         .trim()}
@@ -69,6 +83,36 @@ export function SpeakerAvatar({
       aria-hidden="true"
     >
       {speakerInitials(name)}
+    </span>
+  );
+
+  if (!status) return avatar;
+
+  // Corner identity dot: ~30% of the avatar, min 6px, ringed in the surface
+  // colour so it reads on any background. `title` gives hover context; the
+  // chip's own status pill/text carries the label for screen readers.
+  const dot = Math.max(6, Math.round(size * 0.3));
+  return (
+    <span
+      className={['lumen-speaker-avatar-wrap relative inline-flex', className].join(' ').trim()}
+      title={matchStatusLabel(status)}
+      data-identity-status={status}
+    >
+      {avatar}
+      <span
+        aria-hidden="true"
+        className="absolute rounded-full"
+        style={
+          {
+            width: dot,
+            height: dot,
+            right: -1,
+            bottom: -1,
+            backgroundColor: matchStatusColorVar(status),
+            boxShadow: '0 0 0 1.5px var(--lumen-bg-deep)',
+          } as CSSProperties
+        }
+      />
     </span>
   );
 }

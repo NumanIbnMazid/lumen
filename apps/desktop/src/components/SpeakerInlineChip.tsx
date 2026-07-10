@@ -6,6 +6,7 @@ import {
   speakerChipLabel,
   speakerDisplayName,
   speakerIsUnidentified,
+  speakerMatchStatus,
 } from '../lib/speakerDisplay.js';
 import type { SpeakerChrome } from '../lib/transcript.js';
 import { SpeakerAvatar } from './SpeakerAvatar.js';
@@ -126,7 +127,13 @@ export function SpeakerInlineChip({
             setEditing(true);
           }}
         >
-          <SpeakerAvatar name={label} speakerId={speaker.id} order={speakerOrder} size={18} />
+          <SpeakerAvatar
+            name={label}
+            speakerId={speaker.id}
+            order={speakerOrder}
+            size={18}
+            status={speakerMatchStatus(speaker)}
+          />
           <span
             className={`truncate font-semibold ${unidentified ? 'text-xs' : 'text-sm'}`}
             style={{ color: accent }}
