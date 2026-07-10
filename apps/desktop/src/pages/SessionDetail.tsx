@@ -75,8 +75,7 @@ function ParticipantAvatars({ meetingId }: { meetingId: string | null }) {
   const shown = order.slice(0, HEADER_AVATAR_LIMIT);
   const extra = order.length - shown.length;
   return (
-    <div className="flex items-center gap-1.5">
-      <span aria-hidden>·</span>
+    <div className="flex items-center">
       <div className="flex items-center" aria-label={`${speakers.length} speakers`}>
         {shown.map((sid, i) => {
           const s = byId.get(sid);
@@ -106,6 +105,22 @@ function ParticipantAvatars({ meetingId }: { meetingId: string | null }) {
           </span>
         ) : null}
       </div>
+    </div>
+  );
+}
+
+/** One labelled cell in the session overview bar — a tiny eyebrow over its
+ *  value, all values baseline-aligned to a shared height. */
+function OverviewStat({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <div className="flex flex-col gap-1">
+      <span
+        className="text-[10px] font-semibold uppercase tracking-wider"
+        style={{ color: 'var(--lumen-text-muted)' }}
+      >
+        {label}
+      </span>
+      <span className="flex h-6 items-center text-sm">{children}</span>
     </div>
   );
 }
@@ -521,36 +536,39 @@ export function SessionDetail() {
               </button>
             )}
           </div>
-          <div
-            className="flex items-center gap-2.5 text-xs"
-            style={{ color: 'var(--lumen-text-tertiary)' }}
-          >
-            <span>{formatSessionDate(session.createdAt)}</span>
-            {session.durationMs != null && (
-              <>
-                <span>·</span>
-                <span className="lumen-tabular-nums">{formatDuration(session.durationMs)}</span>
-              </>
-            )}
+          {/* Overview bar — the session's key properties as a scannable glass
+              strip, carrying the bento language onto the reading surface. */}
+          <div className="glass mt-1.5 flex flex-wrap items-center gap-x-8 gap-y-3 rounded-2xl px-5 py-3">
+            <OverviewStat label="Recorded">
+              <span style={{ color: 'var(--lumen-text-secondary)' }}>
+                {formatSessionDate(session.createdAt)}
+              </span>
+            </OverviewStat>
+            {session.durationMs != null ? (
+              <OverviewStat label="Length">
+                <span
+                  className="lumen-tabular-nums"
+                  style={{ color: 'var(--lumen-text-secondary)' }}
+                >
+                  {formatDuration(session.durationMs)}
+                </span>
+              </OverviewStat>
+            ) : null}
             {/* Per-meeting spoken language (LUM-0054). Hidden for legacy meetings that
                 predate language tracking (declaredLanguage absent). */}
             {session.declaredLanguage ? (
-              <LanguageChip
-                selected={session.declaredLanguage}
-                detected={session.detectedLanguage ?? null}
-              />
+              <OverviewStat label="Language">
+                <LanguageChip
+                  selected={session.declaredLanguage}
+                  detected={session.detectedLanguage ?? null}
+                />
+              </OverviewStat>
             ) : null}
-            {!isLive ? <ParticipantAvatars meetingId={id ?? null} /> : null}
-            {/* Segment count intentionally hidden per product decision.
-                Keep this block commented for quick restore if needed. */}
-            {/*
-            {session.segmentCount > 0 && (
-              <>
-                <span>·</span>
-                <span>{session.segmentCount} segments</span>
-              </>
-            )}
-            */}
+            {!isLive ? (
+              <OverviewStat label="Speakers">
+                <ParticipantAvatars meetingId={id ?? null} />
+              </OverviewStat>
+            ) : null}
           </div>
         </div>
 
