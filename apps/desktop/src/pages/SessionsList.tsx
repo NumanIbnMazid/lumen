@@ -291,7 +291,7 @@ export function SessionsList() {
                     key={p.days}
                     type="button"
                     onClick={() => applyDatePreset(p.days)}
-                    className="rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors lumen-interactive-hover"
+                    className="rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors lumen-interactive-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[color-mix(in_srgb,var(--lumen-accent-from)_55%,transparent)]"
                     style={{ color: 'var(--lumen-text-secondary)' }}
                   >
                     {p.label}
@@ -305,7 +305,7 @@ export function SessionsList() {
                 <button
                   type="button"
                   onClick={clearAllFilters}
-                  className="rounded-lg px-2 py-1 text-[11px] font-medium lumen-interactive-hover"
+                  className="rounded-lg px-2 py-1 text-[11px] font-medium lumen-interactive-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[color-mix(in_srgb,var(--lumen-accent-from)_55%,transparent)]"
                   style={{ color: 'var(--lumen-text-tertiary)' }}
                 >
                   Clear all
