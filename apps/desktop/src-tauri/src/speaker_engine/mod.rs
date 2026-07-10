@@ -855,7 +855,25 @@ impl SpeakerEngine {
                 profile_id: best_profile.to_string(),
                 cosine: best_cos,
             },
-            gates::AcousticVerdict::Unknown => LibraryMatchVerdict::Unknown,
+            // Log WHY a cluster with a real centroid stayed unnamed. This is the
+            // answer to "the local engine embeds but never names" (the Soniox /
+            // no-wire-echo path): a best cosine just under `match_threshold`
+            // means the enrolled voice IS this speaker but enrollment and live
+            // centroids are slightly misaligned (tune the floor / enrollment);
+            // a far-lower best cosine means the enrolled voices simply are not
+            // the people in this meeting and "Speaker N" is correct.
+            gates::AcousticVerdict::Unknown => {
+                log::info!(
+                    "[speaker-engine] cluster {cluster_id} unnamed: best cosine {best_cos:.3} \
+                     vs '{best_profile}' (runner-up {second:.3}, floor {:.2}, margin {:.2}, \
+                     {} candidate voices, {} obs) — no confident library match",
+                    self.match_threshold,
+                    gates::MIN_ACOUSTIC_RUNNER_UP_MARGIN,
+                    candidates.len(),
+                    c.embedding_count,
+                );
+                LibraryMatchVerdict::Unknown
+            }
         }
     }
 
