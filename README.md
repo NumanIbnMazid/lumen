@@ -28,14 +28,21 @@ Standard UI terms:
 
 ## Table of contents
 
-1. [Prerequisites](#prerequisites)
-2. [First-time setup](#first-time-setup)
-3. [Running the app](#running-the-app)
-4. [Configuration](#configuration)
-5. [Architecture](#architecture)
-6. [Project structure](#project-structure)
-7. [Development workflow](#development-workflow)
-8. [Documentation](#documentation)
+- [Lumen — AI meeting companion (desktop)](#lumen--ai-meeting-companion-desktop)
+  - [Product terminology](#product-terminology)
+  - [Table of contents](#table-of-contents)
+  - [Prerequisites](#prerequisites)
+  - [First-time setup](#first-time-setup)
+  - [Running the app](#running-the-app)
+    - [Option A — Convenience script (recommended for dev)](#option-a--convenience-script-recommended-for-dev)
+    - [Option B — Desktop package directly](#option-b--desktop-package-directly)
+    - [Production build](#production-build)
+  - [Configuration](#configuration)
+  - [Architecture](#architecture)
+  - [Project structure](#project-structure)
+  - [Development workflow](#development-workflow)
+    - [Versioning \& GitHub releases](#versioning--github-releases)
+  - [Documentation](#documentation)
 
 ---
 
