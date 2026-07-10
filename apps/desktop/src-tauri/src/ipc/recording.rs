@@ -150,6 +150,36 @@ pub fn start_recording(
         let _ = db.permanently_delete_meeting(&meeting_id);
         return Err(e.to_string());
     }
+
+    // Seed the enrolled voice library into the live acoustic engine (LUM-0072)
+    // so vendor-agnostic recognition can name known voices from turn one. This
+    // is what makes cross-session speaker identity work on Soniox / ElevenLabs,
+    // which — unlike Speechmatics — have no vendor-side enrollment echo. Only
+    // embeddings for the CURRENT embedder tag are loaded (stale CAM++ vectors
+    // are filtered out by the DB query), so a model swap can't poison matching.
+    {
+        use crate::speaker_engine::embedder::EMBEDDING_MODEL_TAG;
+        let profiles = db
+            .get_voice_profile_acoustic_embeddings(EMBEDDING_MODEL_TAG)
+            .unwrap_or_default();
+        if !profiles.is_empty() {
+            let count = profiles.len();
+            let names: Vec<(String, String)> = profiles
+                .iter()
+                .map(|(id, name, _)| (id.clone(), name.clone()))
+                .collect();
+            let embeddings: Vec<(String, Vec<f32>)> =
+                profiles.into_iter().map(|(id, _, emb)| (id, emb)).collect();
+            let negatives = db
+                .list_voice_profile_negative_embeddings(EMBEDDING_MODEL_TAG)
+                .unwrap_or_default();
+            handle.seed_active_voice_library(embeddings, names, negatives);
+            log::info!(
+                "[lumen] seeded {count} enrolled voice(s) into the acoustic engine (vendor-agnostic recognition)"
+            );
+        }
+    }
+
     crate::cloud::usage::reset_live_stt_session();
 
     // Lengthen the cloud-sync debounce before any live transcript rows enqueue so the
