@@ -221,7 +221,7 @@ export function SessionsList() {
           }
         />
 
-        <div className="glass rounded-2xl p-3">
+        <div className="glass space-y-3 rounded-2xl p-3">
           <div className="grid gap-2 md:grid-cols-4">
             <input
               type="text"
@@ -260,59 +260,60 @@ export function SessionsList() {
               minDate={fromDate || undefined}
             />
           </div>
-          <div className="mt-2 flex items-center justify-between">
+          <p className="text-[11px] leading-relaxed" style={{ color: 'var(--lumen-text-muted)' }}>
+            Intelligent search checks titles, transcript text, summaries, and speaker names.
+          </p>
+
+          <div
+            className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3 border-t pt-3"
+            style={{ borderTopColor: 'var(--lumen-glass-border)' }}
+          >
+            {/* Quick date ranges — a segmented pill group. */}
             <div className="flex items-center gap-2">
-              <p className="text-xs" style={{ color: 'var(--lumen-text-tertiary)' }}>
-                Intelligent search checks titles, transcript text, summaries, and speaker names.
-              </p>
-              <div className="hidden md:flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => applyDatePreset(0)}
-                  className="rounded-lg px-2 py-1 text-[11px] lumen-interactive-hover"
-                  style={{ color: 'var(--lumen-text-secondary)' }}
-                >
-                  Today
-                </button>
-                <button
-                  type="button"
-                  onClick={() => applyDatePreset(7)}
-                  className="rounded-lg px-2 py-1 text-[11px] lumen-interactive-hover"
-                  style={{ color: 'var(--lumen-text-secondary)' }}
-                >
-                  Last 7 days
-                </button>
-                <button
-                  type="button"
-                  onClick={() => applyDatePreset(30)}
-                  className="rounded-lg px-2 py-1 text-[11px] lumen-interactive-hover"
-                  style={{ color: 'var(--lumen-text-secondary)' }}
-                >
-                  Last 30 days
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setFromDate('');
-                    setToDate('');
-                    setPage(1);
-                  }}
-                  className="rounded-lg px-2 py-1 text-[11px] lumen-interactive-hover"
-                  style={{ color: 'var(--lumen-text-tertiary)' }}
-                >
-                  Clear
-                </button>
+              <span
+                className="hidden text-[10px] font-semibold uppercase tracking-wider sm:inline"
+                style={{ color: 'var(--lumen-text-muted)' }}
+              >
+                Range
+              </span>
+              <div
+                className="inline-flex items-center gap-0.5 rounded-xl p-0.5"
+                style={{ backgroundColor: 'var(--lumen-hover-surface)' }}
+              >
+                {(
+                  [
+                    { label: 'Today', days: 0 },
+                    { label: '7 days', days: 7 },
+                    { label: '30 days', days: 30 },
+                  ] as const
+                ).map((p) => (
+                  <button
+                    key={p.days}
+                    type="button"
+                    onClick={() => applyDatePreset(p.days)}
+                    className="rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors lumen-interactive-hover"
+                    style={{ color: 'var(--lumen-text-secondary)' }}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+              {searchInput.trim() !== '' ||
+              fromDate !== '' ||
+              toDate !== '' ||
+              languageFilter !== '' ? (
                 <button
                   type="button"
                   onClick={clearAllFilters}
-                  className="rounded-lg px-2 py-1 text-[11px] lumen-interactive-hover"
-                  style={{ color: 'var(--lumen-text-secondary)' }}
+                  className="rounded-lg px-2 py-1 text-[11px] font-medium lumen-interactive-hover"
+                  style={{ color: 'var(--lumen-text-tertiary)' }}
                 >
                   Clear all
                 </button>
-              </div>
+              ) : null}
             </div>
-            <div className="flex items-center gap-3">
+
+            <div className="flex flex-wrap items-center gap-3">
               {availableLanguages.length > 0 && (
                 <label
                   className="inline-flex items-center gap-2 text-xs"
