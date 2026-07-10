@@ -1203,6 +1203,7 @@ export function LiveTranscript({
                     sentence: s,
                     speakerName,
                     color,
+                    order,
                     displayMs,
                     formatTime,
                     isLatest,
