@@ -1,3 +1,8 @@
+/// Voiceprint cross-device sync crypto (LUM-0073b): DEK-based AEAD + Argon2id
+/// escrow, distinct from the device-local file key above. Crypto core only —
+/// DB/sync/keychain wiring lands in later slices.
+pub mod voiceprint;
+
 use std::{
     io::Write,
     path::{Path, PathBuf},
