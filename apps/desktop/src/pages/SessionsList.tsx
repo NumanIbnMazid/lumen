@@ -215,7 +215,11 @@ export function SessionsList() {
           title="Meetings"
           subtitle={
             <>
-              {languageFilter ? `${visibleSessions.length} of ${sessions.length}` : sessions.length}{' '}
+              <span className="lumen-tabular-nums">
+                {languageFilter
+                  ? `${visibleSessions.length} of ${sessions.length}`
+                  : sessions.length}
+              </span>{' '}
               {sessions.length === 1 && !languageFilter ? 'meeting' : 'meetings'}
             </>
           }
@@ -524,10 +528,11 @@ export function SessionsList() {
                     type="button"
                     onClick={() => setPage((p) => Math.max(1, p - 1))}
                     disabled={safePage === 1}
+                    aria-label="Previous page"
                     className="rounded-lg px-2 py-1 text-xs font-medium lumen-interactive-hover disabled:opacity-40 disabled:cursor-not-allowed"
                     style={{ color: 'var(--lumen-text-secondary)' }}
                   >
-                    ‹
+                    <span aria-hidden="true">‹</span>
                   </button>
                   {(() => {
                     let ellipsisSeq = 0;
@@ -569,10 +574,11 @@ export function SessionsList() {
                     type="button"
                     onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
                     disabled={safePage === totalPages}
+                    aria-label="Next page"
                     className="rounded-lg px-2 py-1 text-xs font-medium lumen-interactive-hover disabled:opacity-40 disabled:cursor-not-allowed"
                     style={{ color: 'var(--lumen-text-secondary)' }}
                   >
-                    ›
+                    <span aria-hidden="true">›</span>
                   </button>
                 </nav>
               </div>
