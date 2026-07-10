@@ -16,10 +16,7 @@ import { sessionAudioChip } from '../lib/deviceDisplay.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import 'react-datepicker/dist/react-datepicker.css';
 import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
-import {
-  availableLanguageCodes,
-  filterSessionsByLanguage,
-} from '../lib/sessionLanguageFilter.js';
+import { availableLanguageCodes, filterSessionsByLanguage } from '../lib/sessionLanguageFilter.js';
 import { languageLabel } from '../lib/transcriptionLanguageOptions.js';
 
 function buildPageItems(currentPage: number, totalPages: number): Array<number | 'ellipsis'> {
@@ -630,7 +627,13 @@ function SessionCard({
   );
 
   return (
-    <div className="group glass rounded-2xl transition-all active:scale-[0.995] relative overflow-hidden lumen-interactive-hover">
+    <div
+      className="group glass rounded-2xl transition-all active:scale-[0.995] relative overflow-hidden lumen-interactive-hover"
+      style={{
+        transitionDuration: 'var(--lumen-motion-fast)',
+        transitionTimingFunction: 'var(--lumen-ease-out)',
+      }}
+    >
       {!renaming && (
         <button
           type="button"
@@ -683,7 +686,7 @@ function SessionCard({
             {session.durationMs != null && (
               <>
                 <span>·</span>
-                <span>{formatDuration(session.durationMs)}</span>
+                <span className="lumen-tabular-nums">{formatDuration(session.durationMs)}</span>
               </>
             )}
             {session.declaredLanguage ? (
