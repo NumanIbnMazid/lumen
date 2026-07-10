@@ -47,6 +47,16 @@ function mockInvoke(cmd: string): Promise<unknown> {
   if (cmd === 'get_settings' || cmd === 'get_settings_boot' || cmd === 'save_settings') {
     return Promise.resolve(MOCK_SETTINGS);
   }
+  // Configured-but-signed-out so the sign-in form (not the "not configured"
+  // fallback) renders for design QA.
+  if (cmd === 'get_supabase_auth_status') {
+    return Promise.resolve({
+      signedIn: false,
+      userId: null,
+      userEmail: null,
+      supabaseUrlConfigured: true,
+    });
+  }
   // Anything that yields a collection → empty; anything else → null. Pages
   // then render their empty states rather than crashing on undefined.
   if (/^(list_|get_.*(s|list)$)|sessions|meetings|voices|profiles|templates/.test(cmd)) {

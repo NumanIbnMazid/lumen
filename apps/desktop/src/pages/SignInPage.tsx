@@ -14,6 +14,54 @@ const primaryCtaStyle: CSSProperties = {
   boxShadow: '0 10px 28px -12px var(--lumen-accent-glow)',
 };
 
+/**
+ * Privacy assurance chips (research: the #1 trust element for a privacy-first
+ * recorder — surface what's collected / kept local before asking to sign in).
+ * Lumen's real differentiator: recordings + acoustic identity stay on-device.
+ */
+function PrivacyAssurance() {
+  const items = [
+    {
+      icon: 'M12 2 4 5v6c0 5 3.4 8.3 8 9 4.6-.7 8-4 8-9V5l-8-3z',
+      label: 'Recordings stay on this device',
+    },
+    {
+      icon: 'M12 3a4 4 0 0 0-4 4v3a4 4 0 0 0 8 0V7a4 4 0 0 0-4-4zM6 11a6 6 0 0 0 12 0h-1.5a4.5 4.5 0 0 1-9 0H6z',
+      label: 'On-device speaker ID',
+    },
+    {
+      icon: 'M12 2 4 5v6c0 5 3.4 8.3 8 9 4.6-.7 8-4 8-9V5l-8-3zm-1 13-3-3 1.4-1.4L11 12.2l4.6-4.6L17 9l-6 6z',
+      label: 'Never trained on your data',
+    },
+  ];
+  return (
+    <ul className="flex flex-wrap gap-2" aria-label="Privacy assurances">
+      {items.map((it) => (
+        <li
+          key={it.label}
+          className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium"
+          style={{
+            background: 'var(--lumen-glass-fill-strong)',
+            border: '1px solid var(--lumen-glass-border)',
+            color: 'var(--lumen-text-secondary)',
+          }}
+        >
+          <svg
+            viewBox="0 0 24 24"
+            fill="currentColor"
+            className="h-3.5 w-3.5 shrink-0"
+            style={{ color: 'var(--lumen-status-success-text)' }}
+            aria-hidden="true"
+          >
+            <path d={it.icon} />
+          </svg>
+          {it.label}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 function SignInHero() {
   return (
     <div
@@ -290,6 +338,8 @@ export function SignInPage() {
               Google again - Lumen will start a fresh sign-in.
             </p>
           </div>
+
+          <PrivacyAssurance />
 
           <div className="space-y-5">
             <button
