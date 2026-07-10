@@ -31,6 +31,12 @@ pub struct AcousticEngineStatus {
     pub embedder_loaded: AtomicBool,
     pub segmenter_loaded: AtomicBool,
     pub turns_embedded: AtomicU64,
+    /// Turns the engine could NOT embed because the tap had no audio for the
+    /// vendor's timestamp range (LUM-0073c). High relative to `turns_embedded`
+    /// means the tap clock and the vendor's segment times disagree — the acoustic
+    /// engine is starved and identity silently falls back to vendor labels. This
+    /// is the tell for the Soniox-relay path.
+    pub extract_misses: AtomicU64,
 }
 
 /// Point-in-time view of [`AcousticEngineStatus`] for IPC / UI.
@@ -45,6 +51,9 @@ pub struct AcousticDiagnostics {
     pub segmenter_loaded: bool,
     /// Turns successfully embedded so far this session.
     pub turns_embedded: u64,
+    /// Turns dropped because the tap had no audio for the vendor's timestamps
+    /// (tap-clock vs vendor-clock disagreement — the Soniox-relay symptom).
+    pub extract_misses: u64,
     /// Enrolled voice-library profiles loaded into the engine at session start.
     pub voices_loaded: usize,
 }
@@ -56,6 +65,7 @@ impl AcousticEngineStatus {
             embedder_loaded: self.embedder_loaded.load(Ordering::Relaxed),
             segmenter_loaded: self.segmenter_loaded.load(Ordering::Relaxed),
             turns_embedded: self.turns_embedded.load(Ordering::Relaxed),
+            extract_misses: self.extract_misses.load(Ordering::Relaxed),
             voices_loaded,
         }
     }
@@ -197,7 +207,22 @@ fn worker_loop(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>, rx: R
             break; // session torn down
         };
         let Some(pcm) = tap.extract_range_ms(job.start_ms, job.end_ms) else {
-            continue; // evicted or ahead of stream — evidence lost, not fatal
+            // Evicted or ahead of stream — evidence lost, not fatal. Counted so
+            // the diagnostic can show a starved engine (tap-clock vs vendor-clock
+            // disagreement, the Soniox-relay failure mode) instead of a silent
+            // drop. Sampled to the log so a persistent mismatch is visible.
+            if let Some(s) = &status {
+                let n = s.extract_misses.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 3 || n % 25 == 0 {
+                    log::warn!(
+                        "[speaker-embedder] tap had no audio for {}..{}ms (miss #{n}) — \
+                         acoustic engine starved; identity falls back to vendor labels",
+                        job.start_ms,
+                        job.end_ms
+                    );
+                }
+            }
+            continue;
         };
         let pcm_16k = crate::audio::resample_to_16k(&pcm, tap.sample_rate());
 
