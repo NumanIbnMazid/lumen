@@ -88,7 +88,9 @@ export function mergeEffectiveConfig(args: {
       override.acousticMatchThreshold ??
       global.acousticMatchThreshold ??
       plan.acousticMatchThreshold ??
-      0.7,
+      // LUM-0071/0073: WeSpeaker ResNet34-LM floor (was 0.70 for CAM++, which
+      // gated the whole acoustic identity layer off). Field-verified 2026-07-11.
+      0.45,
     postMeetingBatchEnabled:
       override.postMeetingBatchEnabled ??
       global.postMeetingBatchEnabled ??

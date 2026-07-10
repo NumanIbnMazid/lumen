@@ -46,5 +46,5 @@ insert into public.provider_rate_card (id, provider, sku, unit, unit_cost_usd, s
 on conflict (id) do nothing;
 
 insert into public.app_config (id, recap_model, chat_model, max_speakers, speaker_threshold, acoustic_match_threshold)
-values (1, 'gpt-5-nano', 'gemini-2.5-flash-lite', 12, 0.82, 0.70)
+values (1, 'gpt-5-nano', 'gemini-2.5-flash-lite', 12, 0.82, 0.45)
 on conflict (id) do nothing;
