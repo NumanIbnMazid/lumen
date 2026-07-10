@@ -103,7 +103,10 @@ export function AutomationsView({
   return (
     <div className="mx-auto flex min-h-full w-full max-w-3xl flex-col px-6 py-8">
       <header className="mb-6">
-        <h1 className="text-xl font-semibold" style={{ color: 'var(--lumen-text-primary)' }}>
+        <h1
+          className="text-2xl font-bold tracking-tight"
+          style={{ color: 'var(--lumen-text-primary)' }}
+        >
           Automations
         </h1>
         <p className="mt-1 text-sm" style={{ color: 'var(--lumen-text-secondary)' }}>
