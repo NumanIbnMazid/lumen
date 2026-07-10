@@ -4,8 +4,13 @@ import App from './App';
 import { AppErrorBoundary } from './components/AppErrorBoundary.js';
 import { ThemeProvider } from './components/ThemeProvider.js';
 import { SettingsProvider } from './hooks/useSettings.js';
+import { installDevBrowserMock } from './lib/devBrowserMock.js';
 import { installGlobalErrorHandlers } from './lib/globalErrorHandlers.js';
 import './index.css';
+
+// Dev-only: when running in a plain browser (no Tauri bridge), stub the IPC so
+// the UI renders for design QA. No-ops in the real app and in prod builds.
+installDevBrowserMock();
 
 const isPulse = new URLSearchParams(window.location.search).has('pulse');
 if (isPulse) {

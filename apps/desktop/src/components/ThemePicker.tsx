@@ -92,10 +92,10 @@ export function ThemePicker({ value, onChange, onPreviewStart, onPreviewEnd }: P
             onMouseEnter={() => onPreviewStart?.(tile.key)}
             onMouseLeave={() => onPreviewEnd?.()}
             className={[
-              'relative flex flex-col items-center gap-1.5 rounded-xl p-1.5 transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400',
+              'relative flex flex-col items-center gap-1.5 rounded-xl p-1.5 transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[color-mix(in_srgb,var(--lumen-accent-from)_60%,transparent)]',
               selected
-                ? 'ring-2 ring-indigo-400 ring-offset-2 ring-offset-transparent'
-                : 'ring-1 ring-white/10 hover:ring-white/20',
+                ? 'ring-2 ring-[color-mix(in_srgb,var(--lumen-accent-from)_70%,transparent)] ring-offset-2 ring-offset-transparent'
+                : 'ring-1 ring-[var(--lumen-glass-border)] hover:ring-[var(--lumen-glass-border-strong)]',
             ].join(' ')}
             tabIndex={selected ? 0 : -1}
             onFocus={() => onPreviewStart?.(tile.key)}
