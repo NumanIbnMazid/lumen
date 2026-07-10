@@ -1,6 +1,7 @@
 import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { SpeakerAvatar } from '../components/SpeakerAvatar.js';
 import { SpeakerIdentityLegend } from '../components/SpeakerIdentityLegend.js';
 import { SpeakerStudioEmptyState } from '../components/SpeakerStudioEmptyState.js';
 import { formatDuration, formatSessionDate } from '../hooks/useSessions.js';
@@ -80,6 +81,11 @@ export function VoicesLibraryPage() {
     if (!q) return profiles;
     return profiles.filter((p) => p.name.toLowerCase().includes(q));
   }, [profiles, query]);
+
+  // Stable colour order for the profile avatars: index in the full library
+  // list drives the palette slot, so each named voice keeps the SAME colour as
+  // its transcript chips (speakerColor hashes ids not present in the order).
+  const profileOrder = useMemo(() => profiles.map((p) => p.id), [profiles]);
 
   const pagedProfiles = useMemo(() => {
     const totalPages = Math.max(1, Math.ceil(filteredProfiles.length / profilesPageSize));
@@ -485,21 +491,32 @@ export function VoicesLibraryPage() {
                       key={p.id}
                       type="button"
                       onClick={() => setSelectedId(p.id)}
-                      className="w-full rounded-lg px-3 py-2 text-left lumen-interactive-hover"
+                      className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left lumen-interactive-hover"
                       style={{
                         background:
                           selectedId === p.id ? 'var(--lumen-glass-fill-strong)' : 'transparent',
                       }}
                     >
-                      <p
-                        className="truncate text-sm"
-                        style={{ color: 'var(--lumen-text-primary)' }}
-                      >
-                        {p.name}
-                      </p>
-                      <p className="text-[11px]" style={{ color: 'var(--lumen-text-muted)' }}>
-                        {p.sessionsAttended} sessions · {formatDuration(p.totalSpeakingMs)}
-                      </p>
+                      <SpeakerAvatar
+                        name={p.name}
+                        speakerId={p.id}
+                        order={profileOrder}
+                        size={26}
+                      />
+                      <span className="min-w-0 flex-1">
+                        <span
+                          className="block truncate text-sm"
+                          style={{ color: 'var(--lumen-text-primary)' }}
+                        >
+                          {p.name}
+                        </span>
+                        <span
+                          className="block text-[11px]"
+                          style={{ color: 'var(--lumen-text-muted)' }}
+                        >
+                          {p.sessionsAttended} sessions · {formatDuration(p.totalSpeakingMs)}
+                        </span>
+                      </span>
                     </button>
                   ))}
                 </div>
@@ -524,6 +541,12 @@ export function VoicesLibraryPage() {
               ) : (
                 <div className="space-y-4">
                   <div className="flex flex-wrap items-center gap-2">
+                    <SpeakerAvatar
+                      name={selected.name}
+                      speakerId={selected.id}
+                      order={profileOrder}
+                      size={34}
+                    />
                     <input
                       value={draftName}
                       onChange={(e) => setDraftName(e.target.value)}
