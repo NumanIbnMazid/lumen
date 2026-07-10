@@ -9,6 +9,7 @@ import { LiveCaptionsQuotaBanner } from '../components/LiveCaptionsQuotaBanner.j
 import { LiveTranscript } from '../components/LiveTranscript.js';
 import { SessionAssistant } from '../components/SessionAssistant.js';
 import { SessionRecapTab } from '../components/SessionRecapTab.js';
+import { SpeakerAvatar } from '../components/SpeakerAvatar.js';
 import { SpeakerManagementPanel } from '../components/SpeakerManagementPanel.js';
 import { SyncConflictsBanner } from '../components/SyncConflictsBanner.js';
 import { useCloudEntitlements } from '../hooks/useCloudEntitlements.js';
@@ -43,6 +44,7 @@ import {
   locationStateWithoutRecapJump,
   readRecapJumpMsFromLocationState,
 } from '../lib/recapJumpNavigation.js';
+import { speakerChipLabel, stableSpeakerOrder } from '../lib/speakerDisplay.js';
 import { groupIntoSentences } from '../lib/transcript.js';
 import { userMessageForQuotaReason } from '../lib/userFacingError.js';
 
@@ -57,6 +59,56 @@ const TAB_DEFINITIONS: ReadonlyArray<{ id: Tab; label: string }> = [
   { id: 'audioPlayback', label: 'Audio Playback' },
   { id: 'videoPlayback', label: 'Video Playback' },
 ];
+
+/**
+ * Overlapping participant-avatar stack for the session header (research: a
+ * detail header should show who was in the meeting at a glance). Colour-coded
+ * per speaker, sharing the transcript's palette + "Speaker N" numbering.
+ * Isolated in its own component so `useSpeakers` doesn't re-render the header.
+ */
+const HEADER_AVATAR_LIMIT = 5;
+function ParticipantAvatars({ meetingId }: { meetingId: string | null }) {
+  const { speakers } = useSpeakers(meetingId);
+  const order = useMemo(() => stableSpeakerOrder(speakers), [speakers]);
+  const byId = useMemo(() => new Map(speakers.map((s) => [s.id, s])), [speakers]);
+  if (speakers.length === 0) return null;
+  const shown = order.slice(0, HEADER_AVATAR_LIMIT);
+  const extra = order.length - shown.length;
+  return (
+    <div className="flex items-center gap-1.5">
+      <span aria-hidden>·</span>
+      <div className="flex items-center" aria-label={`${speakers.length} speakers`}>
+        {shown.map((sid, i) => {
+          const s = byId.get(sid);
+          if (!s) return null;
+          const label = speakerChipLabel(s, order);
+          return (
+            <span
+              key={sid}
+              className={i > 0 ? '-ml-1.5' : ''}
+              style={{ zIndex: shown.length - i }}
+              title={label}
+            >
+              <SpeakerAvatar name={label} speakerId={s.id} order={order} size={22} />
+            </span>
+          );
+        })}
+        {extra > 0 ? (
+          <span
+            className="-ml-1.5 flex h-[22px] items-center justify-center rounded-full px-1.5 text-[10px] font-medium"
+            style={{
+              background: 'var(--lumen-glass-fill-strong)',
+              border: '1px solid var(--lumen-glass-border)',
+              color: 'var(--lumen-text-tertiary)',
+            }}
+          >
+            +{extra}
+          </span>
+        ) : null}
+      </div>
+    </div>
+  );
+}
 
 /**
  * Memoised tab strip — re-renders only when `activeTab` or `setTab` changes.
@@ -488,6 +540,7 @@ export function SessionDetail() {
                 detected={session.detectedLanguage ?? null}
               />
             ) : null}
+            {!isLive ? <ParticipantAvatars meetingId={id ?? null} /> : null}
             {/* Segment count intentionally hidden per product decision.
                 Keep this block commented for quick restore if needed. */}
             {/*
