@@ -102,7 +102,33 @@ The voice profile row already syncs (`id, name, ...`); the **acoustic embedding 
   handled locally by the model-tag filter (LUM-0072) — they simply need re-naming once to seed a
   ResNet34 centroid. Cross-device inherits the same tag guard: never sync/match across generations.
 
-## Immediate, ungated companion (LUM-0073c)
+## Track B — crypto design (from /cso investigation, 2026-07-11)
+
+Grounded in the code: embedding is 1024 bytes (`db/mod.rs` `embedding_to_blob`); not synced today
+(`VoiceProfilePushRow` carries only id/name/timestamps); crypto is ring AES-256-GCM with a
+**device-local** key at `~/.lumen/dev.key`, `Aad::empty()`; auth is Supabase GoTrue (password AND
+OAuth/PKCE); an OS keychain (`keyring` v3) is already wired.
+
+- **Key derivation:** generate one random 256-bit **DEK** at opt-in. Wrap it (i) per-device with a
+  device key in the OS keychain, and (ii) an **escrow** copy wrapped by
+  `KEK = Argon2id(recovery_passphrase, per-user salt)`. Server stores only the opaque escrow blob.
+  Reject password-derived keys — most users are OAuth (passwordless), so a password KDF strands them.
+- **Encryption:** reuse ring AES-256-GCM keyed by the **DEK**; fresh 12-byte OsRng nonce;
+  **AAD = `profile_id ‖ model_tag`** (not empty) so a swapped ciphertext fails the tag. Persist
+  `[nonce‖ct‖tag]` in a new synced column `encrypted_acoustic_embedding` + `dek_key_id`; keep the
+  plaintext embedding device-local.
+- **Threat model:** server compromise leaks only ciphertext + the Argon2id-hardened escrow → no
+  usable biometric, no key. New-device onboarding: sign in → fetch escrow → prompt recovery passphrase
+  → Argon2id → unwrap DEK → store in that device's keychain.
+- **GDPR:** consent names voice embedding as Art. 9 special-category; erasure = delete ciphertext +
+  escrow AND rotate the DEK; minimization = only the 1024-byte vector, opt-in default off.
+
+**D5 (new, owner escalation — the one real tradeoff).** Server-never-holds-the-key + OAuth means the
+user is the sole key custodian: **lose the recovery code → cross-device embeddings are permanently
+unrecoverable (must re-enroll), and we cannot assist by design.** The only alternative
+(server-escrowed key) violates the D1 constraint. Confirm we accept irrecoverable-loss UX before build.
+
+## Immediate, ungated companion (LUM-0073c) — SHIPPED 2026-07-11
 
 **On-device diagnostic surface.** Expose "acoustic engine: active/inactive · N turns embedded · M
 voices loaded" (Speaker Studio or a debug panel). This is cheap, ships now, and de-risks everything:
