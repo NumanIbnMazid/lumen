@@ -121,3 +121,14 @@ None for planning. Any implementation ticket that changes data shapes must updat
   Studio work remains UNCOMMITTED on `redesign/phase-2` and the GitHub board is NOT yet updated**
   because git/gh need the shell). First action next working session: commit + push, then mirror to
   the GitHub "Lumen Redesign" board.
+- 2026-07-10 — **Phase F direction + motion foundation (7d0941e).** Ran ui-ux-pro-max (AI-Native UI):
+  it VALIDATES the existing glass + indigo→fuchsia system (matches the recommended "AI purple +
+  generation pink"), so the redesign is refinement, not re-palette. Wrote the competitor-informed
+  redesign direction `docs/project/redesign/desktop-redesign-direction-2026-07-10.md` (Granola/Otter/
+  Fathom/Fireflies/tl;dv/Krisp/Jamie → per-surface elevation specs). Shipped the verifiable foundation:
+  theme-independent motion tokens (`--lumen-motion-fast/base/slow`, `--lumen-ease-out/in/spring`) +
+  global `prefers-reduced-motion` safety net + `.lumen-tabular-nums` utility, applied to the live
+  recording timer (SparkButton). Token contract test green, desktop typecheck clean. **Remaining
+  (phase F build):** surface-by-surface component elevation per the direction doc — Live Meeting
+  (streaming reveal + active-speaker pulse tied to LUM-0068 acoustic turns), Library cards, Automations,
+  Settings — each driven with `/design-review` screenshots on the running app (owner-in-loop visual QA).
