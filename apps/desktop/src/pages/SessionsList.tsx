@@ -438,11 +438,24 @@ export function SessionsList() {
               />
             )}
             {visibleSessions.length === 0 && (
-              <div
-                className="glass rounded-2xl px-6 py-10 text-center text-sm"
-                style={{ color: 'var(--lumen-text-muted)' }}
-              >
-                No sessions match the {languageLabel(languageFilter)} filter.
+              <div className="glass rounded-2xl px-6 py-10 text-center">
+                <p className="text-sm" style={{ color: 'var(--lumen-text-muted)' }}>
+                  No sessions match the {languageLabel(languageFilter)} filter.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLanguageFilter('');
+                    setPage(1);
+                  }}
+                  className="lumen-interactive-hover mt-3 rounded-lg px-3 py-1.5 text-xs font-medium"
+                  style={{
+                    color: 'var(--lumen-text-secondary)',
+                    border: '1px solid var(--lumen-glass-border)',
+                  }}
+                >
+                  Show all languages
+                </button>
               </div>
             )}
             {visibleSessions.length > 0 && (
