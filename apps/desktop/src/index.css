@@ -181,6 +181,17 @@ button:disabled,
   -webkit-backdrop-filter: blur(var(--lumen-glass-blur)) saturate(var(--lumen-glass-saturate));
 }
 
+/* Floating content canvas for the app shell (Main.tsx). A calm, mostly-opaque
+   panel — no backdrop-filter, so nested glass cards never compound blur and
+   body text stays legible. The vivid ambient aura shows in the gutter around
+   it, giving the whole app its floating-panel signature. */
+@utility app-canvas {
+  background-color: var(--lumen-canvas-fill);
+  background-image: linear-gradient(168deg, var(--lumen-glass-sheen), transparent 42%);
+  border: 1px solid var(--lumen-canvas-border);
+  box-shadow: var(--lumen-canvas-shadow);
+}
+
 @utility glass-input {
   background-color: var(--lumen-input-fill);
   border: 1px solid var(--lumen-input-border);

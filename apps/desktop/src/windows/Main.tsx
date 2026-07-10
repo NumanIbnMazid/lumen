@@ -35,11 +35,11 @@ export function Main() {
 
   return (
     <div
-      className="app-bg flex h-screen overflow-hidden"
+      className="app-bg flex h-screen gap-3 overflow-hidden p-3"
       style={{ color: 'var(--lumen-text-primary)' }}
     >
       <Sidebar />
-      <main className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+      <main className="app-canvas relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-[20px]">
         <CloudSyncActivityIndicator />
         {/* min-h-0 lets nested overflow-y-auto routes (e.g. Settings) paint instead of collapsing to 0 height */}
         <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">

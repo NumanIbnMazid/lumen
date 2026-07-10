@@ -349,7 +349,7 @@ export function Sidebar() {
   return (
     <aside
       className={[
-        'glass-side relative z-30 flex shrink-0 flex-col overflow-visible transition-all duration-[220ms] ease-in-out',
+        'glass relative z-30 flex shrink-0 flex-col overflow-visible rounded-[20px] transition-all duration-[220ms] ease-in-out',
         width,
       ].join(' ')}
       style={{ color: 'var(--lumen-text-secondary)' }}
