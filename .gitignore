@@ -77,3 +77,4 @@ reports/
 # Local transcription-qa fixtures: decrypted PRIVATE meeting audio + labels. Never commit.
 .qa-fixtures/
 test-data/
+.gstack/
