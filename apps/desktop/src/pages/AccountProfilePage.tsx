@@ -11,6 +11,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import 'react-datepicker/dist/react-datepicker.css';
 
 import { PlanUsagePanel } from '../components/PlanUsagePanel.js';
+import { PageHeader } from '../components/ui/index.js';
 import { useProfileAvatar } from '../hooks/useProfileAvatar.js';
 import { type CloudAccountProfile, useSettings } from '../hooks/useSettings.js';
 import type { SupabaseAuthStatus } from '../lib/diagnosticsTypes.js';
@@ -214,21 +215,10 @@ export function AccountProfilePage() {
 
   return (
     <div className="mx-auto max-w-lg space-y-8 px-6 py-10">
-      <div>
-        <h1
-          className="text-2xl font-semibold tracking-tight"
-          style={{ color: 'var(--lumen-text-primary)' }}
-        >
-          Profile &amp; security
-        </h1>
-        <p
-          className="mt-2 text-sm leading-relaxed"
-          style={{ color: 'var(--lumen-text-secondary)' }}
-        >
-          These details are stored on this device in your settings file. They are not uploaded to
-          Supabase automatically.
-        </p>
-      </div>
+      <PageHeader
+        title="Profile & security"
+        subtitle="These details are stored on this device in your settings file. They are not uploaded to Supabase automatically."
+      />
 
       <PlanUsagePanel />
 
