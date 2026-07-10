@@ -82,7 +82,10 @@ export function SparkButton({ collapsed = false }: Props) {
         </span>
         {!collapsed && (
           <span className="truncate">
-            Recording • {mins}:{secs}
+            Recording •{' '}
+            <span className="lumen-tabular-nums">
+              {mins}:{secs}
+            </span>
           </span>
         )}
       </button>
