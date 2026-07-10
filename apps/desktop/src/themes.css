@@ -18,12 +18,18 @@
   /* Tabular + lining figures for timers, durations, and counts (no shift). */
   --lumen-text-tabular: "tnum" 1, "lnum" 1;
 
+  /* ─── Configurable appearance (LUM-0034) ──────────────────────────────────
+     User transparency slider → glass-fill alpha multiplier. ThemeProvider
+     writes the live value inline on <html>; this is the no-JS fallback that
+     keeps the authored look (mult 1.0 == slider at 50). */
+  --lumen-glass-alpha-mult: 1;
+
   /* ─── Typography (Modern Dark Cinema / Inter-system — LUM-0034) ─────────────
      One family, precision tracking. The stack stays system-native (offline-safe,
      premium — Linear/Vercel precedent); centralised here so a bundled Inter can
      later be dropped in as one edit without touching components. */
-  --lumen-font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text",
-    "Segoe UI", system-ui, sans-serif;
+  --lumen-font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Segoe UI",
+    system-ui, sans-serif;
   /* Optical tracking by role (tighter as size grows; open on small caps). */
   --lumen-tracking-display: -0.021em; /* hero / display */
   --lumen-tracking-heading: -0.013em; /* h1 / h2 */
@@ -84,9 +90,9 @@
   --lumen-bg-aura-3: rgba(56, 189, 248, 0.1);
   --lumen-noise-opacity: 0.4;
 
-  /* Glass surfaces */
-  --lumen-glass-fill: rgb(255 255 255 / 0.04);
-  --lumen-glass-fill-strong: rgb(255 255 255 / 0.06);
+  /* Glass surfaces (fill alpha scales with the user transparency slider) */
+  --lumen-glass-fill: rgb(255 255 255 / calc(0.04 * var(--lumen-glass-alpha-mult)));
+  --lumen-glass-fill-strong: rgb(255 255 255 / calc(0.06 * var(--lumen-glass-alpha-mult)));
   --lumen-glass-border: rgb(255 255 255 / 0.08);
   --lumen-glass-border-strong: rgb(255 255 255 / 0.1);
   --lumen-glass-blur: 24px;
@@ -97,9 +103,16 @@
   --lumen-glass-shadow-strong: 0 16px 48px -12px rgb(0 0 0 / 0.6);
   --lumen-glass-inset: rgb(255 255 255 / 0.06);
   --lumen-glass-inset-strong: rgb(255 255 255 / 0.08);
+  /* Liquid Glass anatomy: diagonal specular sheen + bottom rim. */
+  --lumen-glass-sheen: rgb(255 255 255 / 0.045);
+  --lumen-glass-sheen-strong: rgb(255 255 255 / 0.07);
+  --lumen-glass-rim: rgb(255 255 255 / 0.03);
+  /* Reduce-transparency rung: panels go solid (data-glass="off"). */
+  --lumen-glass-fill-opaque: #14141c;
+  --lumen-glass-fill-strong-opaque: #191925;
 
   /* Sidebar */
-  --lumen-side-fill: rgb(255 255 255 / 0.025);
+  --lumen-side-fill: rgb(255 255 255 / calc(0.025 * var(--lumen-glass-alpha-mult)));
   --lumen-side-border: rgb(255 255 255 / 0.06);
 
   /* Text */
@@ -262,8 +275,8 @@
   --lumen-bg-aura-3: rgba(56, 189, 248, 0.06);
   --lumen-noise-opacity: 0.2;
 
-  --lumen-glass-fill: rgb(255 255 255 / 0.05);
-  --lumen-glass-fill-strong: rgb(255 255 255 / 0.08);
+  --lumen-glass-fill: rgb(255 255 255 / calc(0.05 * var(--lumen-glass-alpha-mult)));
+  --lumen-glass-fill-strong: rgb(255 255 255 / calc(0.08 * var(--lumen-glass-alpha-mult)));
   --lumen-glass-border: rgb(255 255 255 / 0.12);
   --lumen-glass-border-strong: rgb(255 255 255 / 0.16);
   --lumen-glass-blur: 24px;
@@ -274,8 +287,13 @@
   --lumen-glass-shadow-strong: 0 16px 48px -12px rgb(0 0 0 / 0.9);
   --lumen-glass-inset: rgb(255 255 255 / 0.08);
   --lumen-glass-inset-strong: rgb(255 255 255 / 0.1);
+  --lumen-glass-sheen: rgb(255 255 255 / 0.05);
+  --lumen-glass-sheen-strong: rgb(255 255 255 / 0.08);
+  --lumen-glass-rim: rgb(255 255 255 / 0.04);
+  --lumen-glass-fill-opaque: #101010;
+  --lumen-glass-fill-strong-opaque: #161616;
 
-  --lumen-side-fill: rgb(255 255 255 / 0.03);
+  --lumen-side-fill: rgb(255 255 255 / calc(0.03 * var(--lumen-glass-alpha-mult)));
   --lumen-side-border: rgb(255 255 255 / 0.1);
 
   --lumen-text-primary: rgb(255 255 255 / 0.95);
@@ -404,8 +422,8 @@
   --lumen-bg-aura-3: rgba(56, 189, 248, 0.08);
   --lumen-noise-opacity: 0.2;
 
-  --lumen-glass-fill: rgb(255 255 255 / 0.55);
-  --lumen-glass-fill-strong: rgb(255 255 255 / 0.72);
+  --lumen-glass-fill: rgb(255 255 255 / calc(0.55 * var(--lumen-glass-alpha-mult)));
+  --lumen-glass-fill-strong: rgb(255 255 255 / calc(0.72 * var(--lumen-glass-alpha-mult)));
   --lumen-glass-border: rgb(0 0 0 / 0.06);
   --lumen-glass-border-strong: rgb(0 0 0 / 0.08);
   --lumen-glass-blur: 24px;
@@ -416,8 +434,13 @@
   --lumen-glass-shadow-strong: 0 16px 48px -12px rgb(15 23 42 / 0.14);
   --lumen-glass-inset: rgb(255 255 255 / 0.8);
   --lumen-glass-inset-strong: rgb(255 255 255 / 0.9);
+  --lumen-glass-sheen: rgb(255 255 255 / 0.5);
+  --lumen-glass-sheen-strong: rgb(255 255 255 / 0.65);
+  --lumen-glass-rim: rgb(255 255 255 / 0.35);
+  --lumen-glass-fill-opaque: #fdfcfa;
+  --lumen-glass-fill-strong-opaque: #ffffff;
 
-  --lumen-side-fill: rgb(255 255 255 / 0.45);
+  --lumen-side-fill: rgb(255 255 255 / calc(0.45 * var(--lumen-glass-alpha-mult)));
   --lumen-side-border: rgb(0 0 0 / 0.05);
 
   --lumen-text-primary: rgb(15 23 42 / 0.92);
@@ -549,4 +572,284 @@
 
   --lumen-hover-surface: rgb(0 0 0 / 0.06);
   --lumen-active-surface: rgb(0 0 0 / 0.03);
+}
+
+/* ─── Aurora — deep blue-teal dark glass (LUM-0034 configurable appearance).
+   Same structural recipe as midnight; the identity shift is the backdrop
+   (ocean-depth navy) + cyan-leaning auras + a teal→blue→indigo accent. */
+:root[data-theme="aurora"] {
+  color-scheme: dark;
+
+  /* Backdrop */
+  --lumen-bg-deep: #050b14;
+  --lumen-bg-aura-1: rgba(34, 211, 238, 0.14);
+  --lumen-bg-aura-2: rgba(59, 130, 246, 0.12);
+  --lumen-bg-aura-3: rgba(129, 140, 248, 0.1);
+  --lumen-noise-opacity: 0.35;
+
+  /* Glass surfaces */
+  --lumen-glass-fill: rgb(255 255 255 / calc(0.045 * var(--lumen-glass-alpha-mult)));
+  --lumen-glass-fill-strong: rgb(255 255 255 / calc(0.065 * var(--lumen-glass-alpha-mult)));
+  --lumen-glass-border: rgb(255 255 255 / 0.09);
+  --lumen-glass-border-strong: rgb(255 255 255 / 0.12);
+  --lumen-glass-blur: 24px;
+  --lumen-glass-blur-strong: 40px;
+  --lumen-glass-saturate: 150%;
+  --lumen-glass-saturate-strong: 170%;
+  --lumen-glass-shadow: 0 8px 32px -8px rgb(2 8 20 / 0.6);
+  --lumen-glass-shadow-strong: 0 16px 48px -12px rgb(2 8 20 / 0.7);
+  --lumen-glass-inset: rgb(255 255 255 / 0.07);
+  --lumen-glass-inset-strong: rgb(255 255 255 / 0.09);
+  --lumen-glass-sheen: rgb(186 230 253 / 0.05);
+  --lumen-glass-sheen-strong: rgb(186 230 253 / 0.08);
+  --lumen-glass-rim: rgb(186 230 253 / 0.035);
+  --lumen-glass-fill-opaque: #0d1622;
+  --lumen-glass-fill-strong-opaque: #121d2c;
+
+  /* Sidebar */
+  --lumen-side-fill: rgb(255 255 255 / calc(0.03 * var(--lumen-glass-alpha-mult)));
+  --lumen-side-border: rgb(255 255 255 / 0.07);
+
+  /* Text */
+  --lumen-text-primary: rgb(240 249 255 / 0.93);
+  --lumen-text-secondary: rgb(224 242 254 / 0.62);
+  --lumen-text-tertiary: rgb(224 242 254 / 0.42);
+  --lumen-text-muted: rgb(224 242 254 / 0.3);
+
+  /* Inputs */
+  --lumen-input-fill: rgb(255 255 255 / 0.045);
+  --lumen-input-border: rgb(255 255 255 / 0.11);
+  --lumen-input-fill-focus: rgb(255 255 255 / 0.065);
+  --lumen-input-border-focus: rgb(103 232 249 / 0.5);
+  --lumen-input-shadow-focus: 0 0 0 4px rgb(34 211 238 / 0.15);
+
+  /* Accent gradient — aurora's own teal→blue→indigo identity */
+  --lumen-accent-from: #22d3ee;
+  --lumen-accent-via: #38bdf8;
+  --lumen-accent-to: #818cf8;
+  --lumen-accent-glow: rgba(34, 211, 238, 0.35);
+
+  /* Scrollbar */
+  --lumen-scrollbar-thumb: rgb(255 255 255 / 0.08);
+  --lumen-scrollbar-thumb-hover: rgb(255 255 255 / 0.16);
+
+  /* Status */
+  --lumen-rec: #fb7185;
+  --lumen-success: #34d399;
+  --lumen-warning: #fbbf24;
+  --lumen-error: #fb7185;
+
+  /* See midnight block above for the status-pill / danger contract. */
+  --lumen-status-live-bg: rgb(251 113 133 / 0.18);
+  --lumen-status-live-text: rgb(252 165 165);
+  --lumen-status-live-border: rgb(251 113 133 / 0.4);
+  --lumen-status-warn-bg: rgb(251 191 36 / 0.18);
+  --lumen-status-warn-text: rgb(253 224 71);
+  --lumen-status-warn-border: rgb(251 191 36 / 0.4);
+  --lumen-status-success-bg: rgb(52 211 153 / 0.16);
+  --lumen-status-success-text: rgb(110 231 183);
+  --lumen-status-success-border: rgb(52 211 153 / 0.32);
+  --lumen-status-info-bg: rgb(56 189 248 / 0.18);
+  --lumen-status-info-text: rgb(165 219 252);
+  --lumen-status-info-border: rgb(56 189 248 / 0.4);
+  --lumen-danger-hover-bg: rgb(251 113 133 / 0.2);
+  --lumen-danger-hover-text: rgb(254 205 211);
+
+  --lumen-modal-scrim: rgb(2 8 20 / 0.6);
+
+  --lumen-popover-fill: #101b29;
+  --lumen-popover-border: rgb(255 255 255 / 0.12);
+  --lumen-popover-shadow: 0 20px 50px -16px rgb(2 8 20 / 0.7), 0 0 0 1px rgb(255 255 255 / 0.06);
+
+  /* Diarized transcript lines — same 30-slot hue wheel as the dark themes. */
+  --lumen-speaker-line-0: rgb(230 157 148);
+  --lumen-speaker-label-0: rgb(229 113 97);
+  --lumen-speaker-line-1: rgb(240 191 168);
+  --lumen-speaker-label-1: rgb(240 156 117);
+  --lumen-speaker-line-2: rgb(240 190 137);
+  --lumen-speaker-label-2: rgb(244 166 82);
+  --lumen-speaker-line-3: rgb(236 218 172);
+  --lumen-speaker-label-3: rgb(234 202 123);
+  --lumen-speaker-line-4: rgb(235 227 142);
+  --lumen-speaker-label-4: rgb(237 224 90);
+  --lumen-speaker-line-5: rgb(234 244 164);
+  --lumen-speaker-label-5: rgb(230 246 111);
+  --lumen-speaker-line-6: rgb(204 230 148);
+  --lumen-speaker-label-6: rgb(187 229 97);
+  --lumen-speaker-line-7: rgb(203 240 168);
+  --lumen-speaker-label-7: rgb(176 240 117);
+  --lumen-speaker-line-8: rgb(166 240 137);
+  --lumen-speaker-label-8: rgb(128 244 82);
+  --lumen-speaker-line-9: rgb(178 236 172);
+  --lumen-speaker-label-9: rgb(133 234 123);
+  --lumen-speaker-line-10: rgb(142 235 153);
+  --lumen-speaker-label-10: rgb(90 237 107);
+  --lumen-speaker-line-11: rgb(164 244 189);
+  --lumen-speaker-label-11: rgb(111 246 154);
+  --lumen-speaker-line-12: rgb(148 230 190);
+  --lumen-speaker-label-12: rgb(97 229 165);
+  --lumen-speaker-line-13: rgb(168 240 219);
+  --lumen-speaker-label-13: rgb(117 240 205);
+  --lumen-speaker-line-14: rgb(137 240 232);
+  --lumen-speaker-label-14: rgb(82 244 231);
+  --lumen-speaker-line-15: rgb(172 228 236);
+  --lumen-speaker-label-15: rgb(123 221 234);
+  --lumen-speaker-line-16: rgb(142 206 235);
+  --lumen-speaker-label-16: rgb(90 190 237);
+  --lumen-speaker-line-17: rgb(164 203 244);
+  --lumen-speaker-label-17: rgb(111 176 246);
+  --lumen-speaker-line-18: rgb(148 171 230);
+  --lumen-speaker-label-18: rgb(97 135 229);
+  --lumen-speaker-line-19: rgb(168 174 240);
+  --lumen-speaker-label-19: rgb(117 128 240);
+  --lumen-speaker-line-20: rgb(149 137 240);
+  --lumen-speaker-label-20: rgb(101 82 244);
+  --lumen-speaker-line-21: rgb(192 172 236);
+  --lumen-speaker-label-21: rgb(158 123 234);
+  --lumen-speaker-line-22: rgb(190 142 235);
+  --lumen-speaker-label-22: rgb(166 90 237);
+  --lumen-speaker-line-23: rgb(221 164 244);
+  --lumen-speaker-label-23: rgb(208 111 246);
+  --lumen-speaker-line-24: rgb(223 148 230);
+  --lumen-speaker-label-24: rgb(218 97 229);
+  --lumen-speaker-line-25: rgb(240 168 231);
+  --lumen-speaker-label-25: rgb(240 117 225);
+  --lumen-speaker-line-26: rgb(240 137 208);
+  --lumen-speaker-label-26: rgb(244 82 193);
+  --lumen-speaker-line-27: rgb(236 172 203);
+  --lumen-speaker-label-27: rgb(234 123 177);
+  --lumen-speaker-line-28: rgb(235 142 169);
+  --lumen-speaker-label-28: rgb(237 90 131);
+  --lumen-speaker-line-29: rgb(244 164 171);
+  --lumen-speaker-label-29: rgb(246 111 122);
+  /* Live-tail highlight — cyan-leaning to match the aurora accent. */
+  --lumen-transcript-active-bg: rgb(34 211 238 / 0.18);
+  --lumen-transcript-active-bg-mid: rgb(34 211 238 / 0.28);
+  --lumen-transcript-active-border: rgb(103 232 249 / 0.45);
+  --lumen-transcript-partial-text: var(--lumen-text-tertiary);
+
+  --lumen-hover-surface: rgb(255 255 255 / 0.08);
+  --lumen-active-surface: rgb(255 255 255 / 0.04);
+}
+
+/* ─── Glass material levels (LUM-0034 configurable appearance) ──────────────
+   ThemeProvider writes data-glass on <html>. These come AFTER the theme
+   blocks so equal-specificity overrides win by order. "standard" is the
+   authored default in each theme block; the others scale the material.
+   "off" is the accessibility rung (Apple Reduce Transparency ladder):
+   opaque panels, no blur — content always wins over material. */
+:root[data-glass="off"] {
+  --lumen-glass-fill: var(--lumen-glass-fill-opaque);
+  --lumen-glass-fill-strong: var(--lumen-glass-fill-strong-opaque);
+  --lumen-side-fill: var(--lumen-glass-fill-opaque);
+  --lumen-glass-blur: 0px;
+  --lumen-glass-blur-strong: 0px;
+  --lumen-glass-saturate: 100%;
+  --lumen-glass-saturate-strong: 100%;
+  --lumen-glass-sheen: transparent;
+  --lumen-glass-sheen-strong: transparent;
+  --lumen-noise-opacity: 0;
+}
+:root[data-glass="subtle"] {
+  --lumen-glass-blur: 12px;
+  --lumen-glass-blur-strong: 20px;
+  --lumen-glass-saturate: 120%;
+  --lumen-glass-saturate-strong: 130%;
+}
+:root[data-glass="prominent"] {
+  --lumen-glass-blur: 36px;
+  --lumen-glass-blur-strong: 56px;
+  --lumen-glass-saturate: 170%;
+  --lumen-glass-saturate-strong: 190%;
+}
+
+/* OS accessibility overrides outrank the user's chosen glass level — same
+   degradation the in-app "off" rung applies (WCAG over unknown backdrops). */
+/* biome-ignore lint/correctness/noUnknownMediaFeatureName: prefers-reduced-transparency is real (Safari 16.4+, Chrome 118+); biome's list predates it */
+@media (prefers-reduced-transparency: reduce) {
+  :root {
+    --lumen-glass-fill: var(--lumen-glass-fill-opaque);
+    --lumen-glass-fill-strong: var(--lumen-glass-fill-strong-opaque);
+    --lumen-side-fill: var(--lumen-glass-fill-opaque);
+    --lumen-glass-blur: 0px;
+    --lumen-glass-blur-strong: 0px;
+    --lumen-glass-saturate: 100%;
+    --lumen-glass-saturate-strong: 100%;
+    --lumen-glass-sheen: transparent;
+    --lumen-glass-sheen-strong: transparent;
+    --lumen-noise-opacity: 0;
+  }
+}
+@media (prefers-contrast: more) {
+  :root {
+    --lumen-glass-fill: var(--lumen-glass-fill-opaque);
+    --lumen-glass-fill-strong: var(--lumen-glass-fill-strong-opaque);
+    --lumen-side-fill: var(--lumen-glass-fill-opaque);
+    --lumen-glass-blur: 0px;
+    --lumen-glass-blur-strong: 0px;
+    --lumen-glass-sheen: transparent;
+    --lumen-glass-sheen-strong: transparent;
+  }
+}
+
+/* ─── Accent presets (LUM-0034 configurable appearance) ─────────────────────
+   ThemeProvider writes data-accent on <html>. "iris" is each theme's authored
+   default (no override block). Dark values first; daybreak (light canvas)
+   needs deeper stops for contrast, matching how its authored accent already
+   diverges from the dark themes'. */
+:root[data-accent="horizon"] {
+  --lumen-accent-from: #38bdf8;
+  --lumen-accent-via: #3b82f6;
+  --lumen-accent-to: #6366f1;
+  --lumen-accent-glow: rgba(59, 130, 246, 0.4);
+  --lumen-input-border-focus: rgb(125 211 252 / 0.5);
+  --lumen-input-shadow-focus: 0 0 0 4px rgb(59 130 246 / 0.15);
+}
+:root[data-theme="daybreak"][data-accent="horizon"] {
+  --lumen-accent-from: #0284c7;
+  --lumen-accent-via: #2563eb;
+  --lumen-accent-to: #4f46e5;
+  --lumen-accent-glow: rgba(37, 99, 235, 0.3);
+}
+:root[data-accent="ember"] {
+  --lumen-accent-from: #fb923c;
+  --lumen-accent-via: #f43f5e;
+  --lumen-accent-to: #e11d48;
+  --lumen-accent-glow: rgba(244, 63, 94, 0.4);
+  --lumen-input-border-focus: rgb(253 164 175 / 0.5);
+  --lumen-input-shadow-focus: 0 0 0 4px rgb(244 63 94 / 0.15);
+}
+:root[data-theme="daybreak"][data-accent="ember"] {
+  --lumen-accent-from: #ea580c;
+  --lumen-accent-via: #e11d48;
+  --lumen-accent-to: #be123c;
+  --lumen-accent-glow: rgba(225, 29, 72, 0.3);
+}
+:root[data-accent="meadow"] {
+  --lumen-accent-from: #34d399;
+  --lumen-accent-via: #14b8a6;
+  --lumen-accent-to: #0ea5e9;
+  --lumen-accent-glow: rgba(20, 184, 166, 0.4);
+  --lumen-input-border-focus: rgb(110 231 183 / 0.5);
+  --lumen-input-shadow-focus: 0 0 0 4px rgb(20 184 166 / 0.15);
+}
+:root[data-theme="daybreak"][data-accent="meadow"] {
+  --lumen-accent-from: #059669;
+  --lumen-accent-via: #0d9488;
+  --lumen-accent-to: #0284c7;
+  --lumen-accent-glow: rgba(13, 148, 136, 0.3);
+}
+:root[data-accent="mono"] {
+  --lumen-accent-from: #d4d4d8;
+  --lumen-accent-via: #a1a1aa;
+  --lumen-accent-to: #71717a;
+  --lumen-accent-glow: rgba(161, 161, 170, 0.35);
+  --lumen-input-border-focus: rgb(212 212 216 / 0.5);
+  --lumen-input-shadow-focus: 0 0 0 4px rgb(161 161 170 / 0.15);
+}
+:root[data-theme="daybreak"][data-accent="mono"] {
+  --lumen-accent-from: #3f3f46;
+  --lumen-accent-via: #52525b;
+  --lumen-accent-to: #71717a;
+  --lumen-accent-glow: rgba(82, 82, 91, 0.25);
 }

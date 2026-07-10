@@ -38,6 +38,13 @@ const THEMES: ThemeTile[] = [
     glass: 'rgba(255,255,255,0.70)',
     accent: 'linear-gradient(to right, #6366f1, #c026d3)',
   },
+  {
+    key: 'aurora',
+    label: 'Aurora',
+    bg: '#050b14',
+    glass: 'rgba(186,230,253,0.08)',
+    accent: 'linear-gradient(to right, #22d3ee, #818cf8)',
+  },
 ];
 
 interface Props {

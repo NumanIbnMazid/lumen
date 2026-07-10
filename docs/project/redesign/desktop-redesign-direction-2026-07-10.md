@@ -117,3 +117,36 @@ initials, reuses `--lumen-speaker-*`) shown in the live active-speaker chip — 
 ## 5. Non-negotiables (ui-ux-pro-max pre-delivery)
 No emoji icons (SVG/Phosphor/Lucide); focus rings preserved; contrast ≥4.5:1 in all three themes; hover/press
 150–300ms; `prefers-reduced-motion` respected; one icon family + stroke width; tabular numerals for data.
+
+## 6. Configurable Liquid Glass (SHIPPED 2026-07-10, owner directive)
+
+Owner directive superseding decision 2b87adaf's "re-skin only" boundary: the glass system is now
+**user-configurable**, grounded in a fresh web-research pass on Apple's Liquid Glass (WWDC25 material
+anatomy: highlight/shadow/illumination; the beta-3 "default frosted, clear opt-in" correction; the
+Reduce-Transparency → Increase-Contrast degradation ladder) and appearance-settings patterns from
+Warp/Raycast/Linear/Vivaldi.
+
+**What shipped (all synced across Main/Pulse/overlay via `settings-changed`, like theme):**
+- **Material**: `.glass`/`.glass-strong` gained the Liquid Glass anatomy — diagonal specular sheen
+  (`--lumen-glass-sheen`, background-image so absolutely-positioned glass never breaks), bottom rim
+  (`--lumen-glass-rim`), existing top inset + blur/saturate. WebKit-safe; no pseudo-elements.
+- **Glass level** (`Settings.glassLevel`, `data-glass` on `<html>`): off / subtle / standard / prominent.
+  "Off" = the accessibility rung (opaque `--lumen-glass-fill-opaque`, zero blur) mirroring macOS Reduce
+  Transparency; the OS preference always outranks the in-app choice via
+  `prefers-reduced-transparency` / `prefers-contrast` media queries.
+- **Transparency** (`Settings.panelTransparency` 0-100, default 50): a fill-alpha multiplier
+  (`--lumen-glass-alpha-mult`, inline on `<html>`); glass fills are authored as
+  `rgb(… / calc(base * mult))`. Slider midpoint = authored look exactly, so existing users see zero
+  change; clear end is bounded (mult 0.35) so text always keeps a tint film (WCAG over unknown backdrops).
+- **Accent presets** (`Settings.accent`, `data-accent`): iris (authored default) / horizon / ember /
+  meadow / mono — each overrides the accent triple + glow + input focus ring, with deeper daybreak
+  variants for light-canvas contrast.
+- **Aurora theme**: fourth theme (deep ocean-navy + cyan auras + teal→blue→indigo accent), full token
+  contract enforced by `themes.tokens.test.ts`.
+- **Settings → Appearance**: ThemePicker (5 tiles) + glass segmented control + transparency slider
+  (disabled at glass=off) + accent swatches; live preview writes the same attributes ThemeProvider owns.
+
+**Deliberately NOT changed:** the 5-surface nav naming/placement (Live · Meetings · Speakers ·
+Automations · Settings) — redesigned + locked this cycle (phases C–E, `Sidebar.nav.test.ts`), and the
+competitor synthesis's #1 avoid is sidebar churn/bloat. Per-surface elevation continues per §3/§4
+with owner-in-loop `/design-review` screenshots.
