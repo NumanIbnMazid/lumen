@@ -221,6 +221,18 @@ pub const MIN_ACOUSTIC_COSINE_FOR_MATCH: f32 = 0.45;
 /// wrong name" case where two enrolled voices are both plausible).
 pub const MIN_ACOUSTIC_RUNNER_UP_MARGIN: f32 = 0.05;
 
+/// Confident-single-observation recognition floor (LUM-0073). Normally a live
+/// cluster must reach [`MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY`] (2 turns)
+/// before it may be NAMED against the enrolled library — that costs ~2 turns of
+/// latency (~5-6 s in the field) before a known voice's name appears. But a
+/// single turn that matches an enrolled voiceprint THIS strongly is already
+/// unambiguous (a genuine same-voice match sits ~0.97, well clear of the ~0.45
+/// same/different boundary), so the second-turn wait buys no precision. When a
+/// 1-observation cluster clears this higher bar, name it immediately; borderline
+/// 1-obs clusters still wait for the second turn to average out a noisy embed.
+/// Recognition-only — fork/merge/consolidation authority is unchanged.
+pub const MIN_ACOUSTIC_COSINE_FOR_SINGLE_OBS_MATCH: f32 = 0.60;
+
 /// Cosine similarity of two equal-length embeddings: -1.0 ..= 1.0.
 /// Returns 0.0 for a length mismatch or a zero-magnitude vector (no signal),
 /// which the confidence gate treats as "no match".

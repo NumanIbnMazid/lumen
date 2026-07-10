@@ -1073,6 +1073,46 @@ fn recognition_heals_vendor_relabel_into_profile_holder() {
 }
 
 #[test]
+fn confident_single_observation_names_immediately() {
+    // LUM-0073: a known voice must be named on the FIRST turn when the match is
+    // unambiguous (~0.97 in the field), instead of waiting for a 2nd turn to
+    // reach authority — this is the fix for the ~5-6s "why isn't the name
+    // showing yet" lag. voice_a vs the enrolled voice_a is ~1.0, well over 0.60.
+    let e = engine();
+    e.load_profile_embeddings(vec![("vp-host".into(), voice_a())]);
+    e.load_profile_names(vec![("vp-host".into(), "Gitlab Host".into())]);
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+    let _ = e.observe_turn_embedding("S1", &voice_a()); // ONE observation only
+    let rec = e
+        .apply_acoustic_recognition(&s1)
+        .expect("named on the first turn");
+    assert_eq!(rec.name, "Gitlab Host");
+}
+
+#[test]
+fn borderline_single_observation_waits_for_second_turn() {
+    // The precision guard on the fast path: a ~0.5 cosine is above the 0.45
+    // authority floor but below the 0.60 confident-single-obs bar, so one noisy
+    // turn must NOT name — it names only once a 2nd observation makes the
+    // cluster authority-grade and the ordinary 0.45 floor applies.
+    let e = engine();
+    e.load_profile_embeddings(vec![("vp-host".into(), voice_a())]);
+    e.load_profile_names(vec![("vp-host".into(), "Gitlab Host".into())]);
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+    let mid = vec![0.5f32, 0.866, 0.0, 0.0]; // ~0.5 cosine to voice_a
+    let _ = e.observe_turn_embedding("S1", &mid);
+    assert!(
+        e.apply_acoustic_recognition(&s1).is_none(),
+        "1 obs at 0.5 is below the single-obs bar — must wait"
+    );
+    let _ = e.observe_turn_embedding("S1", &mid);
+    let rec = e
+        .apply_acoustic_recognition(&s1)
+        .expect("named once authority-grade at the 0.45 floor");
+    assert_eq!(rec.name, "Gitlab Host");
+}
+
+#[test]
 fn recognition_refuses_heal_when_user_separated_the_clusters() {
     // A per-line correction detached the cluster — the user asserted these
     // are different attributions. The heal must never override that.

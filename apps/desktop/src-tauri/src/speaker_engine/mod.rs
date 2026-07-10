@@ -805,12 +805,21 @@ impl SpeakerEngine {
         let Some(centroid) = c.embedding.as_deref() else {
             return LibraryMatchVerdict::NoEvidence;
         };
-        if c.embedding_count < gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY {
-            return LibraryMatchVerdict::NoEvidence;
-        }
         if candidates.is_empty() {
             return LibraryMatchVerdict::NoEvidence;
         }
+        // A cluster below authority (1 turn) may still be NAMED immediately when
+        // its single embedding matches an enrolled voice with high confidence
+        // (LUM-0073) — this removes the ~2-turn "why isn't the name showing yet"
+        // lag for known voices. Below the confident bar it waits for the second
+        // turn. `c.embedding` implies count >= 1, so count == 0 never reaches here.
+        let single_obs = c.embedding_count < gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY;
+        let effective_floor = if single_obs {
+            self.match_threshold
+                .max(gates::MIN_ACOUSTIC_COSINE_FOR_SINGLE_OBS_MATCH)
+        } else {
+            self.match_threshold
+        };
 
         let mut best: Option<(f32, &str)> = None;
         let mut second: f32 = -1.0;
@@ -848,7 +857,7 @@ impl SpeakerEngine {
         match gates::acoustic_match(
             best_cos,
             second,
-            self.match_threshold,
+            effective_floor,
             gates::MIN_ACOUSTIC_RUNNER_UP_MARGIN,
         ) {
             gates::AcousticVerdict::Match => LibraryMatchVerdict::Match {
@@ -865,9 +874,9 @@ impl SpeakerEngine {
             gates::AcousticVerdict::Unknown => {
                 log::info!(
                     "[speaker-engine] cluster {cluster_id} unnamed: best cosine {best_cos:.3} \
-                     vs '{best_profile}' (runner-up {second:.3}, floor {:.2}, margin {:.2}, \
-                     {} candidate voices, {} obs) — no confident library match",
-                    self.match_threshold,
+                     vs '{best_profile}' (runner-up {second:.3}, floor {effective_floor:.2}{}, \
+                     margin {:.2}, {} candidate voices, {} obs) — no confident library match",
+                    if single_obs { " single-obs" } else { "" },
                     gates::MIN_ACOUSTIC_RUNNER_UP_MARGIN,
                     candidates.len(),
                     c.embedding_count,
