@@ -6,6 +6,7 @@ import { APP_NAME } from '../lib/brand.js';
 import { sessionAudioChip } from '../lib/deviceDisplay.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
+import { formatVoiceCount } from '../lib/sessionSort.js';
 
 export function Home() {
   const navigate = useNavigate();
@@ -179,10 +180,8 @@ function RecentSessions({ onNavigate }: { onNavigate: () => void }) {
                     className="flex shrink-0 items-center gap-2.5"
                     style={{ color: 'var(--lumen-text-tertiary)' }}
                   >
-                    {s.speakerCount != null && s.speakerCount > 0 && (
-                      <span className="lumen-tabular-nums">
-                        {s.speakerCount} {s.speakerCount === 1 ? 'voice' : 'voices'}
-                      </span>
+                    {formatVoiceCount(s.speakerCount) && (
+                      <span className="lumen-tabular-nums">{formatVoiceCount(s.speakerCount)}</span>
                     )}
                     {s.durationMs != null && (
                       <span className="lumen-tabular-nums">{formatDuration(s.durationMs)}</span>

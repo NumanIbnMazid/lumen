@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import type { SessionRow } from '../hooks/useSessions.js';
-import { type SessionSortMode, sessionDateBucket, sortSessions } from './sessionSort.js';
+import {
+  type SessionSortMode,
+  formatVoiceCount,
+  sessionDateBucket,
+  sortSessions,
+} from './sessionSort.js';
 
 const row = (over: Partial<SessionRow> & Pick<SessionRow, 'id' | 'createdAt'>): SessionRow =>
   ({
@@ -52,5 +57,19 @@ describe('sessionDateBucket', () => {
     expect(sessionDateBucket(at(2026, 6, 1), now)).toBe('This month'); // same month, >6d
     expect(sessionDateBucket(at(2026, 5, 15), now)).toBe('Earlier'); // June
     expect(sessionDateBucket(at(2025, 6, 10), now)).toBe('Earlier'); // last year
+  });
+});
+
+describe('formatVoiceCount', () => {
+  it('omits the label for 0 / null / undefined', () => {
+    expect(formatVoiceCount(0)).toBeNull();
+    expect(formatVoiceCount(null)).toBeNull();
+    expect(formatVoiceCount(undefined)).toBeNull();
+    expect(formatVoiceCount(-3)).toBeNull();
+  });
+  it('singular vs plural', () => {
+    expect(formatVoiceCount(1)).toBe('1 voice');
+    expect(formatVoiceCount(2)).toBe('2 voices');
+    expect(formatVoiceCount(7)).toBe('7 voices');
   });
 });
