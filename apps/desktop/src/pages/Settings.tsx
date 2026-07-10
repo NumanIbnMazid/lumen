@@ -14,6 +14,11 @@ import {
 } from 'react';
 import { useLocation } from 'react-router-dom';
 import { AboutPanel } from '../components/AboutPanel.js';
+import {
+  AccentPicker,
+  GlassLevelControl,
+  TransparencySlider,
+} from '../components/AppearancePanel.js';
 import { CloudSyncSettingsPanel } from '../components/CloudSyncSettingsPanel.js';
 import { DevicesSettingsPanel } from '../components/DevicesSettingsPanel.js';
 import { HelpDiagnosticsPanel } from '../components/HelpDiagnosticsPanel.js';
@@ -26,7 +31,12 @@ import { useCloudEntitlements } from '../hooks/useCloudEntitlements.js';
 import { type Settings, normalizeSettingsInbound, useSettings } from '../hooks/useSettings.js';
 import type { ThemeKey } from '../hooks/useTheme.js';
 import { recordClientError } from '../lib/clientErrorBuffer.js';
-import { resolvedThemeKey } from '../lib/documentTheme.js';
+import {
+  clampTransparency,
+  isAccentKey,
+  isGlassLevel,
+  resolvedThemeKey,
+} from '../lib/documentTheme.js';
 import {
   type SettingsTabId,
   focusCloudSyncConflictsSection,
@@ -353,7 +363,10 @@ export function SettingsPage() {
           <div className="mt-6 space-y-8">
             {activeTab === 'general' ? (
               <>
-                <Section title="Appearance">
+                <Section
+                  title="Appearance"
+                  description="Theme, glass material, and accent — synced across every Lumen window."
+                >
                   <Field label="Theme" requirement="optional">
                     <ThemePicker
                       value={(form.theme as ThemeKey) || 'system'}
@@ -364,6 +377,29 @@ export function SettingsPage() {
                           resolveThemeForPreview(t)
                         );
                       }}
+                    />
+                  </Field>
+                  <Field
+                    label="Glass effect"
+                    requirement="optional"
+                    hint="Off keeps panels solid for maximum legibility"
+                  >
+                    <GlassLevelControl
+                      value={isGlassLevel(form.glassLevel) ? form.glassLevel : 'standard'}
+                      onChange={(level) => set('glassLevel', level)}
+                    />
+                  </Field>
+                  <Field label="Transparency" requirement="optional">
+                    <TransparencySlider
+                      value={clampTransparency(form.panelTransparency)}
+                      disabled={form.glassLevel === 'off'}
+                      onChange={(t) => set('panelTransparency', t)}
+                    />
+                  </Field>
+                  <Field label="Accent" requirement="optional">
+                    <AccentPicker
+                      value={isAccentKey(form.accent) ? form.accent : 'iris'}
+                      onChange={(a) => set('accent', a)}
                     />
                   </Field>
                 </Section>
@@ -1214,7 +1250,7 @@ export function SettingsPage() {
   );
 }
 
-function resolveThemeForPreview(theme: ThemeKey): 'midnight' | 'eclipse' | 'daybreak' {
+function resolveThemeForPreview(theme: ThemeKey): 'midnight' | 'eclipse' | 'daybreak' | 'aurora' {
   return resolvedThemeKey(theme);
 }
 

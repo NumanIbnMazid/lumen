@@ -289,9 +289,21 @@ pub struct Settings {
     #[serde(default = "default_meeting_mute_privacy_enabled")]
     pub meeting_mute_privacy_enabled: bool,
     /// UI theme. "system" (default) follows the OS preference.
-    /// Valid values: "system" | "midnight" | "eclipse" | "daybreak".
+    /// Valid values: "system" | "midnight" | "eclipse" | "daybreak" | "aurora".
     #[serde(default = "default_theme")]
     pub theme: String,
+    /// Liquid-glass material intensity (LUM-0034 configurable appearance).
+    /// "off" (opaque, accessibility) | "subtle" | "standard" (default) | "prominent".
+    #[serde(default = "default_glass_level")]
+    pub glass_level: String,
+    /// Panel transparency 0-100 (0 = solid, 100 = clearest). Default 50 keeps
+    /// today's exact look; drives a CSS alpha multiplier on glass fills.
+    #[serde(default = "default_panel_transparency")]
+    pub panel_transparency: u32,
+    /// Accent palette preset. "iris" (default, indigo→violet→fuchsia) |
+    /// "horizon" | "ember" | "meadow" | "mono".
+    #[serde(default = "default_accent")]
+    pub accent: String,
     /// Minimum cosine similarity to auto-match a diarized speaker against a
     /// known voice profile. Lower = more aggressive matching.
     #[serde(default = "default_speaker_match_threshold")]
@@ -398,6 +410,12 @@ pub struct SyncedSettingsPayload {
     pub capture_system_audio: bool,
     #[serde(default = "default_theme")]
     pub theme: String,
+    #[serde(default = "default_glass_level")]
+    pub glass_level: String,
+    #[serde(default = "default_panel_transparency")]
+    pub panel_transparency: u32,
+    #[serde(default = "default_accent")]
+    pub accent: String,
     #[serde(default = "default_speaker_match_threshold")]
     pub speaker_match_threshold: f32,
     #[serde(default = "default_max_speakers")]
@@ -434,6 +452,9 @@ impl SyncedSettingsPayload {
             mic_device: s.mic_device.clone(),
             capture_system_audio: s.capture_system_audio,
             theme: s.theme.clone(),
+            glass_level: s.glass_level.clone(),
+            panel_transparency: s.panel_transparency,
+            accent: s.accent.clone(),
             speaker_match_threshold: s.speaker_match_threshold,
             max_speakers: s.max_speakers,
             cloud_account_profile: s.cloud_account_profile.clone(),
@@ -472,6 +493,9 @@ impl SyncedSettingsPayload {
         target.mic_device = self.mic_device.clone();
         target.capture_system_audio = self.capture_system_audio;
         target.theme = self.theme.clone();
+        target.glass_level = normalize_glass_level(&self.glass_level);
+        target.panel_transparency = normalize_panel_transparency(self.panel_transparency);
+        target.accent = normalize_accent(&self.accent);
         target.speaker_match_threshold = self.speaker_match_threshold;
         target.max_speakers = normalize_max_speakers(self.max_speakers);
         target.cloud_account_profile = self.cloud_account_profile.clone();
@@ -861,6 +885,36 @@ impl LiveTranscriptUplinkSettings {
 fn default_theme() -> String {
     "system".to_string()
 }
+fn default_glass_level() -> String {
+    "standard".to_string()
+}
+fn default_panel_transparency() -> u32 {
+    50
+}
+fn default_accent() -> String {
+    "iris".to_string()
+}
+
+/// Clamp glass level to the known set; unknown values fall back to standard.
+pub fn normalize_glass_level(raw: &str) -> String {
+    match raw.trim() {
+        "off" | "subtle" | "standard" | "prominent" => raw.trim().to_string(),
+        _ => default_glass_level(),
+    }
+}
+
+/// Panel transparency is a 0-100 slider; clamp out-of-range persisted values.
+pub fn normalize_panel_transparency(v: u32) -> u32 {
+    v.min(100)
+}
+
+/// Clamp accent preset to the known set; unknown values fall back to iris.
+pub fn normalize_accent(raw: &str) -> String {
+    match raw.trim() {
+        "iris" | "horizon" | "ember" | "meadow" | "mono" => raw.trim().to_string(),
+        _ => default_accent(),
+    }
+}
 fn default_speaker_match_threshold() -> f32 {
     0.82
 }
@@ -907,6 +961,9 @@ impl Default for Settings {
             capture_system_audio: false,
             meeting_mute_privacy_enabled: default_meeting_mute_privacy_enabled(),
             theme: default_theme(),
+            glass_level: default_glass_level(),
+            panel_transparency: default_panel_transparency(),
+            accent: default_accent(),
             speaker_match_threshold: default_speaker_match_threshold(),
             max_speakers: default_max_speakers(),
             recordings_directory: String::new(),
@@ -1142,6 +1199,9 @@ pub fn save_settings_inner(
         settings.live_transcript_skip_to_live_keep_ms,
     );
     settings.live_transcript_mode = normalize_live_transcript_mode(&settings.live_transcript_mode);
+    settings.glass_level = normalize_glass_level(&settings.glass_level);
+    settings.panel_transparency = normalize_panel_transparency(settings.panel_transparency);
+    settings.accent = normalize_accent(&settings.accent);
     normalize_settings_for_sync(&mut settings);
     settings.recordings_directory = settings.recordings_directory.trim().to_string();
     settings.config_revision = current.config_revision + 1;

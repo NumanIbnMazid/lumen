@@ -128,6 +128,12 @@ export interface Settings {
   meetingMutePrivacyEnabled: boolean;
   /** UI theme. "system" follows the OS preference. */
   theme: string;
+  /** Liquid-glass material intensity: "off" | "subtle" | "standard" | "prominent". */
+  glassLevel: string;
+  /** Panel transparency 0-100 (0 = solid, 100 = clearest). Default 50. */
+  panelTransparency: number;
+  /** Accent palette preset: "iris" | "horizon" | "ember" | "meadow" | "mono". */
+  accent: string;
   /** Minimum similarity (0..1) for automatic speaker profile matching. */
   speakerMatchThreshold: number;
   /** Cap on distinct non-enrolled speakers diarization may detect per session (2..20). */
