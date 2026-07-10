@@ -3,6 +3,7 @@ import type { SessionRow } from '../hooks/useSessions.js';
 import {
   type SessionSortMode,
   formatVoiceCount,
+  hasActiveSessionFilter,
   sessionDateBucket,
   sortSessions,
 } from './sessionSort.js';
@@ -57,6 +58,18 @@ describe('sessionDateBucket', () => {
     expect(sessionDateBucket(at(2026, 6, 1), now)).toBe('This month'); // same month, >6d
     expect(sessionDateBucket(at(2026, 5, 15), now)).toBe('Earlier'); // June
     expect(sessionDateBucket(at(2025, 6, 10), now)).toBe('Earlier'); // last year
+  });
+});
+
+describe('hasActiveSessionFilter', () => {
+  it('false when nothing is set (or only whitespace query)', () => {
+    expect(hasActiveSessionFilter('', '', '')).toBe(false);
+    expect(hasActiveSessionFilter('   ', '', '')).toBe(false);
+  });
+  it('true when a query or either date bound is set', () => {
+    expect(hasActiveSessionFilter('standup', '', '')).toBe(true);
+    expect(hasActiveSessionFilter('', '2026-07-01', '')).toBe(true);
+    expect(hasActiveSessionFilter('', '', '2026-07-10')).toBe(true);
   });
 });
 
