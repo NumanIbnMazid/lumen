@@ -3,6 +3,7 @@ import DatePicker from 'react-datepicker';
 import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
 import { LanguageChip } from '../components/LanguageChip.js';
+import { PageHeader } from '../components/ui/index.js';
 import {
   type SessionRow,
   type SessionsFilter,
@@ -210,21 +211,15 @@ export function SessionsList() {
   return (
     <div className="flex h-full flex-col px-8 py-8 overflow-y-auto">
       <div className="fade-up space-y-6">
-        {/* Header */}
-        <div>
-          <h1
-            className="text-2xl font-bold tracking-tight"
-            style={{ color: 'var(--lumen-text-primary)' }}
-          >
-            Sessions
-          </h1>
-          <p className="mt-1 text-xs" style={{ color: 'var(--lumen-text-tertiary)' }}>
-            Total sessions:{' '}
-            <span style={{ color: 'var(--lumen-text-secondary)' }}>
-              {languageFilter ? `${visibleSessions.length} of ${sessions.length}` : sessions.length}
-            </span>
-          </p>
-        </div>
+        <PageHeader
+          title="Meetings"
+          subtitle={
+            <>
+              {languageFilter ? `${visibleSessions.length} of ${sessions.length}` : sessions.length}{' '}
+              {sessions.length === 1 && !languageFilter ? 'meeting' : 'meetings'}
+            </>
+          }
+        />
 
         <div className="glass rounded-2xl p-3">
           <div className="grid gap-2 md:grid-cols-4">
