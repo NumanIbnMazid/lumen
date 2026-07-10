@@ -134,8 +134,12 @@ function CompactPlanSummary(props: {
         </span>
       </div>
       <p className="text-xs leading-relaxed" style={{ color: 'var(--lumen-text-muted)' }}>
-        {entitlement.minutesRemaining.toLocaleString()} min ·{' '}
-        {entitlement.aiCreditsRemaining.toLocaleString()} AI credits left
+        <span className="lumen-tabular-nums">{entitlement.minutesRemaining.toLocaleString()}</span>{' '}
+        min ·{' '}
+        <span className="lumen-tabular-nums">
+          {entitlement.aiCreditsRemaining.toLocaleString()}
+        </span>{' '}
+        AI credits left
       </p>
       {!usable ? (
         <p className="text-xs" style={{ color: 'var(--lumen-status-warn-text)' }}>

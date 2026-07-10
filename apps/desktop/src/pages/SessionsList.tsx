@@ -439,7 +439,8 @@ export function SessionsList() {
                   className="mb-2 text-center text-xs"
                   style={{ color: 'var(--lumen-text-tertiary)' }}
                 >
-                  Page {safePage} of {totalPages}
+                  Page <span className="lumen-tabular-nums">{safePage}</span> of{' '}
+                  <span className="lumen-tabular-nums">{totalPages}</span>
                 </div>
                 <nav
                   className="mx-auto flex w-fit items-center gap-1"
