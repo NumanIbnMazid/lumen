@@ -73,6 +73,13 @@ pub struct EffectiveManagedConfig {
     /// until the server serves it → engine falls back to the compiled default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acoustic_match_threshold: Option<f64>,
+    /// Source of speaker identity (LUM-0073a): `"local"` attributes each vendor
+    /// text final to the locally-derived speaker timeline (pyannote-seg +
+    /// ResNet34), making identity vendor-independent; anything else (or absent)
+    /// keeps the legacy vendor-diarization-label attribution. Server-flippable
+    /// per plan after the DER gate passes; defaults to vendor for safety.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_identity_source: Option<String>,
     #[serde(default)]
     pub post_meeting_batch_enabled: bool,
 }
