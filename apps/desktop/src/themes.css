@@ -304,7 +304,8 @@
   --lumen-side-border: rgb(255 255 255 / 0.1);
   --lumen-canvas-fill: rgb(8 8 10 / 0.82);
   --lumen-canvas-border: rgb(255 255 255 / 0.1);
-  --lumen-canvas-shadow: 0 24px 60px -24px rgb(0 0 0 / 0.85), inset 0 1px 0 0 rgb(255 255 255 / 0.05);
+  --lumen-canvas-shadow: 0 24px 60px -24px rgb(0 0 0 / 0.85), inset 0 1px 0 0
+    rgb(255 255 255 / 0.05);
 
   --lumen-text-primary: rgb(255 255 255 / 0.95);
   --lumen-text-secondary: rgb(255 255 255 / 0.7);
@@ -454,7 +455,8 @@
   --lumen-side-border: rgb(0 0 0 / 0.05);
   --lumen-canvas-fill: rgb(255 255 255 / 0.78);
   --lumen-canvas-border: rgb(20 18 15 / 0.08);
-  --lumen-canvas-shadow: 0 24px 60px -24px rgb(15 23 42 / 0.16), inset 0 1px 0 0 rgb(255 255 255 / 0.6);
+  --lumen-canvas-shadow: 0 24px 60px -24px rgb(15 23 42 / 0.16), inset 0 1px 0 0
+    rgb(255 255 255 / 0.6);
 
   --lumen-text-primary: rgb(15 23 42 / 0.92);
   --lumen-text-secondary: rgb(15 23 42 / 0.62);
@@ -628,7 +630,8 @@
   --lumen-side-border: rgb(255 255 255 / 0.07);
   --lumen-canvas-fill: rgb(8 16 26 / 0.72);
   --lumen-canvas-border: rgb(255 255 255 / 0.09);
-  --lumen-canvas-shadow: 0 24px 60px -24px rgb(0 6 15 / 0.7), inset 0 1px 0 0 rgb(255 255 255 / 0.05);
+  --lumen-canvas-shadow: 0 24px 60px -24px rgb(0 6 15 / 0.7), inset 0 1px 0 0
+    rgb(255 255 255 / 0.05);
 
   /* Text */
   --lumen-text-primary: rgb(240 249 255 / 0.93);
@@ -764,6 +767,7 @@
   --lumen-glass-fill: var(--lumen-glass-fill-opaque);
   --lumen-glass-fill-strong: var(--lumen-glass-fill-strong-opaque);
   --lumen-side-fill: var(--lumen-glass-fill-opaque);
+  --lumen-canvas-fill: var(--lumen-glass-fill-opaque);
   --lumen-glass-blur: 0px;
   --lumen-glass-blur-strong: 0px;
   --lumen-glass-saturate: 100%;
@@ -793,6 +797,7 @@
     --lumen-glass-fill: var(--lumen-glass-fill-opaque);
     --lumen-glass-fill-strong: var(--lumen-glass-fill-strong-opaque);
     --lumen-side-fill: var(--lumen-glass-fill-opaque);
+    --lumen-canvas-fill: var(--lumen-glass-fill-opaque);
     --lumen-glass-blur: 0px;
     --lumen-glass-blur-strong: 0px;
     --lumen-glass-saturate: 100%;
@@ -807,6 +812,7 @@
     --lumen-glass-fill: var(--lumen-glass-fill-opaque);
     --lumen-glass-fill-strong: var(--lumen-glass-fill-strong-opaque);
     --lumen-side-fill: var(--lumen-glass-fill-opaque);
+    --lumen-canvas-fill: var(--lumen-glass-fill-opaque);
     --lumen-glass-blur: 0px;
     --lumen-glass-blur-strong: 0px;
     --lumen-glass-sheen: transparent;
