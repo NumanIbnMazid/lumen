@@ -57,6 +57,7 @@ import {
 import {
   type LiveGrant,
   NamedSpeakerSyncRequest,
+  ProblemReport,
   SpeakerCorrectionSyncRequest,
   VendorRoutingPolicy,
   toSafeError,
@@ -88,6 +89,7 @@ import {
   speechmaticsChannel,
 } from './observability/helpers.js';
 import { ApiCallRecorder, safeRequestId } from './observability/recorder.js';
+import { defaultReportSink } from './observability/report-log.js';
 import type { BatchTranscriber } from './providers/batch.js';
 import { provisionLive } from './providers/live-provisioning.js';
 import type { LlmChatRequest, LlmGateway, LlmMessage } from './providers/llm.js';
@@ -161,6 +163,8 @@ export interface AppDeps {
   apiCalls?: import('./observability/recorder.js').ApiCallRecorder;
   /** Sink for the structured per-request access log (LUM-0022). Default: stdout JSON. */
   accessLogSink?: import('./observability/access-log.js').AccessLogSink;
+  /** Sink for user-submitted problem reports (LUM-0060). Default: stdout JSON. */
+  reportSink?: import('./observability/report-log.js').ReportSink;
 }
 
 const BATCH_TOKEN_TTL_SECONDS = 900;
@@ -375,6 +379,19 @@ export function createApp(deps: AppDeps): Hono {
       { status: degraded ? 'degraded' : 'ok', requestId: c.get('requestId'), components },
       degraded ? 503 : 200
     );
+  });
+
+  // Problem-report ingest (LUM-0060). Deliberately unauthenticated: a report must
+  // work even when auth is the thing that broke. The body must be a valid,
+  // already-redacted ProblemReport (strict allowlist schema) — anything else is a
+  // 400, so the endpoint can't be used to smuggle arbitrary data into the logs.
+  // Forwarding to GlitchTip is a later slice; for now the sink is a structured log.
+  const reportSink = deps.reportSink ?? defaultReportSink;
+  app.post('/report', async (c) => {
+    const parsed = ProblemReport.safeParse(await safeJson(c));
+    if (!parsed.success) return c.json({ error: 'bad_request' }, 400);
+    reportSink(parsed.data);
+    return c.json({ ok: true, correlationId: parsed.data.correlationId }, 202);
   });
 
   // --- authenticated user routes ---------------------------------------
