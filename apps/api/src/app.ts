@@ -95,6 +95,7 @@ import { provisionLive } from './providers/live-provisioning.js';
 import type { LlmChatRequest, LlmGateway, LlmMessage } from './providers/llm.js';
 import { SpeechmaticsBatchAdapter } from './providers/registry.js';
 import type { SpeechmaticsTokenMinter } from './providers/speechmatics.js';
+import { createRateLimiter } from './rate-limit.js';
 import { buildAccountSummary, createBillingPortalUrl } from './services/account.js';
 import {
   PlanRevisionUpdateError,
@@ -387,7 +388,13 @@ export function createApp(deps: AppDeps): Hono {
   // 400, so the endpoint can't be used to smuggle arbitrary data into the logs.
   // Forwarding to GlitchTip is a later slice; for now the sink is a structured log.
   const reportSink = deps.reportSink ?? defaultReportSink;
+  // Best-effort per-client throttle so the unauthenticated ingest can't be used
+  // to flood the logs: burst 20, then ~1 report / 5s sustained. Keyed on the
+  // first X-Forwarded-For hop (spoofable, so this is abuse-dampening, not auth).
+  const reportRateLimiter = createRateLimiter({ capacity: 20, refillPerSec: 0.2, now });
   app.post('/report', async (c) => {
+    const clientKey = (c.req.header('x-forwarded-for') ?? '').split(',')[0]?.trim() || 'unknown';
+    if (!reportRateLimiter.check(clientKey)) return c.json({ error: 'rate_limited' }, 429);
     const parsed = ProblemReport.safeParse(await safeJson(c));
     if (!parsed.success) return c.json({ error: 'bad_request' }, 400);
     reportSink(parsed.data);
