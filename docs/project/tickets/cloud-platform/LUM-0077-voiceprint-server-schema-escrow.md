@@ -1,6 +1,6 @@
 # LUM-0077 — Track B/2: server schema for encrypted voiceprint + key escrow
 
-**Status:** Todo
+**Status:** In Progress — Turso schema landed 2026-07-11 (commit f488d80). ARCHITECTURE CORRECTION: the data plane is a shared Turso DB scoped by user_id (not postgres), so voiceprint sync lives entirely in Turso; postgres stays control-plane. Local escrow table + push/pull wiring moved to LUM-0078 (B/3) + LUM-0079.
 **Track:** cloud-platform
 **Priority:** P1
 **Owner:** Unassigned
