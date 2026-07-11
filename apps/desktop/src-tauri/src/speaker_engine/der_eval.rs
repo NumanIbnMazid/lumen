@@ -1167,6 +1167,56 @@ fn purity(ours: &[usize], refs: &[usize]) -> f32 {
     correct as f32 / n as f32
 }
 
+/// B-cubed F1 + cluster purity of one hypothesis label vector vs the reference.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GateScores {
+    b3_f1: f32,
+    purity: f32,
+}
+
+fn score_against_ref(hyp: &[usize], refs: &[usize]) -> GateScores {
+    let (_p, _r, f1) = bcubed(hyp, refs);
+    GateScores {
+        b3_f1: f1,
+        purity: purity(hyp, refs),
+    }
+}
+
+/// LUM-0074 regression-gate outcome. Before the managed default flips
+/// `vendor`→`local` (LUM-0075), local-first attribution must be **at least as
+/// accurate** as the vendor-label baseline on a labeled fixture — otherwise the
+/// flip could silently degrade who-spoke on untested meetings/languages.
+///
+/// `passes` is the headline diarization metric (B-cubed F1): local ≥ vendor
+/// within a small tolerance for metric noise. `purity_regressed` is advisory —
+/// it surfaces a cluster-cleanliness drop for the audit doc without failing the
+/// gate on its own (a local run may trade a sliver of purity for a real F1 win).
+#[derive(Debug, Clone, Copy)]
+struct GateOutcome {
+    local: GateScores,
+    vendor: GateScores,
+    passes: bool,
+    purity_regressed: bool,
+}
+
+/// Tolerance so bit-for-bit-equal hypotheses (and float noise) never fail.
+const GATE_TOLERANCE: f32 = 1e-4;
+
+/// Compare local-first vs vendor-label attribution against the same reference.
+/// Pure — both inputs are per-segment cluster-id vectors aligned to `refs`, so
+/// the gate is unit-testable offline and shared by the `--ignored` real-recording
+/// harness (which supplies real label vectors) and CI (synthetic fixtures).
+fn local_first_gate(local: &[usize], vendor: &[usize], refs: &[usize]) -> GateOutcome {
+    let local_s = score_against_ref(local, refs);
+    let vendor_s = score_against_ref(vendor, refs);
+    GateOutcome {
+        passes: local_s.b3_f1 + GATE_TOLERANCE >= vendor_s.b3_f1,
+        purity_regressed: local_s.purity + GATE_TOLERANCE < vendor_s.purity,
+        local: local_s,
+        vendor: vendor_s,
+    }
+}
+
 /// Reference speaker label active at absolute time `t_sec` (first covering
 /// segment). None if `t` falls in a reference gap.
 fn ref_label_at(segs: &[RefSeg], t_sec: f64) -> Option<&str> {
@@ -1490,4 +1540,90 @@ fn threshold_eval() {
         );
     }
     println!("\n### done — {} file(s) ###", files.len());
+}
+
+/// CI-checkable core of the LUM-0074 DER gate: the metrics and the local-vs-vendor
+/// decision, exercised on synthetic label vectors so they run in the normal test
+/// suite (no ONNX model, no recording). The full pipeline over a real meeting
+/// stays `--ignored` (owner-run) but calls this same `local_first_gate`, so the
+/// gate's arithmetic is regression-guarded even before a fixture exists.
+#[cfg(test)]
+mod gate_tests {
+    use super::{bcubed, local_first_gate, purity};
+
+    fn approx(a: f32, b: f32) {
+        assert!((a - b).abs() < 1e-3, "expected {b}, got {a}");
+    }
+
+    #[test]
+    fn bcubed_perfect_match_is_one() {
+        // Two clean clusters that exactly match the reference.
+        let (p, r, f1) = bcubed(&[0, 0, 1, 1], &[0, 0, 1, 1]);
+        approx(p, 1.0);
+        approx(r, 1.0);
+        approx(f1, 1.0);
+        // Cluster-id relabeling must not matter (partition equivalence).
+        let (_, _, f1b) = bcubed(&[9, 9, 4, 4], &[0, 0, 1, 1]);
+        approx(f1b, 1.0);
+    }
+
+    #[test]
+    fn bcubed_penalizes_over_split_and_under_merge() {
+        // Over-split: every point its own cluster → precision 1, recall 0.5.
+        let (p, r, _) = bcubed(&[0, 1, 2, 3], &[0, 0, 1, 1]);
+        approx(p, 1.0);
+        approx(r, 0.5);
+        // Under-merge: everyone in one cluster → precision 0.5, recall 1.
+        let (p2, r2, _) = bcubed(&[0, 0, 0, 0], &[0, 0, 1, 1]);
+        approx(p2, 0.5);
+        approx(r2, 1.0);
+    }
+
+    #[test]
+    fn purity_is_one_when_clusters_are_clean_and_half_when_fully_mixed() {
+        approx(purity(&[0, 0, 1, 1], &[0, 0, 1, 1]), 1.0);
+        // One cluster split 50/50 across two reference speakers.
+        approx(purity(&[0, 0, 0, 0], &[0, 0, 1, 1]), 0.5);
+    }
+
+    #[test]
+    fn gate_passes_when_local_matches_ref_and_vendor_over_splits() {
+        let refs = [0, 0, 1, 1];
+        let local = [0, 0, 1, 1]; // perfect
+        let vendor = [0, 1, 2, 3]; // vendor labels fragmented this voice
+        let out = local_first_gate(&local, &vendor, &refs);
+        assert!(
+            out.passes,
+            "local (F1 {}) ≥ vendor (F1 {})",
+            out.local.b3_f1, out.vendor.b3_f1
+        );
+        assert!(out.local.b3_f1 > out.vendor.b3_f1);
+        assert!(!out.purity_regressed);
+    }
+
+    #[test]
+    fn gate_fails_when_local_is_worse_than_the_vendor_baseline() {
+        let refs = [0, 0, 1, 1];
+        let local = [0, 0, 0, 0]; // local merged two distinct speakers
+        let vendor = [0, 0, 1, 1]; // vendor labels were perfect here
+        let out = local_first_gate(&local, &vendor, &refs);
+        assert!(
+            !out.passes,
+            "local F1 {} must not clear vendor F1 {}",
+            out.local.b3_f1, out.vendor.b3_f1
+        );
+    }
+
+    #[test]
+    fn gate_passes_on_a_tie_and_flags_purity_regression() {
+        let refs = [0, 0, 1, 1];
+        // Identical F1 to vendor (tie → passes on tolerance), but local's single
+        // merged cluster is less pure than vendor's clean split.
+        let out = local_first_gate(&[0, 0, 1, 1], &[0, 0, 1, 1], &refs);
+        assert!(out.passes);
+        assert!(!out.purity_regressed);
+        // Now a genuine purity regression at equal-or-better F1 is surfaced.
+        let regressed = local_first_gate(&[0, 0, 0, 1], &[0, 0, 1, 1], &refs);
+        assert!(regressed.purity_regressed);
+    }
 }
