@@ -3,7 +3,13 @@ import { useCallback, useEffect, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { AuthGate } from '../components/AuthGate.js';
 import { SiteHeader } from '../components/SiteHeader.js';
-import { createPortalSession, fetchAccount, fetchBillingStatus, syncCheckout } from '../lib/api.js';
+import {
+  createPortalSession,
+  fetchAccount,
+  fetchBillingStatus,
+  fetchMyExport,
+  syncCheckout,
+} from '../lib/api.js';
 import { useAuth } from '../lib/auth.js';
 import { clearCheckoutPending, readPendingTxn } from '../lib/checkout-pending.js';
 import { applyDocumentHead } from '../lib/document-head.js';
@@ -62,6 +68,7 @@ function AccountContent() {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [portalBusy, setPortalBusy] = useState<PortalSessionRequest['intent'] | null>(null);
+  const [exporting, setExporting] = useState(false);
   const [activating, setActivating] = useState(
     () =>
       params.get('activated') === '1' ||
@@ -149,6 +156,28 @@ function AccountContent() {
     }
   };
 
+  // GDPR data portability (LUM-0041): fetch the caller's redacted cloud export
+  // and save it as a JSON file. Transcripts/audio stay on-device (exported there).
+  const downloadMyData = async () => {
+    if (!accessToken) return;
+    setExporting(true);
+    setError(null);
+    try {
+      const data = await fetchMyExport(accessToken);
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'lumen-data-export.json';
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setExporting(false);
+    }
+  };
+
   if (loading) {
     return (
       <main className="mx-auto max-w-4xl px-6 py-16 text-center text-sm text-gray-500">
@@ -183,13 +212,23 @@ function AccountContent() {
           <h1 className="text-2xl font-bold text-gray-900">Account</h1>
           <p className="mt-1 text-sm text-gray-600">{email}</p>
         </div>
-        <button
-          type="button"
-          onClick={() => reload()}
-          className="text-sm text-indigo-600 hover:underline"
-        >
-          Refresh
-        </button>
+        <div className="flex items-center gap-4">
+          <button
+            type="button"
+            onClick={() => void downloadMyData()}
+            disabled={exporting}
+            className="text-sm text-indigo-600 hover:underline disabled:opacity-50"
+          >
+            {exporting ? 'Preparing…' : 'Download my data'}
+          </button>
+          <button
+            type="button"
+            onClick={() => reload()}
+            className="text-sm text-indigo-600 hover:underline"
+          >
+            Refresh
+          </button>
+        </div>
       </div>
 
       {error ? (

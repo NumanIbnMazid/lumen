@@ -97,6 +97,15 @@ export async function fetchAccount(accessToken: string): Promise<AccountSummaryR
   return res.json() as Promise<AccountSummaryResponse>;
 }
 
+/** GDPR data-portability export of the caller's cloud-held data (LUM-0041). */
+export async function fetchMyExport(accessToken: string): Promise<Record<string, unknown>> {
+  const res = await fetch(`${API_BASE}/me/export`, {
+    headers: { authorization: `Bearer ${accessToken}` },
+  });
+  if (!res.ok) throw new Error(`export HTTP ${res.status}`);
+  return res.json() as Promise<Record<string, unknown>>;
+}
+
 export async function createPortalSession(
   accessToken: string,
   intent: PortalSessionRequest['intent']
