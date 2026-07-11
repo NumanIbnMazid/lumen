@@ -1,6 +1,6 @@
 # LUM-0071 — Recalibrate acoustic match threshold for ResNet34 (0.70 → 0.45)
 
-**Status:** In Review (fix landed + regression-tested; awaiting owner on-device re-verify)
+**Status:** Blocked (needs owner on-device verification — see the GitHub issue comment)
 **Track:** desktop-quality
 **Priority:** P0
 **Created:** 2026-07-11

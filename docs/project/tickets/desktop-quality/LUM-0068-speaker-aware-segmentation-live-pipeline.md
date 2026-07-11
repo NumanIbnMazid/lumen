@@ -1,6 +1,6 @@
 # LUM-0068 — Speaker-aware segmentation front-end + vendor-independent live diarization
 
-**Status:** In Progress
+**Status:** Blocked (needs owner on-device verification — see the GitHub issue comment)
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned

@@ -1,6 +1,6 @@
 # LUM-0067 — Swap speaker embedder CAM++ zh-en → WeSpeaker ResNet34-LM (DER-validated)
 
-**Status:** In Progress
+**Status:** Blocked (needs owner on-device verification — see the GitHub issue comment)
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned

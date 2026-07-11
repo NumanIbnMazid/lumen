@@ -1,6 +1,6 @@
 # LUM-0069 — Acoustic fork over-splitting: one voice became Speaker 3 + Speaker 4 live
 
-**Status:** In Review (fix landed + regression-tested; awaiting owner on-device re-verify)
+**Status:** Blocked (needs owner on-device verification — see the GitHub issue comment)
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
