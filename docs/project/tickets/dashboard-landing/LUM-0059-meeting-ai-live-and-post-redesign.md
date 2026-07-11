@@ -45,3 +45,7 @@ engineering-advanced-skills:rag-architect for retrieval/grounding design; senior
 ## Notes / updates
 
 - 2026-07-08 — Created from owner directive. Absorbs LUM-0045; supersedes the older LUM-0020 assistant framing. Spec-first.
+
+## Notes / updates
+
+- 2026-07-12 — **Pre-redesign quality fix landed (bb05f7f):** the existing session AI-chat truncated the transcript context from the START, so on a meeting over the 120k-char budget it kept the opening and silently dropped the END — exactly where decisions + action items live (what users ask the chat about). Added a pure `fit_transcript_lines` head+tail fitter (~30% opening + ~70% recent + an elision marker; recency weighted heavier for Q&A) and routed both the live-snapshot and SQLite context builders through it. 3 Rust unit tests. This hardens the current chat while the ticket's larger redesign (live Q&A + post-meeting chat, absorbs LUM-0045) stays Todo pending product scoping.
