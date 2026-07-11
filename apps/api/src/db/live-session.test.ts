@@ -24,6 +24,23 @@ describe('live-session staleness reaping (InMemoryStore)', () => {
     expect(await store.getActiveSessionCount('u1')).toBe(0);
   });
 
+  it('getActiveSessionCounts matches the single query per user, in one call (LUM-0013)', async () => {
+    const store = new InMemoryStore();
+    await store.openSession('u1', 's1');
+    await store.openSession('u1', 's2');
+    await store.openSession('u2', 's1');
+    // Stale sessions are reaped just like the single-user path.
+    await store.openSession('u3', 'orphan');
+    vi.advanceTimersByTime(STALE_LIVE_SESSION_TTL_MS + 1);
+    await store.openSession('u1', 's3'); // fresh again after the advance
+
+    const counts = await store.getActiveSessionCounts(['u1', 'u2', 'u3', 'u-none']);
+    expect(counts.get('u1')).toBe(await store.getActiveSessionCount('u1')); // only the fresh one
+    expect(counts.get('u2')).toBeUndefined(); // went stale → absent (caller defaults 0)
+    expect(counts.get('u3')).toBeUndefined(); // orphan reaped
+    expect(counts.get('u-none')).toBeUndefined(); // never had a session
+  });
+
   it('unblocks a limit-1 account once the orphaned session goes stale', async () => {
     const store = new InMemoryStore();
     // A dead session holds the only slot.

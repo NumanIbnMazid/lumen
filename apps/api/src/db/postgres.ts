@@ -942,6 +942,27 @@ export class PostgresStore implements ControlPlaneStore {
     return Number(rows[0]?.n ?? 0);
   }
 
+  async getActiveSessionCounts(userIds: string[]): Promise<Map<string, number>> {
+    const out = new Map<string, number>();
+    const ids = userIds.filter(isPersistableUserId);
+    if (ids.length === 0) return out;
+    // Same liveness filter as getActiveSessionCount, aggregated for all users in
+    // one round trip (was one query per user on the admin user list — LUM-0013).
+    const { rows } = await this.pool.query(
+      `select user_id, count(*)::int as n
+       from live_session
+       where user_id = any($1::text[])
+         and closed_at is null
+         and coalesce(last_seen_at, opened_at) >= now() - make_interval(secs => $2::double precision)
+       group by user_id`,
+      [ids, STALE_LIVE_SESSION_TTL_MS / 1000]
+    );
+    for (const r of rows as Array<{ user_id: string; n: number }>) {
+      out.set(String(r.user_id), Number(r.n));
+    }
+    return out;
+  }
+
   async bumpSession(userId: string, sessionId: string): Promise<void> {
     if (!isPersistableUserId(userId)) return;
     await this.pool.query(
