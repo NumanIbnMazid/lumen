@@ -1,0 +1,85 @@
+// @vitest-environment happy-dom
+import type { ConversationAnalytics } from '@lumen/core';
+import { act } from 'react';
+import { type Root, createRoot } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { ConversationAnalyticsPanel } from './ConversationAnalyticsPanel.js';
+
+(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let container: HTMLDivElement | null = null;
+let root: Root | null = null;
+
+beforeEach(() => {
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+});
+
+afterEach(() => {
+  act(() => root?.unmount());
+  container?.remove();
+  container = null;
+  root = null;
+});
+
+const twoSpeakers: ConversationAnalytics = {
+  totalTalkTimeMs: 4000,
+  speakerCount: 2,
+  interruptionCount: 1,
+  speakers: [
+    {
+      speakerId: 'host',
+      talkTimeMs: 3000,
+      talkTimeShare: 0.75,
+      turnCount: 2,
+      longestMonologueMs: 3000,
+      questionCount: 0,
+      wordCount: 5,
+      interruptionsMade: 0,
+    },
+    {
+      speakerId: 'guest',
+      talkTimeMs: 1000,
+      talkTimeShare: 0.25,
+      turnCount: 1,
+      longestMonologueMs: 1000,
+      questionCount: 1,
+      wordCount: 2,
+      interruptionsMade: 1,
+    },
+  ],
+};
+
+describe('ConversationAnalyticsPanel', () => {
+  it('renders resolved names, talk-time share, and the summary line', () => {
+    act(() =>
+      root?.render(
+        <ConversationAnalyticsPanel
+          analytics={twoSpeakers}
+          nameFor={(id) => (id === 'host' ? 'Alice' : 'Bob')}
+        />
+      )
+    );
+    const text = container?.textContent ?? '';
+    expect(text).toContain('Alice');
+    expect(text).toContain('75%');
+    expect(text).toContain('Bob');
+    expect(text).toContain('25%');
+    expect(text).toContain('2 speakers');
+    expect(text).toContain('1 interruption');
+    expect(text).toContain('1 question');
+  });
+
+  it('renders nothing when nobody has spoken', () => {
+    act(() =>
+      root?.render(
+        <ConversationAnalyticsPanel
+          analytics={{ totalTalkTimeMs: 0, speakerCount: 0, speakers: [], interruptionCount: 0 }}
+          nameFor={(id) => id}
+        />
+      )
+    );
+    expect(container?.textContent).toBe('');
+  });
+});
