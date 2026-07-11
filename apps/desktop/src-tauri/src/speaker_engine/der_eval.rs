@@ -1225,6 +1225,29 @@ fn ref_label_at(segs: &[RefSeg], t_sec: f64) -> Option<&str> {
         .map(|s| s.speaker.as_str())
 }
 
+/// Label each turn by the speaker whose segment covers the turn MIDPOINT (None
+/// in a gap or for an empty turn). Pure — the shared way the DER gate builds
+/// aligned reference AND vendor label vectors over the same turn set, so a real
+/// recording can be scored local-vs-vendor without the two drifting out of
+/// alignment. `sample_rate` converts the sample-index turn bounds to seconds.
+fn label_turns_by_segments(
+    turns: &[(usize, usize)],
+    sample_rate: u32,
+    segs: &[RefSeg],
+) -> Vec<Option<String>> {
+    let sr = sample_rate.max(1) as f64;
+    turns
+        .iter()
+        .map(|&(a, b)| {
+            if b <= a {
+                return None;
+            }
+            let mid = (a + b) as f64 / 2.0 / sr;
+            ref_label_at(segs, mid).map(str::to_string)
+        })
+        .collect()
+}
+
 /// FULL-PIPELINE DER: OUR pyannote-seg turns → embed → cluster, each turn
 /// labelled by the reference speaker at its midpoint, then B3 + purity. Unlike
 /// `evaluate_rttm` (which uses the reference's own segments), this scores the
@@ -1297,6 +1320,97 @@ fn evaluate_pipeline_der(
     if let Some((f1, t)) = best {
         println!("  => best pipeline B3-F1 {:.3} @ thresh {:.2}", f1, t);
     }
+}
+
+/// LUM-0074 live-path gate: score the shippable LOCAL pipeline (pyannote-seg →
+/// embed → cluster at the production threshold) against the VENDOR labels, both
+/// over the same turns and against the ground-truth reference, then assert local
+/// ≥ vendor via the (unit-tested) [`local_first_gate`]. This is the assertion
+/// LUM-0075 waits on before flipping `speaker_identity_source` vendor→local.
+/// `#[ignore]`d path (needs the ONNX models + a recording + a vendor-diarization
+/// RTTM), but the decision + turn-labeling it calls are unit-tested offline.
+fn evaluate_local_vs_vendor_gate(
+    label: &str,
+    segmenter: &PyannoteSegmenter,
+    embed: &dyn Fn(&[f32]) -> Option<Vec<f32>>,
+    pcm: &[f32],
+    ref_segs: &[RefSeg],
+    vendor_segs: &[RefSeg],
+    cluster_threshold: f32,
+) {
+    use std::collections::HashMap;
+    let turns = match segmenter.speaker_turns(pcm) {
+        Ok(t) => t,
+        Err(e) => {
+            println!("  [{label}] SKIP gate — segmentation failed: {e}");
+            return;
+        }
+    };
+    // Reference + vendor labels for every turn (pure); keep only turns that have
+    // BOTH plus a successful embedding, so local/vendor/ref vectors stay aligned.
+    let ref_labels = label_turns_by_segments(&turns, 16_000, ref_segs);
+    let vendor_labels = label_turns_by_segments(&turns, 16_000, vendor_segs);
+    let mut ref_ids: HashMap<String, usize> = HashMap::new();
+    let mut vendor_ids: HashMap<String, usize> = HashMap::new();
+    let mut embeddings: Vec<Vec<f32>> = Vec::new();
+    let mut refs: Vec<usize> = Vec::new();
+    let mut vendors: Vec<usize> = Vec::new();
+    for (i, &(a, b)) in turns.iter().enumerate() {
+        let b = b.min(pcm.len());
+        if b <= a {
+            continue;
+        }
+        let (Some(rl), Some(vl)) = (&ref_labels[i], &vendor_labels[i]) else {
+            continue;
+        };
+        if let Some(e) = embed(&pcm[a..b]) {
+            let rn = ref_ids.len();
+            refs.push(*ref_ids.entry(rl.clone()).or_insert(rn));
+            let vn = vendor_ids.len();
+            vendors.push(*vendor_ids.entry(vl.clone()).or_insert(vn));
+            embeddings.push(e);
+        }
+    }
+    if embeddings.len() < 2 {
+        println!(
+            "  [{label}] too few aligned turns ({}) — skip gate",
+            embeddings.len()
+        );
+        return;
+    }
+    let (_c, local) = cluster(&embeddings, cluster_threshold);
+    let outcome = local_first_gate(&local, &vendors, &refs);
+    println!(
+        "\n  [{label}] LUM-0074 LOCAL vs VENDOR gate — {} aligned turns @ cluster thresh {:.2}",
+        embeddings.len(),
+        cluster_threshold
+    );
+    println!(
+        "    local  : B3-F1 {:.3}  purity {:.3}",
+        outcome.local.b3_f1, outcome.local.purity
+    );
+    println!(
+        "    vendor : B3-F1 {:.3}  purity {:.3}",
+        outcome.vendor.b3_f1, outcome.vendor.purity
+    );
+    println!(
+        "    => {}{}",
+        if outcome.passes {
+            "PASS (local ≥ vendor)"
+        } else {
+            "FAIL (local < vendor)"
+        },
+        if outcome.purity_regressed {
+            "  [purity regressed — advisory]"
+        } else {
+            ""
+        }
+    );
+    assert!(
+        outcome.passes,
+        "LUM-0074 gate FAILED: local B3-F1 {:.3} < vendor {:.3} — do NOT flip speaker_identity_source vendor→local (LUM-0075)",
+        outcome.local.b3_f1, outcome.vendor.b3_f1
+    );
 }
 
 /// Score one embedder against a pyannote reference: sweep the assign threshold,
@@ -1462,6 +1576,26 @@ fn threshold_eval() {
                 &pcm,
                 &segs,
             );
+            // LUM-0074 gate: with a vendor-diarization RTTM, assert the shippable
+            // local pipeline scores ≥ the vendor labels before LUM-0075's flip.
+            if let Ok(vendor_rttm) = std::env::var("LUMEN_EVAL_VENDOR_RTTM") {
+                let raw = std::fs::read_to_string(&vendor_rttm).expect("read vendor rttm json");
+                let vendor_segs: Vec<RefSeg> =
+                    serde_json::from_str(&raw).expect("parse vendor rttm json");
+                let thresh = env_f32(
+                    "LUMEN_EVAL_GATE_THRESH",
+                    gates::MIN_ACOUSTIC_COSINE_FOR_MATCH,
+                );
+                evaluate_local_vs_vendor_gate(
+                    "GATE seg=pyannote",
+                    &sg,
+                    &|s| embedder.embed_turn_16k(s).ok().flatten(),
+                    &pcm,
+                    &segs,
+                    &vendor_segs,
+                    thresh,
+                );
+            }
         }
         println!("\n### done — DER/purity ###");
         return;
@@ -1549,10 +1683,37 @@ fn threshold_eval() {
 /// gate's arithmetic is regression-guarded even before a fixture exists.
 #[cfg(test)]
 mod gate_tests {
-    use super::{bcubed, local_first_gate, purity};
+    use super::{bcubed, label_turns_by_segments, local_first_gate, purity, RefSeg};
 
     fn approx(a: f32, b: f32) {
         assert!((a - b).abs() < 1e-3, "expected {b}, got {a}");
+    }
+
+    #[test]
+    fn label_turns_by_segments_uses_the_midpoint_and_marks_gaps() {
+        // Two ref segments with a gap between 2.0s and 3.0s. 16 kHz sample bounds.
+        let segs = vec![
+            RefSeg {
+                start: 0.0,
+                end: 2.0,
+                speaker: "A".into(),
+            },
+            RefSeg {
+                start: 3.0,
+                end: 5.0,
+                speaker: "B".into(),
+            },
+        ];
+        let turns = vec![
+            (0, 16_000),      // mid 0.5s → A
+            (16_000, 48_000), // mid 2.0s → gap (2.0 not < 2.0, not >= 3.0) → None
+            (48_000, 80_000), // mid 4.0s → B
+            (80_000, 80_000), // empty → None
+        ];
+        assert_eq!(
+            label_turns_by_segments(&turns, 16_000, &segs),
+            vec![Some("A".to_string()), None, Some("B".to_string()), None]
+        );
     }
 
     #[test]
