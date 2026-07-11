@@ -97,6 +97,7 @@ import type { LlmChatRequest, LlmGateway, LlmMessage } from './providers/llm.js'
 import { SpeechmaticsBatchAdapter } from './providers/registry.js';
 import type { SpeechmaticsTokenMinter } from './providers/speechmatics.js';
 import { createRateLimiter } from './rate-limit.js';
+import { RETENTION_POLICY, retentionCutoffMs } from './retention.js';
 import { buildAccountSummary, createBillingPortalUrl } from './services/account.js';
 import {
   PlanRevisionUpdateError,
@@ -1208,6 +1209,26 @@ export function createApp(deps: AppDeps): Hono {
     const denied = adminDenied(c, auth);
     if (denied) return denied;
     return c.json({ plans: await deps.store.listPlanRevisions() });
+  });
+
+  // Retention visibility (LUM-0041): reports the documented retention windows +
+  // computed cutoffs, and how many rows are already past retention. Read-only —
+  // enforcement (deletion) is a separate, owner-gated job. `expiredCount` is null
+  // for categories without a count query yet.
+  app.get('/admin/retention-status', async (c) => {
+    const auth = await adminUser(c.req.header('authorization'), deps);
+    const denied = adminDenied(c, auth);
+    if (denied) return denied;
+    const at = now();
+    const categories = await Promise.all(
+      RETENTION_POLICY.map(async (p) => {
+        const cutoff = retentionCutoffMs(p.retentionDays, at);
+        const expiredCount =
+          p.key === 'usage_event' ? await deps.store.countUsageEventsBefore(cutoff) : null;
+        return { key: p.key, label: p.label, retentionDays: p.retentionDays, cutoff, expiredCount };
+      })
+    );
+    return c.json({ asOf: at, categories });
   });
 
   app.get('/admin/rate-cards', async (c) => {
