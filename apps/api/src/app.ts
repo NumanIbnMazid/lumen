@@ -908,6 +908,7 @@ export function createApp(deps: AppDeps): Hono {
         ? (resolveVendorChain(activePolicy, 'stt.batch', {
             language: effectiveLanguage,
             region: config.region.value,
+            bucketKey: user.userId, // stable canary bucketing per user (LUM-0043)
           })[0] ?? null)
         : null;
       if (resolvedBatchVendor === 'speechmatics') {
