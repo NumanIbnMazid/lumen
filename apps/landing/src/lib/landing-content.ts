@@ -73,6 +73,12 @@ export interface LandingMeta {
   ogDescription: string;
   ogType: string;
   url: string;
+  /** Absolute URL of the social share image (1200×630). */
+  ogImage: string;
+  /** Accessible description of the share image. */
+  ogImageAlt: string;
+  /** OpenGraph locale of the default content (language_TERRITORY). */
+  locale: string;
 }
 
 export const LANDING_META: LandingMeta = {
@@ -87,4 +93,7 @@ export const LANDING_META: LandingMeta = {
     'that remembers your speaker corrections across devices and meetings.',
   ogType: 'website',
   url: 'https://lumen.app/',
+  ogImage: 'https://lumen.app/og-image.svg',
+  ogImageAlt: 'Lumen — multilingual meeting memory that learns who’s talking',
+  locale: 'en_US',
 };

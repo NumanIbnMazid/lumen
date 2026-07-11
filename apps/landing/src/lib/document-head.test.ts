@@ -20,4 +20,24 @@ describe('buildHeadTags', () => {
       head.tags.filter((t) => t.attr.startsWith('twitter:')).every((t) => t.key === 'name')
     ).toBe(true);
   });
+
+  it('provides a share image so the large-image cards actually render (LUM-0038)', () => {
+    const head = buildHeadTags(LANDING_META);
+    const find = (attr: string) => head.tags.find((t) => t.attr === attr);
+    // A summary_large_image card without an image renders blank — both must be set.
+    expect(find('og:image')?.content).toBe(LANDING_META.ogImage);
+    expect(find('twitter:image')?.content).toBe(LANDING_META.ogImage);
+    expect(find('og:image:alt')?.content).toBe(LANDING_META.ogImageAlt);
+    expect(find('og:image:width')?.content).toBe('1200');
+    expect(find('og:image:height')?.content).toBe('630');
+  });
+
+  it('emits site_name, locale, robots, and a canonical link (LUM-0038)', () => {
+    const head = buildHeadTags(LANDING_META);
+    const find = (attr: string) => head.tags.find((t) => t.attr === attr);
+    expect(find('og:site_name')?.content).toBe('Lumen');
+    expect(find('og:locale')?.content).toBe(LANDING_META.locale);
+    expect(find('robots')?.content).toBe('index, follow');
+    expect(head.links).toContainEqual({ rel: 'canonical', href: LANDING_META.url });
+  });
 });
