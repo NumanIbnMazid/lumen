@@ -6,6 +6,8 @@ import { SiteHeader } from '../components/SiteHeader.js';
 import { createPortalSession, fetchAccount, fetchBillingStatus, syncCheckout } from '../lib/api.js';
 import { useAuth } from '../lib/auth.js';
 import { clearCheckoutPending, readPendingTxn } from '../lib/checkout-pending.js';
+import { applyDocumentHead } from '../lib/document-head.js';
+import { ACCOUNT_META } from '../lib/landing-content.js';
 
 function formatDate(ms: number): string {
   return new Date(ms).toLocaleDateString(undefined, {
@@ -421,6 +423,7 @@ function AccountContent() {
 }
 
 export function AccountPage() {
+  useEffect(() => applyDocumentHead(ACCOUNT_META), []);
   return (
     <div className="min-h-screen bg-gray-50">
       <SiteHeader />

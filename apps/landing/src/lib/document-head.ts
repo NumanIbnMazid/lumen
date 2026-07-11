@@ -27,8 +27,8 @@ export function buildHeadTags(meta: LandingMeta): HeadTags {
     title: meta.title,
     tags: [
       { key: 'name', attr: 'description', content: meta.description },
-      // Explicit crawl directive (defaults are index/follow, but be unambiguous).
-      { key: 'name', attr: 'robots', content: 'index, follow' },
+      // Explicit crawl directive — per route: auth/checkout pages are noindex.
+      { key: 'name', attr: 'robots', content: meta.robots ?? 'index, follow' },
       { key: 'property', attr: 'og:title', content: meta.ogTitle },
       { key: 'property', attr: 'og:description', content: meta.ogDescription },
       { key: 'property', attr: 'og:type', content: meta.ogType },

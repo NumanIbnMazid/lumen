@@ -1,10 +1,13 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { SiteHeader } from '../components/SiteHeader.js';
 import { useAuth } from '../lib/auth.js';
+import { applyDocumentHead } from '../lib/document-head.js';
+import { LOGIN_META } from '../lib/landing-content.js';
 
 export function LoginPage() {
   const { signIn, signUp, signInWithOAuth, configured } = useAuth();
+  useEffect(() => applyDocumentHead(LOGIN_META), []);
   const navigate = useNavigate();
   const location = useLocation();
   const redirectTo = (location.state as { from?: string } | null)?.from ?? '/account';
