@@ -20,6 +20,13 @@ export {
   type RecordingStatus,
 } from './entities/recording.js';
 
+export {
+  computeConversationAnalytics,
+  type ConversationAnalytics,
+  type ConversationTurn,
+  type SpeakerStat,
+} from './entities/conversation-analytics.js';
+
 export type {
   AudioLevelSample,
   AudioRecorder,
