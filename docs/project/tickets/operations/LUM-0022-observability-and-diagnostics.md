@@ -78,3 +78,7 @@ Potential future metrics table or external telemetry; none yet.
 ## Notes / updates
 
 - 2026-06-27 — Partially implemented. The remaining tasks below must be finished before the ticket can move to Done.
+
+## Notes / updates
+
+- 2026-07-12 — **API request-id correlation landed (35e14fd).** Foundational tracing primitive from the goals ("request ids… structured logs"): a Hono middleware gives every request a correlation id (sanitized inbound `x-request-id` or fresh uuid), stores it on the context (typed via a `ContextVariableMap` augmentation), and **echoes it in the response `x-request-id` header** so clients + support can correlate a request with its server-side trail. New `safeRequestId` rejects unsafe/oversized inbound values (no reflection of junk into headers/logs). The 5 handlers that record api calls now read the canonical id from context, so the logged id equals the echoed header. Tests: `safeRequestId` accept/reject/bounds + a response-header echo test (generate / echo-safe / replace-unsafe). api 205 green; tsc + biome clean. **Remaining:** structured request/response log lines keyed on the id; dashboard health surface; desktop support-bundle fields for managed cloud.
