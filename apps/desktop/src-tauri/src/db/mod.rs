@@ -286,7 +286,12 @@ CREATE TABLE IF NOT EXISTS voice_profile (
     row_version                 INTEGER NOT NULL DEFAULT 1,
     acoustic_embedding          BLOB,
     acoustic_embedding_model    TEXT,
-    acoustic_embedding_count    INTEGER NOT NULL DEFAULT 0
+    acoustic_embedding_count    INTEGER NOT NULL DEFAULT 0,
+    -- Cross-device sync (LUM-0076): AES-256-GCM ciphertext of the canonical
+    -- voiceprint (device-DEK-sealed, AAD = profile_id|model_tag) + the DEK id.
+    -- Plaintext `acoustic_embedding` stays device-local; only this leaves.
+    encrypted_acoustic_embedding BLOB,
+    dek_key_id                  TEXT
 );
 
 -- Negative acoustic examples (LUM-0025 continuous learning / LUM-0055):
@@ -1208,6 +1213,9 @@ impl DbHandle {
             "ALTER TABLE voice_profile ADD COLUMN acoustic_embedding BLOB",
             "ALTER TABLE voice_profile ADD COLUMN acoustic_embedding_model TEXT",
             "ALTER TABLE voice_profile ADD COLUMN acoustic_embedding_count INTEGER NOT NULL DEFAULT 0",
+            // Cross-device voiceprint sync (LUM-0076): sealed ciphertext + DEK id.
+            "ALTER TABLE voice_profile ADD COLUMN encrypted_acoustic_embedding BLOB",
+            "ALTER TABLE voice_profile ADD COLUMN dek_key_id TEXT",
         ] {
             let _ = conn.execute(stmt, []);
         }
@@ -6739,6 +6747,80 @@ impl DbHandle {
         Ok(())
     }
 
+    /// Raw canonical voiceprint blob (f32-LE) + model tag for one profile, or
+    /// `None` when the profile has no embedding. Used at enrollment time to seal
+    /// the exact persisted centroid for cross-device sync (LUM-0076) — sealing
+    /// the stored blob (not a re-serialized vector) means a later decrypt feeds
+    /// `blob_to_embedding` byte-for-byte.
+    pub fn get_voice_profile_acoustic_blob(
+        &self,
+        profile_id: &str,
+    ) -> Result<Option<(Vec<u8>, String)>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let row: Option<(Vec<u8>, Option<String>)> = conn
+            .query_row(
+                "SELECT acoustic_embedding, acoustic_embedding_model FROM voice_profile \
+                 WHERE id = ?1 AND deleted_at IS NULL AND acoustic_embedding IS NOT NULL",
+                params![profile_id],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<Vec<u8>>>(0)?.unwrap_or_default(),
+                        r.get(1)?,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(
+            row.and_then(|(blob, model)| match (blob.is_empty(), model) {
+                (false, Some(m)) if !m.is_empty() => Some((blob, m)),
+                _ => None,
+            }),
+        )
+    }
+
+    /// Store the sealed voiceprint ciphertext + DEK id for a profile (LUM-0076).
+    /// The plaintext `acoustic_embedding` is untouched and stays device-local;
+    /// only this ciphertext is eligible to sync. No-op on empty inputs.
+    pub fn save_voice_profile_encrypted_embedding(
+        &self,
+        profile_id: &str,
+        ciphertext: &[u8],
+        dek_key_id: &str,
+    ) -> Result<(), DbError> {
+        if ciphertext.is_empty() || dek_key_id.trim().is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE voice_profile SET encrypted_acoustic_embedding = ?1, dek_key_id = ?2, \
+             updated_at = ?3 WHERE id = ?4 AND deleted_at IS NULL",
+            params![ciphertext, dek_key_id, now_ms(), profile_id],
+        )?;
+        Ok(())
+    }
+
+    /// The sealed voiceprint ciphertext + DEK id for a profile, or `None` when
+    /// unsealed. The sync layer (LUM-0078) pushes this; the plaintext never leaves.
+    #[allow(dead_code)] // consumed by the voiceprint sync push (LUM-0078)
+    pub fn get_voice_profile_encrypted_embedding(
+        &self,
+        profile_id: &str,
+    ) -> Result<Option<(Vec<u8>, String)>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let row: Option<(Option<Vec<u8>>, Option<String>)> = conn
+            .query_row(
+                "SELECT encrypted_acoustic_embedding, dek_key_id FROM voice_profile \
+                 WHERE id = ?1 AND deleted_at IS NULL",
+                params![profile_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.and_then(|(ct, id)| match (ct, id) {
+            (Some(ct), Some(id)) if !ct.is_empty() && !id.trim().is_empty() => Some((ct, id)),
+            _ => None,
+        }))
+    }
+
     /// Every live profile's canonical embedding for the given model tag:
     /// `(profile_id, name, embedding)`. Seeds the speaker engine at session
     /// start; embeddings from other model tags are excluded by design.
@@ -8855,6 +8937,52 @@ mod overlapping_schema_migration_tests {
         let id = db.install_device_id().unwrap().expect("install id");
         let err = db.mark_device_removed(&id, "").unwrap_err();
         assert!(matches!(err, super::DbError::CannotRemoveOwnInstall));
+    }
+
+    #[test]
+    fn encrypted_voiceprint_round_trips_and_leaves_plaintext_local() {
+        // LUM-0076: sealing the canonical blob and reading it back must return the
+        // ciphertext + DEK id, while the plaintext embedding is untouched and the
+        // sealed bytes decrypt to the exact stored blob (via the device DEK).
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        let pid = db.upsert_voice_profile_by_name("Ada").unwrap();
+        let embedding = vec![0.1f32, 0.2, 0.3, 0.4];
+        db.save_voice_profile_acoustic_embedding(&pid, &embedding, "model-x", 3)
+            .unwrap();
+
+        // The raw canonical blob + model come back for sealing.
+        let (blob, model) = db.get_voice_profile_acoustic_blob(&pid).unwrap().unwrap();
+        assert_eq!(model, "model-x");
+        assert!(!blob.is_empty());
+
+        // Seal under a fresh device DEK, persist, read back, decrypt.
+        let (dek, dek_id) = crate::crypto::voiceprint_key::load_or_create_device_dek_in(
+            &std::env::temp_dir().join(format!("lumen-vp-db-{}", std::process::id())),
+        )
+        .unwrap();
+        let sealed = crate::crypto::voiceprint::seal_voiceprint(&dek, &pid, &model, &blob).unwrap();
+        db.save_voice_profile_encrypted_embedding(&pid, &sealed, &dek_id)
+            .unwrap();
+
+        let (ct, got_id) = db
+            .get_voice_profile_encrypted_embedding(&pid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(got_id, dek_id);
+        let recovered =
+            crate::crypto::voiceprint::open_voiceprint(&dek, &pid, &model, &ct).unwrap();
+        assert_eq!(
+            recovered, blob,
+            "decrypted ciphertext equals the stored blob"
+        );
+
+        // Plaintext embedding is still present and unchanged.
+        let (blob_again, _) = db.get_voice_profile_acoustic_blob(&pid).unwrap().unwrap();
+        assert_eq!(
+            blob_again, blob,
+            "plaintext voiceprint untouched by sealing"
+        );
     }
 
     #[test]

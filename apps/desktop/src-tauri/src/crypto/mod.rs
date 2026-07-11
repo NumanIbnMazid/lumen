@@ -3,6 +3,9 @@
 /// DB/sync/keychain wiring lands in later slices.
 pub mod voiceprint;
 
+/// Device-DEK persistence + the voiceprint-sync feature gate (LUM-0076).
+pub mod voiceprint_key;
+
 use std::{
     io::Write,
     path::{Path, PathBuf},
