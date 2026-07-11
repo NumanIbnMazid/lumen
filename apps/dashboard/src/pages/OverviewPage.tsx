@@ -1,4 +1,5 @@
 import { buildAdminMarginRows } from '@lumen/pricing-presentation';
+import { ApiHealthCard } from '../components/ApiHealthCard.js';
 import { Badge } from '../components/ui/Badge.js';
 import { Button } from '../components/ui/Button.js';
 import { Card } from '../components/ui/Card.js';
@@ -44,6 +45,7 @@ export function OverviewPage() {
       </div>
 
       <div className="mt-6 grid gap-6 lg:grid-cols-2">
+        <ApiHealthCard />
         <Card
           title="Vendor pricing monitor"
           description="Automated drift detection against vendor reference prices."
