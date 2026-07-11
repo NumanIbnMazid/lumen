@@ -47,12 +47,15 @@ and never leaves the device except as noted above.
 
 ## Portability / export
 
-**Today:** no `GET /me/export`. The account view surfaces usage/subscription but
-there is no machine-readable full export.
+**Today:** `GET /me/export` (authenticated, caller-scoped) returns a
+machine-readable JSON export of the cloud-held categories — account,
+subscription/trial, usage (rollup + adjustments), and the label graph (speaker
+corrections + named speakers). It excludes transcripts, audio, and voiceprint
+embeddings, which are local-first and export from the desktop app. Landed
+2026-07-12 (906f980, LUM-0041).
 
-> **Gap:** GA needs a self-serve export (JSON) of the cloud-held categories above
-> for the authenticated subject. Local transcripts are already exportable from the
-> desktop app; the cloud export covers account + usage + label graph.
+> **Remaining:** surface a "Download my data" affordance in the account UI that
+> calls this endpoint.
 
 ## Retention enforcement
 
