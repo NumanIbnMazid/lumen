@@ -336,6 +336,29 @@ describe('health + auth', () => {
     expect(reports).toHaveLength(0);
   });
 
+  it('emits a session.close domain event keyed by user + correlation id (LUM-0060)', async () => {
+    const events: Array<Record<string, unknown>> = [];
+    const app = createApp({ ...makeDeps(), eventLog: (e) => events.push({ ...e }) });
+    const res = await app.request('/session/close', json({ sessionId: 'sess-1' }, 'tok-pro'));
+    expect(res.status).toBe(200);
+    expect(events).toHaveLength(1);
+    const ev = events[0] as {
+      event: string;
+      userId: string;
+      requestId: string;
+      fields: { sessionId: string };
+    };
+    expect(ev).toMatchObject({
+      event: 'session.close',
+      userId: 'pro_user',
+      fields: { sessionId: 'sess-1' },
+    });
+    // The event joins its request by the correlation id echoed in the header.
+    expect(ev.requestId).toBe(res.headers.get('x-request-id'));
+    // No PII in a tracked event — the pseudonymous userId is the only identifier.
+    expect(JSON.stringify(ev)).not.toContain('@');
+  });
+
   it('allows CORS preflight from the local admin dashboard', async () => {
     const res = await createApp(makeDeps()).request('/admin/plans', {
       method: 'OPTIONS',
