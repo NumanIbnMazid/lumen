@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { filterCommands, scoreText } from './command-palette.js';
+import { filterCommands, orderByRecency, pushRecent, scoreText } from './command-palette.js';
 import { NAV_ITEMS } from './nav.js';
 
 const CMDS = [
@@ -35,6 +35,38 @@ describe('command palette ranking (LUM-0037)', () => {
     const matches = filterCommands('overview', CMDS);
     expect(matches).toHaveLength(1);
     expect(matches[0]?.command.label).toBe('Overview');
+  });
+
+  it('surfaces recent destinations first on an empty query, rest in registry order', () => {
+    // Visited vendor-routing then users most recently.
+    const matches = filterCommands('', CMDS, ['/vendor-routing', '/users']);
+    expect(matches.map((m) => m.command.path)).toEqual([
+      '/vendor-routing', // most recent
+      '/users',
+      '/', // then the untouched registry order
+      '/rate-cards',
+    ]);
+  });
+
+  it('ignores recency once the operator types a query (relevance wins)', () => {
+    const matches = filterCommands('users', CMDS, ['/vendor-routing']);
+    expect(matches[0]?.command.path).toBe('/users');
+  });
+
+  it('orderByRecency is a no-op with no recents and drops unknown recent paths', () => {
+    const base = CMDS.map((command) => ({ command, score: 0 }));
+    expect(orderByRecency(base, []).map((m) => m.command.path)).toEqual(CMDS.map((c) => c.path));
+    // A stale recent path (page since removed) is simply ignored.
+    const reordered = orderByRecency(base, ['/gone', '/rate-cards']);
+    expect(reordered[0]?.command.path).toBe('/rate-cards');
+  });
+
+  it('pushRecent dedupes to the front and caps the list', () => {
+    expect(pushRecent(['/a', '/b'], '/c', 3)).toEqual(['/c', '/a', '/b']);
+    // Re-visiting moves to front, no duplicate.
+    expect(pushRecent(['/a', '/b', '/c'], '/b', 3)).toEqual(['/b', '/a', '/c']);
+    // Cap drops the oldest.
+    expect(pushRecent(['/a', '/b', '/c'], '/d', 3)).toEqual(['/d', '/a', '/b']);
   });
 
   it('defaults to the real NAV_ITEMS registry so it never drifts from the sidebar', () => {

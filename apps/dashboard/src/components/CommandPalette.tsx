@@ -1,21 +1,35 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { filterCommands } from '../lib/command-palette.js';
+import { filterCommands, pushRecent } from '../lib/command-palette.js';
+
+const RECENTS_KEY = 'lumen.palette.recents';
+
+function loadRecents(): string[] {
+  try {
+    const raw = globalThis.localStorage?.getItem(RECENTS_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.filter((p): p is string => typeof p === 'string') : [];
+  } catch {
+    return [];
+  }
+}
 
 /**
  * Operator command palette (LUM-0037). ⌘K / Ctrl+K opens a fuzzy jump-to across
  * every dashboard destination — the professional-SaaS nav affordance. Ranking is
  * the pure filterCommands (unit-tested); this component is just the shell +
- * keyboard wiring. Mounted once in DashboardLayout so it works on every page.
+ * keyboard wiring. Recently-visited pages surface first on an empty query.
+ * Mounted once in DashboardLayout so it works on every page.
  */
 export function CommandPalette() {
   const navigate = useNavigate();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [active, setActive] = useState(0);
+  const [recents, setRecents] = useState<string[]>(loadRecents);
   const inputRef = useRef<HTMLInputElement>(null);
 
-  const matches = useMemo(() => filterCommands(query), [query]);
+  const matches = useMemo(() => filterCommands(query, undefined, recents), [query, recents]);
 
   const close = useCallback(() => {
     setOpen(false);
@@ -48,6 +62,13 @@ export function CommandPalette() {
   if (!open) return null;
 
   const go = (path: string) => {
+    const next = pushRecent(recents, path);
+    setRecents(next);
+    try {
+      globalThis.localStorage?.setItem(RECENTS_KEY, JSON.stringify(next));
+    } catch {
+      // Non-fatal: recency is a convenience, not correctness.
+    }
     navigate(path);
     close();
   };
