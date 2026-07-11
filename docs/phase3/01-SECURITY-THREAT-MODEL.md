@@ -77,6 +77,12 @@ dashboard, the landing checkout, and the desktop's cloud integration.
   in place; the trigger endpoint is not). Biometric voiceprints are Art. 9 data —
   local-only unless the user opts into E2E sync (key destruction = crypto-erasure).
 
+## Enforcement
+
+Per-change security review is gated by
+[`05-SECURITY-REVIEW-GATES`](./05-SECURITY-REVIEW-GATES.md) — run during
+`/review` / `/ship` on any PR touching a security-sensitive surface.
+
 ## Open items before GA
 
 - Pen-test the token mint, **audio relay**, and proxy paths.
