@@ -103,6 +103,9 @@ export interface ControlPlaneStore {
   /** Count API-call log rows created strictly before `beforeMs` (retention reporting, LUM-0041). */
   countApiCallLogsBefore(beforeMs: number): Promise<number>;
 
+  /** Count audit-log rows created strictly before `beforeMs` (retention reporting, LUM-0041). */
+  countAuditLogsBefore(beforeMs: number): Promise<number>;
+
   // Billing ledger (admin finance)
   upsertBillingTransaction(transaction: BillingTransaction): Promise<void>;
   listBillingTransactions(args: {
