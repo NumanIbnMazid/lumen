@@ -1387,9 +1387,20 @@ export function createApp(deps: AppDeps): Hono {
     const offset = Number.isFinite(offsetRaw) ? Math.max(offsetRaw, 0) : 0;
     const userIds = new Set<string>();
     const appUserById = new Map(appUsers.map((u) => [u.id, u]));
+    // Lookup maps (first occurrence wins, matching the previous `.find`) so the
+    // filter + per-row build are O(1), not O(N) each — the whole endpoint was
+    // O(N²) in user count on every load (LUM-0013).
+    const subByUserId = new Map<string, (typeof subs)[number]>();
+    const trialByUserId = new Map<string, (typeof trials)[number]>();
     for (const u of appUsers) userIds.add(u.id);
-    for (const s of subs) userIds.add(s.userId);
-    for (const t of trials) userIds.add(t.userId);
+    for (const s of subs) {
+      userIds.add(s.userId);
+      if (!subByUserId.has(s.userId)) subByUserId.set(s.userId, s);
+    }
+    for (const t of trials) {
+      userIds.add(t.userId);
+      if (!trialByUserId.has(t.userId)) trialByUserId.set(t.userId, t);
+    }
     const filteredUserIds = [...userIds]
       .filter((userId) => {
         if (!q) return true;
@@ -1397,10 +1408,7 @@ export function createApp(deps: AppDeps): Hono {
         return (
           userId.toLowerCase().includes(q) ||
           appUser?.email.toLowerCase().includes(q) ||
-          subs
-            .find((s) => s.userId === userId)
-            ?.status.toLowerCase()
-            .includes(q)
+          subByUserId.get(userId)?.status.toLowerCase().includes(q)
         );
       })
       .sort((a, b) => {
@@ -1412,8 +1420,8 @@ export function createApp(deps: AppDeps): Hono {
     const users = await Promise.all(
       pageUserIds.map(async (userId) => {
         const appUser = appUserById.get(userId) ?? null;
-        const subscription = subs.find((s) => s.userId === userId) ?? null;
-        const trial = trials.find((t) => t.userId === userId) ?? null;
+        const subscription = subByUserId.get(userId) ?? null;
+        const trial = trialByUserId.get(userId) ?? null;
         const { effective: usage, adjustments: usageAdjustments } = await resolveEffectiveUsage(
           deps.store,
           userId
