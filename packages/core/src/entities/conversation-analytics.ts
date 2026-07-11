@@ -235,3 +235,120 @@ export function recomputeAnalyticsAfterCorrection(
 ): ConversationAnalytics {
   return computeConversationAnalytics(applySpeakerCorrections(turns, corrections));
 }
+
+// ---------------------------------------------------------------------------
+// Team roll-up (LUM-0052). Aggregate per-speaker analytics across a set of
+// meetings for team trend dashboards (Fireflies / Fathom parity) — e.g. total
+// talk-time per person across the week, how many meetings they appeared in, and
+// their share of the team's talk time. Pure: computed from each meeting's turns.
+
+/** One meeting's attributed turns, keyed for meeting-count aggregation. */
+export interface MeetingTurns {
+  readonly meetingId: string;
+  readonly turns: readonly ConversationTurn[];
+}
+
+export interface SpeakerRollupStat {
+  readonly speakerId: string;
+  /** Talk time summed across all meetings (ms). */
+  readonly talkTimeMs: number;
+  /** Fraction of the team's total talk time, 0..1. */
+  readonly talkTimeShare: number;
+  readonly turnCount: number;
+  readonly questionCount: number;
+  readonly wordCount: number;
+  readonly interruptionsMade: number;
+  /** Distinct meetings this speaker was attributed in. */
+  readonly meetingCount: number;
+  /** Longest single-meeting monologue across all meetings (ms). */
+  readonly longestMonologueMs: number;
+}
+
+export interface TeamAnalyticsRollup {
+  /** Meetings that contributed at least one attributed turn. */
+  readonly meetingCount: number;
+  readonly totalTalkTimeMs: number;
+  readonly speakerCount: number;
+  /** Speakers sorted by talk time desc, then id asc (stable). */
+  readonly speakers: readonly SpeakerRollupStat[];
+}
+
+interface RollupBucket {
+  talkTimeMs: number;
+  turnCount: number;
+  questionCount: number;
+  wordCount: number;
+  interruptionsMade: number;
+  meetingCount: number;
+  longestMonologueMs: number;
+}
+
+/**
+ * Aggregate per-speaker analytics across meetings. Each meeting is scored with
+ * `computeConversationAnalytics`, then summed per speaker; `talkTimeShare` is
+ * relative to the team total, `meetingCount` counts distinct meetings a speaker
+ * appeared in, and `longestMonologueMs` is the max across meetings. Meetings
+ * with no attributed talk don't count toward `meetingCount`. Empty input yields
+ * all-zero metrics.
+ */
+export function computeTeamRollup(meetings: readonly MeetingTurns[]): TeamAnalyticsRollup {
+  const perSpeaker = new Map<string, RollupBucket>();
+  const bucket = (id: string): RollupBucket => {
+    let b = perSpeaker.get(id);
+    if (!b) {
+      b = {
+        talkTimeMs: 0,
+        turnCount: 0,
+        questionCount: 0,
+        wordCount: 0,
+        interruptionsMade: 0,
+        meetingCount: 0,
+        longestMonologueMs: 0,
+      };
+      perSpeaker.set(id, b);
+    }
+    return b;
+  };
+
+  let contributingMeetings = 0;
+  for (const meeting of meetings) {
+    const analytics = computeConversationAnalytics(meeting.turns);
+    if (analytics.speakers.length > 0) contributingMeetings += 1;
+    for (const s of analytics.speakers) {
+      const b = bucket(s.speakerId);
+      b.talkTimeMs += s.talkTimeMs;
+      b.turnCount += s.turnCount;
+      b.questionCount += s.questionCount;
+      b.wordCount += s.wordCount;
+      b.interruptionsMade += s.interruptionsMade;
+      b.meetingCount += 1;
+      if (s.longestMonologueMs > b.longestMonologueMs) {
+        b.longestMonologueMs = s.longestMonologueMs;
+      }
+    }
+  }
+
+  let totalTalkTimeMs = 0;
+  for (const b of perSpeaker.values()) totalTalkTimeMs += b.talkTimeMs;
+
+  const speakers: SpeakerRollupStat[] = [...perSpeaker.entries()]
+    .map(([speakerId, b]) => ({
+      speakerId,
+      talkTimeMs: b.talkTimeMs,
+      talkTimeShare: totalTalkTimeMs === 0 ? 0 : b.talkTimeMs / totalTalkTimeMs,
+      turnCount: b.turnCount,
+      questionCount: b.questionCount,
+      wordCount: b.wordCount,
+      interruptionsMade: b.interruptionsMade,
+      meetingCount: b.meetingCount,
+      longestMonologueMs: b.longestMonologueMs,
+    }))
+    .sort((a, b) => b.talkTimeMs - a.talkTimeMs || a.speakerId.localeCompare(b.speakerId));
+
+  return {
+    meetingCount: contributingMeetings,
+    totalTalkTimeMs,
+    speakerCount: speakers.length,
+    speakers,
+  };
+}
