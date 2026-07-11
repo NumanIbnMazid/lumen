@@ -1,6 +1,6 @@
 # LUM-0074 — DER regression gate for local-first attribution (Track A4)
 
-**Status:** Todo
+**Status:** In Progress
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
@@ -60,3 +60,7 @@ fixtures — including the owner's previously-failing meetings.
 - Fixtures may under-represent languages (multilingual gap — see LUM-0051); document coverage.
 - Overlap attribution edge cases (two local segments per text final → dominant); assert explicitly.
 - Keep `speaker_identity_source` default `vendor` until this gate is green.
+
+## Notes / updates
+
+- 2026-07-12 — **Gate core landed + CI-tested (autopilot iter 7, 2de3a7b).** The gate had no decision logic (the `der_eval` harness only *printed* B-cubed F1 / purity, never asserted local ≥ vendor) and the metrics themselves were untested — a gate is only as trustworthy as its metric. Added the pure, offline core to `speaker_engine/der_eval.rs`: `score_against_ref` + `local_first_gate(local, vendor, refs) -> GateOutcome` where `passes` = local B-cubed F1 ≥ vendor baseline within tolerance (headline diarization metric) and `purity_regressed` is an advisory cluster-cleanliness flag for the audit. 6 unit tests over synthetic label vectors (perfect match, over-split, under-merge, cluster-relabel invariance, pass/fail/tie + purity-regression) run in the **normal test suite** — no ONNX model, no recording. Since `der_eval` is `#[cfg(test)]`, these are CI-checkable now, so the gate arithmetic is regression-guarded before any fixture exists. **Remaining (owner-run, needs models + a real fixture):** wire the `--ignored` full-pipeline live-path so it feeds a real local-first label vector + a vendor-label vector (from a vendor-diarization RTTM) into `local_first_gate` over the owner's previously-failing meetings, then commit the audit doc with the numbers. That live run is gated on the ONNX models being present + an owner-provided recording with vendor labels; the CI-checkable decision logic it will call is now in place.
