@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { RetentionStatusCard } from '../components/RetentionStatusCard.js';
 import { ModelSelectField } from '../components/config/ModelSelectField.js';
 import { AdminGuidePanel, AdminHelpButton } from '../components/ui/AdminGuide.js';
 import { Button } from '../components/ui/Button.js';
@@ -211,6 +212,10 @@ export function ConfigPage() {
           </FormField>
         </div>
       </Card>
+
+      <div className="mt-6">
+        <RetentionStatusCard />
+      </div>
 
       <ConfirmDialog
         open={confirmReset}
