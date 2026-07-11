@@ -109,6 +109,9 @@ export interface ControlPlaneStore {
 
   // Concurrency (per-tenant live session caps below vendor limits)
   getActiveSessionCount(userId: string): Promise<number>;
+  /** Active session counts for many users in ONE query (LUM-0013). Users with no
+   * live session are absent from the map (callers default to 0). */
+  getActiveSessionCounts(userIds: string[]): Promise<Map<string, number>>;
   /**
    * Bump the liveness clock of an open session (desktop heartbeat). No-op when
    * the session is unknown/closed. Keeps a long live meeting from being reaped

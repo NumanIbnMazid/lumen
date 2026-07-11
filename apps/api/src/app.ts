@@ -1417,6 +1417,8 @@ export function createApp(deps: AppDeps): Hono {
         return bCreated - aCreated || a.localeCompare(b);
       });
     const pageUserIds = filteredUserIds.slice(offset, offset + limit);
+    // One session-count query for the whole page instead of one per user (LUM-0013).
+    const sessionCounts = await deps.store.getActiveSessionCounts(pageUserIds);
     const users = await Promise.all(
       pageUserIds.map(async (userId) => {
         const appUser = appUserById.get(userId) ?? null;
@@ -1426,7 +1428,7 @@ export function createApp(deps: AppDeps): Hono {
           deps.store,
           userId
         );
-        const activeSessions = await deps.store.getActiveSessionCount(userId);
+        const activeSessions = sessionCounts.get(userId) ?? 0;
         const plan = subscription
           ? (planById.get(subscription.planRevisionId) ?? null)
           : trial

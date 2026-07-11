@@ -309,6 +309,14 @@ export class InMemoryStore implements ControlPlaneStore {
   async getActiveSessionCount(userId: string): Promise<number> {
     return this.liveSessions(userId).size;
   }
+  async getActiveSessionCounts(userIds: string[]): Promise<Map<string, number>> {
+    const out = new Map<string, number>();
+    for (const id of userIds) {
+      const n = this.liveSessions(id).size;
+      if (n > 0) out.set(id, n);
+    }
+    return out;
+  }
   async openSession(userId: string, sessionId: string): Promise<void> {
     this.liveSessions(userId).set(sessionId, Date.now());
   }
