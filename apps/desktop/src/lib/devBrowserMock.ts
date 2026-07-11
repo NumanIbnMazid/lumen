@@ -258,5 +258,16 @@ export function installDevBrowserMock(): void {
       currentWebview: { label: 'main' },
     },
   };
+
+  // The event plugin's `unlisten()` calls `window.__TAURI_EVENT_PLUGIN_INTERNALS__
+  // .unregisterListener(...)` directly (not via `invoke`). Without this shim, every
+  // `listen()` cleanup — which React 18 StrictMode fires on its dev mount→unmount→
+  // remount cycle (useSpeakers, useVoiceLibrary, …) — throws
+  // "Cannot read properties of undefined (reading 'unregisterListener')", surfacing
+  // the global "Something went wrong" modal on cold boot in the design-QA browser.
+  // No-op here: the mock has no real event bus, so unregistering does nothing.
+  window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+    unregisterListener: () => {},
+  };
   console.info('[lumen] dev browser mock installed (no Tauri bridge) — design-QA mode');
 }
