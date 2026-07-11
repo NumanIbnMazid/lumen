@@ -50,6 +50,8 @@
 
 | [LUM-0037](./tickets/dashboard-landing/LUM-0037-admin-dashboard-redesign-operator-console.md) | Admin dashboard redesign as operator console | dashboard-landing | P0 | **Moved Todo → In Progress 2026-07-12 (autopilot iter 21).** First slice: **operator command palette (5eb69f2)** — ⌘K/Ctrl+K fuzzy jump-to across all 15 dashboard destinations (arrow/Enter nav, Esc/backdrop close), mounted in `DashboardLayout`. Pure tiered ranking over the `NAV_ITEMS` registry (can't drift from the sidebar); 5 unit tests + dashboard 39 green, build. **Recency ordering added 2026-07-12 (iter 26, 54e8a8d):** empty-query palette lists recently-visited pages first (localStorage-backed `pushRecent`/`orderByRecency`), common jump = one keystroke; 4 more tests, dashboard 47 green. **Remaining:** IA/visual redesign pass across core surfaces + competitor benchmarking + support-export polish (larger, design-gated). |
 
+| [LUM-0041](./tickets/operations/LUM-0041-privacy-security-compliance-redesign-review.md) | Privacy, security, and compliance redesign review | operations | P0 | **Moved Todo → In Progress 2026-07-12 (autopilot iter 29).** First slice: **threat model + sub-processor register updated for the redesign surfaces (75a5bff).** Fixed a real GDPR disclosure gap — added **Soniox + ElevenLabs** (undisclosed audio processors), corrected Turso scope, documented on-device transcripts + Art. 9 biometric voiceprints. Threat model gains biometric asset, relay/biometric trust boundaries, and STRIDE rows (relay abuse, biometric exposure, report-ingest abuse, log PII leakage); all claims code-verified. Advances 2/4 acceptance criteria. **Remaining:** retention/export/delete doc per store, pre-ship security review gate/checklist, biometric consent/DPA refresh (owner/legal-gated). |
+
 ## In Review
 
 | Ticket | Title | Track | Priority | Notes |
@@ -84,7 +86,7 @@
 | [LUM-0037](./tickets/dashboard-landing/LUM-0037-admin-dashboard-redesign-operator-console.md) | Admin dashboard redesign as operator console | dashboard-landing | P0 | _(now In Progress — see In Progress section)_ |
 | [LUM-0038](./tickets/dashboard-landing/LUM-0038-landing-seo-growth-and-checkout-redesign.md) | Landing, SEO, growth, and checkout redesign | dashboard-landing | P0 | _(now In Progress — see In Progress section)_ |
 | [LUM-0039](./tickets/cloud-platform/LUM-0039-payment-gateway-and-global-subscription-review.md) | Payment gateway and global subscription review | cloud-platform | P0 |
-| [LUM-0041](./tickets/operations/LUM-0041-privacy-security-compliance-redesign-review.md) | Privacy, security, and compliance redesign review | operations | P0 |
+| [LUM-0041](./tickets/operations/LUM-0041-privacy-security-compliance-redesign-review.md) | Privacy, security, and compliance redesign review | operations | P0 | _(now In Progress — see In Progress section)_ |
 | [LUM-0042](./tickets/desktop-quality/LUM-0042-quality-regression-fixtures-and-design-qa-harness.md) | Quality regression fixtures and design QA harness | desktop-quality | P1 |
 | [LUM-0046](./tickets/dashboard-landing/LUM-0046-crm-webhook-and-export-automation-packs.md) | CRM, webhook, and export automation packs | dashboard-landing | P2 |
 | [LUM-0047](./tickets/dashboard-landing/LUM-0047-meeting-clips-and-shareable-moments.md) | Meeting clips and shareable moments | dashboard-landing | P2 |
