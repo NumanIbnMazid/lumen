@@ -73,9 +73,12 @@ function subscribe(cb: () => void): () => void {
 
 async function fetchSyncStatus(): Promise<void> {
   try {
-    const s = await invoke<SyncStatusSummary>('get_sync_status_summary');
-    if (!KNOWN_STATUSES.has(s.status)) {
-      console.warn(`unknown sync status: ${s.status}`);
+    const s = await invoke<SyncStatusSummary | null>('get_sync_status_summary');
+    if (!s || !KNOWN_STATUSES.has(s.status)) {
+      // null = command returned no summary (offline / not-yet-ready / dev mock);
+      // an unknown status string is a real surprise. Both degrade to unavailable,
+      // but only warn on the surprising case — reading s.status off null threw.
+      if (s) console.warn(`unknown sync status: ${s.status}`);
       currentSnap = UNAVAILABLE_SNAP;
     } else {
       currentSnap = s;
