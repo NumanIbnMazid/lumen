@@ -164,3 +164,74 @@ export function computeConversationAnalytics(
     interruptionCount,
   };
 }
+
+// ---------------------------------------------------------------------------
+// Recompute-on-correction (LUM-0052). When a speaker correction re-attributes
+// turns — merging two clusters that are really the same person, or renaming a
+// cluster to a named identity — analytics must recompute so talk-time, monologue
+// spans, and interruptions reflect the corrected attribution. This is the
+// differentiator: honest metrics follow the corrected speaker, not raw labels.
+
+/**
+ * A speaker correction map: `oldSpeakerId → newSpeakerId`. Two old ids mapping
+ * to the same new id merge into one speaker. Chains resolve transitively
+ * (`a→b`, `b→c` ⇒ `a` becomes `c`). Identity entries (`x→x`), empty targets,
+ * and cycles are handled safely.
+ */
+export type SpeakerCorrections = Readonly<Record<string, string>>;
+
+/**
+ * Resolve a `speakerId` to its final id by following the correction chain, with
+ * a visited-set cycle guard. On a cycle, every member resolves to the same
+ * canonical id (the lexicographically smallest in the cycle) so the merge is
+ * deterministic and never loops.
+ */
+export function resolveCorrectedSpeakerId(
+  speakerId: string,
+  corrections: SpeakerCorrections
+): string {
+  if (typeof speakerId !== 'string' || speakerId === '') return speakerId;
+  let cur = speakerId;
+  const seen = new Set<string>([cur]);
+  while (Object.prototype.hasOwnProperty.call(corrections, cur)) {
+    const next = corrections[cur];
+    if (typeof next !== 'string' || next === '' || next === cur) break;
+    if (seen.has(next)) {
+      // Cycle: collapse to the smallest id among all members (canonical rep).
+      let min = next;
+      for (const id of seen) if (id.localeCompare(min) < 0) min = id;
+      return min;
+    }
+    seen.add(next);
+    cur = next;
+  }
+  return cur;
+}
+
+/**
+ * Re-attribute turns through a correction map. Pure: returns a new array and
+ * only clones the turns whose speaker actually changed (empty-speaker turns are
+ * preserved unchanged and dropped downstream by `computeConversationAnalytics`).
+ */
+export function applySpeakerCorrections(
+  turns: readonly ConversationTurn[],
+  corrections: SpeakerCorrections
+): ConversationTurn[] {
+  return turns.map((t) => {
+    const corrected = resolveCorrectedSpeakerId(t.speakerId, corrections);
+    return corrected === t.speakerId ? t : { ...t, speakerId: corrected };
+  });
+}
+
+/**
+ * Recompute conversation analytics after speaker corrections change attribution
+ * — `computeConversationAnalytics` over the re-attributed turns. Talk-time
+ * shares still sum to ≤ 1; merged speakers' consecutive turns become one
+ * monologue and interruptions between them disappear.
+ */
+export function recomputeAnalyticsAfterCorrection(
+  turns: readonly ConversationTurn[],
+  corrections: SpeakerCorrections
+): ConversationAnalytics {
+  return computeConversationAnalytics(applySpeakerCorrections(turns, corrections));
+}

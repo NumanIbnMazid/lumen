@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { type ConversationTurn, computeConversationAnalytics } from './conversation-analytics.js';
+import {
+  type ConversationTurn,
+  applySpeakerCorrections,
+  computeConversationAnalytics,
+  recomputeAnalyticsAfterCorrection,
+  resolveCorrectedSpeakerId,
+} from './conversation-analytics.js';
 
 const turn = (speakerId: string, startMs: number, endMs: number, text = ''): ConversationTurn => ({
   speakerId,
@@ -113,5 +119,88 @@ describe('computeConversationAnalytics', () => {
     ]);
     expect(a.speakerCount).toBe(1);
     expect(a.speakers[0]?.speakerId).toBe('s1');
+  });
+});
+
+describe('resolveCorrectedSpeakerId', () => {
+  it('returns the id unchanged when there is no correction', () => {
+    expect(resolveCorrectedSpeakerId('s1', {})).toBe('s1');
+    expect(resolveCorrectedSpeakerId('s1', { s2: 's3' })).toBe('s1');
+  });
+
+  it('follows a chain transitively (a→b, b→c ⇒ a→c)', () => {
+    expect(resolveCorrectedSpeakerId('a', { a: 'b', b: 'c' })).toBe('c');
+  });
+
+  it('ignores identity and empty targets', () => {
+    expect(resolveCorrectedSpeakerId('a', { a: 'a' })).toBe('a');
+    expect(resolveCorrectedSpeakerId('a', { a: '' })).toBe('a');
+    expect(resolveCorrectedSpeakerId('', { '': 'x' })).toBe('');
+  });
+
+  it('collapses a cycle deterministically to the smallest member (no infinite loop)', () => {
+    expect(resolveCorrectedSpeakerId('a', { a: 'b', b: 'a' })).toBe('a');
+    expect(resolveCorrectedSpeakerId('b', { a: 'b', b: 'a' })).toBe('a');
+    expect(resolveCorrectedSpeakerId('z', { z: 'y', y: 'x', x: 'z' })).toBe('x');
+  });
+});
+
+describe('recomputeAnalyticsAfterCorrection', () => {
+  it('merges two clusters that are the same person: talk-time and share update', () => {
+    const turns = [
+      turn('spk_1', 0, 3000, 'intro'),
+      turn('spk_2', 3000, 4000, 'more from the same person'),
+    ];
+    const before = computeConversationAnalytics(turns);
+    expect(before.speakerCount).toBe(2);
+
+    // Correction: spk_2 is really spk_1.
+    const after = recomputeAnalyticsAfterCorrection(turns, { spk_2: 'spk_1' });
+    expect(after.speakerCount).toBe(1);
+    expect(after.speakers[0]?.speakerId).toBe('spk_1');
+    expect(after.speakers[0]?.talkTimeMs).toBe(4000);
+    expect(after.speakers[0]?.talkTimeShare).toBe(1);
+  });
+
+  it('after merging, consecutive turns become one monologue and the interruption disappears', () => {
+    // Two "speakers" overlapping — one interruption — that are actually one person.
+    const turns = [
+      turn('a', 0, 5000, 'a long point'),
+      turn('b', 3000, 6000, 'same person continuing'),
+    ];
+    expect(computeConversationAnalytics(turns).interruptionCount).toBe(1);
+
+    const after = recomputeAnalyticsAfterCorrection(turns, { b: 'a' });
+    expect(after.interruptionCount).toBe(0);
+    // Merged span is 0..6000 (overlapping consecutive same-speaker turns).
+    expect(after.speakers[0]?.longestMonologueMs).toBe(6000);
+  });
+
+  it('is a no-op for identity / unknown-speaker corrections', () => {
+    const turns = [turn('s1', 0, 1000), turn('s2', 1000, 2000)];
+    const before = computeConversationAnalytics(turns);
+    expect(recomputeAnalyticsAfterCorrection(turns, {})).toEqual(before);
+    expect(recomputeAnalyticsAfterCorrection(turns, { s1: 's1' })).toEqual(before);
+    expect(recomputeAnalyticsAfterCorrection(turns, { ghost: 's1' })).toEqual(before);
+  });
+
+  it('keeps talk-time shares summing to <= 1 after a correction', () => {
+    const turns = [turn('a', 0, 1000), turn('b', 1000, 2000), turn('c', 2000, 5000)];
+    const after = recomputeAnalyticsAfterCorrection(turns, { b: 'a', c: 'a' });
+    const shareSum = after.speakers.reduce((acc, s) => acc + s.talkTimeShare, 0);
+    expect(shareSum).toBeLessThanOrEqual(1 + 1e-9);
+    expect(after.speakerCount).toBe(1);
+  });
+});
+
+describe('applySpeakerCorrections', () => {
+  it('re-attributes turns and preserves object identity for unchanged turns', () => {
+    const t1 = turn('s1', 0, 1000);
+    const t2 = turn('s2', 1000, 2000);
+    const out = applySpeakerCorrections([t1, t2], { s2: 's1' });
+    expect(out[0]).toBe(t1); // unchanged → same reference
+    expect(out[1]).not.toBe(t2); // changed → cloned
+    expect(out[1]?.speakerId).toBe('s1');
+    expect(out[1]?.startMs).toBe(1000);
   });
 });

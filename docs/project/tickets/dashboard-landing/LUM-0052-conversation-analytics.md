@@ -1,6 +1,6 @@
 # LUM-0052 — Conversation analytics (talk-time, speaker stats, trends)
 
-**Status:** In Progress — metric computation core landed 2026-07-11 (`@lumen/core` `computeConversationAnalytics`): talk-time share, longest monologue, question + interruption counts over attributed turns, 10 unit tests (empty/single/overlap/degenerate/unsorted edge cases). Remaining: desktop meeting-detail panel (after LUM-0034 surfaces) + recompute-on-correction wiring + team roll-up + persisted-metric contracts.  
+**Status:** In Progress — metric computation core landed 2026-07-11 (`@lumen/core` `computeConversationAnalytics`): talk-time share, longest monologue, question + interruption counts over attributed turns, 10 unit tests (empty/single/overlap/degenerate/unsorted edge cases). **Recompute-on-correction landed 2026-07-11:** pure `recomputeAnalyticsAfterCorrection` / `applySpeakerCorrections` / `resolveCorrectedSpeakerId` (@lumen/core) re-attribute turns through an `oldId→newId` map — merges clusters, collapses transitive chains, cycle-safe (canonical smallest-id), no-op on identity/unknown — so metrics follow the corrected speaker (merged talk-time, one monologue, interruptions between merged clusters vanish). +9 unit tests (analytics 19; @lumen/core 68 green, tsc + biome clean). Remaining: desktop meeting-detail panel (after LUM-0034 surfaces) + team roll-up + persisted-metric contracts.  
 **Track:** dashboard-landing  
 **Priority:** P1  
 **Owner:** Unassigned  
@@ -43,10 +43,11 @@ competitors' (corrected speakers → honest talk-time).
 
 ## Acceptance criteria
 
-- [ ] Talk-time shares sum to ≤100% and update after a speaker correction.
-- [ ] Metrics computable offline from a local transcript.
-- [ ] Unit tests cover empty/one-speaker/overlap edge cases.
+- [x] Talk-time shares sum to ≤100% and update after a speaker correction. *(recomputeAnalyticsAfterCorrection, 2026-07-11)*
+- [x] Metrics computable offline from a local transcript. *(pure @lumen/core, no I/O)*
+- [x] Unit tests cover empty/one-speaker/overlap edge cases. *(19 analytics tests)*
 
 ## Notes / updates
 
 - 2026-07-05 — Created from the coverage verification gap (analytics missing from the matrix).
+- 2026-07-11 — Recompute-on-correction slice landed (autopilot iteration 1): `recomputeAnalyticsAfterCorrection` + `applySpeakerCorrections` + `resolveCorrectedSpeakerId` in `@lumen/core`, exported. Merges corrected clusters, resolves transitive chains, cycle-safe. +9 tests; @lumen/core 68 green, tsc + biome clean. First two acceptance criteria met. Remaining: desktop panel (post LUM-0034) + team roll-up + persisted contracts.
