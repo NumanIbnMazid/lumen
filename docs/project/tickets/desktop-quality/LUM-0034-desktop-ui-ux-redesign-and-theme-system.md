@@ -149,3 +149,4 @@ None for planning. Any implementation ticket that changes data shapes must updat
   clean, pushed. This closes the diarization → UI loop end-to-end. **Remaining phase F:** visual placement
   QA of the chip on the running app + the broader layout/hierarchy elevations (Library grid, Automations
   cards, Settings groups) that need visual iteration.
+- 2026-07-11 — **Phase E cont'd: repair-queue selector.** `lib/speakerRepairQueue.ts` — pure `speakersNeedingReview` / `needsReviewCount`: surface voices the confidence gate left unidentified (S1/S2, no auto/manual name), ordered earliest-seen first to match the "Speaker N" numbering. Feeds the recompute-on-correction analytics (LUM-0052). 5 unit tests; tsc + biome clean. **Next:** the Speaker Studio repair-queue UI (list + inline naming via existing `saveSpeakerDisplayName`) + per-speaker audio-snippet IPC.
