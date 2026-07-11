@@ -1,6 +1,6 @@
 # LUM-0041 — Privacy, security, and compliance redesign review
 
-**Status:** Todo  
+**Status:** In Progress
 **Track:** operations  
 **Priority:** P0  
 **Owner:** Unassigned  
@@ -74,3 +74,5 @@ None for planning. Any implementation ticket that changes data shapes must updat
 ## Notes / updates
 
 - 2026-07-12 — **Security hardening landed (3a470df):** closed a transcript-borne **prompt-injection breakout** in the session AI chat. The system prompt fences participant-controlled transcript text between `--- END TRANSCRIPT ---` delimiters; a spoken line forging that marker could close the fence early and inject system-level instructions. Fix: hoisted the fence to consts (single source of truth) + `sanitize_transcript_for_prompt` neutralizes any forged fence in content (words survive, exact token doesn't) — defense-in-depth atop the per-line `[MM:SS] Speaker:` prefix. 2 Rust tests. This is one concrete finding from the broader review; the full privacy/security/compliance pass (PII in logs, data-retention, GDPR mapping, threat model) remains the ticket's scope.
+
+- 2026-07-12 — **Moved Todo → In Progress. First slice: threat model + sub-processor register updated for the redesign surfaces (75a5bff).** The threat model and sub-processor list predated the multi-vendor audio pipeline, biometric voiceprints, and the error-report path. Fixed a **real GDPR disclosure gap** — `sub-processors.md` now lists **Soniox + ElevenLabs** (both process meeting audio; were undisclosed), corrects Turso's scope (label graph + usage, not transcripts/audio), and documents transcripts/audio staying on-device + voiceprints as Art. 9 biometric data (local-only unless E2E opt-in). The threat model gains voiceprints as a first-class asset, the audio-relay + biometric trust boundaries, and STRIDE rows for relay abuse, biometric exposure, report-ingest abuse, and error/log PII leakage; pre-GA open items updated. All claims verified against code (relay `jti`-burn, Argon2id escrow + AAD + zeroize, ElevenLabs/Speechmatics single-use tokens). **Advances 2 of 4 acceptance criteria** (threat model covers new surfaces; sub-processor list updated). **Remaining:** data retention/export/delete behaviour documented end-to-end (per data store); "security review gates before ship" (a checklist/CI gate); consent model + DPA/legal doc refresh for biometric egress (owner/legal-gated, tracked in LUM-0076/0077).
