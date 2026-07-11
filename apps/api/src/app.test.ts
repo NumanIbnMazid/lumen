@@ -720,6 +720,27 @@ describe('/transcribe/batch', () => {
     expect(body.detectedLanguage).toBeNull();
     expect(called).toBe(false);
   });
+
+  it('records a low-confidence detection but routes via the fallback (LUM-0051)', async () => {
+    // Detector guesses Bengali at only 0.3 confidence — we record the guess for
+    // telemetry yet decline to trust it, routing/attributing via the fallback so
+    // a weak detection can't mis-label the whole transcript.
+    const detector = {
+      async detectLanguage() {
+        return { primaryLanguage: 'bn', languages: [{ language: 'bn', confidence: 0.3 }] };
+      },
+    };
+    const deps: AppDeps = {
+      ...makeDeps(),
+      routingPolicy: defaultRoutingPolicy(NOW),
+      languageDetector: detector,
+    };
+    const res = await postBatch(deps, 'auto');
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { language: string; detectedLanguage: string | null };
+    expect(body.detectedLanguage).toBe('bn');
+    expect(body.language).toBe('en');
+  });
 });
 
 describe('/admin/vendors', () => {

@@ -3,6 +3,8 @@ import {
   defaultRoutingPolicy,
   defaultVendorSeed,
   diffRoutingPolicies,
+  isAutoLanguage,
+  resolveEffectiveLanguage,
   resolveVendorChain,
   summarizeRouting,
   validateRoutingPolicy,
@@ -815,20 +817,31 @@ export function createApp(deps: AppDeps): Hono {
       // selectors + attribution use the DETECTED language; a manual language is
       // honored as-is (detector not called). No detector wired → fall back.
       const declaredLanguage = body.data.language;
+      const fallbackLanguage = body.data.fallbackLanguage ?? 'en';
+      // Run detection only for `auto` + a wired detector; record what it reported
+      // (its primary language + confidence) even if we then decline to trust it.
       let detectedLanguage: string | null = null;
-      let effectiveLanguage = declaredLanguage;
-      if (declaredLanguage === 'auto') {
-        if (deps.languageDetector) {
-          const det = await deps.languageDetector.detectLanguage({
-            audio: body.data.audio,
-            context: { userId: user.userId, meetingId: body.data.meetingId },
-          });
-          detectedLanguage = det.primaryLanguage;
-          effectiveLanguage = det.primaryLanguage;
-        } else {
-          effectiveLanguage = body.data.fallbackLanguage ?? 'en';
-        }
+      let detected: { language: string; confidence: number } | null = null;
+      if (isAutoLanguage(declaredLanguage) && deps.languageDetector) {
+        const det = await deps.languageDetector.detectLanguage({
+          audio: body.data.audio,
+          context: { userId: user.userId, meetingId: body.data.meetingId },
+        });
+        detectedLanguage = det.primaryLanguage;
+        const confidence =
+          det.languages.find((l) => l.language === det.primaryLanguage)?.confidence ??
+          det.languages[0]?.confidence ??
+          1;
+        detected = { language: det.primaryLanguage, confidence };
       }
+      // Shared resolver (LUM-0051): manual selection wins; a CONFIDENT detection
+      // wins under auto; else the fallback. Confidence-gating means a low-confidence
+      // guess routes to the fallback instead of mis-attributing the whole transcript.
+      const effectiveLanguage = resolveEffectiveLanguage({
+        declared: declaredLanguage,
+        detected,
+        fallback: fallbackLanguage,
+      }).language;
       const activePolicy = (await deps.store.getRoutingPolicy()) ?? deps.routingPolicy;
       const resolvedBatchVendor = activePolicy
         ? (resolveVendorChain(activePolicy, 'stt.batch', {
@@ -845,7 +858,7 @@ export function createApp(deps: AppDeps): Hono {
           audio: body.data.audio,
           durationSeconds: body.data.durationSeconds,
           language: effectiveLanguage,
-          fallbackLanguage: body.data.fallbackLanguage ?? 'en',
+          fallbackLanguage: fallbackLanguage,
           context: {
             userId: user.userId,
             meetingId: body.data.meetingId,
@@ -861,7 +874,7 @@ export function createApp(deps: AppDeps): Hono {
           durationSeconds: body.data.durationSeconds,
           accuracy: config.batchAccuracy.value,
           language: effectiveLanguage,
-          fallbackLanguage: body.data.fallbackLanguage ?? 'en',
+          fallbackLanguage: fallbackLanguage,
           region: config.region.value,
           audio: body.data.audio,
         });
