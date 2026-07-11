@@ -1229,6 +1229,56 @@ describe('/chat + /recap proxy', () => {
   });
 });
 
+describe('/admin/retention-status (LUM-0041)', () => {
+  const DAY = 86_400_000;
+  it('reports policy windows + counts usage events past retention (admin only)', async () => {
+    const deps = makeDeps();
+    await deps.store.recordUsageEvents('pro_user', [
+      {
+        clientEventId: '44444444-4444-4444-8444-444444444444',
+        userId: 'pro_user',
+        kind: 'stt.stream.tick',
+        meetingId: null,
+        billableSeconds: 60,
+        estCostUsd: 0,
+        createdAt: NOW - 800 * DAY, // past the 730-day usage window
+      },
+      {
+        clientEventId: '55555555-5555-4555-8555-555555555555',
+        userId: 'pro_user',
+        kind: 'stt.stream.tick',
+        meetingId: null,
+        billableSeconds: 60,
+        estCostUsd: 0,
+        createdAt: NOW - DAY, // recent — within retention
+      },
+    ]);
+    const res = await createApp(deps).request('/admin/retention-status', auth('tok-admin'));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      asOf: number;
+      categories: Array<{
+        key: string;
+        retentionDays: number;
+        cutoff: number;
+        expiredCount: number | null;
+      }>;
+    };
+    expect(body.asOf).toBe(NOW);
+    const usage = body.categories.find((c) => c.key === 'usage_event');
+    expect(usage?.retentionDays).toBe(730);
+    expect(usage?.cutoff).toBe(NOW - 730 * DAY);
+    expect(usage?.expiredCount).toBe(1); // only the 800-day-old event
+    // Categories without a count query yet report policy only.
+    expect(body.categories.find((c) => c.key === 'audit_log')?.expiredCount).toBeNull();
+  });
+
+  it('denies a non-admin', async () => {
+    const res = await createApp(makeDeps()).request('/admin/retention-status', auth('tok-pro'));
+    expect(res.status).not.toBe(200);
+  });
+});
+
 describe('/usage/ingest', () => {
   it('is idempotent on clientEventId', async () => {
     const deps = makeDeps();

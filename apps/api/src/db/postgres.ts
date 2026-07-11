@@ -844,6 +844,14 @@ export class PostgresStore implements ControlPlaneStore {
     return rows.map(rowToUsageAdjustment);
   }
 
+  async countUsageEventsBefore(beforeMs: number): Promise<number> {
+    const { rows } = await this.pool.query(
+      'select count(*)::int as n from usage_event where created_at < to_timestamp($1 / 1000.0)',
+      [beforeMs]
+    );
+    return rows[0]?.n ?? 0;
+  }
+
   async upsertBillingTransaction(transaction: BillingTransaction): Promise<void> {
     await this.pool.query(
       `insert into billing_transaction (

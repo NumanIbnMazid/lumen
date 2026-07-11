@@ -218,6 +218,10 @@ export class InMemoryStore implements ControlPlaneStore {
     return { accepted, duplicates, ackedIds };
   }
 
+  async countUsageEventsBefore(beforeMs: number): Promise<number> {
+    return this.usageEventLog.filter((e) => e.createdAt < beforeMs).length;
+  }
+
   async getUsageAdjustmentTotals(
     userId: string,
     periodStart: number,

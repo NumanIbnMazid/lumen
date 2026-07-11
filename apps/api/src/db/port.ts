@@ -97,6 +97,9 @@ export interface ControlPlaneStore {
 
   listUsageAdjustmentsInRange(fromMs: number, toMs: number): Promise<UsageAdminAdjustment[]>;
 
+  /** Count usage events created strictly before `beforeMs` (retention reporting, LUM-0041). */
+  countUsageEventsBefore(beforeMs: number): Promise<number>;
+
   // Billing ledger (admin finance)
   upsertBillingTransaction(transaction: BillingTransaction): Promise<void>;
   listBillingTransactions(args: {
