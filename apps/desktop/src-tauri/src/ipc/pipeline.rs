@@ -1870,6 +1870,168 @@ pub fn get_meeting_playback_path(
     })
 }
 
+/// IPC response for [`get_speaker_snippet`]. `path` is an asset-protocol URL to a
+/// short standalone WAV of one speaker's turn — the "listen before naming" audio
+/// for the Speaker Studio repair queue (LUM-0034 phase E).
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeakerSnippetResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// False when the decrypted meeting audio isn't cached yet: the caller should
+    /// invoke `get_meeting_playback_path`, await `playback-ready`, then retry.
+    pub ready: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Filesystem-safe temp-file stem for a snippet, unique per meeting + window so
+/// concurrent turns don't clobber each other and re-requests overwrite cleanly.
+fn snippet_cache_key(meeting_id: &str, start_ms: u32, end_ms: u32) -> String {
+    let safe: String = meeting_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    format!("{safe}-{start_ms}-{end_ms}")
+}
+
+/// Read a decrypted meeting WAV, cut `[start_ms, end_ms)`, and write it as a
+/// standalone snippet WAV next to the plaintext temp file. Pure filesystem — no
+/// Tauri / crypto / DB — so it is unit-testable with a synthetic WAV on disk.
+fn write_speaker_snippet(
+    plaintext_wav: &std::path::Path,
+    start_ms: u32,
+    end_ms: u32,
+    cache_key: &str,
+) -> Result<PathBuf, String> {
+    let bytes = std::fs::read(plaintext_wav).map_err(|e| format!("read meeting audio: {e}"))?;
+    let snippet = crate::audio::wav_slice::extract_wav_range_ms(&bytes, start_ms, end_ms)
+        .ok_or_else(|| "empty or out-of-range snippet window".to_string())?;
+    let dir = plaintext_wav
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let out = dir.join(format!("lumen-snippet-{cache_key}.wav"));
+    std::fs::write(&out, &snippet).map_err(|e| format!("write snippet: {e}"))?;
+    Ok(out)
+}
+
+/// Extract a short WAV of one speaker's turn (`[start_ms, end_ms)`) from the
+/// meeting recording, for the repair-queue "listen before naming" affordance.
+/// Reuses the playback decrypt cache: the meeting audio must already be decrypted
+/// (open the Audio Playback tab first) — otherwise returns `ready: false` so the
+/// caller can load playback and retry, rather than re-running a full decrypt here.
+#[tauri::command]
+pub fn get_speaker_snippet(
+    meeting_id: String,
+    start_ms: u32,
+    end_ms: u32,
+    db: tauri::State<'_, Arc<DbHandle>>,
+) -> Result<SpeakerSnippetResponse, String> {
+    let not_ready = |message: &str| SpeakerSnippetResponse {
+        path: None,
+        ready: false,
+        message: Some(message.to_string()),
+    };
+
+    let info = db
+        .get_meeting_recording_playback_info(&meeting_id)
+        .map_err(|e| e.to_string())?;
+    let encrypted_path =
+        match assess_playback_source(info.encrypted_path.as_deref(), Some(&meeting_id)) {
+            PlaybackAvailability::Ready(path) => path,
+            _ => return Ok(not_ready("recording is not available on this device")),
+        };
+
+    // Only serve from the already-decrypted plaintext; don't kick off a full
+    // decrypt from the snippet path (playback owns that lifecycle + progress UI).
+    let Some(plaintext) = cache_lookup(&meeting_id, &encrypted_path) else {
+        return Ok(not_ready(
+            "meeting audio is not decrypted yet — open playback first",
+        ));
+    };
+
+    let key = snippet_cache_key(&meeting_id, start_ms, end_ms);
+    let snippet = write_speaker_snippet(&plaintext, start_ms, end_ms, &key)?;
+    Ok(SpeakerSnippetResponse {
+        path: Some(path_for_asset_protocol(&snippet)),
+        ready: true,
+        message: None,
+    })
+}
+
+#[cfg(test)]
+mod snippet_tests {
+    use super::{snippet_cache_key, write_speaker_snippet};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_dir() -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("lumen-snippet-test-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        dir
+    }
+
+    /// Minimal mono 16-bit PCM WAV, 1 kHz (1 sample == 1 ms), sample N == N.
+    fn tiny_wav(samples: u32) -> Vec<u8> {
+        let pcm: Vec<u8> = (0..samples)
+            .flat_map(|n| (n as i16).to_le_bytes())
+            .collect();
+        let data_len = pcm.len() as u32;
+        let mut w = Vec::new();
+        w.extend_from_slice(b"RIFF");
+        w.extend_from_slice(&(36 + data_len).to_le_bytes());
+        w.extend_from_slice(b"WAVE");
+        w.extend_from_slice(b"fmt ");
+        w.extend_from_slice(&16u32.to_le_bytes());
+        w.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        w.extend_from_slice(&1u16.to_le_bytes()); // mono
+        w.extend_from_slice(&1000u32.to_le_bytes()); // 1 kHz
+        w.extend_from_slice(&2000u32.to_le_bytes()); // byte rate
+        w.extend_from_slice(&2u16.to_le_bytes()); // block align
+        w.extend_from_slice(&16u16.to_le_bytes()); // bits
+        w.extend_from_slice(b"data");
+        w.extend_from_slice(&data_len.to_le_bytes());
+        w.extend_from_slice(&pcm);
+        w
+    }
+
+    #[test]
+    fn writes_a_snippet_wav_for_the_requested_window() {
+        let dir = unique_dir();
+        let src = dir.join("meeting.wav");
+        std::fs::write(&src, tiny_wav(1000)).expect("write source");
+
+        let out = write_speaker_snippet(&src, 200, 260, "m1-200-260").expect("snippet");
+        assert!(out.exists());
+        // 60 ms @ 1 sample/ms * 2 bytes + 44-byte header.
+        assert_eq!(std::fs::metadata(&out).unwrap().len(), 44 + 120);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rejects_a_degenerate_window() {
+        let dir = unique_dir();
+        let src = dir.join("meeting.wav");
+        std::fs::write(&src, tiny_wav(100)).expect("write source");
+
+        assert!(write_speaker_snippet(&src, 50, 50, "m1-50-50").is_err());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn cache_key_is_filesystem_safe() {
+        let key = snippet_cache_key("meet/../id 7", 10, 20);
+        assert!(key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+        assert!(key.ends_with("-10-20"));
+    }
+}
+
 #[cfg(test)]
 mod playback_availability_tests {
     //! Pure tests for `assess_playback_source`. The function takes a raw

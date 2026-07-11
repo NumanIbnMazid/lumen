@@ -53,11 +53,11 @@ use ipc::{
         permanently_delete_meeting, rename_meeting, restore_meeting, search_meetings,
     },
     pipeline::{
-        delete_voice_profile, generate_summary, get_meeting_playback_path, get_summary,
-        get_voice_profile_sessions, get_voice_profile_speakers, list_voice_library_profiles,
-        list_voice_library_profiles_for_meeting, merge_voice_profiles, read_playback_wav,
-        rename_voice_profile, run_meeting_followup, speaker_assign_voice, speaker_correct_lines,
-        speaker_merge, speaker_rename, speakers_list, sync_summary_document,
+        delete_voice_profile, generate_summary, get_meeting_playback_path, get_speaker_snippet,
+        get_summary, get_voice_profile_sessions, get_voice_profile_speakers,
+        list_voice_library_profiles, list_voice_library_profiles_for_meeting, merge_voice_profiles,
+        read_playback_wav, rename_voice_profile, run_meeting_followup, speaker_assign_voice,
+        speaker_correct_lines, speaker_merge, speaker_rename, speakers_list, sync_summary_document,
         unlink_speaker_from_voice_profile, update_summary_section, wipe_all_voice_data,
     },
     recording::{
@@ -554,6 +554,7 @@ fn main() {
             merge_voice_profiles,
             rename_voice_profile,
         get_meeting_playback_path,
+        get_speaker_snippet,
         read_playback_wav,
         playback_http::register_playback_media_url,
         ])
