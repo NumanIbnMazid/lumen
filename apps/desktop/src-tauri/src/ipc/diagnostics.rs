@@ -37,6 +37,43 @@ pub struct CloudSyncDiagnostics {
     pub max_push_rounds_per_tick: u32,
 }
 
+/// Speaker-engine config + on-disk model presence for support (LUM-0022). The
+/// first thing to check on a "speakers over-split / not recognised" report is
+/// whether the acoustic models are actually present — a missing embedder means
+/// no acoustic identity at all, which looks exactly like over-splitting. No secrets.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeakerEngineDiagnostics {
+    /// Embedder identity — every cosine threshold is tuned to THIS model, so a
+    /// mismatch here explains recognition regressions after a model swap.
+    pub embedding_model_tag: String,
+    /// Is the embedder ONNX file present on disk? False ⇒ no acoustic recognition.
+    pub embedding_model_present: bool,
+    pub embedding_model_path: Option<String>,
+    /// Is the pyannote segmentation ONNX file present on disk?
+    pub segmentation_model_present: bool,
+    /// Compiled-default acoustic gates. The RUNTIME value can be overridden by env
+    /// (`LUMEN_ACOUSTIC_MATCH_THRESHOLD`) or managed config — see the startup log +
+    /// `get_acoustic_diagnostics`; these are the build-time reference points.
+    pub compiled_match_threshold: f32,
+    pub compiled_max_distinct_threshold: f32,
+}
+
+fn speaker_engine_diagnostics() -> SpeakerEngineDiagnostics {
+    use crate::speaker_engine::{embedder, gates, segmentation};
+    let emb_path = embedder::embedding_model_path();
+    SpeakerEngineDiagnostics {
+        embedding_model_tag: embedder::EMBEDDING_MODEL_TAG.to_string(),
+        embedding_model_present: emb_path.as_ref().map(|p| p.exists()).unwrap_or(false),
+        embedding_model_path: emb_path.map(|p| p.to_string_lossy().into_owned()),
+        segmentation_model_present: segmentation::segmentation_model_path()
+            .map(|p| p.exists())
+            .unwrap_or(false),
+        compiled_match_threshold: gates::MIN_ACOUSTIC_COSINE_FOR_MATCH,
+        compiled_max_distinct_threshold: gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT,
+    }
+}
+
 /// Snapshot for bug reports and support (paths are OS-standard per Tauri).
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -56,6 +93,8 @@ pub struct DiagnosticInfo {
     /// Local `sync_state` queue (brief 0014); zeros until writes enqueue rows.
     pub sync_queue: SyncQueueSnapshot,
     pub cloud_sync: CloudSyncDiagnostics,
+    /// Speaker-engine config + on-disk model presence (LUM-0022).
+    pub speaker_engine: SpeakerEngineDiagnostics,
 }
 
 #[tauri::command]
@@ -117,6 +156,7 @@ pub fn get_diagnostic_info(
         blob_storage_backend: active_blob_backend().as_api_str().to_string(),
         sync_queue,
         cloud_sync,
+        speaker_engine: speaker_engine_diagnostics(),
     })
 }
 
@@ -141,4 +181,29 @@ pub fn reveal_log_folder(app: AppHandle) -> Result<(), String> {
         log::warn!("create log dir {}: {e}", dir.display());
     }
     open::that(&dir).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::speaker_engine_diagnostics;
+    use crate::speaker_engine::{embedder, gates};
+
+    #[test]
+    fn speaker_diagnostics_surface_the_tuned_model_and_gates() {
+        let d = speaker_engine_diagnostics();
+        // The embedder tag pins which model the cosine thresholds are tuned for —
+        // support uses this to spot a stale build after a model swap.
+        assert_eq!(d.embedding_model_tag, embedder::EMBEDDING_MODEL_TAG);
+        assert_eq!(
+            d.compiled_match_threshold,
+            gates::MIN_ACOUSTIC_COSINE_FOR_MATCH
+        );
+        assert_eq!(
+            d.compiled_max_distinct_threshold,
+            gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT
+        );
+        // Presence is a filesystem probe (bool either way — models may be absent in CI).
+        let _ = d.embedding_model_present;
+        let _ = d.segmentation_model_present;
+    }
 }
