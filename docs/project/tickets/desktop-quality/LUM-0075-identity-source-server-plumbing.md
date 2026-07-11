@@ -1,6 +1,6 @@
 # LUM-0075 — Server plumbing + default flip for `speaker_identity_source`
 
-**Status:** Todo
+**Status:** In Progress — plumbing landed 2026-07-11 (commit 2045522); the default flip to `local` remains gated on LUM-0074 (DER gate)
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
