@@ -1220,11 +1220,17 @@ export function createApp(deps: AppDeps): Hono {
     const denied = adminDenied(c, auth);
     if (denied) return denied;
     const at = now();
+    // Counters per category. Categories without one report `null` (policy only) —
+    // audit_log's writer uses a non-injectable clock, tracked as a follow-up.
+    const counters: Record<string, ((beforeMs: number) => Promise<number>) | undefined> = {
+      usage_event: (ms) => deps.store.countUsageEventsBefore(ms),
+      api_call_log: (ms) => deps.store.countApiCallLogsBefore(ms),
+    };
     const categories = await Promise.all(
       RETENTION_POLICY.map(async (p) => {
         const cutoff = retentionCutoffMs(p.retentionDays, at);
-        const expiredCount =
-          p.key === 'usage_event' ? await deps.store.countUsageEventsBefore(cutoff) : null;
+        const counter = counters[p.key];
+        const expiredCount = counter ? await counter(cutoff) : null;
         return { key: p.key, label: p.label, retentionDays: p.retentionDays, cutoff, expiredCount };
       })
     );
