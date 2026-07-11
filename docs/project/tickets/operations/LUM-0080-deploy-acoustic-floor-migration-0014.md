@@ -1,6 +1,6 @@
 # LUM-0080 — Deploy: apply acoustic-floor migration 0014 (0.70→0.45) to production
 
-**Status:** Todo
+**Status:** Ready for owner deploy — migration 0014 shipped (commit 7dd8ea6); exact deploy + verify + rollback runbook posted to issue #119. This single deploy ships the proven vendor-independent enrolled-voice recognition (cosine 0.969) to ALL users — it works on the current default vendor identity source; only the stale 0.70 floor blocked it. Owner runs the prod SQL.
 **Track:** operations
 **Priority:** P0
 **Owner:** Owner (production deploy)
