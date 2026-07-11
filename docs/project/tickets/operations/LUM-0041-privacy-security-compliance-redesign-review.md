@@ -70,3 +70,7 @@ None for planning. Any implementation ticket that changes data shapes must updat
 ## Notes / updates
 
 - 2026-07-05 — Ticket created for Lumen 2.0 redesign planning.
+
+## Notes / updates
+
+- 2026-07-12 — **Security hardening landed (3a470df):** closed a transcript-borne **prompt-injection breakout** in the session AI chat. The system prompt fences participant-controlled transcript text between `--- END TRANSCRIPT ---` delimiters; a spoken line forging that marker could close the fence early and inject system-level instructions. Fix: hoisted the fence to consts (single source of truth) + `sanitize_transcript_for_prompt` neutralizes any forged fence in content (words survive, exact token doesn't) — defense-in-depth atop the per-line `[MM:SS] Speaker:` prefix. 2 Rust tests. This is one concrete finding from the broader review; the full privacy/security/compliance pass (PII in logs, data-retention, GDPR mapping, threat model) remains the ticket's scope.
