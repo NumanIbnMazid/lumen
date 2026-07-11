@@ -70,8 +70,12 @@ dashboard, the landing checkout, and the desktop's cloud integration.
   so the user shares an id, not their data.
 - `redactMetadata` (observability-core) is default-deny on both keys and values;
   the `ProblemReport` payload is allowlist-only and shown to the user before send.
-- GDPR: export + delete flows operate on `app_user` cascade. Biometric
-  voiceprints are Art. 9 data — local-only unless the user opts into E2E sync.
+- GDPR: retention + DSAR posture is documented in
+  [`../legal/data-retention-and-dsar.md`](../legal/data-retention-and-dsar.md).
+  Today only a **soft-delete status flag** exists cloud-side (fail-closes auth);
+  hard-erasure + export endpoints are a **GA gap** (the `app_user` cascade FKs are
+  in place; the trigger endpoint is not). Biometric voiceprints are Art. 9 data —
+  local-only unless the user opts into E2E sync (key destruction = crypto-erasure).
 
 ## Open items before GA
 
