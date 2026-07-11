@@ -37,16 +37,58 @@ export function scoreText(query: string, text: string): number {
 }
 
 /**
- * Rank commands for a query. An empty query returns every command in registry
- * order (the palette opens showing all destinations). Label matches are weighted
- * above description matches. Ties keep registry order (Array.sort is stable).
+ * Move recently-visited commands to the front, most-recent first, keeping every
+ * other command in its existing order (stable). Used only for the empty-query
+ * list so operators land on the pages they actually hop between; a real query
+ * always ranks by relevance instead. `recentPaths` is most-recent-first.
+ */
+export function orderByRecency(
+  matches: readonly PaletteMatch[],
+  recentPaths: readonly string[]
+): PaletteMatch[] {
+  if (recentPaths.length === 0) return [...matches];
+  const rank = new Map(recentPaths.map((path, i) => [path, i]));
+  const recent = matches
+    .filter((m) => rank.has(m.command.path))
+    .sort((a, b) => (rank.get(a.command.path) ?? 0) - (rank.get(b.command.path) ?? 0));
+  const rest = matches.filter((m) => !rank.has(m.command.path));
+  return [...recent, ...rest];
+}
+
+/** Max recent destinations remembered for the palette's empty-query ordering. */
+export const MAX_RECENT_COMMANDS = 5;
+
+/**
+ * Prepend `path` to the most-recent-first recents list: dedupe (a re-visit moves
+ * it to the front, not a duplicate) and cap the length. Pure so the persistence
+ * layer (localStorage) stays out of the policy.
+ */
+export function pushRecent(
+  recent: readonly string[],
+  path: string,
+  cap: number = MAX_RECENT_COMMANDS
+): string[] {
+  return [path, ...recent.filter((p) => p !== path)].slice(0, Math.max(0, cap));
+}
+
+/**
+ * Rank commands for a query. An empty query returns every command with recently
+ * visited destinations first (then registry order), so the palette opens on the
+ * pages the operator actually uses. A non-empty query ranks by relevance (label
+ * weighted above description; ties keep registry order — Array.sort is stable).
  */
 export function filterCommands(
   query: string,
-  commands: readonly PaletteCommand[] = NAV_ITEMS
+  commands: readonly PaletteCommand[] = NAV_ITEMS,
+  recentPaths: readonly string[] = []
 ): PaletteMatch[] {
   const q = query.trim();
-  if (!q) return commands.map((command) => ({ command, score: 0 }));
+  if (!q) {
+    return orderByRecency(
+      commands.map((command) => ({ command, score: 0 })),
+      recentPaths
+    );
+  }
   return commands
     .map((command) => ({
       command,
