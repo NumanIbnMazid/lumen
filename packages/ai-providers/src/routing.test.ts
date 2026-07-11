@@ -175,6 +175,90 @@ describe('diffRoutingPolicies', () => {
     const p = defaultRoutingPolicy(1);
     expect(diffRoutingPolicies(p, p)).toEqual([]);
   });
+
+  it('detects a re-pointed language selector the primary-only diff missed', () => {
+    const oldP = defaultRoutingPolicy(1); // stt.batch bn selector → speechmatics
+    // Re-point ONLY the bn selector to soniox; primary stays speechmatics.
+    const newP = {
+      ...oldP,
+      routes: oldP.routes.map((r) =>
+        r.capability === 'stt.batch'
+          ? {
+              ...r,
+              selectors: [{ kind: 'language' as const, match: 'bn', vendorId: 'soniox' as const }],
+            }
+          : r
+      ),
+    };
+    expect(diffRoutingPolicies(oldP, newP)).toEqual([
+      {
+        capability: 'stt.batch',
+        fromVendorId: 'speechmatics',
+        toVendorId: 'soniox',
+        selector: { kind: 'language', match: 'bn' },
+      },
+    ]);
+  });
+
+  it('treats an added selector as a change from the old primary', () => {
+    const oldP = defaultRoutingPolicy(1);
+    const newP = {
+      ...oldP,
+      routes: oldP.routes.map((r) =>
+        r.capability === 'llm.recap' // no selectors by default; primary assemblyai
+          ? {
+              ...r,
+              selectors: [{ kind: 'language' as const, match: 'es', vendorId: 'soniox' as const }],
+            }
+          : r
+      ),
+    };
+    expect(diffRoutingPolicies(oldP, newP)).toEqual([
+      {
+        capability: 'llm.recap',
+        fromVendorId: 'assemblyai',
+        toVendorId: 'soniox',
+        selector: { kind: 'language', match: 'es' },
+      },
+    ]);
+  });
+
+  it('a removed selector reverts its match to the new primary', () => {
+    const oldP = defaultRoutingPolicy(1); // stt.batch bn → speechmatics selector
+    const newP = {
+      ...oldP,
+      routes: oldP.routes.map((r) =>
+        r.capability === 'stt.batch'
+          ? { ...r, primaryVendorId: 'deepgram' as const, selectors: [] }
+          : r
+      ),
+    };
+    // Primary change AND bn (was insulated at speechmatics) now falls to deepgram.
+    expect(diffRoutingPolicies(oldP, newP)).toEqual([
+      { capability: 'stt.batch', fromVendorId: 'speechmatics', toVendorId: 'deepgram' },
+      {
+        capability: 'stt.batch',
+        fromVendorId: 'speechmatics',
+        toVendorId: 'deepgram',
+        selector: { kind: 'language', match: 'bn' },
+      },
+    ]);
+  });
+
+  it('a selector insulates its match from a primary-only change', () => {
+    const oldP = defaultRoutingPolicy(1); // stt.batch bn selector → speechmatics
+    // Change only the primary; the bn selector stays speechmatics.
+    const newP = {
+      ...oldP,
+      routes: oldP.routes.map((r) =>
+        r.capability === 'stt.batch' ? { ...r, primaryVendorId: 'deepgram' as const } : r
+      ),
+    };
+    // Only the primary (non-bn traffic) moves; bn stays on speechmatics → no selector change.
+    expect(diffRoutingPolicies(oldP, newP)).toEqual([
+      { capability: 'stt.batch', fromVendorId: 'speechmatics', toVendorId: 'deepgram' },
+    ]);
+  });
 });
 
 describe('summarizeRouting', () => {
