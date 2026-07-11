@@ -267,6 +267,48 @@ describe('health + auth', () => {
     expect(lines[0]).toMatchObject({ path: '/admin/plans', status: 500, requestId: 'trace-err' });
   });
 
+  it('accepts a valid redacted problem report and hands it to the sink (LUM-0060)', async () => {
+    const reports: Array<Record<string, unknown>> = [];
+    const app = createApp({ ...makeDeps(), reportSink: (r) => reports.push({ ...r }) });
+    const body = {
+      correlationId: 'req_boundary_9',
+      code: 'SYNC-002',
+      category: 'sync',
+      surface: 'dashboard',
+      appVersion: '2.1.0',
+      platform: 'macOS 15.5',
+      createdAt: 1_700_000_000_000,
+      userNote: 'it broke on save',
+    };
+    const res = await app.request('/report', json(body)); // unauthenticated on purpose
+    expect(res.status).toBe(202);
+    expect(await res.json()).toMatchObject({ ok: true, correlationId: 'req_boundary_9' });
+    expect(reports).toHaveLength(1);
+    expect(reports[0]).toMatchObject({ code: 'SYNC-002', surface: 'dashboard' });
+  });
+
+  it('rejects a malformed or non-allowlisted problem report with 400 (LUM-0060)', async () => {
+    const reports: unknown[] = [];
+    const app = createApp({ ...makeDeps(), reportSink: (r) => reports.push(r) });
+    const base = {
+      correlationId: 'req_x',
+      code: 'SYNC-002',
+      category: 'sync',
+      surface: 'dashboard',
+      appVersion: '2.1.0',
+      platform: 'macOS',
+      createdAt: 1_700_000_000_000,
+    };
+    // Missing correlationId → invalid.
+    const missing = await app.request('/report', json({ ...base, correlationId: '' }));
+    expect(missing.status).toBe(400);
+    // A stray field (e.g. a smuggled transcript) is rejected by the strict schema,
+    // so the endpoint can't be used to write arbitrary data into the logs.
+    const stray = await app.request('/report', json({ ...base, transcript: 'secret' }));
+    expect(stray.status).toBe(400);
+    expect(reports).toHaveLength(0);
+  });
+
   it('allows CORS preflight from the local admin dashboard', async () => {
     const res = await createApp(makeDeps()).request('/admin/plans', {
       method: 'OPTIONS',
