@@ -62,9 +62,9 @@ saves the export as JSON (4161679). The export flow is complete end-to-end.
 **Today:** the retention windows are codified in `apps/api/src/retention.ts`
 (single source of truth for this doc) and `GET /admin/retention-status`
 (admin-only) reports each category's window, cutoff, and how many rows are already
-past retention (usage events counted today). Live sessions are reaped (stale-
-heartbeat TTL). But **nothing deletes** past-retention rows yet — the endpoint is
-visibility only.
+past retention (usage events, API-call logs, and audit logs all counted). Live
+sessions are reaped (stale-heartbeat TTL). But **nothing deletes** past-retention
+rows yet — the endpoint is visibility only.
 
 > **Gap:** add scheduled retention **enforcement** jobs that delete/aggregate the
 > rows the status endpoint flags (owner-gated, since it deletes data). Until then,
