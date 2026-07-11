@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { ConversationAnalyticsPanel } from '../components/ConversationAnalyticsPanel.js';
 import { ExportMenu } from '../components/ExportMenu.js';
 import { LanguageChip } from '../components/LanguageChip.js';
 import { LiveActiveSpeaker } from '../components/LiveActiveSpeaker.js';
@@ -25,6 +26,7 @@ import {
 import { useSpeakers } from '../hooks/useSpeakers.js';
 import { useSyncStatus } from '../hooks/useSyncStatus.js';
 import { useTranscript, useTranscriptFinals } from '../hooks/useTranscript.js';
+import { deriveConversationAnalytics } from '../lib/conversationAnalyticsAdapter.js';
 import { displayDeviceLabel, formatDevicePlatform } from '../lib/deviceDisplay.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
@@ -44,7 +46,8 @@ import {
   locationStateWithoutRecapJump,
   readRecapJumpMsFromLocationState,
 } from '../lib/recapJumpNavigation.js';
-import { groupIntoSentences } from '../lib/transcript.js';
+import { speakerCaptionName, stableSpeakerOrder } from '../lib/speakerDisplay.js';
+import { groupIntoSentences, speakerColor } from '../lib/transcript.js';
 import { userMessageForQuotaReason } from '../lib/userFacingError.js';
 
 type Tab = 'summary' | 'transcript' | 'notes' | 'audioPlayback' | 'videoPlayback';
@@ -755,6 +758,16 @@ function EchoTab({
     return null;
   }, [isLive, liveCaptionsWarning, entitlement]);
 
+  // Conversation analytics (LUM-0052) — reuses the per-meeting shared transcript
+  // store (no new subscription), shown only in review (not live, where turns churn).
+  const { finalSegments } = useTranscript(meetingId, { isActive: isLive });
+  const speakerOrder = useMemo(() => stableSpeakerOrder(speakers), [speakers]);
+  const speakerNameMap = useMemo(
+    () => new Map(speakers.map((s) => [s.id, s.name ?? ''] as const)),
+    [speakers]
+  );
+  const analytics = useMemo(() => deriveConversationAnalytics(finalSegments), [finalSegments]);
+
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden">
       {liveQuotaNotice ? (
@@ -770,6 +783,15 @@ function EchoTab({
             </div>
           ) : null}
           <SpeakerManagementPanel meetingId={meetingId} speakers={speakers} />
+          {!isLive ? (
+            <ConversationAnalyticsPanel
+              analytics={analytics}
+              nameFor={(sid) => speakerCaptionName(sid, speakerNameMap, speakerOrder)}
+              colorFor={(sid) =>
+                speakerColor(sid, speakerOrder).lineStyle.color ?? 'var(--lumen-text-tertiary)'
+              }
+            />
+          ) : null}
         </section>
       ) : null}
       <section
