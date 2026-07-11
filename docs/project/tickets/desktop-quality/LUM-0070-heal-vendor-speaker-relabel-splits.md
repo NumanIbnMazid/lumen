@@ -1,6 +1,6 @@
 # LUM-0070 — Heal vendor speaker re-label splits acoustically
 
-**Status:** In Review (fix landed + regression-tested; awaiting owner on-device re-verify)
+**Status:** Blocked (needs owner on-device verification — see the GitHub issue comment)
 **Track:** desktop-quality
 **Priority:** P0
 **Created:** 2026-07-11

@@ -1,6 +1,6 @@
 # LUM-0074 — DER regression gate for local-first attribution (Track A4)
 
-**Status:** In Progress
+**Status:** Blocked (needs owner on-device verification — see the GitHub issue comment)
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
