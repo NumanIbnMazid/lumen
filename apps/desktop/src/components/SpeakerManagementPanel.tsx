@@ -2,8 +2,8 @@ import { useMemo } from 'react';
 import { Link } from 'react-router-dom';
 import type { Speaker } from '../hooks/useSpeakers.js';
 import { useVoiceLibraryProfiles } from '../hooks/useVoiceLibrary.js';
-import { speakerIsUnidentified } from '../lib/speakerDisplay.js';
 import { stableSpeakerOrder } from '../lib/speakerDisplay.js';
+import { speakersNeedingReview } from '../lib/speakerRepairQueue.js';
 import { speakerColor } from '../lib/transcript.js';
 import { SpeakerInlineChip } from './SpeakerInlineChip.js';
 
@@ -23,10 +23,10 @@ export function SpeakerManagementPanel({
 }: SpeakerManagementPanelProps) {
   const voiceLibraryProfiles = useVoiceLibraryProfiles();
   const speakerOrder = useMemo(() => stableSpeakerOrder(speakers), [speakers]);
-  const unnamedCount = useMemo(
-    () => speakers.filter((s) => speakerIsUnidentified(s)).length,
-    [speakers]
-  );
+  // Low-confidence repair queue (LUM-0034 phase E): voices the engine left
+  // unidentified, surfaced up top so they can be named in one place.
+  const needsReview = useMemo(() => speakersNeedingReview(speakers), [speakers]);
+  const unnamedCount = needsReview.length;
 
   if (speakers.length === 0) {
     return null;
@@ -53,6 +53,37 @@ export function SpeakerManagementPanel({
         <p className="mb-1.5 px-1 text-[10px]" style={{ color: 'var(--lumen-text-muted)' }}>
           Assign or name speakers below
         </p>
+      ) : null}
+
+      {!compact && needsReview.length > 0 ? (
+        <div
+          className="mb-2 pl-2"
+          style={{ borderLeft: '2px solid var(--lumen-text-tertiary)' }}
+          aria-label="Voices needing a name"
+        >
+          <p
+            className="mb-1 text-[11px] font-medium"
+            style={{ color: 'var(--lumen-text-secondary)' }}
+          >
+            {needsReview.length === 1
+              ? '1 voice needs a name'
+              : `${needsReview.length} voices need a name`}
+          </p>
+          <div className="flex flex-wrap gap-1.5">
+            {needsReview.map((speaker) => (
+              <SpeakerInlineChip
+                key={`review-${speaker.id}`}
+                meetingId={meetingId}
+                speaker={speaker}
+                speakerOrder={speakerOrder}
+                color={speakerColor(speaker.id, speakerOrder)}
+                allSpeakers={speakers}
+                voiceLibraryProfiles={voiceLibraryProfiles}
+                {...(onRenamed ? { onNamed: onRenamed } : {})}
+              />
+            ))}
+          </div>
+        </div>
       ) : null}
 
       <div className="flex flex-wrap gap-1.5">
