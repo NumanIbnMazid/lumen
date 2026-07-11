@@ -1,6 +1,6 @@
 # LUM-0038 — Landing, SEO, growth, and checkout redesign
 
-**Status:** Todo  
+**Status:** In Progress  
 **Track:** dashboard-landing  
 **Priority:** P0  
 **Owner:** Unassigned  
@@ -74,3 +74,7 @@ None for planning. Any implementation ticket that changes data shapes must updat
 ## Notes / updates
 
 - 2026-07-05 — Ticket created for Lumen 2.0 redesign planning.
+
+## Notes / updates
+
+- 2026-07-12 — **Moved Todo → In Progress. First slice: social share image + canonical/OG SEO tags (0379fd6).** The landing head declared `twitter:card=summary_large_image` but shipped no image, so every social/link-unfurl preview rendered blank. Added a self-contained branded 1200×630 `public/og-image.svg` (brand mark, gradient headline, multilingual language chips — no external fonts/images) and wired the full tag set in `document-head.ts`: `og:image` + `twitter:image` (+ alt + 1200×630 dims), `og:site_name`, `og:locale`, an explicit `robots` directive, and a canonical `<link>` (buildHeadTags now returns `links[]`; applyDocumentHead upserts it). `LandingMeta` gained `ogImage`/`ogImageAlt`/`locale`. Rendered the SVG to confirm no text overflow at 1200px. 2 new head tests + landing 16 green, tsc+biome clean, prod build copies the asset. **Remaining:** swap the SVG for a rasterized PNG for max crawler coverage (owner/design — SVG OG images render in Slack/Discord/Telegram but Facebook/LinkedIn prefer PNG); per-route meta (pricing/legal titles+descriptions); sitemap freshness; growth/checkout-redesign scope (larger, design-gated).
