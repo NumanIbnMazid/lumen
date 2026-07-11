@@ -186,7 +186,14 @@ CREATE TABLE IF NOT EXISTS voice_profile (
     updated_at          INTEGER,
     deleted_at          INTEGER,
     origin_device_id    TEXT,
-    row_version         INTEGER NOT NULL DEFAULT 1
+    row_version         INTEGER NOT NULL DEFAULT 1,
+    -- Cross-device voiceprint sync (LUM-0077). Only the ENCRYPTED voiceprint
+    -- leaves a device (device-DEK-sealed, AAD = profile_id|model_tag); the
+    -- plaintext embedding is never synced. model tag guards cross-generation
+    -- matches, dek_key_id names the key that sealed the ciphertext.
+    encrypted_acoustic_embedding BLOB,
+    acoustic_embedding_model     TEXT,
+    dek_key_id                   TEXT
 );
 
 CREATE TABLE IF NOT EXISTS voice_profile_identifier (
@@ -216,6 +223,20 @@ CREATE TABLE IF NOT EXISTS user_preferences (
     user_id         TEXT PRIMARY KEY,
     payload_json    TEXT NOT NULL,
     updated_at      INTEGER NOT NULL,
+    deleted_at      INTEGER,
+    row_version     INTEGER NOT NULL DEFAULT 1
+);
+
+-- Per-user voiceprint DEK escrow (LUM-0077). Holds ONLY the opaque escrow blob
+-- ([salt|Argon2id-wrapped-DEK]); the server can never decrypt it (D2/D5). One
+-- row per user, scoped like every synced entity by user_id (the data plane's
+-- isolation model — a shared Turso DB filtered by user_id, no plaintext key).
+CREATE TABLE IF NOT EXISTS voiceprint_key_escrow (
+    user_id         TEXT PRIMARY KEY,
+    escrow_blob     BLOB NOT NULL,
+    dek_key_id      TEXT NOT NULL,
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER,
     deleted_at      INTEGER,
     row_version     INTEGER NOT NULL DEFAULT 1
 );
@@ -281,6 +302,12 @@ const REMOTE_COLUMN_MIGRATIONS: &[&str] = &[
     "ALTER TABLE session_chat_message ADD COLUMN deleted_at INTEGER",
     "ALTER TABLE session_chat_message ADD COLUMN origin_device_id TEXT",
     "ALTER TABLE session_chat_message ADD COLUMN row_version INTEGER NOT NULL DEFAULT 1",
+    // Cross-device voiceprint sync (LUM-0077) — encrypted columns for remotes
+    // that predate the voice_profile CREATE above (voiceprint_key_escrow is a
+    // new CREATE TABLE, so it needs no ALTER).
+    "ALTER TABLE voice_profile ADD COLUMN encrypted_acoustic_embedding BLOB",
+    "ALTER TABLE voice_profile ADD COLUMN acoustic_embedding_model TEXT",
+    "ALTER TABLE voice_profile ADD COLUMN dek_key_id TEXT",
 ];
 
 /// Clears the in-process schema cache so the next [`ensure_schema`] re-applies DDL.
@@ -374,6 +401,35 @@ mod tests {
     fn turso_schema_includes_summary_custom_template() {
         assert!(TURSO_SCHEMA.contains("CREATE TABLE IF NOT EXISTS summary_custom_template"));
         assert!(TURSO_SCHEMA.contains("idx_summary_custom_template_user"));
+    }
+
+    #[test]
+    fn turso_schema_includes_voiceprint_sync_columns_and_escrow() {
+        // LUM-0077: encrypted voiceprint columns on voice_profile (fresh remotes)
+        // AND back-fill migrations (existing remotes), plus the per-user escrow.
+        assert!(TURSO_SCHEMA.contains("encrypted_acoustic_embedding BLOB"));
+        assert!(TURSO_SCHEMA.contains("dek_key_id                   TEXT"));
+        assert!(TURSO_SCHEMA.contains("CREATE TABLE IF NOT EXISTS voiceprint_key_escrow"));
+        assert!(TURSO_SCHEMA.contains("escrow_blob     BLOB NOT NULL"));
+        for col in [
+            "encrypted_acoustic_embedding",
+            "acoustic_embedding_model",
+            "dek_key_id",
+        ] {
+            assert!(
+                REMOTE_COLUMN_MIGRATIONS
+                    .iter()
+                    .any(|m| m.contains("voice_profile") && m.contains(col)),
+                "existing remotes must back-fill voice_profile.{col}"
+            );
+        }
+        // The plaintext voiceprint must NEVER be replicated. `acoustic_embedding_count`
+        // is unique to the device-local plaintext trio and must be absent here
+        // (`acoustic_embedding_model` IS present — it's needed for the AAD/tag guard).
+        assert!(
+            !TURSO_SCHEMA.contains("acoustic_embedding_count"),
+            "plaintext voiceprint columns must never be in the Turso schema"
+        );
     }
 
     #[test]
