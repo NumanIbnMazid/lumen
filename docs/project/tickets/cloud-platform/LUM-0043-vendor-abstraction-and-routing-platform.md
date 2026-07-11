@@ -156,3 +156,7 @@ Vendors are hardcoded: `packages/shared-contracts/src/providers.ts` fixes `PROVI
   platform was "control-plane theater" until production traffic exercised the resolver.
   Next: persist/serve the dashboard-owned policy in signed config (replacing the default), then the
   observability recorder `provider` field widening to open VendorId.
+
+## Notes / updates
+
+- 2026-07-12 — **Selector-scoped route diffing (autopilot iter 10, 2258dff, a4eec45).** Fixed a real hole in the vendor-change side-effect preview: `diffRoutingPolicies` compared only PRIMARY vendors per capability, so re-pointing a per-language selector (e.g. Bengali Speechmatics→Soniox) while leaving the primary untouched produced **zero** changes — the margin/audit preview silently missed it. For a multilingual-first product that pins Bengali via a selector, that under-reports the impact of a swap. Now `diffRoutingPolicies` also emits a selector-scoped `RouteChange` for each selector whose *effective* vendor for its match changed (re-point; added = from the old primary; removed = to the new primary), and correctly treats a selector as *insulating* its match from a primary-only change. `RouteChange` gained an optional `{selector:{kind,match}}` (ai-providers + dashboard mirror) for labeling; the existing margin preview costs a selector change as a conservative capability-level upper bound. +4 unit tests; ai-providers 61 green, api 199 green (no regression), dashboard tsc clean.
