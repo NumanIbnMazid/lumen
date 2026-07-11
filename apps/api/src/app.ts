@@ -643,13 +643,6 @@ export function createApp(deps: AppDeps): Hono {
       return c.json({ error: 'blocked', reason: 'concurrency_limit' }, 429);
     }
 
-    eventLog({
-      event: 'session.open',
-      requestId: c.get('requestId'),
-      userId: user.userId,
-      fields: { sessionId: body.data.sessionId, vendor: liveVendor },
-    });
-
     const speechmaticsBlocked = speechmaticsUnconfiguredResponse(c, deps.env);
     if (speechmaticsBlocked) {
       await deps.store.closeSession(user.userId, body.data.sessionId);
@@ -718,6 +711,15 @@ export function createApp(deps: AppDeps): Hono {
       status: 'ok',
       httpStatus: 200,
       metadata: { region: config.region.value, accuracy: config.liveAccuracy.value },
+    });
+    // Emitted only once the grant is issued, so every session.open reflects a live
+    // session that actually started (error/rollback paths above close the slot and
+    // never emit a dangling open).
+    eventLog({
+      event: 'session.open',
+      requestId: c.get('requestId'),
+      userId: user.userId,
+      fields: { sessionId: body.data.sessionId, vendor: liveVendor },
     });
     // `grant` is the source of truth. Flat token/wssUrl are kept for older desktop
     // builds and only populated for the direct (temp-token) arm.
