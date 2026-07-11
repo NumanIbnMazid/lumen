@@ -1,11 +1,17 @@
 import { useMemo } from 'react';
 import { Link } from 'react-router-dom';
 import type { Speaker } from '../hooks/useSpeakers.js';
+import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import { useVoiceLibraryProfiles } from '../hooks/useVoiceLibrary.js';
-import { stableSpeakerOrder } from '../lib/speakerDisplay.js';
+import { speakerCaptionName, stableSpeakerOrder } from '../lib/speakerDisplay.js';
 import { speakersNeedingReview } from '../lib/speakerRepairQueue.js';
+import { snippetWindowForSpeaker } from '../lib/speakerSnippetWindow.js';
 import { speakerColor } from '../lib/transcript.js';
 import { SpeakerInlineChip } from './SpeakerInlineChip.js';
+import { SpeakerSnippetButton } from './SpeakerSnippetButton.js';
+
+/** No custom names in the repair queue — labels are the stable "Speaker N". */
+const EMPTY_NAME_MAP: Map<string, string> = new Map();
 
 interface SpeakerManagementPanelProps {
   meetingId: string;
@@ -13,6 +19,8 @@ interface SpeakerManagementPanelProps {
   onRenamed?: () => void;
   /** Tighter layout for Pulse transcript panel. */
   compact?: boolean;
+  /** Final transcript segments — enables the repair-queue "listen" ▶ control. */
+  segments?: readonly TranscriptSegment[];
 }
 
 export function SpeakerManagementPanel({
@@ -20,6 +28,7 @@ export function SpeakerManagementPanel({
   speakers,
   onRenamed,
   compact = false,
+  segments,
 }: SpeakerManagementPanelProps) {
   const voiceLibraryProfiles = useVoiceLibraryProfiles();
   const speakerOrder = useMemo(() => stableSpeakerOrder(speakers), [speakers]);
@@ -70,18 +79,29 @@ export function SpeakerManagementPanel({
               : `${needsReview.length} voices need a name`}
           </p>
           <div className="flex flex-wrap gap-1.5">
-            {needsReview.map((speaker) => (
-              <SpeakerInlineChip
-                key={`review-${speaker.id}`}
-                meetingId={meetingId}
-                speaker={speaker}
-                speakerOrder={speakerOrder}
-                color={speakerColor(speaker.id, speakerOrder)}
-                allSpeakers={speakers}
-                voiceLibraryProfiles={voiceLibraryProfiles}
-                {...(onRenamed ? { onNamed: onRenamed } : {})}
-              />
-            ))}
+            {needsReview.map((speaker) => {
+              const window = segments ? snippetWindowForSpeaker(segments, speaker.id) : null;
+              return (
+                <div key={`review-${speaker.id}`} className="flex items-center gap-0.5">
+                  <SpeakerInlineChip
+                    meetingId={meetingId}
+                    speaker={speaker}
+                    speakerOrder={speakerOrder}
+                    color={speakerColor(speaker.id, speakerOrder)}
+                    allSpeakers={speakers}
+                    voiceLibraryProfiles={voiceLibraryProfiles}
+                    {...(onRenamed ? { onNamed: onRenamed } : {})}
+                  />
+                  {window ? (
+                    <SpeakerSnippetButton
+                      meetingId={meetingId}
+                      window={window}
+                      speakerLabel={speakerCaptionName(speaker.id, EMPTY_NAME_MAP, speakerOrder)}
+                    />
+                  ) : null}
+                </div>
+              );
+            })}
           </div>
         </div>
       ) : null}
