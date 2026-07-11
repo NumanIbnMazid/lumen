@@ -59,6 +59,7 @@ import {
   NamedSpeakerSyncRequest,
   SpeakerCorrectionSyncRequest,
   VendorRoutingPolicy,
+  toSafeError,
 } from '@lumen/shared-contracts';
 import { Hono } from 'hono';
 
@@ -313,14 +314,32 @@ export function createApp(deps: AppDeps): Hono {
   const accessLogSink = deps.accessLogSink ?? defaultAccessLogSink;
   app.use('*', async (c, next) => {
     const startedAt = now();
-    await next();
-    accessLogSink({
-      requestId: c.get('requestId'),
-      method: c.req.method,
-      path: c.req.path,
-      status: c.res.status,
-      durationMs: Math.max(0, now() - startedAt),
-    });
+    let threw = false;
+    try {
+      await next();
+    } catch (err) {
+      // An uncaught throw is a 500 (see app.onError). Log it here too, then let
+      // it propagate — otherwise a thrown request would silently skip the log.
+      threw = true;
+      throw err;
+    } finally {
+      accessLogSink({
+        requestId: c.get('requestId'),
+        method: c.req.method,
+        path: c.req.path,
+        status: threw ? 500 : c.res.status,
+        durationMs: Math.max(0, now() - startedAt),
+      });
+    }
+  });
+
+  // Any error that escapes a handler becomes a safe, correlation-tagged 500
+  // (LUM-0060). The client never sees a raw stack or message — it gets a stable
+  // code (INTERNAL-001) + the request id, which is exactly what the "report a
+  // problem" flow needs to join the user's report to the full server-side trail.
+  app.onError((_err, c) => {
+    const safe = toSafeError('INTERNAL-001', { correlationId: c.get('requestId') });
+    return c.json({ error: 'internal', safe }, 500);
   });
 
   // Browser apps (admin dashboard, landing) call the API from a different origin in dev.
