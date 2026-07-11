@@ -1061,6 +1061,9 @@ export class PostgresStore implements ControlPlaneStore {
     if (r.acoustic_match_threshold !== null && r.acoustic_match_threshold !== undefined) {
       defaults.acousticMatchThreshold = Number(r.acoustic_match_threshold);
     }
+    if (r.speaker_identity_source !== null && r.speaker_identity_source !== undefined) {
+      defaults.speakerIdentitySource = r.speaker_identity_source as 'vendor' | 'local';
+    }
     if (r.post_meeting_batch_enabled !== null && r.post_meeting_batch_enabled !== undefined) {
       defaults.postMeetingBatchEnabled = Boolean(r.post_meeting_batch_enabled);
     }
@@ -1071,9 +1074,9 @@ export class PostgresStore implements ControlPlaneStore {
     await this.pool.query(
       `insert into app_config (
          id, recap_model, chat_model, max_speakers, speaker_threshold,
-         acoustic_match_threshold, post_meeting_batch_enabled, updated_at
+         acoustic_match_threshold, post_meeting_batch_enabled, speaker_identity_source, updated_at
        )
-       values (1,$1,$2,$3,$4,$5,$6,now())
+       values (1,$1,$2,$3,$4,$5,$6,$7,now())
        on conflict (id) do update set
          recap_model = excluded.recap_model,
          chat_model = excluded.chat_model,
@@ -1081,6 +1084,7 @@ export class PostgresStore implements ControlPlaneStore {
          speaker_threshold = excluded.speaker_threshold,
          acoustic_match_threshold = excluded.acoustic_match_threshold,
          post_meeting_batch_enabled = excluded.post_meeting_batch_enabled,
+         speaker_identity_source = excluded.speaker_identity_source,
          updated_at = now()`,
       [
         defaults.recapModel ?? null,
@@ -1089,6 +1093,7 @@ export class PostgresStore implements ControlPlaneStore {
         defaults.speakerThreshold ?? null,
         defaults.acousticMatchThreshold ?? null,
         defaults.postMeetingBatchEnabled ?? null,
+        defaults.speakerIdentitySource ?? null,
       ]
     );
   }

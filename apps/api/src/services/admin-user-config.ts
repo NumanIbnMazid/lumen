@@ -64,6 +64,9 @@ export function mergeUserConfigOverridePatch(
   if (patch.acousticMatchThreshold !== undefined) {
     out.acousticMatchThreshold = patch.acousticMatchThreshold;
   }
+  if (patch.speakerIdentitySource !== undefined) {
+    out.speakerIdentitySource = patch.speakerIdentitySource;
+  }
   if (patch.postMeetingBatchEnabled !== undefined) {
     out.postMeetingBatchEnabled = patch.postMeetingBatchEnabled;
   }

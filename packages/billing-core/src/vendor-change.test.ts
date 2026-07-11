@@ -35,6 +35,7 @@ const revision: PlanRevision = {
     maxSpeakers: 8,
     speakerThreshold: 0.82,
     acousticMatchThreshold: 0.7,
+    speakerIdentitySource: 'vendor',
     postMeetingBatchEnabled: true,
   },
   effectiveFrom: 1_800_000_000_000,

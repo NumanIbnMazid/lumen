@@ -5,7 +5,7 @@ import { AdminGuidePanel, AdminHelpButton } from '../components/ui/AdminGuide.js
 import { Button } from '../components/ui/Button.js';
 import { Card } from '../components/ui/Card.js';
 import { ConfirmDialog } from '../components/ui/ConfirmDialog.js';
-import { Checkbox, FormField, Input } from '../components/ui/FormField.js';
+import { Checkbox, FormField, Input, Select } from '../components/ui/FormField.js';
 import { PageHeader } from '../components/ui/PageHeader.js';
 import { Spinner } from '../components/ui/Spinner.js';
 import { useAdminData } from '../hooks/useAdminData.js';
@@ -44,6 +44,9 @@ export function ConfigPage() {
         ...(val('speakerThreshold') ? { speakerThreshold: Number(val('speakerThreshold')) } : {}),
         ...(val('acousticMatchThreshold')
           ? { acousticMatchThreshold: Number(val('acousticMatchThreshold')) }
+          : {}),
+        ...(val('speakerIdentitySource')
+          ? { speakerIdentitySource: val('speakerIdentitySource') as 'vendor' | 'local' }
           : {}),
         postMeetingBatchEnabled: boolVal('postMeetingBatchEnabled', false),
       });
@@ -179,6 +182,19 @@ export function ConfigPage() {
               value={val('acousticMatchThreshold')}
               onChange={(e) => setDraft((d) => ({ ...d, acousticMatchThreshold: e.target.value }))}
             />
+          </FormField>
+          <FormField
+            label="Speaker identity source"
+            hint="vendor = cloud ASR diarization labels; local = on-device acoustic pipeline (vendor-independent). Keep vendor until the DER gate (LUM-0074) clears local-first."
+          >
+            <Select
+              value={val('speakerIdentitySource')}
+              onChange={(e) => setDraft((d) => ({ ...d, speakerIdentitySource: e.target.value }))}
+            >
+              <option value="">— plan default —</option>
+              <option value="vendor">Vendor diarization labels</option>
+              <option value="local">Local acoustic engine (vendor-independent)</option>
+            </Select>
           </FormField>
           <FormField
             label="Automatic post-meeting batch"
