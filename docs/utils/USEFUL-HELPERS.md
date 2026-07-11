@@ -85,3 +85,9 @@ Name on card - Test User
 Expiry - 12/30
 CVC - 100
 Zip - 10001
+
+## Claude Autopilot
+
+./.claude/autopilot/autopilot.sh on       # arm it
+./.claude/autopilot/autopilot.sh status   # armed? escalation? iterations used
+./.claude/autopilot/autopilot.sh off      # stop, hand back to you
