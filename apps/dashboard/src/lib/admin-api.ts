@@ -393,6 +393,23 @@ export function fetchRoutingPolicy(signal?: AbortSignal) {
   return adminGet<{ policy: VendorRoutingPolicy }>('/admin/routing-policy', signal);
 }
 
+export interface RetentionCategoryStatus {
+  key: string;
+  label: string;
+  retentionDays: number;
+  cutoff: number;
+  expiredCount: number | null;
+}
+export interface RetentionStatusResponse {
+  asOf: number;
+  categories: RetentionCategoryStatus[];
+}
+
+/** Data-retention visibility (LUM-0041): windows + how many rows are past them. */
+export function fetchRetentionStatus(signal?: AbortSignal) {
+  return adminGet<RetentionStatusResponse>('/admin/retention-status', signal);
+}
+
 export function previewRoutingPolicy(policy: VendorRoutingPolicy) {
   return adminPost<{ changes: RouteChange[]; previews: VendorChangeSideEffectPreview[] }>(
     '/admin/routing-policy/preview',
