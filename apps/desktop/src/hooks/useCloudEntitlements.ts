@@ -97,7 +97,11 @@ async function reloadFromCache() {
       snapshotUsable: boolean;
       apiBase?: string | null;
       accountPortalUrl?: string | null;
-    }>('cloud_get_status');
+    } | null>('cloud_get_status');
+    if (!raw) {
+      setSnapshot({ status: EMPTY, loading: false });
+      return;
+    }
     setSnapshot({
       status: {
         managedMode: raw.managedMode,
@@ -129,14 +133,24 @@ async function refreshFromCloud(opts?: { silent?: boolean }) {
     });
   }
 
-  const applyStatus = (raw: {
-    managedMode: boolean;
-    entitlement?: EntitlementSnapshot | null;
-    config?: EffectiveManagedConfig | null;
-    snapshotUsable: boolean;
-    apiBase?: string | null;
-    accountPortalUrl?: string | null;
-  }) => {
+  const applyStatus = (
+    raw: {
+      managedMode: boolean;
+      entitlement?: EntitlementSnapshot | null;
+      config?: EffectiveManagedConfig | null;
+      snapshotUsable: boolean;
+      apiBase?: string | null;
+      accountPortalUrl?: string | null;
+    } | null
+  ) => {
+    // `cloud_refresh_platform` returns null when the cloud status is absent
+    // (offline, or the command yields None). Reading `.managedMode` off null
+    // threw an uncaught TypeError that surfaced the global "Something went wrong"
+    // modal on every load; treat null as "no managed status yet".
+    if (!raw) {
+      setSnapshot({ status: EMPTY, loading: false });
+      return;
+    }
     setSnapshot({
       status: {
         managedMode: raw.managedMode,
@@ -158,7 +172,7 @@ async function refreshFromCloud(opts?: { silent?: boolean }) {
       snapshotUsable: boolean;
       apiBase?: string | null;
       accountPortalUrl?: string | null;
-    }>('cloud_refresh_platform');
+    } | null>('cloud_refresh_platform');
     applyStatus(raw);
   };
 
