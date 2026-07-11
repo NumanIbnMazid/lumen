@@ -81,3 +81,7 @@ No schema changes yet; possible future materialized/admin summary query.
 - 2026-06-27 — Partially implemented. The remaining tasks below must be finished before the ticket can move to Done.
 
 - 2026-06-27 — Managed Config page now includes an Automatic post-meeting batch toggle for operators; default is off.
+
+## Notes / updates
+
+- 2026-07-12 — **Quadratic user-list lookups removed (a810012).** `/admin/users` did `subs.find`/`trials.find` inside both the filter and the per-row build — O(N²) in user count on every dashboard user-list load. Precomputed `subByUserId`/`trialByUserId` maps once (first-occurrence-wins, matching the prior `.find`) → O(1) lookups. Behavior identical (208 api tests green, incl. the users endpoint). **Remaining:** the per-user `resolveEffectiveUsage` + `getActiveSessionCount` are still one query each (parallelized via Promise.all, so latency-bounded but N queries) — a true bulk usage/session-count query needs a store-interface method (postgres + memory); plus table pagination UI.
