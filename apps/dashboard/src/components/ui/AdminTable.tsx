@@ -43,12 +43,16 @@ export function sortableHeader(label: string) {
   );
 }
 
+/** Row-count choices offered by the page-size selector (LUM-0013). */
+export const DEFAULT_PAGE_SIZE_OPTIONS = [12, 25, 50, 100] as const;
+
 export function AdminTable<T>({
   data,
   columns,
   getRowId,
   searchPlaceholder = 'Search table…',
   pageSize = 12,
+  pageSizeOptions = DEFAULT_PAGE_SIZE_OPTIONS,
   emptyTitle = 'No results',
   emptyDescription,
   toolbar,
@@ -59,6 +63,7 @@ export function AdminTable<T>({
   columns: ColumnDef<T, unknown>[];
   searchPlaceholder?: string;
   pageSize?: number;
+  pageSizeOptions?: readonly number[];
   emptyTitle?: string;
   emptyDescription?: string;
   toolbar?: ReactNode;
@@ -174,9 +179,26 @@ export function AdminTable<T>({
 
       {filtered > 0 ? (
         <div className="flex flex-wrap items-center justify-between gap-3 text-sm text-slate-600">
-          <span>
-            Showing {from}–{to} of {filtered}
-          </span>
+          <div className="flex items-center gap-2">
+            <span>
+              Showing {from}–{to} of {filtered}
+            </span>
+            <label className="flex items-center gap-1 text-slate-500">
+              <span className="sr-only">Rows per page</span>
+              <select
+                value={size}
+                onChange={(e) => table.setPageSize(Number(e.target.value))}
+                className="rounded-md border border-slate-200 bg-white px-1.5 py-1 text-xs text-slate-600 outline-none focus:border-indigo-400"
+                aria-label="Rows per page"
+              >
+                {pageSizeOptions.map((opt) => (
+                  <option key={opt} value={opt}>
+                    {opt} / page
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
           <div className="flex items-center gap-2">
             <Button
               variant="secondary"
