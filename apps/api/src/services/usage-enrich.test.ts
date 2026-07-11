@@ -1,7 +1,9 @@
 import { SEED_RATE_CARDS } from '@lumen/billing-core';
 import { makeRateLookup } from '@lumen/billing-core';
+import type { UsageEvent } from '@lumen/shared-contracts';
 import { describe, expect, it } from 'vitest';
-import { recomputeUsageRowCostUsd } from './usage-enrich.js';
+import { InMemoryStore } from '../db/memory.js';
+import { enrichUsageEventsForIngest, recomputeUsageRowCostUsd } from './usage-enrich.js';
 
 describe('recomputeUsageRowCostUsd', () => {
   const rates = makeRateLookup(SEED_RATE_CARDS);
@@ -53,5 +55,44 @@ describe('recomputeUsageRowCostUsd', () => {
       'enhanced'
     );
     expect(cost).toBeCloseTo(0.56, 2);
+  });
+});
+
+describe('enrichUsageEventsForIngest — vendor/capability attribution (LUM-0043)', () => {
+  const baseEvent = (kind: UsageEvent['kind'], over: Partial<UsageEvent> = {}): UsageEvent => ({
+    clientEventId: '00000000-0000-0000-0000-000000000001',
+    userId: 'u1',
+    kind,
+    meetingId: 'm1',
+    billableSeconds: 60,
+    inTokens: 0,
+    outTokens: 0,
+    estCostUsd: 0,
+    createdAt: 1_700_000_000_000,
+    ...over,
+  });
+
+  it('stamps capability (from kind) + a default vendorId on STT and LLM events', async () => {
+    const store = new InMemoryStore();
+    const [live, batch, recap, chat] = await enrichUsageEventsForIngest(store, 'u1', [
+      baseEvent('stt.stream.tick'),
+      baseEvent('stt.batch.complete'),
+      baseEvent('recap.complete', { billableSeconds: 0, inTokens: 100, outTokens: 50 }),
+      baseEvent('chat.complete', { billableSeconds: 0, inTokens: 100, outTokens: 50 }),
+    ]);
+
+    expect(live?.metadata).toMatchObject({ capability: 'stt.live', vendorId: 'speechmatics' });
+    expect(batch?.metadata).toMatchObject({ capability: 'stt.batch', vendorId: 'speechmatics' });
+    expect(recap?.metadata).toMatchObject({ capability: 'llm.recap', vendorId: 'assemblyai' });
+    expect(chat?.metadata).toMatchObject({ capability: 'llm.chat', vendorId: 'assemblyai' });
+  });
+
+  it('preserves a client-supplied vendorId (relay-routed Soniox) rather than defaulting it', async () => {
+    const store = new InMemoryStore();
+    const [enriched] = await enrichUsageEventsForIngest(store, 'u1', [
+      baseEvent('stt.stream.tick', { metadata: { vendorId: 'soniox' } }),
+    ]);
+    // vendor comes from the client's actual route; capability is still authoritative from kind.
+    expect(enriched?.metadata).toMatchObject({ vendorId: 'soniox', capability: 'stt.live' });
   });
 });

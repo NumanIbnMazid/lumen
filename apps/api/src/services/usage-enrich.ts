@@ -4,12 +4,37 @@ import {
   makeRateLookup,
   sttCostUsd,
 } from '@lumen/billing-core';
-import type { AccuracyMode, ProviderRateCard, UsageEvent } from '@lumen/shared-contracts';
+import type {
+  AccuracyMode,
+  Capability,
+  ProviderRateCard,
+  UsageEvent,
+  VendorId,
+} from '@lumen/shared-contracts';
 import type { ControlPlaneStore } from '../db/port.js';
 import { buildEffectiveConfig } from './config.js';
 
 const STT_KINDS = new Set<string>(['stt.stream.tick', 'stt.batch.complete']);
 const LLM_KINDS = new Set<string>(['recap.complete', 'chat.complete']);
+
+/**
+ * The capability a usage kind consumed — authoritative from the kind, so usage
+ * can be grouped by purpose even as the serving vendor changes (LUM-0043).
+ */
+function capabilityForKind(kind: string): Capability | undefined {
+  switch (kind) {
+    case 'stt.stream.tick':
+      return 'stt.live';
+    case 'stt.batch.complete':
+      return 'stt.batch';
+    case 'recap.complete':
+      return 'llm.recap';
+    case 'chat.complete':
+      return 'llm.chat';
+    default:
+      return undefined;
+  }
+}
 const STT_SKUS = new Set<string>([
   'rt_standard',
   'rt_enhanced',
@@ -68,6 +93,11 @@ export async function enrichUsageEventsForIngest(
         metadata: {
           ...baseMetadata,
           provider: 'speechmatics' as const,
+          // Prefer the vendor the client actually used (relay may route Soniox/
+          // ElevenLabs); default to the live STT vendor. `capability` is
+          // authoritative from the kind. (LUM-0043)
+          vendorId: (baseMetadata.vendorId ?? 'speechmatics') as VendorId,
+          capability: capabilityForKind(event.kind),
           channel,
           accuracy,
           region: config.region.value,
@@ -91,6 +121,8 @@ export async function enrichUsageEventsForIngest(
         metadata: {
           ...baseMetadata,
           provider: 'assemblyai' as const,
+          vendorId: (baseMetadata.vendorId ?? 'assemblyai') as VendorId,
+          capability: capabilityForKind(event.kind),
           channel: `llm:${model}`,
           model,
         },
