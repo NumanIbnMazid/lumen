@@ -1,14 +1,15 @@
-//! Device DEK persistence for voiceprint cross-device sync (LUM-0076, Track B/1).
+//! Device DEK persistence for voiceprint cross-device sync (LUM-0076, Track B/1 + C2).
 //!
 //! The DEK (from [`super::voiceprint::Dek`]) encrypts every voiceprint blob. This
 //! module owns the DEK's on-device lifetime: generate once, persist, reload.
 //!
-//! Slice-1 posture: the DEK is a 0600 file under `~/.lumen` (mirroring the
-//! existing recording key `dev.key`, which likewise notes "OS keychain in a
-//! later phase"). Wrapping the DEK in the OS keychain (`keyring`, design D2) is a
-//! hardening follow-up on this track; the Argon2id **escrow** that actually
-//! protects cross-device recovery already lives in [`super::voiceprint`]. Kept
-//! file-based here so the round-trip is unit-testable without an OS keychain.
+//! Storage (GDPR condition C2, mirrors `sync::supabase_auth`): with the default
+//! `secure_token_storage` feature the **OS keychain** is the source of truth; once
+//! the keychain holds the DEK the plaintext `~/.lumen/voiceprint.dek` file is
+//! purged. A 0600 file is used only as a degraded fallback when the keychain is
+//! unavailable (feature off, or a keychain error — e.g. a dev rebuild that flips
+//! the macOS signing identity and revokes the ACL). Cross-device recovery of a
+//! lost DEK rides the Argon2id **escrow** in [`super::voiceprint`], not the file.
 
 use std::path::{Path, PathBuf};
 
@@ -20,6 +21,15 @@ use zeroize::Zeroize;
 use super::voiceprint::Dek;
 
 const KEY_LEN: usize = 32;
+const DEK_FILE: &str = "voiceprint.dek";
+const DEK_ID_FILE: &str = "voiceprint.dek.id";
+
+/// OS keychain coordinates for the device DEK (kept distinct from the Supabase
+/// token row so it's greppable in Keychain Access / Credential Manager).
+#[cfg(feature = "secure_token_storage")]
+const KEYCHAIN_SERVICE: &str = "app.lumen.desktop";
+#[cfg(feature = "secure_token_storage")]
+const KEYCHAIN_USER: &str = "voiceprint_device_dek";
 
 #[derive(Debug, thiserror::Error)]
 pub enum VoiceprintKeyError {
@@ -54,16 +64,65 @@ fn lumen_dir() -> PathBuf {
         .join(".lumen")
 }
 
-/// Load the device DEK + its id, minting both on first use. The id (`dek_key_id`)
-/// is persisted alongside so every ciphertext can name the key that sealed it.
-pub fn load_or_create_device_dek() -> Result<(Dek, String), VoiceprintKeyError> {
-    load_or_create_device_dek_in(&lumen_dir())
+/// A fresh random DEK + id (id names the key that seals each ciphertext).
+fn mint_dek() -> (Dek, String) {
+    let mut raw = [0u8; KEY_LEN];
+    OsRng.fill_bytes(&mut raw);
+    let id = Uuid::new_v4().to_string();
+    let dek = Dek::from_bytes(raw);
+    raw.zeroize();
+    (dek, id)
 }
 
-/// Directory-injected core, for tests (no dependence on the real `$HOME`).
+/// Load the device DEK + its id, minting both on first use.
+///
+/// Keychain-primary when `secure_token_storage` is on (the default): a keychain
+/// hit returns immediately; a miss adopts a legacy 0600 file (migration) or mints
+/// fresh, writes the keychain, and purges the plaintext file (C2). A keychain
+/// error degrades to the 0600 file so sync keeps working. Without the feature,
+/// the file is the only surface.
+pub fn load_or_create_device_dek() -> Result<(Dek, String), VoiceprintKeyError> {
+    #[cfg(feature = "secure_token_storage")]
+    {
+        match read_keychain_dek() {
+            Ok(Some(v)) => return Ok(v),
+            Ok(None) => {} // create/migrate below
+            Err(e) => {
+                log::warn!("[voiceprint] DEK keychain read failed ({e}); degrading to 0600 file");
+                return load_or_create_device_dek_in(&lumen_dir());
+            }
+        }
+        let dir = lumen_dir();
+        // Adopt a pre-keychain file DEK if present, else mint fresh.
+        let (dek, id) = if dir.join(DEK_FILE).exists() {
+            load_or_create_device_dek_in(&dir)?
+        } else {
+            mint_dek()
+        };
+        match write_keychain_dek(&dek, &id) {
+            Ok(()) => {
+                // C2: keychain now holds the DEK — remove the plaintext file at rest.
+                let _ = std::fs::remove_file(dir.join(DEK_FILE));
+                let _ = std::fs::remove_file(dir.join(DEK_ID_FILE));
+            }
+            Err(e) => {
+                log::warn!("[voiceprint] DEK keychain write failed ({e}); keeping 0600 file");
+                write_file_dek(&dir, &dek, &id)?;
+            }
+        }
+        Ok((dek, id))
+    }
+    #[cfg(not(feature = "secure_token_storage"))]
+    {
+        load_or_create_device_dek_in(&lumen_dir())
+    }
+}
+
+/// File surface: the fallback storage and the directory-injected core used by
+/// tests (no dependence on the real `$HOME` or the OS keychain).
 pub fn load_or_create_device_dek_in(dir: &Path) -> Result<(Dek, String), VoiceprintKeyError> {
-    let key_path = dir.join("voiceprint.dek");
-    let id_path = dir.join("voiceprint.dek.id");
+    let key_path = dir.join(DEK_FILE);
+    let id_path = dir.join(DEK_ID_FILE);
 
     if key_path.exists() && id_path.exists() {
         let bytes = std::fs::read(&key_path)?;
@@ -80,17 +139,67 @@ pub fn load_or_create_device_dek_in(dir: &Path) -> Result<(Dek, String), Voicepr
         return Ok((Dek::from_bytes(k), id));
     }
 
+    let (dek, id) = mint_dek();
+    write_file_dek(dir, &dek, &id)?;
+    Ok((dek, id))
+}
+
+/// Persist the DEK to the 0600 fallback file (raw bytes) + its id.
+fn write_file_dek(dir: &Path, dek: &Dek, id: &str) -> Result<(), VoiceprintKeyError> {
     std::fs::create_dir_all(dir)?;
-    let mut raw = [0u8; KEY_LEN];
-    OsRng.fill_bytes(&mut raw);
-    let id = Uuid::new_v4().to_string();
-    std::fs::write(&key_path, raw)?;
-    std::fs::write(&id_path, &id)?;
+    let key_path = dir.join(DEK_FILE);
+    let id_path = dir.join(DEK_ID_FILE);
+    std::fs::write(&key_path, dek.expose_bytes())?;
+    std::fs::write(&id_path, id)?;
     restrict_permissions(&key_path)?;
     restrict_permissions(&id_path)?;
-    let dek = Dek::from_bytes(raw);
-    raw.zeroize();
-    Ok((dek, id))
+    Ok(())
+}
+
+/// JSON payload stored in the single keychain entry.
+#[cfg(feature = "secure_token_storage")]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredDek {
+    dek: Vec<u8>,
+    id: String,
+}
+
+#[cfg(feature = "secure_token_storage")]
+fn read_keychain_dek() -> Result<Option<(Dek, String)>, String> {
+    use keyring::Entry;
+    let entry =
+        Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_USER).map_err(|e| format!("keyring entry: {e}"))?;
+    match entry.get_password() {
+        Ok(json) => {
+            let mut stored: StoredDek =
+                serde_json::from_str(&json).map_err(|e| format!("parse keychain DEK: {e}"))?;
+            if stored.dek.len() != KEY_LEN {
+                stored.dek.zeroize();
+                return Err("keychain DEK wrong length".to_string());
+            }
+            let mut k = [0u8; KEY_LEN];
+            k.copy_from_slice(&stored.dek);
+            stored.dek.zeroize();
+            Ok(Some((Dek::from_bytes(k), stored.id)))
+        }
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(e) => Err(format!("keyring get_password: {e}")),
+    }
+}
+
+#[cfg(feature = "secure_token_storage")]
+fn write_keychain_dek(dek: &Dek, id: &str) -> Result<(), String> {
+    use keyring::Entry;
+    let entry =
+        Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_USER).map_err(|e| format!("keyring entry: {e}"))?;
+    let stored = StoredDek {
+        dek: dek.expose_bytes().to_vec(),
+        id: id.to_string(),
+    };
+    let json = serde_json::to_string(&stored).map_err(|e| format!("serialize DEK: {e}"))?;
+    entry
+        .set_password(&json)
+        .map_err(|e| format!("keyring set_password: {e}"))
 }
 
 #[cfg(unix)]
@@ -128,7 +237,6 @@ mod tests {
         let (dek2, id2) = load_or_create_device_dek_in(&dir).unwrap();
         assert_eq!(id1, id2, "dek_key_id is stable across reloads");
 
-        // Functional key equality: seal with the first, open with the reloaded.
         let sealed = seal_voiceprint(&dek1, "p", "m", b"voiceprint-bytes").unwrap();
         let opened = open_voiceprint(&dek2, "p", "m", &sealed).unwrap();
         assert_eq!(opened, b"voiceprint-bytes", "reloaded DEK opens the blob");
@@ -144,7 +252,6 @@ mod tests {
         let (dek_b, id_b) = load_or_create_device_dek_in(&b).unwrap();
         assert_ne!(id_a, id_b, "a fresh device mints its own DEK id");
 
-        // A blob sealed by device A's DEK must not open under device B's DEK.
         let (dek_a, _) = load_or_create_device_dek_in(&a).unwrap();
         let sealed = seal_voiceprint(&dek_a, "p", "m", b"secret").unwrap();
         assert!(open_voiceprint(&dek_b, "p", "m", &sealed).is_err());
@@ -157,12 +264,26 @@ mod tests {
     fn corrupt_key_length_is_rejected() {
         let dir = tmp_dir("corrupt");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("voiceprint.dek"), b"too-short").unwrap();
-        std::fs::write(dir.join("voiceprint.dek.id"), "some-id").unwrap();
+        std::fs::write(dir.join(DEK_FILE), b"too-short").unwrap();
+        std::fs::write(dir.join(DEK_ID_FILE), "some-id").unwrap();
         assert!(matches!(
             load_or_create_device_dek_in(&dir),
             Err(VoiceprintKeyError::Corrupt)
         ));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_dek_is_written_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp_dir("perms");
+        let _ = load_or_create_device_dek_in(&dir).unwrap();
+        let mode = std::fs::metadata(dir.join(DEK_FILE))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "fallback DEK file must be 0600");
         std::fs::remove_dir_all(&dir).ok();
     }
 }
