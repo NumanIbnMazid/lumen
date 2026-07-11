@@ -61,6 +61,14 @@ import {
   VendorRoutingPolicy,
 } from '@lumen/shared-contracts';
 import { Hono } from 'hono';
+
+// Types the request-id correlation var on every Hono context (LUM-0022) without
+// threading a generic through the app + every sub-router.
+declare module 'hono' {
+  interface ContextVariableMap {
+    requestId: string;
+  }
+}
 import { cors } from 'hono/cors';
 import { z } from 'zod';
 import { type AuthVerifier, type AuthedUser, bearerFromHeader } from './auth/verifier.js';
@@ -77,7 +85,7 @@ import {
   resolveUserEmail,
   speechmaticsChannel,
 } from './observability/helpers.js';
-import { ApiCallRecorder } from './observability/recorder.js';
+import { ApiCallRecorder, safeRequestId } from './observability/recorder.js';
 import type { BatchTranscriber } from './providers/batch.js';
 import { provisionLive } from './providers/live-provisioning.js';
 import type { LlmChatRequest, LlmGateway, LlmMessage } from './providers/llm.js';
@@ -285,6 +293,17 @@ export function createApp(deps: AppDeps): Hono {
       environment: deps.env.paddleEnvironment,
     });
 
+  // Request-id middleware (LUM-0022 observability): every request gets a
+  // correlation id — a safe inbound `x-request-id` or a fresh uuid — stored on
+  // the context for handlers/structured logs AND echoed in the response header so
+  // clients + support can correlate a request with its server-side trail.
+  app.use('*', async (c, next) => {
+    const id = safeRequestId(c.req.header('x-request-id')) ?? randomUUID();
+    c.set('requestId', id);
+    c.header('x-request-id', id);
+    await next();
+  });
+
   // Browser apps (admin dashboard, landing) call the API from a different origin in dev.
   app.use(
     '*',
@@ -422,7 +441,7 @@ export function createApp(deps: AppDeps): Hono {
 
   // --- live session token mint -----------------------------------------
   app.post('/session/token', async (c) => {
-    const apiCtx = beginApiCall(c.req.header('x-request-id'));
+    const apiCtx = beginApiCall(c.get('requestId'));
     // Vendor routing (LUM-0043): stt.live is token PROVISIONING (the client
     // connects to the vendor socket directly), so the policy decides which
     // vendor's access we grant + attribute. Only speechmatics has a live
@@ -663,7 +682,7 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   app.post('/session/batch-token', async (c) => {
-    const apiCtx = beginApiCall(c.req.header('x-request-id'));
+    const apiCtx = beginApiCall(c.get('requestId'));
     const user = await authed(c.req.header('authorization'), deps);
     if (!user) {
       await finishApiCall(apiCalls, apiCtx, {
@@ -776,7 +795,7 @@ export function createApp(deps: AppDeps): Hono {
 
   // --- batch re-transcription gate -------------------------------------
   app.post('/transcribe/batch', async (c) => {
-    const apiCtx = beginApiCall(c.req.header('x-request-id'));
+    const apiCtx = beginApiCall(c.get('requestId'));
     const user = await authed(c.req.header('authorization'), deps);
     if (!user) return c.json({ error: 'unauthorized' }, 401);
     const contentType = c.req.header('content-type') ?? '';
@@ -947,7 +966,7 @@ export function createApp(deps: AppDeps): Hono {
 
   // --- usage ingest (idempotent) ----------------------------------------
   app.post('/usage/ingest', async (c) => {
-    const apiCtx = beginApiCall(c.req.header('x-request-id'));
+    const apiCtx = beginApiCall(c.get('requestId'));
     const user = await authed(c.req.header('authorization'), deps);
     if (!user) {
       await finishApiCall(apiCalls, apiCtx, {
@@ -2137,7 +2156,7 @@ async function proxyAi(
   now: () => number,
   kind: 'recap' | 'chat'
 ) {
-  const apiCtx = beginApiCall(c.req.header('x-request-id'));
+  const apiCtx = beginApiCall(c.get('requestId'));
   // Operation ids stay on the closed ApiCallOperation enum; only the provider
   // attribution below follows the routed vendor (LUM-0043).
   const operation = kind === 'recap' ? 'assemblyai.recap' : 'assemblyai.chat';
