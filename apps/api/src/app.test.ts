@@ -366,6 +366,31 @@ describe('/me/entitlements', () => {
     expect(verifyPayload(env.payload, env.signature, deps.signer.publicKey)).toBe(true);
   });
 
+  it('exports the caller-scoped cloud data for GDPR portability (LUM-0041)', async () => {
+    const res = await createApp(makeDeps()).request('/me/export', auth('tok-pro'));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      userId: string;
+      subscription: { status: string } | null;
+      usage: { periodStart: number; adjustments: unknown };
+      speakerCorrections: unknown[];
+      namedSpeakers: unknown[];
+      note: string;
+    };
+    expect(body.userId).toBe('pro_user'); // strictly the caller's own data
+    expect(body.subscription?.status).toBeTruthy(); // seeded pro subscription
+    expect(body.usage).toHaveProperty('adjustments');
+    expect(Array.isArray(body.speakerCorrections)).toBe(true);
+    expect(Array.isArray(body.namedSpeakers)).toBe(true);
+    // No transcript/audio/voiceprint fields leave the cloud in the export.
+    expect(body.note).toMatch(/stay on your device/);
+  });
+
+  it('rejects an unauthenticated /me/export', async () => {
+    const res = await createApp(makeDeps()).request('/me/export');
+    expect(res.status).toBe(401);
+  });
+
   it('returns a locked zero-quota snapshot for a user with no plan', async () => {
     const res = await createApp(makeDeps()).request('/me/entitlements', auth('tok-free'));
     const env = SignedEntitlement.parse(await res.json());

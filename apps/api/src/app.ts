@@ -414,6 +414,42 @@ export function createApp(deps: AppDeps): Hono {
     });
   });
 
+  // GDPR data portability (LUM-0041): a machine-readable export of the caller's
+  // cloud-held data — account, subscription/trial, usage, and the label graph.
+  // Read-only and strictly scoped to the caller. Deliberately excludes meeting
+  // transcripts, audio, and voiceprint embeddings: those are local-first and
+  // exported from the desktop app, never held here.
+  app.get('/me/export', async (c) => {
+    const user = await authed(c.req.header('authorization'), deps);
+    if (!user) return c.json({ error: 'unauthorized' }, 401);
+    const uid = user.userId;
+    const [account, subscription, trial, usage, speakerCorrections, namedSpeakers] =
+      await Promise.all([
+        deps.store.getAppUser(uid),
+        deps.store.getSubscriptionByUser(uid),
+        deps.store.getTrialGrant(uid),
+        deps.store.getUsageRollup(uid),
+        deps.store.listSpeakerCorrections(uid),
+        deps.store.listNamedSpeakers(uid),
+      ]);
+    const usageAdjustments = await deps.store.getUsageAdjustmentTotals(
+      uid,
+      usage.periodStart,
+      usage.periodEnd
+    );
+    return c.json({
+      exportedAt: now(),
+      userId: uid,
+      account,
+      subscription,
+      trial,
+      usage: { ...usage, adjustments: usageAdjustments },
+      speakerCorrections,
+      namedSpeakers,
+      note: 'Transcripts, audio, and voiceprints stay on your device and export from the desktop app.',
+    });
+  });
+
   // Per-user paid-path readiness (LUM-0043 paid path). One authed read the
   // desktop first-run + support use to see which paid-path capabilities are
   // enabled and why any are blocked. Composes the real enforcement gates.
