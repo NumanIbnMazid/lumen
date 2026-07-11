@@ -77,6 +77,27 @@ async function adminGet<T>(path: string, signal?: AbortSignal): Promise<T> {
   return res.json() as Promise<T>;
 }
 
+/** API readiness (LUM-0022). Public `/health` — no auth; tolerant of the 503 the
+ * endpoint returns when degraded (the body is still valid JSON to render). */
+export interface ApiHealth {
+  status: string;
+  requestId?: string;
+  components: Record<string, string>;
+}
+
+export async function fetchHealth(signal?: AbortSignal): Promise<ApiHealth> {
+  let res: Response;
+  try {
+    const init: RequestInit = {};
+    if (signal) init.signal = signal;
+    res = await fetch(`${API_BASE}/health`, init);
+  } catch {
+    if (signal?.aborted) throw new DOMException('Request aborted', 'AbortError');
+    throw new Error(`Cannot reach API at ${API_BASE}`);
+  }
+  return res.json() as Promise<ApiHealth>;
+}
+
 async function adminPut<T>(path: string, body: unknown): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
     method: 'PUT',
