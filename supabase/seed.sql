@@ -45,6 +45,6 @@ insert into public.provider_rate_card (id, provider, sku, unit, unit_cost_usd, s
   ('rc_aai_flash_out','assemblyai',  'llm:gemini-2.5-flash-lite',  'mtok_out', 0.40, 'pricing-page')
 on conflict (id) do nothing;
 
-insert into public.app_config (id, recap_model, chat_model, max_speakers, speaker_threshold, acoustic_match_threshold)
-values (1, 'gpt-5-nano', 'gemini-2.5-flash-lite', 12, 0.82, 0.45)
+insert into public.app_config (id, recap_model, chat_model, max_speakers, speaker_threshold, acoustic_match_threshold, speaker_identity_source)
+values (1, 'gpt-5-nano', 'gemini-2.5-flash-lite', 12, 0.82, 0.45, 'vendor')
 on conflict (id) do nothing;

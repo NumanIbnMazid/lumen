@@ -33,6 +33,7 @@ type Draft = {
   maxSpeakers: string;
   speakerThreshold: string;
   acousticMatchThreshold: string;
+  speakerIdentitySource: string;
   postMeetingBatchEnabled: boolean;
 };
 
@@ -46,6 +47,7 @@ const emptyDraft = (): Draft => ({
   maxSpeakers: '',
   speakerThreshold: '',
   acousticMatchThreshold: '',
+  speakerIdentitySource: '',
   postMeetingBatchEnabled: false,
 });
 
@@ -62,6 +64,8 @@ function draftToOverride(draft: Draft): UserConfigOverrideRequest {
   if (draft.speakerThreshold.trim()) out.speakerThreshold = Number(draft.speakerThreshold);
   if (draft.acousticMatchThreshold.trim())
     out.acousticMatchThreshold = Number(draft.acousticMatchThreshold);
+  if (draft.speakerIdentitySource.trim())
+    out.speakerIdentitySource = draft.speakerIdentitySource as 'vendor' | 'local';
   if (draft.postMeetingBatchEnabled) out.postMeetingBatchEnabled = true;
   return out;
 }
@@ -173,6 +177,19 @@ function ConfigFields({
           onChange={(e) => set({ acousticMatchThreshold: e.target.value })}
         />
       </FormField>
+      <FormField
+        label="Speaker identity source"
+        hint="vendor = cloud ASR diarization labels; local = on-device acoustic pipeline (vendor-independent). Leave blank to inherit the plan default."
+      >
+        <Select
+          value={draft.speakerIdentitySource}
+          onChange={(e) => set({ speakerIdentitySource: e.target.value })}
+        >
+          <option value="">— inherit plan —</option>
+          <option value="vendor">Vendor diarization labels</option>
+          <option value="local">Local acoustic engine (vendor-independent)</option>
+        </Select>
+      </FormField>
       <div className="sm:col-span-2">
         <Checkbox
           label="Enable post-meeting batch STT"
@@ -224,6 +241,7 @@ export function UserConfigOverrideModal({
             override.acousticMatchThreshold !== undefined
               ? String(override.acousticMatchThreshold)
               : '',
+          speakerIdentitySource: override.speakerIdentitySource ?? '',
           postMeetingBatchEnabled: override.postMeetingBatchEnabled ?? false,
         });
       })

@@ -25,6 +25,7 @@ export type PlanTechnicalDraft = {
   maxSpeakers: string;
   speakerThreshold: string;
   acousticMatchThreshold: string;
+  speakerIdentitySource: string;
   postMeetingBatchEnabled: boolean;
 };
 
@@ -44,6 +45,7 @@ export function technicalDraftFromPlan(plan: PlanRevision): PlanTechnicalDraft {
     maxSpeakers: String(t.maxSpeakers),
     speakerThreshold: String(t.speakerThreshold),
     acousticMatchThreshold: String(t.acousticMatchThreshold),
+    speakerIdentitySource: t.speakerIdentitySource,
     postMeetingBatchEnabled: t.postMeetingBatchEnabled,
   };
 }
@@ -76,6 +78,8 @@ export function technicalProfileFromDraft(draft: PlanTechnicalDraft): PlanTechni
     maxSpeakers: Number(draft.maxSpeakers),
     speakerThreshold: Number(draft.speakerThreshold),
     acousticMatchThreshold: Number(draft.acousticMatchThreshold),
+    speakerIdentitySource:
+      draft.speakerIdentitySource as PlanTechnicalProfile['speakerIdentitySource'],
     postMeetingBatchEnabled: draft.postMeetingBatchEnabled,
   };
 }
@@ -117,6 +121,8 @@ export function technicalUpdateFromDraft(
     patch.speakerThreshold = next.speakerThreshold;
   if (next.acousticMatchThreshold !== base.acousticMatchThreshold)
     patch.acousticMatchThreshold = next.acousticMatchThreshold;
+  if (next.speakerIdentitySource !== base.speakerIdentitySource)
+    patch.speakerIdentitySource = next.speakerIdentitySource;
   if (next.postMeetingBatchEnabled !== base.postMeetingBatchEnabled) {
     patch.postMeetingBatchEnabled = next.postMeetingBatchEnabled;
   }
@@ -320,6 +326,19 @@ export function PlanTechnicalProfileEditor({
             value={draft.acousticMatchThreshold}
             onChange={(e) => set({ acousticMatchThreshold: e.target.value })}
           />
+        </FormField>
+
+        <FormField
+          label="Speaker identity source"
+          hint="vendor = cloud ASR diarization labels; local = on-device acoustic pipeline (vendor-independent). Keep vendor until the DER gate (LUM-0074) clears local-first for this plan."
+        >
+          <Select
+            value={draft.speakerIdentitySource}
+            onChange={(e) => set({ speakerIdentitySource: e.target.value })}
+          >
+            <option value="vendor">Vendor diarization labels</option>
+            <option value="local">Local acoustic engine (vendor-independent)</option>
+          </Select>
         </FormField>
 
         <div className="sm:col-span-2">

@@ -44,6 +44,7 @@ export function mergeTechnicalProfile(
     maxSpeakers: patch.maxSpeakers ?? base.maxSpeakers,
     speakerThreshold: patch.speakerThreshold ?? base.speakerThreshold,
     acousticMatchThreshold: patch.acousticMatchThreshold ?? base.acousticMatchThreshold,
+    speakerIdentitySource: patch.speakerIdentitySource ?? base.speakerIdentitySource,
     postMeetingBatchEnabled: patch.postMeetingBatchEnabled ?? base.postMeetingBatchEnabled,
   };
 }

@@ -26,6 +26,7 @@ export interface GlobalConfigDefaults {
   maxSpeakers?: number;
   speakerThreshold?: number;
   acousticMatchThreshold?: number;
+  speakerIdentitySource?: 'vendor' | 'local';
   postMeetingBatchEnabled?: boolean;
 }
 
@@ -40,6 +41,7 @@ export interface UserConfigOverride {
   maxSpeakers?: number;
   speakerThreshold?: number;
   acousticMatchThreshold?: number;
+  speakerIdentitySource?: 'vendor' | 'local';
   postMeetingBatchEnabled?: boolean;
 }
 
@@ -91,6 +93,13 @@ export function mergeEffectiveConfig(args: {
       // LUM-0071/0073: WeSpeaker ResNet34-LM floor (was 0.70 for CAM++, which
       // gated the whole acoustic identity layer off). Field-verified 2026-07-11.
       0.45,
+    speakerIdentitySource:
+      override.speakerIdentitySource ??
+      global.speakerIdentitySource ??
+      plan.speakerIdentitySource ??
+      // LUM-0073a: default to vendor labels until the DER gate (LUM-0074) clears
+      // local-first attribution for the plan.
+      'vendor',
     postMeetingBatchEnabled:
       override.postMeetingBatchEnabled ??
       global.postMeetingBatchEnabled ??

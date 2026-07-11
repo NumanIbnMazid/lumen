@@ -52,6 +52,14 @@ export const EffectiveManagedConfig = z.object({
    */
   acousticMatchThreshold: z.number().min(0.35).max(0.9),
   /**
+   * Source of speaker identity (LUM-0073a). `vendor` (default) attributes each
+   * transcript final to the cloud ASR vendor's diarization label; `local`
+   * attributes to the on-device acoustic pipeline (pyannote-seg + ResNet34),
+   * making identity vendor-independent by construction. Flip to `local` per plan
+   * only after the DER gate (LUM-0074) passes; defaults to `vendor` for safety.
+   */
+  speakerIdentitySource: z.enum(['vendor', 'local']).default('vendor'),
+  /**
    * Whether Lumen runs automatic post-meeting batch transcription after a
    * recording stops. Default OFF: the live transcript is the final transcript
    * and no extra batch STT cost is incurred. Admin-enable per deployment.
