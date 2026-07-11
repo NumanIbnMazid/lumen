@@ -1,5 +1,10 @@
-import { describe, expect, it } from 'vitest';
-import { renderErrorToView, safeErrorTitle } from './error-view.js';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  buildLandingReport,
+  renderErrorToView,
+  safeErrorTitle,
+  submitProblemReport,
+} from './error-view.js';
 
 describe('error-view (LUM-0060)', () => {
   it('maps a render crash to the internal taxonomy code, never leaking the raw error', () => {
@@ -23,5 +28,52 @@ describe('error-view (LUM-0060)', () => {
     expect(safeErrorTitle('network')).toBe('Connection problem');
     expect(safeErrorTitle('internal')).toBe('Something went wrong');
     expect(safeErrorTitle('nonsense')).toBe('Something went wrong');
+  });
+
+  it('builds a landing-pinned report from the crash view', () => {
+    const view = renderErrorToView(new Error('x'), 'land_r1');
+    const report = buildLandingReport(view, { platform: 'Win32', now: 1_700_000_000_000 });
+    expect(report).toMatchObject({
+      surface: 'landing',
+      code: 'INTERNAL-002',
+      correlationId: 'land_r1',
+    });
+  });
+
+  it('returns null when the crash view carries no correlation id', () => {
+    expect(
+      buildLandingReport(renderErrorToView(new Error('x')), { platform: 'x', now: 1 })
+    ).toBeNull();
+  });
+
+  it('submitProblemReport posts to /report and resolves ok on 2xx', async () => {
+    const fetchImpl = vi.fn(async () => new Response(null, { status: 202 }));
+    const report = buildLandingReport(renderErrorToView(new Error('x'), 'land_ok'), {
+      platform: 'x',
+      now: 1,
+    });
+    if (!report) throw new Error('expected a report');
+    const result = await submitProblemReport(report, { apiBase: 'http://api.test', fetchImpl });
+    expect(result).toEqual({ ok: true, correlationId: 'land_ok' });
+    expect(fetchImpl).toHaveBeenCalledWith(
+      'http://api.test/report',
+      expect.objectContaining({ method: 'POST' })
+    );
+  });
+
+  it('submitProblemReport never throws — a network failure returns ok:false', async () => {
+    const report = buildLandingReport(renderErrorToView(new Error('x'), 'land_fail'), {
+      platform: 'x',
+      now: 1,
+    });
+    if (!report) throw new Error('expected a report');
+    await expect(
+      submitProblemReport(report, {
+        apiBase: 'http://api.test',
+        fetchImpl: vi.fn(async () => {
+          throw new Error('offline');
+        }),
+      })
+    ).resolves.toEqual({ ok: false });
   });
 });
