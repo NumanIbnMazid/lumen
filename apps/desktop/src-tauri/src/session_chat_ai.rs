@@ -16,6 +16,16 @@ use crate::ipc::settings::Settings;
 /// but we cap to keep latency and cost predictable.
 const TRANSCRIPT_CHAR_LIMIT: usize = 120_000;
 
+/// Most recent chat turns kept as multi-turn context. Caps an ever-growing
+/// conversation so it can't blow the token budget on top of the transcript.
+const MAX_HISTORY_TURNS: usize = 20;
+
+/// Keep only the most recent `MAX_HISTORY_TURNS` turns — recent turns carry the
+/// conversational thread; the transcript supplies the grounding. Pure.
+fn recent_history(history: &[ChatTurn]) -> &[ChatTurn] {
+    &history[history.len().saturating_sub(MAX_HISTORY_TURNS)..]
+}
+
 // ---------------------------------------------------------------------------
 // Request / response types (OpenAI-compatible)
 // ---------------------------------------------------------------------------
@@ -152,6 +162,7 @@ pub fn send_chat(
     user_message: &str,
     live: Option<LiveSnapshot>,
 ) -> Result<String, String> {
+    let history = recent_history(history); // bound multi-turn context (token budget)
     let (transcript, is_live, elapsed_s) = match live {
         Some(snapshot) => {
             let text = build_transcript_from_snapshot(&snapshot.segments, &snapshot.speakers);
@@ -415,7 +426,35 @@ fn is_meeting_live(db: &DbHandle, meeting_id: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_system_prompt, fit_transcript_lines, TRANSCRIPT_CLOSE};
+    use super::{
+        build_system_prompt, fit_transcript_lines, recent_history, ChatTurn, MAX_HISTORY_TURNS,
+        TRANSCRIPT_CLOSE,
+    };
+
+    fn turns(n: usize) -> Vec<ChatTurn> {
+        (0..n)
+            .map(|i| ChatTurn {
+                role: "user".into(),
+                content: format!("m{i}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn recent_history_keeps_the_last_turns_when_over_the_cap() {
+        let all = turns(MAX_HISTORY_TURNS + 5);
+        let kept = recent_history(&all);
+        assert_eq!(kept.len(), MAX_HISTORY_TURNS);
+        // The tail (most recent) is kept — last item is the final message.
+        assert_eq!(kept.last().unwrap().content, all.last().unwrap().content);
+        assert_eq!(kept.first().unwrap().content, "m5"); // dropped the oldest 5
+    }
+
+    #[test]
+    fn recent_history_keeps_everything_under_the_cap() {
+        let all = turns(3);
+        assert_eq!(recent_history(&all).len(), 3);
+    }
 
     #[test]
     fn a_forged_transcript_fence_cannot_break_out_of_the_prompt() {
