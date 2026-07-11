@@ -192,6 +192,30 @@ describe('health + auth', () => {
     expect(got).toMatch(/^[A-Za-z0-9._-]+$/);
   });
 
+  it('reports component health on /health, degrading to 503 when the store is down (LUM-0022)', async () => {
+    // Healthy: store reachable + keys present.
+    const okRes = await createApp(makeDeps()).request('/health');
+    expect(okRes.status).toBe(200);
+    const okBody = (await okRes.json()) as {
+      status: string;
+      requestId: string;
+      components: Record<string, string>;
+    };
+    expect(okBody.status).toBe('ok');
+    expect(okBody.components.store).toBe('ok');
+    expect(okBody.requestId).toMatch(/^[A-Za-z0-9._-]+$/);
+
+    // Store down → degraded + 503 (uptime monitors key on the status code).
+    const deps = makeDeps();
+    const badStore = Object.create(deps.store);
+    badStore.getRoutingPolicy = async () => {
+      throw new Error('control-plane down');
+    };
+    const downRes = await createApp({ ...deps, store: badStore }).request('/health');
+    expect(downRes.status).toBe(503);
+    expect(((await downRes.json()) as { status: string }).status).toBe('degraded');
+  });
+
   it('emits a structured access-log line per request keyed on the request id (LUM-0022)', async () => {
     const lines: Array<Record<string, unknown>> = [];
     const app = createApp({ ...makeDeps(), accessLogSink: (e) => lines.push({ ...e }) });

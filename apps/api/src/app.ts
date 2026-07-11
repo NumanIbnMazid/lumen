@@ -335,6 +335,29 @@ export function createApp(deps: AppDeps): Hono {
 
   app.get('/healthz', (c) => c.json({ ok: true }));
 
+  // Readiness / component health (LUM-0022): unlike the always-ok `/healthz`
+  // liveness probe, this exercises the control-plane store and reports which
+  // components are configured, so the dashboard health surface + uptime monitors
+  // can see a degraded API. Returns 503 when a hard dependency (store / signing
+  // key) is down; missing vendor keys are reported but degrade gracefully. No secrets.
+  app.get('/health', async (c) => {
+    const components: Record<string, string> = {};
+    try {
+      await deps.store.getRoutingPolicy(); // cheap control-plane read
+      components.store = 'ok';
+    } catch {
+      components.store = 'error';
+    }
+    components.signing = deps.env.signingKeyId ? 'configured' : 'missing';
+    components.speechmatics = deps.env.speechmaticsApiKey ? 'configured' : 'missing';
+    components.assemblyai = deps.env.assemblyAiApiKey ? 'configured' : 'missing';
+    const degraded = components.store === 'error' || components.signing === 'missing';
+    return c.json(
+      { status: degraded ? 'degraded' : 'ok', requestId: c.get('requestId'), components },
+      degraded ? 503 : 200
+    );
+  });
+
   // --- authenticated user routes ---------------------------------------
   app.get('/me/entitlements', async (c) => {
     const user = await authed(c.req.header('authorization'), deps);
