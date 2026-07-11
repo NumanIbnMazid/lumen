@@ -361,6 +361,9 @@ export interface RouteChange {
   capability: Capability;
   fromVendorId: VendorId | null;
   toVendorId: VendorId;
+  /** Present when the change is scoped to a routing selector (e.g. a per-language
+   * override like Bengali `bn`) rather than the capability's primary vendor. */
+  selector?: { kind: string; match: string };
 }
 
 export function fetchRoutingPolicy(signal?: AbortSignal) {
