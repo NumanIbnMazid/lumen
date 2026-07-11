@@ -21,9 +21,13 @@ export {
 } from './entities/recording.js';
 
 export {
+  applySpeakerCorrections,
   computeConversationAnalytics,
+  recomputeAnalyticsAfterCorrection,
+  resolveCorrectedSpeakerId,
   type ConversationAnalytics,
   type ConversationTurn,
+  type SpeakerCorrections,
   type SpeakerStat,
 } from './entities/conversation-analytics.js';
 
