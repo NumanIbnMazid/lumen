@@ -349,6 +349,46 @@ fn cache_store(meeting_id: &str, encrypted_path: PathBuf, plaintext_path: PathBu
     }
 }
 
+/// When cross-device voiceprint sync is enabled (LUM-0076), seal the profile's
+/// just-persisted canonical voiceprint under the device DEK and store the
+/// ciphertext + DEK id. Best-effort and DARK by default: gated on
+/// `voiceprint_sync_enabled()`, and any failure degrades to plaintext-local-only
+/// (the enrollment already succeeded). The plaintext embedding is never touched.
+fn seal_voiceprint_for_sync(db: &DbHandle, profile_id: &str) {
+    if !crate::crypto::voiceprint_key::voiceprint_sync_enabled() {
+        return;
+    }
+    let (blob, model) = match db.get_voice_profile_acoustic_blob(profile_id) {
+        Ok(Some(v)) => v,
+        Ok(None) => return,
+        Err(e) => {
+            log::warn!("[voiceprint-sync] read canonical blob failed: {e}");
+            return;
+        }
+    };
+    let (dek, dek_key_id) = match crate::crypto::voiceprint_key::load_or_create_device_dek() {
+        Ok(v) => v,
+        Err(e) => {
+            log::warn!("[voiceprint-sync] device DEK unavailable: {e}");
+            return;
+        }
+    };
+    match crate::crypto::voiceprint::seal_voiceprint(&dek, profile_id, &model, &blob) {
+        Ok(ciphertext) => {
+            if let Err(e) =
+                db.save_voice_profile_encrypted_embedding(profile_id, &ciphertext, &dek_key_id)
+            {
+                log::warn!("[voiceprint-sync] persist ciphertext failed: {e}");
+            } else {
+                log::info!(
+                    "[voiceprint-sync] sealed voiceprint for profile {profile_id} (dek {dek_key_id})"
+                );
+            }
+        }
+        Err(e) => log::warn!("[voiceprint-sync] seal failed: {e}"),
+    }
+}
+
 /// Promote every stashed Speechmatics print for `speaker_id` into the voice library
 /// so the next session's `StartRecognition` enrollment can recognise this voice.
 fn enroll_speaker_voice_prints(
@@ -376,6 +416,8 @@ fn enroll_speaker_voice_prints(
                     count,
                 ) {
                     log::warn!("[lumen] saving acoustic voiceprint on enrollment failed: {e}");
+                } else {
+                    seal_voiceprint_for_sync(db, profile_id);
                 }
             }
         }

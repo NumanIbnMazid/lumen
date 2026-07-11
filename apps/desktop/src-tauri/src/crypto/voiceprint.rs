@@ -32,6 +32,7 @@ const SALT_LEN: usize = 16;
 
 /// Domain-separation label mixed into the escrow AAD so a wrapped DEK can never
 /// be opened as (or swapped with) a voiceprint ciphertext, and vice-versa.
+#[allow(dead_code)] // escrow path — consumed by LUM-0079 (opt-in / new-device onboarding)
 const ESCROW_AAD: &[u8] = b"lumen-voiceprint-dek-escrow-v1";
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -54,7 +55,8 @@ pub enum VoiceprintCryptoError {
 pub struct Dek([u8; KEY_LEN]);
 
 impl Dek {
-    /// A fresh random DEK, minted once at opt-in.
+    /// A fresh random DEK, minted once at opt-in (LUM-0079).
+    #[allow(dead_code)]
     pub fn generate() -> Self {
         let mut k = [0u8; KEY_LEN];
         OsRng.fill_bytes(&mut k);
@@ -127,6 +129,7 @@ pub fn seal_voiceprint(
 
 /// Decrypt a voiceprint. Fails if the DEK is wrong, the blob was tampered, or it
 /// was minted for a different profile/model (AAD mismatch) — the tag guard.
+#[allow(dead_code)] // decrypt side — consumed by the sync pull merge (LUM-0078)
 pub fn open_voiceprint(
     dek: &Dek,
     profile_id: &str,
@@ -141,6 +144,7 @@ pub fn open_voiceprint(
 /// the server — it holds no key able to open it.
 pub struct EscrowBlob(Vec<u8>);
 
+#[allow(dead_code)] // escrow blob I/O — consumed by LUM-0077 (server escrow) + LUM-0079
 impl EscrowBlob {
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
@@ -163,6 +167,7 @@ fn derive_kek(passphrase: &str, salt: &[u8]) -> Result<Dek, VoiceprintCryptoErro
 
 /// Wrap the DEK under a recovery-passphrase-derived KEK for server escrow.
 /// A fresh random salt is generated per call and prepended to the blob.
+#[allow(dead_code)] // escrow wrap — consumed by opt-in (LUM-0079)
 pub fn escrow_dek(dek: &Dek, passphrase: &str) -> Result<EscrowBlob, VoiceprintCryptoError> {
     let mut salt = [0u8; SALT_LEN];
     OsRng.fill_bytes(&mut salt);
@@ -176,6 +181,7 @@ pub fn escrow_dek(dek: &Dek, passphrase: &str) -> Result<EscrowBlob, VoiceprintC
 
 /// Recover the DEK on a new device from the escrow blob + recovery passphrase.
 /// A wrong passphrase fails the GCM tag (`Open`) rather than returning a wrong key.
+#[allow(dead_code)] // escrow unwrap — consumed by new-device onboarding (LUM-0079)
 pub fn recover_dek(escrow: &EscrowBlob, passphrase: &str) -> Result<Dek, VoiceprintCryptoError> {
     if escrow.0.len() < SALT_LEN + NONCE_LEN + TAG_LEN {
         return Err(VoiceprintCryptoError::Escrow);
