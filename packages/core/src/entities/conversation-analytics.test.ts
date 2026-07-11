@@ -3,6 +3,7 @@ import {
   type ConversationTurn,
   applySpeakerCorrections,
   computeConversationAnalytics,
+  computeTeamRollup,
   recomputeAnalyticsAfterCorrection,
   resolveCorrectedSpeakerId,
 } from './conversation-analytics.js';
@@ -202,5 +203,70 @@ describe('applySpeakerCorrections', () => {
     expect(out[1]).not.toBe(t2); // changed → cloned
     expect(out[1]?.speakerId).toBe('s1');
     expect(out[1]?.startMs).toBe(1000);
+  });
+});
+
+describe('computeTeamRollup', () => {
+  it('returns all-zero metrics for no meetings', () => {
+    expect(computeTeamRollup([])).toEqual({
+      meetingCount: 0,
+      totalTalkTimeMs: 0,
+      speakerCount: 0,
+      speakers: [],
+    });
+  });
+
+  it('sums a speaker talk-time across meetings and counts distinct meetings', () => {
+    const rollup = computeTeamRollup([
+      { meetingId: 'm1', turns: [turn('alice', 0, 3000), turn('bob', 3000, 4000)] },
+      { meetingId: 'm2', turns: [turn('alice', 0, 1000)] },
+    ]);
+    expect(rollup.meetingCount).toBe(2);
+    expect(rollup.totalTalkTimeMs).toBe(5000);
+    const alice = rollup.speakers.find((s) => s.speakerId === 'alice');
+    expect(alice?.talkTimeMs).toBe(4000);
+    expect(alice?.meetingCount).toBe(2);
+    expect(alice?.talkTimeShare).toBeCloseTo(0.8, 6);
+    const bob = rollup.speakers.find((s) => s.speakerId === 'bob');
+    expect(bob?.meetingCount).toBe(1);
+    expect(bob?.talkTimeShare).toBeCloseTo(0.2, 6);
+  });
+
+  it('sorts speakers by total talk time desc, then id asc', () => {
+    const rollup = computeTeamRollup([
+      { meetingId: 'm1', turns: [turn('zoe', 0, 1000), turn('amy', 1000, 2000)] },
+      { meetingId: 'm2', turns: [turn('bob', 0, 5000)] },
+    ]);
+    expect(rollup.speakers.map((s) => s.speakerId)).toEqual(['bob', 'amy', 'zoe']);
+  });
+
+  it('takes the max single-meeting monologue, not the sum, and sums questions', () => {
+    const rollup = computeTeamRollup([
+      { meetingId: 'm1', turns: [turn('alice', 0, 2000, 'ok? sure?')] },
+      { meetingId: 'm2', turns: [turn('alice', 0, 9000, 'a long stretch')] },
+    ]);
+    const alice = rollup.speakers.find((s) => s.speakerId === 'alice');
+    expect(alice?.longestMonologueMs).toBe(9000);
+    expect(alice?.questionCount).toBe(2);
+  });
+
+  it('does not count a meeting with no attributed talk toward meetingCount', () => {
+    const rollup = computeTeamRollup([
+      { meetingId: 'm1', turns: [turn('alice', 0, 1000)] },
+      { meetingId: 'empty', turns: [] },
+      { meetingId: 'unattributed', turns: [turn('', 0, 5000, 'no speaker')] },
+    ]);
+    expect(rollup.meetingCount).toBe(1);
+    expect(rollup.speakerCount).toBe(1);
+  });
+
+  it('keeps team talk-time shares summing to <= 1', () => {
+    const rollup = computeTeamRollup([
+      { meetingId: 'm1', turns: [turn('a', 0, 1000), turn('b', 1000, 3000)] },
+      { meetingId: 'm2', turns: [turn('c', 0, 2000), turn('a', 2000, 6000)] },
+    ]);
+    const shareSum = rollup.speakers.reduce((acc, s) => acc + s.talkTimeShare, 0);
+    expect(shareSum).toBeCloseTo(1, 6);
+    expect(shareSum).toBeLessThanOrEqual(1 + 1e-9);
   });
 });

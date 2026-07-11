@@ -23,12 +23,16 @@ export {
 export {
   applySpeakerCorrections,
   computeConversationAnalytics,
+  computeTeamRollup,
   recomputeAnalyticsAfterCorrection,
   resolveCorrectedSpeakerId,
   type ConversationAnalytics,
   type ConversationTurn,
+  type MeetingTurns,
   type SpeakerCorrections,
+  type SpeakerRollupStat,
   type SpeakerStat,
+  type TeamAnalyticsRollup,
 } from './entities/conversation-analytics.js';
 
 export type {
