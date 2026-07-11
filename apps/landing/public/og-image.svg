@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630" role="img" aria-label="Lumen — multilingual meeting memory that learns who's talking">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b1020"/>
+      <stop offset="0.55" stop-color="#131a33"/>
+      <stop offset="1" stop-color="#1b2140"/>
+    </linearGradient>
+    <radialGradient id="aurora" cx="0.78" cy="0.18" r="0.9">
+      <stop offset="0" stop-color="#6366f1" stop-opacity="0.55"/>
+      <stop offset="0.4" stop-color="#8b5cf6" stop-opacity="0.28"/>
+      <stop offset="1" stop-color="#8b5cf6" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="mark" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#a5b4fc"/>
+      <stop offset="1" stop-color="#c4b5fd"/>
+    </linearGradient>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; }
+    </style>
+  </defs>
+
+  <rect width="1200" height="630" fill="url(#bg)"/>
+  <rect width="1200" height="630" fill="url(#aurora)"/>
+
+  <!-- Logo mark: a stylized speaker/soundwave orb -->
+  <g transform="translate(96 92)">
+    <circle cx="34" cy="34" r="34" fill="url(#mark)" opacity="0.18"/>
+    <circle cx="34" cy="34" r="12" fill="url(#mark)"/>
+    <g stroke="url(#mark)" stroke-width="5" stroke-linecap="round" fill="none">
+      <path d="M60 20a20 20 0 0 1 0 28"/>
+      <path d="M72 10a36 36 0 0 1 0 48" opacity="0.6"/>
+    </g>
+  </g>
+  <text x="180" y="146" class="sans" font-size="40" font-weight="700" fill="#e2e8f0" letter-spacing="0.5">Lumen</text>
+
+  <!-- Headline -->
+  <text x="96" y="332" class="sans" font-size="66" font-weight="800" fill="#f8fafc">Meeting memory that</text>
+  <text x="96" y="414" class="sans" font-size="66" font-weight="800" fill="url(#mark)">learns who’s talking</text>
+
+  <!-- Subhead -->
+  <text x="98" y="482" class="sans" font-size="27" font-weight="500" fill="#94a3b8">Multilingual transcription · auto language detection</text>
+
+  <!-- Language chips: multilingual-first identity -->
+  <g class="sans" font-size="24" font-weight="600" fill="#cbd5e1">
+    <g transform="translate(96 536)">
+      <rect width="132" height="52" rx="26" fill="#ffffff" opacity="0.06"/>
+      <rect width="132" height="52" rx="26" fill="none" stroke="#a5b4fc" stroke-opacity="0.35"/>
+      <text x="66" y="34" text-anchor="middle">English</text>
+    </g>
+    <g transform="translate(244 536)">
+      <rect width="120" height="52" rx="26" fill="#ffffff" opacity="0.06"/>
+      <rect width="120" height="52" rx="26" fill="none" stroke="#a5b4fc" stroke-opacity="0.35"/>
+      <text x="60" y="34" text-anchor="middle">বাংলা</text>
+    </g>
+    <g transform="translate(380 536)">
+      <rect width="120" height="52" rx="26" fill="#ffffff" opacity="0.06"/>
+      <rect width="120" height="52" rx="26" fill="none" stroke="#a5b4fc" stroke-opacity="0.35"/>
+      <text x="60" y="34" text-anchor="middle">हिन्दी</text>
+    </g>
+    <g transform="translate(516 536)">
+      <rect width="120" height="52" rx="26" fill="#ffffff" opacity="0.06"/>
+      <rect width="120" height="52" rx="26" fill="none" stroke="#a5b4fc" stroke-opacity="0.35"/>
+      <text x="60" y="34" text-anchor="middle">Español</text>
+    </g>
+    <g transform="translate(652 536)">
+      <rect width="104" height="52" rx="26" fill="#ffffff" opacity="0.06"/>
+      <rect width="104" height="52" rx="26" fill="none" stroke="#a5b4fc" stroke-opacity="0.35"/>
+      <text x="52" y="34" text-anchor="middle">日本語</text>
+    </g>
+    <g transform="translate(772 536)">
+      <rect width="112" height="52" rx="26" fill="#ffffff" opacity="0.06"/>
+      <rect width="112" height="52" rx="26" fill="none" stroke="#a5b4fc" stroke-opacity="0.35"/>
+      <text x="56" y="34" text-anchor="middle">+ more</text>
+    </g>
+  </g>
+</svg>
