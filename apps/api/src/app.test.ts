@@ -287,6 +287,33 @@ describe('health + auth', () => {
     expect(reports[0]).toMatchObject({ code: 'SYNC-002', surface: 'dashboard' });
   });
 
+  it('throttles the unauthenticated report endpoint after a burst (LUM-0060)', async () => {
+    // Fixed clock (makeDeps NOW) → no refill, so the burst capacity is a hard cap.
+    const app = createApp({ ...makeDeps(), reportSink: () => {} });
+    const body = {
+      correlationId: 'req_flood',
+      code: 'INTERNAL-001',
+      category: 'internal',
+      surface: 'desktop',
+      appVersion: '1.0.0',
+      platform: 'x',
+      createdAt: 1_700_000_000_000,
+    };
+    const post = () =>
+      app.request('/report', { ...json(body), headers: { 'content-type': 'application/json' } });
+    // Burst capacity is 20; the 21st from the same client is throttled.
+    let throttledAt = -1;
+    for (let i = 0; i < 25; i += 1) {
+      const res = await post();
+      if (res.status === 429) {
+        throttledAt = i;
+        break;
+      }
+      expect(res.status).toBe(202);
+    }
+    expect(throttledAt).toBe(20);
+  });
+
   it('rejects a malformed or non-allowlisted problem report with 400 (LUM-0060)', async () => {
     const reports: unknown[] = [];
     const app = createApp({ ...makeDeps(), reportSink: (r) => reports.push(r) });
