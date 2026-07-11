@@ -243,6 +243,54 @@ pub fn send_chat(
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// Fit transcript lines into a character budget. Under budget → all lines. Over →
+/// keep a HEAD (opening context — who's in the room, how it started) AND the TAIL
+/// (recent discussion, decisions, action items), with an elision marker between.
+/// The old per-line break kept only the HEAD, silently dropping the END of a long
+/// meeting — exactly the part chat questions target ("what did we decide?"). Pure.
+fn fit_transcript_lines(lines: Vec<String>, char_limit: usize) -> Vec<String> {
+    let line_cost = |l: &String| l.len() + 1; // +1 for the '\n' join
+    let total: usize = lines.iter().map(line_cost).sum();
+    if total <= char_limit || lines.len() < 3 {
+        return lines;
+    }
+    // Recency matters more for Q&A, so weight the tail heavier than the head.
+    let head_budget = char_limit * 3 / 10;
+    let tail_budget = char_limit.saturating_sub(head_budget);
+
+    let mut head_len = 0usize;
+    let mut used = 0usize;
+    for l in &lines {
+        let c = line_cost(l);
+        if used + c > head_budget {
+            break;
+        }
+        used += c;
+        head_len += 1;
+    }
+    // Take the tail only from lines AFTER the head, so the two never overlap.
+    let mut tail_start = lines.len();
+    let mut used_t = 0usize;
+    for i in (head_len..lines.len()).rev() {
+        let c = line_cost(&lines[i]);
+        if used_t + c > tail_budget {
+            break;
+        }
+        used_t += c;
+        tail_start = i;
+    }
+    let omitted = tail_start.saturating_sub(head_len);
+    if omitted == 0 {
+        return lines; // head + tail already cover everything
+    }
+    let mut out: Vec<String> = lines[..head_len].to_vec();
+    out.push(format!(
+        "(… {omitted} earlier transcript lines omitted to fit the context window …)"
+    ));
+    out.extend_from_slice(&lines[tail_start..]);
+    out
+}
+
 /// Build the transcript text from a live-buffer snapshot (segments + speakers already in RAM).
 /// Same output format as `build_transcript_context` so the system prompt is consistent.
 fn build_transcript_from_snapshot(
@@ -269,7 +317,6 @@ fn build_transcript_from_snapshot(
         .collect();
 
     let mut lines: Vec<String> = Vec::with_capacity(segments.len());
-    let mut total_chars = 0usize;
 
     for seg in segments {
         if seg.text.trim().is_empty() {
@@ -285,16 +332,10 @@ fn build_transcript_from_snapshot(
         let start_s = seg.start_ms / 1000;
         let mm = start_s / 60;
         let ss = start_s % 60;
-        let line = format!("[{mm:02}:{ss:02}] {speaker_label}: {}", seg.text);
-        total_chars += line.len() + 1;
-        if total_chars > TRANSCRIPT_CHAR_LIMIT {
-            lines.push("(transcript truncated — context window limit reached)".into());
-            break;
-        }
-        lines.push(line);
+        lines.push(format!("[{mm:02}:{ss:02}] {speaker_label}: {}", seg.text));
     }
 
-    lines.join("\n")
+    fit_transcript_lines(lines, TRANSCRIPT_CHAR_LIMIT).join("\n")
 }
 
 fn build_transcript_context(db: &DbHandle, meeting_id: &str) -> String {
@@ -309,7 +350,6 @@ fn build_transcript_context(db: &DbHandle, meeting_id: &str) -> String {
 
     let mut speaker_cache: HashMap<String, String> = HashMap::new();
     let mut lines: Vec<String> = Vec::with_capacity(segments.len());
-    let mut total_chars = 0usize;
 
     for seg in segments {
         if seg.text.trim().is_empty() {
@@ -341,17 +381,10 @@ fn build_transcript_context(db: &DbHandle, meeting_id: &str) -> String {
         let start_s = seg.start_ms / 1000;
         let mm = start_s / 60;
         let ss = start_s % 60;
-        let line = format!("[{mm:02}:{ss:02}] {speaker_label}: {}", seg.text);
-        total_chars += line.len() + 1;
-
-        if total_chars > TRANSCRIPT_CHAR_LIMIT {
-            lines.push("(transcript truncated — context window limit reached)".into());
-            break;
-        }
-        lines.push(line);
+        lines.push(format!("[{mm:02}:{ss:02}] {speaker_label}: {}", seg.text));
     }
 
-    lines.join("\n")
+    fit_transcript_lines(lines, TRANSCRIPT_CHAR_LIMIT).join("\n")
 }
 
 fn is_meeting_live(db: &DbHandle, meeting_id: &str) -> bool {
@@ -360,4 +393,43 @@ fn is_meeting_live(db: &DbHandle, meeting_id: &str) -> bool {
         .flatten()
         .map(|m| m.status == "recording")
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit_transcript_lines;
+
+    fn lines(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("L{i:04}")).collect() // 5 chars each
+    }
+
+    #[test]
+    fn under_budget_returns_everything_unchanged() {
+        let l = lines(50);
+        assert_eq!(fit_transcript_lines(l.clone(), 100_000), l);
+    }
+
+    #[test]
+    fn over_budget_keeps_head_and_tail_and_marks_the_gap() {
+        let l = lines(200); // ~1200 chars
+        let out = fit_transcript_lines(l.clone(), 300);
+        assert!(out.len() < l.len());
+        // Head preserved (opening context) …
+        assert_eq!(out.first().unwrap(), "L0000");
+        // … AND the tail preserved — the fix (old code dropped the end).
+        assert_eq!(out.last().unwrap(), "L0199");
+        assert!(out.iter().any(|line| line.contains("omitted")));
+        // Fits roughly within budget (head 30% + tail 70% + one marker line).
+        let total: usize = out.iter().map(|s| s.len() + 1).sum();
+        assert!(
+            total <= 300 + 80,
+            "total {total} should be near the 300 budget"
+        );
+    }
+
+    #[test]
+    fn too_few_lines_are_returned_as_is() {
+        let l = vec!["aaaa".to_string(), "bbbb".to_string()];
+        assert_eq!(fit_transcript_lines(l.clone(), 1), l);
+    }
 }
