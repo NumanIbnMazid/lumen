@@ -1,6 +1,6 @@
 # LUM-0052 — Conversation analytics (talk-time, speaker stats, trends)
 
-**Status:** Ready  
+**Status:** In Progress — metric computation core landed 2026-07-11 (`@lumen/core` `computeConversationAnalytics`): talk-time share, longest monologue, question + interruption counts over attributed turns, 10 unit tests (empty/single/overlap/degenerate/unsorted edge cases). Remaining: desktop meeting-detail panel (after LUM-0034 surfaces) + recompute-on-correction wiring + team roll-up + persisted-metric contracts.  
 **Track:** dashboard-landing  
 **Priority:** P1  
 **Owner:** Unassigned  
