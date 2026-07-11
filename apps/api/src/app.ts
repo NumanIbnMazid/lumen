@@ -82,6 +82,7 @@ import type { ControlPlaneStore } from './db/port.js';
 import { isPersistableUserId } from './db/user-id.js';
 import type { ApiEnv } from './env.js';
 import { defaultAccessLogSink } from './observability/access-log.js';
+import { defaultEventLogSink } from './observability/event-log.js';
 import {
   beginApiCall,
   finishApiCall,
@@ -166,6 +167,8 @@ export interface AppDeps {
   accessLogSink?: import('./observability/access-log.js').AccessLogSink;
   /** Sink for user-submitted problem reports (LUM-0060). Default: stdout JSON. */
   reportSink?: import('./observability/report-log.js').ReportSink;
+  /** Sink for structured domain events (LUM-0060). Default: stdout JSON. */
+  eventLog?: import('./observability/event-log.js').EventLogSink;
 }
 
 const BATCH_TOKEN_TTL_SECONDS = 900;
@@ -388,6 +391,7 @@ export function createApp(deps: AppDeps): Hono {
   // 400, so the endpoint can't be used to smuggle arbitrary data into the logs.
   // Forwarding to GlitchTip is a later slice; for now the sink is a structured log.
   const reportSink = deps.reportSink ?? defaultReportSink;
+  const eventLog = deps.eventLog ?? defaultEventLogSink;
   // Best-effort per-client throttle so the unauthenticated ingest can't be used
   // to flood the logs: burst 20, then ~1 report / 5s sustained. Keyed on the
   // first X-Forwarded-For hop (spoofable, so this is abuse-dampening, not auth).
@@ -638,6 +642,13 @@ export function createApp(deps: AppDeps): Hono {
       return c.json({ error: 'blocked', reason: 'concurrency_limit' }, 429);
     }
 
+    eventLog({
+      event: 'session.open',
+      requestId: c.get('requestId'),
+      userId: user.userId,
+      fields: { sessionId: body.data.sessionId, vendor: liveVendor },
+    });
+
     const speechmaticsBlocked = speechmaticsUnconfiguredResponse(c, deps.env);
     if (speechmaticsBlocked) {
       await deps.store.closeSession(user.userId, body.data.sessionId);
@@ -727,6 +738,12 @@ export function createApp(deps: AppDeps): Hono {
     const body = SessionCloseRequest.safeParse(await safeJson(c));
     if (!body.success) return c.json({ error: 'bad_request' }, 400);
     await deps.store.closeSession(user.userId, body.data.sessionId);
+    eventLog({
+      event: 'session.close',
+      requestId: c.get('requestId'),
+      userId: user.userId,
+      fields: { sessionId: body.data.sessionId },
+    });
     return c.json({ ok: true });
   });
 
@@ -1137,6 +1154,12 @@ export function createApp(deps: AppDeps): Hono {
         accepted: result.accepted,
         duplicates: result.duplicates,
       },
+    });
+    eventLog({
+      event: 'usage.ingested',
+      requestId: c.get('requestId'),
+      userId: user.userId,
+      fields: { accepted: result.accepted, duplicates: result.duplicates },
     });
     return c.json(result);
   });
