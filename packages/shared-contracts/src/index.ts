@@ -86,6 +86,21 @@ export {
 
 export { AuditLogEntry } from './audit.js';
 export {
+  ERROR_ACTIONS,
+  ERROR_CATEGORIES,
+  ERROR_CODES,
+  ERROR_CODE_PREFIX_BY_CATEGORY,
+  ErrorAction,
+  ErrorCategory,
+  LumenErrorCode,
+  SafeError,
+  describeError,
+  isKnownErrorCode,
+  toSafeError,
+  type ErrorDescriptor,
+  type KnownErrorCode,
+} from './errors.js';
+export {
   PAID_PATH_CAPABILITIES,
   PaidPathCapabilityKey,
   PaidPathCapabilityStatus,
