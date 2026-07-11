@@ -114,4 +114,15 @@ export interface DiagnosticInfo {
   blobStorageBackend: string;
   syncQueue: SyncQueueSnapshot;
   cloudSync: CloudSyncDiagnostics;
+  speakerEngine: SpeakerEngineDiagnostics;
+}
+
+/** Speaker-engine config + on-disk model presence (LUM-0022). */
+export interface SpeakerEngineDiagnostics {
+  embeddingModelTag: string;
+  embeddingModelPresent: boolean;
+  embeddingModelPath: string | null;
+  segmentationModelPresent: boolean;
+  compiledMatchThreshold: number;
+  compiledMaxDistinctThreshold: number;
 }
