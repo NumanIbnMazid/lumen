@@ -120,6 +120,18 @@ export const CapabilityRoute = z.object({
   selectors: z.array(VendorRouteSelector).default([]),
   /** Circuit breaker: consecutive errors before failing over. */
   failoverAfterConsecutiveErrors: z.number().int().positive().default(3),
+  /**
+   * Optional gradual rollout: send `percent`% of traffic to `vendorId` ahead of
+   * the primary before committing it. Deterministic per request (stable hash of
+   * the routing bucket key), so a given user always gets the same side — no
+   * flapping mid-rollout. Evaluated AFTER selectors, BEFORE the primary.
+   */
+  canary: z
+    .object({
+      vendorId: VendorId,
+      percent: z.number().int().min(0).max(100),
+    })
+    .optional(),
   enabled: z.boolean().default(true),
 });
 export type CapabilityRoute = z.infer<typeof CapabilityRoute>;

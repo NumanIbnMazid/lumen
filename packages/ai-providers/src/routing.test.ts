@@ -3,6 +3,7 @@ import type { VendorRoutingPolicy } from '@lumen/shared-contracts';
 import { describe, expect, it } from 'vitest';
 import { FakeBatchTranscriber, ProviderRegistry } from './index.js';
 import {
+  canaryBucket,
   defaultRoutingPolicy,
   diffRoutingPolicies,
   resolveAdapter,
@@ -69,6 +70,48 @@ describe('resolveVendorChain', () => {
     // language (soniox) resolves ahead of plan (gladia) despite being declared later.
     expect(chain[0]).toBe('soniox');
     expect(chain.indexOf('soniox')).toBeLessThan(chain.indexOf('gladia'));
+  });
+});
+
+describe('canaryBucket', () => {
+  it('is deterministic and in [0,100)', () => {
+    expect(canaryBucket('user-1')).toBe(canaryBucket('user-1'));
+    for (const k of ['', 'a', 'user-42', 'x'.repeat(50)]) {
+      const b = canaryBucket(k);
+      expect(b).toBeGreaterThanOrEqual(0);
+      expect(b).toBeLessThan(100);
+    }
+    // Distinct keys don't all collapse to one bucket.
+    const buckets = new Set(Array.from({ length: 20 }, (_, i) => canaryBucket(`u${i}`)));
+    expect(buckets.size).toBeGreaterThan(1);
+  });
+});
+
+describe('resolveVendorChain — canary rollout', () => {
+  it('sends 100% to the canary (ahead of primary) and 0% to none', () => {
+    const full = policy({ canary: { vendorId: 'soniox', percent: 100 } });
+    expect(resolveVendorChain(full, 'stt.batch', { bucketKey: 'anyone' })[0]).toBe('soniox');
+    const none = policy({ canary: { vendorId: 'soniox', percent: 0 } });
+    expect(resolveVendorChain(none, 'stt.batch', { bucketKey: 'anyone' })).not.toContain('soniox');
+  });
+
+  it('is deterministic per bucket key: canary iff bucket < percent', () => {
+    const p = policy({ canary: { vendorId: 'soniox', percent: 50 } });
+    for (const key of ['user-1', 'user-2', 'user-99', 'zzz']) {
+      const chain = resolveVendorChain(p, 'stt.batch', { bucketKey: key });
+      expect(chain).toEqual(resolveVendorChain(p, 'stt.batch', { bucketKey: key })); // stable
+      expect(chain.includes('soniox')).toBe(canaryBucket(key) < 50);
+    }
+  });
+
+  it('lets an explicit selector still win over the canary', () => {
+    const p = policy({
+      selectors: [{ kind: 'language', match: 'bn', vendorId: 'speechmatics' }],
+      canary: { vendorId: 'soniox', percent: 100 },
+    });
+    const chain = resolveVendorChain(p, 'stt.batch', { language: 'bn', bucketKey: 'anyone' });
+    expect(chain[0]).toBe('speechmatics'); // selector leads
+    expect(chain.indexOf('soniox')).toBeGreaterThan(0); // canary sits behind the selector
   });
 });
 
