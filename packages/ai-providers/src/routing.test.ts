@@ -313,5 +313,23 @@ describe('summarizeRouting', () => {
     expect(batch?.hasBengaliSelector).toBe(true);
     const recap = rows.find((r) => r.capability === 'llm.recap');
     expect(recap?.hasBengaliSelector).toBe(false);
+    // No canary by default; surfaces one when set.
+    expect(batch?.canary).toBeNull();
+  });
+
+  it('surfaces an active canary rollout for the dashboard', () => {
+    const base = defaultRoutingPolicy(1);
+    const withCanary = {
+      ...base,
+      routes: base.routes.map((r) =>
+        r.capability === 'stt.batch'
+          ? { ...r, canary: { vendorId: 'soniox' as const, percent: 25 } }
+          : r
+      ),
+    };
+    const batch = summarizeRouting(withCanary, defaultVendorSeed(1)).find(
+      (r) => r.capability === 'stt.batch'
+    );
+    expect(batch?.canary).toEqual({ vendorId: 'soniox', percent: 25 });
   });
 });

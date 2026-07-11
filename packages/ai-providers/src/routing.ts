@@ -274,6 +274,8 @@ export interface RoutingSummaryRow {
   selectorCount: number;
   /** True when a language=bn selector routes this capability (Bengali is a required first-class language). */
   hasBengaliSelector: boolean;
+  /** Active gradual rollout for this capability, if any (LUM-0043). */
+  canary: { vendorId: VendorId; percent: number } | null;
 }
 
 /**
@@ -296,5 +298,6 @@ export function summarizeRouting(
     hasBengaliSelector: r.selectors.some(
       (s) => s.kind === 'language' && s.match.toLowerCase().split('-')[0] === 'bn'
     ),
+    canary: r.canary ?? null,
   }));
 }

@@ -366,6 +366,8 @@ export interface RoutingSummaryRow {
   fallbackVendorIds: VendorId[];
   selectorCount: number;
   hasBengaliSelector: boolean;
+  /** Active gradual rollout for this capability, if any (LUM-0043). */
+  canary?: { vendorId: VendorId; percent: number } | null;
 }
 
 export interface AdminVendorsResponse {
