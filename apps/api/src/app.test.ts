@@ -9,6 +9,7 @@ import type { PaddleBillingApi } from './billing/paddle-api.js';
 import { generateSignerKeys, verifyPayload } from './crypto/signing.js';
 import { InMemoryStore } from './db/memory.js';
 import type { ApiEnv } from './env.js';
+import type { EventLogEntry } from './observability/event-log.js';
 import { FakeBatchTranscriber } from './providers/batch.js';
 import { FakeLanguageDetector } from './providers/language.js';
 import { FakeLlmGateway } from './providers/llm.js';
@@ -526,6 +527,41 @@ describe('/session/token', () => {
       json({ sessionId: 'c' }, 'tok-pro')
     );
     expect(res.status).toBe(429);
+  });
+
+  it('emits session.open only when a live session actually starts (LUM-0060)', async () => {
+    const events: EventLogEntry[] = [];
+    const okDeps: AppDeps = {
+      ...makeDeps(),
+      eventLog: (e) => {
+        events.push(e);
+      },
+    };
+    const ok = await createApp(okDeps).request(
+      '/session/token',
+      json({ sessionId: 's-ok' }, 'tok-pro')
+    );
+    expect(ok.status).toBe(200);
+    const opens = events.filter((e) => e.event === 'session.open');
+    expect(opens).toHaveLength(1);
+    expect(opens[0]).toMatchObject({ userId: 'pro_user', fields: { sessionId: 's-ok' } });
+
+    // A blocked request never emits a dangling open.
+    const blockedEvents: EventLogEntry[] = [];
+    const blockedDeps: AppDeps = {
+      ...makeDeps(),
+      eventLog: (e) => {
+        blockedEvents.push(e);
+      },
+    };
+    await blockedDeps.store.openSession('pro_user', 'a');
+    await blockedDeps.store.openSession('pro_user', 'b'); // pro concurrency = 2
+    const blocked = await createApp(blockedDeps).request(
+      '/session/token',
+      json({ sessionId: 'c' }, 'tok-pro')
+    );
+    expect(blocked.status).toBe(429);
+    expect(blockedEvents.some((e) => e.event === 'session.open')).toBe(false);
   });
 
   it('attributes the call log to speechmatics under the default routing policy', async () => {
