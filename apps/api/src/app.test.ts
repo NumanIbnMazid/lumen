@@ -1273,6 +1273,38 @@ describe('/admin/retention-status (LUM-0041)', () => {
     expect(body.categories.find((c) => c.key === 'audit_log')?.expiredCount).toBeNull();
   });
 
+  it('counts api-call logs past their (shorter) retention window', async () => {
+    const deps = makeDeps();
+    const apiLog = (id: string, createdAt: number) => ({
+      id,
+      requestId: `r-${id}`,
+      userId: 'pro_user',
+      userEmail: null,
+      provider: 'speechmatics' as const,
+      operation: 'speechmatics.session_token' as const,
+      channel: null,
+      meetingId: null,
+      sessionId: null,
+      status: 'ok' as const,
+      httpStatus: 200,
+      durationMs: 10,
+      billableSeconds: 0,
+      inTokens: 0,
+      outTokens: 0,
+      estCostUsd: 0,
+      errorCode: null,
+      metadata: {},
+      createdAt,
+    });
+    await deps.store.appendApiCallLog(apiLog('old', NOW - 200 * DAY)); // past the 90-day window
+    await deps.store.appendApiCallLog(apiLog('new', NOW - DAY)); // recent
+    const res = await createApp(deps).request('/admin/retention-status', auth('tok-admin'));
+    const body = (await res.json()) as {
+      categories: Array<{ key: string; expiredCount: number | null }>;
+    };
+    expect(body.categories.find((c) => c.key === 'api_call_log')?.expiredCount).toBe(1);
+  });
+
   it('denies a non-admin', async () => {
     const res = await createApp(makeDeps()).request('/admin/retention-status', auth('tok-pro'));
     expect(res.status).not.toBe(200);
