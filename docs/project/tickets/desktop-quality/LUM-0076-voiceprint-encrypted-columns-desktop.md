@@ -1,6 +1,6 @@
 # LUM-0076 — Track B/1: desktop encrypted voiceprint columns + seal/open wiring
 
-**Status:** Todo
+**Status:** In Progress — dark slice landed 2026-07-11 (commit 22e8f13): encrypted columns + device DEK + seal-on-enroll behind `LUMEN_VOICEPRINT_SYNC`. Enabling by default stays gated on D1 (GDPR) via LUM-0079. Keychain wrap (D2) is a hardening follow-up.
 **Track:** desktop-quality
 **Priority:** P1
 **Owner:** Unassigned
