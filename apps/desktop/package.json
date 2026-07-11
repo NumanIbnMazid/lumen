@@ -18,6 +18,7 @@
   },
   "dependencies": {
     "@lumen/billing-core": "workspace:*",
+    "@lumen/core": "workspace:*",
     "@lumen/shared-contracts": "workspace:*",
     "@tauri-apps/api": "^2.1.1",
     "@tauri-apps/plugin-dialog": "^2",
