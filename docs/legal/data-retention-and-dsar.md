@@ -54,8 +54,8 @@ corrections + named speakers). It excludes transcripts, audio, and voiceprint
 embeddings, which are local-first and export from the desktop app. Landed
 2026-07-12 (906f980, LUM-0041).
 
-> **Remaining:** surface a "Download my data" affordance in the account UI that
-> calls this endpoint.
+A **Download my data** button in the landing account page calls this endpoint and
+saves the export as JSON (4161679). The export flow is complete end-to-end.
 
 ## Retention enforcement
 
