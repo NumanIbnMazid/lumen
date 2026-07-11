@@ -3,6 +3,7 @@ pub mod loopback;
 pub mod mic;
 pub mod mixer;
 pub mod system;
+pub mod wav_slice;
 
 use std::{
     path::PathBuf,
