@@ -226,6 +226,10 @@ export class InMemoryStore implements ControlPlaneStore {
     return this.apiCallLogs.filter((r) => r.createdAt < beforeMs).length;
   }
 
+  async countAuditLogsBefore(beforeMs: number): Promise<number> {
+    return this.auditLog.filter((a) => a.createdAt < beforeMs).length;
+  }
+
   async getUsageAdjustmentTotals(
     userId: string,
     periodStart: number,

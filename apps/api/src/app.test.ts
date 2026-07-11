@@ -1269,8 +1269,22 @@ describe('/admin/retention-status (LUM-0041)', () => {
     expect(usage?.retentionDays).toBe(730);
     expect(usage?.cutoff).toBe(NOW - 730 * DAY);
     expect(usage?.expiredCount).toBe(1); // only the 800-day-old event
-    // Categories without a count query yet report policy only.
-    expect(body.categories.find((c) => c.key === 'audit_log')?.expiredCount).toBeNull();
+    // All documented categories are now counted (0 here — nothing seeded old).
+    expect(body.categories.find((c) => c.key === 'audit_log')?.expiredCount).toBe(0);
+    expect(body.categories.every((c) => typeof c.expiredCount === 'number')).toBe(true);
+  });
+
+  it('counts audit-log rows before a cutoff (LUM-0041)', async () => {
+    const deps = makeDeps();
+    await deps.store.appendAudit({
+      actorUserId: 'admin_user',
+      action: 'config.update_global',
+      target: 'app_config',
+      detail: null,
+    });
+    // The row exists now, so a far-future cutoff includes it and epoch-0 excludes it.
+    expect(await deps.store.countAuditLogsBefore(Number.MAX_SAFE_INTEGER)).toBe(1);
+    expect(await deps.store.countAuditLogsBefore(0)).toBe(0);
   });
 
   it('counts api-call logs past their (shorter) retention window', async () => {
