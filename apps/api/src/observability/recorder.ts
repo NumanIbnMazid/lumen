@@ -96,3 +96,22 @@ export function requestIdFromHeader(header: string | undefined): string | undefi
   const trimmed = header?.trim();
   return trimmed && trimmed.length > 0 ? trimmed : undefined;
 }
+
+/** Max length of an accepted inbound request id (keeps logs + headers bounded). */
+const MAX_REQUEST_ID_LEN = 128;
+const SAFE_REQUEST_ID = /^[A-Za-z0-9._-]+$/;
+
+/**
+ * Accept an inbound `x-request-id` only when it is a bounded, safe token
+ * (alphanumeric + `._-`, ≤128 chars) so it can be trusted in structured logs
+ * and reflected in the response header; otherwise return undefined so the caller
+ * mints a fresh id. Prevents reflecting arbitrary/oversized client-controlled
+ * values back into responses and logs (LUM-0022).
+ */
+export function safeRequestId(header: string | undefined): string | undefined {
+  const id = requestIdFromHeader(header);
+  if (!id || id.length > MAX_REQUEST_ID_LEN || !SAFE_REQUEST_ID.test(id)) {
+    return undefined;
+  }
+  return id;
+}

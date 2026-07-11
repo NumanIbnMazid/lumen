@@ -177,6 +177,21 @@ describe('health + auth', () => {
     expect(res.status).toBe(200);
   });
 
+  it('echoes a request id on every response (LUM-0022)', async () => {
+    const app = createApp(makeDeps());
+    // Generated when absent.
+    const gen = await app.request('/healthz');
+    expect(gen.headers.get('x-request-id')).toMatch(/^[A-Za-z0-9._-]+$/);
+    // A safe inbound id is echoed back verbatim.
+    const echoed = await app.request('/healthz', { headers: { 'x-request-id': 'trace-abc_1' } });
+    expect(echoed.headers.get('x-request-id')).toBe('trace-abc_1');
+    // An unsafe inbound id is replaced, not reflected.
+    const unsafe = await app.request('/healthz', { headers: { 'x-request-id': 'a b/<x>' } });
+    const got = unsafe.headers.get('x-request-id');
+    expect(got).not.toBe('a b/<x>');
+    expect(got).toMatch(/^[A-Za-z0-9._-]+$/);
+  });
+
   it('allows CORS preflight from the local admin dashboard', async () => {
     const res = await createApp(makeDeps()).request('/admin/plans', {
       method: 'OPTIONS',
