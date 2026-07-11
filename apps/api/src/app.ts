@@ -79,6 +79,7 @@ import { type SignerKeys, signPayload } from './crypto/signing.js';
 import type { ControlPlaneStore } from './db/port.js';
 import { isPersistableUserId } from './db/user-id.js';
 import type { ApiEnv } from './env.js';
+import { defaultAccessLogSink } from './observability/access-log.js';
 import {
   beginApiCall,
   finishApiCall,
@@ -157,6 +158,8 @@ export interface AppDeps {
   now?: () => number;
   metrics?: import('@lumen/observability-core').MetricsRegistry;
   apiCalls?: import('./observability/recorder.js').ApiCallRecorder;
+  /** Sink for the structured per-request access log (LUM-0022). Default: stdout JSON. */
+  accessLogSink?: import('./observability/access-log.js').AccessLogSink;
 }
 
 const BATCH_TOKEN_TTL_SECONDS = 900;
@@ -302,6 +305,22 @@ export function createApp(deps: AppDeps): Hono {
     c.set('requestId', id);
     c.header('x-request-id', id);
     await next();
+  });
+
+  // Structured access log (LUM-0022): one JSON line per request, keyed on the
+  // request id, with routing metadata only (no bodies/PII). Runs after request-id
+  // so the id is set, and wraps `next()` to time the whole request.
+  const accessLogSink = deps.accessLogSink ?? defaultAccessLogSink;
+  app.use('*', async (c, next) => {
+    const startedAt = now();
+    await next();
+    accessLogSink({
+      requestId: c.get('requestId'),
+      method: c.req.method,
+      path: c.req.path,
+      status: c.res.status,
+      durationMs: Math.max(0, now() - startedAt),
+    });
   });
 
   // Browser apps (admin dashboard, landing) call the API from a different origin in dev.

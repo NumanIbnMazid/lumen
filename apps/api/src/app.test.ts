@@ -192,6 +192,21 @@ describe('health + auth', () => {
     expect(got).toMatch(/^[A-Za-z0-9._-]+$/);
   });
 
+  it('emits a structured access-log line per request keyed on the request id (LUM-0022)', async () => {
+    const lines: Array<Record<string, unknown>> = [];
+    const app = createApp({ ...makeDeps(), accessLogSink: (e) => lines.push({ ...e }) });
+    const res = await app.request('/healthz', { headers: { 'x-request-id': 'trace-9' } });
+    expect(res.status).toBe(200);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatchObject({
+      requestId: 'trace-9', // same id echoed in the header → traceable end to end
+      method: 'GET',
+      path: '/healthz',
+      status: 200,
+    });
+    expect(typeof lines[0]?.durationMs).toBe('number');
+  });
+
   it('allows CORS preflight from the local admin dashboard', async () => {
     const res = await createApp(makeDeps()).request('/admin/plans', {
       method: 'OPTIONS',
