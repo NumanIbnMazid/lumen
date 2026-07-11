@@ -231,6 +231,42 @@ describe('health + auth', () => {
     expect(typeof lines[0]?.durationMs).toBe('number');
   });
 
+  it('maps an uncaught handler error to a safe, correlation-tagged 500 (LUM-0060)', async () => {
+    const lines: Array<Record<string, unknown>> = [];
+    const deps = makeDeps();
+    const badStore = Object.create(deps.store);
+    // A raw internal failure with a message that must NEVER reach the client.
+    badStore.listPlanRevisions = async () => {
+      throw new Error('secret db dsn postgres://user:pw@host/db leaked in message');
+    };
+    const app = createApp({ ...deps, store: badStore, accessLogSink: (e) => lines.push({ ...e }) });
+    const res = await app.request('/admin/plans', {
+      headers: { authorization: 'Bearer tok-admin', 'x-request-id': 'trace-err' },
+    });
+
+    expect(res.status).toBe(500);
+    expect(res.headers.get('x-request-id')).toBe('trace-err');
+    const raw = await res.text();
+    // No stack trace or raw error message (which held a fake secret) escapes.
+    expect(raw).not.toContain('secret db dsn');
+    expect(raw).not.toContain('postgres://');
+    const body = JSON.parse(raw) as {
+      error: string;
+      safe: { code: string; category: string; action: string; correlationId: string };
+    };
+    expect(body.error).toBe('internal');
+    expect(body.safe).toMatchObject({
+      code: 'INTERNAL-001',
+      category: 'internal',
+      action: 'report', // the user's only move is to report — the code + id join it server-side
+      correlationId: 'trace-err',
+    });
+
+    // The thrown request is still logged (status 500), not silently dropped.
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatchObject({ path: '/admin/plans', status: 500, requestId: 'trace-err' });
+  });
+
   it('allows CORS preflight from the local admin dashboard', async () => {
     const res = await createApp(makeDeps()).request('/admin/plans', {
       method: 'OPTIONS',
