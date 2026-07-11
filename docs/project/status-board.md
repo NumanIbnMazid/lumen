@@ -48,6 +48,8 @@
 
 | [LUM-0038](./tickets/dashboard-landing/LUM-0038-landing-seo-growth-and-checkout-redesign.md) | Landing, SEO, growth, and checkout redesign | dashboard-landing | P0 | **Moved Todo → In Progress 2026-07-12 (autopilot iter 19).** First slice: **social share image + canonical/OG SEO (0379fd6).** Landing declared `twitter:card=summary_large_image` but shipped no image → blank social previews. Added a self-contained branded 1200×630 `public/og-image.svg` (brand mark, gradient headline, multilingual chips) + wired `og:image`/`twitter:image` (+alt+dims), `og:site_name`, `og:locale`, `robots`, and a canonical `<link>`. Rendered to confirm no overflow. landing 16 green + prod build. **Per-route meta landed 2026-07-12 (iter 20, 330d3ec):** `/login`, `/account`, `/checkout`, `/legal/:slug` each now set their own title/description/canonical via `applyDocumentHead`; auth/account/checkout are `noindex, nofollow` (were indexable, sharing home's meta), legal pages indexable with per-slug canonical. landing 18 green. **Remaining:** rasterize the OG image to PNG for full crawler coverage (owner/design); larger growth + checkout-redesign scope (design-gated). |
 
+| [LUM-0037](./tickets/dashboard-landing/LUM-0037-admin-dashboard-redesign-operator-console.md) | Admin dashboard redesign as operator console | dashboard-landing | P0 | **Moved Todo → In Progress 2026-07-12 (autopilot iter 21).** First slice: **operator command palette (5eb69f2)** — ⌘K/Ctrl+K fuzzy jump-to across all 15 dashboard destinations (arrow/Enter nav, Esc/backdrop close), mounted in `DashboardLayout`. Pure tiered ranking over the `NAV_ITEMS` registry (can't drift from the sidebar); 5 unit tests + dashboard 39 green, build. **Remaining:** IA/visual redesign pass across core surfaces + competitor benchmarking + support-export polish (larger, design-gated). |
+
 ## In Review
 
 | Ticket | Title | Track | Priority | Notes |
@@ -79,7 +81,7 @@
 |---|---|---|---|
 | [LUM-0035](./tickets/dashboard-landing/LUM-0035-meeting-calendar-and-app-integrations.md) | Meeting calendar and app integrations | dashboard-landing | P1 |
 | [LUM-0036](./tickets/desktop-quality/LUM-0036-mobile-tablet-and-cross-platform-strategy.md) | Mobile, tablet, iOS, and Android strategy | desktop-quality | P2 |
-| [LUM-0037](./tickets/dashboard-landing/LUM-0037-admin-dashboard-redesign-operator-console.md) | Admin dashboard redesign as operator console | dashboard-landing | P0 |
+| [LUM-0037](./tickets/dashboard-landing/LUM-0037-admin-dashboard-redesign-operator-console.md) | Admin dashboard redesign as operator console | dashboard-landing | P0 | _(now In Progress — see In Progress section)_ |
 | [LUM-0038](./tickets/dashboard-landing/LUM-0038-landing-seo-growth-and-checkout-redesign.md) | Landing, SEO, growth, and checkout redesign | dashboard-landing | P0 | _(now In Progress — see In Progress section)_ |
 | [LUM-0039](./tickets/cloud-platform/LUM-0039-payment-gateway-and-global-subscription-review.md) | Payment gateway and global subscription review | cloud-platform | P0 |
 | [LUM-0041](./tickets/operations/LUM-0041-privacy-security-compliance-redesign-review.md) | Privacy, security, and compliance redesign review | operations | P0 |
