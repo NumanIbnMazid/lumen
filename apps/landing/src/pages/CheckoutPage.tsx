@@ -4,6 +4,8 @@ import { SiteHeader } from '../components/SiteHeader.js';
 import { claimTrial, fetchCheckoutConfig, syncCheckout } from '../lib/api.js';
 import { useAuth } from '../lib/auth.js';
 import { readCheckoutAuth, stashCheckoutAuth, stashPendingTxn } from '../lib/checkout-pending.js';
+import { applyDocumentHead } from '../lib/document-head.js';
+import { CHECKOUT_META } from '../lib/landing-content.js';
 import {
   type PaddleCheckoutEvent,
   formatPaddleEvent,
@@ -21,6 +23,7 @@ function missingPriceMessage(planSlug: string, revisionId?: string): string {
 }
 
 export function CheckoutPage() {
+  useEffect(() => applyDocumentHead(CHECKOUT_META), []);
   const navigate = useNavigate();
   const {
     session,

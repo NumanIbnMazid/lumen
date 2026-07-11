@@ -79,7 +79,12 @@ export interface LandingMeta {
   ogImageAlt: string;
   /** OpenGraph locale of the default content (language_TERRITORY). */
   locale: string;
+  /** Crawl directive. Auth/checkout pages set `noindex, nofollow`. */
+  robots?: string;
 }
+
+/** Absolute site origin (no trailing slash) — one place to change the domain. */
+export const SITE_ORIGIN = 'https://lumen.app';
 
 export const LANDING_META: LandingMeta = {
   title: 'Lumen — correction-trained multilingual meeting memory',
@@ -92,8 +97,59 @@ export const LANDING_META: LandingMeta = {
     'Multilingual transcription with automatic language detection and code-switching support, ' +
     'that remembers your speaker corrections across devices and meetings.',
   ogType: 'website',
-  url: 'https://lumen.app/',
-  ogImage: 'https://lumen.app/og-image.svg',
+  url: `${SITE_ORIGIN}/`,
+  ogImage: `${SITE_ORIGIN}/og-image.svg`,
   ogImageAlt: 'Lumen — multilingual meeting memory that learns who’s talking',
   locale: 'en_US',
 };
+
+/**
+ * Per-route metadata derived from {@link LANDING_META} (LUM-0038). Each route
+ * gets its own title + description + canonical so pages are indexed distinctly;
+ * auth/checkout pages are `noindex` (thin/private, must never rank). `path` is
+ * an absolute path beginning with `/`.
+ */
+export function makeRouteMeta(
+  overrides: Partial<LandingMeta> & { path: string; title: string; description: string }
+): LandingMeta {
+  const { path, ...rest } = overrides;
+  return {
+    ...LANDING_META,
+    url: `${SITE_ORIGIN}${path}`,
+    ogTitle: overrides.title,
+    ogDescription: overrides.description,
+    ...rest,
+  };
+}
+
+const NOINDEX = 'noindex, nofollow';
+
+export const LOGIN_META = makeRouteMeta({
+  path: '/login',
+  title: 'Sign in · Lumen',
+  description: 'Sign in to your Lumen account.',
+  robots: NOINDEX,
+});
+
+export const ACCOUNT_META = makeRouteMeta({
+  path: '/account',
+  title: 'Your account · Lumen',
+  description: 'Manage your Lumen subscription and billing.',
+  robots: NOINDEX,
+});
+
+export const CHECKOUT_META = makeRouteMeta({
+  path: '/checkout',
+  title: 'Checkout · Lumen',
+  description: 'Complete your Lumen subscription.',
+  robots: NOINDEX,
+});
+
+/** Indexable per-slug metadata for a legal page (title comes from LEGAL_PAGES). */
+export function legalMeta(slug: string, title: string): LandingMeta {
+  return makeRouteMeta({
+    path: `/legal/${slug}`,
+    title: `${title} · Lumen`,
+    description: `${title} for Lumen — the multilingual meeting-memory app.`,
+  });
+}

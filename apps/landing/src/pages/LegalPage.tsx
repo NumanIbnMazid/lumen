@@ -1,9 +1,24 @@
+import { useEffect } from 'react';
 import { Link, useParams } from 'react-router-dom';
+import { applyDocumentHead } from '../lib/document-head.js';
+import { legalMeta, makeRouteMeta } from '../lib/landing-content.js';
 import { LEGAL_PAGES, type LegalSlug } from '../lib/legal-content.js';
 
 export function LegalPage() {
   const { slug } = useParams<{ slug: LegalSlug }>();
   const page = slug ? LEGAL_PAGES[slug] : null;
+  useEffect(() => {
+    applyDocumentHead(
+      page
+        ? legalMeta(slug ?? '', page.title)
+        : makeRouteMeta({
+            path: '/legal',
+            title: 'Not found · Lumen',
+            description: 'This page could not be found.',
+            robots: 'noindex, nofollow',
+          })
+    );
+  }, [slug, page]);
   if (!page) {
     return (
       <main className="mx-auto max-w-3xl px-6 py-16">
