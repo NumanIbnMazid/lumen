@@ -68,6 +68,12 @@ impl Dek {
         Dek(bytes)
     }
 
+    /// Raw key bytes, for persisting the DEK to the OS keychain / 0600 fallback
+    /// file (LUM-0076 C2). Crate-internal — never log, print, or transmit these.
+    pub(crate) fn expose_bytes(&self) -> &[u8; KEY_LEN] {
+        &self.0
+    }
+
     fn cipher(&self) -> Result<LessSafeKey, VoiceprintCryptoError> {
         UnboundKey::new(&AES_256_GCM, &self.0)
             .map(LessSafeKey::new)
