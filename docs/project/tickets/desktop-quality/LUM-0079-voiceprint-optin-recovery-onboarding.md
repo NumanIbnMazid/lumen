@@ -7,6 +7,24 @@
 **Created:** 2026-07-11
 **Related:** LUM-0073b (parent), LUM-0076, LUM-0077, LUM-0078; D1 consent copy owner/legal-gated
 
+## D1 GDPR verdict (2026-07-11) — GO-WITH-CONDITIONS
+
+Full analysis: `docs/project/redesign/gdpr-voiceprint-sync-d1-2026-07-11.md`. Before ANY
+biometric-egress code (this ticket + LUM-0078) ships to real users, these must hold:
+
+- **C1 (gating, scope change):** v1 cross-device sync is limited to the **account holder's
+  OWN voiceprint**. A Lumen voiceprint is often a THIRD PARTY's (a meeting participant), and
+  the app user cannot give Art. 9(2)(a) consent on their behalf. Third-party voices never
+  leave a device until a per-data-subject consent path exists (deferred).
+- **C2:** wrap the device DEK in the OS keychain (design D2), not the current 0600 file.
+- **C3:** persist a versioned, timestamped consent record (Art. 7(1) demonstrability) + wire
+  the literal consent string from the analysis doc §2.
+- **C4:** confirm Turso region + Chapter V transfer basis + Art. 28 DPA with Turso; add RoPA entry.
+- **C5:** complete the full DPIA (Art. 35); confirm no Art. 36 prior consultation needed.
+
+Lawful basis = Art. 9(2)(a) + 6(1)(a) explicit consent. Erasure = delete ciphertext + escrow
+row + rotate DEK (sufficient for the cloud copy). Dark dev (no egress) may continue now.
+
 ## Summary
 
 The user-facing surface for cross-device voice recognition: an explicit opt-in with GDPR consent (D1),
