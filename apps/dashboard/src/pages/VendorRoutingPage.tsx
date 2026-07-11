@@ -203,6 +203,20 @@ export function VendorRoutingPage() {
           ),
       },
       {
+        id: 'canary',
+        header: 'Canary',
+        cell: ({ row }) => {
+          const c = row.original.canary;
+          return c ? (
+            <Badge tone="warn">
+              {c.percent}% → {vendorName(vendors, c.vendorId)}
+            </Badge>
+          ) : (
+            <span className="text-slate-400">—</span>
+          );
+        },
+      },
+      {
         accessorKey: 'enabled',
         header: 'Enabled',
         cell: ({ getValue }) => (
