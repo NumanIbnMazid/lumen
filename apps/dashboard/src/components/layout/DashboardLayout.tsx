@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import { CommandPalette } from '../CommandPalette.js';
 import { Sidebar } from './Sidebar.js';
 import { TopBar } from './TopBar.js';
 
@@ -22,6 +23,7 @@ export function DashboardLayout({
         <TopBar lastRefresh={lastRefresh} onRefresh={onRefresh} refreshing={refreshing} />
         <main className="min-h-0 flex-1 overflow-y-auto px-6 py-6 lg:px-8">{children}</main>
       </div>
+      <CommandPalette />
     </div>
   );
 }
