@@ -782,7 +782,11 @@ function EchoTab({
               <LiveActiveSpeaker meetingId={meetingId} speakers={speakers} isLive={isLive} />
             </div>
           ) : null}
-          <SpeakerManagementPanel meetingId={meetingId} speakers={speakers} />
+          <SpeakerManagementPanel
+            meetingId={meetingId}
+            speakers={speakers}
+            {...(!isLive ? { segments: finalSegments } : {})}
+          />
           {!isLive ? (
             <ConversationAnalyticsPanel
               analytics={analytics}
