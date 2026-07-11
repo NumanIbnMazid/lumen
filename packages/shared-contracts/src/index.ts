@@ -101,6 +101,12 @@ export {
   type KnownErrorCode,
 } from './errors.js';
 export {
+  REPORT_SURFACES,
+  ProblemReport,
+  ReportSurface,
+  buildProblemReport,
+} from './problem-report.js';
+export {
   PAID_PATH_CAPABILITIES,
   PaidPathCapabilityKey,
   PaidPathCapabilityStatus,
