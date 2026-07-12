@@ -1488,9 +1488,19 @@ export function createApp(deps: AppDeps): Hono {
     ]);
     const active = subs.filter((s) => s.status === 'active').length;
     const trialing = subs.filter((s) => s.status === 'trialing').length;
+    // Authoritative per-plan-revision subscriber count. PlansPage previously
+    // derived this by filtering the /admin/users page — which is capped at the
+    // first 100 users — so plan distribution silently under-reported past 100
+    // subscribers (LUM-0013). Computed here from the same `subs` already loaded
+    // for the totals (no extra query); Σ planDistribution == subscribers.total.
+    const planDistribution: Record<string, number> = {};
+    for (const s of subs) {
+      planDistribution[s.planRevisionId] = (planDistribution[s.planRevisionId] ?? 0) + 1;
+    }
     return c.json({
       plans: { total: plans.length, public: plans.filter((p) => p.isPublic).length },
       subscribers: { total: subs.length, active, trialing },
+      planDistribution,
       pricing: {
         pendingAlerts: monitor.pendingAlertCount,
         lastRunAt: monitor.lastRunAt,
