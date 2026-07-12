@@ -98,6 +98,20 @@ Create a file named `<module>.test.ts` or `<module>.test.tsx` alongside the modu
 
 ---
 
+### Design-system regression gates (LUM-0042)
+
+The redesign's theming is entirely CSS custom properties (`--lumen-*`). A component that references an undefined token, or a theme/accent preset that omits one, renders an **invalid value** — silently transparent background, missing focus ring, broken accent — with no compile or runtime error. These file-scanning vitest guards (run under `pnpm test`, so enforced by `pnpm verify` and CI) lock the token system against silent regressions:
+
+| Guard | File | Catches |
+|-------|------|---------|
+| Theme-token completeness | `apps/desktop/src/themes.tokens.test.ts` | A `data-theme` block missing a token another theme defines |
+| Accent-preset completeness | `apps/desktop/src/themes.tokens.test.ts` | A `data-accent` preset missing a token, or a base preset with no paired `daybreak` light override |
+| No dangling references | `apps/desktop/src/tokenReferences.test.ts` | A hard `var(--lumen-*)` reference (no `, fallback`, not `${}`-interpolated) to a token no CSS file declares |
+
+When a guard fails it prints the offending token + file. Fix by defining the token (in every theme/preset) or pointing the reference at the correct existing token — do **not** paper over it with a hardcoded hex fallback. New surfaces automatically fall under these guards; no per-surface wiring needed.
+
+---
+
 ### Rust Unit Tests (cargo test / nextest)
 
 **Location:** Inline `#[cfg(test)] mod tests { … }` blocks throughout `apps/desktop/src-tauri/src/`.
