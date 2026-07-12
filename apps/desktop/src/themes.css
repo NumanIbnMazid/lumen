@@ -24,6 +24,12 @@
      keeps the authored look (mult 1.0 == slider at 50). */
   --lumen-glass-alpha-mult: 1;
 
+  /* Text/glyphs drawn ON TOP of the accent gradient (brand mark, primary
+     buttons). White reads on every theme's accent (daybreak's #6366f1 indigo
+     included), so it is theme-invariant and lives in the shared base — centralised
+     here so on-accent contrast is one tunable token, not scattered #fff literals. */
+  --lumen-on-accent-text: #ffffff;
+
   /* ─── Typography (Modern Dark Cinema / Inter-system — LUM-0034) ─────────────
      One family, precision tracking. The stack stays system-native (offline-safe,
      premium — Linear/Vercel precedent); centralised here so a bundled Inter can
