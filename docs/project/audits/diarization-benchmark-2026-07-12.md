@@ -74,6 +74,17 @@ Added a permanent **edge-case robustness check to `scripts/diarization-benchmark
 (generates silence + a sub-turn clip, asserts graceful degradation, flags a PANIC)
 so a future regression that crashes segmentation/engine on empty input is caught.
 
+## Real-recording run (2026-07-12)
+
+Ran the harness over 3 real encrypted recordings from `~/Workspace/Lumen-Recordings`
+(109 total) via `LUMEN_EVAL_DIR=<dir> LUMEN_EVAL_MAX_FILES=3` — this exercises the
+**full path including `.wav.enc` decryption** with the dev key, headless. Result: no
+crashes, no decrypt errors, plausible counts (6 / 2 / 1 clusters), sweep↔production
+parity OK on every file. Same short-turn-singleton pattern as the samples (consolidates
+live). Confirms the pipeline is robust on real user data, not just clean test clips.
+The benchmark script targets `test-data/` with known truth; for real recordings use the
+harness directly (`LUMEN_EVAL_DIR`) since there are no ground-truth labels.
+
 ## Follow-ups
 
 - English-6 "over-split": **resolved** — it's the harness's greedy-assignment count
