@@ -1,0 +1,70 @@
+# LUM-0101 — Transcription flow: deep reverification (epic)
+
+**Status:** In Progress — offline multilingual DER reverified; live-vendor + concurrency BLOCKERS escalated
+**Track:** desktop-quality
+**Priority:** P1
+**Owner:** Unassigned
+**Created:** 2026-07-13
+**Related:** LUM-0091 (turn-boundary latency), LUM-0056/0068 (DER + segmentation), LUM-0098 (`__lumenLiveSim`),
+LUM-0088/0090 (live vendor harness — owner-gated), `NEEDS_OWNER.md`
+
+> Owner ask (2026-07-13): deep-dive reverify the WHOLE transcription flow — live testing by clicking the
+> real desktop record button, monitor every UI/UX detail (Pulse, record window, audio, transcript, recap),
+> speaker correctness + latency, renaming/assigning speakers + learning from corrections, switch vendors +
+> configs from the dashboard and re-run; find flaws / gaps / improvements / optimizations; document + update
+> tickets; continue until PERFECT. Tool changes allowed.
+
+## What's VERIFIED (offline, reproducible here)
+- **Multilingual diarization (seg=pyannote, on-device, `scripts/diarization-benchmark.sh`):** English-7
+  **7=7 ✓**; Bengali-3 **3=3 ✓** (full window; a 120s cut under-counts by truncation); English-6 short-turn
+  role-play **+1 over-split** (known clip artifact, LUM-0095 → folded into LUM-0091).
+- **12-speaker real-human exact DER** (`der-nspeaker-benchmark.sh`): clean B3-F1 **1.000**, full pipeline
+  **0.969**, **purity 1.000 across the whole sweep** → engine never confuses two speakers at scale offline.
+- **Engine latency is INHERENT** to the interjection-vs-takeover hysteresis (acoustic-orthogonality
+  immediate-fork tried + reverted iter39 — an interjection is also near-orthogonal; only persistence
+  distinguishes). DO NOT retry orthogonality immediate-fork.
+
+## Findings / gaps (this epic collects them)
+- **G1 — live speaker-heal timing:** `speaker-updated` → delta re-poll is SUPPRESSED during live
+  (`useTranscript.ts` `activeRefcount > 0`, deliberate anti-flicker). Needs verification whether mislabeled
+  finals heal DURING live or only after stop (owner reports ~2s correction → some path does heal live).
+  Investigate before touching (delicate — the suppression fixed caption lag).
+- **G2 — finalized-row heal UX:** when a row's speaker heals (`speaker_update_reason="acoustic_relabel_heal"`),
+  the swap is silent. A brief "corrected → X" highlight would make it legible. (Partial-tentative UI was
+  tried iter40 and reverted — the session Transcript tab renders finals-only, no partial tail; Pulse/overlay
+  does render a partial tail — verify there separately.)
+- (more added as the live-UI sweep + real-DER runs land)
+
+## BLOCKED — needs the owner (mirror in NEEDS_OWNER.md)
+- **B1 — real live session:** clicking the actual desktop record button with real mic/system audio + real
+  Soniox/Speechmatics streaming, and switching vendors via a live dashboard round-trip, cannot run headless
+  here — needs the owner's machine + vendor credentials in the dev stack (LUM-0088/0090). This gates the
+  bulk of "live testing + latency + vendor-switch + correction-learning end-to-end."
+- **B2 — concurrent session on the shared tree:** another lane is actively editing this working tree
+  (`turso.rs`, `status-board.md`, `LUM-0100.md` seen uncommitted; a `reviveIntervalMinutes:30` watchdog is
+  configured). Per-file commit hygiene (never `git add -A`; stage only own files) makes parallel commits
+  safe, but the owner should confirm intended parallel-lane setup (ideally isolated git worktrees) to avoid
+  the past interleaved-commit incident.
+
+## Real-DER audio sources (research, iter 40+)
+- **English:** VoxConverse (CC BY, RTTM, no login, curl-able zips) — real conversational DER. AMI via HF
+  `diarizers-community/ami`. CALLHOME CH109 (free RTTM refs; LDC audio).
+- **Bengali:** Kaggle *DL-Sprint-4.0 Bengali Speaker Diarization* (free login; manual speaker-turn CSVs — the
+  only real Bangla diarization ground truth). Fully-open fallback: concatenate distinct-speaker clips from
+  **OpenSLR SLR53** or **Common Voice Bengali** into exact-boundary files (same method as the English
+  public-domain harness). NOTE: both real-DER downloads are large / login-gated → not fetched headless here.
+
+## Plan (loopdriver iterations)
+1. Live-UI QA sweep via `__lumenLiveSim` (Pulse/record/transcript/recap + rename/assign/learn) → catalogue
+   gaps here; fix the clearest per iteration (own-lane files only). Extend the mock to support the
+   rename/assign/correction IPC first (stateful, like the settings mock).
+2. Build VoxConverse + Bengali-concatenation DER harnesses when an env with the bandwidth/login is available
+   (or the owner runs them); measure per-language latency + accuracy.
+3. G2 finalized-row heal UX (verify surface first).
+4. Vendor/config-switch logic review (dashboard→entitlement→engine) — logic paths are testable; the live
+   round-trip is B1.
+
+## Acceptance
+- [ ] Every surface QA'd + gaps catalogued; top gaps fixed with tests.
+- [ ] Real per-language DER (English + Bengali) measured with true ground truth.
+- [ ] Owner live-vendor pass (B1) once credentials provided.
