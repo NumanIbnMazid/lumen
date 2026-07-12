@@ -504,13 +504,15 @@ CREATE TABLE IF NOT EXISTS sync_pull_cursor (
 
 CREATE TABLE IF NOT EXISTS sync_conflict (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
-    meeting_id      TEXT NOT NULL REFERENCES meeting(id) ON DELETE CASCADE,
+    -- Nullable (LUM-0084 slice 2): meeting-bound tables (`transcript_document`) set it
+    -- and get FK-cascade cleanup; non-meeting tables (`voice_profile`) leave it NULL and
+    -- scope via `row_key`. Existing DBs where this is still NOT NULL are migrated by the
+    -- guarded recreation in `migrate_sync_conflict_meeting_id_nullable`.
+    meeting_id      TEXT REFERENCES meeting(id) ON DELETE CASCADE,
     table_name      TEXT NOT NULL,
     -- Generic conflicting-row key (LUM-0084). For `transcript_document` this equals
     -- `meeting_id`; it lets the ledger scope conflicts for tables whose rows aren't
-    -- keyed by a meeting (e.g. `voice_profile`). `meeting_id` stays NOT NULL here for
-    -- now — relaxing it to nullable (so non-meeting conflicts can be stored) is the
-    -- guarded table-recreation migration tracked as LUM-0084 slice 2.
+    -- keyed by a meeting (e.g. `voice_profile`).
     row_key         TEXT,
     local_version   INTEGER NOT NULL,
     remote_version  INTEGER NOT NULL,
@@ -566,6 +568,61 @@ CREATE INDEX IF NOT EXISTS idx_export_log_meeting
 /// silently destroy a user's data — the `.legacy-<ts>.sqlite.bak` copy
 /// sits beside the live DB and can be inspected with any SQLite tool.
 ///
+/// LUM-0084 slice 2: relaxes `sync_conflict.meeting_id` from `NOT NULL` to nullable so
+/// the conflict ledger can store conflicts for tables not keyed by a meeting (e.g.
+/// `voice_profile`). SQLite can't drop a column's `NOT NULL` in place, so this recreates
+/// the table preserving every row. Guarded on the current `notnull` flag → idempotent
+/// (a no-op once migrated, and on fresh DBs that already have the nullable shape). The
+/// `row_key` column is expected to already exist (added by the defensive ALTER before
+/// this runs). FK toggling is deliberately OUTSIDE the transaction — `PRAGMA
+/// foreign_keys` is a silent no-op inside one — per the SQLite table-alter recipe.
+fn migrate_sync_conflict_meeting_id_nullable(conn: &Connection) -> Result<(), DbError> {
+    let meeting_id_notnull: Option<i64> = conn
+        .query_row(
+            "SELECT \"notnull\" FROM pragma_table_info('sync_conflict') WHERE name = 'meeting_id'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if meeting_id_notnull != Some(1) {
+        // Already nullable, or the table doesn't exist yet — nothing to migrate.
+        return Ok(());
+    }
+
+    conn.execute_batch("PRAGMA foreign_keys=OFF;")?;
+    let recreate = conn.execute_batch(
+        "BEGIN;
+         CREATE TABLE sync_conflict_new (
+             id              INTEGER PRIMARY KEY AUTOINCREMENT,
+             meeting_id      TEXT REFERENCES meeting(id) ON DELETE CASCADE,
+             table_name      TEXT NOT NULL,
+             row_key         TEXT,
+             local_version   INTEGER NOT NULL,
+             remote_version  INTEGER NOT NULL,
+             local_blob      BLOB NOT NULL,
+             remote_blob     BLOB NOT NULL,
+             observed_at     INTEGER NOT NULL,
+             resolved_at     INTEGER,
+             resolution      TEXT
+         );
+         INSERT INTO sync_conflict_new
+             (id, meeting_id, table_name, row_key, local_version, remote_version,
+              local_blob, remote_blob, observed_at, resolved_at, resolution)
+             SELECT id, meeting_id, table_name, row_key, local_version, remote_version,
+              local_blob, remote_blob, observed_at, resolved_at, resolution
+             FROM sync_conflict;
+         DROP TABLE sync_conflict;
+         ALTER TABLE sync_conflict_new RENAME TO sync_conflict;
+         COMMIT;",
+    );
+    if recreate.is_err() {
+        let _ = conn.execute_batch("ROLLBACK;");
+    }
+    conn.execute_batch("PRAGMA foreign_keys=ON;")?;
+    recreate?;
+    Ok(())
+}
+
 /// Removes the original DB file and its `-wal` / `-shm` / `-journal`
 /// sidecars so the freshly-opened connection starts on truly empty state.
 fn backup_and_remove_legacy_db(path: &std::path::Path) -> Result<(), DbError> {
@@ -1259,6 +1316,11 @@ impl DbHandle {
              DROP TABLE IF EXISTS speaker_embedding;
              DROP TABLE IF EXISTS summary_document;",
         )?;
+
+        // LUM-0084 slice 2: relax sync_conflict.meeting_id to nullable on existing DBs
+        // (SQLite can't ALTER away NOT NULL in place). Guarded + idempotent + data-
+        // preserving; fresh installs already get the nullable shape from SCHEMA above.
+        migrate_sync_conflict_meeting_id_nullable(&conn)?;
 
         // Launch-time garbage collection. Cleans state that would
         // otherwise accumulate forever when cloud sync is not configured
@@ -9934,6 +9996,94 @@ mod overlapping_schema_migration_tests {
             )
             .unwrap();
         assert_eq!(resolved, Some(300));
+    }
+
+    // LUM-0084 slice 2: the guarded recreation relaxes sync_conflict.meeting_id to
+    // nullable on a pre-existing (NOT NULL) DB, preserving rows, so non-meeting
+    // conflicts can be stored. Idempotent.
+    #[test]
+    fn migrate_sync_conflict_meeting_id_nullable_recreates_and_preserves() {
+        use rusqlite::Connection;
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        // OLD shape: meeting_id NOT NULL, row_key already added by the defensive ALTER.
+        conn.execute_batch(
+            "CREATE TABLE meeting (id TEXT PRIMARY KEY);
+             CREATE TABLE sync_conflict (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 meeting_id TEXT NOT NULL REFERENCES meeting(id) ON DELETE CASCADE,
+                 table_name TEXT NOT NULL,
+                 row_key TEXT,
+                 local_version INTEGER NOT NULL,
+                 remote_version INTEGER NOT NULL,
+                 local_blob BLOB NOT NULL,
+                 remote_blob BLOB NOT NULL,
+                 observed_at INTEGER NOT NULL,
+                 resolved_at INTEGER,
+                 resolution TEXT
+             );
+             INSERT INTO meeting (id) VALUES ('m1');
+             INSERT INTO sync_conflict (meeting_id, table_name, row_key, local_version, remote_version, local_blob, remote_blob, observed_at)
+                 VALUES ('m1', 'transcript_document', 'm1', 1, 2, x'01', x'02', 100);",
+        )
+        .unwrap();
+
+        let notnull_before: i64 = conn
+            .query_row(
+                "SELECT \"notnull\" FROM pragma_table_info('sync_conflict') WHERE name='meeting_id'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            notnull_before, 1,
+            "precondition: meeting_id starts NOT NULL"
+        );
+
+        super::migrate_sync_conflict_meeting_id_nullable(&conn).unwrap();
+
+        // meeting_id is now nullable, and FK enforcement is back ON.
+        let notnull_after: i64 = conn
+            .query_row(
+                "SELECT \"notnull\" FROM pragma_table_info('sync_conflict') WHERE name='meeting_id'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(notnull_after, 0, "meeting_id relaxed to nullable");
+        let fk_on: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fk_on, 1, "foreign_keys re-enabled after recreation");
+
+        // The pre-existing transcript row survived intact.
+        let (mid, rk): (String, String) = conn
+            .query_row(
+                "SELECT meeting_id, row_key FROM sync_conflict WHERE id=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((mid.as_str(), rk.as_str()), ("m1", "m1"));
+
+        // A non-meeting conflict (NULL meeting_id) can now be stored.
+        conn.execute(
+            "INSERT INTO sync_conflict (meeting_id, table_name, row_key, local_version, remote_version, local_blob, remote_blob, observed_at)
+             VALUES (NULL, 'voice_profile', 'vp-1', 1, 2, x'03', x'04', 200)",
+            [],
+        )
+        .unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sync_conflict", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
+
+        // Idempotent: a second run is a no-op (still nullable, rows unchanged).
+        super::migrate_sync_conflict_meeting_id_nullable(&conn).unwrap();
+        let count2: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sync_conflict", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count2, 2, "second migration run is a no-op");
     }
 
     #[test]

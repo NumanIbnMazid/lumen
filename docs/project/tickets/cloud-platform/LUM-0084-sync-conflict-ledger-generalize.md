@@ -62,7 +62,19 @@ Safe, additive foundation (no recreation, no version bump, transcript path byte-
 - Test `record_sync_conflict_row_keys_on_table_and_row_key` proves the generic keying with
   `row_key != meeting_id` + dedup + generic resolve. Conflict/sync suites green single-threaded.
 
-## Slice 2 design (implementable; this replaces the "run /plan-eng-review first" note — the design is below)
+## Slice 2 progress
+
+**A. `meeting_id`-nullable recreation — LANDED (2026-07-12, autopilot).**
+`migrate_sync_conflict_meeting_id_nullable` (`db/mod.rs`) runs in `open()` after the defensive
+ALTERs: guarded on `PRAGMA table_info` (`meeting_id.notnull == 1`), it recreates the table nullable
+(FK toggled OUTSIDE the txn, ROLLBACK on error), preserving every row; fresh installs get the nullable
+shape straight from SCHEMA. Test `migrate_sync_conflict_meeting_id_nullable_recreates_and_preserves`:
+old-shape → migrate → nullable + FK re-enabled + rows preserved + a NULL-`meeting_id` (voice_profile)
+row now inserts + idempotent second run. db 132 + sync 79 green single-threaded, fmt clean. **The
+ledger schema is now fully generic.** Remaining: B (voice_profile conflict wiring + JSON content) and
+C (pull-side convergence) below.
+
+### Original design (B + C still to implement; A done above)
 
 **A. Make `meeting_id` nullable via a guarded, idempotent, data-preserving recreation** (SQLite can't
 `ALTER` away a `NOT NULL`/FK). Run in `DbHandle::open()` after the defensive ALTERs, guarded on
