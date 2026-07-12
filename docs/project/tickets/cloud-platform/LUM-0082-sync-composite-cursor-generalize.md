@@ -1,8 +1,24 @@
 # LUM-0082 — Cloud sync: generalize `meeting`'s composite pull cursor to the other 11 tables (fixes F2)
 
-**Status:** Todo
+**Status:** In Progress
 **Track:** cloud-platform
 **Priority:** P1
+
+## Progress — Slice 1: voice_profile + voice_profile_identifier (loopdriver iter 11)
+
+Landed the composite (keyset) pull cursor for the first two tables (the LUM-0057-prep, smallest blast
+radius), flag-gated per the design. New `composite_cursor_enabled(table)` mirrors `occ_guard_enabled`
+(env `LUMEN_SYNC_COMPOSITE_CURSOR` allowlist, `*`/`all` or comma-separated names, **default OFF** so
+landing this is byte-identical). When a table is opted in, its pull uses
+`WHERE (watermark > ?1 OR (watermark = ?1 AND id > ?2)) ORDER BY watermark, id` — matching `meeting`'s
+proven shape — reusing `since_last_id` (already tracked by `pull_tick::advance_cursor`). Regression test
+(`composite_cursor_does_not_skip_rows_tied_at_a_limit_boundary`, rusqlite == SQLite semantics): 3 rows
+tied at one millisecond, LIMIT 2 → the composite cursor returns the 3rd row on the next tick while the
+plain `updated_at > ?1` cursor permanently skips it (the F2 bug). turso 21 + sync 85 green.
+
+**Remaining:** the other 8 tables (`private_note`, summary family, `session_chat_message`,
+`user_preferences`, `recording`, `device`) — same mechanical change; enable per-table via the flag after
+an owner skim.
 **Owner:** Unassigned
 **Created:** 2026-07-12
 **Related:** LUM-0058 (parent design), `docs/project/redesign/cloud-sync-redesign-2026-07-12.md` (phase 2),

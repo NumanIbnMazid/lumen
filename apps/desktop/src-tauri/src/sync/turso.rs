@@ -130,6 +130,21 @@ pub(crate) fn occ_guard_enabled(table: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Per-table gate for the LUM-0082 composite pull-cursor generalization. Same
+/// allowlist grammar as [`occ_guard_enabled`] (`LUMEN_SYNC_COMPOSITE_CURSOR` =
+/// comma-separated tables, or `*`/`all`), default **OFF** so landing the SQL
+/// changes no production behavior until a table is opted in. When ON, a table's
+/// pull uses the collision-safe keyset cursor `(watermark > ?1 OR (watermark = ?1
+/// AND id > ?2)) ORDER BY watermark, id` — matching `meeting`'s proven shape — so
+/// rows sharing a millisecond at a LIMIT boundary can never be permanently
+/// skipped (audit F2). Reuses `since_last_id`, already tracked by
+/// `pull_tick::advance_cursor` for every table.
+pub(crate) fn composite_cursor_enabled(table: &str) -> bool {
+    std::env::var("LUMEN_SYNC_COMPOSITE_CURSOR")
+        .map(|v| occ_guard_table_in_allowlist(&v, table))
+        .unwrap_or(false)
+}
+
 fn recording_encrypted_path_for_cloud(path: &Option<String>) -> Option<String> {
     path.as_ref().and_then(|p| {
         std::path::Path::new(p)
@@ -1523,11 +1538,32 @@ pub async fn fetch_voice_profiles_changed_since_remote(
     conn: &libsql::Connection,
     scope_user_id: &str,
     since_exclusive: i64,
-    _since_last_id: &str,
+    since_last_id: &str,
     limit: i64,
 ) -> Result<Vec<super::VoiceProfilePushRow>, String> {
-    let mut rows = conn
-        .query(
+    // LUM-0082: keyset (composite) cursor when opted in — cannot skip rows sharing
+    // an `updated_at` millisecond at a LIMIT boundary (F2). Default OFF = the plain
+    // watermark cursor, byte-identical to before.
+    let mut rows = if composite_cursor_enabled("voice_profile") {
+        conn.query(
+            "SELECT id, name, created_at, user_id, updated_at, deleted_at, row_version \
+             FROM voice_profile \
+             WHERE (COALESCE(updated_at, created_at) > ?1 \
+                    OR (COALESCE(updated_at, created_at) = ?1 AND id > ?2)) \
+               AND (?3 = '' OR user_id = ?4 OR TRIM(COALESCE(user_id, '')) = '') \
+             ORDER BY COALESCE(updated_at, created_at) ASC, id ASC \
+             LIMIT ?5",
+            libsql::params![
+                since_exclusive,
+                since_last_id,
+                scope_user_id,
+                scope_user_id,
+                limit
+            ],
+        )
+        .await
+    } else {
+        conn.query(
             "SELECT id, name, created_at, user_id, updated_at, deleted_at, row_version \
              FROM voice_profile \
              WHERE COALESCE(updated_at, created_at) > ?1 \
@@ -1537,7 +1573,8 @@ pub async fn fetch_voice_profiles_changed_since_remote(
             libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
         )
         .await
-        .map_err(|e| format!("libsql voice_profile pull: {e}"))?;
+    }
+    .map_err(|e| format!("libsql voice_profile pull: {e}"))?;
     let mut out = Vec::new();
     while let Some(row) = rows
         .next()
@@ -1622,11 +1659,24 @@ pub async fn fetch_voice_profile_identifiers_changed_since_remote(
     conn: &libsql::Connection,
     scope_user_id: &str,
     since_exclusive: i64,
-    _since_last_id: &str,
+    since_last_id: &str,
     limit: i64,
 ) -> Result<Vec<super::VoiceProfileIdentifierPushRow>, String> {
-    let mut rows = conn
-        .query(
+    // LUM-0082 composite cursor (see fetch_voice_profiles_changed_since_remote).
+    let mut rows = if composite_cursor_enabled("voice_profile_identifier") {
+        conn.query(
+            "SELECT id, voice_profile_id, vendor, identifier, created_at, user_id, updated_at, deleted_at, row_version \
+             FROM voice_profile_identifier \
+             WHERE (COALESCE(updated_at, created_at) > ?1 \
+                    OR (COALESCE(updated_at, created_at) = ?1 AND id > ?2)) \
+               AND (?3 = '' OR user_id = ?4 OR TRIM(COALESCE(user_id, '')) = '') \
+             ORDER BY COALESCE(updated_at, created_at) ASC, id ASC \
+             LIMIT ?5",
+            libsql::params![since_exclusive, since_last_id, scope_user_id, scope_user_id, limit],
+        )
+        .await
+    } else {
+        conn.query(
             "SELECT id, voice_profile_id, vendor, identifier, created_at, user_id, updated_at, deleted_at, row_version \
              FROM voice_profile_identifier \
              WHERE COALESCE(updated_at, created_at) > ?1 \
@@ -1636,7 +1686,8 @@ pub async fn fetch_voice_profile_identifiers_changed_since_remote(
             libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
         )
         .await
-        .map_err(|e| format!("libsql voice_profile_identifier pull: {e}"))?;
+    }
+    .map_err(|e| format!("libsql voice_profile_identifier pull: {e}"))?;
     let mut out = Vec::new();
     while let Some(row) = rows
         .next()
@@ -2670,5 +2721,62 @@ mod occ_guard_tests {
             )
             .unwrap();
         assert_eq!(del, Some(999), "identifier tombstone survives stale push");
+    }
+
+    // LUM-0082: the composite pull cursor must not skip rows sharing an
+    // `updated_at` millisecond at a LIMIT boundary (audit F2). Drives the same
+    // WHERE/ORDER shape the production voice_profile pull uses when the flag is on
+    // (rusqlite == libsql/SQLite semantics), and contrasts it with the plain
+    // `updated_at > ?1` cursor that skips.
+    #[test]
+    fn composite_cursor_does_not_skip_rows_tied_at_a_limit_boundary() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE voice_profile (id TEXT PRIMARY KEY, updated_at INTEGER, created_at INTEGER);\
+             INSERT INTO voice_profile VALUES ('p1',100,100),('p2',100,100),('p3',100,100);",
+        )
+        .unwrap();
+
+        let composite = "SELECT id FROM voice_profile \
+             WHERE (COALESCE(updated_at, created_at) > ?1 \
+                    OR (COALESCE(updated_at, created_at) = ?1 AND id > ?2)) \
+             ORDER BY COALESCE(updated_at, created_at) ASC, id ASC LIMIT ?3";
+
+        // Tick 1: from (since=0, last='') take LIMIT 2 → p1, p2 (all tied at 100).
+        let mut st = conn.prepare(composite).unwrap();
+        let tick1: Vec<String> = st
+            .query_map(params![0i64, "", 2i64], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(tick1, vec!["p1", "p2"]);
+        // Cursor advances to (updated_at=100, last_id='p2'). Tick 2 → p3, NOT skipped.
+        let tick2: Vec<String> = st
+            .query_map(params![100i64, "p2", 2i64], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            tick2,
+            vec!["p3"],
+            "composite cursor returns the tied row past the LIMIT"
+        );
+
+        // The plain `updated_at > 100` cursor permanently skips p3 (the F2 bug).
+        let mut plain = conn
+            .prepare(
+                "SELECT id FROM voice_profile WHERE COALESCE(updated_at, created_at) > ?1 \
+                 ORDER BY COALESCE(updated_at, created_at) ASC LIMIT ?2",
+            )
+            .unwrap();
+        let plain_tick2: Vec<String> = plain
+            .query_map(params![100i64, 2i64], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(
+            plain_tick2.is_empty(),
+            "plain cursor permanently skips the tied row (F2)"
+        );
     }
 }
