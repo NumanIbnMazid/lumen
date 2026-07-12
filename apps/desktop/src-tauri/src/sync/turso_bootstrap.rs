@@ -331,16 +331,15 @@ pub async fn ensure_schema() -> Result<(), String> {
     let conn = connect_remote_libsql(&url).await?;
     // Apply each statement individually — libsql's `execute_batch` exists
     // but we want per-statement error messages if any fail (the error
-    // surface goes straight to the cloud-sync status UI).
-    for stmt in TURSO_SCHEMA.split(';') {
-        let trimmed = stmt.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
+    // surface goes straight to the cloud-sync status UI). Split with a
+    // comment/string-aware splitter: a naive `split(';')` cut statements in
+    // half at semicolons inside `--` comments (e.g. "AAD = profile_id|model_tag);
+    // the …"), which failed the whole bootstrap with "incomplete input".
+    for trimmed in split_sql_statements(TURSO_SCHEMA) {
         let sql = format!("{trimmed};");
         conn.execute(&sql, ())
             .await
-            .map_err(|e| format!("turso ddl `{}`: {e}", first_sql_token(trimmed)))?;
+            .map_err(|e| format!("turso ddl `{}`: {e}", first_sql_token(&trimmed)))?;
     }
     for table in LEGACY_REMOTE_TABLE_DROPS {
         let sql = format!("DROP TABLE IF EXISTS {table};");
@@ -356,6 +355,65 @@ pub async fn ensure_schema() -> Result<(), String> {
     SCHEMA_APPLIED.store(true, Ordering::Relaxed);
     log::info!("[lumen] cloud sync: Turso schema bootstrap complete");
     Ok(())
+}
+
+/// Split a DDL script into individual statements, treating a `;` as a terminator
+/// only when it is NOT inside a `--` line comment or a single-quoted string.
+///
+/// The prior `split(';')` broke the whole bootstrap: two schema comments contain
+/// a semicolon (`… AAD = profile_id|model_tag); the …`), so the split cut a
+/// `CREATE TABLE` in half and libSQL rejected the fragment with
+/// "incomplete input". Comments are dropped; string contents (including `''`
+/// escapes and any `;` within) are preserved verbatim.
+fn split_sql_statements(script: &str) -> Vec<String> {
+    let mut statements = Vec::new();
+    let mut current = String::new();
+    let mut chars = script.chars().peekable();
+    let mut in_string = false;
+    while let Some(c) = chars.next() {
+        if in_string {
+            current.push(c);
+            if c == '\'' {
+                // `''` is an escaped quote — consume the pair, stay in string.
+                if chars.peek() == Some(&'\'') {
+                    current.push(chars.next().unwrap());
+                } else {
+                    in_string = false;
+                }
+            }
+            continue;
+        }
+        match c {
+            '\'' => {
+                in_string = true;
+                current.push(c);
+            }
+            '-' if chars.peek() == Some(&'-') => {
+                // Line comment — skip through the newline (keep the newline so
+                // token boundaries survive), dropping the comment body.
+                chars.next();
+                for cc in chars.by_ref() {
+                    if cc == '\n' {
+                        current.push('\n');
+                        break;
+                    }
+                }
+            }
+            ';' => {
+                let trimmed = current.trim();
+                if !trimmed.is_empty() {
+                    statements.push(trimmed.to_string());
+                }
+                current.clear();
+            }
+            _ => current.push(c),
+        }
+    }
+    let trimmed = current.trim();
+    if !trimmed.is_empty() {
+        statements.push(trimmed.to_string());
+    }
+    statements
 }
 
 /// Best-effort sniff of the leading SQL keyword chain for nicer error
@@ -395,6 +453,41 @@ mod tests {
             first_sql_token("CREATE INDEX IF NOT EXISTS idx_foo …"),
             "CREATE INDEX IF"
         );
+    }
+
+    #[test]
+    fn split_sql_statements_ignores_semicolons_in_comments_and_strings() {
+        let script = "CREATE TABLE a (\n  x TEXT DEFAULT 'a;b' -- note; has a semicolon\n);\n\
+                      CREATE INDEX i ON a(x);";
+        let stmts = split_sql_statements(script);
+        assert_eq!(
+            stmts.len(),
+            2,
+            "comment/string semicolons are not terminators"
+        );
+        assert!(stmts[0].starts_with("CREATE TABLE a"));
+        assert!(
+            stmts[0].contains("'a;b'"),
+            "string literal preserved verbatim"
+        );
+        assert!(!stmts[0].contains("note"), "line comment dropped");
+        assert!(stmts[1].starts_with("CREATE INDEX i"));
+    }
+
+    /// Regression for the every-launch bootstrap failure: two schema comments
+    /// contain a `;`, so the old `split(';')` cut a CREATE TABLE in half and
+    /// libSQL rejected the fragment ("incomplete input"). Each statement the
+    /// splitter now yields must parse — executed one-by-one exactly like
+    /// `ensure_schema` does against the remote.
+    #[test]
+    fn split_sql_statements_yields_only_valid_statements_for_real_schema() {
+        let stmts = split_sql_statements(TURSO_SCHEMA);
+        assert!(stmts.len() > 10, "schema split into many statements");
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        for s in &stmts {
+            conn.execute(&format!("{s};"), [])
+                .unwrap_or_else(|e| panic!("split statement failed to execute:\n{s}\n---\n{e}"));
+        }
     }
 
     /// LUM-0081 (cloud-sync redesign phase 1): audit every table the OCC-guard
