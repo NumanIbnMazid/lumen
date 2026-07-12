@@ -28,7 +28,7 @@ shipped `pyannote`). Decodes each clip to 16 kHz mono, runs
 |---|---|---|---|
 | Bengali — talk show | 3 | **3 ✅** | 2 (under) |
 | English — short | 6 | 12 (over +6) | **6 ✅** |
-| English — long | 7 | 5 (−2) | 6 (−1) |
+| English — long | 7 | 5 @5min → **7 @15min ✅** | 6 (−1) @5min |
 
 ## Findings
 
@@ -55,9 +55,13 @@ shipped `pyannote`). Decodes each clip to 16 kHz mono, runs
    consolidation pass too (a possible der_eval enhancement, owner's lane). Relabelled
    the benchmark script accordingly so the number isn't over-read.
 
-3. English 7-spk under-counts (5–6 of 7), but I only ran the first 5 min of a longer
-   meeting, so not all 7 speakers had necessarily spoken — treat as inconclusive
-   until re-run full-length.
+3. **English 7-spk: RESOLVED to 7/7 exact.** The first-5-min "6 of 7" was pure clip
+   truncation — the 7th speaker simply hadn't spoken yet. Re-run on a **15-min** window
+   (166 turns) the production engine finds **7/7** (`[96,30,13,12,9,5,1]`, "assign 0.45
+   + merge 0.55 → off by 0"). So under the shipped pyannote segmentation, **all three
+   test files diarize correctly** — Bengali 3/3, English-short 6/6, English-long 7/7.
+   Lesson for the benchmark: the 300 s (5 min) default under-samples meetings where a
+   speaker appears late; use a longer window (or the full file) when the count looks low.
 
 ## Edge-case robustness (2026-07-12)
 
