@@ -1,0 +1,89 @@
+# LUM-0092 — Session detail redesign: transcript readability, recap width, AI assistant UX
+
+**Status:** Todo
+**Track:** desktop-quality
+**Priority:** P1
+**Owner:** Unassigned
+**Created:** 2026-07-12
+**Related:** LUM-0034 (desktop visual refresh), LUM-0019 (UI/UX consistency),
+`apps/desktop/src/pages/SessionDetail.tsx`, `apps/desktop/src/components/ConversationAnalyticsPanel.tsx`,
+`apps/desktop/src/components/SessionRecapTab.tsx`, `apps/desktop/src/components/SessionAssistant.tsx`
+
+## Owner report (2026-07-12)
+
+> In the Transcript tab, a lot of things are introduced (conversation insights and others) — which is
+> great — but the layout needs a redesign: the **main transcript can't be seen**, too many items fall
+> into the screen. The transcript should be **clearly visible and highlightable**. In the Recap tab, the
+> recap section is **shrunk and padded to the middle** with a lot of free space unused. And the current
+> **AI assistant UI/UX is not good/intuitive**. Identify these gaps by running the app live and use the
+> proper skills (ui-ux-pro-max, design-review).
+
+## Live QA confirmation (autopilot iter 28, browser mock :1465, `/sessions/mock-1`)
+
+Reproduced all three by running the app. Screenshots taken of Transcript + Recap tabs.
+
+### 1. Transcript tab — the transcript is buried below the fold (primary complaint)
+On a 1320×860 viewport, everything ABOVE the actual transcript stacks vertically before a single line
+of transcript appears:
+1. Session header (title + Rename + Move to Trash)
+2. Meta bar (Recorded / Length / Language / Speakers)
+3. Tab strip
+4. "Click a speaker to assign or name…" hint
+5. "1 voice needs a name" + a Speaker chip
+6. Speaker-assignment chips row (one chip per speaker)
+7. **Conversation insights** — a full per-speaker talk-time bar chart (4 bars with "17s · longest 5s ·
+   2 questions" sub-labels), consuming ~⅓ of the viewport height
+8. "N lines" counter
+
+→ Only **~2 transcript lines** are visible before scrolling. The transcript — the tab's primary content
+— is the least-visible thing on its own tab. The insights + speaker-assignment UI (both valuable) are
+eating the transcript's space.
+
+### 2. Recap tab — body inset narrower than the page, wasting horizontal space
+The recap controls + recap card are inset ~120px on the left and ~130px on the right, while the header
++ tab strip above them span the full content width. The recap column is visibly narrower than
+everything else on the page, so the sides read as empty. (A constrained *reading* width for prose is
+good typography, but here it looks unbalanced/wasted rather than intentional.)
+
+### 3. AI Assistant — discoverability / availability unclear
+The "AI Assistant" button is present on a completed recording, but activating it does nothing visible
+(it appears gated to live sessions — `SessionDetail` closes the assistant when `!isLive`). Combined with
+the owner's "not intuitive" note, the assistant's entry point, availability, and panel UX need a rethink.
+
+## Fix direction (design pass — ui-ux-pro-max + /design-review)
+
+Transcript tab (highest priority — transcript must be the hero):
+- Make **Conversation insights collapsible/secondary** on the Transcript tab: collapse by default, move
+  to a right rail, or relocate to Recap/a dedicated Insights area — so the transcript starts near the top.
+- Compress the speaker-assignment affordance (the chips + "needs a name" hint) into a compact bar or a
+  popover, not a full stacked block above the transcript.
+- Give the transcript its own scroll region that fills the available height. Note: the main transcript
+  rows are already selectable (`select-none` is only on the separate floating `TranscriptOverlay`
+  window), so "highlightable" here reads as **visual prominence** — make transcript text the clear focal
+  point (size/contrast/space), not a selection-enablement bug.
+
+Recap tab:
+- Resolve the inconsistent inset — either widen the recap to match the page, center a max-width reading
+  column cleanly, or use the free space for a secondary column (decisions/actions/insights rail).
+
+AI Assistant:
+- Rethink the entry point + panel UX; clarify availability (live vs. recorded) and make invocation +
+  conversation flow intuitive. Evaluate live before redesigning.
+
+## Scope
+- **In scope:** layout/IA of `SessionDetail` Transcript + Recap tabs; assistant entry-point + panel UX.
+- **Out of scope:** the analytics *computation* (ConversationAnalyticsPanel data), recap generation,
+  transcription/diarization behavior.
+
+## Acceptance criteria
+- [ ] On the Transcript tab, real transcript lines are visible without scrolling (transcript is the
+      hero); insights + speaker-assignment are present but secondary/collapsible.
+- [ ] Transcript text is selectable + highlightable.
+- [ ] Recap tab uses the horizontal space coherently (no unbalanced empty inset).
+- [ ] AI Assistant entry point + panel is intuitive; availability is clear.
+- [ ] `ui-ux-pro-max` build + `/design-review` pass; Vitest + `tsc` + `biome` green.
+- [ ] Before/after screenshots at desktop width; owner sign-off.
+
+## Verification
+- [ ] Run the app live (`:1465` mock + a real session), design-review the Transcript/Recap/Assistant
+      surfaces, iterate with before/after screenshots.
