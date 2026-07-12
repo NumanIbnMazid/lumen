@@ -506,6 +506,12 @@ CREATE TABLE IF NOT EXISTS sync_conflict (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     meeting_id      TEXT NOT NULL REFERENCES meeting(id) ON DELETE CASCADE,
     table_name      TEXT NOT NULL,
+    -- Generic conflicting-row key (LUM-0084). For `transcript_document` this equals
+    -- `meeting_id`; it lets the ledger scope conflicts for tables whose rows aren't
+    -- keyed by a meeting (e.g. `voice_profile`). `meeting_id` stays NOT NULL here for
+    -- now — relaxing it to nullable (so non-meeting conflicts can be stored) is the
+    -- guarded table-recreation migration tracked as LUM-0084 slice 2.
+    row_key         TEXT,
     local_version   INTEGER NOT NULL,
     remote_version  INTEGER NOT NULL,
     local_blob      BLOB NOT NULL,
@@ -1216,9 +1222,18 @@ impl DbHandle {
             // Cross-device voiceprint sync (LUM-0076): sealed ciphertext + DEK id.
             "ALTER TABLE voice_profile ADD COLUMN encrypted_acoustic_embedding BLOB",
             "ALTER TABLE voice_profile ADD COLUMN dek_key_id TEXT",
+            // Generic conflict-row key (LUM-0084): scopes sync_conflict rows for
+            // tables not keyed by a meeting. Backfilled below to meeting_id.
+            "ALTER TABLE sync_conflict ADD COLUMN row_key TEXT",
         ] {
             let _ = conn.execute(stmt, []);
         }
+        // Backfill row_key for pre-LUM-0084 conflict rows (all transcript_document,
+        // whose row_key IS the meeting_id). Idempotent: only touches NULLs.
+        let _ = conn.execute(
+            "UPDATE sync_conflict SET row_key = meeting_id WHERE row_key IS NULL",
+            [],
+        );
 
         conn.execute_batch(SCHEMA)?;
 
@@ -9835,6 +9850,90 @@ mod overlapping_schema_migration_tests {
         assert_eq!(rv(&db), 2, "rename bumps row_version");
         db.rename_voice_profile(&id, "Ada L.").unwrap();
         assert_eq!(rv(&db), 3, "each edit advances row_version monotonically");
+    }
+
+    // LUM-0084 slice 1: the generalized sync_conflict writer keys on (table_name,
+    // row_key), so it can scope a conflict for a row whose key is NOT the meeting_id.
+    // Proves dedup-by-(table,row_key), the row_key column, and generic auto-resolve —
+    // the foundation the slice-2 recreation + voice_profile wiring build on.
+    #[test]
+    fn record_sync_conflict_row_keys_on_table_and_row_key() {
+        use super::DbHandle;
+        use crate::sync::conflict;
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m1").unwrap();
+        let conn = db.conn.lock().unwrap();
+
+        // A conflict whose row_key ("vp-1") differs from the FK meeting_id ("m1").
+        conflict::record_sync_conflict_row(
+            &conn,
+            "voice_profile",
+            "m1",
+            "vp-1",
+            1,
+            2,
+            b"local-a",
+            b"remote-a",
+            100,
+        )
+        .unwrap();
+
+        let (tbl, rk, lv): (String, String, i64) = conn
+            .query_row(
+                "SELECT table_name, row_key, local_version FROM sync_conflict WHERE row_key = 'vp-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (tbl.as_str(), rk.as_str(), lv),
+            ("voice_profile", "vp-1", 1)
+        );
+
+        // A second record for the same (table, row_key) UPDATES the existing unresolved
+        // row (no duplicate).
+        conflict::record_sync_conflict_row(
+            &conn,
+            "voice_profile",
+            "m1",
+            "vp-1",
+            3,
+            4,
+            b"local-b",
+            b"remote-b",
+            200,
+        )
+        .unwrap();
+        let (count, lv2): (i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), MAX(local_version) FROM sync_conflict WHERE row_key = 'vp-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (count, lv2),
+            (1, 3),
+            "second record updates, not duplicates"
+        );
+
+        // Generic auto-resolve scopes by (table_name, row_key).
+        conflict::auto_resolve_unresolved_conflicts_conn(
+            &conn,
+            "voice_profile",
+            "vp-1",
+            "keep_local",
+            300,
+        )
+        .unwrap();
+        let resolved: Option<i64> = conn
+            .query_row(
+                "SELECT resolved_at FROM sync_conflict WHERE row_key = 'vp-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(resolved, Some(300));
     }
 
     #[test]
