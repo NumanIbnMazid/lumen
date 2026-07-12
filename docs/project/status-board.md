@@ -1,6 +1,15 @@
 # Lumen ticket status board
 
-**Updated:** 2026-07-12 (phase-2: **LUM-0058 cloud sync redesign — design doc done, In Review.**
+**Updated:** 2026-07-12 (phase-2: **LUM-0081 (sync phase 1: row_version backfill) done — audit found no gap,
+no migration needed.** Both schema surfaces (`db/mod.rs` local `SCHEMA` + `sync/turso_bootstrap.rs`
+`TURSO_SCHEMA`) have carried `row_version` on every content table since each table's first
+appearance (brief 0018's forward-only-schema refactor), with the one historical exception
+(`session_chat_message`, added later) already backfilled via existing `ALTER TABLE`/`REMOTE_COLUMN_MIGRATIONS`
+defensive migrations. Added two regression tests pinning the invariant across both schemas so a future
+un-guarded table fails CI instead of silently regressing once LUM-0083 lands. `cargo test`/`check`/`fmt`
+green (4 pre-existing unrelated flaky failures in `audio::mixer::timeline_tests` + parallel-run
+`db::overlapping_schema_migration_tests` confirmed present before this change, not a regression).
+**LUM-0083 (P0, OCC-guard generalization) is now unblocked on its row_version prerequisite.** Prior: **LUM-0058 cloud sync redesign — design doc done, In Review.**
 `docs/project/redesign/cloud-sync-redesign-2026-07-12.md` decides the two-plane split (Turso content /
 Postgres control, CRDT rejected), and — after verifying current `main` rather than trusting the stale
 2026-05-17 cloud-sync audit — found F1 (no OCC guard)/F2 (unsafe pull cursor)/F50 (no conflict UI) are
@@ -16,6 +25,7 @@ possible. Prior: 2026-07-11 (phase-2: **Speaker identity v2 (LUM-0073) proven en
 
 | Ticket | Title | Track | Priority |
 |---|---|---|---|
+| [LUM-0081](./tickets/cloud-platform/LUM-0081-sync-row-version-backfill.md) | Sync phase 1: backfill `row_version` on any content table missing it | cloud-platform | P1 |
 | [LUM-0052](./tickets/dashboard-landing/LUM-0052-conversation-analytics.md) | Conversation analytics (talk-time, speaker stats) | dashboard-landing | P1 |
 | [LUM-0001](./tickets/cloud-platform/LUM-0001-production-auth-fail-closed.md) | Production auth must fail closed | cloud-platform | P0 |
 | [LUM-0002](./tickets/cloud-platform/LUM-0002-signed-entitlements-and-config.md) | Signed entitlement/config snapshots | cloud-platform | P0 |
@@ -90,7 +100,6 @@ possible. Prior: 2026-07-11 (phase-2: **Speaker identity v2 (LUM-0073) proven en
 
 | Ticket | Title | Track | Priority |
 |---|---|---|---|
-| [LUM-0081](./tickets/cloud-platform/LUM-0081-sync-row-version-backfill.md) | Sync phase 1: backfill `row_version` on any content table missing it | cloud-platform | P1 |
 | [LUM-0082](./tickets/cloud-platform/LUM-0082-sync-composite-cursor-generalize.md) | Sync phase 2: generalize `meeting`'s composite pull cursor to remaining 10 tables (fixes F2) | cloud-platform | P1 |
 | [LUM-0083](./tickets/cloud-platform/LUM-0083-sync-occ-guard-generalize.md) | Sync phase 3: generalize `transcript_document`'s OCC-guarded push (fixes F1; unblocks LUM-0057) | cloud-platform | P0 |
 | [LUM-0084](./tickets/cloud-platform/LUM-0084-sync-conflict-ledger-generalize.md) | Sync phase 4: generalize `sync_conflict` ledger beyond `transcript_document` | cloud-platform | P1 |

@@ -8735,6 +8735,42 @@ mod overlapping_schema_migration_tests {
         }
     }
 
+    /// LUM-0081 (cloud-sync redesign phase 1): every content table the OCC-guard
+    /// rollout (LUM-0083) needs to guard on must carry `row_version` in the fresh
+    /// `SCHEMA`. A table added here without it would silently fall back to
+    /// unconditional overwrite once its `upsert_*_remote` is guarded.
+    #[test]
+    fn every_occ_guard_table_has_row_version_in_local_schema() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        for table in [
+            "meeting",
+            "recording",
+            "transcript_document",
+            "private_notes_document",
+            "summary",
+            "summary_section",
+            "summary_action_item",
+            "summary_timestamp",
+            "private_note",
+            "session_chat_message",
+            "voice_profile",
+            "voice_profile_identifier",
+            "user_preferences",
+            "summary_custom_template",
+        ] {
+            let sql = "SELECT 1 FROM pragma_table_info(?1) WHERE name = 'row_version' LIMIT 1";
+            let hit: Option<i64> = conn
+                .query_row(sql, params![table], |_| Ok(1))
+                .optional()
+                .unwrap();
+            assert!(
+                hit.is_some(),
+                "{table}.row_version missing from local SCHEMA"
+            );
+        }
+    }
+
     #[test]
     fn stamp_cloud_actor_user_id_fills_meeting_device_and_pull_cursors() {
         let db = DbHandle::open_in_memory().unwrap();

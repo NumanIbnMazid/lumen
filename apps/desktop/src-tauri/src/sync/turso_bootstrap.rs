@@ -397,6 +397,45 @@ mod tests {
         );
     }
 
+    /// LUM-0081 (cloud-sync redesign phase 1): audit every table the OCC-guard
+    /// rollout (LUM-0083) needs to guard on. `row_version` has been present since
+    /// each table's first appearance in `TURSO_SCHEMA` except `session_chat_message`
+    /// (backfilled via `REMOTE_COLUMN_MIGRATIONS`) — this pins the invariant so a
+    /// future table added without `row_version` fails CI instead of silently
+    /// falling back to unconditional overwrite once its push is guarded.
+    #[test]
+    fn every_occ_guard_table_has_row_version_in_turso_schema() {
+        use rusqlite::OptionalExtension;
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(TURSO_SCHEMA).unwrap();
+        for table in [
+            "meeting",
+            "recording",
+            "transcript_document",
+            "private_notes_document",
+            "summary",
+            "summary_section",
+            "summary_action_item",
+            "summary_timestamp",
+            "private_note",
+            "session_chat_message",
+            "voice_profile",
+            "voice_profile_identifier",
+            "user_preferences",
+            "summary_custom_template",
+        ] {
+            let sql = "SELECT 1 FROM pragma_table_info(?1) WHERE name = 'row_version' LIMIT 1";
+            let hit: Option<i64> = conn
+                .query_row(sql, rusqlite::params![table], |_| Ok(1))
+                .optional()
+                .unwrap();
+            assert!(
+                hit.is_some(),
+                "{table}.row_version missing from TURSO_SCHEMA"
+            );
+        }
+    }
+
     #[test]
     fn turso_schema_includes_summary_custom_template() {
         assert!(TURSO_SCHEMA.contains("CREATE TABLE IF NOT EXISTS summary_custom_template"));
