@@ -363,3 +363,91 @@ fn days_to_ymd(mut days: u64) -> (u64, u64, u64) {
     let y = if m <= 2 { y + 1 } else { y };
     (y, m, d)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seg(
+        start_ms: i64,
+        end_ms: i64,
+        text: &str,
+        speaker_id: Option<&str>,
+    ) -> TranscriptSegmentRow {
+        TranscriptSegmentRow {
+            id: format!("{start_ms}"),
+            meeting_id: "m1".to_string(),
+            start_ms,
+            end_ms,
+            text: text.to_string(),
+            language: None,
+            confidence: None,
+            speaker_id: speaker_id.map(|s| s.to_string()),
+            speaker_updated_at: None,
+            speaker_update_reason: None,
+            created_at: 0,
+        }
+    }
+
+    fn speakers() -> HashMap<String, String> {
+        HashMap::from([
+            ("s1".to_string(), "Alice".to_string()),
+            ("s2".to_string(), "Bob".to_string()),
+        ])
+    }
+
+    #[test]
+    fn srt_timestamps_use_comma_millis_and_do_not_wrap_hours() {
+        assert_eq!(ms_to_srt_timestamp(0), "00:00:00,000");
+        assert_eq!(ms_to_srt_timestamp(1500), "00:00:01,500");
+        assert_eq!(ms_to_srt_timestamp(3_661_500), "01:01:01,500");
+        // A >24h offset must NOT wrap (SRT allows hours beyond 24).
+        assert_eq!(ms_to_srt_timestamp(90_061_000), "25:01:01,000");
+    }
+
+    #[test]
+    fn srt_numbering_stays_contiguous_across_skipped_empty_segments() {
+        let segs = [
+            seg(0, 1000, "Hello", Some("s1")),
+            seg(1000, 2000, "   ", Some("s1")), // whitespace-only → skipped
+            seg(2000, 3000, "World", Some("s2")),
+        ];
+        let out = format_transcript_srt(&segs, &speakers());
+        // Blocks are numbered 1 then 2 (the empty one leaves no gap), with `,` millis.
+        assert_eq!(
+            out,
+            "1\n00:00:00,000 --> 00:00:01,000\nAlice: Hello\n\n\
+             2\n00:00:02,000 --> 00:00:03,000\nBob: World\n\n"
+        );
+    }
+
+    #[test]
+    fn txt_groups_consecutive_same_speaker_and_skips_empty() {
+        let segs = [
+            seg(0, 1, "one", Some("s1")),
+            seg(1, 2, "two", Some("s1")), // same speaker → no new header
+            seg(2, 3, "", Some("s2")),    // empty → skipped
+            seg(3, 4, "three", Some("s2")),
+        ];
+        let out = format_transcript_txt(&segs, &speakers());
+        assert_eq!(out, "Alice:\none\ntwo\n\nBob:\nthree\n");
+    }
+
+    #[test]
+    fn unknown_or_missing_speaker_falls_back_to_generic_label() {
+        assert_eq!(speaker_label(&None, &speakers()), "Speaker");
+        assert_eq!(
+            speaker_label(&Some("ghost".to_string()), &speakers()),
+            "Speaker"
+        );
+        assert_eq!(speaker_label(&Some("s1".to_string()), &speakers()), "Alice");
+    }
+
+    #[test]
+    fn days_to_ymd_matches_known_epochs() {
+        assert_eq!(days_to_ymd(0), (1970, 1, 1));
+        assert_eq!(days_to_ymd(31), (1970, 2, 1));
+        assert_eq!(days_to_ymd(365), (1971, 1, 1)); // 1970 is not a leap year
+        assert_eq!(days_to_ymd(59 + 365), (1971, 3, 1));
+    }
+}
