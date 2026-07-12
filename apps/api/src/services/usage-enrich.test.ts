@@ -95,4 +95,21 @@ describe('enrichUsageEventsForIngest — vendor/capability attribution (LUM-0043
     // vendor comes from the client's actual route; capability is still authoritative from kind.
     expect(enriched?.metadata).toMatchObject({ vendorId: 'soniox', capability: 'stt.live' });
   });
+
+  it('costs a routed vendor at ITS rate card, not a hardcoded Speechmatics rate (LUM-0062)', async () => {
+    const store = new InMemoryStore();
+    const [speechmatics, soniox, elevenlabs] = await enrichUsageEventsForIngest(store, 'u1', [
+      baseEvent('stt.stream.tick', { billableSeconds: 3600 }),
+      baseEvent('stt.stream.tick', { billableSeconds: 3600, metadata: { vendorId: 'soniox' } }),
+      baseEvent('stt.stream.tick', {
+        billableSeconds: 3600,
+        metadata: { vendorId: 'elevenlabs' },
+      }),
+    ]);
+    // No subscription → trial technical profile fallback (standard live accuracy).
+    expect(speechmatics?.estCostUsd).toBeCloseTo(0.24, 2);
+    expect(soniox?.estCostUsd).toBeCloseTo(0.12, 2);
+    expect(elevenlabs?.estCostUsd).toBeCloseTo(0.39, 2);
+    expect(soniox?.estCostUsd).not.toBeCloseTo(speechmatics?.estCostUsd ?? 0, 2);
+  });
 });

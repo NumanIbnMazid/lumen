@@ -94,6 +94,44 @@ export const VENDOR_PRICING_REFERENCE: readonly VendorPriceObservation[] = [
     'assemblyai.com/pricing',
     'https://www.assemblyai.com/pricing'
   ),
+  // Soniox is single-tier real-time pricing (no standard/enhanced split); both
+  // SKUs reference the same published rate (LUM-0062 managed relay vendor).
+  obs(
+    'soniox',
+    'rt_enhanced',
+    'hour',
+    0.12,
+    'Real-time (relay)',
+    'soniox.com/pricing',
+    'https://soniox.com/pricing/'
+  ),
+  obs(
+    'soniox',
+    'rt_standard',
+    'hour',
+    0.12,
+    'Real-time (relay)',
+    'soniox.com/pricing',
+    'https://soniox.com/pricing/'
+  ),
+  obs(
+    'elevenlabs',
+    'rt_enhanced',
+    'hour',
+    0.39,
+    'Scribe v2 Realtime · standard API',
+    'elevenlabs.io/pricing/api',
+    'https://elevenlabs.io/pricing/api'
+  ),
+  obs(
+    'elevenlabs',
+    'rt_standard',
+    'hour',
+    0.39,
+    'Scribe v2 Realtime · standard API',
+    'elevenlabs.io/pricing/api',
+    'https://elevenlabs.io/pricing/api'
+  ),
 ];
 
 function obs(
