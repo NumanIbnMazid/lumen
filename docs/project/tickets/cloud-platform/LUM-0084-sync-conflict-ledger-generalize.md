@@ -77,13 +77,14 @@ tests: NULL-meeting ledger row, the `record_voice_profile_conflict` wrapper, sna
 synced-fields-equality (ignores row_version). Transcript path byte-identical; db 134 + sync 81 green.
 
 **Status: the guard is now safe to enable** — schema generic (A), pull converges (C-1), push loop
-broken + divergences recorded (C-2/B). **Remaining before flipping it on:**
-1. (minor) the `voice_profile_identifier` `Conflict` arm still bare-reverts — apply the same
-   fetch→converged?→ack/record shape (identifiers rarely diverge, so low urgency).
-2. **OWNER-GATED:** enabling `LUMEN_SYNC_OCC_GUARD=voice_profile,voice_profile_identifier` in
+broken + divergences recorded (C-2/B) for **both** `voice_profile` AND `voice_profile_identifier`
+(the identifier `Conflict` arm got the same fetch→converged?→ack/record treatment 2026-07-12, with
+`fetch_voice_profile_identifier_by_id_remote` + `record_voice_profile_identifier_conflict` +
+snapshot/equality helpers + tests). **The activation CODE is complete.** Remaining is only:
+1. **OWNER-GATED:** enable `LUMEN_SYNC_OCC_GUARD=voice_profile,voice_profile_identifier` in
    production + the owner skim, and live two-device end-to-end verification (needs a real remote —
    the async push/fetch glue mirrors the proven `transcript_document` path but can't run in CI here).
-3. LUM-0085: resolution UI for the non-transcript `sync_conflict` rows now being recorded.
+2. LUM-0085: resolution UI for the non-transcript `sync_conflict` rows now being recorded.
 
 
 

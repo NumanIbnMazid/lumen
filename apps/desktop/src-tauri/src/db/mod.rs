@@ -3832,6 +3832,31 @@ impl DbHandle {
         )
     }
 
+    /// Records a `voice_profile_identifier` push conflict (LUM-0084 slice 2B) — a
+    /// NULL-`meeting_id` `sync_conflict` row keyed by the identifier id, with JSON
+    /// snapshots of the synced fields.
+    pub(crate) fn record_voice_profile_identifier_conflict(
+        &self,
+        local: &crate::sync::VoiceProfileIdentifierPushRow,
+        remote: &crate::sync::VoiceProfileIdentifierPushRow,
+        observed_at: i64,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        let local_blob = crate::sync::conflict::voice_profile_identifier_conflict_snapshot(local);
+        let remote_blob = crate::sync::conflict::voice_profile_identifier_conflict_snapshot(remote);
+        crate::sync::conflict::record_sync_conflict_row(
+            &conn,
+            "voice_profile_identifier",
+            None,
+            &local.id,
+            local.row_version,
+            remote.row_version,
+            &local_blob,
+            &remote_blob,
+            observed_at,
+        )
+    }
+
     pub(crate) fn apply_voice_profile_identifier_from_remote_pull_conn(
         conn: &Connection,
         row: &crate::sync::VoiceProfileIdentifierPushRow,

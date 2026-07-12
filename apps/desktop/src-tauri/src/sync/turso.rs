@@ -1485,6 +1485,40 @@ pub async fn fetch_voice_profile_by_id_remote(
     }))
 }
 
+/// Fetches one remote `voice_profile_identifier` row by id (LUM-0084 slice 2B).
+pub async fn fetch_voice_profile_identifier_by_id_remote(
+    conn: &libsql::Connection,
+    id: &str,
+) -> Result<Option<super::VoiceProfileIdentifierPushRow>, String> {
+    let mut rows = with_remote_timeout(
+        "voice_profile_identifier by id",
+        conn.query(
+            "SELECT id, voice_profile_id, vendor, identifier, created_at, user_id, updated_at, \
+             deleted_at, row_version FROM voice_profile_identifier WHERE id = ?1 LIMIT 1",
+            libsql::params![id],
+        ),
+    )
+    .await?;
+    let Some(row) = rows
+        .next()
+        .await
+        .map_err(|e| format!("libsql voice_profile_identifier by id row: {e}"))?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(super::VoiceProfileIdentifierPushRow {
+        id: row.get(0).map_err(|e| format!("{e}"))?,
+        voice_profile_id: row.get(1).map_err(|e| format!("{e}"))?,
+        vendor: row.get(2).map_err(|e| format!("{e}"))?,
+        identifier: row.get(3).map_err(|e| format!("{e}"))?,
+        created_at: row.get(4).map_err(|e| format!("{e}"))?,
+        user_id: row.get(5).map_err(|e| format!("{e}"))?,
+        updated_at: row.get(6).map_err(|e| format!("{e}"))?,
+        deleted_at: row.get(7).map_err(|e| format!("{e}"))?,
+        row_version: row.get(8).map_err(|e| format!("{e}"))?,
+    }))
+}
+
 pub async fn fetch_voice_profiles_changed_since_remote(
     conn: &libsql::Connection,
     scope_user_id: &str,
