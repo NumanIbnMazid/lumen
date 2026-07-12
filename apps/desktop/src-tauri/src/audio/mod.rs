@@ -171,8 +171,22 @@ impl RecordingHandle {
         ));
         mixer.set_mic_muted(start_mic_muted);
 
-        let streams =
-            vec![mic::start_stream(mic_device, Arc::clone(&mixer)).map_err(AudioError::Cpal)?];
+        // File-as-mic test harness (LUM-0088 Enabler 1): in DEBUG builds only,
+        // `LUMEN_TEST_AUDIO_FILE=<clip.wav>` swaps the cpal mic for a real-time
+        // WAV source so a live session (vendor STT + diarization) can be driven
+        // headlessly. Belt + braces: `cfg(debug_assertions)` AND the env var, so
+        // it can never activate in a release build.
+        #[cfg(debug_assertions)]
+        let mic_stream = match std::env::var("LUMEN_TEST_AUDIO_FILE") {
+            Ok(path) if !path.trim().is_empty() => {
+                mic::start_file_stream(path.trim(), Arc::clone(&mixer)).map_err(AudioError::Cpal)?
+            }
+            _ => mic::start_stream(mic_device, Arc::clone(&mixer)).map_err(AudioError::Cpal)?,
+        };
+        #[cfg(not(debug_assertions))]
+        let mic_stream =
+            mic::start_stream(mic_device, Arc::clone(&mixer)).map_err(AudioError::Cpal)?;
+        let streams = vec![mic_stream];
 
         let (system_audio, system_audio_warning) = if capture_system_audio {
             match system::try_start(Arc::clone(&mixer)) {

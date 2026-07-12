@@ -1,6 +1,6 @@
 # LUM-0088 — Live-session + vendor-switching test harness
 
-**Status:** Todo
+**Status:** In Progress
 **Area:** desktop-quality
 **Priority:** P1
 
@@ -37,9 +37,19 @@ must be impossible in release. BYOK (option 1) avoids this and is preferred.
 
 ## Acceptance
 
-- A dev-gated file-as-mic source lets a session run from a WAV, end-to-end, no mic.
-- One vendor exercised live via BYOK; transcript + diarization render.
-- `scripts/diarization-benchmark.sh` (or a sibling) can A/B two vendors on a clip.
+- [x] **Enabler 1 — dev-gated file-as-mic source** (commit pending, iter 27). `mic::start_file_stream`
+      reads a WAV → mono f32 → `StreamResampler` → `Mixer::push_mic` at real-time pace (10 ms ticks,
+      absolute-time pacing), parks on stop after the clip. Wired at `audio/mod.rs` behind
+      `cfg(debug_assertions)` **AND** `LUMEN_TEST_AUDIO_FILE` (belt + braces; the fn is
+      `#[cfg(debug_assertions)]` so it does not compile into release). Decode path (`read_wav_mono_f32`)
+      unit-tested headlessly against a committed `.qa-fixtures` clip. **Usage:**
+      `LUMEN_TEST_AUDIO_FILE=.qa-fixtures/audio/<clip>.wav` on a debug build → the session runs from the
+      file instead of the mic.
+- [ ] One vendor exercised live via BYOK; transcript + diarization render. *(Enabler 2 — needs a test
+      vendor key + a way to set `byokEnabled` locally; owner runs the vendor half. Billing → short clips.)*
+- [ ] `scripts/diarization-benchmark.sh` (or a sibling) can A/B two vendors on a clip.
+- [ ] **Tier-2 (relay)** repro for LUM-0089/0090: file-as-mic → BYOK Soniox via the relay + a
+      reconnect/stall injector (see Scope correction above).
 
 ## Scope correction (2026-07-12 iteration 26) — file-as-mic alone does NOT repro LUM-0089
 
