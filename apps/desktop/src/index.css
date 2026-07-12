@@ -228,6 +228,24 @@ button:disabled,
   outline-offset: 2px;
 }
 
+/* WCAG 2.4.7 baseline (Focus Visible). The class-based rings above are opt-in, so
+   native controls that don't carry a utility class — bare `<select>` (recap
+   language/length), `<a>` nav links, plain `<button>` (e.g. "Recap template"), and
+   any `tabindex` region — had NO visible keyboard-focus indicator. This is the
+   floor: every focusable control gets the same accent outline on keyboard focus.
+   Richer component rules (`.lumen-btn-primary`, the glass-card box-shadow ring) win
+   on specificity, so this only fills the gaps. Scoped to `:focus-visible` so it
+   never fires on mouse/touch. */
+a:focus-visible,
+button:focus-visible,
+select:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--lumen-accent-from) 55%, transparent);
+  outline-offset: 2px;
+}
+
 /* Interactive glass card (shared UI kit `GlassCard interactive`): a subtle
    lift on hover — transform + shadow only, so there is no layout shift. Gated
    by prefers-reduced-motion (the transform is neutralized, hover wash stays). */
@@ -1602,6 +1620,15 @@ button.lumen-transcript-time--clickable:hover {
 .recap-md-editor .recap-md-editor-inner {
   outline: none;
   min-height: 50vh;
+}
+/* WCAG 2.4.7: the editor suppresses its default outline (the caret is the
+   in-editing affordance), but a keyboard user tabbing onto it still needs a
+   visible focus indicator before the caret is placed. `:focus-visible` keeps it
+   keyboard-only, so click-to-edit stays ring-free. Higher specificity than the
+   `outline: none` above so it wins. */
+.recap-md-editor .recap-md-editor-inner:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--lumen-accent-from) 55%, transparent);
+  outline-offset: 4px;
 }
 
 .recap-md-editor .ProseMirror {

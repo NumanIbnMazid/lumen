@@ -80,9 +80,30 @@ No render bugs, not caught by the error boundary. Dev-only fixture.
 (Per-profile *associated sessions / speaker links* still show empty — those come
 from a detail fetch the mock doesn't serve; the main list + stats are the QA win.)
 
+## Keyboard focus-visibility pass (2026-07-12, real browser-driver)
+
+Did the keyboard-focus pass the earlier round couldn't (real browser driver now
+available). Programmatically focused every visible interactive control on the
+session-detail surface and read the computed focus indicator. **Found a real WCAG
+2.4.7 (Focus Visible) gap:** the app's focus ring was **opt-in** — only elements
+carrying a utility class (`.lumen-interactive-hover`, `.lumen-btn-primary`, …) got the
+accent outline. **5 of 30 focusable controls had NO visible keyboard-focus indicator:**
+the recap language `<select>`, the recap length `<select>`, the "Recap template"
+`<button>`, a nav `<a>`, and the recap rich-text editor region (`.recap-md-editor-inner`,
+which explicitly `outline: none`).
+
+**Fixed** (`apps/desktop/src/index.css`): added a WCAG 2.4.7 **baseline** —
+`a/button/select/input/textarea/[tabindex]:focus-visible` gets the same accent outline
+as the existing utility rings, so no focusable control is ever focus-invisible; the
+richer class-based rings still win on specificity. Plus a targeted `:focus-visible` ring
+for the recap editor (keyboard-only, so click-to-edit stays ring-free). Re-audited:
+**0 of 30 controls now missing a focus ring**; ring renders cleanly on native selects,
+no layout shift. Scoped to `:focus-visible` so mouse/touch interactions are unchanged.
+desktop suite 511 green, tsc + token-guard clean.
+
 ## Follow-ups for later passes
 
 - Notes / Analytics tabs + Speaker Studio per-profile detail still render empty in
   the mock — enrich those fetches next for full coverage.
-- Keyboard-only navigation + visible focus order (the harness can't trigger `:focus`
-  styles via programmatic focus; needs manual or a real browser-driver pass).
+- A CSS/DOM regression guard for the focus-visible baseline (e.g. a jsdom computed-style
+  test) would lock in the 2.4.7 fix; skipped this pass (raw-CSS text assertions are brittle).
