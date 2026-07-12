@@ -1528,11 +1528,28 @@ export function createApp(deps: AppDeps): Hono {
     const auth = await adminUser(c.req.header('authorization'), deps);
     const denied = adminDenied(c, auth);
     if (denied) return denied;
+    // Each source query degrades to [] (logged) rather than 500-ing the whole
+    // admin view when ONE table/column is migration-lagged on a given deployment
+    // (the recurring /admin/users 500 — LUM-0099). The admin still sees whatever
+    // loaded, and the api.error line names the failing query for a targeted patch.
+    const safeList = async <T>(fn: () => Promise<T[]>, label: string): Promise<T[]> => {
+      try {
+        return await fn();
+      } catch (err) {
+        errorLogSink({
+          requestId: c.get('requestId'),
+          method: c.req.method,
+          path: `${c.req.path} (${label})`,
+          ...describeError(err),
+        });
+        return [];
+      }
+    };
     const [appUsers, subs, trials, plans] = await Promise.all([
-      deps.store.listAppUsers(),
-      deps.store.listSubscriptions(),
-      deps.store.listTrialGrants(),
-      deps.store.listPlanRevisions(),
+      safeList(() => deps.store.listAppUsers(), 'listAppUsers'),
+      safeList(() => deps.store.listSubscriptions(), 'listSubscriptions'),
+      safeList(() => deps.store.listTrialGrants(), 'listTrialGrants'),
+      safeList(() => deps.store.listPlanRevisions(), 'listPlanRevisions'),
     ]);
     const planById = new Map(plans.map((p) => [p.id, p]));
     const q = (c.req.query('q') ?? '').trim().toLowerCase();
@@ -1576,7 +1593,18 @@ export function createApp(deps: AppDeps): Hono {
       });
     const pageUserIds = filteredUserIds.slice(offset, offset + limit);
     // One session-count query for the whole page instead of one per user (LUM-0013).
-    const sessionCounts = await deps.store.getActiveSessionCounts(pageUserIds);
+    // Degrade to an empty map (logged) so a live_session schema issue can't 500 the list.
+    let sessionCounts = new Map<string, number>();
+    try {
+      sessionCounts = await deps.store.getActiveSessionCounts(pageUserIds);
+    } catch (err) {
+      errorLogSink({
+        requestId: c.get('requestId'),
+        method: c.req.method,
+        path: `${c.req.path} (getActiveSessionCounts)`,
+        ...describeError(err),
+      });
+    }
     const users = await Promise.all(
       pageUserIds.map(async (userId) => {
         const appUser = appUserById.get(userId) ?? null;
