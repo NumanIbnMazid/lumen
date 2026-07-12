@@ -783,9 +783,14 @@ function EchoTab({
               <LiveActiveSpeaker meetingId={meetingId} speakers={speakers} isLive={isLive} />
             </div>
           ) : null}
+          {/* Compact on the reading surface (LUM-0092): the full instructional
+              hint + the "needs a name" repair block belong in Speaker Studio;
+              here we keep just the nameable chips so the transcript stays the
+              hero. Naming a voice still works by clicking a chip. */}
           <SpeakerManagementPanel
             meetingId={meetingId}
             speakers={speakers}
+            compact
             {...(!isLive ? { segments: finalSegments } : {})}
           />
           {!isLive ? (
