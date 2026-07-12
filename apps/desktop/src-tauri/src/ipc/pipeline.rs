@@ -521,10 +521,26 @@ fn reembed_profile_from_past_recording(db: &DbHandle, meeting_id: &str, profile_
     }
 }
 
+/// Run [`reembed_profile_from_past_recording`] on a background thread so the
+/// rename/assign command returns immediately — the re-embed loads the ONNX model,
+/// decrypts the whole recording, and runs inference, which can take a few seconds
+/// on a long meeting. Fire-and-forget in production (the handle is dropped, which
+/// detaches the thread); tests join the returned handle to assert the stamp.
+fn spawn_past_session_reembed(
+    db: &Arc<DbHandle>,
+    meeting_id: &str,
+    profile_id: &str,
+) -> std::thread::JoinHandle<bool> {
+    let db = Arc::clone(db);
+    let meeting_id = meeting_id.to_string();
+    let profile_id = profile_id.to_string();
+    std::thread::spawn(move || reembed_profile_from_past_recording(&db, &meeting_id, &profile_id))
+}
+
 /// Promote every stashed Speechmatics print for `speaker_id` into the voice library
 /// so the next session's `StartRecognition` enrollment can recognise this voice.
 fn enroll_speaker_voice_prints(
-    db: &DbHandle,
+    db: &Arc<DbHandle>,
     speaker_id: &str,
     profile_id: &str,
     live_buf: Option<&crate::live_transcript_buffer::LiveTranscriptBuffer>,
@@ -557,9 +573,11 @@ fn enroll_speaker_voice_prints(
         // Past-session rename (LUM-0089): no live buffer means the recording has
         // stopped, so nothing stamped the vendor-neutral voiceprint. Rebuild it
         // from the persisted recording so this profile is recognised across
-        // vendors instead of being invisible to the acoustic matcher.
+        // vendors instead of being invisible to the acoustic matcher. Runs on a
+        // background thread so the rename command returns without blocking on the
+        // model load + decrypt + inference.
         if let Ok(Some(meeting_id)) = db.meeting_id_for_speaker(speaker_id) {
-            reembed_profile_from_past_recording(db, &meeting_id, profile_id);
+            drop(spawn_past_session_reembed(db, &meeting_id, profile_id));
         }
     }
 
@@ -1192,7 +1210,7 @@ fn reassign_meeting_speaker_impl(
     meeting_id: &str,
     from_speaker_id: &str,
     target_spec: ClusterReassignTarget,
-    db: &DbHandle,
+    db: &Arc<DbHandle>,
     audio: &crate::audio::RecordingHandle,
     app: &AppHandle,
 ) -> Result<(), String> {
@@ -1292,8 +1310,10 @@ fn reassign_meeting_speaker_impl(
         } else {
             // Past-session assign/link (LUM-0089): the recording has stopped, so no
             // live centroid is available. Rebuild the vendor-neutral voiceprint from
-            // the persisted recording so the assigned profile crosses vendors.
-            reembed_profile_from_past_recording(db, meeting_id, vp_id);
+            // the persisted recording so the assigned profile crosses vendors. Runs
+            // on a background thread (model load + decrypt + inference) so the assign
+            // command returns immediately.
+            drop(spawn_past_session_reembed(db, meeting_id, vp_id));
         }
         // Corrective move (LUM-0025): a whole-cluster merge / assign-to-voice is
         // a user assertion. Repoint the drained prints onto the chosen profile
@@ -2589,9 +2609,10 @@ mod reembed_past_session_tests {
     //! live-only stamp path never did for an already-stopped session. `#[ignore]`d:
     //! needs the on-disk ONNX embedding model + the committed `jfk.wav` fixture.
     //!   cargo test -p lumen --bin lumen ipc::pipeline::reembed_past_session_tests -- --ignored --nocapture
-    use super::reembed_profile_from_past_recording;
+    use super::spawn_past_session_reembed;
     use crate::db::DbHandle;
     use std::path::Path;
+    use std::sync::Arc;
 
     #[test]
     #[ignore = "needs the on-disk ONNX embedding model + jfk.wav; run with --ignored"]
@@ -2610,7 +2631,7 @@ mod reembed_past_session_tests {
             jfk.display()
         );
 
-        let db = DbHandle::open_in_memory().expect("open db");
+        let db = Arc::new(DbHandle::open_in_memory().expect("open db"));
         db.insert_meeting("m1").expect("meeting");
         let profile_id = db.upsert_voice_profile_by_name("Alice").expect("profile");
         let speaker = db
@@ -2647,8 +2668,11 @@ mod reembed_past_session_tests {
             "profile should start with no acoustic voiceprint (the LUM-0089 gap)"
         );
 
-        // The fix: rebuild it from the persisted recording.
-        let stamped = reembed_profile_from_past_recording(&db, "m1", &profile_id);
+        // The fix: rebuild it from the persisted recording — via the SAME background
+        // spawn seam the rename/assign commands use (join it deterministically here).
+        let stamped = spawn_past_session_reembed(&db, "m1", &profile_id)
+            .join()
+            .expect("reembed thread panicked");
         assert!(stamped, "past-session re-embed should stamp a voiceprint");
 
         // Post: the profile now carries a vendor-neutral voiceprint → it will pass
@@ -2667,7 +2691,9 @@ mod reembed_past_session_tests {
 
         // Idempotence: a second rename must NOT re-weight the existing voiceprint.
         assert!(
-            !reembed_profile_from_past_recording(&db, "m1", &profile_id),
+            !spawn_past_session_reembed(&db, "m1", &profile_id)
+                .join()
+                .expect("reembed thread panicked"),
             "re-embed must no-op when a current-model voiceprint already exists"
         );
         println!(
