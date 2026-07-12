@@ -2176,7 +2176,16 @@ fn threshold_eval() {
         assert!(!list.is_empty(), "no .wav/.wav.enc recordings under {dir}");
         list
     } else {
-        panic!("set LUMEN_EVAL_WAV=<file> or LUMEN_EVAL_DIR=<recordings dir>");
+        // Opt-in eval: this harness scores a caller-provided corpus, so it has
+        // nothing to run against by default. Skip (like the model-absent guards in
+        // the sibling harness tests) instead of panicking, so a blanket
+        // `cargo test speaker_engine::der_eval:: -- --ignored` run stays green
+        // rather than failing on this one config-required eval.
+        eprintln!(
+            "skip threshold_eval: set LUMEN_EVAL_WAV=<file.wav|.wav.enc> or \
+             LUMEN_EVAL_DIR=<recordings dir> to run the offline DER/threshold eval"
+        );
+        return;
     };
 
     println!(
