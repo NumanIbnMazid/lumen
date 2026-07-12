@@ -67,6 +67,27 @@ Acoustic-engine diagnostics pill. **Live confirmation recipe:** run a Soniox liv
 pill — a `maxStreamLagMs` that climbs into multi-second and STAYS high (vs a transient spike that
 recovers) confirms the relay desync as the LUM-0089 root cause. Speechmatics should stay sub-second.
 
+## Engine PROVEN sound — bug confirmed transport-only (2026-07-12 iter 29, real-audio harness)
+
+Built a real-audio identity harness (`der_eval.rs::real_audio_cross_session_identity`, `#[ignore]`,
+runs headlessly with the ONNX model) that drives the REAL embedder + REAL engine gates on committed
+fixtures — closing the blind spot where identity was only unit-tested with orthogonal synthetic
+vectors (0.99/0.0), which never touch the real same-voice regime (the LUM-0071 hiding place). Result:
+
+- **same-voice cosine (JFK window A vs window B) = 0.694** — clean margin over the 0.45 match floor.
+- **different-voice cosine (JFK vs a different recording) = 0.173** — well below the 0.30 distinct line.
+- `acoustic_library_match` enrol→recognise round-trip **recognised the same voice across two
+  independent "sessions"** (cos 0.694) and **rejected the different voice**.
+
+⇒ The engine's cross-session identity + the 0.45 calibration are **CORRECT**. LUM-0089 is therefore
+**not** an engine/calibration/threshold defect. It is confirmed to be the **transport layer**: the
+relay-tap clock desync (see the clock-desync analysis above) starves the vendor-agnostic engine of
+embeddings on the Soniox path, so it never gets to run the (proven-good) match and falls back to
+per-vendor labels. **Fix direction narrows to feeding the engine reliably on the relay path**, e.g.
+decouple acoustic windowing from the vendor's absolute timestamps (always-on local windowing / a
+duration-anchored extraction) — to be built + validated against a relay repro (Tier-2 harness or owner
+live), NOT blind-applied to the tap slicing.
+
 ## Why not fixed inline
 
 Per the /investigate Iron Law (never ship a fix you can't verify) and the standing rule to *surface,

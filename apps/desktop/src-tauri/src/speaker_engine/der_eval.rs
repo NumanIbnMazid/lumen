@@ -1532,6 +1532,113 @@ fn discover_recordings(dir: &Path, max: usize) -> Vec<PathBuf> {
     found.into_iter().take(max).map(|(_, p)| p).collect()
 }
 
+/// Real-audio cross-session speaker-identity invariant (LUM-0089, no-compromise).
+///
+/// The engine's identity gates have historically been unit-tested with ORTHOGONAL
+/// synthetic vectors (cosine 0.99 / 0.0), which never exercise the real
+/// same-voice regime (~0.45-0.65 for ResNet34-LM) — the exact blind spot that hid
+/// the LUM-0071 calibration bug (a 0.70 floor gated the whole acoustic layer off).
+/// This drives the REAL embedder + REAL engine gates on REAL audio and asserts the
+/// core cross-vendor guarantee: **the same voice re-matches itself across two
+/// independent "sessions", and a different voice does not** — the engine-level
+/// heart of "one named speaker is recognised under every vendor".
+///
+/// Uses committed fixtures (no dev.key / recordings needed), so with the ONNX
+/// model present it runs headlessly:
+///   cargo test -p lumen --bin lumen speaker_engine::der_eval::real_audio_cross_session_identity -- --ignored --nocapture
+#[test]
+#[ignore = "real-audio eval — needs the on-disk ONNX embedding model; run with --ignored"]
+fn real_audio_cross_session_identity() {
+    let model = embedder::embedding_model_path().expect("no home dir for model path");
+    assert!(
+        model.is_file(),
+        "embedding model missing at {} — run the desktop app once so it downloads, then retry",
+        model.display()
+    );
+    let embedder = SpeakerEmbedder::load(&model).expect("load embedding model");
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let jfk = load_16k(&root.join("spikes/whisper_rs_metal/jfk.wav")).expect("load jfk.wav");
+    let other =
+        load_16k(&root.join(".qa-fixtures/audio/1781120571.clip.wav")).expect("load qa clip");
+
+    // Embed a [start_s, end_s] window with the production embedder.
+    let embed = |pcm: &[f32], start_s: f32, end_s: f32| -> Vec<f32> {
+        let a = (start_s * 16_000.0) as usize;
+        let b = ((end_s * 16_000.0) as usize).min(pcm.len());
+        embedder
+            .embed_turn_16k(&pcm[a..b])
+            .expect("embed")
+            .expect("window long/loud enough to embed")
+    };
+
+    // JFK is a single speaker (11 s). Two disjoint windows = same voice, two
+    // "sessions". The qa clip is a different recording = a different voice.
+    let jfk_a = embed(&jfk, 0.5, 5.0); // "enrolled under vendor A"
+    let jfk_b1 = embed(&jfk, 5.5, 8.0); // "heard again under vendor B"
+    let jfk_b2 = embed(&jfk, 8.0, 10.5);
+    let other_v = embed(&other, 20.0, 25.0);
+
+    let same = gates::cosine_similarity(&jfk_a, &jfk_b1);
+    let diff = gates::cosine_similarity(&jfk_a, &other_v);
+    println!("\n### real-audio identity ###");
+    println!(
+        "same-voice  cosine (jfk A vs jfk B) = {same:.3}  (floor {:.2})",
+        gates::MIN_ACOUSTIC_COSINE_FOR_MATCH
+    );
+    println!(
+        "diff-voice  cosine (jfk A vs other) = {diff:.3}  (distinct <{:.2})",
+        gates::MAX_ACOUSTIC_COSINE_FOR_DISTINCT
+    );
+
+    // Core invariant: a voice re-matches itself above the match floor, and a
+    // different voice sits below it with real separation.
+    assert!(
+        same >= gates::MIN_ACOUSTIC_COSINE_FOR_MATCH,
+        "same-voice cosine {same:.3} fell below the {:.2} match floor — the identity \
+         layer cannot re-recognise a voice (LUM-0071-class calibration regression)",
+        gates::MIN_ACOUSTIC_COSINE_FOR_MATCH
+    );
+    assert!(
+        diff < same,
+        "different voice ({diff:.3}) is not separated from the same voice ({same:.3})"
+    );
+
+    // Full engine path: enrol jfk_a as a library profile, build a recognition
+    // cluster from the OTHER two jfk windows (2 obs → authority, 0.45 floor), and
+    // assert acoustic_library_match names it — the enrol→recognise round-trip that
+    // must work identically regardless of which vendor produced the cluster.
+    let engine =
+        super::SpeakerEngine::with_threshold("eval".into(), gates::MIN_ACOUSTIC_COSINE_FOR_MATCH);
+    engine.load_profile_embeddings(vec![("jfk-enrolled".to_string(), jfk_a.clone())]);
+    let cid = engine
+        .assign_turn_acoustically(&jfk_b1)
+        .expect("first turn creates a cluster");
+    engine.observe_turn_embedding(&cid, &jfk_b2);
+    match engine.acoustic_library_match(&cid, &[("jfk-enrolled".to_string(), jfk_a.clone())]) {
+        super::LibraryMatchVerdict::Match { profile_id, cosine } => {
+            println!("engine recognised cluster {cid} as '{profile_id}' (cos {cosine:.3})");
+            assert_eq!(profile_id, "jfk-enrolled");
+        }
+        other => panic!(
+            "engine FAILED to re-recognise the enrolled voice across sessions: {other:?} \
+             (same-voice cosine was {same:.3}) — this is the LUM-0089 cross-vendor identity defect \
+             at the engine level"
+        ),
+    }
+
+    // Negative: a different voice must NOT match the enrolled profile.
+    let other_cid = engine
+        .assign_turn_acoustically(&other_v)
+        .expect("cluster for the other voice");
+    let verdict = engine.acoustic_library_match(&other_cid, &[("jfk-enrolled".to_string(), jfk_a)]);
+    assert!(
+        !matches!(verdict, super::LibraryMatchVerdict::Match { .. }),
+        "a DIFFERENT voice was mis-recognised as the enrolled profile: {verdict:?}"
+    );
+    println!("PASS: same voice re-recognised across sessions; different voice rejected.\n");
+}
+
 #[test]
 #[ignore = "offline eval harness — needs on-disk ONNX model, dev.key, and real recordings; run with --ignored"]
 fn threshold_eval() {
