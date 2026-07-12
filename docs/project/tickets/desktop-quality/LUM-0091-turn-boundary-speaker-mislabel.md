@@ -44,6 +44,25 @@ The relabel now heals on the **first** turn. Verified on the harness (heals firs
 voices still never merge + all 10 engine consolidation unit tests green. Cuts the mislabel window; the
 residual boundary latency (segmentation/embedding turn granularity) is the remaining tail.
 
+## Quantified with real DER on short turns (loopdriver iter 27)
+
+Built an exact-ground-truth file from two genuinely single-speaker public-domain speeches (A = jfk.wav,
+B = an archive.org inaugural — same method as `scripts/der-real-benchmark.sh`) but with **10 short 2-second
+turns** alternating A/B, vs the earlier 5–15s turns. Result through the shippable pipeline (seg=pyannote +
+ResNet34-LM), scored by `der_eval` RTTM mode:
+
+- Long turns (5–15s): full-pipeline **B-cubed F1 = 1.000** (2 speakers, perfect — iter 26).
+- **Short turns (2s): full-pipeline B-cubed F1 = 0.800**, and only **6 of the 10 reference turns survived
+  segmentation** (pyannote merged/dropped the short ones; the embedder also needs a minimum window).
+  The embedder GIVEN the clean reference segments still scored 1.000 — so the loss is in **segmentation +
+  short-window embedding granularity**, not the embedder/threshold.
+
+⇒ This is the quantitative root of this ticket: the engine is accurate for normal turns and degrades
+specifically on very short / leading turns — exactly the "new speaker's first seconds" symptom. The fix
+lever is **segmentation hop/window + short-turn handling** (LUM-0068), NOT the acoustic threshold. Repro:
+build a 2s-turn file (jfk + a cached single-speaker clip) and run `LUMEN_EVAL_WAV=… LUMEN_EVAL_RTTM=…
+LUMEN_EVAL_SEG=pyannote cargo test threshold_eval -- --ignored --nocapture`.
+
 ## Fork direction reproduced + measured (loopdriver iter 10, LUM-0094 harness)
 
 `der_eval::headless_turn_boundary_mislabel_forks` scripts the exact symptom: speaker A talks (→ authority
