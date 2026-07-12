@@ -81,7 +81,17 @@ disclosure). Desktop suite 516 green; tsc + biome clean.
 
 **Remaining for the Transcript tab:** the speaker-assignment block ("Click a speaker…" hint + "1 voice
 needs a name" + the chips row) still takes ~150px above the transcript — compact it into a single bar /
-popover next. Then the Recap-width + AI-assistant items.
+popover next.
+
+## Progress — Slice 2: recap width (loopdriver iter 6)
+
+The recap (and notes) reading column was `max-w-3xl` (768px), so on the ~1180px content area it sat
+"shrunk and padded to the middle" (~200px gutters), narrower than the full-width header/tabs above it.
+Widened both to `max-w-5xl` (1024px). Verified in the browser mock: the recap + its controls row now
+span the content width coherently (matching the header), with a small margin so body text isn't
+full-bleed. tsc + biome clean.
+
+**Remaining:** compact the Transcript speaker-assignment block; AI-assistant UX.
 
 ## Scope
 - **In scope:** layout/IA of `SessionDetail` Transcript + Recap tabs; assistant entry-point + panel UX.
