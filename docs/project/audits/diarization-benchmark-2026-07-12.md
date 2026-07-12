@@ -96,6 +96,20 @@ Added a permanent **edge-case robustness check to `scripts/diarization-benchmark
 (generates silence + a sub-turn clip, asserts graceful degradation, flags a PANIC)
 so a future regression that crashes segmentation/engine on empty input is caught.
 
+## Re-validation run (2026-07-12, consolidated reporting)
+
+Re-ran the full script (`SEG=pyannote`, default 300 s) end-to-end to validate the
+consolidated-count reporting across all clips + edge cases: **Bengali 3/3 OK**,
+English-short **11 (greedy 12) over** (the known acoustic-only over-split — real fix is
+the vendor-label path, LUM-0088), English-long **5 (greedy 5) at 300 s**, both edge cases
+graceful (0 crashes). All reproduce the documented findings — **no regression**.
+
+**Tooling flaw found + fixed:** at the default 300 s the English-7 clip reads
+"UNDER-split −2", which is pure clip truncation (the 7th speaker talks after 5 min; it's
+7/7 at 900 s) — but the script presented it as a bare defect verdict, easy to misread.
+The `UNDER-split` verdict now appends "*may be truncation; re-run with a longer window*"
+so the number isn't over-read as a merge bug.
+
 ## Real-recording run (2026-07-12)
 
 Ran the harness over real encrypted recordings from `~/Workspace/Lumen-Recordings`

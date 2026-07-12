@@ -54,7 +54,11 @@ while IFS= read -r -d '' mp3; do
   [ -z "$greedy" ] && greedy="?"
   if [ "$found" = "$truth" ]; then verdict="OK"
   elif [ "$found" = "?" ]; then verdict="(harness error)"
-  elif [ "$found" -lt "$truth" ] 2>/dev/null; then verdict="UNDER-split (-$((truth-found)))"
+  elif [ "$found" -lt "$truth" ] 2>/dev/null; then
+    # An UNDER-split on a fixed window is very often clip TRUNCATION, not a real merge
+    # bug: a speaker who first talks after SECS simply hasn't been heard yet (the
+    # English-7 clip shows 5 @300s but 7 @900s). Flag it so the number isn't misread.
+    verdict="UNDER-split (-$((truth-found))) — may be truncation; re-run with a longer window, e.g. '$0 900'"
   else verdict="OVER-split (+$((found-truth)))"; fi
   printf '%-46s %-6s %-8s %s\n' "${dir:0:44}" "$truth" "$found (greedy $greedy)" "$verdict"
 done < <(find "$ROOT/test-data" -iname '*.mp3' -print0)
