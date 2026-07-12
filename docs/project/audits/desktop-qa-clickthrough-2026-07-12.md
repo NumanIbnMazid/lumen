@@ -65,9 +65,24 @@ error boundary.
   actions, the language/template/length controls, Export + AI Assistant) — verified
   no crash, no render bugs. Dev-only, `import.meta.env.DEV`-gated.
 
+## Speaker Studio (Voices Library) — 3rd pass
+
+The `/voices-library` (Speaker Studio) rendered **empty** in the mock (its
+`list_voice_library_profiles` fetch returned `[]`) — so the whole voice-library
+surface, central to the speaker-identity value prop, couldn't be QA'd. Added a
+`MOCK_VOICE_PROFILES` fixture (3 profiles matching the speaker names, with
+session/segment/speaking-time stats). It now renders fully populated and correct:
+top stats (Profiles 3, Sessions linked 6, Segments 433, Total speaking 20:40), the
+"How Lumen identifies voices" explainer (Recognised/Confirmed/Unidentified), the
+searchable profile list with colour-initial avatars + pagination, and the profile
+detail (rename/delete, per-profile stats, "Cleanup duplicates" merge picker).
+No render bugs, not caught by the error boundary. Dev-only fixture.
+(Per-profile *associated sessions / speaker links* still show empty — those come
+from a detail fetch the mock doesn't serve; the main list + stats are the QA win.)
+
 ## Follow-ups for later passes
 
-- Notes / Analytics tabs still render empty in the mock (no `list_private_notes` /
-  analytics fixture) — enrich next for full session-detail QA coverage.
+- Notes / Analytics tabs + Speaker Studio per-profile detail still render empty in
+  the mock — enrich those fetches next for full coverage.
 - Keyboard-only navigation + visible focus order (the harness can't trigger `:focus`
   styles via programmatic focus; needs manual or a real browser-driver pass).
