@@ -18,6 +18,7 @@ import { sessionAudioChip } from '../lib/deviceDisplay.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import 'react-datepicker/dist/react-datepicker.css';
 import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
+import { pluralize } from '../lib/pluralize.js';
 import { availableLanguageCodes, filterSessionsByLanguage } from '../lib/sessionLanguageFilter.js';
 import {
   SESSION_SORT_OPTIONS,
@@ -590,7 +591,7 @@ export function SessionsList() {
         <DeleteConfirmModal
           title={
             bulkDeleteIds
-              ? `Move ${bulkDeleteIds.length} recordings to Trash?`
+              ? `Move ${pluralize(bulkDeleteIds.length, 'recording')} to Trash?`
               : `Move “${deleteTarget?.title ?? fallbackMeetingTitle(deleteTarget?.id ?? '')}” to Trash?`
           }
           body={
