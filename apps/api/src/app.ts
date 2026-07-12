@@ -1582,10 +1582,39 @@ export function createApp(deps: AppDeps): Hono {
         const appUser = appUserById.get(userId) ?? null;
         const subscription = subByUserId.get(userId) ?? null;
         const trial = trialByUserId.get(userId) ?? null;
-        const { effective: usage, adjustments: usageAdjustments } = await resolveEffectiveUsage(
-          deps.store,
-          userId
-        );
+        // A single user's usage resolution must NOT 500 the entire admin list —
+        // e.g. a per-user query (aggregateUsageFromEvents) hitting a migration-lagged
+        // column on one account would otherwise reject the whole Promise.all. Degrade
+        // that one row to zeroed usage and log the cause (see errorLogSink → api.error);
+        // the rest of the page still loads and the failing user is diagnosable.
+        type Resolved = Awaited<ReturnType<typeof resolveEffectiveUsage>>;
+        let usage: Resolved['effective'];
+        let usageAdjustments: Resolved['adjustments'];
+        try {
+          const resolved = await resolveEffectiveUsage(deps.store, userId);
+          usage = resolved.effective;
+          usageAdjustments = resolved.adjustments;
+        } catch (err) {
+          errorLogSink({
+            requestId: c.get('requestId'),
+            method: c.req.method,
+            path: `${c.req.path} (usage for ${userId})`,
+            ...describeError(err),
+          });
+          usage = {
+            userId,
+            periodStart: 0,
+            periodEnd: Number.MAX_SAFE_INTEGER,
+            minutesUsed: 0,
+            aiCreditsUsed: 0,
+          };
+          usageAdjustments = {
+            bonusMinutes: 0,
+            bonusAiCredits: 0,
+            reducedMinutes: 0,
+            reducedAiCredits: 0,
+          };
+        }
         const activeSessions = sessionCounts.get(userId) ?? 0;
         const plan = subscription
           ? (planById.get(subscription.planRevisionId) ?? null)
