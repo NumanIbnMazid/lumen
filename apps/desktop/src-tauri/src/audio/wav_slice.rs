@@ -121,6 +121,44 @@ pub fn extract_wav_range_ms(bytes: &[u8], start_ms: u32, end_ms: u32) -> Option<
     ))
 }
 
+/// Decode a whole PCM-16 WAV into interleaved `i16` samples plus its
+/// `(sample_rate, channels)`. Production counterpart of the eval-only tolerant
+/// reader (`der_eval::read_wav_pcm16_tolerant`): reuses [`parse_layout`], so it
+/// tolerates the recorder's zero-size `data`-chunk quirk (see module docs).
+/// Returns `None` for non-16-bit/malformed input. Used by the LUM-0089
+/// past-session re-embed path to rebuild a speaker's voiceprint from the
+/// persisted recording when no live buffer exists.
+#[allow(dead_code)] // wired into the enrollment else-branch in LUM-0089 slice B
+pub fn read_wav_pcm16(bytes: &[u8]) -> Option<(Vec<i16>, u32, u16)> {
+    let l = parse_layout(bytes)?;
+    if l.bits_per_sample != 16 {
+        return None;
+    }
+    let usable = l.data_len - (l.data_len % 2);
+    let raw = bytes.get(l.data_start..l.data_start + usable)?;
+    let samples: Vec<i16> = raw
+        .chunks_exact(2)
+        .map(|b| i16::from_le_bytes([b[0], b[1]]))
+        .collect();
+    Some((samples, l.sample_rate, l.channels))
+}
+
+/// Downmix interleaved multi-channel `i16` PCM to mono (arithmetic mean per
+/// frame). Lumen recordings are already mono, but a stereo import must not
+/// desync the embedder's frame clock. A single channel is returned unchanged.
+#[allow(dead_code)] // wired into the enrollment else-branch in LUM-0089 slice B
+pub fn downmix_to_mono(samples: &[i16], channels: u16) -> std::borrow::Cow<'_, [i16]> {
+    let ch = channels.max(1) as usize;
+    if ch == 1 {
+        return std::borrow::Cow::Borrowed(samples);
+    }
+    let mono = samples
+        .chunks(ch)
+        .map(|f| (f.iter().map(|&s| s as i32).sum::<i32>() / ch as i32) as i16)
+        .collect();
+    std::borrow::Cow::Owned(mono)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,5 +211,46 @@ mod tests {
         assert!(extract_wav_range_ms(&wav, 60, 50).is_none());
         assert!(extract_wav_range_ms(b"not a wav", 0, 10).is_none());
         assert!(extract_wav_range_ms(&wav, 9000, 9500).is_none()); // fully past EOF
+    }
+
+    #[test]
+    fn read_wav_pcm16_decodes_samples_rate_and_channels() {
+        let wav = synth_wav(500, None); // sample N == N, mono @1kHz
+        let (samples, rate, channels) = read_wav_pcm16(&wav).expect("decode");
+        assert_eq!(rate, 1000);
+        assert_eq!(channels, 1);
+        assert_eq!(samples.len(), 500);
+        assert_eq!(samples[100], 100);
+        assert_eq!(samples[499], 499);
+    }
+
+    #[test]
+    fn read_wav_pcm16_tolerates_the_zero_length_data_quirk() {
+        let wav = synth_wav(300, Some(0)); // header claims 0 data bytes
+        let (samples, _, _) = read_wav_pcm16(&wav).expect("decode despite 0 header");
+        assert_eq!(
+            samples.len(),
+            300,
+            "reads to EOF regardless of the bogus size field"
+        );
+    }
+
+    #[test]
+    fn read_wav_pcm16_rejects_non_wav() {
+        assert!(read_wav_pcm16(b"not a wav").is_none());
+    }
+
+    #[test]
+    fn downmix_to_mono_averages_channels_and_passes_mono_through() {
+        // Stereo interleaved L,R frames: (10,20),(30,50) → means 15, 40.
+        let stereo = [10i16, 20, 30, 50];
+        let mono = downmix_to_mono(&stereo, 2);
+        assert_eq!(&*mono, &[15i16, 40]);
+        // Mono is borrowed unchanged (no allocation).
+        let m = [1i16, 2, 3];
+        assert!(matches!(
+            downmix_to_mono(&m, 1),
+            std::borrow::Cow::Borrowed(_)
+        ));
     }
 }

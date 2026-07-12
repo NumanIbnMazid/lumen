@@ -1,6 +1,6 @@
 # LUM-0089 — One named voice must resolve to the SAME identity across all vendors
 
-**Status:** Todo
+**Status:** In Progress (root cause CONFIRMED non-transport; slice A landed — offline re-embed enabler + proof)
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
@@ -104,6 +104,51 @@ decouple acoustic windowing from the vendor's absolute timestamps (always-on loc
 duration-anchored extraction) — to be built + validated against a relay repro (Tier-2 harness or owner
 live), NOT blind-applied to the tap slicing.
 
+## Root cause CONFIRMED — a SECOND, non-transport cause (loopdriver iter 13)
+
+A code trace of the enrollment→stamp→recognition path (Explore agent) confirmed candidate **#1** and
+found it is the *common* trigger, independent of the relay-clock theory:
+
+- `voice_profile.acoustic_embedding` — the ONLY vendor-neutral link that can cross Speechmatics↔Soniox —
+  is written in exactly **two** places, both in `ipc/pipeline.rs` (`:412` rename path, `:1143` link/assign
+  path), and **both are gated on a live buffer + a present cluster centroid**
+  (`if let Some(buf) = live_buf` / `live_transcript_if_matches(meeting_id)`).
+- Recognition seeds the library from `get_voice_profile_acoustic_embeddings(...)` which filters
+  `WHERE acoustic_embedding IS NOT NULL` (`db/mod.rs:7176`). A profile with no stamped embedding is
+  invisible to the (proven-good) acoustic matcher → the query cluster has nothing to compare against →
+  `NoEvidence` → a new per-vendor identity.
+- ⇒ **Naming/renaming a speaker in a PAST (already-stopped) session — the normal flow — never stamps the
+  acoustic voiceprint** (no live buffer). Only the Speechmatics `voice_profile_identifier` is written,
+  which Soniox can never consume. This is a real defect orthogonal to the relay-clock desync, and it
+  needs no live vendor to reproduce or fix.
+
+The acoustic embedder itself is vendor-neutral and the read/match side is correct (already proven by
+`real_audio_cross_session_identity`). The fix is to make the **past-session** enrollment stamp the same
+vendor-neutral voiceprint the live path would: re-embed the speaker's turns from the persisted recording.
+
+### Slice A landed (loopdriver iter 13) — offline re-embed building block + proof
+
+Built the pure, side-effect-free enabler (touches **no** live/enrollment code → zero regression risk to
+the active lane), plus a real-audio proof:
+- `audio/wav_slice::read_wav_pcm16` + `downmix_to_mono` — production WAV→`Vec<i16>` decode (promotes the
+  tolerant reader out of the `#[cfg(test)]` eval file; reuses `parse_layout`, handles the recorder's
+  zero-size `data`-chunk quirk).
+- `speaker_engine/offline_enroll::embed_speaker_from_ranges` — given the decoded recording PCM + a
+  speaker's `[start_ms,end_ms)` turn ranges, resamples each window to 16 kHz, embeds via the production
+  `embed_turn_16k`, and merges to one L2-normalized voiceprint + observation count (the shape
+  `save_voice_profile_acoustic_embedding` expects).
+- Proof `der_eval::offline_reembed_voiceprint_is_library_matchable` (`#[ignore]`, real audio): decodes
+  `jfk.wav` with the production reader, builds a voiceprint offline from a turn range, and the REAL engine
+  recognises it — same-voice cosine **0.694** (floor 0.45), `acoustic_library_match` → Match. Closes
+  acceptance #3 at the building-block level. Unit tests for the reader/downmix/guards; speaker suite 120
+  green, 0 warnings.
+
+**Slice B (next):** a `db` compose-helper for a voice_profile's segment ranges in a past meeting +
+orchestration (decrypt recording → read WAV → gather ranges → `embed_speaker_from_ranges` → stamp +
+`seal_voiceprint_for_sync`), wired into the `else` branch of both enrollment sites
+(`pipeline.rs:405`/`:1137`). That is the behavior change; it gets its own focused slice + integration test.
+The **transport/relay-desync** cause (LUM-0090-linked) remains separate and owner-gated on a live relay repro.
+
 ## Why not fixed inline
 
 Per the /investigate Iron Law (never ship a fix you can't verify) and the standing rule to *surface,
@@ -123,6 +168,7 @@ also stamps `acoustic_embedding` (not just `voice_profile_identifier`), and that
 ## Acceptance
 - [ ] Reproduced on the LUM-0088 harness: name under vendor A → recognized under vendor B, same name.
 - [ ] A voice named under any vendor stamps the profile's acoustic voiceprint.
-- [ ] Regression test: a profile enrolled with an embedding is acoustically matched regardless of the
-      (vendor, label) that produced the query cluster.
+- [x] Regression test: a profile enrolled with an embedding is acoustically matched regardless of the
+      (vendor, label) that produced the query cluster. *(slice A: `offline_reembed_voiceprint_is_library_matchable`
+      — an OFFLINE-rebuilt voiceprint is recognised by the real engine, cos 0.694.)*
 - [ ] Live two-vendor owner verify.

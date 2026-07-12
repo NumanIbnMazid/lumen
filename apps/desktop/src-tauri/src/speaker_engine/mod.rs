@@ -29,6 +29,7 @@ pub mod embedder;
 pub mod embedding_worker;
 pub mod fbank;
 pub mod gates;
+pub mod offline_enroll;
 pub mod segmentation;
 pub mod turn_audio;
 pub mod vad;
