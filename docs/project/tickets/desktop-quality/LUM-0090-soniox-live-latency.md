@@ -35,7 +35,24 @@ find the dominant hop, then attack it: cap/lower uplink buffering for the relay 
 promptly, and add relay WS keepalive/fast-reconnect. Compare against Speechmatics' ~1s floor as the
 bar.
 
-## ✅ Root cause found from live telemetry (owner run, 2026-07-12 iter 30) — embedding worker backlog
+## ⚠️ Inference EXONERATED (RTF benchmark, iter 1 loopdriver) — re-open on the vendor/uplink path
+
+The iter-30 "embedding worker backlog" conclusion below was **wrong**, and a benchmark caught it before
+it became a false fix. `der_eval::real_audio_inference_throughput` measures the per-turn ONNX cost
+(segmentation + embedding) on real audio:
+- **CPU: 183ms for 11s of audio → RTF 0.02× (50× faster than real time).** CoreML: 254ms (slightly
+  *slower* — EP overhead). So the on-device engine keeps up with a huge margin; inference is **not** the
+  bottleneck, and CoreML is **not** the latency fix (see LUM-0093).
+
+⇒ Since the worker isn't inference-bound, the growing caption lag (tap − vendor-final-end) is the
+**vendor finalization / uplink / receive path**: finals arrive with an `end_ms` that lags the tap and
+grows. The iter-30 embedding skip-to-live is harmless (no-op when the queue is empty, which it is) but
+does not address this. **Next step:** instrument the final *arrival* latency directly — when
+`push_final_segment` fires, compare wall-clock-now to the final's audio `end_ms` (independent of the
+worker) — to localize the hop (uplink buffering `liveTranscriptUplinkMaxSeconds`, WS backpressure, or
+vendor finalization cadence). Do NOT ship another fix until that pins the hop.
+
+## ~~Root cause found from live telemetry (owner run, iter 30) — embedding worker backlog~~ (SUPERSEDED)
 
 The caption-lag instrument caught it. Owner's live log:
 ```

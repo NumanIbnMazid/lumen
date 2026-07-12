@@ -1,8 +1,15 @@
 # LUM-0093 — CoreML execution provider for on-device ONNX (cut speaker-ID inference latency)
 
-**Status:** In Progress
+**Status:** In Review (seam landed; CoreML is NOT the latency fix — see benchmark)
 **Track:** desktop-quality
-**Priority:** P0
+**Priority:** P3
+**⚠️ Update (iter 1 loopdriver):** the `real_audio_inference_throughput` benchmark shows on-device
+inference is **RTF 0.02× (183ms for 11s of audio) on CPU** — already 50× faster than real time — and
+**CoreML is slightly SLOWER** (254ms, EP overhead) for this workload. So CoreML is **not** the fix for
+the live latency (that is not inference-bound; see LUM-0090's re-opened vendor/uplink investigation).
+The env-gated seam is kept (opt-in `LUMEN_ONNX_EP=coreml`, default CPU, verified numerically identical)
+but must **NOT** be made the default, and this is deprioritized to P3 (a future option for slower
+devices / bigger models, not a live-latency lever).
 **Owner:** Unassigned
 **Created:** 2026-07-12
 **Related:** LUM-0090 (live latency root cause), `speaker_engine/embedder.rs`,
