@@ -1,5 +1,6 @@
 import { useEffect } from 'react';
 import { Link, useParams } from 'react-router-dom';
+import { PageMain } from '../components/PageMain.js';
 import { applyDocumentHead } from '../lib/document-head.js';
 import { legalMeta, makeRouteMeta } from '../lib/landing-content.js';
 import { LEGAL_PAGES, type LegalSlug } from '../lib/legal-content.js';
@@ -21,14 +22,14 @@ export function LegalPage() {
   }, [slug, page]);
   if (!page) {
     return (
-      <main className="mx-auto max-w-3xl px-6 py-16">
+      <PageMain className="mx-auto max-w-3xl px-6 py-16">
         <p>Legal page not found.</p>
         <Link to="/">Home</Link>
-      </main>
+      </PageMain>
     );
   }
   return (
-    <main className="mx-auto max-w-3xl px-6 py-16 prose prose-slate">
+    <PageMain className="mx-auto max-w-3xl px-6 py-16 prose prose-slate">
       <Link to="/" className="text-sm text-indigo-600 no-underline hover:underline">
         ← Home
       </Link>
@@ -36,6 +37,6 @@ export function LegalPage() {
       {page.body.split('\n\n').map((para) => (
         <p key={para.slice(0, 24)}>{para}</p>
       ))}
-    </main>
+    </PageMain>
   );
 }

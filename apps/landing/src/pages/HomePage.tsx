@@ -1,6 +1,7 @@
 import type { PricingCardVM } from '@lumen/pricing-presentation';
 import { useEffect, useState } from 'react';
 import { Link, useLocation } from 'react-router-dom';
+import { PageMain } from '../components/PageMain.js';
 import { SiteHeader } from '../components/SiteHeader.js';
 import { fetchPublicPlans, toPricingCards } from '../lib/api.js';
 import { applyDocumentHead } from '../lib/document-head.js';
@@ -76,7 +77,7 @@ export function HomePage() {
   return (
     <div className="min-h-screen bg-gray-50 text-gray-900">
       <SiteHeader />
-      <main className="min-h-screen">
+      <PageMain className="min-h-screen">
         <header className="mx-auto max-w-5xl px-6 py-16 text-center">
           <p className="text-sm font-semibold uppercase tracking-wide text-indigo-600">
             {LANDING_HERO.eyebrow}
@@ -141,7 +142,7 @@ export function HomePage() {
             </nav>
           </div>
         </footer>
-      </main>
+      </PageMain>
     </div>
   );
 }

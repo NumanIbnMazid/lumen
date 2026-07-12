@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { PageMain } from '../components/PageMain.js';
 import { SiteHeader } from '../components/SiteHeader.js';
 import { claimTrial, fetchCheckoutConfig, syncCheckout } from '../lib/api.js';
 import { useAuth } from '../lib/auth.js';
@@ -210,7 +211,7 @@ export function CheckoutPage() {
   return (
     <div className="min-h-screen bg-gray-50">
       <SiteHeader />
-      <main className="mx-auto max-w-lg px-6 py-16">
+      <PageMain className="mx-auto max-w-lg px-6 py-16">
         <Link to="/" className="text-sm text-indigo-600 hover:underline">
           ← Back to pricing
         </Link>
@@ -389,7 +390,7 @@ export function CheckoutPage() {
             ) : null}
           </details>
         ) : null}
-      </main>
+      </PageMain>
     </div>
   );
 }
