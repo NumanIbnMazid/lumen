@@ -476,6 +476,23 @@ function startGlobalListeners(): void {
   // Meeting-id reconciliation so cross-window actions target the live session.
   meetingIdPollTimer = setInterval(() => {
     const s = currentState;
+    // Idle-desync recovery: the backend is recording but the UI shows idle (e.g.
+    // start() hit the 'already recording' branch but couldn't resolve the id).
+    // Guarded against racing an in-flight start/stop. (LUM-0097)
+    if (s.status === 'idle' && !startingInFlight && !stoppingInFlight) {
+      void invoke<boolean>('is_recording_active')
+        .then((active) => (active ? invoke<string | null>('get_active_meeting_id') : null))
+        .then((id) => {
+          if (!id) return;
+          setState((cur) =>
+            cur.status === 'idle' && !startingInFlight && !stoppingInFlight
+              ? { ...cur, status: 'recording', meetingId: id }
+              : cur
+          );
+        })
+        .catch(() => {});
+      return;
+    }
     if (s.status !== 'recording' && s.status !== 'paused') return;
     void invoke<boolean>('is_recording_active')
       .then((active) => {

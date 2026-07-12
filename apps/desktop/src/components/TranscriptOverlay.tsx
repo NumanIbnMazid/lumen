@@ -1,5 +1,6 @@
-import { useMemo, useRef } from 'react';
+import { useCallback, useMemo, useRef } from 'react';
 import { useTranscriptFinals, useTranscriptPartial } from '../hooks/useTranscript.js';
+import { distanceFromBottom } from '../lib/liveTranscriptScroll.js';
 import { groupIntoSentences } from '../lib/transcript.js';
 import { sentencesWithPartial } from '../lib/transcriptTailView.js';
 import { LiveTranscriptCaptionCore } from './LiveTranscriptCaptionCore.js';
@@ -20,6 +21,25 @@ export function TranscriptOverlay({ meetingId }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const atBottomRef = useRef(true);
   const suppressScrollHandlerUntilRef = useRef(0);
+  const scrollFrameRef = useRef(false);
+
+  // Track whether the user is parked at the bottom so live-tail follow only
+  // auto-scrolls when they haven't scrolled up to re-read. Without this,
+  // `atBottomRef` was permanently `true` and every caption yanked the view back
+  // to the bottom (LUM-0097). Same hysteresis as LiveTranscript's handleScroll.
+  const handleScroll = useCallback(() => {
+    if (scrollFrameRef.current) return;
+    scrollFrameRef.current = true;
+    requestAnimationFrame(() => {
+      scrollFrameRef.current = false;
+      const el = scrollRef.current;
+      if (!el) return;
+      if (Date.now() < suppressScrollHandlerUntilRef.current) return; // ignore programmatic scroll
+      const dist = distanceFromBottom(el);
+      if (dist <= 8) atBottomRef.current = true;
+      else if (dist >= 96) atBottomRef.current = false;
+    });
+  }, []);
 
   const finalSentences = useMemo(() => groupIntoSentences(finalSegments), [finalSegments]);
   const displayLineCount = useMemo(
@@ -69,6 +89,7 @@ export function TranscriptOverlay({ meetingId }: Props) {
 
       <div
         ref={scrollRef}
+        onScroll={handleScroll}
         className="lumen-live-transcript-scroll flex-1 space-y-0.5 overflow-y-auto px-3 py-2"
       >
         {listIsEmpty ? (
