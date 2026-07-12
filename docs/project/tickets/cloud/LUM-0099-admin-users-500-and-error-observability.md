@@ -67,12 +67,17 @@ the userId), so the admin list still loads and the failing account/column is nam
 longer 500 the whole admin view. Test: a store whose `getUsageRollup` throws a column error → endpoint
 returns 200 with that user zeroed + the cause logged. Full api suite green (255).
 
-**Still needed from the owner** (definitive confirmation): after pulling this + restarting the API
-(`pnpm dev:cloud`), the list should load. If a specific user shows zeroed usage, the API terminal now has a
-`t:"api.error"` line naming the exact column — if it is indeed `in_tokens`/`out_tokens` (or another
-`usage_event` column), the durable fix is to add that column to `ensureSchemaPatches` (a one-line
-`alter table … add column if not exists`). Deferred until the owner confirms the exact column, to avoid
-guessing the type/default.
+**Durable fix landed (iter 40, commit `aea000b`):** added idempotent `add column if not exists` patches to
+`ensureSchemaPatches` for the five `usage_event` columns the read path selects by name — `billable_seconds`,
+`in_tokens`, `out_tokens`, `est_cost_usd`, `metadata` (one statement per column, mirroring the proven
+`app_user`/`app_config` patches; nullable, no backfill → strict no-op when present). A migration-lagged DB
+now self-heals on the next API connect, so the affected users' usage is ACCURATE (not degraded-to-zero).
+Caveat: could not validate against a live Postgres from here (docker daemon unavailable) — the DDL is
+character-for-character the same form as the existing proven patches. If the owner's `t:"api.error"` line
+names a column OUTSIDE `usage_event`, add that one too (same pattern).
+
+**Still helpful from the owner:** confirm the list loads after pull+restart; if any user still shows zeroed
+usage, paste the `t:"api.error"` line so any remaining non-usage_event column can be patched.
 
 ## Note
 If the owner's 500 was on the *initial* load (no `q`), the NPE fix alone didn't cover it — the iter-37
