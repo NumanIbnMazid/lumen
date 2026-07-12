@@ -5,6 +5,7 @@ import { SiteHeader } from '../components/SiteHeader.js';
 import { claimTrial, fetchCheckoutConfig, syncCheckout } from '../lib/api.js';
 import { useAuth } from '../lib/auth.js';
 import { readCheckoutAuth, stashCheckoutAuth, stashPendingTxn } from '../lib/checkout-pending.js';
+import { checkoutPlanStatus } from '../lib/checkout-plan.js';
 import { applyDocumentHead } from '../lib/document-head.js';
 import { CHECKOUT_META } from '../lib/landing-content.js';
 import {
@@ -207,6 +208,29 @@ export function CheckoutPage() {
       setBusy(false);
     }
   };
+
+  // Guard: the plan comes from `?plan=`, so a stale/typo'd link can request a plan that
+  // doesn't exist. Once config has loaded and confirms the slug isn't a real plan, show a
+  // clear "unknown plan" state instead of a "Checkout — <bogus>" form + pay button.
+  if (checkoutPlanStatus(planSlug, config) === 'unknown') {
+    return (
+      <div className="min-h-screen bg-gray-50">
+        <SiteHeader />
+        <PageMain className="mx-auto max-w-lg px-6 py-16">
+          <h1 className="text-2xl font-bold">Unknown plan</h1>
+          <p className="mt-2 text-sm text-gray-600">
+            “{planSlug}” isn’t a plan we offer. Pick a plan from the pricing page to continue.
+          </p>
+          <Link
+            to="/#pricing"
+            className="mt-6 inline-block rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700"
+          >
+            See pricing
+          </Link>
+        </PageMain>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-gray-50">
