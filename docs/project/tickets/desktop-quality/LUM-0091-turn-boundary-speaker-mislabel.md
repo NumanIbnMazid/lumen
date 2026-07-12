@@ -113,6 +113,32 @@ baseline (120 speaker_engine tests green); no change shipped.
 Offline the engine keeps distinct speakers separate (12-speaker purity 1.000, re-verified iter 39), so the
 over-merge does not reproduce offline; it needs the live vendor path to diagnose. Escalated to NEEDS_OWNER.
 
+## Provisional-leading-word UI — TRIED and REVERTED (iter 40)
+
+Attempted the safe, no-live-vendor mitigation: render the in-flight PARTIAL's speaker provisionally
+("Identifying speaker…") when it differs from the last finalized speaker (a turn boundary). Built the full
+threading — new `speakerTentative` prop on `TranscriptSentenceRow` → `LiveTranscriptPartialTail` →
+`LiveTranscriptPartialLayer` → `LiveTranscript` (computed from `livePartialSpeakerId` vs a
+`lastFinalSpeakerIdRef`). tsc-clean.
+
+**Reverted — verification against `__lumenLiveSim` revealed the wrong surface.** DOM instrumentation over
+6s of streaming found **NO `.transcript-partial-tail-wrapper` and NO `.transcript-cursor`** in the session
+Transcript ("Echo") tab: this view renders **finalized rows only** (finals + poll), not a live partial-tail
+line. So the mislabel the owner sees here is on **finalized rows that later HEAL** (`speaker_update_reason =
+"acoustic_relabel_heal"`), not on a partial. The partial-tentative treatment targets a surface this view
+doesn't render, and couldn't be shown to render → not shipped (same discipline as the iter-39 revert).
+
+**Correct next attempt (scoped):**
+1. **Model the heal in `__lumenLiveSim` first** (the enabler): emit a segment as speaker-1, then re-point it
+   to speaker-2 via the **`speaker-updated` event** (NOT a same-id `transcript-segment` re-emit —
+   `useTranscript.applyFinal` dedups by `seenIds`, so a re-emit is ignored). Need the `speaker-updated`
+   payload shape + handler. This makes the mislabel-then-heal reproducible in-browser.
+2. **Target the finalized-row heal surface:** when a row's speaker was just healed (recent `speakerUpdatedAt`
+   + `acoustic_relabel_heal` reason), soften the correction (brief highlight / "corrected to X"), and/or
+   render a freshly-attributed row's speaker tentatively for a short grace window until stable.
+3. The Pulse/overlay view DOES render a live partial tail — the partial-tentative treatment likely applies
+   there; verify separately.
+
 ## 12-speaker scale verification (loopdriver iter 32, owner ask)
 
 Owner asked to verify with **10–12 speaker labelled audio**. Built an exact-ground-truth **12-speaker**
