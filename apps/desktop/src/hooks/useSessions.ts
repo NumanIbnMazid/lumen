@@ -167,25 +167,6 @@ export function useTrashedSessions(): UseTrashedSessionsReturn {
   return { sessions, loading, reload };
 }
 
-export function formatDuration(ms: number | null | undefined): string {
-  if (!ms) return '—';
-  const totalSecs = Math.floor(ms / 1000);
-  const mins = Math.floor(totalSecs / 60);
-  const secs = totalSecs % 60;
-  if (mins >= 60) {
-    const hrs = Math.floor(mins / 60);
-    return `${hrs}h ${mins % 60}m`;
-  }
-  return `${mins}:${secs.toString().padStart(2, '0')}`;
-}
-
-export function formatSessionDate(ms: number): string {
-  const d = new Date(ms);
-  const now = new Date();
-  const diffDays = Math.floor((now.getTime() - d.getTime()) / 86400000);
-  if (diffDays === 0)
-    return `Today ${d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
-  if (diffDays === 1)
-    return `Yesterday ${d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
-  return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
-}
+// Pure formatters live in `lib/sessionFormat`; re-exported here so the pages that
+// import them from this hook keep working unchanged.
+export { formatDuration, formatSessionDate } from '../lib/sessionFormat.js';
