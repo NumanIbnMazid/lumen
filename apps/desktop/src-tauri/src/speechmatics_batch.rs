@@ -673,3 +673,80 @@ pub fn transcribe_wav<F: Fn() -> bool>(
         should_abort,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn job_config_uses_auto_language_id_when_language_is_empty_or_auto() {
+        for lang in ["", "  ", "auto", "AUTO"] {
+            let cfg = build_transcription_job_config(lang, "es", "enhanced");
+            assert_eq!(
+                cfg["transcription_config"]["language"], "auto",
+                "lang={lang:?}"
+            );
+            // auto mode attaches language identification with the caller's fallback
+            assert_eq!(
+                cfg["language_identification_config"]["default_language"],
+                "es"
+            );
+            assert_eq!(
+                cfg["language_identification_config"]["low_confidence_action"],
+                "allow"
+            );
+            assert_eq!(cfg["transcription_config"]["diarization"], "speaker");
+        }
+    }
+
+    #[test]
+    fn job_config_pins_a_fixed_language_without_identification() {
+        let cfg = build_transcription_job_config("fr", "en", "enhanced");
+        assert_eq!(cfg["transcription_config"]["language"], "fr");
+        assert_eq!(cfg["transcription_config"]["diarization"], "speaker");
+        // fixed language → NO language identification block
+        assert!(cfg.get("language_identification_config").is_none());
+    }
+
+    #[test]
+    fn job_config_validates_operating_point_and_defaults_to_enhanced() {
+        assert_eq!(
+            build_transcription_job_config("en", "en", "standard")["transcription_config"]
+                ["operating_point"],
+            "standard"
+        );
+        for bad in ["ENHANCED", "turbo", "", "  Enhanced  "] {
+            assert_eq!(
+                build_transcription_job_config("en", "en", bad)["transcription_config"]
+                    ["operating_point"],
+                "enhanced",
+                "op={bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_identification_fallback_normalizes_to_en() {
+        assert_eq!(normalize_language_tag("  "), "en");
+        assert_eq!(normalize_language_tag(""), "en");
+        assert_eq!(normalize_language_tag("  bn "), "bn");
+        let cfg = build_transcription_job_config("", "", "enhanced");
+        assert_eq!(
+            cfg["language_identification_config"]["default_language"],
+            "en"
+        );
+    }
+
+    #[test]
+    fn multipart_body_is_well_formed_rfc7578() {
+        let body = build_multipart_jobs_body("BOUND", "{\"k\":1}", b"WAV");
+        let s = String::from_utf8_lossy(&body);
+        assert!(s.starts_with("--BOUND\r\n"));
+        assert!(s.contains("Content-Disposition: form-data; name=\"config\"\r\n\r\n{\"k\":1}\r\n"));
+        assert!(s.contains(
+            "Content-Disposition: form-data; name=\"data_file\"; filename=\"session.wav\"\r\n"
+        ));
+        assert!(s.contains("Content-Type: audio/wav\r\n\r\nWAV\r\n"));
+        assert!(s.ends_with("--BOUND--\r\n")); // closing delimiter
+    }
+}
