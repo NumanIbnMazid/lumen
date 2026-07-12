@@ -40,13 +40,22 @@ describe('clientErrorBuffer', () => {
     expect(getRecentClientErrors()).toContain('no recent UI errors');
   });
 
-  it('redacts home-directory paths at the sink (bundle stays PII-free from any caller)', () => {
+  it('redacts paths, emails, and tokens at the sink (bundle stays PII-free from any caller)', () => {
     recordClientError('open failed: /Users/alice/Documents/meeting.wav');
     recordClientError('EACCES /home/bob/.config/lumen and C:\\Users\\carol\\logs');
+    recordClientError('auth failed for alice@example.com with Bearer sk-live-abc123');
+    recordClientError('token eyJhbGc.eyJzdWI.sig rejected');
     const text = getRecentClientErrors();
+    // paths
     expect(text).not.toContain('/Users/alice');
     expect(text).not.toContain('/home/bob');
     expect(text).not.toContain('C:\\Users\\carol');
     expect(text).toContain('[folder]');
+    // email + tokens
+    expect(text).not.toContain('alice@example.com');
+    expect(text).not.toContain('sk-live-abc123');
+    expect(text).not.toContain('eyJhbGc.eyJzdWI.sig');
+    expect(text).toContain('[email]');
+    expect(text).toContain('[token]');
   });
 });

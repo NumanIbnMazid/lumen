@@ -47,7 +47,7 @@ import {
   TRANSCRIPTION_LANGUAGE_AUTO_HINT,
   TRANSCRIPTION_LANGUAGE_OPTIONS,
 } from '../lib/transcriptionLanguageOptions.js';
-import { redactPaths } from '../lib/userFacingError.js';
+import { redactSensitive } from '../lib/userFacingError.js';
 
 type SettingsErrorBoundaryState = { error: Error | null };
 
@@ -60,7 +60,9 @@ class SettingsErrorBoundary extends Component<{ children: ReactNode }, SettingsE
 
   override componentDidCatch(error: Error, info: ErrorInfo) {
     console.error('[lumen] Settings page error:', error, info.componentStack);
-    const msg = redactPaths(`Settings page error: ${error.message}\n${info.componentStack ?? ''}`);
+    const msg = redactSensitive(
+      `Settings page error: ${error.message}\n${info.componentStack ?? ''}`
+    );
     recordClientError(msg);
     void logToFile(msg).catch(() => {});
   }
@@ -268,7 +270,7 @@ export function SettingsPage() {
       }
     } catch (e) {
       console.error('[lumen] recordings folder picker failed:', e);
-      const msg = redactPaths(e instanceof Error ? e.message : String(e));
+      const msg = redactSensitive(e instanceof Error ? e.message : String(e));
       recordClientError(`Recordings folder picker: ${msg}`);
       void logToFile(`Recordings folder picker failed: ${msg}`).catch(() => {});
     }
