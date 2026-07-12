@@ -1,6 +1,15 @@
 # Lumen ticket status board
 
-**Updated:** 2026-07-11 (phase-2: **Speaker identity v2 (LUM-0073) proven end-to-end** — enroll-then-recognize works vendor-agnostically on Soniox at cosine 0.969, local-first, no vendor labels. Root cause of the long bug streak found + fixed: the device ran a stale CAM++-era 0.70 acoustic floor the server was still serving despite LUM-0071 — now 0.45 across desktop + migration 0014 + seed + config-merge (commit 7dd8ea6). Shipped: `LUMEN_ACOUSTIC_MATCH_THRESHOLD` env override (4bcd25f), confident-single-observation fast path killing the ~5-6s naming lag (bd8e77e), on-device diagnostics (extract-miss + unnamed-cluster cosine + resolved-floor logs), and the **Track B voiceprint crypto core** — DEK + Argon2id escrow, AAD-bound, zeroize, 12 tests (17650c6). Full desktop suite 448 green. New Todo tickets **LUM-0074–0080** filed for all remaining speaker work: DER gate, identity-source server plumbing + default flip, Track B slices 1–4, and the prod migration-0014 deploy. Prior: LUM-0056 DER scorer + diarization bakeoff delivered — offline `der_eval.rs` harness, configurable `acousticMatchThreshold` shipped desktop+dashboard, findings `docs/audits/speaker-diarization-der-findings-2026-07-10.md`. New Todo lead tickets **LUM-0067** (embedder → WeSpeaker ResNet34-LM) + **LUM-0068** (speaker-aware segmentation) co-ship as one PR — DER proved segmentation is the #1 lever. Prior: LUM-0055 moved Todo → In Progress — full acoustic speaker engine implemented end-to-end: Rust fbank (numerically verified vs kaldi-native-fbank) + ort/ONNX CAM++ embedder + mixer PCM tap + embedding worker + engine acoustic authority (fork / merge-veto / recognition-veto / library confidence gate → Unknown) + LUM-0025 acoustic negative learning persisted + session-sticky "Speaker N" numbering fix (vitest 14/14, tsc clean); owner-machine Rust verification pending via `scripts/verify-speaker-acoustic.sh`)
+**Updated:** 2026-07-12 (phase-2: **LUM-0058 cloud sync redesign — design doc done, In Review.**
+`docs/project/redesign/cloud-sync-redesign-2026-07-12.md` decides the two-plane split (Turso content /
+Postgres control, CRDT rejected), and — after verifying current `main` rather than trusting the stale
+2026-05-17 cloud-sync audit — found F1 (no OCC guard)/F2 (unsafe pull cursor)/F50 (no conflict UI) are
+already fixed in production for `transcript_document`/`meeting` (branch `feat/cloud-sync-v2`,
+pre-dates this ticket). Re-scoped from "build from scratch" to "generalize the proven pattern to the
+other 10 tables," passed an autonomous `/plan-eng-review` (DONE_WITH_CONCERNS), and split into 7
+phased, flag-gated, rollback-safe implementation tickets **LUM-0081–LUM-0087**. **LUM-0080** (prod
+migration-0014 deploy) moved Todo → Blocked — pure owner-run production DB write, no autonomous action
+possible. Prior: 2026-07-11 (phase-2: **Speaker identity v2 (LUM-0073) proven end-to-end** — enroll-then-recognize works vendor-agnostically on Soniox at cosine 0.969, local-first, no vendor labels. Root cause of the long bug streak found + fixed: the device ran a stale CAM++-era 0.70 acoustic floor the server was still serving despite LUM-0071 — now 0.45 across desktop + migration 0014 + seed + config-merge (commit 7dd8ea6). Shipped: `LUMEN_ACOUSTIC_MATCH_THRESHOLD` env override (4bcd25f), confident-single-observation fast path killing the ~5-6s naming lag (bd8e77e), on-device diagnostics (extract-miss + unnamed-cluster cosine + resolved-floor logs), and the **Track B voiceprint crypto core** — DEK + Argon2id escrow, AAD-bound, zeroize, 12 tests (17650c6). Full desktop suite 448 green. New Todo tickets **LUM-0074–0080** filed for all remaining speaker work: DER gate, identity-source server plumbing + default flip, Track B slices 1–4, and the prod migration-0014 deploy. Prior: LUM-0056 DER scorer + diarization bakeoff delivered — offline `der_eval.rs` harness, configurable `acousticMatchThreshold` shipped desktop+dashboard, findings `docs/audits/speaker-diarization-der-findings-2026-07-10.md`. New Todo lead tickets **LUM-0067** (embedder → WeSpeaker ResNet34-LM) + **LUM-0068** (speaker-aware segmentation) co-ship as one PR — DER proved segmentation is the #1 lever. Prior: LUM-0055 moved Todo → In Progress — full acoustic speaker engine implemented end-to-end: Rust fbank (numerically verified vs kaldi-native-fbank) + ort/ONNX CAM++ embedder + mixer PCM tap + embedding worker + engine acoustic authority (fork / merge-veto / recognition-veto / library confidence gate → Unknown) + LUM-0025 acoustic negative learning persisted + session-sticky "Speaker N" numbering fix (vitest 14/14, tsc clean); owner-machine Rust verification pending via `scripts/verify-speaker-acoustic.sh`)
 **Rule:** Update this board whenever a ticket status changes.
 
 ## Done
@@ -66,6 +75,7 @@
 | [LUM-0044](./tickets/operations/LUM-0044-github-board-and-pr-automation.md) | GitHub board + PR automation | operations | P1 | GitHub mirror complete; PR status updater/workflow implemented. Needs first real PR-event verification or manual live status transition evidence. |
 | [LUM-0054](./tickets/desktop-quality/LUM-0054-persist-per-meeting-language.md) | Persist per-meeting transcription + detected language | desktop-quality | P1 | Feature fully built: columns+Turso (9ac2c99), read model (98bf28c), write sites (41b65f1), SessionDetail chip (789b8ff), Library filter + card chips (4001a17). All acceptance criteria met in code; only live-QA (real audio, owner-gated) remains. |
 | [LUM-0062](./tickets/cloud-platform/LUM-0062-managed-vendor-selection-and-byok-permission-server.md) | Managed-mode vendor selection (dashboard-driven) + BYO-key permission (server side) | cloud-platform | P0 | **Moved Todo → In Review 2026-07-12 (372f412) — status board was stale, ticket has been code-substantially-complete since 2026-07-09.** BYO grant/revoke from dashboard, server-issued/relay-ticket credentials (no client-side vendor keys), and managed multi-vendor live provisioning (Speechmatics direct / ElevenLabs token / Soniox relay) all landed. **This session's slice:** managed live-minute cost rollup per vendor — `stop_recording` stamps `active_backend()` into usage-tick metadata before per-recording state resets; server enrichment costs each event at its routed vendor's rate card (Soniox $0.12/hr, ElevenLabs $0.39/hr seeded) instead of a hardcoded Speechmatics rate, so managed COGS/margin now reflect the vendor that actually served the session. billing-core 73 + api 233 green, desktop targeted Rust tests green, cargo check/fmt clean. **Remaining (owner-gated):** live test with a real Soniox/ElevenLabs session to confirm end-to-end routing + VendorIndicator; optional `EffectiveManagedConfig.liveTranscriptionBackend` surfacing. |
+| [LUM-0058](./tickets/cloud-platform/LUM-0058-cloud-sync-redesign-from-scratch.md) | Cloud sync + data platform: redesign from scratch (absorbs LUM-0033) | cloud-platform | P0 | **Moved Todo → In Review 2026-07-12 (autopilot).** Design doc `docs/project/redesign/cloud-sync-redesign-2026-07-12.md` written, self-verified against current `main` (not just the stale 2026-05-17 audit), and passed an autonomous `/plan-eng-review` pass (DONE_WITH_CONCERNS). **Key finding during verification:** the 2026-05-17 audit's F1 (no OCC guard)/F2 (unsafe pull cursor)/F50 (no conflict UI) are already fixed in production — but only for `transcript_document`/`meeting` respectively (branch `feat/cloud-sync-v2`, predates this ticket). Re-scoped the design from "build OCC + conflict ledger + composite cursor from scratch" to "generalize the proven `transcript_document`/`meeting` pattern to the other 10 content tables" — smaller, safer diff with two tables' worth of production track record already behind it. Decided: keep the two-plane split (Turso content / Postgres control), reject CRDT, reuse the existing `sync_conflict` ledger + `classify_pull_merge` + the already-shipped delete-wins-over-conflict behavior rather than inventing new mechanisms, and a heartbeat-aware (LUM-0065) remote tombstone purge job as the one genuinely net-new piece. Split into 7 phased implementation tickets **LUM-0081–LUM-0087** (≤1-3 days each, flag-gated, rollback-safe — see Todo). **Remaining:** implementation (owned by the split tickets); LUM-0083 (OCC-guard generalization) carries an owner-skim checkpoint before its second table ships, per the review's DONE_WITH_CONCERNS note. |
 
 ## Todo
 
@@ -74,8 +84,20 @@
 | Ticket | Title | Track | Priority |
 |---|---|---|---|
 | [LUM-0057](./tickets/desktop-quality/LUM-0057-cross-device-voiceprint-sync-e2e.md) | Cross-device voiceprint sync (E2E-encrypted, zero-knowledge) — after LUM-0055 | desktop-quality | P1 |
-| [LUM-0058](./tickets/cloud-platform/LUM-0058-cloud-sync-redesign-from-scratch.md) | Cloud sync + data platform: redesign from scratch (absorbs LUM-0033) | cloud-platform | P0 |
 | [LUM-0059](./tickets/dashboard-landing/LUM-0059-meeting-ai-live-and-post-redesign.md) | Meeting AI: live Q&A + post-meeting chat, redesigned (absorbs LUM-0045) | dashboard-landing | P1 |
+
+**LUM-0058 implementation slices (design doc done, In Review — see below):**
+
+| Ticket | Title | Track | Priority |
+|---|---|---|---|
+| [LUM-0081](./tickets/cloud-platform/LUM-0081-sync-row-version-backfill.md) | Sync phase 1: backfill `row_version` on any content table missing it | cloud-platform | P1 |
+| [LUM-0082](./tickets/cloud-platform/LUM-0082-sync-composite-cursor-generalize.md) | Sync phase 2: generalize `meeting`'s composite pull cursor to remaining 10 tables (fixes F2) | cloud-platform | P1 |
+| [LUM-0083](./tickets/cloud-platform/LUM-0083-sync-occ-guard-generalize.md) | Sync phase 3: generalize `transcript_document`'s OCC-guarded push (fixes F1; unblocks LUM-0057) | cloud-platform | P0 |
+| [LUM-0084](./tickets/cloud-platform/LUM-0084-sync-conflict-ledger-generalize.md) | Sync phase 4: generalize `sync_conflict` ledger beyond `transcript_document` | cloud-platform | P1 |
+| [LUM-0085](./tickets/desktop-quality/LUM-0085-sync-conflict-ui-per-table.md) | Sync phase 5: extend conflict-resolution UI to non-transcript conflicts | desktop-quality | P2 |
+| [LUM-0086](./tickets/cloud-platform/LUM-0086-sync-remote-tombstone-purge.md) | Sync phase 6: heartbeat-gated remote tombstone purge job | cloud-platform | P1 |
+| [LUM-0087](./tickets/cloud-platform/LUM-0087-sync-contract-cleanup.md) | Sync phase 8: contract — remove dormant pre-redesign cursor/upsert code | cloud-platform | P2 |
+
 **Backlog:**
 
 | Ticket | Title | Track | Priority |
@@ -94,7 +116,6 @@
 | [LUM-0053](./tickets/dashboard-landing/LUM-0053-collaborative-annotations.md) | Collaborative annotations (comments, highlights, action items) | dashboard-landing | P1 |
 | [LUM-0078](./tickets/cloud-platform/LUM-0078-voiceprint-sync-merge.md) | Track B/3: voiceprint sync push/pull + count-weighted merge | cloud-platform | P1 |
 | [LUM-0079](./tickets/desktop-quality/LUM-0079-voiceprint-optin-recovery-onboarding.md) | Track B/4: opt-in + recovery-passphrase UI + new-device onboarding | desktop-quality | P1 |
-| [LUM-0080](./tickets/operations/LUM-0080-deploy-acoustic-floor-migration-0014.md) | Deploy acoustic-floor migration 0014 (0.70→0.45) to production | operations | P0 |
 
 ## Blocked
 
@@ -109,6 +130,7 @@
 | [LUM-0071](./tickets/desktop-quality/LUM-0071-recalibrate-acoustic-threshold-resnet34.md) | Recalibrate acoustic match threshold 0.70→0.45 for ResNet34 | desktop-quality | P0 | Owner on-device re-verify: threshold 0.45 stops over-splitting; else paste acoustic diag logs (issue #111). |
 | [LUM-0074](./tickets/desktop-quality/LUM-0074-der-gate-local-first-attribution.md) | DER regression gate for local-first attribution (Track A4) | desktop-quality | P0 | Owner runs the wired DER gate on a device w/ ONNX models (command in issue #113). |
 | [LUM-0075](./tickets/desktop-quality/LUM-0075-identity-source-server-plumbing.md) | Server plumbing + default flip for `speaker_identity_source` | desktop-quality | P0 | Waits on LUM-0074 gate passing; then AI flips the managed default (issue #114). |
+| [LUM-0080](./tickets/operations/LUM-0080-deploy-acoustic-floor-migration-0014.md) | Deploy acoustic-floor migration 0014 (0.70→0.45) to production | operations | P0 | **Moved Todo → Blocked 2026-07-12 (autopilot).** Pure production-DB write with no code left to ship (7dd8ea6 already landed) — owner must run the prod SQL per the issue #119 runbook; no autonomous action is safe here. |
 
 ## Deferred
 

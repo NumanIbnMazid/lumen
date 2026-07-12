@@ -1,0 +1,41 @@
+# LUM-0084 — Cloud sync: generalize `sync_conflict` ledger beyond `transcript_document` (fixes F50 for remaining tables)
+
+**Status:** Todo
+**Track:** cloud-platform
+**Priority:** P1
+**Owner:** Unassigned
+**Created:** 2026-07-12
+**Related:** LUM-0058 (parent design), `docs/project/redesign/cloud-sync-redesign-2026-07-12.md`
+(phase 4), depends on LUM-0083, `apps/desktop/src-tauri/src/sync/conflict.rs`
+
+## Problem
+
+`sync_conflict`'s schema already has a generic `table_name` column, but `record_transcript_conflict`
+and `auto_resolve_unresolved_transcript_conflicts_conn` hardcode `table_name = 'transcript_document'`.
+Once LUM-0083 lands OCC guards on the other 10 tables, their conflicts have nowhere to land unless
+these functions are parameterized.
+
+## Scope
+
+### In scope
+- Parameterize `record_transcript_conflict` → `record_sync_conflict(table_name, ...)` (or equivalent),
+  same for the auto-resolve helper.
+- Reuse the existing `classify_pull_merge` pure function as-is (no new merge logic — see design doc
+  Decision 2).
+- Carry `auto_resolve_conflicts_for_deleted_meetings`'s existing delete-wins behavior through to the
+  newly-ledgered tables (no new precedence rule — see design doc Decision 3).
+
+### Out of scope
+- UI rendering of non-transcript conflicts (LUM-0085).
+
+## Acceptance criteria
+- [ ] `sync_conflict` rows are written for each LUM-0083'd table on OCC rejection.
+- [ ] Delete-wins-over-conflict behavior verified for at least one non-`meeting` parent relationship
+      (e.g. a `voice_profile` conflict whose profile gets soft-deleted mid-flight).
+- [ ] Existing `transcript_document` conflict tests still pass unchanged (no regression on the
+      original table).
+- [ ] Relevant Rust tests + `cargo check` pass.
+- [ ] `docs/project/status-board.md` reflects the current status.
+
+## Verification
+- [ ] `cargo test -p lumen sync::conflict` green, extended with per-table cases.
