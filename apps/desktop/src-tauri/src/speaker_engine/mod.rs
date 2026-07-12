@@ -1668,12 +1668,26 @@ impl SpeakerEngine {
                 // (LUM-0071).
                 let same_voice_acoustic =
                     match (Self::centroid_evidence(a), Self::centroid_evidence(b)) {
-                        (Some(ea), Some(eb)) => {
-                            ea.count >= gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY
-                                && eb.count >= gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY
-                                && ea.centroid.len() == eb.centroid.len()
-                                && gates::cosine_similarity(ea.centroid, eb.centroid)
-                                    >= merge_threshold
+                        (Some(ea), Some(eb)) if ea.centroid.len() == eb.centroid.len() => {
+                            let cos = gates::cosine_similarity(ea.centroid, eb.centroid);
+                            let both_authority = ea.count
+                                >= gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY
+                                && eb.count >= gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY;
+                            // Confident single-observation heal (LUM-0089/0091):
+                            // when one side is authority-grade and the other is a
+                            // fresh 1-turn cluster (a relabel / a second vendor's
+                            // first turn), allow the merge as soon as the cosine
+                            // clears the higher SINGLE-OBS floor (0.60) instead of
+                            // waiting for the new side to reach 2 turns. This cuts
+                            // the ~1-turn "briefly a separate speaker" lag without
+                            // loosening the 2-obs path: different voices sit at
+                            // ~0.17, far below 0.60, and the D-SPK-1 veto above
+                            // still blocks confidently-distinct pairs.
+                            let (min_c, max_c) = (ea.count.min(eb.count), ea.count.max(eb.count));
+                            let confident_single_obs = min_c == 1
+                                && max_c >= gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY
+                                && cos >= gates::MIN_ACOUSTIC_COSINE_FOR_SINGLE_OBS_MATCH;
+                            (both_authority && cos >= merge_threshold) || confident_single_obs
                         }
                         _ => false,
                     };

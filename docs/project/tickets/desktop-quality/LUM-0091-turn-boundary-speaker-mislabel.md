@@ -29,6 +29,21 @@ Likely levers: the segmentation window / hop size, the fork hysteresis count, an
 final. A late heal that rewrites already-shown words is jarring; attributing ambiguous leading words
 to a provisional/"…" state until the fork resolves may read better than showing a confident wrong name.
 
+## Partial fix landed (loopdriver iter 4) — confident single-observation heal
+
+Reproduced the "briefly a separate/previous speaker, then corrects" behavior on the LUM-0094 headless
+harness (`headless_cross_vendor_relabel_heals`): a voice under a new label / vendor stayed a **separate
+identity for its first turn** because acoustic consolidation required **both** clusters at 2-observation
+authority — so the heal only fired on the voice's *second* turn.
+
+Fix (`speaker_engine::mod.rs` `find_consolidation_candidate`): allow the merge when one side is
+authority-grade and the other is a fresh **1-observation** cluster, provided the cosine clears the
+higher **single-obs floor (0.60)**. Same-voice cosine is ~0.69 and different-voice ~0.17, so 0.60
+cleanly separates them; the 2-obs path is unchanged and the D-SPK-1 distinct-voice veto still applies.
+The relabel now heals on the **first** turn. Verified on the harness (heals first turn) + distinct
+voices still never merge + all 10 engine consolidation unit tests green. Cuts the mislabel window; the
+residual boundary latency (segmentation/embedding turn granularity) is the remaining tail.
+
 ## Fix direction (once reproduced via LUM-0088)
 
 Measure boundary-detection latency (turn start → correct label) on a 2-speaker clip. Tune the
