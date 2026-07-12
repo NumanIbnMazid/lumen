@@ -7,6 +7,11 @@ import {
 } from '../hooks/useSyncConflictResolution.js';
 import { useUnresolvedSyncConflicts } from '../hooks/useUnresolvedSyncConflicts.js';
 import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
+import {
+  conflictGroupKey,
+  conflictRowLabel,
+  humanConflictTable,
+} from '../lib/syncConflictTypes.js';
 import { SyncConflictBulkActions } from './SyncConflictBulkActions.js';
 import { SyncConflictResolveDialog } from './SyncConflictResolveDialog.js';
 
@@ -27,13 +32,14 @@ export function CloudSyncConflictsSection({ signedIn }: Props) {
   const sessionCount = countConflictSessions(rows);
 
   const grouped = useMemo(() => {
-    const byMeeting = new Map<string, typeof rows>();
+    const byEntity = new Map<string, typeof rows>();
     for (const row of rows) {
-      const list = byMeeting.get(row.meetingId) ?? [];
+      const key = conflictGroupKey(row);
+      const list = byEntity.get(key) ?? [];
       list.push(row);
-      byMeeting.set(row.meetingId, list);
+      byEntity.set(key, list);
     }
-    return [...byMeeting.entries()];
+    return [...byEntity.entries()];
   }, [rows]);
 
   if (!signedIn || count === 0) return null;
@@ -124,11 +130,14 @@ export function CloudSyncConflictsSection({ signedIn }: Props) {
         ) : null}
 
         <ul className="space-y-2">
-          {grouped.map(([meetingId, meetingRows]) => {
-            const title = meetingRows[0]?.meetingTitle?.trim() || fallbackMeetingTitle(meetingId);
+          {grouped.map(([groupKey, entityRows]) => {
+            const first = entityRows[0];
+            const title = first ? conflictRowLabel(first, fallbackMeetingTitle) : groupKey;
+            const meetingId = first?.meetingId ?? null;
+            const kind = humanConflictTable(first?.tableName ?? '').toLowerCase();
             return (
               <li
-                key={meetingId}
+                key={groupKey}
                 className="flex flex-col gap-2 rounded-xl border px-3 py-2.5 sm:flex-row sm:items-center sm:justify-between"
                 style={{
                   borderColor: 'var(--lumen-popover-border)',
@@ -143,22 +152,24 @@ export function CloudSyncConflictsSection({ signedIn }: Props) {
                     {title}
                   </p>
                   <p className="text-xs" style={{ color: 'var(--lumen-text-muted)' }}>
-                    {meetingRows.length === 1
-                      ? 'Transcript conflict'
-                      : `${meetingRows.length} transcript conflicts`}
+                    {entityRows.length === 1
+                      ? `${kind} conflict`
+                      : `${entityRows.length} ${kind} conflicts`}
                   </p>
                 </div>
                 <div className="flex shrink-0 gap-2">
-                  <Link
-                    to={`/sessions/${meetingId}`}
-                    className="rounded-lg border px-3 py-1.5 text-xs font-medium lumen-interactive-hover"
-                    style={{
-                      borderColor: 'var(--lumen-popover-border)',
-                      color: 'var(--lumen-text-primary)',
-                    }}
-                  >
-                    Open session
-                  </Link>
+                  {meetingId ? (
+                    <Link
+                      to={`/sessions/${meetingId}`}
+                      className="rounded-lg border px-3 py-1.5 text-xs font-medium lumen-interactive-hover"
+                      style={{
+                        borderColor: 'var(--lumen-popover-border)',
+                        color: 'var(--lumen-text-primary)',
+                      }}
+                    >
+                      Open session
+                    </Link>
+                  ) : null}
                   <button
                     type="button"
                     onClick={() => setDialogOpen(true)}

@@ -6,7 +6,7 @@ import {
   useSyncConflictResolution,
 } from '../hooks/useSyncConflictResolution.js';
 import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
-import type { SyncConflictRow } from '../lib/syncConflictTypes.js';
+import { type SyncConflictRow, conflictRowLabel } from '../lib/syncConflictTypes.js';
 import { SyncConflictBulkActions } from './SyncConflictBulkActions.js';
 
 export type { SyncConflictRow };
@@ -165,8 +165,9 @@ export function SyncConflictResolveDialog({
 
           <ul className="space-y-3">
             {rows.map((row) => {
-              const title =
-                row.meetingTitle?.trim() || contextTitle || fallbackMeetingTitle(row.meetingId);
+              const title = row.meetingId
+                ? row.meetingTitle?.trim() || contextTitle || fallbackMeetingTitle(row.meetingId)
+                : conflictRowLabel(row, fallbackMeetingTitle);
               return (
                 <li
                   key={row.id}
@@ -189,14 +190,16 @@ export function SyncConflictResolveDialog({
                         {row.remoteVersion} · {formatObservedAt(row.observedAt)}
                       </p>
                     </div>
-                    <Link
-                      to={`/sessions/${row.meetingId}`}
-                      className="text-xs font-medium underline underline-offset-2 shrink-0"
-                      style={{ color: 'var(--lumen-status-info-text)' }}
-                      onClick={onClose}
-                    >
-                      Open session
-                    </Link>
+                    {row.meetingId ? (
+                      <Link
+                        to={`/sessions/${row.meetingId}`}
+                        className="text-xs font-medium underline underline-offset-2 shrink-0"
+                        style={{ color: 'var(--lumen-status-info-text)' }}
+                        onClick={onClose}
+                      >
+                        Open session
+                      </Link>
+                    ) : null}
                   </div>
                   <div className="flex flex-col gap-2 sm:flex-row">
                     <button

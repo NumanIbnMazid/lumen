@@ -52,7 +52,9 @@ export function useUnresolvedSyncConflicts(enabled = true) {
     }
   }, [enabled, refresh, syncStatus?.status, syncStatus?.lastSyncedAtUnixMs]);
 
-  const meetingIds = new Set(rows.map((r) => r.meetingId));
+  // Only meeting-scoped conflicts carry a meetingId; non-meeting rows
+  // (voice_profile) are excluded from this set (LUM-0085).
+  const meetingIds = new Set(rows.map((r) => r.meetingId).filter((m): m is string => m != null));
 
   return { rows, loading, refresh, meetingIds, count: rows.length };
 }

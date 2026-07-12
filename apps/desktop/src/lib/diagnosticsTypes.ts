@@ -65,9 +65,14 @@ export interface RecentPushFailure {
 /** Mirrors Rust `sync::UnresolvedSyncConflictRow` (camelCase). */
 export interface UnresolvedSyncConflictRow {
   id: number;
-  meetingId: string;
+  /** NULL for non-transcript conflicts (e.g. voice_profile) — keyed by (tableName, rowKey). */
+  meetingId: string | null;
   meetingTitle: string | null;
   tableName: string;
+  /** The conflicting row's key within tableName (LUM-0084). */
+  rowKey: string;
+  /** Friendly label for a non-meeting entity (e.g. the voice profile's name). */
+  entityTitle: string | null;
   localVersion: number;
   remoteVersion: number;
   observedAt: number;
