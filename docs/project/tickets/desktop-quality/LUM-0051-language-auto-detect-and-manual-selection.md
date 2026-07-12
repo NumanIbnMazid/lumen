@@ -93,8 +93,14 @@ specific one). Today the pieces exist but are not wired end to end:
   session (the multilingual-first contract, for free). 8 parser unit tests (dominant pick, confidence
   weighting, code-switch share, code normalization/merge, LID-error → empty, no-tokens → empty,
   malformed-input defense, dedicated-LID shape). api suite **250 green**, tsc + biome clean.
-  **Owner-gated:** live verification (real Speechmatics key + billed job) + wiring the real detector
-  into the app's provider construction. **Cost note captured in code:** LID-via-transcription
+  **Detector now WIRED into `buildDeps` (autopilot iter 22):** `server.ts` constructs
+  `HttpSpeechmaticsLanguageDetector` when a Speechmatics key AND the explicit
+  `LUMEN_LANGUAGE_DETECT` opt-in are set (else `undefined` → handler skips detection, unchanged
+  behavior). Gated behind an opt-in because LID-via-transcription double-transcribes an `auto`
+  request — a per-request cost the operator accepts, not a silent default (`env.test.ts` locks the
+  default-off). Detector region decoupled to a plain string (from `LUMEN_SPEECHMATICS_REGION`). api
+  253 green, tsc+biome clean. **Owner-gated remainder:** enabling the flag + live verification (real
+  key + billed job). **Cost note captured in code:** LID-via-transcription
   double-transcribes if run before the main job — call on a short prefix or read the language off the
   main auto-transcription result. **Remaining:** live vendor verify + wire-up; desktop Auto/manual
   selection surface; mixed-language benchmark fixtures (bn-en, hi-en).

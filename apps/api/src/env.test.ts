@@ -1,0 +1,28 @@
+import { describe, expect, it } from 'vitest';
+import { loadEnv } from './env.js';
+
+describe('loadEnv — language auto-detect opt-in (LUM-0051)', () => {
+  // OFF by default matters: the Speechmatics LID adapter runs a full transcription
+  // job, so a default-on flag would silently double-transcribe every `auto` request
+  // (real cost). Only an explicit 1/true enables it.
+  it('defaults languageDetectEnabled to false', () => {
+    expect(loadEnv({} as NodeJS.ProcessEnv).languageDetectEnabled).toBe(false);
+  });
+
+  it('enables only on an explicit "1" or "true"', () => {
+    expect(loadEnv({ LUMEN_LANGUAGE_DETECT: '1' } as NodeJS.ProcessEnv).languageDetectEnabled).toBe(
+      true
+    );
+    expect(
+      loadEnv({ LUMEN_LANGUAGE_DETECT: 'true' } as NodeJS.ProcessEnv).languageDetectEnabled
+    ).toBe(true);
+  });
+
+  it('treats any other value (incl. "0", "false", "yes") as off', () => {
+    for (const v of ['0', 'false', 'yes', 'on', '']) {
+      expect(loadEnv({ LUMEN_LANGUAGE_DETECT: v } as NodeJS.ProcessEnv).languageDetectEnabled).toBe(
+        false
+      );
+    }
+  });
+});

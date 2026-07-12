@@ -158,7 +158,7 @@ export interface AppDeps {
    * (e.g. the `bn` quality route) and attribution use the detected language.
    * Absent → `auto` falls back to `fallbackLanguage`.
    */
-  languageDetector?: LanguageDetector;
+  languageDetector?: LanguageDetector | undefined;
   paddleBilling?: PaddleBillingApi;
   /** Injectable clock for deterministic tests. */
   now?: () => number;
