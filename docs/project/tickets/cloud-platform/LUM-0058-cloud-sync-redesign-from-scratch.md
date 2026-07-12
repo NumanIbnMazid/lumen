@@ -1,6 +1,6 @@
 # LUM-0058 — Cloud sync + data platform: redesign from scratch
 
-**Status:** Todo
+**Status:** In Review (design landed 2026-07-12 → split into LUM-0081–0087; execution slices in flight)
 **Track:** cloud-platform
 **Priority:** P0
 **Owner:** Unassigned
