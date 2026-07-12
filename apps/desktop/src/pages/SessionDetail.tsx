@@ -46,6 +46,7 @@ import {
   locationStateWithoutRecapJump,
   readRecapJumpMsFromLocationState,
 } from '../lib/recapJumpNavigation.js';
+import { clampSeekSeconds } from '../lib/seekClamp.js';
 import { speakerCaptionName, stableSpeakerOrder } from '../lib/speakerDisplay.js';
 import { groupIntoSentences, speakerColor } from '../lib/transcript.js';
 import { userMessageForQuotaReason } from '../lib/userFacingError.js';
@@ -1374,10 +1375,18 @@ function PlaybackTab({
     (deltaMs: number) => {
       const audio = audioRef.current;
       if (!audio) return;
-      const next = Math.max(0, Math.min(audio.duration || 0, audio.currentTime + deltaMs / 1000));
+      // `audio.duration` is NaN on WebView2 until metadata loads; capping against it
+      // directly snapped every skip to 0:00. `clampSeekSeconds` falls back to the
+      // finite tape-clock duration (see seekClamp.ts).
+      const next = clampSeekSeconds(
+        audio.currentTime,
+        deltaMs / 1000,
+        audio.duration,
+        tapeClock.durationMs / 1000
+      );
       seek(next * 1000, false);
     },
-    [seek]
+    [seek, tapeClock.durationMs]
   );
 
   const seekSentence = useCallback(
