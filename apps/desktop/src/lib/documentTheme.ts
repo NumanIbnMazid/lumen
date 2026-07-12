@@ -62,10 +62,28 @@ export function transparencyToAlphaMult(transparency: number): number {
   return 1 - ((t - 50) / 50) * 0.65;
 }
 
+/**
+ * `theme-boot.js` paints an *inline* background on `<html>` + `<body>` before the
+ * bundle loads (FOUC guard for extra webviews), keyed to the OS scheme. That
+ * inline style then wins over the theme-reactive CSS (`body { background:
+ * var(--lumen-bg-deep) }` + the `html[data-theme] body` rules), so an in-app
+ * theme switch (e.g. a dark theme → Daybreak) left the gutter behind the floating
+ * panels stuck on the boot colour — translucent panels read dark on a light
+ * canvas. Once the bundle is live the CSS is loaded, so we drop the boot inline
+ * background and let those theme-reactive rules govern — they follow every switch,
+ * including the live-preview path that sets `data-theme` directly.
+ */
+function syncRootBackground(el: HTMLElement): void {
+  el.style.removeProperty('background-color');
+  document.body?.style.removeProperty('background-color');
+}
+
 /** Set CSS theme tokens on `<html>` — call before first paint (extra webviews, bootstrap). */
 export function applyDocumentTheme(theme: ThemeKey): void {
   if (typeof document === 'undefined') return;
-  document.documentElement.setAttribute('data-theme', resolvedThemeKey(theme));
+  const el = document.documentElement;
+  el.setAttribute('data-theme', resolvedThemeKey(theme));
+  syncRootBackground(el);
 }
 
 /**
@@ -83,4 +101,5 @@ export function applyDocumentAppearance(appearance: Appearance): void {
     '--lumen-glass-alpha-mult',
     transparencyToAlphaMult(appearance.panelTransparency).toFixed(3)
   );
+  syncRootBackground(el);
 }

@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_APPEARANCE,
   applyDocumentAppearance,
+  applyDocumentTheme,
   clampTransparency,
   isAccentKey,
   isGlassLevel,
@@ -64,5 +65,23 @@ describe('configurable appearance (LUM-0034)', () => {
     expect(el.getAttribute('data-glass')).toBe('standard');
     expect(el.getAttribute('data-accent')).toBe('iris');
     expect(el.style.getPropertyValue('--lumen-glass-alpha-mult')).toBe('1.000');
+  });
+
+  // theme-boot.js paints an inline body/html background before the bundle loads;
+  // if left in place it wins over the theme-reactive CSS and a dark→light theme
+  // switch leaves the gutter dark. applyDocumentAppearance must drop it so the
+  // `var(--lumen-bg-deep)` rules govern (verified in-browser; this locks it).
+  it('clears the boot-time inline background so themed CSS governs', () => {
+    document.documentElement.style.backgroundColor = '#07070b';
+    document.body.style.backgroundColor = '#07070b';
+    applyDocumentAppearance({ ...DEFAULT_APPEARANCE, theme: 'daybreak' });
+    expect(document.documentElement.style.backgroundColor).toBe('');
+    expect(document.body.style.backgroundColor).toBe('');
+  });
+
+  it('applyDocumentTheme also clears the boot-time inline background', () => {
+    document.body.style.backgroundColor = '#07070b';
+    applyDocumentTheme('daybreak');
+    expect(document.body.style.backgroundColor).toBe('');
   });
 });
