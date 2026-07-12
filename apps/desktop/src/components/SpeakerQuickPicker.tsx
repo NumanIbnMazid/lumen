@@ -6,6 +6,7 @@ import {
   type SpeakerAssignTarget,
   applyClusterAssignTarget,
   applyLineAssignTarget,
+  findSpeakerNameCollision,
   saveSpeakerDisplayName,
 } from '../lib/speakerAssignActions.js';
 import {
@@ -120,6 +121,10 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
   // create/attach a duplicate speaker for the range (LUM-0101 #1). A ref blocks the
   // re-entry immediately; `finish` clears it on completion.
   const inFlightRef = useRef(false);
+  // SC2: a cluster rename whose name matches an EXISTING speaker/profile silently
+  // merges the two voice identities server-side. Hold the colliding name here to
+  // show a confirm ("merge with existing X?") instead of doing it silently.
+  const [mergeConfirm, setMergeConfirm] = useState<string | null>(null);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -217,13 +222,26 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
     [finish, meetingId, props, scope]
   );
 
+  // Do the actual cluster rename (bypasses the collision check — used after the
+  // user confirms a merge, and for the non-colliding happy path).
+  const commitClusterRename = useCallback(
+    async (trimmed: string) => {
+      if (props.scope !== 'cluster' || inFlightRef.current) return;
+      inFlightRef.current = true;
+      setBusy(true);
+      setMergeConfirm(null);
+      finish(await saveSpeakerDisplayName(props.fromSpeakerId, trimmed, meetingId));
+    },
+    [finish, meetingId, props]
+  );
+
   const submitDraft = useCallback(async () => {
     const trimmed = draft.trim();
     if (!trimmed) return;
-    if (inFlightRef.current) return;
-    inFlightRef.current = true;
-    setBusy(true);
     if (scope === 'line') {
+      if (inFlightRef.current) return;
+      inFlightRef.current = true;
+      setBusy(true);
       finish(
         await applyLineAssignTarget(meetingId, props.startMs, props.endMs, {
           kind: 'new_name',
@@ -232,8 +250,20 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
       );
       return;
     }
-    finish(await saveSpeakerDisplayName(props.fromSpeakerId, trimmed, meetingId));
-  }, [draft, finish, meetingId, props, scope]);
+    // Cluster rename: if the name already belongs to another speaker/profile, confirm
+    // the identity merge before committing instead of silently merging (SC2).
+    const collision = findSpeakerNameCollision(
+      trimmed,
+      props.fromSpeakerId,
+      speakers,
+      voiceLibraryProfiles
+    );
+    if (collision) {
+      setMergeConfirm(collision);
+      return;
+    }
+    await commitClusterRename(trimmed);
+  }, [commitClusterRename, draft, finish, meetingId, props, scope, speakers, voiceLibraryProfiles]);
 
   if (typeof document === 'undefined') return null;
 
@@ -284,12 +314,59 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
               color: 'var(--lumen-text-primary)',
               background: 'var(--lumen-input-fill)',
             }}
-            onChange={(e) => setDraft(e.target.value)}
+            onChange={(e) => {
+              setDraft(e.target.value);
+              if (mergeConfirm) setMergeConfirm(null);
+            }}
             onKeyDown={(e) => {
               if (e.key === 'Enter') void submitDraft();
             }}
           />
         </div>
+
+        {mergeConfirm ? (
+          <div className="px-2.5 pb-2">
+            <div
+              className="rounded-lg border px-3 py-2 text-xs leading-relaxed"
+              style={{
+                borderColor: 'var(--lumen-status-warn-border)',
+                backgroundColor: 'var(--lumen-status-warn-bg)',
+                color: 'var(--lumen-status-warn-text)',
+              }}
+              role="alert"
+            >
+              <p>
+                <strong className="font-medium">“{mergeConfirm}”</strong> already exists. Renaming
+                links them as the same person — their voice prints merge across sessions.
+              </p>
+              <div className="mt-2 flex gap-2">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void commitClusterRename(draft.trim())}
+                  className="rounded-md px-2.5 py-1 text-xs font-semibold text-white disabled:opacity-50"
+                  style={{
+                    background:
+                      'linear-gradient(135deg, var(--lumen-accent-from), var(--lumen-accent-via) 52%, var(--lumen-accent-to))',
+                  }}
+                >
+                  Merge with {mergeConfirm}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMergeConfirm(null)}
+                  className="rounded-md border px-2.5 py-1 text-xs font-medium lumen-interactive-hover"
+                  style={{
+                    borderColor: 'var(--lumen-popover-border)',
+                    color: 'var(--lumen-text-primary)',
+                  }}
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : null}
 
         {hasOptions ? (
           <fieldset

@@ -44,6 +44,34 @@ export async function saveSpeakerDisplayName(
   return r.ok;
 }
 
+/**
+ * Detect that renaming a speaker to `name` would collide with an EXISTING named
+ * speaker (in this meeting) or voice-library profile — the backend resolves the
+ * name via `upsert_voice_profile_by_name`, so a rename to an existing name
+ * silently MERGES the two voice identities (LUM-0101 SC2). Returns the colliding
+ * display name so the UI can confirm the merge instead of doing it silently, or
+ * null when the name is free (or is the current speaker's own name — a no-op).
+ * Case-insensitive, whitespace-trimmed.
+ */
+export function findSpeakerNameCollision(
+  name: string,
+  currentSpeakerId: string,
+  speakers: ReadonlyArray<{ id: string; name?: string | null }>,
+  profiles: ReadonlyArray<{ name: string }>
+): string | null {
+  const norm = name.trim().toLowerCase();
+  if (!norm) return null;
+  const current = speakers.find((s) => s.id === currentSpeakerId);
+  // Re-typing the speaker's own current name is a no-op, not a merge.
+  if ((current?.name ?? '').trim().toLowerCase() === norm) return null;
+  const speakerHit = speakers.find(
+    (s) => s.id !== currentSpeakerId && (s.name ?? '').trim().toLowerCase() === norm
+  );
+  if (speakerHit?.name) return speakerHit.name;
+  const profileHit = profiles.find((p) => p.name.trim().toLowerCase() === norm);
+  return profileHit ? profileHit.name : null;
+}
+
 export async function applyClusterAssignTarget(
   meetingId: string,
   fromSpeakerId: string,
