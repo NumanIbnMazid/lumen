@@ -102,9 +102,19 @@ export function AccountProfilePage() {
     void loadAuth();
   }, [loadAuth]);
 
+  // Adopt the profile from settings into the editable form ONLY when the profile
+  // itself changes (first load or an external update from another window) — keyed
+  // on its content, not the `settings` object identity. Without this, ANY settings
+  // change (a theme toggle, a `settings-changed` broadcast from Pulse, or our own
+  // save echo) re-ran `setForm` and silently discarded in-progress edits.
+  const syncedProfileKeyRef = useRef<string | null>(null);
   useEffect(() => {
     if (!settings) return;
-    setForm(settings.cloudAccountProfile ?? emptyProfile());
+    const incoming = settings.cloudAccountProfile ?? emptyProfile();
+    const key = JSON.stringify(incoming);
+    if (key === syncedProfileKeyRef.current) return;
+    syncedProfileKeyRef.current = key;
+    setForm(incoming);
   }, [settings]);
 
   const persistProfile = useCallback(
@@ -115,6 +125,9 @@ export function AccountProfilePage() {
       setOkMsg(null);
       try {
         await save({ ...settings, cloudAccountProfile: next });
+        // Mark this profile as already-synced so the settings echo it triggers
+        // doesn't reset the form and clobber edits made after the save started.
+        syncedProfileKeyRef.current = JSON.stringify(next);
         setOkMsg('Saved.');
       } catch (e) {
         setErr(e instanceof Error ? e.message : String(e));

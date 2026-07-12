@@ -1,6 +1,6 @@
 # LUM-0100 — Cloud-sync / Settings UI bug-hunt findings
 
-**Status:** Todo — findings captured (iter 36 bug-hunt subagent); not yet fixed
+**Status:** In Progress — iter 38: #1 + #4 FIXED w/ tests; #3 verified FALSE POSITIVE; #2 + #5 remain
 **Track:** desktop-quality
 **Priority:** P2
 **Owner:** Unassigned
@@ -11,6 +11,20 @@
 
 Found by a read-only bug-hunt subagent over the un-audited Settings / Automations / Cloud-sync surfaces.
 Verify each against current code before fixing (line numbers may drift). Ranked most-severe first.
+
+## Resolution log (iter 38)
+- **#1 FIXED** (`AccountProfilePage.tsx`): the reset effect now keys on the profile's content via
+  `syncedProfileKeyRef` and only adopts settings into the form on a genuine external profile change (not a
+  theme toggle / save echo / Pulse broadcast); `persistProfile` marks the saved profile synced so its echo
+  can't clobber post-save edits. tsc + 539 desktop tests green.
+- **#4 FIXED** (`useSyncConflictResolution.ts`): `resolveAll` now continues on a per-row failure and runs
+  `trigger_cloud_sync_now` + `refreshSyncStatus` + `onResolved` in a `finally` regardless, and surfaces
+  "N of M couldn't be resolved". New test `useSyncConflictResolution.resolveAll.test.tsx` (2 tests).
+- **#3 FALSE POSITIVE** (verified vs code): `CloudSyncConflictsSection` returns `null` when `count === 0`
+  (and `count === rows.length` always — `useUnresolvedSyncConflicts.ts:59`), so the section + dialog fully
+  UNMOUNT at zero conflicts, resetting `dialogOpen`. A later conflict re-mounts with `dialogOpen=false`, so
+  the dialog cannot spontaneously reopen. No fix needed.
+- **#2 + #5 REMAIN** (`CloudSyncSettingsPanel.tsx`) — pause-toggle flicker + missing async timeouts. Next.
 
 ## 1. [Med-High] Profile edits reverted by a settings-sync effect mid-edit
 `AccountProfilePage.tsx` (~105-108) — `useEffect(… setForm(settings.cloudAccountProfile ?? …), [settings])`
