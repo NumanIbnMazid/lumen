@@ -1639,6 +1639,86 @@ fn real_audio_cross_session_identity() {
     println!("PASS: same voice re-recognised across sessions; different voice rejected.\n");
 }
 
+/// On-device inference throughput / real-time factor (LUM-0090 / LUM-0093).
+///
+/// Quantifies the actual bottleneck behind the live speaker-ID lag: the
+/// per-turn cost of the embedding worker's ONNX work (pyannote segmentation +
+/// ResNet34 embedding). Real-time factor (RTF) = inference wall time ÷ audio
+/// duration; **RTF > 1.0 means the worker cannot keep real time**, so its queue
+/// backs up and identity drifts behind live (exactly what the owner saw). Run it
+/// under both execution providers to prove whether CoreML is a real win:
+///   cargo test -p lumen --bin lumen speaker_engine::der_eval::real_audio_inference_throughput -- --ignored --nocapture
+///   LUMEN_ONNX_EP=coreml cargo test -p lumen --bin lumen speaker_engine::der_eval::real_audio_inference_throughput -- --ignored --nocapture
+#[test]
+#[ignore = "real-audio perf benchmark — needs the on-disk ONNX models; run with --ignored"]
+fn real_audio_inference_throughput() {
+    use std::time::Instant;
+
+    let emb_model = embedder::embedding_model_path().expect("no home dir for model path");
+    assert!(
+        emb_model.is_file(),
+        "embedding model missing at {}",
+        emb_model.display()
+    );
+    let embedder = SpeakerEmbedder::load(&emb_model).expect("load embedding model");
+    let seg_model =
+        super::segmentation::ensure_segmentation_model_available().expect("segmentation model");
+    let segmenter =
+        super::segmentation::PyannoteSegmenter::load(&seg_model).expect("load segmentation model");
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let pcm = load_16k(&root.join("spikes/whisper_rs_metal/jfk.wav")).expect("load jfk.wav");
+    let audio_secs = pcm.len() as f64 / 16_000.0;
+    let ep = std::env::var("LUMEN_ONNX_EP").unwrap_or_else(|_| "cpu (default)".into());
+
+    // Warm up once (first inference pays graph-init / EP compile cost).
+    let _ = segmenter.speaker_turns(&pcm[..pcm.len().min(160_000)]);
+
+    // Mirror the embedding worker: slice the clip into ~3 s vendor-turn-sized
+    // chunks, segment each into single-speaker sub-turns, embed each sub-turn.
+    let turn = 16_000 * 3;
+    let (mut seg_ms, mut emb_ms, mut n_turns, mut n_embeds) = (0f64, 0f64, 0u32, 0u32);
+    let mut a = 0usize;
+    while a < pcm.len() {
+        let b = (a + turn).min(pcm.len());
+        let chunk = &pcm[a..b];
+        let t0 = Instant::now();
+        let subs = segmenter.speaker_turns(chunk).unwrap_or_default();
+        seg_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        let ranges = if subs.is_empty() {
+            vec![(0, chunk.len())]
+        } else {
+            subs
+        };
+        for (s, e) in ranges {
+            let e = e.min(chunk.len());
+            if e <= s {
+                continue;
+            }
+            let t1 = Instant::now();
+            let _ = embedder.embed_turn_16k(&chunk[s..e]);
+            emb_ms += t1.elapsed().as_secs_f64() * 1000.0;
+            n_embeds += 1;
+        }
+        n_turns += 1;
+        a = b;
+    }
+
+    let total_ms = seg_ms + emb_ms;
+    let rtf = (total_ms / 1000.0) / audio_secs;
+    println!("\n### inference throughput — EP: {ep} ###");
+    println!("audio {audio_secs:.1}s · {n_turns} turns · {n_embeds} embeds");
+    println!("segmentation {seg_ms:.0}ms · embedding {emb_ms:.0}ms · total {total_ms:.0}ms");
+    println!(
+        "REAL-TIME FACTOR = {rtf:.2}x — {}",
+        if rtf > 1.0 {
+            "SLOWER than real time ⇒ worker backs up, speaker-ID drifts behind live (LUM-0090)"
+        } else {
+            "faster than real time ⇒ worker keeps up"
+        }
+    );
+}
+
 #[test]
 #[ignore = "offline eval harness — needs on-disk ONNX model, dev.key, and real recordings; run with --ignored"]
 fn threshold_eval() {
