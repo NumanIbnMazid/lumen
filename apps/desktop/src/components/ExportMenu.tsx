@@ -70,10 +70,22 @@ const EXPORT_ITEMS: ExportItem[] = [
   },
 ];
 
-function safeTitleSlug(title: string): string {
+/**
+ * Filesystem-safe filename stem from a meeting title. Keeps letters/marks/numbers
+ * in ANY script (Unicode-aware) so multilingual titles — Bengali, Chinese, Arabic,
+ * Hindi — survive instead of collapsing to the "session" fallback; `\p{M}` keeps
+ * the combining vowel-signs that scripts like Bengali/Devanagari need. Everything
+ * else (path separators `/ \ :`, `* ? " < > |`, emoji, punctuation) is stripped, so
+ * the result is safe across macOS/Linux/Windows (all UTF-8 filename capable).
+ */
+export function safeTitleSlug(title: string): string {
   return (
     title
-      .replace(/[^a-zA-Z0-9\s-]/g, '')
+      // Drop the emoji variation selector (U+FE0F) first — it's `\p{M}`, so the main
+      // strip would keep it orphaned after its base emoji is removed. Real script
+      // combining marks (Bengali/Devanagari/Arabic) are unaffected.
+      .replace(/\uFE0F/g, '')
+      .replace(/[^\p{L}\p{M}\p{N}\s-]/gu, '')
       .trim()
       .replace(/\s+/g, '-')
       .slice(0, 40) || 'session'
