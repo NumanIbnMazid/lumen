@@ -168,7 +168,7 @@ export function RecordingInputControls({ className = '' }: { className?: string 
           </div>
         </div>
         {savedMicMissing && (
-          <p className="text-[10px]" style={{ color: 'var(--lumen-status-warning-text)' }}>
+          <p className="text-[10px]" style={{ color: 'var(--lumen-status-warn-text)' }}>
             Saved microphone “{savedMic}” isn’t available. Reconnect it or pick another.
           </p>
         )}
