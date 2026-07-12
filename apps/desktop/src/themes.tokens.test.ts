@@ -112,3 +112,41 @@ describe('accent preset coverage', () => {
     expect(missing).toEqual({});
   });
 });
+
+// Speaker-name labels are TEXT on the light `daybreak` canvas. The palette is a
+// hue wheel at constant lightness, and the green→cyan arc reads too light — 13 of
+// 30 originally failed WCAG AA (as low as 2.4:1), so those names were hard to read.
+// Guard every daybreak speaker-label colour against the light bg so a future
+// palette edit can't silently reintroduce an unreadable name colour.
+describe('daybreak speaker-label contrast (WCAG AA)', () => {
+  const DAYBREAK_BG = [247, 245, 240] as const; // --lumen-bg-deep on the light canvas
+  const toLinear = (c: number) => {
+    const s = c / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  };
+  const luminance = (rgb: readonly number[]) =>
+    0.2126 * toLinear(rgb[0] ?? 0) +
+    0.7152 * toLinear(rgb[1] ?? 0) +
+    0.0722 * toLinear(rgb[2] ?? 0);
+  const contrast = (a: readonly number[], b: readonly number[]) => {
+    const [l1, l2] = [luminance(a), luminance(b)];
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  };
+
+  it('every daybreak speaker-label colour meets AA (>= 4.5:1) on the light canvas', () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const css = readFileSync(resolve(here, 'themes.css'), 'utf8');
+    const block = css.split(':root[data-theme="daybreak"]')[1]?.split('}')[0] ?? '';
+    const re = /--lumen-speaker-label-(\d+):\s*rgb\((\d+)\s+(\d+)\s+(\d+)\)/g;
+    const failures: string[] = [];
+    let n = 0;
+    for (let m = re.exec(block); m; m = re.exec(block)) {
+      n += 1;
+      const rgb = [Number(m[2]), Number(m[3]), Number(m[4])];
+      const ratio = contrast(rgb, DAYBREAK_BG);
+      if (ratio < 4.5) failures.push(`label-${m[1]} rgb(${rgb.join(' ')}) = ${ratio.toFixed(2)}:1`);
+    }
+    expect(n).toBeGreaterThan(10); // sanity: the palette was actually parsed
+    expect(failures).toEqual([]);
+  });
+});
