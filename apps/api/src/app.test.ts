@@ -1516,6 +1516,25 @@ describe('/admin', () => {
     expect(Array.isArray(body.users)).toBe(true);
   });
 
+  it('does not 500 when a top-level source query fails — degrades + logs (LUM-0099)', async () => {
+    const errors: Array<Record<string, unknown>> = [];
+    const deps = makeDeps();
+    const badStore = Object.create(deps.store);
+    // A migration-lagged column on ONE table (here app_user) must not 500 the list.
+    badStore.listAppUsers = async () => {
+      throw new Error('column "byok_enabled" does not exist');
+    };
+    const app = createApp({ ...deps, store: badStore, errorLogSink: (e) => errors.push({ ...e }) });
+    const res = await app.request('/admin/users', auth('tok-admin'));
+
+    expect(res.status).toBe(200); // degraded, not a total failure
+    const body = (await res.json()) as { users: unknown[] };
+    expect(Array.isArray(body.users)).toBe(true);
+    // pro_user still shows (it comes from the subscription source, which loaded).
+    expect(errors.some((e) => String(e.path).includes('listAppUsers'))).toBe(true);
+    expect(errors.some((e) => String(e.message).includes('byok_enabled'))).toBe(true);
+  });
+
   it('does not 500 the whole list when one user usage resolution throws (LUM-0099)', async () => {
     const errors: Array<Record<string, unknown>> = [];
     const deps = makeDeps(); // seeds pro_user via a subscription
