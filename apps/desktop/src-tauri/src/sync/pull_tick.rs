@@ -556,11 +556,12 @@ async fn pull_voice_profiles(
     if rows.is_empty() {
         return Ok(());
     }
-    let batch_max = rows
-        .iter()
-        .map(super::turso::voice_profile_pull_watermark)
-        .max()
-        .unwrap_or(since);
+    let (batch_max, last_seen_id) = advance_cursor(
+        since,
+        &since_last_id,
+        rows.iter()
+            .map(|r| (super::turso::voice_profile_pull_watermark(r), r.id.clone())),
+    );
     let db_apply = db.clone();
     let uid = user_id.to_string();
     let t = table.to_string();
@@ -574,7 +575,7 @@ async fn pull_voice_profiles(
                 &uid,
                 &t,
                 batch_max,
-                &since_last_id,
+                &last_seen_id,
                 crate::db::now_ms(),
             )?;
             Ok(())
@@ -652,11 +653,16 @@ async fn pull_voice_profile_identifiers(
     if rows.is_empty() {
         return Ok(());
     }
-    let batch_max = rows
-        .iter()
-        .map(super::turso::voice_profile_identifier_pull_watermark)
-        .max()
-        .unwrap_or(since);
+    let (batch_max, last_seen_id) = advance_cursor(
+        since,
+        &since_last_id,
+        rows.iter().map(|r| {
+            (
+                super::turso::voice_profile_identifier_pull_watermark(r),
+                r.id.clone(),
+            )
+        }),
+    );
     let db_apply = db.clone();
     let uid = user_id.to_string();
     let t = table.to_string();
@@ -670,7 +676,7 @@ async fn pull_voice_profile_identifiers(
                 &uid,
                 &t,
                 batch_max,
-                &since_last_id,
+                &last_seen_id,
                 crate::db::now_ms(),
             )?;
             Ok(())
@@ -805,11 +811,12 @@ async fn pull_summaries(
     }
     let meeting_ids: Vec<String> = rows.iter().map(|r| r.meeting_id.clone()).collect();
     hydrate_meetings_for_pull(remote_conn, db, user_id, &meeting_ids).await?;
-    let batch_max = rows
-        .iter()
-        .map(super::turso::summary_pull_watermark)
-        .max()
-        .unwrap_or(since);
+    let (batch_max, last_seen_id) = advance_cursor(
+        since,
+        &since_last_id,
+        rows.iter()
+            .map(|r| (super::turso::summary_pull_watermark(r), r.id.clone())),
+    );
     let db_apply = db.clone();
     let uid = user_id.to_string();
     let t = table.to_string();
@@ -823,7 +830,7 @@ async fn pull_summaries(
                 &uid,
                 &t,
                 batch_max,
-                &since_last_id,
+                &last_seen_id,
                 crate::db::now_ms(),
             )?;
             Ok(())
@@ -855,11 +862,16 @@ async fn pull_summary_sections(
     }
     let summary_ids: Vec<String> = rows.iter().map(|r| r.summary_id.clone()).collect();
     hydrate_summaries_for_pull(remote_conn, db, user_id, &summary_ids).await?;
-    let batch_max = rows
-        .iter()
-        .map(super::turso::summary_section_pull_watermark)
-        .max()
-        .unwrap_or(since);
+    let (batch_max, last_seen_id) = advance_cursor(
+        since,
+        &since_last_id,
+        rows.iter().map(|r| {
+            (
+                super::turso::summary_section_pull_watermark(r),
+                r.id.clone(),
+            )
+        }),
+    );
     let db_apply = db.clone();
     let uid = user_id.to_string();
     let t = table.to_string();
@@ -873,7 +885,7 @@ async fn pull_summary_sections(
                 &uid,
                 &t,
                 batch_max,
-                &since_last_id,
+                &last_seen_id,
                 crate::db::now_ms(),
             )?;
             Ok(())
@@ -905,11 +917,16 @@ async fn pull_summary_action_items(
     }
     let summary_ids: Vec<String> = rows.iter().map(|r| r.summary_id.clone()).collect();
     hydrate_summaries_for_pull(remote_conn, db, user_id, &summary_ids).await?;
-    let batch_max = rows
-        .iter()
-        .map(super::turso::summary_action_item_pull_watermark)
-        .max()
-        .unwrap_or(since);
+    let (batch_max, last_seen_id) = advance_cursor(
+        since,
+        &since_last_id,
+        rows.iter().map(|r| {
+            (
+                super::turso::summary_action_item_pull_watermark(r),
+                r.id.clone(),
+            )
+        }),
+    );
     let db_apply = db.clone();
     let uid = user_id.to_string();
     let t = table.to_string();
@@ -923,7 +940,7 @@ async fn pull_summary_action_items(
                 &uid,
                 &t,
                 batch_max,
-                &since_last_id,
+                &last_seen_id,
                 crate::db::now_ms(),
             )?;
             Ok(())
@@ -955,11 +972,16 @@ async fn pull_summary_timestamps(
     }
     let summary_ids: Vec<String> = rows.iter().map(|r| r.summary_id.clone()).collect();
     hydrate_summaries_for_pull(remote_conn, db, user_id, &summary_ids).await?;
-    let batch_max = rows
-        .iter()
-        .map(super::turso::summary_timestamp_pull_watermark)
-        .max()
-        .unwrap_or(since);
+    let (batch_max, last_seen_id) = advance_cursor(
+        since,
+        &since_last_id,
+        rows.iter().map(|r| {
+            (
+                super::turso::summary_timestamp_pull_watermark(r),
+                r.id.clone(),
+            )
+        }),
+    );
     let db_apply = db.clone();
     let uid = user_id.to_string();
     let t = table.to_string();
@@ -973,7 +995,7 @@ async fn pull_summary_timestamps(
                 &uid,
                 &t,
                 batch_max,
-                &since_last_id,
+                &last_seen_id,
                 crate::db::now_ms(),
             )?;
             Ok(())
@@ -1127,4 +1149,62 @@ async fn pull_session_chat_messages(
     .map_err(|e| format!("pull session_chat_message apply join: {e}"))?
     .map_err(|e| format!("pull session_chat_message apply: {e}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod advance_cursor_tests {
+    use super::advance_cursor;
+
+    // The composite pull cursor (LUM-0082) only avoids the F2 skip if the pull loop actually
+    // advances `last_id` past each batch. `pull_meetings` did; the flag-gated tables persisted an
+    // un-advanced `since_last_id` (permanently ""), which — once the composite SQL is enabled —
+    // turns F2's *skip* into a worse *livelock*: with more than `LIMIT` rows sharing one watermark,
+    // every tick re-scans the same `id > ''` boundary group and never reaches the tail. This test
+    // pins `advance_cursor` to the property that makes the two-tick progression safe: it returns the
+    // max `(watermark, id)` of the batch, so the next tick's `id > last_id` strictly progresses.
+    #[test]
+    fn advance_cursor_progresses_past_a_watermark_tie_group() {
+        // Simulate LIMIT=2 paging over three rows all tied at watermark 100.
+        let all = [(100i64, "p1"), (100, "p2"), (100, "p3")];
+
+        // Tick 1: first two rows.
+        let (max1, last1) =
+            advance_cursor(0, "", all[0..2].iter().map(|(w, id)| (*w, id.to_string())));
+        assert_eq!(
+            (max1, last1.as_str()),
+            (100, "p2"),
+            "cursor advances to the last id in the batch, not ''"
+        );
+
+        // Tick 2 resumes from (100, "p2") → the SQL `id > 'p2'` yields p3; advance again.
+        let (max2, last2) = advance_cursor(
+            max1,
+            &last1,
+            all[2..3].iter().map(|(w, id)| (*w, id.to_string())),
+        );
+        assert_eq!(
+            (max2, last2.as_str()),
+            (100, "p3"),
+            "no livelock: the tail row is reached and the cursor keeps moving"
+        );
+        assert!(
+            last2 > last1,
+            "last_id is strictly monotonic across ticks within a tie group"
+        );
+    }
+
+    // Regression guard for the OFF path: on a mixed batch, `advance_cursor`'s `batch_max` must equal
+    // the old `.map(watermark).max().unwrap_or(since)` so flipping the flag OFF is byte-identical.
+    #[test]
+    fn advance_cursor_batch_max_matches_plain_max() {
+        let pairs = [(10i64, "a"), (30, "b"), (20, "c")];
+        let (batch_max, _) =
+            advance_cursor(5, "", pairs.iter().map(|(w, id)| (*w, id.to_string())));
+        let plain_max = pairs.iter().map(|(w, _)| *w).max().unwrap_or(5);
+        assert_eq!(
+            batch_max, plain_max,
+            "batch_max is unchanged from the pre-composite behavior"
+        );
+        assert_eq!(batch_max, 30);
+    }
 }
