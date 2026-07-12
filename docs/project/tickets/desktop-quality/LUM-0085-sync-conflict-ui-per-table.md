@@ -1,6 +1,6 @@
 # LUM-0085 — Cloud sync: extend conflict-resolution UI to non-transcript conflicts
 
-**Status:** In Progress
+**Status:** In Review (code complete — backend + frontend; renders live only once the OCC guard is enabled)
 **Track:** desktop-quality
 **Priority:** P2
 **Owner:** Unassigned
@@ -42,12 +42,19 @@ surfacing them would have shipped a broken Resolve button.
 - Tests: NULL-meeting voice_profile conflict surfaces with name + resolves (both directions); transcript
   resolve unchanged. db+sync suites 218 green single-threaded.
 
-**Slice 2 — frontend render (next).** Update the TS mirrors (`SyncConflictRow` / `UnresolvedSyncConflictRow`
-→ nullable `meetingId` + `rowKey` + `entityTitle`), the `useUnresolvedSyncConflicts` grouping, and
-`CloudSyncConflictsSection` + `SyncConflictResolveDialog` to render non-meeting rows with a per-table
-label ("Voice profile: <name>") and no `/sessions/` link, plus Vitest + a seeded browser-mock conflict.
-Safe to defer: voice_profile conflicts are only produced when the OCC guard is enabled (owner-gated,
-currently OFF), so no live UI renders them in the interim; the TS mirror stays a valid subset until Slice 2.
+**Slice 2 — frontend render (landed 2026-07-12 loopdriver iter 9).** The TS mirrors
+(`SyncConflictRow` / `UnresolvedSyncConflictRow`) now have a nullable `meetingId` + `rowKey` +
+`entityTitle`; shared helpers `conflictGroupKey` / `conflictRowLabel` / `humanConflictTable` key and
+label a row by meeting OR by `(table, rowKey)`. `useUnresolvedSyncConflicts.meetingIds` +
+`countConflictSessions` filter/replace the null-unsafe `meetingId` grouping. `CloudSyncConflictsSection`
+groups by entity key, labels non-meeting rows ("Voice profile: <name>" / "N voice profile conflicts"),
+and omits the `/sessions/` link for them; `SyncConflictResolveDialog` labels + links the same way
+(no broken `/sessions/null`). Resolution is already table-agnostic (by conflict id, Slice 1). 5 new
+`syncConflictTypes` unit tests + full desktop suite (521) green; tsc + biome clean.
+
+**LUM-0085 is complete** (backend surface+resolve + frontend render). This clears the "LUM-0085
+resolution UI" gate on the LUM-0084/0083 OCC-guard chain. The UI only renders live rows once the guard
+is enabled (owner-gated, OFF) — until then it's dormant-but-correct.
 
 ## Acceptance criteria
 - [ ] A `voice_profile` (or another non-transcript) conflict renders correctly in the existing banner

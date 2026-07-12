@@ -2,7 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { useCallback, useState } from 'react';
 
 import { refreshSyncStatus } from '../hooks/useSyncStatus.js';
-import type { SyncConflictRow } from '../lib/syncConflictTypes.js';
+import { type SyncConflictRow, conflictGroupKey } from '../lib/syncConflictTypes.js';
 
 export function useSyncConflictResolution(onResolved?: () => void | Promise<void>) {
   const [resolvingId, setResolvingId] = useState<number | null>(null);
@@ -64,6 +64,7 @@ export function useSyncConflictResolution(onResolved?: () => void | Promise<void
   };
 }
 
+/** Count distinct conflict entities — meetings by id, non-meeting rows by (table, row). */
 export function countConflictSessions(rows: SyncConflictRow[]): number {
-  return new Set(rows.map((r) => r.meetingId)).size;
+  return new Set(rows.map(conflictGroupKey)).size;
 }
