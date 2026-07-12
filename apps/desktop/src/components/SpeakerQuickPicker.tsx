@@ -114,6 +114,12 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
   const [draft, setDraft] = useState('');
+  // Synchronous in-flight latch: `disabled={busy}` only lands after React commits,
+  // so a hard double-click / Enter key-repeat can dispatch a second correction IPC
+  // before the disable takes effect — and a doubled line `new_name` correction can
+  // create/attach a duplicate speaker for the range (LUM-0101 #1). A ref blocks the
+  // re-entry immediately; `finish` clears it on completion.
+  const inFlightRef = useRef(false);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -186,6 +192,7 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
 
   const finish = useCallback(
     (ok: boolean) => {
+      inFlightRef.current = false;
       setBusy(false);
       if (ok) {
         setDraft('');
@@ -198,6 +205,8 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
 
   const applyTarget = useCallback(
     async (target: SpeakerAssignTarget) => {
+      if (inFlightRef.current) return;
+      inFlightRef.current = true;
       setBusy(true);
       const ok =
         scope === 'cluster'
@@ -211,6 +220,8 @@ export function SpeakerQuickPicker(props: SpeakerQuickPickerProps) {
   const submitDraft = useCallback(async () => {
     const trimmed = draft.trim();
     if (!trimmed) return;
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
     setBusy(true);
     if (scope === 'line') {
       finish(

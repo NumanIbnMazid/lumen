@@ -33,7 +33,20 @@ LUM-0088/0090 (live vendor harness — owner-gated), `NEEDS_OWNER.md`
   the swap is silent. A brief "corrected → X" highlight would make it legible. (Partial-tentative UI was
   tried iter40 and reverted — the session Transcript tab renders finals-only, no partial tail; Pulse/overlay
   does render a partial tail — verify there separately.)
-- (more added as the live-UI sweep + real-DER runs land)
+- **Speaker-correction UI bug-hunt (iter 43, subagent):**
+  - **SC1 [Med-High] FIXED (`4`-todo commit):** `SpeakerQuickPicker` `applyTarget`/`submitDraft` had no
+    synchronous in-flight latch — only `disabled={busy}`, which lands after React commits — so a hard
+    double-click / Enter-repeat fired the correction IPC twice; a doubled line `new_name` correction can
+    create/attach a duplicate speaker. Added an `inFlightRef` guard (reset in `finish`).
+  - **SC3 [Med] FIXED:** `useVoiceLibraryProfiles` reloaded the whole library on EVERY `speaker-updated`,
+    undebounced + new-array-each-time → IPC + render churn during live diarization bursts. Now debounced
+    (80 ms, coalescing bursts) + reference-stable (`profilesEqual`), mirroring `useSpeakers`. +2 hook tests.
+  - **SC2 [Med] OPEN (needs UX decision):** renaming a speaker to an EXISTING name silently merges voice
+    identities (`speaker_rename` → `upsert_voice_profile_by_name` returns the existing profile) with no UI
+    signal — the owner's primary flow. Fix needs a name-collision detect + a "this will merge with the
+    existing Alice — continue?" confirm (or route to the explicit merge path). Filed for a follow-up.
+  - Error handling is otherwise SOUND (all corrections route through `invokeWithFeedback`; `finish(false)`
+    resets busy; no optimistic-then-revert; listener-cleanup races handled).
 
 ## BLOCKED — needs the owner (mirror in NEEDS_OWNER.md)
 - **B1 — real live session:** clicking the actual desktop record button with real mic/system audio + real
