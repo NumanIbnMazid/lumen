@@ -518,6 +518,8 @@ pub struct VoiceProfilePushRow {
     pub user_id: Option<String>,
     pub updated_at: Option<i64>,
     pub deleted_at: Option<i64>,
+    /// Monotonic version for the LUM-0083 OCC-guarded push (mirrors `transcript_document`).
+    pub row_version: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -530,6 +532,8 @@ pub struct VoiceProfileIdentifierPushRow {
     pub user_id: Option<String>,
     pub updated_at: Option<i64>,
     pub deleted_at: Option<i64>,
+    /// Monotonic version for the LUM-0083 OCC-guarded push (mirrors `transcript_document`).
+    pub row_version: i64,
 }
 
 #[cfg(test)]

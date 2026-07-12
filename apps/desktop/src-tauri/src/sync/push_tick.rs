@@ -1176,7 +1176,7 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
         };
 
         match super::turso::upsert_voice_profile_remote(&remote_conn, &snap).await {
-            Ok(()) => {
+            Ok(super::UpsertOutcome::Applied) => {
                 succeeded.push((voice_profile_table.to_string(), snap.id.clone()));
                 // LUM-0033 phased migration (decision 9b2ff08e): shadow dual-write
                 // the profile label graph to the Postgres plane when
@@ -1212,6 +1212,28 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
                         ),
                     }
                 }
+            }
+            Ok(super::UpsertOutcome::Conflict) => {
+                // LUM-0083: remote holds a newer version (possibly a tombstone). Do not ack —
+                // revert to pending so the next tick retries after the pull path rebases our
+                // local row_version. The remote row already exists, so children aren't blocked
+                // (don't add to failed_voice_profile_ids). Conflict ledgering is LUM-0084.
+                log::warn!(
+                    "cloud sync push voice_profile {}: OCC conflict (row_version={}); will retry after pull",
+                    snap.id,
+                    snap.row_version
+                );
+                let dbf = db.clone();
+                let key = vec![(voice_profile_table.to_string(), snap.id.clone())];
+                tokio::task::spawn_blocking(move || {
+                    dbf.sync_revert_in_flight_to_pending_push(
+                        &key,
+                        "Push conflict: remote is newer; retrying.",
+                    )
+                })
+                .await
+                .map_err(|e2| format!("revert after conflict join: {e2}"))?
+                .map_err(|e2| format!("revert after conflict: {e2}"))?;
             }
             Err(e) => {
                 log::warn!("cloud sync push voice_profile {}: {}", snap.id, e);
@@ -1267,7 +1289,28 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
         }
 
         match super::turso::upsert_voice_profile_identifier_remote(&remote_conn, &snap).await {
-            Ok(()) => succeeded.push((voice_profile_identifier_table.to_string(), snap.id.clone())),
+            Ok(super::UpsertOutcome::Applied) => {
+                succeeded.push((voice_profile_identifier_table.to_string(), snap.id.clone()))
+            }
+            Ok(super::UpsertOutcome::Conflict) => {
+                // LUM-0083: remote is newer; revert to pending and retry after pull rebase.
+                log::warn!(
+                    "cloud sync push voice_profile_identifier {}: OCC conflict (row_version={}); will retry after pull",
+                    snap.id,
+                    snap.row_version
+                );
+                let dbf = db.clone();
+                let key = vec![(voice_profile_identifier_table.to_string(), snap.id.clone())];
+                tokio::task::spawn_blocking(move || {
+                    dbf.sync_revert_in_flight_to_pending_push(
+                        &key,
+                        "Push conflict: remote is newer; retrying.",
+                    )
+                })
+                .await
+                .map_err(|e2| format!("revert after conflict join: {e2}"))?
+                .map_err(|e2| format!("revert after conflict: {e2}"))?;
+            }
             Err(e) => {
                 log::warn!(
                     "cloud sync push voice_profile_identifier {}: {}",

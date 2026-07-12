@@ -105,6 +105,31 @@ fn occ_enabled() -> bool {
         .unwrap_or(true)
 }
 
+/// Pure predicate: is `table` opted into the phase-3 OCC guard by `allowlist`?
+/// `allowlist` is the raw `LUMEN_SYNC_OCC_GUARD` value — a comma-separated list of
+/// table names, or `*` / `all` for every table. Case-insensitive, whitespace-tolerant.
+/// Extracted so the parsing is unit-testable without mutating process env.
+fn occ_guard_table_in_allowlist(allowlist: &str, table: &str) -> bool {
+    allowlist.split(',').map(str::trim).any(|entry| {
+        !entry.is_empty()
+            && (entry == "*"
+                || entry.eq_ignore_ascii_case("all")
+                || entry.eq_ignore_ascii_case(table))
+    })
+}
+
+/// Per-table gate for the LUM-0083 OCC-guard generalization. Unlike [`occ_enabled`]
+/// (which governs the already-soaked `transcript_document` guard and defaults ON), the
+/// newly-guarded tables default **OFF**: landing this code changes no production behavior
+/// until an operator opts a table into `LUMEN_SYNC_OCC_GUARD`, per the design doc's
+/// "owner skim before enabling" checkpoint. The global `LUMEN_CLOUD_SYNC_OCC_ENABLED=0`
+/// kill-switch still disables everything (checked at each call site via `occ_enabled()`).
+fn occ_guard_enabled(table: &str) -> bool {
+    std::env::var("LUMEN_SYNC_OCC_GUARD")
+        .map(|v| occ_guard_table_in_allowlist(&v, table))
+        .unwrap_or(false)
+}
+
 fn recording_encrypted_path_for_cloud(path: &Option<String>) -> Option<String> {
     path.as_ref().and_then(|p| {
         std::path::Path::new(p)
@@ -429,21 +454,98 @@ pub async fn upsert_user_preferences_remote(
 }
 
 /// Upserts one `voice_profile` row. The remote database must define the same columns as local SQLite.
+// Guarded-push SQL for the LUM-0083 OCC generalization, shared with the rusqlite regression
+// tests so the tests exercise the exact statements production runs (no drift). Same `?N`
+// positional binding under both libSQL (remote) and rusqlite (test) — identical semantics.
+const VOICE_PROFILE_OCC_UPDATE_SQL: &str =
+    "UPDATE voice_profile SET name = ?1, created_at = ?2, user_id = ?3, updated_at = ?4, \
+     deleted_at = ?5, row_version = ?6 \
+     WHERE id = ?7 AND row_version < ?8";
+const VOICE_PROFILE_OCC_INSERT_SQL: &str =
+    "INSERT OR IGNORE INTO voice_profile (id, name, created_at, user_id, updated_at, \
+     deleted_at, row_version) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
+const VOICE_PROFILE_IDENT_OCC_UPDATE_SQL: &str =
+    "UPDATE voice_profile_identifier SET voice_profile_id = ?1, vendor = ?2, identifier = ?3, \
+     created_at = ?4, user_id = ?5, updated_at = ?6, deleted_at = ?7, row_version = ?8 \
+     WHERE id = ?9 AND row_version < ?10";
+const VOICE_PROFILE_IDENT_OCC_INSERT_SQL: &str =
+    "INSERT OR IGNORE INTO voice_profile_identifier (id, voice_profile_id, vendor, identifier, \
+     created_at, user_id, updated_at, deleted_at, row_version) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)";
+
+/// Upserts one `voice_profile` row (LUM-0083 phase 3). When the per-table OCC guard is
+/// enabled a stale device's push cannot clobber a newer remote row — including a newer
+/// *tombstone* — which is the LUM-0057 delete-resurrection fix.
 pub async fn upsert_voice_profile_remote(
     conn: &libsql::Connection,
     row: &super::VoiceProfilePushRow,
-) -> Result<(), String> {
-    remote_execute(
-        "voice_profile upsert",
+) -> Result<super::UpsertOutcome, String> {
+    let occ = occ_enabled() && occ_guard_enabled("voice_profile");
+    upsert_voice_profile_remote_inner(conn, row, occ).await
+}
+
+/// Testable core of [`upsert_voice_profile_remote`]. `occ` is resolved by the public
+/// wrapper from the env flags so tests can exercise the guarded path against an in-memory
+/// libSQL DB without mutating process env.
+async fn upsert_voice_profile_remote_inner(
+    conn: &libsql::Connection,
+    row: &super::VoiceProfilePushRow,
+    occ: bool,
+) -> Result<super::UpsertOutcome, String> {
+    if !occ {
+        // Flag-off path: byte-for-byte today's unconditional upsert (row_version untouched,
+        // matching pre-LUM-0083 behavior so a flag flip reverts with zero code change).
+        remote_execute(
+            "voice_profile upsert",
+            conn,
+            "INSERT INTO voice_profile (id, name, created_at, user_id, updated_at, deleted_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+             ON CONFLICT(id) DO UPDATE SET \
+               name = excluded.name, \
+               created_at = excluded.created_at, \
+               user_id = excluded.user_id, \
+               updated_at = excluded.updated_at, \
+               deleted_at = excluded.deleted_at",
+            (
+                row.id.clone(),
+                row.name.clone(),
+                row.created_at,
+                row.user_id.clone(),
+                row.updated_at,
+                row.deleted_at,
+            ),
+        )
+        .await?;
+        return Ok(super::UpsertOutcome::Applied);
+    }
+
+    // Guarded path: update only when the remote version is strictly older than ours
+    // (last-write-wins by `row_version`), matching `upsert_transcript_document_remote`.
+    let updated = remote_execute(
+        "voice_profile OCC update",
         conn,
-        "INSERT INTO voice_profile (id, name, created_at, user_id, updated_at, deleted_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
-         ON CONFLICT(id) DO UPDATE SET \
-           name = excluded.name, \
-           created_at = excluded.created_at, \
-           user_id = excluded.user_id, \
-           updated_at = excluded.updated_at, \
-           deleted_at = excluded.deleted_at",
+        VOICE_PROFILE_OCC_UPDATE_SQL,
+        (
+            row.name.clone(),
+            row.created_at,
+            row.user_id.clone(),
+            row.updated_at,
+            row.deleted_at,
+            row.row_version,
+            row.id.clone(),
+            row.row_version,
+        ),
+    )
+    .await?;
+    if updated > 0 {
+        return Ok(super::UpsertOutcome::Applied);
+    }
+
+    let inserted = remote_execute(
+        "voice_profile OCC insert",
+        conn,
+        VOICE_PROFILE_OCC_INSERT_SQL,
         (
             row.id.clone(),
             row.name.clone(),
@@ -451,10 +553,15 @@ pub async fn upsert_voice_profile_remote(
             row.user_id.clone(),
             row.updated_at,
             row.deleted_at,
+            row.row_version,
         ),
     )
     .await?;
-    Ok(())
+    if inserted > 0 {
+        Ok(super::UpsertOutcome::Applied)
+    } else {
+        Ok(super::UpsertOutcome::Conflict)
+    }
 }
 
 pub async fn upsert_summary_custom_template_remote(
@@ -497,16 +604,73 @@ pub async fn upsert_summary_custom_template_remote(
     Ok(())
 }
 
-/// Upserts one `voice_profile_identifier` row. The remote database must define the same columns as local SQLite.
+/// Upserts one `voice_profile_identifier` row (LUM-0083 phase 3). The remote database must
+/// define the same columns as local SQLite. Guarded push: a stale device cannot clobber a
+/// newer remote identifier row when the per-table OCC guard is enabled.
 pub async fn upsert_voice_profile_identifier_remote(
     conn: &libsql::Connection,
     row: &super::VoiceProfileIdentifierPushRow,
-) -> Result<(), String> {
-    remote_execute(
-        "voice_profile_identifier upsert",
-        conn,        "INSERT OR REPLACE INTO voice_profile_identifier (id, voice_profile_id, vendor, identifier, \
-         created_at, user_id, updated_at, deleted_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+) -> Result<super::UpsertOutcome, String> {
+    let occ = occ_enabled() && occ_guard_enabled("voice_profile_identifier");
+    upsert_voice_profile_identifier_remote_inner(conn, row, occ).await
+}
+
+/// Testable core of [`upsert_voice_profile_identifier_remote`] (see the `voice_profile`
+/// counterpart for why `occ` is threaded rather than read from env here).
+async fn upsert_voice_profile_identifier_remote_inner(
+    conn: &libsql::Connection,
+    row: &super::VoiceProfileIdentifierPushRow,
+    occ: bool,
+) -> Result<super::UpsertOutcome, String> {
+    if !occ {
+        // Flag-off path: today's unconditional `INSERT OR REPLACE` (row_version untouched).
+        remote_execute(
+            "voice_profile_identifier upsert",
+            conn,
+            "INSERT OR REPLACE INTO voice_profile_identifier (id, voice_profile_id, vendor, identifier, \
+             created_at, user_id, updated_at, deleted_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            (
+                row.id.clone(),
+                row.voice_profile_id.clone(),
+                row.vendor.clone(),
+                row.identifier.clone(),
+                row.created_at,
+                row.user_id.clone(),
+                row.updated_at,
+                row.deleted_at,
+            ),
+        )
+        .await?;
+        return Ok(super::UpsertOutcome::Applied);
+    }
+
+    let updated = remote_execute(
+        "voice_profile_identifier OCC update",
+        conn,
+        VOICE_PROFILE_IDENT_OCC_UPDATE_SQL,
+        (
+            row.voice_profile_id.clone(),
+            row.vendor.clone(),
+            row.identifier.clone(),
+            row.created_at,
+            row.user_id.clone(),
+            row.updated_at,
+            row.deleted_at,
+            row.row_version,
+            row.id.clone(),
+            row.row_version,
+        ),
+    )
+    .await?;
+    if updated > 0 {
+        return Ok(super::UpsertOutcome::Applied);
+    }
+
+    let inserted = remote_execute(
+        "voice_profile_identifier OCC insert",
+        conn,
+        VOICE_PROFILE_IDENT_OCC_INSERT_SQL,
         (
             row.id.clone(),
             row.voice_profile_id.clone(),
@@ -516,10 +680,15 @@ pub async fn upsert_voice_profile_identifier_remote(
             row.user_id.clone(),
             row.updated_at,
             row.deleted_at,
+            row.row_version,
         ),
     )
     .await?;
-    Ok(())
+    if inserted > 0 {
+        Ok(super::UpsertOutcome::Applied)
+    } else {
+        Ok(super::UpsertOutcome::Conflict)
+    }
 }
 
 /// Upserts one `recording` row. The remote database must define the same columns as local SQLite.
@@ -1291,7 +1460,7 @@ pub async fn fetch_voice_profiles_changed_since_remote(
 ) -> Result<Vec<super::VoiceProfilePushRow>, String> {
     let mut rows = conn
         .query(
-            "SELECT id, name, created_at, user_id, updated_at, deleted_at \
+            "SELECT id, name, created_at, user_id, updated_at, deleted_at, row_version \
              FROM voice_profile \
              WHERE COALESCE(updated_at, created_at) > ?1 \
                AND (?2 = '' OR user_id = ?3 OR TRIM(COALESCE(user_id, '')) = '') \
@@ -1314,6 +1483,7 @@ pub async fn fetch_voice_profiles_changed_since_remote(
             user_id: row.get(3).map_err(|e| format!("{e}"))?,
             updated_at: row.get(4).map_err(|e| format!("{e}"))?,
             deleted_at: row.get(5).map_err(|e| format!("{e}"))?,
+            row_version: row.get(6).map_err(|e| format!("{e}"))?,
         });
     }
     Ok(out)
@@ -1389,7 +1559,7 @@ pub async fn fetch_voice_profile_identifiers_changed_since_remote(
 ) -> Result<Vec<super::VoiceProfileIdentifierPushRow>, String> {
     let mut rows = conn
         .query(
-            "SELECT id, voice_profile_id, vendor, identifier, created_at, user_id, updated_at, deleted_at \
+            "SELECT id, voice_profile_id, vendor, identifier, created_at, user_id, updated_at, deleted_at, row_version \
              FROM voice_profile_identifier \
              WHERE COALESCE(updated_at, created_at) > ?1 \
                AND (?2 = '' OR user_id = ?3 OR TRIM(COALESCE(user_id, '')) = '') \
@@ -1414,6 +1584,7 @@ pub async fn fetch_voice_profile_identifiers_changed_since_remote(
             user_id: row.get(5).map_err(|e| format!("{e}"))?,
             updated_at: row.get(6).map_err(|e| format!("{e}"))?,
             deleted_at: row.get(7).map_err(|e| format!("{e}"))?,
+            row_version: row.get(8).map_err(|e| format!("{e}"))?,
         });
     }
     Ok(out)
@@ -2186,5 +2357,250 @@ mod orphan_scan_tests {
         let r = OrphanScanResult::default();
         assert!(r.dropped.is_empty());
         assert!(r.stuck_references.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod occ_guard_tests {
+    use super::{
+        occ_guard_table_in_allowlist, VOICE_PROFILE_IDENT_OCC_INSERT_SQL,
+        VOICE_PROFILE_IDENT_OCC_UPDATE_SQL, VOICE_PROFILE_OCC_INSERT_SQL,
+        VOICE_PROFILE_OCC_UPDATE_SQL,
+    };
+    use crate::sync::UpsertOutcome;
+    use rusqlite::{params, Connection};
+
+    #[test]
+    fn occ_guard_allowlist_matches_name_wildcards_and_ignores_blanks() {
+        assert!(occ_guard_table_in_allowlist(
+            "voice_profile",
+            "voice_profile"
+        ));
+        assert!(occ_guard_table_in_allowlist(
+            " voice_profile , summary ",
+            "summary"
+        ));
+        assert!(occ_guard_table_in_allowlist(
+            "VOICE_PROFILE",
+            "voice_profile"
+        ));
+        assert!(occ_guard_table_in_allowlist("*", "anything"));
+        assert!(occ_guard_table_in_allowlist("all", "voice_profile"));
+        // non-members + empty/blank entries never match (default-OFF safety)
+        assert!(!occ_guard_table_in_allowlist("summary", "voice_profile"));
+        assert!(!occ_guard_table_in_allowlist("", "voice_profile"));
+        assert!(!occ_guard_table_in_allowlist("  ,  ", "voice_profile"));
+        assert!(!occ_guard_table_in_allowlist(
+            "voice_profile",
+            "voice_profile_identifier"
+        ));
+    }
+
+    // libSQL's local backend can't run in-process here (its bundled SQLite fights rusqlite's
+    // over the global `sqlite3_config` threading mode), so these regression tests drive the
+    // SAME guarded SQL constants the production upsert functions execute (`VOICE_PROFILE_OCC_*`)
+    // through rusqlite, mirroring the fns' update-then-insert-else-conflict control flow. This
+    // validates the OCC semantics that matter — a stale/older push is rejected, a newer one
+    // wins — against a real SQLite engine with identical statements.
+    fn guarded_upsert_profile(
+        conn: &Connection,
+        id: &str,
+        name: &str,
+        row_version: i64,
+        deleted_at: Option<i64>,
+    ) -> UpsertOutcome {
+        let updated = conn
+            .execute(
+                VOICE_PROFILE_OCC_UPDATE_SQL,
+                params![
+                    name,
+                    1_i64,
+                    "u1",
+                    row_version * 10,
+                    deleted_at,
+                    row_version,
+                    id,
+                    row_version
+                ],
+            )
+            .unwrap();
+        if updated > 0 {
+            return UpsertOutcome::Applied;
+        }
+        let inserted = conn
+            .execute(
+                VOICE_PROFILE_OCC_INSERT_SQL,
+                params![
+                    id,
+                    name,
+                    1_i64,
+                    "u1",
+                    row_version * 10,
+                    deleted_at,
+                    row_version
+                ],
+            )
+            .unwrap();
+        if inserted > 0 {
+            UpsertOutcome::Applied
+        } else {
+            UpsertOutcome::Conflict
+        }
+    }
+
+    fn profile_conn() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE voice_profile (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at INTEGER NOT NULL, \
+             user_id TEXT, updated_at INTEGER, deleted_at INTEGER, row_version INTEGER NOT NULL DEFAULT 1);",
+        )
+        .unwrap();
+        conn
+    }
+
+    // The core LUM-0057 fix: a stale device holding a pre-delete copy must NOT resurrect a
+    // newer tombstoned voiceprint.
+    #[test]
+    fn voice_profile_stale_push_over_tombstone_is_rejected() {
+        let conn = profile_conn();
+        conn.execute(
+            "INSERT INTO voice_profile (id, name, created_at, user_id, updated_at, deleted_at, row_version) \
+             VALUES ('p1', 'Ada', 1, 'u1', 50, 999, 5)",
+            [],
+        )
+        .unwrap();
+
+        let outcome = guarded_upsert_profile(&conn, "p1", "Resurrected", 3, None);
+        assert_eq!(
+            outcome,
+            UpsertOutcome::Conflict,
+            "stale push must be rejected"
+        );
+
+        let (rv, del, name): (i64, Option<i64>, String) = conn
+            .query_row(
+                "SELECT row_version, deleted_at, name FROM voice_profile WHERE id='p1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(rv, 5, "row_version unchanged");
+        assert_eq!(del, Some(999), "tombstone survives");
+        assert_eq!(name, "Ada", "name not clobbered");
+    }
+
+    #[test]
+    fn voice_profile_newer_push_applies_and_new_inserts() {
+        let conn = profile_conn();
+        conn.execute(
+            "INSERT INTO voice_profile (id, name, created_at, user_id, updated_at, deleted_at, row_version) \
+             VALUES ('p1', 'Ada', 1, 'u1', 50, NULL, 5)",
+            [],
+        )
+        .unwrap();
+
+        assert_eq!(
+            guarded_upsert_profile(&conn, "p1", "Ada Lovelace", 7, None),
+            UpsertOutcome::Applied
+        );
+        let name: String = conn
+            .query_row("SELECT name FROM voice_profile WHERE id='p1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(name, "Ada Lovelace");
+
+        assert_eq!(
+            guarded_upsert_profile(&conn, "p2", "Kai", 1, None),
+            UpsertOutcome::Applied
+        );
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM voice_profile", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
+    }
+
+    // Equal version is a conflict too (concurrent edit, neither strictly newer).
+    #[test]
+    fn voice_profile_equal_version_push_is_conflict() {
+        let conn = profile_conn();
+        conn.execute(
+            "INSERT INTO voice_profile (id, name, created_at, user_id, updated_at, deleted_at, row_version) \
+             VALUES ('p1', 'Ada', 1, 'u1', 50, NULL, 5)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            guarded_upsert_profile(&conn, "p1", "Other", 5, None),
+            UpsertOutcome::Conflict
+        );
+    }
+
+    #[test]
+    fn voice_profile_identifier_stale_push_over_tombstone_is_rejected() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE voice_profile_identifier (id TEXT PRIMARY KEY, voice_profile_id TEXT NOT NULL, \
+             vendor TEXT NOT NULL, identifier TEXT NOT NULL, created_at INTEGER NOT NULL, user_id TEXT, \
+             updated_at INTEGER, deleted_at INTEGER, row_version INTEGER NOT NULL DEFAULT 1, \
+             UNIQUE(vendor, identifier));",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO voice_profile_identifier (id, voice_profile_id, vendor, identifier, created_at, \
+             user_id, updated_at, deleted_at, row_version) \
+             VALUES ('i1', 'p1', 'speechmatics', 'S1', 1, 'u1', 50, 999, 5)",
+            [],
+        )
+        .unwrap();
+
+        // stale push at row_version 3 over remote 5
+        let updated = conn
+            .execute(
+                VOICE_PROFILE_IDENT_OCC_UPDATE_SQL,
+                params![
+                    "p1",
+                    "speechmatics",
+                    "S1",
+                    1_i64,
+                    "u1",
+                    30_i64,
+                    Option::<i64>::None,
+                    3_i64,
+                    "i1",
+                    3_i64
+                ],
+            )
+            .unwrap();
+        assert_eq!(updated, 0, "stale UPDATE affects no rows");
+        let inserted = conn
+            .execute(
+                VOICE_PROFILE_IDENT_OCC_INSERT_SQL,
+                params![
+                    "i1",
+                    "p1",
+                    "speechmatics",
+                    "S1",
+                    1_i64,
+                    "u1",
+                    30_i64,
+                    Option::<i64>::None,
+                    3_i64
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            inserted, 0,
+            "INSERT OR IGNORE ignores existing id → Conflict"
+        );
+
+        let del: Option<i64> = conn
+            .query_row(
+                "SELECT deleted_at FROM voice_profile_identifier WHERE id='i1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(del, Some(999), "identifier tombstone survives stale push");
     }
 }
