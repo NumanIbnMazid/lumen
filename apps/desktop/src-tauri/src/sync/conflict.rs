@@ -329,6 +329,36 @@ pub(crate) fn voice_profile_synced_fields_equal(
     a.name == b.name && a.user_id == b.user_id && a.deleted_at == b.deleted_at
 }
 
+/// JSON snapshot of a `voice_profile_identifier`'s synced fields for the conflict
+/// ledger (LUM-0084 slice 2B, identifier variant). Deterministic key order.
+pub(crate) fn voice_profile_identifier_conflict_snapshot(
+    row: &super::VoiceProfileIdentifierPushRow,
+) -> Vec<u8> {
+    serde_json::json!({
+        "voice_profile_id": row.voice_profile_id,
+        "vendor": row.vendor,
+        "identifier": row.identifier,
+        "user_id": row.user_id,
+        "deleted_at": row.deleted_at,
+        "row_version": row.row_version,
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// True when two `voice_profile_identifier` rows agree on every SYNCED field. Ignores
+/// `row_version` (a bump alone isn't a content change).
+pub(crate) fn voice_profile_identifier_synced_fields_equal(
+    a: &super::VoiceProfileIdentifierPushRow,
+    b: &super::VoiceProfileIdentifierPushRow,
+) -> bool {
+    a.voice_profile_id == b.voice_profile_id
+        && a.vendor == b.vendor
+        && a.identifier == b.identifier
+        && a.user_id == b.user_id
+        && a.deleted_at == b.deleted_at
+}
+
 /// Local `row_version` that wins Turso OCC after the user picks "keep this device".
 /// Remote upsert uses `WHERE row_version < push_version - 1`, so we must push strictly
 /// above `remote_version + 1`.
@@ -571,6 +601,43 @@ mod tests {
         assert_ne!(
             voice_profile_conflict_snapshot(&vp("Ada", Some("u1"), None, 3)),
             voice_profile_conflict_snapshot(&vp("Ada", Some("u1"), Some(999), 3))
+        );
+    }
+
+    fn vpi(
+        vendor: &str,
+        identifier: &str,
+        deleted_at: Option<i64>,
+        rv: i64,
+    ) -> crate::sync::VoiceProfileIdentifierPushRow {
+        crate::sync::VoiceProfileIdentifierPushRow {
+            id: "i1".into(),
+            voice_profile_id: "p1".into(),
+            vendor: vendor.into(),
+            identifier: identifier.into(),
+            created_at: 1,
+            user_id: Some("u1".into()),
+            updated_at: Some(10),
+            deleted_at,
+            row_version: rv,
+        }
+    }
+
+    #[test]
+    fn voice_profile_identifier_equality_and_snapshot() {
+        // Same synced fields, different row_version → equal (converged).
+        assert!(voice_profile_identifier_synced_fields_equal(
+            &vpi("speechmatics", "S1", None, 2),
+            &vpi("speechmatics", "S1", None, 8)
+        ));
+        // A tombstone difference → not equal + shows in the snapshot.
+        assert!(!voice_profile_identifier_synced_fields_equal(
+            &vpi("speechmatics", "S1", None, 2),
+            &vpi("speechmatics", "S1", Some(999), 2)
+        ));
+        assert_ne!(
+            voice_profile_identifier_conflict_snapshot(&vpi("speechmatics", "S1", None, 2)),
+            voice_profile_identifier_conflict_snapshot(&vpi("speechmatics", "S1", Some(999), 2))
         );
     }
 }

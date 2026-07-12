@@ -1333,23 +1333,71 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
                 succeeded.push((voice_profile_identifier_table.to_string(), snap.id.clone()))
             }
             Ok(super::UpsertOutcome::Conflict) => {
-                // LUM-0083: remote is newer; revert to pending and retry after pull rebase.
-                log::warn!(
-                    "cloud sync push voice_profile_identifier {}: OCC conflict (row_version={}); will retry after pull",
-                    snap.id,
-                    snap.row_version
-                );
-                let dbf = db.clone();
-                let key = vec![(voice_profile_identifier_table.to_string(), snap.id.clone())];
-                tokio::task::spawn_blocking(move || {
-                    dbf.sync_revert_in_flight_to_pending_push(
-                        &key,
-                        "Push conflict: remote is newer; retrying.",
-                    )
-                })
+                // LUM-0084 2B/2C-2 (identifier variant, mirrors voice_profile): fetch remote
+                // → converged fields → ack (breaks the loop); genuine divergence → record a
+                // sync_conflict + accept remote + ack; failed fetch → retry.
+                let remote = super::turso::fetch_voice_profile_identifier_by_id_remote(
+                    &remote_conn,
+                    &snap.id,
+                )
                 .await
-                .map_err(|e2| format!("revert after conflict join: {e2}"))?
-                .map_err(|e2| format!("revert after conflict: {e2}"))?;
+                .ok()
+                .flatten();
+                match remote {
+                    Some(r)
+                        if super::conflict::voice_profile_identifier_synced_fields_equal(
+                            &snap, &r,
+                        ) =>
+                    {
+                        log::info!(
+                            "cloud sync push voice_profile_identifier {}: converged with remote (v{}); clearing pending",
+                            snap.id,
+                            r.row_version
+                        );
+                        succeeded
+                            .push((voice_profile_identifier_table.to_string(), snap.id.clone()));
+                    }
+                    Some(r) => {
+                        log::warn!(
+                            "cloud sync push voice_profile_identifier {}: OCC conflict recorded (local v{} vs remote v{})",
+                            snap.id,
+                            snap.row_version,
+                            r.row_version
+                        );
+                        let dbf = db.clone();
+                        let (local_row, remote_row) = (snap.clone(), r.clone());
+                        tokio::task::spawn_blocking(move || {
+                            dbf.record_voice_profile_identifier_conflict(
+                                &local_row,
+                                &remote_row,
+                                crate::db::now_ms(),
+                            )
+                        })
+                        .await
+                        .map_err(|e2| format!("record vpi conflict join: {e2}"))?
+                        .map_err(|e2| format!("record vpi conflict: {e2}"))?;
+                        succeeded
+                            .push((voice_profile_identifier_table.to_string(), snap.id.clone()));
+                    }
+                    None => {
+                        log::warn!(
+                            "cloud sync push voice_profile_identifier {}: OCC conflict but remote fetch empty; will retry",
+                            snap.id
+                        );
+                        let dbf = db.clone();
+                        let key =
+                            vec![(voice_profile_identifier_table.to_string(), snap.id.clone())];
+                        tokio::task::spawn_blocking(move || {
+                            dbf.sync_revert_in_flight_to_pending_push(
+                                &key,
+                                "Push conflict: could not read remote; retrying.",
+                            )
+                        })
+                        .await
+                        .map_err(|e2| format!("revert after conflict join: {e2}"))?
+                        .map_err(|e2| format!("revert after conflict: {e2}"))?;
+                    }
+                }
             }
             Err(e) => {
                 log::warn!(
