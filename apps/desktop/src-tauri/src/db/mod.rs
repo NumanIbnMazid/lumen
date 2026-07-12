@@ -3805,6 +3805,33 @@ impl DbHandle {
         Ok(())
     }
 
+    /// Records a `voice_profile` push conflict in the `sync_conflict` ledger (LUM-0084
+    /// slice 2B): a NULL-`meeting_id` row keyed by the profile id, with JSON snapshots of
+    /// the local + remote synced fields as the conflict blobs (for the resolution UI,
+    /// LUM-0085). Called from the push tick's OCC-`Conflict` arm only when the two rows
+    /// genuinely diverge (the converged case clears pending without a ledger row).
+    pub(crate) fn record_voice_profile_conflict(
+        &self,
+        local: &crate::sync::VoiceProfilePushRow,
+        remote: &crate::sync::VoiceProfilePushRow,
+        observed_at: i64,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        let local_blob = crate::sync::conflict::voice_profile_conflict_snapshot(local);
+        let remote_blob = crate::sync::conflict::voice_profile_conflict_snapshot(remote);
+        crate::sync::conflict::record_sync_conflict_row(
+            &conn,
+            "voice_profile",
+            None,
+            &local.id,
+            local.row_version,
+            remote.row_version,
+            &local_blob,
+            &remote_blob,
+            observed_at,
+        )
+    }
+
     pub(crate) fn apply_voice_profile_identifier_from_remote_pull_conn(
         conn: &Connection,
         row: &crate::sync::VoiceProfileIdentifierPushRow,
@@ -9998,14 +10025,13 @@ mod overlapping_schema_migration_tests {
         use super::DbHandle;
         use crate::sync::conflict;
         let db = DbHandle::open_in_memory().unwrap();
-        db.insert_meeting("m1").unwrap();
         let conn = db.conn.lock().unwrap();
 
-        // A conflict whose row_key ("vp-1") differs from the FK meeting_id ("m1").
+        // A non-meeting (voice_profile) conflict: meeting_id is NULL, scoped by row_key.
         conflict::record_sync_conflict_row(
             &conn,
             "voice_profile",
-            "m1",
+            None,
             "vp-1",
             1,
             2,
@@ -10026,13 +10052,24 @@ mod overlapping_schema_migration_tests {
             (tbl.as_str(), rk.as_str(), lv),
             ("voice_profile", "vp-1", 1)
         );
+        let meeting_id: Option<String> = conn
+            .query_row(
+                "SELECT meeting_id FROM sync_conflict WHERE row_key = 'vp-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            meeting_id, None,
+            "non-meeting conflict stores NULL meeting_id"
+        );
 
         // A second record for the same (table, row_key) UPDATES the existing unresolved
         // row (no duplicate).
         conflict::record_sync_conflict_row(
             &conn,
             "voice_profile",
-            "m1",
+            None,
             "vp-1",
             3,
             4,
@@ -10071,6 +10108,42 @@ mod overlapping_schema_migration_tests {
             )
             .unwrap();
         assert_eq!(resolved, Some(300));
+    }
+
+    // LUM-0084 slice 2B: the DbHandle wrapper records a voice_profile push conflict as a
+    // NULL-meeting_id sync_conflict row keyed by the profile id, with JSON-snapshot blobs.
+    #[test]
+    fn record_voice_profile_conflict_writes_null_meeting_ledger_row() {
+        use super::DbHandle;
+        use crate::sync::VoiceProfilePushRow;
+        let mk = |name: &str, rv: i64| VoiceProfilePushRow {
+            id: "p1".into(),
+            name: name.into(),
+            created_at: 1,
+            user_id: Some("u1".into()),
+            updated_at: Some(rv * 10),
+            deleted_at: None,
+            row_version: rv,
+        };
+        let db = DbHandle::open_in_memory().unwrap();
+        db.record_voice_profile_conflict(&mk("Local", 3), &mk("Remote", 5), 777)
+            .unwrap();
+
+        let conn = db.conn.lock().unwrap();
+        let (tbl, rk, mid, lv, rv, lblob): (String, String, Option<String>, i64, i64, Vec<u8>) = conn
+            .query_row(
+                "SELECT table_name, row_key, meeting_id, local_version, remote_version, local_blob \
+                 FROM sync_conflict WHERE row_key = 'p1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .unwrap();
+        assert_eq!(tbl, "voice_profile");
+        assert_eq!(rk, "p1");
+        assert_eq!(mid, None, "voice_profile conflict has no meeting");
+        assert_eq!((lv, rv), (3, 5));
+        // The local blob is the JSON snapshot carrying the local name.
+        assert!(String::from_utf8_lossy(&lblob).contains("\"name\":\"Local\""));
     }
 
     // LUM-0084 slice 2: the guarded recreation relaxes sync_conflict.meeting_id to
