@@ -250,6 +250,25 @@ export class PostgresStore implements ControlPlaneStore {
       alter table public.app_user
         add column if not exists byok_enabled boolean not null default false
     `);
+    // usage_event columns the read path selects BY NAME (aggregateUsageFromEvents,
+    // the revenue / top-cost queries). A DB created before these were added throws
+    // `column "in_tokens" does not exist` from those SELECTs — which 500'd
+    // /admin/users for the whole page (LUM-0099). Idempotent + nullable (no backfill,
+    // no default): a strict no-op when already present, so it can't harm a current DB.
+    // One column per statement, mirroring the proven `app_user`/`app_config` patches above.
+    await this.pool.query(
+      'alter table public.usage_event add column if not exists billable_seconds integer'
+    );
+    await this.pool.query(
+      'alter table public.usage_event add column if not exists in_tokens integer'
+    );
+    await this.pool.query(
+      'alter table public.usage_event add column if not exists out_tokens integer'
+    );
+    await this.pool.query(
+      'alter table public.usage_event add column if not exists est_cost_usd numeric'
+    );
+    await this.pool.query('alter table public.usage_event add column if not exists metadata jsonb');
     // Drop the stale provider CHECK (in ('speechmatics','assemblyai')). The
     // vendor registry now routes to soniox/elevenlabs/etc, and the provider
     // value is app-controlled from that registry — a hardcoded CHECK just
