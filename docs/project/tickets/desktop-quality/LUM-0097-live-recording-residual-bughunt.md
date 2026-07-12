@@ -1,6 +1,6 @@
 # LUM-0097 — Live-recording flow: residual bug-hunt findings
 
-**Status:** Todo
+**Status:** In Progress — the two Med findings (#1 overlay scroll-back, #2 idle reconcile) FIXED (iter 29); #3–#5 (Low) remain
 **Track:** desktop-quality
 **Priority:** P2
 **Owner:** Unassigned
@@ -12,7 +12,7 @@ Files: `hooks/useRecording.ts`, `components/TranscriptOverlay.tsx`, `components/
 
 ## Findings (verified by code trace; not yet fixed)
 
-### 1. [Med] `TranscriptOverlay` force-scrolls to the bottom on every caption — can't read scroll-back
+### 1. [Med] ✅ FIXED (iter 29) — `TranscriptOverlay` force-scrolled to the bottom on every caption — can't read scroll-back
 `components/TranscriptOverlay.tsx` — `atBottomRef = useRef(true)` is NEVER updated (the scroll container has
 no `onScroll`/`onWheel`), and it passes `isLiveTailFollowMode` hard-coded `true` into
 `LiveTranscriptCaptionCore`. So the live-tail follow fires unconditionally: scrolling up to re-read an
@@ -20,7 +20,7 @@ earlier line yanks the view back to the bottom on the next partial/final. **Fix:
 handler that maintains `atBottomRef` from `distanceFromBottom(el)`, matching `LiveTranscript`'s
 `handleScroll`/`handleWheel`.
 
-### 2. [Low-Med] Idle UI never reconciles to a truly-active backend recording
+### 2. [Low-Med] ✅ FIXED (iter 29) — Idle UI never reconciled to a truly-active backend recording
 `hooks/useRecording.ts` — the only `idle→recording` reconciliation is the one-shot `is_recording_active`
 check in `startGlobalListeners`; the `meetingIdPollTimer` only runs when status is `recording`/`paused`. If
 the store believes `idle` while the backend is actually recording (e.g. `start()` hit the `already

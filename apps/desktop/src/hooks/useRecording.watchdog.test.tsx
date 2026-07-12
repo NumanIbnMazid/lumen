@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const eventListeners = new Map<string, Set<(event: { payload: unknown }) => void>>();
 const coreInvokeCalls: string[] = [];
 let isRecordingActive = false;
+let activeMeetingId: string | null = null;
 
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn((cmd: string) => {
@@ -22,6 +23,7 @@ vi.mock('@tauri-apps/api/core', () => ({
       case 'is_recording_active':
         return Promise.resolve(isRecordingActive);
       case 'get_active_meeting_id':
+        return Promise.resolve(activeMeetingId);
       case 'get_active_transcription_backend':
         return Promise.resolve(null);
       default:
@@ -57,8 +59,7 @@ function Probe() {
 
 async function micro() {
   await act(async () => {
-    await Promise.resolve();
-    await Promise.resolve();
+    for (let i = 0; i < 6; i++) await Promise.resolve();
   });
 }
 
@@ -72,6 +73,7 @@ describe('useRecording stop watchdog + start re-entrancy', () => {
     eventListeners.clear();
     coreInvokeCalls.length = 0;
     isRecordingActive = false;
+    activeMeetingId = null;
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -82,6 +84,29 @@ describe('useRecording stop watchdog + start re-entrancy', () => {
     container.remove();
     vi.useRealTimers();
     vi.clearAllMocks();
+  });
+
+  // NOTE: the useRecording store is a module singleton whose state persists across
+  // tests. This one runs FIRST so it sees the pristine initial 'idle' state.
+  it('reconciles idle→recording when the backend is actually recording', async () => {
+    await act(async () => {
+      root.render(<Probe />);
+    });
+    await micro();
+    expect(latest?.status).toBe('idle');
+
+    // Backend is recording, but the UI is stuck idle (the desync).
+    isRecordingActive = true;
+    activeMeetingId = 'meeting-live';
+
+    // The 1200ms meeting-id poll should now reconcile from idle.
+    await act(async () => {
+      vi.advanceTimersByTime(1200);
+    });
+    await micro();
+
+    expect(latest?.status).toBe('recording');
+    expect(latest?.meetingId).toBe('meeting-live');
   });
 
   it('un-sticks "Stopping…" via the watchdog when recording-stopped is dropped', async () => {
