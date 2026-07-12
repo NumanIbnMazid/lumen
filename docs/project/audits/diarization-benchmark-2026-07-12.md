@@ -80,12 +80,24 @@ so a future regression that crashes segmentation/engine on empty input is caught
 
 ## Real-recording run (2026-07-12)
 
-Ran the harness over 3 real encrypted recordings from `~/Workspace/Lumen-Recordings`
-(109 total) via `LUMEN_EVAL_DIR=<dir> LUMEN_EVAL_MAX_FILES=3` — this exercises the
-**full path including `.wav.enc` decryption** with the dev key, headless. Result: no
-crashes, no decrypt errors, plausible counts (6 / 2 / 1 clusters), sweep↔production
-parity OK on every file. Same short-turn-singleton pattern as the samples (consolidates
-live). Confirms the pipeline is robust on real user data, not just clean test clips.
+Ran the harness over real encrypted recordings from `~/Workspace/Lumen-Recordings`
+(109 total) via `LUMEN_EVAL_DIR=<dir> LUMEN_EVAL_MAX_FILES=N` — exercises the **full
+path including `.wav.enc` decryption** with the dev key, headless.
+
+**Batch of 10 (`SEG=pyannote`): 0 panics, 0 errors, sweep↔production parity OK on every
+file.** Greedy production-engine counts: 6, 2, 1, 3, 5, 6, 2, 8, 7, 6 — e.g.
+`[37,4,3,1,1,1,1,1]`, `[35,3,2,1,1,1,1]`. Confirms the pipeline is robust on real user
+data (decrypt → segment → embed → cluster), not just clean test clips.
+
+**Observation that reinforces a prior recommendation:** almost every real recording
+shows a few substantial clusters + a **tail of size-1 singletons** (short turns). That
+tail is exactly what the live LUM-0070 per-fold consolidation is designed to merge —
+but the offline harness's `production-engine` count (greedy `assign_turn_acoustically`)
+runs *before* consolidation, so it systematically over-counts by that tail. So the raw
+benchmark count is not the shippable speaker count. This is real-data motivation for a
+`der_eval` mode that also runs the consolidation pass (flagged earlier; owner's lane) —
+without it, real-recording cluster counts can't be read as final.
+
 The benchmark script targets `test-data/` with known truth; for real recordings use the
 harness directly (`LUMEN_EVAL_DIR`) since there are no ground-truth labels.
 
