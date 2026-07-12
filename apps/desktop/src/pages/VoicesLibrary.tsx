@@ -10,6 +10,7 @@ import { formatDuration, formatSessionDate } from '../hooks/useSessions.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
 import { pluralize } from '../lib/pluralize.js';
+import { hasDuplicateProfileName } from '../lib/voiceProfileNames.js';
 
 interface VoiceLibraryProfile {
   id: string;
@@ -140,7 +141,7 @@ export function VoicesLibraryPage() {
     };
   }, [profiles]);
 
-  const loadProfileDetails = useCallback(async (profileId: string) => {
+  const loadProfileDetails = useCallback(async (profileId: string, isActive: () => boolean) => {
     const sessionsR = await invokeWithFeedback<VoiceProfileSession[]>(
       'get_voice_profile_sessions',
       {
@@ -155,6 +156,10 @@ export function VoicesLibraryPage() {
         voiceProfileId: profileId,
       }
     );
+    // A slower load for a previously-selected profile must not overwrite the
+    // panel after the user has switched to another profile (data would then
+    // mismatch the header — and Unlink/navigate would act on the wrong voice).
+    if (!isActive()) return;
     if (!sessionsR.ok || !speakersR.ok) {
       setSessions([]);
       setSpeakers([]);
@@ -205,25 +210,36 @@ export function VoicesLibraryPage() {
       setSpeakers([]);
       return;
     }
+    let active = true;
     setLoadingSessions(true);
     setLoadingSpeakers(true);
-    loadProfileDetails(selectedId)
+    loadProfileDetails(selectedId, () => active)
       .catch(() => {
+        if (!active) return;
         setSessions([]);
         setSpeakers([]);
       })
       .finally(() => {
+        if (!active) return;
         setLoadingSessions(false);
         setLoadingSpeakers(false);
       });
+    return () => {
+      active = false;
+    };
   }, [selectedId, loadProfileDetails]);
 
+  // Reset the rename draft, merge query, and detail pagination on profile SWITCH
+  // (keyed on selectedId, not selected.name): renaming the current profile must
+  // not reset your sessions/speakers pagination, and switching between two
+  // same-named profiles must still reset a half-typed rename draft.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional — run only on profile switch
   useEffect(() => {
     setDraftName(selected?.name ?? '');
     setMergeQuery('');
     setSessionsPage(1);
     setSpeakersPage(1);
-  }, [selected?.name]);
+  }, [selectedId]);
 
   useEffect(() => {
     if (!selected || !profiles.some((p) => p.id === mergeTargetId && p.id !== selected.id)) {
@@ -236,6 +252,13 @@ export function VoicesLibraryPage() {
     if (!selected || renaming) return;
     const nextName = draftName.trim();
     if (!nextName || nextName === selected.name) return;
+    // Block a collision: two profiles with the same name are indistinguishable in
+    // the list, the merge picker, and the transcript speaker picker.
+    if (hasDuplicateProfileName(profiles, selected.id, nextName)) {
+      setActionError(`Another profile is already named “${nextName}”.`);
+      setActionMessage(null);
+      return;
+    }
     setRenaming(true);
     setActionError(null);
     setActionMessage(null);
@@ -356,7 +379,8 @@ export function VoicesLibraryPage() {
       setSpeakers((prev) => prev.filter((sp) => sp.speakerId !== speaker.speakerId));
       void reloadProfiles();
       if (selectedId) {
-        await loadProfileDetails(selectedId);
+        // Explicit refresh of the current selection after an unlink — always apply.
+        await loadProfileDetails(selectedId, () => true);
       }
       setActionMessage(`Unlinked "${speaker.speakerName ?? speaker.speakerLabel}".`);
     }
@@ -527,7 +551,10 @@ export function VoicesLibraryPage() {
                   page={pagedProfiles.page}
                   totalPages={pagedProfiles.totalPages}
                   pageSize={profilesPageSize}
-                  onPageSizeChange={setProfilesPageSize}
+                  onPageSizeChange={(s) => {
+                    setProfilesPageSize(s);
+                    setProfilesPage(1);
+                  }}
                   onPrev={() => setProfilesPage((p) => Math.max(1, p - 1))}
                   onNext={() => setProfilesPage((p) => Math.min(pagedProfiles.totalPages, p + 1))}
                 />
@@ -686,7 +713,10 @@ export function VoicesLibraryPage() {
                           page={pagedSessions.page}
                           totalPages={pagedSessions.totalPages}
                           pageSize={sessionsPageSize}
-                          onPageSizeChange={setSessionsPageSize}
+                          onPageSizeChange={(s) => {
+                            setSessionsPageSize(s);
+                            setSessionsPage(1);
+                          }}
                           onPrev={() => setSessionsPage((p) => Math.max(1, p - 1))}
                           onNext={() =>
                             setSessionsPage((p) => Math.min(pagedSessions.totalPages, p + 1))
@@ -754,7 +784,10 @@ export function VoicesLibraryPage() {
                           page={pagedSpeakers.page}
                           totalPages={pagedSpeakers.totalPages}
                           pageSize={speakersPageSize}
-                          onPageSizeChange={setSpeakersPageSize}
+                          onPageSizeChange={(s) => {
+                            setSpeakersPageSize(s);
+                            setSpeakersPage(1);
+                          }}
                           onPrev={() => setSpeakersPage((p) => Math.max(1, p - 1))}
                           onNext={() =>
                             setSpeakersPage((p) => Math.min(pagedSpeakers.totalPages, p + 1))
