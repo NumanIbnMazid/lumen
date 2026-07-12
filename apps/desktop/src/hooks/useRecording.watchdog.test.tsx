@@ -1,0 +1,141 @@
+// @vitest-environment happy-dom
+import { act } from 'react';
+import { type Root, createRoot } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const eventListeners = new Map<string, Set<(event: { payload: unknown }) => void>>();
+const coreInvokeCalls: string[] = [];
+let isRecordingActive = false;
+
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: vi.fn((cmd: string) => {
+    coreInvokeCalls.push(cmd);
+    switch (cmd) {
+      case 'start_recording':
+        return Promise.resolve({
+          meetingId: 'meeting-b',
+          systemAudioActive: false,
+          systemAudioWarning: null,
+        });
+      case 'is_recording_active':
+        return Promise.resolve(isRecordingActive);
+      case 'get_active_meeting_id':
+      case 'get_active_transcription_backend':
+        return Promise.resolve(null);
+      default:
+        return Promise.resolve(undefined);
+    }
+  }),
+}));
+
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn((event: string, handler: (event: { payload: unknown }) => void) => {
+    const set = eventListeners.get(event) ?? new Set<(event: { payload: unknown }) => void>();
+    set.add(handler);
+    eventListeners.set(event, set);
+    return Promise.resolve(() => eventListeners.get(event)?.delete(handler));
+  }),
+}));
+
+vi.mock('../lib/globalErrorHandlers.js', () => ({ presentAppError: vi.fn() }));
+vi.mock('../lib/invokeWithFeedback.js', () => ({
+  invokeWithFeedback: vi.fn(async <T,>(cmd: string) => {
+    coreInvokeCalls.push(cmd);
+    return { ok: true, data: undefined as T };
+  }),
+}));
+
+import { useRecording } from './useRecording.js';
+
+let latest: ReturnType<typeof useRecording> | null = null;
+function Probe() {
+  latest = useRecording();
+  return null;
+}
+
+async function micro() {
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+}
+
+describe('useRecording stop watchdog + start re-entrancy', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    latest = null;
+    eventListeners.clear();
+    coreInvokeCalls.length = 0;
+    isRecordingActive = false;
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+    vi.useRealTimers();
+    vi.clearAllMocks();
+  });
+
+  it('un-sticks "Stopping…" via the watchdog when recording-stopped is dropped', async () => {
+    await act(async () => {
+      root.render(<Probe />);
+    });
+    await micro();
+    await act(async () => {
+      await latest?.start();
+    });
+    expect(latest?.status).toBe('recording');
+
+    // Stop, but the `recording-stopped` event NEVER fires (dropped).
+    await act(async () => {
+      void latest?.stop();
+    });
+    await micro();
+    expect(latest?.status).toBe('stopping');
+
+    // Watchdog fires; backend confirms not recording → force stopped, then idle.
+    isRecordingActive = false;
+    await act(async () => {
+      vi.advanceTimersByTime(4000);
+    });
+    await micro();
+    expect(latest?.status).toBe('stopped');
+
+    await act(async () => {
+      vi.advanceTimersByTime(1500);
+    });
+    await micro();
+    expect(latest?.status).toBe('idle');
+
+    // stoppingInFlight was cleared, so a fresh Start works (not blocked).
+    await act(async () => {
+      await latest?.start();
+    });
+    expect(latest?.status).toBe('recording');
+  });
+
+  it('does not fire a second start_recording on a double-click during a slow start', async () => {
+    await act(async () => {
+      root.render(<Probe />);
+    });
+    await micro();
+
+    await act(async () => {
+      const p1 = latest?.start();
+      const p2 = latest?.start(); // second click while the first is in flight → guarded
+      await Promise.all([p1, p2]);
+    });
+
+    const startCount = coreInvokeCalls.filter((c) => c === 'start_recording').length;
+    expect(startCount).toBe(1);
+    expect(latest?.status).toBe('recording');
+  });
+});
