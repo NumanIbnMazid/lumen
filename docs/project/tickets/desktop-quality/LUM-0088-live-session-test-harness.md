@@ -41,7 +41,24 @@ must be impossible in release. BYOK (option 1) avoids this and is preferred.
 - One vendor exercised live via BYOK; transcript + diarization render.
 - `scripts/diarization-benchmark.sh` (or a sibling) can A/B two vendors on a clip.
 
+## Scope correction (2026-07-12 iteration 26) — file-as-mic alone does NOT repro LUM-0089
+
+The /investigate root-cause pass on LUM-0089 (see that ticket) showed the cross-vendor identity bug
+lives in the **Soniox relay hop**: the relay can desync Soniox's segment clock from the local tap,
+starving the vendor-agnostic acoustic engine. A file-as-mic source feeds the local tap + local
+diarization (so it DOES reproduce LUM-0091 turn-boundary behavior headlessly), but it drives the tap
+directly — it cannot reproduce a **relay-side** reconnect/backpressure drop. To repro LUM-0089/0090
+this harness must also **exercise the relay path** (real or faked Soniox relay) and be able to inject a
+relay reconnect / uplink stall. Split the harness accordingly:
+- **Tier 1 (headless, no vendor):** file-as-mic → local acoustic engine + `der_eval` → LUM-0091 +
+  local identity. Buildable + verifiable now.
+- **Tier 2 (relay):** file-as-mic → BYOK Soniox **via the relay**, with a reconnect/stall injector →
+  LUM-0089 + LUM-0090. Needs a live/fake relay; the caption-lag gauge (shipped, see LUM-0089/0090) is
+  the measurement surface.
+
 ## Notes / updates
 
 - 2026-07-12 — Ticket + design doc created (autopilot). Blockers traced: no file-input
   path, no auth bypass. `scripts/diarization-benchmark.sh` covers the local half now.
+- 2026-07-12 iteration 26 — Scope corrected (above): LUM-0089 is a relay-hop bug; Tier-1 file-as-mic
+  won't catch it. Shipped the caption-lag gauge as the Tier-2 measurement surface ahead of the harness.

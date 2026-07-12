@@ -8,8 +8,15 @@ interface AcousticDiagnostics {
   segmenterLoaded: boolean;
   turnsEmbedded: number;
   extractMisses: number;
+  /** Live caption lag (ms): tap stream position − latest vendor final end. -1 = none yet. */
+  lastStreamLagMs: number;
+  /** Worst caption lag this session (ms). Sustained high = Soniox relay clock desync. -1 = none yet. */
+  maxStreamLagMs: number;
   voicesLoaded: number;
 }
+
+/** Caption lag over ~1.5s reads as sluggish; the owner reported 8-9s on Soniox. */
+const LAG_WARN_MS = 1500;
 
 /**
  * Live readout of whether on-device speaker identification is actually running.
@@ -75,6 +82,19 @@ export function AcousticEngineDiagnostics() {
               title="Turns the engine could not embed because the tap had no audio for the vendor's timestamps. High vs embedded = the engine is starved (tap/vendor clock mismatch) and identity falls back to vendor labels."
             >
               {diag.extractMisses} missed
+            </span>
+          ) : null}
+          {diag.lastStreamLagMs >= 0 ? (
+            <span
+              className={`lumen-pill px-2 py-0.5 text-[10px] lumen-tabular-nums ${
+                diag.maxStreamLagMs >= LAG_WARN_MS ? 'lumen-pill-warn' : 'lumen-pill-neutral'
+              }`}
+              title="Caption lag: how far behind live the captions are (tap stream position − latest vendor final). A sustained high peak is the Soniox relay clock desync behind cross-vendor identity gaps + turn mislabels (LUM-0089/0090/0091)."
+            >
+              {(diag.lastStreamLagMs / 1000).toFixed(1)}s lag
+              {diag.maxStreamLagMs >= LAG_WARN_MS
+                ? ` · peak ${(diag.maxStreamLagMs / 1000).toFixed(1)}s`
+                : ''}
             </span>
           ) : null}
         </>

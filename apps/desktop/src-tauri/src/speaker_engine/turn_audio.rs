@@ -84,6 +84,17 @@ impl TurnAudioTap {
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
     }
+
+    /// Stream position in ms: total audio ever drained-and-sent to the vendor.
+    /// Shares the vendors' segment clock (sample 0 == first sample sent), so
+    /// `stream_end_ms() - final.end_ms` is the lag between what the tap has
+    /// streamed and what the vendor has finalized — the live caption latency
+    /// (LUM-0090) and, when it drifts upward and stays there, the relay-hop
+    /// clock desync that starves the acoustic engine (LUM-0089 / LUM-0091).
+    pub fn stream_end_ms(&self) -> i64 {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        ((st.total.saturating_mul(1000)) / self.sample_rate.max(1) as u64) as i64
+    }
 }
 
 #[cfg(test)]
@@ -103,6 +114,21 @@ mod tests {
         // Degenerate ranges.
         assert!(tap.extract_range_ms(-5, 10).is_none());
         assert!(tap.extract_range_ms(50, 50).is_none());
+    }
+
+    #[test]
+    fn stream_end_ms_tracks_total_drained() {
+        // 1 kHz rate → 1 sample per ms, so stream_end_ms == samples pushed.
+        let tap = TurnAudioTap::new(1000, 10);
+        assert_eq!(tap.stream_end_ms(), 0);
+        tap.push(&(0..250).map(|i| i as i16).collect::<Vec<_>>());
+        assert_eq!(tap.stream_end_ms(), 250);
+        // Eviction advances start_sample but NOT the stream position: the tap
+        // clock must keep pace with the vendor stream even after the window
+        // rolls, so a vendor-vs-tap lag stays meaningful across a long session.
+        let tap = TurnAudioTap::new(1000, 2); // 2000-sample window
+        tap.push(&(0..5000).map(|i| i as i16).collect::<Vec<_>>());
+        assert_eq!(tap.stream_end_ms(), 5000);
     }
 
     #[test]

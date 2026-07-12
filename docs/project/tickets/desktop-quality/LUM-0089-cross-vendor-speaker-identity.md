@@ -40,6 +40,33 @@ id. Candidate root causes (need live disambiguation):
 3. The **relay (Soniox) path** doesn't feed `embedding_for_speaker` the same way the Speechmatics path
    does (tap/clock alignment, LUM-0063), so no embedding is available to stamp/compare.
 
+## Root-cause narrowing (autopilot /investigate, 2026-07-12 iteration 26) — candidate #3 elevated
+
+Tracing the tap→vendor clock end-to-end makes candidate **#3 (relay clock desync)** the most likely
+dominant cause, and unifies LUM-0089 + LUM-0090 + LUM-0091 under one mechanism:
+
+- The acoustic engine is genuinely vendor-agnostic (`embedding_worker.rs` feeds every vendor off the
+  same local mic tap; no vendor branch). So identity SHOULD cross vendors — *if the engine gets fed*.
+- The engine slices the tap with the **vendor's** `[start_ms, end_ms]` (`turn_audio.rs:extract_range_ms`).
+  The LUM-0063 invariant "tap sample 0 == first sample sent to the vendor" is enforced **only at the
+  desktop drain boundary** (`audio/buffer.rs:feed_tap`, on `try_drain_chunk`/`drain_all`).
+- For **direct** vendors (Speechmatics/ElevenLabs) "sent to the vendor" == the WS send, so tap-clock ==
+  vendor-clock. For **Soniox** — the server-proxied **relay** vendor (LUM-0062) — "sent to the vendor"
+  means *sent to the Lumen API relay*, which then forwards to Soniox. Any relay-side reconnect / uplink
+  backpressure drop desyncs Soniox's segment clock from the tap **for the rest of the session**
+  (intermittent — matches the owner's "sometimes"). A *small* lag makes `extract_range_ms` read the
+  **wrong earlier window** — a silent poisoned embedding that `extract_misses` never counts (the window
+  still exists, it's just the wrong audio) → the acoustic engine is starved/poisoned on Soniox →
+  identity falls back to Soniox's per-vendor labels → **no cross-vendor unity**. The same desync
+  mislabels turn boundaries (LUM-0091) and *is* the multi-second caption lag (LUM-0090).
+
+**New instrument shipped this iteration (measurement only, no behavior change):** a caption-lag gauge —
+`AcousticDiagnostics.lastStreamLagMs` / `maxStreamLagMs` = tap stream position − latest vendor final
+end (`turn_audio.rs:stream_end_ms`, `embedding_worker.rs:record_stream_lag`), surfaced in the
+Acoustic-engine diagnostics pill. **Live confirmation recipe:** run a Soniox live session and watch the
+pill — a `maxStreamLagMs` that climbs into multi-second and STAYS high (vs a transient spike that
+recovers) confirms the relay desync as the LUM-0089 root cause. Speechmatics should stay sub-second.
+
 ## Why not fixed inline
 
 Per the /investigate Iron Law (never ship a fix you can't verify) and the standing rule to *surface,
