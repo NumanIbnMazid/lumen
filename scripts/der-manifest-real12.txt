@@ -1,0 +1,16 @@
+# 12 real-human single-speaker public-domain speeches (Wikimedia Commons).
+# Auto-downloaded + cached by der-nspeaker-benchmark.sh. Sample 14s from 60s in
+# to skip announcer intros / applause. Accents: US/Jamaican/English/Scottish; 2 female.
+# LABEL|SOURCE_URL|START_SECONDS|DURATION_SECONDS
+jfk-berlin|https://upload.wikimedia.org/wikipedia/commons/3/3a/Jfk_berlin_address_high.ogg|60|14
+nixon-resign|https://upload.wikimedia.org/wikipedia/commons/e/e6/Nixon_resignation_audio_with_buzz_removed.ogg|60|14
+truman-victory|https://upload.wikimedia.org/wikipedia/commons/0/09/Harry_S._Truman_1948_Victory_speech.ogg|60|14
+coolidge-war|https://upload.wikimedia.org/wikipedia/commons/c/cc/America_and_the_War_%28Calvin_Coolidge%29.ogg|60|14
+booker-washington|https://upload.wikimedia.org/wikipedia/commons/a/a5/Booker_T._Washington_reading_an_excerpt_from_his_1895_Atlanta_Compromise_speech.mp3|60|14
+marcus-garvey|https://upload.wikimedia.org/wikipedia/commons/7/7c/Marcus_Garvey%2C_speech%2C_1921.ogg|60|14
+robinson-female|https://upload.wikimedia.org/wikipedia/commons/5/54/Safeguard_America%21_%28Corinne_Roosevelt_Robinson%29.ogg|60|14
+lansbury-uk|https://upload.wikimedia.org/wikipedia/commons/4/42/George_Lansbury_Speech_from_Lansbury%27s_Labour_Weekly.ogg|60|14
+macdonald-scot|https://upload.wikimedia.org/wikipedia/commons/a/a7/Ramsey_MacDonald_Speech_from_Lansbury%27s_Labour_Weekly.ogg|60|14
+harding-league|https://upload.wikimedia.org/wikipedia/commons/6/6a/League_of_Nations_%28Warren_G._Harding%29.ogg|60|14
+bryan-republic|https://upload.wikimedia.org/wikipedia/commons/3/30/Bryan_-_The_Ideal_Republic.ogg|60|14
+reagan-choosing|https://upload.wikimedia.org/wikipedia/commons/b/b6/A_Time_for_Choosing.ogg|60|14
