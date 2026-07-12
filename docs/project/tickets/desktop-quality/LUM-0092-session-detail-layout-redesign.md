@@ -70,6 +70,19 @@ AI Assistant:
 - Rethink the entry point + panel UX; clarify availability (live vs. recorded) and make invocation +
   conversation flow intuitive. Evaluate live before redesigning.
 
+## Progress — Slice 1: transcript is now the hero (loopdriver iter 5)
+
+The #1 complaint (transcript buried) is addressed: **Conversation insights is now collapsed by default**
+(`ConversationAnalyticsPanel` renders as a native `<details>`; the summary keeps the headline stats
+"N speakers · N interruptions" visible; the per-speaker bar chart expands on click). Verified in the
+browser mock at 1320px: the transcript went from ~2 visible lines to **~5 visible turns** on load — it
+starts right under a one-line insights row instead of below a ~250px chart. Keyboard-accessible (native
+disclosure). Desktop suite 516 green; tsc + biome clean.
+
+**Remaining for the Transcript tab:** the speaker-assignment block ("Click a speaker…" hint + "1 voice
+needs a name" + the chips row) still takes ~150px above the transcript — compact it into a single bar /
+popover next. Then the Recap-width + AI-assistant items.
+
 ## Scope
 - **In scope:** layout/IA of `SessionDetail` Transcript + Recap tabs; assistant entry-point + panel UX.
 - **Out of scope:** the analytics *computation* (ConversationAnalyticsPanel data), recap generation,
