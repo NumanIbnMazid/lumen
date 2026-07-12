@@ -1807,16 +1807,17 @@ fn headless_cross_vendor_relabel_heals() {
     let n = n.min(a.len());
     let pcm16: Vec<i16> = a[..n].iter().copied().map(to_i16).collect();
 
-    // Four turns of the SAME voice: two under S1, then two under X9. The X9
-    // cluster gets 2 observations so it reaches authority — the bar acoustic
-    // consolidation needs before it will fold two clusters into one voice.
+    // Three turns of the SAME voice: two under S1 (→ authority), then ONE under
+    // X9. With the confident single-observation heal (LUM-0089/0091) the X9 turn
+    // must fold into the existing identity on its FIRST turn — no ~1-turn
+    // "briefly a separate speaker" lag. (Before that fix, X9 at 1 obs stayed a
+    // separate identity here.)
     let segs = run_headless_session(
         &pcm16,
         &[
-            (0, 2_600, "t1", "S1"),
-            (2_600, 5_200, "t2", "S1"),
-            (5_200, 7_800, "t3", "X9"),
-            (7_800, 10_400, "t4", "X9"),
+            (0, 3_500, "t1", "S1"),
+            (3_500, 7_000, "t2", "S1"),
+            (7_000, 10_500, "t3", "X9"),
         ],
     );
     let sp = |t: &str| {
@@ -1824,18 +1825,17 @@ fn headless_cross_vendor_relabel_heals() {
             .find(|s| s.text == t)
             .and_then(|s| s.speaker_id.clone())
     };
-    let (s1, s2, s3, s4) = (sp("t1"), sp("t2"), sp("t3"), sp("t4"));
+    let (s1, s2, s3) = (sp("t1"), sp("t2"), sp("t3"));
     println!("\n### cross-vendor relabel ###");
-    println!("t1(S1)={s1:?}\nt2(S1)={s2:?}\nt3(X9)={s3:?}\nt4(X9)={s4:?}");
+    println!("t1(S1)={s1:?}\nt2(S1)={s2:?}\nt3(X9, same voice, 1 obs)={s3:?}");
     assert_eq!(s1, s2, "same label + same voice → one identity");
-    assert_eq!(s3, s4, "same label + same voice → one identity");
-    assert!(s1.is_some() && s3.is_some(), "the voice must be attributed");
+    assert!(s1.is_some(), "the voice must be attributed");
     assert_eq!(
         s1, s3,
-        "a DIFFERENT vendor label for the SAME voice (both at authority) must heal to ONE \
-         identity (LUM-0089); got S1-cluster={s1:?} vs X9-cluster={s3:?}"
+        "a DIFFERENT vendor label for the SAME voice must heal to ONE identity on the FIRST \
+         turn (LUM-0089/0091 confident single-obs heal); got S1-cluster={s1:?} vs X9-cluster={s3:?}"
     );
-    println!("PASS: one voice under two vendor labels heals to a single identity.\n");
+    println!("PASS: one voice under two vendor labels heals to a single identity (first turn).\n");
 }
 
 /// On-device inference throughput / real-time factor (LUM-0090 / LUM-0093).
