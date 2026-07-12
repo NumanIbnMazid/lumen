@@ -128,7 +128,6 @@ pub fn extract_wav_range_ms(bytes: &[u8], start_ms: u32, end_ms: u32) -> Option<
 /// Returns `None` for non-16-bit/malformed input. Used by the LUM-0089
 /// past-session re-embed path to rebuild a speaker's voiceprint from the
 /// persisted recording when no live buffer exists.
-#[allow(dead_code)] // wired into the enrollment else-branch in LUM-0089 slice B
 pub fn read_wav_pcm16(bytes: &[u8]) -> Option<(Vec<i16>, u32, u16)> {
     let l = parse_layout(bytes)?;
     if l.bits_per_sample != 16 {
@@ -146,7 +145,6 @@ pub fn read_wav_pcm16(bytes: &[u8]) -> Option<(Vec<i16>, u32, u16)> {
 /// Downmix interleaved multi-channel `i16` PCM to mono (arithmetic mean per
 /// frame). Lumen recordings are already mono, but a stereo import must not
 /// desync the embedder's frame clock. A single channel is returned unchanged.
-#[allow(dead_code)] // wired into the enrollment else-branch in LUM-0089 slice B
 pub fn downmix_to_mono(samples: &[i16], channels: u16) -> std::borrow::Cow<'_, [i16]> {
     let ch = channels.max(1) as usize;
     if ch == 1 {

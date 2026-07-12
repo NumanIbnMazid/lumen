@@ -22,7 +22,6 @@ use super::embedder::SpeakerEmbedder;
 use crate::audio::resample_to_16k;
 
 /// Convert a millisecond offset to a sample index at `native_rate`.
-#[allow(dead_code)] // reachable only via embed_speaker_from_ranges (wired in LUM-0089 slice B)
 fn ms_to_sample(ms: i64, native_rate: u32) -> usize {
     if ms <= 0 {
         return 0;
@@ -45,7 +44,6 @@ fn ms_to_sample(ms: i64, native_rate: u32) -> usize {
 /// `None` when no window produced an embedding (all too short/quiet, or empty ranges).
 /// `window_count` is the observation weight to pass to
 /// `save_voice_profile_acoustic_embedding`'s count-weighted merge.
-#[allow(dead_code)] // wired into the enrollment else-branch in LUM-0089 slice B
 pub fn embed_speaker_from_ranges(
     embedder: &SpeakerEmbedder,
     pcm16_mono: &[i16],

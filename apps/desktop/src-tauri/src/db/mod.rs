@@ -5596,6 +5596,45 @@ impl DbHandle {
         rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
     }
 
+    /// LUM-0089: the `[start_ms, end_ms)` recording ranges where `profile_id`'s
+    /// linked speaker(s) spoke in `meeting_id`, ordered by start. Joins
+    /// `transcript_segment` → `speaker` on the ephemeral `speaker_id`, so it
+    /// captures every cluster later merged into one profile. Used by the
+    /// past-session acoustic re-embed to rebuild a vendor-neutral voiceprint.
+    pub fn voice_profile_segment_ranges_in_meeting(
+        &self,
+        meeting_id: &str,
+        profile_id: &str,
+    ) -> Result<Vec<(i64, i64)>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT ts.start_ms, ts.end_ms \
+             FROM transcript_segment ts \
+             JOIN speaker s ON s.id = ts.speaker_id \
+             WHERE ts.meeting_id = ?1 AND s.voice_profile_id = ?2 AND ts.end_ms > ts.start_ms \
+             ORDER BY ts.start_ms",
+        )?;
+        let rows = stmt.query_map(params![meeting_id, profile_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+    }
+
+    /// The meeting a speaker row belongs to (LUM-0089 past-session re-embed needs
+    /// the `meeting_id` to locate the recording, but the rename path only carries
+    /// the `speaker_id`).
+    pub fn meeting_id_for_speaker(&self, speaker_id: &str) -> Result<Option<String>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let v = conn
+            .query_row(
+                "SELECT meeting_id FROM speaker WHERE id = ?1",
+                params![speaker_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(v)
+    }
+
     // -------------------------------------------------------------------------
     // Speaker helpers
     // -------------------------------------------------------------------------
