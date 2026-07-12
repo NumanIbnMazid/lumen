@@ -35,20 +35,37 @@ export function useSyncConflictResolution(onResolved?: () => void | Promise<void
       if (rows.length === 0) return;
       setBulkBusy(resolution === 'keep_local' ? 'local' : 'remote');
       setError(null);
+      let failed = 0;
+      let lastErr: unknown = null;
       try {
+        // Continue on error: one row's failure must not abandon the rest, and the
+        // rows that DID resolve must still be synced + refreshed (below), not left
+        // stale until the next poll with cloud sync silently blocked.
         for (const row of rows) {
-          await invoke('resolve_meeting_conflict', {
-            conflict_id: row.id,
-            resolution,
-          });
+          try {
+            await invoke('resolve_meeting_conflict', {
+              conflict_id: row.id,
+              resolution,
+            });
+          } catch (e) {
+            failed += 1;
+            lastErr = e;
+          }
         }
+      } finally {
+        // Always run — even if some rows failed — so the resolved ones reflect + sync.
         await invoke('trigger_cloud_sync_now').catch(() => {});
         refreshSyncStatus();
-        await onResolved?.();
-      } catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
-      } finally {
+        try {
+          await onResolved?.();
+        } catch {
+          /* refresh callback failure must not mask the resolution outcome */
+        }
         setBulkBusy(null);
+      }
+      if (failed > 0) {
+        const msg = lastErr instanceof Error ? lastErr.message : String(lastErr);
+        setError(`${failed} of ${rows.length} couldn’t be resolved: ${msg}`);
       }
     },
     [onResolved]
