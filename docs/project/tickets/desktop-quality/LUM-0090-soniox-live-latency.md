@@ -35,6 +35,30 @@ find the dominant hop, then attack it: cap/lower uplink buffering for the relay 
 promptly, and add relay WS keepalive/fast-reconnect. Compare against Speechmatics' ~1s floor as the
 bar.
 
+## ✅ Root cause found from live telemetry (owner run, 2026-07-12 iter 30) — embedding worker backlog
+
+The caption-lag instrument caught it. Owner's live log:
+```
+caption lag 11.6s (tap 27960ms vs vendor final 16320ms)
+caption lag 12.4s (tap 31400ms vs vendor final 18960ms)
+caption lag 15.6s (tap 47000ms vs vendor final 31440ms)
+```
+Two facts kill the earlier hypotheses:
+1. **The tap advances at ~1.0× real time** (27960→47000ms over 19s wall) → the **mixer is NOT the
+   bottleneck** (the iter-29 mixer-backlog hypothesis was wrong — instrumentation saved a blind fix).
+2. **The lag GROWS monotonically** (11.6→15.6s) → a backlog processing *slower than real time*, and it
+   is **vendor-common** (Speechmatics + Soniox) → the one vendor-independent heavy component: the
+   **on-device ONNX embedding worker** (pyannote segmentation + ResNet34, on CPU). The bounded job queue
+   (`JOB_QUEUE_CAP = 64`, `try_send` drops *new* turns when full) lets identity drift further behind live
+   every turn. Note: the transcript *text* is emitted by the vendor receive loop and is NOT gated on this
+   worker, so this is the **speaker-ID** lag; any residual text lag is a separate vendor/uplink question.
+
+**Fix shipped: embedding skip-to-live.** The worker now drains any already-queued turns and keeps only
+the NEWEST, so identity snaps back to live. Adaptive (no-op when the worker keeps up), safe (a skipped
+turn only forgoes acoustic evidence for that span — text + WAV untouched, centroids keep converging),
+and self-diagnosing: the new `skipped N stale turn(s)` log confirms the backlog, and the caption-lag
+metric will drop. If after this the lag stays high with `skipped=0`, the residual is vendor/uplink-side.
+
 ## ⚠️ Diagnosis corrected (owner live test, 2026-07-12 iter 29) — NOT Soniox-specific
 
 Owner ran a real live session on **both Speechmatics (direct WS) and Soniox (relay)** and saw the

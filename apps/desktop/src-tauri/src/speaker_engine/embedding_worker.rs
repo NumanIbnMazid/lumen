@@ -250,7 +250,29 @@ fn worker_loop(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>, rx: R
     };
 
     let mut consecutive_errors = 0u32;
-    while let Ok(job) = rx.recv() {
+    while let Ok(first) = rx.recv() {
+        // Embedding skip-to-live (LUM-0090): the on-device inference
+        // (pyannote segmentation + ResNet34 embedding) can fall behind real time
+        // under CPU load. The bounded queue then backs up and speaker identity
+        // drifts further behind live every turn (owner saw the caption lag climb
+        // 11s → 15s and growing). Drain any turns already waiting and keep only
+        // the NEWEST, so identity snaps back to live. This is adaptive — when the
+        // worker is keeping up the queue is empty and nothing is skipped — and
+        // safe: a skipped turn only forgoes acoustic evidence for that span; the
+        // transcript text (emitted by the vendor receive loop) and the WAV are
+        // untouched, and centroids keep converging from the turns we do embed.
+        let mut job = first;
+        let mut skipped = 0u32;
+        while let Ok(newer) = rx.try_recv() {
+            job = newer;
+            skipped += 1;
+        }
+        if skipped > 0 {
+            log::warn!(
+                "[speaker-embedder] embedding backlog: skipped {skipped} stale turn(s) to stay live \
+                 (on-device inference behind real time)"
+            );
+        }
         let Some(buf) = buffer.upgrade() else {
             break; // session torn down
         };
