@@ -47,7 +47,7 @@ const MOCK_SESSIONS = [
   {
     id: 'mock-1',
     title: 'Weekly product sync',
-    status: 'complete',
+    status: 'done',
     createdAt: BASE,
     startedAt: BASE,
     endedAt: BASE + 1_920_000,
@@ -60,7 +60,7 @@ const MOCK_SESSIONS = [
   {
     id: 'mock-2',
     title: 'Design review — Liquid Glass',
-    status: 'complete',
+    status: 'done',
     createdAt: BASE - DAY,
     startedAt: BASE - DAY,
     endedAt: BASE - DAY + 2_640_000,

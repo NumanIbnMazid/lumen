@@ -702,7 +702,11 @@ function SessionCard({
   ) : session.status === 'done' ? (
     <span className="lumen-pill lumen-pill-success px-2 py-0.5 text-[10px]">Done</span>
   ) : (
-    <span className="lumen-pill lumen-pill-neutral px-2 py-0.5 text-[10px]">{session.status}</span>
+    <span className="lumen-pill lumen-pill-neutral px-2 py-0.5 text-[10px]">
+      {session.status
+        ? session.status.charAt(0).toUpperCase() + session.status.slice(1)
+        : 'Unknown'}
+    </span>
   );
 
   return (
