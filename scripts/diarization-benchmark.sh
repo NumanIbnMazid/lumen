@@ -41,8 +41,11 @@ while IFS= read -r -d '' mp3; do
   wav="$OUT/$(echo "$dir" | tr ' /' '__').wav"
   [ -f "$wav" ] || ffmpeg -y -i "$mp3" -t "$SECS" -ac 1 -ar 16000 "$wav" >/dev/null 2>&1
 
-  # Run the harness; pull the production-engine (consolidated) cluster count —
-  # what the live diarizer would actually surface, not the raw sweep.
+  # Pull the harness `production-engine` count = SpeakerEngine::assign_turn_
+  # acoustically over the turns = the GREEDY online-assignment step ONLY. NOTE it
+  # does NOT run the live worker's per-fold consolidation / heal passes
+  # (LUM-0070), so an over-count here (short-turn singletons) may still consolidate
+  # live — treat over-splits as a lead for the live DER gate, not a verdict.
   out="$(cd "$TAURI" && LUMEN_EVAL_WAV="$wav" LUMEN_EVAL_TRUTH="$truth" LUMEN_EVAL_SEG="$SEG" \
     cargo test threshold_eval -- --ignored --nocapture 2>/dev/null)"
   found="$(echo "$out" | grep -oE 'production-engine=[0-9]+' | head -1 | grep -oE '[0-9]+')"
@@ -54,8 +57,8 @@ while IFS= read -r -d '' mp3; do
   printf '%-46s %-6s %-8s %s\n' "${dir:0:44}" "$truth" "$found" "$verdict"
 done < <(find "$ROOT/test-data" -iname '*.mp3' -print0)
 
-echo "=== done — compare found vs truth. NB: the offline harness may differ from the live"
-echo "    engine's full heal/hysteresis passes; treat over/under-splits as leads to confirm"
-echo "    with the live DER gate, not verdicts. Under seg=pyannote (shipped), English over-"
-echo "    splitting has been seen; under seg=vad, Bengali under-splits — segmentation choice"
-echo "    is a language-dependent trade-off. ==="
+echo "=== done. The count is the GREEDY assign-turn step, NOT the live consolidated output"
+echo "    (the harness does not run LUM-0070 per-fold consolidation), so an OVER-split here"
+echo "    may still merge live — confirm with the live DER gate before treating it as a bug."
+echo "    Segmentation is the dominant, language-dependent knob: seg=pyannote (shipped) fixes"
+echo "    Bengali (3/3) but over-counts English short turns; seg=vad is the reverse. ==="

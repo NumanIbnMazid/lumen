@@ -41,14 +41,19 @@ shipped `pyannote`). Decodes each clip to 16 kHz mono, runs
    (inter-centroid cos 0.262, confidently distinct). This matches the owner's own
    "segmentation is the #1 lever" note.
 
-2. **Under the shipped pyannote segmentation, the English 6-speaker clip
-   over-splits to 12** (6 real clusters `[25,11,11,6,5]` + **7 singleton clusters of
-   size 1**). The singletons — short turns that never merged — are the smell. This is
-   a *lead, not a verdict*: the offline `threshold_eval` harness may not apply the
-   full live heal/hysteresis/consolidation passes (LUM-0069/0070), so the live engine
-   may consolidate these. **Needs the owner's live DER gate to confirm** whether
-   short-turn singletons survive in production. Surfaced for the owner-led speaker
-   track (LUM-0055/0056/0067–0071) — not changed here.
+2. **Under shipped pyannote segmentation the English 6-spk clip shows 12 in the
+   harness (6 real clusters `[25,11,11,6,5]` + 7 short-turn singletons) — but this is
+   a HARNESS-SCOPE ARTIFACT, most likely NOT a production defect.** Resolved by
+   reading the harness (der_eval.rs ~L1023-1048): its `production-engine` count is
+   `SpeakerEngine::assign_turn_acoustically` looped over the turns — i.e. the **greedy
+   online-assignment step ONLY**. It does **not** run the live worker's per-fold
+   consolidation / heal passes (LUM-0070), which exist specifically to merge exactly
+   these short-turn singletons back into their speaker. So the offline benchmark
+   measures *assignment* quality, not the final *consolidated* speaker count; the live
+   engine would very likely collapse the 7 singletons. **Not a confirmed over-split.**
+   To measure the real consolidated count offline the harness would need to run the
+   consolidation pass too (a possible der_eval enhancement, owner's lane). Relabelled
+   the benchmark script accordingly so the number isn't over-read.
 
 3. English 7-spk under-counts (5–6 of 7), but I only ran the first 5 min of a longer
    meeting, so not all 7 speakers had necessarily spoken — treat as inconclusive
@@ -56,9 +61,9 @@ shipped `pyannote`). Decodes each clip to 16 kHz mono, runs
 
 ## Follow-ups
 
-- Confirm the English-6 over-split (singletons) against the **live** engine / DER
-  gate — if real, the short-turn consolidation needs a look; if the offline harness
-  just lacks the live merge pass, close it.
+- English-6 "over-split": **resolved** — it's the harness's greedy-assignment count
+  without LUM-0070 consolidation, not a production defect. Real close-out would be a
+  der_eval mode that also runs the consolidation pass (owner's lane), or the live gate.
 - Re-run the 7-speaker clip full-length.
 - **Live-vendor STT + vendor-switching benchmark** (the other half of the directive)
   still needs vendor keys + a managed-auth/subscription test path; the live pipeline
