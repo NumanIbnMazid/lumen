@@ -289,10 +289,165 @@ const MOCK_SUMMARY = {
   ],
 };
 
+// ─── DEV live-session simulator ─────────────────────────────────────────────
+// Turns the otherwise-inert mock into a real event bus so the live transcript /
+// speaker surfaces can be EXERCISED (streaming partials→finals, speaker turns,
+// scroll-follow, active-speaker pulse) in a plain browser — no Tauri build, no
+// vendor keys, no owner-gated auth. Synthetic data only; DEV-guarded like the
+// rest of this module. Drive it from the console: `__lumenLiveSim.start()` /
+// `.stop()`; it also auto-starts when the app calls `start_recording`.
+//
+// Tauri transport: `listen(event, cb)` registers `cb` via `transformCallback`
+// (stored at `window._<id>`) then `invoke('plugin:event|listen',{event,handler:<id>})`.
+// Core delivers by calling `window._<id>({event,id,payload})`. We mirror exactly that.
+const LIVE_MEETING_ID = 'live-sim';
+const eventListeners = new Map<string, Set<number>>();
+
+function emitEvent(event: string, payload: unknown): void {
+  const ids = eventListeners.get(event);
+  if (!ids) return;
+  const w = window as unknown as Record<string, unknown>;
+  for (const id of ids) {
+    const fn = w[`_${id}`];
+    if (typeof fn === 'function') (fn as (e: unknown) => void)({ event, id, payload });
+  }
+}
+
+// 12 distinct synthetic speakers so the live UI is stress-tested at the same
+// scale as the offline 12-speaker DER verification (LUM-0091).
+const SIM_SPEAKERS = Array.from(
+  { length: 12 },
+  (_, i) => `sim-spk-${String(i + 1).padStart(2, '0')}`
+);
+const SIM_LINES = [
+  'Alright, let me kick us off with the release status for this week.',
+  'The Liquid Glass appearance work has fully landed across every surface.',
+  'Diarization accuracy is holding up well even with a dozen people talking.',
+  'I want to flag one latency concern on the very first word of a new turn.',
+  'Good point — the segmentation hop is the lever there, not the threshold.',
+  'Can we get the overview bar shipped alongside the participant avatars?',
+  'Yes, that is queued right after the transcript polish this sprint.',
+  'What about cross-session speaker memory when someone rejoins later?',
+  'That is the voiceprint path — it recognises them vendor-agnostically now.',
+  'Nice. Let us make sure the quota banner clears when captions recover.',
+  'Filed as a follow-up; it needs a small backend resume event first.',
+  'Perfect. Anything blocking before we wrap the standup for today?',
+];
+
+type SimState = {
+  durationMs: number;
+  paused: boolean;
+  step: number;
+  words: number;
+  uttStartMs: number;
+  timer: number;
+};
+let sim: SimState | null = null;
+
+function startLiveSim(): void {
+  stopLiveSim();
+  const state: SimState = {
+    durationMs: 0,
+    paused: false,
+    step: 0,
+    words: 0,
+    uttStartMs: 0,
+    timer: 0,
+  };
+  const TICK = 220;
+  state.timer = window.setInterval(() => {
+    if (state.paused) return;
+    state.durationMs += TICK;
+    emitEvent('recording-state', {
+      durationMs: state.durationMs,
+      audioLevel: 0.15 + 0.35 * Math.abs(Math.sin(state.durationMs / 350)),
+      muted: false,
+      isPaused: false,
+    });
+    const line = SIM_LINES[state.step % SIM_LINES.length] ?? '';
+    const speakerId = SIM_SPEAKERS[state.step % SIM_SPEAKERS.length] ?? 'sim-spk-01';
+    const allWords = line.split(' ');
+    if (state.words === 0) state.uttStartMs = state.durationMs;
+    state.words += 1;
+    const shown = allWords.slice(0, state.words).join(' ');
+    // Track the heartbeat clock so transcript timestamps match the header's elapsed.
+    const startMs = state.uttStartMs;
+    if (state.words < allWords.length) {
+      // Growing partial for the current utterance.
+      emitEvent('transcript-partial', {
+        id: `partial:${LIVE_MEETING_ID}`,
+        meeting_id: LIVE_MEETING_ID,
+        start_ms: startMs,
+        end_ms: startMs + state.words * 320,
+        language: 'en',
+        speaker_id: speakerId,
+        text: shown,
+      });
+    } else {
+      // Finalize the utterance, then advance to the next speaker.
+      emitEvent('transcript-segment', {
+        id: `seg-${LIVE_MEETING_ID}-${state.step}`,
+        meeting_id: LIVE_MEETING_ID,
+        start_ms: startMs,
+        end_ms: startMs + allWords.length * 320,
+        language: 'en',
+        speaker_id: speakerId,
+        created_at: BASE + state.durationMs,
+        text: line,
+      });
+      state.step += 1;
+      state.words = 0;
+    }
+  }, TICK);
+  sim = state;
+}
+
+function stopLiveSim(): void {
+  if (sim) {
+    window.clearInterval(sim.timer);
+    sim = null;
+  }
+}
+
 function mockInvoke(cmd: string, args?: unknown): Promise<unknown> {
-  // Event plugin: listen must resolve to a handler id; the rest are inert.
-  if (cmd === 'plugin:event|listen') return Promise.resolve(0);
+  // Event plugin: `listen` records the (event → handler-id) mapping so the live
+  // simulator can dispatch to it; the rest are inert.
+  if (cmd === 'plugin:event|listen') {
+    const a = (args ?? {}) as { event?: string; handler?: number };
+    if (a.event && typeof a.handler === 'number') {
+      const set = eventListeners.get(a.event) ?? new Set<number>();
+      set.add(a.handler);
+      eventListeners.set(a.event, set);
+      return Promise.resolve(a.handler);
+    }
+    return Promise.resolve(0);
+  }
   if (cmd.startsWith('plugin:event|')) return Promise.resolve(null);
+
+  // Live-session lifecycle → drive the simulator.
+  if (cmd === 'start_recording') {
+    startLiveSim();
+    return Promise.resolve({
+      meetingId: LIVE_MEETING_ID,
+      systemAudioActive: true,
+      systemAudioWarning: null,
+    });
+  }
+  if (cmd === 'stop_recording') {
+    stopLiveSim();
+    emitEvent('recording-stopped', LIVE_MEETING_ID);
+    return Promise.resolve(null);
+  }
+  if (cmd === 'pause_recording') {
+    if (sim) sim.paused = true;
+    return Promise.resolve(null);
+  }
+  if (cmd === 'resume_recording') {
+    if (sim) sim.paused = false;
+    return Promise.resolve(null);
+  }
+  if (cmd === 'is_recording_active') return Promise.resolve(sim != null);
+  if (cmd === 'get_active_meeting_id') return Promise.resolve(sim != null ? LIVE_MEETING_ID : null);
 
   if (cmd === 'get_settings' || cmd === 'get_settings_boot') {
     return Promise.resolve(currentSettings);
@@ -335,14 +490,39 @@ function mockInvoke(cmd: string, args?: unknown): Promise<unknown> {
     });
     return Promise.resolve(rows);
   }
-  if (cmd === 'get_meeting') return Promise.resolve(MOCK_SESSIONS[0]);
+  if (cmd === 'get_meeting') {
+    const gid = (args ?? {}) as { id?: string };
+    if (gid.id === LIVE_MEETING_ID) {
+      // A coherent LIVE meeting so SessionDetail enters its live path (streaming
+      // transcript, active-speaker, live header) instead of a completed-session view.
+      return Promise.resolve({
+        id: LIVE_MEETING_ID,
+        title: 'Live session — 12-speaker sim',
+        status: 'recording',
+        createdAt: BASE,
+        startedAt: BASE,
+        endedAt: null,
+        durationMs: sim?.durationMs ?? 0,
+        segmentCount: 0,
+        speakerCount: 12,
+        declaredLanguage: 'en',
+        detectedLanguage: 'en',
+      });
+    }
+    return Promise.resolve(MOCK_SESSIONS.find((s) => s.id === gid.id) ?? MOCK_SESSIONS[0]);
+  }
   // Recap fixture so the Recap tab renders populated (not the empty state).
   if (cmd === 'get_summary') return Promise.resolve(MOCK_SUMMARY);
   if (cmd === 'speakers_list') return Promise.resolve(MOCK_SPEAKERS);
   // Voice-library profiles so the Speaker Studio list renders populated.
   if (cmd === 'list_voice_library_profiles') return Promise.resolve(MOCK_VOICE_PROFILES);
   // Full transcript for design QA; the incremental "since" poll has nothing new.
-  if (cmd === 'get_transcript_segments') return Promise.resolve(MOCK_TRANSCRIPT);
+  // The live session starts empty — the simulator streams finals in via events.
+  if (cmd === 'get_transcript_segments') {
+    const tid = (args ?? {}) as { id?: string; meetingId?: string; meeting_id?: string };
+    if ((tid.id ?? tid.meetingId ?? tid.meeting_id) === LIVE_MEETING_ID) return Promise.resolve([]);
+    return Promise.resolve(MOCK_TRANSCRIPT);
+  }
   if (cmd === 'get_transcript_segments_since') return Promise.resolve([]);
   // Acoustic diagnostics: idle in the browser (no live recording).
   if (cmd === 'get_acoustic_diagnostics') return Promise.resolve(null);
@@ -365,14 +545,24 @@ export function installDevBrowserMock(): void {
 
   window.__TAURI_INTERNALS__ = {
     invoke: (cmd, args) => mockInvoke(cmd, args),
-    transformCallback: () => {
+    // Mirror real Tauri core: stash the callback at `window._<id>` so the live
+    // simulator's `emitEvent` can deliver to it (real core does the same).
+    transformCallback: (cb) => {
       counter += 1;
+      (window as unknown as Record<string, unknown>)[`_${counter}`] = cb;
       return counter;
     },
     metadata: {
       currentWindow: { label: 'main' },
       currentWebview: { label: 'main' },
     },
+  };
+
+  // Console handle so live streaming can be started/stopped manually in the
+  // design-QA browser (also auto-starts on `start_recording`).
+  (window as unknown as Record<string, unknown>).__lumenLiveSim = {
+    start: startLiveSim,
+    stop: stopLiveSim,
   };
 
   // The event plugin's `unlisten()` calls `window.__TAURI_EVENT_PLUGIN_INTERNALS__
