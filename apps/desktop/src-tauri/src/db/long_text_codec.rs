@@ -100,4 +100,30 @@ mod tests {
         let bad = format!("{PREFIX}!!!not-base64!!!");
         assert_eq!(decode_from_sqlite(&bad), bad);
     }
+
+    #[test]
+    fn multibyte_utf8_round_trips_exactly() {
+        // Lumen is multilingual-first; a compression bug on multi-byte scripts
+        // would silently corrupt Bengali/Chinese/Arabic/emoji transcripts.
+        let unit = "আমি বাংলায় কথা বলি · 你好世界 · مرحبا بالعالم · café · 🎙️🌍 ";
+        let s: String = unit.repeat(40);
+        assert!(s.len() >= MIN_RAW_BYTES);
+        let enc = encode_for_sqlite_if_beneficial(&s);
+        assert!(enc.starts_with(PREFIX), "expected compression, enc={enc:?}");
+        let decoded = decode_from_sqlite(&enc);
+        assert_eq!(decoded, s);
+        // char-for-char, not just byte-equal — no boundary mangling.
+        assert_eq!(decoded.chars().count(), s.chars().count());
+    }
+
+    #[test]
+    fn user_text_literally_starting_with_prefix_round_trips() {
+        // A real transcript can begin with "LZ1:". encode leaves it as-is (prefix
+        // guard) and decode must return it unchanged, not misread it as compressed.
+        let s = format!("{PREFIX}this is what the user actually said, at length, repeated. ")
+            + &"more words ".repeat(60);
+        let enc = encode_for_sqlite_if_beneficial(&s);
+        assert_eq!(enc, s); // not re-compressed
+        assert_eq!(decode_from_sqlite(&enc), s); // and round-trips back
+    }
 }
