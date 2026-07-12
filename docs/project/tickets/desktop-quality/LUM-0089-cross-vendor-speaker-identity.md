@@ -67,6 +67,22 @@ Acoustic-engine diagnostics pill. **Live confirmation recipe:** run a Soniox liv
 pill — a `maxStreamLagMs` that climbs into multi-second and STAYS high (vs a transient spike that
 recovers) confirms the relay desync as the LUM-0089 root cause. Speechmatics should stay sub-second.
 
+## Headless scenario reproduction (loopdriver iter 3, LUM-0094 harness)
+
+`der_eval::headless_cross_vendor_relabel_heals` drives the REAL live pipeline (worker thread + engine)
+with a synthetic vendor: the same voice speaks under label `S1`, then under a DIFFERENT label `X9` (a
+second vendor / a mid-session relabel). Findings:
+- With `X9` at only **1 observation** → it is a **separate** identity (reproduces the owner's symptom).
+- With `X9` at **2 observations (authority)** → the engine **heals all turns to ONE identity** (PASS).
+
+⇒ The engine's cross-vendor heal is **correct**, but gated on the 2-observation authority bar (the
+deliberate LUM-0069/0070 anti-false-merge hysteresis). So a relabeled/second-vendor voice shows as a
+brief separate identity for ~1 turn, then heals — which is also the owner's report #3 / LUM-0091
+turn-boundary lag. Corroborates the transport root cause below: nothing fundamentally broken in the
+engine; the live failure is starvation (relay clock desync) + the 1-turn heal latency. **Possible
+follow-up (delicate, DER-gated):** allow a 1-observation consolidation when the single-obs cosine is
+very high (≥ the 0.60 single-obs floor) to cut the heal lag — must be verified against false-merge risk.
+
 ## Engine PROVEN sound — bug confirmed transport-only (2026-07-12 iter 29, real-audio harness)
 
 Built a real-audio identity harness (`der_eval.rs::real_audio_cross_session_identity`, `#[ignore]`,
