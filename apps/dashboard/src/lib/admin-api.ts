@@ -166,6 +166,12 @@ async function adminPost<T>(path: string, body?: unknown): Promise<T> {
 export interface AdminOverview {
   plans: { total: number; public: number };
   subscribers: { total: number; active: number; trialing: number };
+  /**
+   * Authoritative subscriber count per plan-revision id, computed server-side
+   * over ALL subscriptions. Use this instead of counting the `/admin/users`
+   * page (capped at 100) so plan distribution stays correct past 100 users.
+   */
+  planDistribution: Record<string, number>;
   pricing: {
     pendingAlerts: number;
     lastRunAt: number | null;

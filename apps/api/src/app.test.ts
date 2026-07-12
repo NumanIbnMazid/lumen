@@ -1455,10 +1455,17 @@ describe('/admin', () => {
     expect(res.status).toBe(200);
     const body = (await res.json()) as {
       plans: { total: number };
-      subscribers: { active: number };
+      subscribers: { active: number; total: number };
+      planDistribution: Record<string, number>;
     };
     expect(body.plans.total).toBeGreaterThan(0);
     expect(body.subscribers.active).toBe(1);
+    // Per-plan distribution is authoritative (over ALL subscriptions), so its
+    // counts must sum to the subscriber total — the invariant PlansPage relies
+    // on instead of tallying the 100-capped /admin/users page (LUM-0013).
+    expect(Object.keys(body.planDistribution).length).toBeGreaterThan(0);
+    const distTotal = Object.values(body.planDistribution).reduce((a, b) => a + b, 0);
+    expect(distTotal).toBe(body.subscribers.total);
   });
 
   it('returns admin users with usage', async () => {

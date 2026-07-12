@@ -75,7 +75,10 @@ export function PlansPage() {
 
   const subscriberCount = useMemo(() => {
     if (!selectedId || !data) return 0;
-    return data.users.filter((u) => u.subscription?.planRevisionId === selectedId).length;
+    // Authoritative server-side count (over ALL subscriptions), not a tally of
+    // the /admin/users page — which is capped at 100 and silently under-counted
+    // plan distribution past that (LUM-0013).
+    return data.overview.planDistribution[selectedId] ?? 0;
   }, [selectedId, data]);
 
   const columns = useMemo<ColumnDef<PlanRevision>[]>(
