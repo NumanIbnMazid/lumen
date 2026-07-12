@@ -31,20 +31,45 @@ export function ConversationAnalyticsPanel({
     return null;
   }
   return (
-    <section className="rounded-lg px-2 py-2" aria-label="Conversation insights">
-      <div className="mb-1.5 flex items-center justify-between gap-2">
-        <p className="text-[11px] font-medium" style={{ color: 'var(--lumen-text-secondary)' }}>
+    // Collapsed by default (LUM-0092): the transcript is the hero of this tab, so
+    // the insights chart must not push it below the fold. The summary keeps the
+    // headline stats visible; the per-speaker bars expand on demand. `<details>`
+    // is natively keyboard-accessible.
+    <details
+      className="group rounded-lg px-2 py-1.5 [&_summary::-webkit-details-marker]:hidden"
+      aria-label="Conversation insights"
+    >
+      <summary className="flex cursor-pointer list-none items-center justify-between gap-2">
+        <span
+          className="flex items-center gap-1 text-[11px] font-medium"
+          style={{ color: 'var(--lumen-text-secondary)' }}
+        >
+          <svg
+            className="h-3 w-3 shrink-0 transition-transform group-open:rotate-90"
+            viewBox="0 0 20 20"
+            fill="currentColor"
+            aria-hidden="true"
+          >
+            <path
+              fillRule="evenodd"
+              d="M7.21 14.77a.75.75 0 01.02-1.06L11.168 10 7.23 6.29a.75.75 0 111.04-1.08l4.5 4.25a.75.75 0 010 1.08l-4.5 4.25a.75.75 0 01-1.06-.02z"
+              clipRule="evenodd"
+            />
+          </svg>
           Conversation insights
-        </p>
-        <p className="text-[10px] lumen-tabular-nums" style={{ color: 'var(--lumen-text-muted)' }}>
+        </span>
+        <span
+          className="text-[10px] lumen-tabular-nums"
+          style={{ color: 'var(--lumen-text-muted)' }}
+        >
           {analytics.speakerCount === 1 ? '1 speaker' : `${analytics.speakerCount} speakers`}
           {' · '}
           {analytics.interruptionCount === 1
             ? '1 interruption'
             : `${analytics.interruptionCount} interruptions`}
-        </p>
-      </div>
-      <ul className="space-y-1.5">
+        </span>
+      </summary>
+      <ul className="mt-2 space-y-1.5">
         {analytics.speakers.map((s) => {
           const pct = Math.round(s.talkTimeShare * 100);
           return (
@@ -83,6 +108,6 @@ export function ConversationAnalyticsPanel({
           );
         })}
       </ul>
-    </section>
+    </details>
   );
 }
