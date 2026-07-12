@@ -16,7 +16,7 @@ applied separately (see the commit that lands this file).
 ### Board section/label corrections (code landed; board lagged)
 | Ticket | Board was | Should be | Evidence |
 |---|---|---|---|
-| LUM-0092 | In Progress | **Todo** | No `lum-0092` commits — design-iteration ticket, not started. |
+| LUM-0092 | In Progress | **In Progress** ✓ | CORRECTION (iter 16): board was right. 4 commits landed — `4edfd83` (collapse insights), `de28ca7` (widen recap max-w-5xl), `86871ea` (compact speaker block), `7e2b870` (assistant verified; "not intuitive" escalated for owner specifics). The audit's "not started" was wrong — it missed the lowercase `lum-0092` commits. Layout fixes done; AI-assistant UX is the only owner-gated remainder. |
 | LUM-0082 | Todo (in "0058 slices") | **In Progress** | `b494e61` + `20b01f3` composite pull cursor landed, flag-gated. |
 | LUM-0085 | In Progress (note) | **In Review** | Both slices landed: `822b652` backend + `d6853a3` frontend. |
 | LUM-0089 | Todo | **In Progress** | `5353d6d` slice A (offline re-embed enabler + proof, cos 0.694). |

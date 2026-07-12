@@ -24,7 +24,7 @@ possible. Prior: 2026-07-11 (phase-2: **Speaker identity v2 (LUM-0073) proven en
 > **Status reconciliation 2026-07-12 (iter 14)** — full audit in
 > [`audits/ticket-status-reconciliation-2026-07-12.md`](./audits/ticket-status-reconciliation-2026-07-12.md).
 > Authoritative corrections (section rows below may still show the pre-audit grouping):
-> **LUM-0052 → Done** (file was stale); **LUM-0058 → In Review**; **LUM-0092 → Todo** (not started);
+> **LUM-0052 → Done** (file was stale); **LUM-0058 → In Review**; **LUM-0092 → In Progress** (iter-16 correction: 4 layout-fix commits landed — collapse insights, widen recap, compact speaker block; only the AI-assistant UX remains, owner-gated. The earlier "not started" call missed the lowercase `lum-0092` commits);
 > **LUM-0082 → In Progress** (composite cursor landed); **LUM-0085 → In Review** (both slices landed);
 > **LUM-0089 → In Progress** (slice A landed); **LUM-0088 → In Progress**. Add to board:
 > **LUM-0050** (In Review), **LUM-0072** (In Review), **LUM-0093** (In Review, seam only), **LUM-0094**
