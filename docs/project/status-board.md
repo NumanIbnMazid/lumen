@@ -65,6 +65,7 @@
 | [LUM-0010](./tickets/desktop-quality/LUM-0010-first-run-cloud-onboarding.md) | First-run cloud onboarding | desktop-quality | P0 | Embedded sign-in, trial claim, entitlement/config refresh, and plan snapshot implemented; live environment smoke remains. |
 | [LUM-0044](./tickets/operations/LUM-0044-github-board-and-pr-automation.md) | GitHub board + PR automation | operations | P1 | GitHub mirror complete; PR status updater/workflow implemented. Needs first real PR-event verification or manual live status transition evidence. |
 | [LUM-0054](./tickets/desktop-quality/LUM-0054-persist-per-meeting-language.md) | Persist per-meeting transcription + detected language | desktop-quality | P1 | Feature fully built: columns+Turso (9ac2c99), read model (98bf28c), write sites (41b65f1), SessionDetail chip (789b8ff), Library filter + card chips (4001a17). All acceptance criteria met in code; only live-QA (real audio, owner-gated) remains. |
+| [LUM-0062](./tickets/cloud-platform/LUM-0062-managed-vendor-selection-and-byok-permission-server.md) | Managed-mode vendor selection (dashboard-driven) + BYO-key permission (server side) | cloud-platform | P0 | **Moved Todo → In Review 2026-07-12 (372f412) — status board was stale, ticket has been code-substantially-complete since 2026-07-09.** BYO grant/revoke from dashboard, server-issued/relay-ticket credentials (no client-side vendor keys), and managed multi-vendor live provisioning (Speechmatics direct / ElevenLabs token / Soniox relay) all landed. **This session's slice:** managed live-minute cost rollup per vendor — `stop_recording` stamps `active_backend()` into usage-tick metadata before per-recording state resets; server enrichment costs each event at its routed vendor's rate card (Soniox $0.12/hr, ElevenLabs $0.39/hr seeded) instead of a hardcoded Speechmatics rate, so managed COGS/margin now reflect the vendor that actually served the session. billing-core 73 + api 233 green, desktop targeted Rust tests green, cargo check/fmt clean. **Remaining (owner-gated):** live test with a real Soniox/ElevenLabs session to confirm end-to-end routing + VendorIndicator; optional `EffectiveManagedConfig.liveTranscriptionBackend` surfacing. |
 
 ## Todo
 
@@ -75,8 +76,6 @@
 | [LUM-0057](./tickets/desktop-quality/LUM-0057-cross-device-voiceprint-sync-e2e.md) | Cross-device voiceprint sync (E2E-encrypted, zero-knowledge) — after LUM-0055 | desktop-quality | P1 |
 | [LUM-0058](./tickets/cloud-platform/LUM-0058-cloud-sync-redesign-from-scratch.md) | Cloud sync + data platform: redesign from scratch (absorbs LUM-0033) | cloud-platform | P0 |
 | [LUM-0059](./tickets/dashboard-landing/LUM-0059-meeting-ai-live-and-post-redesign.md) | Meeting AI: live Q&A + post-meeting chat, redesigned (absorbs LUM-0045) | dashboard-landing | P1 |
-| [LUM-0062](./tickets/cloud-platform/LUM-0062-managed-vendor-selection-and-byok-permission-server.md) | Managed-mode vendor selection (dashboard-driven) + BYO-key permission (server side) | cloud-platform | P0 |
-
 **Backlog:**
 
 | Ticket | Title | Track | Priority |
