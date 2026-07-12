@@ -1,6 +1,6 @@
 # LUM-0042 — Quality regression fixtures and design QA harness
 
-**Status:** Todo  
+**Status:** In Progress  
 **Track:** desktop-quality  
 **Priority:** P1  
 **Owner:** Unassigned  
@@ -72,3 +72,5 @@ None for planning. Any implementation ticket that changes data shapes must updat
 ## Notes / updates
 
 - 2026-07-05 — Ticket created for Lumen 2.0 redesign planning.
+
+- 2026-07-12 — **First regression-gate slice: design-token reference guard (In Progress).** The redesign's theming is 100% CSS custom properties (`--lumen-*`); a component that references a token no theme declares renders an INVALID value — silently transparent background / missing focus ring — with no compile or runtime error. Added `apps/desktop/src/tokenReferences.test.ts`: scans every `.css/.ts/.tsx` source file, collects declared tokens (`--lumen-x:`) and every **hard** `var(--lumen-x)` reference (ones with a `, fallback` or `${…}` interpolation are intentionally excluded — self-healing / runtime-composed), and fails if any hard reference is undeclared, printing the token + file. **Found + fixed one real dangling ref in the process:** `SessionAssistant.tsx` set its panel `backgroundColor: var(--lumen-sidebar-fill)` — a token that was never defined (so the assistant panel rendered with no background) — now uses the declared `--lumen-glass-fill` (the panel is glass; its header already uses `--lumen-glass-border`). Guard green (2 tests, incl. walk/`declared`-size sanity checks); negative-checked that it flags a fake `var(--lumen-nonexistent)`. desktop tsc + biome clean. **Remaining (future slices, split per the ticket's own note):** design-QA screenshot flow across desktop/dashboard/landing; measurable speech-quality gates (largely covered by LUM-0056 DER harness); a redesign-PR acceptance checklist doc.
