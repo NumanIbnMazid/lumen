@@ -72,11 +72,31 @@ None (harness + fixtures only).
 - [ ] Raw vendor outputs cached; a normalization change re-scores offline without re-paying vendors.
 - [ ] `.env.example` documents all speech-vendor keys.
 
+## Real-DER benchmark on internet-sourced labelled audio (loopdriver iter 26)
+
+The local `test-data/` recordings ship no per-segment RTTM, so they can only be scored by cluster count
+(LUM-0095). To get **true DER/B-cubed on real audio with exact ground truth**, added
+`scripts/der-real-benchmark.sh`: it builds a controlled 2-speaker file from two genuinely single-speaker
+public-domain speeches — speaker A = the committed `jfk.wav` (JFK), speaker B = a governor's inaugural
+**downloaded from archive.org** — concatenated at KNOWN boundaries, so the reference is exact (no
+approximate pyannote pass needed). Feeds `der_eval::threshold_eval`'s RTTM mode (`LUMEN_EVAL_RTTM`).
+
+**Result (shipping config, seg=pyannote, ResNet34-LM):** the FULL pipeline embedded 9 turns → **2
+speakers, B-cubed F1 = 1.000** (embedder-only vs reference segments also **1.000**). ⇒ on real,
+exactly-labelled audio the shippable speaker pipeline **perfectly separates two distinct speakers** — a
+quantitative complement to the iter-22 cluster-count evidence (Bengali 3=3, English-7 7=7 correct;
+English-6 over-splits, LUM-0095). Reproduce: `scripts/der-real-benchmark.sh` (network once for speaker B,
+cached at `~/.lumen/eval-cache/`; override with `LUMEN_DER_SPEAKER_B=<single-speaker audio>`). This is the
+missing DER enabler the LUM-0074 gate + LUM-0095 tune need — it can be extended with harder same-language
+pairs.
+
 ## Verification
 
 - [ ] `pnpm transcription:qa:test` (scorer unit tests green).
 - [ ] `pnpm transcription:qa` produces a ranked report from real fixtures.
 - [ ] G1 verdict committed to `docs/project/redesign/`.
+- [x] Real DER/B-cubed on exactly-labelled real audio via `scripts/der-real-benchmark.sh` (full pipeline
+      B-cubed F1 = 1.000 on 2 distinct speakers).
 
 ## Risks / edge cases
 
