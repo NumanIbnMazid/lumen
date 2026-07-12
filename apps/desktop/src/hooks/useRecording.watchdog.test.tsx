@@ -57,6 +57,10 @@ function Probe() {
   return null;
 }
 
+function emit(event: string, payload: unknown) {
+  for (const h of eventListeners.get(event) ?? []) h({ payload });
+}
+
 async function micro() {
   await act(async () => {
     for (let i = 0; i < 6; i++) await Promise.resolve();
@@ -161,6 +165,38 @@ describe('useRecording stop watchdog + start re-entrancy', () => {
 
     const startCount = coreInvokeCalls.filter((c) => c === 'start_recording').length;
     expect(startCount).toBe(1);
+    expect(latest?.status).toBe('recording');
+  });
+
+  it('does not flicker paused→recording on a stale heartbeat within the grace window', async () => {
+    await act(async () => {
+      root.render(<Probe />);
+    });
+    await micro();
+    await act(async () => {
+      await latest?.start();
+    });
+    await act(async () => {
+      await latest?.pause();
+    });
+    expect(latest?.status).toBe('paused');
+
+    // A heartbeat emitted just before Rust registered the pause (isPaused:false)
+    // arriving inside the grace window must NOT flip us back to recording.
+    await act(async () => {
+      emit('recording-state', { durationMs: 1000, audioLevel: 0.1, muted: false, isPaused: false });
+    });
+    await micro();
+    expect(latest?.status).toBe('paused');
+
+    // After the grace window, heartbeats take over again.
+    await act(async () => {
+      vi.advanceTimersByTime(1001);
+    });
+    await act(async () => {
+      emit('recording-state', { durationMs: 1200, audioLevel: 0.1, muted: false, isPaused: false });
+    });
+    await micro();
     expect(latest?.status).toBe('recording');
   });
 });

@@ -1,6 +1,6 @@
 # LUM-0097 — Live-recording flow: residual bug-hunt findings
 
-**Status:** In Progress — the two Med findings (#1 overlay scroll-back, #2 idle reconcile) FIXED (iter 29); #3–#5 (Low) remain
+**Status:** In Progress — #1/#2 (Med) fixed iter 29; #3/#5 (Low) fixed iter 31; #4 DEFERRED (needs a backend `live-captions-resumed` event — the Rust side only emits `live-captions-blocked`, so a frontend-only clear-on-recovery isn't possible)
 **Track:** desktop-quality
 **Priority:** P2
 **Owner:** Unassigned
@@ -29,19 +29,19 @@ so it `return`ed leaving `idle`), nothing periodically corrects it. **Fix:** run
 `is_recording_active`/`get_active_meeting_id` reconciliation on a slow interval even from `idle`, or don't
 early-return from the `already recording` branch without resolving a definitive state.
 
-### 3. [Low] `pause()` optimistic state can flicker back to "Recording" for one heartbeat
+### 3. [Low] ✅ FIXED (iter 31) — `pause()` optimistic state could flicker back to "Recording" for one heartbeat
 `hooks/useRecording.ts` — `pause()` optimistically sets `'paused'`, but a `recording-state` heartbeat
 emitted just before Rust registered the pause arrives with `isPaused:false` and flips it back to
 `'recording'` until the next heartbeat. **Fix:** ignore heartbeat-derived transitions within a short grace
 window after an explicit pause/resume.
 
-### 4. [Low] Quota banner has no resume/clear path
+### 4. [Low] DEFERRED (needs backend event) — Quota banner has no resume/clear path
 `hooks/useRecording.ts` — `live-captions-blocked` sets `liveCaptionsWarning` but there is no
 `live-captions-resumed` listener; the banner only clears on `start()`, `recording-stopped`, or manual
 dismiss. If live captions recover mid-session the "paused" banner lingers. **Fix:** clear on a recovery
 event (or re-check) when captions resume.
 
-### 5. [Low] Audio-device list fetched once, never refreshed
+### 5. [Low] ✅ FIXED (iter 31) — Audio-device list fetched once, never refreshed
 `components/RecordingInputControls.tsx` — `list_audio_input_devices` runs once on mount, no re-fetch on
 focus/device-change. A hot-plugged mic won't appear until reload; a saved `settings.micDevice` that has
 since disappeared renders a blank `<select>` value with no notice. **Fix:** re-fetch on window focus / a
