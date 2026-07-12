@@ -1,8 +1,8 @@
 # LUM-0095 — Residual speaker over-split on one meeting (English-6) under shipping pyannote segmentation
 
-**Status:** Todo (P2 — narrowed after a methodology correction; the original over-merge claim is RETRACTED)
+**Status:** Todo (P3 — likely a clip artifact, folded into LUM-0091's segmentation lever; original over-merge claim RETRACTED)
 **Track:** desktop-quality
-**Priority:** P2
+**Priority:** P3
 **Owner:** Unassigned
 **Created:** 2026-07-12
 **Related:** LUM-0055 (acoustic engine), LUM-0070 (consolidation), LUM-0071 (0.70→0.45 recalibration),
@@ -32,6 +32,30 @@ and consistent with the known over-split lane (LUM-0069/0091), not a new over-me
 `scripts/diarization-benchmark.sh`, which does), never the `vad` default — VAD segment quality dominates the
 result and produces misleading over-merge signals. Also mind clip **truncation**: a fixed window can miss
 speakers who first talk late (the script flags this).
+
+## Resolution — likely a clip artifact, downgraded P2→P3 (loopdriver iter 30)
+
+Investigated the open question ("is English-6's 16-vs-6 a real engine over-split or a clip artifact?") with
+more real-audio DER. The weight of clean evidence says it is **very likely clip-specific**, not a general
+engine defect:
+- The engine counts distinct speakers CORRECTLY on every *clean* case: Bengali **3=3**, English-7 **7=7**
+  (iter 22), and jfk+Mead (two verified single-speaker speeches) scored full-pipeline **B-cubed F1 = 1.000**
+  (iter 26). It is not a "over-splits when there are many speakers" defect — it handles 7 fine.
+- English-6 is `Effective Meetings — Simulated Exercise for Chairing & Minute Taking`: a **role-play training
+  recording** with rapid short exchanges, likely crosstalk, and dramatic voice-acting variation — exactly the
+  short-turn / segmentation regime that iter-27 quantified as lossy (2s turns → full-pipeline B3-F1 **0.800**,
+  turns dropped/merged by segmentation). So the over-split is best explained as the LUM-0091/LUM-0068
+  **segmentation** weakness on a hard clip, NOT the acoustic threshold (which iter-22 already exonerated).
+- A 3-speaker DER attempt (jfk + Mead + a `.qa-fixtures` clip) scored full-pipeline B3-F1 **0.743**, but is
+  **confounded**: the qa clip is a real noisy recording, not a verified single-speaker source, so its
+  ground-truth label is unreliable (the pipeline splitting it looks like over-split vs a wrong reference).
+  Not counted as clean evidence.
+
+**Blocker to a definitive per-clip verdict:** a per-segment RTTM reference for the English-6 recording
+specifically. That needs either pyannote.audio (heavy torch install — not done in the loop) or several
+genuinely-clean distinct single-speaker downloads (archive.org throttles rapid repeats here). Until then,
+folded into **LUM-0091 / LUM-0068** (segmentation hop/window is the shared lever). Repro/enabler:
+`scripts/der-real-benchmark.sh`.
 
 ## Remaining real signal: English-6 over-split
 
