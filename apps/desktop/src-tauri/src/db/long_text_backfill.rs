@@ -254,12 +254,22 @@ mod tests {
     use rusqlite::params;
 
     use super::run_if_needed;
-    use crate::db::{long_text_codec, DbHandle};
+    use crate::db::{long_text_codec, DbHandle, SummarySectionDraft};
 
     /// Highly compressible payload well over the 1024-byte floor (repetition beats
     /// the codec ratio), used to force the backfill to actually rewrite a cell.
     fn long_plain() -> String {
         "legacy plain note ".repeat(80) // 18 * 80 = 1440 bytes
+    }
+
+    /// A cell the backfill touched must be BOTH prefixed and losslessly decodable.
+    fn assert_compressed_roundtrip(cell: &str, expected_plain: &str) {
+        assert!(
+            cell.starts_with(long_text_codec::PREFIX),
+            "cell should be compressed, got {:?}",
+            &cell[..cell.len().min(12)]
+        );
+        assert_eq!(long_text_codec::decode_from_sqlite(cell), expected_plain);
     }
 
     fn raw_note_text(db: &DbHandle, id: &str) -> String {
@@ -343,5 +353,76 @@ mod tests {
         run_if_needed(&db).unwrap();
         assert_eq!(raw_note_text(&db, &note.id), after_first);
         assert_eq!(long_text_codec::decode_from_sqlite(&after_first), plain);
+    }
+
+    // Completes the branch coverage: the summary_section column-family (content /
+    // transcript_context / original_content — the dynamic-column-interpolation
+    // path) and summary_action_item. All must compress AND round-trip losslessly.
+    #[test]
+    fn backfill_compresses_summary_section_columns_and_action_items() {
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-sum").unwrap();
+        let plain = long_plain();
+        let drafts = vec![SummarySectionDraft {
+            title: "Goals".into(),
+            content: plain.clone(),
+            speakers: vec![],
+            anchor_time_s: None,
+            end_time_s: None,
+            transcript_context: Some(plain.clone()),
+        }];
+        db.insert_summary(
+            "m-sum",
+            "Recap",
+            "meeting",
+            Some("en"),
+            Some("standard"),
+            "assemblyai_llm_gateway",
+            None,
+            None,
+            &drafts,
+            &[plain.clone()],
+            &[],
+        )
+        .unwrap();
+
+        // insert_summary compresses on write; force legacy uncompressed cells
+        // across all three summary_section text columns + the action item so the
+        // backfill has real work in each branch.
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE summary_section SET content = ?1, transcript_context = ?1, original_content = ?1",
+                params![plain],
+            )
+            .unwrap();
+            conn.execute("UPDATE summary_action_item SET text = ?1", params![plain])
+                .unwrap();
+        }
+
+        db.test_clear_long_text_backfill_meta().unwrap();
+        run_if_needed(&db).unwrap();
+
+        let (content, tctx, orig): (String, String, String) = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT content, transcript_context, original_content FROM summary_section LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+        };
+        assert_compressed_roundtrip(&content, &plain);
+        assert_compressed_roundtrip(&tctx, &plain);
+        assert_compressed_roundtrip(&orig, &plain);
+
+        let action_item: String = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row("SELECT text FROM summary_action_item LIMIT 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        assert_compressed_roundtrip(&action_item, &plain);
     }
 }
