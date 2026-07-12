@@ -1,4 +1,4 @@
-import { MetricsRegistry } from '@lumen/observability-core';
+import { DEFAULT_OBSERVABILITY_CONFIG, MetricsRegistry } from '@lumen/observability-core';
 import { describe, expect, it } from 'vitest';
 import { InMemoryStore } from '../db/memory.js';
 import { ApiCallRecorder } from '../observability/recorder.js';
@@ -14,6 +14,17 @@ describe('parseApiCallLogQuery', () => {
       offset: null,
     });
     expect(q.provider).toBe('speechmatics');
+  });
+
+  it('rejects a negative limit (Count is nonnegative) rather than passing it through', () => {
+    // A negative limit reaching SQLite would mean LIMIT -1 == unbounded; the
+    // schema must reject it at the door.
+    expect(() =>
+      parseApiCallLogQuery({ fromMs: null, toMs: null, limit: -5, offset: null })
+    ).toThrow();
+    expect(() =>
+      parseApiCallLogQuery({ fromMs: null, toMs: null, limit: null, offset: -1 })
+    ).toThrow();
   });
 });
 
@@ -36,5 +47,19 @@ describe('listApiCallLogs', () => {
     const res = await listApiCallLogs(store, { provider: 'speechmatics', limit: 10, offset: 0 });
     expect(res.total).toBe(1);
     expect(res.entries[0]?.channel).toBe('rt_enhanced');
+  });
+
+  it('clamps an over-large limit to maxListLimit (the sole guard vs. an unbounded admin query)', async () => {
+    // `Count` has no upper bound, so parseApiCallLogQuery accepts a huge limit;
+    // listApiCallLogs' Math.min is what actually caps the page size.
+    const store = new InMemoryStore();
+    const res = await listApiCallLogs(store, { limit: 10_000_000, offset: 0 });
+    expect(res.limit).toBe(DEFAULT_OBSERVABILITY_CONFIG.maxListLimit);
+  });
+
+  it('applies the default limit when none is provided', async () => {
+    const store = new InMemoryStore();
+    const res = await listApiCallLogs(store, { offset: 0 });
+    expect(res.limit).toBe(DEFAULT_OBSERVABILITY_CONFIG.defaultListLimit);
   });
 });
