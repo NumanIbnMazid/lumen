@@ -202,7 +202,7 @@ const MOCK_TRANSCRIPT = [
   },
 ];
 
-function mockInvoke(cmd: string): Promise<unknown> {
+function mockInvoke(cmd: string, args?: unknown): Promise<unknown> {
   // Event plugin: listen must resolve to a handler id; the rest are inert.
   if (cmd === 'plugin:event|listen') return Promise.resolve(0);
   if (cmd.startsWith('plugin:event|')) return Promise.resolve(null);
@@ -222,7 +222,24 @@ function mockInvoke(cmd: string): Promise<unknown> {
   }
   // Sample fixtures so populated states (meeting rows, participant avatars,
   // speaker strips) are visible for design QA.
-  if (cmd === 'search_meetings') return Promise.resolve(MOCK_SESSIONS);
+  if (cmd === 'search_meetings') {
+    // Filter the fixtures so the search box + date range actually narrow results
+    // in-browser (design QA). Title-substring only — a simplification of the real
+    // FTS search, which also matches transcript/summary/speaker text.
+    const a = (args ?? {}) as {
+      query?: string | null;
+      from_ms?: number | null;
+      to_ms?: number | null;
+    };
+    const q = (a.query ?? '').trim().toLowerCase();
+    const rows = MOCK_SESSIONS.filter((s) => {
+      if (q && !s.title.toLowerCase().includes(q)) return false;
+      if (a.from_ms != null && s.createdAt < a.from_ms) return false;
+      if (a.to_ms != null && s.createdAt > a.to_ms) return false;
+      return true;
+    });
+    return Promise.resolve(rows);
+  }
   if (cmd === 'get_meeting') return Promise.resolve(MOCK_SESSIONS[0]);
   if (cmd === 'speakers_list') return Promise.resolve(MOCK_SPEAKERS);
   // Full transcript for design QA; the incremental "since" poll has nothing new.
@@ -248,7 +265,7 @@ export function installDevBrowserMock(): void {
   if (window.__TAURI_INTERNALS__) return; // real Tauri webview — never override
 
   window.__TAURI_INTERNALS__ = {
-    invoke: (cmd) => mockInvoke(cmd),
+    invoke: (cmd, args) => mockInvoke(cmd, args),
     transformCallback: () => {
       counter += 1;
       return counter;
