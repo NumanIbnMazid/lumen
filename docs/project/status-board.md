@@ -21,6 +21,16 @@ migration-0014 deploy) moved Todo → Blocked — pure owner-run production DB w
 possible. Prior: 2026-07-11 (phase-2: **Speaker identity v2 (LUM-0073) proven end-to-end** — enroll-then-recognize works vendor-agnostically on Soniox at cosine 0.969, local-first, no vendor labels. Root cause of the long bug streak found + fixed: the device ran a stale CAM++-era 0.70 acoustic floor the server was still serving despite LUM-0071 — now 0.45 across desktop + migration 0014 + seed + config-merge (commit 7dd8ea6). Shipped: `LUMEN_ACOUSTIC_MATCH_THRESHOLD` env override (4bcd25f), confident-single-observation fast path killing the ~5-6s naming lag (bd8e77e), on-device diagnostics (extract-miss + unnamed-cluster cosine + resolved-floor logs), and the **Track B voiceprint crypto core** — DEK + Argon2id escrow, AAD-bound, zeroize, 12 tests (17650c6). Full desktop suite 448 green. New Todo tickets **LUM-0074–0080** filed for all remaining speaker work: DER gate, identity-source server plumbing + default flip, Track B slices 1–4, and the prod migration-0014 deploy. Prior: LUM-0056 DER scorer + diarization bakeoff delivered — offline `der_eval.rs` harness, configurable `acousticMatchThreshold` shipped desktop+dashboard, findings `docs/audits/speaker-diarization-der-findings-2026-07-10.md`. New Todo lead tickets **LUM-0067** (embedder → WeSpeaker ResNet34-LM) + **LUM-0068** (speaker-aware segmentation) co-ship as one PR — DER proved segmentation is the #1 lever. Prior: LUM-0055 moved Todo → In Progress — full acoustic speaker engine implemented end-to-end: Rust fbank (numerically verified vs kaldi-native-fbank) + ort/ONNX CAM++ embedder + mixer PCM tap + embedding worker + engine acoustic authority (fork / merge-veto / recognition-veto / library confidence gate → Unknown) + LUM-0025 acoustic negative learning persisted + session-sticky "Speaker N" numbering fix (vitest 14/14, tsc clean); owner-machine Rust verification pending via `scripts/verify-speaker-acoustic.sh`)
 **Rule:** Update this board whenever a ticket status changes.
 
+> **Status reconciliation 2026-07-12 (iter 14)** — full audit in
+> [`audits/ticket-status-reconciliation-2026-07-12.md`](./audits/ticket-status-reconciliation-2026-07-12.md).
+> Authoritative corrections (section rows below may still show the pre-audit grouping):
+> **LUM-0052 → Done** (file was stale); **LUM-0058 → In Review**; **LUM-0092 → Todo** (not started);
+> **LUM-0082 → In Progress** (composite cursor landed); **LUM-0085 → In Review** (both slices landed);
+> **LUM-0089 → In Progress** (slice A landed); **LUM-0088 → In Progress**. Add to board:
+> **LUM-0050** (In Review), **LUM-0072** (In Review), **LUM-0093** (In Review, seam only), **LUM-0094**
+> (In Progress). Blocked-on-owner cluster (0076/0077 GDPR, 0080 prod-migration, 0067–0071 + 0074
+> on-device verify) all correctly Blocked.
+
 ## Done
 
 | Ticket | Title | Track | Priority |
