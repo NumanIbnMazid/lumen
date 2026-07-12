@@ -10766,6 +10766,71 @@ mod streaming_insert_tests {
         );
     }
 
+    // Search must survive FTS5 operator characters in raw user input. `fts_escape`
+    // doubles `"` and `build_broad_fts_query` tokenises on non-alphanumerics, so a
+    // query like `a" OR *` reaches `meeting_search MATCH ?` well-formed. Without
+    // escaping, an unbalanced `"` makes SQLite raise "malformed MATCH expression"
+    // and search crashes — this locks the anti-injection/anti-crash contract.
+    #[test]
+    fn search_meetings_survives_fts_special_chars_and_finds_plain_matches() {
+        let (db, mid) = fresh_db_with_meeting();
+        db.insert_transcript_segment(&mid, 0, 1000, "quarterly revenue review", Some("en"), None)
+            .expect("insert segment");
+
+        // Positive: a plain token finds the meeting through the FTS/LIKE path.
+        let hits = db
+            .search_meetings(Some("quarterly"), None, None)
+            .expect("plain search ok");
+        assert!(
+            hits.iter().any(|m| m.id == mid),
+            "plain search should find the meeting"
+        );
+
+        // Anti-crash: FTS-operator / quote-bearing input must return Ok, never an
+        // "malformed MATCH expression" error.
+        for evil in [
+            "quarterly \" review",
+            "\"",
+            "a\"b",
+            "revenue* AND",
+            "NEAR(x y)",
+            "revenue:col",
+            "((",
+        ] {
+            let res = db.search_meetings(Some(evil), None, None);
+            assert!(
+                res.is_ok(),
+                "search must not error on FTS-special input {evil:?}: {res:?}"
+            );
+        }
+
+        // A multi-word phrase still matches after escaping/tokenisation.
+        let phrase = db
+            .search_meetings(Some("revenue review"), None, None)
+            .expect("phrase ok");
+        assert!(
+            phrase.iter().any(|m| m.id == mid),
+            "phrase search should find the meeting"
+        );
+    }
+
+    #[test]
+    fn fts_escape_doubles_quotes_and_broad_query_is_bareword_safe() {
+        // Unit-level guard on the two helpers the search path relies on.
+        assert_eq!(super::fts_escape("a\"b"), "a\"\"b");
+        assert_eq!(super::fts_escape("plain"), "plain");
+        // Alphanumeric tokens become prefix terms OR-joined; delimiters (incl.
+        // quotes) are dropped, so the output carries no stray FTS quote.
+        assert_eq!(
+            super::build_broad_fts_query("hello world"),
+            "hello* OR world*"
+        );
+        assert_eq!(super::build_broad_fts_query("say \"hi\""), "say* OR hi*");
+        assert!(!super::build_broad_fts_query("a\"b cd").contains('"'));
+        // No usable token → a safely-quoted phrase fallback (balanced quotes).
+        assert_eq!(super::build_broad_fts_query("x"), "\"x\"");
+    }
+
     #[test]
     fn streaming_speaker_insert_does_not_refresh_fts_row() {
         let (db, mid) = fresh_db_with_meeting();
