@@ -36,6 +36,9 @@ describe('buildHeadTags', () => {
     expect(find('og:image:alt')?.content).toBe(LANDING_META.ogImageAlt);
     expect(find('og:image:width')?.content).toBe('1200');
     expect(find('og:image:height')?.content).toBe('630');
+    // Must be a RASTER format — Facebook / X / LinkedIn / Slack ignore SVG og:images,
+    // which would render every share as a blank card (regression guard for that bug).
+    expect(LANDING_META.ogImage).toMatch(/\.(png|jpe?g|webp)$/i);
   });
 
   it('emits site_name, locale, robots, and a canonical link (LUM-0038)', () => {
