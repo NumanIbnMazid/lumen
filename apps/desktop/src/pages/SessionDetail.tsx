@@ -587,10 +587,11 @@ export function SessionDetail() {
               }
               aria-hidden={activeTab !== 'summary'}
             >
-              {/* Recap reads as a document — constrain to a comfortable column
-                  (no full-bleed body text) so line length stays legible on wide
-                  screens instead of sprawling edge-to-edge. */}
-              <div className="mx-auto w-full max-w-3xl">
+              {/* Recap reads as a document — a generous reading column (LUM-0092:
+                  widened from 3xl→5xl so it uses the horizontal space instead of
+                  looking shrunk/padded to the middle) with a margin so body text
+                  still isn't full-bleed edge-to-edge. */}
+              <div className="mx-auto w-full max-w-5xl">
                 {recapMountedForId === id ? (
                   <SessionRecapTab
                     key={id}
@@ -622,7 +623,7 @@ export function SessionDetail() {
           {activeTab === 'notes' && (
             <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
               {/* Notes are a document too — same reading-column constraint. */}
-              <div className="mx-auto w-full max-w-3xl">
+              <div className="mx-auto w-full max-w-5xl">
                 <MarginsTab meetingId={id ?? null} isLive={isLive} />
               </div>
             </div>
