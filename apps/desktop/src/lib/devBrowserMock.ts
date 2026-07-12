@@ -39,6 +39,13 @@ const MOCK_SETTINGS = {
   accent: 'iris',
 };
 
+// In-session mutable settings so design-QA can actually EXERCISE settings-mutating
+// surfaces (Automations auto-transcribe toggle, Appearance theme/accent/glass/
+// transparency, recap defaults): `save_settings` echoes the saved payload and later
+// `get_settings` reflects it, instead of every change reverting to the fixture. Resets
+// on reload (no real persistence) — that's fine for QA.
+let currentSettings: Record<string, unknown> = { ...MOCK_SETTINGS };
+
 // A tiny fixture so the design-QA harness shows POPULATED states (meeting rows,
 // participant avatars, speaker strips) — not only empty states. Not real data.
 const DAY = 86_400_000;
@@ -287,8 +294,16 @@ function mockInvoke(cmd: string, args?: unknown): Promise<unknown> {
   if (cmd === 'plugin:event|listen') return Promise.resolve(0);
   if (cmd.startsWith('plugin:event|')) return Promise.resolve(null);
 
-  if (cmd === 'get_settings' || cmd === 'get_settings_boot' || cmd === 'save_settings') {
-    return Promise.resolve(MOCK_SETTINGS);
+  if (cmd === 'get_settings' || cmd === 'get_settings_boot') {
+    return Promise.resolve(currentSettings);
+  }
+  if (cmd === 'save_settings') {
+    // The real command persists + returns the saved settings; mirror that so the UI
+    // reflects the change (see `currentSettings`). `useSettings` calls it as
+    // `save_settings({ settings })`.
+    const saved = (args as { settings?: Record<string, unknown> } | undefined)?.settings;
+    if (saved) currentSettings = { ...MOCK_SETTINGS, ...saved };
+    return Promise.resolve(currentSettings);
   }
   // Configured-but-signed-out so the sign-in form (not the "not configured"
   // fallback) renders for design QA.
