@@ -102,34 +102,47 @@ export function useSession(id: string | undefined, options?: UseSessionOptions) 
   const [session, setSession] = useState<SessionRow | null>(null);
   const [loading, setLoading] = useState(true);
 
-  const load = useCallback(async () => {
-    if (!id) {
-      setSession(null);
-      setLoading(false);
-      return;
-    }
-    const seeded = seed?.id === id;
-    if (seeded && seed) {
-      setSession(seed);
-      setLoading(false);
-    } else {
-      setSession(null);
-      setLoading(true);
-    }
-    try {
-      const row = await invoke<SessionRow | null>('get_meeting', { id });
-      setSession(row);
-    } catch {
-      if (!seeded) {
+  // `isActive` guards against a stale resolution overwriting a newer session: on a
+  // fast A→B→A switch the slower `get_meeting` could otherwise win and set the wrong
+  // row (the page shell is driven by this hook and is NOT remounted between sessions).
+  // Defaults to always-apply so external `reload()` callers behave as before.
+  const load = useCallback(
+    async (isActive: () => boolean = () => true) => {
+      if (!id) {
         setSession(null);
+        setLoading(false);
+        return;
       }
-    } finally {
-      setLoading(false);
-    }
-  }, [id, seed]);
+      const seeded = seed?.id === id;
+      if (seeded && seed) {
+        setSession(seed);
+        setLoading(false);
+      } else {
+        setSession(null);
+        setLoading(true);
+      }
+      try {
+        const row = await invoke<SessionRow | null>('get_meeting', { id });
+        if (!isActive()) return;
+        setSession(row);
+      } catch {
+        if (!isActive()) return;
+        if (!seeded) {
+          setSession(null);
+        }
+      } finally {
+        if (isActive()) setLoading(false);
+      }
+    },
+    [id, seed]
+  );
 
   useEffect(() => {
-    void load();
+    let active = true;
+    void load(() => active);
+    return () => {
+      active = false;
+    };
   }, [load]);
 
   // Segment count is intentionally hidden in UI for now, so we skip

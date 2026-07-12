@@ -1,6 +1,6 @@
 # LUM-0096 — Session Detail: residual bug-hunt findings (state race + playback seek + minor)
 
-**Status:** Todo
+**Status:** In Progress — the two Med correctness bugs (#1, #2) FIXED (iter 24); #3–#5 (Low) remain
 **Track:** desktop-quality
 **Priority:** P2
 **Owner:** Unassigned
@@ -11,7 +11,7 @@ and the chat session-bleed were already fixed in commit `eb2ecec`). `apps/deskto
 
 ## Findings (verified by code trace; not yet fixed)
 
-### 1. [Med] `useSession` has no cancellation → fast session→session nav can show the wrong session's header
+### 1. [Med] ✅ FIXED (iter 24) — `useSession` had no cancellation → fast session→session nav could show the wrong session's header
 `hooks/useSessions.ts` `load()` closes over `id` but the effect never cancels the prior in-flight
 `get_meeting`. On A→B→A quick navigation, a slower resolve wins and `setSession` overwrites with the wrong
 row. The page shell (title / Recorded / Length / Language / Speakers overview / rename value) is driven by
@@ -20,7 +20,7 @@ the tabs below (which are keyed by `id` and do remount). **Fix:** add a `cancell
 `load` and ignore stale resolutions (same pattern as the VoicesLibrary iter-19 fix and the useSessionChat
 iter-23 fix).
 
-### 2. [Med] Playback "+10s / −10s / →" seeks to 0:00 when the media element's `duration` is unreadable
+### 2. [Med] ✅ FIXED (iter 24) — Playback "+10s / −10s / →" seeked to 0:00 when the media element's `duration` is unreadable
 `pages/SessionDetail.tsx` `seekBy`: `Math.min(audio.duration || 0, …)`. When `audio.duration` is `NaN`
 (the WebView2 case the whole `audioDurationFallbackMs` / `useHtmlMediaClock` fallback exists for),
 `NaN || 0 === 0`, so every skip snaps the playhead to the start. Slider `max` + clock use the finite
