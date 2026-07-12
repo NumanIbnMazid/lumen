@@ -1639,6 +1639,113 @@ fn real_audio_cross_session_identity() {
     println!("PASS: same voice re-recognised across sessions; different voice rejected.\n");
 }
 
+/// Headless full-pipeline session harness (LUM-0094) — drives the REAL live
+/// speaker path (`LiveTranscriptBuffer` + `TurnAudioTap` + the embedding worker
+/// thread + `SpeakerEngine`) with a synthetic vendor over labelled audio, so a
+/// `cargo test` run exercises live speaker behavior WITHOUT the native Record
+/// button, a vendor connection, or billing — the enabler for autonomous
+/// speaker-lane testing. Asserts LUM-0055's core guarantee end-to-end: two
+/// distinct physical voices stay two identities; one voice stays one.
+///   cargo test -p lumen --bin lumen speaker_engine::der_eval::headless_session_speaker_correctness -- --ignored --nocapture
+#[test]
+#[ignore = "headless full-pipeline harness — needs the on-disk ONNX models; run with --ignored"]
+fn headless_session_speaker_correctness() {
+    use crate::live_transcript_buffer::LiveTranscriptBuffer;
+    use crate::speaker_engine::embedding_worker::spawn_embedding_worker;
+    use crate::speaker_engine::turn_audio::TurnAudioTap;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let emb_model = embedder::embedding_model_path().expect("model path");
+    if !emb_model.is_file() {
+        eprintln!("skip: embedding model not present");
+        return;
+    }
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let a = load_16k(&root.join("spikes/whisper_rs_metal/jfk.wav")).expect("jfk = speaker A");
+    let other =
+        load_16k(&root.join(".qa-fixtures/audio/1781120571.clip.wav")).expect("qa = speaker B src");
+
+    // 2-speaker signal: A (0..8s) then a distinct voice B (8..14s).
+    let a_len = (8.0 * 16_000.0) as usize;
+    let a_len = a_len.min(a.len());
+    let b_beg = (20.0 * 16_000.0) as usize;
+    let b_end = ((26.0 * 16_000.0) as usize).min(other.len());
+    let to_i16 = |s: f32| (s.clamp(-1.0, 1.0) * 32_767.0) as i16;
+    let mut pcm16: Vec<i16> = a[..a_len].iter().copied().map(to_i16).collect();
+    pcm16.extend(other[b_beg..b_end].iter().copied().map(to_i16));
+
+    let buffer = Arc::new(LiveTranscriptBuffer::with_threshold(
+        "harness".into(),
+        gates::MIN_ACOUSTIC_COSINE_FOR_MATCH,
+    ));
+    let tap = Arc::new(TurnAudioTap::new(16_000, 120));
+    let sender = spawn_embedding_worker(Arc::downgrade(&buffer), Arc::clone(&tap));
+    buffer.attach_embedding_pipeline(sender);
+
+    // The mixer/drain would feed the tap; here we push the whole signal at once.
+    tap.push(&pcm16);
+
+    // Synthetic vendor: A speaks twice under label S1, B once under S2. Finals are
+    // PACED (not pushed at once) so each turn is embedded — a real session emits
+    // finals seconds apart, and the embedding skip-to-live (LUM-0090) deliberately
+    // drops stale turns when many are queued at once (verified: an instant push of
+    // all three embeds only the newest).
+    let a_end = (a_len as i64) * 1000 / 16_000;
+    let total = (pcm16.len() as i64) * 1000 / 16_000;
+    let feed = |s: i64, e: i64, txt: &str, lbl: &str| {
+        buffer.push_final_segment(s, e, txt.into(), Some("en".into()), None, Some(lbl));
+        // Wait for the worker to drain this turn before enqueuing the next.
+        let n = buffer.acoustic_diagnostics().turns_embedded;
+        let start = Instant::now();
+        while buffer.acoustic_diagnostics().turns_embedded <= n
+            && start.elapsed() < Duration::from_secs(10)
+        {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    feed(0, a_end / 2, "a first", "S1");
+    feed(a_end / 2, a_end, "a second", "S1");
+    feed(a_end, total, "b speaks", "S2");
+    // Let consolidation/attribution settle.
+    std::thread::sleep(Duration::from_millis(300));
+
+    let diag = buffer.acoustic_diagnostics();
+    let segs = buffer.snapshot_segments();
+    let speakers = buffer.snapshot_speakers();
+    println!("\n### headless session ###");
+    println!(
+        "turns embedded: {} · extract misses: {}",
+        diag.turns_embedded, diag.extract_misses
+    );
+    for s in &segs {
+        println!("  seg '{}' → speaker {:?}", s.text, s.speaker_id);
+    }
+    println!("distinct speakers: {}", speakers.len());
+
+    assert!(
+        diag.turns_embedded >= 3,
+        "worker embedded {} of 3 turns",
+        diag.turns_embedded
+    );
+    let sp = |t: &str| -> Option<String> {
+        segs.iter()
+            .find(|s| s.text == t)
+            .and_then(|s| s.speaker_id.clone())
+    };
+    let (a1, a2, b) = (sp("a first"), sp("a second"), sp("b speaks"));
+    assert_eq!(
+        a1, a2,
+        "the same voice (A) must stay ONE identity across turns"
+    );
+    assert!(
+        a1.is_some() && b.is_some() && a1 != b,
+        "two distinct voices (A vs B) must not collapse into one speaker (A={a1:?}, B={b:?})"
+    );
+    println!("PASS: A stays one identity across turns; B is a distinct speaker.\n");
+}
+
 /// On-device inference throughput / real-time factor (LUM-0090 / LUM-0093).
 ///
 /// Quantifies the actual bottleneck behind the live speaker-ID lag: the
