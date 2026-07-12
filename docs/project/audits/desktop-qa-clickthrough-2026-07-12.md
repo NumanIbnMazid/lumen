@@ -101,6 +101,23 @@ for the recap editor (keyboard-only, so click-to-edit stays ring-free). Re-audit
 no layout shift. Scoped to `:focus-visible` so mouse/touch interactions are unchanged.
 desktop suite 511 green, tsc + token-guard clean.
 
+## Meetings-library interaction pass (2026-07-12, iter 16)
+
+Exercised the Meetings library filters/sort/search end-to-end in the real browser. **Clean:**
+sort (Name A–Z reorders correctly), search (title substring filters live; "acme" → 1 row), the
+distinct empty state ("No sessions match your search — try a different term or widen the date
+range" + "Clear search & filters"), and date-range filtering (a future `From` of `31/12/2099`
+correctly yields 0 rows, so `dd/mm/yyyy` parsing + range compare work). No console errors.
+
+**Real bug found + fixed — session dates omitted the year across calendar years.**
+`formatSessionDate` (`lib/sessionFormat.ts`) always rendered `{month:'short', day:'numeric'}`, so a
+meeting from **Oct 9 2025** viewed on **Jul 12 2026** displayed as a bare **"Oct 9"** —
+indistinguishable from this year's Oct 9. For a library that accumulates meetings across years this
+is genuinely ambiguous. Fixed: include the year only when the session's calendar year differs from
+"now" (same-year dates stay compact). Verified live — the fixtures now read "Oct 9, 2025". The
+formatter is shared, so the fix lands consistently across **SessionsList, Home, Session detail,
+Voices Library, Trash, and notes** (6 surfaces). 2 regression tests added; desktop suite 516 green.
+
 ## Follow-ups for later passes
 
 - Notes / Analytics tabs + Speaker Studio per-profile detail still render empty in

@@ -53,4 +53,15 @@ describe('formatSessionDate (calendar-day relative labels)', () => {
     expect(out.startsWith('Today')).toBe(false);
     expect(out.startsWith('Yesterday')).toBe(false);
   });
+
+  it('omits the year for a same-year date', () => {
+    const out = formatSessionDate(at(2026, 9, 9, 12, 0), at(2026, 6, 12, 12, 0));
+    expect(out).not.toMatch(/2026/);
+  });
+
+  it('includes the year for a prior-year date (no ambiguous bare month/day)', () => {
+    // Oct 9 2025 viewed on Jul 12 2026 must not render as a bare "Oct 9".
+    const out = formatSessionDate(at(2025, 9, 9, 12, 0), at(2026, 6, 12, 12, 0));
+    expect(out).toMatch(/2025/);
+  });
 });

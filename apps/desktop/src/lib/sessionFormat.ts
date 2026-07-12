@@ -37,5 +37,14 @@ export function formatSessionDate(ms: number, nowMs: number = Date.now()): strin
     return `Today ${d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
   if (diffDays === 1)
     return `Yesterday ${d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
-  return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+  // Include the year once the session is from a different calendar year than "now",
+  // so a meeting library spanning years doesn't render an ambiguous bare "Oct 9"
+  // (indistinguishable from this year's Oct 9). Same-year dates stay compact.
+  const sameYear = d.getFullYear() === new Date(nowMs).getFullYear();
+  return d.toLocaleDateString(
+    [],
+    sameYear
+      ? { month: 'short', day: 'numeric' }
+      : { month: 'short', day: 'numeric', year: 'numeric' }
+  );
 }
