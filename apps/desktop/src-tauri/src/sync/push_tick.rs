@@ -1214,26 +1214,66 @@ async fn push_once_after_ping(db: &std::sync::Arc<crate::db::DbHandle>) -> Resul
                 }
             }
             Ok(super::UpsertOutcome::Conflict) => {
-                // LUM-0083: remote holds a newer version (possibly a tombstone). Do not ack —
-                // revert to pending so the next tick retries after the pull path rebases our
-                // local row_version. The remote row already exists, so children aren't blocked
-                // (don't add to failed_voice_profile_ids). Conflict ledgering is LUM-0084.
-                log::warn!(
-                    "cloud sync push voice_profile {}: OCC conflict (row_version={}); will retry after pull",
-                    snap.id,
-                    snap.row_version
-                );
-                let dbf = db.clone();
-                let key = vec![(voice_profile_table.to_string(), snap.id.clone())];
-                tokio::task::spawn_blocking(move || {
-                    dbf.sync_revert_in_flight_to_pending_push(
-                        &key,
-                        "Push conflict: remote is newer; retrying.",
-                    )
-                })
-                .await
-                .map_err(|e2| format!("revert after conflict join: {e2}"))?
-                .map_err(|e2| format!("revert after conflict: {e2}"))?;
+                // LUM-0084 slice 2B/2C-2: reaching Conflict means the guard is ON and the
+                // remote is newer. Fetch it to decide: if the two rows already agree on the
+                // synced fields (the pull path applied remote — 2C-1), the conflict is
+                // spurious → ACK (clear pending), which breaks the retry loop. If they
+                // genuinely diverge, record a sync_conflict (for LUM-0085 to resolve) and
+                // accept remote as the current winner (already applied locally) → also ACK.
+                // Only a failed remote fetch reverts to pending for a later retry. Remote
+                // exists either way, so children aren't blocked (no failed_voice_profile_ids).
+                let remote = super::turso::fetch_voice_profile_by_id_remote(&remote_conn, &snap.id)
+                    .await
+                    .ok()
+                    .flatten();
+                match remote {
+                    Some(r) if super::conflict::voice_profile_synced_fields_equal(&snap, &r) => {
+                        log::info!(
+                            "cloud sync push voice_profile {}: converged with remote (v{}); clearing pending",
+                            snap.id,
+                            r.row_version
+                        );
+                        succeeded.push((voice_profile_table.to_string(), snap.id.clone()));
+                    }
+                    Some(r) => {
+                        log::warn!(
+                            "cloud sync push voice_profile {}: OCC conflict recorded (local v{} vs remote v{})",
+                            snap.id,
+                            snap.row_version,
+                            r.row_version
+                        );
+                        let dbf = db.clone();
+                        let (local_row, remote_row) = (snap.clone(), r.clone());
+                        tokio::task::spawn_blocking(move || {
+                            dbf.record_voice_profile_conflict(
+                                &local_row,
+                                &remote_row,
+                                crate::db::now_ms(),
+                            )
+                        })
+                        .await
+                        .map_err(|e2| format!("record vp conflict join: {e2}"))?
+                        .map_err(|e2| format!("record vp conflict: {e2}"))?;
+                        succeeded.push((voice_profile_table.to_string(), snap.id.clone()));
+                    }
+                    None => {
+                        log::warn!(
+                            "cloud sync push voice_profile {}: OCC conflict but remote fetch empty; will retry",
+                            snap.id
+                        );
+                        let dbf = db.clone();
+                        let key = vec![(voice_profile_table.to_string(), snap.id.clone())];
+                        tokio::task::spawn_blocking(move || {
+                            dbf.sync_revert_in_flight_to_pending_push(
+                                &key,
+                                "Push conflict: could not read remote; retrying.",
+                            )
+                        })
+                        .await
+                        .map_err(|e2| format!("revert after conflict join: {e2}"))?
+                        .map_err(|e2| format!("revert after conflict: {e2}"))?;
+                    }
+                }
             }
             Err(e) => {
                 log::warn!("cloud sync push voice_profile {}: {}", snap.id, e);

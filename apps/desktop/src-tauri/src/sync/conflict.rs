@@ -225,7 +225,7 @@ pub(crate) fn record_transcript_conflict(
     record_sync_conflict_row(
         conn,
         "transcript_document",
-        meeting_id,
+        Some(meeting_id),
         meeting_id,
         local_version,
         remote_version,
@@ -242,12 +242,14 @@ pub(crate) fn record_transcript_conflict(
 /// slice-2 recreation makes `meeting_id` nullable, non-meeting tables pass their own
 /// `row_key` with `meeting_id` unused. Transcript-specific pre-processing
 /// (semantic-equal skip, recurrence suppression, byte alignment) stays in
-/// `record_transcript_conflict`; this only performs the storage write.
+/// `record_transcript_conflict`; this only performs the storage write. `meeting_id` is
+/// `Some` for meeting-bound tables (FK-scoped + cascade cleanup) and `None` for tables
+/// not keyed by a meeting (`voice_profile`), which scope only via `row_key`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_sync_conflict_row(
     conn: &Connection,
     table_name: &str,
-    meeting_id: &str,
+    meeting_id: Option<&str>,
     row_key: &str,
     local_version: i64,
     remote_version: i64,
@@ -298,6 +300,33 @@ pub(crate) fn record_sync_conflict_row(
         )?;
     }
     Ok(())
+}
+
+/// Serializes a `voice_profile`'s synced fields into the JSON snapshot stored as a
+/// `sync_conflict` blob (LUM-0084 slice 2B). Unlike `transcript_document` (a real blob),
+/// voice_profile's "content" is a narrow row, so the conflict ledger keeps a small JSON
+/// picture of the synced fields for the resolution UI (LUM-0085) to render. Deterministic
+/// key order (serde_json sorts object keys), so two equal rows serialize byte-identically.
+pub(crate) fn voice_profile_conflict_snapshot(row: &super::VoiceProfilePushRow) -> Vec<u8> {
+    serde_json::json!({
+        "name": row.name,
+        "user_id": row.user_id,
+        "deleted_at": row.deleted_at,
+        "row_version": row.row_version,
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// True when two `voice_profile` rows agree on every SYNCED field (name / user_id /
+/// deleted_at) — i.e. the rows have already converged and a push `Conflict` is spurious
+/// (clear pending instead of looping). Ignores `row_version` (a version bump alone isn't a
+/// content difference) and the device-local acoustic columns (never synced).
+pub(crate) fn voice_profile_synced_fields_equal(
+    a: &super::VoiceProfilePushRow,
+    b: &super::VoiceProfilePushRow,
+) -> bool {
+    a.name == b.name && a.user_id == b.user_id && a.deleted_at == b.deleted_at
 }
 
 /// Local `row_version` that wins Turso OCC after the user picks "keep this device".
@@ -494,5 +523,54 @@ mod tests {
         assert_eq!(occ_push_version_after_resolve(2, 187), 189);
         assert_eq!(occ_push_version_after_resolve(188, 187), 189);
         assert_eq!(occ_push_version_after_resolve(5, 38), 40);
+    }
+
+    fn vp(
+        name: &str,
+        user_id: Option<&str>,
+        deleted_at: Option<i64>,
+        rv: i64,
+    ) -> crate::sync::VoiceProfilePushRow {
+        crate::sync::VoiceProfilePushRow {
+            id: "p1".into(),
+            name: name.into(),
+            created_at: 1,
+            user_id: user_id.map(str::to_string),
+            updated_at: Some(10),
+            deleted_at,
+            row_version: rv,
+        }
+    }
+
+    #[test]
+    fn voice_profile_synced_fields_equal_ignores_version() {
+        // Same synced fields, different row_version → still "equal" (converged).
+        assert!(voice_profile_synced_fields_equal(
+            &vp("Ada", Some("u1"), None, 3),
+            &vp("Ada", Some("u1"), None, 9)
+        ));
+        // A differing synced field → not equal (genuine divergence).
+        assert!(!voice_profile_synced_fields_equal(
+            &vp("Ada", Some("u1"), None, 3),
+            &vp("Ada Lovelace", Some("u1"), None, 3)
+        ));
+        assert!(!voice_profile_synced_fields_equal(
+            &vp("Ada", Some("u1"), None, 3),
+            &vp("Ada", Some("u1"), Some(999), 3) // one tombstoned
+        ));
+    }
+
+    #[test]
+    fn voice_profile_conflict_snapshot_is_deterministic_and_field_sensitive() {
+        // Equal synced fields → byte-identical snapshot regardless of construction.
+        assert_eq!(
+            voice_profile_conflict_snapshot(&vp("Ada", Some("u1"), None, 3)),
+            voice_profile_conflict_snapshot(&vp("Ada", Some("u1"), None, 3))
+        );
+        // A tombstone difference shows up in the snapshot.
+        assert_ne!(
+            voice_profile_conflict_snapshot(&vp("Ada", Some("u1"), None, 3)),
+            voice_profile_conflict_snapshot(&vp("Ada", Some("u1"), Some(999), 3))
+        );
     }
 }

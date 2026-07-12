@@ -1451,6 +1451,40 @@ pub(crate) fn voice_profile_pull_watermark(row: &super::VoiceProfilePushRow) -> 
     row.updated_at.unwrap_or(row.created_at)
 }
 
+/// Fetches one remote `voice_profile` row by id (LUM-0084 slice 2B). Used by the push
+/// tick's OCC-`Conflict` arm to decide whether a rejected push is already converged
+/// (clear pending) or a genuine divergence (record a `sync_conflict`).
+pub async fn fetch_voice_profile_by_id_remote(
+    conn: &libsql::Connection,
+    id: &str,
+) -> Result<Option<super::VoiceProfilePushRow>, String> {
+    let mut rows = with_remote_timeout(
+        "voice_profile by id",
+        conn.query(
+            "SELECT id, name, created_at, user_id, updated_at, deleted_at, row_version \
+             FROM voice_profile WHERE id = ?1 LIMIT 1",
+            libsql::params![id],
+        ),
+    )
+    .await?;
+    let Some(row) = rows
+        .next()
+        .await
+        .map_err(|e| format!("libsql voice_profile by id row: {e}"))?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(super::VoiceProfilePushRow {
+        id: row.get(0).map_err(|e| format!("{e}"))?,
+        name: row.get(1).map_err(|e| format!("{e}"))?,
+        created_at: row.get(2).map_err(|e| format!("{e}"))?,
+        user_id: row.get(3).map_err(|e| format!("{e}"))?,
+        updated_at: row.get(4).map_err(|e| format!("{e}"))?,
+        deleted_at: row.get(5).map_err(|e| format!("{e}"))?,
+        row_version: row.get(6).map_err(|e| format!("{e}"))?,
+    }))
+}
+
 pub async fn fetch_voice_profiles_changed_since_remote(
     conn: &libsql::Connection,
     scope_user_id: &str,

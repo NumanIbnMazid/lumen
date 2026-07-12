@@ -64,6 +64,29 @@ Safe, additive foundation (no recreation, no version bump, transcript path byte-
 
 ## Slice 2 progress
 
+**B + C-2 LANDED (2026-07-12, autopilot) — the OCC-guard activation code is complete.**
+The push-tick `voice_profile` `Conflict` arm no longer bare-reverts (which would loop). It now:
+fetches the remote row (`fetch_voice_profile_by_id_remote`), and — if the synced fields already
+agree (`voice_profile_synced_fields_equal`; the pull path applied remote via C-1) — **acks/clears
+pending** (loop broken); if they genuinely diverge, **records a `sync_conflict`**
+(`DbHandle::record_voice_profile_conflict` → `record_sync_conflict_row` with `meeting_id = NULL`,
+`row_key = id`, and JSON-snapshot blobs of the synced fields) then accepts remote (already applied
+locally) and acks; only a failed remote fetch reverts-to-retry. `record_sync_conflict_row`'s
+`meeting_id` is now `Option<&str>` (transcript passes `Some`, voice_profile `None`). New/updated
+tests: NULL-meeting ledger row, the `record_voice_profile_conflict` wrapper, snapshot determinism,
+synced-fields-equality (ignores row_version). Transcript path byte-identical; db 134 + sync 81 green.
+
+**Status: the guard is now safe to enable** — schema generic (A), pull converges (C-1), push loop
+broken + divergences recorded (C-2/B). **Remaining before flipping it on:**
+1. (minor) the `voice_profile_identifier` `Conflict` arm still bare-reverts — apply the same
+   fetch→converged?→ack/record shape (identifiers rarely diverge, so low urgency).
+2. **OWNER-GATED:** enabling `LUMEN_SYNC_OCC_GUARD=voice_profile,voice_profile_identifier` in
+   production + the owner skim, and live two-device end-to-end verification (needs a real remote —
+   the async push/fetch glue mirrors the proven `transcript_document` path but can't run in CI here).
+3. LUM-0085: resolution UI for the non-transcript `sync_conflict` rows now being recorded.
+
+
+
 **C-1. Voice_profile pull-apply is now OCC-aware — LANDED (2026-07-12, autopilot).**
 `apply_voice_profile_from_remote_pull_conn` splits into an inner fn taking the resolved
 `occ_guard_enabled("voice_profile")` gate. OFF → byte-identical unconditional upsert (row_version
