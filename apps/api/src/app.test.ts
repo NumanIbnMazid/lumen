@@ -235,13 +235,19 @@ describe('health + auth', () => {
 
   it('maps an uncaught handler error to a safe, correlation-tagged 500 (LUM-0060)', async () => {
     const lines: Array<Record<string, unknown>> = [];
+    const errors: Array<Record<string, unknown>> = [];
     const deps = makeDeps();
     const badStore = Object.create(deps.store);
     // A raw internal failure with a message that must NEVER reach the client.
     badStore.listPlanRevisions = async () => {
       throw new Error('secret db dsn postgres://user:pw@host/db leaked in message');
     };
-    const app = createApp({ ...deps, store: badStore, accessLogSink: (e) => lines.push({ ...e }) });
+    const app = createApp({
+      ...deps,
+      store: badStore,
+      accessLogSink: (e) => lines.push({ ...e }),
+      errorLogSink: (e) => errors.push({ ...e }),
+    });
     const res = await app.request('/admin/plans', {
       headers: { authorization: 'Bearer tok-admin', 'x-request-id': 'trace-err' },
     });
@@ -267,6 +273,17 @@ describe('health + auth', () => {
     // The thrown request is still logged (status 500), not silently dropped.
     expect(lines).toHaveLength(1);
     expect(lines[0]).toMatchObject({ path: '/admin/plans', status: 500, requestId: 'trace-err' });
+
+    // The CAUSE is captured server-side (so the 500 is diagnosable) even though it
+    // never reaches the client — the whole point of not swallowing `onError`'s error.
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatchObject({
+      path: '/admin/plans',
+      requestId: 'trace-err',
+      method: 'GET',
+    });
+    expect(errors[0]?.message).toContain('secret db dsn');
+    expect(typeof errors[0]?.stack).toBe('string');
   });
 
   it('accepts a valid redacted problem report and hands it to the sink (LUM-0060)', async () => {
@@ -1477,6 +1494,26 @@ describe('/admin', () => {
     };
     expect(body.users.some((u: { userId: string }) => u.userId === 'pro_user')).toBe(true);
     expect(body.users[0]?.usageAdjustments).toBeDefined();
+  });
+
+  it('does not 500 when searching and a user has a null email (LUM-0099)', async () => {
+    const deps = makeDeps();
+    // A Postgres row can violate the `email` contract (OAuth/phone users with no
+    // email) — the admin/users search filter must not crash on it. Cast past the
+    // typed store to model the real-world null the memory seed never produces.
+    await deps.store.upsertAppUser({
+      id: '33333333-3333-4333-8333-333333333333',
+      email: null as unknown as string,
+      status: 'active',
+      createdAt: NOW,
+      byokEnabled: false,
+    });
+    // A query that matches NO userId forces evaluation of the email branch (the
+    // one that used to throw `null.toLowerCase()`).
+    const res = await createApp(deps).request('/admin/users?q=zzz-no-such-user', auth('tok-admin'));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { users: unknown[] };
+    expect(Array.isArray(body.users)).toBe(true);
   });
 
   it('returns app users even when they have no trial or subscription', async () => {
