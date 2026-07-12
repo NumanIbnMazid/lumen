@@ -124,7 +124,7 @@ fn occ_guard_table_in_allowlist(allowlist: &str, table: &str) -> bool {
 /// until an operator opts a table into `LUMEN_SYNC_OCC_GUARD`, per the design doc's
 /// "owner skim before enabling" checkpoint. The global `LUMEN_CLOUD_SYNC_OCC_ENABLED=0`
 /// kill-switch still disables everything (checked at each call site via `occ_enabled()`).
-fn occ_guard_enabled(table: &str) -> bool {
+pub(crate) fn occ_guard_enabled(table: &str) -> bool {
     std::env::var("LUMEN_SYNC_OCC_GUARD")
         .map(|v| occ_guard_table_in_allowlist(&v, table))
         .unwrap_or(false)

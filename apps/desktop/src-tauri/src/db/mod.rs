@@ -3704,6 +3704,81 @@ impl DbHandle {
         conn: &Connection,
         row: &crate::sync::VoiceProfilePushRow,
     ) -> Result<(), DbError> {
+        Self::apply_voice_profile_from_remote_pull_conn_inner(
+            conn,
+            row,
+            crate::sync::turso::occ_guard_enabled("voice_profile"),
+        )
+    }
+
+    /// Testable core of the pull-apply. `occ` is the resolved per-table OCC-guard gate
+    /// (LUM-0084 slice 2C). When OFF this is byte-identical to the pre-guard unconditional
+    /// upsert; when ON it becomes OCC-aware so a losing device converges instead of
+    /// looping (the LUM-0083 pull-side convergence requirement).
+    pub(crate) fn apply_voice_profile_from_remote_pull_conn_inner(
+        conn: &Connection,
+        row: &crate::sync::VoiceProfilePushRow,
+        occ: bool,
+    ) -> Result<(), DbError> {
+        // OCC-aware merge (guard ON). Only apply when remote wins by (row_version,
+        // updated_at); when local is strictly newer, KEEP LOCAL (skip) so an unpushed
+        // local edit isn't clobbered by an older remote — and, crucially, when remote
+        // wins we write `row_version = remote` so a device that lost a push converges
+        // and its next push carries a version that can win (no infinite Conflict loop).
+        if occ {
+            let local: Option<(i64, Option<i64>, String, Option<i64>, Option<String>)> = conn
+                .query_row(
+                    "SELECT row_version, updated_at, name, deleted_at, user_id \
+                     FROM voice_profile WHERE id = ?1",
+                    params![row.id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()?;
+            let decision = match &local {
+                None => crate::sync::conflict::PullMergeDecision::Insert,
+                Some((lv, lu, lname, ldel, luid)) => {
+                    let content_equal =
+                        lname == &row.name && ldel == &row.deleted_at && luid == &row.user_id;
+                    crate::sync::conflict::classify_pull_merge(
+                        Some(*lv),
+                        *lu,
+                        row.row_version,
+                        row.updated_at,
+                        content_equal,
+                    )
+                }
+            };
+            // KeepLocal → skip; local's newer edit will publish on the next push.
+            // Insert / AcceptRemote / Conflict → apply remote. (Ledgering the rare
+            // equal-version Conflict is LUM-0084 slice 2B; interim is deterministic
+            // last-writer, matching today's default.)
+            if decision == crate::sync::conflict::PullMergeDecision::KeepLocal {
+                return Ok(());
+            }
+            conn.execute(
+                "INSERT INTO voice_profile (id, name, created_at, user_id, updated_at, deleted_at, row_version) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+                 ON CONFLICT(id) DO UPDATE SET \
+                   name = excluded.name, \
+                   created_at = excluded.created_at, \
+                   user_id = excluded.user_id, \
+                   updated_at = excluded.updated_at, \
+                   deleted_at = excluded.deleted_at, \
+                   row_version = excluded.row_version",
+                params![
+                    row.id,
+                    row.name,
+                    row.created_at,
+                    row.user_id,
+                    row.updated_at,
+                    row.deleted_at,
+                    row.row_version,
+                ],
+            )?;
+            return Ok(());
+        }
+
+        // Guard OFF: today's unconditional upsert (byte-identical, row_version untouched).
         // Upsert, NOT `INSERT OR REPLACE`: REPLACE deletes + reinserts the row,
         // which silently NULLed the device-local acoustic voiceprint columns
         // (acoustic_embedding / _model / _count — biometric, never synced) on
@@ -10084,6 +10159,82 @@ mod overlapping_schema_migration_tests {
             .query_row("SELECT COUNT(*) FROM sync_conflict", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count2, 2, "second migration run is a no-op");
+    }
+
+    // LUM-0084 slice 2C: when the OCC guard is ON, voice_profile pull-apply is
+    // version-aware — an older remote is kept-local (skipped) so an unpushed local
+    // edit isn't clobbered, and a newer remote applies AND advances local row_version
+    // (the convergence the LUM-0083 guard needs). OFF path stays unconditional.
+    #[test]
+    fn pull_apply_voice_profile_is_occ_aware_when_guarded() {
+        use super::DbHandle;
+        use crate::sync::VoiceProfilePushRow;
+        let db = DbHandle::open_in_memory().unwrap();
+        let id = db.upsert_voice_profile_by_name("Ada").unwrap(); // row_version 1
+        db.rename_voice_profile(&id, "A2").unwrap();
+        db.rename_voice_profile(&id, "A3").unwrap();
+        db.rename_voice_profile(&id, "A4").unwrap();
+        db.rename_voice_profile(&id, "A5").unwrap(); // local now at row_version 5
+
+        let mk = |name: &str, rv: i64| VoiceProfilePushRow {
+            id: id.clone(),
+            name: name.to_string(),
+            created_at: 1,
+            user_id: None,
+            updated_at: Some(rv * 10),
+            deleted_at: None,
+            row_version: rv,
+        };
+        let read = |db: &DbHandle| -> (String, i64) {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT name, row_version FROM voice_profile WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+
+        // Guard ON, older remote (v3 < local v5): KeepLocal → skipped, local untouched.
+        {
+            let conn = db.conn.lock().unwrap();
+            DbHandle::apply_voice_profile_from_remote_pull_conn_inner(&conn, &mk("Stale", 3), true)
+                .unwrap();
+        }
+        assert_eq!(
+            read(&db),
+            ("A5".to_string(), 5),
+            "older remote is kept-local"
+        );
+
+        // Guard ON, newer remote (v7 > local v5): AcceptRemote → applies + row_version advances.
+        {
+            let conn = db.conn.lock().unwrap();
+            DbHandle::apply_voice_profile_from_remote_pull_conn_inner(&conn, &mk("Newer", 7), true)
+                .unwrap();
+        }
+        assert_eq!(
+            read(&db),
+            ("Newer".to_string(), 7),
+            "newer remote applies + advances version"
+        );
+
+        // Guard OFF: unconditional apply even for an older remote (today's behavior);
+        // row_version is left untouched (OFF path never writes it).
+        {
+            let conn = db.conn.lock().unwrap();
+            DbHandle::apply_voice_profile_from_remote_pull_conn_inner(
+                &conn,
+                &mk("OffWins", 2),
+                false,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            read(&db),
+            ("OffWins".to_string(), 7),
+            "OFF path applies unconditionally, row_version unchanged"
+        );
     }
 
     #[test]

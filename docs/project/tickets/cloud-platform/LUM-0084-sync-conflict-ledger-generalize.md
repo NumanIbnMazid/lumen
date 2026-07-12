@@ -64,6 +64,24 @@ Safe, additive foundation (no recreation, no version bump, transcript path byte-
 
 ## Slice 2 progress
 
+**C-1. Voice_profile pull-apply is now OCC-aware — LANDED (2026-07-12, autopilot).**
+`apply_voice_profile_from_remote_pull_conn` splits into an inner fn taking the resolved
+`occ_guard_enabled("voice_profile")` gate. OFF → byte-identical unconditional upsert (row_version
+untouched). ON → `classify_pull_merge` decides: older remote = KeepLocal (skip, so an unpushed local
+edit isn't clobbered), newer/insert = apply **and set `row_version = remote`** so a device that lost
+a push converges. Test `pull_apply_voice_profile_is_occ_aware_when_guarded` (KeepLocal skip /
+AcceptRemote advances version / OFF unconditional). db 133 + sync 79 green.
+
+**C-2 still needed to fully break the loop (refined finding):** C-1 converges a loser's *content +
+row_version* to the remote's, but its still-pending push then has `local_version == remote_version`,
+so the guard's `remote < threshold` is false → it Conflicts again. So the push-tick voice_profile
+`Conflict` arm needs a **semantic-equal short-circuit** (fetch remote row, compare synced fields
+name/deleted_at/user_id; if equal → clear pending instead of revert-to-retry) — exactly what
+`record_transcript_conflict`'s `transcript_blobs_semantically_equal` does. Needs a
+`fetch_voice_profile_by_id_remote` helper. **This (C-2) + B (record genuine divergences via
+`record_sync_conflict_row`) + enabling the flag are one coordinated flag-ON activation** — do them
+together, tested with the guard forced ON, then owner skim.
+
 **A. `meeting_id`-nullable recreation — LANDED (2026-07-12, autopilot).**
 `migrate_sync_conflict_meeting_id_nullable` (`db/mod.rs`) runs in `open()` after the defensive
 ALTERs: guarded on `PRAGMA table_info` (`meeting_id.notnull == 1`), it recreates the table nullable
