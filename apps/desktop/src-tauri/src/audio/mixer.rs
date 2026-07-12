@@ -238,6 +238,15 @@ impl Mixer {
 fn mixer_loop(state: Arc<MixerState>) {
     let tick = Duration::from_millis(TICK_MS);
     let mut next = Instant::now() + tick;
+    // Latency instrumentation (LUM-0090): the mixer drains one 20 ms chunk of
+    // source audio per 20 ms of wall-clock, so a backlog in the source buffers
+    // (a startup ONNX-load stall, or sustained CPU contention from on-device
+    // inference) drains only at 1x and becomes a PERSISTENT latency offset that
+    // shifts every downstream caption late — identically for every vendor. This
+    // rate-limited gauge makes that visible in the logs: a source backlog that
+    // stays high, or spins that repeatedly hit the catch-up cap, is the mixer
+    // falling behind real time.
+    let mut last_lag_log = Instant::now();
 
     // Hot-path scratch buffers — allocated once per recording, drained and
     // refilled every 20 ms tick. Prior code allocated four fresh `Vec`s per
@@ -285,6 +294,32 @@ fn mixer_loop(state: Arc<MixerState>) {
 
             next += tick;
             ticks_this_spin += 1;
+        }
+
+        // Report mixer lag at most once a second. `backlog` is how much captured
+        // audio is waiting to be mixed (→ downstream caption latency); `saturated`
+        // means this spin exhausted the catch-up budget, i.e. the mixer could not
+        // keep up with real time this pass.
+        if last_lag_log.elapsed() >= Duration::from_secs(1) {
+            let backlog_samples = {
+                let mic = state.mic_buf.lock().unwrap().len();
+                let sys = state.sys_buf.lock().unwrap().len();
+                mic.max(sys)
+            };
+            let backlog_secs = backlog_samples as f64 / MIXED_RATE as f64;
+            let saturated = ticks_this_spin >= MAX_TICKS_PER_SPIN;
+            if backlog_secs >= 0.4 || saturated {
+                log::warn!(
+                    "[mixer] latency: source backlog {backlog_secs:.2}s draining at 1x \
+                     (persistent = downstream caption lag); catch-up {}",
+                    if saturated {
+                        "SATURATED (mixer behind real time)"
+                    } else {
+                        "ok"
+                    }
+                );
+            }
+            last_lag_log = Instant::now();
         }
     }
 

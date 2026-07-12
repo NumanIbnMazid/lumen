@@ -277,7 +277,21 @@ fn worker_loop(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>, rx: R
         // held the window) so a growing max means the vendor clock is falling
         // behind the tap — the relay desync, not just an evicted window.
         if let Some(s) = &status {
+            let lag = tap.stream_end_ms().saturating_sub(job.end_ms).max(0);
             s.record_stream_lag(tap.stream_end_ms(), job.end_ms);
+            // Surface caption latency in the console (LUM-0090): how far local
+            // capture has advanced past the vendor's finalized position ≈ the
+            // speech→caption delay. Logged when it exceeds ~2 s so an owner live
+            // run pinpoints the lag without opening the diagnostics pill.
+            if lag >= 2_000 {
+                log::warn!(
+                    "[speaker-embedder] caption lag {:.1}s (tap {}ms vs vendor final {}ms) — \
+                     transcription is running behind live",
+                    lag as f64 / 1000.0,
+                    tap.stream_end_ms(),
+                    job.end_ms
+                );
+            }
         }
         let pcm_16k = crate::audio::resample_to_16k(&pcm, tap.sample_rate());
 
