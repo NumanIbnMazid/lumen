@@ -98,7 +98,10 @@ export const LANDING_META: LandingMeta = {
     'that remembers your speaker corrections across devices and meetings.',
   ogType: 'website',
   url: `${SITE_ORIGIN}/`,
-  ogImage: `${SITE_ORIGIN}/og-image.svg`,
+  // Must be a raster (PNG): Facebook / X / LinkedIn / Slack do NOT render SVG
+  // og:images, so an SVG here means every share shows a blank preview card. The PNG
+  // is rasterized 1:1 from og-image.svg at the declared 1200×630.
+  ogImage: `${SITE_ORIGIN}/og-image.png`,
   ogImageAlt: 'Lumen — multilingual meeting memory that learns who’s talking',
   locale: 'en_US',
 };
