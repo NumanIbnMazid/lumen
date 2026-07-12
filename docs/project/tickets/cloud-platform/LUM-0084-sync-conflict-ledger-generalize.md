@@ -1,6 +1,6 @@
 # LUM-0084 — Cloud sync: generalize `sync_conflict` ledger beyond `transcript_document` (fixes F50 for remaining tables)
 
-**Status:** Todo
+**Status:** In Progress
 **Track:** cloud-platform
 **Priority:** P1
 **Owner:** Unassigned
@@ -47,6 +47,58 @@ implementing** (per the multi-skill discipline; architecture change in the activ
 filters (`conflict.rs:87,148,218,233`) all then key on `(table_name, meeting_id-or-row_key)`.
 Recommend re-scoping this ticket to "conflict-ledger schema generalization" and keeping the
 transcript path byte-identical (regression-gated).
+
+## Progress — slice 1 landed (2026-07-12, autopilot)
+
+Safe, additive foundation (no recreation, no version bump, transcript path byte-identical):
+- `sync_conflict` gains a nullable `row_key TEXT` (SCHEMA + defensive `ALTER` + idempotent
+  backfill `row_key = meeting_id`).
+- `record_transcript_conflict` now delegates its storage write to a new table-agnostic
+  `record_sync_conflict_row(conn, table_name, meeting_id, row_key, …)` that upserts the single
+  unresolved row keyed on `(table_name, row_key)`. Its transcript-specific pre-processing
+  (semantic-equal skip, recurrence suppression, byte alignment) stays put.
+- `auto_resolve_unresolved_conflicts_conn(conn, table_name, row_key, …)` generalizes the resolve;
+  `auto_resolve_unresolved_transcript_conflicts_conn` is a thin wrapper (row_key == meeting_id).
+- Test `record_sync_conflict_row_keys_on_table_and_row_key` proves the generic keying with
+  `row_key != meeting_id` + dedup + generic resolve. Conflict/sync suites green single-threaded.
+
+## Slice 2 design (implementable; this replaces the "run /plan-eng-review first" note — the design is below)
+
+**A. Make `meeting_id` nullable via a guarded, idempotent, data-preserving recreation** (SQLite can't
+`ALTER` away a `NOT NULL`/FK). Run in `DbHandle::open()` after the defensive ALTERs, guarded on
+`PRAGMA table_info(sync_conflict)` reporting `meeting_id.notnull == 1`:
+```
+PRAGMA foreign_keys=OFF;   -- must be outside a txn
+BEGIN;
+CREATE TABLE sync_conflict_new ( … meeting_id TEXT NULL REFERENCES meeting(id) ON DELETE CASCADE, row_key TEXT, … );
+INSERT INTO sync_conflict_new SELECT id, meeting_id, table_name, row_key, local_version, remote_version, local_blob, remote_blob, observed_at, resolved_at, resolution FROM sync_conflict;
+DROP TABLE sync_conflict; ALTER TABLE sync_conflict_new RENAME TO sync_conflict;
+COMMIT;
+PRAGMA foreign_keys=ON;
+```
+Fresh installs already get the nullable shape from SCHEMA (update the CREATE). Test in-memory:
+seed an old-shape row → run migration → assert nullable + rows preserved. Consumers to keep working
+(inventoried): `sync/conflict.rs`, `db/mod.rs`, `db/transcript_document.rs`, `ipc/cloud_sync.rs`,
+`sync/push_tick.rs`, `main.rs` — all filter by `meeting_id`/`table_name`, unaffected by a nullable col.
+
+**B. Content model for narrow-row tables.** `voice_profile` has no blob; store a small JSON snapshot
+of the synced fields (`{name, deleted_at, user_id}`) as `local_blob`/`remote_blob`. No new columns —
+reuse the BLOBs. Define a tiny per-table "conflict shape" (a `ConflictPolicy`-style fn set: serialize
+row → bytes, semantic-equal(bytes,bytes)) so `record_*` stays generic. Transcript keeps its existing
+blob + `transcript_blobs_semantically_equal`; voice_profile gets JSON-eq. Skip the recurrence-ledger
+for voice_profile initially (log-and-record).
+
+**C. Pull-side convergence (fixes the LUM-0083 infinite-loop, REQUIRED before enabling the guard).**
+`apply_voice_profile_from_remote_pull_conn` must (1) set local `row_version = excluded.row_version`
+so a losing device advances after pulling the winner, and (2) the push-tick `Conflict` arm must
+converge-or-ledger (semantic-equal → clear pending; else record via `record_sync_conflict_row` +
+`auto_resolve`-on-delete) instead of the bare revert-to-pending that would loop.
+
+**D. Carry delete-wins.** Extend `auto_resolve_conflicts_for_deleted_meetings`' behavior to the new
+tables' rows (resolve on soft-delete) — no new precedence rule (design doc Decision 3).
+
+Sequence: A (recreation+test) → B+wiring voice_profile OCC-reject → C (pull convergence) → then
+LUM-0083's flag can be enabled + owner skim. UI rendering of non-transcript conflicts is LUM-0085.
 
 ## Scope
 

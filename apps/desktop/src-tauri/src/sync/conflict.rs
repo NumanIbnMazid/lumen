@@ -76,18 +76,38 @@ fn divergence_matches_ledger(
 }
 
 /// Marks stale unresolved rows as handled when ledger auto-heal succeeds.
+/// Marks every unresolved `sync_conflict` row for one `(table_name, row_key)` resolved.
+/// Generic over the table (LUM-0084); `record_sync_conflict_row` is the paired writer.
+pub(crate) fn auto_resolve_unresolved_conflicts_conn(
+    conn: &Connection,
+    table_name: &str,
+    row_key: &str,
+    resolution: &str,
+    resolved_at: i64,
+) -> Result<(), DbError> {
+    conn.execute(
+        "UPDATE sync_conflict SET resolved_at = ?1, resolution = ?2
+         WHERE table_name = ?3 AND row_key = ?4 AND resolved_at IS NULL",
+        params![resolved_at, resolution, table_name, row_key],
+    )?;
+    Ok(())
+}
+
+/// Transcript-scoped auto-resolve. `row_key == meeting_id` for `transcript_document`,
+/// so this is byte-equivalent to the pre-LUM-0084 `meeting_id`-keyed query.
 pub(crate) fn auto_resolve_unresolved_transcript_conflicts_conn(
     conn: &Connection,
     meeting_id: &str,
     resolution: &str,
     resolved_at: i64,
 ) -> Result<(), DbError> {
-    conn.execute(
-        "UPDATE sync_conflict SET resolved_at = ?1, resolution = ?2
-         WHERE meeting_id = ?3 AND table_name = 'transcript_document' AND resolved_at IS NULL",
-        params![resolved_at, resolution, meeting_id],
-    )?;
-    Ok(())
+    auto_resolve_unresolved_conflicts_conn(
+        conn,
+        "transcript_document",
+        meeting_id,
+        resolution,
+        resolved_at,
+    )
 }
 
 /// When the user already resolved this exact `(local, remote)` divergence, auto-heal instead of
@@ -202,22 +222,56 @@ pub(crate) fn record_transcript_conflict(
         )?;
         return Ok(());
     }
+    record_sync_conflict_row(
+        conn,
+        "transcript_document",
+        meeting_id,
+        meeting_id,
+        local_version,
+        remote_version,
+        local_blob,
+        remote_blob,
+        observed_at,
+    )
+}
+
+/// Table-agnostic writer for the `sync_conflict` ledger (LUM-0084). Upserts the single
+/// unresolved conflict row for one `(table_name, row_key)`: refreshes an existing
+/// unresolved row, else inserts. `meeting_id` remains the FK-scoped owner for
+/// meeting-bound tables (`transcript_document`, where it equals `row_key`); once the
+/// slice-2 recreation makes `meeting_id` nullable, non-meeting tables pass their own
+/// `row_key` with `meeting_id` unused. Transcript-specific pre-processing
+/// (semantic-equal skip, recurrence suppression, byte alignment) stays in
+/// `record_transcript_conflict`; this only performs the storage write.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_sync_conflict_row(
+    conn: &Connection,
+    table_name: &str,
+    meeting_id: &str,
+    row_key: &str,
+    local_version: i64,
+    remote_version: i64,
+    local_blob: &[u8],
+    remote_blob: &[u8],
+    observed_at: i64,
+) -> Result<(), DbError> {
     const MAX_BLOB: usize = 5 * 1024 * 1024;
     if local_blob.len() > MAX_BLOB || remote_blob.len() > MAX_BLOB {
         return Err(DbError::PullApply(
-            "transcript conflict blob too large to record".into(),
+            "sync conflict blob too large to record".into(),
         ));
     }
     let updated = conn.execute(
         "UPDATE sync_conflict SET
-            local_version = ?2,
-            remote_version = ?3,
-            local_blob = ?4,
-            remote_blob = ?5,
-            observed_at = ?6
-         WHERE meeting_id = ?1 AND table_name = 'transcript_document' AND resolved_at IS NULL",
+            local_version = ?3,
+            remote_version = ?4,
+            local_blob = ?5,
+            remote_blob = ?6,
+            observed_at = ?7
+         WHERE table_name = ?1 AND row_key = ?2 AND resolved_at IS NULL",
         params![
-            meeting_id,
+            table_name,
+            row_key,
             local_version,
             remote_version,
             local_blob,
@@ -228,11 +282,13 @@ pub(crate) fn record_transcript_conflict(
     if updated == 0 {
         conn.execute(
             "INSERT INTO sync_conflict (
-                meeting_id, table_name, local_version, remote_version,
+                meeting_id, table_name, row_key, local_version, remote_version,
                 local_blob, remote_blob, observed_at
-             ) VALUES (?1, 'transcript_document', ?2, ?3, ?4, ?5, ?6)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 meeting_id,
+                table_name,
+                row_key,
                 local_version,
                 remote_version,
                 local_blob,
