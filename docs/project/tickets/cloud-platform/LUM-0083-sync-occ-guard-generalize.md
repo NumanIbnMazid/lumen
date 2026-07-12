@@ -24,7 +24,37 @@
   new-inserts, identifier parity, + pure allowlist parser. `cargo test` sync suite 79 green,
   LUM-0081 schema guards green, fmt clean.
 
-### ⚠️ BLOCKER to *enabling* the flag (owner-skim gate) — companion change required first
+**Slice 2 landed (2026-07-12): write-side `row_version` bump.** Every local `voice_profile` /
+`voice_profile_identifier` UPDATE that writes a pushed column (name / user_id / deleted_at) now
+does `row_version = row_version + 1` (9 sites in `db/mod.rs`, matching `transcript_document` /
+`summary_custom_template`'s idiom). Verified **zero-effect while the flag is OFF**: the OFF push
+path doesn't send `row_version` and pull-apply doesn't read it, so nothing consumes the bumped
+value yet — it only becomes meaningful once the guard is enabled. New test
+`voice_profile_edits_bump_row_version` (new=1 → rename=2 → rename=3). sync suite 79 green,
+`overlapping_schema_migration_tests` 57 green single-threaded (that module has pre-existing
+parallel-session flakiness, unrelated; the new test is deliberately session-hermetic to not
+worsen it), fmt clean.
+
+### ⚠️ STILL NOT ENABLEABLE — the remaining gate is pull-side convergence (sequence AFTER LUM-0084)
+
+Slice-2 closed the write-side half. But enabling the guard is **still unsafe**, for a second
+reason found this iteration: **the pull-apply path (`apply_voice_profile_from_remote_pull_conn`)
+doesn't propagate the remote `row_version` into local, and there's no semantic-equality
+short-circuit.** So if the flag were on, a losing device would: push → Conflict → revert-to-pending
+→ pull (which does NOT advance local `row_version`) → push → Conflict → … an infinite retry loop
+on already-converged content. `transcript_document` avoids exactly this via its
+`transcript_blobs_semantically_equal` check + the `sync_conflict` ledger. The clean fix is to do
+this as part of **LUM-0084** (generalize the conflict ledger + auto-resolve to these tables), not a
+bespoke loop-breaker that LUM-0084 would then throw away. **Decision: LUM-0083's *enable* step is
+sequenced after LUM-0084.** The guard code + row_version maintenance land now (safe, OFF); the flag
+stays OFF until LUM-0084 gives these tables real conflict convergence, then an owner skim.
+
+Nuance also surfaced (relevant to LUM-0057): single-profile `delete_voice_profile` **hard**-deletes
+locally (relies on `sync_purge_voice_profile_scope_conn` for the remote), while the bulk library
+wipe **soft**-deletes (sets `deleted_at`, pushed as a tombstone). The OCC guard's tombstone-
+resurrection protection applies to the soft-delete/tombstone path.
+
+### Original priority note — companion change required first
 
 Adversarial self-review surfaced a landmine: **no local `voice_profile`/`voice_profile_identifier`
 write bumps `row_version`** (every UPDATE in `db/mod.rs` — name/user_id/deleted_at edits at

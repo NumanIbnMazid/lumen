@@ -8,6 +8,19 @@
 **Related:** LUM-0058 (parent design), `docs/project/redesign/cloud-sync-redesign-2026-07-12.md`
 (phase 4), depends on LUM-0083, `apps/desktop/src-tauri/src/sync/conflict.rs`
 
+## Blocks enabling LUM-0083 (added 2026-07-12)
+
+LUM-0083 slice 1+2 landed the `voice_profile`/`voice_profile_identifier` OCC guard + local
+`row_version` maintenance, but the guard **cannot be safely enabled** until this ticket lands.
+Reason: with the guard on, a losing device pushes → `Conflict` → reverts to pending → pulls (the
+pull-apply does NOT advance local `row_version`, and there's no semantic-equality short-circuit) →
+pushes → `Conflict` → … infinite loop on already-converged content. Enabling convergence for these
+tables **is** this ticket's job — generalizing `transcript_document`'s ledger + auto-resolve +
+`transcript_blobs_semantically_equal`-style short-circuit. So this ticket should also: (a) make the
+non-transcript pull-apply paths propagate the winning `row_version` into local, and (b) give the
+push-tick `Conflict` arms a converge-or-ledger resolution instead of the current bare
+revert-to-pending. Until then LUM-0083's `LUMEN_SYNC_OCC_GUARD` flag stays OFF.
+
 ## Problem
 
 `sync_conflict`'s schema already has a generic `table_name` column, but `record_transcript_conflict`
