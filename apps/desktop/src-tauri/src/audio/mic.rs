@@ -219,6 +219,99 @@ fn build_stream_i16(
     )
 }
 
+// ── File-as-mic source (LUM-0088 Enabler 1, dev-only) ─────────────────────────
+
+/// Read a WAV file to mono f32 at its native rate. Pure (no threads / no mixer)
+/// so the decode path is unit-testable headlessly against the committed
+/// `.qa-fixtures` clips. Handles int (16/24/32-bit) and float samples; downmixes
+/// multi-channel to mono. Returns `(native_rate, mono_samples)`.
+pub(crate) fn read_wav_mono_f32(path: &str) -> Result<(u32, Vec<f32>), String> {
+    let reader = hound::WavReader::open(path).map_err(|e| format!("open {path}: {e}"))?;
+    let spec = reader.spec();
+    let channels = spec.channels.max(1) as usize;
+    let interleaved: Vec<f32> = match spec.sample_format {
+        hound::SampleFormat::Float => reader
+            .into_samples::<f32>()
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("read float samples: {e}"))?,
+        hound::SampleFormat::Int => {
+            // Normalize by the format's full-scale so 16/24/32-bit all land in
+            // roughly [-1, 1] — the same convention `build_stream_i16` uses.
+            let scale = (1i64 << (spec.bits_per_sample.saturating_sub(1))) as f32;
+            reader
+                .into_samples::<i32>()
+                .map(|r| r.map(|s| s as f32 / scale))
+                .collect::<Result<_, _>>()
+                .map_err(|e| format!("read int samples: {e}"))?
+        }
+    };
+    if interleaved.is_empty() {
+        return Err(format!("{path} has no samples"));
+    }
+    Ok((
+        spec.sample_rate.max(1),
+        mix_to_mono_f32(&interleaved, channels),
+    ))
+}
+
+/// Native frames per ~10 ms tick — the pacing granularity of the file source.
+fn file_tick_frames(native_rate: u32) -> usize {
+    (native_rate as usize / 100).max(1)
+}
+
+/// Dev-only alternative to [`start_stream`] that streams a WAV into the `Mixer`
+/// at **real-time pace** (LUM-0088), so the vendor streamer + live diarization
+/// see live-like timing instead of a burst. Activated only via the
+/// `LUMEN_TEST_AUDIO_FILE` gate in `audio/mod.rs`, and compiled ONLY in debug
+/// builds (`cfg(debug_assertions)`) so it can never ship. After the clip ends
+/// the thread parks on the stop signal so `stop_and_join` behaves like the mic.
+#[cfg(debug_assertions)]
+pub fn start_file_stream(path: &str, mixer: Arc<Mixer>) -> Result<StreamHandle, String> {
+    let (native_rate, mono) = read_wav_mono_f32(path)?;
+    let tick = file_tick_frames(native_rate);
+    let tick_dur = std::time::Duration::from_millis(10);
+    let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
+    log::warn!(
+        "[lumen] DEV file-as-mic: streaming {path} ({native_rate} Hz, {} samples) at real-time pace",
+        mono.len()
+    );
+
+    let join = std::thread::Builder::new()
+        .name("lumen-file-mic".into())
+        .spawn(move || {
+            let mut resampler = StreamResampler::new(native_rate);
+            let mut next = std::time::Instant::now();
+            for chunk in mono.chunks(tick) {
+                // Stop promptly if the session is torn down mid-clip.
+                if stop_rx.try_recv().is_ok() {
+                    return;
+                }
+                let resampled = resampler.push_and_resample(chunk);
+                if !resampled.is_empty() {
+                    mixer.push_mic(&resampled);
+                }
+                // Absolute-time pacing so per-chunk work doesn't accumulate drift.
+                next += tick_dur;
+                if let Some(sleep) = next.checked_duration_since(std::time::Instant::now()) {
+                    std::thread::sleep(sleep);
+                }
+            }
+            let flushed = resampler.flush();
+            if !flushed.is_empty() {
+                mixer.push_mic(&flushed);
+            }
+            // Clip exhausted — park until the session stops (mirrors the mic
+            // thread blocking on the cpal stream) so the handle joins cleanly.
+            let _ = stop_rx.recv();
+        })
+        .map_err(|e| format!("spawn file-mic thread: {e}"))?;
+
+    Ok(StreamHandle {
+        stop_tx,
+        join: Some(join),
+    })
+}
+
 fn mix_to_mono_f32(interleaved: &[f32], channels: usize) -> Vec<f32> {
     if channels == 1 {
         return interleaved.to_vec();
@@ -228,4 +321,47 @@ fn mix_to_mono_f32(interleaved: &[f32], channels: usize) -> Vec<f32> {
         .chunks_exact(channels)
         .map(|frame| frame.iter().sum::<f32>() / ch)
         .collect()
+}
+
+#[cfg(test)]
+mod file_source_tests {
+    use super::{file_tick_frames, mix_to_mono_f32, read_wav_mono_f32};
+
+    #[test]
+    fn stereo_downmixes_to_mono_by_averaging() {
+        // L/R interleaved: (0.2,0.4) → 0.3, (−0.5,0.5) → 0.0.
+        let out = mix_to_mono_f32(&[0.2, 0.4, -0.5, 0.5], 2);
+        assert_eq!(out.len(), 2);
+        assert!((out[0] - 0.3).abs() < 1e-6);
+        assert!(out[1].abs() < 1e-6);
+        // Mono passes through unchanged.
+        assert_eq!(mix_to_mono_f32(&[0.1, -0.2], 1), vec![0.1, -0.2]);
+    }
+
+    #[test]
+    fn tick_frames_is_10ms_of_native_audio() {
+        assert_eq!(file_tick_frames(48_000), 480);
+        assert_eq!(file_tick_frames(16_000), 160);
+        assert_eq!(file_tick_frames(0), 1); // never zero (would spin)
+    }
+
+    #[test]
+    fn reads_a_committed_qa_clip_to_mono() {
+        // Real headless decode of a committed fixture (no mic, no vendor). Guarded
+        // so a stripped checkout skips rather than fails.
+        let clip = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../.qa-fixtures/audio/1781120571.clip.wav"
+        );
+        if !std::path::Path::new(clip).exists() {
+            eprintln!("skipping: fixture {clip} not present");
+            return;
+        }
+        let (rate, mono) = read_wav_mono_f32(clip).expect("decode qa clip");
+        assert!(rate >= 8_000, "sane sample rate, got {rate}");
+        assert!(!mono.is_empty(), "clip decoded to samples");
+        // Samples are normalized to roughly [-1, 1].
+        let peak = mono.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+        assert!(peak <= 1.5, "normalized amplitude, peak {peak}");
+    }
 }
