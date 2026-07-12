@@ -92,6 +92,27 @@ export function redactPaths(s: string): string {
     .replace(/C:\\Users\\[^)\s'"]+/gi, '[folder]');
 }
 
+// Distinctive secret/PII shapes (low false-positive) to strip from raw error text
+// that lands in the shareable diagnostic buffer / logs. JWT before Bearer so a
+// `Bearer eyJ…` collapses cleanly; email last.
+const JWT_RE = /\beyJ[a-z0-9_-]+\.[a-z0-9_-]+\.[a-z0-9_-]+/gi;
+const BEARER_RE = /\bbearer\s+[a-z0-9._-]+/gi;
+const EMAIL_RE = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi;
+
+/**
+ * {@link redactPaths} plus emails and Bearer/JWT tokens. Use for raw error text
+ * headed to the client-error buffer or log file — both feed the "Copy diagnostic
+ * report" bundle users paste into public issues, which must never carry a token,
+ * email, or username-path (LUM-0060). Patterns are deliberately distinctive to
+ * avoid mangling ordinary error prose.
+ */
+export function redactSensitive(s: string): string {
+  return redactPaths(s)
+    .replace(JWT_RE, '[token]')
+    .replace(BEARER_RE, 'bearer [token]')
+    .replace(EMAIL_RE, '[email]');
+}
+
 function stringifyReason(reason: unknown): string {
   if (reason == null) return 'Unknown error';
   if (typeof reason === 'string') return reason;

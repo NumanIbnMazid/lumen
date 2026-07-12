@@ -1,7 +1,7 @@
 import { info as logInfo, error as logToFile } from '@tauri-apps/plugin-log';
 
 import { recordClientError } from './clientErrorBuffer.js';
-import { type UserFacingError, describeUnknownError, redactPaths } from './userFacingError.js';
+import { type UserFacingError, describeUnknownError, redactSensitive } from './userFacingError.js';
 
 let installed = false;
 let overlayRoot: HTMLDivElement | null = null;
@@ -207,7 +207,7 @@ export function installGlobalErrorHandlers(): void {
     // buffer + log file — both feed the shareable diagnostic bundle, and unlike the
     // presentAppError path this one never went through describeUnknownError's
     // redaction. A raw `failed to read /Users/alice/x.wav` would otherwise leak.
-    const digest = `Uncaught: ${redactPaths(msg)}`;
+    const digest = `Uncaught: ${redactSensitive(msg)}`;
     recordClientError(digest);
     void logToFile(digest).catch(() => {});
   });
