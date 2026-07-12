@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { PageMain } from '../components/PageMain.js';
 import { SiteHeader } from '../components/SiteHeader.js';
 import { useAuth } from '../lib/auth.js';
 import { applyDocumentHead } from '../lib/document-head.js';
@@ -33,7 +34,7 @@ export function LoginPage() {
   return (
     <div className="min-h-screen bg-gray-50">
       <SiteHeader />
-      <main className="mx-auto max-w-md px-6 py-16">
+      <PageMain className="mx-auto max-w-md px-6 py-16">
         <h1 className="text-2xl font-bold text-gray-900">
           {mode === 'signin' ? 'Sign in' : 'Create account'}
         </h1>
@@ -106,7 +107,7 @@ export function LoginPage() {
             ← Back to home
           </Link>
         </p>
-      </main>
+      </PageMain>
     </div>
   );
 }

@@ -2,6 +2,7 @@ import type { AccountSummaryResponse, PortalSessionRequest } from '@lumen/shared
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { AuthGate } from '../components/AuthGate.js';
+import { PageMain } from '../components/PageMain.js';
 import { SiteHeader } from '../components/SiteHeader.js';
 import {
   createPortalSession,
@@ -180,17 +181,17 @@ function AccountContent() {
 
   if (loading) {
     return (
-      <main className="mx-auto max-w-4xl px-6 py-16 text-center text-sm text-gray-500">
+      <PageMain className="mx-auto max-w-4xl px-6 py-16 text-center text-sm text-gray-500">
         Loading your account…
-      </main>
+      </PageMain>
     );
   }
 
   if (!account) {
     return (
-      <main className="mx-auto max-w-4xl px-6 py-16">
+      <PageMain className="mx-auto max-w-4xl px-6 py-16">
         <p className="text-sm text-rose-700">{error ?? 'Could not load account.'}</p>
-      </main>
+      </PageMain>
     );
   }
 
@@ -206,7 +207,7 @@ function AccountContent() {
     planOptions.find((p) => p.plan.planSlug === entitlement.planSlug)?.plan;
 
   return (
-    <main className="mx-auto max-w-4xl px-6 py-10">
+    <PageMain className="mx-auto max-w-4xl px-6 py-10">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold text-gray-900">Account</h1>
@@ -457,7 +458,7 @@ function AccountContent() {
           </button>
         </div>
       </section>
-    </main>
+    </PageMain>
   );
 }
 
