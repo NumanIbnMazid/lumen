@@ -163,11 +163,13 @@ fixed a temp-file collision (pid+seq nonce) + a decrypt-partial-write plaintext 
 decrypt); confirmed the `else`-gate is double-protected by the NULL recording-path barrier, SQL is bound
 (no injection), and no panic paths on bad input.
 
-**Follow-ups (tracked, not blocking):** (1) the re-embed runs synchronously in the rename/assign command
-(model load + decrypt + inference) → a past-session rename can block a few seconds once per profile; move to
-a background task (needs threading `Arc<DbHandle>` into the enrollment helpers). (2) the NULL-guard ignores
-`acoustic_embedding_model`, so a voiceprint from a *previous* embedder generation is not refreshed by this
-path (out of scope for the NULL bug; a stale-model print is a separate concern).
+**Follow-ups:** (1) ~~re-embed runs synchronously in the rename/assign command~~ **DONE (iter 17):** moved to
+a background thread via `spawn_past_session_reembed` (threads `&Arc<DbHandle>` into both enrollment helpers;
+the command now returns immediately, the voiceprint stamps in the background). Verified through the same
+spawn seam the commands use — the integration test joins the handle and asserts stamp + idempotence.
+(2) the NULL-guard ignores `acoustic_embedding_model`, so a voiceprint from a *previous* embedder generation
+is not refreshed by this path (out of scope for the NULL bug; a stale-model print is a separate concern) —
+still open, low priority.
 
 The **transport/relay-desync** cause (LUM-0090-linked, intermittent Soniox starvation) remains separate and
 owner-gated on a live relay repro — this slice fixes the *deterministic, common* trigger (past-session naming)
