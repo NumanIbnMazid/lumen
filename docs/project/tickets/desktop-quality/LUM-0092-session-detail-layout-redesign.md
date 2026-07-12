@@ -50,6 +50,16 @@ The "AI Assistant" button is present on a completed recording, but activating it
 (it appears gated to live sessions — `SessionDetail` closes the assistant when `!isLive`). Combined with
 the owner's "not intuitive" note, the assistant's entry point, availability, and panel UX need a rethink.
 
+**Functional bug found + fixed (loopdriver iter 23, bug-hunt on Session Detail).** A concrete cause of the
+"not intuitive" feel: `useSessionChat` cleared `sending` **only** on the `chat-response` event, with no
+timeout — so if the RPC resolved but the event never arrived (provider error after the RPC returns, dropped
+event, app backgrounded), the panel spun **"Thinking…" forever** with the input disabled, no error, and no
+retry. Fixed: a 90s client-side fail-safe that un-sticks the panel and shows a retryable error, plus a
+reset of chat state on session switch (a prior session's conversation / in-flight "Thinking…" could bleed
+into the next). Deterministic fake-timer test (`useSessionChat.timeout.test.tsx`, 3 cases). The remaining
+*design* rethink of the assistant entry/availability/panel is still open (this fixed the lock-up, not the
+UX).
+
 ## Fix direction (design pass — ui-ux-pro-max + /design-review)
 
 Transcript tab (highest priority — transcript must be the hero):
