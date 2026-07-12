@@ -284,9 +284,9 @@ pub fn acoustic_match(
 }
 
 /// True when two embeddings are the same physical voice at the given threshold.
-/// Used by fork/merge so two clusters whose embeddings are far apart are NEVER
-/// merged even if their vendor identifier strings happen to overlap — the
-/// D-SPK-1 defense. The acoustic answer overrides the string prior.
+/// The D-SPK-1 acoustic-over-string invariant; kept as a named helper for the
+/// gate tests that pin it (production inlines the same comparison).
+#[cfg(test)]
 pub fn same_voice_acoustic(a: &[f32], b: &[f32], threshold: f32) -> bool {
     cosine_similarity(a, b) >= threshold
 }
@@ -305,11 +305,6 @@ pub const MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY: u32 = 2;
 /// band survives — otherwise the veto/fork boundary would collapse onto the
 /// match boundary and a same-voice turn dipping to ~0.44 could read as distinct.
 pub const MAX_ACOUSTIC_COSINE_FOR_DISTINCT: f32 = 0.30;
-
-/// Minimum seconds of speech in a turn before it is worth embedding at all.
-/// Sub-second turns ("yeah", "mm") carry too little speaker information and
-/// pollute centroids.
-pub const MIN_TURN_SECONDS_FOR_EMBEDDING: f32 = 1.2;
 
 /// Consecutive confidently-divergent turn embeddings required before a label
 /// FORKS away from its cluster. One divergent turn can be noise: a short

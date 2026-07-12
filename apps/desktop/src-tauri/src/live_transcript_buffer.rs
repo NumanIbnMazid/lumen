@@ -37,8 +37,8 @@ struct LiveTranscriptSegment {
     created_at: i64,
 }
 
-/// Shortest final worth embedding acoustically (mirrors
-/// `gates::MIN_TURN_SECONDS_FOR_EMBEDDING`).
+/// Shortest final worth embedding acoustically — 1.2 s, matching the embedder's
+/// `MIN_EMBED_SAMPLES` (sub-second turns carry too little speaker signal).
 const MIN_EMBED_TURN_MS: i64 = 1_200;
 
 /// Cap on the local speaker timeline (LUM-0073a1). One entry per embedded
@@ -79,6 +79,9 @@ pub struct LiveTranscriptBuffer {
 }
 
 impl LiveTranscriptBuffer {
+    /// Compiled-default constructor — tests only; the live path resolves the
+    /// managed threshold and calls [`Self::with_threshold`].
+    #[cfg(test)]
     pub fn new(meeting_id: String) -> Self {
         Self::with_threshold(
             meeting_id,
@@ -613,19 +616,6 @@ impl LiveTranscriptBuffer {
     /// enrollment path).
     pub fn embedding_for_speaker(&self, speaker_id: &str) -> Option<(Vec<f32>, u32)> {
         self.engine.embedding_for_cluster(speaker_id)
-    }
-
-    /// Acoustic voice-library match for the cluster behind `label` —
-    /// `Unknown` is an answer, never a guessed name (D-SPK-2).
-    pub fn acoustic_library_match_for_label(
-        &self,
-        label: &str,
-        candidates: &[(String, Vec<f32>)],
-    ) -> crate::speaker_engine::LibraryMatchVerdict {
-        match self.engine.cluster_id_for_label(label) {
-            Some(id) => self.engine.acoustic_library_match(&id, candidates),
-            None => crate::speaker_engine::LibraryMatchVerdict::NoEvidence,
-        }
     }
 
     /// Seed persisted negative examples ("this voice is NOT profile X").

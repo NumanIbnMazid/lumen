@@ -330,6 +330,9 @@ pub struct SpeakerEngine {
 }
 
 impl SpeakerEngine {
+    /// Compiled-default constructor. Production resolves the managed threshold
+    /// and calls [`Self::with_threshold`]; only tests use this convenience.
+    #[cfg(test)]
     pub fn new(meeting_id: String) -> Self {
         Self::with_threshold(meeting_id, gates::MIN_ACOUSTIC_COSINE_FOR_MATCH)
     }
