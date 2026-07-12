@@ -47,10 +47,18 @@ fn cleanup_tmp_decrypts(meeting_id: &str) {
             continue;
         }
         let name = ent.file_name().to_string_lossy().to_string();
-        if name.starts_with(&prefix) && name.ends_with(".wav") {
+        if tmp_decrypt_matches(&name, &prefix) {
             let _ = std::fs::remove_file(ent.path());
         }
     }
+}
+
+/// A scratch file belongs to this meeting iff it carries the meeting's sanitized
+/// prefix AND the `.wav` extension. This is the deletion guard for
+/// [`cleanup_tmp_decrypts`]; over-matching here would delete another meeting's (or
+/// a non-audio) file, so it is pulled out as a pure predicate to lock under test.
+fn tmp_decrypt_matches(name: &str, prefix: &str) -> bool {
+    name.starts_with(prefix) && name.ends_with(".wav")
 }
 
 fn default_recordings_home_subdir() -> PathBuf {
@@ -98,4 +106,40 @@ pub fn purge_expired_trash(db: &DbHandle) -> Result<usize, String> {
     db.permanently_delete_meetings_by_id(&ids)
         .map_err(|e| e.to_string())?;
     Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix_keeps_safe_chars_and_replaces_the_rest() {
+        // UUID-style ids (the real case) pass through untouched.
+        assert_eq!(safe_meeting_tmp_prefix("abc-123_DEF"), "abc-123_DEF");
+        // Path separators, spaces, dots → underscores (can't escape the tmp dir).
+        assert_eq!(safe_meeting_tmp_prefix("a/b c.d"), "a_b_c_d");
+        assert_eq!(safe_meeting_tmp_prefix("../../etc"), "______etc");
+    }
+
+    #[test]
+    fn prefix_falls_back_to_meeting_only_when_input_is_empty() {
+        assert_eq!(safe_meeting_tmp_prefix(""), "meeting");
+        // All-invalid input maps to underscores (non-empty), not the fallback.
+        assert_eq!(safe_meeting_tmp_prefix("//"), "__");
+    }
+
+    #[test]
+    fn prefix_is_capped_at_160_chars() {
+        let long = "a".repeat(300);
+        assert_eq!(safe_meeting_tmp_prefix(&long).len(), 160);
+    }
+
+    #[test]
+    fn tmp_match_guard_deletes_only_this_meetings_wav_scratch() {
+        let prefix = format!("{}_", safe_meeting_tmp_prefix("m1"));
+        assert!(tmp_decrypt_matches("m1_abcd.wav", &prefix)); // ours
+        assert!(!tmp_decrypt_matches("m1_abcd.txt", &prefix)); // not a wav
+        assert!(!tmp_decrypt_matches("m10_abcd.wav", &prefix)); // different meeting id (no cross-delete)
+        assert!(!tmp_decrypt_matches("other_m1_abcd.wav", &prefix)); // prefix not at start
+    }
 }
