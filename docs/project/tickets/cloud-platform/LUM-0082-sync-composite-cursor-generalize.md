@@ -16,9 +16,32 @@ proven shape — reusing `since_last_id` (already tracked by `pull_tick::advance
 tied at one millisecond, LIMIT 2 → the composite cursor returns the 3rd row on the next tick while the
 plain `updated_at > ?1` cursor permanently skips it (the F2 bug). turso 21 + sync 85 green.
 
-**Remaining:** the other 8 tables (`private_note`, summary family, `session_chat_message`,
-`user_preferences`, `recording`, `device`) — same mechanical change; enable per-table via the flag after
-an owner skim.
+## Progress — Slice 2: summary family + livelock fix (loopdriver iter 12)
+
+Landed the composite cursor SQL for the four summary tables (`summary`, `summary_section`,
+`summary_action_item`, `summary_timestamp`) — the highest-value group because a summary and all its
+children are generated in one operation, so they share an `updated_at` millisecond and are the most
+likely to tie at a `LIMIT` boundary (the exact F2 trigger). Each preserves its own watermark shape
+(children use the joined `COALESCE(child.updated_at, s.created_at)` floor) and scope clause exactly.
+
+**Critical correctness fix (applies retroactively to Slice 1 too).** The composite SQL is only half
+of the mechanism: the pull loop must also *advance* `last_id` past each batch. `pull_meetings` did
+(`advance_cursor` → persist the computed `last_seen_id`), but every flag-gated loop — including
+Slice 1's `voice_profile` / `voice_profile_identifier` — computed `batch_max` via `.max()` and
+persisted the **un-advanced** `since_last_id` (permanently `""`). With the composite SQL enabled and
+**more than `LIMIT` rows sharing one watermark**, that turns F2's *skip* into a worse *livelock*:
+every tick re-scans the same `id > ''` boundary group and never reaches the tail. Fixed by wiring
+`advance_cursor` (the meeting pattern) into all six composite-capable loops so `last_id` is strictly
+monotonic across ticks. Safe when the flag is OFF (the plain SQL ignores `last_id`; `batch_max` is
+byte-identical to the old `.max().unwrap_or(since)`, pinned by a regression test).
+
+New tests: `advance_cursor_progresses_past_a_watermark_tie_group` (no-livelock: `last_id` reaches the
+tail row `p3` and keeps moving) and `advance_cursor_batch_max_matches_plain_max` (OFF path unchanged).
+The existing Slice-1 SQL test only proved the SQL *given* a correctly-advanced cursor — it hardcoded
+`"p2"` — so it never exercised the loop half that was actually unwired. sync suite 87 green.
+
+**Remaining:** `private_note`, `summary_custom_template`, `session_chat_message`, `user_preferences`,
+`recording`, `device` — same mechanical change (SQL + `advance_cursor` together, per-table flag).
 **Owner:** Unassigned
 **Created:** 2026-07-12
 **Related:** LUM-0058 (parent design), `docs/project/redesign/cloud-sync-redesign-2026-07-12.md` (phase 2),

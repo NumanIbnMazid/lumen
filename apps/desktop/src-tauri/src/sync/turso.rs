@@ -1851,11 +1851,23 @@ pub async fn fetch_summaries_changed_since_remote(
     conn: &libsql::Connection,
     scope_user_id: &str,
     since_exclusive: i64,
-    _since_last_id: &str,
+    since_last_id: &str,
     limit: i64,
 ) -> Result<Vec<super::SummaryPushRow>, String> {
-    let mut rows = conn
-        .query(
+    let mut rows = if composite_cursor_enabled("summary") {
+        conn.query(
+            "SELECT id, meeting_id, title, template, output_language, detail_level, provider, model, created_at, \
+             fallback_notice, user_id, updated_at, deleted_at \
+             FROM summary \
+             WHERE (COALESCE(updated_at, created_at) > ?1 OR (COALESCE(updated_at, created_at) = ?1 AND id > ?2)) \
+               AND (?3 = '' OR user_id = ?4 OR TRIM(COALESCE(user_id, '')) = '') \
+             ORDER BY COALESCE(updated_at, created_at) ASC, id ASC \
+             LIMIT ?5",
+            libsql::params![since_exclusive, since_last_id, scope_user_id, scope_user_id, limit],
+        )
+        .await
+    } else {
+        conn.query(
             "SELECT id, meeting_id, title, template, output_language, detail_level, provider, model, created_at, \
              fallback_notice, user_id, updated_at, deleted_at \
              FROM summary \
@@ -1866,7 +1878,8 @@ pub async fn fetch_summaries_changed_since_remote(
             libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
         )
         .await
-        .map_err(|e| format!("libsql summary pull: {e}"))?;
+    }
+    .map_err(|e| format!("libsql summary pull: {e}"))?;
     let mut out = Vec::new();
     while let Some(row) = rows
         .next()
@@ -1902,11 +1915,24 @@ pub async fn fetch_summary_sections_changed_since_remote(
     conn: &libsql::Connection,
     scope_user_id: &str,
     since_exclusive: i64,
-    _since_last_id: &str,
+    since_last_id: &str,
     limit: i64,
 ) -> Result<Vec<super::SummarySectionPushRow>, String> {
-    let mut rows = conn
-        .query(
+    let mut rows = if composite_cursor_enabled("summary_section") {
+        conn.query(
+            "SELECT ss.id, ss.summary_id, s.created_at, ss.position, ss.title, ss.content, ss.speakers_json, ss.anchor_time_s, \
+             ss.transcript_context, ss.end_time_s, ss.original_content, ss.manually_edited_at, ss.user_id, ss.updated_at, ss.deleted_at \
+             FROM summary_section ss \
+             INNER JOIN summary s ON s.id = ss.summary_id \
+             WHERE (COALESCE(ss.updated_at, s.created_at) > ?1 OR (COALESCE(ss.updated_at, s.created_at) = ?1 AND ss.id > ?2)) \
+               AND (?3 = '' OR ss.user_id = ?4) \
+             ORDER BY COALESCE(ss.updated_at, s.created_at) ASC, ss.id ASC \
+             LIMIT ?5",
+            libsql::params![since_exclusive, since_last_id, scope_user_id, scope_user_id, limit],
+        )
+        .await
+    } else {
+        conn.query(
             "SELECT ss.id, ss.summary_id, s.created_at, ss.position, ss.title, ss.content, ss.speakers_json, ss.anchor_time_s, \
              ss.transcript_context, ss.end_time_s, ss.original_content, ss.manually_edited_at, ss.user_id, ss.updated_at, ss.deleted_at \
              FROM summary_section ss \
@@ -1918,7 +1944,8 @@ pub async fn fetch_summary_sections_changed_since_remote(
             libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
         )
         .await
-        .map_err(|e| format!("libsql summary_section pull: {e}"))?;
+    }
+    .map_err(|e| format!("libsql summary_section pull: {e}"))?;
     let mut out = Vec::new();
     while let Some(row) = rows
         .next()
@@ -1956,11 +1983,23 @@ pub async fn fetch_summary_action_items_changed_since_remote(
     conn: &libsql::Connection,
     scope_user_id: &str,
     since_exclusive: i64,
-    _since_last_id: &str,
+    since_last_id: &str,
     limit: i64,
 ) -> Result<Vec<super::SummaryActionItemPushRow>, String> {
-    let mut rows = conn
-        .query(
+    let mut rows = if composite_cursor_enabled("summary_action_item") {
+        conn.query(
+            "SELECT sai.id, sai.summary_id, s.created_at, sai.position, sai.text, sai.user_id, sai.updated_at, sai.deleted_at \
+             FROM summary_action_item sai \
+             INNER JOIN summary s ON s.id = sai.summary_id \
+             WHERE (COALESCE(sai.updated_at, s.created_at) > ?1 OR (COALESCE(sai.updated_at, s.created_at) = ?1 AND sai.id > ?2)) \
+               AND (?3 = '' OR sai.user_id = ?4) \
+             ORDER BY COALESCE(sai.updated_at, s.created_at) ASC, sai.id ASC \
+             LIMIT ?5",
+            libsql::params![since_exclusive, since_last_id, scope_user_id, scope_user_id, limit],
+        )
+        .await
+    } else {
+        conn.query(
             "SELECT sai.id, sai.summary_id, s.created_at, sai.position, sai.text, sai.user_id, sai.updated_at, sai.deleted_at \
              FROM summary_action_item sai \
              INNER JOIN summary s ON s.id = sai.summary_id \
@@ -1971,7 +2010,8 @@ pub async fn fetch_summary_action_items_changed_since_remote(
             libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
         )
         .await
-        .map_err(|e| format!("libsql summary_action_item pull: {e}"))?;
+    }
+    .map_err(|e| format!("libsql summary_action_item pull: {e}"))?;
     let mut out = Vec::new();
     while let Some(row) = rows
         .next()
@@ -2002,11 +2042,23 @@ pub async fn fetch_summary_timestamps_changed_since_remote(
     conn: &libsql::Connection,
     scope_user_id: &str,
     since_exclusive: i64,
-    _since_last_id: &str,
+    since_last_id: &str,
     limit: i64,
 ) -> Result<Vec<super::SummaryTimestampPushRow>, String> {
-    let mut rows = conn
-        .query(
+    let mut rows = if composite_cursor_enabled("summary_timestamp") {
+        conn.query(
+            "SELECT st.id, st.summary_id, s.created_at, st.label, st.time_s, st.user_id, st.updated_at, st.deleted_at \
+             FROM summary_timestamp st \
+             INNER JOIN summary s ON s.id = st.summary_id \
+             WHERE (COALESCE(st.updated_at, s.created_at) > ?1 OR (COALESCE(st.updated_at, s.created_at) = ?1 AND st.id > ?2)) \
+               AND (?3 = '' OR st.user_id = ?4) \
+             ORDER BY COALESCE(st.updated_at, s.created_at) ASC, st.id ASC \
+             LIMIT ?5",
+            libsql::params![since_exclusive, since_last_id, scope_user_id, scope_user_id, limit],
+        )
+        .await
+    } else {
+        conn.query(
             "SELECT st.id, st.summary_id, s.created_at, st.label, st.time_s, st.user_id, st.updated_at, st.deleted_at \
              FROM summary_timestamp st \
              INNER JOIN summary s ON s.id = st.summary_id \
@@ -2017,7 +2069,8 @@ pub async fn fetch_summary_timestamps_changed_since_remote(
             libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
         )
         .await
-        .map_err(|e| format!("libsql summary_timestamp pull: {e}"))?;
+    }
+    .map_err(|e| format!("libsql summary_timestamp pull: {e}"))?;
     let mut out = Vec::new();
     while let Some(row) = rows
         .next()
