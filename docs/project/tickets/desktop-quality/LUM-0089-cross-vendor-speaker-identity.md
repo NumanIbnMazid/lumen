@@ -1,6 +1,6 @@
 # LUM-0089 — One named voice must resolve to the SAME identity across all vendors
 
-**Status:** In Progress (root cause CONFIRMED non-transport; slice A landed — offline re-embed enabler + proof)
+**Status:** In Review (non-transport cause FIXED — slice A enabler + slice B past-session stamp, verified end-to-end; transport/relay cause remains separate + owner-gated)
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
@@ -143,11 +143,35 @@ the active lane), plus a real-audio proof:
   acceptance #3 at the building-block level. Unit tests for the reader/downmix/guards; speaker suite 120
   green, 0 warnings.
 
-**Slice B (next):** a `db` compose-helper for a voice_profile's segment ranges in a past meeting +
-orchestration (decrypt recording → read WAV → gather ranges → `embed_speaker_from_ranges` → stamp +
-`seal_voiceprint_for_sync`), wired into the `else` branch of both enrollment sites
-(`pipeline.rs:405`/`:1137`). That is the behavior change; it gets its own focused slice + integration test.
-The **transport/relay-desync** cause (LUM-0090-linked) remains separate and owner-gated on a live relay repro.
+### Slice B landed (loopdriver iter 15) — past-session enrollment now stamps the voiceprint
+
+The behavior change: `reembed_profile_from_past_recording` (`ipc/pipeline.rs`) rebuilds the vendor-neutral
+voiceprint from the persisted recording when a speaker is named/linked with **no live buffer**. Wired into
+the `else` branch of both enrollment sites (`enroll_speaker_voice_prints` rename path +
+`reassign_meeting_speaker_impl` assign/link path). Flow: NULL-guard (only fills the gap, never disturbs a
+live-stamped print) → `db.voice_profile_segment_ranges_in_meeting(meeting, profile)` (join
+`transcript_segment`→`speaker`, captures every merged cluster) → `get_meeting_recording_path` (NULL until
+`finish_recording`, so it doubles as a "recording finalized" barrier) → decrypt (`*.wav.enc`) → `read_wav_pcm16`
+→ `downmix_to_mono` → slice-A `embed_speaker_from_ranges` → `save_voice_profile_acoustic_embedding` +
+`seal_voiceprint_for_sync`. New DB helpers `voice_profile_segment_ranges_in_meeting` + `meeting_id_for_speaker`.
+
+**Verified end-to-end** (`ipc::pipeline::reembed_past_session_tests::past_session_rename_stamps_vendor_neutral_voiceprint`,
+`#[ignore]`, real DB + jfk.wav recording + real embedder): a profile starts with NULL `acoustic_embedding`
+(the bug), the past-session rename stamps a non-empty current-model voiceprint, and a repeat rename no-ops
+(idempotent). pipeline 22 / db 136 (single-threaded) green; 0 warnings. Adversarial code review passed:
+fixed a temp-file collision (pid+seq nonce) + a decrypt-partial-write plaintext leak (guard armed before
+decrypt); confirmed the `else`-gate is double-protected by the NULL recording-path barrier, SQL is bound
+(no injection), and no panic paths on bad input.
+
+**Follow-ups (tracked, not blocking):** (1) the re-embed runs synchronously in the rename/assign command
+(model load + decrypt + inference) → a past-session rename can block a few seconds once per profile; move to
+a background task (needs threading `Arc<DbHandle>` into the enrollment helpers). (2) the NULL-guard ignores
+`acoustic_embedding_model`, so a voiceprint from a *previous* embedder generation is not refreshed by this
+path (out of scope for the NULL bug; a stale-model print is a separate concern).
+
+The **transport/relay-desync** cause (LUM-0090-linked, intermittent Soniox starvation) remains separate and
+owner-gated on a live relay repro — this slice fixes the *deterministic, common* trigger (past-session naming)
+with no live vendor needed.
 
 ## Why not fixed inline
 
@@ -167,7 +191,9 @@ also stamps `acoustic_embedding` (not just `voice_profile_identifier`), and that
 
 ## Acceptance
 - [ ] Reproduced on the LUM-0088 harness: name under vendor A → recognized under vendor B, same name.
-- [ ] A voice named under any vendor stamps the profile's acoustic voiceprint.
+- [x] A voice named under any vendor stamps the profile's acoustic voiceprint. *(slice B: live path stamps
+      it during recording; past-session path re-embeds from the recording — both now stamp the vendor-neutral
+      `voice_profile.acoustic_embedding`. Verified by `past_session_rename_stamps_vendor_neutral_voiceprint`.)*
 - [x] Regression test: a profile enrolled with an embedding is acoustically matched regardless of the
       (vendor, label) that produced the query cluster. *(slice A: `offline_reembed_voiceprint_is_library_matchable`
       — an OFFLINE-rebuilt voiceprint is recognised by the real engine, cos 0.694.)*

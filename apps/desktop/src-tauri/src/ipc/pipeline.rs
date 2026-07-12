@@ -389,6 +389,138 @@ fn seal_voiceprint_for_sync(db: &DbHandle, profile_id: &str) {
     }
 }
 
+/// Temp plaintext WAV that self-deletes (past-session re-embed decrypt scratch).
+struct TempReembedWav(std::path::PathBuf);
+impl Drop for TempReembedWav {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Monotonic suffix so two concurrent re-embeds never share a decrypt scratch path.
+static REEMBED_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// LUM-0089 slice B — **past-session acoustic re-embed**. Cross-vendor speaker
+/// identity depends on the vendor-neutral `voice_profile.acoustic_embedding`, but
+/// the live enrollment paths only stamp it when a live buffer + cluster centroid
+/// exist. Naming a speaker in an already-stopped session (the common flow) leaves
+/// the profile NULL there, so the acoustic matcher never sees it and the other
+/// vendor mints a separate identity. This rebuilds that voiceprint from the
+/// persisted recording: gather the profile's turn ranges, decrypt+decode the WAV,
+/// embed the windows offline, and stamp — exactly what a live enrollment would.
+///
+/// Best-effort and self-guarding — returns `false` (no-op) when the profile already
+/// has a current-model voiceprint (never disturbs a live-stamped one), or when a
+/// required piece is missing (no recording, no attributed segments, model absent,
+/// decrypt/decode failure). NOTE: this runs synchronously in the rename/assign
+/// command and loads the ONNX model + decrypts the whole recording + infers, so a
+/// past-session rename can block for a few seconds on a long meeting (once per
+/// profile — the guard no-ops afterwards). Moving it to a background task is a
+/// tracked follow-up (LUM-0089 note); it is not a correctness issue.
+fn reembed_profile_from_past_recording(db: &DbHandle, meeting_id: &str, profile_id: &str) -> bool {
+    use crate::speaker_engine::{embedder, offline_enroll};
+
+    // Only fill the gap — never re-weight or disturb an existing voiceprint.
+    match db.get_voice_profile_acoustic_blob(profile_id) {
+        Ok(Some(_)) => return false,
+        Ok(None) => {}
+        Err(e) => {
+            log::warn!("[lumen] reembed: voiceprint presence check failed: {e}");
+            return false;
+        }
+    }
+
+    let ranges = match db.voice_profile_segment_ranges_in_meeting(meeting_id, profile_id) {
+        Ok(r) if !r.is_empty() => r,
+        Ok(_) => return false, // no attributed segments to embed
+        Err(e) => {
+            log::warn!("[lumen] reembed: segment-range query failed: {e}");
+            return false;
+        }
+    };
+
+    let Some(rec_path) = db.get_meeting_recording_path(meeting_id).ok().flatten() else {
+        return false; // no recording persisted for this meeting
+    };
+
+    let model = match embedder::embedding_model_path() {
+        Some(p) if p.is_file() => p,
+        _ => return false, // embedding model unavailable on device
+    };
+
+    // `*.wav.enc` is decrypted through the production crypto path; a plaintext
+    // `.wav` (imports/tests) is read directly.
+    let is_enc = std::path::Path::new(&rec_path)
+        .extension()
+        .is_some_and(|e| e == "enc");
+    let mut _scratch: Option<TempReembedWav> = None;
+    let wav_path = if is_enc {
+        // Unique per call (pid + monotonic seq) so two concurrent re-embeds of the
+        // same profile can't decrypt onto each other's scratch file (torn read).
+        let seq = REEMBED_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = std::env::temp_dir().join(format!(
+            "lumen_reembed_{profile_id}_{}_{seq}.wav",
+            std::process::id()
+        ));
+        // Arm the cleanup guard BEFORE decrypt so a partial-write failure (e.g. disk
+        // full mid-stream) still removes the decrypted plaintext fragment.
+        let guard = TempReembedWav(tmp.clone());
+        if let Err(e) = crate::crypto::decrypt_file(std::path::Path::new(&rec_path), &tmp) {
+            log::warn!("[lumen] reembed: decrypt failed: {e}");
+            return false; // `guard` drops here → fragment removed
+        }
+        _scratch = Some(guard);
+        tmp
+    } else {
+        std::path::PathBuf::from(&rec_path)
+    };
+
+    let bytes = match std::fs::read(&wav_path) {
+        Ok(b) => b,
+        Err(e) => {
+            log::warn!("[lumen] reembed: read recording failed: {e}");
+            return false;
+        }
+    };
+    let Some((samples, rate, channels)) = crate::audio::wav_slice::read_wav_pcm16(&bytes) else {
+        log::warn!("[lumen] reembed: WAV decode failed");
+        return false;
+    };
+    let mono = crate::audio::wav_slice::downmix_to_mono(&samples, channels);
+
+    let embedder = match embedder::SpeakerEmbedder::load(&model) {
+        Ok(e) => e,
+        Err(e) => {
+            log::warn!("[lumen] reembed: embedder load failed: {e}");
+            return false;
+        }
+    };
+    match offline_enroll::embed_speaker_from_ranges(&embedder, &mono, rate, &ranges) {
+        Ok(Some((emb, count))) => {
+            if let Err(e) = db.save_voice_profile_acoustic_embedding(
+                profile_id,
+                &emb,
+                embedder::EMBEDDING_MODEL_TAG,
+                count,
+            ) {
+                log::warn!("[lumen] reembed: save voiceprint failed: {e}");
+                return false;
+            }
+            seal_voiceprint_for_sync(db, profile_id);
+            log::info!(
+                "[lumen] LUM-0089 past-session re-embed stamped voiceprint for profile {profile_id} ({} ranges, {count} windows)",
+                ranges.len()
+            );
+            true
+        }
+        Ok(None) => false, // no window long/loud enough to embed
+        Err(e) => {
+            log::warn!("[lumen] reembed: embed failed: {e}");
+            false
+        }
+    }
+}
+
 /// Promote every stashed Speechmatics print for `speaker_id` into the voice library
 /// so the next session's `StartRecognition` enrollment can recognise this voice.
 fn enroll_speaker_voice_prints(
@@ -420,6 +552,14 @@ fn enroll_speaker_voice_prints(
                     seal_voiceprint_for_sync(db, profile_id);
                 }
             }
+        }
+    } else {
+        // Past-session rename (LUM-0089): no live buffer means the recording has
+        // stopped, so nothing stamped the vendor-neutral voiceprint. Rebuild it
+        // from the persisted recording so this profile is recognised across
+        // vendors instead of being invisible to the acoustic matcher.
+        if let Ok(Some(meeting_id)) = db.meeting_id_for_speaker(speaker_id) {
+            reembed_profile_from_past_recording(db, &meeting_id, profile_id);
         }
     }
 
@@ -1149,6 +1289,11 @@ fn reassign_meeting_speaker_impl(
                     log::warn!("[lumen] saving acoustic voiceprint failed: {e}");
                 }
             }
+        } else {
+            // Past-session assign/link (LUM-0089): the recording has stopped, so no
+            // live centroid is available. Rebuild the vendor-neutral voiceprint from
+            // the persisted recording so the assigned profile crosses vendors.
+            reembed_profile_from_past_recording(db, meeting_id, vp_id);
         }
         // Corrective move (LUM-0025): a whole-cluster merge / assign-to-voice is
         // a user assertion. Repoint the drained prints onto the chosen profile
@@ -2434,5 +2579,100 @@ mod merge_live_speakers_tests {
         let m = merge_live_transcript_speakers_with_disk(vec![], disk);
         assert_eq!(m.len(), 1);
         assert_eq!(m[0].id, "d2");
+    }
+}
+
+#[cfg(test)]
+mod reembed_past_session_tests {
+    //! LUM-0089 slice B — proves the past-session re-embed stamps a vendor-neutral
+    //! voiceprint end-to-end (real DB + real recording + real embedder), which the
+    //! live-only stamp path never did for an already-stopped session. `#[ignore]`d:
+    //! needs the on-disk ONNX embedding model + the committed `jfk.wav` fixture.
+    //!   cargo test -p lumen --bin lumen ipc::pipeline::reembed_past_session_tests -- --ignored --nocapture
+    use super::reembed_profile_from_past_recording;
+    use crate::db::DbHandle;
+    use std::path::Path;
+
+    #[test]
+    #[ignore = "needs the on-disk ONNX embedding model + jfk.wav; run with --ignored"]
+    fn past_session_rename_stamps_vendor_neutral_voiceprint() {
+        let model = crate::speaker_engine::embedder::embedding_model_path();
+        if !model.as_ref().map(|p| p.is_file()).unwrap_or(false) {
+            eprintln!("skip: embedding model not present");
+            return;
+        }
+        let jfk = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../..")
+            .join("spikes/whisper_rs_metal/jfk.wav");
+        assert!(
+            jfk.is_file(),
+            "jfk.wav fixture missing at {}",
+            jfk.display()
+        );
+
+        let db = DbHandle::open_in_memory().expect("open db");
+        db.insert_meeting("m1").expect("meeting");
+        let profile_id = db.upsert_voice_profile_by_name("Alice").expect("profile");
+        let speaker = db
+            .insert_speaker_streaming("m1", "Speaker 1")
+            .expect("speaker");
+        db.link_speaker_to_voice_profile(&speaker.id, &profile_id)
+            .expect("link");
+
+        // A finished recording pointing at the plaintext fixture (reembed reads a
+        // non-`.enc` path directly).
+        db.insert_recording("rec1", "m1").expect("recording");
+        db.finish_recording("rec1", jfk.to_str().unwrap(), 11_000)
+            .expect("finish recording");
+
+        // Two turns of this speaker, attributed to the speaker row.
+        db.insert_transcript_segment("m1", 500, 5000, "hello there", Some("en"), None)
+            .expect("seg1");
+        db.insert_transcript_segment("m1", 5500, 10500, "general kenobi", Some("en"), None)
+            .expect("seg2");
+        db.assign_speaker_for_range("m1", 0, 11_000, Some(&speaker.id), "test")
+            .expect("assign");
+
+        // Sanity: the segment-range query resolves the speaker's turns.
+        let ranges = db
+            .voice_profile_segment_ranges_in_meeting("m1", &profile_id)
+            .expect("ranges");
+        assert_eq!(ranges.len(), 2, "both attributed turns should resolve");
+
+        // Pre: the past-session rename bug — profile has NO acoustic voiceprint.
+        assert!(
+            db.get_voice_profile_acoustic_blob(&profile_id)
+                .unwrap()
+                .is_none(),
+            "profile should start with no acoustic voiceprint (the LUM-0089 gap)"
+        );
+
+        // The fix: rebuild it from the persisted recording.
+        let stamped = reembed_profile_from_past_recording(&db, "m1", &profile_id);
+        assert!(stamped, "past-session re-embed should stamp a voiceprint");
+
+        // Post: the profile now carries a vendor-neutral voiceprint → it will pass
+        // the recognition seed's `acoustic_embedding IS NOT NULL` filter and match
+        // across vendors.
+        let blob = db
+            .get_voice_profile_acoustic_blob(&profile_id)
+            .unwrap()
+            .expect("voiceprint stamped after re-embed");
+        assert!(!blob.0.is_empty(), "stamped voiceprint blob is non-empty");
+        assert_eq!(
+            blob.1,
+            crate::speaker_engine::embedder::EMBEDDING_MODEL_TAG,
+            "stamped under the current embedding model tag"
+        );
+
+        // Idempotence: a second rename must NOT re-weight the existing voiceprint.
+        assert!(
+            !reembed_profile_from_past_recording(&db, "m1", &profile_id),
+            "re-embed must no-op when a current-model voiceprint already exists"
+        );
+        println!(
+            "PASS: past-session rename stamped a vendor-neutral voiceprint ({} ranges).",
+            ranges.len()
+        );
     }
 }
