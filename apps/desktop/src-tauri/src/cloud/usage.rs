@@ -30,6 +30,20 @@ pub struct UsageEventRow {
     pub out_tokens: Option<i64>,
     pub est_cost_usd: f64,
     pub created_at: i64,
+    /// The vendor that actually served this usage (LUM-0062). Populated from
+    /// `TranscriptionHandle::active_backend()` for live STT ticks so managed
+    /// cost/margin attribution follows the routed vendor (Soniox/ElevenLabs),
+    /// not a hardcoded Speechmatics default. Server enrichment (`usage-enrich.ts`)
+    /// reads `metadata.vendorId` and falls back to Speechmatics when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<UsageEventMetadata>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageEventMetadata {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vendor_id: Option<String>,
 }
 
 static USAGE_EMITTER: OnceLock<AppHandle> = OnceLock::new();
@@ -261,10 +275,16 @@ pub fn try_flush_pending() {
     }
 }
 
+fn usage_metadata_for_vendor(vendor: Option<String>) -> Option<UsageEventMetadata> {
+    vendor.map(|vendor_id| UsageEventMetadata {
+        vendor_id: Some(vendor_id),
+    })
+}
+
 /// Blocking variant retained for non-UI paths (and tests). The Stop path uses
 /// [`record_stt_stream_tick_deferred`] so the button never waits on the network.
 #[allow(dead_code)]
-pub fn record_stt_stream_tick(meeting_id: &str, billable_seconds: i64) {
+pub fn record_stt_stream_tick(meeting_id: &str, billable_seconds: i64, vendor: Option<String>) {
     if !should_queue_usage() {
         return;
     }
@@ -290,6 +310,7 @@ pub fn record_stt_stream_tick(meeting_id: &str, billable_seconds: i64) {
         out_tokens: None,
         est_cost_usd: 0.0,
         created_at: now_ms(),
+        metadata: usage_metadata_for_vendor(vendor),
     });
 }
 
@@ -300,7 +321,11 @@ pub fn record_stt_stream_tick(meeting_id: &str, billable_seconds: i64) {
 /// flush + entitlement refresh run on a background thread. This keeps the
 /// `stop_recording` IPC — and therefore the Stop button — responsive instead of
 /// hanging for the duration of the HTTP round-trip.
-pub fn record_stt_stream_tick_deferred(meeting_id: &str, billable_seconds: i64) {
+pub fn record_stt_stream_tick_deferred(
+    meeting_id: &str,
+    billable_seconds: i64,
+    vendor: Option<String>,
+) {
     if !should_queue_usage() {
         return;
     }
@@ -322,6 +347,7 @@ pub fn record_stt_stream_tick_deferred(meeting_id: &str, billable_seconds: i64) 
         out_tokens: None,
         est_cost_usd: 0.0,
         created_at: now_ms(),
+        metadata: usage_metadata_for_vendor(vendor),
     };
     if let Err(e) = queue_event(event) {
         log::warn!("[lumen] usage outbox queue failed at stop: {e}");
@@ -363,6 +389,7 @@ pub fn record_stt_batch_complete(meeting_id: &str, billable_seconds: i64) {
         out_tokens: None,
         est_cost_usd: 0.0,
         created_at: now_ms(),
+        metadata: None,
     });
 }
 

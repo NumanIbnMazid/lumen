@@ -314,7 +314,15 @@ pub fn stop_recording(
 
     // Queue billable minutes immediately so a fast app close after stop still
     // persists usage and the UI overlay updates without waiting for finalize.
-    crate::cloud::usage::record_stt_stream_tick_deferred(&meeting_id, billable_seconds);
+    // active_backend() is read before reset_live_stt_session() below clears
+    // per-recording state, so it still reflects the vendor that served THIS
+    // session (LUM-0062 cost attribution).
+    let served_vendor = transcription.active_backend();
+    crate::cloud::usage::record_stt_stream_tick_deferred(
+        &meeting_id,
+        billable_seconds,
+        served_vendor,
+    );
     crate::cloud::quota::end_live_session();
     crate::cloud::usage::reset_live_stt_session();
 

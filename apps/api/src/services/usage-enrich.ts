@@ -83,20 +83,23 @@ export async function enrichUsageEventsForIngest(
         event.kind === 'stt.batch.complete'
           ? batchSkuForAccuracy(accuracy)
           : liveSkuForAccuracy(accuracy);
+      // Prefer the vendor the client actually used (desktop stamps
+      // `metadata.vendorId` from `active_backend()` for live ticks — relay may
+      // route Soniox/ElevenLabs); default to Speechmatics for legacy rows /
+      // batch, which has no multi-vendor routing yet. Cost is computed at the
+      // SAME vendor so managed-live COGS/margin reflect the routed vendor, not
+      // a hardcoded Speechmatics rate (LUM-0062).
+      const vendorId = (baseMetadata.vendorId ?? 'speechmatics') as VendorId;
       const estCostUsd =
-        event.estCostUsd > 0
-          ? event.estCostUsd
-          : sttCostUsd(seconds, rates('speechmatics', channel));
+        event.estCostUsd > 0 ? event.estCostUsd : sttCostUsd(seconds, rates(vendorId, channel));
       return {
         ...event,
         estCostUsd,
         metadata: {
           ...baseMetadata,
           provider: 'speechmatics' as const,
-          // Prefer the vendor the client actually used (relay may route Soniox/
-          // ElevenLabs); default to the live STT vendor. `capability` is
-          // authoritative from the kind. (LUM-0043)
-          vendorId: (baseMetadata.vendorId ?? 'speechmatics') as VendorId,
+          // `capability` is authoritative from the kind. (LUM-0043)
+          vendorId,
           capability: capabilityForKind(event.kind),
           channel,
           accuracy,

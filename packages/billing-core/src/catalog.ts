@@ -12,6 +12,8 @@ import type { RateLookup } from './drift.js';
 const OFFICIAL_VENDOR_URL: Partial<Record<ProviderRateCard['provider'], string>> = {
   speechmatics: 'https://www.speechmatics.com/pricing',
   assemblyai: 'https://www.assemblyai.com/pricing',
+  soniox: 'https://soniox.com/pricing/',
+  elevenlabs: 'https://elevenlabs.io/pricing/api',
 };
 
 /**
@@ -28,6 +30,14 @@ export const SEED_RATE_CARDS: ProviderRateCard[] = [
   card('rc_aai_nano_out', 'assemblyai', 'llm:gpt-5-nano', 'mtok_out', 0.4),
   card('rc_aai_flash_in', 'assemblyai', 'llm:gemini-2.5-flash-lite', 'mtok_in', 0.1),
   card('rc_aai_flash_out', 'assemblyai', 'llm:gemini-2.5-flash-lite', 'mtok_out', 0.4),
+  // Soniox is single-tier real-time pricing (no standard/enhanced split) —
+  // both SKUs seed at the same published rate (LUM-0062 managed relay vendor).
+  card('rc_snx_rt_enh', 'soniox', 'rt_enhanced', 'hour', 0.12),
+  card('rc_snx_rt_std', 'soniox', 'rt_standard', 'hour', 0.12),
+  // ElevenLabs Scribe v2 Realtime standard API PAYG rate (no diarization —
+  // routed to it only where the plan doesn't need speaker labels).
+  card('rc_el_rt_enh', 'elevenlabs', 'rt_enhanced', 'hour', 0.39),
+  card('rc_el_rt_std', 'elevenlabs', 'rt_standard', 'hour', 0.39),
 ];
 
 function card(

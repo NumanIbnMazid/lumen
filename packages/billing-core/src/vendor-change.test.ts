@@ -110,7 +110,9 @@ describe('previewVendorChangeSideEffects', () => {
       fromVendorId: 'speechmatics',
       toVendorId: 'soniox',
       requiredSkus: ['rt_enhanced'],
-      rateCards: [...SEED_RATE_CARDS, ...sonioxCards],
+      // Drop the real seeded soniox cards (LUM-0062) so this test's synthetic
+      // 3x-cost cards are the ones `makeRateLookup`'s first-match resolves to.
+      rateCards: [...SEED_RATE_CARDS.filter((c) => c.provider !== 'soniox'), ...sonioxCards],
       revisions: [revision],
       targetGrossMarginFraction: 0.4,
     });
