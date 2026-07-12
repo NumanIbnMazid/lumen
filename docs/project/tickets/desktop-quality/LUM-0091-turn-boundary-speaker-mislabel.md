@@ -44,6 +44,26 @@ The relabel now heals on the **first** turn. Verified on the harness (heals firs
 voices still never merge + all 10 engine consolidation unit tests green. Cuts the mislabel window; the
 residual boundary latency (segmentation/embedding turn granularity) is the remaining tail.
 
+## Fork direction reproduced + measured (loopdriver iter 10, LUM-0094 harness)
+
+`der_eval::headless_turn_boundary_mislabel_forks` scripts the exact symptom: speaker A talks (→ authority
+under label S1), then a NEW voice B starts but the vendor keeps labelling B's turns S1 (the mislabel).
+Result through the real engine:
+- B-turn 1 → still cluster A. B-turn 2 → still cluster A. **B-turn 3 → forks to its own identity.**
+
+So a mislabelled new speaker rides the previous speaker for **~2 turns** before the acoustic engine
+forks it out — precisely "speaker 2 named under speaker 1, corrects after seconds." This is the
+deliberate LUM-0069 fork hysteresis (2-consecutive-divergent before forking), which exists to stop
+**over-splitting** — the owner's *worst original* defect (2 speakers → 4 identities). Committed as a
+regression test (asserts B eventually forks + A stays one identity; prints the fork turn).
+
+**Why NOT loosened here (no-compromise):** the iter-4 heal-latency cut was safe (merging at a high 0.60
+cosine — different voices at ~0.17 never qualify). The fork direction is the opposite — loosening it to
+fork on turn 1 risks re-multiplying identities on a single voice that momentarily dips. A confident
+single-turn fork (only when cosine is far below the 0.30 distinct bar AND the turn is authority-length,
+not a cough) *could* cut the window, but it needs a real single-voice-with-acoustic-variation
+over-split guard before it's safe to ship. Deferred as a careful, separately-verified change.
+
 ## Fix direction (once reproduced via LUM-0088)
 
 Measure boundary-detection latency (turn start → correct label) on a 2-speaker clip. Tune the

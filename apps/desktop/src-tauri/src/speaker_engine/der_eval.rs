@@ -1838,6 +1838,81 @@ fn headless_cross_vendor_relabel_heals() {
     println!("PASS: one voice under two vendor labels heals to a single identity (first turn).\n");
 }
 
+/// Turn-boundary mislabel fork (LUM-0091, owner report #3) on the headless harness:
+/// a NEW speaker (B) starts talking but the vendor mislabels B's turns as the
+/// PREVIOUS speaker's label (S1) at the boundary. The acoustic engine must fork B
+/// out of S1 into its own identity despite the shared label — otherwise B's words
+/// stay attributed to A ("speaker 2 named under speaker 1"). Reports how many of
+/// B's turns it took to fork (the mislabel window), and asserts B ends distinct.
+#[test]
+#[ignore = "headless turn-boundary scenario — needs the ONNX models; run with --ignored"]
+fn headless_turn_boundary_mislabel_forks() {
+    let emb_model = embedder::embedding_model_path().expect("model path");
+    if !emb_model.is_file() {
+        eprintln!("skip: embedding model not present");
+        return;
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let a = load_16k(&root.join("spikes/whisper_rs_metal/jfk.wav")).expect("jfk = speaker A");
+    let other =
+        load_16k(&root.join(".qa-fixtures/audio/1781120571.clip.wav")).expect("qa = speaker B src");
+    let to_i16 = |s: f32| (s.clamp(-1.0, 1.0) * 32_767.0) as i16;
+    // A: 0..6s (jfk). B: a distinct voice, 6..12s.
+    let a_len = (6.0 * 16_000.0) as usize;
+    let a_len = a_len.min(a.len());
+    let b_beg = (20.0 * 16_000.0) as usize;
+    let b_end = ((26.0 * 16_000.0) as usize).min(other.len());
+    let mut pcm16: Vec<i16> = a[..a_len].iter().copied().map(to_i16).collect();
+    pcm16.extend(other[b_beg..b_end].iter().copied().map(to_i16));
+
+    let a_ms = (a_len as i64) * 1000 / 16_000;
+    let total = (pcm16.len() as i64) * 1000 / 16_000;
+    let b_ms = total - a_ms;
+    // A speaks twice (→ authority under S1); then B speaks THREE turns but the
+    // vendor keeps labelling them S1 (the mislabel).
+    let segs = run_headless_session(
+        &pcm16,
+        &[
+            (0, a_ms / 2, "a1", "S1"),
+            (a_ms / 2, a_ms, "a2", "S1"),
+            (a_ms, a_ms + b_ms / 3, "b1", "S1"),
+            (a_ms + b_ms / 3, a_ms + 2 * b_ms / 3, "b2", "S1"),
+            (a_ms + 2 * b_ms / 3, total, "b3", "S1"),
+        ],
+    );
+    let sp = |t: &str| {
+        segs.iter()
+            .find(|s| s.text == t)
+            .and_then(|s| s.speaker_id.clone())
+    };
+    let a_id = sp("a1");
+    println!("\n### turn-boundary mislabel (vendor keeps labelling B as S1) ###");
+    for t in ["a1", "a2", "b1", "b2", "b3"] {
+        println!("  {t} → {:?}", sp(t));
+    }
+    // How many of B's turns rode A before the engine forked B out.
+    let b_ids = ["b1", "b2", "b3"].map(sp);
+    let forked_at = b_ids.iter().position(|id| id.is_some() && *id != a_id);
+    match forked_at {
+        Some(n) => println!("B forked from A on B-turn #{}", n + 1),
+        None => println!("B NEVER forked from A (stayed mislabelled)"),
+    }
+    assert!(a_id.is_some(), "A must be attributed");
+    assert!(
+        sp("b3").is_some() && sp("b3") != a_id,
+        "a mislabelled new speaker (B under S1) must fork into its own identity (LUM-0091); \
+         A={a_id:?} vs B-final={:?}",
+        sp("b3")
+    );
+    // A's own turns stay one identity (the fork didn't disturb A).
+    assert_eq!(
+        sp("a1"),
+        sp("a2"),
+        "A stays one identity through B's mislabel"
+    );
+    println!("PASS: the mislabelled new speaker forks into its own identity.\n");
+}
+
 /// On-device inference throughput / real-time factor (LUM-0090 / LUM-0093).
 ///
 /// Quantifies the actual bottleneck behind the live speaker-ID lag: the
