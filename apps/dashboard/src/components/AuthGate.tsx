@@ -26,6 +26,7 @@ function MfaForm(props: {
         onChange={(e) => props.setMfaCode(e.target.value)}
         placeholder="123456"
         autoComplete="one-time-code"
+        aria-label="6-digit authentication code"
       />
       {props.error ? <p className="text-sm text-rose-600">{props.error}</p> : null}
       <Button type="submit" disabled={props.busy} className="w-full">
@@ -108,6 +109,7 @@ function SignInForm(props: {
         value={email}
         onChange={(e) => setEmail(e.target.value)}
         autoComplete="username"
+        aria-label="Admin email"
       />
       <input
         type="password"
@@ -116,6 +118,7 @@ function SignInForm(props: {
         value={password}
         onChange={(e) => setPassword(e.target.value)}
         autoComplete="current-password"
+        aria-label="Password"
       />
       {error ? <p className="text-sm text-rose-600">{error}</p> : null}
       <Button
