@@ -82,6 +82,7 @@ import type { ControlPlaneStore } from './db/port.js';
 import { isPersistableUserId } from './db/user-id.js';
 import type { ApiEnv } from './env.js';
 import { defaultAccessLogSink } from './observability/access-log.js';
+import { defaultErrorLogSink, describeError } from './observability/error-log.js';
 import { defaultEventLogSink } from './observability/event-log.js';
 import {
   beginApiCall,
@@ -168,6 +169,8 @@ export interface AppDeps {
   accessLogSink?: import('./observability/access-log.js').AccessLogSink;
   /** Sink for user-submitted problem reports (LUM-0060). Default: stdout JSON. */
   reportSink?: import('./observability/report-log.js').ReportSink;
+  /** Sink for uncaught handler errors behind a 500. Default: stderr JSON. */
+  errorLogSink?: import('./observability/error-log.js').ErrorLogSink;
   /** Sink for structured domain events (LUM-0060). Default: stdout JSON. */
   eventLog?: import('./observability/event-log.js').EventLogSink;
 }
@@ -321,14 +324,16 @@ export function createApp(deps: AppDeps): Hono {
   // request id, with routing metadata only (no bodies/PII). Runs after request-id
   // so the id is set, and wraps `next()` to time the whole request.
   const accessLogSink = deps.accessLogSink ?? defaultAccessLogSink;
+  const errorLogSink = deps.errorLogSink ?? defaultErrorLogSink;
   app.use('*', async (c, next) => {
     const startedAt = now();
     let threw = false;
     try {
       await next();
     } catch (err) {
-      // An uncaught throw is a 500 (see app.onError). Log it here too, then let
-      // it propagate — otherwise a thrown request would silently skip the log.
+      // An uncaught throw is a 500 (see app.onError). Mark it so the access line
+      // records 500 even though Hono's onError converts the throw to a Response
+      // inside next(); the CAUSE is logged in onError, which actually gets the error.
       threw = true;
       throw err;
     } finally {
@@ -346,7 +351,16 @@ export function createApp(deps: AppDeps): Hono {
   // (LUM-0060). The client never sees a raw stack or message — it gets a stable
   // code (INTERNAL-001) + the request id, which is exactly what the "report a
   // problem" flow needs to join the user's report to the full server-side trail.
-  app.onError((_err, c) => {
+  app.onError((err, c) => {
+    // Capture the CAUSE server-side (message + stack) so the 500 is diagnosable —
+    // it was previously swallowed, making every 500 (e.g. /admin/users) opaque.
+    // The client response below stays safe + stack-free.
+    errorLogSink({
+      requestId: c.get('requestId'),
+      method: c.req.method,
+      path: c.req.path,
+      ...describeError(err),
+    });
     const safe = toSafeError('INTERNAL-001', { correlationId: c.get('requestId') });
     return c.json({ error: 'internal', safe }, 500);
   });
@@ -1548,8 +1562,11 @@ export function createApp(deps: AppDeps): Hono {
         const appUser = appUserById.get(userId);
         return (
           userId.toLowerCase().includes(q) ||
-          appUser?.email.toLowerCase().includes(q) ||
-          subByUserId.get(userId)?.status.toLowerCase().includes(q)
+          // email is nullable in practice (a Postgres row can violate the
+          // `email` contract — OAuth/phone users) so guard it, not just appUser,
+          // else `null.toLowerCase()` throws → 500 on any non-userId search.
+          (appUser?.email?.toLowerCase().includes(q) ?? false) ||
+          (subByUserId.get(userId)?.status.toLowerCase().includes(q) ?? false)
         );
       })
       .sort((a, b) => {
