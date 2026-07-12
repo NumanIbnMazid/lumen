@@ -128,9 +128,10 @@ pub struct PyannoteSegmenter {
 
 impl PyannoteSegmenter {
     pub fn load(model_path: &Path) -> Result<Self, String> {
-        let session = Session::builder()
-            .map_err(|e| format!("ort builder: {e}"))?
-            .commit_from_file(model_path)
+        // Shares the execution-provider selection (LUMEN_ONNX_EP → CoreML on
+        // macOS) with the embedder — segmentation is the heavier of the two
+        // models, so it benefits most from getting off the CPU (LUM-0093).
+        let session = super::embedder::load_onnx_session(model_path)
             .map_err(|e| format!("load segmentation model {}: {e}", model_path.display()))?;
         Ok(Self {
             session: Mutex::new(session),

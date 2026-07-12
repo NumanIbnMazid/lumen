@@ -87,6 +87,10 @@ tiny_http = "0.12"
 # ScreenCaptureKit bindings for macOS system-audio loopback (macOS 12.3+).
 [target.'cfg(target_os = "macos")'.dependencies]
 screencapturekit = "0.3"
+# CoreML execution provider (Apple Neural Engine / GPU) for the on-device ONNX
+# models — opt-in via `LUMEN_ONNX_EP=coreml` (LUM-0093). macOS-only; the prebuilt
+# onnxruntime already ships the CoreML EP, so this only enables the Rust binding.
+ort = { version = "=2.0.0-rc.10", features = ["coreml"] }
 
 # Windows: WASAPI loopback capture (system audio without extra software).
 [target.'cfg(target_os = "windows")'.dependencies]

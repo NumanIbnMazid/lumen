@@ -103,11 +103,44 @@ pub struct SpeakerEmbedder {
     fbank: FbankComputer,
 }
 
+/// Build + commit an ORT session, selecting the execution provider from
+/// `LUMEN_ONNX_EP` (default: CPU). On macOS, `LUMEN_ONNX_EP=coreml` registers the
+/// CoreML EP (Apple Neural Engine / GPU) to cut on-device inference latency
+/// (LUM-0093 — the embedding worker on CPU can't keep real time, pushing live
+/// speaker-ID behind). ORT falls back to CPU per-op for anything CoreML can't
+/// run, so this never fails hard. Default stays CPU so the shipped numerical
+/// behavior — and the calibrated 0.45 acoustic threshold — is unchanged until
+/// CoreML is verified numerically equivalent via the real-audio identity harness.
+pub(crate) fn load_onnx_session(model_path: &Path) -> Result<Session, String> {
+    let builder = Session::builder().map_err(|e| format!("ort session builder: {e}"))?;
+    let want_coreml = std::env::var("LUMEN_ONNX_EP")
+        .map(|v| v.eq_ignore_ascii_case("coreml"))
+        .unwrap_or(false);
+    #[cfg(target_os = "macos")]
+    let builder = if want_coreml {
+        use ort::execution_providers::coreml::CoreMLExecutionProvider;
+        log::info!("[onnx] execution provider: CoreML (LUMEN_ONNX_EP=coreml)");
+        builder
+            .with_execution_providers([CoreMLExecutionProvider::default().build()])
+            .map_err(|e| format!("register CoreML execution provider: {e}"))?
+    } else {
+        builder
+    };
+    #[cfg(not(target_os = "macos"))]
+    let builder = {
+        if want_coreml {
+            log::warn!("[onnx] LUMEN_ONNX_EP=coreml ignored — CoreML is macOS-only; using CPU");
+        }
+        builder
+    };
+    builder
+        .commit_from_file(model_path)
+        .map_err(|e| format!("load onnx model {}: {e}", model_path.display()))
+}
+
 impl SpeakerEmbedder {
     pub fn load(model_path: &Path) -> Result<Self, String> {
-        let session = Session::builder()
-            .map_err(|e| format!("ort session builder: {e}"))?
-            .commit_from_file(model_path)
+        let session = load_onnx_session(model_path)
             .map_err(|e| format!("load embedding model {}: {e}", model_path.display()))?;
         Ok(Self {
             session: Mutex::new(session),
