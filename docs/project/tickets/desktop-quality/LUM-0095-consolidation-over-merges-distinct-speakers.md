@@ -1,74 +1,61 @@
-# LUM-0095 — Acoustic consolidation over-merges distinct speakers on real multi-speaker meetings
+# LUM-0095 — Residual speaker over-split on one meeting (English-6) under shipping pyannote segmentation
 
-**Status:** Todo (reproduced + measured; fix is DER-gated, needs ground-truth RTTM — not blind-tunable)
+**Status:** Todo (P2 — narrowed after a methodology correction; the original over-merge claim is RETRACTED)
 **Track:** desktop-quality
-**Priority:** P1
+**Priority:** P2
 **Owner:** Unassigned
 **Created:** 2026-07-12
-**Related:** LUM-0055 (acoustic engine), LUM-0070 (consolidation/heal), LUM-0071 (0.70→0.45 recalibration),
-LUM-0056 (DER scorer + bakeoff), LUM-0068 (segmentation), `speaker_engine/{mod.rs,gates.rs,der_eval.rs}`
+**Related:** LUM-0055 (acoustic engine), LUM-0070 (consolidation), LUM-0071 (0.70→0.45 recalibration),
+LUM-0068 (pyannote segmentation), LUM-0056 (DER scorer), `scripts/diarization-benchmark.sh`,
+`speaker_engine/der_eval.rs`
 
-## Symptom (reproduced, loopdriver iter 21, real labelled recordings)
+## ⚠️ CORRECTION (loopdriver iter 22) — the original filing was a measurement artifact
 
-Ran the production acoustic engine (threshold_eval harness, VAD segmentation, ResNet34-LM embedder) over
-the three committed labelled recordings in `test-data/` (converted MP3→16 kHz mono WAV; folder name = truth):
+This ticket was first filed (iter 21) claiming *"acoustic consolidation over-merges distinct speakers"*
+(Bengali 3→1, English-6 6→3). **That was wrong — a methodology artifact, now retracted.** The iter-21 run
+used `LUMEN_EVAL_SEG=vad` (the harness default), but the **shipping engine segments with pyannote**
+(`embedding_worker.rs`; `scripts/diarization-benchmark.sh` defaults to `SEG=pyannote` for this reason).
+VAD produces mixed-speaker windows → poor embeddings → a false "over-merge." Re-running with the correct
+shipping config (`SEG=pyannote`, full-length clips) flips the result:
 
-| Recording | Truth | Engine clusters (pre-consolidation) | After LUM-0070 consolidation | Closest 2 centroids (cos) |
+| Recording | Truth | Shipping engine (seg=pyannote, consolidated) | closest centroid cos | iter-21 seg=vad (ARTIFACT) |
 |---|---|---|---|---|
-| Bengali talk show | **3** | 2 (under) | **1** (over-merged) | 0.481 |
-| English "Effective Meetings" | **6** | 5 (under) | **3** (over-merged) | 0.633 |
-| English "Product Marketing" | **7** | 10 (**over-split**) | 10 (no merge) | 0.546 |
+| Bengali talk show | **3** | **3 ✓** | 0.262 (cleanly distinct) | 2 → 1 |
+| English "Product Marketing" | **7** | **7 ✓** | — | 10 (over-split) |
+| English "Effective Meetings" | **6** | **16–18 (over-split)** | 0.687 | 5 → 3 (over-merge) |
 
-Two failure modes, both real:
-- **Over-merge (Bengali, English-6):** LUM-0070 consolidation collapses distinct speakers — 3 people → **1**
-  identity, 6 people → **3**. The `production-engine` vs `sweep-copy` counts have parity (the engine matches
-  the offline reference implementation), so this is not an engine/sweep divergence — it is the *threshold*.
-- **Over-split (English-7):** segmentation/clustering yields 10 clusters for 7 people; consolidation does not
-  help (0 merges).
+So with the real segmenter: **2 of 3 recordings are exactly correct**, and there is **no over-merge**. The
+only residual issue is **English-6 over-splitting** (~16 clusters for 6 speakers) — the *opposite* direction,
+and consistent with the known over-split lane (LUM-0069/0091), not a new over-merge defect.
 
-## Root-cause hypothesis
+**Lesson (recorded):** always benchmark speaker diarization with `SEG=pyannote` (or
+`scripts/diarization-benchmark.sh`, which does), never the `vad` default — VAD segment quality dominates the
+result and produces misleading over-merge signals. Also mind clip **truncation**: a fixed window can miss
+speakers who first talk late (the script flags this).
 
-The **closest inter-speaker centroid cosines on real audio are 0.48–0.63** — *above* the shipped
-`MIN_ACOUSTIC_COSINE_FOR_MATCH = 0.45` (which consolidation reuses as its merge floor). So consolidation,
-whose job is to heal one voice split across vendor labels (LUM-0070), instead merges *different* voices whose
-centroids happen to sit within 0.45. This is the flip side of LUM-0071: 0.45 was chosen because ResNet34-LM
-*same*-speaker cosine is ~0.45–0.55, but on these recordings the *different*-speaker distribution overlaps
-that range, so no single global threshold cleanly separates same-vs-different for every voice set (esp.
-same-language / similar-timbre speakers like the Bengali talk show). Segmentation granularity is the other
-lever (English-7 over-split; consistent with LUM-0068's "segmentation is the #1 DER lever" finding).
+## Remaining real signal: English-6 over-split
 
-Caveat: threshold_eval clusters **pure-acoustically** off VAD segments, *without* the live vendor's turn
-labels as a prior. Live behavior also carries vendor diarization, so the on-device count may differ — but a
-consolidation merge floor (0.45) that is below the real inter-speaker cosine floor (~0.48) is a genuine
-over-merge risk regardless.
+`English Audio - short - 6 speakers` (full 14 min) → engine 16–18 clusters greedy, 16 after consolidation,
+for 6 speakers. The prior DER audit's reference diarizer (pyannote community-1) found ~6 here, so this is a
+genuine over-split by our engine on this recording (closest same-ish centroids at cos 0.687, above the 0.45
+match floor, so some should have merged but consolidation only did 2 merges). Possible causes: the
+"Effective Meetings" clip is a role-play exercise with voice-acting / crosstalk (harder than natural
+speech); or a real segmentation/hysteresis over-split. Needs RTTM ground truth to quantify DER before any
+threshold/hysteresis change (same DER-gated discipline as LUM-0069/0091 — do NOT blind-tune).
 
-## Why NOT blind-fixed here
+## Fix direction (DER-gated, low urgency)
 
-Raising the consolidation/match threshold to stop the over-merge would risk (a) re-introducing the
-cross-vendor split LUM-0070 exists to heal, and (b) the LUM-0071 over-split on voices whose same-speaker
-cosine is ~0.45–0.55. Picking a safe threshold needs the **per-segment same-vs-different ground truth**
-(RTTM) for these recordings to measure the actual same/different separation and DER at each candidate
-threshold — which we do not have yet (the `test-data/` files ship as MP3 with no diarization reference). A
-blind bump to the owner's no-compromise speaker lane is exactly what the standing rule forbids.
-
-## Fix direction (DER-gated)
-
-1. **Enabler:** generate a pyannote (or equivalent) RTTM/segments reference for each `test-data/` recording
-   (LUM-0056 territory), commit as fixtures. Then `der_eval` can score DER + same/different separation per
-   threshold, not just raw cluster counts.
-2. Sweep the consolidation/match threshold (and a per-recording AS-Norm cohort) against DER across all three
-   recordings; pick the value (or an adaptive/again-normalised rule) that minimises DER without re-splitting.
-   Consider decoupling the *consolidation merge* floor from the *recognition match* floor (they need not be
-   equal — merge should likely be stricter than recognise).
-3. Address English-7 over-split via segmentation hop/window (LUM-0068) in the same DER-gated pass.
+1. Generate a pyannote RTTM reference for the English-6 recording (the community-1 model is cached locally;
+   the eval pipeline exists) and score DER, not just cluster count.
+2. If the over-split is real (not a crosstalk artifact of this specific clip), fold it into the LUM-0069/0091
+   segmentation-hop / fork-hysteresis DER-gated tuning rather than a standalone threshold change.
 
 ## Acceptance
-- [ ] RTTM references committed for the three `test-data/` recordings; `der_eval` reports DER per threshold.
-- [ ] Consolidation no longer collapses the Bengali (3) / English-6 (6) recordings to 1 / 3 identities, and
-      English-7 no longer over-splits, DER-gated (no regression on jfk same/different separation).
-- [ ] Owner on-device live re-verify.
+- [x] Corrected methodology (seg=pyannote); over-merge claim retracted; Bengali + English-7 confirmed correct.
+- [ ] English-6 over-split quantified against an RTTM reference (DER), and either fixed DER-gated or shown to
+      be a clip-specific crosstalk artifact.
 
 ## Verification
-- Repro command (any labelled WAV): `LUMEN_EVAL_WAV=<file.wav> cargo test -p lumen --bin lumen
-  speaker_engine::der_eval::threshold_eval -- --ignored --nocapture` → compare `clusters: production-engine`
-  and `consolidated(LUM-0070)` to the true speaker count.
+- Repro: `SEG=pyannote scripts/diarization-benchmark.sh 900` (all three clips, truth-aware), or per-clip
+  `LUMEN_EVAL_WAV=<file.wav> LUMEN_EVAL_TRUTH=<n> LUMEN_EVAL_SEG=pyannote cargo test -p lumen --bin lumen
+  threshold_eval -- --ignored --nocapture`.
