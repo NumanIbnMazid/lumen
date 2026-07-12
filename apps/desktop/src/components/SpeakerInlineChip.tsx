@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Speaker } from '../hooks/useSpeakers.js';
 import type { VoiceLibraryProfile } from '../hooks/useVoiceLibrary.js';
-import { saveSpeakerDisplayName } from '../lib/speakerAssignActions.js';
+import { findSpeakerNameCollision, saveSpeakerDisplayName } from '../lib/speakerAssignActions.js';
 import {
   speakerChipLabel,
   speakerDisplayName,
@@ -42,6 +42,10 @@ export function SpeakerInlineChip({
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(unidentified ? '' : display);
   const [busy, setBusy] = useState(false);
+  // SC2: renaming onto an existing speaker/profile name silently merges the two
+  // voice identities server-side. Hold the colliding name to confirm the merge
+  // instead of doing it silently (mirrors SpeakerQuickPicker).
+  const [mergeConfirm, setMergeConfirm] = useState<string | null>(null);
   const [assignOpen, setAssignOpen] = useState(false);
   const [assignAnchor, setAssignAnchor] = useState<DOMRect | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -59,21 +63,50 @@ export function SpeakerInlineChip({
     if (!editing) setDraft(unidentified ? '' : display);
   }, [display, editing, unidentified]);
 
-  const commit = useCallback(async () => {
-    const trimmed = draft.trim();
-    if (!trimmed || busy) {
-      setEditing(false);
-      setDraft(unidentified ? '' : display);
-      return;
-    }
-    setBusy(true);
-    const ok = await saveSpeakerDisplayName(speaker.id, trimmed, meetingId);
-    setBusy(false);
-    if (ok) {
-      setEditing(false);
-      onNamed?.();
-    }
-  }, [busy, draft, display, meetingId, onNamed, speaker.id, unidentified]);
+  const commit = useCallback(
+    async (force = false) => {
+      const trimmed = draft.trim();
+      if (!trimmed || busy) {
+        setEditing(false);
+        setMergeConfirm(null);
+        setDraft(unidentified ? '' : display);
+        return;
+      }
+      // Confirm before silently merging into an existing identity (SC2). `force`
+      // bypasses the check once the user has confirmed the merge.
+      if (!force) {
+        const collision = findSpeakerNameCollision(
+          trimmed,
+          speaker.id,
+          allSpeakers,
+          voiceLibraryProfiles
+        );
+        if (collision) {
+          setMergeConfirm(collision); // keep editing; show the confirm row
+          return;
+        }
+      }
+      setBusy(true);
+      const ok = await saveSpeakerDisplayName(speaker.id, trimmed, meetingId);
+      setBusy(false);
+      if (ok) {
+        setEditing(false);
+        setMergeConfirm(null);
+        onNamed?.();
+      }
+    },
+    [
+      allSpeakers,
+      busy,
+      draft,
+      display,
+      meetingId,
+      onNamed,
+      speaker.id,
+      unidentified,
+      voiceLibraryProfiles,
+    ]
+  );
 
   if (editing) {
     return (
@@ -91,16 +124,58 @@ export function SpeakerInlineChip({
           aria-label={unidentified ? `Name ${label}` : `Rename ${display}`}
           className="min-w-0 flex-1 bg-transparent text-sm outline-none"
           style={{ color: 'var(--lumen-text-primary)' }}
-          onChange={(e) => setDraft(e.target.value)}
+          onChange={(e) => {
+            setDraft(e.target.value);
+            if (mergeConfirm) setMergeConfirm(null);
+          }}
           onKeyDown={(e) => {
             if (e.key === 'Enter') void commit();
             if (e.key === 'Escape') {
               setDraft(unidentified ? '' : display);
+              setMergeConfirm(null);
               setEditing(false);
             }
           }}
-          onBlur={() => void commit()}
+          // While the merge confirm is showing, blur must NOT re-commit (the user
+          // is reaching for the Merge/Cancel buttons — a blur-commit would loop).
+          onBlur={() => {
+            if (!mergeConfirm) void commit();
+          }}
         />
+        {mergeConfirm ? (
+          <span className="ml-1 inline-flex items-center gap-1 whitespace-nowrap text-[11px]">
+            <span style={{ color: 'var(--lumen-status-warn-text)' }}>merge “{mergeConfirm}”?</span>
+            <button
+              type="button"
+              disabled={busy}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => void commit(true)}
+              className="rounded px-1.5 py-0.5 font-semibold text-white disabled:opacity-50"
+              style={{
+                background:
+                  'linear-gradient(135deg, var(--lumen-accent-from), var(--lumen-accent-via) 52%, var(--lumen-accent-to))',
+              }}
+            >
+              Merge
+            </button>
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                setDraft(unidentified ? '' : display);
+                setMergeConfirm(null);
+                setEditing(false);
+              }}
+              className="rounded border px-1.5 py-0.5 font-medium"
+              style={{
+                borderColor: 'var(--lumen-popover-border)',
+                color: 'var(--lumen-text-primary)',
+              }}
+            >
+              Cancel
+            </button>
+          </span>
+        ) : null}
       </span>
     );
   }

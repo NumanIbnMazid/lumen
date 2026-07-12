@@ -1,5 +1,27 @@
 import { describe, expect, it } from 'vitest';
-import { toLineCorrectionWire } from './speakerAssignActions.js';
+import { findSpeakerNameCollision, toLineCorrectionWire } from './speakerAssignActions.js';
+
+describe('findSpeakerNameCollision (LUM-0101 SC2)', () => {
+  const speakers = [
+    { id: 's1', name: 'Alice' },
+    { id: 's2', name: 'Bob' },
+    { id: 's3', name: null },
+  ];
+  const profiles = [{ name: 'Alice' }, { name: 'Carol' }];
+
+  it('flags a rename onto ANOTHER speaker/profile name (would merge identities)', () => {
+    // Renaming s3 → "Alice" collides with s1 (a different speaker).
+    expect(findSpeakerNameCollision('Alice', 's3', speakers, profiles)).toBe('Alice');
+    // Case/space-insensitive; matches a library profile too.
+    expect(findSpeakerNameCollision('  cArOl ', 's3', speakers, profiles)).toBe('Carol');
+  });
+
+  it('returns null when the name is free, empty, or the speaker keeps its own name', () => {
+    expect(findSpeakerNameCollision('Dave', 's3', speakers, profiles)).toBeNull(); // free
+    expect(findSpeakerNameCollision('   ', 's3', speakers, profiles)).toBeNull(); // empty
+    expect(findSpeakerNameCollision('Alice', 's1', speakers, profiles)).toBeNull(); // s1 re-typing its own name (no-op)
+  });
+});
 
 // Wire-contract tests for `speaker_correct_lines`'s `target` argument —
 // the Rust side asserts the same shapes in

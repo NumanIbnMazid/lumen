@@ -41,10 +41,15 @@ LUM-0088/0090 (live vendor harness — owner-gated), `NEEDS_OWNER.md`
   - **SC3 [Med] FIXED:** `useVoiceLibraryProfiles` reloaded the whole library on EVERY `speaker-updated`,
     undebounced + new-array-each-time → IPC + render churn during live diarization bursts. Now debounced
     (80 ms, coalescing bursts) + reference-stable (`profilesEqual`), mirroring `useSpeakers`. +2 hook tests.
-  - **SC2 [Med] OPEN (needs UX decision):** renaming a speaker to an EXISTING name silently merges voice
-    identities (`speaker_rename` → `upsert_voice_profile_by_name` returns the existing profile) with no UI
-    signal — the owner's primary flow. Fix needs a name-collision detect + a "this will merge with the
-    existing Alice — continue?" confirm (or route to the explicit merge path). Filed for a follow-up.
+  - **SC2 [Med] FIXED (iter 44):** renaming a speaker to an EXISTING name silently merged voice identities
+    (`speaker_rename` → `upsert_voice_profile_by_name` returns the existing profile) with no UI signal — the
+    owner's primary flow. Added a pure `findSpeakerNameCollision()` (case/space-insensitive; ignores the
+    speaker's own name) and an inline **merge-confirm** at BOTH rename entry points: `SpeakerQuickPicker`
+    (unidentified-speaker assign) and `SpeakerInlineChip` (named-speaker strip rename — with a blur guard so
+    the confirm survives, since it commits on blur). "'Alice' already exists — merge?" → [Merge]/[Cancel].
+    +3 helper unit tests. Verified: helper logic unit-tested, tsc + 547 desktop green; the confirm-UI
+    click-through couldn't be driven by the browser tool (empty a11y tree on this portal view — a tooling
+    limit), wiring verified by review.
   - Error handling is otherwise SOUND (all corrections route through `invokeWithFeedback`; `finish(false)`
     resets busy; no optimistic-then-revert; listener-cleanup races handled).
 
