@@ -2183,7 +2183,7 @@ impl DbHandle {
         };
         for id in &vp_ids {
             tx.execute(
-                "UPDATE voice_profile SET user_id = ?1 WHERE id = ?2",
+                "UPDATE voice_profile SET user_id = ?1, row_version = row_version + 1 WHERE id = ?2",
                 params![uid, id],
             )?;
             Self::sync_enqueue_row_push_conn(&tx, T::VoiceProfile, id)?;
@@ -2200,7 +2200,7 @@ impl DbHandle {
         };
         for (id, vid) in vpi_rows {
             tx.execute(
-                "UPDATE voice_profile_identifier SET user_id = ?1 WHERE id = ?2",
+                "UPDATE voice_profile_identifier SET user_id = ?1, row_version = row_version + 1 WHERE id = ?2",
                 params![uid, &id],
             )?;
             Self::sync_enqueue_row_push_conn(&tx, T::VoiceProfileIdentifier, &id)?;
@@ -5624,7 +5624,7 @@ impl DbHandle {
         let now = now_ms();
         let conn = self.conn.lock().unwrap();
         let n = conn.execute(
-            "UPDATE voice_profile SET name = ?1, updated_at = ?2 \
+            "UPDATE voice_profile SET name = ?1, updated_at = ?2, row_version = row_version + 1 \
              WHERE id = ?3 AND deleted_at IS NULL",
             params![cleaned, now, voice_profile_id],
         )?;
@@ -6089,7 +6089,7 @@ impl DbHandle {
                 .optional()?
             {
                 conn.execute(
-                    "UPDATE voice_profile SET user_id = ?1, updated_at = ?2 WHERE id = ?3",
+                    "UPDATE voice_profile SET user_id = ?1, updated_at = ?2, row_version = row_version + 1 WHERE id = ?3",
                     params![uid, now, orphan_id],
                 )?;
                 Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::VoiceProfile, &orphan_id)?;
@@ -6249,13 +6249,13 @@ impl DbHandle {
                     match &stamp {
                         Some(uid) => conn.execute(
                             "UPDATE voice_profile_identifier \
-                             SET voice_profile_id = ?1, user_id = ?2, deleted_at = NULL, updated_at = ?3 \
+                             SET voice_profile_id = ?1, user_id = ?2, deleted_at = NULL, updated_at = ?3, row_version = row_version + 1 \
                              WHERE id = ?4",
                             params![target_profile_id, uid, now, row_id],
                         )?,
                         None => conn.execute(
                             "UPDATE voice_profile_identifier \
-                             SET voice_profile_id = ?1, deleted_at = NULL, updated_at = ?2 \
+                             SET voice_profile_id = ?1, deleted_at = NULL, updated_at = ?2, row_version = row_version + 1 \
                              WHERE id = ?3",
                             params![target_profile_id, now, row_id],
                         )?,
@@ -7245,12 +7245,12 @@ impl DbHandle {
             let tx = conn.transaction()?;
             // Soft-delete the library so the wipe survives the next sync push.
             tx.execute(
-                "UPDATE voice_profile SET deleted_at = ?1, updated_at = ?1 \
+                "UPDATE voice_profile SET deleted_at = ?1, updated_at = ?1, row_version = row_version + 1 \
                  WHERE deleted_at IS NULL",
                 params![now],
             )?;
             tx.execute(
-                "UPDATE voice_profile_identifier SET deleted_at = ?1, updated_at = ?1 \
+                "UPDATE voice_profile_identifier SET deleted_at = ?1, updated_at = ?1, row_version = row_version + 1 \
                  WHERE deleted_at IS NULL",
                 params![now],
             )?;
@@ -7337,7 +7337,7 @@ impl DbHandle {
         let now = now_ms();
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "UPDATE voice_profile SET name = ?1, updated_at = ?3 WHERE id = ?2",
+            "UPDATE voice_profile SET name = ?1, updated_at = ?3, row_version = row_version + 1 WHERE id = ?2",
             params![trimmed, voice_profile_id, now],
         )?;
         Self::sync_enqueue_row_push_conn(&conn, SyncPushTable::VoiceProfile, voice_profile_id)?;
@@ -9807,6 +9807,34 @@ mod overlapping_schema_migration_tests {
             enrollments.is_empty(),
             "wiped voice library must not ship to Speechmatics on the next session"
         );
+    }
+
+    // LUM-0083 companion: local voice_profile content edits must bump `row_version` so the
+    // OCC-guarded push (once enabled) can tell a newer local edit from a stale one. A brand-new
+    // row starts at 1; each rename / soft-delete advances it by one, mirroring transcript_document.
+    #[test]
+    fn voice_profile_edits_bump_row_version() {
+        use super::DbHandle;
+        // Deliberately does NOT touch the global supabase test-session: row_version is
+        // session-independent, and this module's session state races under parallel runs.
+        let db = DbHandle::open_in_memory().unwrap();
+        let id = db.upsert_voice_profile_by_name("Ada").unwrap();
+
+        let rv = |db: &DbHandle| -> i64 {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT row_version FROM voice_profile WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+
+        assert_eq!(rv(&db), 1, "new profile starts at row_version 1");
+        db.rename_voice_profile(&id, "Ada Lovelace").unwrap();
+        assert_eq!(rv(&db), 2, "rename bumps row_version");
+        db.rename_voice_profile(&id, "Ada L.").unwrap();
+        assert_eq!(rv(&db), 3, "each edit advances row_version monotonically");
     }
 
     #[test]
