@@ -11,6 +11,9 @@
 set -euo pipefail
 
 SECS="${1:-300}"
+# The LIVE engine segments with pyannote (embedding_worker.rs) — benchmark that by
+# default so results reflect what ships. Override: SEG=vad scripts/…  to compare.
+SEG="${SEG:-pyannote}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TAURI="$ROOT/apps/desktop/src-tauri"
 OUT="/tmp/lumen-eval"
@@ -28,7 +31,7 @@ truth_from_name() {
   esac
 }
 
-echo "=== Lumen local diarization benchmark (${SECS}s/clip, no vendor cost) ==="
+echo "=== Lumen local diarization benchmark (${SECS}s/clip, seg=${SEG}, no vendor cost) ==="
 printf '%-46s %-6s %-8s %s\n' "clip" "truth" "found" "verdict"
 
 while IFS= read -r -d '' mp3; do
@@ -38,11 +41,11 @@ while IFS= read -r -d '' mp3; do
   wav="$OUT/$(echo "$dir" | tr ' /' '__').wav"
   [ -f "$wav" ] || ffmpeg -y -i "$mp3" -t "$SECS" -ac 1 -ar 16000 "$wav" >/dev/null 2>&1
 
-  # Run the harness; pull the shipped (0.45) online-greedy cluster count.
-  line="$(cd "$TAURI" && LUMEN_EVAL_WAV="$wav" LUMEN_EVAL_TRUTH="$truth" LUMEN_EVAL_SEG=vad \
-    cargo test threshold_eval -- --ignored --nocapture 2>/dev/null \
-    | grep -E '\*shipped' | head -1)"
-  found="$(echo "$line" | awk '{print $2}')"
+  # Run the harness; pull the production-engine (consolidated) cluster count —
+  # what the live diarizer would actually surface, not the raw sweep.
+  out="$(cd "$TAURI" && LUMEN_EVAL_WAV="$wav" LUMEN_EVAL_TRUTH="$truth" LUMEN_EVAL_SEG="$SEG" \
+    cargo test threshold_eval -- --ignored --nocapture 2>/dev/null)"
+  found="$(echo "$out" | grep -oE 'production-engine=[0-9]+' | head -1 | grep -oE '[0-9]+')"
   [ -z "$found" ] && found="?"
   if [ "$found" = "$truth" ]; then verdict="OK"
   elif [ "$found" = "?" ]; then verdict="(harness error)"
@@ -51,4 +54,8 @@ while IFS= read -r -d '' mp3; do
   printf '%-46s %-6s %-8s %s\n' "${dir:0:44}" "$truth" "$found" "$verdict"
 done < <(find "$ROOT/test-data" -iname '*.mp3' -print0)
 
-echo "=== done — compare found vs truth; multilingual clips (Bengali) are the known weak spot ==="
+echo "=== done — compare found vs truth. NB: the offline harness may differ from the live"
+echo "    engine's full heal/hysteresis passes; treat over/under-splits as leads to confirm"
+echo "    with the live DER gate, not verdicts. Under seg=pyannote (shipped), English over-"
+echo "    splitting has been seen; under seg=vad, Bengali under-splits — segmentation choice"
+echo "    is a language-dependent trade-off. ==="

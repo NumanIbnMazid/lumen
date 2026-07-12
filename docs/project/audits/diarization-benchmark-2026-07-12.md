@@ -1,58 +1,66 @@
 # Local diarization benchmark on sample audio — 2026-07-12
 
-First hands-on run of the on-device speaker-diarization pipeline against the
+Hands-on runs of the on-device speaker-diarization pipeline against the
 `test-data/` sample clips, per the owner directive to exercise the app with real
 audio and benchmark it. **Key enabler:** the ONNX models (`~/.lumen/models/…`) +
 `dev.key` + `ffmpeg` are all present in this environment, so the `der_eval`
 harness — previously treated as "owner must run on a device" (LUM-0074) — **runs
 headlessly here**. No vendor keys / no billing (local ONNX only).
 
+> **Correction (same day):** an earlier version of this note reported "Bengali
+> under-splits (3→2)". That run used `LUMEN_EVAL_SEG=vad`, which is **not** what
+> ships — the live engine segments with **pyannote** (`embedding_worker.rs`
+> `ensure_segmentation_model_available`). Re-run with the shipped segmentation, the
+> picture changes (below). Lesson: benchmark the shipped config, and know which
+> knob (segmentation) dominates before drawing conclusions.
+
 ## Method
 
-`scripts/diarization-benchmark.sh [secs]` — decodes each clip to 16 kHz mono, runs
-`der_eval::threshold_eval` with the clip's known speaker count, reports found-vs-truth
-at the shipped threshold (MATCH 0.45 / online-greedy). Model: `wespeaker-resnet34-lm-v1`.
+`scripts/diarization-benchmark.sh [secs]` (env `SEG=pyannote|vad`, default the
+shipped `pyannote`). Decodes each clip to 16 kHz mono, runs
+`der_eval::threshold_eval` with the clip's known speaker count, and reports the
+**production-engine (consolidated) cluster count** vs truth. Model:
+`wespeaker-resnet34-lm-v1`.
 
-## Results (first 300 s per clip)
+## Results (first 300 s per clip, production-engine count)
 
-| Clip | Truth | Found (shipped 0.45) | Verdict |
+| Clip | Truth | seg=pyannote (**shipped**) | seg=vad |
 |---|---|---|---|
-| English — short | 6 | **6** | ✅ exact |
-| English — long | 7 | 6 | under −1 (likely clip artifact — see below) |
-| Bengali — talk show | 3 | 2 | ⚠️ **under −1, and no threshold recovers 3** |
+| Bengali — talk show | 3 | **3 ✅** | 2 (under) |
+| English — short | 6 | 12 (over +6) | **6 ✅** |
+| English — long | 7 | 5 (−2) | 6 (−1) |
 
 ## Findings
 
-1. **English diarization is strong.** The 6-speaker clip is nailed exactly (6/6);
-   cluster sizes `[16, 9, 5, 3, 3, 1]`, closest-centroid cos 0.562. The 7-speaker
-   clip found 6 — but I only ran the **first 5 min of a longer meeting**, so the 7th
-   speaker likely hadn't spoken yet; not necessarily a defect (re-run on the full
-   file to confirm). Closest-centroid cos 0.214 = confidently distinct.
+1. **Segmentation is the dominant, language-dependent lever — bigger than the
+   embedder.** Swapping VAD↔pyannote flips which language works, while swapping the
+   embedder barely moved the needle: on Bengali, `wespeaker-resnet293-lm` (the larger
+   model, also in `~/.lumen/models`) gave the *same* 2-cluster under-split as
+   resnet34 under VAD (nearest-centroid cos only 0.364→0.421). So the Bengali issue
+   was **segmentation, not embedder** — pyannote segmentation alone fixes it to 3/3
+   (inter-centroid cos 0.262, confidently distinct). This matches the owner's own
+   "segmentation is the #1 lever" note.
 
-2. **⚠️ Bengali under-splits — a genuine multilingual embedder gap.** The 3-speaker
-   talk show collapses to **2 clusters** (`[45, 2]`), and critically **no threshold
-   in the 0.40–0.60 sweep yields 3** (0.65+ over-splits into 8/12 singletons instead).
-   The two nearest centroids sit at cos 0.364 — inside the unsure band `[0.45, 0.70)`
-   — i.e. two of the three Bengali voices are not linearly separable by
-   `wespeaker-resnet34-lm` at any single threshold. Within-cluster cohesion is high
-   (0.816), so it's not noise; the embedder just doesn't spread Bengali speakers
-   apart the way it does English. (A talk-show host dominating the airtime also
-   contributes to the `[45, 2]` imbalance.)
+2. **Under the shipped pyannote segmentation, the English 6-speaker clip
+   over-splits to 12** (6 real clusters `[25,11,11,6,5]` + **7 singleton clusters of
+   size 1**). The singletons — short turns that never merged — are the smell. This is
+   a *lead, not a verdict*: the offline `threshold_eval` harness may not apply the
+   full live heal/hysteresis/consolidation passes (LUM-0069/0070), so the live engine
+   may consolidate these. **Needs the owner's live DER gate to confirm** whether
+   short-turn singletons survive in production. Surfaced for the owner-led speaker
+   track (LUM-0055/0056/0067–0071) — not changed here.
 
-   **Why it matters:** Bengali is a *required* language for Lumen (multilingual-first),
-   so an embedder that can't separate Bengali speakers is a real quality risk for a
-   core market. This is data for the owner's active speaker/DER track
-   (LUM-0055 / 0056 / 0067–0071) — **not changed here** (that track is DER-driven and
-   owner-led); surfaced as a finding.
+3. English 7-spk under-counts (5–6 of 7), but I only ran the first 5 min of a longer
+   meeting, so not all 7 speakers had necessarily spoken — treat as inconclusive
+   until re-run full-length.
 
 ## Follow-ups
 
-- Re-run the 7-speaker clip full-length to rule out the truncation artifact.
-- Bengali track: consider a multilingual-trained embedder (e.g. WeSpeaker
-  ResNet293-LM — already present in `~/.lumen/models/`) or per-language threshold /
-  segmentation tuning; validate with a proper pyannote reference (RTTM) so DER,
-  not just cluster-count, can be measured.
+- Confirm the English-6 over-split (singletons) against the **live** engine / DER
+  gate — if real, the short-turn consolidation needs a look; if the offline harness
+  just lacks the live merge pass, close it.
+- Re-run the 7-speaker clip full-length.
 - **Live-vendor STT + vendor-switching benchmark** (the other half of the directive)
-  still needs vendor keys + a managed-auth/subscription test path — the live pipeline
-  captures from `cpal` (real mic) with no file-injection route yet. Enabling that
-  (dev auth bypass or file-as-mic source) is a separate, larger infra piece.
+  still needs vendor keys + a managed-auth/subscription test path; the live pipeline
+  captures from `cpal` (real mic) with no file-injection route yet. Building that
+  (dev auth bypass or file-as-mic source) is a separate infra piece.
