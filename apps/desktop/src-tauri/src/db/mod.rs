@@ -3402,7 +3402,7 @@ impl DbHandle {
     ) -> Result<Option<crate::sync::VoiceProfilePushRow>, DbError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, name, created_at, user_id, updated_at, deleted_at
+            "SELECT id, name, created_at, user_id, updated_at, deleted_at, row_version
              FROM voice_profile WHERE id = ?1",
         )?;
         let row = stmt
@@ -3414,6 +3414,7 @@ impl DbHandle {
                     user_id: r.get(3)?,
                     updated_at: r.get(4)?,
                     deleted_at: r.get(5)?,
+                    row_version: r.get(6)?,
                 })
             })
             .optional()?;
@@ -3427,7 +3428,7 @@ impl DbHandle {
     ) -> Result<Option<crate::sync::VoiceProfileIdentifierPushRow>, DbError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, voice_profile_id, vendor, identifier, created_at, user_id, updated_at, deleted_at
+            "SELECT id, voice_profile_id, vendor, identifier, created_at, user_id, updated_at, deleted_at, row_version
              FROM voice_profile_identifier WHERE id = ?1",
         )?;
         let row = stmt
@@ -3441,6 +3442,7 @@ impl DbHandle {
                     user_id: r.get(5)?,
                     updated_at: r.get(6)?,
                     deleted_at: r.get(7)?,
+                    row_version: r.get(8)?,
                 })
             })
             .optional()?;
