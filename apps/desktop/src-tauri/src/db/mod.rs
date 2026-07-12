@@ -2695,11 +2695,19 @@ impl DbHandle {
         &self,
     ) -> Result<Vec<crate::sync::UnresolvedSyncConflictRow>, DbError> {
         let conn = self.conn.lock().unwrap();
+        // LEFT JOIN (not INNER) so non-transcript conflicts — `voice_profile`
+        // rows have a NULL meeting_id (LUM-0084) — surface too; an INNER JOIN
+        // silently dropped them before any UI could show them (LUM-0085). The
+        // `deleted_at IS NULL` guard still excludes conflicts on a soft-deleted
+        // meeting, while NULL-meeting rows (no join match) pass it. A second
+        // LEFT JOIN resolves a friendly entity title for voice_profile rows.
         let mut stmt = conn.prepare(
-            "SELECT sc.id, sc.meeting_id, m.title, sc.table_name, sc.local_version, \
-                    sc.remote_version, sc.observed_at \
+            "SELECT sc.id, sc.meeting_id, m.title, sc.table_name, sc.row_key, \
+                    vp.name, sc.local_version, sc.remote_version, sc.observed_at \
              FROM sync_conflict sc \
-             JOIN meeting m ON m.id = sc.meeting_id \
+             LEFT JOIN meeting m ON m.id = sc.meeting_id \
+             LEFT JOIN voice_profile vp \
+                    ON sc.table_name = 'voice_profile' AND vp.id = sc.row_key \
              WHERE sc.resolved_at IS NULL AND m.deleted_at IS NULL \
              ORDER BY sc.observed_at DESC",
         )?;
@@ -2709,9 +2717,11 @@ impl DbHandle {
                 meeting_id: r.get(1)?,
                 meeting_title: r.get(2)?,
                 table_name: r.get(3)?,
-                local_version: r.get(4)?,
-                remote_version: r.get(5)?,
-                observed_at: r.get(6)?,
+                row_key: r.get(4)?,
+                entity_title: r.get(5)?,
+                local_version: r.get(6)?,
+                remote_version: r.get(7)?,
+                observed_at: r.get(8)?,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -2726,6 +2736,31 @@ impl DbHandle {
             return Err(DbError::PullApply(format!(
                 "invalid conflict resolution: {resolution}"
             )));
+        }
+
+        // Dispatch by table (LUM-0085): the transcript path below is unchanged;
+        // non-transcript conflicts (voice_profile) resolve via their own
+        // materialised-row apply so a surfaced conflict has a working Resolve.
+        let table_name: Option<String> = {
+            let conn = self.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT table_name FROM sync_conflict WHERE id = ?1 AND resolved_at IS NULL",
+                params![conflict_id],
+                |r| r.get(0),
+            )
+            .optional()?
+        };
+        match table_name.as_deref() {
+            None => return Ok(()), // already resolved / gone
+            Some("voice_profile") => {
+                return self.resolve_voice_profile_conflict(conflict_id, resolution)
+            }
+            Some("transcript_document") => {}
+            Some(other) => {
+                return Err(DbError::PullApply(format!(
+                    "unsupported conflict table: {other}"
+                )))
+            }
         }
 
         use crate::db::materialised_view;
@@ -2855,6 +2890,106 @@ impl DbHandle {
             "UPDATE sync_conflict SET resolved_at = ?1, resolution = ?2
              WHERE meeting_id = ?3 AND resolved_at IS NULL",
             params![now, resolution, meeting_id],
+        )?;
+        tx.commit()?;
+        drop(conn);
+        crate::sync::notifier::pulse_local_change();
+        Ok(())
+    }
+
+    /// Resolve a `voice_profile` sync conflict (LUM-0085). Mirrors the transcript
+    /// path's keep_local / keep_remote semantics for the profile's synced fields
+    /// (name + tombstone), keyed by the conflict's `row_key` (the profile id):
+    /// - keep_remote → apply the remote snapshot to the local row and clear its
+    ///   pending push (accept remote), setting `row_version = remote`.
+    /// - keep_local → keep the local row but bump `row_version` past remote and
+    ///   re-enqueue the push, so the local edit wins on the next sync.
+    /// Marks the single conflict row resolved by id (voice_profile conflicts are
+    /// per-row, not per-meeting).
+    fn resolve_voice_profile_conflict(
+        &self,
+        conflict_id: i64,
+        resolution: &str,
+    ) -> Result<(), DbError> {
+        use crate::sync::SyncPushTable;
+
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let now = crate::db::now_ms();
+
+        let row = tx
+            .query_row(
+                "SELECT row_key, remote_version, local_blob, remote_blob \
+                 FROM sync_conflict WHERE id = ?1 AND resolved_at IS NULL",
+                params![conflict_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, Vec<u8>>(2)?,
+                        r.get::<_, Vec<u8>>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((row_key, remote_version, local_blob, remote_blob)) = row else {
+            return Ok(()); // already resolved / gone
+        };
+
+        let chosen = if resolution == "keep_local" {
+            &local_blob
+        } else {
+            &remote_blob
+        };
+        let snapshot: serde_json::Value =
+            serde_json::from_slice(chosen).map_err(|e| DbError::PullApply(e.to_string()))?;
+        let name = snapshot.get("name").and_then(|v| v.as_str());
+        let deleted_at = snapshot.get("deleted_at").and_then(|v| v.as_i64());
+
+        // Only touch the row if it still exists locally.
+        let current_version: Option<i64> = tx
+            .query_row(
+                "SELECT row_version FROM voice_profile WHERE id = ?1",
+                params![row_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        if let Some(current) = current_version {
+            if resolution == "keep_remote" {
+                let target = remote_version.max(1);
+                tx.execute(
+                    "UPDATE voice_profile \
+                     SET name = COALESCE(?1, name), deleted_at = ?2, row_version = ?3, updated_at = ?4 \
+                     WHERE id = ?5",
+                    params![name, deleted_at, target, now, row_key],
+                )?;
+                // Accept remote: drop any pending/in-flight push for this row.
+                tx.execute(
+                    "DELETE FROM sync_state WHERE row_id = ?1 AND table_name = ?2 \
+                     AND state IN (?3, ?4)",
+                    params![
+                        row_key,
+                        SyncPushTable::VoiceProfile.as_str(),
+                        crate::sync::STATE_PENDING_PUSH,
+                        crate::sync::STATE_IN_FLIGHT,
+                    ],
+                )?;
+            } else {
+                // keep_local: bump past remote so the local edit wins next push.
+                let target =
+                    crate::sync::conflict::occ_push_version_after_resolve(current, remote_version);
+                tx.execute(
+                    "UPDATE voice_profile SET row_version = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![target, now, row_key],
+                )?;
+                DbHandle::sync_enqueue_row_push_conn(&tx, SyncPushTable::VoiceProfile, &row_key)?;
+            }
+        }
+
+        tx.execute(
+            "UPDATE sync_conflict SET resolved_at = ?1, resolution = ?2 WHERE id = ?3",
+            params![now, resolution, conflict_id],
         )?;
         tx.commit()?;
         drop(conn);
@@ -10169,6 +10304,115 @@ mod overlapping_schema_migration_tests {
         assert_eq!((lv, rv), (3, 5));
         // The local blob is the JSON snapshot carrying the local name.
         assert!(String::from_utf8_lossy(&lblob).contains("\"name\":\"Local\""));
+    }
+
+    // LUM-0085: a voice_profile conflict (NULL meeting_id) must SURFACE in the
+    // global unresolved-conflicts list — the old INNER JOIN on meeting dropped
+    // it — and carry its row_key + a friendly entity_title (the profile name),
+    // while a resolved one is excluded.
+    #[test]
+    fn list_unresolved_surfaces_null_meeting_voice_profile_conflict() {
+        use super::DbHandle;
+        use crate::sync::VoiceProfilePushRow;
+        let mk = |name: &str, rv: i64| VoiceProfilePushRow {
+            id: "p1".into(),
+            name: name.into(),
+            created_at: 1,
+            user_id: Some("u1".into()),
+            updated_at: Some(rv * 10),
+            deleted_at: None,
+            row_version: rv,
+        };
+        let db = DbHandle::open_in_memory().unwrap();
+        // A voice_profile row so the entity_title JOIN resolves to a name.
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO voice_profile (id, name, created_at) VALUES ('p1', 'Alice', 1)",
+                [],
+            )
+            .unwrap();
+        db.record_voice_profile_conflict(&mk("Local", 3), &mk("Remote", 5), 777)
+            .unwrap();
+
+        let rows = db.list_unresolved_sync_conflicts().unwrap();
+        assert_eq!(rows.len(), 1, "voice_profile conflict must surface");
+        let row = &rows[0];
+        assert_eq!(
+            row.meeting_id, None,
+            "no meeting for a voice_profile conflict"
+        );
+        assert_eq!(row.table_name, "voice_profile");
+        assert_eq!(row.row_key, "p1");
+        assert_eq!(
+            row.entity_title.as_deref(),
+            Some("Alice"),
+            "friendly profile name, not a bare id"
+        );
+        assert_eq!((row.local_version, row.remote_version), (3, 5));
+
+        // Resolving (keep_remote) applies the remote name + version and clears it
+        // from the list — the Resolve button now works for voice_profile (LUM-0085).
+        db.resolve_meeting_conflict(row.id, "keep_remote").unwrap();
+        assert!(db.list_unresolved_sync_conflicts().unwrap().is_empty());
+        let (nm, rv): (String, i64) = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT name, row_version FROM voice_profile WHERE id = 'p1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(nm, "Remote", "keep_remote applied the remote name");
+        assert_eq!(rv, 5, "row_version set to remote");
+    }
+
+    // LUM-0085: keep_local resolution bumps the profile's row_version past remote
+    // so the local edit wins the next push, and clears the conflict.
+    #[test]
+    fn resolve_voice_profile_conflict_keep_local_bumps_past_remote() {
+        use super::DbHandle;
+        use crate::sync::VoiceProfilePushRow;
+        let mk = |name: &str, rv: i64| VoiceProfilePushRow {
+            id: "p1".into(),
+            name: name.into(),
+            created_at: 1,
+            user_id: Some("u1".into()),
+            updated_at: Some(rv * 10),
+            deleted_at: None,
+            row_version: rv,
+        };
+        let db = DbHandle::open_in_memory().unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO voice_profile (id, name, created_at, row_version) \
+                 VALUES ('p1', 'Local', 1, 3)",
+                [],
+            )
+            .unwrap();
+        db.record_voice_profile_conflict(&mk("Local", 3), &mk("Remote", 5), 777)
+            .unwrap();
+        let id = db.list_unresolved_sync_conflicts().unwrap()[0].id;
+
+        db.resolve_meeting_conflict(id, "keep_local").unwrap();
+        assert!(db.list_unresolved_sync_conflicts().unwrap().is_empty());
+        let (nm, rv): (String, i64) = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT name, row_version FROM voice_profile WHERE id = 'p1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(nm, "Local", "keep_local left the local name");
+        assert!(rv > 5, "row_version bumped past remote (5), got {rv}");
     }
 
     // LUM-0084 slice 2: the guarded recreation relaxes sync_conflict.meeting_id to

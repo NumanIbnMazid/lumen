@@ -276,9 +276,18 @@ pub struct MeetingConflictRow {
 #[serde(rename_all = "camelCase")]
 pub struct UnresolvedSyncConflictRow {
     pub id: i64,
-    pub meeting_id: String,
+    /// NULL for non-transcript conflicts (e.g. `voice_profile`), which are keyed
+    /// by `(table_name, row_key)` rather than a meeting (LUM-0084/0085).
+    pub meeting_id: Option<String>,
     pub meeting_title: Option<String>,
     pub table_name: String,
+    /// The conflicting row's key within `table_name` (LUM-0084). For
+    /// `transcript_document` this equals `meeting_id`; for `voice_profile` it is
+    /// the profile id.
+    pub row_key: String,
+    /// Human label for a non-meeting entity (e.g. the voice profile's name), when
+    /// resolvable — so the UI shows "Voice profile: Alice" not a bare UUID.
+    pub entity_title: Option<String>,
     pub local_version: i64,
     pub remote_version: i64,
     pub observed_at: i64,
