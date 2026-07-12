@@ -9,6 +9,7 @@ import { PageHeader } from '../components/ui/index.js';
 import { formatDuration, formatSessionDate } from '../hooks/useSessions.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
+import { pluralize } from '../lib/pluralize.js';
 
 interface VoiceLibraryProfile {
   id: string;
@@ -513,7 +514,8 @@ export function VoicesLibraryPage() {
                           className="block text-[11px]"
                           style={{ color: 'var(--lumen-text-muted)' }}
                         >
-                          {p.sessionsAttended} sessions · {formatDuration(p.totalSpeakingMs)}
+                          {pluralize(p.sessionsAttended, 'session')} ·{' '}
+                          {formatDuration(p.totalSpeakingMs)}
                         </span>
                       </span>
                     </button>
