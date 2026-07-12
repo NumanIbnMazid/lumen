@@ -13,7 +13,7 @@
 //! download, evicted audio, short/quiet turns — all degrade to "no acoustic
 //! evidence", never to a blocked transcript path.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, OnceLock, Weak};
 
@@ -25,7 +25,6 @@ use crate::live_transcript_buffer::LiveTranscriptBuffer;
 /// worker thread and the buffer so the UI can show whether the pipeline is
 /// actually running on-device — the answer to "is speaker ID even active here?".
 /// All fields are written by the worker thread; readers take a snapshot.
-#[derive(Default)]
 pub struct AcousticEngineStatus {
     pub worker_started: AtomicBool,
     pub embedder_loaded: AtomicBool,
@@ -37,6 +36,19 @@ pub struct AcousticEngineStatus {
     /// engine is starved and identity silently falls back to vendor labels. This
     /// is the tell for the Soniox-relay path.
     pub extract_misses: AtomicU64,
+    /// Lag (ms) between the tap's stream position and the vendor's most recent
+    /// finalized segment end — i.e. how far behind the live captions are
+    /// (LUM-0090). Small + stable on the direct path (Speechmatics); a spike
+    /// toward multi-second is the 8-9s Soniox latency the owner reported.
+    pub last_stream_lag_ms: AtomicI64,
+    /// Worst lag seen this session. When this climbs and STAYS high (rather
+    /// than a transient spike that recovers), it is the relay-hop clock desync
+    /// (LUM-0089 / LUM-0091): the vendor's segment clock has fallen behind the
+    /// tap, so `extract_range_ms` reads the wrong (earlier) window and the
+    /// acoustic engine is fed a poisoned embedding — a SILENT misattribution
+    /// that `extract_misses` never catches (the window still exists, it is just
+    /// the wrong audio). `-1` = no final measured yet.
+    pub max_stream_lag_ms: AtomicI64,
 }
 
 /// Point-in-time view of [`AcousticEngineStatus`] for IPC / UI.
@@ -54,8 +66,30 @@ pub struct AcousticDiagnostics {
     /// Turns dropped because the tap had no audio for the vendor's timestamps
     /// (tap-clock vs vendor-clock disagreement — the Soniox-relay symptom).
     pub extract_misses: u64,
+    /// Live caption lag (ms): tap stream position − most recent vendor final end
+    /// (LUM-0090). `-1` until the first final is measured.
+    pub last_stream_lag_ms: i64,
+    /// Worst caption lag this session (ms). Sustained high = the Soniox relay
+    /// clock desync behind cross-vendor identity + turn mislabels (LUM-0089 /
+    /// LUM-0091); a one-off spike that recovers is transient vendor latency.
+    pub max_stream_lag_ms: i64,
     /// Enrolled voice-library profiles loaded into the engine at session start.
     pub voices_loaded: usize,
+}
+
+impl Default for AcousticEngineStatus {
+    fn default() -> Self {
+        Self {
+            worker_started: AtomicBool::new(false),
+            embedder_loaded: AtomicBool::new(false),
+            segmenter_loaded: AtomicBool::new(false),
+            turns_embedded: AtomicU64::new(0),
+            extract_misses: AtomicU64::new(0),
+            // -1 = "no final measured yet" (0 is a real perfect-lag reading).
+            last_stream_lag_ms: AtomicI64::new(-1),
+            max_stream_lag_ms: AtomicI64::new(-1),
+        }
+    }
 }
 
 impl AcousticEngineStatus {
@@ -66,8 +100,22 @@ impl AcousticEngineStatus {
             segmenter_loaded: self.segmenter_loaded.load(Ordering::Relaxed),
             turns_embedded: self.turns_embedded.load(Ordering::Relaxed),
             extract_misses: self.extract_misses.load(Ordering::Relaxed),
+            last_stream_lag_ms: self.last_stream_lag_ms.load(Ordering::Relaxed),
+            max_stream_lag_ms: self.max_stream_lag_ms.load(Ordering::Relaxed),
             voices_loaded,
         }
+    }
+
+    /// Record the tap-vs-vendor lag for one final. Kept here (not inline in the
+    /// worker) so it is unit-testable without the ONNX models or an audio tap.
+    /// `stream_end_ms` is the tap's stream position; `vendor_end_ms` is the
+    /// final's reported end. Negative lags (a final ahead of the tap — clock
+    /// skew or a very fresh final) are clamped to 0 so they never mask a real
+    /// positive drift in the max.
+    pub fn record_stream_lag(&self, stream_end_ms: i64, vendor_end_ms: i64) {
+        let lag = (stream_end_ms - vendor_end_ms).max(0);
+        self.last_stream_lag_ms.store(lag, Ordering::Relaxed);
+        self.max_stream_lag_ms.fetch_max(lag, Ordering::Relaxed);
     }
 }
 
@@ -224,6 +272,13 @@ fn worker_loop(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>, rx: R
             }
             continue;
         };
+        // Caption-lag / clock-drift gauge (LUM-0090 / LUM-0089): how far the
+        // tap has streamed past this final's end. Recorded on a hit (the tap
+        // held the window) so a growing max means the vendor clock is falling
+        // behind the tap — the relay desync, not just an evicted window.
+        if let Some(s) = &status {
+            s.record_stream_lag(tap.stream_end_ms(), job.end_ms);
+        }
         let pcm_16k = crate::audio::resample_to_16k(&pcm, tap.sample_rate());
 
         // Split the vendor turn into single-speaker sub-turns (LUM-0068). When
@@ -405,7 +460,38 @@ pub(crate) fn dominant_range(ranges: &[(usize, usize)]) -> Option<(usize, usize)
 
 #[cfg(test)]
 mod worker_tests {
-    use super::dominant_range;
+    use super::{dominant_range, AcousticEngineStatus};
+
+    #[test]
+    fn stream_lag_starts_unmeasured_then_tracks_max() {
+        let st = AcousticEngineStatus::default();
+        let snap = st.snapshot(0);
+        assert_eq!(snap.last_stream_lag_ms, -1, "no final measured yet");
+        assert_eq!(snap.max_stream_lag_ms, -1);
+
+        // Healthy direct-path final: tap 1200ms, vendor final ended at 1000ms.
+        st.record_stream_lag(1200, 1000);
+        let snap = st.snapshot(0);
+        assert_eq!(snap.last_stream_lag_ms, 200);
+        assert_eq!(snap.max_stream_lag_ms, 200);
+
+        // A relay spike: tap has streamed to 9500ms, vendor final only at 1000ms
+        // — 8.5s behind (the owner's 8-9s Soniox lag). Max latches the spike.
+        st.record_stream_lag(9500, 1000);
+        let snap = st.snapshot(0);
+        assert_eq!(snap.last_stream_lag_ms, 8500);
+        assert_eq!(snap.max_stream_lag_ms, 8500);
+
+        // Recovery lowers `last` but `max` stays latched (spike is remembered).
+        st.record_stream_lag(1300, 1100);
+        let snap = st.snapshot(0);
+        assert_eq!(snap.last_stream_lag_ms, 200);
+        assert_eq!(snap.max_stream_lag_ms, 8500);
+
+        // A final momentarily ahead of the tap (skew) clamps to 0, never negative.
+        st.record_stream_lag(1000, 1400);
+        assert_eq!(st.snapshot(0).last_stream_lag_ms, 0);
+    }
 
     #[test]
     fn dominant_range_picks_longest_sub_turn() {

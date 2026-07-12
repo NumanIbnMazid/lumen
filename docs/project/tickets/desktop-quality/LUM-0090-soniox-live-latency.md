@@ -35,7 +35,17 @@ find the dominant hop, then attack it: cap/lower uplink buffering for the relay 
 promptly, and add relay WS keepalive/fast-reconnect. Compare against Speechmatics' ~1s floor as the
 bar.
 
+## Progress (autopilot, 2026-07-12 iteration 26)
+
+First instrument shipped: an end-to-end **caption-lag gauge** — `AcousticDiagnostics.lastStreamLagMs`
+/ `maxStreamLagMs` (tap stream position − latest vendor final end; `turn_audio.rs:stream_end_ms` +
+`embedding_worker.rs:record_stream_lag`), surfaced as a live "N.Ns lag · peak N.Ns" pill in the
+Acoustic-engine diagnostics. This measures the TOTAL render lag (the 8-9s the owner saw) but not yet
+the per-hop split. Next: instrument capture→uplink→relay-in→vendor→relay-out timestamps to find the
+dominant hop (shared root cause with LUM-0089 — see its clock-desync analysis).
+
 ## Acceptance
+- [x] End-to-end caption lag instrumented + surfaced (tap-vs-vendor gauge). *(per-hop split still TODO)*
 - [ ] Per-hop latency instrumented + logged on the Soniox relay live path.
 - [ ] Reproduced + measured on the LUM-0088 harness; dominant stall hop identified.
 - [ ] Steady-state Soniox live lag within ~1.5s of Speechmatics; no recurring multi-second spikes.
