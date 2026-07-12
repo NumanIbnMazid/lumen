@@ -79,7 +79,13 @@ export function describeQuotaBlockedError(reason: unknown): UserFacingError | nu
   };
 }
 
-function redactPaths(s: string): string {
+/**
+ * Strip absolute home-directory paths (which embed the OS username → PII) from a
+ * string before it lands anywhere shareable — a diagnostic bundle, a log line, a
+ * copy-report. Exported so raw error text captured outside the `describeUnknownError`
+ * path (e.g. the synchronous `window.onerror` handler) can be redacted the same way.
+ */
+export function redactPaths(s: string): string {
   return s
     .replace(/\/Users\/[^)\s'"]+/g, '[folder]')
     .replace(/\/home\/[^)\s'"]+/g, '[folder]')

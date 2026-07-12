@@ -171,4 +171,24 @@ describe('installGlobalErrorHandlers', () => {
     expect(logErrorMock).toHaveBeenCalledWith('Uncaught: ReferenceError: bad ref');
     expect(document.getElementById('lumen-ge-overlay')).toBeNull();
   });
+
+  it('redacts home-directory paths from raw window "error" messages (no PII in diagnostics)', async () => {
+    vi.resetModules();
+    logErrorMock.mockClear();
+    const buffer = await import('./clientErrorBuffer.js');
+    buffer.clearClientErrorBuffer();
+
+    const fresh = await import('./globalErrorHandlers.js');
+    fresh.installGlobalErrorHandlers();
+
+    const err = new Error('failed to read /Users/alice/Documents/secret-meeting.wav');
+    window.dispatchEvent(Object.assign(new Event('error'), { message: err.message, error: err }));
+
+    // The raw username-bearing path must not reach the shareable buffer or the log.
+    const captured = buffer.getRecentClientErrors();
+    expect(captured).not.toContain('/Users/alice');
+    expect(captured).toContain('[folder]');
+    expect(logErrorMock).toHaveBeenCalledWith(expect.stringContaining('[folder]'));
+    expect(logErrorMock).not.toHaveBeenCalledWith(expect.stringContaining('/Users/alice'));
+  });
 });
