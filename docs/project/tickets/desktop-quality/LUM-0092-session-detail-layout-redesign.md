@@ -88,8 +88,23 @@ the browser mock: the Transcript tab now shows **~6 turns on load** (vs ~2 origi
 collapse (slice 1) + this compaction together make the transcript clearly the hero. Naming still works
 by clicking a chip; the unnamed voice remains visible as its "Speaker N" chip. tsc + biome clean.
 
-**Remaining:** AI-assistant UX (the assistant appears live-only — the button does nothing on a completed
-recording; needs investigation + rethink).
+## Progress — AI assistant: verified functional; "not intuitive" needs owner specifics (iter 8)
+
+Investigated + exercised the AI Assistant in the browser mock. **Correction:** it is NOT blocked on
+completed recordings — the button opens a right-side panel ("AI Assistant · Scoped to this session")
+with a welcome message, a session-scope notice, "Try asking" suggestion chips, and a chat input
+(`useSessionChat` persists history; `QUICK_QUESTIONS_ENDED` for ended sessions). My earlier "inert
+button" read was a missed click, not a bug. So the panel is functional and reasonably designed.
+
+The owner's "not good / not intuitive" is therefore **subjective UX feedback without a concrete
+reproducible defect** — guess-redesigning a working feature risks churning the wrong thing. **Awaiting
+owner specifics** (logged in `.loopdriver/NEEDS_OWNER.md`): e.g. is it the entry point/discoverability,
+the overlay narrowing the transcript, the onboarding verbosity (the session-scope message appears in
+both the subtitle and a callout), the live vs. ended behavior, or answer quality? One concrete pain
+point unblocks a targeted fix. Minor polish already spotted (redundant scope copy) can ride that pass.
+
+**LUM-0092 AI-actionable scope is otherwise complete** (transcript hero, recap width, speaker
+compaction — all verified in the mock).
 
 ## Progress — Slice 2: recap width (loopdriver iter 6)
 
