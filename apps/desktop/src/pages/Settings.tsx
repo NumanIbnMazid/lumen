@@ -9,6 +9,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useId,
   useRef,
   useState,
 } from 'react';
@@ -529,6 +530,7 @@ export function SettingsPage() {
                           <select
                             className="glass-input w-full rounded-lg px-2 py-1.5 text-sm outline-none focus:glass-input-focus"
                             style={{ color: 'var(--lumen-text-primary)' }}
+                            aria-label="Max uplink buffer (seconds)"
                             value={String(form.liveTranscriptUplinkMaxSeconds ?? 2)}
                             onChange={(e) =>
                               set('liveTranscriptUplinkMaxSeconds', Number(e.target.value))
@@ -565,6 +567,7 @@ export function SettingsPage() {
                                   ? 'not-allowed'
                                   : 'default',
                             }}
+                            aria-label="Skip after backlog (seconds)"
                             value={String(form.liveTranscriptSkipToLiveAfterSeconds ?? 1)}
                             onChange={(e) =>
                               set('liveTranscriptSkipToLiveAfterSeconds', Number(e.target.value))
@@ -602,6 +605,7 @@ export function SettingsPage() {
                                   ? 'not-allowed'
                                   : 'default',
                             }}
+                            aria-label="Keep trailing audio (milliseconds)"
                             value={String(form.liveTranscriptSkipToLiveKeepMs ?? 300)}
                             onChange={(e) =>
                               set('liveTranscriptSkipToLiveKeepMs', Number(e.target.value))
@@ -970,6 +974,7 @@ export function SettingsPage() {
                             <select
                               className="glass-input w-full rounded-lg px-2 py-1.5 text-sm outline-none focus:glass-input-focus"
                               style={{ color: 'var(--lumen-text-primary)' }}
+                              aria-label="Max uplink buffer (seconds)"
                               value={String(form.liveTranscriptUplinkMaxSeconds ?? 2)}
                               onChange={(e) =>
                                 set('liveTranscriptUplinkMaxSeconds', Number(e.target.value))
@@ -1006,6 +1011,7 @@ export function SettingsPage() {
                                     ? 'not-allowed'
                                     : 'default',
                               }}
+                              aria-label="Skip after backlog (seconds)"
                               value={String(form.liveTranscriptSkipToLiveAfterSeconds ?? 1)}
                               onChange={(e) =>
                                 set('liveTranscriptSkipToLiveAfterSeconds', Number(e.target.value))
@@ -1043,6 +1049,7 @@ export function SettingsPage() {
                                     ? 'not-allowed'
                                     : 'default',
                               }}
+                              aria-label="Keep trailing audio (milliseconds)"
                               value={String(form.liveTranscriptSkipToLiveKeepMs ?? 300)}
                               onChange={(e) =>
                                 set('liveTranscriptSkipToLiveKeepMs', Number(e.target.value))
@@ -1323,11 +1330,31 @@ function Field({
   hint?: string;
   children: ReactNode;
 }) {
+  // Programmatically name the field's control for screen readers (WCAG 4.1.2). The
+  // visible label is a `<span>`, not a `<label for>`, and the control is passed as
+  // arbitrary children (sometimes alongside a description `<p>`), so we associate the
+  // label with the first form control via `aria-labelledby`. Skips controls that
+  // already carry their own name, and is a no-op when there's no control (e.g. a
+  // read-only value row).
+  const labelId = useId();
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const control = ref.current?.querySelector<HTMLElement>('input, select, textarea');
+    if (
+      control &&
+      !control.getAttribute('aria-label') &&
+      !control.getAttribute('aria-labelledby') &&
+      !control.closest('label') // already implicitly named by a wrapping <label>
+    ) {
+      control.setAttribute('aria-labelledby', labelId);
+    }
+  });
   return (
-    <div className="flex flex-col gap-1.5">
+    <div ref={ref} className="flex flex-col gap-1.5">
       <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
         <span className="flex min-w-0 flex-wrap items-center gap-2">
           <span
+            id={labelId}
             className="text-xs font-medium uppercase tracking-wider"
             style={{ color: 'var(--lumen-text-secondary)' }}
           >
