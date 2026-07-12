@@ -113,12 +113,14 @@ describe('accent preset coverage', () => {
   });
 });
 
-// Speaker-name labels are TEXT on the light `daybreak` canvas. The palette is a
-// hue wheel at constant lightness, and the green→cyan arc reads too light — 13 of
-// 30 originally failed WCAG AA (as low as 2.4:1), so those names were hard to read.
-// Guard every daybreak speaker-label colour against the light bg so a future
-// palette edit can't silently reintroduce an unreadable name colour.
-describe('daybreak speaker-label contrast (WCAG AA)', () => {
+// Speaker colours are TEXT on the light `daybreak` canvas: `--lumen-speaker-label-*`
+// paints the speaker NAME, `--lumen-speaker-line-*` paints the transcript BODY text
+// (see transcript.ts labelStyle/lineStyle). The palette is a hue wheel at constant
+// lightness, so the green→cyan arc read too light — 13 labels + 14 lines originally
+// failed WCAG AA (as low as 1.98:1), making names/content hard to read. Guard both
+// families against the light bg so a future palette edit can't silently reintroduce
+// an unreadable colour.
+describe('daybreak speaker-colour contrast (WCAG AA)', () => {
   const DAYBREAK_BG = [247, 245, 240] as const; // --lumen-bg-deep on the light canvas
   const toLinear = (c: number) => {
     const s = c / 255;
@@ -133,20 +135,21 @@ describe('daybreak speaker-label contrast (WCAG AA)', () => {
     return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
   };
 
-  it('every daybreak speaker-label colour meets AA (>= 4.5:1) on the light canvas', () => {
+  it('every daybreak speaker text colour (label + line) meets AA (>= 4.5:1)', () => {
     const here = dirname(fileURLToPath(import.meta.url));
     const css = readFileSync(resolve(here, 'themes.css'), 'utf8');
     const block = css.split(':root[data-theme="daybreak"]')[1]?.split('}')[0] ?? '';
-    const re = /--lumen-speaker-label-(\d+):\s*rgb\((\d+)\s+(\d+)\s+(\d+)\)/g;
+    const re = /--lumen-speaker-(label|line)-(\d+):\s*rgb\((\d+)\s+(\d+)\s+(\d+)\)/g;
     const failures: string[] = [];
     let n = 0;
     for (let m = re.exec(block); m; m = re.exec(block)) {
       n += 1;
-      const rgb = [Number(m[2]), Number(m[3]), Number(m[4])];
+      const rgb = [Number(m[3]), Number(m[4]), Number(m[5])];
       const ratio = contrast(rgb, DAYBREAK_BG);
-      if (ratio < 4.5) failures.push(`label-${m[1]} rgb(${rgb.join(' ')}) = ${ratio.toFixed(2)}:1`);
+      if (ratio < 4.5)
+        failures.push(`${m[1]}-${m[2]} rgb(${rgb.join(' ')}) = ${ratio.toFixed(2)}:1`);
     }
-    expect(n).toBeGreaterThan(10); // sanity: the palette was actually parsed
+    expect(n).toBeGreaterThan(40); // sanity: both 30-colour families were parsed
     expect(failures).toEqual([]);
   });
 });
