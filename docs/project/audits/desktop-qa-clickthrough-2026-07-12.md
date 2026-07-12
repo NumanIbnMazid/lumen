@@ -105,5 +105,9 @@ desktop suite 511 green, tsc + token-guard clean.
 
 - Notes / Analytics tabs + Speaker Studio per-profile detail still render empty in
   the mock — enrich those fetches next for full coverage.
-- A CSS/DOM regression guard for the focus-visible baseline (e.g. a jsdom computed-style
-  test) would lock in the 2.4.7 fix; skipped this pass (raw-CSS text assertions are brittle).
+- ~~A CSS/DOM regression guard for the focus-visible baseline~~ **DONE (iter 12):**
+  `src/focusVisible.test.ts` — a structural CSS-rule parse (comment-stripped, so it survives
+  reformatting) asserting every bare native control (`a/button/select/input/textarea` +
+  `[tabindex]`) keeps a real `:focus-visible` outline. jsdom can't resolve `:focus-visible`
+  computed styles, so the structural parse is the pragmatic guard; deleting the WCAG 2.4.7
+  baseline now fails CI.
