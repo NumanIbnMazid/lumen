@@ -45,9 +45,29 @@ navigation and tab-switching work, the bulk-delete flow is correct end-to-end, a
 console errors or render bugs surfaced. One QA-*harness* gap (search un-exercisable)
 was closed so future click-through passes can cover the search UX.
 
+## Session-detail deep-dive (2nd pass)
+
+Exercised `/sessions/:id` and every tab (Recap / Transcript / Notes / Audio /
+Video). All render clean — no render bugs, no console errors, not caught in the
+error boundary.
+
+- **Transcript** renders the full diarized conversation: named speakers show their
+  names (Rashid Khan / Ada Lovelace / Kai), the unnamed voice shows **"Speaker 4"**,
+  and turns carry `mm:ss` timestamps. Confirmed **"Speaker 4" is correct-by-design**,
+  not a bug: `speakerChipLabel` numbers *unidentified* speakers by
+  `stableSpeakerOrder` (first-appearance order), and that voice (`sp-3`) is the 4th
+  distinct one to speak. The vendor label "S3" is internal, not the display number.
+- **Recap tab was empty in the mock (QA-harness gap — fixed).** `get_summary`
+  returned null, so the whole recap surface — the app's core output — couldn't be
+  QA'd in-browser. Added a `MOCK_SUMMARY` fixture (SummaryPayload shape: 2 sections
+  with content, 2 action items, key timestamps) and served it from `get_summary`.
+  The Recap tab now renders fully populated (grouped template layout, section bodies,
+  actions, the language/template/length controls, Export + AI Assistant) — verified
+  no crash, no render bugs. Dev-only, `import.meta.env.DEV`-gated.
+
 ## Follow-ups for later passes
 
-- Session-detail deep-dive (transcript / recap / notes / analytics tabs) — needs
-  richer transcript/summary fixtures in the mock to be meaningful.
+- Notes / Analytics tabs still render empty in the mock (no `list_private_notes` /
+  analytics fixture) — enrich next for full session-detail QA coverage.
 - Keyboard-only navigation + visible focus order (the harness can't trigger `:focus`
   styles via programmatic focus; needs manual or a real browser-driver pass).

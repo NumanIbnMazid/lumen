@@ -202,6 +202,55 @@ const MOCK_TRANSCRIPT = [
   },
 ];
 
+// A recap fixture so the Recap tab renders populated (sections, action items,
+// key timestamps) for design QA instead of the empty "no recap yet" state. Shape
+// matches SummaryPayload; not real content.
+const MOCK_SUMMARY = {
+  id: 'sum-1',
+  meetingId: 'mock-1',
+  title: 'Weekly product sync — recap',
+  template: 'meeting',
+  outputLanguage: 'en',
+  detailLevel: 'standard',
+  provider: 'assemblyai_llm_gateway',
+  fallbackNotice: null,
+  createdAt: BASE + 47_000,
+  sections: [
+    {
+      id: 'sec-1',
+      title: 'Decisions',
+      content:
+        '- Liquid Glass appearance work ships this release (themes, glass levels, transparency slider).\n- Daybreak muted text now clears the WCAG AA floor across all four themes.',
+      speakers: ['Ada Lovelace'],
+      anchorTimeS: 4,
+      endTimeS: 18,
+      transcriptContext: null,
+      originalContent: null,
+      manuallyEditedAt: null,
+    },
+    {
+      id: 'sec-2',
+      title: 'Diarization accuracy',
+      content:
+        'Offline DER is 0.86–1.00 on the benchmark set; segmentation was the single biggest lever.',
+      speakers: [],
+      anchorTimeS: 22,
+      endTimeS: 28,
+      transcriptContext: null,
+      originalContent: null,
+      manuallyEditedAt: null,
+    },
+  ],
+  actionItems: [
+    'Ship the session overview bar alongside the participant avatars.',
+    'Polish the transcript tab this week.',
+  ],
+  keyTimestamps: [
+    { label: 'Release status', timeS: 4 },
+    { label: 'Diarization accuracy', timeS: 22 },
+  ],
+};
+
 function mockInvoke(cmd: string, args?: unknown): Promise<unknown> {
   // Event plugin: listen must resolve to a handler id; the rest are inert.
   if (cmd === 'plugin:event|listen') return Promise.resolve(0);
@@ -241,6 +290,8 @@ function mockInvoke(cmd: string, args?: unknown): Promise<unknown> {
     return Promise.resolve(rows);
   }
   if (cmd === 'get_meeting') return Promise.resolve(MOCK_SESSIONS[0]);
+  // Recap fixture so the Recap tab renders populated (not the empty state).
+  if (cmd === 'get_summary') return Promise.resolve(MOCK_SUMMARY);
   if (cmd === 'speakers_list') return Promise.resolve(MOCK_SPEAKERS);
   // Full transcript for design QA; the incremental "since" poll has nothing new.
   if (cmd === 'get_transcript_segments') return Promise.resolve(MOCK_TRANSCRIPT);
