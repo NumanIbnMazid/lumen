@@ -59,6 +59,21 @@ shipped `pyannote`). Decodes each clip to 16 kHz mono, runs
    meeting, so not all 7 speakers had necessarily spoken — treat as inconclusive
    until re-run full-length.
 
+## Edge-case robustness (2026-07-12)
+
+Ran constructed edge clips through the real segmentation + engine code:
+
+| Input | Result |
+|---|---|
+| 30 s pure silence | ✅ graceful — 0 turns → "too few embeddings to cluster", clean early return, **no panic** |
+| 1.5 s sub-turn snippet | ✅ graceful — 1 turn → same early return, **no panic** |
+| Code-switch (Bengali 60 s + English 60 s) | ✅ no crash — 29 turns → 6 greedy clusters `[15,10,1,1,1,1]` (the singletons are the same short-turn artifact as above; would consolidate live) |
+
+The pipeline degrades gracefully on empty/near-silent/tiny input — no crashes.
+Added a permanent **edge-case robustness check to `scripts/diarization-benchmark.sh`**
+(generates silence + a sub-turn clip, asserts graceful degradation, flags a PANIC)
+so a future regression that crashes segmentation/engine on empty input is caught.
+
 ## Follow-ups
 
 - English-6 "over-split": **resolved** — it's the harness's greedy-assignment count

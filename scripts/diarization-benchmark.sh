@@ -57,6 +57,25 @@ while IFS= read -r -d '' mp3; do
   printf '%-46s %-6s %-8s %s\n' "${dir:0:44}" "$truth" "$found" "$verdict"
 done < <(find "$ROOT/test-data" -iname '*.mp3' -print0)
 
+# --- Edge-case robustness: silence + a sub-turn snippet must degrade gracefully
+# (0/1 voiced turn → "too few embeddings to cluster"), never panic. Guards against
+# a regression that crashes the segmentation/engine on empty or tiny input.
+echo "--- edge-case robustness ---"
+sil="$OUT/_edge_silence.wav"; tiny="$OUT/_edge_tiny.wav"
+ffmpeg -y -f lavfi -i anullsrc=r=16000:cl=mono -t 20 "$sil" >/dev/null 2>&1
+# 1.2s snippet from whatever wav we already decoded (or silence as a fallback)
+anywav="$(ls "$OUT"/*.wav 2>/dev/null | grep -v _edge_ | head -1)"; anywav="${anywav:-$sil}"
+ffmpeg -y -i "$anywav" -t 1.2 "$tiny" >/dev/null 2>&1
+for e in "silence:$sil" "sub-turn:$tiny"; do
+  wav="${e#*:}"
+  o="$(cd "$TAURI" && LUMEN_EVAL_WAV="$wav" LUMEN_EVAL_TRUTH=0 LUMEN_EVAL_SEG="$SEG" \
+    cargo test threshold_eval -- --ignored --nocapture 2>&1)"
+  if echo "$o" | grep -qiE "panic|thread '.*' panicked"; then r="PANIC ✗";
+  elif echo "$o" | grep -qi "too few embeddings"; then r="graceful ✓";
+  else r="ran (no early-return)"; fi
+  printf '%-46s %s\n' "${e%%:*}" "$r"
+done
+
 echo "=== done. The count is the GREEDY assign-turn step, NOT the live consolidated output"
 echo "    (the harness does not run LUM-0070 per-fold consolidation), so an OVER-split here"
 echo "    may still merge live — confirm with the live DER gate before treating it as a bug."
