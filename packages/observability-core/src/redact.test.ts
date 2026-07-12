@@ -109,4 +109,41 @@ describe('redactMetadata — edges', () => {
   it('preserves null values', () => {
     expect(redactMetadata({ maybe: null }).maybe).toBeNull();
   });
+
+  it('redacts financial / government-ID PII keys (LUM-0060 defense-in-depth)', () => {
+    const out = redactMetadata({
+      ssn: '123-45-6789',
+      passport: 'X1234567',
+      iban: 'DE89370400440532013000',
+      creditCard: '4111 1111 1111 1111',
+      cvv: '123',
+      pin: '4821',
+      dob: '1990-01-01',
+      region: 'eu1', // safe context still passes through
+    });
+    for (const k of ['ssn', 'passport', 'iban', 'creditCard', 'cvv', 'pin', 'dob']) {
+      expect(out[k]).toBe('[redacted]');
+    }
+    expect(out.region).toBe('eu1');
+  });
+
+  it('redacts a raw IPv4 value even under an innocent key', () => {
+    const out = redactMetadata({ client: '192.168.1.42', status: 'ok', durationMs: 12 });
+    expect(out.client).toBe('[redacted]');
+    expect(out.status).toBe('ok');
+    expect(out.durationMs).toBe(12);
+  });
+
+  it('does not over-redact innocent keys/values (no false positives)', () => {
+    const out = redactMetadata({
+      rateCard: 'rt_enhanced', // contains "card" but not a card-number key
+      japan: 'tokyo', // contains "pan" — word boundary spares it
+      shipping: 'express', // contains "pin"
+      version: '2.1.0', // not a dotted-quad
+    });
+    expect(out.rateCard).toBe('rt_enhanced');
+    expect(out.japan).toBe('tokyo');
+    expect(out.shipping).toBe('express');
+    expect(out.version).toBe('2.1.0');
+  });
 });

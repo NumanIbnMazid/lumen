@@ -12,7 +12,7 @@ const REDACTED = '[redacted]';
 // A transcript stored under `text` or a speaker under `name` must be caught by
 // name even when its value looks innocuous.
 const SENSITIVE_KEY =
-  /token|secret|password|passwd|authorization|api[_-]?key|apikey|jwt|bearer|cookie|session|credential|dsn|private[_-]?key|transcript|caption|subtitle|utterance|speaker|voiceprint|embedding|\bname\b|email|phone|address|content|\btext\b|prompt|message|\bbody\b|payload|audio/i;
+  /token|secret|password|passwd|authorization|api[_-]?key|apikey|jwt|bearer|cookie|session|credential|dsn|private[_-]?key|transcript|caption|subtitle|utterance|speaker|voiceprint|embedding|\bname\b|email|phone|address|content|\btext\b|prompt|message|\bbody\b|payload|audio|\bssn\b|social[_-]?security|passport|\biban\b|credit[_-]?card|card[_-]?number|\bpan\b|\bcvv\b|\bcvc\b|\bpin\b|\bdob\b|date[_-]?of[_-]?birth/i;
 
 // Value shapes that are sensitive no matter the key.
 const EMAIL = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/i;
@@ -23,6 +23,9 @@ const BEARER = /\bbearer\s+[a-z0-9._-]+/i;
 const FILE_PATH = /(^|\s)(\/(?:Users|home|var|private|tmp|opt)\/|[a-z]:\\)/i;
 // Long opaque token: no whitespace, ≥ 32 chars of key/base64/hex alphabet.
 const OPAQUE_TOKEN = /^[a-z0-9_\-+/=.]{32,}$/i;
+// A dotted-quad IPv4 is PII under GDPR — redact even under an innocent key
+// (`address` already catches `ipAddress`; this catches a raw IP under e.g. `client`).
+const IPV4 = /\b(?:\d{1,3}\.){3}\d{1,3}\b/;
 // Free text long enough to plausibly carry a transcript / PII sentence.
 const FREE_TEXT_MAX = 200;
 
@@ -32,6 +35,7 @@ function valueLooksSensitive(value: string): boolean {
   if (BEARER.test(value)) return true;
   if (FILE_PATH.test(value)) return true;
   if (OPAQUE_TOKEN.test(value.trim())) return true;
+  if (IPV4.test(value)) return true;
   if (value.length > FREE_TEXT_MAX) return true;
   return false;
 }
