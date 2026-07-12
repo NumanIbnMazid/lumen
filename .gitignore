@@ -78,3 +78,7 @@ reports/
 .qa-fixtures/
 test-data/
 .gstack/
+
+# Local agentic-loop automation (loopdriver / codex hooks) — machine-local, never committed
+.loopdriver/
+.codex/
