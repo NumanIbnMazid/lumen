@@ -84,6 +84,37 @@ const MOCK_SESSIONS = [
     detectedLanguage: 'es',
   },
 ];
+// Cross-session voice-library profiles so the Speaker Studio renders populated
+// (profile rows, stats, avatars) for design QA. Names match MOCK_SPEAKERS.
+const MOCK_VOICE_PROFILES = [
+  {
+    id: 'vp-1',
+    name: 'Rashid Khan',
+    sessionsAttended: 3,
+    totalSegments: 214,
+    totalSpeakingMs: 640_000,
+    firstSeenAt: BASE - 30 * DAY,
+    lastSeenAt: BASE,
+  },
+  {
+    id: 'vp-2',
+    name: 'Ada Lovelace',
+    sessionsAttended: 2,
+    totalSegments: 156,
+    totalSpeakingMs: 420_000,
+    firstSeenAt: BASE - 20 * DAY,
+    lastSeenAt: BASE - DAY,
+  },
+  {
+    id: 'vp-3',
+    name: 'Kai',
+    sessionsAttended: 1,
+    totalSegments: 63,
+    totalSpeakingMs: 180_000,
+    firstSeenAt: BASE - 5 * DAY,
+    lastSeenAt: BASE - 5 * DAY,
+  },
+];
 const MOCK_SPEAKERS = [
   { id: 'sp-1', meeting_id: 'mock-1', label: 'S1', name: 'Rashid Khan', match_source: 'manual' },
   { id: 'sp-2', meeting_id: 'mock-1', label: 'S2', name: 'Ada Lovelace', match_source: 'auto' },
@@ -293,6 +324,8 @@ function mockInvoke(cmd: string, args?: unknown): Promise<unknown> {
   // Recap fixture so the Recap tab renders populated (not the empty state).
   if (cmd === 'get_summary') return Promise.resolve(MOCK_SUMMARY);
   if (cmd === 'speakers_list') return Promise.resolve(MOCK_SPEAKERS);
+  // Voice-library profiles so the Speaker Studio list renders populated.
+  if (cmd === 'list_voice_library_profiles') return Promise.resolve(MOCK_VOICE_PROFILES);
   // Full transcript for design QA; the incremental "since" poll has nothing new.
   if (cmd === 'get_transcript_segments') return Promise.resolve(MOCK_TRANSCRIPT);
   if (cmd === 'get_transcript_segments_since') return Promise.resolve([]);
