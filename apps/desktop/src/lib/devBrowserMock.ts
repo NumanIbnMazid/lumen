@@ -128,6 +128,17 @@ const MOCK_SPEAKERS = [
   { id: 'sp-3', meeting_id: 'mock-1', label: 'S3', name: null, match_source: 'unknown' },
   { id: 'sp-4', meeting_id: 'mock-1', label: 'S4', name: 'Kai', match_source: 'auto' },
 ];
+// In-session mutable copy so the design-QA browser can EXERCISE the speaker
+// rename/assign/merge flow (they mutate + emit `speaker-updated`, which
+// `useSpeakers` listens for → re-fetch). Resets on reload. DEV-only.
+type MockSpeaker = {
+  id: string;
+  meeting_id: string;
+  label: string;
+  name: string | null;
+  match_source: string;
+};
+let sessionSpeakers: MockSpeaker[] = MOCK_SPEAKERS.map((s) => ({ ...s }));
 
 // A short diarized conversation so the transcript surface renders populated for
 // design QA (speaker turns, colour rails, an unnamed "Speaker N"). Wire format
@@ -513,7 +524,37 @@ function mockInvoke(cmd: string, args?: unknown): Promise<unknown> {
   }
   // Recap fixture so the Recap tab renders populated (not the empty state).
   if (cmd === 'get_summary') return Promise.resolve(MOCK_SUMMARY);
-  if (cmd === 'speakers_list') return Promise.resolve(MOCK_SPEAKERS);
+  if (cmd === 'speakers_list') return Promise.resolve(sessionSpeakers);
+  // Speaker correction flow (design-QA): mutate the in-session speakers and emit
+  // `speaker-updated` (meetingId payload) so `useSpeakers` re-fetches, exactly like
+  // the real Rust path. Args are read loosely (snake_case + camelCase).
+  if (
+    cmd === 'speaker_rename' ||
+    cmd === 'speaker_assign_voice' ||
+    cmd === 'speaker_merge' ||
+    cmd === 'speaker_correct_lines'
+  ) {
+    const a = (args ?? {}) as Record<string, unknown>;
+    const targetId = String(a.speaker_id ?? a.speakerId ?? a.id ?? a.from_speaker_id ?? '');
+    const newName = a.name != null ? String(a.name) : null;
+    const target = sessionSpeakers.find((s) => s.id === targetId);
+    if (cmd === 'speaker_rename' && target && newName) {
+      target.name = newName;
+      target.match_source = 'manual';
+    } else if (cmd === 'speaker_assign_voice' && target) {
+      const prof = MOCK_VOICE_PROFILES.find(
+        (p) => p.id === String(a.profile_id ?? a.profileId ?? '')
+      );
+      target.name = prof?.name ?? newName ?? target.name;
+      target.match_source = 'manual';
+    } else if (cmd === 'speaker_merge') {
+      const intoId = String(a.into_speaker_id ?? a.intoSpeakerId ?? a.target_id ?? '');
+      sessionSpeakers = sessionSpeakers.filter((s) => s.id !== targetId || s.id === intoId);
+    }
+    const meetingId = String(a.meeting_id ?? a.meetingId ?? 'mock-1');
+    emitEvent('speaker-updated', meetingId);
+    return Promise.resolve({ ok: true });
+  }
   // Voice-library profiles so the Speaker Studio list renders populated.
   if (cmd === 'list_voice_library_profiles') return Promise.resolve(MOCK_VOICE_PROFILES);
   // Full transcript for design QA; the incremental "since" poll has nothing new.
