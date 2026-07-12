@@ -41,6 +41,7 @@ function snapshot(overrides: Partial<EntitlementSnapshot> = {}): EntitlementSnap
     aiCreditsUsed: 10,
     aiCreditsRemaining: 5990,
     concurrencyLimit: 2,
+    byokEnabled: false,
     features: {
       aiAssistant: true,
       batchReprocess: true,
