@@ -1746,6 +1746,98 @@ fn headless_session_speaker_correctness() {
     println!("PASS: A stays one identity across turns; B is a distinct speaker.\n");
 }
 
+/// Drive the real live pipeline headlessly: push `pcm16` into a `TurnAudioTap`,
+/// spawn the real embedding worker, and feed `finals` (start_ms, end_ms, text,
+/// vendor_label) PACED (each turn drained before the next, so the skip-to-live
+/// doesn't drop them). Returns the resulting transcript segments. Shared by the
+/// LUM-0094 scenario harnesses.
+#[cfg(test)]
+fn run_headless_session(
+    pcm16: &[i16],
+    finals: &[(i64, i64, &str, &str)],
+) -> Vec<crate::db::TranscriptSegmentRow> {
+    use crate::live_transcript_buffer::LiveTranscriptBuffer;
+    use crate::speaker_engine::embedding_worker::spawn_embedding_worker;
+    use crate::speaker_engine::turn_audio::TurnAudioTap;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let buffer = Arc::new(LiveTranscriptBuffer::with_threshold(
+        "harness".into(),
+        gates::MIN_ACOUSTIC_COSINE_FOR_MATCH,
+    ));
+    let tap = Arc::new(TurnAudioTap::new(16_000, 120));
+    let sender = spawn_embedding_worker(Arc::downgrade(&buffer), Arc::clone(&tap));
+    buffer.attach_embedding_pipeline(sender);
+    tap.push(pcm16);
+    for &(s, e, txt, lbl) in finals {
+        buffer.push_final_segment(s, e, txt.into(), Some("en".into()), None, Some(lbl));
+        let n = buffer.acoustic_diagnostics().turns_embedded;
+        let start = Instant::now();
+        while buffer.acoustic_diagnostics().turns_embedded <= n
+            && start.elapsed() < Duration::from_secs(10)
+        {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    buffer.snapshot_segments()
+}
+
+/// Cross-vendor identity heal (LUM-0089, the owner's #1 bug) on the headless
+/// harness: the SAME voice (jfk) speaks three turns, but the "vendor" labels the
+/// third turn DIFFERENTLY (S1, S1, then X9) — exactly what a second vendor, or a
+/// vendor relabel mid-session, produces. The acoustic engine MUST heal them to
+/// ONE identity (LUM-0070 consolidation) regardless of the label churn. If this
+/// passes, cross-vendor identity is correct at the engine level and LUM-0089 is
+/// confirmed transport-only (relay clock desync starving the engine); if it
+/// fails, it is a real engine defect.
+#[test]
+#[ignore = "headless cross-vendor identity scenario — needs the ONNX models; run with --ignored"]
+fn headless_cross_vendor_relabel_heals() {
+    let emb_model = embedder::embedding_model_path().expect("model path");
+    if !emb_model.is_file() {
+        eprintln!("skip: embedding model not present");
+        return;
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let a = load_16k(&root.join("spikes/whisper_rs_metal/jfk.wav")).expect("jfk");
+    let to_i16 = |s: f32| (s.clamp(-1.0, 1.0) * 32_767.0) as i16;
+    let n = (10.5 * 16_000.0) as usize;
+    let n = n.min(a.len());
+    let pcm16: Vec<i16> = a[..n].iter().copied().map(to_i16).collect();
+
+    // Four turns of the SAME voice: two under S1, then two under X9. The X9
+    // cluster gets 2 observations so it reaches authority — the bar acoustic
+    // consolidation needs before it will fold two clusters into one voice.
+    let segs = run_headless_session(
+        &pcm16,
+        &[
+            (0, 2_600, "t1", "S1"),
+            (2_600, 5_200, "t2", "S1"),
+            (5_200, 7_800, "t3", "X9"),
+            (7_800, 10_400, "t4", "X9"),
+        ],
+    );
+    let sp = |t: &str| {
+        segs.iter()
+            .find(|s| s.text == t)
+            .and_then(|s| s.speaker_id.clone())
+    };
+    let (s1, s2, s3, s4) = (sp("t1"), sp("t2"), sp("t3"), sp("t4"));
+    println!("\n### cross-vendor relabel ###");
+    println!("t1(S1)={s1:?}\nt2(S1)={s2:?}\nt3(X9)={s3:?}\nt4(X9)={s4:?}");
+    assert_eq!(s1, s2, "same label + same voice → one identity");
+    assert_eq!(s3, s4, "same label + same voice → one identity");
+    assert!(s1.is_some() && s3.is_some(), "the voice must be attributed");
+    assert_eq!(
+        s1, s3,
+        "a DIFFERENT vendor label for the SAME voice (both at authority) must heal to ONE \
+         identity (LUM-0089); got S1-cluster={s1:?} vs X9-cluster={s3:?}"
+    );
+    println!("PASS: one voice under two vendor labels heals to a single identity.\n");
+}
+
 /// On-device inference throughput / real-time factor (LUM-0090 / LUM-0093).
 ///
 /// Quantifies the actual bottleneck behind the live speaker-ID lag: the
