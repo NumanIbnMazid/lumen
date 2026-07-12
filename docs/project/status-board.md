@@ -92,6 +92,16 @@ possible. Prior: 2026-07-11 (phase-2: **Speaker identity v2 (LUM-0073) proven en
 
 ## Todo
 
+**🔴 Owner live-session findings 2026-07-12 (P0/P1 — top priority; need LUM-0088 harness to repro):**
+
+| Ticket | Title | Track | Priority | Notes |
+|---|---|---|---|---|
+| [LUM-0089](./tickets/desktop-quality/LUM-0089-cross-vendor-speaker-identity.md) | One named voice → SAME identity across all vendors (Speechmatics↔Soniox) | desktop-quality | P0 | Owner: a voice named under Speechmatics isn't recognized under Soniox; renaming under Soniox makes a separate Soniox-scoped identity. `/investigate` hypothesis (autopilot iter 25): `voice_profile_identifier` is per-vendor (written only in speechmatics.rs); cross-vendor unity must come from the acoustic path (embedding_worker, vendor-agnostic), but the acoustic voiceprint likely isn't stamped/comparable across both vendors' cluster mappings (pipeline.rs:1143 stamps only under live-buf + embedding_for_speaker, keyed by vendor cluster id). NOT blind-fixed — needs live 2-vendor repro (LUM-0088). |
+| [LUM-0090](./tickets/desktop-quality/LUM-0090-soniox-live-latency.md) | Soniox live transcription latency spikes to 8-9s (target realtime) | desktop-quality | P0 | Owner: Soniox live captions sometimes lag 8-9s. Soniox is the server-relay vendor → latency spans capture→uplink→relay→Soniox→relay→render. Needs per-hop instrumentation + LUM-0088 repro to find the dominant stall (uplink buffering / relay round-trip / finalization cadence). |
+| [LUM-0091](./tickets/desktop-quality/LUM-0091-turn-boundary-speaker-mislabel.md) | New speaker's first seconds attributed to previous speaker, corrected late | desktop-quality | P1 | Owner: speaker 2's opening words show under speaker 1, then heal to speaker 2 after seconds. Diarization turn-boundary latency (LUM-0069 fork hysteresis tradeoff). Tune segmentation hop + hysteresis; consider provisional leading words. der_eval/LUM-0088 to measure. |
+
+**Enabler (unblocks all three above):** LUM-0088 live-session harness (file-as-mic + labelled audio) — now the highest-priority infra since the owner's top bugs are only reproducible live.
+
 **Phase 2 (branch `redesign/phase-2`) — quality-first lead tickets, start here:**
 
 | Ticket | Title | Track | Priority |
