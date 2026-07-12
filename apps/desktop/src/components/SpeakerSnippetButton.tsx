@@ -160,7 +160,7 @@ export function SpeakerSnippetButton({
       title={error ?? `Listen to a sample of ${speakerLabel}`}
       className="shrink-0 rounded px-1 text-[11px] leading-none lumen-interactive-hover"
       style={{
-        color: state === 'error' ? 'var(--lumen-danger, #d66)' : 'var(--lumen-text-tertiary)',
+        color: state === 'error' ? 'var(--lumen-error)' : 'var(--lumen-text-tertiary)',
       }}
     >
       {glyph}

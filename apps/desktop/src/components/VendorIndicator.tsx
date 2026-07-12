@@ -34,7 +34,7 @@ export function VendorIndicator({ className = '' }: { className?: string }) {
     >
       <span
         className="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
-        style={{ background: 'var(--lumen-accent, #22c55e)' }}
+        style={{ background: 'var(--lumen-accent-from)' }}
         aria-hidden="true"
       />
       <span>
