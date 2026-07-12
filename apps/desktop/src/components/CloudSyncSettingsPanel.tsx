@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 
 import { usePolling } from '../hooks/usePolling.js';
@@ -12,8 +12,15 @@ import {
 } from '../hooks/useSyncStatus.js';
 import type { DiagnosticInfo, SyncStatusSummary } from '../lib/diagnosticsTypes.js';
 import { describeUnknownError } from '../lib/userFacingError.js';
+import { TimeoutError, withTimeout } from '../lib/withTimeout.js';
 import { CloudSyncConflictsSection } from './CloudSyncConflictsSection.js';
 import { PlanUsagePanel } from './PlanUsagePanel.js';
+
+// #5: bound every user-triggered Tauri command so a hung Rust call (e.g. a stalled
+// remote round-trip) can't wedge the panel in a busy state forever.
+const ACTION_TIMEOUT_MS = 15_000;
+// #2: how long to keep an optimistic pause value if the summary never catches up.
+const PAUSE_RECONCILE_MS = 6_000;
 
 function Spinner({ className }: { className?: string }) {
   return <span className={['lumen-spinner', className].filter(Boolean).join(' ')} aria-hidden />;
@@ -60,6 +67,21 @@ export function CloudSyncSettingsPanel() {
 
   const cloudSyncPaused = pauseOptimistic ?? summary?.cloudSyncPaused ?? false;
 
+  // #2: hold the optimistic pause value until the real summary catches up — so the
+  // checkbox never flickers back to the stale value between the write and the status
+  // refresh, and survives a dropped refresh (the periodic poll reconciles it). A
+  // safety timeout clears it so a silently-failed backend toggle can't pin a wrong
+  // value forever (falls back to whatever the summary reports).
+  useEffect(() => {
+    if (pauseOptimistic === null) return;
+    if (summary?.cloudSyncPaused === pauseOptimistic) {
+      setPauseOptimistic(null);
+      return;
+    }
+    const t = setTimeout(() => setPauseOptimistic(null), PAUSE_RECONCILE_MS);
+    return () => clearTimeout(t);
+  }, [summary?.cloudSyncPaused, pauseOptimistic]);
+
   const loadTech = useCallback(async () => {
     try {
       const d = await invoke<DiagnosticInfo>('get_diagnostic_info');
@@ -80,15 +102,23 @@ export function CloudSyncSettingsPanel() {
     setSyncBusy(true);
     const before = summary?.lastSyncedAtUnixMs ?? null;
     try {
-      await invoke('trigger_cloud_sync_now');
-      const after = await refreshSyncStatusNow();
+      await withTimeout(invoke('trigger_cloud_sync_now'), ACTION_TIMEOUT_MS, 'Sync');
+      const after = await withTimeout(refreshSyncStatusNow(), ACTION_TIMEOUT_MS, 'Status refresh');
       setLastAction(
         after?.lastSyncedAtUnixMs !== before
           ? 'Sync run complete.'
           : 'Sync requested. Will retry if it did not complete.'
       );
     } catch (e) {
-      setErr(describeUnknownError(e).userMessage);
+      // A timeout doesn't mean sync failed — the command keeps running; just
+      // re-enable the controls (finally) and tell the user instead of wedging.
+      if (e instanceof TimeoutError) {
+        setLastAction(
+          'Sync is taking longer than expected — it will keep running in the background.'
+        );
+      } else {
+        setErr(describeUnknownError(e).userMessage);
+      }
     } finally {
       setSyncBusy(false);
     }
@@ -101,14 +131,24 @@ export function CloudSyncSettingsPanel() {
     setPauseOptimistic(next);
     setPauseBusy(true);
     try {
-      await invoke('set_sync_pause_state', { paused: next });
+      await withTimeout(
+        invoke('set_sync_pause_state', { paused: next }),
+        ACTION_TIMEOUT_MS,
+        'Pause'
+      );
+      // Keep the optimistic value — the effect above clears it once the summary
+      // reflects it (no flicker). Do NOT null it here.
       refreshSyncStatus();
     } catch (e) {
+      // Revert the optimistic toggle on failure/timeout (back to the real summary).
       setPauseOptimistic(null);
-      setErr(describeUnknownError(e).userMessage);
+      if (e instanceof TimeoutError) {
+        setErr('Pausing cloud sync is taking longer than expected. Please try again.');
+      } else {
+        setErr(describeUnknownError(e).userMessage);
+      }
     } finally {
       setPauseBusy(false);
-      setPauseOptimistic(null);
     }
   }, [cloudSyncPaused, pauseBusy]);
 
@@ -117,9 +157,13 @@ export function CloudSyncSettingsPanel() {
     setLastAction(null);
     setAuthBusy(true);
     try {
-      await invoke('supabase_sign_out');
+      await withTimeout(invoke('supabase_sign_out'), ACTION_TIMEOUT_MS, 'Sign out');
     } catch (e) {
-      setErr(describeUnknownError(e).userMessage);
+      if (e instanceof TimeoutError) {
+        setErr('Sign out is taking longer than expected. Please try again.');
+      } else {
+        setErr(describeUnknownError(e).userMessage);
+      }
     } finally {
       setAuthBusy(false);
     }
