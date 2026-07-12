@@ -175,7 +175,7 @@ export function SessionAssistant({ meetingId, isLive, onClose }: Props) {
     <div
       className="flex flex-col h-full"
       style={{
-        backgroundColor: 'var(--lumen-sidebar-fill)',
+        backgroundColor: 'var(--lumen-glass-fill)',
       }}
     >
       {/* Header */}
