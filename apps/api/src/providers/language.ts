@@ -3,7 +3,6 @@ import type {
   LanguageDetectionResult,
   LanguageDetector,
 } from '@lumen/ai-providers';
-import type { SpeechmaticsRegion } from '@lumen/shared-contracts';
 
 /**
  * Deterministic language detector for tests + local dev (LUM-0051). The real
@@ -106,7 +105,8 @@ function sleep(ms: number): Promise<void> {
 export class HttpSpeechmaticsLanguageDetector implements LanguageDetector {
   constructor(
     private readonly apiKey: string,
-    private readonly region: SpeechmaticsRegion,
+    /** Speechmatics region host segment, e.g. `eu1` / `us1` (from `LUMEN_SPEECHMATICS_REGION`). */
+    private readonly region: string,
     private readonly pollIntervalMs = 900
   ) {}
 

@@ -8,6 +8,7 @@ import { createControlPlaneStore } from './db/factory.js';
 import { seedDevDashboardUsers } from './dev-seed.js';
 import { loadEnv } from './env.js';
 import { FakeBatchTranscriber, HttpSpeechmaticsBatchTranscriber } from './providers/batch.js';
+import { HttpSpeechmaticsLanguageDetector } from './providers/language.js';
 import { FakeLlmGateway, HttpLlmGateway } from './providers/llm.js';
 import { FakeSpeechmaticsMinter, HttpSpeechmaticsMinter } from './providers/speechmatics.js';
 import { attachLiveRelay } from './relay/live-relay.js';
@@ -62,6 +63,15 @@ export async function buildDeps() {
     batch: env.speechmaticsApiKey
       ? new HttpSpeechmaticsBatchTranscriber(env.speechmaticsApiKey)
       : new FakeBatchTranscriber(),
+    // LUM-0051: real language auto-detection on `auto` batch requests. Gated on a key
+    // AND the explicit LUMEN_LANGUAGE_DETECT opt-in — the LID adapter runs a full
+    // transcription job, so enabling it double-transcribes `auto` requests (a cost the
+    // operator opts into). Left undefined otherwise → the handler skips detection and
+    // uses the declared/fallback language, exactly as before.
+    languageDetector:
+      env.speechmaticsApiKey && env.languageDetectEnabled
+        ? new HttpSpeechmaticsLanguageDetector(env.speechmaticsApiKey, env.speechmaticsRegion)
+        : undefined,
     // LUM-0043: wire the default vendor routing policy so batch transcription
     // resolves its vendor by capability on the live path. Dashboard-owned policy
     // persistence replaces this default in a follow-up.

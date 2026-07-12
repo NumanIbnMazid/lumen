@@ -17,6 +17,14 @@ export interface ApiEnv {
   speechmaticsApiKey: string | null;
   /** Speechmatics API region for usage reporting (default eu1). */
   speechmaticsRegion: string;
+  /**
+   * Opt-in for server-side language auto-detection on `auto` batch requests
+   * (LUM-0051). OFF by default because the Speechmatics LID adapter runs a full
+   * transcription job to detect, so enabling it double-transcribes an `auto` request
+   * (LID job + the main transcription) — a real per-request cost the operator must
+   * accept. Needs a Speechmatics key to have any effect.
+   */
+  languageDetectEnabled: boolean;
   /** ElevenLabs key — mints single-use realtime tokens (temp-token vendor). */
   elevenLabsApiKey: string | null;
   /** Soniox key — SERVER ONLY, used by the audio relay; never sent to a client. */
@@ -77,6 +85,8 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): ApiEnv {
     snapshotTtlMs: int(source.LUMEN_SNAPSHOT_TTL_MS, 7 * DAY_MS),
     speechmaticsApiKey: source.LUMEN_SPEECHMATICS_API_KEY ?? null,
     speechmaticsRegion: source.LUMEN_SPEECHMATICS_REGION ?? 'eu1',
+    languageDetectEnabled:
+      source.LUMEN_LANGUAGE_DETECT === '1' || source.LUMEN_LANGUAGE_DETECT === 'true',
     elevenLabsApiKey: source.LUMEN_ELEVENLABS_API_KEY ?? null,
     sonioxApiKey: source.LUMEN_SONIOX_API_KEY ?? null,
     relayWssBaseUrl: source.LUMEN_RELAY_WSS_URL?.trim() || 'ws://127.0.0.1:8787/live-relay',

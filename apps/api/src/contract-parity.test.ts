@@ -33,6 +33,7 @@ function env(): ApiEnv {
     snapshotTtlMs: 7 * 86_400_000,
     speechmaticsApiKey: null,
     speechmaticsRegion: 'eu1',
+    languageDetectEnabled: false,
     elevenLabsApiKey: null,
     sonioxApiKey: null,
     relayWssBaseUrl: 'ws://127.0.0.1:8787/live-relay',
