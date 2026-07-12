@@ -83,6 +83,36 @@ single-turn fork (only when cosine is far below the 0.30 distinct bar AND the tu
 not a cough) *could* cut the window, but it needs a real single-voice-with-acoustic-variation
 over-split guard before it's safe to ship. Deferred as a careful, separately-verified change.
 
+## Immediate-fork by acoustic orthogonality — TRIED and REVERTED (iter 39, owner re-report)
+
+Owner re-reported the exact symptom on **live Soniox**: speaker 2 starts, is labelled speaker 1 for a
+couple seconds, flickers 3/4, then settles on 2 — plus an over-merge ("two speakers under one").
+
+Attempted a targeted latency cut: fork on the FIRST divergent turn (skip the 2-turn streak) when the turn
+is **near-orthogonal** to the cluster centroid (new `MAX_ACOUSTIC_COSINE_FOR_IMMEDIATE_FORK = 0.15`, well
+below the 0.30 distinct floor), keeping the streak for the ambiguous 0.15–0.30 band.
+
+**The regression suite correctly rejected it — reverted.** `single_divergent_turn_never_steals_a_label`
+uses a near-orthogonal `voice_b()` to model a **one-word interjection** (host resumes after). An
+interjection is *also* near-orthogonal, so **acoustic orthogonality cannot distinguish a real speaker
+takeover from a brief interjection — only PERSISTENCE (consecutive turns) can.** Immediate-forking on
+orthogonality reintroduces the LUM-0069 multi-identity regression (an interjection instantly steals the
+host's named label). The 2-turn hysteresis is a principled tradeoff, not an oversight. Engine reverted to
+baseline (120 speaker_engine tests green); no change shipped.
+
+**⇒ The turn-boundary latency is INHERENT to the interjection-vs-takeover ambiguity.** The only safe levers:
+1. **Segmentation (LUM-0068)** — cleaner/earlier turn boundaries so speaker 2's turn is embedded sooner
+   (the #1 lever per all DER findings; the streak then advances in wall-clock faster).
+2. **A turn-DURATION guard** — an interjection is SHORT, a takeover is a full turn. An immediate fork gated
+   on `near-orthogonal AND turn lasts > ~2s` would distinguish them — but `observe_turn_embedding` has no
+   duration today (needs threading the turn length through) AND still needs LIVE Soniox verification.
+3. **UI mitigation (frontend, safe)** — show a new turn's LEADING words as provisional ("identifying
+   speaker…") until the fork resolves, instead of a confident wrong name. Exercisable via `__lumenLiveSim`.
+
+**Live over-merge + exact latency → owner-gated (needs a live Soniox session / credentials — LUM-0088/0090).**
+Offline the engine keeps distinct speakers separate (12-speaker purity 1.000, re-verified iter 39), so the
+over-merge does not reproduce offline; it needs the live vendor path to diagnose. Escalated to NEEDS_OWNER.
+
 ## 12-speaker scale verification (loopdriver iter 32, owner ask)
 
 Owner asked to verify with **10–12 speaker labelled audio**. Built an exact-ground-truth **12-speaker**
