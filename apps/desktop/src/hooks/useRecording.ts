@@ -147,8 +147,17 @@ let backendPollTimer: ReturnType<typeof setInterval> | null = null;
 let heartbeatFallbackTimer: ReturnType<typeof setInterval> | null = null;
 let meetingIdPollTimer: ReturnType<typeof setInterval> | null = null;
 let stopTransitionTimer: ReturnType<typeof setTimeout> | null = null;
+let stopWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
 let listenersGeneration = 0;
 let stoppingInFlight = false;
+let startingInFlight = false;
+
+/** Fail-safe: `stop()` hands the stopped→idle transition + `stoppingInFlight`
+ *  reset entirely to the `recording-stopped` event. That event can be dropped
+ *  (Windows WebView2 under load — the transcript path already guards against it),
+ *  which would strand the UI in "Stopping…" forever with Start blocked. If it
+ *  hasn't landed within this window, reconcile against the backend truth. */
+const STOP_WATCHDOG_MS = 4000;
 
 function closeRecordingChrome(): void {
   void invokeWithFeedback<void>('close_overlay_window');
@@ -172,6 +181,52 @@ function scheduleStopToIdleTransition(): void {
     stopTransitionTimer = null;
     setState((s) => (s.status === 'stopped' ? { ...s, status: 'idle' } : s));
   }, 1500);
+}
+
+function clearStopWatchdog(): void {
+  if (stopWatchdogTimer) {
+    clearTimeout(stopWatchdogTimer);
+    stopWatchdogTimer = null;
+  }
+}
+
+/** Arm after a successful `stop_recording` RPC. If `recording-stopped` never
+ *  fires, reconcile against `is_recording_active` so the UI can't get stuck in
+ *  "Stopping…". Cancelled when the event does land (in the event handler). */
+function armStopWatchdog(): void {
+  clearStopWatchdog();
+  stopWatchdogTimer = setTimeout(() => {
+    stopWatchdogTimer = null;
+    if (currentState.status !== 'stopping') return; // the event already handled it
+    void invoke<boolean>('is_recording_active')
+      .catch(() => false)
+      .then((stillActive) => {
+        if (currentState.status !== 'stopping') return;
+        clearStoppingInFlight();
+        if (stillActive) {
+          // stop didn't take — return to a usable recording state so Stop can retry.
+          setState((s) => (s.status === 'stopping' ? { ...s, status: 'recording' } : s));
+          return;
+        }
+        // Backend confirms stopped but the event was dropped — finish teardown.
+        closeRecordingChrome();
+        scheduleStopToIdleTransition();
+        setState((s) =>
+          s.status === 'stopping'
+            ? {
+                ...s,
+                status: 'stopped',
+                audioLevel: 0,
+                meetingId: null,
+                systemAudioActive: false,
+                systemAudioWarning: null,
+                liveCaptionsWarning: null,
+                transcriptionBackend: null,
+              }
+            : s
+        );
+      });
+  }, STOP_WATCHDOG_MS);
 }
 
 function quotaWarningMessage(reason: unknown, fallback?: string): string {
@@ -324,6 +379,7 @@ function startGlobalListeners(): void {
     if (s.meetingId && payload && s.meetingId !== payload) return;
     if (s.status !== 'stopping' && s.status !== 'recording' && s.status !== 'paused') return;
 
+    clearStopWatchdog();
     clearStoppingInFlight();
     closeRecordingChrome();
     scheduleStopToIdleTransition();
@@ -452,6 +508,7 @@ function startGlobalListeners(): void {
 function stopGlobalListeners(): void {
   listenersGeneration++;
   clearStopTransitionTimer();
+  clearStopWatchdog();
   unlistenHeartbeat?.();
   unlistenHeartbeat = null;
   unlistenTranscriptError?.();
@@ -490,6 +547,11 @@ function subscribe(cb: () => void): () => void {
 // ─── Stable action callbacks ────────────────────────────────────────────────
 
 const start = async (): Promise<void> => {
+  // Re-entrancy guard: `status` stays 'idle' while start_recording is in flight
+  // (mic-permission prompt / device init can be slow), so the Record button stays
+  // enabled — a second click would fire a second start_recording + open_pulse_window.
+  if (startingInFlight || stoppingInFlight) return;
+  startingInFlight = true;
   let recordingStarted = false;
   try {
     clearStopTransitionTimer();
@@ -563,6 +625,8 @@ const start = async (): Promise<void> => {
     }
     presentAppError(e);
     setState((s) => ({ ...s, status: 'idle', error: humanizeError(e) }));
+  } finally {
+    startingInFlight = false;
   }
 };
 
@@ -589,7 +653,10 @@ const stop = async (): Promise<void> => {
       return;
     }
     // `recording-stopped` event owns stopped→idle transition and chrome teardown.
+    // Arm a watchdog in case that event is dropped, so we never stick in "Stopping…".
+    armStopWatchdog();
   } catch (e) {
+    clearStopWatchdog();
     clearStoppingInFlight();
     closeRecordingChrome();
     presentAppError(e);
