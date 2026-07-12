@@ -2,7 +2,7 @@ import { error as logToFile } from '@tauri-apps/plugin-log';
 import { Component, type ErrorInfo, type ReactNode } from 'react';
 
 import { recordClientError } from '../lib/clientErrorBuffer.js';
-import { describeUnknownError } from '../lib/userFacingError.js';
+import { describeUnknownError, redactPaths } from '../lib/userFacingError.js';
 
 interface Props {
   children: ReactNode;
@@ -23,7 +23,7 @@ export class AppErrorBoundary extends Component<Props, State> {
   }
 
   override componentDidCatch(error: Error, info: ErrorInfo): void {
-    const msg = `React render error: ${error.message}\n${info.componentStack ?? ''}`;
+    const msg = redactPaths(`React render error: ${error.message}\n${info.componentStack ?? ''}`);
     recordClientError(msg);
     void logToFile(msg).catch(() => {});
   }

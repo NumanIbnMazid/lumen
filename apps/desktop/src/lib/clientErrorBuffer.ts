@@ -1,9 +1,16 @@
+import { redactPaths } from './userFacingError.js';
+
 const MAX = 40;
 const entries: string[] = [];
 
 export function recordClientError(line: string): void {
   const ts = new Date().toISOString();
-  entries.push(`[${ts}] ${line}`);
+  // Redact home-directory paths at the sink: this buffer is dumped verbatim into
+  // the shareable "Copy diagnostic report" bundle, and callers (error boundaries,
+  // the folder picker, window.onerror) pass raw error text. Redacting here — rather
+  // than trusting every caller — keeps a username-bearing path out of the bundle
+  // no matter who records it (LUM-0060 default-deny).
+  entries.push(`[${ts}] ${redactPaths(line)}`);
   while (entries.length > MAX) entries.shift();
 }
 

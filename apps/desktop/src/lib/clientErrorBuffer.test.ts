@@ -39,4 +39,14 @@ describe('clientErrorBuffer', () => {
     clearClientErrorBuffer();
     expect(getRecentClientErrors()).toContain('no recent UI errors');
   });
+
+  it('redacts home-directory paths at the sink (bundle stays PII-free from any caller)', () => {
+    recordClientError('open failed: /Users/alice/Documents/meeting.wav');
+    recordClientError('EACCES /home/bob/.config/lumen and C:\\Users\\carol\\logs');
+    const text = getRecentClientErrors();
+    expect(text).not.toContain('/Users/alice');
+    expect(text).not.toContain('/home/bob');
+    expect(text).not.toContain('C:\\Users\\carol');
+    expect(text).toContain('[folder]');
+  });
 });
