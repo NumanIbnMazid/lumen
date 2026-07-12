@@ -135,6 +135,11 @@ function getStableSnapshot(): StableState {
 
 let activeSubscribers = 0;
 let lastHeartbeatMs = 0;
+/** After an explicit pause/resume, honour the optimistic status for this long so a
+ *  `recording-state` heartbeat emitted just before Rust registered the toggle can't
+ *  flicker it back (LUM-0097). */
+const PAUSE_RESUME_GRACE_MS = 1000;
+let explicitPauseResumeUntil = 0;
 let unlistenHeartbeat: UnlistenFn | null = null;
 let unlistenTranscriptError: UnlistenFn | null = null;
 let unlistenLiveCaptionsBlocked: UnlistenFn | null = null;
@@ -305,17 +310,22 @@ function startGlobalListeners(): void {
     isPaused: boolean;
   }>('recording-state', ({ payload }) => {
     lastHeartbeatMs = Date.now();
-    setState((s) => ({
-      ...s,
-      status:
+    setState((s) => {
+      // During the pause/resume grace window, keep the user's explicit optimistic
+      // status; a stale heartbeat must not flip 'paused' back to 'recording'.
+      const inGrace =
+        Date.now() < explicitPauseResumeUntil &&
+        (s.status === 'paused' || s.status === 'recording');
+      const status =
         s.status === 'stopping' || s.status === 'stopped'
           ? s.status
-          : payload.isPaused
-            ? 'paused'
-            : 'recording',
-      elapsedMs: payload.durationMs,
-      audioLevel: payload.audioLevel,
-    }));
+          : inGrace
+            ? s.status
+            : payload.isPaused
+              ? 'paused'
+              : 'recording';
+      return { ...s, status, elapsedMs: payload.durationMs, audioLevel: payload.audioLevel };
+    });
   }).then((fn) => {
     if (generation !== listenersGeneration) {
       fn();
@@ -684,12 +694,14 @@ const stop = async (): Promise<void> => {
 const pause = async (): Promise<void> => {
   const r = await invokeWithFeedback<void>('pause_recording');
   if (!r.ok) return;
+  explicitPauseResumeUntil = Date.now() + PAUSE_RESUME_GRACE_MS;
   setState((s) => ({ ...s, status: 'paused' }));
 };
 
 const resume = async (): Promise<void> => {
   const r = await invokeWithFeedback<void>('resume_recording');
   if (!r.ok) return;
+  explicitPauseResumeUntil = Date.now() + PAUSE_RESUME_GRACE_MS;
   setState((s) => ({ ...s, status: 'recording' }));
 };
 

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useRecordingStable } from '../hooks/useRecording.js';
 import { type Settings, useSettings } from '../hooks/useSettings.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
@@ -105,11 +105,25 @@ export function RecordingInputControls({ className = '' }: { className?: string 
     }
   };
 
-  useEffect(() => {
+  const refreshDevices = useCallback(() => {
     void invokeWithFeedback<AudioDeviceRow[]>('list_audio_input_devices').then((r) => {
       if (r.ok) setDevices(r.data ?? []);
     });
   }, []);
+
+  // Fetch on mount, and re-fetch when the window regains focus so a mic
+  // hot-plugged after the app loaded shows up (the list was previously fetched
+  // once and never refreshed — LUM-0097).
+  useEffect(() => {
+    refreshDevices();
+    window.addEventListener('focus', refreshDevices);
+    return () => window.removeEventListener('focus', refreshDevices);
+  }, [refreshDevices]);
+
+  // A saved mic that has since disappeared would otherwise render as a blank
+  // <select> value with no notice; surface it explicitly.
+  const savedMic = settings?.micDevice ?? '';
+  const savedMicMissing = savedMic !== '' && !devices.some((d) => d.name === savedMic);
 
   const labelCls = 'text-[9px] font-semibold uppercase tracking-[0.14em]';
   const selectCls =
@@ -132,6 +146,9 @@ export function RecordingInputControls({ className = '' }: { className?: string 
             aria-label="Microphone input device"
           >
             <option value="">System default</option>
+            {savedMicMissing && (
+              <option value={savedMic}>{savedMic} (not found)</option>
+            )}
             {devices.map((d) => (
               <option key={d.name} value={d.name}>
                 {d.name}
@@ -152,6 +169,11 @@ export function RecordingInputControls({ className = '' }: { className?: string 
             </svg>
           </div>
         </div>
+        {savedMicMissing && (
+          <p className="text-[10px]" style={{ color: 'var(--lumen-status-warning-text)' }}>
+            Saved microphone “{savedMic}” isn’t available. Reconnect it or pick another.
+          </p>
+        )}
       </div>
 
       <div className="space-y-1">
