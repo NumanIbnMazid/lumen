@@ -80,4 +80,22 @@ specific one). Today the pieces exist but are not wired end to end:
   contract, desktop Auto-vs-manual selection UI, shared-contracts meeting language fields, and a
   second code-switch benchmark pair. Status Ready → In Progress.
 - 2026-07-12 — **`auto` resolution core landed (autopilot iter 8, 39b849f).** Added the pure decision the batch/live paths need to wire `auto` end to end: `@lumen/ai-providers` `resolveEffectiveLanguage({ declared, detected, fallback, minConfidence }) → { language, source: 'manual'|'detected'|'fallback' }` (+ `isAutoLanguage`). Manual selection always bypasses detection; a confident detection wins under auto; else the fallback (default `en`); a detected `auto`/empty or sub-threshold confidence counts as no detection. The result feeds `RoutingContext.language`, so the existing per-language selectors route the declared/detected language to its best vendor (test proves detected `bn` → Speechmatics). 7 unit tests; ai-providers 57 green, tsc + biome clean. This satisfies the "manual overrides detection" + "unknown falls back to fallbackLanguage" acceptance criteria at the pure-logic layer. **Remaining:** the `language.detect` adapter (Speechmatics batch language-ID) that supplies `detected`; the `/transcribe/batch` server wiring that calls detect→resolve→route and records `detectedLanguage` on the meeting + usage rows; desktop Auto/manual selection surface.
+- 2026-07-12 — **Real Speechmatics `language.detect` adapter landed (autopilot iter 10).** Replaces
+  the FakeLanguageDetector-only path: `HttpSpeechmaticsLanguageDetector` (in
+  `apps/api/src/providers/language.ts`) submits a `language: "auto"` batch job and rolls the result
+  up via a new **pure, fully-tested** parser `summarizeSpeechmaticsLanguages(raw)`. Contract
+  researched first (Speechmatics runs LID inside an auto transcription job; per-token language at
+  `results[].alternatives[].language` + ASR confidence; LID failures at
+  `metadata.language_identification.error`). The parser weights each token by confidence, ranks
+  languages, and reports each language's **share** as its confidence — so a monolingual clip scores
+  high but a 50/50 code-switch scores ~0.5 for the top language, which is *below* a typical gate and
+  makes the caller (`resolveEffectiveLanguage`) fall back rather than force one language onto a mixed
+  session (the multilingual-first contract, for free). 8 parser unit tests (dominant pick, confidence
+  weighting, code-switch share, code normalization/merge, LID-error → empty, no-tokens → empty,
+  malformed-input defense, dedicated-LID shape). api suite **250 green**, tsc + biome clean.
+  **Owner-gated:** live verification (real Speechmatics key + billed job) + wiring the real detector
+  into the app's provider construction. **Cost note captured in code:** LID-via-transcription
+  double-transcribes if run before the main job — call on a short prefix or read the language off the
+  main auto-transcription result. **Remaining:** live vendor verify + wire-up; desktop Auto/manual
+  selection surface; mixed-language benchmark fixtures (bn-en, hi-en).
 - 2026-07-12 — **Server `/transcribe/batch` wired to the shared resolver + confidence-gating (autopilot iter 9, c133472).** The handler already resolved auto→detected inline, but trusted the detector's `primaryLanguage` unconditionally — a low-confidence guess would mis-route (wrong per-language vendor selector) and mis-attribute the whole transcript. Refactored it onto the shared, tested `resolveEffectiveLanguage` (DRYs the inline logic; the ai-providers core was otherwise unused): manual wins, a **confident** detection wins under auto, else the fallback. `detectedLanguage` still records what the detector reported for telemetry even when we decline to trust it. New api test: low-confidence detection (bn@0.3) → `detectedLanguage` = `bn` recorded but effective `language` = `en` (fallback). api suite 199 green; tsc + biome clean. Now satisfies AC "manual bypasses detection" + "records the detected language" + "unknown/low-confidence falls back" on the server. **Remaining:** the real `language.detect` adapter (Speechmatics batch LID) replacing `FakeLanguageDetector` on the live path (owner-run vendor integration); desktop Auto/manual selection surface; mixed-language benchmark fixtures.
