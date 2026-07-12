@@ -248,3 +248,100 @@ fn backfill_private_notes_one_batch(
     }
     Ok(n)
 }
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::params;
+
+    use super::run_if_needed;
+    use crate::db::{long_text_codec, DbHandle};
+
+    /// Highly compressible payload well over the 1024-byte floor (repetition beats
+    /// the codec ratio), used to force the backfill to actually rewrite a cell.
+    fn long_plain() -> String {
+        "legacy plain note ".repeat(80) // 18 * 80 = 1440 bytes
+    }
+
+    fn raw_note_text(db: &DbHandle, id: &str) -> String {
+        let conn = db.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT text FROM private_note WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    // The existing db/mod.rs test covers the transcript_segment branch; this covers
+    // a SECOND table branch (private_note) and — crucially — asserts the compressed
+    // cell decodes back to the exact original, i.e. the migration is lossless.
+    #[test]
+    fn backfill_compresses_legacy_private_notes_losslessly() {
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-note").unwrap();
+        let plain = long_plain();
+        let note = db.insert_private_note("m-note", 0, &plain).unwrap();
+        // The insert path compresses; force a legacy uncompressed row so the
+        // backfill has real work to do.
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE private_note SET text = ?1 WHERE id = ?2",
+                params![plain, note.id],
+            )
+            .unwrap();
+        }
+        assert!(!raw_note_text(&db, &note.id).starts_with(long_text_codec::PREFIX));
+
+        db.test_clear_long_text_backfill_meta().unwrap();
+        run_if_needed(&db).unwrap();
+
+        let raw = raw_note_text(&db, &note.id);
+        assert!(
+            raw.starts_with(long_text_codec::PREFIX),
+            "note should be compressed"
+        );
+        // Data-integrity: the compressed cell round-trips to the exact original.
+        assert_eq!(long_text_codec::decode_from_sqlite(&raw), plain);
+    }
+
+    // A row under the size floor must be left byte-for-byte verbatim (never
+    // rewritten, never prefixed) — the backfill only touches rows it can shrink.
+    #[test]
+    fn backfill_leaves_short_rows_untouched() {
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-short").unwrap();
+        let short = "too short to bother compressing".to_string();
+        let note = db.insert_private_note("m-short", 0, &short).unwrap();
+        db.test_clear_long_text_backfill_meta().unwrap();
+        run_if_needed(&db).unwrap();
+        let raw = raw_note_text(&db, &note.id);
+        assert_eq!(raw, short, "short row must stay verbatim");
+        assert!(!raw.starts_with(long_text_codec::PREFIX));
+    }
+
+    // The META_KEY guard makes the one-time migration a no-op on the second run
+    // and, critically, leaves the already-compressed cell byte-identical.
+    #[test]
+    fn backfill_is_guarded_and_idempotent() {
+        let db = DbHandle::open_in_memory().unwrap();
+        db.insert_meeting("m-idem").unwrap();
+        let plain = long_plain();
+        let note = db.insert_private_note("m-idem", 0, &plain).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE private_note SET text = ?1 WHERE id = ?2",
+                params![plain, note.id],
+            )
+            .unwrap();
+        }
+        db.test_clear_long_text_backfill_meta().unwrap();
+        run_if_needed(&db).unwrap();
+        let after_first = raw_note_text(&db, &note.id);
+        // Second call short-circuits on the guard and must not re-touch the cell.
+        run_if_needed(&db).unwrap();
+        assert_eq!(raw_note_text(&db, &note.id), after_first);
+        assert_eq!(long_text_codec::decode_from_sqlite(&after_first), plain);
+    }
+}
