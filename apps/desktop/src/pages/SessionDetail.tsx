@@ -66,6 +66,20 @@ const TAB_DEFINITIONS: ReadonlyArray<{ id: Tab; label: string }> = [
 /**
 /** One labelled cell in the session overview bar — a tiny eyebrow over its
  *  value, all values baseline-aligned to a shared height. */
+/**
+ * Live elapsed timer, isolated so only THIS node re-renders at the ~10 Hz
+ * `elapsedMs` heartbeat cadence — not the whole SessionDetail page (see the
+ * perf note on the page component). Mounted only while `isLive`.
+ */
+const LiveElapsed = memo(function LiveElapsed() {
+  const { elapsedMs } = useRecording();
+  return (
+    <span className="lumen-tabular-nums" style={{ color: 'var(--lumen-status-live-text)' }}>
+      {formatDuration(elapsedMs)}
+    </span>
+  );
+});
+
 function OverviewStat({ label, children }: { label: string; children: React.ReactNode }) {
   return (
     <div className="flex flex-col gap-1">
@@ -498,12 +512,18 @@ export function SessionDetail() {
           {/* Overview bar — the session's key properties as a scannable glass
               strip, carrying the bento language onto the reading surface. */}
           <div className="glass mt-1.5 flex flex-wrap items-center gap-x-8 gap-y-3 rounded-2xl px-5 py-3">
-            <OverviewStat label="Recorded">
+            <OverviewStat label={isLive ? 'Started' : 'Recorded'}>
               <span style={{ color: 'var(--lumen-text-secondary)' }}>
                 {formatSessionDate(session.createdAt)}
               </span>
             </OverviewStat>
-            {session.durationMs != null ? (
+            {/* During live capture the persisted `durationMs` is stale/absent, so show
+                the ticking elapsed timer instead of a frozen "Length". */}
+            {isLive ? (
+              <OverviewStat label="Elapsed">
+                <LiveElapsed />
+              </OverviewStat>
+            ) : session.durationMs != null ? (
               <OverviewStat label="Length">
                 <span
                   className="lumen-tabular-nums"
