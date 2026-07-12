@@ -1,5 +1,6 @@
 import { useMemo } from 'react';
 import { useSpeakers } from '../hooks/useSpeakers.js';
+import { pluralize } from '../lib/pluralize.js';
 import { speakerChipLabel, stableSpeakerOrder } from '../lib/speakerDisplay.js';
 import { SpeakerAvatar } from './SpeakerAvatar.js';
 
@@ -29,7 +30,7 @@ export function ParticipantAvatars({
   const shown = order.slice(0, limit);
   const extra = order.length - shown.length;
   return (
-    <div className="flex items-center" aria-label={`${speakers.length} speakers`}>
+    <div className="flex items-center" aria-label={pluralize(speakers.length, 'speaker')}>
       {shown.map((sid, i) => {
         const s = byId.get(sid);
         if (!s) return null;
