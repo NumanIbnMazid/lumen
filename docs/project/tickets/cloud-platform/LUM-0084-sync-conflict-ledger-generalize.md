@@ -28,9 +28,31 @@ and `auto_resolve_unresolved_transcript_conflicts_conn` hardcode `table_name = '
 Once LUM-0083 lands OCC guards on the other 10 tables, their conflicts have nowhere to land unless
 these functions are parameterized.
 
+## ⚠️ Schema blocker — not a pure parameterization (found 2026-07-12)
+
+Inspecting the `sync_conflict` schema (`db/mod.rs:505`) shows it is **not** as generic as the
+design doc assumed: the key column is `meeting_id TEXT NOT NULL REFERENCES meeting(id) ON DELETE
+CASCADE`, plus `local_blob`/`remote_blob BLOB NOT NULL`. That shape is transcript-specific:
+- `voice_profile` / `voice_profile_identifier` conflicts have **no meeting** — the `NOT NULL`
+  meeting FK rejects them outright, and there is no column for the conflicting row's own key.
+- `voice_profile` has no blob content — `local_blob`/`remote_blob NOT NULL` don't fit a
+  narrow-row rename/delete conflict.
+
+So LUM-0084 needs a **schema migration first**, not just function parameterization: make
+`meeting_id` nullable, add a generic `row_key TEXT` (the conflicting row's PK) + `row_key` to the
+uniqueness/scoping, and make the blob columns nullable (or store a small JSON snapshot for
+non-transcript rows). This is a deliberate design call — **run `/plan-eng-review` before
+implementing** (per the multi-skill discipline; architecture change in the active sync lane). The
+`record_*`/`auto_resolve_*`/`try_suppress_*` fns and the `WHERE … table_name='transcript_document'`
+filters (`conflict.rs:87,148,218,233`) all then key on `(table_name, meeting_id-or-row_key)`.
+Recommend re-scoping this ticket to "conflict-ledger schema generalization" and keeping the
+transcript path byte-identical (regression-gated).
+
 ## Scope
 
 ### In scope
+- **Schema migration** (see blocker above): nullable `meeting_id`, generic `row_key`, nullable/JSON
+  content columns — additive + reversible.
 - Parameterize `record_transcript_conflict` → `record_sync_conflict(table_name, ...)` (or equivalent),
   same for the auto-resolve helper.
 - Reuse the existing `classify_pull_merge` pure function as-is (no new merge logic — see design doc
