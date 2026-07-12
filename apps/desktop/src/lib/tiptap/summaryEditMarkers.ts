@@ -26,7 +26,7 @@ import { Decoration, DecorationSet } from '@tiptap/pm/view';
 // `@tiptap/react` re-exports `Extension` from `@tiptap/core` (`export * from '@tiptap/core'`),
 // so we centralise TipTap imports on the React package.
 import { Extension } from '@tiptap/react';
-import { detectEditedLines, formatRelativeEditedAt } from '../summaryEditDetection.js';
+import { formatRelativeEditedAt } from '../summaryEditDetection.js';
 
 export interface RecapSectionEditMeta {
   /** `## Topics` heading text (or `### Topic` when grouped). Match is case + whitespace exact. */
@@ -50,8 +50,12 @@ const PLUGIN_KEY = new PluginKey<DecorationSet>('summaryEditMarkers');
  * is `Item one` lines up with an original line that was `- Item one`.
  * We trim *both* sides identically before comparing — the comparison is
  * exact on the remaining text.
+ *
+ * Exported for regression coverage: this canonicalisation is the sole bridge
+ * between block text and original Markdown, so a change here silently flips
+ * which recap lines render as edited.
  */
-function normaliseBlockText(text: string): string {
+export function normaliseBlockText(text: string): string {
   return text
     .replace(/^\s+/, '')
     .replace(/^[-*]\s+/, '')
@@ -61,17 +65,20 @@ function normaliseBlockText(text: string): string {
 }
 
 /**
- * Same normalisation but applied to the original-content lines (which
- * were already trimmed + split by `detectEditedLines`).
+ * Canonical set of a section's original Markdown lines, marker-stripped so
+ * they compare equal to the block text of the rendered `<li>`/`<p>` nodes
+ * (which carries no `- ` / `1. ` prefix). We split on `\n` here rather than
+ * reusing `detectEditedLines` because detection deliberately does NOT strip
+ * list markers — the two callers need different canonical forms.
+ *
+ * Exported for regression coverage.
  */
-function originalLineSet(content: string | null): Set<string> {
+export function originalLineSet(content: string | null): Set<string> {
   if (!content) return new Set();
-  // Reuse the detection helper's splitting rule and apply the same
-  // marker stripping so both sides land in the same canonical form.
-  const det = detectEditedLines(content, content);
-  void det; // sanity: identity comparison; result is unused here.
   return new Set(
-    (content.replace(/\r\n/g, '\n').split('\n') as string[])
+    content
+      .replace(/\r\n/g, '\n')
+      .split('\n')
       .map((l) => normaliseBlockText(l))
       .filter((l) => l.length > 0)
   );
