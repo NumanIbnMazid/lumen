@@ -1,6 +1,6 @@
 # LUM-0065 — Live-session concurrency slot self-heal (fix permanent `concurrency_limit` lockout)
 
-**Status:** In Progress
+**Status:** In Review (fix landed + api suite green; awaiting owner redeploy + confirm)
 **Track:** cloud-platform
 **Priority:** P0
 **Owner:** Unassigned
