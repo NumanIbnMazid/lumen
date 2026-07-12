@@ -1639,6 +1639,93 @@ fn real_audio_cross_session_identity() {
     println!("PASS: same voice re-recognised across sessions; different voice rejected.\n");
 }
 
+/// LUM-0089 slice A — proves the **offline re-embed** path (rebuild a speaker's
+/// voiceprint from a past session's persisted WAV) produces a voiceprint the real
+/// engine recognises, exactly like a live enrollment would. This is the safe
+/// enabler for the fix: past-session naming today never stamps
+/// `voice_profile.acoustic_embedding` (only the live path does), so a
+/// Speechmatics-named speaker is invisible to Soniox. Here we drive the NEW
+/// production building blocks — `wav_slice::read_wav_pcm16` +
+/// `offline_enroll::embed_speaker_from_ranges` — over real audio and assert the
+/// enrol(offline)→recognise round-trip through the real gates.
+///   cargo test -p lumen --bin lumen speaker_engine::der_eval::offline_reembed_voiceprint_is_library_matchable -- --ignored --nocapture
+#[test]
+#[ignore = "real-audio eval — needs the on-disk ONNX embedding model; run with --ignored"]
+fn offline_reembed_voiceprint_is_library_matchable() {
+    use crate::audio::wav_slice;
+    use crate::speaker_engine::offline_enroll::embed_speaker_from_ranges;
+
+    let model = embedder::embedding_model_path().expect("no home dir for model path");
+    assert!(
+        model.is_file(),
+        "embedding model missing at {} — run the desktop app once so it downloads, then retry",
+        model.display()
+    );
+    let embedder = SpeakerEmbedder::load(&model).expect("load embedding model");
+
+    // Decode jfk.wav with the PRODUCTION reader (not the test-only tolerant one),
+    // mirroring what the past-session path will do after decrypting the recording.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let bytes = std::fs::read(root.join("spikes/whisper_rs_metal/jfk.wav")).expect("read jfk.wav");
+    let (samples, rate, channels) = wav_slice::read_wav_pcm16(&bytes).expect("decode jfk.wav");
+    let pcm = wav_slice::downmix_to_mono(&samples, channels);
+    println!("\n### LUM-0089 offline re-embed ###");
+    println!(
+        "decoded jfk.wav: {} samples @ {rate} Hz, {channels} ch",
+        pcm.len()
+    );
+
+    // "Enrolled offline from a past Speechmatics session" — one voiceprint built
+    // from the speaker's turn range [0.5s, 5.0s], as transcript_segment would give.
+    let (enrolled, ecount) = embed_speaker_from_ranges(&embedder, &pcm, rate, &[(500, 5000)])
+        .expect("embed enrolled")
+        .expect("enrolled window long/loud enough");
+    assert!(ecount >= 1);
+
+    // "Heard again under Soniox" — a recognition cluster from two LATER windows of
+    // the SAME voice (2 obs → authority, 0.45 floor).
+    let (b1, _) = embed_speaker_from_ranges(&embedder, &pcm, rate, &[(5500, 8000)])
+        .expect("embed b1")
+        .expect("b1 embeddable");
+    let (b2, _) = embed_speaker_from_ranges(&embedder, &pcm, rate, &[(8000, 10500)])
+        .expect("embed b2")
+        .expect("b2 embeddable");
+
+    let same = gates::cosine_similarity(&enrolled, &b1);
+    println!(
+        "offline enrolled vs later same-voice window cosine = {same:.3} (floor {:.2})",
+        gates::MIN_ACOUSTIC_COSINE_FOR_MATCH
+    );
+    assert!(
+        same >= gates::MIN_ACOUSTIC_COSINE_FOR_MATCH,
+        "offline-rebuilt voiceprint {same:.3} fell below the {:.2} match floor — the past-session \
+         re-embed does not yield a matchable voiceprint",
+        gates::MIN_ACOUSTIC_COSINE_FOR_MATCH
+    );
+
+    // Full engine round-trip: seed the OFFLINE voiceprint as the library, build a
+    // recognition cluster from the later windows, and assert the engine names it —
+    // regardless of which (vendor,label) produced the cluster (acceptance #3).
+    let engine =
+        super::SpeakerEngine::with_threshold("eval".into(), gates::MIN_ACOUSTIC_COSINE_FOR_MATCH);
+    engine.load_profile_embeddings(vec![("jfk-offline".to_string(), enrolled.clone())]);
+    let cid = engine
+        .assign_turn_acoustically(&b1)
+        .expect("first turn creates a cluster");
+    engine.observe_turn_embedding(&cid, &b2);
+    match engine.acoustic_library_match(&cid, &[("jfk-offline".to_string(), enrolled.clone())]) {
+        super::LibraryMatchVerdict::Match { profile_id, cosine } => {
+            println!("engine recognised cluster {cid} as '{profile_id}' (cos {cosine:.3})");
+            assert_eq!(profile_id, "jfk-offline");
+        }
+        other => panic!(
+            "engine FAILED to recognise the OFFLINE-rebuilt voiceprint: {other:?} — the \
+             past-session re-embed path would not fix LUM-0089"
+        ),
+    }
+    println!("PASS: offline re-embed yields a vendor-neutral, library-matchable voiceprint.");
+}
+
 /// Headless full-pipeline session harness (LUM-0094) — drives the REAL live
 /// speaker path (`LiveTranscriptBuffer` + `TurnAudioTap` + the embedding worker
 /// thread + `SpeakerEngine`) with a synthetic vendor over labelled audio, so a
