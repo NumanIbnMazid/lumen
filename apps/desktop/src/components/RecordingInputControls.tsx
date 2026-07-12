@@ -146,9 +146,7 @@ export function RecordingInputControls({ className = '' }: { className?: string 
             aria-label="Microphone input device"
           >
             <option value="">System default</option>
-            {savedMicMissing && (
-              <option value={savedMic}>{savedMic} (not found)</option>
-            )}
+            {savedMicMissing && <option value={savedMic}>{savedMic} (not found)</option>}
             {devices.map((d) => (
               <option key={d.name} value={d.name}>
                 {d.name}
