@@ -19,15 +19,16 @@ headlessly here**. No vendor keys / no billing (local ONNX only).
 `scripts/diarization-benchmark.sh [secs]` (env `SEG=pyannote|vad`, default the
 shipped `pyannote`). Decodes each clip to 16 kHz mono, runs
 `der_eval::threshold_eval` with the clip's known speaker count, and reports the
-**production-engine (consolidated) cluster count** vs truth. Model:
-`wespeaker-resnet34-lm-v1`.
+**consolidated (post-LUM-0070) cluster count** as primary with the pre-consolidation
+`(greedy N)` beside it. Both are **acoustic-only** (no vendor speaker labels — see
+Finding 2). Model: `wespeaker-resnet34-lm-v1`.
 
-## Results (first 300 s per clip, production-engine count)
+## Results (first 300 s per clip; consolidated count, greedy in parens)
 
 | Clip | Truth | seg=pyannote (**shipped**) | seg=vad |
 |---|---|---|---|
-| Bengali — talk show | 3 | **3 ✅** | 2 (under) |
-| English — short | 6 | 12 (over +6) | **6 ✅** |
+| Bengali — talk show | 3 | **3 ✅** (greedy 3) | 2 (under) |
+| English — short | 6 | 11 over (greedy 12) — acoustic-only, see #2 | **6 ✅** |
 | English — long | 7 | 5 @5min → **7 @15min ✅** | 6 (−1) @5min |
 
 ## Findings
@@ -41,19 +42,36 @@ shipped `pyannote`). Decodes each clip to 16 kHz mono, runs
    (inter-centroid cos 0.262, confidently distinct). This matches the owner's own
    "segmentation is the #1 lever" note.
 
-2. **Under shipped pyannote segmentation the English 6-spk clip shows 12 in the
-   harness (6 real clusters `[25,11,11,6,5]` + 7 short-turn singletons) — but this is
-   a HARNESS-SCOPE ARTIFACT, most likely NOT a production defect.** Resolved by
-   reading the harness (der_eval.rs ~L1023-1048): its `production-engine` count is
-   `SpeakerEngine::assign_turn_acoustically` looped over the turns — i.e. the **greedy
-   online-assignment step ONLY**. It does **not** run the live worker's per-fold
-   consolidation / heal passes (LUM-0070), which exist specifically to merge exactly
-   these short-turn singletons back into their speaker. So the offline benchmark
-   measures *assignment* quality, not the final *consolidated* speaker count; the live
-   engine would very likely collapse the 7 singletons. **Not a confirmed over-split.**
-   To measure the real consolidated count offline the harness would need to run the
-   consolidation pass too (a possible der_eval enhancement, owner's lane). Relabelled
-   the benchmark script accordingly so the number isn't over-read.
+2. **Under shipped pyannote segmentation the English 6-spk clip greedy-splits to 12
+   (6 real clusters `[25,11,11,6,5]` + 7 short-turn singletons). I initially wrote this
+   off as "consolidation will collapse the tail live" — that was WRONG, and measuring it
+   proved it.** I added a consolidation-mode to the harness (der_eval.rs ~L1050:
+   `engine.consolidate()`, the same `SpeakerEngine::consolidate()` the live worker runs
+   per-fold, using the shipped 0.45 match threshold) and ran it:
+
+   | Clip | greedy | **consolidated** | truth | merges |
+   |---|---|---|---|---|
+   | Bengali | 3 | **3** ✅ | 3 | 0 (correctly leaves distinct voices alone) |
+   | English-short | 12 | **11** ❌ | 6 | 1 |
+
+   **Acoustic-only consolidation merged just 1 of the 12 → 11, nowhere near truth 6.**
+   The singleton tail is NOT near-duplicate — those windows sit >0.45 cosine from the
+   main centroids, so consolidation (correctly) won't merge them. So the earlier
+   "the live engine would very likely collapse the 7 singletons" claim is **retracted**:
+   under acoustic-only clustering the English clip genuinely over-splits, and adding the
+   real consolidation pass does not close the gap.
+
+   **Why the shipped app still doesn't over-split like this:** the offline harness is
+   **acoustic-only** (pure `assign_turn_acoustically` greedy + `consolidate`) — it has no
+   **vendor speaker labels**. The live engine is vendor-label-anchored: Speechmatics/etc.
+   speaker tags drive the initial turn→speaker assignment, and the acoustic layer only
+   heals/merges on top. The harness cannot model that anchoring, so its count is an
+   **acoustic-only worst case**, not the shippable count. Bengali happens to diarize
+   correctly acoustic-only (distinct voices + pyannote seg); English-short does not.
+   **True validation of the English over-split therefore needs the live vendor path
+   (LUM-0088), not more offline harness work.** The benchmark script now reports the
+   consolidated count as primary with `(greedy N)` beside it, and the footer states it's
+   acoustic-only.
 
 3. **English 7-spk: RESOLVED to 7/7 exact.** The first-5-min "6 of 7" was pure clip
    truncation — the 7th speaker simply hadn't spoken yet. Re-run on a **15-min** window
@@ -89,23 +107,28 @@ file.** Greedy production-engine counts: 6, 2, 1, 3, 5, 6, 2, 8, 7, 6 — e.g.
 `[37,4,3,1,1,1,1,1]`, `[35,3,2,1,1,1,1]`. Confirms the pipeline is robust on real user
 data (decrypt → segment → embed → cluster), not just clean test clips.
 
-**Observation that reinforces a prior recommendation:** almost every real recording
-shows a few substantial clusters + a **tail of size-1 singletons** (short turns). That
-tail is exactly what the live LUM-0070 per-fold consolidation is designed to merge —
-but the offline harness's `production-engine` count (greedy `assign_turn_acoustically`)
-runs *before* consolidation, so it systematically over-counts by that tail. So the raw
-benchmark count is not the shippable speaker count. This is real-data motivation for a
-`der_eval` mode that also runs the consolidation pass (flagged earlier; owner's lane) —
-without it, real-recording cluster counts can't be read as final.
+**Observation, now measured (correcting the earlier assumption):** almost every real
+recording shows a few substantial clusters + a **tail of size-1 singletons** (short
+turns). I had assumed LUM-0070 consolidation collapses that tail. The consolidation-mode
+added to der_eval this session shows it **mostly does not** — on English-short it merged
+1 of 12 (see Finding 2), because acoustic-only singletons sit >0.45 cosine from the main
+centroids and consolidation (correctly) won't over-merge them. The offline count is an
+**acoustic-only** measurement with no vendor labels; the live over-split protection comes
+from vendor-label anchoring the harness doesn't model. So real-recording acoustic-only
+counts read as an upper bound, not the shippable count — confirming the shippable count
+needs the live vendor path (LUM-0088), not more offline harness tuning.
 
 The benchmark script targets `test-data/` with known truth; for real recordings use the
 harness directly (`LUMEN_EVAL_DIR`) since there are no ground-truth labels.
 
 ## Follow-ups
 
-- English-6 "over-split": **resolved** — it's the harness's greedy-assignment count
-  without LUM-0070 consolidation, not a production defect. Real close-out would be a
-  der_eval mode that also runs the consolidation pass (owner's lane), or the live gate.
+- English-6 "over-split": **re-opened as acoustic-only, not closed.** Adding the
+  consolidation pass to der_eval (done this session) showed consolidation merges only
+  1 of 12 — so the greedy count was NOT just a pre-consolidation artifact. The over-split
+  is real for acoustic-only clustering; the shipped app avoids it via vendor-label
+  anchoring the offline harness can't model. Genuine close-out = the live vendor DER
+  path (LUM-0088). Do not tune the offline harness to "fix" this — it would mask the gap.
 - Re-run the 7-speaker clip full-length.
 - **Live-vendor STT + vendor-switching benchmark** (the other half of the directive)
   still needs vendor keys + a managed-auth/subscription test path; the live pipeline

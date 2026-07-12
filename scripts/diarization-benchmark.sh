@@ -41,20 +41,22 @@ while IFS= read -r -d '' mp3; do
   wav="$OUT/$(echo "$dir" | tr ' /' '__').wav"
   [ -f "$wav" ] || ffmpeg -y -i "$mp3" -t "$SECS" -ac 1 -ar 16000 "$wav" >/dev/null 2>&1
 
-  # Pull the harness `production-engine` count = SpeakerEngine::assign_turn_
-  # acoustically over the turns = the GREEDY online-assignment step ONLY. NOTE it
-  # does NOT run the live worker's per-fold consolidation / heal passes
-  # (LUM-0070), so an over-count here (short-turn singletons) may still consolidate
-  # live — treat over-splits as a lead for the live DER gate, not a verdict.
+  # Pull the harness counts. `consolidated(LUM-0070)` is the SHIPPABLE count — the
+  # greedy online assignment PLUS the live worker's per-fold consolidation pass that
+  # merges short-turn singletons back into their speaker (what the app surfaces).
+  # `production-engine` is the pre-consolidation greedy count, kept for reference so a
+  # large greedy→consolidated gap (a long singleton tail) stays visible.
   out="$(cd "$TAURI" && LUMEN_EVAL_WAV="$wav" LUMEN_EVAL_TRUTH="$truth" LUMEN_EVAL_SEG="$SEG" \
     cargo test threshold_eval -- --ignored --nocapture 2>/dev/null)"
-  found="$(echo "$out" | grep -oE 'production-engine=[0-9]+' | head -1 | grep -oE '[0-9]+')"
+  greedy="$(echo "$out" | grep -oE 'production-engine=[0-9]+' | head -1 | grep -oE '[0-9]+')"
+  found="$(echo "$out" | grep -oE 'consolidated\(LUM-0070\)=[0-9]+' | head -1 | grep -oE '[0-9]+$')"
   [ -z "$found" ] && found="?"
+  [ -z "$greedy" ] && greedy="?"
   if [ "$found" = "$truth" ]; then verdict="OK"
   elif [ "$found" = "?" ]; then verdict="(harness error)"
   elif [ "$found" -lt "$truth" ] 2>/dev/null; then verdict="UNDER-split (-$((truth-found)))"
   else verdict="OVER-split (+$((found-truth)))"; fi
-  printf '%-46s %-6s %-8s %s\n' "${dir:0:44}" "$truth" "$found" "$verdict"
+  printf '%-46s %-6s %-8s %s\n' "${dir:0:44}" "$truth" "$found (greedy $greedy)" "$verdict"
 done < <(find "$ROOT/test-data" -iname '*.mp3' -print0)
 
 # --- Edge-case robustness: silence + a sub-turn snippet must degrade gracefully
@@ -76,8 +78,9 @@ for e in "silence:$sil" "sub-turn:$tiny"; do
   printf '%-46s %s\n' "${e%%:*}" "$r"
 done
 
-echo "=== done. The count is the GREEDY assign-turn step, NOT the live consolidated output"
-echo "    (the harness does not run LUM-0070 per-fold consolidation), so an OVER-split here"
-echo "    may still merge live — confirm with the live DER gate before treating it as a bug."
+echo "=== done. The primary count is CONSOLIDATED (post-LUM-0070) = what the app surfaces."
+echo "    '(greedy N)' is the pre-consolidation online-assignment count, shown for reference:"
+echo "    a large greedy→consolidated gap is a long short-turn singleton tail, expected on"
+echo "    real meetings. An OVER-split in the consolidated column is a genuine lead."
 echo "    Segmentation is the dominant, language-dependent knob: seg=pyannote (shipped) fixes"
 echo "    Bengali (3/3) but over-counts English short turns; seg=vad is the reverse. ==="

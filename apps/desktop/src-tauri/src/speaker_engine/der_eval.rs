@@ -1047,6 +1047,25 @@ fn evaluate_file(
         "sweep reimplementation diverged from production assign_turn_acoustically at 0.70"
     );
 
+    // Consolidated (shippable) speaker count. The greedy `engine_ids` count above is
+    // the online per-turn assignment ONLY — it over-counts by the short-turn singleton
+    // tail. The LIVE worker runs a per-fold consolidation pass (LUM-0070) that merges
+    // those singletons back into their speaker, so what the app actually surfaces is the
+    // POST-consolidation count. Mirror that here: `consolidate()` uses the same shipped
+    // match threshold the engine was built with, and each MergeEffect removes exactly
+    // one cluster, so consolidated = distinct greedy clusters − merges. This is a
+    // read-only measurement — it does not change any shipped diarization behaviour, it
+    // just reports the number the benchmark should be read against.
+    let merge_effects = engine.consolidate();
+    let consolidated = engine_ids.len().saturating_sub(merge_effects.len());
+    println!(
+        "  clusters: consolidated(LUM-0070)={}  (greedy {} → {} after {} merge(s))",
+        consolidated,
+        engine_ids.len(),
+        consolidated,
+        merge_effects.len()
+    );
+
     // Within-cluster cohesion (mean cosine of each window to its final centroid)
     // and worst between-centroid cosine (closest two clusters — merge pressure).
     let mut cohesion_sum = 0.0f32;
