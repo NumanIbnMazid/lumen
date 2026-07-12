@@ -134,16 +134,25 @@ describe('redactMetadata — edges', () => {
     expect(out.durationMs).toBe(12);
   });
 
+  it('redacts a formatted phone-number value under an innocent key', () => {
+    expect(redactMetadata({ contact: '+1 415-555-0132' }).contact).toBe('[redacted]');
+    expect(redactMetadata({ note: '(415) 555-0132' }).note).toBe('[redacted]');
+  });
+
   it('does not over-redact innocent keys/values (no false positives)', () => {
     const out = redactMetadata({
       rateCard: 'rt_enhanced', // contains "card" but not a card-number key
       japan: 'tokyo', // contains "pan" — word boundary spares it
       shipping: 'express', // contains "pin"
       version: '2.1.0', // not a dotted-quad
+      orderId: '4155550132', // bare digits — no separators, so not a phone match
+      count: 1234567890, // numeric, not a phone
     });
     expect(out.rateCard).toBe('rt_enhanced');
     expect(out.japan).toBe('tokyo');
     expect(out.shipping).toBe('express');
     expect(out.version).toBe('2.1.0');
+    expect(out.orderId).toBe('4155550132');
+    expect(out.count).toBe(1234567890);
   });
 });

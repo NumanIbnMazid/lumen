@@ -26,6 +26,9 @@ const OPAQUE_TOKEN = /^[a-z0-9_\-+/=.]{32,}$/i;
 // A dotted-quad IPv4 is PII under GDPR — redact even under an innocent key
 // (`address` already catches `ipAddress`; this catches a raw IP under e.g. `client`).
 const IPV4 = /\b(?:\d{1,3}\.){3}\d{1,3}\b/;
+// A separator-FORMATTED phone number (3-3-4 with an optional country code) — the
+// separators make it distinctive, so a bare numeric id / timestamp is NOT matched.
+const PHONE = /(?:\+\d{1,3}[\s.-]?)?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}\b/;
 // Free text long enough to plausibly carry a transcript / PII sentence.
 const FREE_TEXT_MAX = 200;
 
@@ -36,6 +39,7 @@ function valueLooksSensitive(value: string): boolean {
   if (FILE_PATH.test(value)) return true;
   if (OPAQUE_TOKEN.test(value.trim())) return true;
   if (IPV4.test(value)) return true;
+  if (PHONE.test(value)) return true;
   if (value.length > FREE_TEXT_MAX) return true;
   return false;
 }
