@@ -22,6 +22,14 @@ interface ChatResponsePayload {
   error?: string | null;
 }
 
+/**
+ * Fail-safe: if a `send_chat_message` RPC resolves but the follow-up `chat-response`
+ * event never arrives (provider error after the RPC returns, dropped event, app
+ * backgrounded), the panel would otherwise spin "Thinking…" forever with no error and
+ * no way to retry. Recover the UI after this long instead.
+ */
+const CHAT_RESPONSE_TIMEOUT_MS = 90_000;
+
 interface UseSessionChatReturn {
   messages: ChatMessage[];
   sending: boolean;
@@ -34,6 +42,14 @@ export function useSessionChat(meetingId: string | undefined): UseSessionChatRet
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [sending, setSending] = useState(false);
   const pendingAssistantIdRef = useRef<string | null>(null);
+  const responseTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearResponseTimeout = useCallback(() => {
+    if (responseTimeoutRef.current !== null) {
+      clearTimeout(responseTimeoutRef.current);
+      responseTimeoutRef.current = null;
+    }
+  }, []);
 
   const reload = useCallback(async () => {
     if (!meetingId) return;
@@ -41,11 +57,19 @@ export function useSessionChat(meetingId: string | undefined): UseSessionChatRet
     setMessages(rows);
   }, [meetingId]);
 
-  // Load history on mount / when meetingId changes.
+  // Load history on mount / when meetingId changes. Clear the prior session's
+  // conversation + in-flight state FIRST: the panel is reused in place (not
+  // remounted) across sessions, so without this a slow/failed history fetch or an
+  // unfinished send would bleed session A's chat (or a stuck "Thinking…") into B.
   useEffect(() => {
     if (!meetingId) return;
-    reload().catch(() => {});
-  }, [meetingId, reload]);
+    setMessages([]);
+    setSending(false);
+    pendingAssistantIdRef.current = null;
+    clearResponseTimeout();
+    reload().catch(() => setMessages([]));
+    return () => clearResponseTimeout();
+  }, [meetingId, reload, clearResponseTimeout]);
 
   // Listen for AI responses.
   useEffect(() => {
@@ -53,6 +77,7 @@ export function useSessionChat(meetingId: string | undefined): UseSessionChatRet
     const unlisten = listen<ChatResponsePayload>('chat-response', (event) => {
       const { meetingId: respMid, messageId, content, error } = event.payload;
       if (respMid !== meetingId) return;
+      clearResponseTimeout();
 
       setMessages((prev) => {
         // Remove the optimistic pending placeholder if present.
@@ -88,7 +113,7 @@ export function useSessionChat(meetingId: string | undefined): UseSessionChatRet
     return () => {
       unlisten.then((fn) => fn()).catch(() => {});
     };
-  }, [meetingId]);
+  }, [meetingId, clearResponseTimeout]);
 
   const send = useCallback(
     async (text: string) => {
@@ -126,7 +151,27 @@ export function useSessionChat(meetingId: string | undefined): UseSessionChatRet
         setMessages((prev) =>
           prev.map((m) => (m.id === optimisticId ? { ...m, id: userMsgId } : m))
         );
+        // The RPC only enqueues the request; the reply arrives via `chat-response`.
+        // Arm a fail-safe so a dropped/never-arriving event can't lock the panel.
+        clearResponseTimeout();
+        responseTimeoutRef.current = setTimeout(() => {
+          responseTimeoutRef.current = null;
+          pendingAssistantIdRef.current = null;
+          setSending(false);
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.pending
+                ? {
+                    ...m,
+                    pending: false,
+                    error: 'The assistant didn’t respond in time. Please try again.',
+                  }
+                : m
+            )
+          );
+        }, CHAT_RESPONSE_TIMEOUT_MS);
       } catch (err) {
+        clearResponseTimeout();
         setSending(false);
         setMessages((prev) =>
           prev
@@ -135,7 +180,7 @@ export function useSessionChat(meetingId: string | undefined): UseSessionChatRet
         );
       }
     },
-    [meetingId, sending]
+    [meetingId, sending, clearResponseTimeout]
   );
 
   const clearHistory = useCallback(async () => {
