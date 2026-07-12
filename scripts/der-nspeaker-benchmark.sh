@@ -34,7 +34,10 @@ mkdir -p "$OUT" "$CACHE"
 command -v ffmpeg >/dev/null || { echo "ffmpeg required (brew install ffmpeg)"; exit 1; }
 [ -f "$MANIFEST" ] || { echo "missing manifest: $MANIFEST"; exit 1; }
 
-valid_audio() { ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 "$1" 2>/dev/null | awk '{exit !($1>1)}'; }
+# NB: use END so an EMPTY ffprobe output (missing/invalid file → no line) exits
+# non-zero. A bare `{exit !($1>1)}` never runs on empty input and awk exits 0,
+# which would falsely report a missing file as valid and skip its download.
+valid_audio() { ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 "$1" 2>/dev/null | awk 'BEGIN{ok=0} {ok=($1>1)} END{exit !ok}'; }
 
 # Resolve a manifest SOURCE to a local file: pass through local paths, download +
 # cache + validate remote URLs (with retry, since some PD hosts throttle).
@@ -47,8 +50,10 @@ resolve_source() {
   local ext="${src##*.}"; [[ "$ext" =~ ^[A-Za-z0-9]{2,4}$ ]] || ext="bin"
   local dst="$CACHE/${label}.${ext}"
   if valid_audio "$dst"; then printf '%s' "$dst"; return 0; fi
+  # Wikimedia (a primary PD source) 429s an empty User-Agent, so always send one.
+  local ua="lumen-der-benchmark/1.0 (diarization eval; contact: dev@lumen.local)"
   for attempt in 1 2 3; do
-    if curl -fsSL --retry 2 --max-time 180 "$src" -o "$dst.tmp" 2>/dev/null && valid_audio "$dst.tmp"; then
+    if curl -fsSL --retry 2 --max-time 180 -A "$ua" "$src" -o "$dst.tmp" 2>/dev/null && valid_audio "$dst.tmp"; then
       mv "$dst.tmp" "$dst"; rm -f "$dst.tmp"; printf '%s' "$dst"; return 0
     fi
     echo "  [$label] download attempt $attempt failed (network/throttle); retrying…" >&2; sleep 4

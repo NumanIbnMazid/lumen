@@ -83,6 +83,25 @@ single-turn fork (only when cosine is far below the 0.30 distinct bar AND the tu
 not a cough) *could* cut the window, but it needs a real single-voice-with-acoustic-variation
 over-split guard before it's safe to ship. Deferred as a careful, separately-verified change.
 
+## 12-speaker scale verification (loopdriver iter 32, owner ask)
+
+Owner asked to verify with **10–12 speaker labelled audio**. Built an exact-ground-truth **12-speaker**
+file from twelve genuinely single-speaker **real-human public-domain** speeches (Wikimedia Commons:
+JFK, Nixon, Truman, Coolidge, Booker T. Washington, Marcus Garvey, Corinne Roosevelt Robinson, Lansbury,
+Ramsay MacDonald, Harding, Bryan, Reagan — US/Jamaican/English/Scottish accents, 2 female) via the new
+`scripts/der-nspeaker-benchmark.sh` (+ committed `scripts/der-manifest-real12.txt`). Full report:
+`docs/audits/speaker-diarization-12speaker-verification-2026-07-12.md`. Result:
+
+- Clean segments: **B-cubed F1 = 1.000, purity 1.000** at thresh ≥ 0.55 (all 12 kept distinct).
+- Full pipeline (seg=pyannote + ResNet34-LM): **B3-F1 = 0.969 best / 0.932 at the shipped default 0.45**,
+  and **purity = 1.000 across the ENTIRE threshold sweep** → the engine never confuses two of the twelve
+  speakers. The only error at scale is **mild over-split** (16 identities for 12 speakers at default;
+  45 pipeline turns for 12 speakers) — the *same* short-turn segmentation lever this ticket tracks.
+
+⇒ At 12-speaker scale, over-**merge** (D-SPK-1) does not reproduce (purity 1.000); the residual is the
+over-**split** tail owned here. Confirms segmentation hop/window (LUM-0068) as the lever, not the
+threshold. No threshold change made (owner-gated calibration; 0.45 is inside the known-good band).
+
 ## Fix direction (once reproduced via LUM-0088)
 
 Measure boundary-detection latency (turn start → correct label) on a 2-speaker clip. Tune the
