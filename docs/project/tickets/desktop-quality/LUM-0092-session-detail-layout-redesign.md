@@ -79,9 +79,17 @@ browser mock at 1320px: the transcript went from ~2 visible lines to **~5 visibl
 starts right under a one-line insights row instead of below a ~250px chart. Keyboard-accessible (native
 disclosure). Desktop suite 516 green; tsc + biome clean.
 
-**Remaining for the Transcript tab:** the speaker-assignment block ("Click a speaker…" hint + "1 voice
-needs a name" + the chips row) still takes ~150px above the transcript — compact it into a single bar /
-popover next.
+## Progress — Slice 3: compact the Transcript speaker block (loopdriver iter 7)
+
+Flipped `SpeakerManagementPanel` to its `compact` mode on the Transcript reading surface: the full
+instructional hint shrinks to one line and the redundant "N voices need a name" repair block (its
+listen-before-naming lives in Speaker Studio) is dropped, keeping just the nameable chips. Verified in
+the browser mock: the Transcript tab now shows **~6 turns on load** (vs ~2 originally) — insights
+collapse (slice 1) + this compaction together make the transcript clearly the hero. Naming still works
+by clicking a chip; the unnamed voice remains visible as its "Speaker N" chip. tsc + biome clean.
+
+**Remaining:** AI-assistant UX (the assistant appears live-only — the button does nothing on a completed
+recording; needs investigation + rethink).
 
 ## Progress — Slice 2: recap width (loopdriver iter 6)
 
