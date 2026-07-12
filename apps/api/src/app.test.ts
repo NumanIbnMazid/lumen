@@ -1516,6 +1516,31 @@ describe('/admin', () => {
     expect(Array.isArray(body.users)).toBe(true);
   });
 
+  it('does not 500 the whole list when one user usage resolution throws (LUM-0099)', async () => {
+    const errors: Array<Record<string, unknown>> = [];
+    const deps = makeDeps(); // seeds pro_user via a subscription
+    const badStore = Object.create(deps.store);
+    // Model a per-user query hitting a migration-lagged column for ONE account
+    // (e.g. usage_event.in_tokens missing) — the classic env-specific 500.
+    badStore.getUsageRollup = async (uid: string) => {
+      throw new Error(`column "in_tokens" does not exist (user ${uid})`);
+    };
+    const app = createApp({ ...deps, store: badStore, errorLogSink: (e) => errors.push({ ...e }) });
+    const res = await app.request('/admin/users', auth('tok-admin'));
+
+    // The list still loads (degraded), not a total 500.
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      users: Array<{ userId: string; usage: { minutesUsed: number } }>;
+    };
+    const pro = body.users.find((u) => u.userId === 'pro_user');
+    expect(pro).toBeDefined();
+    expect(pro?.usage.minutesUsed).toBe(0); // degraded to zero, not crashed
+    // The cause is logged so the failing account is diagnosable.
+    expect(errors.length).toBeGreaterThanOrEqual(1);
+    expect(String(errors[0]?.message)).toContain('in_tokens');
+  });
+
   it('returns app users even when they have no trial or subscription', async () => {
     const deps = makeDeps();
     await deps.store.upsertAppUser({

@@ -52,6 +52,28 @@ happy path is sound. Two real defects were found:
 - [ ] **Owner:** confirm the 500 is gone. If it recurs on plain load (no search), grab the new
   `t:"api.error"` server log line (message + path + requestId) — it now names the exact cause.
 
+## Update — owner reports the 500 STILL recurs (iter 37)
+
+Confirmed the endpoint is fine on the **memory** store (200). The owner runs cloud work → almost certainly
+the **Postgres** backend (`LUMEN_DATABASE_URL` set), which the local memory repro can't exercise. Traced
+the Postgres `/admin/users` path: the per-user `resolveEffectiveUsage` → `getUsageRollup` →
+`aggregateUsageFromEvents` runs `select … in_tokens, out_tokens from usage_event`, and **`ensureSchemaPatches`
+does NOT patch those columns**. A DB created before the token columns were added throws `column "in_tokens"
+does not exist` inside the per-user map → the whole `Promise.all` rejects → **500 for the entire list**.
+
+**Resilience fix (iter 37):** the per-user block now wraps `resolveEffectiveUsage` in try/catch — on failure
+that ONE row degrades to zeroed usage and the cause is logged via `errorLogSink` (`api.error`, tagged with
+the userId), so the admin list still loads and the failing account/column is named. One bad row can no
+longer 500 the whole admin view. Test: a store whose `getUsageRollup` throws a column error → endpoint
+returns 200 with that user zeroed + the cause logged. Full api suite green (255).
+
+**Still needed from the owner** (definitive confirmation): after pulling this + restarting the API
+(`pnpm dev:cloud`), the list should load. If a specific user shows zeroed usage, the API terminal now has a
+`t:"api.error"` line naming the exact column — if it is indeed `in_tokens`/`out_tokens` (or another
+`usage_event` column), the durable fix is to add that column to `ensureSchemaPatches` (a one-line
+`alter table … add column if not exists`). Deferred until the owner confirms the exact column, to avoid
+guessing the type/default.
+
 ## Note
-If the owner's 500 was on the *initial* load (no `q`), the NPE fix doesn't cover that specific path — but
-the observability fix will now surface its true cause in the API log for a targeted follow-up.
+If the owner's 500 was on the *initial* load (no `q`), the NPE fix alone didn't cover it — the iter-37
+per-user resilience + the observability line do.
