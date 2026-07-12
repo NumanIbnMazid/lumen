@@ -52,6 +52,19 @@ LUM-0088/0090 (live vendor harness — owner-gated), `NEEDS_OWNER.md`
     limit), wiring verified by review.
   - Error handling is otherwise SOUND (all corrections route through `invokeWithFeedback`; `finish(false)`
     resets busy; no optimistic-then-revert; listener-cleanup races handled).
+- **Recap-tab bug-hunt (iter 45):**
+  - **SC4 [Med — cost] FIXED:** `SessionRecapTab.regenerate` guarded re-entrancy only with `regenBusy`
+    (async React state) + `disabled` — both land after the re-render, so a hard double-click / Enter-repeat
+    fires the second handler first and calls `generate_summary` TWICE. Each `generate_summary` is a billed
+    LLM call → double billing plus two racing `summary-complete` events. Added a synchronous single-flight
+    latch (`lib/singleFlight.ts`, generalising SC1's raw-ref latch): `claim()` after the sync
+    precondition/validation returns and before the invoke; `release()` on both the error and job-started
+    exits (the button then stays disabled via `phase==='summarizing'`). +3 unit tests on the latch mechanism
+    (the actual re-entrancy guarantee, DOM-free). tsc + 550 desktop green. A double-click race is invisible
+    to a manual browser click, so the mechanism is unit-proven rather than click-driven (as with SC1/SC2).
+  - The rest of the recap toolbar is sound: language/template/length changes are local-state only (applied on
+    Regenerate), progress/error events are meeting-id-filtered, a 185s watchdog unblocks a lost progress
+    event, and two error boundaries isolate render/TipTap failures with graceful fallbacks.
 
 ## BLOCKED — needs the owner (mirror in NEEDS_OWNER.md)
 - **B1 — real live session:** clicking the actual desktop record button with real mic/system audio + real

@@ -22,6 +22,7 @@ import {
   shouldClearPipelineForSummary,
   writePipelineState,
 } from '../lib/meetingSummaryPipelineStorage.js';
+import { createSingleFlight } from '../lib/singleFlight.js';
 import { buildDocumentMarkdown } from '../lib/summaryMarkdown.js';
 import {
   isTemplateValid,
@@ -269,6 +270,12 @@ function SessionRecapTabInner({
     writeShowCitationsPref(showCitations);
   }, [showCitations]);
   const localConfigDirtyRef = useRef(false);
+  // Synchronous re-entrancy latch for Regenerate. `regenBusy`/`disabled` are
+  // async React state — a hard double-click fires the second handler before the
+  // re-render disables the button, so both would call `generate_summary` (a
+  // billed LLM call → double billing + racing `summary-complete`). The latch
+  // rejects the second click within the same tick. Mirrors SpeakerQuickPicker.
+  const regenLatchRef = useRef(createSingleFlight());
   const generationBaselineCreatedAtRef = useRef<number | null>(null);
   const hydratedMeetingIdRef = useRef<string | null>(null);
   const summaryId = summary?.id ?? null;
@@ -522,6 +529,10 @@ function SessionRecapTabInner({
         return;
       }
     }
+    // Take the latch AFTER the synchronous precondition/validation returns
+    // above (those exit without a job, so they must not hold it) and before any
+    // state mutation or the invoke. A second click in the same tick fails here.
+    if (!regenLatchRef.current.claim()) return;
     localConfigDirtyRef.current = true;
     generationBaselineCreatedAtRef.current = summary?.createdAt ?? null;
     setRegenBusy(true);
@@ -545,9 +556,14 @@ function SessionRecapTabInner({
       generationBaselineCreatedAtRef.current = null;
       setError(typeof e === 'string' && e ? e : 'Could not start recap generation. Try again.');
       setRegenBusy(false);
+      regenLatchRef.current.release();
       return;
     }
+    // Job started (completion arrives via `summary-complete`); free the latch so
+    // a later deliberate Regenerate works — the button stays disabled meanwhile
+    // via `phase === 'summarizing'`.
     setRegenBusy(false);
+    regenLatchRef.current.release();
   };
 
   const setSummaryLanguage = async (code: string) => {
