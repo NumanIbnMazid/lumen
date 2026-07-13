@@ -139,6 +139,18 @@ fn emit_speaker_updated(meeting_id: &str) {
     }
 }
 
+/// Distinct from `speaker-updated` (which fires on every committed turn and is
+/// throttled by the frontend while live — LUM-0101 G1). This fires ONLY when two
+/// clusters actually merged (a vendor re-label heal or print-overlap consolidation),
+/// which happens at most a handful of times per session. The frontend always
+/// polls on this event, live or not, so an already-rendered row's speaker label
+/// heals in place instead of staying wrong until the recording stops.
+fn emit_speaker_heal(meeting_id: &str) {
+    if let Some(app) = SPEAKER_EVENT_APP.get() {
+        let _ = app.emit("speaker-heal", meeting_id.to_string());
+    }
+}
+
 /// One committed final segment to embed.
 #[derive(Debug, Clone)]
 pub struct TurnJob {
@@ -426,9 +438,13 @@ fn worker_loop(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>, rx: R
                     rec.cosine
                 );
                 emit_speaker_updated(buf.meeting_id());
+                if rec.merged.is_some() {
+                    emit_speaker_heal(buf.meeting_id());
+                }
             }
             if buf.consolidate_speaker_clusters() {
                 emit_speaker_updated(buf.meeting_id());
+                emit_speaker_heal(buf.meeting_id());
             }
             continue;
         }
@@ -469,6 +485,9 @@ fn worker_loop(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>, rx: R
                 }
             );
             emit_speaker_updated(buf.meeting_id());
+            if rec.merged.is_some() {
+                emit_speaker_heal(buf.meeting_id());
+            }
         }
 
         // Acoustic consolidation (LUM-0070): vendors re-label one voice
@@ -478,6 +497,7 @@ fn worker_loop(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>, rx: R
         // they are one physical voice — the split heals as evidence lands.
         if buf.consolidate_speaker_clusters() {
             emit_speaker_updated(buf.meeting_id());
+            emit_speaker_heal(buf.meeting_id());
         }
     }
 }
