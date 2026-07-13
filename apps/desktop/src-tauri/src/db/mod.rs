@@ -6433,6 +6433,46 @@ impl DbHandle {
         Ok(name)
     }
 
+    /// Look up a voice-profile id by (case-insensitive) name WITHOUT creating one.
+    /// Unlike [`upsert_voice_profile_by_name`], returns `None` for an unknown name.
+    /// `speaker_rename` uses this to distinguish "rename my own profile" (new or
+    /// own name) from "reassign me onto that existing person" (a DIFFERENT profile
+    /// already owns the name) — so a rename onto an existing name never renames
+    /// (and thereby corrupts) the speaker's current profile into a duplicate
+    /// (LUM-0102). Scoping mirrors `upsert_voice_profile_by_name`: the current
+    /// actor's profile first, then an orphan (unclaimed) one.
+    pub fn find_voice_profile_id_by_name(&self, name: &str) -> Result<Option<String>, DbError> {
+        let cleaned = name.trim();
+        if cleaned.is_empty() {
+            return Ok(None);
+        }
+        let stamp_uid = voice_library_stamp_user_id();
+        let conn = self.conn.lock().unwrap();
+        if let Some(ref uid) = stamp_uid {
+            let mut stmt = conn.prepare(
+                "SELECT id FROM voice_profile \
+                 WHERE lower(name) = lower(?1) AND user_id = ?2 AND deleted_at IS NULL \
+                 ORDER BY created_at ASC LIMIT 1",
+            )?;
+            if let Some(id) = stmt
+                .query_row(params![cleaned, uid], |row| row.get::<_, String>(0))
+                .optional()?
+            {
+                return Ok(Some(id));
+            }
+        }
+        let mut stmt = conn.prepare(
+            "SELECT id FROM voice_profile \
+             WHERE lower(name) = lower(?1) \
+               AND (user_id IS NULL OR TRIM(COALESCE(user_id, '')) = '') \
+               AND deleted_at IS NULL \
+             ORDER BY created_at ASC LIMIT 1",
+        )?;
+        Ok(stmt
+            .query_row(params![cleaned], |row| row.get::<_, String>(0))
+            .optional()?)
+    }
+
     pub fn upsert_voice_profile_by_name(&self, name: &str) -> Result<String, DbError> {
         let cleaned = name.trim();
         if cleaned.is_empty() {
@@ -10615,6 +10655,62 @@ mod overlapping_schema_migration_tests {
             read(&db),
             ("OffWins".to_string(), 7),
             "OFF path applies unconditionally, row_version unchanged"
+        );
+    }
+
+    #[test]
+    fn find_voice_profile_id_by_name_detects_collision_without_creating() {
+        use super::DbHandle;
+        let db = DbHandle::open_in_memory().unwrap();
+        // Insert ORPHAN (user_id NULL) profiles directly, NOT via the
+        // session-scoped `upsert_voice_profile_by_name`. `find`'s orphan fallback
+        // matches them regardless of whatever global supabase_auth session a
+        // concurrent test has active, and each test has its own in-memory DB — so
+        // this stays deterministic without touching (or racing on) shared session state.
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO voice_profile (id, name, created_at) VALUES ('vp-bob', 'Bob', 1000)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO voice_profile (id, name, created_at) VALUES ('vp-alice', 'Alice', 1001)",
+                [],
+            )
+            .unwrap();
+        }
+        // Unknown name → None (so speaker_rename renames in place, never creates).
+        assert_eq!(db.find_voice_profile_id_by_name("Carol").unwrap(), None);
+        // Existing name resolves to the RIGHT profile, case-insensitively — this is
+        // what lets speaker_rename tell "rename Bob's profile to Carol" (None → in
+        // place) apart from "Bob is actually Alice" (Some(alice) ≠ bob → reassign,
+        // NOT rename Bob's profile into a second "Alice") — LUM-0102.
+        assert_eq!(
+            db.find_voice_profile_id_by_name("Alice")
+                .unwrap()
+                .as_deref(),
+            Some("vp-alice")
+        );
+        assert_eq!(
+            db.find_voice_profile_id_by_name("  aLiCe ")
+                .unwrap()
+                .as_deref(),
+            Some("vp-alice")
+        );
+        assert_eq!(
+            db.find_voice_profile_id_by_name("Bob").unwrap().as_deref(),
+            Some("vp-bob")
+        );
+        // Pure lookup never creates a row.
+        let count: i64 = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row("SELECT COUNT(*) FROM voice_profile", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(
+            count, 2,
+            "find_voice_profile_id_by_name must not create profiles"
         );
     }
 

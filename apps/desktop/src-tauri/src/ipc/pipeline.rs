@@ -663,9 +663,26 @@ pub fn speaker_rename(
         let speaker_before = db.get_speaker(&speaker_id).map_err(|e| e.to_string())?;
         let profile_id = if let Some(ref sp) = speaker_before {
             if let Some(existing_vp) = sp.voice_profile_id.as_ref().filter(|id| !id.is_empty()) {
-                db.update_voice_profile_display_name(existing_vp, trimmed)
-                    .map_err(|e| e.to_string())?;
-                existing_vp.clone()
+                // The speaker is already linked to a profile. If the typed name
+                // belongs to a DIFFERENT existing profile, the user is reassigning
+                // this speaker to that person (the SC2 "merge with X" confirm), NOT
+                // renaming their own profile — so link to the target and let the
+                // downstream enroll attach THIS session's prints to it. Renaming
+                // `existing_vp` in place here would corrupt it into a duplicate of
+                // the target and mislabel the real owner in future sessions
+                // (LUM-0102). Only rename in place for a brand-new name (or the
+                // profile's own name — a no-op).
+                match db
+                    .find_voice_profile_id_by_name(trimmed)
+                    .map_err(|e| e.to_string())?
+                {
+                    Some(target) if &target != existing_vp => target,
+                    _ => {
+                        db.update_voice_profile_display_name(existing_vp, trimmed)
+                            .map_err(|e| e.to_string())?;
+                        existing_vp.clone()
+                    }
+                }
             } else {
                 db.upsert_voice_profile_by_name(trimmed)
                     .map_err(|e| e.to_string())?
