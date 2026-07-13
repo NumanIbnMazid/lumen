@@ -38,7 +38,12 @@ while IFS= read -r -d '' mp3; do
   dir="$(basename "$(dirname "$mp3")")"
   truth="$(truth_from_name "$dir")"
   [ -z "$truth" ] && continue
-  wav="$OUT/$(echo "$dir" | tr ' /' '__').wav"
+  # Cache key MUST include $SECS: the wav is a $SECS-second cut, so a prior run at a
+  # different window (e.g. a 120s cut) left a truncated wav that `[ -f ]` would silently
+  # reuse — under-counting speakers who first talk after the stale window (this exact
+  # stale-120s reuse made the 3-speaker Bengali clip mis-report as 2 despite a healthy
+  # 3=3 engine). Keying on $SECS makes each window its own cache entry.
+  wav="$OUT/$(echo "$dir" | tr ' /' '__')-${SECS}s.wav"
   [ -f "$wav" ] || ffmpeg -y -i "$mp3" -t "$SECS" -ac 1 -ar 16000 "$wav" >/dev/null 2>&1
 
   # Pull the harness counts. `consolidated(LUM-0070)` is the SHIPPABLE count — the
