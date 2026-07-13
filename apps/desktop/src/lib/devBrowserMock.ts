@@ -354,6 +354,8 @@ type SimFinalRow = {
   speaker_id: string;
   created_at: number;
   text: string;
+  speaker_updated_at?: number;
+  speaker_update_reason?: string;
 };
 
 type SimState = {
@@ -457,7 +459,14 @@ function healLastSpeaker(toSpeakerId?: string): string | null {
   if (!last) return null;
   const target =
     toSpeakerId ?? SIM_SPEAKERS[(SIM_SPEAKERS.indexOf(last.speaker_id) + 1) % SIM_SPEAKERS.length];
-  const healed: SimFinalRow = { ...last, speaker_id: target ?? last.speaker_id };
+  const healed: SimFinalRow = {
+    ...last,
+    speaker_id: target ?? last.speaker_id,
+    // Faithful to the real acoustic-heal path, which stamps this reason so the
+    // frontend shows the "auto-corrected" marker (LUM-0101 G2).
+    speaker_updated_at: BASE + sim.durationMs,
+    speaker_update_reason: 'acoustic_relabel_heal',
+  };
   sim.finals.set(healed.id, healed);
   sim.sinceQueue.push(healed);
   emitEvent('speaker-heal', LIVE_MEETING_ID);

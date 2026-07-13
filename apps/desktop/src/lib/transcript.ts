@@ -18,6 +18,35 @@ export interface Sentence {
 const SENTENCE_END = /[.!?](?:["'”’])?\s*$/;
 
 /**
+ * `speaker_update_reason` values the engine writes when it AUTOMATICALLY heals a
+ * mislabeled row — a vendor re-label that acoustic recognition corrected, or a
+ * cluster consolidation (LUM-0101 G1/G2). Deliberately an allowlist (not a
+ * denylist of `manual_*`): a manual rename/assign/merge the user performed
+ * themselves is not a surprise to reveal, so it must NEVER trigger the
+ * "auto-corrected" affordance — only the engine's own silent swaps do.
+ * Mirrors the reason strings in `speaker_engine/mod.rs` + `live_transcript_buffer.rs`.
+ */
+export const AUTO_HEAL_REASONS: ReadonlySet<string> = new Set([
+  'acoustic_relabel_heal',
+  'voice_library_wire_redirect',
+  'voice_library_overlap_redirect',
+  'print_overlap_consolidation',
+]);
+
+/**
+ * True when this sentence's speaker was changed by the engine's automatic heal
+ * (not by a manual user correction) — drives the subtle "auto-corrected" marker
+ * so the otherwise-silent live relabel is legible (the owner's #1 confusion:
+ * a row labelled wrong that later corrects itself).
+ */
+export function isAutoHealedSentence(sentence: {
+  speakerUpdateReason: string | null;
+}): boolean {
+  const reason = sentence.speakerUpdateReason;
+  return reason != null && AUTO_HEAL_REASONS.has(reason);
+}
+
+/**
  * Build a display sentence list with the in-flight partial on the bottom row.
  * Completed finals are never rewritten; an incomplete trailing final is omitted
  * while its partial streams (see {@link resolveTailViewState}).
