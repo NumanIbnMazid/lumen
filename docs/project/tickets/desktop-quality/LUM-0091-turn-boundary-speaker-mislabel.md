@@ -63,6 +63,25 @@ lever is **segmentation hop/window + short-turn handling** (LUM-0068), NOT the a
 build a 2s-turn file (jfk + a cached single-speaker clip) and run `LUMEN_EVAL_WAV=… LUMEN_EVAL_RTTM=…
 LUMEN_EVAL_SEG=pyannote cargo test threshold_eval -- --ignored --nocapture`.
 
+## Committed reproducible guard (loopdriver iter 58) — `scripts/der-shortturn-benchmark.sh`
+
+The one-off 2s-turn repro is now a committed, parameterised script (`scripts/der-shortturn-benchmark.sh [TURN_S] [N_TURNS]`,
+default 2.0s × 10) that builds the alternating single-speaker file + exact RTTM from jfk + the cached
+inaugural (same sources/pattern as `der-real-benchmark.sh`) and scores it through the shippable pipeline.
+**Baseline confirmed at the current shipping config (seg=pyannote, ResNet34-LM):**
+- clean-reference embedder (given exact segments): **B3-F1 1.000** → embedder/threshold are NOT the problem.
+- full pipeline: **6 of 10 turns survive segmentation, pipeline B3-F1 0.800** — reproduces the iter-27 number.
+
+**Identified lever (root, `speaker_engine/segmentation.rs`):** `MIN_TURN_SAMPLES = 19_200` (1.2 s) drops any
+segmented run shorter than 1.2 s, and windows are **non-overlapping** (10 s) so a short turn straddling a
+window edge splits into two sub-1.2 s halves and is dropped entirely. Both cost short/leading turns.
+**NEXT (delicate — measure, don't guess):** try lowering `MIN_TURN_SAMPLES` (e.g. 1.2 s → 0.8 s) and/or
+overlapping windows; after EACH change re-run this guard (short-turn B3-F1 should rise) AND
+`der-real-benchmark.sh` (normal-turn must STAY 1.000) AND `diarization-benchmark.sh 900`
+(clean-cluster counts must not regress — the embedder is unreliable on very short windows, so lowering the
+floor can trade dropped-turns for mis-embedded fragments; only keep a change that improves short-turn
+WITHOUT regressing the clean cases).
+
 ## Fork direction reproduced + measured (loopdriver iter 10, LUM-0094 harness)
 
 `der_eval::headless_turn_boundary_mislabel_forks` scripts the exact symptom: speaker A talks (→ authority
