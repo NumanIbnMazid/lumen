@@ -1,7 +1,12 @@
 import { type Ref, memo, useLayoutEffect, useRef } from 'react';
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import { speakerCaptionName } from '../lib/speakerDisplay.js';
-import { type Sentence, type SpeakerChrome, isAutoHealedSentence, speakerColor } from '../lib/transcript.js';
+import {
+  type Sentence,
+  type SpeakerChrome,
+  isAutoHealedSentence,
+  speakerColor,
+} from '../lib/transcript.js';
 import { patchTailTextContent, transcriptSentenceTextClass } from '../lib/transcriptRowUi.js';
 import {
   type TailViewState,
