@@ -211,15 +211,12 @@ impl RecordingHandle {
         // the server still serving the CAM++-era 0.70 long after LUM-0071 dropped
         // the catalog default to 0.45 — the recalibration never reached the
         // device. Set it in `~/.lumen/.env` (e.g. `=0.45`) to test the new floor.
-        let acoustic_match_threshold = std::env::var("LUMEN_ACOUSTIC_MATCH_THRESHOLD")
-            .ok()
-            .and_then(|s| s.trim().parse::<f32>().ok())
-            .or_else(|| {
-                crate::cloud::entitlements::trusted_config()
-                    .and_then(|c| c.acoustic_match_threshold)
-                    .map(|t| t as f32)
-            })
-            .unwrap_or(crate::speaker_engine::gates::MIN_ACOUSTIC_COSINE_FOR_MATCH);
+        let acoustic_env = std::env::var("LUMEN_ACOUSTIC_MATCH_THRESHOLD").ok();
+        let acoustic_match_threshold = resolve_acoustic_match_threshold(
+            acoustic_env.as_deref(),
+            crate::cloud::entitlements::trusted_config().and_then(|c| c.acoustic_match_threshold),
+            crate::speaker_engine::gates::MIN_ACOUSTIC_COSINE_FOR_MATCH,
+        );
         log::info!(
             "[lumen] acoustic match floor: {acoustic_match_threshold:.2} \
              (env override > managed config > compiled {:.2})",
@@ -558,6 +555,26 @@ impl RecordingHandle {
     }
 }
 
+/// Resolve the acoustic match-threshold cosine floor from its precedence chain:
+/// env override (`LUMEN_ACOUSTIC_MATCH_THRESHOLD`) > managed config > compiled
+/// default. Extracted + tested because this exact chain silently broke on-device
+/// speaker matching once (2026-07-11 field regression, LUM-0071): the server kept
+/// serving a stale CAM++-era 0.70 long after the catalog default dropped to 0.45,
+/// and the env override is the on-device escape hatch. Its precedence and
+/// parse-tolerance must not regress — a malformed env value is ignored (falls
+/// through to managed/compiled), never aborting the session. `SpeakerEngine`
+/// re-clamps the result to its sane band, so this stays a pure selection.
+fn resolve_acoustic_match_threshold(
+    env_raw: Option<&str>,
+    managed: Option<f64>,
+    compiled: f32,
+) -> f32 {
+    env_raw
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .or_else(|| managed.map(|t| t as f32))
+        .unwrap_or(compiled)
+}
+
 /// Resample mono i16 samples from `native_rate` Hz to 16 000 Hz (f32 output).
 ///
 /// Linear interpolation — sufficient for voice at 16 kHz (used by Speechmatics streaming).
@@ -584,6 +601,53 @@ pub fn resample_to_16k(samples: &[i16], native_rate: u32) -> Vec<f32> {
         pos += step;
     }
     out
+}
+
+#[cfg(test)]
+mod acoustic_threshold_tests {
+    use super::resolve_acoustic_match_threshold;
+
+    // Exactly-representable f32 values so equality is unambiguous.
+    const COMPILED: f32 = 0.25;
+
+    #[test]
+    fn env_override_wins_over_managed_and_compiled() {
+        // The 2026-07-11 escape hatch: a device value must beat a stale server one.
+        assert_eq!(
+            resolve_acoustic_match_threshold(Some(" 0.5 "), Some(0.75), COMPILED),
+            0.5
+        );
+    }
+
+    #[test]
+    fn managed_config_used_when_no_env() {
+        assert_eq!(
+            resolve_acoustic_match_threshold(None, Some(0.75), COMPILED),
+            0.75
+        );
+    }
+
+    #[test]
+    fn compiled_default_when_neither_present() {
+        assert_eq!(
+            resolve_acoustic_match_threshold(None, None, COMPILED),
+            COMPILED
+        );
+    }
+
+    #[test]
+    fn malformed_env_is_ignored_never_aborts() {
+        // A bad env value falls through to managed…
+        assert_eq!(
+            resolve_acoustic_match_threshold(Some("abc"), Some(0.75), COMPILED),
+            0.75
+        );
+        // …and to the compiled default when managed is also absent.
+        assert_eq!(
+            resolve_acoustic_match_threshold(Some(""), None, COMPILED),
+            COMPILED
+        );
+    }
 }
 
 #[cfg(test)]
