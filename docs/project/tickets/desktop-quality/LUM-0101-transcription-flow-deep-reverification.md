@@ -122,6 +122,17 @@ LUM-0088/0090 (live vendor harness — owner-gated), `NEEDS_OWNER.md`
   `resolve_acoustic_match_threshold()` + 4 unit tests. This is the EXACT chain that silently regressed on
   2026-07-11 (LUM-0071: server served a stale 0.70; the env override is the on-device escape hatch),
   previously untested inline — now precedence + malformed-env tolerance are regression-locked. `cargo test` green.
+- **Record-start flow sweep (iter 52):** the owner-named "record window" start path is ROBUST — no bug.
+  Frontend `useRecording.start` has a synchronous `startingInFlight`/`stoppingInFlight` re-entrancy latch
+  (set before any await, so a Record double-click can't fire two `start_recording`/`open_pulse_window`),
+  cleans up on failure (stops the recording it started; `open_pulse_window` failure → stop + idle), and
+  recovers from "already recording" by re-syncing to the live meeting. Rust `start_recording` guards with
+  `AudioError::AlreadyRecording`. The dual kickoff paths (Rust `start_recording` kickoff + the idempotent
+  `start_transcription` fallback) are both gated by the atomic `try_begin_kickoff` latch
+  (`active_backend().is_some() || kickoff_in_flight` swap) → no duplicate live session / WS handshake.
+  **Regression-lock shipped:** that concurrency-critical latch was UNTESTED; added 3 unit tests (first caller
+  wins while in-flight; `end_kickoff` re-arms when no backend came up = the retry path; a live backend still
+  blocks a second kickoff after `end_kickoff`). `cargo test` green.
 
 ## BLOCKED — needs the owner (mirror in NEEDS_OWNER.md)
 - **B1 — real live session:** clicking the actual desktop record button with real mic/system audio + real
