@@ -955,17 +955,30 @@ fn persist_speakers_result(
     app: Option<&tauri::AppHandle>,
 ) {
     let mut ui_refresh = false;
+    let mut healed = false;
     if let Some(buf) = live_buffer {
         // The engine accumulates every print this session; flush carries them
         // into SQLite inside the transcript document, so no raw-payload
         // replay queue is needed (brief 0024 phase 3).
-        ui_refresh |= apply_speakers_result_to_live_buffer(v, meeting_id, db, buf);
+        let outcome = apply_speakers_result_to_live_buffer(v, meeting_id, db, buf);
+        ui_refresh |= outcome.changed;
+        healed |= outcome.healed;
     } else {
         ui_refresh |= persist_speakers_result_db(v, meeting_id, db);
     }
     if ui_refresh {
         if let Some(app) = app {
             emit_nonblocking(app, "speaker-updated", meeting_id.to_string());
+            // A vendor-print recognition/consolidation merge reassigned
+            // already-committed rows to a different speaker. `speaker-updated`
+            // is a no-op while live (anti-flicker), so without a distinct
+            // `speaker-heal` the healed row would stay mislabeled until the
+            // recording stops — the exact G1 defect, previously only fixed on
+            // the acoustic-embedding path (embedding_worker.rs), not this
+            // Speechmatics SpeakersResult path (LUM-0091/0101, iter62).
+            if healed {
+                emit_nonblocking(app, "speaker-heal", meeting_id.to_string());
+            }
         }
     }
 }
@@ -1053,16 +1066,28 @@ fn wire_label_recognition_allowed(db: &DbHandle, profile_id: &str, identifiers: 
     false
 }
 
+/// Result of folding a `SpeakersResult` into the live buffer.
+/// `changed` = the live buffer changed at all (a UI refresh is warranted).
+/// `healed`  = a merge REASSIGNED already-committed rows to a different speaker
+/// (recognition redirect or consolidation), so the frontend must poll delta even
+/// while live — `speaker-updated` alone is suppressed during live (LUM-0091/0101).
+#[derive(Default)]
+struct SpeakersApplyOutcome {
+    changed: bool,
+    healed: bool,
+}
+
 fn apply_speakers_result_to_live_buffer(
     v: &Value,
     _meeting_id: &str,
     db: &Arc<DbHandle>,
     buf: &LiveTranscriptBuffer,
-) -> bool {
+) -> SpeakersApplyOutcome {
     let Some(items) = v["speakers"].as_array() else {
-        return false;
+        return SpeakersApplyOutcome::default();
     };
     let mut changed = false;
+    let mut healed = false;
     for item in items {
         let Some(label) = item["label"].as_str() else {
             continue;
@@ -1094,6 +1119,7 @@ fn apply_speakers_result_to_live_buffer(
                     )
                 {
                     changed = true;
+                    healed = true; // recognition merge reassigned committed rows
                     for ident in &identifiers {
                         if let Err(e) =
                             db.insert_voice_profile_identifier(pid, "speechmatics", ident)
@@ -1166,6 +1192,7 @@ fn apply_speakers_result_to_live_buffer(
             RecognitionSource::PrintOverlap,
         ) {
             changed = true;
+            healed = true; // recognition merge reassigned committed rows
         }
         for ident in &identifiers {
             if let Err(e) = db.insert_voice_profile_identifier(&vp_id, "speechmatics", ident) {
@@ -1187,8 +1214,9 @@ fn apply_speakers_result_to_live_buffer(
     // guards inside the engine ensure two distinct people never collapse.
     if buf.consolidate_speaker_clusters() {
         changed = true;
+        healed = true; // consolidation folded clusters, reassigning committed rows
     }
-    changed
+    SpeakersApplyOutcome { changed, healed }
 }
 
 fn persist_speakers_result_db(v: &Value, meeting_id: &str, db: &Arc<DbHandle>) -> bool {
@@ -1379,11 +1407,21 @@ fn emit_segment(
         // wire label on the word stream, apply the enrolled name. The engine
         // still refuses a second cluster claiming the same profile.
         let mut speaker_meta_changed = is_new_speaker;
-        if try_apply_wire_label_name_on_final(db, buf, speaker_label.as_deref()) {
+        // A wire-label recognition here can REASSIGN this label's already-committed
+        // rows to the enrolled speaker (a merge/heal), distinct from `is_new_speaker`
+        // (a brand-new cluster on this final, nothing to heal).
+        let healed = try_apply_wire_label_name_on_final(db, buf, speaker_label.as_deref());
+        if healed {
             speaker_meta_changed = true;
         }
         if speaker_meta_changed {
             emit_nonblocking(app, "speaker-updated", meeting_id.to_string());
+            // `speaker-updated` is suppressed while live; a recognition merge must
+            // also fire `speaker-heal` so the mislabeled prior rows heal live and
+            // not only after stop (LUM-0091/0101, iter62).
+            if healed {
+                emit_nonblocking(app, "speaker-heal", meeting_id.to_string());
+            }
         }
         emit_nonblocking(
             app,
@@ -2234,7 +2272,7 @@ mod tests {
         let poll2 = serde_json::json!({
             "speakers": [{ "label": "S7", "speaker_identifiers": ["p1", "p2", "p3"] }]
         });
-        let changed = apply_speakers_result_to_live_buffer(&poll2, "m-poll", &db, &buffer);
+        let changed = apply_speakers_result_to_live_buffer(&poll2, "m-poll", &db, &buffer).changed;
         assert!(changed, "consolidation must report a change");
 
         assert_eq!(
@@ -2356,7 +2394,8 @@ mod tests {
                 "speaker_identifiers": ["early-print-a", "early-print-b"]
             }]
         });
-        let changed = apply_speakers_result_to_live_buffer(&payload, "m-cross-early", &db, &buffer);
+        let changed =
+            apply_speakers_result_to_live_buffer(&payload, "m-cross-early", &db, &buffer).changed;
         assert!(
             changed,
             "SpeakersResult before first word must still recognize"
@@ -2394,9 +2433,17 @@ mod tests {
                 "speaker_identifiers": ["new-session-print-a", "new-session-print-b"]
             }]
         });
-        let changed =
+        let outcome =
             apply_speakers_result_to_live_buffer(&payload, "m-cross-session", &db, &buffer);
-        assert!(changed, "wire-label echo must trigger recognition");
+        assert!(outcome.changed, "wire-label echo must trigger recognition");
+        // The recognition reassigns this label's already-committed rows to the
+        // enrolled speaker — a merge — so it MUST flag `healed` so the caller
+        // fires `speaker-heal` and the mislabel heals live, not only after stop
+        // (LUM-0091/0101 iter62: the Speechmatics path previously missed this).
+        assert!(
+            outcome.healed,
+            "wire-label recognition merge must signal a heal"
+        );
         let sp = buffer.snapshot_speakers();
         let alice = sp
             .iter()
@@ -2459,7 +2506,8 @@ mod tests {
                 "speaker_identifiers": ["session2-print-a", "session2-print-b"]
             }]
         });
-        let changed = apply_speakers_result_to_live_buffer(&payload, "m-min-enroll", &db, &buffer);
+        let changed =
+            apply_speakers_result_to_live_buffer(&payload, "m-min-enroll", &db, &buffer).changed;
         assert!(
             changed,
             "user-confirmed profile with one stored print must recognise cross-session"
@@ -2691,7 +2739,8 @@ mod tests {
                 ]
             }]
         });
-        let changed = apply_speakers_result_to_live_buffer(&payload, "m-overlap", &db, &buffer);
+        let changed =
+            apply_speakers_result_to_live_buffer(&payload, "m-overlap", &db, &buffer).changed;
         assert!(changed, "multi-print overlap must allow auto-recognition");
         let sp = buffer.snapshot_speakers();
         let s1 = sp.iter().find(|s| s.label == "S1").expect("S1");
