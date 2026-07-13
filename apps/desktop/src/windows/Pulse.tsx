@@ -408,8 +408,14 @@ export function Pulse() {
 
   const toggleMute = async () => {
     const next = !muted;
-    setMuted(next);
-    await invokeWithFeedback<void>('mute_audio', { muted: next });
+    setMuted(next); // optimistic — the ~100ms recording-state heartbeat confirms it
+    const r = await invokeWithFeedback<void>('mute_audio', { muted: next });
+    // If the IPC failed, the recorder never changed state, so revert the
+    // optimistic flip — otherwise a mute privacy control can read "muted" while
+    // audio is still captured. The heartbeat re-syncs during recording, but not
+    // in the start/stop gaps where it isn't ticking; the guard avoids clobbering
+    // a newer heartbeat/toggle that already moved `muted` past our value.
+    if (!r.ok) setMuted((cur) => (cur === next ? !next : cur));
   };
 
   return (
