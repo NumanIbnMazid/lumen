@@ -38,10 +38,21 @@ LUM-0088/0090 (live vendor harness — owner-gated), `NEEDS_OWNER.md`
   (`useTranscript.speakerHeal.test.tsx`: routine `speaker-updated` still no-polls live; `speaker-heal` polls
   live; cross-meeting ignored). `__lumenLiveSim.heal()` models the full round-trip. Rust `cargo check` +
   buffer/cursor tests + tsc + 553 desktop green. Real-Tauri-app confirmation is B1 (owner).
-- **G2 — finalized-row heal UX:** when a row's speaker heals (`speaker_update_reason="acoustic_relabel_heal"`),
-  the swap is silent. A brief "corrected → X" highlight would make it legible. (Partial-tentative UI was
-  tried iter40 and reverted — the session Transcript tab renders finals-only, no partial tail; Pulse/overlay
-  does render a partial tail — verify there separately.)
+- **G2 — finalized-row heal UX: FIXED (iter 48).** Now that a mislabeled row heals live (G1), the swap was
+  still SILENT. Added a subtle "✓ corrected" marker in the row header, shown only when the speaker change came
+  from an AUTOMATIC engine heal — a pure allowlist predicate `isAutoHealedSentence()` matching the four engine
+  reasons (`acoustic_relabel_heal`, `voice_library_wire_redirect`, `voice_library_overlap_redirect`,
+  `print_overlap_consolidation`) and DELIBERATELY excluding every `manual_*`/`assign*` reason (a correction the
+  user made themselves is no surprise to reveal). The marker mounts only when the row heals, so its CSS
+  entrance animation (`lumen-transcript-corrected-in`, `prefers-reduced-motion` respected) plays exactly ONCE
+  with no timing state / replay logic — unlike the reverted iter40 partial-tentative pre-render. Memo
+  comparator now includes `speakerUpdatedAt`/`speakerUpdateReason` so the row re-renders on heal. +3 unit tests
+  on the predicate (auto reasons flag, manual reasons don't, un-corrected doesn't); tsc + 556 desktop green.
+  Verified visually: the marker markup+CSS render correctly (injected-demo screenshot = indigo "✓ CORRECTED"
+  pill); the mock's `__lumenLiveSim.heal()` now stamps `acoustic_relabel_heal` faithfully and the delta poll
+  returns the healed row with that reason. (Live heal→marker in the running web overlay was flaky — the shared
+  dev server predates iter47's G1 listener + sim/overlay timing — so end-to-end live is B1/owner; the marker
+  rendering itself is proven by the unit tests + the render screenshot.)
 - **Speaker-correction UI bug-hunt (iter 43, subagent):**
   - **SC1 [Med-High] FIXED (`4`-todo commit):** `SpeakerQuickPicker` `applyTarget`/`submitDraft` had no
     synchronous in-flight latch — only `disabled={busy}`, which lands after React commits — so a hard

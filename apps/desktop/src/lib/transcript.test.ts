@@ -5,6 +5,7 @@ import {
   type Sentence,
   appendSegmentsToSentences,
   groupIntoSentences,
+  isAutoHealedSentence,
   mergePartialIntoSentences,
   sentenceIndexAtPlayhead,
   sentenceIndexAtRecapJump,
@@ -361,5 +362,40 @@ describe('speakerColor', () => {
       'var(--lumen-speaker-line-3)',
     ]);
     expect(new Set(lineColors).size).toBe(4);
+  });
+});
+
+describe('isAutoHealedSentence (LUM-0101 G2)', () => {
+  it('flags every automatic engine-heal reason', () => {
+    for (const reason of [
+      'acoustic_relabel_heal',
+      'voice_library_wire_redirect',
+      'voice_library_overlap_redirect',
+      'print_overlap_consolidation',
+    ]) {
+      expect(isAutoHealedSentence(S({ id: 'a', startMs: 0, endMs: 1, text: 'x', speakerUpdateReason: reason }))).toBe(
+        true
+      );
+    }
+  });
+
+  it('does NOT flag manual user corrections (the user made those — no surprise to reveal)', () => {
+    for (const reason of [
+      'manual_merge',
+      'manual_line_speaker',
+      'manual_live',
+      'manual_meeting_speaker_reassign',
+      'assign_to_voice_profile',
+    ]) {
+      expect(
+        isAutoHealedSentence(S({ id: 'a', startMs: 0, endMs: 1, text: 'x', speakerUpdateReason: reason }))
+      ).toBe(false);
+    }
+  });
+
+  it('does not flag a row that was never speaker-corrected', () => {
+    expect(isAutoHealedSentence(S({ id: 'a', startMs: 0, endMs: 1, text: 'x', speakerUpdateReason: null }))).toBe(
+      false
+    );
   });
 });

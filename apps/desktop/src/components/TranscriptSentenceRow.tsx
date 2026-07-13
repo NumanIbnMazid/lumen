@@ -1,7 +1,7 @@
 import { type Ref, memo, useLayoutEffect, useRef } from 'react';
 import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import { speakerCaptionName } from '../lib/speakerDisplay.js';
-import { type Sentence, type SpeakerChrome, speakerColor } from '../lib/transcript.js';
+import { type Sentence, type SpeakerChrome, isAutoHealedSentence, speakerColor } from '../lib/transcript.js';
 import { patchTailTextContent, transcriptSentenceTextClass } from '../lib/transcriptRowUi.js';
 import {
   type TailViewState,
@@ -146,6 +146,25 @@ function TranscriptSentenceRowInner({
           />
         )}
         {speakerControl}
+        {isAutoHealedSentence(sentence) ? (
+          <span
+            className="lumen-transcript-corrected"
+            title="Speaker was auto-corrected — the engine matched this voice to the right speaker"
+            aria-label="Speaker auto-corrected"
+          >
+            <svg viewBox="0 0 16 16" fill="none" className="h-3 w-3" aria-hidden>
+              <title>Auto-corrected</title>
+              <path
+                d="M13.5 4.5 6.5 11.5 3 8"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+            <span className="lumen-transcript-corrected-text">corrected</span>
+          </span>
+        ) : null}
         <span className="lumen-transcript-turn-colon" style={{ color: accentColor }}>
           :
         </span>
@@ -165,6 +184,10 @@ export const TranscriptSentenceRow = memo(TranscriptSentenceRowInner, (prev, nex
     prev.sentence.id === next.sentence.id &&
     prev.sentence.text === next.sentence.text &&
     prev.sentence.isComplete === next.sentence.isComplete &&
+    // Re-render when the engine heals this row's speaker so the "corrected"
+    // marker appears even if the display name happens to be unchanged (G2).
+    prev.sentence.speakerUpdatedAt === next.sentence.speakerUpdatedAt &&
+    prev.sentence.speakerUpdateReason === next.sentence.speakerUpdateReason &&
     prev.speakerName === next.speakerName &&
     prev.order === next.order &&
     prev.isLatest === next.isLatest &&
