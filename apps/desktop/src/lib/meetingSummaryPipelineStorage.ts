@@ -71,3 +71,30 @@ export function shouldClearPipelineForSummary(
 ): boolean {
   return summaryCreatedAt >= st.startedAt - CREATED_AT_SKEW_MS;
 }
+
+/**
+ * UI reconciliation helper for a fetched summary row while a pipeline banner is active.
+ *
+ * `generationBaselineCreatedAt` is `null` for the first ever recap in a session
+ * (no prior row existed when generation started). In that case ANY fetched row
+ * for the meeting whose `createdAt` falls in the active pipeline window is the
+ * newly completed recap and must clear the banner. Previously the first-ever
+ * path stayed false forever, so a missed
+ * `summary-complete` event could leave "Generating…" visible even while the
+ * recap content had rendered, until the 185s recovery timeout.
+ */
+export function shouldClearPipelineForFetchedSummary(
+  st: PipelineStoredState | null,
+  summaryCreatedAt: number | null | undefined,
+  generationBaselineCreatedAt: number | null
+): boolean {
+  if (!st || typeof summaryCreatedAt !== 'number' || !Number.isFinite(summaryCreatedAt)) {
+    return false;
+  }
+  if (generationBaselineCreatedAt == null)
+    return shouldClearPipelineForSummary(st, summaryCreatedAt);
+  return (
+    summaryCreatedAt > generationBaselineCreatedAt &&
+    shouldClearPipelineForSummary(st, summaryCreatedAt)
+  );
+}

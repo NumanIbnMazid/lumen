@@ -19,7 +19,7 @@ import { presentAppError } from '../lib/globalErrorHandlers.js';
 import {
   clearPipelineState,
   readPipelineState,
-  shouldClearPipelineForSummary,
+  shouldClearPipelineForFetchedSummary,
   writePipelineState,
 } from '../lib/meetingSummaryPipelineStorage.js';
 import { createSingleFlight } from '../lib/singleFlight.js';
@@ -298,14 +298,7 @@ function SessionRecapTabInner({
 
         const stored = readPipelineState(meetingId);
         const baselineCreatedAt = generationBaselineCreatedAtRef.current;
-        const hasNewSummarySinceStart =
-          row && baselineCreatedAt != null ? row.createdAt > baselineCreatedAt : false;
-        if (
-          row &&
-          stored &&
-          hasNewSummarySinceStart &&
-          shouldClearPipelineForSummary(stored, row.createdAt)
-        ) {
+        if (shouldClearPipelineForFetchedSummary(stored, row?.createdAt, baselineCreatedAt)) {
           clearPipelineState(meetingId);
           setPhase('idle');
           generationBaselineCreatedAtRef.current = null;
