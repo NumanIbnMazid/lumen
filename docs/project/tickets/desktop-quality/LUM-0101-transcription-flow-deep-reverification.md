@@ -110,6 +110,18 @@ LUM-0088/0090 (live vendor harness — owner-gated), `NEEDS_OWNER.md`
   `vendor_matches()` helper (trim + case-insensitive) mirroring the rest of the tree, applied at the dispatch
   guard. +2 Rust unit tests (case/whitespace variants match; other vendors don't). `cargo test` green.
   (The live dashboard round-trip that would exercise this end-to-end is B1/owner.)
+- **Managed speaker-config across vendors (iter 51): investigated → NOT a bug (by design).** The iter-50 lead
+  (managed `speaker_threshold`/`max_speakers` passed only to `start_speechmatics`, not relay/elevenlabs) is
+  correct: `speaker_threshold` (0.6–0.95) is explicitly a **Speechmatics vendor-diarization knob** (`types.rs`
+  doc; consumed at `speechmatics.rs:471`) and `max_speakers` is likewise a Speechmatics diarization hint. The
+  VENDOR-INDEPENDENT speaker identity (`speaker_identity_source="local"` + `acoustic_match_threshold`) is
+  applied to the `SpeakerEngine` in `audio/mod.rs` at buffer creation (recording start), BEFORE and
+  independent of which vendor streamer is dispatched — so a managed Soniox/ElevenLabs user gets the same
+  acoustic threshold as Speechmatics. No gap. **Hardening shipped:** extracted the acoustic-threshold
+  precedence chain (env override > managed config > compiled default) into a pure
+  `resolve_acoustic_match_threshold()` + 4 unit tests. This is the EXACT chain that silently regressed on
+  2026-07-11 (LUM-0071: server served a stale 0.70; the env override is the on-device escape hatch),
+  previously untested inline — now precedence + malformed-env tolerance are regression-locked. `cargo test` green.
 
 ## BLOCKED — needs the owner (mirror in NEEDS_OWNER.md)
 - **B1 — real live session:** clicking the actual desktop record button with real mic/system audio + real
