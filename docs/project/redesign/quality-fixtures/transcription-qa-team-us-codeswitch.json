@@ -1,0 +1,38 @@
+{
+  "fixtureId": "transcription-smoke-team-us-codeswitch",
+  "description": "Team-plan code-switch (Bengali + English mixed within segments) smoke fixture — the owner's 'code-switching = any mixed languages' requirement. Exercises the metrics when English words (lowercased) and Bengali words (caseless) coexist in one utterance. Replace hypothesis/timestamps with a live mixed-language vendor capture during release QA.",
+  "plan": "team",
+  "region": "us1",
+  "language": "bn-en",
+  "latencyMode": "balanced",
+  "accuracyMode": "enhanced",
+  "segments": [
+    {
+      "id": "seg-1",
+      "reference": "চলো আমাদের standup মিটিং শুরু করি",
+      "hypothesis": "চলো আমাদের standup মিটিং শুরু করি",
+      "audioEndMs": 900,
+      "captionFinalizedAtMs": 1650
+    },
+    {
+      "id": "seg-2",
+      "reference": "please recording টা শুরু করে দাও",
+      "hypothesis": "please recording টা শুরু করে দিন",
+      "audioEndMs": 2300,
+      "captionFinalizedAtMs": 3080
+    },
+    {
+      "id": "seg-3",
+      "reference": "speaker identification ঠিকমতো কাজ করছে কিনা check করো",
+      "hypothesis": "speaker identification ঠিকমতো কাজ করছে কিনা check করো",
+      "audioEndMs": 3600,
+      "captionFinalizedAtMs": 4450
+    }
+  ],
+  "thresholds": {
+    "maxWer": 0.1,
+    "maxCer": 0.1,
+    "maxP50LatencyMs": 850,
+    "maxP95LatencyMs": 950
+  }
+}

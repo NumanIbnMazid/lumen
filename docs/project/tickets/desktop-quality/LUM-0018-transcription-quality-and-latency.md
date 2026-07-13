@@ -63,6 +63,12 @@ No schema changes.
   (the Bengali fixture confirms the WER/CER metrics compute sensibly on non-Latin, caseless script — a single
   word substitution yields a small non-zero WER/CER, not NaN/Infinity, since `wordErrorRate`/`characterErrorRate`
   guard the empty-reference case). `pnpm transcription:qa:test` 27 green. Live (real vendor) captures remain B1.
+- **Code-switch fixture added (iter 61):** `transcription-qa-team-us-codeswitch.json` mixes Bengali + English
+  WITHIN each segment (the owner's "code-switching = any mixed languages" requirement). Result: WER 0.034 /
+  CER 0.013 / p50 780 / p95 843 — PASS. Confirms `normalizeTranscript` is code-switch-safe END-TO-END (not just
+  the unit test): `.toLowerCase()` folds the English words while leaving Bengali (caseless) intact, and
+  `[^\p{L}\p{N}\s']` preserves both scripts' letters while stripping punctuation, so mixed utterances word-split
+  + edit-distance correctly. Harness now 5 fixtures, `pnpm transcription:qa` exits 0.
 - [x] Relevant app typechecks pass; no app TypeScript/Rust runtime code changed in this harness slice.
 - [x] Relevant unit/integration tests pass.
 - [x] User-facing error/loading/empty states are clear where UI is touched; no UI touched.
