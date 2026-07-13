@@ -82,6 +82,30 @@ overlapping windows; after EACH change re-run this guard (short-turn B3-F1 shoul
 floor can trade dropped-turns for mis-embedded fragments; only keep a change that improves short-turn
 WITHOUT regressing the clean cases).
 
+## Lever measured + REJECTED (loopdriver iter 59) — the 1.2 s floor is correctly calibrated
+
+Tested the `MIN_TURN_SAMPLES` / `MIN_EMBED_SAMPLES` floor against the guard (measured, not guessed):
+1. **Lower `MIN_TURN_SAMPLES` only (1.2 s → 0.8 s):** segmentation emitted **9** turns (up from 6), but the
+   embedder still embedded **6** — its own `MIN_EMBED_SAMPLES` gate re-dropped the 3 extra 0.8-1.2 s turns.
+   Pipeline B3-F1 **unchanged at 0.800**. ⇒ the segmentation floor is slaved to the embedder floor; lowering
+   it alone is a NO-OP.
+2. **Lower BOTH floors (→ 0.8 s):** all 9 short turns now embedded, but short-turn B3-F1 **REGRESSED
+   0.800 → 0.723**, AND normal-turn `der-real-benchmark.sh` **REGRESSED 1.000 → 0.919** (more short
+   segmentation fragments survive on normal audio too, and they embed unreliably → misclustering). ⇒ the
+   1.2 s floor is PRINCIPLED — sub-1.2 s turns genuinely can't be embedded reliably by ResNet34-LM; lowering
+   it actively harms both regimes. **Reverted; left an in-code warning at `embedder.rs` MIN_EMBED_SAMPLES.**
+
+**Conclusion.** The short-turn loss is a FUNDAMENTAL limit of the pyannote-seg + ResNet34-LM pipeline (the
+embedder needs ≥1.2 s of a voice), NOT a tunable threshold. The acoustic-threshold lever was already ruled
+out (LUM-0071), and now the segmentation/embedder floor is too. The owner-facing symptom is instead
+**mitigated** by the heal chain already shipped: single-observation acoustic consolidation (iter 4) heals the
+mislabel on the FIRST turn, G1 live-heal (LUM-0101, 6328fb3) applies it during recording, and the G2
+"✓ corrected" marker (f0ae6a0) makes the brief swap legible. Eliminating the residual at the segmentation
+level would require a **finer/overlapping-window segmentation or a different seg model** (a large,
+roadmap-level change — the embedder floor can't move) — scope that separately if the healed-mislabel UX is
+still insufficient after B1 live verification. `scripts/der-shortturn-benchmark.sh` remains the guard for any
+such future attempt.
+
 ## Fork direction reproduced + measured (loopdriver iter 10, LUM-0094 harness)
 
 `der_eval::headless_turn_boundary_mislabel_forks` scripts the exact symptom: speaker A talks (→ authority

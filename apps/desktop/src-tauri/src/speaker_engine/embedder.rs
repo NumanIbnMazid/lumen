@@ -44,6 +44,9 @@ pub const EMBEDDING_DIM: usize = 256;
 
 /// Shortest turn worth embedding, in samples @ 16 kHz (1.2 s) — sub-second turns
 /// ("yeah", "mm") carry too little speaker information and pollute centroids.
+/// (LUM-0091 iter59: measured 0.8 s and it REGRESSED both short-turn DER
+/// 0.800→0.723 AND normal-turn der-real 1.000→0.919 — the 1.2 s floor is
+/// correctly calibrated; do not lower it.)
 pub const MIN_EMBED_SAMPLES: usize = 19_200;
 /// Longest slice fed to the model (12 s @ 16 kHz) — longer turns are
 /// truncated from the front; CAM++ accuracy saturates well before this.
