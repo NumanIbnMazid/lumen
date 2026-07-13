@@ -361,6 +361,37 @@ pub fn should_fork_on_embedding(cluster: CentroidEvidence<'_>, incoming: &[f32])
     cosine_similarity(cluster.centroid, incoming) < MAX_ACOUSTIC_COSINE_FOR_DISTINCT
 }
 
+/// Sparse-observation consolidation heal (LUM-0103): should two clusters that
+/// each carry only a SINGLE turn embedding be treated as one physical voice?
+///
+/// This is the exact shape produced when turns arrive sparsely or late — the
+/// caption-lag regime the owner is hitting (a handful of finals over minutes)
+/// — so neither side ever reaches [`MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY`].
+/// The ordinary consolidation paths then can't merge them: `both_authority`
+/// needs 2 obs on EACH side, and the 1-vs-authority `confident_single_obs`
+/// heal (LUM-0089/0091) needs one side already authoritative. That leaves a
+/// dead zone where a vendor writing one voice under two fresh labels (Soniox /
+/// relay over-diarization, Speechmatics label churn) shows as several phantom
+/// "Speaker N" rows for the whole meeting — the owner's "multiple speakers
+/// detected where there weren't that many".
+///
+/// Precision-first: heal ONLY at `floor`, which the caller sets to
+/// `match_threshold.max(`[`MIN_ACOUSTIC_COSINE_FOR_SINGLE_OBS_MATCH`]`)` — the
+/// SAME effective single-observation floor `acoustic_library_match` uses, so a
+/// high managed threshold (an admin deliberately splitting more) is never
+/// undone by this heal, and the default 0.45 floor lifts to the 0.60 single-obs
+/// bar. Two noisy single embeddings need more agreement than two averaged
+/// centroids, and the [`acoustic_veto_on_merge`] D-SPK-1 defense cannot fire
+/// here (it requires authority on both sides), so this bar IS the sole
+/// over-merge defense — deliberately set well clear of the ~0.17 different-voice
+/// cosine and above the ~0.45–0.55 same-voice cosine, so it fires only on a
+/// confident same-voice pair. The unsure band below `floor` stays split and
+/// waits for a second observation, after which the 2-obs / veto paths decide.
+/// Strictly reduces over-splitting; never risks collapsing two real people.
+pub fn sparse_single_obs_same_voice(cosine: f32, count_a: u32, count_b: u32, floor: f32) -> bool {
+    count_a == 1 && count_b == 1 && cosine >= floor
+}
+
 /// Negative-learning gate (LUM-0025, acoustic form): the user has previously
 /// asserted "this profile is NOT this voice" and we stored that turn's
 /// embedding as a negative example. A library match for that profile is
@@ -655,6 +686,60 @@ mod tests {
         assert!(!should_fork_on_embedding(ev(&cluster, 1), &other_voice));
         assert!(!should_fork_on_embedding(ev(&cluster, 5), &same_voice));
         assert!(!should_fork_on_embedding(ev(&cluster, 5), &[]));
+    }
+
+    #[test]
+    fn sparse_single_obs_heal_is_precision_first() {
+        // LUM-0103: the sparse-turn dead zone. Both sides are 1-observation
+        // (no authority possible), so this bar is the SOLE over-merge guard.
+        // A confident same-voice pair (>= 0.60) heals; anything in the unsure
+        // 0.30-0.60 band waits for a second observation; a different voice
+        // (~0.17) never merges.
+        assert!(
+            sparse_single_obs_same_voice(0.99, 1, 1, MIN_ACOUSTIC_COSINE_FOR_SINGLE_OBS_MATCH),
+            "same voice heals"
+        );
+        assert!(
+            sparse_single_obs_same_voice(
+                MIN_ACOUSTIC_COSINE_FOR_SINGLE_OBS_MATCH,
+                1,
+                1,
+                MIN_ACOUSTIC_COSINE_FOR_SINGLE_OBS_MATCH
+            ),
+            "exactly at the single-obs bar heals"
+        );
+        assert!(
+            !sparse_single_obs_same_voice(0.55, 1, 1, MIN_ACOUSTIC_COSINE_FOR_SINGLE_OBS_MATCH),
+            "unsure band (< 0.60) must wait for a second observation"
+        );
+        assert!(
+            !sparse_single_obs_same_voice(0.70, 1, 1, 0.80),
+            "a high managed floor must be honored"
+        );
+        assert!(
+            !sparse_single_obs_same_voice(0.17, 1, 1, MIN_ACOUSTIC_COSINE_FOR_SINGLE_OBS_MATCH),
+            "different voices never merge"
+        );
+        // Only the both-1-observation shape uses this path; anything with more
+        // evidence goes through the authority / confident-single-obs paths.
+        assert!(!sparse_single_obs_same_voice(
+            0.99,
+            1,
+            2,
+            MIN_ACOUSTIC_COSINE_FOR_SINGLE_OBS_MATCH
+        ));
+        assert!(!sparse_single_obs_same_voice(
+            0.99,
+            2,
+            1,
+            MIN_ACOUSTIC_COSINE_FOR_SINGLE_OBS_MATCH
+        ));
+        assert!(!sparse_single_obs_same_voice(
+            0.99,
+            2,
+            2,
+            MIN_ACOUSTIC_COSINE_FOR_SINGLE_OBS_MATCH
+        ));
     }
 
     #[test]

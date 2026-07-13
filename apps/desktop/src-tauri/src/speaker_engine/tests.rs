@@ -1037,6 +1037,137 @@ fn acoustic_consolidation_never_merges_distinct_voices() {
 }
 
 #[test]
+fn sparse_single_obs_same_voice_consolidates() {
+    // LUM-0103: the sparse-turn / caption-lag regime. A vendor writes one
+    // physical voice under two fresh labels and — because turns arrive slowly
+    // — each cluster only ever gets ONE embedding, so neither reaches
+    // authority. The pre-0103 engine could not heal this (both_authority needs
+    // 2 obs each; the 1-vs-authority heal needs one side authoritative), so the
+    // owner saw several phantom "Speaker N" rows for one speaker. With the
+    // sparse heal, two confident same-voice single-obs clusters consolidate.
+    let e = engine();
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+    let _ = e.observe_turn_embedding("S1", &voice_a()); // 1 obs
+    let s2 = e.observe_final("S2").unwrap().cluster_id;
+    assert_ne!(s1, s2);
+    let _ = e.observe_turn_embedding("S2", &voice_a_take2()); // 1 obs, cos ~0.99
+
+    let effects = e.consolidate();
+    assert_eq!(effects.len(), 1, "same-voice single-obs clusters must heal");
+    assert_eq!(effects[0].orphan_id, s2, "later cluster folds into earlier");
+    assert_eq!(effects[0].canonical_id, s1);
+    assert_eq!(e.snapshot_rows().len(), 1);
+    // Future S2 words follow the heal.
+    assert_eq!(e.observe_final("S2").unwrap().cluster_id, s1);
+}
+
+#[test]
+fn sparse_single_obs_distinct_voices_never_merge() {
+    // The over-merge guard for the sparse path: two DIFFERENT voices, each with
+    // one embedding, must stay separate. There is no D-SPK-1 authority veto at
+    // 1-obs, so the 0.60 single-obs bar is the sole defense — orthogonal voices
+    // (cos 0) are far below it.
+    let e = engine();
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+    let _ = e.observe_turn_embedding("S1", &voice_a()); // 1 obs
+    let s2 = e.observe_final("S2").unwrap().cluster_id;
+    let _ = e.observe_turn_embedding("S2", &voice_b()); // 1 obs, cos ~0
+
+    assert!(
+        e.consolidate().is_empty(),
+        "distinct single-obs voices must not merge"
+    );
+    assert!(e.contains_cluster(&s1));
+    assert!(e.contains_cluster(&s2));
+    assert_eq!(e.snapshot_rows().len(), 2);
+}
+
+#[test]
+fn sparse_single_obs_unsure_band_waits_for_second_turn() {
+    // Precision-first: a single-obs pair in the 0.30-0.60 "unsure" band must
+    // NOT heal on the sparse path — one noisy embedding each is too weak. It
+    // waits for a second observation, after which the ordinary authority /
+    // distinct-voice paths (and the D-SPK-1 veto) decide.
+    let e = engine();
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+    let _ = e.observe_turn_embedding("S1", &voice_a()); // 1 obs
+    let s2 = e.observe_final("S2").unwrap().cluster_id;
+    let mid = vec![0.5f32, 0.866, 0.0, 0.0]; // cos ~0.5 to voice_a — unsure band
+    let _ = e.observe_turn_embedding("S2", &mid); // 1 obs
+
+    assert!(
+        e.consolidate().is_empty(),
+        "unsure single-obs pair must wait, not heal"
+    );
+    assert_eq!(e.snapshot_rows().len(), 2);
+    let _ = (s1, s2);
+}
+
+#[test]
+fn sparse_single_obs_respects_high_managed_threshold() {
+    // If managed config raises the acoustic threshold, the sparse heal must
+    // honor it. A fixed 0.60 floor would merge this ~0.70 pair; with a managed
+    // 0.80 floor it must stay split.
+    let e = SpeakerEngine::with_threshold("m-sparse-high-threshold".into(), 0.80);
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+    let _ = e.observe_turn_embedding("S1", &voice_a()); // 1 obs
+    let s2 = e.observe_final("S2").unwrap().cluster_id;
+    let maybe_same = vec![0.70f32, 0.714, 0.0, 0.0]; // cos ~0.70 to voice_a
+    let _ = e.observe_turn_embedding("S2", &maybe_same); // 1 obs
+
+    assert!(
+        e.consolidate().is_empty(),
+        "high managed threshold must not be bypassed by sparse heal"
+    );
+    assert!(e.contains_cluster(&s1));
+    assert!(e.contains_cluster(&s2));
+}
+
+#[test]
+fn sparse_single_obs_never_overrides_a_manual_identity() {
+    // Owner-critical D-SPK invariant at the new 1-obs/1-obs cell (LUM-0103):
+    // a manually named 1-obs cluster paired with a SAME-voice anonymous 1-obs
+    // cluster must fold the ANONYMOUS side into the manual one — the manual
+    // identity stays canonical and keeps its name, it is never eaten.
+    let e = engine();
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+    let _ = e.observe_turn_embedding("S1", &voice_a()); // 1 obs
+    assert!(e.rename(&s1, "Sam"));
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let s2 = e.observe_final("S2").unwrap().cluster_id;
+    let _ = e.observe_turn_embedding("S2", &voice_a_take2()); // 1 obs, cos ~0.99
+
+    let effects = e.consolidate();
+    assert_eq!(effects.len(), 1, "same-voice sparse pair heals");
+    assert_eq!(effects[0].canonical_id, s1, "manual side stays canonical");
+    assert_eq!(effects[0].orphan_id, s2, "anonymous side is the orphan");
+    assert_eq!(e.snapshot_rows().len(), 1);
+    assert_eq!(e.row_for_cluster(&s1).unwrap().name.as_deref(), Some("Sam"));
+}
+
+#[test]
+fn sparse_single_obs_distinct_voice_never_touches_a_manual_identity() {
+    // The over-merge guard for the manual case: a manually named 1-obs cluster
+    // and a DIFFERENT-voice anonymous 1-obs cluster must never merge (cos ~0 is
+    // far below the 0.60 single-obs bar — the sole guard at 1-obs, since the
+    // D-SPK-1 authority veto can't fire here). Two people, two rows, name kept.
+    let e = engine();
+    let s1 = e.observe_final("S1").unwrap().cluster_id;
+    let _ = e.observe_turn_embedding("S1", &voice_a()); // 1 obs
+    assert!(e.rename(&s1, "Sam"));
+    let s2 = e.observe_final("S2").unwrap().cluster_id;
+    let _ = e.observe_turn_embedding("S2", &voice_b()); // 1 obs, cos ~0
+
+    assert!(
+        e.consolidate().is_empty(),
+        "distinct voice must not merge into a manual identity"
+    );
+    assert!(e.contains_cluster(&s1));
+    assert!(e.contains_cluster(&s2));
+    assert_eq!(e.row_for_cluster(&s1).unwrap().name.as_deref(), Some("Sam"));
+}
+
+#[test]
 fn recognition_heals_vendor_relabel_into_profile_holder() {
     // The enrolled-voice variant of the same field regression: the host is
     // recognized ("Gitlab Host") on S1; the vendor re-labels the host S2.

@@ -136,11 +136,29 @@ function normalizeForDedup(s: string): string {
 const SONIOX_WS_URL = 'wss://stt-rt.soniox.com/transcribe-websocket';
 const SONIOX_MODEL = 'stt-rt-v5';
 const ENDPOINT_TOKEN = '<end>';
+// Soniox can stream already-final tokens for a long utterance before emitting
+// an endpoint sentinel. Relay clients need stable final frames during that run
+// so live captions + speaker jobs stay near-live instead of waiting for VAD.
+// 1.2s matches the desktop acoustic embedder's minimum useful turn duration.
+const MAX_FINAL_RUN_MS_BEFORE_FLUSH = 1200;
+
+export function shouldFlushFinalRun(
+  startMs: number | null,
+  endMs: number | null,
+  sawFinalToken: boolean
+): boolean {
+  return (
+    sawFinalToken &&
+    startMs !== null &&
+    endMs !== null &&
+    Math.max(0, endMs - startMs) >= MAX_FINAL_RUN_MS_BEFORE_FLUSH
+  );
+}
 
 /**
  * Soniox upstream: holds the key, streams PCM, and does the vendor-specific
- * segmentation (accumulate final tokens; flush on an `<end>` endpoint token or a
- * speaker change) so the desktop receives clean partial/final frames.
+ * segmentation (accumulate final tokens; flush on `<end>`, speaker change, or a
+ * long-enough already-final run) so the desktop receives clean partial/final frames.
  */
 // Cap pre-open buffering at ~10s of 20ms frames so a slow/failed upstream open
 // can't grow per-connection memory unbounded; drop-oldest keeps us near-live.
@@ -240,6 +258,7 @@ function openSonioxUpstream(apiKey: string, hooks: RelayUpstreamHooks): RelayUps
       return;
     }
     let partialTail = '';
+    let sawFinalToken = false;
     for (const tok of msg.tokens ?? []) {
       const tokText = tok.text ?? '';
       if (tokText === ENDPOINT_TOKEN) {
@@ -248,6 +267,7 @@ function openSonioxUpstream(apiKey: string, hooks: RelayUpstreamHooks): RelayUps
       }
       const sp = tok.speaker != null && `${tok.speaker}` !== '' ? `${tok.speaker}` : undefined;
       if (tok.is_final) {
+        sawFinalToken = true;
         // Close the current segment when the speaker changes, so distinct
         // speakers become distinct lines (flush uses the OLD `speaker`, set
         // below). The dedup guard in flush() prevents any double-emit; two
@@ -263,6 +283,9 @@ function openSonioxUpstream(apiKey: string, hooks: RelayUpstreamHooks): RelayUps
       } else {
         partialTail += tokText;
       }
+    }
+    if (shouldFlushFinalRun(startMs, endMs, sawFinalToken)) {
+      flush();
     }
     const partial = `${text}${partialTail}`.trim();
     if (partial.length > 0) {

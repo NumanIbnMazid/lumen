@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { JtiGuard } from './live-relay.js';
+import { JtiGuard, shouldFlushFinalRun } from './live-relay.js';
 
 describe('JtiGuard — relay ticket single-use / replay defense', () => {
   it('allows a jti once and refuses the replay', () => {
@@ -19,5 +19,14 @@ describe('JtiGuard — relay ticket single-use / replay defense', () => {
     // A fresh call sweeps expired entries; 'old' is gone, so a reissued id with a
     // future exp is accepted (tickets are one-shot within their 30s window).
     expect(g.tryUse('old', Date.now() + 30_000)).toBe(true);
+  });
+});
+
+describe('Soniox relay final-run flushing', () => {
+  it('flushes finalized runs once they are long enough for live speaker evidence', () => {
+    expect(shouldFlushFinalRun(1000, 2199, true)).toBe(false);
+    expect(shouldFlushFinalRun(1000, 2200, true)).toBe(true);
+    expect(shouldFlushFinalRun(1000, 4000, false)).toBe(false);
+    expect(shouldFlushFinalRun(null, 4000, true)).toBe(false);
   });
 });

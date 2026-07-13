@@ -408,6 +408,22 @@ impl LiveTranscriptBuffer {
             &effect.canonical_id,
             &effect.reason,
         );
+        // Local-first attribution owns live speaker assignment (LUM-0073a2).
+        // A merge in the engine removes the orphan cluster and re-points labels,
+        // but the local timeline lives in this buffer. If it keeps spans for the
+        // orphan id, a later final whose time overlaps that span can be assigned
+        // back to the already-merged-away cluster, resurrecting delayed/flaky
+        // speaker attribution in exactly the local-first live path. Keep the
+        // timeline canonical alongside transcript rows.
+        let mut timeline = self
+            .local_timeline
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        for seg in timeline.iter_mut() {
+            if seg.cluster_id == effect.orphan_id {
+                seg.cluster_id = effect.canonical_id.clone();
+            }
+        }
     }
 
     fn snapshot_row(&self, row: &LiveTranscriptSegment) -> TranscriptSegmentRow {
@@ -920,6 +936,36 @@ mod tests {
         assert_eq!(
             b.attribute_segment_to_local_speaker(&seg_id, 20000, 21000),
             None
+        );
+    }
+
+    #[test]
+    fn local_timeline_rewrites_orphan_after_speaker_merge() {
+        // LUM-0103 / local-first: engine merges remove an orphan cluster and
+        // reassign existing transcript rows. The local speaker timeline must be
+        // canonicalized too, or future finals overlapping an old local span can
+        // resurrect the merged-away speaker id and make live assignment flicker.
+        let b = LiveTranscriptBuffer::new("m-local-merge".into());
+        let (r1, _) = b.push_final_segment(0, 1000, "one".into(), None, None, Some("S1"));
+        let s1 = r1.speaker_id.expect("S1 cluster");
+        let _ = b.observe_turn_embedding_for_label("S1", &[1.0, 0.0, 0.0, 0.0]);
+
+        let (r2, _) = b.push_final_segment(1000, 2000, "two".into(), None, None, Some("S2"));
+        let s2 = r2.speaker_id.expect("S2 cluster");
+        assert_ne!(s1, s2);
+        let _ = b.observe_turn_embedding_for_label("S2", &[0.98, 0.05, 0.1, 0.05]);
+
+        b.record_local_speaker_segment(1000, 2000, s2.clone());
+        assert_eq!(b.local_speaker_at(1200, 1800).as_deref(), Some(s2.as_str()));
+
+        assert!(
+            b.consolidate_speaker_clusters(),
+            "same-voice sparse clusters consolidate"
+        );
+        assert_eq!(
+            b.local_speaker_at(1200, 1800).as_deref(),
+            Some(s1.as_str()),
+            "local timeline span was rewritten to the canonical cluster"
         );
     }
 

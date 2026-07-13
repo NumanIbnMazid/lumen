@@ -1,6 +1,6 @@
 # LUM-0090 — Soniox live transcription latency spikes to 8-9s (target: realtime)
 
-**Status:** Todo
+**Status:** In Review
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
@@ -34,6 +34,29 @@ Add per-hop latency instrumentation (capture→uplink→relay-in→vendor→rela
 find the dominant hop, then attack it: cap/lower uplink buffering for the relay path, render partials
 promptly, and add relay WS keepalive/fast-reconnect. Compare against Speechmatics' ~1s floor as the
 bar.
+
+
+## Progress 2026-07-14 — flush Soniox finalized-token runs before endpoint
+
+Owner log analysis showed the desktop audio tap advancing at ~1.0× realtime while vendor-final `endMs` advanced at only ~0.25–0.38× during sustained speech, then plateaued ~42s behind. That rules out desktop capture/uplink/mixer/embedding backlog for this run (there were no embedding queue skip/full logs) and points at finalization/segmentation behavior downstream of upload.
+
+Code trace found a concrete finalization-delay source in both Soniox paths:
+
+- Direct desktop Soniox (`apps/desktop/src-tauri/src/transcription/soniox.rs`) accumulated `is_final` tokens and emitted a transcript row only on Soniox `<end>`, speaker switch, stream finish, or socket close. During long continuous speech, already-final text could sit in memory for the whole utterance, so live captions and acoustic speaker jobs were delayed.
+- Managed Soniox relay (`apps/api/src/relay/live-relay.ts`) used the same accumulate-until-endpoint behavior server-side before sending normalized `{t:"final"}` frames to the desktop.
+
+Fix shipped in this slice: flush already-final Soniox runs once they reach 1.2s (`MAX_FINAL_RUN_MS_BEFORE_FLUSH`), matching the acoustic embedder's minimum useful turn length. Endpoint/finish still flushes the tail. This keeps text finals and speaker-embedding jobs flowing during continuous speech instead of waiting for VAD endpoint detection.
+
+Verification:
+
+- `cargo test transcription::soniox::tests -- --nocapture`
+- `pnpm --filter @lumen/api test -- live-relay`
+- `pnpm --filter @lumen/api typecheck`
+- `pnpm --filter @lumen/api test`
+- `pnpm --filter @lumen/api lint`
+- `cargo check`
+
+Remaining: owner live verification across managed Soniox relay and vendor-switch dashboard path. If lag persists, next step is per-hop timing instrumentation (desktop send time, relay receive/send, vendor receive/final, relay outbound, desktop commit) rather than more acoustic-engine tuning.
 
 ## ⚠️ Inference EXONERATED (RTF benchmark, iter 1 loopdriver) — re-open on the vendor/uplink path
 
