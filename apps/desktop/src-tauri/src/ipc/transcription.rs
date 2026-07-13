@@ -9,6 +9,17 @@ use crate::{
     transcription::TranscriptionHandle,
 };
 
+/// Case/whitespace-insensitive vendor-string match for routing a managed
+/// `LiveGrant` to a streamer. The server sets the grant's vendor when the user
+/// switches vendors in the dashboard; comparing it raw (`vendor == "elevenlabs"`)
+/// meant any casing/whitespace drift (`"ElevenLabs"`, `"elevenlabs "`) silently
+/// fell through to the Speechmatics arm — a wrong-vendor session. This mirrors
+/// the BYO path's `eq_ignore_ascii_case` and the settings/batch normalization,
+/// so vendor routing is consistently tolerant of the string's exact form.
+fn vendor_matches(vendor: &str, expected: &str) -> bool {
+    vendor.trim().eq_ignore_ascii_case(expected)
+}
+
 fn emit_live_captions_kickoff_failure(app: &tauri::AppHandle, meeting_id: &str, err: String) {
     if crate::cloud::quota::is_quota_blocked_err(&err) {
         let reason = crate::cloud::quota::parse_quota_blocked(&err);
@@ -220,7 +231,9 @@ pub(crate) fn kick_off_speechmatics(
                     )
                     .map_err(|e| e.to_string())?;
             }
-            Some(LiveGrant::Direct { vendor, token, .. }) if vendor == "elevenlabs" => {
+            Some(LiveGrant::Direct { vendor, token, .. })
+                if vendor_matches(&vendor, "elevenlabs") =>
+            {
                 transcription
                     .start_elevenlabs(
                         app,
@@ -535,4 +548,28 @@ pub fn close_overlay_window(app: tauri::AppHandle) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::vendor_matches;
+
+    #[test]
+    fn vendor_matches_is_case_and_whitespace_insensitive() {
+        // Exactly what a dashboard vendor switch might send in the grant.
+        assert!(vendor_matches("elevenlabs", "elevenlabs"));
+        assert!(vendor_matches("ElevenLabs", "elevenlabs"));
+        assert!(vendor_matches("ELEVENLABS", "elevenlabs"));
+        assert!(vendor_matches("  elevenlabs \t", "elevenlabs"));
+    }
+
+    #[test]
+    fn vendor_matches_rejects_a_different_vendor() {
+        // A non-ElevenLabs Direct grant must NOT match — it routes to the
+        // Speechmatics arm, and mis-matching here would send the wrong token.
+        assert!(!vendor_matches("speechmatics", "elevenlabs"));
+        assert!(!vendor_matches("soniox", "elevenlabs"));
+        assert!(!vendor_matches("eleven", "elevenlabs"));
+        assert!(!vendor_matches("", "elevenlabs"));
+    }
 }

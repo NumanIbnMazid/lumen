@@ -98,6 +98,19 @@ LUM-0088/0090 (live vendor harness — owner-gated), `NEEDS_OWNER.md`
   future sessions + best-effort live apply) — left as-is. tsc + 556 desktop green; Pulse renders clean
   (`?pulse`, no console errors).
 
+- **Vendor/config-switch logic review (iter 50):** traced dashboard→grant→streamer dispatch
+  (`ipc/transcription.rs`). Managed mode is correctly server-driven: a `LiveGrant::Relay` streams the
+  proxied vendor (Soniox etc.) through Lumen's relay with a ticket (no client key); `LiveGrant::Direct`
+  carries a short-lived token (Speechmatics/ElevenLabs). The relay is vendor-AGNOSTIC (vendor is only a tag).
+  BYO mode is settings-driven with `eq_ignore_ascii_case`. **One robustness gap FIXED:** the managed
+  ElevenLabs arm matched the grant vendor with a RAW exact `vendor == "elevenlabs"`, while every other
+  vendor/backend comparison in the tree normalizes first (BYO `eq_ignore_ascii_case`; batch + settings
+  `trim().to_ascii_lowercase()`). A dashboard vendor switch that sent `"ElevenLabs"`/`"elevenlabs "` would
+  silently fall through to the Speechmatics arm — a wrong-vendor session with an ElevenLabs token. Added a
+  `vendor_matches()` helper (trim + case-insensitive) mirroring the rest of the tree, applied at the dispatch
+  guard. +2 Rust unit tests (case/whitespace variants match; other vendors don't). `cargo test` green.
+  (The live dashboard round-trip that would exercise this end-to-end is B1/owner.)
+
 ## BLOCKED — needs the owner (mirror in NEEDS_OWNER.md)
 - **B1 — real live session:** clicking the actual desktop record button with real mic/system audio + real
   Soniox/Speechmatics streaming, and switching vendors via a live dashboard round-trip, cannot run headless
