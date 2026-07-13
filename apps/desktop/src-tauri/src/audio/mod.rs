@@ -257,6 +257,7 @@ impl RecordingHandle {
         // the vendor so its clock matches the vendor segment timestamps. Backlog
         // drops (skip_to_live / trim) bypass the drain and so never desync it.
         self.ring.set_turn_tap(Arc::clone(&turn_tap));
+        live_transcript.attach_turn_tap(Arc::clone(&turn_tap));
         let embedding_sender = crate::speaker_engine::embedding_worker::spawn_embedding_worker(
             Arc::downgrade(&live_transcript),
             turn_tap,

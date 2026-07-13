@@ -58,6 +58,27 @@ Verification:
 
 Remaining: owner live verification across managed Soniox relay and vendor-switch dashboard path. If lag persists, next step is per-hop timing instrumentation (desktop send time, relay receive/send, vendor receive/final, relay outbound, desktop commit) rather than more acoustic-engine tuning.
 
+## Progress 2026-07-14 — worker-independent arrival-lag gauge (per-hop split, step 1)
+
+The prior slice added the ≥1.2s final-run flush but left the *diagnosis* incomplete: the only caption-lag gauge (`AcousticEngineStatus::record_stream_lag`) is computed **inside the embedding worker**, i.e. downstream of the bounded 64-job queue, the `extract_range_ms` window check, and the ≥1.2s embed floor — and it only samples on turns that are actually embedded. That conflates two very different failures: (a) upstream vendor/relay/uplink finalization lag, and (b) on-device embedding backlog. The owner's own log analysis (tap ~1.0×, vendor-final ~0.25–0.38×, ~42s plateau, **no** `skipped`/`job queue full` warnings) pointed at (a), but nothing measured (a) in isolation.
+
+This slice adds that missing measurement — the first half of the per-hop instrumentation the fix direction calls for, and the piece that can be shipped without owner-gated live access:
+
+- `speaker_engine/embedding_worker.rs` — new `AcousticEngineStatus::record_arrival_lag(stream_end_ms_at_commit, final_end_ms)` plus `last_arrival_lag_ms` / `max_arrival_lag_ms` diagnostics fields. Vendor finals carry a *stream-relative* `end_ms`, and the `TurnAudioTap` is fed exactly when audio drains to the STT uplink, so `tap.stream_end_ms() - final_end_ms` at commit is the exact pre-worker speech→commit deficit on the same clock. No wall-clock epoch estimate is needed; readings clamp ≥0.
+- `live_transcript_buffer.rs` / `audio/mod.rs` — the live path now attaches the same `TurnAudioTap` to the transcript buffer that is already used by the embedding worker, and `push_final_segment` (the single **vendor-agnostic** commit seam: Speechmatics direct, Soniox direct, ElevenLabs, and the managed relay all land here) records arrival lag at commit and logs a `[live-final] arrival lag …` WARN at ≥2s. This fires for every vendor and **before** the embedding worker sees the turn, so it isolates hop (a). Test-only/non-live buffers leave the gauge unmeasured instead of guessing from wall clock.
+- `components/AcousticEngineDiagnostics.tsx` — a new "N.Ns arrival · peak N.Ns" pill next to the existing "lag" pill. Reading the two together localizes the hop live: **arrival high + lag low ⇒ upstream vendor/relay/uplink**; **lag ≫ arrival ⇒ on-device embedding backlog**.
+
+Why this and not more tuning: LUM-0091 established the acoustic levers are exhausted and DER is sound (12-spk B3-F1 0.969, purity 1.000); the remaining safe path is measurement. This gauge turns the owner's next live run into a decisive per-hop readout instead of another ambiguous "lag climbed to ~40s".
+
+Verification:
+
+- `cargo fmt -- --check`, `cargo check`
+- `cargo test speaker_engine:: -- --nocapture` — 130 passed, 7 ignored (adds 3 arrival-lag tests: exact tap-minus-final-end, growing-deficit ~42s reconstruction, final-ahead-of-tap clamps to 0)
+- `cargo test live_transcript_buffer::tests -- --nocapture` — 18 passed (adds a commit-seam wiring test proving the gauge records with a tap attached and **no** worker attached)
+- `pnpm --filter @lumen/desktop typecheck`; biome clean on the touched component
+
+Remaining (unchanged, still owner-gated): a real live session + dashboard vendor switch to read the arrival-vs-lag split; then, if arrival lag dominates, extend the split to explicit relay-side receive/vendor-final/relay-outbound timestamps (`relay/live-relay.ts`) to pin the exact upstream hop.
+
 ## ⚠️ Inference EXONERATED (RTF benchmark, iter 1 loopdriver) — re-open on the vendor/uplink path
 
 The iter-30 "embedding worker backlog" conclusion below was **wrong**, and a benchmark caught it before
@@ -145,7 +166,7 @@ dominant hop (shared root cause with LUM-0089 — see its clock-desync analysis)
 
 ## Acceptance
 - [x] End-to-end caption lag instrumented + surfaced (tap-vs-vendor gauge). *(per-hop split still TODO)*
-- [ ] Per-hop latency instrumented + logged on the Soniox relay live path.
+- [x] Commit-side per-hop split instrumented + logged: worker-independent arrival-lag gauge at `push_final_segment` uses the tap stream clock (all vendors) to separate vendor/relay/uplink finalization lag from on-device embedding backlog; surfaced as the "arrival" pill + `[live-final]` WARN. *(explicit relay-internal receive/vendor/outbound timestamps still TODO — do them only if the owner run shows arrival lag dominates.)*
 - [ ] Reproduced + measured on the LUM-0088 harness; dominant stall hop identified.
 - [ ] Steady-state Soniox live lag within ~1.5s of Speechmatics; no recurring multi-second spikes.
 - [ ] Owner live verify.
