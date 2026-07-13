@@ -48,7 +48,12 @@ resolve_source() {
     printf '%s' "$src"; return 0
   fi
   local ext="${src##*.}"; [[ "$ext" =~ ^[A-Za-z0-9]{2,4}$ ]] || ext="bin"
-  local dst="$CACHE/${label}.${ext}"
+  # Key the cache on a hash of the URL, not just the label: a manifest that
+  # repoints an existing label at a DIFFERENT source must re-download, not serve
+  # the stale clip for the old URL. A label-only key would silently benchmark the
+  # wrong audio (same stale-cache class as the diarization-benchmark $SECS fix).
+  local url_hash; url_hash="$(printf '%s' "$src" | shasum 2>/dev/null | cut -c1-10)"
+  local dst="$CACHE/${label}-${url_hash:-nohash}.${ext}"
   if valid_audio "$dst"; then printf '%s' "$dst"; return 0; fi
   # Wikimedia (a primary PD source) 429s an empty User-Agent, so always send one.
   local ua="lumen-der-benchmark/1.0 (diarization eval; contact: dev@lumen.local)"

@@ -31,7 +31,11 @@ LUM-0088/0090 (live vendor harness — owner-gated), `NEEDS_OWNER.md`
   This silently corrupted every re-benchmark. Fixed by keying the cache filename on `$SECS`
   (`<name>-${SECS}s.wav`) so each window is its own entry; re-run with a cleared cache reproduced the correct
   numbers. LESSON: a benchmark that caches derived inputs must key the cache on every parameter that changes
-  them — a stale cache is worse than no cache (silently-wrong > obviously-absent).
+  them — a stale cache is worse than no cache (silently-wrong > obviously-absent). **Same class hardened in
+  `der-nspeaker-benchmark.sh` (iter 57):** its `resolve_source` cached remote clips at `$CACHE/<label>.<ext>`
+  keyed on the manifest LABEL only, so repointing a label at a different source URL would silently reuse the
+  stale download (wrong audio → wrong DER); now keyed on a URL hash (`<label>-<sha10>.<ext>`). `der-real-benchmark.sh`
+  is fine (single hardcoded URL↔fixed cache name). Per-segment cuts were already fresh (`-y`, no `[ -f ]` guard).
 - **12-speaker real-human exact DER** (`der-nspeaker-benchmark.sh`): clean B3-F1 **1.000**, full pipeline
   **0.969**, **purity 1.000 across the whole sweep** → engine never confuses two speakers at scale offline.
 - **Engine latency is INHERENT** to the interjection-vs-takeover hysteresis (acoustic-orthogonality
