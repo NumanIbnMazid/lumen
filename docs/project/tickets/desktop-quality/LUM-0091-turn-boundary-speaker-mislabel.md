@@ -100,7 +100,15 @@ embedder needs ≥1.2 s of a voice), NOT a tunable threshold. The acoustic-thres
 out (LUM-0071), and now the segmentation/embedder floor is too. The owner-facing symptom is instead
 **mitigated** by the heal chain already shipped: single-observation acoustic consolidation (iter 4) heals the
 mislabel on the FIRST turn, G1 live-heal (LUM-0101, 6328fb3) applies it during recording, and the G2
-"✓ corrected" marker (f0ae6a0) makes the brief swap legible. Eliminating the residual at the segmentation
+"✓ corrected" marker (f0ae6a0) makes the brief swap legible. **G1 gap fixed (iter 62, adversarial review):** the
+`speaker-heal` event was wired ONLY into the acoustic-embedding path (`embedding_worker.rs`); the Speechmatics
+`SpeakersResult` vendor-print path (`speechmatics.rs` — WireEcho/PrintOverlap recognition + `consolidate_speaker_clusters`)
+performs the same committed-row merges but emitted only `speaker-updated` (a no-op while live), so a
+vendor-print-driven heal deterministically stayed wrong until stop (the cursor race means the 400 ms safety
+poll can't recover it). Now `apply_speakers_result_to_live_buffer` returns a `healed` flag and
+`persist_speakers_result` (+ the `emit_segment` wire-label path) fire `speaker-heal` on a merge, mirroring
+`embedding_worker`. +test (`m-cross-session` asserts `outcome.healed`); 66 speechmatics tests green.
+Eliminating the residual at the segmentation
 level would require a **finer/overlapping-window segmentation or a different seg model** (a large,
 roadmap-level change — the embedder floor can't move) — scope that separately if the healed-mislabel UX is
 still insufficient after B1 live verification. `scripts/der-shortturn-benchmark.sh` remains the guard for any
