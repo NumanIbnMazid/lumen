@@ -1,6 +1,6 @@
 # LUM-0096 — Session Detail: residual bug-hunt findings (state race + playback seek + minor)
 
-**Status:** In Progress — the two Med correctness bugs (#1, #2) FIXED (iter 24); #3–#5 (Low) remain
+**Status:** In Progress — #1, #2, and #4 fixed; #3 and #5 remain
 **Track:** desktop-quality
 **Priority:** P2
 **Owner:** Unassigned
@@ -34,12 +34,14 @@ semantically an offset into the recording (the live branch is correct). For comp
 jump-to-note seek) gets a value far beyond duration; live vs post-hoc notes in one session become
 non-comparable. **Fix:** store `null`/`0` (explicit "no anchor") post-recording; consumers handle it.
 
-### 4. [Low-Med] Recap "Generating…" banner can linger up to ~185s after the recap already rendered
+### 4. [Low-Med] ✅ FIXED (iter 66) — Recap "Generating…" banner can linger up to ~185s after the recap already rendered
 `components/SessionRecapTab.tsx`: for a first-ever generation, `generationBaselineCreatedAtRef` is `null`,
 so `hasNewSummarySinceStart` is always false and the silent-poll `load` never clears the pipeline
 state/phase. If the `summary-complete` event is missed (the case the poll covers), the fetched recap shows
 in the editor while the progress card stays up until the 185s recovery timeout. **Fix:** when `load`
-fetches a summary and `baselineCreatedAt == null`, treat any returned row as new (clear pipeline + phase).
+fetches a summary and `baselineCreatedAt == null`, clear the pipeline if the fetched row falls in
+the active pipeline window (`summary.createdAt >= startedAt - skew`). This fixes first-ever recaps
+without incorrectly clearing an in-progress regeneration over an older pre-existing row.
 
 ### 5. [Low] Unknown/stale tab URL segment silently renders Recap while the URL stays wrong
 `pages/SessionDetail.tsx`: `activeTab` derives via `endsWith` with an `else → 'summary'` fallback, so
@@ -47,8 +49,18 @@ fetches a summary and `baselineCreatedAt == null`, treat any returned row as new
 normalize/redirect unknown segments to the canonical `/sessions/:id`.
 
 ## Acceptance
-- [ ] #1 and #2 (the two Med correctness bugs) fixed with tests/repro; #3–#5 fixed or explicitly deferred.
+- [ ] #1, #2, and #4 fixed with tests/repro; #3 and #5 fixed or explicitly deferred.
 
 ## Verification
 - #1: rapid A→B→A session-switch; header must match the tabs. #2: playback where `HTMLMediaElement.duration`
   is NaN (WebView2 / forced) → `+10s` moves forward, not to 0:00.
+- #4: `pnpm --filter @lumen/desktop test -- meetingSummaryPipelineStorage` — 8 passed; covers
+  first-ever summary reconciliation with no baseline row and regeneration guard against old rows.
+- #4: `pnpm --filter @lumen/desktop typecheck`; `npx biome check` on `SessionRecapTab.tsx` +
+  `meetingSummaryPipelineStorage.*` — clean.
+
+## Notes / updates
+- 2026-07-14 — Fixed #4 by extracting `shouldClearPipelineForFetchedSummary` and routing
+  `SessionRecapTab.load` through it. A missed `summary-complete` event no longer leaves the
+  progress banner over a rendered first-ever recap until timeout; regenerated summaries still require
+  a row newer than the baseline. #3 and #5 remain.

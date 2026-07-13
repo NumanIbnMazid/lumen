@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   clearPipelineState,
   readPipelineState,
+  shouldClearPipelineForFetchedSummary,
   shouldClearPipelineForSummary,
   writePipelineState,
 } from './meetingSummaryPipelineStorage.js';
@@ -53,6 +54,19 @@ describe('meetingSummaryPipelineStorage', () => {
     writePipelineState(mid, 'summarizing', 1);
     clearPipelineState(mid);
     expect(sessionStorage.getItem(`lumen:meeting-summary-pipeline:${mid}`)).toBeNull();
+  });
+
+  it('clears a first-ever generated summary even without a baseline row', () => {
+    const st = { phase: 'summarizing' as const, startedAt: 1_000_000 };
+    expect(shouldClearPipelineForFetchedSummary(st, 1_020_000, null)).toBe(true);
+    expect(shouldClearPipelineForFetchedSummary(st, 900_000, null)).toBe(false);
+  });
+
+  it('clears regenerated summaries only when they are newer than the baseline row', () => {
+    const st = { phase: 'summarizing' as const, startedAt: 1_000_000 };
+    expect(shouldClearPipelineForFetchedSummary(st, 1_020_000, 1_010_000)).toBe(true);
+    expect(shouldClearPipelineForFetchedSummary(st, 1_010_000, 1_010_000)).toBe(false);
+    expect(shouldClearPipelineForFetchedSummary(st, 1_005_000, 1_010_000)).toBe(false);
   });
 
   it('shouldClearPipelineForSummary respects skew window', () => {
