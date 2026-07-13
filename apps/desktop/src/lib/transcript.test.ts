@@ -373,9 +373,11 @@ describe('isAutoHealedSentence (LUM-0101 G2)', () => {
       'voice_library_overlap_redirect',
       'print_overlap_consolidation',
     ]) {
-      expect(isAutoHealedSentence(S({ id: 'a', startMs: 0, endMs: 1, text: 'x', speakerUpdateReason: reason }))).toBe(
-        true
-      );
+      expect(
+        isAutoHealedSentence(
+          S({ id: 'a', startMs: 0, endMs: 1, text: 'x', speakerUpdateReason: reason })
+        )
+      ).toBe(true);
     }
   });
 
@@ -388,14 +390,18 @@ describe('isAutoHealedSentence (LUM-0101 G2)', () => {
       'assign_to_voice_profile',
     ]) {
       expect(
-        isAutoHealedSentence(S({ id: 'a', startMs: 0, endMs: 1, text: 'x', speakerUpdateReason: reason }))
+        isAutoHealedSentence(
+          S({ id: 'a', startMs: 0, endMs: 1, text: 'x', speakerUpdateReason: reason })
+        )
       ).toBe(false);
     }
   });
 
   it('does not flag a row that was never speaker-corrected', () => {
-    expect(isAutoHealedSentence(S({ id: 'a', startMs: 0, endMs: 1, text: 'x', speakerUpdateReason: null }))).toBe(
-      false
-    );
+    expect(
+      isAutoHealedSentence(
+        S({ id: 'a', startMs: 0, endMs: 1, text: 'x', speakerUpdateReason: null })
+      )
+    ).toBe(false);
   });
 });
