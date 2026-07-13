@@ -17,11 +17,18 @@ use std::{
 use uuid::Uuid;
 
 use crate::db::{now_ms, SpeakerRow, TranscriptSegmentRow};
+use crate::speaker_engine::turn_audio::TurnAudioTap;
 use crate::speaker_engine::{
     MergeEffect, PrintsOutcome, RecognitionOutcome, RecognitionSource, SpeakerEngine,
 };
 
 const MAX_SEGMENTS_IN_MEMORY: usize = 50_000;
+
+/// Warn threshold for the commit-time arrival-lag gauge (LUM-0090). Matches the
+/// embedding worker's 2 s caption-lag warn floor so both hops report on the same
+/// scale: if arrival-lag warns but the worker stays quiet, the delay is upstream
+/// (vendor/relay/uplink); if both warn together, the engine adds backlog on top.
+const ARRIVAL_LAG_WARN_MS: i64 = 2_000;
 
 #[derive(Clone)]
 struct LiveTranscriptSegment {
@@ -69,6 +76,10 @@ pub struct LiveTranscriptBuffer {
     /// Acoustic engine liveness telemetry (LUM-0073c), written by the embedding
     /// worker thread and read by the diagnostic IPC.
     acoustic_status: Arc<crate::speaker_engine::embedding_worker::AcousticEngineStatus>,
+    /// Tap stream clock shared with vendor STT timestamps. Attached in the live
+    /// recording path and used at final-commit time to measure LUM-0090 arrival
+    /// lag before the embedding worker sees the turn.
+    turn_tap: RwLock<Option<Arc<TurnAudioTap>>>,
     /// Locally-derived speaker timeline (LUM-0073a1): time span -> local cluster,
     /// one per embedded sub-turn. The foundation for local-first attribution.
     local_timeline: RwLock<VecDeque<LocalSpeakerSegment>>,
@@ -101,9 +112,18 @@ impl LiveTranscriptBuffer {
             acoustic_status: Arc::new(
                 crate::speaker_engine::embedding_worker::AcousticEngineStatus::default(),
             ),
+            turn_tap: RwLock::new(None),
             local_timeline: RwLock::new(VecDeque::new()),
             local_first: AtomicBool::new(false),
         }
+    }
+
+    /// Attach the stream clock used by the STT uplink. The audio ring feeds this
+    /// tap exactly when samples are drained to the vendor, so
+    /// `tap.stream_end_ms() - final.end_ms` at commit is the worker-independent
+    /// final-arrival lag (LUM-0090).
+    pub fn attach_turn_tap(&self, tap: Arc<TurnAudioTap>) {
+        *self.turn_tap.write().unwrap_or_else(|e| e.into_inner()) = Some(tap);
     }
 
     /// Enable/disable local-first attribution (LUM-0073a2), resolved once at
@@ -228,6 +248,32 @@ impl LiveTranscriptBuffer {
     ) -> (TranscriptSegmentRow, bool) {
         let id = Uuid::new_v4().to_string();
         let now = now_ms();
+        // Per-hop ARRIVAL lag (LUM-0090): measure how far behind live this final
+        // is at COMMIT time, before the embedding worker ever sees it. The tap
+        // stream clock is fed when audio drains to the STT uplink, so it shares
+        // the vendor segment timestamp clock exactly. This isolates
+        // vendor/relay/uplink finalization lag from on-device embedding backlog
+        // (which only the worker's `record_stream_lag` adds on top).
+        if let Some(tap) = self
+            .turn_tap
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            let stream_end_ms = tap.stream_end_ms();
+            let arrival_lag = self
+                .acoustic_status
+                .record_arrival_lag(stream_end_ms, end_ms);
+            if arrival_lag >= ARRIVAL_LAG_WARN_MS {
+                log::warn!(
+                    "[live-final] arrival lag {:.1}s (tap {}ms vs vendor final {}ms) — \
+                     vendor/relay finalization is behind live, independent of the on-device engine",
+                    arrival_lag as f64 / 1000.0,
+                    stream_end_ms,
+                    end_ms,
+                );
+            }
+        }
         let mut row = LiveTranscriptSegment {
             id,
             start_ms,
@@ -862,6 +908,39 @@ mod tests {
         assert!(!new_spk);
         assert!(row.speaker_id.is_none());
         assert_eq!(b.snapshot_segments().len(), 1);
+    }
+
+    #[test]
+    fn push_final_segment_records_arrival_lag_independent_of_the_worker() {
+        // The arrival-lag gauge (LUM-0090) is written at commit with the tap
+        // clock and NO embedding worker attached — proving it isolates the
+        // transport/vendor-finalization hop from on-device backlog.
+        let b = LiveTranscriptBuffer::new("m-arrival".into());
+        assert_eq!(
+            b.acoustic_diagnostics().last_arrival_lag_ms,
+            -1,
+            "no final committed yet"
+        );
+
+        // Without a tap clock (test-only / non-live callers), the metric stays
+        // unmeasured instead of guessing from wall clock.
+        let _ = b.push_final_segment(0, 100, "pre-tap".into(), None, None, None);
+        assert_eq!(b.acoustic_diagnostics().last_arrival_lag_ms, -1);
+
+        let tap = Arc::new(TurnAudioTap::new(1000, 10));
+        b.attach_turn_tap(Arc::clone(&tap));
+        tap.push(&(0..10_000).map(|i| i as i16).collect::<Vec<_>>());
+
+        let _ = b.push_final_segment(9_000, 9_500, "hello".into(), None, None, None);
+        let d = b.acoustic_diagnostics();
+        assert_eq!(d.last_arrival_lag_ms, 500);
+        assert_eq!(d.max_arrival_lag_ms, 500);
+
+        tap.push(&(0..2_000).map(|i| i as i16).collect::<Vec<_>>());
+        let _ = b.push_final_segment(9_500, 10_000, "late".into(), None, None, None);
+        let d = b.acoustic_diagnostics();
+        assert_eq!(d.last_arrival_lag_ms, 2_000);
+        assert_eq!(d.max_arrival_lag_ms, 2_000);
     }
 
     #[test]

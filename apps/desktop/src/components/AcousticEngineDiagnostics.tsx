@@ -12,6 +12,10 @@ interface AcousticDiagnostics {
   lastStreamLagMs: number;
   /** Worst caption lag this session (ms). Sustained high = Soniox relay clock desync. -1 = none yet. */
   maxStreamLagMs: number;
+  /** Tap-at-commit − vendor-final-end (ms), independent of the on-device worker. -1 = none yet. */
+  lastArrivalLagMs: number;
+  /** Worst arrival lag this session (ms). Climbing-then-plateaued = vendor-finalization deficit. -1 = none yet. */
+  maxArrivalLagMs: number;
   voicesLoaded: number;
 }
 
@@ -98,6 +102,19 @@ export function AcousticEngineDiagnostics() {
             </span>
           ) : null}
         </>
+      ) : null}
+      {diag.lastArrivalLagMs >= 0 ? (
+        <span
+          className={`lumen-pill px-2 py-0.5 text-[10px] lumen-tabular-nums ${
+            diag.maxArrivalLagMs >= LAG_WARN_MS ? 'lumen-pill-warn' : 'lumen-pill-neutral'
+          }`}
+          title="Arrival lag: tap stream position at final commit − vendor final end, measured BEFORE the on-device engine (every vendor: Speechmatics, Soniox, ElevenLabs, managed relay). If this is high, the delay is upstream — vendor/relay/uplink finalization, not the acoustic engine (LUM-0090)."
+        >
+          {(diag.lastArrivalLagMs / 1000).toFixed(1)}s arrival
+          {diag.maxArrivalLagMs >= LAG_WARN_MS
+            ? ` · peak ${(diag.maxArrivalLagMs / 1000).toFixed(1)}s`
+            : ''}
+        </span>
       ) : null}
       <span
         className="lumen-pill lumen-pill-neutral px-2 py-0.5 text-[10px] lumen-tabular-nums"

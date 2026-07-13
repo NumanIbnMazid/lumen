@@ -49,6 +49,20 @@ pub struct AcousticEngineStatus {
     /// that `extract_misses` never catches (the window still exists, it is just
     /// the wrong audio). `-1` = no final measured yet.
     pub max_stream_lag_ms: AtomicI64,
+    /// Transport/finalization ARRIVAL lag (ms) of the most recent committed
+    /// final, measured at `push_final_segment` time and INDEPENDENT of the
+    /// on-device embedding worker (LUM-0090). Unlike `last_stream_lag_ms` (a
+    /// worker gauge sampled only when a turn is actually embedded — after the
+    /// bounded job queue, extract, and the ≥1.2s embed floor), this fires for
+    /// EVERY final of EVERY vendor at commit. It uses the same tap stream clock
+    /// as the vendors' segment timestamps, so it is an exact pre-worker split:
+    /// arrival ≈ worker lag ⇒ the delay is upstream (vendor finalization /
+    /// relay / uplink); worker lag ≫ arrival ⇒ on-device embedding backlog.
+    /// `-1` = no final committed with a tap clock yet.
+    pub last_arrival_lag_ms: AtomicI64,
+    /// Worst arrival lag this session (ms). Climbs-and-plateaus = a growing
+    /// vendor-finalization deficit (the owner's ~42s), visible before the worker.
+    pub max_arrival_lag_ms: AtomicI64,
 }
 
 /// Point-in-time view of [`AcousticEngineStatus`] for IPC / UI.
@@ -73,6 +87,15 @@ pub struct AcousticDiagnostics {
     /// clock desync behind cross-vendor identity + turn mislabels (LUM-0089 /
     /// LUM-0091); a one-off spike that recovers is transient vendor latency.
     pub max_stream_lag_ms: i64,
+    /// Transport/finalization ARRIVAL lag (ms) of the most recent final, measured
+    /// at commit with the tap stream clock and independent of the embedding
+    /// worker (LUM-0090). `-1` until the first final commits while a tap clock is
+    /// attached. Compare to `last_stream_lag_ms` to localize the hop (upstream
+    /// vendor/relay vs on-device backlog).
+    pub last_arrival_lag_ms: i64,
+    /// Worst arrival lag this session (ms). A climbing-then-plateaued max is the
+    /// vendor-finalization deficit the owner reported. `-1` until first final.
+    pub max_arrival_lag_ms: i64,
     /// Enrolled voice-library profiles loaded into the engine at session start.
     pub voices_loaded: usize,
 }
@@ -88,6 +111,8 @@ impl Default for AcousticEngineStatus {
             // -1 = "no final measured yet" (0 is a real perfect-lag reading).
             last_stream_lag_ms: AtomicI64::new(-1),
             max_stream_lag_ms: AtomicI64::new(-1),
+            last_arrival_lag_ms: AtomicI64::new(-1),
+            max_arrival_lag_ms: AtomicI64::new(-1),
         }
     }
 }
@@ -102,6 +127,8 @@ impl AcousticEngineStatus {
             extract_misses: self.extract_misses.load(Ordering::Relaxed),
             last_stream_lag_ms: self.last_stream_lag_ms.load(Ordering::Relaxed),
             max_stream_lag_ms: self.max_stream_lag_ms.load(Ordering::Relaxed),
+            last_arrival_lag_ms: self.last_arrival_lag_ms.load(Ordering::Relaxed),
+            max_arrival_lag_ms: self.max_arrival_lag_ms.load(Ordering::Relaxed),
             voices_loaded,
         }
     }
@@ -116,6 +143,24 @@ impl AcousticEngineStatus {
         let lag = (stream_end_ms - vendor_end_ms).max(0);
         self.last_stream_lag_ms.store(lag, Ordering::Relaxed);
         self.max_stream_lag_ms.fetch_max(lag, Ordering::Relaxed);
+    }
+
+    /// Record the transport/finalization ARRIVAL lag for one committed final.
+    /// `stream_end_ms_at_commit` is the tap's stream position at the exact
+    /// moment `push_final_segment` commits the vendor final. The tap is fed when
+    /// audio is drained to the STT uplink, so this is the same clock as the
+    /// vendor's stream-relative `final_end_ms` and needs no wall-clock estimate.
+    ///
+    /// This is the per-hop split LUM-0090 needs: it fires before the embedding
+    /// worker and for every final of every vendor, isolating vendor/relay/uplink
+    /// finalization delay from on-device embedding backlog (which only
+    /// `record_stream_lag`, sampled after the bounded job queue, can add on top).
+    /// Returns the lag in ms (clamped ≥0).
+    pub fn record_arrival_lag(&self, stream_end_ms_at_commit: i64, final_end_ms: i64) -> i64 {
+        let lag = (stream_end_ms_at_commit - final_end_ms).max(0);
+        self.last_arrival_lag_ms.store(lag, Ordering::Relaxed);
+        self.max_arrival_lag_ms.fetch_max(lag, Ordering::Relaxed);
+        lag
     }
 }
 
@@ -547,6 +592,51 @@ mod worker_tests {
         // A final momentarily ahead of the tap (skew) clamps to 0, never negative.
         st.record_stream_lag(1000, 1400);
         assert_eq!(st.snapshot(0).last_stream_lag_ms, 0);
+    }
+
+    #[test]
+    fn arrival_lag_starts_unmeasured_then_tracks_tap_minus_vendor_end() {
+        let st = AcousticEngineStatus::default();
+        let snap = st.snapshot(0);
+        assert_eq!(snap.last_arrival_lag_ms, -1, "no final committed yet");
+        assert_eq!(snap.max_arrival_lag_ms, -1);
+
+        // Commit-time stream position is 10_500ms; vendor finalized through
+        // 10_000ms, so the final arrived 500ms behind live.
+        assert_eq!(st.record_arrival_lag(10_500, 10_000), 500);
+        let snap = st.snapshot(0);
+        assert_eq!(snap.last_arrival_lag_ms, 500);
+        assert_eq!(snap.max_arrival_lag_ms, 500);
+    }
+
+    #[test]
+    fn arrival_lag_tracks_a_growing_vendor_finalization_deficit() {
+        // Reconstructs the owner's log: the audio tap stream clock advances
+        // ~1.0x real time while vendor-final end timestamps advance only a
+        // fraction, so the deficit climbs then plateaus (~42s).
+        let st = AcousticEngineStatus::default();
+        assert_eq!(st.record_arrival_lag(1_000, 800), 200);
+        assert_eq!(st.record_arrival_lag(20_000, 16_000), 4_000);
+        // tap 60_000ms, final end 18_000ms → 42_000ms plateau.
+        assert_eq!(st.record_arrival_lag(60_000, 18_000), 42_000);
+        let snap = st.snapshot(0);
+        assert_eq!(snap.last_arrival_lag_ms, 42_000);
+        assert_eq!(snap.max_arrival_lag_ms, 42_000);
+        // Recovery: vendor catches up. `last` drops, `max` latches the peak.
+        assert_eq!(st.record_arrival_lag(61_000, 60_700), 300);
+        let snap = st.snapshot(0);
+        assert_eq!(snap.last_arrival_lag_ms, 300);
+        assert_eq!(snap.max_arrival_lag_ms, 42_000);
+    }
+
+    #[test]
+    fn arrival_lag_clamps_final_ahead_of_tap_to_zero() {
+        let st = AcousticEngineStatus::default();
+        assert_eq!(st.record_arrival_lag(5_000, 3_000), 2_000);
+        assert_eq!(st.record_arrival_lag(8_000, 8_500), 0);
+        let snap = st.snapshot(0);
+        assert_eq!(snap.last_arrival_lag_ms, 0);
+        assert_eq!(snap.max_arrival_lag_ms, 2_000);
     }
 
     #[test]
