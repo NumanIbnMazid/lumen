@@ -18,6 +18,20 @@ LUM-0088/0090 (live vendor harness — owner-gated), `NEEDS_OWNER.md`
 - **Multilingual diarization (seg=pyannote, on-device, `scripts/diarization-benchmark.sh`):** English-7
   **7=7 ✓**; Bengali-3 **3=3 ✓** (full window; a 120s cut under-counts by truncation); English-6 short-turn
   role-play **+1 over-split** (known clip artifact, LUM-0095 → folded into LUM-0091).
+- **Fresh re-benchmark (iter 53–56, post all iter40+ engine changes) confirms NO regression:** English-7
+  **7=7 ✓** (900s full window), Bengali-3 **3=3 ✓** (full 271s; a threshold sweep 0.45→0.70 held 3=3 at every
+  floor → the shipping 0.45 does NOT under-merge the 3 Bengali speakers), English-6 over-split (known
+  LUM-0095 artifact), silence + sub-turn edge cases **graceful ✓** (no panic). My iter46/47 `speaker-heal`
+  work is emit-only, so it can't move DER — confirmed empirically.
+- **⚠️ Harness bug FOUND + FIXED (iter 54–56, `scripts/diarization-benchmark.sh`):** the per-clip wav cache
+  keyed only on the folder name (`$OUT/<name>.wav`, `$OUT=/tmp/lumen-eval` = a STABLE dir), ignoring the
+  `$SECS` window. So a wav cut at one window was silently reused by a run at a different window: a stale
+  **120s** Bengali wav made the healthy 3-speaker clip mis-report as **2** (truncation drops the late 3rd
+  speaker), and a stale long English-7 wav masked that a 300s cut of that "Long" file only sees **5** of 7.
+  This silently corrupted every re-benchmark. Fixed by keying the cache filename on `$SECS`
+  (`<name>-${SECS}s.wav`) so each window is its own entry; re-run with a cleared cache reproduced the correct
+  numbers. LESSON: a benchmark that caches derived inputs must key the cache on every parameter that changes
+  them — a stale cache is worse than no cache (silently-wrong > obviously-absent).
 - **12-speaker real-human exact DER** (`der-nspeaker-benchmark.sh`): clean B3-F1 **1.000**, full pipeline
   **0.969**, **purity 1.000 across the whole sweep** → engine never confuses two speakers at scale offline.
 - **Engine latency is INHERENT** to the interjection-vs-takeover hysteresis (acoustic-orthogonality
