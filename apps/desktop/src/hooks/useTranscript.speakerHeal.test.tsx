@@ -64,8 +64,7 @@ async function flush() {
 
 function countDeltaPolls(meetingId: string): number {
   return invokeCalls.filter(
-    (c) =>
-      c.cmd === 'get_transcript_segments_since' && (c.args?.meeting_id as string) === meetingId
+    (c) => c.cmd === 'get_transcript_segments_since' && (c.args?.meeting_id as string) === meetingId
   ).length;
 }
 
