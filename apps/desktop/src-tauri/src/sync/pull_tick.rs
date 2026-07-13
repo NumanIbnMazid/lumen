@@ -441,11 +441,12 @@ async fn pull_devices(
     if rows.is_empty() {
         return Ok(());
     }
-    let batch_max = rows
-        .iter()
-        .map(super::turso::device_pull_watermark)
-        .max()
-        .unwrap_or(since);
+    let (batch_max, last_seen_id) = advance_cursor(
+        since,
+        &since_last_id,
+        rows.iter()
+            .map(|r| (super::turso::device_pull_watermark(r), r.id.clone())),
+    );
     let db_apply = db.clone();
     let uid = user_id.to_string();
     let t = table.to_string();
@@ -459,7 +460,7 @@ async fn pull_devices(
                 &uid,
                 &t,
                 batch_max,
-                &since_last_id,
+                &last_seen_id,
                 crate::db::now_ms(),
             )?;
             Ok(())
@@ -489,11 +490,18 @@ async fn pull_user_preferences(
     if rows.is_empty() {
         return Ok(());
     }
-    let batch_max = rows
-        .iter()
-        .map(super::turso::user_preferences_pull_watermark)
-        .max()
-        .unwrap_or(since);
+    // No surrogate `id` (one row per `user_id`); `user_id` is the tiebreak key,
+    // matching the composite SQL in `fetch_user_preferences_changed_since_remote`.
+    let (batch_max, last_seen_id) = advance_cursor(
+        since,
+        &since_last_id,
+        rows.iter().map(|r| {
+            (
+                super::turso::user_preferences_pull_watermark(r),
+                r.user_id.clone(),
+            )
+        }),
+    );
     let db_apply = db.clone();
     let uid = user_id.to_string();
     let t = table.to_string();
@@ -525,7 +533,7 @@ async fn pull_user_preferences(
                 &uid,
                 &t,
                 batch_max,
-                &since_last_id,
+                &last_seen_id,
                 crate::db::now_ms(),
             )?;
             Ok(())

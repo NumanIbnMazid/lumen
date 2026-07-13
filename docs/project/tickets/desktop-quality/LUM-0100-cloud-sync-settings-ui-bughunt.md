@@ -1,6 +1,6 @@
 # LUM-0100 — Cloud-sync / Settings UI bug-hunt findings
 
-**Status:** In Progress — iter 38: #1 + #4 FIXED w/ tests; #3 verified FALSE POSITIVE; #2 + #5 remain
+**Status:** Done — all 5 findings resolved (`78cab2e` fixed #2 pause-flicker + #5 missing-timeout; #1/#4 fixed prior; #3 verified false positive)
 **Track:** desktop-quality
 **Priority:** P2
 **Owner:** Unassigned
@@ -24,7 +24,14 @@ Verify each against current code before fixing (line numbers may drift). Ranked 
   (and `count === rows.length` always — `useUnresolvedSyncConflicts.ts:59`), so the section + dialog fully
   UNMOUNT at zero conflicts, resetting `dialogOpen`. A later conflict re-mounts with `dialogOpen=false`, so
   the dialog cannot spontaneously reopen. No fix needed.
-- **#2 + #5 REMAIN** (`CloudSyncSettingsPanel.tsx`) — pause-toggle flicker + missing async timeouts. Next.
+- **#2 + #5 FIXED** (`78cab2e`, `CloudSyncSettingsPanel.tsx`): #2 — the optimistic pause value is now held
+  until the real summary catches up (an effect clears it on match, with a 6s safety-revert `PAUSE_RECONCILE_MS`)
+  instead of being nulled in `finally`, so the checkbox no longer flickers and survives a dropped refresh
+  (the periodic poll reconciles it). #5 — `withTimeout()` (`ACTION_TIMEOUT_MS` 15s) now wraps every
+  user-triggered invoke (`onSyncNow`/`onTogglePause`/`onSignOut`); on timeout the controls re-enable with a
+  "taking longer than expected — running in background" message instead of wedging. +4 unit tests
+  (`CloudSyncSettingsPanel.test.tsx`); desktop suite green (167 files / 1169 tests), tsc+biome clean.
+  **All 5 findings now resolved — ticket Done.**
 
 ## 1. [Med-High] Profile edits reverted by a settings-sync effect mid-edit
 `AccountProfilePage.tsx` (~105-108) — `useEffect(… setForm(settings.cloudAccountProfile ?? …), [settings])`
@@ -71,4 +78,4 @@ Surfaces that looked clean: `AppearancePanel`, `Automations` (thin wrapper), `us
 save-with-stale-revision retry.
 
 ## Acceptance
-- [ ] Each finding verified against current code, then fixed with a test (or dismissed with a reason).
+- [x] Each finding verified against current code, then fixed with a test (or dismissed with a reason).

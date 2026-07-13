@@ -40,8 +40,29 @@ tail row `p3` and keeps moving) and `advance_cursor_batch_max_matches_plain_max`
 The existing Slice-1 SQL test only proved the SQL *given* a correctly-advanced cursor — it hardcoded
 `"p2"` — so it never exercised the loop half that was actually unwired. sync suite 87 green.
 
-**Remaining:** `private_note`, `summary_custom_template`, `session_chat_message`, `user_preferences`,
-`recording`, `device` — same mechanical change (SQL + `advance_cursor` together, per-table flag).
+## Progress — Slice 3: device + user_preferences (loopdriver iter 41)
+
+Landed the composite cursor for two of the six remaining tables. `fetch_devices_changed_since_remote`
+gates on `composite_cursor_enabled("device")` and mirrors the SQL shape already proven for `voice_profile`
+(`WHERE (COALESCE(removed_at, last_seen_at, created_at) > ?1 OR (… = ?1 AND id > ?2)) ORDER BY …, id`).
+`fetch_user_preferences_changed_since_remote` does the same, using `user_id` as its tiebreak key (that
+table has no surrogate `id` — one row per user).
+
+**Wired the same `advance_cursor` correctness fix the Slice-2 write-up flagged as required for every
+composite-capable loop.** Both `pull_devices` and `pull_user_preferences` in `pull_tick.rs` still computed
+`batch_max` via `.max()` and persisted the un-advanced `since_last_id` — the exact livelock class Slice 2
+fixed for the other six loops. Wired `advance_cursor` into both (device keyed on `r.id`, user_preferences
+keyed on `r.user_id`) so `last_id` is strictly monotonic once either table's flag is flipped on. Safe OFF
+(plain SQL ignores `last_id`; `batch_max` unchanged from `.max().unwrap_or(since)`).
+
+sync suite 87 green (was 85; the shared `composite_cursor_does_not_skip_rows_tied_at_a_limit_boundary` +
+`advance_cursor_*` tests already cover this generic SQL/loop shape — no new per-table test needed, same as
+Slice 2's summary family). `cargo check`/`fmt` clean. Full `cargo test -p lumen`: 3 pre-existing flaky
+failures in `audio::mixer::timeline_tests` + `db::overlapping_schema_migration_tests` (parallel-run timing,
+documented in status-board history), confirmed unrelated by re-running single-threaded.
+
+**Remaining:** `private_note`, `summary_custom_template`, `session_chat_message`, `recording` — same
+mechanical change (SQL + `advance_cursor` together, per-table flag).
 **Owner:** Unassigned
 **Created:** 2026-07-12
 **Related:** LUM-0058 (parent design), `docs/project/redesign/cloud-sync-redesign-2026-07-12.md` (phase 2),

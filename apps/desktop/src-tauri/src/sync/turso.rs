@@ -1389,11 +1389,29 @@ pub async fn fetch_devices_changed_since_remote(
     conn: &libsql::Connection,
     scope_user_id: &str,
     since_exclusive: i64,
-    _since_last_id: &str,
+    since_last_id: &str,
     limit: i64,
 ) -> Result<Vec<super::DevicePushRow>, String> {
-    let mut rows = conn
-        .query(
+    let mut rows = if composite_cursor_enabled("device") {
+        conn.query(
+            "SELECT id, user_id, label, platform, created_at, last_seen_at, removed_at \
+             FROM device \
+             WHERE (COALESCE(removed_at, last_seen_at, created_at) > ?1 \
+                    OR (COALESCE(removed_at, last_seen_at, created_at) = ?1 AND id > ?2)) \
+               AND (?3 = '' OR user_id = ?4 OR TRIM(COALESCE(user_id, '')) = '') \
+             ORDER BY COALESCE(removed_at, last_seen_at, created_at) ASC, id ASC \
+             LIMIT ?5",
+            libsql::params![
+                since_exclusive,
+                since_last_id,
+                scope_user_id,
+                scope_user_id,
+                limit
+            ],
+        )
+        .await
+    } else {
+        conn.query(
             "SELECT id, user_id, label, platform, created_at, last_seen_at, removed_at \
              FROM device \
              WHERE COALESCE(removed_at, last_seen_at, created_at) > ?1 \
@@ -1403,7 +1421,8 @@ pub async fn fetch_devices_changed_since_remote(
             libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
         )
         .await
-        .map_err(|e| format!("libsql device pull: {e}"))?;
+    }
+    .map_err(|e| format!("libsql device pull: {e}"))?;
     let mut out = Vec::new();
     while let Some(row) = rows
         .next()
@@ -1431,11 +1450,29 @@ pub async fn fetch_user_preferences_changed_since_remote(
     conn: &libsql::Connection,
     scope_user_id: &str,
     since_exclusive: i64,
-    _since_last_id: &str,
+    since_last_id: &str,
     limit: i64,
 ) -> Result<Vec<super::UserPreferencesPushRow>, String> {
-    let mut rows = conn
-        .query(
+    // No surrogate `id` column (one row per `user_id`), so `user_id` is the tiebreak key.
+    let mut rows = if composite_cursor_enabled("user_preferences") {
+        conn.query(
+            "SELECT user_id, payload_json, updated_at, deleted_at \
+             FROM user_preferences \
+             WHERE (updated_at > ?1 OR (updated_at = ?1 AND user_id > ?2)) \
+               AND (?3 = '' OR user_id = ?4 OR TRIM(COALESCE(user_id, '')) = '') \
+             ORDER BY updated_at ASC, user_id ASC \
+             LIMIT ?5",
+            libsql::params![
+                since_exclusive,
+                since_last_id,
+                scope_user_id,
+                scope_user_id,
+                limit
+            ],
+        )
+        .await
+    } else {
+        conn.query(
             "SELECT user_id, payload_json, updated_at, deleted_at \
              FROM user_preferences \
              WHERE updated_at > ?1 \
@@ -1445,7 +1482,8 @@ pub async fn fetch_user_preferences_changed_since_remote(
             libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
         )
         .await
-        .map_err(|e| format!("libsql user_preferences pull: {e}"))?;
+    }
+    .map_err(|e| format!("libsql user_preferences pull: {e}"))?;
     let mut out = Vec::new();
     while let Some(row) = rows
         .next()
