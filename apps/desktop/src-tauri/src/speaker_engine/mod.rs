@@ -1688,7 +1688,30 @@ impl SpeakerEngine {
                             let confident_single_obs = min_c == 1
                                 && max_c >= gates::MIN_EMBEDDING_OBSERVATIONS_FOR_AUTHORITY
                                 && cos >= gates::MIN_ACOUSTIC_COSINE_FOR_SINGLE_OBS_MATCH;
-                            (both_authority && cos >= merge_threshold) || confident_single_obs
+                            // Sparse-observation heal (LUM-0103): both sides are
+                            // fresh 1-turn clusters — the dead zone the other two
+                            // paths can't reach (both_authority needs 2 obs each;
+                            // confident_single_obs needs one side authoritative).
+                            // This is the caption-lag / sparse-turn regime where
+                            // a vendor's over-diarized labels each get only one
+                            // embedding, so one voice shows as several phantom
+                            // rows. Heal only at the confident single-obs bar
+                            // (0.60), the sole over-merge guard here since the
+                            // D-SPK-1 veto needs authority on both sides.
+                            // The floor mirrors `acoustic_library_match`'s
+                            // effective single-obs floor so a high managed
+                            // threshold is honored (never undone by this heal).
+                            let single_obs_floor = merge_threshold
+                                .max(gates::MIN_ACOUSTIC_COSINE_FOR_SINGLE_OBS_MATCH);
+                            let sparse_single_obs = gates::sparse_single_obs_same_voice(
+                                cos,
+                                ea.count,
+                                eb.count,
+                                single_obs_floor,
+                            );
+                            (both_authority && cos >= merge_threshold)
+                                || confident_single_obs
+                                || sparse_single_obs
                         }
                         _ => false,
                     };

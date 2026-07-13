@@ -53,6 +53,11 @@ const SONIOX_MODEL: &str = "stt-rt-v5";
 const RECONNECT_MAX_ATTEMPTS: u32 = 6;
 /// The endpoint-detection sentinel Soniox emits to close a segment.
 const ENDPOINT_TOKEN: &str = "<end>";
+/// Soniox can stream many already-final tokens before it emits an endpoint
+/// sentinel. Waiting for the endpoint means live captions and speaker jobs lag
+/// for the whole utterance. Flush finalized runs once they are long enough to
+/// carry an acoustic embedding; endpoint/finished still flushes any tail.
+const MAX_FINAL_RUN_MS_BEFORE_FLUSH: i64 = 1_200;
 
 // ---------------------------------------------------------------------------
 // Streamer
@@ -365,7 +370,7 @@ async fn send_audio_loop(
 }
 
 /// In-flight segment accumulated from Soniox final tokens until an endpoint
-/// (`<end>`) token or a speaker change closes it.
+/// (`<end>`), a speaker change, or a long-enough already-final run closes it.
 #[derive(Default)]
 struct SegmentAccum {
     text: String,
@@ -379,9 +384,19 @@ impl SegmentAccum {
     fn is_empty(&self) -> bool {
         self.text.trim().is_empty()
     }
+    fn duration_ms(&self) -> i64 {
+        match (self.start_ms, self.end_ms) {
+            (Some(start), Some(end)) => end.saturating_sub(start).max(0),
+            _ => 0,
+        }
+    }
     fn reset(&mut self) {
         *self = SegmentAccum::default();
     }
+}
+
+fn should_flush_final_run(seg: &SegmentAccum, saw_final_token: bool) -> bool {
+    saw_final_token && seg.duration_ms() >= MAX_FINAL_RUN_MS_BEFORE_FLUSH
 }
 
 async fn receive_loop(
@@ -436,6 +451,7 @@ async fn receive_loop(
 
         // Provisional (non-final) text for the live partial caption.
         let mut partial_tail = String::new();
+        let mut saw_final_token = false;
 
         if let Some(tokens) = v.get("tokens").and_then(|t| t.as_array()) {
             for tok in tokens {
@@ -459,6 +475,7 @@ async fn receive_loop(
                 }
 
                 if is_final {
+                    saw_final_token = true;
                     // A speaker switch closes the prior segment first so two
                     // voices never collapse into one row.
                     if let (Some(prev), Some(cur)) = (seg.speaker.as_ref(), speaker.as_ref()) {
@@ -483,6 +500,10 @@ async fn receive_loop(
                     partial_tail.push_str(tok_text);
                 }
             }
+        }
+
+        if should_flush_final_run(&seg, saw_final_token) {
+            flush_segment(&app, &meeting_id, live_buffer.as_ref(), &mut seg);
         }
 
         // Emit a live partial = confirmed-but-unflushed text + provisional tail.
@@ -579,5 +600,29 @@ mod tests {
         ));
         assert!(is_non_retryable_error("invalid api key"));
         assert!(!is_non_retryable_error("soniox recv: connection reset"));
+    }
+
+    #[test]
+    fn final_runs_flush_before_endpoint_once_embed_length() {
+        let mut seg = SegmentAccum {
+            text: "hello world".into(),
+            start_ms: Some(1_000),
+            end_ms: Some(2_199),
+            speaker: Some("1".into()),
+            language: Some("en".into()),
+        };
+        assert!(
+            !should_flush_final_run(&seg, true),
+            "just under the acoustic turn minimum stays buffered"
+        );
+        seg.end_ms = Some(2_200);
+        assert!(
+            should_flush_final_run(&seg, true),
+            "finalized text at the acoustic turn minimum flushes without waiting for endpoint"
+        );
+        assert!(
+            !should_flush_final_run(&seg, false),
+            "partials alone never force a final flush"
+        );
     }
 }
