@@ -86,6 +86,18 @@ LUM-0088/0090 (live vendor harness — owner-gated), `NEEDS_OWNER.md`
     Regenerate), progress/error events are meeting-id-filtered, a 185s watchdog unblocks a lost progress
     event, and two error boundaries isolate render/TipTap failures with graceful fallbacks.
 
+- **Pulse-window sweep (iter 49):** the owner-named Pulse floating recorder is otherwise ROBUST — event
+  listeners all have cancelled-guards + unlisten cleanup, meeting-id has a poll fallback + `pulse-set-meeting-id`
+  recovery, the resize chain is serialized, and a 100ms `recording-state` heartbeat re-syncs muted/paused/level
+  from the real recorder. The `hidden flex` jump-pill class is NOT a bug (verified in-browser: `hidden` wins →
+  `display:none`, toggled correctly). **One hardening FIXED:** `toggleMute` was optimistic with no revert — a
+  failed `mute_audio` IPC left the privacy control reading "muted" while audio was still captured. The
+  heartbeat self-heals this during recording, but NOT in the start/stop gaps where it isn't ticking; added a
+  guarded revert-on-failure (`setMuted((cur) => cur === next ? !next : cur)` — won't clobber a newer heartbeat/
+  toggle). `setCaptureSystemAudio` uses the same optimistic pattern but is BY DESIGN (persist the preference for
+  future sessions + best-effort live apply) — left as-is. tsc + 556 desktop green; Pulse renders clean
+  (`?pulse`, no console errors).
+
 ## BLOCKED — needs the owner (mirror in NEEDS_OWNER.md)
 - **B1 — real live session:** clicking the actual desktop record button with real mic/system audio + real
   Soniox/Speechmatics streaming, and switching vendors via a live dashboard round-trip, cannot run headless
