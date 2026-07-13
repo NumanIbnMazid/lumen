@@ -1,0 +1,38 @@
+{
+  "fixtureId": "transcription-smoke-pro-eu-bengali",
+  "description": "Pro-plan Bengali (multilingual-first core language) smoke fixture. Exercises WER/CER on non-Latin, caseless script with a single-word substitution. Replace hypothesis/timestamps with a live Bengali vendor capture during release QA.",
+  "plan": "pro",
+  "region": "eu2",
+  "language": "bn",
+  "latencyMode": "balanced",
+  "accuracyMode": "enhanced",
+  "segments": [
+    {
+      "id": "seg-1",
+      "reference": "রেকর্ডিং শুরু করার আগে সবাই প্রস্তুত আছেন",
+      "hypothesis": "রেকর্ডিং শুরু করার আগে সবাই প্রস্তুত আছেন",
+      "audioEndMs": 900,
+      "captionFinalizedAtMs": 1600
+    },
+    {
+      "id": "seg-2",
+      "reference": "আমাদের মিটিংয়ের নোটগুলো দ্রুত দরকার",
+      "hypothesis": "আমাদের মিটিংয়ের নোট দ্রুত দরকার",
+      "audioEndMs": 2300,
+      "captionFinalizedAtMs": 3050
+    },
+    {
+      "id": "seg-3",
+      "reference": "স্পিকার শনাক্তকরণ সঠিকভাবে কাজ করছে কিনা দেখো",
+      "hypothesis": "স্পিকার শনাক্তকরণ সঠিকভাবে কাজ করছে কিনা দেখো",
+      "audioEndMs": 3600,
+      "captionFinalizedAtMs": 4420
+    }
+  ],
+  "thresholds": {
+    "maxWer": 0.1,
+    "maxCer": 0.1,
+    "maxP50LatencyMs": 800,
+    "maxP95LatencyMs": 900
+  }
+}

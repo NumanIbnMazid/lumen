@@ -56,7 +56,13 @@ No schema changes.
 
 ## Acceptance criteria
 
-- [x] Done requires measured p50/p95 live caption latency and transcript quality smoke tests across configured plans/regions; local fixture matrix now covers trial/eu2/speed, pro/us1/balanced, and team/eu2/accuracy, and live vendor captures can feed the same harness.
+- [x] Done requires measured p50/p95 live caption latency and transcript quality smoke tests across configured plans/regions; local fixture matrix now covers trial/eu2/speed, pro/us1/balanced, team/eu2/accuracy, and **pro/eu2/bengali (multilingual-first core language, added loopdriver iter 60)**, and live vendor captures can feed the same harness.
+- Verification re-run (iter 60): `pnpm transcription:qa` exits 0 — all 4 fixtures pass. Fresh numbers:
+  trial/eu2/speed WER 0.000 / p50 490ms / p95 544ms; pro/us1/balanced WER 0.040 / p50 690 / p95 798;
+  team/eu2/accuracy WER 0.039 / p50 910 / p95 1009; **bn** pro/eu2 WER 0.042 / CER 0.030 / p50 750 / p95 813
+  (the Bengali fixture confirms the WER/CER metrics compute sensibly on non-Latin, caseless script — a single
+  word substitution yields a small non-zero WER/CER, not NaN/Infinity, since `wordErrorRate`/`characterErrorRate`
+  guard the empty-reference case). `pnpm transcription:qa:test` 27 green. Live (real vendor) captures remain B1.
 - [x] Relevant app typechecks pass; no app TypeScript/Rust runtime code changed in this harness slice.
 - [x] Relevant unit/integration tests pass.
 - [x] User-facing error/loading/empty states are clear where UI is touched; no UI touched.
