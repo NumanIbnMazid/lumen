@@ -307,3 +307,45 @@ impl TranscriptionHandle {
         self.active_backend.lock().unwrap().clone()
     }
 }
+
+#[cfg(test)]
+mod kickoff_latch_tests {
+    use super::TranscriptionHandle;
+
+    #[test]
+    fn only_the_first_kickoff_reserves_while_in_flight() {
+        let h = TranscriptionHandle::new();
+        // First caller wins the reservation.
+        assert!(h.try_begin_kickoff());
+        assert!(h.kickoff_in_flight());
+        // A second concurrent kickoff (Record double-click, or start_recording's
+        // Rust kickoff racing the start_transcription fallback) is refused — this
+        // is what stops a duplicate live session / duplicate WS handshake.
+        assert!(!h.try_begin_kickoff());
+    }
+
+    #[test]
+    fn end_kickoff_re_arms_when_no_backend_started() {
+        let h = TranscriptionHandle::new();
+        assert!(h.try_begin_kickoff());
+        // Kickoff finished WITHOUT a backend coming up (missing key / token mint
+        // failure): a later deliberate retry must be allowed (the "second chance"
+        // the frontend relies on when the user configures a key then hits Record).
+        h.end_kickoff();
+        assert!(!h.kickoff_in_flight());
+        assert!(h.try_begin_kickoff());
+    }
+
+    #[test]
+    fn a_running_backend_blocks_a_new_kickoff_even_after_end_kickoff() {
+        let h = TranscriptionHandle::new();
+        assert!(h.try_begin_kickoff());
+        // Streamer came up: active_backend is set, then the in-flight flag clears.
+        *h.active_backend.lock().unwrap() = Some("speechmatics".to_string());
+        h.end_kickoff();
+        // kickoff_in_flight is false now, but a LIVE backend must still refuse a
+        // second kickoff via the guard's active_backend arm.
+        assert!(!h.kickoff_in_flight());
+        assert!(!h.try_begin_kickoff());
+    }
+}
