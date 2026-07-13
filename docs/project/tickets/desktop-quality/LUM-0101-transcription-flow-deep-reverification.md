@@ -25,10 +25,19 @@ LUM-0088/0090 (live vendor harness — owner-gated), `NEEDS_OWNER.md`
   distinguishes). DO NOT retry orthogonality immediate-fork.
 
 ## Findings / gaps (this epic collects them)
-- **G1 — live speaker-heal timing:** `speaker-updated` → delta re-poll is SUPPRESSED during live
-  (`useTranscript.ts` `activeRefcount > 0`, deliberate anti-flicker). Needs verification whether mislabeled
-  finals heal DURING live or only after stop (owner reports ~2s correction → some path does heal live).
-  Investigate before touching (delicate — the suppression fixed caption lag).
+- **G1 — live speaker-heal timing: FIXED (iter 46–47).** Root cause: the `speaker-updated` → delta re-poll
+  is deliberately SUPPRESSED while live (`useTranscript.ts` `activeRefcount > 0`, anti-flicker for caption
+  lag) — but that same throttle also swallowed the RARE "two clusters actually merged" case, so a mislabeled
+  already-rendered row stayed wrong until the recording stopped (the owner's #1 complaint: wrong speaker,
+  heals only later). Fix = a second, DISTINCT `speaker-heal` event the engine fires ONLY on an actual merge
+  (`emit_speaker_heal` in `embedding_worker.rs`, gated on `rec.merged.is_some()` / `consolidate_speaker_clusters()`
+  — a handful of times per session, so no flicker cost); the frontend ALWAYS polls delta on it, live or not.
+  End-to-end verified by trace: merge → `apply_merge_effect`/`reassign_all_segments_from_speaker` bumps
+  `speaker_updated_at`; `snapshot_segments_since` returns the healed old row via `speaker_updated_at > cursor`
+  (not just `created_at`); `mergeTranscriptDelta` updates the row in place by id → heals LIVE. +3 unit tests
+  (`useTranscript.speakerHeal.test.tsx`: routine `speaker-updated` still no-polls live; `speaker-heal` polls
+  live; cross-meeting ignored). `__lumenLiveSim.heal()` models the full round-trip. Rust `cargo check` +
+  buffer/cursor tests + tsc + 553 desktop green. Real-Tauri-app confirmation is B1 (owner).
 - **G2 — finalized-row heal UX:** when a row's speaker heals (`speaker_update_reason="acoustic_relabel_heal"`),
   the swap is silent. A brief "corrected → X" highlight would make it legible. (Partial-tentative UI was
   tried iter40 and reverted — the session Transcript tab renders finals-only, no partial tail; Pulse/overlay

@@ -565,6 +565,24 @@ function subscribeEvents(store: TranscriptStore): void {
     store.unlistens.push(fn);
   });
 
+  // `speaker-heal` (LUM-0101 G1) is distinct from `speaker-updated`: the engine
+  // only fires it when two clusters actually merged (a vendor re-label heal or
+  // print-overlap consolidation) — a handful of times per session at most, not
+  // per turn — so unlike `speaker-updated` above it is safe (and necessary) to
+  // always poll, live or not. Without this an already-rendered row's speaker
+  // label stayed wrong for the rest of the recording, only healing after stop.
+  listen<string>('speaker-heal', ({ payload }) => {
+    if (stores.get(meetingId) !== store) return;
+    if (payload !== meetingId) return;
+    pollDelta(store);
+  }).then((fn) => {
+    if (stores.get(meetingId) !== store) {
+      fn();
+      return;
+    }
+    store.unlistens.push(fn);
+  });
+
   listen<{ meetingIds: string[] }>('transcript-documents-updated', ({ payload }) => {
     if (stores.get(meetingId) !== store) return;
     if (!payload.meetingIds.includes(meetingId)) return;

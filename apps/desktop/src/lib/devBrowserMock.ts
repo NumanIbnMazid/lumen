@@ -345,6 +345,17 @@ const SIM_LINES = [
   'Perfect. Anything blocking before we wrap the standup for today?',
 ];
 
+type SimFinalRow = {
+  id: string;
+  meeting_id: string;
+  start_ms: number;
+  end_ms: number;
+  language: string;
+  speaker_id: string;
+  created_at: number;
+  text: string;
+};
+
 type SimState = {
   durationMs: number;
   paused: boolean;
@@ -352,6 +363,13 @@ type SimState = {
   words: number;
   uttStartMs: number;
   timer: number;
+  /** Every finalized row, keyed by id — lets `heal()` relabel one in place
+   * the same way the real acoustic-heal path patches an already-committed
+   * segment's `speaker_id` (LUM-0101 G1). */
+  finals: Map<string, SimFinalRow>;
+  /** Rows queued for the next `get_transcript_segments_since` poll — mirrors
+   * the real pull-delta contract (a row only shows up once the poll lands). */
+  sinceQueue: SimFinalRow[];
 };
 let sim: SimState | null = null;
 
@@ -364,6 +382,8 @@ function startLiveSim(): void {
     words: 0,
     uttStartMs: 0,
     timer: 0,
+    finals: new Map(),
+    sinceQueue: [],
   };
   const TICK = 220;
   state.timer = window.setInterval(() => {
@@ -396,7 +416,7 @@ function startLiveSim(): void {
       });
     } else {
       // Finalize the utterance, then advance to the next speaker.
-      emitEvent('transcript-segment', {
+      const row: SimFinalRow = {
         id: `seg-${LIVE_MEETING_ID}-${state.step}`,
         meeting_id: LIVE_MEETING_ID,
         start_ms: startMs,
@@ -405,7 +425,9 @@ function startLiveSim(): void {
         speaker_id: speakerId,
         created_at: BASE + state.durationMs,
         text: line,
-      });
+      };
+      state.finals.set(row.id, row);
+      emitEvent('transcript-segment', row);
       state.step += 1;
       state.words = 0;
     }
@@ -418,6 +440,28 @@ function stopLiveSim(): void {
     window.clearInterval(sim.timer);
     sim = null;
   }
+}
+
+/**
+ * Models the acoustic-relabel-heal path (LUM-0101 G1): relabels the most
+ * recently finalized row to `toSpeakerId` (default: the next speaker in
+ * rotation) and fires `speaker-heal`, exactly like a real vendor re-label
+ * merge — proves an already-rendered row updates LIVE instead of staying
+ * wrong until the recording stops. Returns the healed row's id, or `null`
+ * when there is nothing to heal yet.
+ */
+function healLastSpeaker(toSpeakerId?: string): string | null {
+  if (!sim || sim.finals.size === 0) return null;
+  const rows = [...sim.finals.values()];
+  const last = rows[rows.length - 1];
+  if (!last) return null;
+  const target =
+    toSpeakerId ?? SIM_SPEAKERS[(SIM_SPEAKERS.indexOf(last.speaker_id) + 1) % SIM_SPEAKERS.length];
+  const healed: SimFinalRow = { ...last, speaker_id: target ?? last.speaker_id };
+  sim.finals.set(healed.id, healed);
+  sim.sinceQueue.push(healed);
+  emitEvent('speaker-heal', LIVE_MEETING_ID);
+  return healed.id;
 }
 
 function mockInvoke(cmd: string, args?: unknown): Promise<unknown> {
@@ -564,7 +608,15 @@ function mockInvoke(cmd: string, args?: unknown): Promise<unknown> {
     if ((tid.id ?? tid.meetingId ?? tid.meeting_id) === LIVE_MEETING_ID) return Promise.resolve([]);
     return Promise.resolve(MOCK_TRANSCRIPT);
   }
-  if (cmd === 'get_transcript_segments_since') return Promise.resolve([]);
+  if (cmd === 'get_transcript_segments_since') {
+    const sid = (args ?? {}) as { id?: string; meetingId?: string; meeting_id?: string };
+    if ((sid.id ?? sid.meetingId ?? sid.meeting_id) === LIVE_MEETING_ID && sim) {
+      const rows = sim.sinceQueue;
+      sim.sinceQueue = [];
+      return Promise.resolve(rows);
+    }
+    return Promise.resolve([]);
+  }
   // Acoustic diagnostics: idle in the browser (no live recording).
   if (cmd === 'get_acoustic_diagnostics') return Promise.resolve(null);
 
@@ -604,6 +656,7 @@ export function installDevBrowserMock(): void {
   (window as unknown as Record<string, unknown>).__lumenLiveSim = {
     start: startLiveSim,
     stop: stopLiveSim,
+    heal: healLastSpeaker,
   };
 
   // The event plugin's `unlisten()` calls `window.__TAURI_EVENT_PLUGIN_INTERNALS__
