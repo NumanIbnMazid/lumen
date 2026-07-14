@@ -484,6 +484,10 @@ pub fn is_recording_muted(handle: State<'_, Arc<RecordingHandle>>) -> bool {
     handle.is_muted()
 }
 
+fn pulse_target_width(current: f64, requested: f64) -> f64 {
+    if requested > 0.0 { requested } else { current }.max(320.0)
+}
+
 /// Sets Pulse’s **inner** size from the frontend so hide/show layout toggles resize the window.
 /// (Frontend `getCurrentWindow().set_size` is ACL-scoped per window; `pulse` must appear in
 /// `capabilities` *and* this command works even if that list drifts.)
@@ -492,9 +496,16 @@ pub fn resize_pulse_window(app: tauri::AppHandle, width: f64, height: f64) -> Re
     let Some(w) = app.get_webview_window("pulse") else {
         return Err("pulse window not found".to_string());
     };
-    // Must stay ≤ Pulse `PULSE_COLLAPSED_FLOOR_COMPACT_H` so compact layouts can shrink (apps/desktop/src/windows/Pulse.tsx).
-    let _ = w.set_min_size(Some(tauri::LogicalSize::new(400.0, 180.0)));
-    w.set_size(tauri::LogicalSize::new(width, height))
+    // A non-positive width means "preserve the user's width". Expanding captions
+    // must not undo the careful placement of this screen-sharing companion.
+    let scale = w.scale_factor().map_err(|e| e.to_string())?;
+    let current = w
+        .inner_size()
+        .map_err(|e| e.to_string())?
+        .to_logical::<f64>(scale);
+    let target_width = pulse_target_width(current.width, width);
+    let _ = w.set_min_size(Some(tauri::LogicalSize::new(320.0, 140.0)));
+    w.set_size(tauri::LogicalSize::new(target_width, height))
         .map_err(|e| e.to_string())
 }
 
@@ -517,10 +528,10 @@ pub(crate) fn build_pulse_window(
     };
     tauri::WebviewWindowBuilder::new(app, "pulse", tauri::WebviewUrl::App(url.into()))
         .title("Lumen Recording")
-        // Match `PULSE_COLLAPSED_FLOOR_FULL_CHROME_H` / Pulse.tsx first paint;
-        // TS resizes after measure.
-        .inner_size(440.0, 350.0)
-        .min_inner_size(400.0, 180.0)
+        // Match Pulse's default compact HUD so the preloaded first paint never
+        // flashes the old settings-heavy 440×350 card.
+        .inner_size(380.0, 140.0)
+        .min_inner_size(320.0, 140.0)
         .background_color(hwnd_background(&settings.theme))
         .devtools(false)
         .resizable(true)
@@ -601,4 +612,17 @@ pub fn focus_main_window(app: tauri::AppHandle) -> Result<(), String> {
         log::warn!("focus_main_window set_focus: {e}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod pulse_layout_tests {
+    use super::pulse_target_width;
+
+    #[test]
+    fn pulse_resize_preserves_user_width_and_enforces_compact_floor() {
+        assert_eq!(pulse_target_width(517.0, 0.0), 517.0);
+        assert_eq!(pulse_target_width(517.0, 380.0), 380.0);
+        assert_eq!(pulse_target_width(280.0, 0.0), 320.0);
+        assert_eq!(pulse_target_width(517.0, 300.0), 320.0);
+    }
 }

@@ -88,6 +88,104 @@ body.pulse-window #root {
   z-index: 1;
 }
 
+/* Pulse is a meeting HUD first. Its essential transport occupies one invariant
+   row; details and captions disclose below it without stealing control space. */
+.pulse-hud {
+  background: color-mix(in srgb, var(--lumen-glass-fill-strong) 82%, transparent);
+  border-bottom: 1px solid var(--lumen-glass-border);
+  backdrop-filter: blur(var(--lumen-glass-blur)) saturate(var(--lumen-glass-saturate));
+  -webkit-backdrop-filter: blur(var(--lumen-glass-blur)) saturate(var(--lumen-glass-saturate));
+}
+
+.pulse-compact-control {
+  color: var(--lumen-text-secondary);
+  border: 1px solid transparent;
+  transition: background-color var(--lumen-motion-fast) var(--lumen-ease-out), color
+    var(--lumen-motion-fast) var(--lumen-ease-out), border-color var(--lumen-motion-fast)
+    var(--lumen-ease-out), transform var(--lumen-motion-fast) var(--lumen-ease-spring);
+}
+
+.pulse-compact-control:hover:not(:disabled) {
+  border-color: var(--lumen-glass-border);
+}
+
+.pulse-compact-control:active:not(:disabled) {
+  transform: scale(0.94);
+}
+
+.pulse-compact-control[data-active="true"] {
+  color: var(--lumen-accent-from);
+  border-color: color-mix(in srgb, var(--lumen-accent-from) 28%, transparent);
+  background: color-mix(in srgb, var(--lumen-accent-from) 16%, transparent);
+}
+
+.pulse-compact-control[data-danger="true"] {
+  color: var(--lumen-status-live-text);
+  background: var(--lumen-status-live-bg);
+  border-color: var(--lumen-status-live-border);
+}
+
+.pulse-signal-track {
+  height: 2px;
+  overflow: hidden;
+  background: var(--lumen-glass-border);
+}
+
+.pulse-signal-track > span {
+  display: block;
+  width: 100%;
+  height: 100%;
+  transform-origin: left center;
+  background: linear-gradient(
+    to right,
+    var(--lumen-accent-from),
+    var(--lumen-accent-via),
+    var(--lumen-accent-to)
+  );
+  transition: transform 90ms linear;
+}
+
+.pulse-disclosure {
+  color: var(--lumen-text-secondary);
+  background: transparent;
+}
+
+.pulse-disclosure[data-active="true"] {
+  color: var(--lumen-text-primary);
+  background: color-mix(in srgb, var(--lumen-accent-from) 10%, transparent);
+}
+
+@media (max-width: 350px) {
+  .pulse-hud-status,
+  .pulse-hud-provider {
+    display: none;
+  }
+
+  .pulse-full-controls {
+    padding-inline: 0.75rem;
+  }
+
+  .pulse-full-controls button {
+    min-width: 2.5rem;
+    justify-content: center;
+    padding-inline: 0.7rem;
+  }
+
+  .pulse-full-controls button span {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pulse-compact-control:active:not(:disabled) {
+    transform: none;
+  }
+
+  .pulse-signal-track > span {
+    transition: none;
+  }
+}
+
 /* Consistent interactive affordance across the app. */
 button,
 a[href],
