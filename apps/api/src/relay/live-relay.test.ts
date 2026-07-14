@@ -58,6 +58,32 @@ describe('Soniox relay final-run flushing', () => {
   });
 });
 
+describe('vendor in-flight gate — LUM-0107 (reproduced live 2026-07-15)', () => {
+  it('reports nothing to gate on until Soniox first reports its clock', () => {
+    const t = new SonioxProgressTracker();
+    t.noteAudioSent(10_000 * 32);
+    // No vendor clock yet => null, so the pump must NOT stall at session start.
+    expect(t.vendorInflightMs()).toBeNull();
+  });
+
+  it('measures audio buried inside the vendor from its OWN clock', () => {
+    const t = new SonioxProgressTracker();
+    t.noteAudioSent(100_000 * 32); // we handed Soniox 100s
+    t.noteProgress(74_000, 78_000); // it has processed 78s
+    expect(t.vendorInflightMs()).toBe(22_000); // 22s stuck inside the vendor
+  });
+
+  it('never reports negative in-flight, even if the vendor clock outruns our counter', () => {
+    // Before the fix, `sent` was counted in the ws.send CALLBACK, so an event-loop
+    // stall froze it while Soniox kept reporting progress — printing a physically
+    // impossible NEGATIVE backlog (the vendor cannot process audio we never sent).
+    const t = new SonioxProgressTracker();
+    t.noteAudioSent(50_000 * 32);
+    t.noteProgress(52_000, 56_000);
+    expect(t.vendorInflightMs()).toBe(0);
+  });
+});
+
 describe('Soniox serialized upstream audio queue', () => {
   it('uses bounded adaptive catch-up only when the relay queue is falling behind', () => {
     expect(sonioxPumpPolicy(120 * 32)).toEqual({ intervalMs: 100, maxBurstPackets: 3 });
@@ -74,11 +100,17 @@ describe('Soniox serialized upstream audio queue', () => {
     expect(queue.queuedBytes).toBe(0);
   });
 
-  it('bounds hidden websocket backlog at two seconds and drops oldest audio', () => {
+  it('holds a long stall instead of deleting audio, but the bound is still hard', () => {
+    // 2s -> 60s (LUM-0107). The pump now refuses to bury audio in the vendor, so a
+    // stall parks the backlog here — where it must be HELD, not deleted. Dropping
+    // shifts Soniox's position clock 1:1 forever and loses speaker evidence.
     const queue = new SonioxPcmQueue();
-    expect(queue.push(Buffer.alloc(70_000, 1))).toBe(6_000);
-    expect(queue.queuedBytes).toBe(64_000);
-    expect(queue.take()).toHaveLength(3_840);
+    const fortyFiveSeconds = Buffer.alloc(45_000 * 32, 1);
+    expect(queue.push(fortyFiveSeconds)).toBe(0); // absorbed, nothing deleted
+    // Past the cap, oldest audio still goes — the bound remains hard.
+    const q2 = new SonioxPcmQueue();
+    expect(q2.push(Buffer.alloc(61_000 * 32, 1))).toBe(1_000 * 32);
+    expect(q2.queuedBytes).toBe(60_000 * 32);
   });
 
   it('supports a caller-supplied cap without ever exceeding it', () => {

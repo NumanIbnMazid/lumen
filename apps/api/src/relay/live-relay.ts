@@ -172,7 +172,20 @@ const PCM_BYTES_PER_MS = (16_000 * 2) / 1000;
 // The desktop emits 20ms frames, so coalescing six frames cuts upstream WS
 // message pressure 6x without adding more than 100ms of packetization delay.
 const SONIOX_AUDIO_CHUNK_BYTES = 120 * PCM_BYTES_PER_MS;
-const MAX_UPSTREAM_QUEUE_BYTES = 2_000 * PCM_BYTES_PER_MS;
+/**
+ * Our own queue. Now that the pump refuses to bury audio inside the vendor
+ * (`MAX_VENDOR_INFLIGHT_MS`), a vendor stall parks the backlog HERE instead —
+ * which is the point: here it is measurable, and skip-to-live can still reach it.
+ *
+ * So this must be big enough to hold a stall rather than delete through it.
+ * Overflow drops the oldest audio, and dropping is the worst outcome available:
+ * Soniox timestamps by audio POSITION, so a dropped byte shifts its clock behind
+ * ours 1:1 forever (the lag metric "heals" while the transcript quietly keeps a
+ * hole), and that span is never embedded — permanently lost speaker evidence.
+ * 2_000ms was small enough that the live reproduction deleted 0.8s of audio in
+ * the first 25 seconds of EVERY session (LUM-0107).
+ */
+const MAX_UPSTREAM_QUEUE_BYTES = 60_000 * PCM_BYTES_PER_MS;
 const MAX_CONNECTING_QUEUE_BYTES = MAX_UPSTREAM_QUEUE_BYTES;
 // Node's TLS socket can legitimately retain several seconds while the remote
 // stream is healthy. A one-second threshold created a self-inflicted deadband:
@@ -181,6 +194,14 @@ const MAX_CONNECTING_QUEUE_BYTES = MAX_UPSTREAM_QUEUE_BYTES;
 // network-jitter allowance; the deadline pace remains 1.2x live and overdue
 // recovery stays capped at six packets per pump turn.
 const MAX_UPSTREAM_SOCKET_BUFFER_BYTES = 30_000 * PCM_BYTES_PER_MS;
+/**
+ * Cap on audio handed to Soniox but not yet processed by it (its own
+ * `total_audio_proc_ms` clock). Sized just above the one-packet + jitter floor:
+ * high enough that a healthy stream never trips it (measured live: the vendor
+ * sits at ~0.2s in flight), low enough that a stall cannot bury seconds of audio
+ * inside the vendor's queue where nothing can reach it. See `vendorInflightMs`.
+ */
+const MAX_VENDOR_INFLIGHT_MS = 2_000;
 const SOCKET_DRAIN_POLL_MS = 10;
 const SONIOX_SEND_INTERVAL_MS = 100;
 const MAX_PUMP_BURST_PACKETS = 3;
@@ -255,9 +276,31 @@ export class SonioxProgressTracker {
     this.droppedAudioMs += Math.max(0, bytes) / PCM_BYTES_PER_MS;
   }
 
+  private sawVendorClock = false;
+
   noteProgress(finalAudioProcMs: number, totalAudioProcMs: number): void {
+    this.sawVendorClock = true;
     this.finalAudioProcMs = Math.max(this.finalAudioProcMs, finalAudioProcMs);
     this.totalAudioProcMs = Math.max(this.totalAudioProcMs, totalAudioProcMs);
+  }
+
+  /**
+   * Audio handed to Soniox that it has NOT yet processed, from the vendor's own
+   * clock (`total_audio_proc_ms`) — the only ground truth we have about whether
+   * it is keeping up.
+   *
+   * This is the buffer that matters. Audio in OUR queue is recoverable: we can
+   * see it, and we can skip-to-live. Audio already inside Soniox's queue is not
+   * — it drains only as fast as Soniox chooses to process (measured live at
+   * ~1.0-1.1x), so a 12s backlog there takes minutes to clear and there is no
+   * lever to shorten it. Never let it accumulate (LUM-0107).
+   *
+   * `null` until Soniox reports its clock for the first time — before that we
+   * have no vendor truth, so callers must not gate on it.
+   */
+  vendorInflightMs(): number | null {
+    if (!this.sawVendorClock) return null;
+    return Math.max(0, this.upstreamAudioSentMs - this.totalAudioProcMs);
   }
 
   progress(nowMs: number, queuedBytes: number): SonioxRelayProgress {
@@ -401,7 +444,16 @@ function openSonioxUpstream(apiKey: string, hooks: RelayUpstreamHooks): RelayUps
     while (
       Date.now() >= nextPumpAtMs &&
       packetsSent < pumpPolicy.maxBurstPackets &&
-      up.bufferedAmount <= MAX_UPSTREAM_SOCKET_BUFFER_BYTES
+      up.bufferedAmount <= MAX_UPSTREAM_SOCKET_BUFFER_BYTES &&
+      // Do not shovel a backlog into the vendor. Soniox accepts bytes far faster
+      // than it processes them (~1.0-1.1x live), so anything we push past what it
+      // is chewing on just piles up INSIDE its queue — where we cannot see it,
+      // cannot skip it, and cannot drain it. That is how a transient relay stall
+      // became a 20-40s caption lag that took minutes to clear (LUM-0107).
+      // Holding it in our own queue instead keeps the backlog observable and
+      // skippable. Null = the vendor has not reported its clock yet (session
+      // start), so there is nothing to gate on.
+      (progressTracker.vendorInflightMs() ?? 0) <= MAX_VENDOR_INFLIGHT_MS
     ) {
       const chunk = audioQueue.take(closing);
       if (!chunk) {
@@ -432,12 +484,17 @@ function openSonioxUpstream(apiKey: string, hooks: RelayUpstreamHooks): RelayUps
         }
         audioSampleCount += chunk.length / 2;
       }
+      // Count the bytes HERE, not in the send callback. The callback runs on the
+      // event loop, so when the loop stalls (the desktop's ONNX pegging this same
+      // machine — see LUM-0107) the callbacks queue up and `upstreamAudioSentMs`
+      // freezes for seconds, then jumps by 6-9s at once. That made the gauge lie
+      // in the exact failure it exists to detect, and it drove `vendorBacklog`
+      // (sent - totalAudioProc) NEGATIVE — impossible, since the vendor cannot
+      // process audio we never sent. Once handed to `ws.send` the audio is ours
+      // no longer; `bufferedAmount` already reports what has not reached the wire.
+      progressTracker.noteAudioSent(chunk.length);
       up.send(chunk, (err) => {
-        if (err) {
-          fail(`soniox audio send: ${err.message}`);
-          return;
-        }
-        progressTracker.noteAudioSent(chunk.length);
+        if (err) fail(`soniox audio send: ${err.message}`);
       });
       if (progressTracker.progress(Date.now(), audioQueue.queuedBytes).upstreamAudioSentMs === 0) {
         console.info(`[relay:soniox] first ${chunk.length}-byte audio packet sent`);
