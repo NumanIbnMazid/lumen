@@ -210,6 +210,22 @@ fn is_non_retryable_error(err: &str) -> bool {
         || e.contains("api key")
 }
 
+fn soniox_meeting_config(api_key: &str) -> Value {
+    json!({
+        "api_key": api_key,
+        "model": SONIOX_MODEL,
+        "audio_format": "pcm_s16le",
+        "sample_rate": 16000,
+        "num_channels": 1,
+        "enable_speaker_diarization": true,
+        "enable_language_identification": true,
+        // Endpoint detection is intended for voice-agent response latency.
+        // Soniox documents that early finalization reduces diarization quality;
+        // live partials keep meeting captions responsive without that tradeoff.
+        "enable_endpoint_detection": false,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn stream_once(
     api_key: String,
@@ -228,19 +244,7 @@ async fn stream_once(
     let (mut ws_tx, ws_rx) = ws.split();
 
     // First frame: the JSON config. Raw PCM needs sample_rate + num_channels.
-    let mut config = json!({
-        "api_key": api_key,
-        "model": SONIOX_MODEL,
-        "audio_format": "pcm_s16le",
-        "sample_rate": 16000,
-        "num_channels": 1,
-        "enable_speaker_diarization": true,
-        "enable_language_identification": true,
-        "enable_endpoint_detection": true,
-        "endpoint_latency_adjustment_level": 2,
-        "endpoint_sensitivity": 0.3,
-        "max_endpoint_delay_ms": 1500,
-    });
+    let mut config = soniox_meeting_config(&api_key);
     // A configured language biases recognition; "auto"/none lets Soniox
     // auto-detect and code-switch across languages (multilingual-first).
     if let Some(lang) = language
@@ -624,6 +628,15 @@ fn flush_segment(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meeting_config_preserves_context_for_diarization() {
+        let config = soniox_meeting_config("secret");
+        assert_eq!(config["enable_endpoint_detection"], false);
+        assert!(config.get("endpoint_latency_adjustment_level").is_none());
+        assert!(config.get("endpoint_sensitivity").is_none());
+        assert!(config.get("max_endpoint_delay_ms").is_none());
+    }
 
     #[test]
     fn auth_errors_are_non_retryable() {

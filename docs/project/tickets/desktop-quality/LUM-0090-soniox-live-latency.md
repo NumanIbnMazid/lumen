@@ -263,3 +263,37 @@ At recording 66 s the visible partial carried timestamp 1:03 (about **3 s** behi
 finals alternated between near-zero and **~4.1 s** vendor finality. The session persisted only two
 recognised dominant speakers and no provider-namespace ghosts. The former 54–64 s runaway transport
 lag is closed; Soniox's bounded stable-final window and owner microphone verification remain open.
+
+## Progress 2026-07-14 — meeting endpointing A/B
+
+Primary-source review found that Lumen was applying Soniox's documented
+voice-agent endpoint preset to meeting transcription. Soniox states that early
+endpoint finalization reduces diarization accuracy and recommends disabling it
+when diarization quality matters. The managed relay and BYOK adapter now use a
+meeting policy: live partials and speaker diarization stay enabled, while
+endpoint detection is disabled.
+
+The exact 114.944 s, expert-labelled 4-speaker `cqfmj.wav` replay measured the
+tradeoff on the same desktop build and dashboard route:
+
+- Baseline endpoint preset: 47 stored finals, 15 shorter than 800 ms, mean/max
+  final arrival 3.13/6.10 s, 2/4 confirmed speakers. The live UI showed runs of
+  one-word permanent rows (`Yes.`, `CBS.`, `Style.`) and adjacent
+  `Identifying…` lines.
+- Meeting policy: 51 stored finals, zero shorter than 800 ms, mean/max final
+  arrival 6.18/7.03 s, 2/4 confirmed speakers. Sentence grouping became
+  coherent and false short-row churn disappeared; live partial text remained
+  current. Speaker recall did not improve.
+
+Conclusion: endpointing caused visible fragmentation but not the brief-speaker
+recall failure. Final latency remains red and needs progress-clock-driven
+bounded/manual finalization, not aggressive voice-agent endpoints. API relay
+9/9, Soniox Rust 4/4, API typecheck, and formatting checks pass. Research and release targets:
+`docs/research/live-transcription-speaker-experience-2026-07-14.md`.
+
+A fresh rebuilt-bundle Soniox replay then verified the UI fix against the same
+fixture through dashboard policy v28: the previously disappearing committed row
+remained append-only while its suffix streamed, and the endpoint-off meeting
+policy retained coherent sentence rows. The run still confirmed only 2/4
+ground-truth speakers, so speaker recall and stable-final latency remain open.
+Routing was restored to Speechmatics at policy v29 after the paid check.

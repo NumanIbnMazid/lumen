@@ -48,8 +48,8 @@ export function isAutoHealedSentence(sentence: {
 
 /**
  * Build a display sentence list with the in-flight partial on the bottom row.
- * Completed finals are never rewritten; an incomplete trailing final is omitted
- * while its partial streams (see {@link resolveTailViewState}).
+ * Finals are append-only; a continuation contributes only its uncommitted
+ * suffix (see {@link resolveTailViewState}).
  */
 export function mergePartialIntoSentences(
   finalSentences: Sentence[],

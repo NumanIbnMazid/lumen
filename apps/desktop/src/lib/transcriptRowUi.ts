@@ -31,3 +31,11 @@ export function patchTailTextContent(el: HTMLSpanElement, nextText: string): voi
     // Node detached mid-patch (tail row unmounted) — safe to ignore.
   }
 }
+
+/** Keep an exhausted suffix-only tail out of layout until new words arrive. */
+export function patchTailVisibility(el: HTMLDivElement, text: string): void {
+  const empty = text.trim().length === 0;
+  el.hidden = empty;
+  if (empty) el.setAttribute('aria-hidden', 'true');
+  else el.removeAttribute('aria-hidden');
+}

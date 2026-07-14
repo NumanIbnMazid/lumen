@@ -184,7 +184,7 @@ describe('mergePartialIntoSentences', () => {
     expect(out[1]?.text).toBe('next thought');
   });
 
-  it('hides abandoned incomplete final when partial speaker changes', () => {
+  it('keeps committed incomplete final when partial speaker changes', () => {
     const finals: Sentence[] = [
       S({
         id: 'seg-1',
@@ -199,13 +199,14 @@ describe('mergePartialIntoSentences', () => {
       finals,
       P({ id: 'partial:m', text: 'world', speaker_id: 'spk-2', start_ms: 1000, end_ms: 1500 })
     );
-    expect(out).toHaveLength(1);
-    expect(out[0]?.id).toBe('partial:m');
-    expect(out[0]?.speakerId).toBe('spk-2');
-    expect(out[0]?.text).toBe('world');
+    expect(out).toHaveLength(2);
+    expect(out[0]?.id).toBe('seg-1');
+    expect(out[1]?.id).toBe('partial:m');
+    expect(out[1]?.speakerId).toBe('spk-2');
+    expect(out[1]?.text).toBe('world');
   });
 
-  it('streams continuation on the bottom row without rewriting the hidden incomplete final', () => {
+  it('streams only the uncommitted continuation below the stable final', () => {
     const finals: Sentence[] = [
       S({
         id: 'seg-1',
@@ -220,10 +221,12 @@ describe('mergePartialIntoSentences', () => {
       finals,
       P({ id: 'partial:m', text: 'world', speaker_id: 'spk-1', start_ms: 1000, end_ms: 1500 })
     );
-    expect(out).toHaveLength(1);
-    expect(out[0]?.id).toBe('partial:m');
-    expect(out[0]?.text).toBe('Hello world');
-    expect(out[0]?.endMs).toBe(1500);
+    expect(out).toHaveLength(2);
+    expect(out[0]?.id).toBe('seg-1');
+    expect(out[0]?.text).toBe('Hello');
+    expect(out[1]?.id).toBe('partial:m');
+    expect(out[1]?.text).toBe('world');
+    expect(out[1]?.endMs).toBe(1500);
   });
 
   it('keeps a partial pending when the provider has not assigned its speaker', () => {
@@ -268,8 +271,9 @@ describe('mergePartialIntoSentences', () => {
       finals,
       P({ id: 'partial:m', text: 'world.', speaker_id: 'spk-1' })
     );
-    expect(out).toHaveLength(1);
-    expect(out[0]?.isComplete).toBe(true);
+    expect(out).toHaveLength(2);
+    expect(out[0]?.isComplete).toBe(false);
+    expect(out[1]?.isComplete).toBe(true);
   });
 
   it('ignores empty / whitespace-only partials', () => {
