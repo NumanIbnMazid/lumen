@@ -54,9 +54,14 @@ are recorded in the fixture registry and the linked research reports.
 | Soniox rebuilt append-only UI | `c9442a96-716b-4edf-a6f2-861caed4397d` | bounded near the meeting-policy run | 2/4 | Previously disappearing committed row remained; no permanent one-word churn. |
 | Speechmatics rebuilt append-only UI | `35fc189e-5416-460c-9657-11e5486bb040` | 2.96 / 4.13 s | 2/4 | 167 word finals; rows stayed fixed across transitions; blank suffix tail removed. |
 | Speechmatics bounded-turn UI | `2a384e23-f671-422f-b9db-431c48d18134` | 2.42 / 3.56 s | 2/4 | 226 word finals; punctuation fragments collapsed into readable speaker-turn blocks. Provisional-final and stale-echo transitions were reproduced and regression-locked. |
+| Speechmatics owner-video regression | `5e7ae813-0417-4e76-96f0-d4e39b7c3726` | 3.19 / 3.87 s | 4/4 working labels | Second entrant rendered Speaker 2, no historical Identifying rows, saved view collapsed null fragments. |
+| Soniox owner-video stalled baseline | `28e5bf3d-8c58-4b96-bc1e-8a4a91ced05d` | 58.68 / 110.57 s | 2/4 before cutoff | Relay sent 54.1/153.3 s and discarded 97.2 s; persisted audio stopped at 43.9 s. |
+| Soniox deadline relay | `96584ecf-ef38-49b4-bf34-cc243734ebd7` | 5.92 / 7.32 s | 5 raw before final startup guard | All 134.7 s delivered; steady queue 0.02–0.10 s, only 0.62 s cold-start drop. |
+| Soniox TLS-jitter full soak | `1bf3af2c-3020-4af9-8c3b-92a833b4988a` | 6.17 / 9.46 s | 4 reference voices + one 2.7 s raw warm-up split | Full 135 s replay delivered; queue 0–0.10 s, wire 0 s, startup drop fixed at 0.88 s under dashboard polling. |
+| Soniox rebuilt startup-guard smoke | `54e9d897-1fa2-4773-a28c-6f7256971489` | 5.94 / 6.32 s | 1/1 through 00:40 | Live rendered one continuous Speaker 1; save persisted one person. Overlapping windows on the same startup turn no longer confirm a phantom. |
 
 The final dashboard state is Speechmatics primary with Soniox fallback, routing
-policy v29.
+policy v33.
 
 ## Product decisions and release gates
 

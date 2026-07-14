@@ -92,13 +92,11 @@ export const LiveTranscriptPartialLayer = memo(function LiveTranscriptPartialLay
     // The callback can be stable while its name map changes in place.
     // Reading the revision makes confirmed-attribution updates recompute.
     void tailSpeakerRevision;
-    return isActive
-      ? coalesceTrailingProvisionalTurn(
-          finalSentences,
-          (speakerId) => speakerName(speakerId) === 'Identifying…'
-        )
-      : finalSentences;
-  }, [finalSentences, isActive, speakerName, tailSpeakerRevision]);
+    return coalesceTrailingProvisionalTurn(
+      finalSentences,
+      (speakerId) => speakerName(speakerId) === 'Identifying…'
+    );
+  }, [finalSentences, speakerName, tailSpeakerRevision]);
   const tail = useMemo(
     () =>
       isActive

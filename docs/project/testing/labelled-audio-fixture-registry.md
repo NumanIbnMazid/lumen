@@ -47,3 +47,19 @@ run and must be copied into the run record before temporary files are cleaned.
 | 2026-07-14 | Speechmatics | LibriSpeech 20 (cadence build) | Pulse reached 19 live labels without the prior library-name match, but final persistence still retained only 8 acoustic clusters | **Fail** — rolling-context overlap attribution is still collapsing the saved transcript. |
 
 Related tickets: LUM-0088, LUM-0103.
+## Product Marketing Meeting YouTube UI regression (local-only working labels)
+
+- **Source:** `https://www.youtube.com/watch?v=lBVtvOpU80Q` — *Product Marketing
+  Meeting (weekly) 2021-06-28*.
+- **Local path:** `.loopdriver/fixtures/youtube/lBVtvOpU80Q/` (ignored; never
+  redistributed).
+- **Excerpt:** 00:00–02:15, 16 kHz mono WAV; four sequential voices in the
+  excerpt, with the second voice entering at 01:10 and voices three/four after
+  01:52.
+- **Labels:** local `reference.rttm` working annotation derived from visible
+  speaker/transcript handoffs. It is a UI/cardinality regression fixture, not
+  expert DER truth and does not annotate overlap.
+- **Reproduction:** launch the debug bundle with
+  `LUMEN_TEST_AUDIO_FILE="$PWD/.loopdriver/fixtures/youtube/lBVtvOpU80Q/replay-16k-mono.wav"`,
+  disable system-audio capture, open Pulse → Transcript, and verify sequential
+  `Speaker 1`/`2`/`3`/`4` labels with no permanent `Identifying…` rows.

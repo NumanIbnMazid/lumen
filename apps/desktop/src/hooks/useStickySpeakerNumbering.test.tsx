@@ -44,12 +44,13 @@ describe('useStickySpeakerNumbering (LUM-0055 churn fix)', () => {
     act(() => root.unmount());
   });
 
-  it('keeps an established number when later snapshots drop or reorder ids', () => {
+  it('preserves surviving order while compacting ids dropped after reconciliation', () => {
     render('m1', ['a', 'b', 'c']);
     expect(latest).toEqual(['a', 'b', 'c']);
-    // 'a' momentarily drops out and the rest reorder — established order holds.
+    // 'a' has been reconciled away. Surviving order stays stable and the hole
+    // compacts so transcript labels still match the visible speaker strip.
     render('m1', ['c', 'b']);
-    expect(latest).toEqual(['a', 'b', 'c']);
+    expect(latest).toEqual(['b', 'c']);
   });
 
   it('survives an unmount + remount within the same meeting (module-level stickiness)', () => {

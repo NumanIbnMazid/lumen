@@ -174,10 +174,37 @@ const PCM_BYTES_PER_MS = (16_000 * 2) / 1000;
 const SONIOX_AUDIO_CHUNK_BYTES = 120 * PCM_BYTES_PER_MS;
 const MAX_UPSTREAM_QUEUE_BYTES = 2_000 * PCM_BYTES_PER_MS;
 const MAX_CONNECTING_QUEUE_BYTES = MAX_UPSTREAM_QUEUE_BYTES;
-const MAX_UPSTREAM_SOCKET_BUFFER_BYTES = 1_000 * PCM_BYTES_PER_MS;
+// Node's TLS socket can legitimately retain several seconds while the remote
+// stream is healthy. A one-second threshold created a self-inflicted deadband:
+// bufferedAmount sat around 1.08s, the pump refused every subsequent packet,
+// and the application queue began deleting audio. Keep a bounded 30-second
+// network-jitter allowance; the deadline pace remains 1.2x live and overdue
+// recovery stays capped at six packets per pump turn.
+const MAX_UPSTREAM_SOCKET_BUFFER_BYTES = 30_000 * PCM_BYTES_PER_MS;
 const SOCKET_DRAIN_POLL_MS = 10;
 const SONIOX_SEND_INTERVAL_MS = 100;
 const MAX_PUMP_BURST_PACKETS = 3;
+
+/**
+ * Keep traffic at a near-realtime cadence. Queue pressure may increase the
+ * number of overdue packets handled by one pump turn, but never accelerates
+ * the wire cadence itself: Soniox warns that large bursts can destabilize a
+ * realtime session. A 100ms deadline for each 120ms packet provides 1.2x
+ * bounded recovery headroom without switching into a 2x burst mode.
+ */
+export function sonioxPumpPolicy(queueBytes: number): {
+  intervalMs: number;
+  maxBurstPackets: number;
+} {
+  const queueMs = Math.max(0, queueBytes) / PCM_BYTES_PER_MS;
+  if (queueMs >= 1_200) {
+    return { intervalMs: SONIOX_SEND_INTERVAL_MS, maxBurstPackets: 6 };
+  }
+  if (queueMs >= 500) {
+    return { intervalMs: SONIOX_SEND_INTERVAL_MS, maxBurstPackets: 4 };
+  }
+  return { intervalMs: SONIOX_SEND_INTERVAL_MS, maxBurstPackets: MAX_PUMP_BURST_PACKETS };
+}
 
 /**
  * Application-owned bounded queue in front of the Soniox socket. `ws.send`
@@ -359,19 +386,21 @@ function openSonioxUpstream(apiKey: string, hooks: RelayUpstreamHooks): RelayUps
     if (!ready || closed || up.readyState !== WebSocket.OPEN) return;
     const nowMs = Date.now();
     nextPumpAtMs ??= nowMs;
+    const pumpPolicy = sonioxPumpPolicy(audioQueue.queuedBytes);
     // Anchor cadence to the previous deadline, not "now + interval": event-loop
-    // stalls may catch up by at most three packets, while a cold handshake can
-    // never dump seconds of audio into the WebSocket in one burst. 120ms audio
+    // stalls may catch up only within the policy's bounded packet count, while
+    // a cold handshake can never dump seconds of audio into the WebSocket in
+    // one burst. 120ms audio
     // every 100ms gives bounded 1.2x recovery headroom without drifting below
     // realtime under dashboard/API load.
     nextPumpAtMs = Math.max(
       nextPumpAtMs,
-      nowMs - (MAX_PUMP_BURST_PACKETS - 1) * SONIOX_SEND_INTERVAL_MS
+      nowMs - (pumpPolicy.maxBurstPackets - 1) * pumpPolicy.intervalMs
     );
     let packetsSent = 0;
     while (
       Date.now() >= nextPumpAtMs &&
-      packetsSent < MAX_PUMP_BURST_PACKETS &&
+      packetsSent < pumpPolicy.maxBurstPackets &&
       up.bufferedAmount <= MAX_UPSTREAM_SOCKET_BUFFER_BYTES
     ) {
       const chunk = audioQueue.take(closing);
@@ -403,13 +432,18 @@ function openSonioxUpstream(apiKey: string, hooks: RelayUpstreamHooks): RelayUps
         }
         audioSampleCount += chunk.length / 2;
       }
-      up.send(chunk);
+      up.send(chunk, (err) => {
+        if (err) {
+          fail(`soniox audio send: ${err.message}`);
+          return;
+        }
+        progressTracker.noteAudioSent(chunk.length);
+      });
       if (progressTracker.progress(Date.now(), audioQueue.queuedBytes).upstreamAudioSentMs === 0) {
         console.info(`[relay:soniox] first ${chunk.length}-byte audio packet sent`);
       }
-      progressTracker.noteAudioSent(chunk.length);
       packetsSent += 1;
-      nextPumpAtMs += SONIOX_SEND_INTERVAL_MS;
+      nextPumpAtMs += sonioxPumpPolicy(audioQueue.queuedBytes).intervalMs;
     }
     if (audioQueue.queuedBytes > 0 || up.bufferedAmount > MAX_UPSTREAM_SOCKET_BUFFER_BYTES) {
       const untilDeadline = Math.max(1, (nextPumpAtMs ?? Date.now()) - Date.now());
@@ -491,7 +525,7 @@ function openSonioxUpstream(apiKey: string, hooks: RelayUpstreamHooks): RelayUps
       const streamRms = Math.sqrt(audioSumSquares / Math.max(1, audioSampleCount));
       const streamRmsDbfs = streamRms > 0 ? 20 * Math.log10(streamRms) : Number.NEGATIVE_INFINITY;
       console.info(
-        `[relay:soniox] progress sent=${progress.upstreamAudioSentMs}ms total=${progress.totalAudioProcMs}ms final=${progress.finalAudioProcMs}ms queue=${progress.upstreamQueueMs}ms dropped=${progress.droppedAudioMs}ms rms=${streamRmsDbfs.toFixed(1)}dBFS tokens=${finalTokensReceived}f/${provisionalTokensReceived}p cumulative`
+        `[relay:soniox] progress sent=${progress.upstreamAudioSentMs}ms total=${progress.totalAudioProcMs}ms final=${progress.finalAudioProcMs}ms queue=${progress.upstreamQueueMs}ms wire=${Math.round(up.bufferedAmount / PCM_BYTES_PER_MS)}ms dropped=${progress.droppedAudioMs}ms rms=${streamRmsDbfs.toFixed(1)}dBFS tokens=${finalTokensReceived}f/${provisionalTokensReceived}p cumulative`
       );
     }
     let partialTail = '';

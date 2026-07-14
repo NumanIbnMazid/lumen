@@ -18,6 +18,7 @@ export type TailViewState =
     };
 
 const SENTENCE_END = /[.!?](?:["'”’])?\s*$/;
+const MAX_PROVISIONAL_RUN_MS = 4_000;
 
 function partialExplicitSpeaker(partial: TranscriptSegment): string | null {
   const sid = partial.speaker_id ?? partial.speakerId ?? null;
@@ -73,32 +74,114 @@ function joinTurnText(prefix: string, suffix: string): string {
 }
 
 /**
- * Keep a short-lived, speaker-unresolved final in the current confirmed row.
- * The acoustic engine can reassign these word finals a moment later; rendering
- * them as a separate row first is the visible line jump reported by users.
+ * Fold short speaker-unresolved runs into an adjacent confirmed turn. This
+ * applies to the whole visible transcript, not only the current tail: an
+ * unresolved word receives no later correction event when local acoustic
+ * evidence never covered it, and otherwise remained `Identifying…` forever.
+ *
+ * When confirmed speakers differ on either side, punctuation is the safe turn
+ * boundary: a complete unresolved fragment closes the prior turn; an
+ * incomplete fragment opens the following turn. We never bridge a real pause.
  */
 export function coalesceTrailingProvisionalTurn(
   sentences: Sentence[],
   isProvisionalSpeaker: (speakerId: string | null) => boolean
 ): Sentence[] {
   if (sentences.length < 2) return sentences;
-  const previous = sentences[sentences.length - 2];
-  const trailing = sentences[sentences.length - 1];
-  if (!previous || !trailing) return sentences;
-  if (previous.speakerId === trailing.speakerId) return sentences;
-  if (isProvisionalSpeaker(previous.speakerId)) return sentences;
-  if (!isProvisionalSpeaker(trailing.speakerId)) return sentences;
-  if (trailing.startMs > 0 && trailing.startMs - previous.endMs > 1_500) return sentences;
+  const output: Sentence[] = [];
+  let changed = false;
 
-  return [
-    ...sentences.slice(0, -2),
-    {
-      ...previous,
-      endMs: Math.max(previous.endMs, trailing.endMs),
-      text: joinTurnText(previous.text, trailing.text),
-      isComplete: trailing.isComplete,
-    },
-  ];
+  for (let index = 0; index < sentences.length; ) {
+    const current = sentences[index];
+    if (!current || !isProvisionalSpeaker(current.speakerId)) {
+      if (current) output.push(current);
+      index++;
+      continue;
+    }
+
+    let runEnd = index + 1;
+    while (
+      runEnd < sentences.length &&
+      isProvisionalSpeaker(sentences[runEnd]?.speakerId ?? null)
+    ) {
+      runEnd++;
+    }
+    const run = sentences.slice(index, runEnd);
+    const first = run[0];
+    const last = run[run.length - 1];
+    const previous = output[output.length - 1];
+    const next = sentences[runEnd];
+    if (!first || !last) {
+      index = runEnd;
+      continue;
+    }
+
+    // A short attribution hole is safe to heal from its surrounding turn.
+    // Longer unresolved speech may contain a real speaker change, so leave it
+    // visible instead of inventing an assignment that the engine never made.
+    if (Math.max(0, last.endMs - first.startMs) > MAX_PROVISIONAL_RUN_MS) {
+      output.push(...run);
+      index = runEnd;
+      continue;
+    }
+
+    const previousIsNear =
+      !!previous &&
+      !isProvisionalSpeaker(previous.speakerId) &&
+      (first.startMs <= 0 || first.startMs - previous.endMs <= 1_500);
+    const nextIsNear =
+      !!next &&
+      !isProvisionalSpeaker(next.speakerId) &&
+      (next.startMs <= 0 || next.startMs - last.endMs <= 1_500);
+
+    if (!previousIsNear && !nextIsNear) {
+      output.push(...run);
+      index = runEnd;
+      continue;
+    }
+
+    const runText = run.reduce((text, row) => joinTurnText(text, row.text), '');
+    if (previousIsNear && nextIsNear && previous?.speakerId === next?.speakerId && next) {
+      output[output.length - 1] = {
+        ...previous,
+        endMs: Math.max(previous.endMs, next.endMs),
+        text: joinTurnText(joinTurnText(previous.text, runText), next.text),
+        isComplete: next.isComplete,
+      };
+      changed = true;
+      index = runEnd + 1;
+      continue;
+    }
+
+    const attachToPrevious = previousIsNear && (!nextIsNear || last.isComplete);
+    if (attachToPrevious && previous) {
+      output[output.length - 1] = {
+        ...previous,
+        endMs: Math.max(previous.endMs, last.endMs),
+        text: joinTurnText(previous.text, runText),
+        isComplete: last.isComplete,
+      };
+      changed = true;
+      index = runEnd;
+      continue;
+    }
+
+    if (nextIsNear && next) {
+      output.push({
+        ...next,
+        startMs: Math.min(first.startMs, next.startMs),
+        text: joinTurnText(runText, next.text),
+      });
+      changed = true;
+      index = runEnd + 1;
+      continue;
+    }
+
+    output.push(...run);
+    index = runEnd;
+  }
+
+  return changed ? output : sentences;
 }
 
 /** Full text for the one stable active row: committed prefix + mutable suffix. */

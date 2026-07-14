@@ -25,6 +25,7 @@ import {
   needsSyntheticPlaybackTimeline,
 } from '../lib/playbackTranscriptHighlight.js';
 import { speakerCaptionName, speakerNumberingOrder } from '../lib/speakerDisplay.js';
+import { useStableSpeakerChromeResolvers } from '../lib/stableSpeakerChrome.js';
 import {
   type Sentence,
   appendSegmentsToSentences,
@@ -34,6 +35,7 @@ import {
   speakerColor,
   speakerOrder,
 } from '../lib/transcript.js';
+import { coalesceTrailingProvisionalTurn } from '../lib/transcriptTailView.js';
 import {
   DEFAULT_ESTIMATED_ROW_HEIGHT_PX,
   RowHeightEstimator,
@@ -350,8 +352,16 @@ export function LiveTranscript({
     playbackUrlAnchorMs,
     isFollowingLiveRecording,
   ]);
+  const visibleFinalSentences = useMemo(
+    () =>
+      coalesceTrailingProvisionalTurn(
+        finalSentences,
+        (speakerId) => speakerId == null || provisionalSpeakerIds.has(speakerId)
+      ),
+    [finalSentences, provisionalSpeakerIds]
+  );
   // Playback / deep-link paths use finals only (no live partial in this pane).
-  const sentences = finalSentences;
+  const sentences = visibleFinalSentences;
   // Match the speaker strip: backend speaker list order drives "Speaker N" labels
   // and palette indices. Fall back to first-seen order in the transcript when
   // diarization rows have not landed yet.
@@ -365,10 +375,10 @@ export function LiveTranscript({
     () =>
       speakerNumberingOrder(
         speakers,
-        [...speakerOrder(finalSentences), livePartialSpeakerId],
+        [...speakerOrder(visibleFinalSentences), livePartialSpeakerId],
         provisionalSpeakerIds
       ),
-    [speakers, finalSentences, livePartialSpeakerId, provisionalSpeakerIds]
+    [speakers, visibleFinalSentences, livePartialSpeakerId, provisionalSpeakerIds]
   );
   // Session-sticky: once numbered, a speaker keeps their "Speaker N" even when
   // a backend fork/merge/evidence-filter reshuffles the snapshot (LUM-0055).
@@ -525,10 +535,12 @@ export function LiveTranscript({
   // animate in. Loading a full transcript history should render instantly.
   const mountSentenceCountRef = useRef<number | null>(null);
   if (mountSentenceCountRef.current === null) {
-    mountSentenceCountRef.current = isLiveCaptionMode ? finalSentences.length : sentences.length;
+    mountSentenceCountRef.current = isLiveCaptionMode
+      ? visibleFinalSentences.length
+      : sentences.length;
   }
 
-  const liveRowCount = isLiveCaptionMode ? finalSentences.length : sentences.length;
+  const liveRowCount = isLiveCaptionMode ? visibleFinalSentences.length : sentences.length;
   const shouldVirtualize = liveRowCount > VIRTUALIZATION_THRESHOLD_ROWS;
 
   // ── Virtualization state ─────────────────────────────────────────────────
@@ -981,24 +993,35 @@ export function LiveTranscript({
   const shellHeightCss = `${shellHeightPx}px`;
   const fillColumn = layout === 'column-fill';
 
-  const liveCaptionSpeakerName = useCallback(
-    (sid: string | null) => speakerCaptionName(sid, speakerMap, order),
-    [speakerMap, order]
+  const speakerChromeRevision = useMemo(
+    () =>
+      speakers
+        .map(
+          (speaker) =>
+            `${speaker.id}:${speaker.name?.trim() ?? ''}:${speaker.label}:${speaker.matchSource ?? speaker.match_source}`
+        )
+        .join('|'),
+    [speakers]
   );
-  const liveCaptionColor = useCallback((sid: string | null) => speakerColor(sid, order), [order]);
-  const liveCaptionSpeakerMetaTitle = useCallback(
-    (sid: string | null) => {
-      const speakerStatus = sid ? speakerStatusMap.get(sid) || 'unknown' : 'unknown';
-      return buildSpeakerMetaTitle(speakerStatus, null, null);
-    },
-    [speakerStatusMap]
-  );
+  const stableLiveChrome = useStableSpeakerChromeResolvers(order, speakerMap, speakerStatusMap);
+  const liveCaptionSpeakerName = stableLiveChrome.speakerName;
+  const liveCaptionColor = stableLiveChrome.color;
+  const speakerStatusMapRef = useRef(speakerStatusMap);
+  speakerStatusMapRef.current = speakerStatusMap;
+  const liveCaptionSpeakerMetaTitle = useCallback((sid: string | null) => {
+    const speakerStatus = sid ? speakerStatusMapRef.current.get(sid) || 'unknown' : 'unknown';
+    return buildSpeakerMetaTitle(speakerStatus, null, null);
+  }, []);
 
   const renderLiveCaptionRow = useCallback(
     (s: Sentence, _idx: number) => {
-      const speakerName = speakerCaptionName(s.speakerId, speakerMap, order);
+      // Deliberately invalidate only when visible speaker chrome changes. The
+      // resolver functions themselves read through refs, so per-final map/order
+      // allocations do not repaint the entire transcript prefix.
+      void speakerChromeRevision;
+      const speakerName = liveCaptionSpeakerName(s.speakerId);
       const speakerStatus = s.speakerId
-        ? speakerStatusMap.get(s.speakerId) || 'unknown'
+        ? speakerStatusMapRef.current.get(s.speakerId) || 'unknown'
         : 'unknown';
       const speakerMetaTitle = buildSpeakerMetaTitle(
         speakerStatus,
@@ -1010,7 +1033,7 @@ export function LiveTranscript({
           key={s.id}
           sentence={s}
           speakerName={speakerName}
-          color={speakerColor(s.speakerId, order)}
+          color={liveCaptionColor(s.speakerId)}
           displayMs={s.startMs}
           formatTime={formatTime}
           isLatest={false}
@@ -1021,13 +1044,13 @@ export function LiveTranscript({
         />
       );
     },
-    [order, speakerMap, speakerStatusMap, speakerCorrection]
+    [speakerChromeRevision, liveCaptionSpeakerName, liveCaptionColor, speakerCorrection]
   );
 
   const listIsEmpty = isLiveCaptionMode
-    ? finalSentences.length === 0 && livePartialSegment == null
+    ? visibleFinalSentences.length === 0 && livePartialSegment == null
     : sentences.length === 0;
-  const sentenceCount = isLiveCaptionMode ? finalSentences.length : sentences.length;
+  const sentenceCount = isLiveCaptionMode ? visibleFinalSentences.length : sentences.length;
 
   return (
     <div
@@ -1129,10 +1152,11 @@ export function LiveTranscript({
             <LiveTranscriptPartialLayer
               meetingId={meetingId}
               isActive={isActive}
-              finalSentences={finalSentences}
+              finalSentences={visibleFinalSentences}
               scrollRef={scrollRef}
               atBottomRef={atBottomRef}
               isLiveTailFollowMode={isLiveTailFollowMode}
+              tailSpeakerRevision={speakerChromeRevision}
               suppressScrollHandlerUntilRef={suppressScrollHandlerUntilRef}
               shouldVirtualize={shouldVirtualize}
               virtualWindow={virtualWindow}

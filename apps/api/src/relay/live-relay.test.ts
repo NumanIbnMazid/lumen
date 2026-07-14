@@ -6,6 +6,7 @@ import {
   shouldFlushFinalRun,
   sonioxMeetingConfig,
   sonioxPartialTiming,
+  sonioxPumpPolicy,
 } from './live-relay.js';
 
 describe('JtiGuard — relay ticket single-use / replay defense', () => {
@@ -58,6 +59,12 @@ describe('Soniox relay final-run flushing', () => {
 });
 
 describe('Soniox serialized upstream audio queue', () => {
+  it('uses bounded adaptive catch-up only when the relay queue is falling behind', () => {
+    expect(sonioxPumpPolicy(120 * 32)).toEqual({ intervalMs: 100, maxBurstPackets: 3 });
+    expect(sonioxPumpPolicy(600 * 32)).toEqual({ intervalMs: 100, maxBurstPackets: 4 });
+    expect(sonioxPumpPolicy(1_500 * 32)).toEqual({ intervalMs: 100, maxBurstPackets: 6 });
+  });
+
   it('coalesces six desktop 20ms frames into one official-example 120ms packet', () => {
     const queue = new SonioxPcmQueue();
     for (let i = 0; i < 5; i += 1) queue.push(Buffer.alloc(640, i));

@@ -695,9 +695,12 @@ impl LiveTranscriptBuffer {
                     .is_none_or(|p| p.trim().is_empty())
                 && row.match_source == "unknown";
             let startup_single_shot = anonymous
-                && self.engine.embedding_count_for_cluster(&row.id) <= 1
+                // Only local acoustic hypotheses get this treatment. A vendor
+                // row with no embedding evidence must not disappear merely
+                // because its first final was short.
+                && self.engine.embedding_count_for_cluster(&row.id) > 0
                 && stat.count == 1
-                && stat.duration_ms <= 2_000
+                && stat.duration_ms <= 3_000
                 // Anchor to the first actual speech, not recording time. A
                 // user may press Record seconds before the replay/meeting
                 // begins; absolute `start_ms <= 2s` missed that common path.
@@ -1506,8 +1509,10 @@ mod tests {
         let b = LiveTranscriptBuffer::new("m-startup-provisional".into());
         // Playback can begin several seconds after Record. The gate is relative
         // to first speech, so this still counts as the startup hypothesis.
+        // The owner Soniox replay produced one 2.58 s startup final before the
+        // stable cluster took over. Keep the guard above that measured shape.
         let (segment, _) =
-            b.push_final_segment(3_280, 5_000, "opening words".into(), None, None, None);
+            b.push_final_segment(3_280, 5_860, "opening words".into(), None, None, None);
         let sid = b
             .assign_turn_acoustically(&[1.0, 0.0, 0.0, 0.0])
             .expect("startup acoustic cluster");
@@ -1517,9 +1522,18 @@ mod tests {
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].match_source, "provisional");
 
-        // A second consistent acoustic observation confirms that the cluster
-        // is a repeatable voice; it can now enter normal Speaker N chrome.
-        assert_eq!(b.assign_turn_acoustically(&[1.0, 0.0, 0.0, 0.0]), Some(sid));
+        // Overlapping windows from the SAME transcript turn are not independent
+        // confirmation. This is the exact warm-up split seen in the owner video.
+        assert_eq!(
+            b.assign_turn_acoustically(&[1.0, 0.0, 0.0, 0.0]),
+            Some(sid.clone())
+        );
+        assert_eq!(b.snapshot_speakers_for_ui()[0].match_source, "provisional");
+
+        // A second transcript turn confirms that this is a repeatable voice.
+        let (followup, _) =
+            b.push_final_segment(6_000, 7_200, "more words".into(), None, None, None);
+        assert!(b.assign_segment_speaker(&followup.id, &sid, "local_first"));
         let confirmed = b.snapshot_speakers_for_ui();
         assert_eq!(confirmed[0].match_source, "unknown");
     }

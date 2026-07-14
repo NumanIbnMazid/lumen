@@ -275,6 +275,12 @@ pub(crate) fn transcript_json_from_live_buffer(
     // partial/SpeakersResult creations, abandoned forks) must not be
     // persisted into SQLite or the synced transcript document.
     let mut speakers = buffer.snapshot_speakers_for_ui_limited(effective_live_speaker_budget());
+    // A one-turn startup hypothesis is useful live (the UI renders/attaches it
+    // provisionally), but it is not established enough to become a durable
+    // person. Dropping it also nulls its segment attribution below, allowing
+    // the saved transcript projection to fold the opening words into the next
+    // confirmed turn instead of permanently inflating the meeting count.
+    speakers.retain(|speaker| speaker.match_source != "provisional");
     let visible_speaker_ids: std::collections::HashSet<String> =
         speakers.iter().map(|s| s.id.clone()).collect();
     if speakers.is_empty() && segments.is_empty() {
