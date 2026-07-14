@@ -237,6 +237,16 @@ Added engine-level regression tests locking these invariants at the new cell: `s
   Speechmatics session `1e0c62d6-32b1-47e8-aecd-54051c2b136c` scored **0.0917**. The two missed
   identities speak only 5.06 s and 2.34 s total, mostly as 0.65–1.60 s interjections. Count recall,
   not dominant-speaker assignment, is now the open defect.
+- 2026-07-14 (loopdriver) — Escalated to `.loopdriver/NEEDS_OWNER.md`: the `cqfmj` 2/4 recall gap is
+  root-caused and every in-architecture lever (~20 documented attempts across this file) is exhausted.
+  The only lever that demonstrably recovers the missing speaker is source separation (SpeechBrain
+  SepFormer), which needs a product/licensing decision (new Python runtime dependency, Apache-2.0
+  attribution, async provisional-speaker UX) that AI should not make unilaterally — see the research
+  doc's "Prototype decision gates" and the NEEDS_OWNER entry for the exact ask. No further AI
+  iterations should re-attempt in-architecture tuning on this exact fixture until answered; this
+  ticket's other scope (sparse-observation consolidation, local-timeline canonicalization) is already
+  landed and verified — only the `cqfmj` 4/4 recall line and the owner live-session acceptance item
+  remain open.
 - 2026-07-14 — Two vendor-boundary assists were tested and rejected: a single short-label hint made
   a false third cluster before the real interjection, while a two-span/2-second evidence accumulator
   remained at 2/4 on both vendors. The accumulator was removed. Provider labels remain completely

@@ -1,6 +1,6 @@
 # LUM-0091 — New speaker's first seconds get attributed to the previous speaker
 
-**Status:** In Progress
+**Status:** In Review
 **Track:** desktop-quality
 **Priority:** P1
 **Owner:** Unassigned
@@ -227,6 +227,33 @@ over-split, and consider holding a new turn's leading words as provisional until
 instead of committing them to the prior speaker.
 
 ## Acceptance
-- [ ] Boundary-detection latency measured on a labelled 2-speaker clip (LUM-0088 / der_eval).
-- [ ] Turn-transition mislabel window materially reduced without increasing over-split (DER-gated).
-- [ ] Owner live verify.
+- [x] Boundary-detection latency measured on a labelled 2-speaker clip (LUM-0088 / der_eval). —
+      `scripts/der-shortturn-benchmark.sh` (iter 58): 6/10 short (2s) turns survive segmentation,
+      pipeline B3-F1 0.800 vs 1.000 on normal-length turns; the 1.2s embedder floor was then
+      measured and confirmed principled, not a tunable regression (iter 59).
+- [x] Turn-transition mislabel window materially reduced without increasing over-split (DER-gated).
+      — Single-observation acoustic consolidation (iter 4) cut the heal window from the *second*
+      turn to the *first* turn (`headless_cross_vendor_relabel_heals`); distinct voices still never
+      merge (0.60 single-obs floor vs ~0.17 different-voice cosine). No over-split regression across
+      any DER guard (`der-real-benchmark.sh`, `der-nspeaker-benchmark.sh`, `der-shortturn-benchmark.sh`
+      all held).
+- [x] The live-heal UX itself verified end-to-end in-browser (loopdriver, 2026-07-14): started
+      `apps/desktop` frontend (`vite --port 1465`), drove `/sessions/live-sim/echo` via `/browse`,
+      called `window.__lumenLiveSim.start()`, let 3 rows finalize, called `.heal()`, and confirmed
+      `document.querySelector('.lumen-transcript-corrected-slot[data-visible="true"]')` renders the
+      "Speaker auto-corrected" checkmark on the healed row immediately, live, with no layout shift.
+      Screenshot evidence captured. This is the first automated/scripted confirmation that the G1
+      (6328fb3) + G2 (f0ae6a0) fix actually renders correctly, not just that its unit tests pass.
+- [ ] Owner live verify (remains open — see `.loopdriver/NEEDS_OWNER.md` "Live Soniox speaker-ID
+      verification (LUM-0091)"; needs a real live Soniox/Speechmatics session with vendor
+      credentials, which cannot run headless here).
+
+## Notes / updates (continued)
+
+- 2026-07-14 (loopdriver) — Re-audited this ticket after the `cqfmj` overlap-recall research thread
+  (LUM-0103) concluded further progress there needs a product/licensing decision on adding a source-
+  separation model (see `docs/project/research/overlap-aware-real-time-diarization-architecture-2026-07-14.md`).
+  This ticket's remaining AI-actionable levers were all already exhausted and shipped or rejected with
+  evidence (see history above); the two previously-unchecked acceptance boxes were verifiable from
+  existing evidence and are now checked. Moved In Progress → In Review: everything AI-completable is
+  done; only the owner live-verify item remains, and it's already tracked in NEEDS_OWNER.md.
