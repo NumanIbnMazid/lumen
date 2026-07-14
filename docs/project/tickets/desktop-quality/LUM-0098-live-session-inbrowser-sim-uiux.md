@@ -68,6 +68,13 @@ component so only it re-renders at the ~10 Hz heartbeat, not the whole page. Ver
   partial-to-final boundaries, manual scroll-away/rejoin, pause/resume, and both vendor routes.
 
 ## Notes
+- 2026-07-14 — Native Soniox replay proved the remaining line jump: a committed
+  00:22 row rendered, then vanished when a later partial continued it. The tail
+  resolver intentionally hid punctuation-incomplete finals and moved their text
+  into the mutable tail. Finals are now append-only; a cumulative partial strips
+  the committed prefix and renders only its uncommitted suffix. A different
+  speaker partial likewise appends without removing the previous row. Focused
+  transcript/tail/scroll suites: 51/51 green; desktop TypeScript check passed.
 - 2026-07-14 — Live-caption UX hardening: provisional `Identifying…` hypotheses
   no longer reserve sticky Speaker N numbers, fixing the unused initial
   `Speaker 1` / first confirmed voice becoming `Speaker 2` failure. A tail row
@@ -76,5 +83,16 @@ component so only it re-renders at the ~10 Hz heartbeat, not the whole page. Ver
   jump-to-bottom. Regression coverage: 45 focused frontend tests and desktop
   TypeScript check passed. Native Soniox replay confirms unresolved short audio
   remains visible but honest, rather than inventing a speaker.
+- 2026-07-14 — Rebuilt native verification passed on both dashboard routes with
+  the same expert-labelled four-speaker fixture. Soniox retained its committed
+  history while later partials advanced. Speechmatics retained the 00:00–00:47
+  rows across the next transition and merged provisional suffix text into the
+  final without moving earlier rows. An exhausted suffix-only partial can no
+  longer leave an empty row: the tail wrapper is removed from layout and the
+  accessibility tree until genuinely new text arrives. The 84.7 s Speechmatics
+  run persisted 167 word finals at 2.96 s mean / 4.13 s max final arrival and
+  still confirmed only 2/4 speakers; visual stability passed, accuracy remains
+  a separate P0.
 - Synthetic only — never a substitute for the owner-gated live-vendor DER verification (LUM-0088/0090).
+- Reproducible native runbook and A/B evidence: `docs/project/testing/live-vendor-verification-2026-07-14.md`.
 - The offline 12-speaker DER correctness verification is LUM-0091 / `docs/audits/speaker-diarization-12speaker-verification-2026-07-12.md`.

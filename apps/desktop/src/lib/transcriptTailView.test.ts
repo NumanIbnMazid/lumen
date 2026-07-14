@@ -43,24 +43,24 @@ const partial: TranscriptSegment = {
 };
 
 describe('livePartialDisplayText', () => {
-  it('concatenates suffix-only partials onto the hidden trailing final', () => {
-    expect(livePartialDisplayText('How are', 'you')).toBe('How are you');
+  it('shows suffix-only partials without moving the committed final', () => {
+    expect(livePartialDisplayText('How are', 'you')).toBe('you');
   });
 
-  it('uses full snapshot partials that supersede the trailing final', () => {
-    expect(livePartialDisplayText('How are', 'How are you today')).toBe('How are you today');
+  it('removes the committed prefix from a cumulative partial snapshot', () => {
+    expect(livePartialDisplayText('How are', 'How are you today')).toBe('you today');
   });
 });
 
 describe('resolveTailViewState', () => {
-  it('appends on the bottom and hides the incomplete trailing final', () => {
+  it('keeps the incomplete final committed and appends only the live suffix', () => {
     const state = resolveTailViewState(finals, partial);
     expect(state.kind).toBe('append');
     if (state.kind === 'append') {
-      expect(state.hideTrailingFinal).toBe(true);
+      expect(state.hideTrailingFinal).not.toBe(true);
       expect(state.trailingFinalText).toBe('How are');
-      expect(state.sentence.text).toBe('How are you');
-      expect(tailPrefixCount(finals, state)).toBe(1);
+      expect(state.sentence.text).toBe('you');
+      expect(tailPrefixCount(finals, state)).toBe(2);
     }
   });
 
@@ -72,9 +72,9 @@ describe('resolveTailViewState', () => {
     });
     expect(state.kind).toBe('append');
     if (state.kind === 'append') {
-      expect(state.hideTrailingFinal).toBe(true);
+      expect(state.hideTrailingFinal).not.toBe(true);
       expect(state.sentence.speakerId).toBe('sp2');
-      expect(tailPrefixCount(finals, state)).toBe(1);
+      expect(tailPrefixCount(finals, state)).toBe(2);
     }
   });
 
@@ -88,10 +88,10 @@ describe('resolveTailViewState', () => {
     });
     expect(state.kind).toBe('append');
     if (state.kind === 'append') {
-      expect(state.hideTrailingFinal).toBe(true);
+      expect(state.hideTrailingFinal).not.toBe(true);
       expect(state.sentence.speakerId).toBe('sp2');
       expect(state.sentence.text).toBe('Goodbye');
-      expect(tailPrefixCount(finals, state)).toBe(1);
+      expect(tailPrefixCount(finals, state)).toBe(2);
     }
   });
 

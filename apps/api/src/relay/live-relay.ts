@@ -420,38 +420,16 @@ function openSonioxUpstream(apiKey: string, hooks: RelayUpstreamHooks): RelayUps
   up.on('open', () => {
     phase = 'configuring';
     console.info('[relay:soniox] upstream connected; sending config');
-    up.send(
-      JSON.stringify({
-        api_key: apiKey,
-        model: SONIOX_MODEL,
-        // Soniox's current realtime API requires the canonical PCM identifier.
-        // The legacy `s16le` spelling is accepted without a protocol error but
-        // silently produces progress-only responses with no word tokens.
-        audio_format: 'pcm_s16le',
-        sample_rate: 16000,
-        num_channels: 1,
-        enable_speaker_diarization: true,
-        enable_language_identification: true,
-        enable_endpoint_detection: true,
-        // Soniox's documented lower-latency starting point. Lumen uses the
-        // on-device acoustic engine for identity, so earlier vendor endpointing
-        // cannot create extra speaker identities; it only makes stable text
-        // available sooner.
-        endpoint_latency_adjustment_level: 2,
-        endpoint_sensitivity: 0.3,
-        max_endpoint_delay_ms: 1500,
-      }),
-      (err) => {
-        if (err) {
-          fail(`soniox config send: ${err.message}`);
-          return;
-        }
-        ready = true;
-        phase = 'streaming';
-        console.info('[relay:soniox] config flushed; audio pump ready');
-        pump();
+    up.send(JSON.stringify(sonioxMeetingConfig(apiKey)), (err) => {
+      if (err) {
+        fail(`soniox config send: ${err.message}`);
+        return;
       }
-    );
+      ready = true;
+      phase = 'streaming';
+      console.info('[relay:soniox] config flushed; audio pump ready');
+      pump();
+    });
   });
 
   up.on('message', (raw: Buffer) => {
@@ -627,5 +605,26 @@ function openSonioxUpstream(apiKey: string, hooks: RelayUpstreamHooks): RelayUps
       closing = true;
       pump();
     },
+  };
+}
+
+/**
+ * Meeting transcription needs uninterrupted acoustic context. Soniox documents
+ * endpoint detection as a voice-agent latency feature that finalizes early and
+ * reduces diarization accuracy. Live partials already provide immediate text,
+ * so meetings keep endpointing disabled and let the vendor stabilize speakers.
+ */
+export function sonioxMeetingConfig(apiKey: string) {
+  return {
+    api_key: apiKey,
+    model: SONIOX_MODEL,
+    // Soniox's current realtime API requires the canonical PCM identifier.
+    // The legacy `s16le` spelling can yield progress-only responses.
+    audio_format: 'pcm_s16le',
+    sample_rate: 16000,
+    num_channels: 1,
+    enable_speaker_diarization: true,
+    enable_language_identification: true,
+    enable_endpoint_detection: false,
   };
 }

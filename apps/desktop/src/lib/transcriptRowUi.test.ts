@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { patchTailTextContent, transcriptSentenceTextClass } from './transcriptRowUi.js';
+import {
+  patchTailTextContent,
+  patchTailVisibility,
+  transcriptSentenceTextClass,
+} from './transcriptRowUi.js';
 
 describe('transcriptSentenceTextClass', () => {
   it('marks incomplete sentences as in-flight', () => {
@@ -43,5 +47,18 @@ describe('patchTailTextContent', () => {
     expect(textEl.textContent).toBe('Hello');
     expect(host.contains(cursor)).toBe(true);
     host.remove();
+  });
+});
+
+describe('patchTailVisibility', () => {
+  it('removes an empty live tail from layout and accessibility', () => {
+    const wrapper = document.createElement('div');
+    patchTailVisibility(wrapper, '   ');
+    expect(wrapper.hidden).toBe(true);
+    expect(wrapper.getAttribute('aria-hidden')).toBe('true');
+
+    patchTailVisibility(wrapper, 'new words');
+    expect(wrapper.hidden).toBe(false);
+    expect(wrapper.hasAttribute('aria-hidden')).toBe(false);
   });
 });

@@ -4,6 +4,7 @@ import {
   SonioxPcmQueue,
   SonioxProgressTracker,
   shouldFlushFinalRun,
+  sonioxMeetingConfig,
   sonioxPartialTiming,
 } from './live-relay.js';
 
@@ -29,6 +30,14 @@ describe('JtiGuard — relay ticket single-use / replay defense', () => {
 });
 
 describe('Soniox relay final-run flushing', () => {
+  it('keeps meeting diarization context instead of forcing voice-agent endpoints', () => {
+    const config = sonioxMeetingConfig('secret');
+    expect(config.enable_endpoint_detection).toBe(false);
+    expect(config).not.toHaveProperty('endpoint_latency_adjustment_level');
+    expect(config).not.toHaveProperty('endpoint_sensitivity');
+    expect(config).not.toHaveProperty('max_endpoint_delay_ms');
+  });
+
   it('flushes finalized runs once they are long enough for live speaker evidence', () => {
     expect(shouldFlushFinalRun(1000, 2199, true)).toBe(false);
     expect(shouldFlushFinalRun(1000, 2200, true)).toBe(true);

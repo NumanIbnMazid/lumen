@@ -2,7 +2,7 @@ import { type RefObject, memo, useEffect, useLayoutEffect, useRef } from 'react'
 import { subscribeToPartialText } from '../hooks/useTranscript.js';
 import { followLiveTail } from '../lib/liveTranscriptScroll.js';
 import type { SpeakerChrome } from '../lib/transcript.js';
-import { patchTailTextContent } from '../lib/transcriptRowUi.js';
+import { patchTailTextContent, patchTailVisibility } from '../lib/transcriptRowUi.js';
 import { livePartialDisplayText } from '../lib/transcriptTailView.js';
 import { useLiveTranscriptPartialLayer } from './LiveTranscriptPartialLayer.js';
 import { TranscriptSentenceRow } from './TranscriptSentenceRow.js';
@@ -45,6 +45,7 @@ function LiveTranscriptPartialTailInner({
   speakerCorrection,
 }: LiveTranscriptPartialTailProps) {
   const { tail } = useLiveTranscriptPartialLayer();
+  const wrapperRef = useRef<HTMLDivElement>(null);
   const textSpanRef = useRef<HTMLSpanElement>(null);
   const latestPartialTextRef = useRef<string>('');
   const partialScrollScheduledRef = useRef(false);
@@ -63,7 +64,10 @@ function LiveTranscriptPartialTailInner({
       latestPartialTextRef.current = text;
       const el = textSpanRef.current;
       if (!el) return;
-      patchTailTextContent(el, livePartialDisplayText(trailingFinalText, text));
+      const displayText = livePartialDisplayText(trailingFinalText, text);
+      patchTailTextContent(el, displayText);
+      const wrapper = wrapperRef.current;
+      if (wrapper) patchTailVisibility(wrapper, displayText);
       if (
         pinPartialGrowth &&
         atBottomRef?.current &&
@@ -95,7 +99,10 @@ function LiveTranscriptPartialTailInner({
     latestPartialTextRef.current = initialPartialText;
     const el = textSpanRef.current;
     if (!el) return;
-    patchTailTextContent(el, livePartialDisplayText(trailingFinalText, initialPartialText));
+    const displayText = livePartialDisplayText(trailingFinalText, initialPartialText);
+    patchTailTextContent(el, displayText);
+    const wrapper = wrapperRef.current;
+    if (wrapper) patchTailVisibility(wrapper, displayText);
   }, [sentenceKey, initialPartialText, trailingFinalText]);
 
   if (kind === 'none' || !sentenceKey || !sentence) {
@@ -103,7 +110,7 @@ function LiveTranscriptPartialTailInner({
   }
 
   return (
-    <div className="transcript-partial-tail-wrapper">
+    <div ref={wrapperRef} className="transcript-partial-tail-wrapper">
       <TranscriptSentenceRow
         key={sentenceKey}
         sentence={sentence}

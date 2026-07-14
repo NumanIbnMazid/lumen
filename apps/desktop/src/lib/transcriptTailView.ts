@@ -7,12 +7,11 @@ export type TailViewState =
       kind: 'append';
       sentence: Sentence;
       /**
-       * When the partial continues the last *incomplete* final, hide that final
-       * from the prefix and show the live text only on the bottom tail row.
-       * Completed lines above are never modified in place.
+       * Legacy compatibility flag. New tail states never hide committed finals;
+       * a vendor final is append-only even when its punctuation is incomplete.
        */
       hideTrailingFinal?: boolean;
-      /** Text of the hidden trailing final — used to merge suffix-only partials. */
+      /** Text of the trailing final — used to render only an uncommitted suffix. */
       trailingFinalText?: string;
     };
 
@@ -46,10 +45,7 @@ function finalsAdvancedPastSpeaker(finalSentences: Sentence[], speakerId: string
   return false;
 }
 
-/**
- * Speechmatics partials are usually a full in-flight utterance snapshot; sometimes
- * only the newest suffix arrives. Never concatenate blindly — avoid "hello hello".
- */
+/** Return only text that has not already been committed in the last final row. */
 export function livePartialDisplayText(
   trailingFinalText: string | null,
   partialText: string
@@ -58,8 +54,12 @@ export function livePartialDisplayText(
   if (!trailingFinalText) return next;
   const prev = trailingFinalText.trim();
   if (!prev) return next;
-  if (next.startsWith(prev)) return next;
-  return `${prev} ${next}`;
+  if (next.localeCompare(prev, undefined, { sensitivity: 'base' }) === 0) return '';
+  if (next.toLocaleLowerCase().startsWith(prev.toLocaleLowerCase())) {
+    return next.slice(prev.length).trim();
+  }
+  // Some vendors send only the newest suffix rather than a cumulative snapshot.
+  return next;
 }
 
 /**
@@ -67,8 +67,8 @@ export function livePartialDisplayText(
  * full merged sentence array on every partial tick.
  *
  * Live captions always use `append`: the tail row stays at the bottom and
- * never rewrites completed finals. An incomplete trailing final is hidden
- * from the prefix while its partial streams on the tail row.
+ * never rewrites or hides committed finals. A continuation renders only its
+ * uncommitted suffix in that mutable tail.
  */
 export function resolveTailViewState(
   finalSentences: Sentence[],
@@ -90,11 +90,10 @@ export function resolveTailViewState(
 
   if (last?.speakerId && explicitSpeaker && explicitSpeaker !== last.speakerId) {
     if (!last.isComplete) {
-      // Speaker B started while speaker A's in-flight final is still open in the
-      // prefix — hide A's abandoned incomplete row so B's tail is the true bottom.
+      // Speaker B started while speaker A's final lacks punctuation. A is still
+      // committed history; append B without removing or moving A's row.
       return {
         kind: 'append',
-        hideTrailingFinal: true,
         sentence: {
           id: partial.id,
           speakerId: explicitSpeaker,
@@ -132,10 +131,10 @@ export function resolveTailViewState(
 
   const trailingFinalText = continuesLastUtterance ? last.text : undefined;
   const displayText = livePartialDisplayText(trailingFinalText ?? null, text);
+  if (!displayText) return { kind: 'none' };
 
   return {
     kind: 'append',
-    hideTrailingFinal: continuesLastUtterance,
     ...(trailingFinalText !== undefined ? { trailingFinalText } : {}),
     sentence: {
       id: partial.id,
