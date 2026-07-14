@@ -771,6 +771,20 @@ textarea:focus-visible,
   background: var(--lumen-hover-surface);
 }
 
+/**
+ * Live tail only: the speaker attribution has not settled yet (LUM-0091 needs a
+ * second divergent turn before the engine forks), so this name is a best guess
+ * that can flip. Deliberately understated — a dotted underline and a touch less
+ * weight. A correction should read as the label SETTLING, not as the app
+ * glitching; anything louder would make every turn boundary feel broken.
+ */
+.lumen-transcript-speaker-name--provisional {
+  text-decoration: underline dotted currentColor;
+  text-underline-offset: 0.2em;
+  text-decoration-thickness: 1px;
+  opacity: 0.75;
+}
+
 .lumen-transcript-turn-text {
   margin: 0.2rem 0 0 2.65rem;
   color: var(--lumen-text-primary);

@@ -125,6 +125,8 @@ function LiveTranscriptPartialTailInner({
         isLatest
         isSpeakingNow
         speakerMetaTitle={speakerMetaTitle(speakerId)}
+        // This IS the in-progress tail — its speaker attribution is not settled yet.
+        speakerAttributionProvisional
         liveTextRef={textSpanRef}
         {...(speakerLabelsRevision ? { speakerLabelRevision: speakerLabelsRevision } : {})}
         {...(speakerCorrection ? { speakerCorrection } : {})}

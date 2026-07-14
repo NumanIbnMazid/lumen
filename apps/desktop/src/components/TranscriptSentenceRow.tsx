@@ -32,6 +32,16 @@ export interface TranscriptSentenceRowProps {
   isPlaybackHighlight?: boolean;
   showJumpFlash?: boolean;
   speakerMetaTitle?: string;
+  /**
+   * Set ONLY on the live partial tail. That line's speaker attribution has not
+   * settled: the engine needs a second divergent turn before it forks (LUM-0091),
+   * so a new speaker's opening words still carry the PREVIOUS speaker's name and
+   * the label visibly flips a moment later. The finalized-row title says
+   * "Confirmed speaker" — true of the voice PROFILE, but not of THIS line's
+   * attribution. Asserting it here is a category error, on precisely the label
+   * users watch change.
+   */
+  speakerAttributionProvisional?: boolean;
   size?: 'sm' | 'md';
   className?: string;
   activeLineRef?: Ref<HTMLDivElement> | undefined;
@@ -55,6 +65,7 @@ function TranscriptSentenceRowInner({
   isPlaybackHighlight = false,
   showJumpFlash = false,
   speakerMetaTitle,
+  speakerAttributionProvisional = false,
   size = 'md',
   className = '',
   activeLineRef,
@@ -86,9 +97,16 @@ function TranscriptSentenceRowInner({
     />
   ) : (
     <span
-      className="lumen-transcript-speaker-name pointer-events-none"
+      className={`lumen-transcript-speaker-name pointer-events-none${
+        speakerAttributionProvisional ? ' lumen-transcript-speaker-name--provisional' : ''
+      }`}
       style={{ color: accentColor }}
-      title={speakerMetaTitle}
+      title={
+        speakerAttributionProvisional
+          ? `${speakerName} — still confirming who is speaking; this may update`
+          : speakerMetaTitle
+      }
+      {...(speakerAttributionProvisional ? { 'data-attribution': 'provisional' } : {})}
     >
       {speakerName}
     </span>
@@ -209,7 +227,8 @@ export const TranscriptSentenceRow = memo(TranscriptSentenceRowInner, (prev, nex
     prev.liveTextRef === next.liveTextRef &&
     prev.speakerCorrection === next.speakerCorrection &&
     prev.isNewRow === next.isNewRow &&
-    prev.speakerLabelRevision === next.speakerLabelRevision
+    prev.speakerLabelRevision === next.speakerLabelRevision &&
+    prev.speakerAttributionProvisional === next.speakerAttributionProvisional
   );
 });
 
