@@ -114,6 +114,10 @@ pub struct SpeakerEmbedder {
 /// run, so this never fails hard. Default stays CPU so the shipped numerical
 /// behavior — and the calibrated 0.45 acoustic threshold — is unchanged until
 /// CoreML is verified numerically equivalent via the real-audio identity harness.
+/// Intra-op threads per ORT session. Two sessions exist (embedder +
+/// segmentation), so this is a per-session budget, not a machine-wide one.
+const DEFAULT_ONNX_INTRA_THREADS: usize = 2;
+
 pub(crate) fn load_onnx_session(model_path: &Path) -> Result<Session, String> {
     let builder = Session::builder().map_err(|e| format!("ort session builder: {e}"))?;
     let want_coreml = std::env::var("LUMEN_ONNX_EP")
@@ -136,6 +140,38 @@ pub(crate) fn load_onnx_session(model_path: &Path) -> Result<Session, String> {
         }
         builder
     };
+    // Bound ORT's CPU footprint (LUM-0107). By default ORT sizes its intra-op
+    // pool to every physical core AND spin-waits on it (`allow_spinning=1`), so
+    // two sessions (embedder + segmentation) can peg the machine between jobs.
+    // That starves anything else on the box — notably a co-located `apps/api`
+    // relay, whose `setTimeout`-driven Soniox pump then fires late and stalls
+    // the audio uplink, which is the suspected TRIGGER of the caption-lag
+    // incident (the 42s plateau itself was the relay's pump policy).
+    //
+    // This costs us essentially nothing: the repo's own RTF benchmark measures
+    // segmentation+embedding at ~0.02x realtime, i.e. ~50x headroom, so 2
+    // intra-op threads still finish a job in a small fraction of its audio
+    // duration. Serial inter-op (1) because we run one graph at a time.
+    // Override with `LUMEN_ONNX_INTRA_THREADS` if a slow device needs more.
+    let intra_threads = std::env::var("LUMEN_ONNX_INTRA_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(DEFAULT_ONNX_INTRA_THREADS);
+    let builder = builder
+        .with_intra_threads(intra_threads)
+        .map_err(|e| format!("ort intra threads: {e}"))?
+        .with_inter_threads(1)
+        .map_err(|e| format!("ort inter threads: {e}"))?
+        // Spinning keeps worker threads hot on the CPU between runs. We infer
+        // at 0.02x realtime, so the pool is idle almost all the time — spinning
+        // buys us nothing and burns the cores other processes need.
+        .with_intra_op_spinning(false)
+        .map_err(|e| format!("ort intra spinning: {e}"))?
+        .with_inter_op_spinning(false)
+        .map_err(|e| format!("ort inter spinning: {e}"))?;
+    log::info!("[onnx] cpu budget: intra_threads={intra_threads}, inter_threads=1, spinning=off");
+
     builder
         .commit_from_file(model_path)
         .map_err(|e| format!("load onnx model {}: {e}", model_path.display()))
