@@ -613,11 +613,16 @@ async fn pull_summary_custom_templates(
     if rows.is_empty() {
         return Ok(());
     }
-    let batch_max = rows
-        .iter()
-        .map(super::turso::summary_custom_template_pull_watermark)
-        .max()
-        .unwrap_or(since);
+    let (batch_max, last_seen_id) = advance_cursor(
+        since,
+        &since_last_id,
+        rows.iter().map(|r| {
+            (
+                super::turso::summary_custom_template_pull_watermark(r),
+                r.id.clone(),
+            )
+        }),
+    );
     let db_apply = db.clone();
     let uid = user_id.to_string();
     let t = table.to_string();
@@ -631,7 +636,7 @@ async fn pull_summary_custom_templates(
                 &uid,
                 &t,
                 batch_max,
-                &since_last_id,
+                &last_seen_id,
                 crate::db::now_ms(),
             )?;
             Ok(())
@@ -716,11 +721,12 @@ async fn pull_recordings(
     }
     let meeting_ids: Vec<String> = rows.iter().map(|r| r.meeting_id.clone()).collect();
     hydrate_meetings_for_pull(remote_conn, db, user_id, &meeting_ids).await?;
-    let batch_max = rows
-        .iter()
-        .map(super::turso::recording_pull_watermark)
-        .max()
-        .unwrap_or(since);
+    let (batch_max, last_seen_id) = advance_cursor(
+        since,
+        &since_last_id,
+        rows.iter()
+            .map(|r| (super::turso::recording_pull_watermark(r), r.id.clone())),
+    );
     let db_apply = db.clone();
     let uid = user_id.to_string();
     let t = table.to_string();
@@ -734,7 +740,7 @@ async fn pull_recordings(
                 &uid,
                 &t,
                 batch_max,
-                &since_last_id,
+                &last_seen_id,
                 crate::db::now_ms(),
             )?;
             Ok(())
@@ -1057,11 +1063,12 @@ async fn pull_private_notes(
     if rows.is_empty() {
         return Ok(());
     }
-    let batch_max = rows
-        .iter()
-        .map(super::turso::private_note_pull_watermark)
-        .max()
-        .unwrap_or(since);
+    let (batch_max, last_seen_id) = advance_cursor(
+        since,
+        &since_last_id,
+        rows.iter()
+            .map(|r| (super::turso::private_note_pull_watermark(r), r.id.clone())),
+    );
     let db_apply = db.clone();
     let uid = user_id.to_string();
     let t = table.to_string();
@@ -1075,7 +1082,7 @@ async fn pull_private_notes(
                 &uid,
                 &t,
                 batch_max,
-                &since_last_id,
+                &last_seen_id,
                 crate::db::now_ms(),
             )?;
             Ok(())
@@ -1129,11 +1136,16 @@ async fn pull_session_chat_messages(
     if rows.is_empty() {
         return Ok(());
     }
-    let batch_max = rows
-        .iter()
-        .map(super::turso::session_chat_message_pull_watermark)
-        .max()
-        .unwrap_or(since);
+    let (batch_max, last_seen_id) = advance_cursor(
+        since,
+        &since_last_id,
+        rows.iter().map(|r| {
+            (
+                super::turso::session_chat_message_pull_watermark(r),
+                r.id.clone(),
+            )
+        }),
+    );
     let db_apply = db.clone();
     let uid = user_id.to_string();
     let t = table.to_string();
@@ -1147,7 +1159,7 @@ async fn pull_session_chat_messages(
                 &uid,
                 &t,
                 batch_max,
-                &since_last_id,
+                &last_seen_id,
                 crate::db::now_ms(),
             )?;
             Ok(())
