@@ -226,7 +226,7 @@ describe('mergePartialIntoSentences', () => {
     expect(out[0]?.endMs).toBe(1500);
   });
 
-  it('inherits speaker from the most recent labelled sentence when partial has no speaker_id', () => {
+  it('keeps a partial pending when the provider has not assigned its speaker', () => {
     const finals: Sentence[] = [
       S({
         id: 'seg-1',
@@ -250,8 +250,7 @@ describe('mergePartialIntoSentences', () => {
       P({ id: 'partial:m', text: 'continuing', speaker_id: null })
     );
     expect(out).toHaveLength(3);
-    // Inherited from seg-1 (most recent labelled), not seg-2 which is null.
-    expect(out[2]?.speakerId).toBe('spk-1');
+    expect(out[2]?.speakerId).toBeNull();
   });
 
   it('marks tail sentence complete when partial text ends a sentence', () => {

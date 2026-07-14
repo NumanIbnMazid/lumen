@@ -184,12 +184,11 @@ fn emit_speaker_updated(meeting_id: &str) {
     }
 }
 
-/// Distinct from `speaker-updated` (which fires on every committed turn and is
-/// throttled by the frontend while live — LUM-0101 G1). This fires ONLY when two
-/// clusters actually merged (a vendor re-label heal or print-overlap consolidation),
-/// which happens at most a handful of times per session. The frontend always
-/// polls on this event, live or not, so an already-rendered row's speaker label
-/// heals in place instead of staying wrong until the recording stops.
+/// Distinct from `speaker-updated` (which is throttled by the frontend while
+/// live — LUM-0101 G1). This fires when existing transcript rows actually change
+/// speaker: either two clusters merged or rolling local-first evidence replaced
+/// provisional vendor attribution. The frontend always polls on this event so
+/// already-rendered rows heal in place instead of staying wrong until stop.
 fn emit_speaker_heal(meeting_id: &str) {
     if let Some(app) = SPEAKER_EVENT_APP.get() {
         let _ = app.emit("speaker-heal", meeting_id.to_string());
@@ -211,6 +210,12 @@ pub struct TurnJob {
 /// Bounded queue: a burst beyond this simply drops the oldest evidence
 /// opportunity (turns keep arriving; centroids converge regardless).
 const JOB_QUEUE_CAP: usize = 64;
+
+/// Recent continuous audio processed for each local-first wake-up. Provider
+/// finals often arrive as several sub-1.2 s fragments in one late burst; the
+/// rolling window restores the physical speaker turns that fragment boundaries
+/// would otherwise erase.
+const LOCAL_CONTEXT_MS: i64 = 8_000;
 
 /// Handle stored on the live buffer; `try_send` so the transcript hot path
 /// can never block on embedding backpressure.
@@ -333,7 +338,16 @@ fn worker_loop(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>, rx: R
         let Some(buf) = buffer.upgrade() else {
             break; // session torn down
         };
-        let Some(pcm) = tap.extract_range_ms(job.start_ms, job.end_ms) else {
+        // Provider timestamps may lead the captured PCM clock by a few
+        // milliseconds (VoxConverse fuzfh: 12 ms). Clamp to audio that is
+        // actually present instead of rejecting the whole window at the tail.
+        let acoustic_end_ms = job.end_ms.min(tap.stream_end_ms());
+        let acoustic_start_ms = if buf.local_first() {
+            acoustic_end_ms.saturating_sub(LOCAL_CONTEXT_MS).max(0)
+        } else {
+            job.start_ms.min(acoustic_end_ms)
+        };
+        let Some(pcm) = tap.extract_range_ms(acoustic_start_ms, acoustic_end_ms) else {
             // Evicted or ahead of stream — evidence lost, not fatal. Counted so
             // the diagnostic can show a starved engine (tap-clock vs vendor-clock
             // disagreement, the Soniox-relay failure mode) instead of a silent
@@ -344,8 +358,8 @@ fn worker_loop(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>, rx: R
                     log::warn!(
                         "[speaker-embedder] tap had no audio for {}..{}ms (miss #{n}) — \
                          acoustic engine starved; identity falls back to vendor labels",
-                        job.start_ms,
-                        job.end_ms
+                        acoustic_start_ms,
+                        acoustic_end_ms
                     );
                 }
             }
@@ -430,8 +444,8 @@ fn worker_loop(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>, rx: R
                         // local-first attribution (Track A). pcm_16k is 16 kHz, so
                         // sample_index / 16 = ms; offset by the job's absolute start.
                         buf.record_local_speaker_segment(
-                            job.start_ms + (a as i64) / 16,
-                            job.start_ms + (b as i64) / 16,
+                            acoustic_start_ms + (a as i64) / 16,
+                            acoustic_start_ms + (b as i64) / 16,
                             cluster_id.clone(),
                         );
                         if job.label.is_empty() {
@@ -466,25 +480,30 @@ fn worker_loop(buffer: Weak<LiveTranscriptBuffer>, tap: Arc<TurnAudioTap>, rx: R
             s.turns_embedded.fetch_add(1, Ordering::Relaxed);
         }
 
-        // Local-first attribution (LUM-0073a2, managed flag, default off): the
-        // local speaker timeline OWNS identity. Re-point the text final onto the
-        // local cluster with max time-overlap, name it if it matches an enrolled
-        // voice, consolidate, and skip the vendor-label path entirely — the
-        // vendor's diarization label never touches identity. Falls through to the
-        // vendor path only when no local segment overlaps yet (first ~1s).
-        if let Some(local_cluster) =
-            buf.attribute_segment_to_local_speaker(&job.segment_id, job.start_ms, job.end_ms)
-        {
-            emit_speaker_updated(buf.meeting_id());
-            if let Some(rec) = buf.try_acoustic_recognition_for_cluster(&local_cluster) {
-                log::info!(
-                    "[speaker-embedder] acoustically recognized '{}' (cos {:.3}, local-first)",
-                    rec.name,
-                    rec.cosine
-                );
+        // Local-first attribution (LUM-0073a2): one rolling acoustic window may
+        // resolve several earlier short finals. Re-point every overlapping row
+        // and retry recognition for every local owner; provisional vendor-only
+        // clusters then lose evidence and disappear from UI/final persistence.
+        if buf.local_first() {
+            let (local_clusters, reassigned) = buf
+                .attribute_segments_to_local_speakers_in_range(acoustic_start_ms, acoustic_end_ms);
+            if !local_clusters.is_empty() {
                 emit_speaker_updated(buf.meeting_id());
-                if rec.merged.is_some() {
-                    emit_speaker_heal(buf.meeting_id());
+            }
+            if reassigned > 0 {
+                emit_speaker_heal(buf.meeting_id());
+            }
+            for local_cluster in local_clusters {
+                if let Some(rec) = buf.try_acoustic_recognition_for_cluster(&local_cluster) {
+                    log::info!(
+                        "[speaker-embedder] acoustically recognized '{}' (cos {:.3}, local-first)",
+                        rec.name,
+                        rec.cosine
+                    );
+                    emit_speaker_updated(buf.meeting_id());
+                    if rec.merged.is_some() {
+                        emit_speaker_heal(buf.meeting_id());
+                    }
                 }
             }
             if buf.consolidate_speaker_clusters() {

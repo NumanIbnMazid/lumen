@@ -81,16 +81,6 @@ export function resolveTailViewState(
   const explicitSpeaker = partialExplicitSpeaker(partial);
   let speakerId = explicitSpeaker;
 
-  if (!speakerId) {
-    for (let i = finalSentences.length - 1; i >= 0; i--) {
-      const sid = finalSentences[i]?.speakerId ?? null;
-      if (sid) {
-        speakerId = sid;
-        break;
-      }
-    }
-  }
-
   const startMsRaw = Number(partial.start_ms ?? partial.startMs ?? 0);
   const endMsRaw = Number(partial.end_ms ?? partial.endMs ?? startMsRaw);
   const startMs = Number.isFinite(startMsRaw) ? startMsRaw : 0;

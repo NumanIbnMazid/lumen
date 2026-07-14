@@ -122,6 +122,11 @@ None.
 - [x] `cargo test -p lumen speaker_engine::embedding_worker::worker_tests -- --nocapture` — 6 passed; confirms no live worker regression while the overlap spike remains unwired.
 - [x] `cargo fmt --check`
 - [x] `cargo check -p lumen`
+- [x] Captured owner-session replay drives the production `TurnAudioTap` → embedding worker → live buffer seam with the encrypted WAV and all 42 final timestamps; baseline reproduced **9 UI speakers for 3 reported speakers** with 42/42 turns embedded and zero extraction misses.
+- [x] Local-first no longer originates provisional provider clusters. The captured replay dropped from **9 to 4** speakers, proving five visible identities came from unioning provider and local namespaces.
+- [x] Provider timestamps slightly ahead of captured PCM are clamped to available audio. VoxConverse `fuzfh` no longer drops its final speaker for a 12 ms end-clock skew and passes **3/3**, 5/5 turns embedded, zero misses.
+- [x] Live partials without explicit speaker evidence remain pending and render **Identifying…** instead of inheriting the previous finalized speaker. Focused frontend suites: 80 passed; desktop TypeScript check passed.
+- [ ] Captured owner-session replay remains red at **4/3** after removing provider phantoms; the residual four acoustic clusters have transcript durations 91.80 s, 10.08 s, 4.26 s, and 2.70 s and mutually distinct centroids (maximum pair cosine 0.225), so threshold relaxation is unsafe.
 - [x] `scripts/der-real-benchmark.sh` — exact 2-speaker real-audio DER stayed perfect (best pipeline B3-F1 1.000).
 - [x] `scripts/der-nspeaker-benchmark.sh scripts/der-manifest-real12.txt` — exact 12-speaker real-audio DER stayed strong (best pipeline B3-F1 0.969).
 - [x] `scripts/der-shortturn-benchmark.sh` — short-turn baseline unchanged (best pipeline B3-F1 0.800), confirming no hidden segmentation/floor change.
@@ -228,3 +233,12 @@ Added engine-level regression tests locking these invariants at the new cell: `s
   precision-gated unresolved-overlap trigger plus provisional UI state and bounded async separation;
   require paired 3/3 + 4/4 live gates before product integration. Architecture and citations:
   `docs/project/research/overlap-aware-real-time-diarization-architecture-2026-07-14.md`.
+- 2026-07-14 — Owner regression reopened the release gate. The latest 154.72 s, owner-labelled
+  3-speaker recording persisted six speakers; a new deterministic replay of its encrypted WAV plus
+  42 captured final timestamps reproduced **9 visible identities** at the public live-worker/UI seam.
+  Five were uncovered provisional provider clusters and disappeared after enforcing true local-first
+  authority; the replay is still intentionally red at **4/3**. Separately, `fuzfh` exposed a 12 ms
+  provider/audio tail skew that discarded its last speaker window; clamping to available PCM restores
+  the labelled gate to **3/3**. `cqfmj` remains **2/4**, so no precision-only visibility heuristic is
+  accepted as a complete solution. Live unassigned partials now show `Identifying…` instead of the
+  previous speaker, eliminating the known-wrong 4–5 s label while evidence is pending.

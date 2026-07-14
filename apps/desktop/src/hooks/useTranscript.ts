@@ -3,6 +3,7 @@ import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useMemo, useSyncExternalStore } from 'react';
 import { isTauriRuntime } from '../lib/tauriRuntime.js';
 import {
+  explicitPartialSpeakerId,
   highestCursorMs,
   mergeTranscriptDelta,
   normalizeSegment,
@@ -438,45 +439,21 @@ function cancelPendingPartial(store: TranscriptStore): void {
 function applyPartial(store: TranscriptStore, payload: TranscriptSegment): void {
   if (payload.meeting_id !== store.meetingId) return;
   const partialId = `partial:${store.meetingId}`;
-  // Speaker attribution for partials in priority order:
-  //   1. Explicit `speaker_id` from Rust — set when Speechmatics's word-level
-  //      diarization label was resolvable via the live buffer
-  //      (`speaker_id_by_label`). This is the **correct** answer for
-  //      mid-utterance speaker changes ("Alice finishes. Bob starts.") —
-  //      without it the partial would stay attributed to Alice until Bob's
-  //      first final commits ~700 ms later.
-  //   2. Cached `lastLabelledSpeakerId` — O(1) hot path for the common case
-  //      (continuation of the previous speaker), refreshed whenever a final
-  //      lands. Avoids walking finals on every ~150 ms partial.
-  //   3. Walk fallback — defensive: handles the (rare) case where the cache
-  //      hasn't been primed yet (e.g. a snapshot rebuild raced the first
-  //      partial) but finals already carry a speaker. Loop bails on the first
-  //      hit, so on an empty finals array this is O(1).
-  const explicit = payload.speaker_id ?? payload.speakerId ?? null;
-  const lastFinal = store.finalSegments[store.finalSegments.length - 1];
-  const lastFinalSpeaker =
-    lastFinal?.speaker_id ?? lastFinal?.speakerId ?? store.lastLabelledSpeakerId ?? null;
-  let speakerId: string | null = explicit ?? lastFinalSpeaker ?? store.lastLabelledSpeakerId;
+  // A partial owns a speaker only when Rust explicitly resolved one. Guessing
+  // from the previous final makes every turn change visibly wrong for the
+  // provider-finalization interval (typically 4–5 s): Speaker 2's first words
+  // render under Speaker 1, then jump later. An unresolved partial is an
+  // honest pending state and gets its speaker when acoustic/final evidence
+  // arrives.
+  const explicit = explicitPartialSpeakerId(payload);
   if (explicit) {
     store.lastLabelledSpeakerId = explicit;
-    speakerId = explicit;
-  } else if (!speakerId) {
-    for (let i = store.finalSegments.length - 1; i >= 0; i--) {
-      const row = store.finalSegments[i];
-      const sid = row?.speaker_id ?? row?.speakerId ?? null;
-      if (sid) {
-        speakerId = sid;
-        // Repair the cache so subsequent partials skip this walk.
-        store.lastLabelledSpeakerId = sid;
-        break;
-      }
-    }
   }
   const sentinel: TranscriptSegment = {
     ...payload,
     id: partialId,
-    speaker_id: speakerId,
-    speakerId,
+    speaker_id: explicit,
+    speakerId: explicit,
   };
   setPartial(store, sentinel);
 }
@@ -565,12 +542,11 @@ function subscribeEvents(store: TranscriptStore): void {
     store.unlistens.push(fn);
   });
 
-  // `speaker-heal` (LUM-0101 G1) is distinct from `speaker-updated`: the engine
-  // only fires it when two clusters actually merged (a vendor re-label heal or
-  // print-overlap consolidation) — a handful of times per session at most, not
-  // per turn — so unlike `speaker-updated` above it is safe (and necessary) to
-  // always poll, live or not. Without this an already-rendered row's speaker
-  // label stayed wrong for the rest of the recording, only healing after stop.
+  // `speaker-heal` (LUM-0101 G1 / LUM-0103) is distinct from
+  // `speaker-updated`: it fires when an already-rendered row actually changes
+  // owner, either from a cluster merge or rolling local-first backfill. Unlike
+  // routine new-speaker events above, this must always poll while live or the
+  // provisional vendor label stays visible until recording stops.
   listen<string>('speaker-heal', ({ payload }) => {
     if (stores.get(meetingId) !== store) return;
     if (payload !== meetingId) return;

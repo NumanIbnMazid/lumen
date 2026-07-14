@@ -110,7 +110,7 @@ export function speakerCaptionName(
   speakerMap: Map<string, string>,
   order: string[]
 ): string {
-  if (!speakerId) return 'Speaker';
+  if (!speakerId) return 'Identifying…';
   const name = speakerMap.get(speakerId)?.trim();
   if (name) return name;
   const idx = order.indexOf(speakerId);
