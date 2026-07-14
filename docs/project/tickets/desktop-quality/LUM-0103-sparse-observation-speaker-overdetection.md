@@ -1,6 +1,6 @@
 # LUM-0103 — Sparse-observation speaker over-detection under live lag
 
-**Status:** In Review  
+**Status:** In Progress
 **Track:** desktop-quality  
 **Priority:** P0  
 **Owner:** Unassigned  
@@ -23,6 +23,32 @@ Prior LUM-0090 work exonerated on-device inference throughput. The new issue in 
 - therefore two same-voice one-observation clusters can persist as multiple phantom speakers.
 
 A second local-first bug compounds this: engine merges reassigned transcript rows but did not canonicalize `LiveTranscriptBuffer.local_timeline`, so later local-first attribution could point future finals back to a merged-away orphan cluster id.
+
+### Native labelled-corpus reproduction (2026-07-14)
+
+The dev-only file-as-microphone path replayed VoxConverse `fuzfh.wav` (CC-BY-4.0,
+expert RTTM, 26.048 s, 3 speakers, English + Spanish content) through the real desktop
+record button and live managed transcription path. Lumen finalized **5 speakers for 3
+ground-truth speakers** (+2 / 66.7% count inflation). The five stored transcript rows
+were each attached to a different anonymous cluster. Commit-side caption lag was
+consistently **4.9–5.0 s**.
+
+The exact same WAV + RTTM, cut at its expert turn boundaries, scored **3 clusters,
+B3-F1 1.000, purity 1.000** through the on-device ResNet34 clustering pipeline at
+the shipping 0.45 floor. This isolates the
+regression to live orchestration rather than the acoustic model:
+
+- `push_final_segment` still creates provisional clusters from vendor labels while the
+  runtime log says local-first ignores them;
+- the embedding worker passes the vendor label into `observe_turn_embedding_for_label`,
+  so vendor fragmentation still seeds local cluster identity;
+- vendor-final fragments shorter than 1.2 s are never embedded; and
+- later local evidence only reassigns the current job, not earlier provisional rows
+  covered by the newly available acoustic timeline.
+
+The fix must therefore make local clustering label-independent, process a rolling
+acoustic context when late/bursty vendor finals are drained, and backfill every
+overlapping provisional transcript row as local evidence lands.
 
 ## Goals
 
@@ -51,6 +77,8 @@ A second local-first bug compounds this: engine merges reassigned transcript row
 - `apps/desktop/src-tauri/src/speaker_engine/mod.rs` — use the new gate in acoustic consolidation for the both-1-observation dead-zone only.
 - `apps/desktop/src-tauri/src/live_transcript_buffer.rs` — rewrite local timeline segments from orphan to canonical cluster when applying merge effects.
 - Rust regression tests for same-voice sparse heal, distinct-voice no-merge, unsure-band wait, pure gate behavior, and local timeline canonicalization.
+- Local-first rolling acoustic context independent of vendor-final fragmentation.
+- Backfill of all transcript rows overlapped by newly recorded local timeline evidence.
 
 ### Out of scope
 
@@ -76,6 +104,8 @@ None.
 - [x] High managed acoustic thresholds are honored by using the effective floor.
 - [x] Local-first timeline spans are canonicalized after engine merges.
 - [ ] Owner live session no longer shows runaway phantom speakers under the same meeting shape.
+- [x] Native VoxConverse `fuzfh` replay settles at exactly 3 speakers (not 5) with no vendor-only phantom rows.
+- [ ] Native VoxConverse `cqfmj` 4-speaker stress replay detects both brief interjection speakers without reintroducing phantom speakers.
 - [ ] LUM-0090 remains open for the unresolved 40s+ vendor-finalization lag.
 
 ## Verification
@@ -86,6 +116,12 @@ None.
 - [x] `cargo test speaker_engine::tests -- --nocapture`
 - [x] `cargo test live_transcript_buffer::tests -- --nocapture`
 - [x] `cargo check`
+- [x] `cargo test live_transcript_buffer::tests` — 19 passed, including rolling-window backfill of five vendor fragments onto three local owners.
+- [x] `cargo test speaker_engine::embedding_worker::worker_tests` — 6 passed after removing the ineffective provider-boundary experiment.
+- [x] `cargo test -p lumen speaker_engine::der_eval::gate_tests -- --nocapture` — 7 passed after adding ignored-eval turn tracing.
+- [x] `cargo test -p lumen speaker_engine::embedding_worker::worker_tests -- --nocapture` — 6 passed; confirms no live worker regression while the overlap spike remains unwired.
+- [x] `cargo fmt --check`
+- [x] `cargo check -p lumen`
 - [x] `scripts/der-real-benchmark.sh` — exact 2-speaker real-audio DER stayed perfect (best pipeline B3-F1 1.000).
 - [x] `scripts/der-nspeaker-benchmark.sh scripts/der-manifest-real12.txt` — exact 12-speaker real-audio DER stayed strong (best pipeline B3-F1 0.969).
 - [x] `scripts/der-shortturn-benchmark.sh` — short-turn baseline unchanged (best pipeline B3-F1 0.800), confirming no hidden segmentation/floor change.
@@ -110,3 +146,70 @@ Added engine-level regression tests locking these invariants at the new cell: `s
 ## Notes / updates
 
 - 2026-07-14 — Implemented sparse single-observation acoustic consolidation and local timeline canonicalization. Focused Rust tests green. The runtime lag analysis from the owner logs still points to vendor/relay finalization (tap advances at ~1.0x; vendor-final timestamps temporarily advance at ~0.25–0.38x and plateau ~42s behind), so LUM-0090 remains the live-path latency ticket.
+- 2026-07-14 — Paid, public labelled-audio vendor check: the exact 40-second, 2-speaker fixture returned
+  **3 Soniox diarization speakers** (11 turns, 8.214 s batch turnaround) but **2 Speechmatics speakers**
+  (4 turns, 6.034 s turnaround). This reproduces the owner-reported over-detection at the vendor layer;
+  it does not invalidate the local sparse-heal regression proof. It raises the acceptance bar: run the
+  result through the native file-as-mic path and demonstrate that local acoustic consolidation renders 2,
+  not Soniox's 3, before returning the ticket to In Review. Until then, do not make Soniox vendor labels
+  authoritative for speaker count.
+- 2026-07-14 — The local-first authority fix is now the compiled/managed default under LUM-0075,
+  with explicit vendor rollback retained. Post-change DER rerun stayed **1.000** locally versus Soniox
+  **0.826** and Speechmatics **1.000**. This removes raw Soniox speaker count as the default UI authority;
+  the remaining acceptance item is a native file-as-mic render proving the live UI settles at 2 voices.
+- 2026-07-14 — Native file-as-microphone verification completed with public expert-labelled
+  VoxConverse audio. `fuzfh` now settles at the correct **3/3 speakers** after rolling 8-second local
+  acoustic context and backfilling every overlapping provisional row; 250 ms-collar DER was
+  **0.1342** (450 ms speaker confusion; the remainder was coverage error). This closes the concrete
+  5→3 phantom-speaker reproduction.
+- 2026-07-14 — A harder `cqfmj` stress case (114.944 s, expert RTTM, **4 speakers**) exposed the
+  precision/recall boundary: both dashboard-routed vendors finalized only **2 local speakers**.
+  Soniox session `a5383799-3c2a-43b5-9398-cc3b51edf099` scored 250 ms-collar DER **0.0391**;
+  Speechmatics session `1e0c62d6-32b1-47e8-aecd-54051c2b136c` scored **0.0917**. The two missed
+  identities speak only 5.06 s and 2.34 s total, mostly as 0.65–1.60 s interjections. Count recall,
+  not dominant-speaker assignment, is now the open defect.
+- 2026-07-14 — Two vendor-boundary assists were tested and rejected: a single short-label hint made
+  a false third cluster before the real interjection, while a two-span/2-second evidence accumulator
+  remained at 2/4 on both vendors. The accumulator was removed. Provider labels remain completely
+  outside local identity; the retained implementation is the vendor-independent rolling window +
+  acoustic backfill. Next implementation must add a local brief-change detector or continuous
+  diarization path with a 4-speaker regression gate, rather than trusting vendor labels.
+- 2026-07-14 — Root cause pinned upstream of clustering. On `cqfmj`, the shipped pyannote turn
+  projection produced 20 embeddable turns but their expert midpoints covered only **2/4 speakers**.
+  The 1.60 s `spk03` interjection was reduced to a 0.658 s clear run and rejected by the calibrated
+  1.2 s embedding floor; the 3.28 s `spk02` interjection at 103.25 s was absorbed into one 7.54 s
+  dominant-speaker run with no change boundary. Threshold tuning cannot recover evidence that never
+  reaches the embedder.
+- 2026-07-14 — TDD architecture spike rejected five mixed-window variants. Offline 1.6 s / 400 ms
+  sliding embeddings could form four clusters, but the real online pipeline oscillated between
+  **2/4** (legacy consolidation), **5/4** (no consolidation), **3/4** (VAD-gated), and **6/4**
+  (temporal forced-change); the hybrid precise+sliding path regressed `fuzfh` from 3/3 to 2/3 while
+  leaving `cqfmj` at 5/4. All spike code was removed. Retained baseline is green: live-buffer 19/19,
+  worker 6/6, `cargo check`, and formatting.
+- 2026-07-14 — Architecture pivot: keep pyannote's local speaker streams and overlap information
+  instead of flattening them into mixed fixed windows. The next slice must evaluate overlapping
+  powerset windows, stitch local speaker permutations across windows, accumulate short same-local
+  spans until the 1.2 s embedding reliability floor, then cluster those single-speaker embeddings.
+  It must pass both native gates simultaneously: `fuzfh` exactly 3/3 and `cqfmj` exactly 4/4, with
+  no vendor label input and no product patch retained until both are green.
+- 2026-07-14 — Exact VoxConverse fixtures recovered locally from the Hugging Face `dia-voxconverse-test`
+  mirror (`fuzfh.wav` 26.048 s / 3 speakers, `cqfmj.wav` 114.944 s / 4 speakers) and converted from
+  RTTM to the harness JSON format under `.loopdriver/fixtures/voxconverse/`. The offline
+  `pyannote-overlap` powerset-stitch spike was measured and **rejected**: at the default 5 s hop,
+  `fuzfh` produced 3 clusters but only 2 reference speakers by midpoint (B3-F1 0.800), while `cqfmj`
+  stayed at 2/4. Denser hops (2 s, 1 s, 500 ms, 250 ms) either collapsed `fuzfh` to 1-2 ref speakers
+  or produced duplicate same-speaker turns; `cqfmj` remained 2 ref speakers at every hop. The rejected
+  overlap source seam was removed; the only retained code change is a diagnostic
+  `LUMEN_EVAL_TRACE_TURNS=1` turn/range/ref-label print in the ignored DER harness. This confirms the
+  next lever must be a different evidence source (for example direct low-threshold change-point
+  candidate extraction scored acoustically), not temporal stitching of pyannote local ids.
+- 2026-07-14 — Follow-up offline evidence spike tried two non-overlap alternatives. A dense
+  energy/voiced-window candidate mode (`change-candidates`, 1.6 s / 400 ms) still covered only **2/4**
+  speakers on `cqfmj` and **2/3** on `fuzfh`, so raw energy windows are not sufficient. A narrower
+  pyannote short-run-padding spike recovered `cqfmj`'s `spk03` interjection (3/4) while keeping
+  `fuzfh` at 3/3, but still missed `spk02`. Adding dense subwindows inside long pyannote runs exposed
+  the hidden `spk02` region acoustically (trace shows 103.2–106.8 s windows with up to ~1.2 s `spk02`
+  overlap), but it over-split `fuzfh` (**4 clusters at 0.45**, B3-F1 0.979) and `cqfmj` still scored
+  only **3 covered reference speakers**. Kept this as ignored-harness-only (`pyannote-padded` /
+  `pyannote-padded-dense`) evidence; no product wiring. Next lever: select sparse candidate windows by
+  acoustic novelty/change confidence rather than emitting every dense subwindow.
