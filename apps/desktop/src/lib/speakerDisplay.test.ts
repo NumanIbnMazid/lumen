@@ -53,6 +53,10 @@ describe('speakerDisplay', () => {
     expect(speakerCaptionName('sp-1', map, ['sp-1', 'sp-2'])).toBe('Alice');
   });
 
+  it('labels an unassigned live row as identifying instead of a numbered speaker', () => {
+    expect(speakerCaptionName(null, new Map(), [])).toBe('Identifying…');
+  });
+
   it('speakerChipLabel maps diarization labels to stable Speaker N (not S1/S2)', () => {
     const order = stableSpeakerOrder([
       speaker({ id: 'sp-s1', label: 'S1', created_at: 100 }),

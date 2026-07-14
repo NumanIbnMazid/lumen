@@ -2003,6 +2003,158 @@ fn run_headless_session(
     buffer.snapshot_segments()
 }
 
+#[derive(serde::Deserialize)]
+struct LiveReplayFinal {
+    start_ms: i64,
+    end_ms: i64,
+    text: String,
+    #[serde(default = "default_replay_language")]
+    language: String,
+}
+
+fn default_replay_language() -> String {
+    "en".to_string()
+}
+
+/// Replays a captured live session through the production local-first worker.
+/// Unlike the offline DER harness, this preserves the provider's actual final
+/// fragmentation and wake-up cadence, which is where runaway speaker creation
+/// has occurred. The encrypted recording remains outside the repository.
+///
+/// LUMEN_LIVE_REPLAY_WAV=/path/to/recording.wav.enc \
+/// LUMEN_LIVE_REPLAY_FINALS=/tmp/finals.json LUMEN_LIVE_REPLAY_TRUTH=3 \
+///   cargo test -p lumen --bin lumen \
+///   speaker_engine::der_eval::captured_live_local_first_replay \
+///   -- --ignored --nocapture
+#[test]
+#[ignore = "captured live replay — needs external audio/finals and on-disk ONNX models"]
+fn captured_live_local_first_replay() {
+    use crate::live_transcript_buffer::LiveTranscriptBuffer;
+    use crate::speaker_engine::embedding_worker::spawn_embedding_worker;
+    use crate::speaker_engine::turn_audio::TurnAudioTap;
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let wav = PathBuf::from(
+        std::env::var("LUMEN_LIVE_REPLAY_WAV").expect("LUMEN_LIVE_REPLAY_WAV is required"),
+    );
+    let finals_path = PathBuf::from(
+        std::env::var("LUMEN_LIVE_REPLAY_FINALS").expect("LUMEN_LIVE_REPLAY_FINALS is required"),
+    );
+    let truth: usize = std::env::var("LUMEN_LIVE_REPLAY_TRUTH")
+        .expect("LUMEN_LIVE_REPLAY_TRUTH is required")
+        .parse()
+        .expect("LUMEN_LIVE_REPLAY_TRUTH must be an integer");
+    let finals: Vec<LiveReplayFinal> =
+        serde_json::from_slice(&std::fs::read(&finals_path).expect("read captured finals JSON"))
+            .expect("parse captured finals JSON");
+    let pcm = load_16k(&wav).expect("decrypt/decode captured recording");
+    let pcm16: Vec<i16> = pcm
+        .iter()
+        .map(|sample| (sample.clamp(-1.0, 1.0) * 32_767.0) as i16)
+        .collect();
+
+    let buffer = Arc::new(LiveTranscriptBuffer::with_threshold(
+        "captured-live-replay".into(),
+        gates::MIN_ACOUSTIC_COSINE_FOR_MATCH,
+    ));
+    buffer.set_local_first(true);
+    let tap = Arc::new(TurnAudioTap::new(16_000, 180));
+    let sender = spawn_embedding_worker(Arc::downgrade(&buffer), Arc::clone(&tap));
+    buffer.attach_embedding_pipeline(sender);
+    tap.push(&pcm16);
+
+    for (index, final_row) in finals.iter().enumerate() {
+        let embedded_before = buffer.acoustic_diagnostics().turns_embedded;
+        buffer.push_final_segment(
+            final_row.start_ms,
+            final_row.end_ms,
+            final_row.text.clone(),
+            Some(final_row.language.clone()),
+            None,
+            Some(&format!("provider-{index}")),
+        );
+        let started = Instant::now();
+        while buffer.acoustic_diagnostics().turns_embedded <= embedded_before
+            && started.elapsed() < Duration::from_secs(15)
+        {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    std::thread::sleep(Duration::from_millis(500));
+
+    let segments = buffer.snapshot_segments();
+    let distinct: HashSet<_> = segments
+        .iter()
+        .filter_map(|segment| segment.speaker_id.as_deref())
+        .collect();
+    let ui_speakers = buffer.snapshot_speakers_for_ui();
+    let diagnostics = buffer.acoustic_diagnostics();
+    println!("\n### captured live local-first replay ###");
+    println!(
+        "audio={:.3}s finals={} embedded={} extract_misses={}",
+        pcm16.len() as f64 / 16_000.0,
+        finals.len(),
+        diagnostics.turns_embedded,
+        diagnostics.extract_misses,
+    );
+    println!(
+        "distinct transcript owners={} UI speakers={} truth={truth}",
+        distinct.len(),
+        ui_speakers.len(),
+    );
+    for speaker in &ui_speakers {
+        let owned: Vec<_> = segments
+            .iter()
+            .filter(|segment| segment.speaker_id.as_deref() == Some(speaker.id.as_str()))
+            .collect();
+        let duration_ms: i64 = owned
+            .iter()
+            .map(|segment| segment.end_ms.saturating_sub(segment.start_ms))
+            .sum();
+        let first_ms = owned.iter().map(|segment| segment.start_ms).min();
+        let last_ms = owned.iter().map(|segment| segment.end_ms).max();
+        let reasons: HashSet<_> = owned
+            .iter()
+            .filter_map(|segment| segment.speaker_update_reason.as_deref())
+            .collect();
+        let observations = buffer
+            .embedding_for_speaker(&speaker.id)
+            .map(|(_, count)| count)
+            .unwrap_or(0);
+        println!(
+            "  {} {:?}: rows={} duration={:.2}s range={first_ms:?}..{last_ms:?} observations={observations} reasons={reasons:?}",
+            speaker.id,
+            speaker.label,
+            owned.len(),
+            duration_ms as f64 / 1000.0,
+        );
+    }
+    let embeddings: HashMap<_, _> = ui_speakers
+        .iter()
+        .filter_map(|speaker| {
+            buffer
+                .embedding_for_speaker(&speaker.id)
+                .map(|(embedding, count)| (speaker.label.clone(), (embedding, count)))
+        })
+        .collect();
+    let labels: Vec<_> = embeddings.keys().collect();
+    for (i, left) in labels.iter().enumerate() {
+        for right in labels.iter().skip(i + 1) {
+            let cosine = gates::cosine_similarity(&embeddings[*left].0, &embeddings[*right].0);
+            println!("  cosine({left},{right})={cosine:.3}");
+        }
+    }
+    assert_eq!(
+        ui_speakers.len(),
+        truth,
+        "captured {truth}-speaker session over/under-detected: transcript owners={} UI speakers={}",
+        distinct.len(),
+        ui_speakers.len(),
+    );
+}
+
 /// Cross-vendor identity heal (LUM-0089, the owner's #1 bug) on the headless
 /// harness: the SAME voice (jfk) speaks three turns, but the "vendor" labels the
 /// third turn DIFFERENTLY (S1, S1, then X9) — exactly what a second vendor, or a

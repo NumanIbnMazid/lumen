@@ -145,43 +145,11 @@ export function mergeTranscriptDelta(
 }
 
 /**
- * Find the `speaker_id` of the most recent final segment in `prev`,
- * skipping the in-flight partial. Returns `null` if no labelled
- * segment is available (e.g. very start of a meeting).
- *
- * Speechmatics's real-time API emits final segments (`AddTranscript`)
- * with diarization labels like `S1`/`S2`, but the matching partial
- * stream (`AddPartialTranscript`) is **not** diarized — partials come
- * through with no speaker, which the backend forwards as
- * `speaker_id: null`. Rendered verbatim, those partials surface as a
- * separate "Speaker" bubble that flickers up word-by-word and then
- * snaps into the real speaker's sentence the moment the final segment
- * lands. By attributing the partial to the most recent labelled
- * speaker, we keep the in-progress text under the same speaker bubble
- * (and the same sentence, thanks to `groupIntoSentences`'s
- * speaker-change rule), so the live transcript grows in place instead
- * of toggling between two avatars.
- */
-export function inheritSpeakerForPartial(
-  prev: TranscriptSegment[],
-  partialId: string
-): string | null {
-  for (let i = prev.length - 1; i >= 0; i--) {
-    const row = prev[i];
-    if (!row || row.id === partialId) continue;
-    const sid = row.speaker_id ?? row.speakerId ?? null;
-    if (sid) return sid;
-  }
-  return null;
-}
-
-/**
  * Build the next `segments` array for a `transcript-partial` event.
  *
  * Always removes any prior in-flight partial (matched by `partialId`)
- * and re-appends the latest payload. When the payload arrives without
- * a speaker assignment, attribution falls back to the most recent
- * labelled final via [`inheritSpeakerForPartial`].
+ * and re-appends the latest payload. A missing speaker remains missing: the
+ * previous final is not evidence for who owns a new in-flight turn.
  *
  * Exposed as a pure helper because the live transcription path's
  * "no speaker bubble flicker" behaviour is delicate enough to warrant
@@ -193,15 +161,19 @@ export function applyPartialUpdate(
   partialId: string
 ): TranscriptSegment[] {
   const stable = prev.filter((s) => s.id !== partialId);
-  const explicitSpeakerId = payload.speaker_id ?? payload.speakerId ?? null;
-  const attributedSpeakerId = explicitSpeakerId ?? inheritSpeakerForPartial(stable, partialId);
+  const explicitSpeakerId = explicitPartialSpeakerId(payload);
   const attributed: TranscriptSegment = {
     ...payload,
     id: partialId,
-    speaker_id: attributedSpeakerId,
-    speakerId: attributedSpeakerId,
+    speaker_id: explicitSpeakerId,
+    speakerId: explicitSpeakerId,
   };
   return [...stable, attributed];
+}
+
+/** A partial has an owner only when the backend explicitly supplied one. */
+export function explicitPartialSpeakerId(payload: TranscriptSegment): string | null {
+  return payload.speaker_id ?? payload.speakerId ?? null;
 }
 
 /**

@@ -228,18 +228,14 @@ impl RecordingHandle {
         ));
         // Local-first attribution (LUM-0073a2): when selected, the worker
         // attributes text to the local speaker timeline instead of vendor
-        // labels. Resolved once at session start; default off. An env override
-        // (`LUMEN_SPEAKER_IDENTITY_SOURCE=local`, settable in `~/.lumen/.env`)
-        // lets a device opt in for testing before the managed default flips.
-        let local_first = std::env::var("LUMEN_SPEAKER_IDENTITY_SOURCE")
-            .ok()
-            .map(|s| s.trim().eq_ignore_ascii_case("local"))
-            .or_else(|| {
-                crate::cloud::entitlements::trusted_config()
-                    .and_then(|c| c.speaker_identity_source)
-                    .map(|s| s.eq_ignore_ascii_case("local"))
-            })
-            .unwrap_or(false);
+        // labels. Resolved once at session start. Local is the compiled default
+        // after the LUM-0074 real-vendor DER gate; an explicit `vendor` env or
+        // managed value is the instant rollback.
+        let identity_env = std::env::var("LUMEN_SPEAKER_IDENTITY_SOURCE").ok();
+        let managed_identity =
+            crate::cloud::entitlements::trusted_config().and_then(|c| c.speaker_identity_source);
+        let local_first =
+            resolve_speaker_identity_source(identity_env.as_deref(), managed_identity.as_deref());
         live_transcript.set_local_first(local_first);
         if local_first {
             log::info!("[lumen] speaker identity source: LOCAL (vendor labels ignored)");
@@ -576,6 +572,23 @@ fn resolve_acoustic_match_threshold(
         .unwrap_or(compiled)
 }
 
+/// Resolve speaker-identity authority once per session. The environment wins
+/// over managed config; only an explicit `vendor` value disables local-first.
+/// Unknown values fall through so a typo cannot silently select raw labels.
+fn resolve_speaker_identity_source(env: Option<&str>, managed: Option<&str>) -> bool {
+    env.and_then(parse_speaker_identity_source)
+        .or_else(|| managed.and_then(parse_speaker_identity_source))
+        .unwrap_or(true)
+}
+
+fn parse_speaker_identity_source(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "local" => Some(true),
+        "vendor" => Some(false),
+        _ => None,
+    }
+}
+
 /// Resample mono i16 samples from `native_rate` Hz to 16 000 Hz (f32 output).
 ///
 /// Linear interpolation — sufficient for voice at 16 kHz (used by Speechmatics streaming).
@@ -606,7 +619,7 @@ pub fn resample_to_16k(samples: &[i16], native_rate: u32) -> Vec<f32> {
 
 #[cfg(test)]
 mod acoustic_threshold_tests {
-    use super::resolve_acoustic_match_threshold;
+    use super::{resolve_acoustic_match_threshold, resolve_speaker_identity_source};
 
     // Exactly-representable f32 values so equality is unambiguous.
     const COMPILED: f32 = 0.25;
@@ -648,6 +661,36 @@ mod acoustic_threshold_tests {
             resolve_acoustic_match_threshold(Some(""), None, COMPILED),
             COMPILED
         );
+    }
+
+    #[test]
+    fn speaker_identity_defaults_local_after_der_gate() {
+        assert!(resolve_speaker_identity_source(None, None));
+    }
+
+    #[test]
+    fn speaker_identity_explicit_vendor_is_rollback() {
+        assert!(!resolve_speaker_identity_source(None, Some("vendor")));
+        assert!(!resolve_speaker_identity_source(
+            Some(" vendor "),
+            Some("local")
+        ));
+    }
+
+    #[test]
+    fn speaker_identity_env_local_overrides_managed_vendor() {
+        assert!(resolve_speaker_identity_source(
+            Some("LOCAL"),
+            Some("vendor")
+        ));
+    }
+
+    #[test]
+    fn speaker_identity_invalid_env_falls_through_to_managed() {
+        assert!(!resolve_speaker_identity_source(
+            Some("typo"),
+            Some("vendor")
+        ));
     }
 }
 

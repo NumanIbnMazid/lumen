@@ -144,6 +144,7 @@ impl LiveTranscriptBuffer {
     /// NAME an enrolled voice), or `None` when local-first is off or no local
     /// segment overlaps yet — in which case the segment keeps its provisional
     /// vendor-label attribution and the caller falls back to the vendor path.
+    #[cfg(test)]
     pub fn attribute_segment_to_local_speaker(
         &self,
         segment_id: &str,
@@ -183,6 +184,7 @@ impl LiveTranscriptBuffer {
     /// text final to who actually spoke, independent of the vendor's label.
     /// `None` when no local segment overlaps (silence, or before the first
     /// embedding lands): callers fall back to the vendor label.
+    #[cfg(test)]
     pub fn local_speaker_at(&self, start_ms: i64, end_ms: i64) -> Option<String> {
         let t = self
             .local_timeline
@@ -288,19 +290,30 @@ impl LiveTranscriptBuffer {
         };
 
         let mut new_speaker = false;
-        if let Some(resolved) = speaker_label.and_then(|l| self.engine.observe_final(l)) {
-            new_speaker = resolved.created;
-            row.speaker_id = Some(resolved.cluster_id);
-            row.speaker_updated_at = Some(now);
-            row.speaker_update_reason = Some("speechmatics_live".to_string());
+        // Local-first means the provider is transcription-only authority. Do
+        // not even create a provisional provider cluster: uncovered rows stay
+        // in an explicit "identifying" state until acoustic evidence arrives.
+        // Persisting a guessed provider id here unions two independent identity
+        // namespaces and is the direct source of phantom speakers when local
+        // segmentation does not cover every short final.
+        if !self.local_first() {
+            if let Some(resolved) = speaker_label.and_then(|l| self.engine.observe_final(l)) {
+                new_speaker = resolved.created;
+                row.speaker_id = Some(resolved.cluster_id);
+                row.speaker_updated_at = Some(now);
+                row.speaker_update_reason = Some("speechmatics_live".to_string());
+            }
         }
 
-        // Acoustic evidence (LUM-0055/0066): hand every long-enough turn to the
-        // embedding worker. With a vendor label the turn refines that label's
-        // cluster; WITHOUT one (ElevenLabs has no diarization) the worker
-        // clusters it acoustically and binds the result back to this segment by
-        // id. Non-blocking; short turns carry no voice signature.
-        if end_ms.saturating_sub(start_ms) >= MIN_EMBED_TURN_MS {
+        // Acoustic evidence (LUM-0055/0066): in vendor mode, hand every
+        // long-enough turn to the embedding worker and refine the vendor label.
+        // In local-first mode EVERY final is a wake-up signal: the worker uses a
+        // rolling audio context, so even a 60 ms vendor fragment can cause a
+        // preceding 1.2 s+ physical-speaker span to be embedded. Crucially the
+        // vendor label is cleared in local-first mode — it may remain as a
+        // provisional live-caption label until acoustic evidence lands, but it
+        // must never seed local cluster identity.
+        if self.local_first() || end_ms.saturating_sub(start_ms) >= MIN_EMBED_TURN_MS {
             if let Some(sender) = self
                 .embedding_jobs
                 .read()
@@ -308,9 +321,13 @@ impl LiveTranscriptBuffer {
                 .as_ref()
             {
                 sender.enqueue(crate::speaker_engine::embedding_worker::TurnJob {
-                    label: speaker_label
-                        .map(|l| l.trim().to_string())
-                        .unwrap_or_default(),
+                    label: if self.local_first() {
+                        String::new()
+                    } else {
+                        speaker_label
+                            .map(|l| l.trim().to_string())
+                            .unwrap_or_default()
+                    },
                     segment_id: row.id.clone(),
                     start_ms,
                     end_ms,
@@ -367,6 +384,72 @@ impl LiveTranscriptBuffer {
             }
         }
         false
+    }
+
+    /// Reconcile every committed transcript row touched by a newly processed
+    /// local acoustic window. Vendor finals can arrive in fragments shorter than
+    /// the 1.2 s embedding floor, and the worker deliberately drains a late
+    /// burst to its newest job. A rolling window can therefore discover local
+    /// speaker spans for several earlier rows at once; only updating the newest
+    /// row leaves the earlier provisional vendor clusters visible as phantom
+    /// speakers (LUM-0103).
+    ///
+    /// Returns the distinct local cluster ids that own rows in the window so the
+    /// worker can retry enrolled-voice recognition for each one.
+    pub fn attribute_segments_to_local_speakers_in_range(
+        &self,
+        context_start_ms: i64,
+        context_end_ms: i64,
+    ) -> (Vec<String>, usize) {
+        if !self.local_first() || context_end_ms <= context_start_ms {
+            return (Vec::new(), 0);
+        }
+
+        // Snapshot before taking the segment write lock. `apply_merge_effect`
+        // writes segments then timeline, so retaining a timeline lock here would
+        // invert lock order and permit a deadlock.
+        let timeline: Vec<LocalSpeakerSegment> = self
+            .local_timeline
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect();
+        if timeline.is_empty() {
+            return (Vec::new(), 0);
+        }
+
+        let now = now_ms();
+        let mut owners = HashSet::new();
+        let mut reassigned = 0usize;
+        let mut segments = self.segments.write().expect("segments lock poisoned");
+        for row in segments.iter_mut() {
+            if row.end_ms <= context_start_ms || row.start_ms >= context_end_ms {
+                continue;
+            }
+            let mut best: Option<(i64, &str)> = None;
+            for local in &timeline {
+                let overlap =
+                    (row.end_ms.min(local.end_ms) - row.start_ms.max(local.start_ms)).max(0);
+                if overlap > 0 && best.as_ref().is_none_or(|(amount, _)| overlap > *amount) {
+                    best = Some((overlap, local.cluster_id.as_str()));
+                }
+            }
+            let Some((_, cluster_id)) = best else {
+                continue;
+            };
+            owners.insert(cluster_id.to_string());
+            if row.speaker_id.as_deref() != Some(cluster_id) {
+                row.speaker_id = Some(cluster_id.to_string());
+                row.speaker_updated_at = Some(now);
+                row.speaker_update_reason = Some("local_first_window".to_string());
+                reassigned += 1;
+            }
+        }
+
+        let mut owners: Vec<String> = owners.into_iter().collect();
+        owners.sort();
+        (owners, reassigned)
     }
 
     /// Reassign every segment from one speaker UUID to another.
@@ -1015,6 +1098,63 @@ mod tests {
         assert_eq!(
             b.attribute_segment_to_local_speaker(&seg_id, 20000, 21000),
             None
+        );
+    }
+
+    #[test]
+    fn local_first_window_backfills_short_vendor_fragments_without_phantom_speakers() {
+        // LUM-0103 native VoxConverse reproduction shape: five provider rows
+        // (including 600/1020/60 ms fragments) cover three physical speakers.
+        // Once rolling local evidence lands, every row in the window must move
+        // off its provisional vendor cluster and the UI projection must settle
+        // at exactly the three acoustic owners.
+        let b = LiveTranscriptBuffer::new("m-local-window".into());
+        b.set_local_first(true);
+
+        let c1 = b
+            .assign_turn_acoustically(&[1.0, 0.0, 0.0, 0.0])
+            .expect("speaker 1");
+        let c2 = b
+            .assign_turn_acoustically(&[0.0, 1.0, 0.0, 0.0])
+            .expect("speaker 2");
+        let c3 = b
+            .assign_turn_acoustically(&[0.0, 0.0, 1.0, 0.0])
+            .expect("speaker 3");
+
+        for (start, end, label) in [
+            (0, 12_480, "V1"),
+            (13_200, 13_800, "V2"),
+            (14_100, 15_120, "V3"),
+            (15_900, 15_960, "V4"),
+            (16_200, 26_040, "V5"),
+        ] {
+            let _ = b.push_final_segment(start, end, label.into(), None, None, Some(label));
+        }
+        assert!(
+            b.snapshot_speakers_for_ui().is_empty(),
+            "local-first must never originate provisional provider identities"
+        );
+
+        b.record_local_speaker_segment(0, 14_270, c1.clone());
+        b.record_local_speaker_segment(13_900, 15_880, c2.clone());
+        b.record_local_speaker_segment(15_710, 26_060, c3.clone());
+        let (owners, reassigned) = b.attribute_segments_to_local_speakers_in_range(0, 26_040);
+
+        assert_eq!(owners.len(), 3);
+        assert_eq!(reassigned, 5);
+        let segments = b.snapshot_segments();
+        let distinct: HashSet<_> = segments
+            .iter()
+            .filter_map(|segment| segment.speaker_id.as_deref())
+            .collect();
+        assert_eq!(distinct.len(), 3);
+        assert!(segments.iter().all(|segment| {
+            segment.speaker_update_reason.as_deref() == Some("local_first_window")
+        }));
+        assert_eq!(
+            b.snapshot_speakers_for_ui().len(),
+            3,
+            "vendor-only clusters have no row evidence and stay hidden"
         );
     }
 
