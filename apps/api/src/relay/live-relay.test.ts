@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
+import type { SonioxRelayProgress } from './live-relay.js';
 import {
   JtiGuard,
   SonioxPcmQueue,
   SonioxProgressTracker,
+  classifyRelayHealth,
   maxHiddenWireAudioMs,
   shouldFlushFinalRun,
   sonioxDrainRate,
@@ -57,6 +59,57 @@ describe('Soniox relay final-run flushing', () => {
       startMs: 40_000,
       endMs: 46_040,
     });
+  });
+});
+
+describe('classifyRelayHealth — names WHICH failure the relay is in (LUM-0107)', () => {
+  const progress = (over: Partial<SonioxRelayProgress> = {}): SonioxRelayProgress => ({
+    relayAudioReceivedMs: 100_000,
+    upstreamAudioSentMs: 100_000,
+    upstreamQueueMs: 0,
+    droppedAudioMs: 0,
+    finalAudioProcMs: 100_000,
+    totalAudioProcMs: 100_000,
+    relayEmittedAtMs: 0,
+    ...over,
+  });
+
+  it('reports the caption lag the USER feels, from the vendor clock — not from bytes we wrote', () => {
+    // The exact trap that hid the original bug: `sent` says we shipped every byte
+    // (Node wrote them to the socket), so the old gauge read perfectly healthy —
+    // while Soniox had processed only 58s of the 100s we captured.
+    const h = classifyRelayHealth(progress({ totalAudioProcMs: 58_000 }), 30_000);
+    expect(h.captionLagMs).toBe(42_000); // the owner's 42s, finally computed
+    expect(h.vendorBacklogMs).toBe(42_000);
+    expect(h.status).not.toBe('ok');
+  });
+
+  it('calls a stranded TLS buffer socket-backlog', () => {
+    const h = classifyRelayHealth(progress({ totalAudioProcMs: 58_000 }), 30_000);
+    expect(h.status).toBe('socket-backlog');
+    expect(h.detail).toMatch(/TLS buffer/);
+  });
+
+  it('calls a slow vendor vendor-behind when the wire is clear', () => {
+    const h = classifyRelayHealth(progress({ totalAudioProcMs: 58_000 }), 0);
+    expect(h.status).toBe('vendor-behind');
+    expect(h.detail).toMatch(/Soniox/);
+  });
+
+  it('ranks deleted audio above everything else — it is the only irreversible one', () => {
+    // Even with the wire stranded, DELETED audio wins: the transcript has holes
+    // and that speaker evidence is gone permanently.
+    const h = classifyRelayHealth(
+      progress({ totalAudioProcMs: 58_000, droppedAudioMs: 9_000 }),
+      30_000
+    );
+    expect(h.status).toBe('dropping-audio');
+  });
+
+  it('stays quiet during normal finalization jitter', () => {
+    const h = classifyRelayHealth(progress({ totalAudioProcMs: 98_500 }), 500);
+    expect(h.status).toBe('ok');
+    expect(h.captionLagMs).toBe(1_500);
   });
 });
 

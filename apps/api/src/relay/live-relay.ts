@@ -248,6 +248,70 @@ export function maxHiddenWireAudioMs(): number {
   return MAX_UPSTREAM_SOCKET_BUFFER_BYTES / PCM_BYTES_PER_MS;
 }
 
+export type RelayHealthStatus = 'ok' | 'dropping-audio' | 'socket-backlog' | 'vendor-behind';
+
+export interface RelayHealth {
+  status: RelayHealthStatus;
+  /**
+   * What the USER actually feels: audio we have received but Soniox has not yet
+   * processed. `upstreamAudioSentMs` cannot serve here — it counts bytes NODE
+   * wrote to the socket, not bytes Soniox consumed, so it reads healthy while
+   * audio is stranded in the TLS buffer. Only `totalAudioProcMs` (the vendor's
+   * own clock) is ground truth. Nothing computed this before LUM-0107; it is
+   * the number that would have read 42s in the owner's incident.
+   */
+  captionLagMs: number;
+  /** Handed to the socket but not yet processed by the vendor (TLS buffer + vendor-side queue). */
+  vendorBacklogMs: number;
+  detail: string;
+}
+
+/** Caption lag a user would call broken. Below this, normal finalization jitter. */
+const UNHEALTHY_CAPTION_LAG_MS = 5_000;
+/** Wire backlog that means audio is stranded in the TLS buffer rather than merely in flight. */
+const STRANDED_WIRE_MS = 2_000;
+
+/**
+ * Name which of the three failure modes the relay is in, so a single live run is
+ * decisive instead of ambiguous. Pure so it is testable without a socket.
+ *
+ * Ordered by severity — `dropping-audio` first because it is the only one that is
+ * IRREVERSIBLE: Soniox timestamps by audio position, so a dropped span shifts its
+ * clock 1:1 forever (caption lag "heals" while the transcript silently keeps
+ * holes) and that audio is never embedded ⇒ lost speaker evidence.
+ */
+export function classifyRelayHealth(
+  progress: SonioxRelayProgress,
+  wireBufferedMs: number
+): RelayHealth {
+  const captionLagMs = Math.max(0, progress.relayAudioReceivedMs - progress.totalAudioProcMs);
+  const vendorBacklogMs = Math.max(0, progress.upstreamAudioSentMs - progress.totalAudioProcMs);
+  const base = { captionLagMs, vendorBacklogMs };
+
+  if (progress.droppedAudioMs > 0) {
+    return {
+      ...base,
+      status: 'dropping-audio',
+      detail: `${Math.round(progress.droppedAudioMs)}ms of audio was DELETED — the transcript has holes and that speaker evidence is gone for good. The upstream cannot keep up even with the 60s queue.`,
+    };
+  }
+  if (captionLagMs >= UNHEALTHY_CAPTION_LAG_MS && wireBufferedMs >= STRANDED_WIRE_MS) {
+    return {
+      ...base,
+      status: 'socket-backlog',
+      detail: `${Math.round(wireBufferedMs)}ms of audio is stranded in the upstream TLS buffer — the socket is not flushing. Suspect the event loop is starved (is the desktop's ONNX on this same box?) or the network to Soniox.`,
+    };
+  }
+  if (captionLagMs >= UNHEALTHY_CAPTION_LAG_MS) {
+    return {
+      ...base,
+      status: 'vendor-behind',
+      detail: `we handed Soniox ${Math.round(vendorBacklogMs)}ms it has not processed; the pump is draining but the vendor is not keeping up. Escalate to Soniox if this persists.`,
+    };
+  }
+  return { ...base, status: 'ok', detail: 'live' };
+}
+
 /**
  * Application-owned bounded queue in front of the Soniox socket. `ws.send`
  * otherwise accepts frames into an internal buffer immediately, hiding an
@@ -566,9 +630,16 @@ function openSonioxUpstream(apiKey: string, hooks: RelayUpstreamHooks): RelayUps
       const progress = progressTracker.progress(nowMs, audioQueue.queuedBytes);
       const streamRms = Math.sqrt(audioSumSquares / Math.max(1, audioSampleCount));
       const streamRmsDbfs = streamRms > 0 ? 20 * Math.log10(streamRms) : Number.NEGATIVE_INFINITY;
-      console.info(
-        `[relay:soniox] progress sent=${progress.upstreamAudioSentMs}ms total=${progress.totalAudioProcMs}ms final=${progress.finalAudioProcMs}ms queue=${progress.upstreamQueueMs}ms wire=${Math.round(up.bufferedAmount / PCM_BYTES_PER_MS)}ms dropped=${progress.droppedAudioMs}ms rms=${streamRmsDbfs.toFixed(1)}dBFS tokens=${finalTokensReceived}f/${provisionalTokensReceived}p cumulative`
-      );
+      const wireMs = Math.round(up.bufferedAmount / PCM_BYTES_PER_MS);
+      const health = classifyRelayHealth(progress, wireMs);
+      const line = `[relay:soniox] progress lag=${Math.round(health.captionLagMs)}ms sent=${progress.upstreamAudioSentMs}ms total=${progress.totalAudioProcMs}ms final=${progress.finalAudioProcMs}ms queue=${progress.upstreamQueueMs}ms wire=${wireMs}ms dropped=${progress.droppedAudioMs}ms rms=${streamRmsDbfs.toFixed(1)}dBFS tokens=${finalTokensReceived}f/${provisionalTokensReceived}p cumulative`;
+      if (health.status === 'ok') {
+        console.info(line);
+      } else {
+        // Say WHICH failure this is, not just the raw counters — a live run is
+        // expensive (real mic + vendor creds), so it must be decisive (LUM-0107).
+        console.warn(`${line}\n[relay:soniox] UNHEALTHY (${health.status}): ${health.detail}`);
+      }
     }
     let partialTail = '';
     let partialTailStartMs: number | null = null;

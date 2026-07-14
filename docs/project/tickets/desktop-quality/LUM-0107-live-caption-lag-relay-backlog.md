@@ -68,6 +68,26 @@ bound. This is the one lever that trades away speaker identity and it was delibe
   config posts a lower lag number only *because* it deletes audio.
 - API suite **271/271**, tsc + biome green.
 
+## Self-diagnosis (`classifyRelayHealth`, 2026-07-14)
+The relay logged raw cumulative counters and left the diagnosis to a human — and its main gauge was
+actively *misleading*: `upstreamAudioSentMs` counts bytes **Node wrote to the socket**, not bytes Soniox
+consumed, so it read perfectly healthy while 30s sat stranded in the TLS buffer. Nothing computed the
+number the user actually feels.
+
+Added a pure, tested `classifyRelayHealth(progress, wireMs)` that derives it from the vendor's OWN clock:
+- `captionLagMs = relayAudioReceivedMs − totalAudioProcMs` — the real, user-visible lag (would have read
+  **42 000ms** in the owner's incident; nothing computed it before).
+- `vendorBacklogMs = upstreamAudioSentMs − totalAudioProcMs` — handed over but not processed.
+- Status, severity-ordered: **`dropping-audio`** (first — the only IRREVERSIBLE one: holes + lost speaker
+  evidence) → **`socket-backlog`** (audio stranded in the TLS buffer; suspect a starved event loop or the
+  network) → **`vendor-behind`** (pump is draining, Soniox is not keeping up ⇒ escalate to the vendor) →
+  `ok`. The 5s progress line now `console.warn`s the named failure instead of dumping counters.
+
+**Deliberately NOT done: gating the pump on `totalAudioProcMs`.** If the vendor is behind, refusing to send
+does not make it catch up — it just moves the same audio from the socket into our queue, and pushes us
+toward the overflow that DELETES audio. The 3s wire cap already bounds what can hide on the wire, so the
+gate would add drop-risk for no lag benefit. What was genuinely missing was *observability*, not control.
+
 ## Honest limits / open
 - [ ] **Owner live verify** — the decisive test. Cannot run headless (needs vendor creds + a real mic).
 - Recovery is bounded by **Soniox's own intake rate**, which we cannot exceed and have not measured. The
