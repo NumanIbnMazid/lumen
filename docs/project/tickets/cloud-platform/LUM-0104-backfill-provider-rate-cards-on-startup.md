@@ -1,0 +1,68 @@
+# LUM-0104 — Backfill provider rate cards on existing databases
+
+**Status:** In Review  
+**Track:** cloud-platform  
+**Priority:** P0  
+**Owner:** Unassigned  
+**Created:** 2026-07-14  
+**Updated:** 2026-07-14  
+**Related:** LUM-0062, LUM-0043
+
+## Problem
+
+The API's Postgres initialization seeded `provider_rate_card` only when the
+pricing-plan table was empty. Databases created before Soniox rate cards were
+added already have plans, so live Soniox usage fails COGS enrichment with
+`no rate card for soniox/rt_standard` and `POST /usage/ingest` returns 500.
+
+## Goals
+
+- Backfill missing seed rate cards on every idempotent API startup.
+- Preserve dashboard-edited rate cards and existing plan revisions.
+- Prevent managed live usage from failing solely because a seed card was added
+  after a database was first initialized.
+
+## Non-goals
+
+- Changing vendor prices or overwriting an operator-edited rate card.
+- Masking a genuinely unsupported vendor/SKU combination.
+
+## Scope
+
+### In scope
+
+- Decouple plan seeding from rate-card seeding in the Postgres catalog setup.
+- Add a regression test for an existing plan catalog with missing Soniox cards.
+
+### Out of scope
+
+- Historical usage-event replay or production price reconciliation.
+
+## Data model / migrations
+
+None. Existing idempotent `INSERT ... ON CONFLICT DO NOTHING` is the safe
+backfill mechanism.
+
+## Acceptance criteria
+
+- [x] Existing plan revisions do not prevent missing seed cards from being inserted.
+- [x] Existing matching card IDs are not overwritten.
+- [x] Soniox `rt_standard` ingestion no longer reaches the missing-rate-card branch after startup backfill.
+
+## Verification
+
+- [x] Focused Postgres seed regression test passes.
+- [x] Focused usage-enrichment tests pass.
+
+## Risks / edge cases
+
+- A seed card is deliberately deleted by an operator. Startup will restore it;
+  operators should change its price rather than delete a required routed SKU.
+
+## Notes / updates
+
+- 2026-07-14 — Created from local API logs showing repeated
+  `no rate card for soniox/rt_standard` 500 responses.
+- 2026-07-14 — Regression test and API typecheck pass. A local memory-store
+  startup confirmed both Soniox cards are exposed; Postgres deployment/restart
+  remains the final operational verification.

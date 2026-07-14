@@ -45,6 +45,41 @@ type MonitorMeta = {
   intervalMs: number;
 };
 
+type CatalogSeedPool = {
+  query: (statement: string, values?: unknown[]) => Promise<{ rows: { n?: number }[] }>;
+};
+
+/**
+ * Seed cards independently from plans. New vendors can add a required card
+ * after a production database already has plan revisions, so card inserts must
+ * remain idempotent but run on every connection.
+ */
+export async function seedDefaultCatalog(
+  pool: CatalogSeedPool,
+  seedPlans: () => Promise<void>
+): Promise<void> {
+  const { rows } = await pool.query('select count(*)::int as n from pricing_plan_revision');
+  if ((rows[0]?.n ?? 0) === 0) await seedPlans();
+
+  for (const card of SEED_RATE_CARDS) {
+    await pool.query(
+      `insert into provider_rate_card (id, provider, sku, unit, unit_cost_usd, effective_from, source, verified_at)
+       values ($1,$2,$3,$4,$5,to_timestamp($6/1000.0),$7,to_timestamp($8/1000.0))
+       on conflict (id) do nothing`,
+      [
+        card.id,
+        card.provider,
+        card.sku,
+        card.unit,
+        card.unitCostUsd,
+        card.effectiveFrom,
+        card.source,
+        card.verifiedAt,
+      ]
+    );
+  }
+}
+
 function rowToPlan(r: pg.QueryResultRow): PlanRevision {
   return {
     id: r.id,
@@ -327,32 +362,15 @@ export class PostgresStore implements ControlPlaneStore {
   }
 
   private async ensureSeeded(): Promise<void> {
-    const { rows } = await this.pool.query('select count(*)::int as n from pricing_plan_revision');
-    if (rows[0]?.n > 0) return;
-    for (const rev of DEFAULT_PLAN_REVISIONS) {
-      await this.pool.query(
-        'insert into pricing_plan (slug, name, is_public) values ($1,$2,$3) on conflict do nothing',
-        [rev.planSlug, rev.displayName, rev.isPublic]
-      );
-      await this.upsertPlanRevision(rev);
-    }
-    for (const card of SEED_RATE_CARDS) {
-      await this.pool.query(
-        `insert into provider_rate_card (id, provider, sku, unit, unit_cost_usd, effective_from, source, verified_at)
-         values ($1,$2,$3,$4,$5,to_timestamp($6/1000.0),$7,to_timestamp($8/1000.0))
-         on conflict (id) do nothing`,
-        [
-          card.id,
-          card.provider,
-          card.sku,
-          card.unit,
-          card.unitCostUsd,
-          card.effectiveFrom,
-          card.source,
-          card.verifiedAt,
-        ]
-      );
-    }
+    await seedDefaultCatalog(this.pool, async () => {
+      for (const rev of DEFAULT_PLAN_REVISIONS) {
+        await this.pool.query(
+          'insert into pricing_plan (slug, name, is_public) values ($1,$2,$3) on conflict do nothing',
+          [rev.planSlug, rev.displayName, rev.isPublic]
+        );
+        await this.upsertPlanRevision(rev);
+      }
+    });
   }
 
   private async loadMonitorMeta(): Promise<void> {
