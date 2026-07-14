@@ -212,7 +212,7 @@ export function LiveTranscript({
   const livePartialSegment = useTranscriptPartial(meetingId, {
     isActive: Boolean(isActive && isLiveCaptionMode),
   });
-  const { speakers, speakerMap, speakerStatusMap } = useSpeakers(meetingId);
+  const { speakers, provisionalSpeakerIds, speakerMap, speakerStatusMap } = useSpeakers(meetingId);
   const [speakerCorrectionTarget, setSpeakerCorrectionTarget] =
     useState<SpeakerCorrectionAnchor | null>(null);
   const closeSpeakerCorrection = useCallback(() => setSpeakerCorrectionTarget(null), []);
@@ -362,8 +362,13 @@ export function LiveTranscript({
   const livePartialSpeakerId =
     livePartialSegment?.speakerId ?? livePartialSegment?.speaker_id ?? null;
   const snapshotOrder = useMemo(
-    () => speakerNumberingOrder(speakers, [...speakerOrder(finalSentences), livePartialSpeakerId]),
-    [speakers, finalSentences, livePartialSpeakerId]
+    () =>
+      speakerNumberingOrder(
+        speakers,
+        [...speakerOrder(finalSentences), livePartialSpeakerId],
+        provisionalSpeakerIds
+      ),
+    [speakers, finalSentences, livePartialSpeakerId, provisionalSpeakerIds]
   );
   // Session-sticky: once numbered, a speaker keeps their "Speaker N" even when
   // a backend fork/merge/evidence-filter reshuffles the snapshot (LUM-0055).

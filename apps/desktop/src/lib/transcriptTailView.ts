@@ -158,6 +158,24 @@ export function tailPrefixCount(finalSentences: Sentence[], tail: TailViewState)
   return finalSentences.length;
 }
 
+/**
+ * Identity for the one action that may move the transcript viewport. Speaker
+ * attribution is deliberately excluded: assigning a name to the same
+ * in-flight utterance must update its chrome in place, never snap the user
+ * back to the bottom or make the line appear to jump.
+ */
+export function tailScrollFollowKey(
+  finalCount: number,
+  prefixCount: number,
+  tail: TailViewState
+): string {
+  const tailKey =
+    tail.kind === 'append'
+      ? `append:${tail.sentence.id}|${tail.hideTrailingFinal ? 'hide' : 'full'}`
+      : 'none';
+  return `${prefixCount}|${finalCount}|${tailKey}`;
+}
+
 /** Full merged list for scroll metrics / playback — cheap when partial is null. */
 export function sentencesWithPartial(
   finalSentences: Sentence[],

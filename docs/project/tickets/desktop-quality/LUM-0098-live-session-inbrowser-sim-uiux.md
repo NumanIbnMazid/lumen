@@ -68,5 +68,13 @@ component so only it re-renders at the ~10 Hz heartbeat, not the whole page. Ver
   partial-to-final boundaries, manual scroll-away/rejoin, pause/resume, and both vendor routes.
 
 ## Notes
+- 2026-07-14 — Live-caption UX hardening: provisional `Identifying…` hypotheses
+  no longer reserve sticky Speaker N numbers, fixing the unused initial
+  `Speaker 1` / first confirmed voice becoming `Speaker 2` failure. A tail row
+  that receives a speaker identity now updates its label in place; speaker-id
+  resolution is excluded from the scroll-follow key, preventing a needless
+  jump-to-bottom. Regression coverage: 45 focused frontend tests and desktop
+  TypeScript check passed. Native Soniox replay confirms unresolved short audio
+  remains visible but honest, rather than inventing a speaker.
 - Synthetic only — never a substitute for the owner-gated live-vendor DER verification (LUM-0088/0090).
 - The offline 12-speaker DER correctness verification is LUM-0091 / `docs/audits/speaker-diarization-12speaker-verification-2026-07-12.md`.

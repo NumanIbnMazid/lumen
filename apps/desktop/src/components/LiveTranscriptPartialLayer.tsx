@@ -14,6 +14,7 @@ import {
   type TailViewState,
   resolveTailViewState,
   tailPrefixCount,
+  tailScrollFollowKey,
 } from '../lib/transcriptTailView.js';
 import {
   LiveTranscriptFinalsBlock,
@@ -110,11 +111,7 @@ export const LiveTranscriptPartialLayer = memo(function LiveTranscriptPartialLay
   // overflow-anchor handles that). Omit last-final text length so an in-flight
   // final growing in the prefix does not queue redundant scrollTop writes.
   const scrollFollowKey = useMemo(() => {
-    const tailKey =
-      tail.kind === 'append'
-        ? `append:${tail.sentence.id}|${tail.sentence.speakerId ?? ''}|${tail.hideTrailingFinal ? 'hide' : 'full'}`
-        : 'none';
-    return `${prefixCount}|${finalSentences.length}|${tailKey}`;
+    return tailScrollFollowKey(finalSentences.length, prefixCount, tail);
   }, [finalSentences.length, prefixCount, tail]);
 
   const isLiveTailFollowModeRef = useRef(isLiveTailFollowMode);

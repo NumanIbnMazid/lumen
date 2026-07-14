@@ -124,6 +124,19 @@ describe('speakerDisplay', () => {
       expect(order).toEqual(['sp-x', 'sp-y']);
       expect(speakerCaptionName('sp-y', new Map(), order)).toBe('Speaker 2');
     });
+
+    it('does not reserve a speaker number for a provisional partial hypothesis', () => {
+      // A startup cluster can be visible only as "Identifying…" and then be
+      // discarded. It must never occupy the session-sticky Speaker 1 slot,
+      // otherwise the first confirmed real person starts as Speaker 2.
+      const order = speakerNumberingOrder(
+        [],
+        ['startup-hypothesis', 'real-speaker'],
+        new Set(['startup-hypothesis'])
+      );
+      expect(order).toEqual(['real-speaker']);
+      expect(speakerCaptionName('real-speaker', new Map(), order)).toBe('Speaker 1');
+    });
   });
 });
 
