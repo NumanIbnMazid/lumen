@@ -1,0 +1,80 @@
+# LUM-0107 — Live caption lag grows to 42-48s and never recovers (relay pump)
+
+**Status:** In Review — fix landed, awaits owner live verify
+**Track:** desktop-quality
+**Priority:** P0 (owner-reported repeatedly; blocks trust in live transcription + speaker ID)
+**Created:** 2026-07-14
+**Related:** LUM-0090 (relay instrumentation), LUM-0091 (speaker turn latency), `21c6d89` (regressor)
+
+## Symptom (owner, live Soniox session)
+```
+14:17:03  lag  2.8s   (tap 22740  vs vendor final 19920)
+14:18:08  lag  3.3s   (tap 87440  vs vendor final 84120)   <- healthy for ~90s
+14:18:29  lag 16.0s
+14:19:06  lag 43.1s                                        <- explodes
+14:19:25  lag 48.8s                                        <- peak
+14:19:53  lag 42.3s                                        <- PLATEAUS, never recovers
+```
+Owner also reports speaker assignment lagging — largely a *symptom*: attribution cannot look correct
+when captions are 43s behind the audio.
+
+## Root cause — the relay pump, NOT the ONNX speaker engine
+The desktop was **exonerated by the owner's own numbers**. `TurnAudioTap` is fed only at drain time
+(`audio/buffer.rs:66`), so the tap advances only when a websocket send completes. Back-solving session
+start `t0` from every log line gives a constant `14:16:40 ±0.4s` across 3+ minutes ⇒ **the tap advances
+at exactly 1.00× wall clock** ⇒ the mixer → ring → `ws_tx.send()` path never stalled. (Corroborated: the
+repo's own RTF benchmark measures CPU segmentation+embedding at **0.02× realtime**.)
+
+Soniox's `end_ms` is an **audio-position** clock, so its *rate* is diagnostic. Derived from the log:
+healthy **0.99×** → **0.39×** → **0.25×** during the explosion → **1.23×** recovering. Finalization delay
+adds a constant offset; it **cannot slow the clock's rate**. So audio was reaching Soniox late — a
+**send-side backlog in `apps/api/src/relay/live-relay.ts`**.
+
+Two defects, both in the relay:
+1. **`MAX_UPSTREAM_SOCKET_BUFFER_BYTES = 30_000ms`** — the pump's only backpressure signal is
+   `up.bufferedAmount <= cap`, so **30 seconds of audio** could sit unflushed in Node's TLS write buffer.
+   That is 30s of caption lag *by construction*, and it is invisible to every gauge (`noteAudioSent` fires
+   when *Node* wrote to the socket, not when *Soniox consumed* it). Raised 1_000 → 30_000 by `21c6d89`,
+   which traded an audio-deletion bug for a caption-lag bug.
+2. **Hard 1.2× drain ceiling** — each pump turn sends one 120ms packet and advances the deadline by
+   `intervalMs = 100`, so sustained rate is pinned at 120/100 = **1.2×** (burst count only releases
+   *overdue* packets; the deadline-debt clamp discards the rest). Net repayment is 0.2×/s, so a 42s
+   deficit needs **210s** to repay. The meeting ends first ⇒ reads as permanent. The observed **1.23×**
+   recovery slope is exactly this ceiling — a fingerprint that the backlog sat in the relay.
+
+## Fix (`apps/api/src/relay/live-relay.ts`)
+- `MAX_UPSTREAM_SOCKET_BUFFER_BYTES` **30_000 → 3_000ms** — cap hidden, unrepayable wire backlog. (Stays
+  above the ~1.08s a healthy TLS socket idles at; the old 1_000 sat *below* it, so the pump refused every
+  packet and the queue deleted audio.)
+- `sonioxPumpPolicy` — **backlog-aware interval**: idle 100ms (1.2×), ≥500ms → 60ms (2.0×), ≥1_200ms →
+  40ms (3.0×). Makes a deficit repayable in seconds instead of minutes. Soniox warns against *large
+  bursts*, not a bounded catch-up; burst count stays bounded.
+- `MAX_UPSTREAM_QUEUE_BYTES` **2_000 → 60_000ms** — if the vendor stalls, the audio must live *somewhere*.
+  Holding it in our own queue is strictly better than hiding it in the TLS buffer: it is measurable and
+  drains at 3×. Sized to absorb the owner's ~45s stall losslessly.
+
+### ⚠️ Why NOT just drop audio to make the number look good
+Soniox timestamps by **audio position**, so every dropped byte shifts the vendor clock behind the tap
+**1:1, permanently** — the lag metric "heals" while the transcript keeps holes. A dropped span is also
+never embedded ⇒ **permanently lost speaker evidence**. Drop-oldest is retained only as a hard last-resort
+bound. This is the one lever that trades away speaker identity and it was deliberately not pulled.
+
+## Verification
+- New regression tests (`live-relay.test.ts`): drain rate per tier (1.2× / 2.0× / 3.0×); the 42s deficit
+  repays in <30s not 210s; hidden-wire audio bounded ≤3s; a 45s stall is absorbed with **zero** deletion.
+- **Time-stepped simulation of the owner's incident** (60s stall at the measured 0.25× vendor rate),
+  committed as a test. It caught a real regression in the first version of this fix (a 3s wire cap with
+  only an 8s queue **deleted 36s of audio**) — which is why the queue is 60s. It also showed the *shipped*
+  config posts a lower lag number only *because* it deletes audio.
+- API suite **271/271**, tsc + biome green.
+
+## Honest limits / open
+- [ ] **Owner live verify** — the decisive test. Cannot run headless (needs vendor creds + a real mic).
+- Recovery is bounded by **Soniox's own intake rate**, which we cannot exceed and have not measured. The
+  owner's session recovered at exactly our old 1.23× ceiling, so the vendor was never *observed* to be the
+  limiter — but its true headroom is unknown. If lag persists after this, the next signal is the relay's
+  own `[relay:soniox] progress … wire=… queue=… dropped=…` line (every 5s) vs Soniox's `total_audio_proc_ms`.
+- **Suspected trigger** (not the defect): if `apps/api` runs on the *same Mac* as the desktop, the desktop's
+  ONNX (no intra-op thread cap, `embedder.rs:117`) can starve the relay's Node event loop and stall the
+  `setTimeout`-driven pump. Worth confirming where the owner's relay runs; capping ORT intra-op threads to
+  2 costs ~nothing at RTF 0.02×.

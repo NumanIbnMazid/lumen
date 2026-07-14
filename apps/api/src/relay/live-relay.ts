@@ -171,26 +171,54 @@ const PCM_BYTES_PER_MS = (16_000 * 2) / 1000;
 // Soniox's official raw-PCM replay/proxy examples use 120ms audio packets.
 // The desktop emits 20ms frames, so coalescing six frames cuts upstream WS
 // message pressure 6x without adding more than 100ms of packetization delay.
-const SONIOX_AUDIO_CHUNK_BYTES = 120 * PCM_BYTES_PER_MS;
-const MAX_UPSTREAM_QUEUE_BYTES = 2_000 * PCM_BYTES_PER_MS;
+const SONIOX_AUDIO_CHUNK_MS = 120;
+const SONIOX_AUDIO_CHUNK_BYTES = SONIOX_AUDIO_CHUNK_MS * PCM_BYTES_PER_MS;
+// Prefer HOLDING audio here over deleting it. Overflow drops are the single
+// worst outcome in this relay: Soniox timestamps by audio POSITION, so every
+// dropped byte shifts the vendor clock behind the tap 1:1, permanently — no
+// amount of later catch-up repays it. A dropped span is also never embedded,
+// so it is permanently lost speaker evidence (a no-compromise feature).
+//
+// If the vendor stalls, that audio must live SOMEWHERE. The old design hid it
+// in the TLS write buffer: invisible to every gauge, and drainable only at the
+// vendor's own (stalled) rate. Holding it here instead is strictly better — it
+// is measurable, and `sonioxPumpPolicy` drains it at up to 3x once the stall
+// clears. Sized to absorb a ~60s stall at the 0.25x vendor rate seen in the
+// owner's incident (~45s of audio) without deleting a single sample; drop-oldest
+// past this remains only as a hard last-resort bound.
+const MAX_UPSTREAM_QUEUE_BYTES = 60_000 * PCM_BYTES_PER_MS;
 const MAX_CONNECTING_QUEUE_BYTES = MAX_UPSTREAM_QUEUE_BYTES;
-// Node's TLS socket can legitimately retain several seconds while the remote
-// stream is healthy. A one-second threshold created a self-inflicted deadband:
-// bufferedAmount sat around 1.08s, the pump refused every subsequent packet,
-// and the application queue began deleting audio. Keep a bounded 30-second
-// network-jitter allowance; the deadline pace remains 1.2x live and overdue
-// recovery stays capped at six packets per pump turn.
-const MAX_UPSTREAM_SOCKET_BUFFER_BYTES = 30_000 * PCM_BYTES_PER_MS;
+// Audio sitting in Node's TLS write buffer is INVISIBLE to the queue gauge but
+// is pure caption lag: the vendor has not seen it. The previous 30_000ms
+// allowance therefore permitted 30 SECONDS of caption lag by construction, and
+// was the dominant term in the owner-reported 42-48s plateau (LUM-0107).
+//
+// The earlier 1_000ms value failed for a different reason — it sat BELOW the
+// ~1.08s a healthy TLS socket legitimately retains, so the pump refused every
+// packet and the queue deleted audio. 3_000ms clears that idle level with
+// headroom while capping hidden, unrepayable wire backlog at 3s.
+const MAX_UPSTREAM_SOCKET_BUFFER_BYTES = 3_000 * PCM_BYTES_PER_MS;
 const SOCKET_DRAIN_POLL_MS = 10;
 const SONIOX_SEND_INTERVAL_MS = 100;
 const MAX_PUMP_BURST_PACKETS = 3;
 
 /**
- * Keep traffic at a near-realtime cadence. Queue pressure may increase the
- * number of overdue packets handled by one pump turn, but never accelerates
- * the wire cadence itself: Soniox warns that large bursts can destabilize a
- * realtime session. A 100ms deadline for each 120ms packet provides 1.2x
- * bounded recovery headroom without switching into a 2x burst mode.
+ * Sustained drain rate is `SONIOX_AUDIO_CHUNK_MS / intervalMs` — each pump turn
+ * sends one 120ms packet and advances the deadline by `intervalMs`. Burst count
+ * only releases already-overdue packets; it does NOT raise sustained
+ * throughput (the deadline-debt clamp bounds it). So the interval is the only
+ * knob that makes a backlog repayable, and pinning it at 100ms capped recovery
+ * at 1.2x — a 42s deficit repays at 0.2x/s, i.e. 210s, longer than the meeting.
+ * That is why the owner's lag plateaued instead of recovering (LUM-0107).
+ *
+ * Scale the interval with the backlog so a deficit drains in seconds:
+ *   idle      -> 100ms => 1.2x (near-realtime cadence, unchanged)
+ *   >=500ms   ->  60ms => 2.0x
+ *   >=1_200ms ->  40ms => 3.0x
+ * Soniox warns against LARGE bursts, not against a bounded catch-up: the vendor
+ * demonstrably absorbed 1.23x (its old ceiling) during the owner's recovery, so
+ * it was never the limiter. Burst count stays bounded so a cold handshake can
+ * still never dump seconds of audio in one turn.
  */
 export function sonioxPumpPolicy(queueBytes: number): {
   intervalMs: number;
@@ -198,12 +226,26 @@ export function sonioxPumpPolicy(queueBytes: number): {
 } {
   const queueMs = Math.max(0, queueBytes) / PCM_BYTES_PER_MS;
   if (queueMs >= 1_200) {
-    return { intervalMs: SONIOX_SEND_INTERVAL_MS, maxBurstPackets: 6 };
+    return { intervalMs: 40, maxBurstPackets: 6 };
   }
   if (queueMs >= 500) {
-    return { intervalMs: SONIOX_SEND_INTERVAL_MS, maxBurstPackets: 4 };
+    return { intervalMs: 60, maxBurstPackets: 4 };
   }
   return { intervalMs: SONIOX_SEND_INTERVAL_MS, maxBurstPackets: MAX_PUMP_BURST_PACKETS };
+}
+
+/**
+ * Sustained upstream drain rate (x realtime) for a given backlog — the property
+ * that actually determines whether caption lag recovers. Exported so the
+ * regression test asserts the RATE, not just the interval constant.
+ */
+export function sonioxDrainRate(queueBytes: number): number {
+  return SONIOX_AUDIO_CHUNK_MS / sonioxPumpPolicy(queueBytes).intervalMs;
+}
+
+/** Max audio (ms) that can hide unflushed in the upstream socket = structural caption-lag floor. */
+export function maxHiddenWireAudioMs(): number {
+  return MAX_UPSTREAM_SOCKET_BUFFER_BYTES / PCM_BYTES_PER_MS;
 }
 
 /**

@@ -3,7 +3,9 @@ import {
   JtiGuard,
   SonioxPcmQueue,
   SonioxProgressTracker,
+  maxHiddenWireAudioMs,
   shouldFlushFinalRun,
+  sonioxDrainRate,
   sonioxMeetingConfig,
   sonioxPartialTiming,
   sonioxPumpPolicy,
@@ -61,8 +63,129 @@ describe('Soniox relay final-run flushing', () => {
 describe('Soniox serialized upstream audio queue', () => {
   it('uses bounded adaptive catch-up only when the relay queue is falling behind', () => {
     expect(sonioxPumpPolicy(120 * 32)).toEqual({ intervalMs: 100, maxBurstPackets: 3 });
-    expect(sonioxPumpPolicy(600 * 32)).toEqual({ intervalMs: 100, maxBurstPackets: 4 });
-    expect(sonioxPumpPolicy(1_500 * 32)).toEqual({ intervalMs: 100, maxBurstPackets: 6 });
+    expect(sonioxPumpPolicy(600 * 32)).toEqual({ intervalMs: 60, maxBurstPackets: 4 });
+    expect(sonioxPumpPolicy(1_500 * 32)).toEqual({ intervalMs: 40, maxBurstPackets: 6 });
+  });
+
+  // LUM-0107 — the owner-reported 42-48s caption lag that never recovered.
+  // These assert the RECOVERY PROPERTY, not the constants: a backlog must drain
+  // faster than realtime by enough that a deficit is repaid inside a meeting.
+  it('drains a backlog strictly faster than realtime so caption lag is repayable', () => {
+    expect(sonioxDrainRate(0)).toBeCloseTo(1.2); // idle: near-realtime cadence
+    expect(sonioxDrainRate(600 * 32)).toBeCloseTo(2.0); // mild backlog
+    expect(sonioxDrainRate(1_500 * 32)).toBeCloseTo(3.0); // real backlog: 3x catch-up
+  });
+
+  it('repays the owner-observed 42s deficit in seconds, not minutes', () => {
+    // Net repayment = drainRate - 1 (live audio keeps arriving at 1x).
+    const deficitS = 42;
+    const netRepayPerSec = sonioxDrainRate(1_500 * 32) - 1; // 3.0x - 1x = 2.0x
+    const secondsToRecover = deficitS / netRepayPerSec;
+    expect(secondsToRecover).toBeLessThan(30); // was 42 / 0.2 = 210s => never recovered
+  });
+
+  // End-to-end replay of the owner's incident (LUM-0107) over simulated time:
+  // live audio at 1x, a 60s transport stall drops the vendor to 0.25x (measured
+  // from their log), then it clears. Asserts the lag actually RECOVERS — the
+  // property the arithmetic tests above only imply.
+  it('recovers from a 60s transport stall instead of plateauing for the meeting', () => {
+    const run = (
+      drainRate: (queueMs: number) => number,
+      socketCapMs: number,
+      queueCapMs: number,
+      // What the VENDOR can consume once the stall clears. Unknown in reality:
+      // the owner's session recovered at exactly 1.23x, which is our OWN old
+      // pump ceiling — so Soniox was never observed to be the limiter, but its
+      // true headroom is not something we can claim. Parameterized so the test
+      // states honestly which conclusions depend on it.
+      vendorRecoveredRate: number
+    ) => {
+      let queueMs = 0;
+      let wireMs = 0; // hidden in the TLS buffer — vendor has NOT seen it
+      let vendorMs = 0; // audio the vendor has processed
+      let tapMs = 0;
+      let deletedMs = 0;
+      let peakLag = 0;
+      let recoveredAfterS: number | null = null;
+
+      for (let t = 0; t < 300; t += 1) {
+        tapMs += 1_000;
+        queueMs += 1_000;
+        const overflow = Math.max(0, queueMs - queueCapMs);
+        if (overflow > 0) {
+          queueMs = queueCapMs;
+          deletedMs += overflow;
+          vendorMs += overflow; // dropped audio shifts the vendor clock 1:1, forever
+        }
+        const pushable = Math.min(
+          queueMs,
+          drainRate(queueMs) * 1_000,
+          Math.max(0, socketCapMs - wireMs)
+        );
+        queueMs -= pushable;
+        wireMs += pushable;
+
+        const vendorCapacity = t >= 30 && t < 90 ? 250 : vendorRecoveredRate * 1_000; // the stall
+        const consumed = Math.min(wireMs, vendorCapacity);
+        wireMs -= consumed;
+        vendorMs += consumed;
+
+        const lagS = (tapMs - vendorMs) / 1_000;
+        peakLag = Math.max(peakLag, lagS);
+        if (t > 90 && lagS < 3 && recoveredAfterS === null) recoveredAfterS = t - 90;
+      }
+      return { peakLag, recoveredAfterS, deletedMs, finalLag: (tapMs - vendorMs) / 1_000 };
+    };
+
+    const shipped = (v: number) => run(() => 1.2, 30_000, 2_000, v); // hard 1.2x + 30s wire + 2s queue
+    const fixed = (v: number) => run((q) => sonioxDrainRate(q * 32), 3_000, 60_000, v);
+
+    // (A) Vendor has headroom (3x). This isolates OUR ceiling as the bug.
+    const beforeA = shipped(3);
+    const afterA = fixed(3);
+    // Reproduces the owner's report: a >30s plateau. And note the shipped config
+    // only ever comes back by DELETING audio — a dropped span advances Soniox's
+    // audio-position clock 1:1, so the lag metric "heals" while the transcript
+    // keeps holes and the speaker engine loses that evidence forever. Not recovery.
+    expect(beforeA.peakLag).toBeGreaterThan(30);
+    expect(beforeA.deletedMs).toBeGreaterThan(0);
+    // With our artificial 1.2x ceiling removed, the backlog actually drains —
+    // and it drains LOSSLESSLY, which is the whole point.
+    expect(afterA.recoveredAfterS).not.toBeNull();
+    expect(afterA.recoveredAfterS ?? Infinity).toBeLessThan(30); // back to live in seconds
+    expect(afterA.finalLag).toBeLessThan(3);
+    expect(afterA.deletedMs).toBe(0);
+    // NOTE: do NOT compare recovery times against `shipped`. It can post a lower
+    // lag number precisely BECAUSE it deletes audio — dropping a span advances
+    // Soniox's position clock, so the metric heals while the meeting loses those
+    // seconds for good. A faster "recovery" bought that way is not a better one.
+
+    // (B) The vendor itself is the limiter (1.5x). Honest bound: we cannot drain
+    // faster than the vendor will accept, so recovery is slower and our 3x pump
+    // does not help. What must STILL hold is that we never delete the meeting.
+    const beforeB = shipped(1.5);
+    const afterB = fixed(1.5);
+    expect(afterB.deletedMs).toBe(0);
+    expect(beforeB.deletedMs).toBeGreaterThan(0);
+    expect(afterB.finalLag).toBeLessThan(3); // still drains back to live, just later
+  });
+
+  it('caps audio hidden in the upstream socket, the unrepayable lag floor', () => {
+    // 30_000ms here was 30s of caption lag by construction (the plateau's main
+    // term). Must stay well above the ~1.08s a healthy TLS socket idles at (a
+    // tighter bound made the pump refuse every packet and DELETE audio).
+    expect(maxHiddenWireAudioMs()).toBeLessThanOrEqual(3_000);
+    expect(maxHiddenWireAudioMs()).toBeGreaterThan(1_100);
+  });
+
+  it('buffers a transient stall instead of deleting audio (deleted audio is unrecoverable)', () => {
+    // A dropped byte shifts Soniox's audio-position clock 1:1 forever and is
+    // lost speaker evidence — so absorb a multi-second stall in the queue.
+    const queue = new SonioxPcmQueue();
+    const oneSecond = Buffer.alloc(1_000 * 32);
+    let dropped = 0;
+    for (let i = 0; i < 45; i += 1) dropped += queue.push(oneSecond);
+    expect(dropped).toBe(0); // the owner's ~45s stall absorbed, nothing deleted
   });
 
   it('coalesces six desktop 20ms frames into one official-example 120ms packet', () => {
@@ -74,10 +197,16 @@ describe('Soniox serialized upstream audio queue', () => {
     expect(queue.queuedBytes).toBe(0);
   });
 
-  it('bounds hidden websocket backlog at two seconds and drops oldest audio', () => {
+  it('bounds the queue at sixty seconds, still dropping oldest audio past that', () => {
+    // Raised 2s -> 60s for LUM-0107: at 2s a vendor stall overflowed and DELETED
+    // audio, which shifts Soniox's audio-position clock 1:1 forever and destroys
+    // speaker evidence. 60s absorbs the owner's ~45s stall losslessly; the pump
+    // then drains it at 3x. Drop-oldest past the cap stays as a hard backstop.
     const queue = new SonioxPcmQueue();
-    expect(queue.push(Buffer.alloc(70_000, 1))).toBe(6_000);
-    expect(queue.queuedBytes).toBe(64_000);
+    const overCap = 61_000 * 32;
+    const cap = 60_000 * 32;
+    expect(queue.push(Buffer.alloc(overCap, 1))).toBe(overCap - cap);
+    expect(queue.queuedBytes).toBe(cap);
     expect(queue.take()).toHaveLength(3_840);
   });
 
