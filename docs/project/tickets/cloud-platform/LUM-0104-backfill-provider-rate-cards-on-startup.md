@@ -66,3 +66,7 @@ backfill mechanism.
 - 2026-07-14 — Regression test and API typecheck pass. A local memory-store
   startup confirmed both Soniox cards are exposed; Postgres deployment/restart
   remains the final operational verification.
+- 2026-07-14 — Verified the actual local Postgres path with
+  `LUMEN_DEV_USE_POSTGRES=1`: after startup, authenticated `/admin/rate-cards`
+  returned both Soniox live SKUs. The local stack was then stopped. Production
+  deployment remains subject to the normal release process.
