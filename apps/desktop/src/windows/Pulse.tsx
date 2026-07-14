@@ -5,11 +5,13 @@ import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
+import { vendorLabel } from '../components/VendorIndicator.js';
 import { useCloudEntitlements } from '../hooks/useCloudEntitlements.js';
 import { useRecording, useRecordingStable } from '../hooks/useRecording.js';
 import { useSettings } from '../hooks/useSettings.js';
 import { useTranscriptFinals } from '../hooks/useTranscript.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
+import { resolvePulseMeetingId } from '../lib/pulseMeetingIdentity.js';
 import {
   TRANSCRIPTION_LANGUAGE_AUTO_HINT,
   TRANSCRIPTION_LANGUAGE_OPTIONS,
@@ -113,8 +115,8 @@ export function Pulse() {
     []
   );
   const [eventMeetingId, setEventMeetingId] = useState<string | null>(initialMeetingId);
-  /** Prefer explicit Pulse event; fall back to the recording singleton (polls `get_active_meeting_id`). */
-  const meetingId = eventMeetingId ?? recordingMeetingId;
+  /** The event is a fast hint; the recording singleton is authoritative once populated. */
+  const meetingId = resolvePulseMeetingId(recordingMeetingId, eventMeetingId);
 
   const transcriptPlanNotice = useMemo(() => {
     if (liveCaptionsWarning) return liveCaptionsWarning;
@@ -343,6 +345,9 @@ export function Pulse() {
   useEffect(() => {
     if (status === 'recording' || status === 'paused') hasSeenActiveRef.current = true;
     if (hasSeenActiveRef.current && (status === 'stopped' || status === 'idle')) {
+      // This webview is reused. Never let the next recording briefly bind to
+      // the previous meeting and inherit its sticky Speaker N order.
+      setEventMeetingId(null);
       void invoke<void>('hide_pulse_window').catch(() => {});
     }
   }, [status]);
@@ -372,15 +377,7 @@ export function Pulse() {
   const isPaused = status === 'paused';
   const isStopping = status === 'stopping';
   const isIdle = status === 'idle';
-  const pulseBackend = transcriptionBackend;
-  const transcriptionBackendLabel =
-    pulseBackend === 'voxtral'
-      ? 'Voxtral'
-      : pulseBackend === 'speechmatics'
-        ? 'Speechmatics'
-        : pulseBackend === 'assemblyai'
-          ? 'AssemblyAI'
-          : '—';
+  const transcriptionBackendLabel = transcriptionBackend ? vendorLabel(transcriptionBackend) : '—';
 
   const spokenLanguageLabel = useMemo(() => {
     const v = settings?.transcriptionLanguage ?? 'auto';

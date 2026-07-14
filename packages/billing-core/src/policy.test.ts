@@ -266,6 +266,21 @@ describe('config merge', () => {
     expect(eff.recapModel).toBe('gpt-5-mini');
   });
 
+  it('uses local identity by default and preserves explicit vendor rollback', () => {
+    expect(mergeEffectiveConfig({ plan: pro }).speakerIdentitySource).toBe('local');
+    expect(
+      mergeEffectiveConfig({ plan: pro, global: { speakerIdentitySource: 'vendor' } })
+        .speakerIdentitySource
+    ).toBe('vendor');
+    expect(
+      mergeEffectiveConfig({
+        plan: pro,
+        global: { speakerIdentitySource: 'local' },
+        userOverride: { speakerIdentitySource: 'vendor' },
+      }).speakerIdentitySource
+    ).toBe('vendor');
+  });
+
   it('rejects an out-of-allowed-set override', () => {
     const eff = mergeEffectiveConfig({ plan: pro, userOverride: { region: 'au1' } });
     // region is locked in the seed profile, so override is ignored.

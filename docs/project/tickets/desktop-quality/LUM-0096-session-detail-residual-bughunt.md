@@ -1,6 +1,6 @@
 # LUM-0096 — Session Detail: residual bug-hunt findings (state race + playback seek + minor)
 
-**Status:** In Progress — #1, #2, and #4 fixed; #3 and #5 remain
+**Status:** In Progress — #1 through #4 fixed; #5 remains
 **Track:** desktop-quality
 **Priority:** P2
 **Owner:** Unassigned
@@ -27,12 +27,14 @@ iter-23 fix).
 fallback, but `seekBy` uses the raw element duration. **Fix:** clamp against `tapeClock.durationMs ||
 audioDurationFallbackMs`, not raw `audio.duration`.
 
-### 3. [Low-Med] Notes added to a completed session are anchored with `Date.now()` (epoch ms), not a recording offset
+### 3. [Low-Med] ✅ FIXED — Notes added to a completed session were anchored with `Date.now()` (epoch ms), not a recording offset
 `pages/SessionDetail.tsx`: `const ts = isLive ? elapsedMs : Date.now()`. `NoteRow.timestampMs` is
 semantically an offset into the recording (the live branch is correct). For completed sessions it stores
 ~1.7e12 — latent: any consumer treating it as an in-recording position (export, ordering, a future
 jump-to-note seek) gets a value far beyond duration; live vs post-hoc notes in one session become
-non-comparable. **Fix:** store `null`/`0` (explicit "no anchor") post-recording; consumers handle it.
+non-comparable. **Fix:** `resolveNoteAnchorMs` stores the elapsed recording offset for live notes and
+the schema-compatible `0` no-anchor sentinel after recording. Non-finite/negative inputs also degrade
+to `0`; focused tests cover each boundary.
 
 ### 4. [Low-Med] ✅ FIXED (iter 66) — Recap "Generating…" banner can linger up to ~185s after the recap already rendered
 `components/SessionRecapTab.tsx`: for a first-ever generation, `generationBaselineCreatedAtRef` is `null`,
@@ -49,7 +51,7 @@ without incorrectly clearing an in-progress regeneration over an older pre-exist
 normalize/redirect unknown segments to the canonical `/sessions/:id`.
 
 ## Acceptance
-- [ ] #1, #2, and #4 fixed with tests/repro; #3 and #5 fixed or explicitly deferred.
+- [ ] #1 through #4 fixed with tests/repro; #5 fixed or explicitly deferred.
 
 ## Verification
 - #1: rapid A→B→A session-switch; header must match the tabs. #2: playback where `HTMLMediaElement.duration`
@@ -58,9 +60,13 @@ normalize/redirect unknown segments to the canonical `/sessions/:id`.
   first-ever summary reconciliation with no baseline row and regeneration guard against old rows.
 - #4: `pnpm --filter @lumen/desktop typecheck`; `npx biome check` on `SessionRecapTab.tsx` +
   `meetingSummaryPipelineStorage.*` — clean.
+- #3: `pnpm --filter @lumen/desktop test -- --run src/lib/noteAnchor.test.ts` — 5 passed;
+  desktop typecheck and Biome clean.
 
 ## Notes / updates
 - 2026-07-14 — Fixed #4 by extracting `shouldClearPipelineForFetchedSummary` and routing
   `SessionRecapTab.load` through it. A missed `summary-complete` event no longer leaves the
   progress banner over a rendered first-ever recap until timeout; regenerated summaries still require
-  a row newer than the baseline. #3 and #5 remain.
+  a row newer than the baseline.
+- 2026-07-14 — Fixed #3 by replacing the completed-session `Date.now()` offset with an explicit
+  no-anchor sentinel while retaining elapsed offsets for live notes. #5 remains.

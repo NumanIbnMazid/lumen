@@ -192,7 +192,7 @@ also stamps `acoustic_embedding` (not just `voice_profile_identifier`), and that
 `embedding_for_speaker` populates uniformly on the relay/Soniox path.
 
 ## Acceptance
-- [ ] Reproduced on the LUM-0088 harness: name under vendor A → recognized under vendor B, same name.
+- [x] Reproduced on the LUM-0088 harness: name under vendor A → recognized under vendor B, same name.
 - [x] A voice named under any vendor stamps the profile's acoustic voiceprint. *(slice B: live path stamps
       it during recording; past-session path re-embeds from the recording — both now stamp the vendor-neutral
       `voice_profile.acoustic_embedding`. Verified by `past_session_rename_stamps_vendor_neutral_voiceprint`.)*
@@ -200,3 +200,20 @@ also stamps `acoustic_embedding` (not just `voice_profile_identifier`), and that
       (vendor, label) that produced the query cluster. *(slice A: `offline_reembed_voiceprint_is_library_matchable`
       — an OFFLINE-rebuilt voiceprint is recognised by the real engine, cos 0.694.)*
 - [ ] Live two-vendor owner verify.
+
+## Native dashboard-routed verification (2026-07-14)
+
+The exact debug desktop replayed labelled VoxConverse through Speechmatics, then the first local
+speaker was renamed `QA Speaker X` after stop. SQLite confirmed one vendor-neutral 1024-byte
+`acoustic_embedding` on the resulting profile. Dashboard routing was changed from Speechmatics
+(policy v19) to Soniox (v20), and the identical file was replayed in a new session. The first local
+cluster automatically resolved to `QA Speaker X` at cosine **0.619** (and **0.686** on the post-pump
+rerun), with `match_source=voice_library`; no Soniox-specific identifier was involved. This closes
+the automated vendor-A→vendor-B acceptance gate. Owner microphone verification remains open.
+
+The reverse direction also passed: a second voice was named `QA Speaker Y` in the completed Soniox
+session (1024-byte local embedding, 28 observations), routing was changed back to Speechmatics policy
+v21, and a new replay automatically resolved `QA Speaker X` at cosine **0.659** and `QA Speaker Y` at
+**0.758**. The stored session contains only `A1/A2`, both `match_source=voice_library`, with no
+Speechmatics `S*` ghosts or vendor identifiers. Cross-vendor identity is therefore bidirectional in
+the automated native flow.

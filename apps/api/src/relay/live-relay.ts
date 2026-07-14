@@ -20,7 +20,14 @@ const RELAY_PATH = '/live-relay';
 
 /** Normalized frame sent down to the desktop relay client. */
 export type RelayDownFrame =
-  | { t: 'partial'; text: string; speaker?: string; language?: string }
+  | {
+      t: 'partial';
+      text: string;
+      speaker?: string;
+      language?: string;
+      startMs?: number;
+      endMs?: number;
+    }
   | {
       t: 'final';
       text: string;
@@ -28,6 +35,7 @@ export type RelayDownFrame =
       language?: string;
       startMs: number;
       endMs: number;
+      progress?: SonioxRelayProgress;
     }
   | { t: 'error'; message: string };
 
@@ -40,6 +48,23 @@ export interface RelayUpstream {
 export interface RelayUpstreamHooks {
   onFrame(frame: RelayDownFrame): void;
   onClose(): void;
+}
+
+export interface SonioxRelayProgress {
+  /** Audio accepted from the desktop relay, derived from 16 kHz mono PCM bytes. */
+  relayAudioReceivedMs: number;
+  /** Audio whose WebSocket send callback completed toward Soniox. */
+  upstreamAudioSentMs: number;
+  /** Application-owned audio waiting for the serialized upstream pump. */
+  upstreamQueueMs: number;
+  /** Audio deliberately skipped to preserve realtime under backpressure. */
+  droppedAudioMs: number;
+  /** Soniox audio clock processed into final tokens. */
+  finalAudioProcMs: number;
+  /** Soniox audio clock processed into final + provisional tokens. */
+  totalAudioProcMs: number;
+  /** Relay wall clock immediately before the normalized final is sent. */
+  relayEmittedAtMs: number;
 }
 
 export interface LiveRelayDeps {
@@ -109,7 +134,8 @@ function handleConnection(ws: WebSocket, claims: RelayTicketClaims, deps: LiveRe
 
   ws.on('message', (data: Buffer, isBinary: boolean) => {
     // Desktop sends raw 16 kHz mono PCM as binary frames. Ignore any text.
-    if (isBinary) upstream.pushPcm(data);
+    if (isBinary && data.length === 0) upstream.close();
+    else if (isBinary) upstream.pushPcm(data);
   });
   ws.on('close', () => upstream.close());
   ws.on('error', () => upstream.close());
@@ -141,6 +167,84 @@ const ENDPOINT_TOKEN = '<end>';
 // so live captions + speaker jobs stay near-live instead of waiting for VAD.
 // 1.2s matches the desktop acoustic embedder's minimum useful turn duration.
 const MAX_FINAL_RUN_MS_BEFORE_FLUSH = 1200;
+const PCM_BYTES_PER_MS = (16_000 * 2) / 1000;
+// Soniox's official raw-PCM replay/proxy examples use 120ms audio packets.
+// The desktop emits 20ms frames, so coalescing six frames cuts upstream WS
+// message pressure 6x without adding more than 100ms of packetization delay.
+const SONIOX_AUDIO_CHUNK_BYTES = 120 * PCM_BYTES_PER_MS;
+const MAX_UPSTREAM_QUEUE_BYTES = 2_000 * PCM_BYTES_PER_MS;
+const MAX_CONNECTING_QUEUE_BYTES = MAX_UPSTREAM_QUEUE_BYTES;
+const MAX_UPSTREAM_SOCKET_BUFFER_BYTES = 1_000 * PCM_BYTES_PER_MS;
+const SOCKET_DRAIN_POLL_MS = 10;
+const SONIOX_SEND_INTERVAL_MS = 100;
+const MAX_PUMP_BURST_PACKETS = 3;
+
+/**
+ * Application-owned bounded queue in front of the Soniox socket. `ws.send`
+ * otherwise accepts frames into an internal buffer immediately, hiding an
+ * arbitrarily old audio backlog from the relay. One 120ms packet is removed at
+ * at a deadline-anchored pace with explicit socket backpressure.
+ */
+export class SonioxPcmQueue {
+  private audio = Buffer.alloc(0);
+
+  push(frame: Buffer, maxBytes = MAX_UPSTREAM_QUEUE_BYTES): number {
+    this.audio = Buffer.concat([this.audio, frame]);
+    const overflow = Math.max(0, this.audio.length - maxBytes);
+    if (overflow > 0) this.audio = this.audio.subarray(overflow);
+    return overflow;
+  }
+
+  take(allowPartial = false): Buffer | null {
+    if (this.audio.length === 0) return null;
+    if (!allowPartial && this.audio.length < SONIOX_AUDIO_CHUNK_BYTES) return null;
+    const size = Math.min(SONIOX_AUDIO_CHUNK_BYTES, this.audio.length);
+    const chunk = this.audio.subarray(0, size);
+    this.audio = this.audio.subarray(size);
+    return chunk;
+  }
+
+  get queuedBytes(): number {
+    return this.audio.length;
+  }
+}
+
+export class SonioxProgressTracker {
+  private relayAudioReceivedMs = 0;
+  private upstreamAudioSentMs = 0;
+  private droppedAudioMs = 0;
+  private finalAudioProcMs = 0;
+  private totalAudioProcMs = 0;
+
+  noteAudioReceived(bytes: number): void {
+    this.relayAudioReceivedMs += Math.max(0, bytes) / PCM_BYTES_PER_MS;
+  }
+
+  noteAudioSent(bytes: number): void {
+    this.upstreamAudioSentMs += Math.max(0, bytes) / PCM_BYTES_PER_MS;
+  }
+
+  noteAudioDropped(bytes: number): void {
+    this.droppedAudioMs += Math.max(0, bytes) / PCM_BYTES_PER_MS;
+  }
+
+  noteProgress(finalAudioProcMs: number, totalAudioProcMs: number): void {
+    this.finalAudioProcMs = Math.max(this.finalAudioProcMs, finalAudioProcMs);
+    this.totalAudioProcMs = Math.max(this.totalAudioProcMs, totalAudioProcMs);
+  }
+
+  progress(nowMs: number, queuedBytes: number): SonioxRelayProgress {
+    return {
+      relayAudioReceivedMs: Math.round(this.relayAudioReceivedMs),
+      upstreamAudioSentMs: Math.round(this.upstreamAudioSentMs),
+      upstreamQueueMs: Math.round(queuedBytes / PCM_BYTES_PER_MS),
+      droppedAudioMs: Math.round(this.droppedAudioMs),
+      finalAudioProcMs: Math.round(this.finalAudioProcMs),
+      totalAudioProcMs: Math.round(this.totalAudioProcMs),
+      relayEmittedAtMs: nowMs,
+    };
+  }
+}
 
 export function shouldFlushFinalRun(
   startMs: number | null,
@@ -155,20 +259,41 @@ export function shouldFlushFinalRun(
   );
 }
 
+export function sonioxPartialTiming(
+  finalStartMs: number | null,
+  finalEndMs: number | null,
+  provisionalStartMs: number | null,
+  provisionalEndMs: number | null
+): { startMs: number; endMs: number } {
+  const startMs = finalStartMs ?? provisionalStartMs ?? 0;
+  return { startMs, endMs: provisionalEndMs ?? finalEndMs ?? startMs };
+}
+
 /**
  * Soniox upstream: holds the key, streams PCM, and does the vendor-specific
  * segmentation (accumulate final tokens; flush on `<end>`, speaker change, or a
  * long-enough already-final run) so the desktop receives clean partial/final frames.
  */
-// Cap pre-open buffering at ~10s of 20ms frames so a slow/failed upstream open
-// can't grow per-connection memory unbounded; drop-oldest keeps us near-live.
-const MAX_PENDING_FRAMES = 500;
-
 function openSonioxUpstream(apiKey: string, hooks: RelayUpstreamHooks): RelayUpstream {
-  const up = new WebSocket(SONIOX_WS_URL);
-  const pending: Buffer[] = [];
+  const up = new WebSocket(SONIOX_WS_URL, { handshakeTimeout: 8_000 });
+  const audioQueue = new SonioxPcmQueue();
   let ready = false;
   let closed = false;
+  let closing = false;
+  let endSent = false;
+  let pumpTimer: ReturnType<typeof setTimeout> | null = null;
+  let nextPumpAtMs: number | null = null;
+  let phase = 'connecting';
+  let sawResponse = false;
+  let sawToken = false;
+  let loggedFirstAudioStats = false;
+  let audioSumSquares = 0;
+  let audioSampleCount = 0;
+  let lastProgressLogAtMs = 0;
+  let finalTokensReceived = 0;
+  let provisionalTokensReceived = 0;
+  let droppedBytesSinceLog = 0;
+  let lastDropLogAtMs = 0;
 
   // in-flight segment
   let text = '';
@@ -176,6 +301,7 @@ function openSonioxUpstream(apiKey: string, hooks: RelayUpstreamHooks): RelayUps
   let endMs: number | null = null;
   let speaker: string | undefined;
   let language: string | undefined;
+  const progressTracker = new SonioxProgressTracker();
   // Last committed final — guards against a duplicate flush (two endpoint signals
   // for one utterance) emitting the same segment twice.
   let lastFinalText = '';
@@ -206,6 +332,7 @@ function openSonioxUpstream(apiKey: string, hooks: RelayUpstreamHooks): RelayUps
       text: trimmed,
       startMs: start,
       endMs: endMs ?? start,
+      progress: progressTracker.progress(Date.now(), audioQueue.queuedBytes),
       ...(speaker ? { speaker } : {}),
       ...(language ? { language } : {}),
     });
@@ -213,22 +340,118 @@ function openSonioxUpstream(apiKey: string, hooks: RelayUpstreamHooks): RelayUps
     startMs = endMs = null;
   };
 
+  const fail = (message: string) => {
+    if (closed) return;
+    hooks.onFrame({ t: 'error', message });
+    closed = true;
+    hooks.onClose();
+  };
+
+  const schedulePump = (delayMs: number) => {
+    if (pumpTimer || closed) return;
+    pumpTimer = setTimeout(() => {
+      pumpTimer = null;
+      pump();
+    }, delayMs);
+  };
+
+  const pump = () => {
+    if (!ready || closed || up.readyState !== WebSocket.OPEN) return;
+    const nowMs = Date.now();
+    nextPumpAtMs ??= nowMs;
+    // Anchor cadence to the previous deadline, not "now + interval": event-loop
+    // stalls may catch up by at most three packets, while a cold handshake can
+    // never dump seconds of audio into the WebSocket in one burst. 120ms audio
+    // every 100ms gives bounded 1.2x recovery headroom without drifting below
+    // realtime under dashboard/API load.
+    nextPumpAtMs = Math.max(
+      nextPumpAtMs,
+      nowMs - (MAX_PUMP_BURST_PACKETS - 1) * SONIOX_SEND_INTERVAL_MS
+    );
+    let packetsSent = 0;
+    while (
+      Date.now() >= nextPumpAtMs &&
+      packetsSent < MAX_PUMP_BURST_PACKETS &&
+      up.bufferedAmount <= MAX_UPSTREAM_SOCKET_BUFFER_BYTES
+    ) {
+      const chunk = audioQueue.take(closing);
+      if (!chunk) {
+        if (closing && !endSent) {
+          endSent = true;
+          up.send('', (err) => {
+            if (err) fail(`soniox end send: ${err.message}`);
+          });
+        }
+        return;
+      }
+      if (!loggedFirstAudioStats) {
+        loggedFirstAudioStats = true;
+        let sumSquares = 0;
+        for (let offset = 0; offset + 1 < chunk.length; offset += 2) {
+          const normalized = chunk.readInt16LE(offset) / 32_768;
+          sumSquares += normalized * normalized;
+        }
+        audioSumSquares += sumSquares;
+        audioSampleCount += chunk.length / 2;
+        const rms = Math.sqrt(sumSquares / Math.max(1, chunk.length / 2));
+        const rmsDbfs = rms > 0 ? 20 * Math.log10(rms) : Number.NEGATIVE_INFINITY;
+        console.info(`[relay:soniox] first audio RMS ${rmsDbfs.toFixed(1)} dBFS`);
+      } else {
+        for (let offset = 0; offset + 1 < chunk.length; offset += 2) {
+          const normalized = chunk.readInt16LE(offset) / 32_768;
+          audioSumSquares += normalized * normalized;
+        }
+        audioSampleCount += chunk.length / 2;
+      }
+      up.send(chunk);
+      if (progressTracker.progress(Date.now(), audioQueue.queuedBytes).upstreamAudioSentMs === 0) {
+        console.info(`[relay:soniox] first ${chunk.length}-byte audio packet sent`);
+      }
+      progressTracker.noteAudioSent(chunk.length);
+      packetsSent += 1;
+      nextPumpAtMs += SONIOX_SEND_INTERVAL_MS;
+    }
+    if (audioQueue.queuedBytes > 0 || up.bufferedAmount > MAX_UPSTREAM_SOCKET_BUFFER_BYTES) {
+      const untilDeadline = Math.max(1, (nextPumpAtMs ?? Date.now()) - Date.now());
+      schedulePump(Math.min(SOCKET_DRAIN_POLL_MS, untilDeadline));
+    }
+  };
+
   up.on('open', () => {
-    ready = true;
+    phase = 'configuring';
+    console.info('[relay:soniox] upstream connected; sending config');
     up.send(
       JSON.stringify({
         api_key: apiKey,
         model: SONIOX_MODEL,
-        audio_format: 's16le',
+        // Soniox's current realtime API requires the canonical PCM identifier.
+        // The legacy `s16le` spelling is accepted without a protocol error but
+        // silently produces progress-only responses with no word tokens.
+        audio_format: 'pcm_s16le',
         sample_rate: 16000,
         num_channels: 1,
         enable_speaker_diarization: true,
         enable_language_identification: true,
         enable_endpoint_detection: true,
-      })
+        // Soniox's documented lower-latency starting point. Lumen uses the
+        // on-device acoustic engine for identity, so earlier vendor endpointing
+        // cannot create extra speaker identities; it only makes stable text
+        // available sooner.
+        endpoint_latency_adjustment_level: 2,
+        endpoint_sensitivity: 0.3,
+        max_endpoint_delay_ms: 1500,
+      }),
+      (err) => {
+        if (err) {
+          fail(`soniox config send: ${err.message}`);
+          return;
+        }
+        ready = true;
+        phase = 'streaming';
+        console.info('[relay:soniox] config flushed; audio pump ready');
+        pump();
+      }
     );
-    for (const buf of pending) up.send(buf);
-    pending.length = 0;
   });
 
   up.on('message', (raw: Buffer) => {
@@ -242,22 +465,62 @@ function openSonioxUpstream(apiKey: string, hooks: RelayUpstreamHooks): RelayUps
         end_ms?: number;
       }>;
       finished?: boolean;
+      final_audio_proc_ms?: number;
+      total_audio_proc_ms?: number;
       error_code?: number | null;
       error_message?: string | null;
+      error_type?: string | null;
+      message?: string | null;
     };
     try {
       msg = JSON.parse(raw.toString('utf8'));
     } catch {
       return;
     }
-    if (msg.error_code != null) {
+    if (!sawResponse) {
+      sawResponse = true;
+      console.info(`[relay:soniox] first response keys: ${Object.keys(msg).sort().join(',')}`);
+    }
+    if (msg.error_code != null || msg.error_type) {
+      const detail = msg.error_message ?? msg.message ?? '';
+      console.error(`[relay:soniox] ${msg.error_type ?? msg.error_code}: ${detail}`);
       hooks.onFrame({
         t: 'error',
-        message: `soniox ${msg.error_code}: ${msg.error_message ?? ''}`,
+        message: `soniox ${msg.error_type ?? msg.error_code}: ${detail}`,
       });
+      up.close();
       return;
     }
+    progressTracker.noteProgress(
+      typeof msg.final_audio_proc_ms === 'number' ? msg.final_audio_proc_ms : 0,
+      typeof msg.total_audio_proc_ms === 'number' ? msg.total_audio_proc_ms : 0
+    );
+    const messageTokens = msg.tokens ?? [];
+    if (!sawToken && messageTokens.length > 0) {
+      sawToken = true;
+      console.info(
+        `[relay:soniox] first token keys: ${Object.keys(messageTokens[0] ?? {})
+          .sort()
+          .join(',')}`
+      );
+    }
+    finalTokensReceived += messageTokens.filter((token) => token.is_final).length;
+    provisionalTokensReceived += messageTokens.filter((token) => !token.is_final).length;
+    const nowMs = Date.now();
+    if (nowMs - lastProgressLogAtMs >= 5_000) {
+      lastProgressLogAtMs = nowMs;
+      const progress = progressTracker.progress(nowMs, audioQueue.queuedBytes);
+      const streamRms = Math.sqrt(audioSumSquares / Math.max(1, audioSampleCount));
+      const streamRmsDbfs = streamRms > 0 ? 20 * Math.log10(streamRms) : Number.NEGATIVE_INFINITY;
+      console.info(
+        `[relay:soniox] progress sent=${progress.upstreamAudioSentMs}ms total=${progress.totalAudioProcMs}ms final=${progress.finalAudioProcMs}ms queue=${progress.upstreamQueueMs}ms dropped=${progress.droppedAudioMs}ms rms=${streamRmsDbfs.toFixed(1)}dBFS tokens=${finalTokensReceived}f/${provisionalTokensReceived}p cumulative`
+      );
+    }
     let partialTail = '';
+    let partialTailStartMs: number | null = null;
+    let partialTailEndMs: number | null = null;
+    let partialTailSpeaker: string | undefined;
+    let partialTailLanguage: string | undefined;
     let sawFinalToken = false;
     for (const tok of msg.tokens ?? []) {
       const tokText = tok.text ?? '';
@@ -282,6 +545,12 @@ function openSonioxUpstream(apiKey: string, hooks: RelayUpstreamHooks): RelayUps
         if (tok.language) language = tok.language;
       } else {
         partialTail += tokText;
+        if (partialTailStartMs === null && typeof tok.start_ms === 'number') {
+          partialTailStartMs = tok.start_ms;
+        }
+        if (typeof tok.end_ms === 'number') partialTailEndMs = tok.end_ms;
+        if (sp) partialTailSpeaker = sp;
+        if (tok.language) partialTailLanguage = tok.language;
       }
     }
     if (shouldFlushFinalRun(startMs, endMs, sawFinalToken)) {
@@ -289,17 +558,30 @@ function openSonioxUpstream(apiKey: string, hooks: RelayUpstreamHooks): RelayUps
     }
     const partial = `${text}${partialTail}`.trim();
     if (partial.length > 0) {
+      const partialTiming = sonioxPartialTiming(
+        startMs,
+        endMs,
+        partialTailStartMs,
+        partialTailEndMs
+      );
+      const partialSpeaker = speaker ?? partialTailSpeaker;
+      const partialLanguage = language ?? partialTailLanguage;
       hooks.onFrame({
         t: 'partial',
         text: partial,
-        ...(speaker ? { speaker } : {}),
-        ...(language ? { language } : {}),
+        ...partialTiming,
+        ...(partialSpeaker ? { speaker: partialSpeaker } : {}),
+        ...(partialLanguage ? { language: partialLanguage } : {}),
       });
     }
-    if (msg.finished) flush();
+    if (msg.finished) {
+      flush();
+      up.close();
+    }
   });
 
   up.on('close', () => {
+    if (pumpTimer) clearTimeout(pumpTimer);
     if (!closed) {
       flush();
       closed = true;
@@ -307,6 +589,7 @@ function openSonioxUpstream(apiKey: string, hooks: RelayUpstreamHooks): RelayUps
     }
   });
   up.on('error', (err: Error) => {
+    if (pumpTimer) clearTimeout(pumpTimer);
     if (!closed) {
       hooks.onFrame({ t: 'error', message: `soniox upstream: ${err.message}` });
       closed = true;
@@ -316,22 +599,33 @@ function openSonioxUpstream(apiKey: string, hooks: RelayUpstreamHooks): RelayUps
 
   return {
     pushPcm(frame: Buffer) {
-      if (closed) return;
-      if (ready && up.readyState === WebSocket.OPEN) {
-        up.send(frame);
-      } else {
-        pending.push(frame);
-        if (pending.length > MAX_PENDING_FRAMES) pending.shift();
+      if (closed || closing) return;
+      progressTracker.noteAudioReceived(frame.length);
+      // Keep cold negotiation bounded to the same strict live cap. Preserving
+      // more than two seconds invites a catch-up flood and makes "live" text
+      // stale before the vendor has even accepted its first packet.
+      const dropped = audioQueue.push(
+        frame,
+        ready ? MAX_UPSTREAM_QUEUE_BYTES : MAX_CONNECTING_QUEUE_BYTES
+      );
+      if (dropped > 0) {
+        progressTracker.noteAudioDropped(dropped);
+        droppedBytesSinceLog += dropped;
+        const now = Date.now();
+        if (now - lastDropLogAtMs >= 1_000) {
+          console.warn(
+            `[relay:soniox] ${phase} queue skipped ${(droppedBytesSinceLog / PCM_BYTES_PER_MS / 1000).toFixed(2)}s stale audio`
+          );
+          droppedBytesSinceLog = 0;
+          lastDropLogAtMs = now;
+        }
       }
+      pump();
     },
     close() {
-      closed = true;
-      try {
-        if (up.readyState === WebSocket.OPEN) up.send('');
-        up.close();
-      } catch {
-        /* ignore */
-      }
+      if (closed || closing) return;
+      closing = true;
+      pump();
     },
   };
 }

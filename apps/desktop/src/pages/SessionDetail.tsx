@@ -30,6 +30,7 @@ import { deriveConversationAnalytics } from '../lib/conversationAnalyticsAdapter
 import { displayDeviceLabel, formatDevicePlatform } from '../lib/deviceDisplay.js';
 import { invokeWithFeedback } from '../lib/invokeWithFeedback.js';
 import { fallbackMeetingTitle } from '../lib/meetingTitle.js';
+import { resolveNoteAnchorMs } from '../lib/noteAnchor.js';
 import {
   type MeetingPlaybackPathResponse,
   isWindowsPlaybackPlatform,
@@ -2068,8 +2069,11 @@ function MarginsTab({
     const text = input.trim();
     if (!text) return;
     setInput('');
-    const ts = isLive ? elapsedMs : Date.now();
-    await addNote(text, ts);
+    // `timestamp_ms` is a recording OFFSET, not wall-clock (LUM-0096 #3). Live
+    // notes anchor to the elapsed position; completed-session notes carry the
+    // explicit "no anchor" sentinel instead of Date.now() (which would sort/seek
+    // ~54,000 years past the recording).
+    await addNote(text, resolveNoteAnchorMs(isLive, elapsedMs));
     textareaRef.current?.focus();
   }, [input, isLive, elapsedMs, addNote]);
 

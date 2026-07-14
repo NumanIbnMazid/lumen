@@ -1800,6 +1800,19 @@ impl SpeakerEngine {
         st.clusters.get(cluster_id).map(|c| self.cluster_to_row(c))
     }
 
+    /// Number of local acoustic turn embeddings supporting a cluster.
+    ///
+    /// Presentation code uses this only to distinguish a one-shot startup
+    /// hypothesis from a confirmed anonymous voice. Identity decisions still
+    /// live behind the acoustic gates above.
+    pub fn embedding_count_for_cluster(&self, cluster_id: &str) -> u32 {
+        self.read()
+            .clusters
+            .get(cluster_id)
+            .map(|c| c.embedding_count)
+            .unwrap_or(0)
+    }
+
     /// Every label currently resolving to `cluster_id` through the alias
     /// index (primary label included when it still points here), sorted for
     /// stable persistence. This is the `aliases` column / document field of

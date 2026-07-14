@@ -97,9 +97,9 @@ export function mergeEffectiveConfig(args: {
       override.speakerIdentitySource ??
       global.speakerIdentitySource ??
       plan.speakerIdentitySource ??
-      // LUM-0073a: default to vendor labels until the DER gate (LUM-0074) clears
-      // local-first attribution for the plan.
-      'vendor',
+      // LUM-0075: local-first cleared the real-vendor DER gate. Vendor remains
+      // available as an explicit global/plan/user rollback.
+      'local',
     postMeetingBatchEnabled:
       override.postMeetingBatchEnabled ??
       global.postMeetingBatchEnabled ??

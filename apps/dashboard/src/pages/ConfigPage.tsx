@@ -186,15 +186,15 @@ export function ConfigPage() {
           </FormField>
           <FormField
             label="Speaker identity source"
-            hint="vendor = cloud ASR diarization labels; local = on-device acoustic pipeline (vendor-independent). Keep vendor until the DER gate (LUM-0074) clears local-first."
+            hint="Local is the DER-gated default and consolidates vendor label churn on device. Select vendor only as an immediate rollback to raw cloud diarization labels."
           >
             <Select
               value={val('speakerIdentitySource')}
               onChange={(e) => setDraft((d) => ({ ...d, speakerIdentitySource: e.target.value }))}
             >
               <option value="">— plan default —</option>
-              <option value="vendor">Vendor diarization labels</option>
-              <option value="local">Local acoustic engine (vendor-independent)</option>
+              <option value="local">Local acoustic engine (recommended)</option>
+              <option value="vendor">Vendor diarization labels (rollback)</option>
             </Select>
           </FormField>
           <FormField

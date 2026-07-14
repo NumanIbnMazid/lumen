@@ -208,6 +208,15 @@ Added engine-level regression tests locking these invariants at the new cell: `s
   `LUMEN_EVAL_TRACE_TURNS=1` turn/range/ref-label print in the ignored DER harness. This confirms the
   next lever must be a different evidence source (for example direct low-threshold change-point
   candidate extraction scored acoustically), not temporal stitching of pyannote local ids.
+- 2026-07-14 — Real desktop Speechmatics replay exposed a provider-namespace leak even after
+  local-first finals were fixed: `AddPartialTranscript` created an unused `S2/S3` row before the
+  acoustic `A2` cluster. Local-first now refuses provider labels on both partial and
+  `SpeakersResult` paths. A clean single-process replay stored only `A1/A2` (100 rows, two attributed
+  speakers, no `S*` ghosts); focused regressions cover both paths.
+- 2026-07-14 — Post-relay-fix Soniox replay ran 129 s on `cqfmj` and persisted exactly two local
+  rows (`A1/A2`) with no provider ghosts or late count inflation. This passes the priority precision
+  gate (no 4→6/8 overcount) but remains intentionally red on truth recall: the two brief expert
+  interjection speakers are still missed (2/4). Do not loosen the acoustic threshold to force 4/4.
 - 2026-07-14 — Follow-up offline evidence spike tried two non-overlap alternatives. A dense
   energy/voiced-window candidate mode (`change-candidates`, 1.6 s / 400 ms) still covered only **2/4**
   speakers on `cqfmj` and **2/3** on `fuzfh`, so raw energy windows are not sufficient. A narrower
@@ -242,3 +251,14 @@ Added engine-level regression tests locking these invariants at the new cell: `s
   the labelled gate to **3/3**. `cqfmj` remains **2/4**, so no precision-only visibility heuristic is
   accepted as a complete solution. Live unassigned partials now show `Identifying…` instead of the
   previous speaker, eliminating the known-wrong 4–5 s label while evidence is pending.
+- 2026-07-14 — Exact native vendor A/B exposed and closed a narrower startup split without weakening
+  identity gates. Speechmatics policy v23 initially finalized `fuzfh` at **4/3**: A1 was a 1.72 s
+  first-speech fragment and A2 was the following 12.76 s from the same truth speaker; A3/A4 aligned
+  with truth speakers 2/3. A first-speech, one-segment, one-embedding anonymous hypothesis of at most
+  2.0 s is now projected as `provisional` / **Identifying…** until a second local observation arrives.
+  It is preserved internally and never force-merged. The gate anchors to first actual speech rather
+  than recording time, so pre-roll silence cannot bypass it; later brief speakers remain visible.
+  Rebuilt exact-app replay `8498a97d-56f1-4a95-b4c6-ac90cef2799f` passed **3/3** with clean
+  Speaker 1/2/3 numbering. Soniox replay `7b20e579-4c0a-4280-b361-4d48ca774cb2` persisted only the two
+  dominant recognised rows and left the unresolved 1.2 s closing tag unassigned rather than inventing
+  a third person. `cqfmj` recall remains **2/4**, so the ticket stays In Progress.

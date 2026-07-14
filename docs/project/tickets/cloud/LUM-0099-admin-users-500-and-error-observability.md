@@ -82,3 +82,12 @@ usage, paste the `t:"api.error"` line so any remaining non-usage_event column ca
 ## Note
 If the owner's 500 was on the *initial* load (no `q`), the NPE fix alone didn't cover it — the iter-37
 per-user resilience + the observability line do.
+
+### 2026-07-14 live dashboard finding
+
+The vendor-routing QA session repeatedly logged the remaining Postgres cause while `/admin/users`
+degraded to HTTP 200 as designed: `getActiveSessionCounts` fails with
+`operator does not exist: uuid = text`. The query compares `live_session.user_id` (UUID in this
+database) with `$1::text[]`. Resilience prevents a page-wide 500, but active-session counts are
+missing. Fix the query/schema cast and add a Postgres integration regression before closing this
+ticket.

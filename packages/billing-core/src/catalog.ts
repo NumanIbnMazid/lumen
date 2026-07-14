@@ -98,7 +98,7 @@ function profile(opts: {
     // ~0.45-0.55, so 0.70 gated the acoustic identity layer off. DER-measured
     // optimum ~0.45 (docs/audits/speaker-diarization-der-findings-2026-07-10.md).
     acousticMatchThreshold: 0.45,
-    speakerIdentitySource: 'vendor',
+    speakerIdentitySource: 'local',
     postMeetingBatchEnabled: false,
   };
 }

@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { type Speaker, speakerListsEqual, speakerRecognitionStatus } from './useSpeakers.js';
+import {
+  type Speaker,
+  speakerIsProvisional,
+  speakerListsEqual,
+  speakerRecognitionStatus,
+} from './useSpeakers.js';
 
 function mk(
   id: string,
@@ -97,5 +102,20 @@ describe('speakerRecognitionStatus', () => {
     expect(speakerRecognitionStatus(null)).toBe('unknown');
     expect(speakerRecognitionStatus(undefined)).toBe('unknown');
     expect(speakerRecognitionStatus('speechmatics_live')).toBe('unknown');
+  });
+});
+
+describe('speakerIsProvisional', () => {
+  it('recognises the backend startup-hypothesis marker in either wire casing', () => {
+    expect(speakerIsProvisional(mk('a', { match: 'provisional' }))).toBe(true);
+    expect(
+      speakerIsProvisional({ ...mk('b'), match_source: 'unknown', matchSource: 'PROVISIONAL' })
+    ).toBe(true);
+  });
+
+  it('keeps normal anonymous, recognised, and manual speakers visible', () => {
+    expect(speakerIsProvisional(mk('a', { match: 'unknown' }))).toBe(false);
+    expect(speakerIsProvisional(mk('b', { match: 'voice_library' }))).toBe(false);
+    expect(speakerIsProvisional(mk('c', { match: 'manual' }))).toBe(false);
   });
 });

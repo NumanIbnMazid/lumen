@@ -14,6 +14,19 @@ LUM-0088/0090 (live vendor harness — owner-gated), `NEEDS_OWNER.md`
 > configs from the dashboard and re-run; find flaws / gaps / improvements / optimizations; document + update
 > tickets; continue until PERFECT. Tool changes allowed.
 
+## Native dashboard → desktop A/B (2026-07-14)
+
+The real Record/Stop flow was exercised with public, expert-labelled VoxConverse audio streamed as
+the desktop microphone at realtime pace. Dashboard vendor routing was changed from Soniox v16 to
+Speechmatics v17 and the identical 4-speaker `cqfmj.wav` was replayed, then the original Soniox
+route was restored as v18 because one stress clip is not enough evidence for a production switch.
+Soniox committed 40 coarse
+rows (mean/max commit delay 4.15/5.39 s); Speechmatics committed 225 word rows (2.73/4.17 s). Both
+settled at **2/4 speakers**, missing two brief interjection identities. The smaller `fuzfh.wav`
+(English + Spanish, 3 speakers) initially reproduced 5/3 phantom speakers and now settles at the
+correct **3/3** after rolling local acoustic backfill. Full evidence and remaining count-recall work
+are tracked in LUM-0090 and LUM-0103. This is meaningful progress, not a perfection claim.
+
 ## What's VERIFIED (offline, reproducible here)
 - **Multilingual diarization (seg=pyannote, on-device, `scripts/diarization-benchmark.sh`):** English-7
   **7=7 ✓**; Bengali-3 **3=3 ✓** (full window; a 120s cut under-counts by truncation); English-6 short-turn
@@ -185,3 +198,43 @@ LUM-0088/0090 (live vendor harness — owner-gated), `NEEDS_OWNER.md`
 - [ ] Every surface QA'd + gaps catalogued; top gaps fixed with tests.
 - [ ] Real per-language DER (English + Bengali) measured with true ground truth.
 - [ ] Owner live-vendor pass (B1) once credentials provided.
+
+## Verification update — 2026-07-14 (reproducible quality pass)
+
+No paid vendor traffic was used for this pass. The current local-first pipeline was re-tested against
+labelled, real-human audio and the focused live-path suites:
+
+- Exact 2-speaker public-domain audio: full shipped pipeline B-cubed F1 **1.000** (9 embedded turns,
+  2 reference speakers).
+- Exact 12-speaker public-domain audio: full shipped pipeline B-cubed F1 **0.969** (45 embedded turns,
+  12 reference speakers). This is strong evidence against a general phantom-speaker / wrong-person merge
+  in the acoustic engine.
+- Exact alternating 2-second turns: full pipeline B-cubed F1 **0.800** (6 embedded turns from 10
+  reference turns). This remains the measurable short-turn limitation behind the opening-words
+  misattribution report; it must not be represented as solved until the live UX shows provisional
+  attribution or a segmentation change improves this score without regressing normal-turn DER.
+- `cargo test transcription::soniox::tests` (2), `cargo test speaker_engine::tests` (79),
+  `cargo test live_transcript_buffer::tests` (18), `cargo check`, desktop typecheck, API relay tests,
+  API typecheck, and API lint all passed.
+
+The fixture bakeoff catalog contains 12 recordings but currently has no committed transcript/turn ground
+truth, so the fake vendor pass correctly reports **0 scored clips**. Do not change the dashboard's
+production vendor routing from that report. The next paid test is deliberately small: run the same
+short labelled clip through managed Soniox and Speechmatics, capture the arrival/peak-lag diagnostics,
+then score WER/DER/latency against an attached reference before selecting a default.
+
+## Vendor check — 2026-07-14 (public labelled audio; paid, minimal)
+
+The exact 40-second, two-speaker public-domain fixture was submitted once to each configured vendor.
+Soniox (`stt-async-v5`) returned 11 diarized turns across **3** speakers in **8.214 s**; Speechmatics
+(`enhanced`) returned 4 turns across the correct **2** speakers in **6.034 s**. This is a controlled
+reproduction of extra vendor speakers, not a basis for a production default flip: batch turnaround is
+not streaming latency, and no word-level reference transcript was committed for WER. It does establish
+the safety rule for the next live run: Soniox labels must remain input evidence only; the local acoustic
+engine must consolidate them before the UI presents a final count.
+
+The vendor timestamp outputs were then fed into the wired LUM-0074 gate over the same ground truth.
+Local-first scored **1.000** B-cubed F1/purity against both comparisons; Soniox scored **0.826/1.000**
+and Speechmatics **1.000/1.000**. Both assertions passed. LUM-0075 therefore promotes local-first to
+the compiled/managed default with an explicit vendor rollback. This is a speaker-authority decision,
+not a live-STT routing decision; streaming latency still requires the instrumented native A/B.

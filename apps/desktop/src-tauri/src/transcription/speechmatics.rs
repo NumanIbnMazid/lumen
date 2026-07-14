@@ -957,6 +957,14 @@ fn persist_speakers_result(
     let mut ui_refresh = false;
     let mut healed = false;
     if let Some(buf) = live_buffer {
+        // In local-first mode Speechmatics is transcription-only authority.
+        // A SpeakersResult has no time span that can safely map its S1/S2 label
+        // onto an acoustic A1/A2 cluster. Observing it here would therefore
+        // create a second, provider-only identity namespace at stop time—the
+        // source of late phantom speakers after the live UI had already settled.
+        if buf.local_first() {
+            return;
+        }
         // The engine accumulates every print this session; flush carries them
         // into SQLite inside the transcript document, so no raw-payload
         // replay queue is needed (brief 0024 phase 3).
@@ -1637,6 +1645,14 @@ fn resolve_live_partial_speaker_id(
     buf: &LiveTranscriptBuffer,
     raw_label: &str,
 ) -> (Option<String>, bool) {
+    // In local-first mode the provider is transcription-only authority. A
+    // partial arrives before acoustic attribution and must not materialize a
+    // parallel S1/S2 cluster: doing so leaves unused phantom rows in storage
+    // and can briefly inflate the live speaker count. The final/embedding path
+    // will attach the caption to the local A{n} cluster once evidence exists.
+    if buf.local_first() {
+        return (None, false);
+    }
     let Some(resolved) = buf.observe_partial_label(raw_label) else {
         return (None, false);
     };
@@ -1933,6 +1949,43 @@ mod tests {
             speaker.voice_profile_id.is_none(),
             "anonymous speaker must not be auto-linked just because identifiers arrived"
         );
+    }
+
+    #[test]
+    fn local_first_ignores_unmapped_speakers_result_labels() {
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        db.insert_meeting("m-local-only").unwrap();
+        let buffer = Arc::new(LiveTranscriptBuffer::new("m-local-only".into()));
+        buffer.set_local_first(true);
+        let payload = serde_json::json!({
+            "speakers": [{
+                "label": "S2",
+                "speaker_identifiers": ["provider-print-without-a-time-span"]
+            }]
+        });
+
+        persist_speakers_result(&payload, "m-local-only", &db, Some(&buffer), None);
+
+        assert!(
+            buffer.snapshot_speakers().is_empty(),
+            "local-first must not materialize a provider-only phantom cluster"
+        );
+        assert!(db.get_speakers("m-local-only").unwrap().is_empty());
+    }
+
+    #[test]
+    fn local_first_partial_does_not_create_provider_speaker() {
+        let db = Arc::new(DbHandle::open_in_memory().unwrap());
+        db.insert_meeting("m-local-partial").unwrap();
+        let buffer = LiveTranscriptBuffer::new("m-local-partial".into());
+        buffer.set_local_first(true);
+
+        let (speaker_id, changed) = resolve_live_partial_speaker_id(&db, &buffer, "S2");
+
+        assert_eq!(speaker_id, None);
+        assert!(!changed);
+        assert!(buffer.snapshot_speakers().is_empty());
+        assert!(db.get_speakers("m-local-partial").unwrap().is_empty());
     }
 
     #[test]
