@@ -78,6 +78,8 @@ overlapping provisional transcript row as local evidence lands.
 - `apps/desktop/src-tauri/src/live_transcript_buffer.rs` — rewrite local timeline segments from orphan to canonical cluster when applying merge effects.
 - Rust regression tests for same-voice sparse heal, distinct-voice no-merge, unsure-band wait, pure gate behavior, and local timeline canonicalization.
 - Local-first rolling acoustic context independent of vendor-final fragmentation.
+- Dense provider-final wake-ups coalesced to a bounded local rolling-context
+  cadence, so a window is only embedded after fresh audio advances.
 - Backfill of all transcript rows overlapped by newly recorded local timeline evidence.
 
 ### Out of scope
@@ -90,6 +92,8 @@ overlapping provisional transcript row as local evidence lands.
 - `speaker_engine/gates.rs` — add `sparse_single_obs_same_voice(cosine, count_a, count_b, floor)`.
 - `speaker_engine/mod.rs` — in `find_consolidation_candidate`, after computing centroid cosine, allow consolidation when both counts are exactly 1 and cosine clears `merge_threshold.max(MIN_ACOUSTIC_COSINE_FOR_SINGLE_OBS_MATCH)`.
 - `live_transcript_buffer.rs` — extend `apply_merge_effect` to rewrite local timeline orphan ids to canonical ids.
+- `live_transcript_buffer.rs` — gate local-first embedding-job enqueue by audio
+  progression; retain every vendor final as text while avoiding duplicate acoustic windows.
 - Add tests around the new boundary.
 
 ## Data model / migrations
@@ -107,6 +111,8 @@ None.
 - [x] Native VoxConverse `fuzfh` replay settles at exactly 3 speakers (not 5) with no vendor-only phantom rows.
 - [ ] Native VoxConverse `cqfmj` 4-speaker stress replay detects both brief interjection speakers without reintroducing phantom speakers.
 - [ ] LUM-0090 remains open for the unresolved 40s+ vendor-finalization lag.
+- [ ] Dense-final high-cardinality replay does not repeatedly embed unchanged
+  rolling local context or collapse sequential distinct speakers.
 
 ## Verification
 
@@ -149,6 +155,27 @@ The new sparse 1-obs/1-obs merge path was adversarially audited for the owner-cr
 Added engine-level regression tests locking these invariants at the new cell: `sparse_single_obs_never_overrides_a_manual_identity` (same-voice folds anonymous into manual, name kept) and `sparse_single_obs_distinct_voice_never_touches_a_manual_identity` (different voice never merges into a manual identity). Full `speaker_engine` (127) + `live_transcript_buffer` (17) + `transcription::soniox` (2) suites green; `cargo fmt --check`, `cargo check`, API `tsc`/relay tests/biome all clean.
 
 ## Notes / updates
+
+- 2026-07-14 — High-cardinality live replay added to the release evidence. An
+  official CC-BY LibriSpeech `test-clean` fixture was generated from 20 distinct
+  reader IDs (8 s sequential turns, 160 s total); the exact local acoustic gate
+  is 20/20 and B3-F1 1.000 at the shipping 0.45 floor. The real desktop
+  Speechmatics run `95415aca-c48d-4764-a1e8-3e3278fa69cd` did **not** create
+  extra speakers, but persisted only 8 acoustic clusters and incorrectly
+  attached one cluster to an existing `QA Speaker Y` voice-library profile. This
+  is a failed recall/identity-precision result, not a pass. The
+  discrepancy isolates the live rolling-context/segmentation and library
+  candidate paths from the offline clustering gate. Next: make the high-cardinality
+  fixture a repeatable live gate, trace window-to-cluster coverage, and require
+  a clean-profile vendor comparison before adjusting any recognition threshold.
+- 2026-07-14 — First cadence build replay
+  `a50fb6c5-8a6a-460a-8d7d-6447a410b49b`: coalescing local windows at 800 ms
+  removed the repeated-window amplification and Pulse advanced through 19 live
+  labels with no library-name match. However the finalized SQLite projection
+  still retained 8 clusters. This isolates the remaining fault to selection of
+  overlapping local-timeline spans during transcript attribution/persistence;
+  do not call either the live UI or final speaker count a pass until the two
+  projections agree against ground truth.
 
 - 2026-07-14 — Implemented sparse single-observation acoustic consolidation and local timeline canonicalization. Focused Rust tests green. The runtime lag analysis from the owner logs still points to vendor/relay finalization (tap advances at ~1.0x; vendor-final timestamps temporarily advance at ~0.25–0.38x and plateau ~42s behind), so LUM-0090 remains the live-path latency ticket.
 - 2026-07-14 — Paid, public labelled-audio vendor check: the exact 40-second, 2-speaker fixture returned

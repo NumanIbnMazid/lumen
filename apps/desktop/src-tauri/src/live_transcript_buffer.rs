@@ -9,7 +9,7 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
         Arc, RwLock,
     },
 };
@@ -47,6 +47,13 @@ struct LiveTranscriptSegment {
 /// Shortest final worth embedding acoustically — 1.2 s, matching the embedder's
 /// `MIN_EMBED_SAMPLES` (sub-second turns carry too little speaker signal).
 const MIN_EMBED_TURN_MS: i64 = 1_200;
+
+/// Local-first workers consume an eight-second rolling context. Provider finals
+/// can arrive every few hundred milliseconds, so embedding every final would
+/// repeatedly fold almost identical audio into a centroid and eventually make
+/// sequential speakers look alike. Keep enough wake-ups for timely recovery of
+/// short finals while requiring fresh audio between local windows.
+const MIN_LOCAL_CONTEXT_ADVANCE_MS: i64 = 800;
 
 /// Cap on the local speaker timeline (LUM-0073a1). One entry per embedded
 /// single-speaker sub-turn; a 2-hour meeting at ~1 turn/1.5s is well under this,
@@ -87,6 +94,9 @@ pub struct LiveTranscriptBuffer {
     /// worker re-points each text final onto the local speaker timeline instead
     /// of the vendor's diarization label. Default off = legacy vendor labels.
     local_first: AtomicBool,
+    /// End timestamp of the latest local-first rolling context claimed for
+    /// acoustic work. Text finals are still retained when they are coalesced.
+    last_local_context_end_ms: AtomicI64,
 }
 
 impl LiveTranscriptBuffer {
@@ -115,6 +125,7 @@ impl LiveTranscriptBuffer {
             turn_tap: RwLock::new(None),
             local_timeline: RwLock::new(VecDeque::new()),
             local_first: AtomicBool::new(false),
+            last_local_context_end_ms: AtomicI64::new(i64::MIN),
         }
     }
 
@@ -312,7 +323,13 @@ impl LiveTranscriptBuffer {
         // vendor label is cleared in local-first mode — it may remain as a
         // provisional live-caption label until acoustic evidence lands, but it
         // must never seed local cluster identity.
-        if self.local_first() || end_ms.saturating_sub(start_ms) >= MIN_EMBED_TURN_MS {
+        let local_first = self.local_first();
+        let should_enqueue = if local_first {
+            self.claim_local_context_end(end_ms)
+        } else {
+            end_ms.saturating_sub(start_ms) >= MIN_EMBED_TURN_MS
+        };
+        if should_enqueue {
             if let Some(sender) = self
                 .embedding_jobs
                 .read()
@@ -320,7 +337,7 @@ impl LiveTranscriptBuffer {
                 .as_ref()
             {
                 sender.enqueue(crate::speaker_engine::embedding_worker::TurnJob {
-                    label: if self.local_first() {
+                    label: if local_first {
                         String::new()
                     } else {
                         speaker_label
@@ -341,6 +358,29 @@ impl LiveTranscriptBuffer {
         }
 
         (self.snapshot_row(&row), new_speaker)
+    }
+
+    /// Atomically claim a local rolling context once its end has moved by the
+    /// configured cadence. Callbacks can be concurrent or out of order, so a
+    /// stale timestamp never rewinds the claimed frontier.
+    fn claim_local_context_end(&self, end_ms: i64) -> bool {
+        let mut observed = self.last_local_context_end_ms.load(Ordering::Relaxed);
+        loop {
+            if observed != i64::MIN
+                && end_ms.saturating_sub(observed) < MIN_LOCAL_CONTEXT_ADVANCE_MS
+            {
+                return false;
+            }
+            match self.last_local_context_end_ms.compare_exchange_weak(
+                observed,
+                end_ms,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(current) => observed = current,
+            }
+        }
     }
 
     pub fn snapshot_segments(&self) -> Vec<TranscriptSegmentRow> {
@@ -1129,6 +1169,22 @@ mod tests {
             b.attribute_segment_to_local_speaker(&seg_id, 20000, 21000),
             None
         );
+    }
+
+    #[test]
+    fn local_context_wakeups_require_fresh_audio_and_never_rewind() {
+        let b = LiveTranscriptBuffer::new("m-local-cadence".into());
+        assert!(b.claim_local_context_end(200));
+        assert!(
+            !b.claim_local_context_end(999),
+            "dense provider finals must not re-embed the same rolling window"
+        );
+        assert!(b.claim_local_context_end(1_000));
+        assert!(
+            !b.claim_local_context_end(800),
+            "an out-of-order final must not rewind the acoustic frontier"
+        );
+        assert!(b.claim_local_context_end(1_800));
     }
 
     #[test]

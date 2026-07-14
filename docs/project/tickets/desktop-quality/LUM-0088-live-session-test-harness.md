@@ -68,6 +68,14 @@ relay reconnect / uplink stall. Split the harness accordingly:
 
 ## Notes / updates
 
+- 2026-07-14 — Added an official-source fixture registry at
+  `docs/project/testing/labelled-audio-fixture-registry.md`. The first
+  high-cardinality real desktop replay used an inaudible dev-only file-as-mic
+  source with system-audio capture disabled, so it did not interfere with a
+  concurrent user meeting. Speechmatics 20-speaker replay is intentionally
+  recorded as a failed live speaker-recall/voice-library-precision result;
+  retain it as a regression case rather than discarding the negative evidence.
+
 - 2026-07-12 — Ticket + design doc created (autopilot). Blockers traced: no file-input
   path, no auth bypass. `scripts/diarization-benchmark.sh` covers the local half now.
 - 2026-07-12 iteration 26 — Scope corrected (above): LUM-0089 is a relay-hop bug; Tier-1 file-as-mic
