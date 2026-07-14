@@ -565,6 +565,9 @@ mod cloud_sync_actor_user_id_tests {
 
     #[test]
     fn matches_legacy_placeholder_when_env_unset() {
+        // Serialize against every other test that mutates the process-global
+        // auth session; held for this whole test body.
+        let _session_guard = crate::sync::supabase_auth::test_session_lock();
         supabase_auth::test_reset_session_and_disk();
         assert_eq!(cloud_sync_actor_user_id(), SYNC_PULL_DEFAULT_USER_ID);
     }
