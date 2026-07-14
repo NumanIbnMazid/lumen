@@ -407,6 +407,110 @@ describe('resolveLiveTurnViewState', () => {
     ]);
   });
 
+  it('heals provisional rows that are no longer at the live tail', () => {
+    const first = S({
+      id: 'first',
+      speakerId: 'speaker-1',
+      startMs: 0,
+      endMs: 6_000,
+      text: 'Board. And we do not have many items',
+    });
+    const unresolved = S({
+      id: 'unresolved',
+      speakerId: null,
+      startMs: 6_000,
+      endMs: 7_000,
+      text: '. Uh',
+    });
+    const continuation = S({
+      id: 'continuation',
+      speakerId: 'speaker-1',
+      startMs: 7_000,
+      endMs: 12_000,
+      text: ', and I might be able to do one.',
+    });
+
+    expect(
+      coalesceTrailingProvisionalTurn(
+        [first, unresolved, continuation],
+        (speakerId) => speakerId == null
+      )
+    ).toEqual([
+      expect.objectContaining({
+        speakerId: 'speaker-1',
+        startMs: 0,
+        endMs: 12_000,
+        text: 'Board. And we do not have many items . Uh , and I might be able to do one.',
+      }),
+    ]);
+  });
+
+  it('attaches an incomplete unresolved handoff to the following confirmed speaker', () => {
+    const first = S({
+      id: 'first',
+      speakerId: 'speaker-2',
+      startMs: 70_000,
+      endMs: 75_000,
+      text: 'I thought we had farmed each one out.',
+      isComplete: true,
+    });
+    const unresolved = S({
+      id: 'unresolved',
+      speakerId: null,
+      startMs: 75_000,
+      endMs: 76_000,
+      text: "That's",
+      isComplete: false,
+    });
+    const next = S({
+      id: 'next',
+      speakerId: 'speaker-1',
+      startMs: 76_000,
+      endMs: 80_000,
+      text: 'so I guess the next.',
+      isComplete: true,
+    });
+
+    expect(
+      coalesceTrailingProvisionalTurn([first, unresolved, next], (speakerId) => speakerId == null)
+    ).toEqual([
+      first,
+      expect.objectContaining({
+        speakerId: 'speaker-1',
+        startMs: 75_000,
+        text: "That's so I guess the next.",
+      }),
+    ]);
+  });
+
+  it('does not guess a speaker for a long unresolved run', () => {
+    const first = S({
+      id: 'first',
+      speakerId: 'speaker-1',
+      startMs: 0,
+      endMs: 1_000,
+      text: 'The first speaker finished.',
+    });
+    const unresolved = S({
+      id: 'unresolved',
+      speakerId: null,
+      startMs: 1_000,
+      endMs: 6_000,
+      text: 'This long passage has no trustworthy speaker evidence.',
+    });
+    const next = S({
+      id: 'next',
+      speakerId: 'speaker-2',
+      startMs: 6_000,
+      endMs: 7_000,
+      text: 'The second speaker started.',
+    });
+
+    expect(
+      coalesceTrailingProvisionalTurn([first, unresolved, next], (speakerId) => speakerId == null)
+    ).toEqual([first, unresolved, next]);
+  });
+
   it('keeps the active final and its partial suffix in the same stable row', () => {
     const finals = [
       S({

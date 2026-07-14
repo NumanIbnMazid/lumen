@@ -156,6 +156,20 @@ Added engine-level regression tests locking these invariants at the new cell: `s
 
 ## Notes / updates
 
+- 2026-07-14 — Exact YouTube A/B isolated Soniox's fifth visible speaker to a
+  single 2.7-second startup cluster (`A1`, one persisted segment); the other
+  four clusters align with the four working-reference voices. The existing
+  precision-first startup-hypothesis projection covered only ≤2.0 s, so this
+  measured warm-up fragment escaped as a numbered person. A one-turn local
+  acoustic startup hypothesis through 3.0 s now remains provisional even when
+  overlapping embedding windows repeatedly observe that same turn; a second
+  transcript turn is required for confirmation. Provisional startup people are
+  omitted from the durable transcript document and their line becomes
+  unresolved so the saved UI can attach it to the next confirmed turn. Rebuilt
+  Soniox smoke `54e9d897-1fa2-4773-a28c-6f7256971489` rendered one continuous
+  Speaker 1 and persisted one person through 00:40. Focused live-buffer and DB
+  persistence regressions pass.
+
 - 2026-07-14 — Native labelled 20-reader replay was repeated through both
   dashboard routes using the same 160-second public LibriSpeech stress fixture.
   Speechmatics session `7e21df2b-524f-4eb0-9808-fa3a8b99c029` and Soniox session

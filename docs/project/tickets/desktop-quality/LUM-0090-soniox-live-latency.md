@@ -215,6 +215,43 @@ dominant hop (shared root cause with LUM-0089 — see its clock-desync analysis)
 - [ ] Steady-state Soniox live lag within ~1.5s of Speechmatics; no recurring multi-second spikes.
 - [ ] Owner live verify.
 
+## Owner YouTube replay regression (2026-07-14, policy v30)
+
+The exact 135-second `lBVtvOpU80Q` excerpt reproduced the transport failure on
+the rebuilt app. Relay ingress reached 153.3 s while only 54.1 s had reached
+Soniox; the strict queue discarded 97.2 s. The desktop persisted 21 finals only
+through audio 43.9 s with **58.68 s mean / 110.57 s max arrival**, so later
+speakers could not possibly be identified. Speechmatics on the identical WAV
+persisted 233 finals through 131.96 s at **3.19 s mean / 3.87 s max** and found
+the four sequential voices.
+
+This reopens the original fixed-cadence implementation, not the pacing target:
+Soniox's primary documentation requires real-time or near-real-time streaming
+and warns against large queued bursts. The pump therefore stays deadline-
+anchored at 120 ms of audio per 100 ms rather than switching to a 2× wire mode.
+
+### Deadline-pacing and TLS-jitter result
+
+The first full replay after deadline pacing kept the relay queue at
+0.02–0.10 s after startup and held sent/processed audio near live through
+134.7 s. Dropped audio stayed fixed at 0.62 s of cold negotiation instead of
+growing to 97.2 s; all 134.7 s reached persisted finals. Mean/max stable-final
+arrival fell to **5.92/7.32 s**. The remaining ~4.1 s Soniox finality window is
+vendor-side and still fails the 1.5 s stable-final target, but realtime partials
+and complete transport no longer stall or fall minutes behind.
+
+A later cold soak exposed the intermittent branch: Node's TLS
+`WebSocket.bufferedAmount` could settle around **1.08 s**, just above Lumen's
+1.00 s cutoff. The relay then refused every packet, saturated its application
+queue, and silently discarded current audio. Instrumentation now logs the wire
+clock; the bounded allowance is 30 s while packet ingress remains paced at
+1.2×, and the sent clock advances only when the WebSocket callback completes.
+The final exact-video soak (`1bf3af2c-3020-4af9-8c3b-92a833b4988a`) delivered
+the full stream with queue **0–0.10 s**, wire **0 s**, and no post-startup drop
+under dashboard polling. Stable finals remained **6.17/9.46 s mean/max**, so
+the vendor-finality acceptance item remains open even though the runaway stall
+is closed.
+
 ## Progress 2026-07-14 — labelled relay stall reproduced and transport backlog fixed
 
 The exact debug bundle (single verified process, `LUMEN_TEST_AUDIO_FILE`) replayed public

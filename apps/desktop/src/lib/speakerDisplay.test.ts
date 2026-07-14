@@ -141,14 +141,20 @@ describe('speakerDisplay', () => {
 });
 
 describe('stickyNumberingOrder (LUM-0055 label-churn fix)', () => {
-  it('keeps later speakers numbered when an earlier id disappears (merge)', () => {
+  it('compacts merged-away hypothesis holes while preserving surviving speaker order', () => {
+    const previous = ['speaker-a', 'discarded-b', 'discarded-c', 'speaker-d'];
+    const incoming = ['speaker-a', 'speaker-d'];
+
+    expect(stickyNumberingOrder(previous, incoming)).toEqual(['speaker-a', 'speaker-d']);
+  });
+
+  it('compacts numbering when an earlier id disappears after a merge', () => {
     const first = stickyNumberingOrder([], ['sp-a', 'sp-b', 'sp-c']);
     expect(speakerCaptionName('sp-c', new Map(), first)).toBe('Speaker 3');
-    // sp-a merges away — snapshot now omits it. Without stickiness sp-c
-    // would become "Speaker 2"; with it, numbers never shift.
+    // sp-a merges away — the visible strip and transcript both compact.
     const second = stickyNumberingOrder(first, ['sp-b', 'sp-c']);
-    expect(speakerCaptionName('sp-b', new Map(), second)).toBe('Speaker 2');
-    expect(speakerCaptionName('sp-c', new Map(), second)).toBe('Speaker 3');
+    expect(speakerCaptionName('sp-b', new Map(), second)).toBe('Speaker 1');
+    expect(speakerCaptionName('sp-c', new Map(), second)).toBe('Speaker 2');
   });
 
   it('never reorders on created_at churn, appends genuinely new ids', () => {

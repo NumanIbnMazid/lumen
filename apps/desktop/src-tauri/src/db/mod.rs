@@ -12339,6 +12339,28 @@ mod streaming_insert_tests {
     }
 
     #[test]
+    fn flush_does_not_persist_one_turn_startup_acoustic_hypothesis() {
+        let (db, mid) = fresh_db_with_meeting();
+        let buf = crate::live_transcript_buffer::LiveTranscriptBuffer::new(mid.clone());
+        let (segment, _) =
+            buf.push_final_segment(600, 3_180, "opening words".into(), None, None, None);
+        let sid = buf
+            .assign_turn_acoustically(&[1.0, 0.0, 0.0, 0.0])
+            .expect("startup acoustic cluster");
+        assert!(buf.assign_segment_speaker(&segment.id, &sid, "local_first"));
+        assert_eq!(
+            buf.snapshot_speakers_for_ui()[0].match_source,
+            "provisional"
+        );
+
+        db.flush_live_transcript_buffer(&mid, &buf).expect("flush");
+        let segments = db.get_transcript_segments(&mid).expect("segments");
+        assert_eq!(segments.len(), 1);
+        assert!(segments[0].speaker_id.is_none());
+        assert!(db.get_speakers(&mid).expect("speakers").is_empty());
+    }
+
+    #[test]
     fn phase3_live_flush_leaves_no_transcript_scope_sync_state() {
         let (db, mid) = fresh_db_with_meeting();
         let buf = crate::live_transcript_buffer::LiveTranscriptBuffer::new(mid.clone());

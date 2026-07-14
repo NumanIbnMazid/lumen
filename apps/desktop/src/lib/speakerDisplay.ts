@@ -61,21 +61,27 @@ export function speakerNumberingOrder(
  * earlier cluster, every later "Speaker N" shifts — the reported
  * "Speaker 1 … then it becomes Speaker 2" churn. This folds each new
  * snapshot into the previous order WITHOUT ever moving or removing an id:
- * ids keep their first-seen position forever (merged-away ids leave a hole,
- * which is exactly what keeps everyone else's number stable), and unseen
- * ids append at the end.
+ * ids keep their relative first-seen position while they still exist in the
+ * canonical snapshot. Merged-away hypotheses are removed so the transcript
+ * and visible speaker strip cannot disagree (for example, two surviving
+ * people rendering as Speaker 1 and Speaker 4). Unseen ids append at the end.
  *
  * Use for LIVE views only; post-meeting views renumber compactly from the
  * persisted first-appearance order, which is stable across reloads.
  */
 export function stickyNumberingOrder(previous: string[], incoming: string[]): string[] {
   if (previous.length === 0) return incoming;
-  const seen = new Set(previous);
+  const incomingSet = new Set(incoming.filter(Boolean));
+  const retained = previous.filter((id) => incomingSet.has(id));
+  const seen = new Set(retained);
   const appended = incoming.filter((id) => id && !seen.has(id));
+  const next = [...retained, ...appended];
   // Referential stability: callers key useMemo/useCallback chains on the order,
   // so an unchanged order must return the SAME array, not a fresh copy.
-  if (appended.length === 0) return previous;
-  return [...previous, ...appended];
+  if (next.length === previous.length && next.every((id, index) => id === previous[index])) {
+    return previous;
+  }
+  return next;
 }
 
 export function speakerMatchStatus(speaker: Speaker): SpeakerMatchStatus {
