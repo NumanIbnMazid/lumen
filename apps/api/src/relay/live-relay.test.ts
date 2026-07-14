@@ -152,7 +152,7 @@ describe('Soniox serialized upstream audio queue', () => {
     // With our artificial 1.2x ceiling removed, the backlog actually drains —
     // and it drains LOSSLESSLY, which is the whole point.
     expect(afterA.recoveredAfterS).not.toBeNull();
-    expect(afterA.recoveredAfterS ?? Infinity).toBeLessThan(30); // back to live in seconds
+    expect(afterA.recoveredAfterS ?? Number.POSITIVE_INFINITY).toBeLessThan(30); // back to live in seconds
     expect(afterA.finalLag).toBeLessThan(3);
     expect(afterA.deletedMs).toBe(0);
     // NOTE: do NOT compare recovery times against `shipped`. It can post a lower
