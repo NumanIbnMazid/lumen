@@ -74,7 +74,13 @@ bound. This is the one lever that trades away speaker identity and it was delibe
   owner's session recovered at exactly our old 1.23× ceiling, so the vendor was never *observed* to be the
   limiter — but its true headroom is unknown. If lag persists after this, the next signal is the relay's
   own `[relay:soniox] progress … wire=… queue=… dropped=…` line (every 5s) vs Soniox's `total_audio_proc_ms`.
-- **Suspected trigger** (not the defect): if `apps/api` runs on the *same Mac* as the desktop, the desktop's
-  ONNX (no intra-op thread cap, `embedder.rs:117`) can starve the relay's Node event loop and stall the
-  `setTimeout`-driven pump. Worth confirming where the owner's relay runs; capping ORT intra-op threads to
-  2 costs ~nothing at RTF 0.02×.
+- **Suspected trigger — HARDENED (2026-07-14).** If `apps/api` runs on the *same Mac* as the desktop, the
+  desktop's ONNX could starve the relay's Node event loop and stall the `setTimeout`-driven pump. Both ORT
+  sessions (embedder + segmentation, which reuses `load_onnx_session`) previously took ORT's defaults:
+  an intra-op pool sized to **every physical core**, with `allow_spinning=1` so those threads **spin-wait
+  between jobs** (visible in the owner's log). Now bounded in `embedder.rs`: `intra_threads=2` (env
+  `LUMEN_ONNX_INTRA_THREADS` to override), `inter_threads=1`, **spinning off**. Free at RTF 0.02×.
+  - **Accuracy re-verified, not assumed** (thread count can change float reduction order, and speaker
+    identity is no-compromise): `der-nspeaker-benchmark.sh` on the 12-speaker exact-truth set gives clean
+    **B3-F1 1.000** / pipeline **0.969** — identical to the pre-change baseline. Rust 590/590 (x3), clippy clean.
+  - This is defence-in-depth on the *trigger*; the 42s *plateau* was the relay pump policy fixed above.
