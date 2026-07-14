@@ -1,6 +1,6 @@
 # LUM-0091 — New speaker's first seconds get attributed to the previous speaker
 
-**Status:** Todo
+**Status:** In Progress
 **Track:** desktop-quality
 **Priority:** P1
 **Owner:** Unassigned
@@ -14,6 +14,16 @@
 Speaker 1 talks and is labelled. Speaker 2 starts — but their first words are initially attributed to
 **Speaker 1**, then after some seconds the engine corrects the label to Speaker 2. So there is a
 lag/latency in the turn-boundary detection, and the transcript is briefly wrong before it heals.
+
+## Fresh owner-session reproduction — 2026-07-14
+
+The 11m42s Speechmatics session `cf5d3938-61da-4351-9c04-d47823f1cfed` confirms a second,
+independent boundary defect in local-first mode. `attribute_segments_to_local_speakers_in_range`
+accepted the first overlapping acoustic window and then skipped every already-attributed row.
+Consequently, later rolling windows with stronger boundary evidence could not correct the first
+words of a new turn (or words incorrectly pulled into the following turn). The fix in progress is
+a bounded, evidence-aggregating re-evaluation of automatic local assignments; manual corrections
+remain immutable.
 
 ## Analysis (from code; confirm on LUM-0088)
 

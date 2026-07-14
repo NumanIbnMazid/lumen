@@ -134,25 +134,20 @@ Sources:
 
 ## Immediate implications for Lumen
 
-### 1. Disable Soniox endpoint detection in meeting mode
+### 1. Keep Soniox endpoint detection disabled in meeting mode
 
-`apps/desktop/src-tauri/src/transcription/soniox.rs` currently sends:
+The audit confirmed that `apps/desktop/src-tauri/src/transcription/soniox.rs` now sends:
 
 ```json
 {
-  "enable_endpoint_detection": true,
-  "endpoint_latency_adjustment_level": 2,
-  "endpoint_sensitivity": 0.3,
-  "max_endpoint_delay_ms": 1500
+  "enable_endpoint_detection": false
 }
 ```
 
-That is Soniox's published low-latency **voice-agent** starting point. The same
-Soniox page explicitly says endpoint detection forces early finalization, reduces
-diarization accuracy, and should be disabled for the highest diarization quality.
-For Lumen's meeting mode, remove/disable endpoint detection and let non-final
-tokens provide immediate UI feedback. Retain the current preset only in a
-separate voice-agent/command mode where turn-response latency is the product goal.
+This matches Soniox's guidance for highest diarization quality: endpoint detection
+forces early finalization and can reduce the context available to diarization.
+Meeting mode should keep using non-final tokens for immediate UI feedback and
+leave the aggressive endpoint preset to a separate voice-agent/command mode.
 [Soniox endpoint detection](https://soniox.com/docs/stt/rt/endpoint-detection)
 
 ### 2. Make balanced Speechmatics the meeting baseline

@@ -42,6 +42,22 @@ component so only it re-renders at the ~10 Hz heartbeat, not the whole page. Ver
 - [x] Pulse identifies Soniox (and all known live vendors) instead of showing an em dash.
 - [ ] Follow-up live-UI passes (active-speaker pulse, long-name/overflow, partial-tail flicker, RTL) as time allows.
 
+## Fresh owner-session UI regression — 2026-07-14
+
+The live transcript header is variable-height in three independent ways: the entire section mounts
+only when the filtered speaker list is non-empty, compact mode conditionally inserts “Assign or name
+speakers below”, and the active-speaker chip disappears while a hypothesis is provisional. Speaker
+heals also insert an animated text badge into the row's flex header, which can rewrap the row. These
+state transitions explain the reported full-page flicker. The correction in progress keeps a fixed
+live speaker rail, removes instructional copy from compact mode, and makes the correction affordance
+layout-neutral.
+
+Browser measurement after the correction held the live header at exactly 38 px and
+the transcript top at 339 px while new rows arrived. Toggling the correction marker
+from hidden to visible kept its row at 62.40625 px, its metadata lane at 20 px, and
+its reserved marker slot at 16 px; only opacity changed. The compact instructional
+copy is absent, eliminating the speaker-rail mount/unmount layout shift.
+
 ## Live-vendor visual pass (2026-07-14)
 
 - Real Soniox replay exposed a Pulse header regression: the active backend rendered as `—` because Pulse

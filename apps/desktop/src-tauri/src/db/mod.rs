@@ -5421,6 +5421,12 @@ impl DbHandle {
             )
             .into());
         }
+        let healed = buffer.finalize_adjacent_unattributed_fragments();
+        if healed > 0 {
+            log::info!(
+                "[live-finalize] resolved {healed} adjacent unattributed fragment(s) for {meeting_id}"
+            );
+        }
         let Some(doc) = transcript_document::transcript_json_from_live_buffer(buffer, "live_only")?
         else {
             return Ok(());

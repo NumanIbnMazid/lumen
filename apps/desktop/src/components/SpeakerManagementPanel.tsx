@@ -58,10 +58,6 @@ export function SpeakerManagementPanel({
             Voices
           </Link>
         </div>
-      ) : unnamedCount > 0 ? (
-        <p className="mb-1.5 px-1 text-[10px]" style={{ color: 'var(--lumen-text-muted)' }}>
-          Assign or name speakers below
-        </p>
       ) : null}
 
       {!compact && needsReview.length > 0 ? (

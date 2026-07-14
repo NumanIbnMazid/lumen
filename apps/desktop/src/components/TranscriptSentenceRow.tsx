@@ -75,6 +75,7 @@ function TranscriptSentenceRowInner({
     typeof color.labelStyle.color === 'string'
       ? color.labelStyle.color
       : 'var(--lumen-text-secondary)';
+  const wasAutoHealed = isAutoHealedSentence(sentence);
 
   const speakerControl = speakerCorrection ? (
     <TranscriptSpeakerCorrectionBadge
@@ -151,12 +152,18 @@ function TranscriptSentenceRowInner({
           />
         )}
         {speakerControl}
-        {isAutoHealedSentence(sentence) ? (
-          <span
-            className="lumen-transcript-corrected"
-            title="Speaker was auto-corrected — the engine matched this voice to the right speaker"
-            aria-label="Speaker auto-corrected"
-          >
+        <span
+          className="lumen-transcript-corrected-slot"
+          data-visible={wasAutoHealed}
+          {...(wasAutoHealed
+            ? {
+                title:
+                  'Speaker was auto-corrected — the engine matched this voice to the right speaker',
+                'aria-label': 'Speaker auto-corrected',
+              }
+            : { 'aria-hidden': true })}
+        >
+          <span className="lumen-transcript-corrected">
             <svg viewBox="0 0 16 16" fill="none" className="h-3 w-3" aria-hidden>
               <title>Auto-corrected</title>
               <path
@@ -167,9 +174,8 @@ function TranscriptSentenceRowInner({
                 strokeLinejoin="round"
               />
             </svg>
-            <span className="lumen-transcript-corrected-text">corrected</span>
           </span>
-        ) : null}
+        </span>
         <span className="lumen-transcript-turn-colon" style={{ color: accentColor }}>
           :
         </span>

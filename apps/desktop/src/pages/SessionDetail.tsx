@@ -5,7 +5,6 @@ import { useLocation, useNavigate, useParams, useSearchParams } from 'react-rout
 import { ConversationAnalyticsPanel } from '../components/ConversationAnalyticsPanel.js';
 import { ExportMenu } from '../components/ExportMenu.js';
 import { LanguageChip } from '../components/LanguageChip.js';
-import { LiveActiveSpeaker } from '../components/LiveActiveSpeaker.js';
 import { LiveCaptionsQuotaBanner } from '../components/LiveCaptionsQuotaBanner.js';
 import { LiveTranscript } from '../components/LiveTranscript.js';
 import { ParticipantAvatars } from '../components/ParticipantAvatars.js';
@@ -798,17 +797,16 @@ function EchoTab({
           <LiveCaptionsQuotaBanner message={liveQuotaNotice} />
         </div>
       ) : null}
-      {meetingId && speakers.length > 0 ? (
-        <section className="shrink-0 space-y-2" aria-label="Transcript header">
-          {isLive ? (
-            <div className="px-1">
-              <LiveActiveSpeaker meetingId={meetingId} speakers={speakers} isLive={isLive} />
-            </div>
-          ) : null}
+      {meetingId && (isLive || speakers.length > 0) ? (
+        <section
+          className={isLive ? 'min-h-[2.25rem] shrink-0' : 'shrink-0 space-y-2'}
+          aria-label="Transcript header"
+        >
           {/* Compact on the reading surface (LUM-0092): the full instructional
               hint + the "needs a name" repair block belong in Speaker Studio;
-              here we keep just the nameable chips so the transcript stays the
-              hero. Naming a voice still works by clicking a chip. */}
+              here we keep one fixed-height nameable speaker rail. The prior
+              active-speaker row mounted/unmounted as recognition changed and
+              shifted the entire transcript during live capture. */}
           <SpeakerManagementPanel
             meetingId={meetingId}
             speakers={speakers}

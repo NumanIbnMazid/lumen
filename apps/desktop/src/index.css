@@ -1265,50 +1265,29 @@ button.lumen-transcript-time--clickable:hover {
   }
 }
 
-/* Auto-corrected speaker marker (LUM-0101 G2): the engine silently heals a
- * mislabeled row live; this subtle badge makes the swap legible. It mounts only
- * when the row heals, so the entrance animation plays exactly once — no timing
- * state or replay-on-re-render needed. */
-@keyframes lumen-transcript-corrected-in {
-  0% {
-    opacity: 0;
-    transform: translateY(-1px) scale(0.9);
-    background-color: color-mix(in srgb, var(--lumen-accent-from) 45%, transparent);
-  }
-  40% {
-    opacity: 1;
-    background-color: color-mix(in srgb, var(--lumen-accent-from) 32%, transparent);
-  }
-  100% {
-    transform: none;
-    background-color: color-mix(in srgb, var(--lumen-accent-from) 14%, transparent);
-  }
+/* Auto-corrected speaker marker (LUM-0101 G2). The slot is always present, so
+ * an acoustic heal changes only opacity and never rewraps the row metadata. */
+.lumen-transcript-corrected-slot {
+  display: inline-flex;
+  width: 1rem;
+  height: 1rem;
+  flex: 0 0 1rem;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.lumen-transcript-corrected-slot[data-visible="true"] {
+  opacity: 1;
+  pointer-events: auto;
 }
 
 .lumen-transcript-corrected {
   display: inline-flex;
   align-items: center;
-  gap: 0.2rem;
-  padding: 0.05rem 0.3rem;
-  border-radius: 999px;
-  font-size: 9px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-  text-transform: uppercase;
   color: var(--lumen-accent-from, var(--lumen-text-secondary));
-  background-color: color-mix(in srgb, var(--lumen-accent-from) 14%, transparent);
-  animation: lumen-transcript-corrected-in 1.4s cubic-bezier(0.16, 1, 0.3, 1) 1 both;
   cursor: default;
-}
-
-.lumen-transcript-corrected-text {
-  line-height: 1;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .lumen-transcript-corrected {
-    animation: none;
-  }
 }
 
 /* Session recap: summary / diarization pipeline */

@@ -55,6 +55,17 @@ const MIN_EMBED_TURN_MS: i64 = 1_200;
 /// short finals while requiring fresh audio between local windows.
 const MIN_LOCAL_CONTEXT_ADVANCE_MS: i64 = 800;
 
+/// Maximum silence between an unassigned stop-time fragment and a resolved
+/// neighbour before it is safe to inherit that neighbour's speaker. This is
+/// deliberately narrower than a normal conversational pause: it only heals
+/// vendor tail tokens that land after the acoustic worker has drained.
+const FINALIZE_ADJACENCY_GAP_MS: i64 = 750;
+
+/// Only heal a genuinely tiny stop-tail/start-head run. Without this duration
+/// cap, contiguous word finals could chain an old speaker across an entire new
+/// turn simply because every adjacent token has zero gap.
+const FINALIZE_MAX_UNATTRIBUTED_RUN_MS: i64 = 1_200;
+
 /// Cap on the local speaker timeline (LUM-0073a1). One entry per embedded
 /// single-speaker sub-turn; a 2-hour meeting at ~1 turn/1.5s is well under this,
 /// and the oldest entries are pruned first (attribution only queries recent
@@ -202,14 +213,31 @@ impl LiveTranscriptBuffer {
             .local_timeline
             .read()
             .unwrap_or_else(|e| e.into_inner());
+        Self::local_speaker_evidence(t.iter(), start_ms, end_ms).map(|(id, _)| id)
+    }
+
+    /// Find the strongest single overlapping observation, preferring recency
+    /// on equal coverage, and report how many windows support its cluster.
+    /// Counting observations is used only as rewrite hysteresis; summing their
+    /// overlap would let a long-running speaker's many old windows drown out a
+    /// brief real speaker (caught by the labelled `fuzfh` native replay).
+    fn local_speaker_evidence<'a>(
+        timeline: impl Iterator<Item = &'a LocalSpeakerSegment>,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Option<(String, usize)> {
         let mut best: Option<(i64, &str)> = None;
-        for seg in t.iter() {
+        let mut observations: HashMap<&str, usize> = HashMap::new();
+        for seg in timeline {
             let overlap = (end_ms.min(seg.end_ms) - start_ms.max(seg.start_ms)).max(0);
-            if overlap > 0 && best.as_ref().is_none_or(|(b, _)| overlap >= *b) {
-                best = Some((overlap, seg.cluster_id.as_str()));
+            if overlap > 0 {
+                *observations.entry(seg.cluster_id.as_str()).or_default() += 1;
+                if best.as_ref().is_none_or(|(amount, _)| overlap >= *amount) {
+                    best = Some((overlap, seg.cluster_id.as_str()));
+                }
             }
         }
-        best.map(|(_, id)| id.to_string())
+        best.map(|(_, id)| (id.to_string(), observations.get(id).copied().unwrap_or(0)))
     }
 
     /// Shared acoustic-engine status handle for the embedding worker (LUM-0073c).
@@ -468,29 +496,28 @@ impl LiveTranscriptBuffer {
             if row.end_ms <= context_start_ms || row.start_ms >= context_end_ms {
                 continue;
             }
-            // Local-first text begins explicitly unassigned. Once one acoustic
-            // window has supplied a physical owner, later overlapping windows
-            // are only supplementary evidence for other still-unassigned rows;
-            // they must not churn a committed row back to an older/mixed span.
-            // Engine merges and explicit user corrections use their dedicated
-            // paths and remain able to rewrite speaker ownership.
-            if row.speaker_id.is_some() {
+            // Manual and recognition/merge ownership is terminal here. Only an
+            // assignment made by this rolling local-window path may be revised
+            // as more overlapping boundary evidence arrives.
+            if row.speaker_id.is_some()
+                && row.speaker_update_reason.as_deref() != Some("local_first_window")
+            {
                 continue;
             }
-            let mut best: Option<(i64, &str)> = None;
-            for local in &timeline {
-                let overlap =
-                    (row.end_ms.min(local.end_ms) - row.start_ms.max(local.start_ms)).max(0);
-                if overlap > 0 && best.as_ref().is_none_or(|(amount, _)| overlap >= *amount) {
-                    best = Some((overlap, local.cluster_id.as_str()));
-                }
-            }
-            let Some((_, cluster_id)) = best else {
+            let Some((cluster_id, supporting_windows)) =
+                Self::local_speaker_evidence(timeline.iter(), row.start_ms, row.end_ms)
+            else {
                 continue;
             };
-            owners.insert(cluster_id.to_string());
-            if row.speaker_id.as_deref() != Some(cluster_id) {
-                row.speaker_id = Some(cluster_id.to_string());
+            owners.insert(cluster_id.clone());
+            if row.speaker_id.as_deref() != Some(cluster_id.as_str()) {
+                // The first local assignment is immediate. Rewriting an
+                // already-rendered row requires repeated rolling evidence so a
+                // one-window boundary blip cannot make captions oscillate.
+                if row.speaker_id.is_some() && supporting_windows < 2 {
+                    continue;
+                }
+                row.speaker_id = Some(cluster_id);
                 row.speaker_updated_at = Some(now);
                 row.speaker_update_reason = Some("local_first_window".to_string());
                 reassigned += 1;
@@ -500,6 +527,76 @@ impl LiveTranscriptBuffer {
         let mut owners: Vec<String> = owners.into_iter().collect();
         owners.sort();
         (owners, reassigned)
+    }
+
+    /// Resolve tiny unassigned fragments once capture and the acoustic worker
+    /// have both stopped. A vendor can deliver its last word after the final
+    /// local window has drained, leaving a permanent `Identifying…` row even
+    /// though it is contiguous with an already-resolved utterance. Inherit only
+    /// a close neighbour; when close neighbours disagree, preserve ambiguity.
+    pub fn finalize_adjacent_unattributed_fragments(&self) -> usize {
+        let now = now_ms();
+        let mut segments = self.segments.write().expect("segments lock poisoned");
+        let mut resolved = 0usize;
+
+        let mut run_start = 0usize;
+        while run_start < segments.len() {
+            if segments[run_start].speaker_id.is_some() {
+                run_start += 1;
+                continue;
+            }
+
+            let mut run_end = run_start;
+            while run_end + 1 < segments.len()
+                && segments[run_end + 1].speaker_id.is_none()
+                && segments[run_end + 1]
+                    .start_ms
+                    .saturating_sub(segments[run_end].end_ms)
+                    <= FINALIZE_ADJACENCY_GAP_MS
+            {
+                run_end += 1;
+            }
+
+            let run_duration = segments[run_end]
+                .end_ms
+                .saturating_sub(segments[run_start].start_ms);
+            if run_duration <= FINALIZE_MAX_UNATTRIBUTED_RUN_MS {
+                let previous = run_start.checked_sub(1).and_then(|candidate| {
+                    let row = &segments[candidate];
+                    row.speaker_id.as_ref().and_then(|speaker_id| {
+                        let gap = segments[run_start].start_ms.saturating_sub(row.end_ms);
+                        (gap <= FINALIZE_ADJACENCY_GAP_MS).then(|| speaker_id.clone())
+                    })
+                });
+                let next = segments.get(run_end + 1).and_then(|row| {
+                    row.speaker_id.as_ref().and_then(|speaker_id| {
+                        let gap = row.start_ms.saturating_sub(segments[run_end].end_ms);
+                        (gap <= FINALIZE_ADJACENCY_GAP_MS).then(|| speaker_id.clone())
+                    })
+                });
+                let inherited = match (previous, next) {
+                    (Some(left), Some(right)) if left == right => Some(left),
+                    (Some(_), Some(_)) => None,
+                    (Some(left), None) => Some(left),
+                    (None, Some(right)) => Some(right),
+                    (None, None) => None,
+                };
+
+                if let Some(speaker_id) = inherited {
+                    for index in run_start..=run_end {
+                        segments[index].speaker_id = Some(speaker_id.clone());
+                        segments[index].speaker_updated_at = Some(now);
+                        segments[index].speaker_update_reason =
+                            Some("finalize_adjacent".to_string());
+                        resolved += 1;
+                    }
+                }
+            }
+
+            run_start = run_end + 1;
+        }
+
+        resolved
     }
 
     /// Reassign every segment from one speaker UUID to another.
@@ -679,13 +776,11 @@ impl LiveTranscriptBuffer {
 
         let first_spoken_ms = stats.values().map(|stat| stat.first_start_ms).min();
 
-        // The first short acoustic window is uniquely vulnerable to capture
-        // warm-up/noise. Keep that cluster and its transcript attribution, but
-        // do not present it as a confirmed "Speaker N" until a second local
-        // embedding supports it. This avoids a one-shot 1.3 s startup fragment
-        // inflating a 2-person conversation to 3 speakers while preserving the
-        // evidence for later recognition or manual correction. Genuine brief
-        // speakers are not merged or deleted; they surface as "Identifying…".
+        // Any short, single-turn local acoustic identity is provisional. The
+        // fresh owner replay retained a 1.04 s A7 hypothesis in the middle of a
+        // sentence, proving this ambiguity is not startup-only. Do not allocate
+        // a numbered person until independent text-turn evidence confirms it.
+        // The words and embedding remain available for later recognition/heal.
         for row in &mut rows {
             let stat = stats.get(&row.id).copied().unwrap_or_default();
             let anonymous = row.name.as_ref().is_none_or(|n| n.trim().is_empty())
@@ -694,18 +789,24 @@ impl LiveTranscriptBuffer {
                     .as_ref()
                     .is_none_or(|p| p.trim().is_empty())
                 && row.match_source == "unknown";
-            let startup_single_shot = anonymous
+            let embedding_count = self.engine.embedding_count_for_cluster(&row.id);
+            let local_hypothesis = anonymous
                 // Only local acoustic hypotheses get this treatment. A vendor
                 // row with no embedding evidence must not disappear merely
                 // because its first final was short.
-                && self.engine.embedding_count_for_cluster(&row.id) > 0
+                && embedding_count > 0;
+            // The owner-session A7 phantom had one acoustic observation; the
+            // expert-labelled short `fuzfh` speaker accumulated three. Evidence
+            // count separates those cases without guessing from duration.
+            let short_single_turn = local_hypothesis
+                && embedding_count == 1
+                && stat.count <= 2
+                && stat.duration_ms <= 3_000;
+            let startup_single_shot = local_hypothesis
                 && stat.count == 1
                 && stat.duration_ms <= 3_000
-                // Anchor to the first actual speech, not recording time. A
-                // user may press Record seconds before the replay/meeting
-                // begins; absolute `start_ms <= 2s` missed that common path.
                 && first_spoken_ms.is_some_and(|first| stat.first_start_ms <= first + 250);
-            if startup_single_shot {
+            if short_single_turn || startup_single_shot {
                 row.match_source = "provisional".to_string();
             }
         }
@@ -1138,6 +1239,54 @@ mod tests {
     }
 
     #[test]
+    fn finalize_inherits_close_unattributed_tail_but_not_distant_audio() {
+        let b = LiveTranscriptBuffer::new("m-final-tail".into());
+        let (resolved, _) = b.push_final_segment(0, 1_000, "resolved".into(), None, None, None);
+        b.assign_segment_speaker(&resolved.id, "speaker-a", "local_first_window");
+        let _ = b.push_final_segment(1_000, 1_400, "tail".into(), None, None, None);
+        let _ = b.push_final_segment(3_000, 3_400, "distant".into(), None, None, None);
+
+        assert_eq!(b.finalize_adjacent_unattributed_fragments(), 1);
+        let rows = b.snapshot_segments();
+        assert_eq!(rows[1].speaker_id.as_deref(), Some("speaker-a"));
+        assert_eq!(
+            rows[1].speaker_update_reason.as_deref(),
+            Some("finalize_adjacent")
+        );
+        assert!(rows[2].speaker_id.is_none());
+    }
+
+    #[test]
+    fn finalize_preserves_ambiguous_fragment_between_different_speakers() {
+        let b = LiveTranscriptBuffer::new("m-final-boundary".into());
+        let (left, _) = b.push_final_segment(0, 1_000, "left".into(), None, None, None);
+        let _ = b.push_final_segment(1_000, 1_200, "ambiguous".into(), None, None, None);
+        let (right, _) = b.push_final_segment(1_200, 2_000, "right".into(), None, None, None);
+        b.assign_segment_speaker(&left.id, "speaker-a", "local_first_window");
+        b.assign_segment_speaker(&right.id, "speaker-b", "local_first_window");
+
+        assert_eq!(b.finalize_adjacent_unattributed_fragments(), 0);
+        assert!(b.snapshot_segments()[1].speaker_id.is_none());
+    }
+
+    #[test]
+    fn finalize_does_not_chain_previous_speaker_across_a_long_unassigned_turn() {
+        let b = LiveTranscriptBuffer::new("m-final-no-chain".into());
+        let (left, _) = b.push_final_segment(0, 1_000, "left".into(), None, None, None);
+        b.assign_segment_speaker(&left.id, "speaker-a", "local_first_window");
+        for (start, end) in [(1_000, 1_600), (1_600, 2_200), (2_200, 2_800)] {
+            let _ = b.push_final_segment(start, end, "new turn".into(), None, None, None);
+        }
+
+        assert_eq!(b.finalize_adjacent_unattributed_fragments(), 0);
+        assert!(b
+            .snapshot_segments()
+            .iter()
+            .skip(1)
+            .all(|row| row.speaker_id.is_none()));
+    }
+
+    #[test]
     fn local_first_prefers_newest_equal_overlap_evidence() {
         // LUM-0103 high-cardinality replay: rolling contexts overlap. When an
         // old window and a newer window both fully cover a final, the newer
@@ -1161,11 +1310,10 @@ mod tests {
     }
 
     #[test]
-    fn local_first_does_not_rewrite_an_already_attributed_final() {
-        // A later rolling window is supplementary evidence, not permission to
-        // relabel text that already has a local acoustic owner. Rewriting these
-        // rows was the high-cardinality persistence collapse: stale overlapping
-        // windows repeatedly pulled later transcript rows back to one cluster.
+    fn local_first_rewrites_only_with_stronger_automatic_boundary_evidence() {
+        // The first acoustic window is provisional evidence. Two later rolling
+        // windows that agree may correct it, while the aggregate prevents one
+        // stale/equal window from oscillating ownership indefinitely.
         let b = LiveTranscriptBuffer::new("m-local-sticky".into());
         b.set_local_first(true);
         b.record_local_speaker_segment(0, 5_000, "first".into());
@@ -1173,14 +1321,20 @@ mod tests {
         let _ = b.attribute_segments_to_local_speakers_in_range(0, 5_000);
 
         b.record_local_speaker_segment(0, 5_000, "later-window".into());
+        let (_, rewritten_once) = b.attribute_segments_to_local_speakers_in_range(0, 5_000);
+        assert_eq!(
+            rewritten_once, 0,
+            "one boundary window must not churn the row"
+        );
+        b.record_local_speaker_segment(0, 5_000, "later-window".into());
         let (_, rewritten) = b.attribute_segments_to_local_speakers_in_range(0, 5_000);
-        assert_eq!(rewritten, 0);
+        assert_eq!(rewritten, 1);
         let stored = b
             .snapshot_segments()
             .into_iter()
             .find(|segment| segment.id == row.id)
             .expect("committed final");
-        assert_eq!(stored.speaker_id.as_deref(), Some("first"));
+        assert_eq!(stored.speaker_id.as_deref(), Some("later-window"));
     }
 
     #[test]
@@ -1539,7 +1693,7 @@ mod tests {
     }
 
     #[test]
-    fn ui_snapshot_does_not_hide_brief_voice_later_in_meeting() {
+    fn ui_snapshot_keeps_short_single_turn_voice_provisional_later_in_meeting() {
         let b = LiveTranscriptBuffer::new("m-later-brief".into());
         let (opening, _) =
             b.push_final_segment(1_000, 4_000, "opening speaker".into(), None, None, None);
@@ -1548,7 +1702,7 @@ mod tests {
             .expect("opening acoustic cluster");
         assert!(b.assign_segment_speaker(&opening.id, &opening_sid, "local_first"));
         let (segment, _) =
-            b.push_final_segment(8_000, 9_200, "brief reply".into(), None, None, None);
+            b.push_final_segment(8_000, 9_000, "brief reply".into(), None, None, None);
         let sid = b
             .assign_turn_acoustically(&[0.0, 1.0, 0.0, 0.0])
             .expect("later acoustic cluster");
@@ -1557,7 +1711,24 @@ mod tests {
         let rows = b.snapshot_speakers_for_ui();
         assert_eq!(rows.len(), 2);
         let later = rows.iter().find(|row| row.id == sid).expect("later voice");
-        assert_eq!(later.match_source, "unknown");
+        assert_eq!(later.match_source, "provisional");
+
+        let (confirmation, _) =
+            b.push_final_segment(12_000, 13_600, "confirmed reply".into(), None, None, None);
+        assert!(b.assign_segment_speaker(&confirmation.id, &sid, "local_first"));
+        assert_eq!(
+            b.assign_turn_acoustically(&[0.0, 1.0, 0.0, 0.0]),
+            Some(sid.clone())
+        );
+        let confirmed = b.snapshot_speakers_for_ui();
+        assert_eq!(
+            confirmed
+                .iter()
+                .find(|row| row.id == sid)
+                .unwrap()
+                .match_source,
+            "unknown"
+        );
     }
 
     #[test]
