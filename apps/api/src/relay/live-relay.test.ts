@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { JtiGuard, shouldFlushFinalRun } from './live-relay.js';
+import {
+  JtiGuard,
+  SonioxPcmQueue,
+  SonioxProgressTracker,
+  shouldFlushFinalRun,
+  sonioxPartialTiming,
+} from './live-relay.js';
 
 describe('JtiGuard — relay ticket single-use / replay defense', () => {
   it('allows a jti once and refuses the replay', () => {
@@ -28,5 +34,62 @@ describe('Soniox relay final-run flushing', () => {
     expect(shouldFlushFinalRun(1000, 2200, true)).toBe(true);
     expect(shouldFlushFinalRun(1000, 4000, false)).toBe(false);
     expect(shouldFlushFinalRun(null, 4000, true)).toBe(false);
+  });
+
+  it('keeps provisional captions on the live audio timeline after a final flush', () => {
+    expect(sonioxPartialTiming(null, null, 45_120, 46_040)).toEqual({
+      startMs: 45_120,
+      endMs: 46_040,
+    });
+    expect(sonioxPartialTiming(40_000, 44_900, 45_120, 46_040)).toEqual({
+      startMs: 40_000,
+      endMs: 46_040,
+    });
+  });
+});
+
+describe('Soniox serialized upstream audio queue', () => {
+  it('coalesces six desktop 20ms frames into one official-example 120ms packet', () => {
+    const queue = new SonioxPcmQueue();
+    for (let i = 0; i < 5; i += 1) queue.push(Buffer.alloc(640, i));
+    expect(queue.take()).toBeNull();
+    queue.push(Buffer.alloc(640, 5));
+    expect(queue.take()).toHaveLength(3_840);
+    expect(queue.queuedBytes).toBe(0);
+  });
+
+  it('bounds hidden websocket backlog at two seconds and drops oldest audio', () => {
+    const queue = new SonioxPcmQueue();
+    expect(queue.push(Buffer.alloc(70_000, 1))).toBe(6_000);
+    expect(queue.queuedBytes).toBe(64_000);
+    expect(queue.take()).toHaveLength(3_840);
+  });
+
+  it('supports a caller-supplied cap without ever exceeding it', () => {
+    const queue = new SonioxPcmQueue();
+    const fiveSeconds = 160_000;
+    expect(queue.push(Buffer.alloc(96_000, 1), fiveSeconds)).toBe(0);
+    expect(queue.queuedBytes).toBe(96_000);
+    expect(queue.push(Buffer.alloc(80_000, 2), fiveSeconds)).toBe(16_000);
+    expect(queue.queuedBytes).toBe(fiveSeconds);
+  });
+});
+
+describe('Soniox relay progress clocks', () => {
+  it('separates relay ingress, upstream send, vendor processing, and finality', () => {
+    const tracker = new SonioxProgressTracker();
+    tracker.noteAudioReceived(65_000 * 32);
+    tracker.noteAudioSent(64_000 * 32);
+    tracker.noteAudioDropped(1_000 * 32);
+    tracker.noteProgress(62_500, 63_800);
+    expect(tracker.progress(10_000, 6_400)).toEqual({
+      relayAudioReceivedMs: 65_000,
+      upstreamAudioSentMs: 64_000,
+      upstreamQueueMs: 200,
+      droppedAudioMs: 1_000,
+      finalAudioProcMs: 62_500,
+      totalAudioProcMs: 63_800,
+      relayEmittedAtMs: 10_000,
+    });
   });
 });

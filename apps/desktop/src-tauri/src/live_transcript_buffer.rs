@@ -184,7 +184,6 @@ impl LiveTranscriptBuffer {
     /// text final to who actually spoke, independent of the vendor's label.
     /// `None` when no local segment overlaps (silence, or before the first
     /// embedding lands): callers fall back to the vendor label.
-    #[cfg(test)]
     pub fn local_speaker_at(&self, start_ms: i64, end_ms: i64) -> Option<String> {
         let t = self
             .local_timeline
@@ -600,10 +599,7 @@ impl LiveTranscriptBuffer {
             let g = self.segments.read().unwrap_or_else(|e| e.into_inner());
             g.iter().filter_map(|r| r.speaker_id.clone()).collect()
         };
-        let rows = self.engine.snapshot_rows_with_evidence(&evidence);
-        if rows.len() <= max_visible {
-            return rows;
-        }
+        let mut rows = self.engine.snapshot_rows_with_evidence(&evidence);
 
         #[derive(Default, Clone, Copy)]
         struct Stat {
@@ -628,6 +624,40 @@ impl LiveTranscriptBuffer {
                 entry.duration_ms += seg.end_ms.saturating_sub(seg.start_ms).max(0);
                 entry.first_start_ms = entry.first_start_ms.min(seg.start_ms);
             }
+        }
+
+        let first_spoken_ms = stats.values().map(|stat| stat.first_start_ms).min();
+
+        // The first short acoustic window is uniquely vulnerable to capture
+        // warm-up/noise. Keep that cluster and its transcript attribution, but
+        // do not present it as a confirmed "Speaker N" until a second local
+        // embedding supports it. This avoids a one-shot 1.3 s startup fragment
+        // inflating a 2-person conversation to 3 speakers while preserving the
+        // evidence for later recognition or manual correction. Genuine brief
+        // speakers are not merged or deleted; they surface as "Identifying…".
+        for row in &mut rows {
+            let stat = stats.get(&row.id).copied().unwrap_or_default();
+            let anonymous = row.name.as_ref().is_none_or(|n| n.trim().is_empty())
+                && row
+                    .voice_profile_id
+                    .as_ref()
+                    .is_none_or(|p| p.trim().is_empty())
+                && row.match_source == "unknown";
+            let startup_single_shot = anonymous
+                && self.engine.embedding_count_for_cluster(&row.id) <= 1
+                && stat.count == 1
+                && stat.duration_ms <= 2_000
+                // Anchor to the first actual speech, not recording time. A
+                // user may press Record seconds before the replay/meeting
+                // begins; absolute `start_ms <= 2s` missed that common path.
+                && first_spoken_ms.is_some_and(|first| stat.first_start_ms <= first + 250);
+            if startup_single_shot {
+                row.match_source = "provisional".to_string();
+            }
+        }
+
+        if rows.len() <= max_visible {
+            return rows;
         }
 
         let mut protected = Vec::new();
@@ -1356,6 +1386,51 @@ mod tests {
             Some(resolved.cluster_id.as_str())
         );
         assert_eq!(b.snapshot_speakers_for_ui().len(), 1);
+    }
+
+    #[test]
+    fn ui_snapshot_marks_short_single_observation_startup_voice_provisional() {
+        let b = LiveTranscriptBuffer::new("m-startup-provisional".into());
+        // Playback can begin several seconds after Record. The gate is relative
+        // to first speech, so this still counts as the startup hypothesis.
+        let (segment, _) =
+            b.push_final_segment(3_280, 5_000, "opening words".into(), None, None, None);
+        let sid = b
+            .assign_turn_acoustically(&[1.0, 0.0, 0.0, 0.0])
+            .expect("startup acoustic cluster");
+        assert!(b.assign_segment_speaker(&segment.id, &sid, "local_first"));
+
+        let first = b.snapshot_speakers_for_ui();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].match_source, "provisional");
+
+        // A second consistent acoustic observation confirms that the cluster
+        // is a repeatable voice; it can now enter normal Speaker N chrome.
+        assert_eq!(b.assign_turn_acoustically(&[1.0, 0.0, 0.0, 0.0]), Some(sid));
+        let confirmed = b.snapshot_speakers_for_ui();
+        assert_eq!(confirmed[0].match_source, "unknown");
+    }
+
+    #[test]
+    fn ui_snapshot_does_not_hide_brief_voice_later_in_meeting() {
+        let b = LiveTranscriptBuffer::new("m-later-brief".into());
+        let (opening, _) =
+            b.push_final_segment(1_000, 4_000, "opening speaker".into(), None, None, None);
+        let opening_sid = b
+            .assign_turn_acoustically(&[1.0, 0.0, 0.0, 0.0])
+            .expect("opening acoustic cluster");
+        assert!(b.assign_segment_speaker(&opening.id, &opening_sid, "local_first"));
+        let (segment, _) =
+            b.push_final_segment(8_000, 9_200, "brief reply".into(), None, None, None);
+        let sid = b
+            .assign_turn_acoustically(&[0.0, 1.0, 0.0, 0.0])
+            .expect("later acoustic cluster");
+        assert!(b.assign_segment_speaker(&segment.id, &sid, "local_first"));
+
+        let rows = b.snapshot_speakers_for_ui();
+        assert_eq!(rows.len(), 2);
+        let later = rows.iter().find(|row| row.id == sid).expect("later voice");
+        assert_eq!(later.match_source, "unknown");
     }
 
     #[test]

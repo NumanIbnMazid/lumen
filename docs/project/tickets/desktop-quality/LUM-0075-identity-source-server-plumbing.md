@@ -1,6 +1,6 @@
 # LUM-0075 — Server plumbing + default flip for `speaker_identity_source`
 
-**Status:** Blocked (needs owner on-device verification — see the GitHub issue comment)
+**Status:** In Progress
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
@@ -61,3 +61,21 @@ users cannot get it. This mirrors exactly the gap the acoustic threshold had bef
 - Do not flip the global default before LUM-0074 (guard).
 - Env override must keep winning for dev testing.
 - Keep the vendor-label fallback when the local model is unavailable.
+
+## Notes / updates
+
+- 2026-07-14 — LUM-0074's first real-vendor gate passed on exact 2-speaker public ground truth:
+  local **1.000** B-cubed F1 versus Soniox **0.826** and Speechmatics **1.000**. The server,
+  dashboard, and desktop plumbing is already present, so the remaining implementation is the
+  authoritative default change to `local`, a forward database migration for existing deployments,
+  explicit vendor rollback coverage, and a fresh managed desktop verification.
+- 2026-07-14 — **Default flip implemented and regression-tested.** Shared config/profile schemas,
+  billing catalog/merge fallback, new-plan dashboard drafts, seed data, and the desktop's no-config
+  runtime fallback now select `local`. Migration `0016_speaker_identity_source_local_default.sql`
+  promotes existing guarded-default rows. Explicit `vendor` values still win at env, user, global,
+  or plan scope and are labelled as rollback controls in the dashboard. Green verification:
+  shared-contracts **39**, billing-core **74**, dashboard **53**, API **257**, desktop identity resolver
+  **8**, live transcript buffer **18**, dashboard/shared/billing typechecks, Biome, `cargo fmt`, and
+  `cargo check`. The real-vendor gate was rerun after the flip and passed unchanged for both vendors.
+  Remaining before Done: apply migration in the target environment and capture a managed desktop
+  session showing `speaker identity source: LOCAL`, then switch to vendor and verify rollback.

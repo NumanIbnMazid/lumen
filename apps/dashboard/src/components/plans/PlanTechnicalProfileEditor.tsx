@@ -330,14 +330,14 @@ export function PlanTechnicalProfileEditor({
 
         <FormField
           label="Speaker identity source"
-          hint="vendor = cloud ASR diarization labels; local = on-device acoustic pipeline (vendor-independent). Keep vendor until the DER gate (LUM-0074) clears local-first for this plan."
+          hint="Local is the DER-gated default and consolidates vendor label churn on device. Vendor remains available as an immediate rollback."
         >
           <Select
             value={draft.speakerIdentitySource}
             onChange={(e) => set({ speakerIdentitySource: e.target.value })}
           >
-            <option value="vendor">Vendor diarization labels</option>
-            <option value="local">Local acoustic engine (vendor-independent)</option>
+            <option value="local">Local acoustic engine (recommended)</option>
+            <option value="vendor">Vendor diarization labels (rollback)</option>
           </Select>
         </FormField>
 

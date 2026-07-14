@@ -1,6 +1,6 @@
 # LUM-0098 — In-browser live-session simulator + live UI/UX flaw pass
 
-**Status:** In Progress — simulator landed + first flaw fixed (iter 33); harness reusable for all live-UI QA
+**Status:** In Progress — simulator landed; live-vendor visual stability pass underway
 **Track:** desktop-quality
 **Priority:** P2
 **Owner:** Unassigned
@@ -39,7 +39,33 @@ component so only it re-renders at the ~10 Hz heartbeat, not the whole page. Ver
 ## Acceptance
 - [x] Live UI exercisable in a plain browser via a synthetic streaming session.
 - [x] At least one real live UI/UX flaw found + fixed with the harness (elapsed timer).
+- [x] Pulse identifies Soniox (and all known live vendors) instead of showing an em dash.
 - [ ] Follow-up live-UI passes (active-speaker pulse, long-name/overflow, partial-tail flicker, RTL) as time allows.
+
+## Live-vendor visual pass (2026-07-14)
+
+- Real Soniox replay exposed a Pulse header regression: the active backend rendered as `—` because Pulse
+  maintained a stale three-vendor switch. Pulse now uses the shared `vendorLabel` mapping already covered
+  by the Soniox vendor-indicator regression test, preventing the two surfaces from drifting again.
+- The same replay exposed a partial-tail jump: after a Soniox final flush, relay partials omitted token
+  timing and Pulse rendered the new tail at `00:00` even 51 seconds into the meeting. Normalized partial
+  frames now carry provisional `startMs`/`endMs`; both relay and BYOK Soniox paths resolve partial speaker
+  chrome from the local acoustic timeline in local-first mode instead of creating vendor-label identities.
+- Caption rendering already isolates high-frequency partial text into an imperative text-span patch and
+  keeps session-sticky speaker numbering. Assigned-name refreshes use a narrow speaker fingerprint rather
+  than rebuilding the transcript at partial cadence. This is the intended no-jump/no-name-flicker path and
+  remains in the live fixture QA checklist.
+- A reused Pulse webview could retain the previous recording's event meeting id while the recording
+  singleton already held the new id. The sticky-numbering hook then appended new voices after the old
+  session, visibly starting a fresh meeting at Speaker 3–6. Pulse now prefers the authoritative active
+  recording id, clears its event hint on stop, and has a focused resolver regression test. Rebuilt
+  Speechmatics replay starts cleanly at Speaker 1 and finishes Speaker 1/2/3.
+- Low-evidence first-speech fragments now render as **Identifying…** and are excluded from speaker chips
+  and counts until confirmed. This removes the most damaging visual false positive without guessing a
+  previous speaker or deleting evidence. Native Soniox and Speechmatics screenshots showed stable vendor
+  labels, monotonic timestamps, no `00:00` reset, and no numbered-label flicker after the fixes.
+- Remaining visual acceptance: inspect the rebuilt native Pulse with long names, rapid speaker turns,
+  partial-to-final boundaries, manual scroll-away/rejoin, pause/resume, and both vendor routes.
 
 ## Notes
 - Synthetic only — never a substitute for the owner-gated live-vendor DER verification (LUM-0088/0090).

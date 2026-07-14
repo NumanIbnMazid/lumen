@@ -25,6 +25,10 @@ export interface Speaker {
   createdAt?: number;
 }
 
+export function speakerIsProvisional(speaker: Speaker): boolean {
+  return (speaker.matchSource ?? speaker.match_source ?? '').toLowerCase() === 'provisional';
+}
+
 /**
  * Structural equality on the fields we actually render. The backend
  * occasionally re-emits identical speaker lists (during live recording,
@@ -74,11 +78,11 @@ export function speakerListsEqual(a: Speaker[], b: Speaker[]): boolean {
 }
 
 export function useSpeakers(meetingId: string | null) {
-  const [speakers, setSpeakers] = useState<Speaker[]>([]);
+  const [rawSpeakers, setRawSpeakers] = useState<Speaker[]>([]);
 
   useEffect(() => {
     if (!meetingId) {
-      setSpeakers([]);
+      setRawSpeakers([]);
       return;
     }
     let cancelled = false;
@@ -88,7 +92,7 @@ export function useSpeakers(meetingId: string | null) {
       invoke<Speaker[]>('speakers_list', { meeting_id: meetingId, meetingId })
         .then((rows) => {
           if (cancelled) return;
-          setSpeakers((prev) => (speakerListsEqual(prev, rows) ? prev : rows));
+          setRawSpeakers((prev) => (speakerListsEqual(prev, rows) ? prev : rows));
         })
         .catch(() => {});
     };
@@ -118,24 +122,33 @@ export function useSpeakers(meetingId: string | null) {
     };
   }, [meetingId]);
 
+  const speakers = useMemo(
+    () => rawSpeakers.filter((speaker) => !speakerIsProvisional(speaker)),
+    [rawSpeakers]
+  );
+
   const speakerMap = useMemo(() => {
     const map = new Map<string, string>();
-    for (const s of speakers) {
+    for (const s of rawSpeakers) {
+      if (speakerIsProvisional(s)) {
+        map.set(s.id, 'Identifying…');
+        continue;
+      }
       const name = s.name?.trim();
       // Only assigned names — raw diarization labels (S1, S2) belong in
       // `speaker.label` and are rendered as "Speaker N" via speakerCaptionName.
       if (name) map.set(s.id, name);
     }
     return map;
-  }, [speakers]);
+  }, [rawSpeakers]);
 
   const speakerStatusMap = useMemo(() => {
     const map = new Map<string, SpeakerRecognitionStatus>();
-    for (const s of speakers) {
+    for (const s of rawSpeakers) {
       map.set(s.id, speakerRecognitionStatus(s.matchSource ?? s.match_source));
     }
     return map;
-  }, [speakers]);
+  }, [rawSpeakers]);
 
   return { speakers, speakerMap, speakerStatusMap };
 }

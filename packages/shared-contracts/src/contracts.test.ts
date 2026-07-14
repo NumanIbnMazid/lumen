@@ -60,6 +60,13 @@ describe('config contracts', () => {
     expect(EffectiveManagedConfig.parse(config)).toEqual(config);
   });
 
+  it('defaults speaker identity to the DER-gated local engine', () => {
+    expect(
+      EffectiveManagedConfig.parse({ ...config, speakerIdentitySource: undefined })
+        .speakerIdentitySource
+    ).toBe('local');
+  });
+
   it('rejects maxSpeakers out of range', () => {
     expect(() => EffectiveManagedConfig.parse({ ...config, maxSpeakers: 99 })).toThrow();
   });
@@ -77,6 +84,13 @@ describe('config contracts', () => {
 describe('plan revision contract', () => {
   it('parses a valid revision', () => {
     expect(PlanRevision.parse(planRevision).planSlug).toBe('pro');
+  });
+
+  it('defaults a plan profile to local speaker identity', () => {
+    const technical = { ...planRevision.technical, speakerIdentitySource: undefined };
+    expect(PlanRevision.parse({ ...planRevision, technical }).technical.speakerIdentitySource).toBe(
+      'local'
+    );
   });
 
   it('rejects a negative price', () => {

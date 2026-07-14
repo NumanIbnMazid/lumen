@@ -52,7 +52,7 @@ const emptyTechnicalDraft = (): PlanTechnicalDraft => ({
   maxSpeakers: '8',
   speakerThreshold: '0.82',
   acousticMatchThreshold: '0.45',
-  speakerIdentitySource: 'vendor',
+  speakerIdentitySource: 'local',
   postMeetingBatchEnabled: false,
 });
 

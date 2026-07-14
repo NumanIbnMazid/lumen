@@ -1,6 +1,6 @@
 # LUM-0090 — Soniox live transcription latency spikes to 8-9s (target: realtime)
 
-**Status:** In Review
+**Status:** In Progress
 **Track:** desktop-quality
 **Priority:** P0
 **Owner:** Unassigned
@@ -78,6 +78,47 @@ Verification:
 - `pnpm --filter @lumen/desktop typecheck`; biome clean on the touched component
 
 Remaining (unchanged, still owner-gated): a real live session + dashboard vendor switch to read the arrival-vs-lag split; then, if arrival lag dominates, extend the split to explicit relay-side receive/vendor-final/relay-outbound timestamps (`relay/live-relay.ts`) to pin the exact upstream hop.
+
+## Native labelled vendor A/B (2026-07-14)
+
+The owner-gated path is now exercised end to end: dashboard route v16 Soniox → v17 Speechmatics,
+real desktop Record/Stop controls, and the same public VoxConverse `cqfmj.wav` streamed at real-time
+pace through `LUMEN_TEST_AUDIO_FILE`. Stored commit timestamps provide a reproducible approximation
+of speech-end → committed-final delay on the recording clock:
+
+- Soniox: 40 finalized rows; **0.77 s min / 4.15 s mean / 5.39 s max**.
+- Speechmatics: 225 word-level finalized rows; **2.56 s min / 2.73 s mean / 4.17 s max**.
+- A shorter Soniox `fuzfh` run: 10 rows; **0.77 s min / 2.91 s mean / 4.96 s max**.
+
+This confirms that the current experience is not realtime for either vendor. Speechmatics improves
+mean and peak on the long fixture, but its best first committed word is later and neither route meets
+the ~1.5 s acceptance bar. The arrival gauge and the stored commit calculation agree that the
+dominant remaining latency is upstream finalization/commit cadence, not local ONNX throughput.
+Next: add relay-in/vendor-final/relay-out timestamps for Soniox and an equivalent direct receive
+timestamp for Speechmatics, then render stable partials rather than waiting for committed finals.
+
+## Owner regression: mid-session 60-second Soniox stall (2026-07-14 14:48–14:54)
+
+The prior native A/B did not exercise a long enough uninterrupted relay session to expose the
+release-blocking failure the owner captured. The persisted 320.223 s session
+`d11259ad-2962-4f14-b494-7f8229475042` proves the failure independently of the UI:
+
+- Finals through audio 164.040 s committed within 0.79–5.41 s of their audio end.
+- The next final (audio 166.740–170.460 s) did not commit until session 233.336 s: **62.88 s late**.
+- Delivery then resumed from the old vendor clock and remained **53.30–64.30 s behind** through the
+  final persisted row at audio 263.160 s / session 319.230 s. The final ~57 s of the recording never
+  reached a committed transcript row before stop.
+- `arrival lag` and embedding-worker `caption lag` are identical throughout the failure. This
+  exonerates local segmentation/embedding and proves the deficit exists at the relay final commit.
+- Six visible speaker ids were persisted for the owner-observed session, so delayed/sparse acoustic
+  evidence compounds the speaker-count defect tracked by LUM-0103.
+
+The root-cause investigation is therefore reopened. The current relay discards Soniox's explicit
+`final_audio_proc_ms` and `total_audio_proc_ms` progress fields, so it cannot distinguish vendor
+processing stall from finalization stall or enforce a realtime recovery policy. The next slice must
+first lock this exact healthy→stall→recovery shape in tests, retain the progress clocks across the
+relay boundary, and use Soniox's documented manual-finalization control only when finalized audio
+falls behind. A long (≥5 minute) real-time replay is required before this ticket can return to review.
 
 ## ⚠️ Inference EXONERATED (RTF benchmark, iter 1 loopdriver) — re-open on the vendor/uplink path
 
@@ -167,6 +208,58 @@ dominant hop (shared root cause with LUM-0089 — see its clock-desync analysis)
 ## Acceptance
 - [x] End-to-end caption lag instrumented + surfaced (tap-vs-vendor gauge). *(per-hop split still TODO)*
 - [x] Commit-side per-hop split instrumented + logged: worker-independent arrival-lag gauge at `push_final_segment` uses the tap stream clock (all vendors) to separate vendor/relay/uplink finalization lag from on-device embedding backlog; surfaced as the "arrival" pill + `[live-final]` WARN. *(explicit relay-internal receive/vendor/outbound timestamps still TODO — do them only if the owner run shows arrival lag dominates.)*
-- [ ] Reproduced + measured on the LUM-0088 harness; dominant stall hop identified.
+- [x] Reproduced + measured from the owner's persisted 320 s session; the stall is upstream of the
+  desktop final-commit seam. Relay-in vs Soniox processing vs Soniox finalization still requires the
+  vendor progress clocks.
+- [x] Reproduced and compared through dashboard → desktop on identical labelled audio; vendor-level commit latency measured for Soniox and Speechmatics.
 - [ ] Steady-state Soniox live lag within ~1.5s of Speechmatics; no recurring multi-second spikes.
 - [ ] Owner live verify.
+
+## Progress 2026-07-14 — labelled relay stall reproduced and transport backlog fixed
+
+The exact debug bundle (single verified process, `LUMEN_TEST_AUDIO_FILE`) replayed public
+VoxConverse `cqfmj.wav` through dashboard policy v20 with Soniox. Before the fix, the relay
+tracked real time for ~55 s, then its sent-audio clock slowed, the 2 s queue saturated, and
+arrival lag grew from 10.7 s to 21.1 s by 82.8 s while 13.8 s of audio was discarded. This
+reproduces the owner's mid-session stop/old-transcript failure with vendor progress clocks.
+
+Root cause: the Soniox pump sent only one 120 ms packet per 100 ms timer tick and reset its
+schedule from wall time after every send. Event-loop delay accumulated, so effective throughput
+fell below capture rate. The pump now drains bounded bursts whenever `WebSocket.bufferedAmount`
+permits, retaining a strict socket cap and 2 s streaming queue. Drop warnings are aggregated
+instead of logging every 20 ms frame. Cold negotiation gets a bounded 5 s queue so a normal
+2–3 s handshake does not delete the beginning of a meeting.
+
+Post-fix, the same labelled stream ran 129 s: relay queue stayed at 0.8–0.9 s (startup offset),
+Soniox processing stayed ~0.2 s behind, and no additional audio was dropped or backlog accumulated.
+Soniox's documented lower-latency endpoint profile (level 2, sensitivity 0.3, 1500 ms cap) is now
+sent on relay and direct paths. Continuous-speech *stable finals* still trail by ~5.6–6.0 s because
+Soniox keeps ~4.1 s provisional; live partials remain the realtime UI path. This is now a bounded
+vendor finalization limitation, not the former growing 54–64 s transport failure.
+
+Verification: API relay tests **7/7**, API typecheck and Biome pass; desktop `cargo check` and
+`cargo fmt --check` pass; dashboard Soniox route and real desktop Record/Stop were used for the
+labelled replay.
+
+## Progress 2026-07-14 — cold-start burst saturation reproduced
+
+A rebuilt native replay with dashboard polling active exposed a second transport failure mode.
+Preserving five seconds during negotiation and draining it immediately could fill the WebSocket's
+hidden buffer; effective upstream throughput then fell to ~0.35× realtime and the strict live queue
+began dropping audio. This is distinct from the original reset-from-now timer drift.
+
+The pump now uses deadline-anchored 1.2× pacing (120 ms audio per 100 ms), permits at most three
+catch-up packets after an event-loop stall, retains explicit socket backpressure, and restores the
+two-second cold cap. This preserves bounded recovery headroom without either accumulated timer drift
+or an unrestricted handshake burst.
+
+## Progress 2026-07-14 — revised cold-load native soak passed
+
+The rebuilt exact macOS bundle replayed all 114.944 s of labelled `cqfmj.wav` through dashboard
+policy v22 Soniox while dashboard/API polling remained active. Relay queue held at **0.4–0.5 s**,
+Soniox processing at **~0.2 s**, and dropped audio stayed fixed at **0.4 s startup**; sent and total
+audio clocks remained aligned through the end, with no recurrent queue growth or mid-session stall.
+At recording 66 s the visible partial carried timestamp 1:03 (about **3 s** behind live), while stable
+finals alternated between near-zero and **~4.1 s** vendor finality. The session persisted only two
+recognised dominant speakers and no provider-namespace ghosts. The former 54–64 s runaway transport
+lag is closed; Soniox's bounded stable-final window and owner microphone verification remain open.

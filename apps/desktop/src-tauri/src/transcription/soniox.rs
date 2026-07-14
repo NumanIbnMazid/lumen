@@ -231,12 +231,15 @@ async fn stream_once(
     let mut config = json!({
         "api_key": api_key,
         "model": SONIOX_MODEL,
-        "audio_format": "s16le",
+        "audio_format": "pcm_s16le",
         "sample_rate": 16000,
         "num_channels": 1,
         "enable_speaker_diarization": true,
         "enable_language_identification": true,
         "enable_endpoint_detection": true,
+        "endpoint_latency_adjustment_level": 2,
+        "endpoint_sensitivity": 0.3,
+        "max_endpoint_delay_ms": 1500,
     });
     // A configured language biases recognition; "auto"/none lets Soniox
     // auto-detect and code-switch across languages (multilingual-first).
@@ -451,6 +454,9 @@ async fn receive_loop(
 
         // Provisional (non-final) text for the live partial caption.
         let mut partial_tail = String::new();
+        let mut partial_tail_start_ms = None;
+        let mut partial_tail_end_ms = None;
+        let mut partial_tail_speaker = None;
         let mut saw_final_token = false;
 
         if let Some(tokens) = v.get("tokens").and_then(|t| t.as_array()) {
@@ -498,6 +504,15 @@ async fn receive_loop(
                     }
                 } else {
                     partial_tail.push_str(tok_text);
+                    if partial_tail_start_ms.is_none() {
+                        partial_tail_start_ms = tok.get("start_ms").and_then(|m| m.as_i64());
+                    }
+                    if let Some(end) = tok.get("end_ms").and_then(|m| m.as_i64()) {
+                        partial_tail_end_ms = Some(end);
+                    }
+                    if speaker.is_some() {
+                        partial_tail_speaker = speaker;
+                    }
                 }
             }
         }
@@ -509,13 +524,17 @@ async fn receive_loop(
         // Emit a live partial = confirmed-but-unflushed text + provisional tail.
         let partial_text = format!("{}{}", seg.text, partial_tail);
         if !partial_text.trim().is_empty() {
-            let speaker_id = resolve_partial_speaker(live_buffer.as_ref(), seg.speaker.as_deref());
+            let (start_ms, end_ms) =
+                partial_timing(&seg, partial_tail_start_ms, partial_tail_end_ms);
+            let partial_speaker = seg.speaker.as_deref().or(partial_tail_speaker.as_deref());
+            let speaker_id =
+                resolve_partial_speaker(live_buffer.as_ref(), partial_speaker, start_ms, end_ms);
             let _ = app.emit(
                 "transcript-partial",
                 PartialEvent {
                     meeting_id: meeting_id.clone(),
-                    start_ms: seg.start_ms.unwrap_or(0),
-                    end_ms: seg.end_ms.unwrap_or(0),
+                    start_ms,
+                    end_ms,
                     text: partial_text.trim().to_string(),
                     language: seg.language.clone().unwrap_or_else(|| "en".to_string()),
                     speaker_id,
@@ -531,14 +550,27 @@ async fn receive_loop(
     }
 }
 
+fn partial_timing(
+    seg: &SegmentAccum,
+    provisional_start_ms: Option<i64>,
+    provisional_end_ms: Option<i64>,
+) -> (i64, i64) {
+    let start_ms = seg.start_ms.or(provisional_start_ms).unwrap_or(0);
+    let end_ms = provisional_end_ms.or(seg.end_ms).unwrap_or(start_ms);
+    (start_ms, end_ms)
+}
+
 fn resolve_partial_speaker(
     live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
     label: Option<&str>,
+    start_ms: i64,
+    end_ms: i64,
 ) -> Option<String> {
-    match (live_buffer, label) {
-        (Some(buf), Some(label)) => buf.observe_partial_label(label).map(|r| r.cluster_id),
-        _ => None,
+    let buf = live_buffer?;
+    if buf.local_first() {
+        return buf.local_speaker_at(start_ms, end_ms);
     }
+    label.and_then(|label| buf.observe_partial_label(label).map(|r| r.cluster_id))
 }
 
 /// Commit the accumulated segment to the live buffer + emit `transcript-segment`.
@@ -623,6 +655,27 @@ mod tests {
         assert!(
             !should_flush_final_run(&seg, false),
             "partials alone never force a final flush"
+        );
+    }
+
+    #[test]
+    fn provisional_tail_keeps_live_timing_after_final_flush() {
+        let seg = SegmentAccum::default();
+        assert_eq!(
+            partial_timing(&seg, Some(45_120), Some(46_040)),
+            (45_120, 46_040)
+        );
+
+        let seg = SegmentAccum {
+            text: "confirmed".into(),
+            start_ms: Some(40_000),
+            end_ms: Some(44_900),
+            speaker: Some("1".into()),
+            language: Some("en".into()),
+        };
+        assert_eq!(
+            partial_timing(&seg, Some(45_120), Some(46_040)),
+            (40_000, 46_040)
         );
     }
 }

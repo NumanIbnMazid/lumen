@@ -53,6 +53,11 @@ describe('speakerDisplay', () => {
     expect(speakerCaptionName('sp-1', map, ['sp-1', 'sp-2'])).toBe('Alice');
   });
 
+  it('keeps a low-evidence startup voice in an identifying state', () => {
+    const provisional = speaker({ id: 'startup', match_source: 'provisional' });
+    expect(speakerChipLabel(provisional, ['startup'])).toBe('Identifying…');
+  });
+
   it('labels an unassigned live row as identifying instead of a numbered speaker', () => {
     expect(speakerCaptionName(null, new Map(), [])).toBe('Identifying…');
   });

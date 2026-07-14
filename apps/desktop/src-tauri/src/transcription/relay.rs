@@ -225,7 +225,10 @@ async fn stream_once(
 
     tokio::select! {
         _ = &mut send => {
-            let _ = tokio::time::timeout(Duration::from_millis(1500), &mut recv).await;
+            // The zero-length PCM frame asks the API relay to drain its bounded
+            // upstream queue and wait for Soniox `finished`. A 1.5s cutoff lost
+            // valid tail finals whenever the vendor was a few seconds behind.
+            let _ = tokio::time::timeout(Duration::from_millis(8_000), &mut recv).await;
             if *stop_signal.borrow() { Ok(StreamExit::Stopped) } else { Ok(StreamExit::ConnectedThenClosed) }
         }
         recv_res = &mut recv => {
@@ -256,7 +259,8 @@ async fn send_audio_loop(
 
     loop {
         if *stop_signal.borrow() {
-            let _ = ws_tx.close().await;
+            let _ = ws_tx.send(Message::Binary(Vec::new())).await;
+            let _ = ws_tx.flush().await;
             return Ok(());
         }
         if frame_samples > 0 {
@@ -284,7 +288,8 @@ async fn send_audio_loop(
             biased;
             changed = stop_signal.changed() => {
                 if changed.is_err() || *stop_signal.borrow() {
-                    let _ = ws_tx.close().await;
+                    let _ = ws_tx.send(Message::Binary(Vec::new())).await;
+                    let _ = ws_tx.flush().await;
                     return Ok(());
                 }
             }
@@ -322,7 +327,7 @@ async fn receive_loop(
             Err(_) => continue,
         };
         match v.get("t").and_then(|t| t.as_str()).unwrap_or("") {
-            "partial" => emit_partial(&app, &meeting_id, &v),
+            "partial" => emit_partial(&app, &meeting_id, live_buffer.as_ref(), &v),
             "final" => commit_final(&app, &meeting_id, live_buffer.as_ref(), &v),
             "error" => {
                 let m = v
@@ -336,24 +341,39 @@ async fn receive_loop(
     }
 }
 
-fn emit_partial(app: &tauri::AppHandle, meeting_id: &str, v: &Value) {
+fn emit_partial(
+    app: &tauri::AppHandle,
+    meeting_id: &str,
+    live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
+    v: &Value,
+) {
     let txt = v.get("text").and_then(|t| t.as_str()).unwrap_or("").trim();
     if txt.is_empty() {
         return;
     }
+    let start_ms = v.get("startMs").and_then(|m| m.as_i64()).unwrap_or(0);
+    let end_ms = v.get("endMs").and_then(|m| m.as_i64()).unwrap_or(start_ms);
+    let vendor_speaker = v.get("speaker").and_then(|s| s.as_str());
+    let speaker_id = live_buffer.and_then(|buf| {
+        if buf.local_first() {
+            buf.local_speaker_at(start_ms, end_ms)
+        } else {
+            vendor_speaker.and_then(|label| buf.observe_partial_label(label).map(|r| r.cluster_id))
+        }
+    });
     let _ = app.emit(
         "transcript-partial",
         PartialEvent {
             meeting_id: meeting_id.to_string(),
-            start_ms: 0,
-            end_ms: 0,
+            start_ms,
+            end_ms,
             text: txt.to_string(),
             language: v
                 .get("language")
                 .and_then(|l| l.as_str())
                 .unwrap_or("en")
                 .to_string(),
-            speaker_id: None,
+            speaker_id,
             server_emitted_at_ms: wall_clock_ms(),
         },
     );
@@ -376,6 +396,54 @@ fn commit_final(
         .and_then(|l| l.as_str())
         .map(str::to_string);
     let speaker = v.get("speaker").and_then(|s| s.as_str());
+
+    if let Some(progress) = v.get("progress") {
+        let relay_audio_ms = progress
+            .get("relayAudioReceivedMs")
+            .and_then(|n| n.as_i64())
+            .unwrap_or(0);
+        let upstream_audio_ms = progress
+            .get("upstreamAudioSentMs")
+            .and_then(|n| n.as_i64())
+            .unwrap_or(relay_audio_ms);
+        let upstream_queue_ms = progress
+            .get("upstreamQueueMs")
+            .and_then(|n| n.as_i64())
+            .unwrap_or(0);
+        let dropped_audio_ms = progress
+            .get("droppedAudioMs")
+            .and_then(|n| n.as_i64())
+            .unwrap_or(0);
+        let final_audio_ms = progress
+            .get("finalAudioProcMs")
+            .and_then(|n| n.as_i64())
+            .unwrap_or(0);
+        let total_audio_ms = progress
+            .get("totalAudioProcMs")
+            .and_then(|n| n.as_i64())
+            .unwrap_or(0);
+        let ingress_lag_ms = relay_audio_ms.saturating_sub(upstream_audio_ms);
+        let processing_lag_ms = upstream_audio_ms.saturating_sub(total_audio_ms);
+        let finalization_lag_ms = total_audio_ms.saturating_sub(final_audio_ms);
+        if ingress_lag_ms >= 500
+            || processing_lag_ms >= 2_000
+            || finalization_lag_ms >= 2_000
+            || dropped_audio_ms > 0
+        {
+            log::warn!(
+                "[relay-progress] queue {:.1}s · vendor {:.1}s · finality {:.1}s · dropped {:.1}s (relay {}ms, sent {}ms, total {}ms, final {}ms, buffered {}ms)",
+                ingress_lag_ms as f64 / 1_000.0,
+                processing_lag_ms as f64 / 1_000.0,
+                finalization_lag_ms as f64 / 1_000.0,
+                dropped_audio_ms as f64 / 1_000.0,
+                relay_audio_ms,
+                upstream_audio_ms,
+                total_audio_ms,
+                final_audio_ms,
+                upstream_queue_ms
+            );
+        }
+    }
 
     let Some(buf) = live_buffer else {
         return;

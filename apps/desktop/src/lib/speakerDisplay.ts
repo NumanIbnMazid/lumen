@@ -1,4 +1,4 @@
-import type { Speaker } from '../hooks/useSpeakers.js';
+import { type Speaker, speakerIsProvisional } from '../hooks/useSpeakers.js';
 
 export type SpeakerMatchStatus = 'auto' | 'manual' | 'unknown';
 
@@ -96,6 +96,7 @@ export function speakerIsUnidentified(speaker: Speaker): boolean {
 
 /** Chip / caption label — "Speaker 1" for unnamed, display name otherwise. */
 export function speakerChipLabel(speaker: Speaker, order: string[]): string {
+  if (speakerIsProvisional(speaker)) return 'Identifying…';
   if (!speakerIsUnidentified(speaker)) return speakerDisplayName(speaker);
   const idx = order.indexOf(speaker.id);
   return idx >= 0 ? `Speaker ${idx + 1}` : speaker.label;
