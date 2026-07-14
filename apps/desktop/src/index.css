@@ -160,20 +160,6 @@ body.pulse-window #root {
   .pulse-hud-provider {
     display: none;
   }
-
-  .pulse-full-controls {
-    padding-inline: 0.75rem;
-  }
-
-  .pulse-full-controls button {
-    min-width: 2.5rem;
-    justify-content: center;
-    padding-inline: 0.7rem;
-  }
-
-  .pulse-full-controls button span {
-    display: none;
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {

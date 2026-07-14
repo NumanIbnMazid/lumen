@@ -424,58 +424,83 @@ export function Pulse() {
       style={{ color: 'var(--lumen-text-primary)' }}
     >
       <>
-        {showRecordingChrome ? (
-          <div className="shrink-0">
-            {/* ── Header: status dot + label + timer + close ── */}
-            <div className="flex items-center justify-between px-5 py-3">
-              <div className="flex flex-col gap-1">
-                <div className="flex items-center gap-2.5">
-                  <StatusDot
-                    status={
-                      isStopping ? 'stopping' : isIdle ? 'idle' : isPaused ? 'paused' : 'recording'
-                    }
-                  />
-                  <span className="text-sm font-semibold tracking-tight">
+        {/* The transport HUD is invariant: expanding Details/Captions never replaces it. */}
+        <div className="pulse-hud shrink-0">
+          <div className="flex h-[68px] min-w-0 items-center gap-2 px-3">
+            <div className="flex min-w-0 flex-1 items-center gap-2.5">
+              <StatusDot
+                status={
+                  isStopping ? 'stopping' : isIdle ? 'idle' : isPaused ? 'paused' : 'recording'
+                }
+              />
+              <div className="min-w-0">
+                <div className="flex min-w-0 items-baseline gap-2">
+                  <span className="pulse-hud-status truncate text-xs font-semibold tracking-tight">
                     {isStopping ? 'Stopping…' : isIdle ? 'Idle' : isPaused ? 'Paused' : 'Recording'}
+                  </span>
+                  <span
+                    className="font-mono text-[17px] font-semibold tabular-nums leading-none"
+                    style={{ color: 'var(--lumen-text-primary)' }}
+                  >
+                    {mins}:{secs}
                   </span>
                 </div>
                 <span
-                  className="w-fit rounded-md px-2 py-0.5 text-[10px] font-medium uppercase tracking-[0.16em]"
-                  style={{
-                    background: 'var(--lumen-glass-fill-strong)',
-                    border: '1px solid var(--lumen-glass-border)',
-                    color: 'var(--lumen-text-tertiary)',
-                  }}
+                  className="pulse-hud-provider mt-1 block max-w-28 truncate text-[9px] font-semibold uppercase tracking-[0.13em]"
+                  style={{ color: 'var(--lumen-text-muted)' }}
                 >
                   {transcriptionBackendLabel}
                 </span>
               </div>
-              <div className="flex items-center gap-3">
-                <span
-                  className="font-mono text-[22px] font-semibold tabular-nums leading-none"
-                  style={{
-                    color:
-                      isStopping || isIdle
-                        ? 'var(--lumen-text-muted)'
-                        : 'var(--lumen-text-primary)',
-                  }}
-                >
-                  {mins}:{secs}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => void minimizeAndFocusMain()}
-                  aria-label="Minimize"
-                  className="lumen-interactive-hover flex h-6 w-6 items-center justify-center rounded-md"
-                  style={{ color: 'var(--lumen-text-muted)' }}
-                >
-                  <MinimizeIcon />
-                </button>
-              </div>
             </div>
 
+            <div className="flex shrink-0 items-center gap-1">
+              <CompactCtrlButton
+                onClick={() => void toggleMute()}
+                ariaLabel={muted ? 'Unmute microphone' : 'Mute microphone'}
+                active={muted}
+                disabled={isStopping}
+              >
+                {muted ? <MutedIcon /> : <MicIcon />}
+              </CompactCtrlButton>
+              <CompactCtrlButton
+                onClick={() => void (isPaused ? resume() : pause())}
+                ariaLabel={isPaused ? 'Resume recording' : 'Pause recording'}
+                disabled={isStopping || isIdle}
+              >
+                {isPaused ? <PlayIcon /> : <PauseIcon />}
+              </CompactCtrlButton>
+              <CompactCtrlButton
+                onClick={() =>
+                  void (isIdle ? invoke<void>('hide_pulse_window').catch(() => {}) : stop())
+                }
+                ariaLabel={isIdle ? 'Close Pulse' : 'Stop recording'}
+                danger={!isIdle}
+                disabled={isStopping}
+              >
+                {isIdle ? <CloseIcon /> : <StopIcon />}
+              </CompactCtrlButton>
+              <CompactCtrlButton
+                onClick={() => void minimizeAndFocusMain()}
+                ariaLabel="Minimize Pulse"
+              >
+                <MinimizeIcon />
+              </CompactCtrlButton>
+            </div>
+          </div>
+          <div className="pulse-signal-track" aria-hidden="true">
+            <span
+              style={{
+                transform: `scaleX(${isPaused || isStopping || isIdle ? 0 : Math.max(0.04, Math.min(1, audioLevel * 3))})`,
+              }}
+            />
+          </div>
+        </div>
+
+        {showRecordingChrome ? (
+          <div className="shrink-0">
             {/* ── Waveform ── */}
-            <div className="px-5 pb-3">
+            <div className="px-5 pt-3 pb-3">
               <div
                 className="flex items-end gap-[2px] h-14 w-full rounded-xl px-2 py-1.5"
                 style={{
@@ -526,45 +551,6 @@ export function Pulse() {
                 </div>
               </div>
             )}
-
-            {/* ── Divider ── */}
-            <div className="mx-5 mb-3 h-px" style={{ background: 'var(--lumen-glass-border)' }} />
-
-            {/* ── Controls ── */}
-            <div className="pulse-full-controls flex items-center gap-2 px-5 pb-2">
-              <CtrlButton
-                onClick={() => void toggleMute()}
-                ariaLabel={muted ? 'Unmute' : 'Mute'}
-                active={muted}
-                disabled={isStopping}
-              >
-                {muted ? <MutedIcon /> : <MicIcon />}
-                <span>{muted ? 'Unmute' : 'Mute'}</span>
-              </CtrlButton>
-
-              <CtrlButton
-                onClick={() => void (isPaused ? resume() : pause())}
-                ariaLabel={isPaused ? 'Resume' : 'Pause'}
-                disabled={isStopping || isIdle}
-              >
-                {isPaused ? <PlayIcon /> : <PauseIcon />}
-                <span>{isPaused ? 'Resume' : 'Pause'}</span>
-              </CtrlButton>
-
-              <div className="flex-1" />
-
-              <CtrlButton
-                onClick={() =>
-                  void (isIdle ? invoke<void>('hide_pulse_window').catch(() => {}) : stop())
-                }
-                ariaLabel={isIdle ? 'Close window' : 'Stop recording'}
-                danger={!isIdle}
-                disabled={isStopping}
-              >
-                {isIdle ? <CloseIcon /> : <StopIcon />}
-                <span>{isIdle ? 'Close' : 'Stop'}</span>
-              </CtrlButton>
-            </div>
 
             {/* Saved prefs from the sidebar (system audio may change mid-session) */}
             <div
@@ -651,86 +637,7 @@ export function Pulse() {
               ) : null}
             </div>
           </div>
-        ) : (
-          <div className="pulse-hud shrink-0">
-            <div className="flex h-[68px] min-w-0 items-center gap-2 px-3">
-              <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                <StatusDot
-                  status={
-                    isStopping ? 'stopping' : isIdle ? 'idle' : isPaused ? 'paused' : 'recording'
-                  }
-                />
-                <div className="min-w-0">
-                  <div className="flex min-w-0 items-baseline gap-2">
-                    <span className="pulse-hud-status truncate text-xs font-semibold tracking-tight">
-                      {isStopping
-                        ? 'Stopping…'
-                        : isIdle
-                          ? 'Idle'
-                          : isPaused
-                            ? 'Paused'
-                            : 'Recording'}
-                    </span>
-                    <span
-                      className="font-mono text-[17px] font-semibold tabular-nums leading-none"
-                      style={{ color: 'var(--lumen-text-primary)' }}
-                    >
-                      {mins}:{secs}
-                    </span>
-                  </div>
-                  <span
-                    className="pulse-hud-provider mt-1 block max-w-28 truncate text-[9px] font-semibold uppercase tracking-[0.13em]"
-                    style={{ color: 'var(--lumen-text-muted)' }}
-                  >
-                    {transcriptionBackendLabel}
-                  </span>
-                </div>
-              </div>
-
-              {/* A div avoids fieldset's intrinsic min-content width, which clips HUD controls. */}
-              <div className="flex shrink-0 items-center gap-1">
-                <CompactCtrlButton
-                  onClick={() => void toggleMute()}
-                  ariaLabel={muted ? 'Unmute microphone' : 'Mute microphone'}
-                  active={muted}
-                  disabled={isStopping}
-                >
-                  {muted ? <MutedIcon /> : <MicIcon />}
-                </CompactCtrlButton>
-                <CompactCtrlButton
-                  onClick={() => void (isPaused ? resume() : pause())}
-                  ariaLabel={isPaused ? 'Resume recording' : 'Pause recording'}
-                  disabled={isStopping || isIdle}
-                >
-                  {isPaused ? <PlayIcon /> : <PauseIcon />}
-                </CompactCtrlButton>
-                <CompactCtrlButton
-                  onClick={() =>
-                    void (isIdle ? invoke<void>('hide_pulse_window').catch(() => {}) : stop())
-                  }
-                  ariaLabel={isIdle ? 'Close Pulse' : 'Stop recording'}
-                  danger={!isIdle}
-                  disabled={isStopping}
-                >
-                  {isIdle ? <CloseIcon /> : <StopIcon />}
-                </CompactCtrlButton>
-                <CompactCtrlButton
-                  onClick={() => void minimizeAndFocusMain()}
-                  ariaLabel="Minimize Pulse"
-                >
-                  <MinimizeIcon />
-                </CompactCtrlButton>
-              </div>
-            </div>
-            <div className="pulse-signal-track" aria-hidden="true">
-              <span
-                style={{
-                  transform: `scaleX(${isPaused || isStopping || isIdle ? 0 : Math.max(0.04, Math.min(1, audioLevel * 3))})`,
-                }}
-              />
-            </div>
-          </div>
-        )}
+        ) : null}
 
         {liveCaptionsWarning ? (
           <PulsePlanNotice message={liveCaptionsWarning} onDismiss={dismissLiveCaptionsWarning} />
@@ -832,54 +739,6 @@ function StatusDot({ status }: { status: 'recording' | 'paused' | 'stopping' | '
       className="h-2.5 w-2.5 rounded-full shrink-0"
       style={{ background: 'var(--lumen-text-muted)' }}
     />
-  );
-}
-
-function CtrlButton({
-  onClick,
-  ariaLabel,
-  active,
-  danger,
-  disabled,
-  children,
-}: {
-  onClick: () => void;
-  ariaLabel: string;
-  active?: boolean;
-  danger?: boolean;
-  disabled?: boolean;
-  children: React.ReactNode;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      aria-label={ariaLabel}
-      disabled={disabled}
-      className={[
-        'flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium transition-all',
-        disabled ? 'cursor-not-allowed opacity-35' : 'cursor-pointer active:scale-95',
-        active ? '' : danger ? 'lumen-danger-hover' : 'lumen-interactive-hover',
-      ].join(' ')}
-      style={{
-        ...(active
-          ? {
-              background: 'color-mix(in srgb, var(--lumen-accent-from) 22%, transparent)',
-              color: 'var(--lumen-accent-from)',
-            }
-          : danger
-            ? {
-                color: 'var(--lumen-status-live-text)',
-                backgroundColor: 'var(--lumen-status-live-bg)',
-              }
-            : { color: 'var(--lumen-text-secondary)' }),
-        border: `1px solid ${
-          danger ? 'var(--lumen-status-live-border)' : 'var(--lumen-glass-border)'
-        }`,
-      }}
-    >
-      {children}
-    </button>
   );
 }
 
