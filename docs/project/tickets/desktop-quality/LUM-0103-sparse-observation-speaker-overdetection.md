@@ -156,6 +156,20 @@ Added engine-level regression tests locking these invariants at the new cell: `s
 
 ## Notes / updates
 
+- 2026-07-14 — Native labelled 20-reader replay was repeated through both
+  dashboard routes using the same 160-second public LibriSpeech stress fixture.
+  Speechmatics session `7e21df2b-524f-4eb0-9808-fa3a8b99c029` and Soniox session
+  `3643a41e-8c8b-4018-bb33-637d88190460` did not create a cascade of persisted
+  phantom identities during the observed first minute. Soniox ended with four
+  confirmed active voices and one 0.4-second unassigned fragment; the fragment
+  remains deliberately unassigned rather than being guessed as the preceding
+  speaker. The dashboard route was restored to Speechmatics (policy v25) after
+  the A/B test. This is a precision observation, not a 20-speaker recall pass.
+- 2026-07-14 — Fixed a local-first attribution race in which equally-overlapping
+  rolling acoustic windows could select older evidence, and prevented a later
+  local window from overwriting an already-attributed final. Focused live-buffer
+  suite: 24/24 green. The 20-reader offline gate remains 20/20, B3-F1 1.000.
+
 - 2026-07-14 — High-cardinality live replay added to the release evidence. An
   official CC-BY LibriSpeech `test-clean` fixture was generated from 20 distinct
   reader IDs (8 s sequential turns, 160 s total); the exact local acoustic gate

@@ -37,12 +37,16 @@ export function stableSpeakerOrder(speakers: Speaker[]): string[] {
  */
 export function speakerNumberingOrder(
   speakers: Speaker[],
-  transcriptSpeakerIds: Array<string | null | undefined>
+  transcriptSpeakerIds: Array<string | null | undefined>,
+  provisionalSpeakerIds: ReadonlySet<string> = new Set()
 ): string[] {
   const order = stableSpeakerOrder(speakers);
   const seen = new Set(order);
   for (const sid of transcriptSpeakerIds) {
-    if (!sid || seen.has(sid)) continue;
+    // Startup hypotheses are intentionally visible as "Identifying…", but
+    // they are not yet people. Letting one enter the sticky order permanently
+    // reserves Speaker 1 when the hypothesis is later discarded.
+    if (!sid || provisionalSpeakerIds.has(sid) || seen.has(sid)) continue;
     seen.add(sid);
     order.push(sid);
   }

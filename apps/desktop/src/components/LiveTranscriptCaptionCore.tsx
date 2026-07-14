@@ -81,11 +81,12 @@ export const LiveTranscriptCaptionCore = memo(function LiveTranscriptCaptionCore
   // line, even before the debounced speaker-strip refresh lands.
   const partialSpeakerId = partialStructure?.speakerId ?? partialStructure?.speaker_id ?? null;
   const snapshotOrder = useMemo(() => {
-    return speakerNumberingOrder(liveSpeakers.speakers, [
-      ...speakerOrder(finalSentences),
-      partialSpeakerId,
-    ]);
-  }, [finalSentences, liveSpeakers.speakers, partialSpeakerId]);
+    return speakerNumberingOrder(
+      liveSpeakers.speakers,
+      [...speakerOrder(finalSentences), partialSpeakerId],
+      liveSpeakers.provisionalSpeakerIds
+    );
+  }, [finalSentences, liveSpeakers.speakers, liveSpeakers.provisionalSpeakerIds, partialSpeakerId]);
   // Session-sticky: once numbered, a speaker keeps their "Speaker N" even when
   // a backend fork/merge/evidence-filter reshuffles the snapshot (LUM-0055).
   const order = useStickySpeakerNumbering(meetingId, snapshotOrder);

@@ -6,6 +6,7 @@ import {
   resolveTailViewState,
   sentencesWithPartial,
   tailPrefixCount,
+  tailScrollFollowKey,
 } from './transcriptTailView.js';
 
 const finals: Sentence[] = [
@@ -204,5 +205,22 @@ describe('resolveTailViewState', () => {
     expect(sentencesWithPartial(finals, partial)).toEqual(
       mergePartialIntoSentences(finals, partial)
     );
+  });
+});
+
+describe('tailScrollFollowKey', () => {
+  it('does not move the viewport when the current partial only gains a speaker', () => {
+    const provisional = resolveTailViewState([], {
+      ...partial,
+      speaker_id: null,
+      text: 'Good morning',
+    });
+    const attributed = resolveTailViewState([], {
+      ...partial,
+      speaker_id: 'sp1',
+      text: 'Good morning',
+    });
+
+    expect(tailScrollFollowKey(0, 0, attributed)).toBe(tailScrollFollowKey(0, 0, provisional));
   });
 });

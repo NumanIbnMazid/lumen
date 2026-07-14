@@ -127,6 +127,14 @@ export function useSpeakers(meetingId: string | null) {
     [rawSpeakers]
   );
 
+  // Keep the provisional identity state available to transcript numbering.
+  // The visible speaker list intentionally filters these rows, but their ids
+  // can still arrive on a live partial before the hypothesis is confirmed.
+  const provisionalSpeakerIds = useMemo(
+    () => new Set(rawSpeakers.filter(speakerIsProvisional).map((speaker) => speaker.id)),
+    [rawSpeakers]
+  );
+
   const speakerMap = useMemo(() => {
     const map = new Map<string, string>();
     for (const s of rawSpeakers) {
@@ -150,5 +158,5 @@ export function useSpeakers(meetingId: string | null) {
     return map;
   }, [rawSpeakers]);
 
-  return { speakers, speakerMap, speakerStatusMap };
+  return { speakers, provisionalSpeakerIds, speakerMap, speakerStatusMap };
 }

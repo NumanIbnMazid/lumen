@@ -191,8 +191,10 @@ impl LiveTranscriptBuffer {
     }
 
     /// The LOCAL acoustic cluster with the greatest time-overlap of
-    /// `[start_ms, end_ms]` (LUM-0073a1) — the basis for attributing a vendor
-    /// text final to who actually spoke, independent of the vendor's label.
+    /// `[start_ms, end_ms]` (LUM-0073a1) — ties go to the newest observation,
+    /// because it supersedes a stale rolling context at the same time range.
+    /// This is the basis for attributing a vendor text final to who actually
+    /// spoke, independent of the vendor's label.
     /// `None` when no local segment overlaps (silence, or before the first
     /// embedding lands): callers fall back to the vendor label.
     pub fn local_speaker_at(&self, start_ms: i64, end_ms: i64) -> Option<String> {
@@ -203,7 +205,7 @@ impl LiveTranscriptBuffer {
         let mut best: Option<(i64, &str)> = None;
         for seg in t.iter() {
             let overlap = (end_ms.min(seg.end_ms) - start_ms.max(seg.start_ms)).max(0);
-            if overlap > 0 && best.as_ref().is_none_or(|(b, _)| overlap > *b) {
+            if overlap > 0 && best.as_ref().is_none_or(|(b, _)| overlap >= *b) {
                 best = Some((overlap, seg.cluster_id.as_str()));
             }
         }
@@ -466,11 +468,20 @@ impl LiveTranscriptBuffer {
             if row.end_ms <= context_start_ms || row.start_ms >= context_end_ms {
                 continue;
             }
+            // Local-first text begins explicitly unassigned. Once one acoustic
+            // window has supplied a physical owner, later overlapping windows
+            // are only supplementary evidence for other still-unassigned rows;
+            // they must not churn a committed row back to an older/mixed span.
+            // Engine merges and explicit user corrections use their dedicated
+            // paths and remain able to rewrite speaker ownership.
+            if row.speaker_id.is_some() {
+                continue;
+            }
             let mut best: Option<(i64, &str)> = None;
             for local in &timeline {
                 let overlap =
                     (row.end_ms.min(local.end_ms) - row.start_ms.max(local.start_ms)).max(0);
-                if overlap > 0 && best.as_ref().is_none_or(|(amount, _)| overlap > *amount) {
+                if overlap > 0 && best.as_ref().is_none_or(|(amount, _)| overlap >= *amount) {
                     best = Some((overlap, local.cluster_id.as_str()));
                 }
             }
@@ -1121,6 +1132,52 @@ mod tests {
         g.record_local_speaker_segment(100, 100, "cX".into());
         g.record_local_speaker_segment(0, 100, "".into());
         assert_eq!(g.local_speaker_at(0, 200), None);
+    }
+
+    #[test]
+    fn local_first_prefers_newest_equal_overlap_evidence() {
+        // LUM-0103 high-cardinality replay: rolling contexts overlap. When an
+        // old window and a newer window both fully cover a final, the newer
+        // observation must win; otherwise stale identity survives into the
+        // persisted transcript even though the live engine has found a change.
+        let b = LiveTranscriptBuffer::new("m-local-freshness".into());
+        b.set_local_first(true);
+        b.record_local_speaker_segment(0, 8_000, "old".into());
+        b.record_local_speaker_segment(2_000, 6_000, "new".into());
+        assert_eq!(b.local_speaker_at(3_000, 5_000).as_deref(), Some("new"));
+        let (row, _) = b.push_final_segment(3_000, 5_000, "turn".into(), None, None, None);
+
+        let (_, reassigned) = b.attribute_segments_to_local_speakers_in_range(0, 8_000);
+        assert_eq!(reassigned, 1);
+        let stored = b
+            .snapshot_segments()
+            .into_iter()
+            .find(|segment| segment.id == row.id)
+            .expect("committed final");
+        assert_eq!(stored.speaker_id.as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn local_first_does_not_rewrite_an_already_attributed_final() {
+        // A later rolling window is supplementary evidence, not permission to
+        // relabel text that already has a local acoustic owner. Rewriting these
+        // rows was the high-cardinality persistence collapse: stale overlapping
+        // windows repeatedly pulled later transcript rows back to one cluster.
+        let b = LiveTranscriptBuffer::new("m-local-sticky".into());
+        b.set_local_first(true);
+        b.record_local_speaker_segment(0, 5_000, "first".into());
+        let (row, _) = b.push_final_segment(1_000, 4_000, "turn".into(), None, None, None);
+        let _ = b.attribute_segments_to_local_speakers_in_range(0, 5_000);
+
+        b.record_local_speaker_segment(0, 5_000, "later-window".into());
+        let (_, rewritten) = b.attribute_segments_to_local_speakers_in_range(0, 5_000);
+        assert_eq!(rewritten, 0);
+        let stored = b
+            .snapshot_segments()
+            .into_iter()
+            .find(|segment| segment.id == row.id)
+            .expect("committed final");
+        assert_eq!(stored.speaker_id.as_deref(), Some("first"));
     }
 
     #[test]
