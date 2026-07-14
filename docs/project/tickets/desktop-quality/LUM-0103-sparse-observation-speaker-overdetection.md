@@ -213,3 +213,18 @@ Added engine-level regression tests locking these invariants at the new cell: `s
   only **3 covered reference speakers**. Kept this as ignored-harness-only (`pyannote-padded` /
   `pyannote-padded-dense`) evidence; no product wiring. Next lever: select sparse candidate windows by
   acoustic novelty/change confidence rather than emitting every dense subwindow.
+- 2026-07-14 — Acoustic novelty/change selection was measured and rejected rather than promoted: it
+  preserved `fuzfh` at 3/3 but remained 3/4 on `cqfmj`. Primary-source review showed why: powerset
+  activity masks do not separate simultaneous voices in the same mono samples. Official NVIDIA
+  Streaming Sortformer v2.1 was then run locally (RTF 0.015–0.019) and passed `fuzfh` 3/3, but its raw
+  probabilities stayed near zero for `cqfmj`'s hidden `spk02`; default output was 3 with a tail phantom.
+  Offline Sortformer v1 also failed at 2/4. Both are rejected for product wiring.
+- 2026-07-14 — Selective separation proved the missing evidence is recoverable. SpeechBrain SepFormer
+  WHAMR-16k separated the 99–112 s unresolved region at RTF 0.352 CPU / 0.336 MPS. Lumen's production
+  ResNet34 embedder measured the separated sources at cosine **0.215** (distinct); one source matched a
+  clean `spk01` span at **0.592**, while the other formed the new identity, yielding exactly two
+  clusters `[2,1]` at the locked 0.45 floor. This is an asynchronous oracle, not a live fix: 13 s takes
+  about 4.5 s to process and broader windows over-split separation artifacts. Next: prototype a
+  precision-gated unresolved-overlap trigger plus provisional UI state and bounded async separation;
+  require paired 3/3 + 4/4 live gates before product integration. Architecture and citations:
+  `docs/project/research/overlap-aware-real-time-diarization-architecture-2026-07-14.md`.
