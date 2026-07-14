@@ -156,6 +156,15 @@ Added engine-level regression tests locking these invariants at the new cell: `s
 
 ## Notes / updates
 
+- 2026-07-14 — Fresh owner Speechmatics session
+  `cf5d3938-61da-4351-9c04-d47823f1cfed` reproduced **7 visible acoustic identities for 4
+  reported speakers**. The engine created 23 raw acoustic clusters and consolidated many, but seven
+  retained transcript evidence. One retained identity owned only two word fragments / 1.04 seconds
+  in the middle of “does anybody have…”, proving that the startup-only provisional gate is too
+  narrow. A precision-first general single-turn gate is in progress: short anonymous local
+  hypotheses remain unnumbered until independent transcript-turn evidence confirms them. This does
+  not lower the calibrated acoustic threshold or merge distinct confirmed speakers.
+
 - 2026-07-14 — Exact YouTube A/B isolated Soniox's fifth visible speaker to a
   single 2.7-second startup cluster (`A1`, one persisted segment); the other
   four clusters align with the four working-reference voices. The existing
@@ -317,3 +326,12 @@ Added engine-level regression tests locking these invariants at the new cell: `s
   Speaker 1/2/3 numbering. Soniox replay `7b20e579-4c0a-4280-b361-4d48ca774cb2` persisted only the two
   dominant recognised rows and left the unresolved 1.2 s closing tag unassigned rather than inventing
   a third person. `cqfmj` recall remains **2/4**, so the ticket stays In Progress.
+- 2026-07-14 — The final precision gate is evidence-based rather than duration-only:
+  a general anonymous hypothesis with one acoustic embedding and no independent
+  transcript-turn support remains provisional. A first assignment is immediate,
+  but changing an already-rendered first-window assignment requires two supporting
+  rolling windows. The same multilingual expert-labelled `fuzfh` fixture completed
+  at exactly **3/3** through both Soniox (`e7bd1b07…`) and Speechmatics
+  (`23bc2440…`), without relaxing the acoustic match threshold. This directly
+  covers the one-embedding phantom shape from the owner's 4→7 session; the hard
+  four-speaker overlap fixture remains a separate recall failure at 2/4.

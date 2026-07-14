@@ -508,7 +508,7 @@ async fn stream_once(
         );
         diarization_cfg["speakers"] = Value::Array(speakers_payload);
     }
-    // `operating_point` comes from signed managed config (or local BYOK settings),
+    // The model comes from signed managed config (or local BYOK settings),
     // validated by `SpeechmaticsStreamer::new`. Plan defaults can still choose
     // enhanced for stronger cross-session speaker identifiers, but the runtime
     // must honor the signed value it displays to users/admins.
@@ -523,23 +523,13 @@ async fn stream_once(
 
     ws_tx
         .send(Message::Text(
-            json!({
-                "message": "StartRecognition",
-                "audio_format": {
-                    "type": "raw",
-                    "encoding": "pcm_s16le",
-                    "sample_rate": 16000
-                },
-                "transcription_config": {
-                    "language": primary,
-                    "operating_point": effective_operating_point,
-                    "diarization": "speaker",
-                    "speaker_diarization_config": diarization_cfg,
-                    "enable_partials": true,
-                    "max_delay": max_delay,
-                    "max_delay_mode": max_delay_mode.as_str()
-                }
-            })
+            start_recognition_message(
+                primary,
+                effective_operating_point,
+                diarization_cfg,
+                max_delay,
+                max_delay_mode.as_str(),
+            )
             .to_string(),
         ))
         .await
@@ -617,6 +607,35 @@ async fn stream_once(
     let _ = send_handle.await;
 
     recv_result
+}
+
+/// Current Speechmatics realtime handshake. `operating_point` is deprecated
+/// by the vendor; using `model` makes the signed dashboard choice explicit in
+/// job metadata and avoids a server-side fallback being billed as enhanced.
+fn start_recognition_message(
+    language: &str,
+    model: &str,
+    diarization_cfg: Value,
+    max_delay: f64,
+    max_delay_mode: &str,
+) -> Value {
+    json!({
+        "message": "StartRecognition",
+        "audio_format": {
+            "type": "raw",
+            "encoding": "pcm_s16le",
+            "sample_rate": 16000
+        },
+        "transcription_config": {
+            "language": language,
+            "model": model,
+            "diarization": "speaker",
+            "speaker_diarization_config": diarization_cfg,
+            "enable_partials": true,
+            "max_delay": max_delay,
+            "max_delay_mode": max_delay_mode
+        }
+    })
 }
 
 /// Drains the audio ring buffer into Speechmatics. Owns the WebSocket sink
@@ -1886,6 +1905,22 @@ mod tests {
             "enhanced"
         );
         assert_eq!(make_streamer("", "speed").operating_point, "enhanced");
+    }
+
+    #[test]
+    fn start_recognition_uses_current_model_field_for_dashboard_mode() {
+        let payload = start_recognition_message(
+            "en",
+            "standard",
+            json!({ "get_speakers": true }),
+            1.5,
+            "fixed",
+        );
+        let config = &payload["transcription_config"];
+        assert_eq!(config["model"], "standard");
+        assert!(config.get("operating_point").is_none());
+        assert_eq!(config["max_delay"], 1.5);
+        assert_eq!(config["speaker_diarization_config"]["get_speakers"], true);
     }
 
     #[test]

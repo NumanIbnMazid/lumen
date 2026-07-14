@@ -59,9 +59,14 @@ are recorded in the fixture registry and the linked research reports.
 | Soniox deadline relay | `96584ecf-ef38-49b4-bf34-cc243734ebd7` | 5.92 / 7.32 s | 5 raw before final startup guard | All 134.7 s delivered; steady queue 0.02–0.10 s, only 0.62 s cold-start drop. |
 | Soniox TLS-jitter full soak | `1bf3af2c-3020-4af9-8c3b-92a833b4988a` | 6.17 / 9.46 s | 4 reference voices + one 2.7 s raw warm-up split | Full 135 s replay delivered; queue 0–0.10 s, wire 0 s, startup drop fixed at 0.88 s under dashboard polling. |
 | Soniox rebuilt startup-guard smoke | `54e9d897-1fa2-4773-a28c-6f7256971489` | 5.94 / 6.32 s | 1/1 through 00:40 | Live rendered one continuous Speaker 1; save persisted one person. Overlapping windows on the same startup turn no longer confirm a phantom. |
+| Soniox final precision-gate replay | `e7bd1b07-dbaf-48c7-beb8-f0e8857ff47e` | 6.06 / 7.30 s | **3/3** | Same 26.048 s multilingual labelled fixture; 15 segments, zero unresolved, stable three-speaker rail. |
+| Speechmatics current-model replay | `23bc2440-ff2b-42b0-9441-2248357c6656` | 2.84 / 4.23 s | **3/3** | Same fixture through real Start/Stop; 40 word finals. One contiguous 520 ms stop-tail arrived after the final acoustic window and drove the stop-time adjacency regression/fix. |
+| Speechmatics final rebuilt acceptance | `5bac26fa-9239-4f65-b5f2-1391b8f6e2c7` | 2.67 / 4.11 s | **3/3** | 42 word finals, zero unresolved. Pulse rendered three stable speaker-turn rows; current `model` handshake returned no `invalid_model`/`invalid_config`. |
 
 The final dashboard state is Speechmatics primary with Soniox fallback, routing
-policy v33.
+policy v35. Local and signed managed configuration both select `standard`.
+Speechmatics StartRecognition now uses the current `model: "standard"` field
+(regression-tested) instead of deprecated `operating_point`.
 
 ## Product decisions and release gates
 
@@ -76,6 +81,9 @@ policy v33.
   its next row at 01:17 only for a real pause, already labelled QA Speaker Y.
 - A provisional startup hypothesis displays as `Identifying…` and does not
   reserve `Speaker 1`, enter speaker counts, or invent a persistent identity.
+- At Stop, a still-unassigned fragment contiguous within 750 ms of one resolved
+  neighbour inherits that speaker. A fragment between two different speakers or
+  across a real pause remains ambiguous; Lumen does not guess across a boundary.
 - Soniox meeting mode keeps endpoint detection off because the aggressive
   voice-agent preset visibly fragments sentences and sacrifices diarization
   context. Realtime reading uses partials; stable finals remain a measured gap.

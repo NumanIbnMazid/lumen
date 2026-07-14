@@ -27,6 +27,28 @@ settled at **2/4 speakers**, missing two brief interjection identities. The smal
 correct **3/3** after rolling local acoustic backfill. Full evidence and remaining count-recall work
 are tracked in LUM-0090 and LUM-0103. This is meaningful progress, not a perfection claim.
 
+The dashboard-to-desktop Speechmatics mode path was also re-audited after the owner observed
+“enhanced” jobs despite a signed `standard` setting. The local cache and runtime selection are
+standard. The WebSocket handshake now uses the current `model` field rather than deprecated
+`operating_point`, with an exact payload regression so the selected dashboard model is
+unambiguous in Speechmatics job metadata. Soniox is already on
+`stt-rt-v5` with endpoint detection disabled for meeting-quality diarization.
+
+The rebuilt native A/B then replayed the identical expert-labelled 26.048 s
+English/Spanish fixture through real Start/Stop. Soniox settled at 3/3 with zero
+unresolved fragments (15 finals, 6.06/7.30 s mean/max final arrival); Speechmatics
+settled at 3/3 (40 word finals, 2.84/4.23 s). Speechmatics exposed one final 520 ms
+tail word that arrived after the acoustic worker drained. Stop-time reconciliation
+now attaches only a temporally contiguous orphan to its resolved neighbour and
+preserves ambiguity between different speakers. The dashboard route was restored
+to Speechmatics primary / Soniox fallback at policy v35.
+
+Final rebuilt acceptance session `5bac26fa-9239-4f65-b5f2-1391b8f6e2c7`
+repeated the Speechmatics path after the stop-tail review fix: the live Pulse
+showed exactly three stable Speaker 1/2/3 turns, and persistence contained 42
+word finals, **3/3 speakers, zero unresolved**, with 2.67/4.11 s mean/max final
+arrival. No `invalid_model` or `invalid_config` response was logged.
+
 ## What's VERIFIED (offline, reproducible here)
 - **Multilingual diarization (seg=pyannote, on-device, `scripts/diarization-benchmark.sh`):** English-7
   **7=7 ✓**; Bengali-3 **3=3 ✓** (full window; a 120s cut under-counts by truncation); English-6 short-turn
