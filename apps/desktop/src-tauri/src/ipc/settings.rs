@@ -790,8 +790,25 @@ fn default_live_transcript_skip_to_live_enabled() -> bool {
     false
 }
 
+/// Hard cap on the uplink ring (seconds). Overflow DELETES the oldest audio, and
+/// deleted audio is unrecoverable: it never reaches the vendor (transcript hole)
+/// and never reaches the embedder (permanently lost speaker evidence, a
+/// no-compromise feature). Buffering, by contrast, is repayable — the streamers
+/// drain their whole backlog each pump, as fast as the socket accepts.
+///
+/// So this is sized to ABSORB an uplink stall rather than delete through it.
+/// 2.0s was far too tight: the relay demonstrably stalled for ~60s in the
+/// LUM-0107 incident, and any stall past 2s would have silently eaten the
+/// meeting. Matches the relay's own 60s queue for the same reason.
 fn default_live_transcript_uplink_max_seconds() -> f64 {
-    2.0
+    60.0
+}
+
+/// Exposed so `audio::buffer` can assert the shipped default actually absorbs a
+/// realistic uplink stall instead of deleting audio (LUM-0107).
+#[cfg(test)]
+pub(crate) fn test_default_uplink_max_seconds() -> f64 {
+    default_live_transcript_uplink_max_seconds()
 }
 
 fn default_live_transcript_skip_to_live_after_seconds() -> f64 {
@@ -842,7 +859,13 @@ pub fn normalize_live_transcript_uplink_max_seconds(raw: f64) -> f64 {
     if !raw.is_finite() || raw <= 0.0 {
         return default_live_transcript_uplink_max_seconds();
     }
-    raw.clamp(0.5, 10.0)
+    // Upper bound raised 10.0 -> 120.0 (LUM-0107). The old ceiling silently
+    // truncated ANY larger value — the ring could never hold more than 10s, so a
+    // longer uplink stall always ended in DELETED audio (transcript hole + lost
+    // speaker evidence), no matter what the user configured. Overflow past this
+    // still drops oldest, so the bound remains hard — just no longer tighter than
+    // the stalls we have actually observed (~60s in the owner's incident).
+    raw.clamp(0.5, 120.0)
 }
 
 pub fn normalize_live_transcript_skip_to_live_after_seconds(raw: f64) -> f64 {

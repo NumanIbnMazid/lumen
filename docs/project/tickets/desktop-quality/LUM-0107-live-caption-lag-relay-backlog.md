@@ -88,6 +88,26 @@ does not make it catch up — it just moves the same audio from the socket into 
 toward the overflow that DELETES audio. The 3s wire cap already bounds what can hide on the wire, so the
 gate would add drop-risk for no lag benefit. What was genuinely missing was *observability*, not control.
 
+## Desktop-side audio deletion (latent landmine, found + fixed 2026-07-14)
+Auditing the same class on the DESKTOP found the uplink ring was quietly deleting audio too:
+- `ring.trim_to_max_samples()` runs **unconditionally** in the pump loop — it is NOT gated by
+  `skip_to_live_enabled` (which is safely `false` by default). It caps the ring and `drain(..excess)`s the
+  oldest samples.
+- The trim **bypasses the tap**, so deleted samples reach neither the vendor (transcript hole) nor the
+  embedder (**permanently lost speaker evidence**).
+- Its return value was **discarded** in `soniox.rs`, `elevenlabs.rs` and `relay.rs` — only `speechmatics.rs`
+  logged it. So the owner's own vendor deleted audio *silently*, with no log, no metric, no surface.
+- The cap defaulted to **2.0s**, and `normalize_live_transcript_uplink_max_seconds` **clamped any value to
+  ≤10.0s** — a hidden ceiling that truncated even an explicit user setting. The relay stalled ~60s in this
+  incident, so any stall past 2s would have silently eaten the meeting. (It did not fire in the owner's
+  session — the tap tracked wall clock 1:1, proving nothing was trimmed — but tightening the relay's socket
+  cap makes desktop-side backpressure *more* likely, so this fix precedes that risk.)
+
+Fixed: default **2.0 → 60.0s**, clamp ceiling **10.0 → 120.0s**, and all four streamers now `warn` with the
+deleted duration + running total. Test `default_uplink_cap_absorbs_a_long_stall_without_deleting_audio`
+pins the property (a 45s stall must buffer, never delete) — it is what caught the hidden 10s clamp.
+Rust **591/591** (×3), clippy clean.
+
 ## Honest limits / open
 - [ ] **Owner live verify** — the decisive test. Cannot run headless (needs vendor creds + a real mic).
 - Recovery is bounded by **Soniox's own intake rate**, which we cannot exceed and have not measured. The

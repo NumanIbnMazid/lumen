@@ -121,6 +121,39 @@ impl AudioRingBuffer {
 mod tests {
     use super::AudioRingBuffer;
 
+    /// LUM-0107 — the uplink ring's overflow trim DELETES audio, and the trim
+    /// bypasses the tap, so those samples reach neither the vendor (transcript
+    /// hole) nor the embedder (permanently lost speaker evidence). The default cap
+    /// must therefore ABSORB a realistic uplink stall, not delete through it.
+    ///
+    /// The old 2.0s default could not: the relay stalled ~60s in the owner's
+    /// incident, so anything past 2s would have been silently eaten.
+    #[test]
+    fn default_uplink_cap_absorbs_a_long_stall_without_deleting_audio() {
+        const RATE: usize = 16_000; // uplink PCM is 16 kHz mono
+        let cap_seconds = crate::ipc::settings::test_default_uplink_max_seconds();
+        assert!(
+            cap_seconds >= 45.0,
+            "uplink cap {cap_seconds}s would DELETE audio during a realistic stall \
+             (transcript hole + lost speaker evidence)"
+        );
+
+        let ring = AudioRingBuffer::new();
+        let max_samples = (cap_seconds * RATE as f64) as usize;
+        // 45s of backlog — the stall measured in the owner's LUM-0107 incident.
+        ring.push(&vec![7i16; 45 * RATE]);
+        assert_eq!(
+            ring.trim_to_max_samples(max_samples),
+            0,
+            "a 45s stall must be buffered, never deleted"
+        );
+
+        // The bound is still hard: past the cap, oldest audio does go.
+        ring.push(&vec![7i16; 20 * RATE]);
+        assert!(ring.trim_to_max_samples(max_samples) > 0);
+        assert_eq!(ring.len(), max_samples);
+    }
+
     #[test]
     fn trim_to_max_drops_oldest() {
         let ring = AudioRingBuffer::new();

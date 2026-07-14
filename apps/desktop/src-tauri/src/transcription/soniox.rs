@@ -305,6 +305,8 @@ async fn send_audio_loop(
 ) -> Result<(), String> {
     let frame_samples = (FRAME_MS as f64 / 1000.0 * native_rate as f64) as usize;
     let max_ring_frames = seconds_to_frames(uplink.max_ring_seconds);
+    let mut dropped_uplink_samples: usize = 0;
+    let mut last_drop_log = std::time::Instant::now() - Duration::from_secs(1);
     let skip_threshold_frames = seconds_to_frames(uplink.skip_after_seconds);
     let skip_keep_frames = duration_ms_to_frames(uplink.skip_keep_ms as f64);
     let safety_wake = Duration::from_millis(SAFETY_WAKE_MS);
@@ -326,7 +328,24 @@ async fn send_audio_loop(
 
         if frame_samples > 0 {
             let max_ring_samples = frame_samples.saturating_mul(max_ring_frames);
-            ring.trim_to_max_samples(max_ring_samples);
+            // Overflow DELETES the oldest audio, and it is unrecoverable: the trim
+            // bypasses the tap, so those samples reach neither the vendor (transcript
+            // hole) nor the embedder (permanently lost speaker evidence). It must
+            // never be silent — this return value used to be discarded here, so the
+            // only vendor that reported it was Speechmatics (LUM-0107).
+            let trimmed = ring.trim_to_max_samples(max_ring_samples);
+            if trimmed > 0 {
+                dropped_uplink_samples += trimmed;
+                if last_drop_log.elapsed() >= Duration::from_secs(1) {
+                    log::warn!(
+                        "[soniox] uplink ring overflow: DELETED {:.2}s of audio (total {:.2}s) \
+                         — transcript hole + lost speaker evidence; the uplink cannot keep up",
+                        trimmed as f64 / native_rate as f64,
+                        dropped_uplink_samples as f64 / native_rate as f64
+                    );
+                    last_drop_log = std::time::Instant::now();
+                }
+            }
 
             let mut backlog_frames = ring.len() / frame_samples;
             if uplink.skip_to_live_enabled && backlog_frames >= skip_threshold_frames {

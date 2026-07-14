@@ -3136,7 +3136,14 @@ mod tests {
         let uplink = crate::ipc::settings::LiveTranscriptUplinkSettings::from_settings(
             &crate::ipc::settings::Settings::default(),
         );
-        assert!((uplink.max_ring_seconds - 2.0).abs() < f64::EPSILON);
+        // 2.0 -> 60.0 (LUM-0107). The ring's overflow trim DELETES the oldest audio
+        // and bypasses the tap, so it reaches neither the vendor (transcript hole)
+        // nor the embedder (permanently lost speaker evidence). The relay stalled
+        // ~60s in the owner's incident, so a 2s cap would have silently eaten the
+        // meeting. Buffering is repayable; deleting never is.
+        assert!((uplink.max_ring_seconds - 60.0).abs() < f64::EPSILON);
+        // skip-to-live stays DISARMED by default — it is the other audio-deleting path.
+        assert!(!uplink.skip_to_live_enabled);
         assert!((uplink.skip_after_seconds - 1.0).abs() < f64::EPSILON);
         assert_eq!(uplink.skip_keep_ms, 300);
     }
