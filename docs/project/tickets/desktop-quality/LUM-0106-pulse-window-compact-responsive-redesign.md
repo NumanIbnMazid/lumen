@@ -89,3 +89,7 @@ None.
 - 2026-07-14 — Implementation complete. At 320 px all four compact controls remain within the viewport;
   380 px restores status/vendor context. Details and captions independently expand, with no overflowing
   buttons. Minimize icon semantics corrected in both expanded chrome and captions-only header.
+- 2026-07-14 — Owner follow-up fixed: expanding Details previously replaced the compact HUD with legacy
+  full chrome, allowing transport controls to disappear on short windows. The HUD is now invariant and
+  pinned above every state; Details reveals only waveform and capture settings. Rechecked at 320 px and
+  in combined Details+Captions mode: all four controls stay at the top with zero viewport overflow.
