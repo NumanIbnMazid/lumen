@@ -22,6 +22,7 @@
     "tauri:setup": "cd apps/desktop && pnpm tauri info",
     "gen:bindings": "cd apps/desktop && cargo test",
     "dev:cloud": "bash scripts/dev-cloud.sh",
+    "stop:local": "bash scripts/stop-local.sh",
     "reset": "bash scripts/reset.sh",
     "changeset": "changeset",
     "version": "changeset version",

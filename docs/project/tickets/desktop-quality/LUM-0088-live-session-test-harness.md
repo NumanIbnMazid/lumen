@@ -68,6 +68,12 @@ relay reconnect / uplink stall. Split the harness accordingly:
 
 ## Notes / updates
 
+- 2026-07-14 — Added `scripts/stop-local.sh` (`pnpm stop:local`) for reliable
+  teardown between live-vendor replay runs. It covers API, dashboard, landing,
+  Vite fallback ports, and this checkout's debug/packaged desktop executable;
+  it verifies a listener's working directory before terminating it so an
+  unrelated local service is not stopped.
+
 - 2026-07-14 — Added an official-source fixture registry at
   `docs/project/testing/labelled-audio-fixture-registry.md`. The first
   high-cardinality real desktop replay used an inaudible dev-only file-as-mic
