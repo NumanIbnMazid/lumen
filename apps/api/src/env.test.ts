@@ -26,3 +26,10 @@ describe('loadEnv — language auto-detect opt-in (LUM-0051)', () => {
     }
   });
 });
+
+describe('loadEnv — local browser CORS defaults (LUM-0105)', () => {
+  it('allows both localhost and 127.0.0.1 dashboard origins by default', () => {
+    expect(loadEnv({} as NodeJS.ProcessEnv).corsOrigins).toContain('http://localhost:1440');
+    expect(loadEnv({} as NodeJS.ProcessEnv).corsOrigins).toContain('http://127.0.0.1:1440');
+  });
+});
