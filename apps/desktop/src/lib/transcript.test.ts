@@ -12,6 +12,7 @@ import {
   speakerColor,
   speakerPaletteSlot,
 } from './transcript.js';
+import { coalesceTrailingProvisionalTurn, resolveLiveTurnViewState } from './transcriptTailView.js';
 
 function P(
   payload: Partial<TranscriptSegment> & Pick<TranscriptSegment, 'id' | 'text'>
@@ -338,6 +339,199 @@ describe('appendSegmentsToSentences', () => {
     expect(next).toHaveLength(1);
     expect(next[0]?.text).toBe('Hello world.');
     expect(next[0]?.isComplete).toBe(true);
+  });
+
+  it('keeps punctuated Speechmatics word finals in one stable speaker turn', () => {
+    const segs = [
+      P({ id: 's1', text: "It's", speaker_id: 'sp1', start_ms: 0, end_ms: 1040 }),
+      P({ id: 's2', text: 'actually.', speaker_id: 'sp1', start_ms: 1040, end_ms: 1840 }),
+      P({ id: 's3', text: 'The next step', speaker_id: 'sp1', start_ms: 1840, end_ms: 2920 }),
+    ];
+
+    const grouped = groupIntoSentences(segs);
+    expect(grouped).toHaveLength(1);
+    expect(grouped[0]?.id).toBe('s1');
+    expect(grouped[0]?.text).toBe("It's actually. The next step");
+  });
+
+  it('starts a fresh turn for a real pause even when the speaker is unchanged', () => {
+    const grouped = groupIntoSentences([
+      P({ id: 's1', text: 'First thought.', speaker_id: 'sp1', start_ms: 0, end_ms: 1000 }),
+      P({ id: 's2', text: 'After the pause.', speaker_id: 'sp1', start_ms: 2800, end_ms: 3500 }),
+    ]);
+    expect(grouped.map((row) => row.id)).toEqual(['s1', 's2']);
+  });
+
+  it('bounds a long speaker turn at a punctuation boundary', () => {
+    const longSentence = `${'word '.repeat(75).trim()}.`;
+    const grouped = groupIntoSentences([
+      P({ id: 's1', text: longSentence, speaker_id: 'sp1', start_ms: 0, end_ms: 10_000 }),
+      P({
+        id: 's2',
+        text: 'A new paragraph.',
+        speaker_id: 'sp1',
+        start_ms: 10_100,
+        end_ms: 11_000,
+      }),
+    ]);
+    expect(grouped.map((row) => row.id)).toEqual(['s1', 's2']);
+  });
+});
+
+describe('resolveLiveTurnViewState', () => {
+  it('coalesces a trailing provisional final until its speaker is confirmed', () => {
+    const confirmed = S({
+      id: 'turn-1',
+      text: 'It will be moderated by NBC anchor Lester',
+      speakerId: 'sp1',
+      startMs: 18_000,
+      endMs: 45_000,
+    });
+    const provisional = S({
+      id: 'word-holt',
+      text: 'Holt',
+      speakerId: null,
+      startMs: 44_700,
+      endMs: 45_300,
+    });
+
+    expect(
+      coalesceTrailingProvisionalTurn([confirmed, provisional], (speakerId) => speakerId == null)
+    ).toEqual([
+      expect.objectContaining({
+        id: 'turn-1',
+        speakerId: 'sp1',
+        text: 'It will be moderated by NBC anchor Lester Holt',
+        endMs: 45_300,
+      }),
+    ]);
+  });
+
+  it('keeps the active final and its partial suffix in the same stable row', () => {
+    const finals = [
+      S({
+        id: 'turn-1',
+        text: 'Committed words.',
+        speakerId: 'sp1',
+        startMs: 0,
+        endMs: 1000,
+      }),
+    ];
+    const state = resolveLiveTurnViewState(
+      finals,
+      P({ id: 'partial:m', text: 'new words', speaker_id: 'sp1', start_ms: 1000, end_ms: 1500 })
+    );
+
+    expect(state.kind).toBe('append');
+    if (state.kind === 'append') {
+      expect(state.hideTrailingFinal).toBe(true);
+      expect(state.sentence.id).toBe('turn-1');
+      expect(state.sentence.text).toBe('Committed words. new words');
+      expect(state.committedPrefixText).toBe('Committed words.');
+    }
+  });
+
+  it('keeps a forward Speechmatics hypothesis in the current row until attribution finalizes', () => {
+    const finals = [
+      S({
+        id: 'turn-1',
+        text: 'The debate will take place',
+        speakerId: 'sp1',
+        startMs: 18_000,
+        endMs: 37_000,
+      }),
+    ];
+    const state = resolveLiveTurnViewState(
+      finals,
+      P({
+        id: 'partial:m',
+        text: 'for 90 minutes',
+        speaker_id: 'provisional-cluster',
+        start_ms: 0,
+        end_ms: 39_000,
+      })
+    );
+
+    expect(state).toMatchObject({
+      kind: 'append',
+      hideTrailingFinal: true,
+      sentence: {
+        id: 'turn-1',
+        speakerId: 'sp1',
+        text: 'The debate will take place for 90 minutes',
+      },
+    });
+  });
+
+  it('keeps the active final in the tail lane between partial updates', () => {
+    const final = S({
+      id: 'turn-1',
+      text: 'Committed words.',
+      speakerId: 'sp1',
+      startMs: 0,
+      endMs: 1000,
+    });
+    const state = resolveLiveTurnViewState([final], null);
+    expect(state).toMatchObject({
+      kind: 'append',
+      hideTrailingFinal: true,
+      sentence: { id: 'turn-1', text: 'Committed words.' },
+    });
+  });
+
+  it('drops a stale partial once its time range is already finalized', () => {
+    const final = S({
+      id: 'turn-1',
+      text: 'Committed words.',
+      speakerId: 'sp1',
+      startMs: 0,
+      endMs: 1500,
+    });
+    const state = resolveLiveTurnViewState(
+      [final],
+      P({ id: 'partial:m', text: 'words.', speaker_id: 'sp1', start_ms: 1000, end_ms: 1500 })
+    );
+    expect(state).toMatchObject({
+      kind: 'append',
+      hideTrailingFinal: true,
+      sentence: { id: 'turn-1', text: 'Committed words.' },
+    });
+  });
+
+  it('drops an untimed stale speaker echo even when the current turn is incomplete', () => {
+    const finals = [
+      S({
+        id: 'old-provisional',
+        text: 'Earlier hypothesis',
+        speakerId: 'cluster-pending',
+        startMs: 40_000,
+        endMs: 41_000,
+      }),
+      S({
+        id: 'turn-2',
+        text: 'Confirmed current turn',
+        speakerId: 'sp2',
+        startMs: 41_000,
+        endMs: 50_000,
+        isComplete: false,
+      }),
+    ];
+    const state = resolveLiveTurnViewState(
+      finals,
+      P({
+        id: 'partial:m',
+        text: 'stale echo',
+        speaker_id: 'cluster-pending',
+        start_ms: 0,
+        end_ms: 0,
+      })
+    );
+
+    expect(state).toMatchObject({
+      kind: 'append',
+      hideTrailingFinal: true,
+      sentence: { id: 'turn-2', text: 'Confirmed current turn' },
+    });
   });
 });
 

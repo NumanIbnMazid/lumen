@@ -68,6 +68,30 @@ component so only it re-renders at the ~10 Hz heartbeat, not the whole page. Ver
   partial-to-final boundaries, manual scroll-away/rejoin, pause/resume, and both vendor routes.
 
 ## Notes
+- 2026-07-14 — Speechmatics word-final UX root cause and fix. A 115.7 s owner
+  session produced 209 word-level finals (143 shorter than eight characters),
+  which the punctuation-based renderer expanded into 41 visual rows; the same
+  data needs about 16 bounded speaker-turn rows. Live grouping now splits only
+  on confirmed speaker changes, real pauses over 1.5 s, or a 360-character
+  safety bound. The newest committed turn remains in one stable tail lane while
+  partials grow, stale untimed speaker echoes are ignored, and a trailing
+  `Identifying…` word-final is visually coalesced until attribution is
+  confirmed. Focused transcript/tail/scroll coverage is 66/66 green.
+- 2026-07-14 — Rebuilt native Speechmatics replay with the labelled
+  VoxConverse `cqfmj.wav` fixture rendered the opening 49 seconds as two
+  readable QA Speaker X/Y blocks instead of punctuation/word rows. The replay
+  also exposed and drove the provisional-final/stale-echo cases above. Final
+  persisted run `2a384e23-f671-422f-b9db-431c48d18134` contained 226 word
+  finals, 2.42 s mean / 3.56 s max final arrival, and 2/4 confirmed speakers;
+  UI stability improved, while brief/overlapped-speaker recall remains a
+  separate P0 release gap.
+- 2026-07-14 — Final rebuilt acceptance replay covered the exact null-speaker
+  final shape that renders as `Identifying…`. At 00:58 the UI held two stable
+  QA Speaker X/Y blocks with no temporary third line; at 01:17 it showed a
+  legitimate third block only after a real >1.5 s same-speaker pause, labelled
+  QA Speaker Y immediately. The prior provisional line appeared/disappeared at
+  00:45–01:09 on the same fixture, so this is a direct before/after native
+  verification rather than a synthetic-only assertion.
 - 2026-07-14 — Native Soniox replay proved the remaining line jump: a committed
   00:22 row rendered, then vanished when a later partial continued it. The tail
   resolver intentionally hid punctuation-incomplete finals and moved their text
