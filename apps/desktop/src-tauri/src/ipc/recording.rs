@@ -488,6 +488,20 @@ fn pulse_target_width(current: f64, requested: f64) -> f64 {
     if requested > 0.0 { requested } else { current }.max(320.0)
 }
 
+#[cfg(target_os = "macos")]
+const PULSE_MIN_VERTICAL_FRAME_ALLOWANCE: f64 = 28.0;
+#[cfg(not(target_os = "macos"))]
+const PULSE_MIN_VERTICAL_FRAME_ALLOWANCE: f64 = 0.0;
+
+fn pulse_outer_dimension(
+    target_inner: f64,
+    current_inner: f64,
+    current_outer: f64,
+    minimum_frame_allowance: f64,
+) -> f64 {
+    target_inner + (current_outer - current_inner).max(minimum_frame_allowance)
+}
+
 /// Sets Pulse’s **inner** size from the frontend so hide/show layout toggles resize the window.
 /// (Frontend `getCurrentWindow().set_size` is ACL-scoped per window; `pulse` must appear in
 /// `capabilities` *and* this command works even if that list drifts.)
@@ -499,14 +513,53 @@ pub fn resize_pulse_window(app: tauri::AppHandle, width: f64, height: f64) -> Re
     // A non-positive width means "preserve the user's width". Expanding captions
     // must not undo the careful placement of this screen-sharing companion.
     let scale = w.scale_factor().map_err(|e| e.to_string())?;
-    let current = w
+    let current_inner = w
         .inner_size()
         .map_err(|e| e.to_string())?
         .to_logical::<f64>(scale);
-    let target_width = pulse_target_width(current.width, width);
-    let _ = w.set_min_size(Some(tauri::LogicalSize::new(320.0, 140.0)));
-    w.set_size(tauri::LogicalSize::new(target_width, height))
-        .map_err(|e| e.to_string())
+    let current_outer = w
+        .outer_size()
+        .map_err(|e| e.to_string())?
+        .to_logical::<f64>(scale);
+    let target_inner_width = pulse_target_width(current_inner.width, width);
+
+    // `WebviewWindow::set_size` applies the OUTER frame size, while Pulse.tsx
+    // measures and requests INNER webview content. Add the live frame delta so
+    // the macOS title bar (and Windows borders) never clips the disclosure strip
+    // or transport controls after expanding Details/Captions.
+    let target_outer_width = pulse_outer_dimension(
+        target_inner_width,
+        current_inner.width,
+        current_outer.width,
+        0.0,
+    );
+    // WKWebView reports equal inner/outer heights for this decorated window even
+    // though macOS still reserves 28 px for the native title bar. Keep that
+    // platform inset when the measured frame delta is zero.
+    let target_outer_height = pulse_outer_dimension(
+        height,
+        current_inner.height,
+        current_outer.height,
+        PULSE_MIN_VERTICAL_FRAME_ALLOWANCE,
+    );
+    let min_outer_width =
+        pulse_outer_dimension(320.0, current_inner.width, current_outer.width, 0.0);
+    let min_outer_height = pulse_outer_dimension(
+        140.0,
+        current_inner.height,
+        current_outer.height,
+        PULSE_MIN_VERTICAL_FRAME_ALLOWANCE,
+    );
+
+    let _ = w.set_min_size(Some(tauri::LogicalSize::new(
+        min_outer_width,
+        min_outer_height,
+    )));
+    w.set_size(tauri::LogicalSize::new(
+        target_outer_width,
+        target_outer_height,
+    ))
+    .map_err(|e| e.to_string())
 }
 
 /// Build the Pulse window. When `visible` is false the webview is created
@@ -616,7 +669,7 @@ pub fn focus_main_window(app: tauri::AppHandle) -> Result<(), String> {
 
 #[cfg(test)]
 mod pulse_layout_tests {
-    use super::pulse_target_width;
+    use super::{pulse_outer_dimension, pulse_target_width};
 
     #[test]
     fn pulse_resize_preserves_user_width_and_enforces_compact_floor() {
@@ -624,5 +677,14 @@ mod pulse_layout_tests {
         assert_eq!(pulse_target_width(517.0, 380.0), 380.0);
         assert_eq!(pulse_target_width(280.0, 0.0), 320.0);
         assert_eq!(pulse_target_width(517.0, 300.0), 320.0);
+    }
+
+    #[test]
+    fn pulse_resize_converts_requested_inner_size_to_outer_frame_size() {
+        assert_eq!(pulse_outer_dimension(320.0, 292.0, 320.0, 0.0), 348.0);
+        assert_eq!(pulse_outer_dimension(500.0, 292.0, 320.0, 0.0), 528.0);
+        assert_eq!(pulse_outer_dimension(380.0, 380.0, 380.0, 0.0), 380.0);
+        assert_eq!(pulse_outer_dimension(380.0, 400.0, 380.0, 0.0), 380.0);
+        assert_eq!(pulse_outer_dimension(320.0, 320.0, 320.0, 28.0), 348.0);
     }
 }

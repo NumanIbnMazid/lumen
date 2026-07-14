@@ -93,3 +93,11 @@ None.
   full chrome, allowing transport controls to disappear on short windows. The HUD is now invariant and
   pinned above every state; Details reveals only waveform and capture settings. Rechecked at 320 px and
   in combined Details+Captions mode: all four controls stay at the top with zero viewport overflow.
+- 2026-07-14 — Second owner follow-up reproduced natively: runtime `set_size` consumes an outer-window
+  height while React supplies measured inner-webview height. The macOS 28 px title bar therefore clipped
+  the bottom disclosure controls after Details expanded despite correct browser layout. Rust now measures
+  the live inner/outer frame delta and adds it on every resize (also covers Windows borders). WKWebView
+  reports a zero frame delta for this decorated window, so macOS additionally keeps the observed 28 px
+  native-title-bar allowance. Pure regression tests cover measured and platform-minimum conversion. A
+  freshly packaged debug app was exercised through compact → Details → Details+Captions plus pause/resume;
+  all four transport controls and both disclosure labels remained visible without clipping.
