@@ -1159,6 +1159,29 @@ pub async fn restore_session_from_disk() -> Result<(), String> {
 }
 
 #[cfg(test)]
+static TEST_SESSION_SERIAL: OnceLock<Mutex<()>> = OnceLock::new();
+
+/// Serializes the tests that mutate the process-global auth [`SESSION`].
+///
+/// The session is process-wide, but Rust runs tests in parallel — so without
+/// this, one test's `sign_out()` / seed lands inside another's act-assert
+/// window and it observes the wrong signed-in user. That made
+/// `list_meetings_hides_other_cloud_accounts_when_signed_in` fail
+/// nondeterministically (it saw "signed out", so `list_meetings` skipped its
+/// user filter and surfaced another account's meeting) — a flake that looks
+/// exactly like a cross-account data leak and would mask a real one.
+///
+/// Hold the guard for the WHOLE test body: `let _guard = test_session_lock();`
+/// Poison-resilient, so one panicking test cannot wedge every later one.
+#[cfg(test)]
+pub fn test_session_lock() -> std::sync::MutexGuard<'static, ()> {
+    TEST_SESSION_SERIAL
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
 pub fn test_reset_session_and_disk() {
     let _ = sign_out();
 }
@@ -1203,6 +1226,9 @@ mod cloud_api_access_token_tests {
 
     #[test]
     fn cloud_api_access_token_behavior() {
+        // Serialize against every other test that mutates the process-global
+        // auth session; held for this whole test body.
+        let _session_guard = crate::sync::supabase_auth::test_session_lock();
         test_reset_session_and_disk();
         assert!(cloud_api_access_token().is_err());
 
@@ -1230,6 +1256,9 @@ mod turso_access_token_tests {
 
     #[test]
     fn access_token_for_turso_available_inside_last_two_minutes_of_jwt_lifetime() {
+        // Serialize against every other test that mutates the process-global
+        // auth session; held for this whole test body.
+        let _session_guard = crate::sync::supabase_auth::test_session_lock();
         test_reset_session_and_disk();
         test_seed_session_expiring_in_secs("jwt-near-expiry", 90);
         assert_eq!(
@@ -1241,6 +1270,9 @@ mod turso_access_token_tests {
 
     #[test]
     fn access_token_for_turso_absent_after_hard_expiry() {
+        // Serialize against every other test that mutates the process-global
+        // auth session; held for this whole test body.
+        let _session_guard = crate::sync::supabase_auth::test_session_lock();
         test_reset_session_and_disk();
         test_seed_session_expiring_in_secs("jwt-expired", -10);
         assert!(current_access_token_for_turso().is_none());

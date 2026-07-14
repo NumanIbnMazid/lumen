@@ -9273,6 +9273,9 @@ mod overlapping_schema_migration_tests {
 
     #[test]
     fn list_meetings_hides_other_cloud_accounts_when_signed_in() {
+        // Serialize against every other test that mutates the process-global
+        // auth session; held for this whole test body.
+        let _session_guard = crate::sync::supabase_auth::test_session_lock();
         use super::DbHandle;
         crate::sync::supabase_auth::test_reset_session_and_disk();
         crate::sync::supabase_auth::test_seed_session_for_user_with_access_token(
@@ -10075,6 +10078,9 @@ mod overlapping_schema_migration_tests {
 
     #[test]
     fn voice_stack_row_for_cloud_push_reads_snapshots() {
+        // Serialize against every other test that mutates the process-global
+        // auth session; held for this whole test body.
+        let _session_guard = crate::sync::supabase_auth::test_session_lock();
         use super::DbHandle;
         use crate::sync::supabase_auth;
         supabase_auth::test_reset_session_and_disk();
@@ -10112,6 +10118,9 @@ mod overlapping_schema_migration_tests {
 
     #[test]
     fn wipe_all_voice_data_clears_library_and_speakers_without_constraint_errors() {
+        // Serialize against every other test that mutates the process-global
+        // auth session; held for this whole test body.
+        let _session_guard = crate::sync::supabase_auth::test_session_lock();
         // Regression: the pending_speechmatics_identifiers column is
         // `NOT NULL DEFAULT '[]'`, so the wipe must reset it to '[]', not NULL.
         // Earlier impl tried `UPDATE … SET pending_speechmatics_identifiers = NULL`
@@ -10722,6 +10731,9 @@ mod overlapping_schema_migration_tests {
 
     #[test]
     fn upsert_voice_profile_by_name_scopes_per_actor_and_adopts_orphan() {
+        // Serialize against every other test that mutates the process-global
+        // auth session; held for this whole test body.
+        let _session_guard = crate::sync::supabase_auth::test_session_lock();
         use super::DbHandle;
         use crate::sync::supabase_auth;
         supabase_auth::test_reset_session_and_disk();
@@ -10782,6 +10794,9 @@ mod overlapping_schema_migration_tests {
     /// the named speaker.
     #[test]
     fn deleting_meeting_preserves_voice_library() {
+        // Serialize against every other test that mutates the process-global
+        // auth session; held for this whole test body.
+        let _session_guard = crate::sync::supabase_auth::test_session_lock();
         use super::DbHandle;
         use crate::sync::supabase_auth;
         supabase_auth::test_reset_session_and_disk();
@@ -10838,6 +10853,9 @@ mod overlapping_schema_migration_tests {
     /// path accidentally re-introduces the symptom.
     #[test]
     fn signed_in_user_deleting_meeting_keeps_orphan_voice_in_library() {
+        // Serialize against every other test that mutates the process-global
+        // auth session; held for this whole test body.
+        let _session_guard = crate::sync::supabase_auth::test_session_lock();
         use super::DbHandle;
         use crate::sync::supabase_auth;
         supabase_auth::test_reset_session_and_disk();
@@ -10883,6 +10901,9 @@ mod overlapping_schema_migration_tests {
     /// while signed out the moment a Supabase session lands.
     #[test]
     fn list_voice_library_profiles_includes_orphan_when_signed_in() {
+        // Serialize against every other test that mutates the process-global
+        // auth session; held for this whole test body.
+        let _session_guard = crate::sync::supabase_auth::test_session_lock();
         use super::DbHandle;
         use crate::sync::supabase_auth;
         supabase_auth::test_reset_session_and_disk();
@@ -13282,6 +13303,9 @@ mod speaker_pending_speechmatics_identifiers_tests {
 
     #[test]
     fn reconcile_local_library_cloud_push_enqueues_all_active_meetings() {
+        // The active cloud user comes from the process-global LUMEN_CLOUD_SYNC_USER_ID
+        // env var; serialize against every other test that reads or writes it.
+        let _session_guard = crate::sync::supabase_auth::test_session_lock();
         use super::DbHandle;
 
         let db = DbHandle::open_in_memory().expect("open in-memory DB");
@@ -13310,6 +13334,9 @@ mod speaker_pending_speechmatics_identifiers_tests {
 
     #[test]
     fn reconcile_local_library_cloud_push_enqueues_voice_profiles_and_templates() {
+        // The active cloud user comes from the process-global LUMEN_CLOUD_SYNC_USER_ID
+        // env var; serialize against every other test that reads or writes it.
+        let _session_guard = crate::sync::supabase_auth::test_session_lock();
         use super::DbHandle;
         use crate::ipc::settings::{SummaryCustomTemplate, SummaryCustomTemplateSection};
 
@@ -13508,6 +13535,9 @@ mod speaker_pending_speechmatics_identifiers_tests {
 
     #[test]
     fn reassign_restamps_moved_print_to_active_cloud_user() {
+        // The active cloud user comes from the process-global LUMEN_CLOUD_SYNC_USER_ID
+        // env var; serialize against every other test that reads or writes it.
+        let _session_guard = crate::sync::supabase_auth::test_session_lock();
         let db = DbHandle::open_in_memory().expect("open in-memory DB");
         std::env::set_var("LUMEN_CLOUD_SYNC_USER_ID", "user-a");
         let wrong = db.upsert_voice_profile_by_name("Wrong").expect("wrong");

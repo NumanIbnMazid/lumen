@@ -2403,6 +2403,9 @@ mod remote_credentials_tests {
 
     #[test]
     fn prefers_lumen_cloud_sync_auth_token_over_supabase_access_jwt() {
+        // Serialize against every other test that mutates the process-global
+        // auth session; held for this whole test body.
+        let _session_guard = crate::sync::supabase_auth::test_session_lock();
         let _g = ENV_LOCK.lock().expect("env test lock");
         supabase_auth::test_reset_session_and_disk();
         std::env::set_var("LUMEN_CLOUD_SYNC_URL", "libsql://example.turso.io");
@@ -2418,6 +2421,9 @@ mod remote_credentials_tests {
 
     #[test]
     fn env_token_without_signin_requires_headless_flag() {
+        // Serialize against every other test that mutates the process-global
+        // auth session; held for this whole test body.
+        let _session_guard = crate::sync::supabase_auth::test_session_lock();
         let _g = ENV_LOCK.lock().expect("env test lock");
         supabase_auth::test_reset_session_and_disk();
         std::env::set_var("LUMEN_CLOUD_SYNC_URL", "libsql://example.turso.io");
@@ -2438,6 +2444,9 @@ mod remote_credentials_tests {
 
     #[test]
     fn falls_back_to_supabase_when_env_token_missing() {
+        // Serialize against every other test that mutates the process-global
+        // auth session; held for this whole test body.
+        let _session_guard = crate::sync::supabase_auth::test_session_lock();
         let _g = ENV_LOCK.lock().expect("env test lock");
         supabase_auth::test_reset_session_and_disk();
         std::env::set_var("LUMEN_CLOUD_SYNC_URL", "libsql://example.turso.io");
