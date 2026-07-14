@@ -218,6 +218,83 @@ impl PyannoteSegmenter {
         }
         Ok(turns)
     }
+
+    /// Test/eval-only LUM-0103 spike: keep the production pyannote turn shape,
+    /// but when pyannote emits a short single-local-speaker run, pad it to the
+    /// calibrated embedding floor instead of dropping it. This is deliberately
+    /// unavailable to product builds until the recovered VoxConverse gates prove
+    /// the evidence is useful and safe.
+    #[cfg(test)]
+    pub(crate) fn speaker_turn_candidates_padded(
+        &self,
+        pcm16k: &[f32],
+    ) -> Result<Vec<(usize, usize)>, String> {
+        let mut turns = Vec::new();
+        let mut win_start = 0usize;
+        while win_start < pcm16k.len() {
+            let end = (win_start + WINDOW_SAMPLES).min(pcm16k.len());
+            let mut window = vec![0.0f32; WINDOW_SAMPLES];
+            window[..end - win_start].copy_from_slice(&pcm16k[win_start..end]);
+            let masks = self.window_masks(&window)?;
+            let valid_frames = ((end - win_start) / FRAME_SHIFT).min(masks.len());
+            let mut run_mask = 0u8;
+            let mut run_start_frame = 0usize;
+            let is_single = |m: u8| m.count_ones() == 1;
+            for f in 0..valid_frames {
+                let m = masks[f];
+                if is_single(m) && m == run_mask {
+                    continue;
+                }
+                if is_single(run_mask) {
+                    push_padded_candidate(&mut turns, win_start, run_start_frame, f, pcm16k.len());
+                }
+                run_mask = if is_single(m) { m } else { 0 };
+                run_start_frame = f;
+            }
+            if is_single(run_mask) {
+                push_padded_candidate(
+                    &mut turns,
+                    win_start,
+                    run_start_frame,
+                    valid_frames,
+                    pcm16k.len(),
+                );
+            }
+            win_start += WINDOW_SAMPLES;
+        }
+        turns.sort_unstable();
+        turns.dedup();
+        Ok(turns)
+    }
+
+    /// Test/eval-only LUM-0103 spike: padded pyannote candidates plus a dense
+    /// subwindow scan inside long pyannote runs. This tests whether a missed
+    /// interjection was present acoustically inside a dominant-speaker run
+    /// (CQFMJ spk02 at ~103 s) without changing product code.
+    #[cfg(test)]
+    pub(crate) fn speaker_turn_candidates_padded_dense(
+        &self,
+        pcm16k: &[f32],
+    ) -> Result<Vec<(usize, usize)>, String> {
+        let mut turns = self.speaker_turn_candidates_padded(pcm16k)?;
+        let base = self.speaker_turns(pcm16k)?;
+        const LONG_RUN: usize = 4 * 16_000;
+        const WIN: usize = MIN_TURN_SAMPLES;
+        const HOP: usize = 400 * 16; // 400 ms
+        for (start, end) in base {
+            if end.saturating_sub(start) < LONG_RUN {
+                continue;
+            }
+            let mut s = start;
+            while s + WIN <= end {
+                turns.push((s, s + WIN));
+                s += HOP;
+            }
+        }
+        turns.sort_unstable();
+        turns.dedup();
+        Ok(turns)
+    }
 }
 
 /// Convert a frame run [f_start, f_end) in the window starting at `win_start`
@@ -237,6 +314,37 @@ fn push_turn(
 }
 
 #[cfg(test)]
+fn push_padded_candidate(
+    turns: &mut Vec<(usize, usize)>,
+    win_start: usize,
+    f_start: usize,
+    f_end: usize,
+    total: usize,
+) {
+    let a = win_start + f_start * FRAME_SHIFT;
+    let b = (win_start + f_end * FRAME_SHIFT).min(total);
+    if b <= a {
+        return;
+    }
+    if b - a >= MIN_TURN_SAMPLES {
+        turns.push((a, b));
+        return;
+    }
+    // Ignore tiny blips; padding a few frames of speech mostly embeds context.
+    if b - a < MIN_TURN_SAMPLES / 3 {
+        return;
+    }
+    let missing = MIN_TURN_SAMPLES - (b - a);
+    let left = missing / 2;
+    let mut start = a.saturating_sub(left);
+    let end = (start + MIN_TURN_SAMPLES).min(total);
+    start = end.saturating_sub(MIN_TURN_SAMPLES);
+    if end > start && end - start >= MIN_TURN_SAMPLES {
+        turns.push((start, end));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -252,5 +360,20 @@ mod tests {
         // 10 s @ 16 kHz, 270-sample hop → 589 frames (floor((160000-991)/270)+1).
         assert_eq!(WINDOW_SAMPLES, 160_000);
         assert_eq!((WINDOW_SAMPLES - 991) / FRAME_SHIFT + 1, FRAMES_PER_WINDOW);
+    }
+
+    #[test]
+    fn padded_candidate_expands_short_single_speaker_run_to_embed_floor() {
+        let mut turns = Vec::new();
+        push_padded_candidate(&mut turns, 0, 100, 140, 80_000);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].1 - turns[0].0, MIN_TURN_SAMPLES);
+    }
+
+    #[test]
+    fn padded_candidate_rejects_tiny_blips() {
+        let mut turns = Vec::new();
+        push_padded_candidate(&mut turns, 0, 100, 105, 80_000);
+        assert!(turns.is_empty());
     }
 }

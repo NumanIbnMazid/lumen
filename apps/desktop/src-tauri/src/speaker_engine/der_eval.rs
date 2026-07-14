@@ -385,6 +385,54 @@ fn segments_vad(pcm16k: &[f32]) -> Vec<(usize, usize)> {
     segs
 }
 
+/// Experimental LUM-0103 evidence-generation spike: dense short candidate
+/// windows over voiced audio. This intentionally lives only in the ignored eval
+/// harness. The hypothesis is that direct candidate extraction around energy
+/// changes can surface brief interjection speakers that pyannote's flattened
+/// turns absorb before the embedder ever sees them.
+fn segments_change_candidates(pcm16k: &[f32]) -> Vec<(usize, usize)> {
+    const FRAME: usize = 400; // 25 ms @16k
+    const WIN_MS: usize = 1_600;
+    const HOP_MS: usize = 400;
+    let win = WIN_MS * 16;
+    let hop = HOP_MS * 16;
+    if pcm16k.len() < win {
+        return Vec::new();
+    }
+
+    let nframes = pcm16k.len() / FRAME;
+    let mut rms = Vec::with_capacity(nframes);
+    for f in 0..nframes {
+        let s = &pcm16k[f * FRAME..(f + 1) * FRAME];
+        rms.push((s.iter().map(|x| x * x).sum::<f32>() / FRAME as f32).sqrt());
+    }
+    let mut sorted = rms.clone();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let median = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);
+    let floor = (0.30 * median).max(0.0018);
+
+    let mut segs = Vec::new();
+    let mut start = 0usize;
+    while start + win <= pcm16k.len() {
+        let frame_a = start / FRAME;
+        let frame_b = ((start + win) / FRAME).min(rms.len());
+        let voiced = if frame_b > frame_a {
+            rms[frame_a..frame_b]
+                .iter()
+                .filter(|&&v| v >= floor)
+                .count()
+        } else {
+            0
+        };
+        let total = frame_b.saturating_sub(frame_a).max(1);
+        if voiced * 100 / total >= 60 {
+            segs.push((start, start + win));
+        }
+        start += hop;
+    }
+    segs
+}
+
 /// Push [start,end), dropping sub-min turns and chopping over-max turns into
 /// <= max_len pieces (each still >= min_len).
 fn push_clamped(
@@ -744,12 +792,18 @@ fn evaluate_file(
             );
             segments_fixed(&pcm, win_secs, hop_secs)
         }
-        "pyannote" => {
+        "pyannote" | "pyannote-padded" | "pyannote-padded-dense" => {
             let Some(s) = seg else {
                 println!("  SKIP — pyannote seg requested but segmenter not loaded");
                 return;
             };
-            let t = match s.speaker_turns(&pcm) {
+            let t = match if seg_mode == "pyannote-padded" {
+                s.speaker_turn_candidates_padded(&pcm)
+            } else if seg_mode == "pyannote-padded-dense" {
+                s.speaker_turn_candidates_padded_dense(&pcm)
+            } else {
+                s.speaker_turns(&pcm)
+            } {
                 Ok(t) => t,
                 Err(e) => {
                     println!("  SKIP — pyannote segmentation failed: {e}");
@@ -762,9 +816,15 @@ fn evaluate_file(
                 t.iter().map(|(a, b)| (b - a) as f32).sum::<f32>() / t.len() as f32 / 16_000.0
             };
             println!(
-                "  segmentation: pyannote-segmentation-3.0 — {} single-speaker turns, avg {:.1}s",
-                t.len(),
-                avg
+                "  segmentation: pyannote-segmentation-3.0 ({}) — {} single-speaker turns, avg {:.1}s",
+                if seg_mode == "pyannote-padded" {
+                    "short-run padded"
+                } else if seg_mode == "pyannote-padded-dense" {
+                    "short-run padded + dense long-run scan"
+                } else {
+                    "production"
+                },
+                t.len(), avg
             );
             t
         }
@@ -792,6 +852,20 @@ fn evaluate_file(
                 avg,
                 voiced,
                 dur
+            );
+            s
+        }
+        "change-candidates" => {
+            let s = segments_change_candidates(&pcm);
+            let avg = if s.is_empty() {
+                0.0
+            } else {
+                s.iter().map(|(a, b)| (b - a) as f32).sum::<f32>() / s.len() as f32 / 16_000.0
+            };
+            println!(
+                "  segmentation: change-candidates — {} windows, avg {:.1}s",
+                s.len(),
+                avg
             );
             s
         }
@@ -1244,6 +1318,33 @@ fn ref_label_at(segs: &[RefSeg], t_sec: f64) -> Option<&str> {
         .map(|s| s.speaker.as_str())
 }
 
+fn ref_label_by_overlap(segs: &[RefSeg], start_sec: f64, end_sec: f64) -> Option<&str> {
+    if end_sec <= start_sec {
+        return None;
+    }
+    let mut best: Option<(f64, &str)> = None;
+    for seg in segs {
+        let overlap = end_sec.min(seg.end) - start_sec.max(seg.start);
+        if overlap > 0.0 && best.is_none_or(|(b, _)| overlap > b) {
+            best = Some((overlap, seg.speaker.as_str()));
+        }
+    }
+    best.map(|(_, speaker)| speaker)
+}
+
+fn ref_overlap_breakdown(segs: &[RefSeg], start_sec: f64, end_sec: f64) -> Vec<(&str, f64)> {
+    let mut by_speaker: std::collections::HashMap<&str, f64> = std::collections::HashMap::new();
+    for seg in segs {
+        let overlap = end_sec.min(seg.end) - start_sec.max(seg.start);
+        if overlap > 0.0 {
+            *by_speaker.entry(seg.speaker.as_str()).or_insert(0.0) += overlap;
+        }
+    }
+    let mut out: Vec<_> = by_speaker.into_iter().collect();
+    out.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+    out
+}
+
 /// Label each turn by the speaker whose segment covers the turn MIDPOINT (None
 /// in a gap or for an empty turn). Pure — the shared way the DER gate builds
 /// aligned reference AND vendor label vectors over the same turn set, so a real
@@ -1278,7 +1379,6 @@ fn evaluate_pipeline_der(
     pcm: &[f32],
     ref_segs: &[RefSeg],
 ) {
-    use std::collections::HashMap;
     let turns = match segmenter.speaker_turns(pcm) {
         Ok(t) => t,
         Err(e) => {
@@ -1286,17 +1386,49 @@ fn evaluate_pipeline_der(
             return;
         }
     };
+    evaluate_pipeline_der_with_turns(label, turns, embed, pcm, ref_segs);
+}
+
+fn evaluate_pipeline_der_with_turns(
+    label: &str,
+    turns: Vec<(usize, usize)>,
+    embed: &dyn Fn(&[f32]) -> Option<Vec<f32>>,
+    pcm: &[f32],
+    ref_segs: &[RefSeg],
+) {
+    use std::collections::HashMap;
     let mut ref_ids: HashMap<String, usize> = HashMap::new();
     let mut embeddings: Vec<Vec<f32>> = Vec::new();
     let mut refs: Vec<usize> = Vec::new();
     let mut unlabelled = 0usize;
+    let trace_turns = std::env::var("LUMEN_EVAL_TRACE_TURNS").is_ok();
     for &(a, b) in &turns {
         let b = b.min(pcm.len());
         if b <= a {
             continue;
         }
-        let mid = (a + b) as f64 / 2.0 / 16_000.0;
-        let Some(spk) = ref_label_at(ref_segs, mid) else {
+        let start_sec = a as f64 / 16_000.0;
+        let end_sec = b as f64 / 16_000.0;
+        let mid = (start_sec + end_sec) / 2.0;
+        let ref_label = ref_label_by_overlap(ref_segs, start_sec, end_sec);
+        if trace_turns {
+            let breakdown = ref_overlap_breakdown(ref_segs, start_sec, end_sec);
+            let detail = breakdown
+                .iter()
+                .take(3)
+                .map(|(speaker, overlap)| format!("{speaker}:{overlap:.2}s"))
+                .collect::<Vec<_>>()
+                .join(",");
+            println!(
+                "    turn {:>7.3}..{:>7.3}s mid {:>7.3}s ref={} overlaps=[{}]",
+                start_sec,
+                end_sec,
+                mid,
+                ref_label.unwrap_or("<gap>"),
+                detail
+            );
+        }
+        let Some(spk) = ref_label else {
             unlabelled += 1;
             continue;
         };
@@ -2128,21 +2260,44 @@ fn threshold_eval() {
         if let Some(a) = &alt {
             evaluate_rttm("ALT", &|s| a.embed(s).ok().flatten(), &pcm, &segs);
         }
-        // Full-pipeline DER: score OUR shippable pyannote-seg segmentation (not
-        // the reference's segments) when seg=pyannote.
-        if seg_mode == "pyannote" {
+        // Full-pipeline DER: score the selected local segmentation (not the
+        // reference's segments) for modes that represent a candidate local
+        // evidence source.
+        if seg_mode == "pyannote"
+            || seg_mode == "pyannote-padded"
+            || seg_mode == "pyannote-padded-dense"
+        {
             let mp = segmentation::ensure_segmentation_model_available().expect("ensure seg model");
             let sg = PyannoteSegmenter::load(&mp).expect("load pyannote segmentation");
-            evaluate_pipeline_der(
-                &format!(
-                    "PIPELINE seg=pyannote emb={}",
-                    embedder::EMBEDDING_MODEL_TAG
-                ),
-                &sg,
-                &|s| embedder.embed_turn_16k(s).ok().flatten(),
-                &pcm,
-                &segs,
-            );
+            if seg_mode == "pyannote-padded" || seg_mode == "pyannote-padded-dense" {
+                evaluate_pipeline_der_with_turns(
+                    &format!(
+                        "PIPELINE seg={} emb={}",
+                        seg_mode,
+                        embedder::EMBEDDING_MODEL_TAG,
+                    ),
+                    if seg_mode == "pyannote-padded-dense" {
+                        sg.speaker_turn_candidates_padded_dense(&pcm)
+                            .unwrap_or_default()
+                    } else {
+                        sg.speaker_turn_candidates_padded(&pcm).unwrap_or_default()
+                    },
+                    &|s| embedder.embed_turn_16k(s).ok().flatten(),
+                    &pcm,
+                    &segs,
+                );
+            } else {
+                evaluate_pipeline_der(
+                    &format!(
+                        "PIPELINE seg=pyannote emb={}",
+                        embedder::EMBEDDING_MODEL_TAG
+                    ),
+                    &sg,
+                    &|s| embedder.embed_turn_16k(s).ok().flatten(),
+                    &pcm,
+                    &segs,
+                );
+            }
             // LUM-0074 gate: with a vendor-diarization RTTM, assert the shippable
             // local pipeline scores ≥ the vendor labels before LUM-0075's flip.
             if let Ok(vendor_rttm) = std::env::var("LUMEN_EVAL_VENDOR_RTTM") {
@@ -2163,6 +2318,17 @@ fn threshold_eval() {
                     thresh,
                 );
             }
+        } else if seg_mode == "change-candidates" {
+            evaluate_pipeline_der_with_turns(
+                &format!(
+                    "PIPELINE seg=change-candidates emb={}",
+                    embedder::EMBEDDING_MODEL_TAG
+                ),
+                segments_change_candidates(&pcm),
+                &|s| embedder.embed_turn_16k(s).ok().flatten(),
+                &pcm,
+                &segs,
+            );
         }
         println!("\n### done — DER/purity ###");
         return;
@@ -2222,7 +2388,10 @@ fn threshold_eval() {
     };
 
     // Load pyannote segmenter only when that segmentation mode is requested.
-    let segmenter = if seg_mode == "pyannote" {
+    let segmenter = if seg_mode == "pyannote"
+        || seg_mode == "pyannote-padded"
+        || seg_mode == "pyannote-padded-dense"
+    {
         let mp = segmentation::ensure_segmentation_model_available().expect("ensure seg model");
         let s = PyannoteSegmenter::load(&mp).expect("load pyannote segmentation");
         println!(
