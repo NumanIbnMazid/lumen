@@ -1054,13 +1054,14 @@ pub async fn fetch_session_chat_messages_changed_since_remote(
     conn: &libsql::Connection,
     scope_user_id: &str,
     since_exclusive: i64,
-    _since_last_id: &str,
+    since_last_id: &str,
     limit: i64,
 ) -> Result<Vec<super::SessionChatMessagePushRow>, String> {
     fetch_session_chat_messages_changed_since_remote_on_conn(
         conn,
         scope_user_id,
         since_exclusive,
+        since_last_id,
         limit,
     )
     .await
@@ -1070,23 +1071,44 @@ async fn fetch_session_chat_messages_changed_since_remote_on_conn(
     conn: &libsql::Connection,
     scope_user_id: &str,
     since_exclusive: i64,
+    since_last_id: &str,
     limit: i64,
 ) -> Result<Vec<super::SessionChatMessagePushRow>, String> {
-    let scope = super::PULL_USER_SCOPE_SQL;
-    let sql = format!(
-        "SELECT id, meeting_id, role, content, model, created_at, updated_at, user_id, deleted_at \
-         FROM session_chat_message \
-         WHERE COALESCE(updated_at, created_at) > ?1 AND {scope} \
-         ORDER BY COALESCE(updated_at, created_at) ASC \
-         LIMIT ?4"
-    );
-    let mut rows = conn
-        .query(
+    // LUM-0082 composite cursor (see fetch_voice_profiles_changed_since_remote).
+    let mut rows = if composite_cursor_enabled("session_chat_message") {
+        conn.query(
+            "SELECT id, meeting_id, role, content, model, created_at, updated_at, user_id, deleted_at \
+             FROM session_chat_message \
+             WHERE (COALESCE(updated_at, created_at) > ?1 \
+                    OR (COALESCE(updated_at, created_at) = ?1 AND id > ?2)) \
+               AND (?3 = '' OR user_id = ?4 OR TRIM(COALESCE(user_id, '')) = '') \
+             ORDER BY COALESCE(updated_at, created_at) ASC, id ASC \
+             LIMIT ?5",
+            libsql::params![
+                since_exclusive,
+                since_last_id,
+                scope_user_id,
+                scope_user_id,
+                limit
+            ],
+        )
+        .await
+    } else {
+        let scope = super::PULL_USER_SCOPE_SQL;
+        let sql = format!(
+            "SELECT id, meeting_id, role, content, model, created_at, updated_at, user_id, deleted_at \
+             FROM session_chat_message \
+             WHERE COALESCE(updated_at, created_at) > ?1 AND {scope} \
+             ORDER BY COALESCE(updated_at, created_at) ASC \
+             LIMIT ?4"
+        );
+        conn.query(
             &sql,
             libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
         )
         .await
-        .map_err(|e| format!("libsql session_chat_message pull: {e}"))?;
+    }
+    .map_err(|e| format!("libsql session_chat_message pull: {e}"))?;
     let mut out = Vec::new();
     while let Some(r) = rows
         .next()
@@ -1642,11 +1664,31 @@ pub async fn fetch_summary_custom_templates_changed_since_remote(
     conn: &libsql::Connection,
     scope_user_id: &str,
     since_exclusive: i64,
-    _since_last_id: &str,
+    since_last_id: &str,
     limit: i64,
 ) -> Result<Vec<super::SummaryCustomTemplatePushRow>, String> {
-    let mut rows = conn
-        .query(
+    // LUM-0082 composite cursor (see fetch_voice_profiles_changed_since_remote).
+    let mut rows = if composite_cursor_enabled("summary_custom_template") {
+        conn.query(
+            "SELECT id, user_id, name, icon, created_by, session_context, instructions,
+                    sections_json, position, updated_at, deleted_at
+             FROM summary_custom_template
+             WHERE (updated_at > ?1 OR (updated_at = ?1 AND id > ?2))
+               AND (?3 = '' OR user_id = ?4 OR user_id = ?5 OR TRIM(COALESCE(user_id, '')) = '')
+             ORDER BY updated_at ASC, id ASC
+             LIMIT ?6",
+            libsql::params![
+                since_exclusive,
+                since_last_id,
+                scope_user_id,
+                scope_user_id,
+                crate::ipc::settings::LOCAL_PREFS_USER_ID,
+                limit
+            ],
+        )
+        .await
+    } else {
+        conn.query(
             "SELECT id, user_id, name, icon, created_by, session_context, instructions,
                     sections_json, position, updated_at, deleted_at
              FROM summary_custom_template
@@ -1663,7 +1705,8 @@ pub async fn fetch_summary_custom_templates_changed_since_remote(
             ],
         )
         .await
-        .map_err(|e| format!("libsql summary_custom_template pull: {e}"))?;
+    }
+    .map_err(|e| format!("libsql summary_custom_template pull: {e}"))?;
     let mut out = Vec::new();
     while let Some(row) = rows
         .next()
@@ -1755,11 +1798,30 @@ pub async fn fetch_recordings_changed_since_remote(
     conn: &libsql::Connection,
     scope_user_id: &str,
     since_exclusive: i64,
-    _since_last_id: &str,
+    since_last_id: &str,
     limit: i64,
 ) -> Result<Vec<super::RecordingPushRow>, String> {
-    let mut rows = conn
-        .query(
+    // LUM-0082 composite cursor (see fetch_voice_profiles_changed_since_remote).
+    let mut rows = if composite_cursor_enabled("recording") {
+        conn.query(
+            "SELECT id, meeting_id, status, encrypted_path, duration_ms, created_at, user_id, updated_at, origin_device_id, deleted_at \
+             FROM recording \
+             WHERE (COALESCE(updated_at, created_at) > ?1 \
+                    OR (COALESCE(updated_at, created_at) = ?1 AND id > ?2)) \
+               AND (?3 = '' OR user_id = ?4 OR TRIM(COALESCE(user_id, '')) = '') \
+             ORDER BY COALESCE(updated_at, created_at) ASC, id ASC \
+             LIMIT ?5",
+            libsql::params![
+                since_exclusive,
+                since_last_id,
+                scope_user_id,
+                scope_user_id,
+                limit
+            ],
+        )
+        .await
+    } else {
+        conn.query(
             "SELECT id, meeting_id, status, encrypted_path, duration_ms, created_at, user_id, updated_at, origin_device_id, deleted_at \
              FROM recording \
              WHERE COALESCE(updated_at, created_at) > ?1 \
@@ -1769,7 +1831,8 @@ pub async fn fetch_recordings_changed_since_remote(
             libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
         )
         .await
-        .map_err(|e| format!("libsql recording pull: {e}"))?;
+    }
+    .map_err(|e| format!("libsql recording pull: {e}"))?;
     let mut out = Vec::new();
     while let Some(row) = rows
         .next()
@@ -2256,21 +2319,47 @@ pub async fn fetch_private_notes_changed_since_remote(
     conn: &libsql::Connection,
     scope_user_id: &str,
     since_exclusive: i64,
-    _since_last_id: &str,
+    since_last_id: &str,
     limit: i64,
 ) -> Result<Vec<super::PrivateNotePushRow>, String> {
-    fetch_private_notes_changed_since_remote_on_conn(conn, scope_user_id, since_exclusive, limit)
-        .await
+    fetch_private_notes_changed_since_remote_on_conn(
+        conn,
+        scope_user_id,
+        since_exclusive,
+        since_last_id,
+        limit,
+    )
+    .await
 }
 
 async fn fetch_private_notes_changed_since_remote_on_conn(
     conn: &libsql::Connection,
     scope_user_id: &str,
     since_exclusive: i64,
+    since_last_id: &str,
     limit: i64,
 ) -> Result<Vec<super::PrivateNotePushRow>, String> {
-    let mut rows = conn
-        .query(
+    // LUM-0082 composite cursor (see fetch_voice_profiles_changed_since_remote).
+    let mut rows = if composite_cursor_enabled("private_note") {
+        conn.query(
+            "SELECT id, meeting_id, timestamp_ms, transcript_segment_id, text, created_at, updated_at, user_id, deleted_at \
+             FROM private_note \
+             WHERE (COALESCE(updated_at, created_at) > ?1 \
+                    OR (COALESCE(updated_at, created_at) = ?1 AND id > ?2)) \
+               AND (?3 = '' OR user_id = ?4 OR TRIM(COALESCE(user_id, '')) = '') \
+             ORDER BY COALESCE(updated_at, created_at) ASC, id ASC \
+             LIMIT ?5",
+            libsql::params![
+                since_exclusive,
+                since_last_id,
+                scope_user_id,
+                scope_user_id,
+                limit
+            ],
+        )
+        .await
+    } else {
+        conn.query(
             "SELECT id, meeting_id, timestamp_ms, transcript_segment_id, text, created_at, updated_at, user_id, deleted_at \
              FROM private_note \
              WHERE COALESCE(updated_at, created_at) > ?1 \
@@ -2280,7 +2369,8 @@ async fn fetch_private_notes_changed_since_remote_on_conn(
             libsql::params![since_exclusive, scope_user_id, scope_user_id, limit],
         )
         .await
-        .map_err(|e| format!("libsql private_note pull: {e}"))?;
+    }
+    .map_err(|e| format!("libsql private_note pull: {e}"))?;
     let mut out = Vec::new();
     while let Some(row) = rows
         .next()
