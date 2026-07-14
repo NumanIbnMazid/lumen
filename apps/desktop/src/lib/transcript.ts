@@ -16,6 +16,20 @@ export interface Sentence {
 }
 
 const SENTENCE_END = /[.!?](?:["'”’])?\s*$/;
+export const LIVE_TURN_PAUSE_MS = 1_500;
+const LIVE_TURN_MAX_CHARS = 360;
+
+function shouldStartNewTurn(
+  current: Sentence | null,
+  speakerId: string | null,
+  startMs: number
+): boolean {
+  if (!current || current.speakerId !== speakerId) return true;
+  if (startMs > current.endMs && startMs - current.endMs > LIVE_TURN_PAUSE_MS) return true;
+  // Keep normal sentences in one speaker block. Split only a long paragraph,
+  // and only at a natural punctuation boundary, so live rows stay readable.
+  return current.text.length >= LIVE_TURN_MAX_CHARS && current.isComplete;
+}
 
 /**
  * `speaker_update_reason` values the engine writes when it AUTOMATICALLY heals a
@@ -95,7 +109,7 @@ export function appendSegmentsToSentences(
     const startMsSafe = Number.isFinite(startMs) ? startMs : 0;
     const endMsSafe = Number.isFinite(endMs) ? endMs : startMsSafe;
 
-    const shouldStartNew = !current || current.speakerId !== speakerId || current.isComplete;
+    const shouldStartNew = shouldStartNewTurn(current, speakerId, startMsSafe);
 
     if (shouldStartNew) {
       current = {
@@ -133,11 +147,12 @@ export function appendSegmentsToSentences(
 }
 
 /**
- * Group raw whisper chunks into spoken sentences.
+ * Group raw vendor finals into bounded speaker turns.
  *
  * A new sentence starts when:
- *   1. the previous one already ended (. ! ?), OR
- *   2. the speaker changed.
+ *   1. the speaker changes,
+ *   2. the same speaker resumes after a real pause, OR
+ *   3. a long paragraph reaches a natural punctuation boundary.
  *
  * The function preserves the order and timestamps of the input segments;
  * each sentence's id is its first segment's id so React keys stay stable
@@ -156,7 +171,7 @@ export function groupIntoSentences(segments: TranscriptSegment[]): Sentence[] {
     const startMsSafe = Number.isFinite(startMs) ? startMs : 0;
     const endMsSafe = Number.isFinite(endMs) ? endMs : startMsSafe;
 
-    const shouldStartNew = !current || current.speakerId !== speakerId || current.isComplete;
+    const shouldStartNew = shouldStartNewTurn(current, speakerId, startMsSafe);
 
     if (shouldStartNew) {
       current = {

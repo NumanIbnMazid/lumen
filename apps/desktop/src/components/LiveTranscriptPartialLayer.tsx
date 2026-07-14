@@ -12,6 +12,8 @@ import type { TranscriptSegment } from '../hooks/useTranscript.js';
 import { followLiveTail } from '../lib/liveTranscriptScroll.js';
 import {
   type TailViewState,
+  coalesceTrailingProvisionalTurn,
+  resolveLiveTurnViewState,
   resolveTailViewState,
   tailPrefixCount,
   tailScrollFollowKey,
@@ -86,19 +88,33 @@ export const LiveTranscriptPartialLayer = memo(function LiveTranscriptPartialLay
   speakerCorrection,
 }: LiveTranscriptPartialLayerProps) {
   const partialSegment = useTranscriptPartial(meetingId, { isActive });
+  const displayFinalSentences = useMemo(() => {
+    // The callback can be stable while its name map changes in place.
+    // Reading the revision makes confirmed-attribution updates recompute.
+    void tailSpeakerRevision;
+    return isActive
+      ? coalesceTrailingProvisionalTurn(
+          finalSentences,
+          (speakerId) => speakerName(speakerId) === 'Identifying…'
+        )
+      : finalSentences;
+  }, [finalSentences, isActive, speakerName, tailSpeakerRevision]);
   const tail = useMemo(
-    () => resolveTailViewState(finalSentences, partialSegment),
-    [finalSentences, partialSegment]
+    () =>
+      isActive
+        ? resolveLiveTurnViewState(displayFinalSentences, partialSegment)
+        : resolveTailViewState(displayFinalSentences, partialSegment),
+    [displayFinalSentences, partialSegment, isActive]
   );
   // `prefixCount` is derived directly from `tail.kind`. The previous
   // implementation re-ran `mergePartialIntoSentences` (O(N) array spread)
   // here for the sole purpose of inspecting `merged.length` — on a long
   // meeting with thousands of finals that copy ran at the partial cadence
   // (3-10 Hz) and dominated the caption-rendering hot path.
-  const prefixCount = tailPrefixCount(finalSentences, tail);
+  const prefixCount = tailPrefixCount(displayFinalSentences, tail);
   const prefixSentences = useMemo(
-    () => finalSentences.slice(0, prefixCount),
-    [finalSentences, prefixCount]
+    () => displayFinalSentences.slice(0, prefixCount),
+    [displayFinalSentences, prefixCount]
   );
 
   const tailFollowScheduledRef = useRef(false);
@@ -111,8 +127,8 @@ export const LiveTranscriptPartialLayer = memo(function LiveTranscriptPartialLay
   // overflow-anchor handles that). Omit last-final text length so an in-flight
   // final growing in the prefix does not queue redundant scrollTop writes.
   const scrollFollowKey = useMemo(() => {
-    return tailScrollFollowKey(finalSentences.length, prefixCount, tail);
-  }, [finalSentences.length, prefixCount, tail]);
+    return tailScrollFollowKey(displayFinalSentences.length, prefixCount, tail);
+  }, [displayFinalSentences.length, prefixCount, tail]);
 
   const isLiveTailFollowModeRef = useRef(isLiveTailFollowMode);
   isLiveTailFollowModeRef.current = isLiveTailFollowMode;

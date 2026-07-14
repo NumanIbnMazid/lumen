@@ -198,6 +198,16 @@ export class PostgresStore implements ControlPlaneStore {
 
   static async connect(databaseUrl: string): Promise<PostgresStore> {
     const pool = new Pool({ ...parsePostgresPoolConfig(databaseUrl), max: 10 });
+    // pg emits idle-client failures on the pool itself. Without a listener,
+    // transient network interruptions become an unhandled EventEmitter error
+    // and terminate the API process while desktop sessions are recording.
+    pool.on('error', (error) => {
+      const code = 'code' in error && typeof error.code === 'string' ? error.code : 'unknown';
+      console.error('[lumen-api] postgres idle client error', {
+        code,
+        message: error.message,
+      });
+    });
     const store = new PostgresStore(pool);
     await store.ensureSchemaPatches();
     await store.ensureSeeded();
@@ -1012,7 +1022,7 @@ export class PostgresStore implements ControlPlaneStore {
     const { rows } = await this.pool.query(
       `select user_id, count(*)::int as n
        from live_session
-       where user_id = any($1::text[])
+       where user_id = any($1::uuid[])
          and closed_at is null
          and coalesce(last_seen_at, opened_at) >= now() - make_interval(secs => $2::double precision)
        group by user_id`,

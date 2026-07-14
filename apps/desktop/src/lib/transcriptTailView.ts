@@ -13,6 +13,8 @@ export type TailViewState =
       hideTrailingFinal?: boolean;
       /** Text of the trailing final — used to render only an uncommitted suffix. */
       trailingFinalText?: string;
+      /** Committed text kept inside the stable active-turn row. */
+      committedPrefixText?: string;
     };
 
 const SENTENCE_END = /[.!?](?:["'”’])?\s*$/;
@@ -60,6 +62,48 @@ export function livePartialDisplayText(
   }
   // Some vendors send only the newest suffix rather than a cumulative snapshot.
   return next;
+}
+
+function joinTurnText(prefix: string, suffix: string): string {
+  const left = prefix.trim();
+  const right = suffix.trim();
+  if (!left) return right;
+  if (!right) return left;
+  return `${left} ${right}`;
+}
+
+/**
+ * Keep a short-lived, speaker-unresolved final in the current confirmed row.
+ * The acoustic engine can reassign these word finals a moment later; rendering
+ * them as a separate row first is the visible line jump reported by users.
+ */
+export function coalesceTrailingProvisionalTurn(
+  sentences: Sentence[],
+  isProvisionalSpeaker: (speakerId: string | null) => boolean
+): Sentence[] {
+  if (sentences.length < 2) return sentences;
+  const previous = sentences[sentences.length - 2];
+  const trailing = sentences[sentences.length - 1];
+  if (!previous || !trailing) return sentences;
+  if (previous.speakerId === trailing.speakerId) return sentences;
+  if (isProvisionalSpeaker(previous.speakerId)) return sentences;
+  if (!isProvisionalSpeaker(trailing.speakerId)) return sentences;
+  if (trailing.startMs > 0 && trailing.startMs - previous.endMs > 1_500) return sentences;
+
+  return [
+    ...sentences.slice(0, -2),
+    {
+      ...previous,
+      endMs: Math.max(previous.endMs, trailing.endMs),
+      text: joinTurnText(previous.text, trailing.text),
+      isComplete: trailing.isComplete,
+    },
+  ];
+}
+
+/** Full text for the one stable active row: committed prefix + mutable suffix. */
+export function liveTurnDisplayText(committedPrefix: string, partialText: string): string {
+  return joinTurnText(committedPrefix, livePartialDisplayText(committedPrefix, partialText));
 }
 
 /**
@@ -145,6 +189,89 @@ export function resolveTailViewState(
       speakerUpdatedAt: partial.speaker_updated_at ?? null,
       speakerUpdateReason: partial.speaker_update_reason ?? null,
       isComplete: SENTENCE_END.test(displayText),
+    },
+  };
+}
+
+/**
+ * During recording, keep the newest committed speaker turn in the same tail
+ * lane between partial and final events. Speechmatics finalizes word-by-word;
+ * moving each suffix from a temporary row into a row above makes captions jump.
+ */
+export function resolveLiveTurnViewState(
+  finalSentences: Sentence[],
+  partial: TranscriptSegment | null
+): TailViewState {
+  const last = finalSentences[finalSentences.length - 1];
+  if (!last) return resolveTailViewState(finalSentences, partial);
+
+  if (!partial || !partial.text.trim()) {
+    return {
+      kind: 'append',
+      hideTrailingFinal: true,
+      committedPrefixText: last.text,
+      sentence: last,
+    };
+  }
+
+  const explicitSpeaker = partialExplicitSpeaker(partial);
+  const startMsRaw = Number(partial.start_ms ?? partial.startMs ?? 0);
+  const endMsRaw = Number(partial.end_ms ?? partial.endMs ?? startMsRaw);
+  const startMs = Number.isFinite(startMsRaw) ? startMsRaw : 0;
+  const endMs = Number.isFinite(endMsRaw) ? endMsRaw : startMs;
+  const closeEnough = startMs <= 0 || startMs - last.endMs <= 1_500;
+  // Speechmatics may attach a provisional acoustic cluster to a short
+  // hypothesis, then fold it into the preceding speaker when the word becomes
+  // final. A forward, adjacent suffix stays in the current visual lane even
+  // when that provisional id differs; only finalized turns create rows.
+  const forwardAdjacentSuffix = startMs > 0 && last.endMs > 0 && startMs >= last.endMs - 1_500;
+  const untimedNewHypothesis =
+    startMs <= 0 &&
+    !!explicitSpeaker &&
+    !finalsAdvancedPastSpeaker(finalSentences, explicitSpeaker);
+  const untimedStaleEcho =
+    startMs <= 0 && !!explicitSpeaker && finalsAdvancedPastSpeaker(finalSentences, explicitSpeaker);
+  const staysInActiveLane =
+    !explicitSpeaker ||
+    explicitSpeaker === last.speakerId ||
+    forwardAdjacentSuffix ||
+    untimedNewHypothesis;
+
+  if (untimedStaleEcho) {
+    return {
+      kind: 'append',
+      hideTrailingFinal: true,
+      committedPrefixText: last.text,
+      sentence: last,
+    };
+  }
+
+  if (!staysInActiveLane || !closeEnough) {
+    return resolveTailViewState(finalSentences, partial);
+  }
+
+  // Final and partial events can cross in transit. Once the committed turn
+  // covers the partial's entire time range, rendering that old hypothesis
+  // again would briefly duplicate the final word.
+  if (endMs > 0 && last.endMs > 0 && endMs <= last.endMs) {
+    return {
+      kind: 'append',
+      hideTrailingFinal: true,
+      committedPrefixText: last.text,
+      sentence: last,
+    };
+  }
+
+  return {
+    kind: 'append',
+    hideTrailingFinal: true,
+    committedPrefixText: last.text,
+    sentence: {
+      ...last,
+      id: last.id,
+      endMs: Math.max(last.endMs, endMs),
+      text: liveTurnDisplayText(last.text, partial.text),
+      isComplete: false,
     },
   };
 }

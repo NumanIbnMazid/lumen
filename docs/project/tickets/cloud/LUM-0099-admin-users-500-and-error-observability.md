@@ -1,6 +1,6 @@
 # LUM-0099 — `/admin/users` HTTP 500 + un-logged 500 causes (error observability)
 
-**Status:** In Progress — two fixes landed (iter 34); awaiting owner confirmation of the exact trigger
+**Status:** In Review — live Postgres count query and pool crash path fixed
 **Track:** cloud (apps/api)
 **Priority:** P1
 **Owner:** Unassigned
@@ -91,3 +91,15 @@ degraded to HTTP 200 as designed: `getActiveSessionCounts` fails with
 database) with `$1::text[]`. Resilience prevents a page-wide 500, but active-session counts are
 missing. Fix the query/schema cast and add a Postgres integration regression before closing this
 ticket.
+
+### 2026-07-14 live Postgres verification
+
+The live failure was reproduced and fixed. `getActiveSessionCounts` now binds
+the filtered UUID user ids as `$1::uuid[]` instead of `$1::text[]`; the real
+Postgres-backed `/admin/users` response returned both users with
+`activeSessions: 0` and no degraded count error. The same replay uncovered an
+independent process-kill path: `pg.Pool` idle-client network errors had no pool
+listener, so Node treated a transient `EADDRNOTAVAIL` as an unhandled event and
+terminated the API during recording. The pool now logs a sanitized code/message
+and remains alive. API typecheck plus focused database tests are green; release
+deployment remains outside this local verification.

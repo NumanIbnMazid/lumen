@@ -3,7 +3,7 @@ import { subscribeToPartialText } from '../hooks/useTranscript.js';
 import { followLiveTail } from '../lib/liveTranscriptScroll.js';
 import type { SpeakerChrome } from '../lib/transcript.js';
 import { patchTailTextContent, patchTailVisibility } from '../lib/transcriptRowUi.js';
-import { livePartialDisplayText } from '../lib/transcriptTailView.js';
+import { livePartialDisplayText, liveTurnDisplayText } from '../lib/transcriptTailView.js';
 import { useLiveTranscriptPartialLayer } from './LiveTranscriptPartialLayer.js';
 import { TranscriptSentenceRow } from './TranscriptSentenceRow.js';
 import type { TranscriptSpeakerCorrectionUi } from './TranscriptSpeakerAssignMenu.js';
@@ -52,6 +52,7 @@ function LiveTranscriptPartialTailInner({
 
   const kind = tail.kind;
   const trailingFinalText = kind === 'append' ? (tail.trailingFinalText ?? null) : null;
+  const committedPrefixText = kind === 'append' ? (tail.committedPrefixText ?? null) : null;
   const speakerId = kind === 'append' ? tail.sentence.speakerId : null;
   const sentenceKey = kind === 'append' ? tail.sentence.id : null;
   const initialPartialText = kind === 'append' ? tail.sentence.text : '';
@@ -64,7 +65,9 @@ function LiveTranscriptPartialTailInner({
       latestPartialTextRef.current = text;
       const el = textSpanRef.current;
       if (!el) return;
-      const displayText = livePartialDisplayText(trailingFinalText, text);
+      const displayText = committedPrefixText
+        ? liveTurnDisplayText(committedPrefixText, text)
+        : livePartialDisplayText(trailingFinalText, text);
       patchTailTextContent(el, displayText);
       const wrapper = wrapperRef.current;
       if (wrapper) patchTailVisibility(wrapper, displayText);
@@ -85,6 +88,7 @@ function LiveTranscriptPartialTailInner({
     meetingId,
     sentenceKey,
     trailingFinalText,
+    committedPrefixText,
     pinPartialGrowth,
     atBottomRef,
     scrollRef,
@@ -99,11 +103,11 @@ function LiveTranscriptPartialTailInner({
     latestPartialTextRef.current = initialPartialText;
     const el = textSpanRef.current;
     if (!el) return;
-    const displayText = livePartialDisplayText(trailingFinalText, initialPartialText);
+    const displayText = initialPartialText;
     patchTailTextContent(el, displayText);
     const wrapper = wrapperRef.current;
     if (wrapper) patchTailVisibility(wrapper, displayText);
-  }, [sentenceKey, initialPartialText, trailingFinalText]);
+  }, [sentenceKey, initialPartialText]);
 
   if (kind === 'none' || !sentenceKey || !sentence) {
     return null;

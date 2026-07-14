@@ -53,6 +53,7 @@ are recorded in the fixture registry and the linked research reports.
 | Soniox meeting policy, endpointing off | `51883568-0b73-4f0f-b3d9-3b8f6b79f254` | 6.18 / 7.03 s | 2/4 | Zero sub-800 ms finals and coherent sentences; stable-final latency worsened. |
 | Soniox rebuilt append-only UI | `c9442a96-716b-4edf-a6f2-861caed4397d` | bounded near the meeting-policy run | 2/4 | Previously disappearing committed row remained; no permanent one-word churn. |
 | Speechmatics rebuilt append-only UI | `35fc189e-5416-460c-9657-11e5486bb040` | 2.96 / 4.13 s | 2/4 | 167 word finals; rows stayed fixed across transitions; blank suffix tail removed. |
+| Speechmatics bounded-turn UI | `2a384e23-f671-422f-b9db-431c48d18134` | 2.42 / 3.56 s | 2/4 | 226 word finals; punctuation fragments collapsed into readable speaker-turn blocks. Provisional-final and stale-echo transitions were reproduced and regression-locked. |
 
 The final dashboard state is Speechmatics primary with Soniox fallback, routing
 policy v29.
@@ -61,6 +62,13 @@ policy v29.
 
 - Final transcript history is append-only. Only one bottom tail may mutate, and
   it shows only words not already committed.
+- Speechmatics word finals are a transport granularity, not a UI row model.
+  Live rows are bounded speaker turns: confirmed speaker change, a real pause
+  over 1.5 s, or a 360-character safety break. A trailing provisional final is
+  kept in the current visual lane until attribution is confirmed.
+- Native acceptance after the null-speaker-final fix: the same fixture held two
+  stable confirmed rows at 00:58 (no temporary `Identifying…` line) and created
+  its next row at 01:17 only for a real pause, already labelled QA Speaker Y.
 - A provisional startup hypothesis displays as `Identifying…` and does not
   reserve `Speaker 1`, enter speaker counts, or invent a persistent identity.
 - Soniox meeting mode keeps endpoint detection off because the aggressive
