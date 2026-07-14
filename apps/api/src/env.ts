@@ -74,7 +74,9 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): ApiEnv {
     source.LUMEN_PADDLE_ENV === 'production' ? 'production' : 'sandbox';
   if (paddleClientToken?.startsWith('live_')) paddleEnvironment = 'production';
   if (paddleClientToken?.startsWith('test_')) paddleEnvironment = 'sandbox';
-  const corsRaw = source.LUMEN_CORS_ORIGINS ?? 'http://127.0.0.1:1440,http://127.0.0.1:1450';
+  const corsRaw =
+    source.LUMEN_CORS_ORIGINS ??
+    'http://127.0.0.1:1440,http://localhost:1440,http://127.0.0.1:1450,http://localhost:1450';
   const checkoutDefaultUrl =
     source.LUMEN_CHECKOUT_DEFAULT_URL?.trim() || 'http://127.0.0.1:1450/checkout?plan=starter';
   return {
