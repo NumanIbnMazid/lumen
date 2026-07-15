@@ -304,9 +304,38 @@ Queue 0.0–0.1s the whole session, dropped 0.0s, **zero coverage gaps** (baseli
 rows (max 4.6s vs 8.0s) — relay-side lag/holes eliminated; remaining growth 8.5→76s is the vendor
 stall above (watchdog written after this run; next live pass exercises it).
 
-### Still pending live (machine rebooted mid-test; app session signed out)
-Watchdog live pass + label-bleed visual confirmation + Bengali-3 (`bn`→Speechmatics by selector)
-+ English-7 long-session run; owner must sign in once (agent does not handle credentials).
+### Post-fix live verification (2026-07-15, owner signed back in)
+- **English-6 full clip (857s), managed Soniox, all fixes live (session ce9f198a):** 437 segments
+  covering the FULL 849.6s (baseline: 32 segments, dead at 129s); telemetry lag flat 4.9–5.5s the
+  entire 14 min (≈ the 4.1s Soniox finalization floor); DB commit-lag mean 7.42s / max 10.28s
+  (baseline mean 12.6s rising to total stall); **zero coverage gaps, zero dropped audio**
+  (baseline: six 3–10s holes + 2.3s dropped); queue 0.0–0.1s throughout (baseline pinned at cap);
+  vendor kept pace (0.2s) this run so the stall watchdog stayed armed-but-idle. Row durations
+  median 1.7s / max 4.2s (baseline max 8.0s) — assembler cuts are finer.
+- **Bengali-3 full clip (271s), managed Soniox (session aebab2dc):** full 270.7s coverage, zero
+  gaps, mean commit lag 6.33s; transcript is correct Bengali with `bn` language tags — the relay's
+  hint-less multilingual config auto-detects. TWO new findings: (1) live local-first diarization
+  collapsed 3 speakers into ONE cluster on this TV-compressed talk-show audio while the offline
+  benchmark scores 3/3 on the same file — the live acoustic path under-segments compressed
+  broadcast audio (LUM-0091/LUM-0103 family; needs its own investigation); (2) the 1.2s cadence
+  flush can cut Bengali script MID-WORD ('স'+'িটে' across rows) — flush should prefer a
+  whitespace/word boundary token (cosmetic, worth a small follow-up).
+- **Two-instance foot-gun found during testing:** a stale `target/debug/bundle/macos/Lumen.app`
+  (relaunched by macOS login-item restore after reboot) shares the bundle id + ~/.lumen with the
+  tauri-dev binary — recordings silently land in whichever instance owns the click, without the
+  dev env harness. Worth a guard (refuse second instance on the same data dir, or a visible DEV
+  badge).
+- **English-7 LONG session (2560s / 42.7 min, managed Soniox, session 326aa4d0):** 1213 segments
+  covering the FULL clip; commit-lag mean 9.92s / max 15.53s with **zero growth across 42 minutes**
+  (telemetry lag 4.9–6.1s the whole run) — the owner's "gets laggier over time" symptom is gone at
+  the architecture level. Zero drops; the 9 small 3–7.6s inter-segment gaps align with natural
+  conversational pauses. Vendor kept pace end-to-end (watchdog armed, 0 recycles). Speaker engine
+  matched **6 of 7 enrolled voice-library profiles by name live** ('Gitlab Host' 1132s, 'Old Lady',
+  'Girl', 'Nerd', 'Smart Boy', 'Takla') + 2 unnamed over-split slivers (A16/A22) — over-split, not
+  confused (purity holds; consistent with the offline 12-speaker purity 1.000).
+- **Owner-visible outcome vs baseline (same clips, same vendor):** session death at 2:09 → full
+  42:40 sessions; lag 12.6s-and-climbing → ~5s flat; 2.3s+ audio deleted → 0; six coverage holes →
+  0; 8s mixed-speaker coarse rows → 4.2s max with boundary-safe cuts.
 
 ## Vendor check — 2026-07-14 (public labelled audio; paid, minimal)
 
