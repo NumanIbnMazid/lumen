@@ -245,6 +245,69 @@ production vendor routing from that report. The next paid test is deliberately s
 short labelled clip through managed Soniox and Speechmatics, capture the arrival/peak-lag diagnostics,
 then score WER/DER/latency against an attached reference before selecting a default.
 
+## B1 UNBLOCKED — owner-machine live pass (2026-07-15, Cowork agent on the owner's Mac)
+
+The real desktop Record button was driven on the owner's machine with the owner's labelled
+multispeaker test audio (`test-data/`, streamed via the debug file-as-mic at realtime pace),
+managed Soniox (routing policy v38), local dev relay. Owner-reported symptoms — progressive live
+lag, slow speaker identification, and words landing on the wrong speaker's line around
+corrections — were reproduced with telemetry, root-caused, and fixed FRESH (owner chose "fresh
+fix, no restore" over re-landing the discarded backup branch).
+
+### Baseline session (8273a8b7, English 6-spk clip, HEAD ac28852)
+- Arrival lag 7.5–24.7s inside the first 2.5 min; relay app queue PINNED at its 2s cap
+  (`[relay-progress] queue 2.3–2.4s`); **2.3s of audio dropped at cold start** (permanent holes:
+  six 3–10s coverage gaps); stall at t≈2min stranded ~11s invisibly in the 30s TLS allowance
+  (`sent` frozen 13s, app queue 0). Then the vendor upstream died, the desktop retried with its
+  single-use BURNED ticket → deterministic **401 → live captions dead for the rest of the
+  recording** (transcript ends at 129s of a 450s stream).
+- caption lag == arrival lag exactly → the on-device engine added ~0 (no ORT change needed on
+  this evidence).
+
+### Fixes shipped (all suites green: API 273/273 + tsc + biome; Rust 596/596 single-threaded;
+### desktop TS 581/581 + tsc)
+1. **Relay drain/buffering** (`apps/api/src/relay/live-relay.ts`): socket-buffer allowance
+   30s → 3s (backlog stays app-owned/observable); app queue 2s → 8s incl. cold connect (a stall
+   parks audio recoverably instead of deleting it — NEVER drop audio, Soniox clocks by position);
+   `sonioxPumpPolicy` cadence now adaptive (100/80/60/40ms ⇒ 1.2x/1.5x/2x/3x sustained drain) —
+   the flat 1.2x ceiling could never repay a backlog under timer jitter.
+2. **Mid-session reconnect** (`transcription/relay.rs`, `ipc/transcription.rs`,
+   `transcription/mod.rs`): every reconnect now mints a FRESH relay grant via a `RelayGrantRefresh`
+   hook (`mint_session_token`; the API refreshes the same meeting's slot per LUM-0065); an
+   unexpected server close mid-session reconnects instead of silently ending captions; retry
+   budget re-arms after 60s-healthy connections; the restarted vendor clock is re-anchored onto
+   the meeting timeline with consumed-audio ms (else post-reconnect finals would land at t≈0).
+3. **Speaker label-bleed** (`live-relay.ts` `SonioxSegmentAssembler` + `soniox.rs` mirror, both
+   unit-tested): segments were cut only when consecutive final tokens BOTH carried labels, but
+   Soniox emits a new turn's first words UNLABELED → they stuck to the previous speaker's row and
+   the late label re-stamped the whole mixed row (the owner's bidirectional bleed, baked into row
+   boundaries no heal can fix). Unlabeled tokens now buffer once a speaker is known: same-speaker
+   labels absorb the tail; a different label splits it at the largest ≥400ms silence gap (no gap →
+   the tail follows the NEW speaker); tail bounded at 3s; cadence flushes commit only the labeled
+   run.
+4. **Uplink loss observability + headroom** (`relay.rs`, `soniox.rs`, `ipc/settings.rs`): the ring
+   trim now WARNs when it deletes audio (was silent); default `max_ring_seconds` 2.0 → 8.0 (the
+   owner's device config was also migrated 2.0 → 8.0).
+5. **Vendor-stall watchdog** (`live-relay.ts`): fixed-relay re-run isolated a NEW dominant cause —
+   with queue 0.0s/dropped 0.0s, **Soniox's own processing clock fell behind at ~0.63x realtime
+   sustained** (12.5s behind at t=90s → 76.6s at t=262s). Watchdog: ≥20s behind + still growing
+   after a 10s confirmation window (or zero vendor progress after 30s of accepted audio) → recycle
+   the session (error frame + upstream close → desktop reconnects with a fresh grant at the LIVE
+   edge). Bounded hole instead of unbounded lag. **This vendor behavior is the residual lag driver
+   and a routing-decision input (Speechmatics measured 2.7–4.2s commit delays on the same A/B).**
+6. **Overlay honesty** (`LiveTranscriptPartialTail.tsx`, iter-76 finding): the live partial tail
+   no longer titles its speaker "Confirmed speaker" — attribution on the in-flight line is
+   explicitly provisional.
+
+### Fixed-relay re-run (c032f16e, same clip, pre-watchdog)
+Queue 0.0–0.1s the whole session, dropped 0.0s, **zero coverage gaps** (baseline had six), finer
+rows (max 4.6s vs 8.0s) — relay-side lag/holes eliminated; remaining growth 8.5→76s is the vendor
+stall above (watchdog written after this run; next live pass exercises it).
+
+### Still pending live (machine rebooted mid-test; app session signed out)
+Watchdog live pass + label-bleed visual confirmation + Bengali-3 (`bn`→Speechmatics by selector)
++ English-7 long-session run; owner must sign in once (agent does not handle credentials).
+
 ## Vendor check — 2026-07-14 (public labelled audio; paid, minimal)
 
 The exact 40-second, two-speaker public-domain fixture was submitted once to each configured vendor.

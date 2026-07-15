@@ -124,7 +124,11 @@ function LiveTranscriptPartialTailInner({
         formatTime={formatTime}
         isLatest
         isSpeakingNow
-        speakerMetaTitle={speakerMetaTitle(speakerId)}
+        // This row is the in-flight partial: its ATTRIBUTION is still settling
+        // under the turn-boundary hysteresis, so never assert a confirmed
+        // identity here — the voice profile's status ("Confirmed speaker")
+        // describes the profile, not this line (LUM-0101 overlay QA).
+        speakerMetaTitle={`${speakerMetaTitle(speakerId)} · live — attribution may adjust`}
         liveTextRef={textSpanRef}
         {...(speakerLabelsRevision ? { speakerLabelRevision: speakerLabelsRevision } : {})}
         {...(speakerCorrection ? { speakerCorrection } : {})}
