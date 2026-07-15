@@ -791,7 +791,13 @@ fn default_live_transcript_skip_to_live_enabled() -> bool {
 }
 
 fn default_live_transcript_uplink_max_seconds() -> f64 {
-    2.0
+    // 8.0 (was 2.0): the uplink ring deletes oldest audio at this cap, and
+    // dropped audio is unrecoverable — the vendor clocks by audio position, so
+    // a drop shifts every later timestamp and permanently loses the span's
+    // speaker evidence. Two seconds meant any network/relay stall longer than
+    // that silently ate transcript. Eight seconds parks a stall recoverably;
+    // the relay's adaptive pump (LUM-0101) repays it within seconds.
+    8.0
 }
 
 fn default_live_transcript_skip_to_live_after_seconds() -> f64 {

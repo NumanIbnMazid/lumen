@@ -3136,7 +3136,9 @@ mod tests {
         let uplink = crate::ipc::settings::LiveTranscriptUplinkSettings::from_settings(
             &crate::ipc::settings::Settings::default(),
         );
-        assert!((uplink.max_ring_seconds - 2.0).abs() < f64::EPSILON);
+        // 8s (was 2s): the ring cap deletes audio irrecoverably (vendor clocks
+        // run on audio position), so it must out-last a realistic stall.
+        assert!((uplink.max_ring_seconds - 8.0).abs() < f64::EPSILON);
         assert!((uplink.skip_after_seconds - 1.0).abs() < f64::EPSILON);
         assert_eq!(uplink.skip_keep_ms, 300);
     }

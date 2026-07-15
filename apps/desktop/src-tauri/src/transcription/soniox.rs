@@ -326,7 +326,16 @@ async fn send_audio_loop(
 
         if frame_samples > 0 {
             let max_ring_samples = frame_samples.saturating_mul(max_ring_frames);
-            ring.trim_to_max_samples(max_ring_samples);
+            let trimmed = ring.trim_to_max_samples(max_ring_samples);
+            if trimmed > 0 {
+                // Dropped audio is unrecoverable (Soniox clocks by audio
+                // position) — losing it silently hid real uplink stalls.
+                log::warn!(
+                    "[soniox] uplink ring dropped {:.2}s of audio (cap {:.1}s) — uplink cannot keep up",
+                    trimmed as f64 / native_rate as f64,
+                    uplink.max_ring_seconds
+                );
+            }
 
             let mut backlog_frames = ring.len() / frame_samples;
             if uplink.skip_to_live_enabled && backlog_frames >= skip_threshold_frames {
@@ -376,10 +385,17 @@ async fn send_audio_loop(
     }
 }
 
-/// In-flight segment accumulated from Soniox final tokens until an endpoint
-/// (`<end>`), a speaker change, or a long-enough already-final run closes it.
-#[derive(Default)]
-struct SegmentAccum {
+/// A speaker boundary inside an unlabeled run is only trusted at a silence gap
+/// of at least this size; without one, the whole unlabeled tail is treated as
+/// the NEW speaker's leading words (Soniox diarization labels lag token
+/// emission at turn starts — the first words of a turn arrive label-less).
+const BOUNDARY_SPLIT_GAP_MS: i64 = 400;
+/// Bound the unlabeled tail so a label drought cannot defer flushing forever.
+const MAX_PENDING_UNLABELED_MS: i64 = 3_000;
+
+/// One final Soniox token as consumed by the segment accumulator.
+#[derive(Clone, Debug)]
+struct FinalToken {
     text: String,
     start_ms: Option<i64>,
     end_ms: Option<i64>,
@@ -387,18 +403,168 @@ struct SegmentAccum {
     language: Option<String>,
 }
 
+/// In-flight segment accumulated from Soniox final tokens until an endpoint
+/// (`<end>`), a speaker change, or a long-enough already-final run closes it.
+///
+/// Speaker-boundary correctness (LUM-0101 owner report — words bleeding across
+/// speaker lines): the old accumulator cut a segment only when two consecutive
+/// final tokens BOTH carried (different) labels; unlabeled boundary tokens were
+/// appended to the previous speaker's text and then committed under whichever
+/// label arrived last. Now unlabeled tokens buffer in a pending tail once a
+/// speaker is known: a same-speaker label absorbs the tail, a different label
+/// splits it at its largest silence gap (>= BOUNDARY_SPLIT_GAP_MS) so each
+/// side's words stay on their own speaker's row, and with no usable gap the
+/// tail follows the NEW label (labels lag token emission at turn starts).
+#[derive(Default)]
+struct SegmentAccum {
+    text: String,
+    start_ms: Option<i64>,
+    end_ms: Option<i64>,
+    speaker: Option<String>,
+    language: Option<String>,
+    pending: Vec<FinalToken>,
+}
+
 impl SegmentAccum {
     fn is_empty(&self) -> bool {
         self.text.trim().is_empty()
     }
+    /// Duration of the LABELED portion — drives duration-based flushing.
     fn duration_ms(&self) -> i64 {
         match (self.start_ms, self.end_ms) {
             (Some(start), Some(end)) => end.saturating_sub(start).max(0),
             _ => 0,
         }
     }
+    /// Clear the committed portion. The pending tail SURVIVES (it belongs to
+    /// the next segment after a speaker-change flush) and so does the speaker
+    /// (unlabeled continuations keep their attribution context).
     fn reset(&mut self) {
-        *self = SegmentAccum::default();
+        self.text.clear();
+        self.start_ms = None;
+        self.end_ms = None;
+        self.language = None;
+    }
+
+    /// Confirmed-but-unflushed text incl. the buffered tail (for partials).
+    fn confirmed_text(&self) -> String {
+        let mut out = self.text.clone();
+        for p in &self.pending {
+            out.push_str(&p.text);
+        }
+        out
+    }
+
+    fn confirmed_start_ms(&self) -> Option<i64> {
+        self.start_ms
+            .or_else(|| self.pending.first().and_then(|p| p.start_ms))
+    }
+
+    fn confirmed_end_ms(&self) -> Option<i64> {
+        self.pending.last().and_then(|p| p.end_ms).or(self.end_ms)
+    }
+
+    fn append(&mut self, tok: FinalToken) {
+        self.text.push_str(&tok.text);
+        if self.start_ms.is_none() {
+            self.start_ms = tok.start_ms;
+        }
+        if tok.end_ms.is_some() {
+            self.end_ms = tok.end_ms;
+        }
+        if tok.language.is_some() {
+            self.language = tok.language;
+        }
+    }
+
+    fn absorb_pending(&mut self) {
+        for p in std::mem::take(&mut self.pending) {
+            self.append(p);
+        }
+    }
+
+    fn pending_duration_ms(&self) -> i64 {
+        match (
+            self.pending.first().and_then(|p| p.start_ms),
+            self.pending.last().and_then(|p| p.end_ms),
+        ) {
+            (Some(start), Some(end)) => end.saturating_sub(start).max(0),
+            _ => 0,
+        }
+    }
+
+    /// Split the tail at its largest silence gap (>= BOUNDARY_SPLIT_GAP_MS):
+    /// before-gap tokens are absorbed into the current (old-speaker) segment;
+    /// the remainder stays pending for the new speaker. No usable gap → the
+    /// whole tail stays pending (follows the new label).
+    fn split_pending_at_boundary(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let mut best_gap = 0i64;
+        let mut best_idx = 0usize;
+        let mut prev_end = self.end_ms;
+        for (i, p) in self.pending.iter().enumerate() {
+            if let (Some(prev), Some(start)) = (prev_end, p.start_ms) {
+                let gap = start - prev;
+                if gap > best_gap {
+                    best_gap = gap;
+                    best_idx = i;
+                }
+            }
+            if p.end_ms.is_some() {
+                prev_end = p.end_ms;
+            }
+        }
+        if best_gap < BOUNDARY_SPLIT_GAP_MS {
+            return;
+        }
+        let rest = self.pending.split_off(best_idx);
+        for p in std::mem::take(&mut self.pending) {
+            self.append(p);
+        }
+        self.pending = rest;
+    }
+
+    /// Push one FINAL token. `Some(tok)` means: the previous speaker's segment
+    /// is complete — the caller must flush it, then hand `tok` back through
+    /// `adopt_new_speaker`.
+    fn push_final(&mut self, tok: FinalToken) -> Option<FinalToken> {
+        match tok.speaker.as_deref() {
+            None => {
+                if self.speaker.is_none() {
+                    // No attribution context yet — nothing to mis-attribute.
+                    self.append(tok);
+                } else {
+                    self.pending.push(tok);
+                    if self.pending_duration_ms() > MAX_PENDING_UNLABELED_MS {
+                        self.absorb_pending();
+                    }
+                }
+                None
+            }
+            Some(sp) => {
+                if self.speaker.as_deref().is_some_and(|prev| prev != sp) {
+                    // Speaker change: settle which side of the boundary owns
+                    // the unlabeled tail, then let the caller flush.
+                    self.split_pending_at_boundary();
+                    Some(tok)
+                } else {
+                    self.absorb_pending();
+                    self.speaker = tok.speaker.clone();
+                    self.append(tok);
+                    None
+                }
+            }
+        }
+    }
+
+    /// After the caller flushed the previous speaker's segment: adopt the new
+    /// speaker, pull in their unlabeled leading words, then the labeled token.
+    fn adopt_new_speaker(&mut self, tok: FinalToken) {
+        self.speaker = tok.speaker.clone();
+        self.absorb_pending();
+        self.append(tok);
     }
 }
 
@@ -486,25 +652,23 @@ async fn receive_loop(
 
                 if is_final {
                     saw_final_token = true;
-                    // A speaker switch closes the prior segment first so two
-                    // voices never collapse into one row.
-                    if let (Some(prev), Some(cur)) = (seg.speaker.as_ref(), speaker.as_ref()) {
-                        if prev != cur && !seg.is_empty() {
-                            flush_segment(&app, &meeting_id, live_buffer.as_ref(), &mut seg);
-                        }
-                    }
-                    seg.text.push_str(tok_text);
-                    if seg.start_ms.is_none() {
-                        seg.start_ms = tok.get("start_ms").and_then(|m| m.as_i64());
-                    }
-                    if let Some(end) = tok.get("end_ms").and_then(|m| m.as_i64()) {
-                        seg.end_ms = Some(end);
-                    }
-                    if speaker.is_some() {
-                        seg.speaker = speaker;
-                    }
-                    if let Some(lang) = tok.get("language").and_then(|l| l.as_str()) {
-                        seg.language = Some(lang.to_string());
+                    // The accumulator owns segment cutting: it buffers
+                    // unlabeled boundary tokens and closes the previous
+                    // speaker's segment when a label flip proves a turn
+                    // change, so neither side's words leak across the cut.
+                    let final_tok = FinalToken {
+                        text: tok_text.to_string(),
+                        start_ms: tok.get("start_ms").and_then(|m| m.as_i64()),
+                        end_ms: tok.get("end_ms").and_then(|m| m.as_i64()),
+                        speaker,
+                        language: tok
+                            .get("language")
+                            .and_then(|l| l.as_str())
+                            .map(str::to_string),
+                    };
+                    if let Some(deferred) = seg.push_final(final_tok) {
+                        flush_labeled_segment(&app, &meeting_id, live_buffer.as_ref(), &mut seg);
+                        seg.adopt_new_speaker(deferred);
                     }
                 } else {
                     partial_tail.push_str(tok_text);
@@ -522,11 +686,14 @@ async fn receive_loop(
         }
 
         if should_flush_final_run(&seg, saw_final_token) {
-            flush_segment(&app, &meeting_id, live_buffer.as_ref(), &mut seg);
+            // Cadence flush: commit only the LABELED run. The pending tail may
+            // be the next speaker's unlabeled leading words — absorbing it here
+            // would reintroduce the boundary bleed at flush moments.
+            flush_labeled_segment(&app, &meeting_id, live_buffer.as_ref(), &mut seg);
         }
 
         // Emit a live partial = confirmed-but-unflushed text + provisional tail.
-        let partial_text = format!("{}{}", seg.text, partial_tail);
+        let partial_text = format!("{}{}", seg.confirmed_text(), partial_tail);
         if !partial_text.trim().is_empty() {
             let (start_ms, end_ms) =
                 partial_timing(&seg, partial_tail_start_ms, partial_tail_end_ms);
@@ -559,8 +726,13 @@ fn partial_timing(
     provisional_start_ms: Option<i64>,
     provisional_end_ms: Option<i64>,
 ) -> (i64, i64) {
-    let start_ms = seg.start_ms.or(provisional_start_ms).unwrap_or(0);
-    let end_ms = provisional_end_ms.or(seg.end_ms).unwrap_or(start_ms);
+    let start_ms = seg
+        .confirmed_start_ms()
+        .or(provisional_start_ms)
+        .unwrap_or(0);
+    let end_ms = provisional_end_ms
+        .or(seg.confirmed_end_ms())
+        .unwrap_or(start_ms);
     (start_ms, end_ms)
 }
 
@@ -577,8 +749,21 @@ fn resolve_partial_speaker(
     label.and_then(|label| buf.observe_partial_label(label).map(|r| r.cluster_id))
 }
 
-/// Commit the accumulated segment to the live buffer + emit `transcript-segment`.
+/// Terminal flush (endpoint / duration / finished / teardown): the unlabeled
+/// tail has nowhere better to go, so absorb it, then commit.
 fn flush_segment(
+    app: &tauri::AppHandle,
+    meeting_id: &str,
+    live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
+    seg: &mut SegmentAccum,
+) {
+    seg.absorb_pending();
+    flush_labeled_segment(app, meeting_id, live_buffer, seg);
+}
+
+/// Commit ONLY the labeled portion — the pending tail survives for the next
+/// segment (used at a speaker-change cut).
+fn flush_labeled_segment(
     app: &tauri::AppHandle,
     meeting_id: &str,
     live_buffer: Option<&Arc<LiveTranscriptBuffer>>,
@@ -655,6 +840,7 @@ mod tests {
             end_ms: Some(2_199),
             speaker: Some("1".into()),
             language: Some("en".into()),
+            pending: Vec::new(),
         };
         assert!(
             !should_flush_final_run(&seg, true),
@@ -685,10 +871,114 @@ mod tests {
             end_ms: Some(44_900),
             speaker: Some("1".into()),
             language: Some("en".into()),
+            pending: Vec::new(),
         };
         assert_eq!(
             partial_timing(&seg, Some(45_120), Some(46_040)),
             (40_000, 46_040)
         );
+    }
+
+    fn tok(text: &str, start_ms: i64, end_ms: i64, speaker: Option<&str>) -> FinalToken {
+        FinalToken {
+            text: text.to_string(),
+            start_ms: Some(start_ms),
+            end_ms: Some(end_ms),
+            speaker: speaker.map(str::to_string),
+            language: None,
+        }
+    }
+
+    /// Simulates the receive-loop contract around push_final: on a deferred
+    /// token, commit the labeled portion and adopt the new speaker.
+    fn drive(seg: &mut SegmentAccum, t: FinalToken) -> Option<(String, Option<String>)> {
+        seg.push_final(t).map(|deferred| {
+            let committed = (seg.text.trim().to_string(), seg.speaker.clone());
+            seg.reset();
+            seg.adopt_new_speaker(deferred);
+            committed
+        })
+    }
+
+    #[test]
+    fn unlabeled_boundary_words_follow_the_new_speaker_label() {
+        let mut seg = SegmentAccum::default();
+        assert!(drive(&mut seg, tok("Thanks everyone.", 0, 900, Some("1"))).is_none());
+        // New turn starts — Soniox has not labeled the first words yet.
+        assert!(drive(&mut seg, tok(" Well", 950, 1_150, None)).is_none());
+        assert!(drive(&mut seg, tok(" actually", 1_150, 1_500, None)).is_none());
+        // Label arrives late, on the third word of the new turn.
+        let committed = drive(&mut seg, tok(" I disagree", 1_500, 2_100, Some("2")));
+        assert_eq!(
+            committed,
+            Some(("Thanks everyone.".to_string(), Some("1".to_string())))
+        );
+        assert_eq!(seg.confirmed_text().trim(), "Well actually I disagree");
+        assert_eq!(seg.speaker.as_deref(), Some("2"));
+        assert_eq!(seg.confirmed_start_ms(), Some(950));
+    }
+
+    #[test]
+    fn unlabeled_tail_splits_at_a_silence_gap() {
+        let mut seg = SegmentAccum::default();
+        drive(&mut seg, tok("So that is the plan", 0, 1_000, Some("1")));
+        // Old speaker trails off (contiguous), then 600ms silence, then new speaker.
+        drive(&mut seg, tok(" okay.", 1_050, 1_400, None));
+        drive(&mut seg, tok(" Right,", 2_000, 2_300, None));
+        let committed = drive(&mut seg, tok(" my turn", 2_300, 2_900, Some("2")));
+        assert_eq!(
+            committed,
+            Some((
+                "So that is the plan okay.".to_string(),
+                Some("1".to_string())
+            ))
+        );
+        assert_eq!(seg.confirmed_text().trim(), "Right, my turn");
+        assert_eq!(seg.speaker.as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn same_speaker_label_absorbs_the_unlabeled_tail() {
+        let mut seg = SegmentAccum::default();
+        drive(&mut seg, tok("One", 0, 300, Some("1")));
+        drive(&mut seg, tok(" two", 300, 600, None));
+        assert!(drive(&mut seg, tok(" three", 600, 900, Some("1"))).is_none());
+        assert_eq!(seg.text, "One two three");
+        assert!(seg.pending.is_empty());
+    }
+
+    #[test]
+    fn terminal_flush_absorbs_the_tail_into_the_current_speaker() {
+        let mut seg = SegmentAccum::default();
+        drive(&mut seg, tok("Hello", 0, 400, Some("1")));
+        drive(&mut seg, tok(" world", 400, 800, None));
+        seg.absorb_pending();
+        assert_eq!(seg.text, "Hello world");
+        assert_eq!(seg.speaker.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn pending_tail_is_bounded_by_a_label_drought() {
+        let mut seg = SegmentAccum::default();
+        drive(&mut seg, tok("Start", 0, 500, Some("1")));
+        drive(&mut seg, tok(" a", 500, 2_000, None));
+        drive(
+            &mut seg,
+            tok(" very long unlabeled run", 2_000, 4_000, None),
+        );
+        // Tail exceeded 3s → absorbed into the labeled segment (bounded staleness).
+        assert!(seg.pending.is_empty());
+        assert_eq!(seg.end_ms, Some(4_000));
+        assert_eq!(seg.confirmed_text(), "Start a very long unlabeled run");
+    }
+
+    #[test]
+    fn label_less_streams_accumulate_directly() {
+        let mut seg = SegmentAccum::default();
+        drive(&mut seg, tok("No", 0, 200, None));
+        drive(&mut seg, tok(" labels", 200, 500, None));
+        assert_eq!(seg.text, "No labels");
+        assert!(seg.pending.is_empty());
+        assert!(seg.speaker.is_none());
     }
 }
